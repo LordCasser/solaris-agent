@@ -1,5 +1,6 @@
-/** Low-level JSONL row validation, reference closure helpers, positioned region I/O, and lazy hydrate record map for `Journal`. */
+/** Low-level JSONL row validation, reference closure helpers, positioned/chunked fd I/O, and lazy hydrate record map for `Journal`. */
 import { closeSync, openSync, readSync } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import { ServiceError } from '../errors/serviceError.js';
 import type { Change } from '../records/change.js';
 import { messageKey, parseMessageKey, parseTurnKey } from '../records/conversation.js';
@@ -9,6 +10,7 @@ import type { IndexRow } from './journalIndex.js';
 export type { Change };
 
 export const MAX_RECORD_BYTES = 1024 * 1024;
+export const STREAM_CHUNK_BYTES = 64 * 1024;
 
 const VALID_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
 
@@ -38,6 +40,8 @@ export type FastPrefix = {
   readonly frontierOffset: number;
   /** Generation rows 1..frontierSeq; rows past the verified cut were dropped. */
   readonly rows: readonly IndexRow[];
+  /** Quick per-row digest lookup (`row.seq` -> `Map<id, digest>`). */
+  readonly rowDigests: readonly ReadonlyMap<string, string>[];
   /** Whole keyspace in first-seen (seq, change) order — prefix first, live ids appended. */
   readonly keyOrder: string[];
   readonly keyset: Set<string>;
@@ -131,27 +135,16 @@ export function collectCodecRefs(changes: readonly Change[]): Set<string> {
   return ids;
 }
 
-/** The Journal surface LazyRecords resolves through. Journal keeps these
-    members private; the view receives one module-private owner object built
-    inside the class, so the exported class surface never changes. */
+/** The Journal surface LazyRecords resolves through. */
 export type JournalInternals = {
-  /** The hydrate-path state; null once a fallback discarded the candidate. */
   readonly fast: FastPrefix | null;
-  /** The value one record id resolves to right now (materializing on demand
-      in steady state, the parsed physical value during the restore window). */
   recordValue(id: string): unknown;
-  /** Whole-map iteration: physical values during the restore window, the
-      materializing `get` semantics in steady state. */
   journalEntries(): IterableIterator<[string, unknown]>;
   afterDrift<T>(read: () => T): T;
 };
 
-/** The record map of a hydrate-path journal: the live and materialized values
-    sit in the backing Map, the rest of the published keyspace resolves through
-    the owner. Keys and membership are pure structure and never materialize;
-    `get` materializes one id's logical value on demand; whole-map iteration
-    follows the owner's window semantics (restore window: parsed physical
-    values, no codec, no closed bodies; steady state: `get` per id). */
+/** The record map of a hydrate-path journal: keys and membership are pure structure
+    and never materialize; `get` materializes one id on demand; iteration is lazy. */
 export class LazyRecords extends Map<string, unknown> {
   constructor(private readonly owner: JournalInternals) {
     super();
@@ -202,13 +195,17 @@ export class LazyRecords extends Map<string, unknown> {
   }
 
   override values(): MapIterator<unknown> {
-    const values = [...this.owner.journalEntries()].map(([, value]) => value);
-    return (function* () { yield* values; })() as unknown as MapIterator<unknown>;
+    const owner = this.owner;
+    return (function* () {
+      for (const [, value] of owner.journalEntries()) yield value;
+    })() as unknown as MapIterator<unknown>;
   }
 
   override entries(): MapIterator<[string, unknown]> {
-    const entries = [...this.owner.journalEntries()];
-    return (function* () { yield* entries; })() as unknown as MapIterator<[string, unknown]>;
+    const owner = this.owner;
+    return (function* () {
+      yield* owner.journalEntries();
+    })() as unknown as MapIterator<[string, unknown]>;
   }
 
   override [Symbol.iterator](): MapIterator<[string, unknown]> {
@@ -220,17 +217,18 @@ export class LazyRecords extends Map<string, unknown> {
   }
 }
 
-/** Positioned read of one byte range of the journal. */
-export function readRegion(path: string, start: number, end: number): Buffer | null {
+/** Positioned read of one byte range from an open read-only fd, enforcing optional `limitOffset`. */
+export function readRegionFromFd(
+  fd: number,
+  start: number,
+  end: number,
+  limitOffset?: number,
+): Buffer | null {
+  if (start < 0 || end < start) return null;
+  if (limitOffset !== undefined && end > limitOffset) return null;
   const length = end - start;
-  if (length <= 0) return Buffer.alloc(0);
+  if (length === 0) return Buffer.alloc(0);
   const region = Buffer.alloc(length);
-  let fd: number;
-  try {
-    fd = openSync(path, 'r');
-  } catch {
-    return null;
-  }
   try {
     let read = 0;
     while (read < length) {
@@ -241,7 +239,180 @@ export function readRegion(path: string, start: number, end: number): Buffer | n
     return read === length ? region : null;
   } catch {
     return null;
+  }
+}
+
+/** Positioned read of one byte range of the journal (opening a short-lived fd when none is pinned). */
+export function readRegion(path: string, start: number, end: number): Buffer | null {
+  const length = end - start;
+  if (length <= 0) return Buffer.alloc(0);
+  let fd: number;
+  try {
+    fd = openSync(path, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    return readRegionFromFd(fd, start, end);
   } finally {
     closeSync(fd);
   }
+}
+
+/** Scan backward in bounded chunks from `fileSize` to locate the byte offset immediately after the last `\n` (`0` if none). */
+export function findLastNewlineOffsetSync(fd: number, fileSize: number): number {
+  if (fileSize <= 0) return 0;
+  let pos = fileSize;
+  const chunkSize = Math.min(STREAM_CHUNK_BYTES, fileSize);
+  const buf = Buffer.alloc(chunkSize);
+  while (pos > 0) {
+    const start = Math.max(0, pos - chunkSize);
+    const len = pos - start;
+    let read = 0;
+    while (read < len) {
+      const n = readSync(fd, buf, read, len - read, start + read);
+      if (n === 0) break;
+      read += n;
+    }
+    const idx = buf.subarray(0, read).lastIndexOf(0x0a);
+    if (idx >= 0) return start + idx + 1;
+    pos = start;
+  }
+  return 0;
+}
+
+/** Async version of `findLastNewlineOffsetSync` using `FileHandle.read`. */
+export async function findLastNewlineOffsetAsync(handle: FileHandle, fileSize: number): Promise<number> {
+  if (fileSize <= 0) return 0;
+  let pos = fileSize;
+  const chunkSize = Math.min(STREAM_CHUNK_BYTES, fileSize);
+  const buf = Buffer.alloc(chunkSize);
+  while (pos > 0) {
+    const start = Math.max(0, pos - chunkSize);
+    const len = pos - start;
+    let read = 0;
+    while (read < len) {
+      const { bytesRead } = await handle.read(buf, read, len - read, start + read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
+    const idx = buf.subarray(0, read).lastIndexOf(0x0a);
+    if (idx >= 0) return start + idx + 1;
+    pos = start;
+  }
+  return 0;
+}
+
+/** Stream complete `\n`-terminated lines in `[startOffset .. endOffset)` synchronously via bounded chunks.
+ *  Return `false` from `onLine` to stop early (e.g. after `fallbackToDense` already replayed `[0..complete]`). */
+export function streamLinesSyncFromFd(
+  fd: number,
+  startOffset: number,
+  endOffset: number,
+  onLine: (lineText: string, lineOffset: number, rawLineWithLf: Buffer) => boolean | void,
+): void {
+  if (endOffset <= startOffset) return;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunk = Buffer.alloc(Math.min(STREAM_CHUNK_BYTES, endOffset - startOffset));
+  let filePos = startOffset;
+  let carry = Buffer.alloc(0);
+  let carryStart = startOffset;
+
+  while (filePos < endOffset) {
+    const want = Math.min(chunk.length, endOffset - filePos);
+    let read = 0;
+    while (read < want) {
+      const n = readSync(fd, chunk, read, want - read, filePos + read);
+      if (n === 0) break;
+      read += n;
+    }
+    if (read === 0) throw corrupt();
+    const slice = chunk.subarray(0, read);
+    const data = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+    const baseOffset = carry.length > 0 ? carryStart : filePos;
+    let cursor = 0;
+    while (cursor < data.length) {
+      const nl = data.indexOf(0x0a, cursor);
+      if (nl < 0) break;
+      const rawLine = Buffer.from(data.subarray(cursor, nl + 1));
+      if (rawLine.length > MAX_RECORD_BYTES + 1) throw corrupt();
+      let text: string;
+      try {
+        text = decoder.decode(rawLine.subarray(0, rawLine.length - 1));
+      } catch {
+        throw corrupt();
+      }
+      if (onLine(text, baseOffset + cursor, rawLine) === false) return;
+      cursor = nl + 1;
+    }
+    if (cursor < data.length) {
+      const rem = data.subarray(cursor);
+      if (rem.length > MAX_RECORD_BYTES + 1) throw corrupt();
+      carry = Buffer.from(rem);
+      carryStart = baseOffset + cursor;
+    } else {
+      carry = Buffer.alloc(0);
+      carryStart = filePos + read;
+    }
+    filePos += read;
+  }
+  if (carry.length > 0) throw corrupt();
+}
+
+/** Stream complete `\n`-terminated lines in `[startOffset .. endOffset)` asynchronously via bounded `FileHandle.read` chunks.
+ *  Return `false` from `onLine` to stop early. */
+export async function streamLinesAsyncFromHandle(
+  handle: FileHandle,
+  startOffset: number,
+  endOffset: number,
+  onLine: (lineText: string, lineOffset: number, rawLineWithLf: Buffer) => boolean | void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (endOffset <= startOffset) return;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunk = Buffer.alloc(Math.min(STREAM_CHUNK_BYTES, endOffset - startOffset));
+  let filePos = startOffset;
+  let carry = Buffer.alloc(0);
+  let carryStart = startOffset;
+
+  while (filePos < endOffset) {
+    if (signal?.aborted) throw new ServiceError('cancelled');
+    const want = Math.min(chunk.length, endOffset - filePos);
+    let read = 0;
+    while (read < want) {
+      const { bytesRead } = await handle.read(chunk, read, want - read, filePos + read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
+    if (read === 0) throw corrupt();
+    const slice = chunk.subarray(0, read);
+    const data = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+    const baseOffset = carry.length > 0 ? carryStart : filePos;
+    let cursor = 0;
+    while (cursor < data.length) {
+      const nl = data.indexOf(0x0a, cursor);
+      if (nl < 0) break;
+      const rawLine = Buffer.from(data.subarray(cursor, nl + 1));
+      if (rawLine.length > MAX_RECORD_BYTES + 1) throw corrupt();
+      let text: string;
+      try {
+        text = decoder.decode(rawLine.subarray(0, rawLine.length - 1));
+      } catch {
+        throw corrupt();
+      }
+      if (onLine(text, baseOffset + cursor, rawLine) === false) return;
+      cursor = nl + 1;
+    }
+    if (cursor < data.length) {
+      const rem = data.subarray(cursor);
+      if (rem.length > MAX_RECORD_BYTES + 1) throw corrupt();
+      carry = Buffer.from(rem);
+      carryStart = baseOffset + cursor;
+    } else {
+      carry = Buffer.alloc(0);
+      carryStart = filePos + read;
+    }
+    filePos += read;
+  }
+  if (carry.length > 0) throw corrupt();
 }

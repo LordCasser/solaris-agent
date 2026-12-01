@@ -44,7 +44,7 @@ impl Session {
             })?;
             let eff_surface = EffectiveSurface::from_single(Arc::clone(&snap));
             let sess_ov = st.session_overrides();
-            let has_comp = load_compaction_view(st.journal.records(), &cid).is_some();
+            let has_comp = load_compaction_view(st.journal.working_set(), &cid).is_some();
             let has_bg = self.background_tasks().has_active_for_conversation(&cid);
             let eval = evaluate_conversation_tools(
                 &eff_surface,
@@ -96,7 +96,7 @@ impl Session {
             let before_mem_ov = st.memory_overrides.clone();
 
             let mut before_snaps: BTreeMap<String, ConversationToolsSnapshot> = BTreeMap::new();
-            for (k, v) in st.journal.records() {
+            for (k, v) in st.journal.working_set() {
                 if k.starts_with(CONVERSATION_PREFIX)
                     && v.is_object()
                     && v["lifecycle"].as_str() != Some("closed")
@@ -104,7 +104,7 @@ impl Session {
                     && let Some(pk) = v["profileKey"].as_str()
                     && let Some(prof) = snap.profiles.get(pk)
                 {
-                    let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                    let has_comp = load_compaction_view(st.journal.working_set(), cid).is_some();
                     let has_bg = self.background_tasks().has_active_for_conversation(cid);
                     let eval = evaluate_conversation_tools(
                         &eff_surface,
@@ -139,7 +139,7 @@ impl Session {
             st.overrides_rev += 1;
 
             let mut events = Vec::new();
-            for (k, v) in st.journal.records() {
+            for (k, v) in st.journal.working_set() {
                 if k.starts_with(CONVERSATION_PREFIX)
                     && v.is_object()
                     && v["lifecycle"].as_str() != Some("closed")
@@ -147,7 +147,7 @@ impl Session {
                     && let Some(pk) = v["profileKey"].as_str()
                     && let Some(prof) = snap.profiles.get(pk)
                 {
-                    let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                    let has_comp = load_compaction_view(st.journal.working_set(), cid).is_some();
                     let has_bg = self.background_tasks().has_active_for_conversation(cid);
                     let eval = evaluate_conversation_tools(
                         &eff_surface,
@@ -220,7 +220,7 @@ impl Session {
             }
             let mut meta = st
                 .journal
-                .records()
+                .working_set()
                 .get(SESSION_META_KEY)
                 .cloned()
                 .unwrap_or_else(|| json!({}));

@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::errors::{Error, Result};
+use crate::records::summary::CallMeta;
+use crate::storage::Journal;
 use crate::util::ids::new_ref;
 
 const INLINE_EVIDENCE_BYTES: usize = 16 * 1024;
@@ -130,45 +132,27 @@ pub(crate) fn load_evidence_value(evidence: &Value, artifacts_dir: &Path) -> Res
     if let Some(aref) = obj.get("artifactRef").and_then(Value::as_str) {
         let bytes = read_cas_artifact_bytes_verified(artifacts_dir, aref)?;
         let parsed: Value =
-            serde_json::from_slice(&bytes).map_err(|_| Error::new("corrupt-session", 503))?;
+            serde_json::from_slice(&bytes).map_err(|_| Error::new("artifact-unavailable", 503))?;
         return Ok(Some(parsed));
     }
     Ok(None)
 }
 
-pub(crate) fn is_closed_artifact_producer(call_record: &Value) -> bool {
-    let status_ok = matches!(
-        call_record["status"].as_str(),
-        Some("succeeded" | "backgrounded")
-    );
-    if !status_ok {
-        return false;
-    }
-    let has_cont = call_record
-        .get("continuation")
-        .is_some_and(|c| c.is_object() && c["digest"].as_str().is_some());
-    let has_ev_ref = call_record
-        .get("evidence")
-        .and_then(|e| e.get("artifactRef"))
-        .and_then(Value::as_str)
-        .is_some();
-    has_cont || has_ev_ref
-}
-
-/// Scope artifact access strictly to producer conversation OR already-delivered inbox recipient.
-pub(crate) fn can_conversation_access_artifact(
-    records: &BTreeMap<String, Value>,
+/// Scope artifact access strictly to producer conversation OR already-delivered inbox recipient
+/// using `SecondaryMetaIndex` (`CallMeta`) + `working_set` (0 `pread`s).
+pub(crate) fn can_conversation_access_artifact_meta(
+    working_set: &BTreeMap<String, Value>,
     caller_cid: &str,
-    call_record: &Value,
+    call_meta: &CallMeta,
 ) -> bool {
-    if call_record["conversationId"].as_str() == Some(caller_cid) {
+    if call_meta.conversation_id == caller_cid {
         return true;
     }
-    let target_p1 = call_record["continuation"]["p1"].as_str();
-    let target_cont_digest = call_record["continuation"]["digest"].as_str();
-    let target_ev_ref = call_record["evidence"]["artifactRef"].as_str();
+    let target_p1 = call_meta.p1.as_deref();
+    let target_cont_digest = call_meta.continuation_digest.as_deref();
+    let target_ev_ref = call_meta.evidence_artifact_ref.as_deref();
     let prefix = format!("conv:{caller_cid}:inbox:");
-    for (k, v) in records {
+    for (k, v) in working_set {
         if !k.starts_with(&prefix) || v["status"].as_str() != Some("delivered") {
             continue;
         }
@@ -186,82 +170,45 @@ pub(crate) fn can_conversation_access_artifact(
     false
 }
 
-/// Resolve an accessible closed producer call record matching `artifact_ref` (`p1.<sha256>` or `<sha256>`).
-/// `p1.` strictly matches `call.continuation.p1` verbatim (never recomputed with current `sessionId`).
-pub(crate) fn find_accessible_artifact_producer<'a>(
-    records: &'a BTreeMap<String, Value>,
+/// Zero-pread resolution of an accessible closed producer call matching `artifact_ref` (`p1.<sha256>` or `<sha256>`).
+/// Returns `(producer_call_ref, content_digest)`.
+pub(crate) fn find_accessible_artifact_producer_in_journal(
+    journal: &Journal,
     caller_cid: &str,
     artifact_ref: &str,
-) -> Option<(&'a Value, String)> {
+) -> Option<(String, String)> {
     if !is_valid_artifact_ref(artifact_ref) {
         return None;
     }
-    let is_p1 = artifact_ref.starts_with("p1.");
-
-    // Prefer continuation match first (exact display bytes), then evidence.artifactRef.
-    for (k, v) in records {
-        if !k.starts_with("call:") || !v.is_object() || !is_closed_artifact_producer(v) {
-            continue;
-        }
-        if is_p1 {
-            if v["continuation"]["p1"].as_str() == Some(artifact_ref)
-                && let Some(digest) = v["continuation"]["digest"].as_str()
-                && can_conversation_access_artifact(records, caller_cid, v)
-            {
-                return Some((v, digest.to_owned()));
-            }
-        } else if v["continuation"]["digest"].as_str() == Some(artifact_ref)
-            && can_conversation_access_artifact(records, caller_cid, v)
-        {
-            return Some((v, artifact_ref.to_owned()));
+    let working_set = journal.working_set();
+    for (meta, digest) in journal.find_matching_artifact_producers(artifact_ref) {
+        if can_conversation_access_artifact_meta(working_set, caller_cid, meta) {
+            return Some((meta.call_ref.clone(), digest));
         }
     }
-
-    if !is_p1 {
-        for (k, v) in records {
-            if !k.starts_with("call:") || !v.is_object() || !is_closed_artifact_producer(v) {
-                continue;
-            }
-            if v["evidence"]["artifactRef"].as_str() == Some(artifact_ref)
-                && can_conversation_access_artifact(records, caller_cid, v)
-            {
-                return Some((v, artifact_ref.to_owned()));
-            }
-        }
-    }
-
     None
 }
 
-/// Check whether `cid` has delivered inbox artifacts or its own persisted call artifacts
+/// Zero-pread check whether `cid` has delivered inbox artifacts or its own persisted call artifacts
 /// (used by the unified `read_artifact` mount predicate).
 pub(crate) fn conversation_has_artifact_access_sources(
-    records: &BTreeMap<String, Value>,
+    journal: &Journal,
     cid: &str,
 ) -> (bool, bool) {
     let mut has_inbox = false;
-    let mut has_own = false;
     let inbox_prefix = format!("conv:{cid}:inbox:");
-    for (k, v) in records {
-        if !has_inbox
-            && k.starts_with(&inbox_prefix)
+    for (k, v) in journal.working_set() {
+        if k.starts_with(&inbox_prefix)
             && v["status"].as_str() == Some("delivered")
             && v["artifactRefs"]
                 .as_array()
                 .is_some_and(|arr| !arr.is_empty())
         {
             has_inbox = true;
-        } else if !has_own
-            && k.starts_with("call:")
-            && v["conversationId"].as_str() == Some(cid)
-            && is_closed_artifact_producer(v)
-        {
-            has_own = true;
-        }
-        if has_inbox && has_own {
             break;
         }
     }
+    let has_own = journal.has_own_persisted_artifacts(cid);
     (has_inbox, has_own)
 }
 
@@ -388,7 +335,7 @@ pub(crate) fn encode_artifact_page(
 /// - Missing or corrupted backing file -> `503 artifact-unavailable`
 /// - `limit > 8192` is clamped safely to `8192`.
 pub(crate) fn read_artifact_slice(
-    records: &BTreeMap<String, Value>,
+    journal: &Journal,
     artifacts_dir: &Path,
     caller_cid: &str,
     artifact_ref: &str,
@@ -399,7 +346,7 @@ pub(crate) fn read_artifact_slice(
         return Err(Error::new("invalid-arguments", 400)
             .with_details(json!({"field": "artifactRef", "artifactRef": artifact_ref})));
     }
-    let (_, digest) = find_accessible_artifact_producer(records, caller_cid, artifact_ref)
+    let (_, digest) = find_accessible_artifact_producer_in_journal(journal, caller_cid, artifact_ref)
         .ok_or_else(|| {
             Error::new("artifact-not-found", 404).with_details(json!({"artifactRef": artifact_ref}))
         })?;

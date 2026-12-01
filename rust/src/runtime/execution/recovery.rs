@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use crate::errors::Result;
 use crate::records::attempt::attempt_change;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, conversation_change, load_conversation_messages, load_conversation_turns,
-    load_pending_directives, message_change, turn_change,
+    CONVERSATION_PREFIX, conversation_change, load_conversation_turns, load_pending_directives,
+    message_change, turn_change,
 };
 use crate::records::interaction::{interaction_change, load_interactions};
 use crate::runtime::interaction::{
@@ -38,7 +38,7 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
     let (res, compatible) = core.with_state(|st| -> Result<(Value, bool)> {
         let stamp = now();
         let mut changes: Vec<Value> = Vec::new();
-        let records_snap = st.journal.records().clone();
+        let records_snap = st.journal.working_set().clone();
         let compatible = core.implementation_info_locked(st)["compatible"]
             .as_bool()
             .unwrap_or(false);
@@ -171,7 +171,8 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
             changes.push(attempt_change(upd_att));
         }
 
-        // 3. Walk EVERY conversation to pair unpaired assistant toolCalls (P0-C, P1-10)!
+        // 3. Walk EVERY conversation to pair unpaired assistant toolCalls (P0-C, P1-10) using
+        // `SecondaryMetaIndex` so clean sessions execute ZERO historical `pread`s!
         let mut recovered_convs: Vec<String> = Vec::new();
         for (key, val) in &records_snap {
             if !key.starts_with(CONVERSATION_PREFIX) || !val.is_object() {
@@ -181,21 +182,35 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
             if live_running_cids.contains(&cid) {
                 continue;
             }
-            let msgs = load_conversation_messages(&records_snap, &cid);
-            let mut paired_refs: HashSet<String> = msgs
-                .iter()
-                .filter(|m| m["role"].as_str() == Some("tool"))
-                .filter_map(|m| m["callRef"].as_str().map(str::to_owned))
-                .collect();
             let live_pending = unexpired_by_cid.get(&cid).cloned().unwrap_or_default();
             let live_call_refs: HashSet<String> = live_pending
                 .iter()
                 .filter_map(|p| p["callRef"].as_str().map(str::to_owned))
                 .collect();
 
+            let unpaired_indices = st.journal.unpaired_assistant_msg_indices(&cid);
+            let mut paired_refs: HashSet<String> = if unpaired_indices.is_empty() {
+                HashSet::new()
+            } else {
+                st.journal
+                    .active_conversation_messages_meta(&cid)
+                    .map(|slots| {
+                        slots
+                            .values()
+                            .filter(|s| s.meta.role == "tool")
+                            .filter_map(|s| s.meta.call_ref.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+
+            let mut unpaired_msgs: Vec<Value> = Vec::with_capacity(unpaired_indices.len());
             let mut has_unpaired = false;
             let mut has_live_unpaired = false;
-            for m in &msgs {
+            for (idx, seq) in &unpaired_indices {
+                let Some(m) = st.journal.read_message_at_seq(&cid, *idx, *seq)? else {
+                    continue;
+                };
                 if m["role"].as_str() == Some("assistant")
                     && let Some(tcs) = m["toolCalls"].as_array()
                 {
@@ -210,6 +225,7 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                         }
                     }
                 }
+                unpaired_msgs.push(m);
             }
 
             let turns = load_conversation_turns(&records_snap, &cid);
@@ -234,13 +250,21 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                     let mut pending_items = Vec::new();
                     for inter in &live_pending {
                         let cref = inter["callRef"].as_str().unwrap_or_default();
-                        if let Some(c_obj) = records_snap
+                        let c_obj = records_snap
                             .get(&format!("call:{cref}"))
                             .filter(|v| v.is_object())
-                        {
+                            .cloned()
+                            .or_else(|| {
+                                st.journal
+                                    .get_record(&format!("call:{cref}"))
+                                    .ok()
+                                    .flatten()
+                                    .filter(|v| v.is_object())
+                            });
+                        if let Some(c_obj) = c_obj {
                             let rx = host.interactions().attach_recovered_pending(inter);
                             pending_items.push(RecoveredPendingCall {
-                                call: c_obj.clone(),
+                                call: c_obj,
                                 interaction: inter.clone(),
                                 settled_rx: rx,
                             });
@@ -262,7 +286,7 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                     .as_ref()
                     .and_then(|t| t["requestId"].as_str())
                     .unwrap_or("recovered");
-                for m in &msgs {
+                for m in &unpaired_msgs {
                     if m["role"].as_str() == Some("assistant")
                         && let Some(tcs) = m["toolCalls"].as_array()
                     {
@@ -273,12 +297,14 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                             if live_call_refs.contains(cref) || !paired_refs.insert(cref.to_owned()) {
                                 continue;
                             }
-                            let c_obj = updated_calls.get(cref).or_else(|| {
-                                records_snap
-                                    .get(&format!("call:{cref}"))
+                            let c_obj = if let Some(u) = updated_calls.get(cref) {
+                                Some(u.clone())
+                            } else {
+                                st.journal
+                                    .get_record(&format!("call:{cref}"))?
                                     .filter(|v| v.is_object())
-                            });
-                            let (rc, is_err) = match c_obj {
+                            };
+                            let (rc, is_err) = match c_obj.as_ref() {
                                 Some(co) if co["receiptContent"].is_string() => (
                                     co["receiptContent"].as_str().unwrap_or_default().to_owned(),
                                     co["receiptIsError"].as_bool().unwrap_or(true),
@@ -333,7 +359,7 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
             let mut cursor = val["messageCount"].as_u64().unwrap_or(0);
             let mut added_receipts = false;
             if has_unpaired {
-                for m in &msgs {
+                for m in &unpaired_msgs {
                     if m["role"].as_str() == Some("assistant")
                         && let Some(tcs) = m["toolCalls"].as_array()
                     {
@@ -344,14 +370,14 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                             if !paired_refs.insert(cref.to_owned()) {
                                 continue;
                             }
-                            let c_obj = updated_calls
-                                .get(cref)
-                                .or_else(|| {
-                                    records_snap
-                                        .get(&format!("call:{cref}"))
-                                        .filter(|v| v.is_object())
-                                });
-                            let (rc, is_err) = match c_obj {
+                            let c_obj = if let Some(u) = updated_calls.get(cref) {
+                                Some(u.clone())
+                            } else {
+                                st.journal
+                                    .get_record(&format!("call:{cref}"))?
+                                    .filter(|v| v.is_object())
+                            };
+                            let (rc, is_err) = match c_obj.as_ref() {
                                 Some(co) if co["receiptContent"].is_string() => (
                                     co["receiptContent"]
                                         .as_str()

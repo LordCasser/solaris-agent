@@ -1,10 +1,13 @@
 //! Layer 5 TaskBoard runtime: Lane 1 `task_board` argument parsing, topology visibility
 //! authorization, and KV-cache-safe Layer 7 XML notice projection.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 
 use crate::definitions::{ProfileDefinition, TaskBoardVisibility};
 use crate::errors::{Error, Result};
+use crate::storage::MsgSlot;
 
 // ==================== Tool Argument Parsing & Visibility ====================
 
@@ -175,10 +178,10 @@ pub(crate) fn format_task_board_stale_notice_xml(
     )
 }
 
-/// Pure deterministic Layer 7 notice evaluation (100% Prefix KV Cache safe).
-pub(crate) fn compute_task_board_notice(
+/// Zero-pread deterministic Layer 7 notice evaluation over `SecondaryMetaIndex` `MsgSlot`s.
+pub(crate) fn compute_task_board_notice_from_meta(
     board: Option<&Value>,
-    raw_messages: &[Value],
+    slots: Option<&BTreeMap<u64, MsgSlot>>,
     active_compaction_view: Option<&Value>,
     stale_steps_reminder: usize,
 ) -> Option<TaskBoardNoticeProjection> {
@@ -195,23 +198,27 @@ pub(crate) fn compute_task_board_notice(
 
     let mut stale_notice: Option<String> = None;
     let mut steps_since_update = 0usize;
-    if stale_steps_reminder > 0 && in_progress > 0 {
-        let just_reminded = raw_messages.last().is_some_and(|tail| {
-            tail["role"].as_str() == Some("tool")
+    if stale_steps_reminder > 0
+        && in_progress > 0
+        && let Some(slots) = slots
+    {
+        let just_reminded = slots.iter().next_back().is_some_and(|(_, tail)| {
+            tail.meta.role == "tool"
                 && matches!(
-                    tail["name"].as_str(),
+                    tail.meta.name.as_deref(),
                     Some("completion_gate_reminder" | "completion_output_required")
                 )
         });
         if !just_reminded {
-            for msg in raw_messages {
-                let idx = msg["index"].as_i64().unwrap_or(0);
-                if idx <= last_updated_msg_index {
-                    continue;
-                }
-                if msg["role"].as_str() == Some("assistant")
-                    && msg["synthetic"].as_bool() != Some(true)
-                    && msg["toolCalls"].as_array().is_some_and(|a| !a.is_empty())
+            let start_idx = if last_updated_msg_index < 0 {
+                0u64
+            } else {
+                (last_updated_msg_index as u64).saturating_add(1)
+            };
+            for (_, slot) in slots.range(start_idx..) {
+                if slot.meta.role == "assistant"
+                    && !slot.meta.synthetic
+                    && slot.meta.has_tool_calls
                 {
                     steps_since_update += 1;
                 }

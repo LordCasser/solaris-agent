@@ -1,6 +1,6 @@
 # 07 · Layer 5：HITL 交互通道、TaskBoard、会话覆盖、有界 Watch 与只读表面
 
-> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.9.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.8.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
+> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.10.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.9.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
 
 Layer 5 是内核面向外部世界（人类审批、前端 UI、运行时工具开关、状态大盘与计费审计）的完整出站与控制界面，严格遵循**非破坏性持久读取、三层覆盖隔离、有界背压保护与零副作用纯投影**四项原则。
 
@@ -165,6 +165,11 @@ await session.setOverrides({
 | `session.view()` | 会话级元数据、根/前台对话 ID、绑定状态、安全点概览 |
 | `session.listTools(filter?)` / `server.listTools(filter?)` | 分别返回当前对话 6 态实时工具视图（含 `overrideScope`）或服务器级全量工具目录（含 `owner`/`kind`/`group`/`delivery`/`fingerprint`） |
 | `session.messages({ conversationId?, limit?, cursor? })` | 统一公开分页 `{ messages, nextCursor }`（无更多页恒为 `null`）；游标绑定 `(sessionId, branchId, head, untilCommit, nextIndex)` 固定快照，跨会话/冲突分支报 `400 invalid-cursor`；工具回执固定字段集 `{ index, role: 'tool', content, turnId, callRef, callId, name, isError }` |
+| `messagesPage(query)`（`Session` / `ConversationHandle` / `SessionInspector`） | 索引化四模式消息分页（`latest` / `before` / `after` / `around`），按紧凑 UTF-8 JSON 字节计量 `maxBytes`（`around` 超限即停保无洞连续、单条保底推进、饱和无下溢 `hasOlder`/`hasNewer`、默认目标分支 `foregroundConversationId`、持久化 `tool.callId`、零内嵌工具证据、`404 branch-not-found` / `404 conversation-not-found`） |
+| `messageSummaries(opts?)`（`Session` / `ConversationHandle` / `SessionInspector`） | 暖索引零 `journal.jsonl` 正文 `pread` 的轻量消息摘要分页（含 `preview` 标量码点截断 `0..=512`、纯图片 `contentBytes = 0` & `"[image]"`、`tool.createdAt = null`、`cursor >= totalMatching` 返空页） |
+| `toolFactsByRefs(callRefs, opts?)`（`Session` / `ConversationHandle` / `SessionInspector`） | 按引用批量读取工具事实（上限 256 条、按首次出现稳定去重、按分支与对话范围过滤）；默认零 `artifacts/` 读并返回 `evidenceBytes`/`artifactRef`/`continuation`/`effectUncertain`，传 `includeValues: true` 时自有产物缺失或篡改快速返 `503 artifact-unavailable` |
+| `server.listSessionSummaries()` | 不加锁、零磁盘写入、逐项容错的会话摘要列表（`status: 'ok' \| 'unsupported_schema' \| 'corrupt'`），优先读 `manifest.summary` + 精确尾部推进，自动跳过并发 `ENOENT` |
+| `server.inspectSession(sessionId)` | 100% 无锁只读检视句柄 `SessionInspector`（单次钉死 `(fd, snapshotLimitOffset)`、容忍半尾行与代际轮换、11 字段 `InspectorSessionView`、同步 `messagesPage`/`messageSummaries`/`toolFactsByRefs`/`toolValue`/`view`/`usage`/`listSafePoints` 等与幂等 `close()` -> `503 session-closed`） |
 | `session.turns(conversationId?)` | 按物理接纳顺序的轮次与输入视图列表（含状态、输出或结构化错误摘要） |
 | `session.activity(conversationId?)` | 实时活动快照（各对话相位、在途请求与工具、`activeHeadline`、`taskBoard` 计数摘要） |
 | `session.taskBoard(conversationId?)` | 当前分支最新的 `TaskBoardRecord`（未启用返回 `null`） |

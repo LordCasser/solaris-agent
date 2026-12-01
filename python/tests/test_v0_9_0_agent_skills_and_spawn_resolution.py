@@ -97,7 +97,7 @@ def _write_skill(root: Path, rel_dir: str, content: str, extra_files: dict[str, 
 
 
 def test_skill_id_pattern_and_markdown_parser_edge_cases():
-    assert __version__ == "0.9.0"
+    assert tuple(int(part) for part in __version__.split(".")[:3]) >= (0, 9, 0)
     assert SESSION_SCHEMA_VERSION == 6
     assert DEFAULT_SKILL_CATALOG_BUDGET_TOKENS == 2048
     assert SKILL_INLINE_RECEIPT_BYTES == 32_768

@@ -223,8 +223,9 @@ class ConversationRegistry:
     def list(self) -> list[dict[str, Any]]:
         self._session._ensure_open()
         out: list[dict[str, Any]] = []
-        for key, val in self._session.records.items():
-            if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
+        for key in self._session.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = self._session.records.get(key)
+            if isinstance(val, dict):
                 out.append(clone(val))
         out.sort(key=lambda c: (c.get("createdAt", ""), c["conversationId"]))
         return out
@@ -232,8 +233,9 @@ class ConversationRegistry:
     def children_of(self, parent_id: str, *, include_closed: bool = False) -> list[dict[str, Any]]:
         self._session._ensure_open()
         out: list[dict[str, Any]] = []
-        for key, val in self._session.records.items():
-            if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
+        for key in self._session.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = self._session.records.get(key)
+            if isinstance(val, dict):
                 if val.get("parentId") == parent_id:
                     if include_closed or val.get("lifecycle") != "closed":
                         out.append(val)

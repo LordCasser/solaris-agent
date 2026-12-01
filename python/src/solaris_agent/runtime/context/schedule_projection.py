@@ -7,6 +7,37 @@ from ...records.synthetic import build_synthetic_exchange, materialize_synthetic
 from ..tools.records import call_change
 
 
+def _iter_turn_scheduled_calls(
+    records: dict[str, Any],
+    *,
+    conversation_id: str,
+    turn_id: str,
+):
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None:
+        for cref, (_seq, c_meta) in sec.active_calls.items():
+            if c_meta.get("conversationId") != conversation_id or c_meta.get("turnId") != turn_id:
+                continue
+            if c_meta.get("scheduleAck") not in ("running", "queued"):
+                continue
+            if c_meta.get("scheduleDelivered") is True:
+                continue
+            val = records.get(f"call:{cref}")
+            if isinstance(val, dict):
+                yield val
+        return
+    for key in records:
+        if not key.startswith("call:"):
+            continue
+        value = records.get(key)
+        if not isinstance(value, dict):
+            continue
+        if value.get("conversationId") != conversation_id or value.get("turnId") != turn_id:
+            continue
+        yield value
+
+
 def collect_undelivered_late_settled(
     records: dict[str, Any],
     *,
@@ -15,11 +46,7 @@ def collect_undelivered_late_settled(
 ) -> list[dict[str, Any]]:
     """Return scheduled calls from this turn that got running/queued ACK, later settled, and were NOT yet committed into durable history."""
     found: list[tuple[int, str, dict[str, Any]]] = []
-    for key, value in records.items():
-        if not key.startswith("call:") or not isinstance(value, dict):
-            continue
-        if value.get("conversationId") != conversation_id or value.get("turnId") != turn_id:
-            continue
+    for value in _iter_turn_scheduled_calls(records, conversation_id=conversation_id, turn_id=turn_id):
         sched = value.get("schedule")
         if not isinstance(sched, dict):
             continue
@@ -108,11 +135,7 @@ def build_scheduling_delivery_messages(
     late_settled: list[tuple[int, dict[str, Any]]] = []
     still_active: list[dict[str, Any]] = []
 
-    for key, value in records.items():
-        if not key.startswith("call:") or not isinstance(value, dict):
-            continue
-        if value.get("conversationId") != conversation_id or value.get("turnId") != turn_id:
-            continue
+    for value in _iter_turn_scheduled_calls(records, conversation_id=conversation_id, turn_id=turn_id):
         sched = value.get("schedule")
         if not isinstance(sched, dict):
             continue

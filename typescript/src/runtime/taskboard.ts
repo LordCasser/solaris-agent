@@ -142,10 +142,20 @@ export function formatTaskBoardStaleNoticeXml(board: TaskBoardRecord, stepsSince
   return `<task_board_notice reason="stale" rev="${board.rev}" steps="${stepsSinceUpdate}"${activeAttr}>Update task_board when task status changes or before finishing in-progress work.</task_board_notice>`;
 }
 
+/** Minimal message header needed by `computeTaskBoardNotice` (satisfied by both `StoredMessage` and `MessageMeta`). */
+export type TaskBoardMessageSummary = {
+  readonly index: number;
+  readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  readonly name?: string;
+  readonly synthetic?: boolean;
+  readonly toolCalls?: readonly unknown[];
+  readonly hasToolCalls?: boolean;
+};
+
 /** Pure deterministic Layer 7 notice evaluation (100% Prefix KV Cache safe). */
 export function computeTaskBoardNotice(params: {
   readonly board: TaskBoardRecord | null;
-  readonly rawMessages: readonly StoredMessage[];
+  readonly rawMessages: readonly TaskBoardMessageSummary[];
   readonly activeCompactionView: CompactionViewRecord | null;
   readonly staleStepsReminder: number;
 }): TaskBoardNoticeProjection | undefined {
@@ -160,7 +170,8 @@ export function computeTaskBoardNotice(params: {
     if (!justReminded) {
       for (const msg of rawMessages) {
         if (msg.index <= board.lastUpdatedMsgIndex) continue;
-        if (msg.role === 'assistant' && msg.synthetic !== true && (msg.toolCalls?.length ?? 0) > 0) {
+        const hasTools = msg.hasToolCalls ?? ((msg.toolCalls?.length ?? 0) > 0);
+        if (msg.role === 'assistant' && msg.synthetic !== true && hasTools) {
           stepsSinceUpdate += 1;
         }
       }

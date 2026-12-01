@@ -10,7 +10,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [inbox.ts](inbox.ts) | 定义 `PostEventOptions`/`PostEventResult`/`PostEventDelivery`，实现 `postEvent` 校验、同 `coalesceKey` 原地合并、分支产物可达性与 `hasConversationInboxArtifacts`/`hasConversationPersistedArtifacts` 判定、未交付统计与 `BoundaryCommit` 收件排空 |
+| [inbox.ts](inbox.ts) | 定义 `PostEventOptions`/`PostEventResult`/`PostEventDelivery`，通过 `BranchMetaView` 零历史 `pread` 实现 `postEvent` 校验、同 `coalesceKey` 原地合并、分支产物可达性与 `hasConversationInboxArtifacts`/`hasConversationPersistedArtifacts` 判定、未交付统计与 `BoundaryCommit` 收件排空 |
 | [waitGraph.ts](waitGraph.ts) | 实现 `DependencyWaitGraph`：结合显式等待边与隐式父->活跃子边在同步帧完成环路检测（`deadlock-detected`）与 `reparent` 成环预检，并驱动事件唤醒 |
 | [spawn.ts](spawn.ts) | 解析并执行 `conversation_spawn`：校验委派参数（含可选 `skills?: string[]` 上限 64 项且严禁 `metadata`）、调用两阶段 `resolveSpawn` 槽位预留并拉起子对话首轮 |
 | [observe.ts](observe.ts) | 解析并执行 `conversation_observe`：支持零采样即时快照（含可见 `TaskBoard` 摘要）与事件驱动 `wait: true` 阻塞等待（零槽位挂起，支持 4 类唤醒源） |

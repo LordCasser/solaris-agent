@@ -73,7 +73,7 @@ impl ConversationTurnDriver {
                                 drv_s
                                     .core
                                     .with_state(|st| {
-                                        Ok(has_wakeable_inbox(st.journal.records(), i))
+                                        Ok(has_wakeable_inbox(st.journal.working_set(), i))
                                     })
                                     .unwrap_or(false)
                             },
@@ -217,7 +217,7 @@ impl ConversationTurnDriver {
                             drv_s
                                 .core
                                 .with_state(|st| {
-                                    Ok(has_wakeable_inbox(st.journal.records(), i))
+                                    Ok(has_wakeable_inbox(st.journal.working_set(), i))
                                 })
                                 .unwrap_or(false)
                         },
@@ -391,7 +391,7 @@ impl ConversationTurnDriver {
                                         &pa,
                                         &drv_s.cid,
                                         &e_s.call_ref,
-                                        st.journal.records(),
+                                        &st.journal,
                                     )?;
                                 st.commit_changes(&[inbox_ch])?;
                                 let woke = if let Some(ref mode) = wake_mode {
@@ -421,7 +421,7 @@ impl ConversationTurnDriver {
                                     Ok((
                                         st.get_conversation(&tid).is_some(),
                                         crate::records::conversation::is_descendant_in_records(
-                                            st.journal.records(),
+                                            st.journal.working_set(),
                                             &drv_s.cid,
                                             &tid,
                                         ),

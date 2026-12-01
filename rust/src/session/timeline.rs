@@ -36,7 +36,9 @@ pub(crate) fn list_safe_points(
         return Err(Error::new("invalid-cursor", 400));
     }
     let idx = checked_timeline(records)?;
-    let vis = visible(&idx, branch_id, None)?.ok_or_else(|| Error::new("invalid-branch-id", 404))?;
+    let vis = visible(&idx, branch_id, None)?.ok_or_else(|| {
+        Error::new("branch-not-found", 404).with_details(json!({"branchId": branch_id}))
+    })?;
     let node_set: HashSet<&str> = vis.nodes.iter().map(String::as_str).collect();
 
     let mut items: Vec<(u64, String, Value)> = Vec::new();
@@ -112,8 +114,7 @@ where
             return Err(Error::new("invalid-request-id", 400));
         }
         if let Some(op_rec) = journal
-            .records()
-            .get(&format!("rewind-op:{op_id}"))
+            .get_record(&format!("rewind-op:{op_id}"))?
             .filter(|v| v.is_object())
         {
             if op_rec["pointId"].as_str() != Some(point_id) {
@@ -129,7 +130,7 @@ where
         }
     }
 
-    let idx = checked_timeline(journal.records())?;
+    let idx = checked_timeline(journal.working_set())?;
     let current = idx.current.as_ref().ok_or_else(|| {
         Error::new("rewind-point-not-found", 404).with_details(json!({"pointId": point_id}))
     })?;
@@ -157,7 +158,7 @@ where
         .iter()
         .filter_map(|nid| idx.nodes.get(nid).map(|n| n.seq))
         .collect();
-    let snap = journal.snapshot(Some(&path_seqs), Some(target_node.seq));
+    let snap = journal.snapshot_checked(Some(&path_seqs), Some(target_node.seq))?;
 
     let next_seq = journal.seq() + 1;
     let new_branch_id = new_ref();
@@ -175,20 +176,20 @@ where
         json!({"id": CURRENT_KEY, "value": current_record(&new_cur)}),
     ];
 
-    let live_records = journal.records();
+    let live_ws = journal.working_set();
     let mut handled: HashSet<String> = HashSet::new();
 
     // R2-P0-1: Restore session:meta (foregroundConversationId) while preserving session-global limitOverrides.
     if let Some(snap_meta) = snap.get(SESSION_META_KEY).filter(|v| v.is_object()) {
         let mut restored_meta = snap_meta.clone();
-        if let Some(live_overrides) = live_records
+        if let Some(live_overrides) = live_ws
             .get(SESSION_META_KEY)
             .and_then(|m| m.get("limitOverrides"))
             .filter(|v| v.is_object())
         {
             restored_meta["limitOverrides"] = live_overrides.clone();
         }
-        if live_records.get(SESSION_META_KEY) != Some(&restored_meta) {
+        if live_ws.get(SESSION_META_KEY) != Some(&restored_meta) {
             changes.push(json!({"id": SESSION_META_KEY, "value": restored_meta}));
         }
         handled.insert(SESSION_META_KEY.to_owned());
@@ -209,10 +210,10 @@ where
             let max_idx: i64 = (msg_count as i64) - 1;
             let trimmed = trim_compaction_view_to_messages(snap_comp.as_ref(), max_idx);
             if let Some(tv) = trimmed {
-                if live_records.get(&ckey) != Some(&tv) {
+                if live_ws.get(&ckey) != Some(&tv) {
                     changes.push(compaction_change(&cid, tv));
                 }
-            } else if live_records.get(&ckey).is_some_and(|v| !v.is_null()) {
+            } else if live_ws.get(&ckey).is_some_and(|v| !v.is_null()) {
                 changes.push(json!({"id": ckey.clone(), "value": Value::Null}));
             }
             handled.insert(ckey);
@@ -220,22 +221,34 @@ where
     }
 
     // R2-P0-1: Restore EVERY other branch-scoped record in snap (msg, turn, call, interaction, inbox, pending-directive).
+    let live_seq_map = &journal.secondary().latest_live_seq;
     for (key, val) in &snap {
         if handled.contains(key) || !is_branch_scoped_key(key) {
             continue;
         }
         handled.insert(key.clone());
-        if live_records.get(key) != Some(val) {
+        if val.is_null() {
+            if live_seq_map.contains_key(key) {
+                changes.push(json!({"id": key, "value": Value::Null}));
+            }
+            continue;
+        }
+        // If live physical head already points to the untouched version on `path_seqs <= target_node.seq`,
+        // skip emitting a redundant copy!
+        let unchanged = live_seq_map
+            .get(key)
+            .is_some_and(|&live_seq| live_seq <= target_node.seq && path_seqs.contains(&live_seq));
+        if !unchanged {
             changes.push(json!({"id": key, "value": val}));
         }
     }
 
-    // R2-P0-1: Tombstone EVERY branch-scoped record in live journal absent from snap.
-    for (key, val) in live_records {
+    // R2-P0-1: Tombstone EVERY branch-scoped record currently live in journal absent from snap.
+    for key in live_seq_map.keys() {
         if handled.contains(key) || !is_branch_scoped_key(key) {
             continue;
         }
-        if !snap.contains_key(key) && !val.is_null() {
+        if !snap.get(key).is_some_and(|v| !v.is_null()) {
             handled.insert(key.clone());
             changes.push(json!({"id": key, "value": Value::Null}));
         }
@@ -282,7 +295,7 @@ impl Session {
         limit: Option<usize>,
         cursor: usize,
     ) -> Result<Value> {
-        self.with_state(|st| list_safe_points(st.journal.records(), branch_id, limit, cursor))
+        self.with_state(|st| list_safe_points(st.journal.working_set(), branch_id, limit, cursor))
     }
 
 
@@ -304,7 +317,7 @@ impl Session {
                 })));
             }
             let snap = self.surface_snapshot();
-            let records = st.journal.records();
+            let records = st.journal.working_set();
             let integrity = check_active_branch_referential_integrity(
                 records,
                 &snap.profiles,
@@ -343,9 +356,8 @@ impl Session {
             if let Some(op_id) = operation_id
                 && st
                     .journal
-                    .records()
-                    .get(&format!("rewind-op:{op_id}"))
-                    .is_some_and(Value::is_object)
+                    .get_record(&format!("rewind-op:{op_id}"))?
+                    .is_some_and(|v| v.is_object())
             {
                 return rewind_to_safe_point(
                     &mut st.journal,
@@ -358,7 +370,7 @@ impl Session {
             if self.is_busy_locked(st) {
                 return Err(Error::new("rewind-busy", 409));
             }
-            let live_records = st.journal.records();
+            let live_records = st.journal.working_set();
             let cur_bound = live_records
                 .get(BINDING_KEY)
                 .and_then(|b| b["boundHash"].as_str())

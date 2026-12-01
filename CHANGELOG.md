@@ -2,6 +2,25 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.10.0 — O(working_set) 惰性前缀冷开、索引化分页与摘要读路径、非阻塞异步冷开与无锁只读检视（2026-12-01）
+
+- **O(working_set) 惰性前缀冷开与可重算 v6 派生索引（沿用 `SESSION_SCHEMA_VERSION = 6`，零破坏性卷升级，`session-service@0.10.0`）**：
+  - 三语言统一将可随时丢弃重建的派生 `index/` 升级为 v6 逻辑二级元数据格式（继续沿用 `SESSION_SCHEMA_VERSION = 6`，可直接打开 `0.9.0` 会话卷并自动生成/自愈索引；零新增第三方依赖）：`manifest.json` 写入 `{ sessionId, schemaVersion: 6, initializationCommitDigest }`（彻底移除 Python/Rust 遗留 `channel`）、跨平台 Windows 兼容 `statSignals`（Rust 经 `metadata.modified()` 填充 `mtimeNs`）与 O(1) `manifest.summary`（`createdAt`、`updatedAt`、`rootProfileId`、`foregroundConversationId`、`conversationMessageCounts`、`metadata`）；`g/<gen>.idx` 保留有序 `ids` 键值序列及每提交行四类逻辑二级元数据（严格于响应水合后提取的 `messages`、`attempts`、`calls`［含同批 `changeIndex` 与产物引用］、`requests`），并保留最近 **2** 代索引文件防并发轮换读空；
+  - 统一内存 `SecondaryMetaIndex` 覆盖暖加载、尾回放、冷回放、活提交与 `rewind` 墓碑（完整保留冻结分支历史版本），引入浅结果水合 `readRequestResult`（`<= 2` 行 `pread` + `<= 1` 产物读，绝不级联加载 `request.messages`）、钉死复用只读句柄（Windows `share_mode(7)`）与 `snapshotLimitOffset` 边界隔离、每行 SHA-256 校验（日志正文篡改报 `503 corrupt-session`，派生 `.idx` `valueDigest` 漂移自动回退致密回放并在可写 `close()` 原地原子自愈）以及 Overlay 零全表拷贝提交；
+  - 彻底移除 Rust 历史整文件 `fs::read(&self.path)`、`ensure_logical` `panic!` 与 `#[allow(invalid_reference_casting)]` UB；将 `usage()`、`pointReady()`、`activity()`、`watch()`、`recover()`、冷 `deleteSession()`、`hasOwnPersistedArtifacts()`、`deriveAdmittedDeferredTools()`、`findLastAnnouncedToolPool()`、`postEvent()`、`projectLastResponse()` 与 `updateSurface` 排队扫描全面接入 `SecondaryMetaIndex` 与工作集，开放态 `deleteSession()` 自动跳过冗余 `publishDerived()` 刷盘。[v0.10.0 归档](openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/proposal.md)
+- **索引化分页、批量工具事实与轻量消息摘要原语（`session-service@0.10.0`、`tool-conversations@0.9.0`、`timeline-branches@0.4.0`）**：
+  - 在 `Session`、`ConversationHandle` 与 `SessionInspector` 三处同步暴露 **`messagesPage`**（支持 `latest` / `before` / `after` / `around` 四模式、按紧凑 UTF-8 JSON 字节计量 `maxBytes` 且 `around` 遇超限立即停止以保证无洞连续、单条保底推进、饱和无下溢 `hasOlder`/`hasNewer`、默认定位目标分支 `foregroundConversationId`、持久化 `tool.callId` 且不内嵌工具证据、`404 branch-not-found` / `404 conversation-not-found`，同步对齐 `listSafePoints` 未知 `branchId` 返 `404 branch-not-found`）；
+  - 新增 **`toolFactsByRefs(callRefs, opts?)`**（单次上限 256 条、按首次出现稳定去重、按分支与对话句柄边界过滤、默认仅元数据零 `artifacts/` 磁盘读并补齐 `evidenceBytes`/`artifactRef`/`continuation`/`effectUncertain`、`includeValues: true` 在自有产物缺失或 SHA-256 篡改时快速返回 `503 artifact-unavailable`）；
+  - 新增 **`messageSummaries`**（暖索引零 `journal.jsonl` 正文 `pread`、纯图片消息 `contentBytes = 0` 且 `preview = "[image]"`、Unicode 标量码点截断 `0..=512`、`tool.createdAt = null`、`cursor >= totalMatching` 返回空页，三处一致暴露）。
+- **全链路非阻塞异步冷开/分叉、容错 `listSessionSummaries()` 与 100% 无锁只读 `inspectSession(sessionId)`（`session-service@0.10.0`）**：
+  - `openSession`、`forkSession`、`inspectSession`、`listSessionSummaries` 与冷 `deleteSession` 在三语言全面消除阻塞事件循环/持锁磁盘 I/O（Rust 全面切入 `tokio::task::spawn_blocking` + Drop 安全 `PendingOpenGuard`/`ForkReaderGuard`/`Arc<AtomicBool>` 取消；Python 使用 `asyncio.to_thread` + 细粒度 `asyncio.Condition` + `cancel_event` 严格在工作线程关闭 `Journal` 与 `VolumeLock` 后释放门控；TypeScript 使用非阻塞 `fs/promises` + 同步原子发布消除微任务取消孤儿句柄竞态），保证 `openSession`/`forkSession`/`deleteSession` 取消后零锁/句柄泄漏且 `server.close()` 完整排空所有在途任务；
+  - 新增不加锁、零磁盘写入、逐项容错的 **`server.listSessionSummaries()`**（支持 `'per-session-dir'` 与 `'flat'`，每项携带 `status: 'ok' | 'unsupported_schema' | 'corrupt'`；优先读取 `manifest.summary` + 精确尾部增量推进，遇 `current`/`branch:*`/`rewind:*` 或可疑篡改 `manifest` 自动回退只读 `Journal` 权威重放，自动跳过并发 `ENOENT`）；
+  - 新增 100% 无锁只读检视句柄 **`server.inspectSession(sessionId)`**（单次钉死 `(fd, snapshotLimitOffset)`、容忍活写入半尾行、代际轮换自动有界重试 1 次、APFS 大小写别名返回 `404`、非 v6 返回 `409 session-schema-unsupported`、专用 11 字段 `InspectorSessionView`、同步只读方法集含 `toolValue` 与幂等 `close()` -> `503 session-closed`）。
+- **从 `0.9.0` 升级至 `0.10.0` 须知**：
+  - **完全兼容 `0.9.0` 数据卷**：`SESSION_SCHEMA_VERSION` 维持 `6` 不变，无需迁移既有 `0.9.0` 会话数据；首次打开或关闭旧索引时自动升级为 v6 派生索引；
+  - 若宿主曾以不存在的 `branchId` 调用 `listSafePoints`，现三语言统一返回 `404 branch-not-found`（与 `messagesPage` / `messageSummaries` / `toolFactsByRefs` 对齐）。
+- **版本与共同 Schema**：整体与三语言包统一升至 `0.10.0`；升版 `session-service@0.10.0`、`tool-conversations@0.9.0`、`timeline-branches@0.4.0`，其余 9 项共同 Schema 维持原版。根规格经独立 `software-architect` 2 轮对抗审查，三语言实现各经 2–3 轮独立架构师代码审查及跨语言边界交叉核对全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**（TS `378/378` + `test:package` 243 entries；Python `225 passed + 249 subtests` + `check-package.py` 129 entries；Rust `266/266` `--all-features` / `264/264` default / 0 warnings + `check-package.py` 184 entries）。
+
 ## 0.9.0 — 独立 Agent Skills 磁盘发现解析器、卷级 CAS 技能库、统一 `resolveSpawn`、保 KV Cache `load_skill`、终态自限页 `read_artifact` 与结构化实现指纹（2026-12-01）
 
 - **独立 `agentskills.io` 磁盘发现与解析器（零新增第三方依赖，`session-configuration@0.6.0`）**：

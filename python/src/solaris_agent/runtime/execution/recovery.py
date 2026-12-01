@@ -14,7 +14,9 @@ from ...records.conversation import (
     load_pending_directives,
     load_session_overrides,
     message_change,
+    message_key,
     turn_change,
+    turn_key,
 )
 from ...records.interaction import interaction_change, load_interactions
 from ...surface.tool_pool import recheck_domain_tool_dispatch
@@ -71,8 +73,21 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
     conv = host.get_conversation(cid)
     if conv is None:
         return
-    msgs = load_conversation_messages(host.journal.records, cid)
-    paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
+    sec = getattr(host.journal, "secondary_meta", None)
+    if sec is not None:
+        unpaired_refs, assistant_indices = sec.find_unpaired_tool_refs(cid)
+        if not unpaired_refs:
+            return
+        msgs = [
+            m
+            for idx in assistant_indices
+            if isinstance((m := host.journal.records.get(message_key(cid, idx))), dict)
+        ]
+        paired_refs: set[str] = set()
+    else:
+        msgs = load_conversation_messages(host.journal.records, cid)
+        paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
+        unpaired_refs = None
     changes: list[dict[str, Any]] = []
     cursor = conv["messageCount"]
     stamp = now()
@@ -81,6 +96,8 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
             for tc in m["toolCalls"]:
                 cref = tc.get("callRef")
                 if not cref or cref in paired_refs:
+                    continue
+                if unpaired_refs is not None and cref not in unpaired_refs:
                     continue
                 call_obj = host.journal.records.get(f"call:{cref}")
                 rc_parts: list[dict[str, Any]] | None = None
@@ -156,8 +173,15 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 unexpired_by_cid.setdefault(rec["conversationId"], []).append(rec)
 
         updated_calls: dict[str, dict[str, Any]] = {}
-        for key, val in host.journal.records.items():
-            if not key.startswith("call:") or not isinstance(val, dict):
+        sec = getattr(host.journal, "secondary_meta", None)
+        running_call_keys = (
+            [f"call:{cref}" for cref in list(sec.active_running_calls)]
+            if sec is not None
+            else [k for k in host.journal.records if k.startswith("call:")]
+        )
+        for key in running_call_keys:
+            val = host.journal.records.get(key)
+            if not isinstance(val, dict):
                 continue
             if val.get("conversationId") in live_running_cids:
                 continue
@@ -209,30 +233,57 @@ async def recover_session(host: Any) -> dict[str, Any]:
 
         recovered_convs: list[str] = []
         compatible = host.implementation_info()["compatible"]
-        for key, val in host.journal.records.items():
-            if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+        conv_keys = (
+            list(sec.active_conversation_keys)
+            if sec is not None
+            else [k for k in host.journal.records if k.startswith(CONVERSATION_PREFIX)]
+        )
+        for key in conv_keys:
+            val = host.journal.records.get(key)
+            if not isinstance(val, dict):
                 continue
             cid = val["conversationId"]
             if cid in live_running_cids:
                 continue
-            msgs = load_conversation_messages(host.journal.records, cid)
-            paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
             live_pending = unexpired_by_cid.get(cid, [])
             live_call_refs = {p["callRef"] for p in live_pending}
 
-            has_unpaired = False
-            has_live_unpaired = False
-            for m in msgs:
-                if m.get("role") == "assistant" and m.get("toolCalls"):
-                    for tc in m["toolCalls"]:
-                        cref = tc.get("callRef")
-                        if cref and cref not in paired_refs:
-                            has_unpaired = True
-                            if cref in live_call_refs:
-                                has_live_unpaired = True
+            unpaired_assistant_msgs: list[dict[str, Any]] = []
+            if sec is not None:
+                unpaired_refs, assistant_indices = sec.find_unpaired_tool_refs(cid)
+                has_unpaired = bool(unpaired_refs)
+                has_live_unpaired = bool(unpaired_refs & live_call_refs)
+                if has_unpaired and not (has_live_unpaired and live_pending):
+                    unpaired_assistant_msgs = [
+                        m
+                        for idx in assistant_indices
+                        if isinstance((m := host.journal.records.get(message_key(cid, idx))), dict)
+                    ]
+                paired_refs: set[str] = set()
+            else:
+                msgs = load_conversation_messages(host.journal.records, cid)
+                paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
+                unpaired_refs = set()
+                has_unpaired = False
+                has_live_unpaired = False
+                for m in msgs:
+                    if m.get("role") == "assistant" and m.get("toolCalls"):
+                        for tc in m["toolCalls"]:
+                            cref = tc.get("callRef")
+                            if cref and cref not in paired_refs:
+                                has_unpaired = True
+                                unpaired_refs.add(cref)
+                                if cref in live_call_refs:
+                                    has_live_unpaired = True
+                unpaired_assistant_msgs = msgs
 
-            turns = load_conversation_turns(host.journal.records, cid)
-            running_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+            running_tid = host.journal.active_running_turn_id(cid) if sec is not None else None
+            if sec is not None:
+                raw_rt = host.journal.records.get(turn_key(cid, running_tid)) if running_tid else None
+                running_turn = raw_rt if isinstance(raw_rt, dict) and raw_rt.get("status") == "running" else None
+            else:
+                turns = load_conversation_turns(host.journal.records, cid)
+                running_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
 
             if has_live_unpaired and live_pending:
                 if compatible:
@@ -265,11 +316,11 @@ async def recover_session(host: Any) -> dict[str, Any]:
             cursor = val["messageCount"]
             added_receipts = False
             if has_unpaired:
-                for m in msgs:
+                for m in unpaired_assistant_msgs:
                     if m.get("role") == "assistant" and m.get("toolCalls"):
                         for tc in m["toolCalls"]:
                             cref = tc.get("callRef")
-                            if not cref or cref in paired_refs:
+                            if not cref or cref in paired_refs or cref not in unpaired_refs:
                                 continue
                             paired_refs.add(cref)
                             c_obj = updated_calls.get(cref) or host.journal.records.get(f"call:{cref}")

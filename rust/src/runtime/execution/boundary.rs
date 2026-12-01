@@ -6,7 +6,6 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
-use crate::records::attempt::project_usage;
 use crate::records::conversation::{
     conversation_change, message_change, pending_directive_change,
 };
@@ -152,7 +151,7 @@ impl ConversationTurnDriver {
 
             // 2. Claim queued inbox messages as paired synthetic exchanges
             let (inbox_ch, inbox_msgs, next_cursor_inbox) = drain_inbox_to_synthetic_changes(
-                st.journal.records(),
+                st.journal.working_set(),
                 &self.cid,
                 cursor,
                 Some(turn_id),
@@ -168,7 +167,7 @@ impl ConversationTurnDriver {
 
             // 2.5. P0-4 / P1-3: Durably materialize undelivered late-settled scheduled tool results!
             let (sched_call_ch, sched_msgs, next_cursor) = materialize_late_scheduling_results(
-                st.journal.records(),
+                st.journal.working_set(),
                 &self.cid,
                 turn_id,
                 request_id,
@@ -204,10 +203,8 @@ impl ConversationTurnDriver {
                 let pd_key = format!("conv:{}:pending-directive:{}", self.cid, item.request_id);
                 let pd_existing = st
                     .journal
-                    .records()
-                    .get(&pd_key)
-                    .filter(|v| v.is_object())
-                    .cloned();
+                    .get_record(&pd_key)?
+                    .filter(|v| v.is_object());
                 // P1-2: Skip if already absorbed (e.g., by drain_one_follow_up across turn transition)!
                 if pd_existing
                     .as_ref()
@@ -253,10 +250,8 @@ impl ConversationTurnDriver {
                         format!("conv:{}:pending-directive:{}", self.cid, item.request_id);
                     let pd_existing = st
                         .journal
-                        .records()
-                        .get(&pd_key)
-                        .filter(|v| v.is_object())
-                        .cloned();
+                        .get_record(&pd_key)?
+                        .filter(|v| v.is_object());
                     // P1-2: Skip if already absorbed by post-turn drain!
                     if pd_existing
                         .as_ref()
@@ -320,8 +315,7 @@ impl ConversationTurnDriver {
 
             // 6. Check Tier 3 cumulative maxSessionTokens watermark -> Paused(quota_paused)
             if let Some(max_sess_tok) = limits.max_session_tokens {
-                let usage_now = project_usage(st.journal.records(), None, None, st.journal.seq())
-                    ["totals"]["tokens"]["total"]
+                let usage_now = st.journal.project_usage(None, None)["totals"]["tokens"]["total"]
                     .as_u64()
                     .unwrap_or(0);
                 if usage_now >= max_sess_tok {

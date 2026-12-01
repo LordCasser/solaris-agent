@@ -362,7 +362,7 @@ pub(crate) fn evaluate_conversation_tools(
         .collect();
     let skill_disc = evaluate_skill_disclosure(&profile.id, &loaded_skill_ids, skill_snapshot);
     let (has_inbox_artifacts, has_own_persisted_artifacts) =
-        conversation_has_artifact_access_sources(journal.records(), cid);
+        conversation_has_artifact_access_sources(journal, cid);
 
     // Unified `read_artifact` mount predicate across all artifact producers and handoff consumers.
     if !active_domain_by_name.is_empty()

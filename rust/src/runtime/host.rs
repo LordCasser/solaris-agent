@@ -18,10 +18,9 @@ use crate::definitions::{
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::records::binding::{BINDING_KEY, binding_record};
-use crate::records::closure::point_ready;
 use crate::records::conversation::{
-    SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change, conversation_key,
-    load_conversation_messages, message_change,
+    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change,
+    conversation_key, message_change,
 };
 use crate::records::timeline::{
     BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, branch_record, checked_timeline,
@@ -63,14 +62,7 @@ pub(crate) fn commit_with_timeline(
     emit_safe_point: bool,
     initial_branch_id: Option<&str>,
 ) -> Result<u64> {
-    let mut candidate = journal.records().clone();
-    for ch in changes {
-        if let Some(id) = ch["id"].as_str() {
-            candidate.insert(id.to_owned(), ch["value"].clone());
-        }
-    }
-
-    let idx = checked_timeline(journal.records())?;
+    let idx = checked_timeline(journal.working_set())?;
     let next_seq = journal.seq() + 1;
     let node_id = new_ref();
     let mut extra: Vec<Value> = Vec::new();
@@ -106,7 +98,7 @@ pub(crate) fn commit_with_timeline(
         extra.push(json!({"id": CURRENT_KEY, "value": current_record(&cur_rec)}));
     }
 
-    if emit_safe_point && point_ready(&candidate) {
+    if emit_safe_point && journal.is_point_ready_with_overlay(changes) {
         let point_id = new_ref();
         let pt = new_point(&point_id, &node_id, kind)?;
         extra.push(json!({"id": format!("{POINT_PREFIX}{point_id}"), "value": point_record(&pt)}));
@@ -140,7 +132,7 @@ pub(crate) struct SessionState {
 impl SessionState {
     pub(crate) fn session_overrides(&self) -> OverridesLayer {
         self.journal
-            .records()
+            .working_set()
             .get(SESSION_OVERRIDES_KEY)
             .and_then(|v| OverridesLayer::from_json(v).ok())
             .unwrap_or_default()
@@ -148,7 +140,7 @@ impl SessionState {
 
     pub(crate) fn get_conversation(&self, cid: &str) -> Option<Value> {
         self.journal
-            .records()
+            .working_set()
             .get(&conversation_key(cid))
             .filter(|v| v.is_object())
             .cloned()
@@ -159,7 +151,7 @@ impl SessionState {
         let mut merged = self.limit_overrides.clone();
         if let Some(obj) = self
             .journal
-            .records()
+            .working_set()
             .get(SESSION_META_KEY)
             .and_then(|m| m["limitOverrides"].as_object())
         {
@@ -201,7 +193,7 @@ impl SessionState {
         let next_seq = self.journal.seq() + 1;
         let watch_events =
             self.event_sink
-                .derive_commit_events(self.journal.records(), changes, next_seq);
+                .derive_commit_events(self.journal.working_set(), changes, next_seq);
         let seq = commit_with_timeline(&mut self.journal, changes, "conversation-turn", false, None)?;
         if !watch_events.is_empty() {
             self.event_sink.emit_many(watch_events);
@@ -222,7 +214,7 @@ impl SessionState {
         let next_seq = self.journal.seq() + 1;
         let watch_events =
             self.event_sink
-                .derive_commit_events(self.journal.records(), changes, next_seq);
+                .derive_commit_events(self.journal.working_set(), changes, next_seq);
         let seq = commit_with_timeline(&mut self.journal, changes, kind, true, None)?;
         if !watch_events.is_empty() {
             self.event_sink.emit_many(watch_events);
@@ -239,16 +231,28 @@ impl SessionState {
         let Some(conv) = self.get_conversation(cid) else {
             return Ok(());
         };
-        let msgs = load_conversation_messages(self.journal.records(), cid);
-        let mut paired_refs: HashSet<String> = msgs
-            .iter()
-            .filter(|m| m["role"].as_str() == Some("tool"))
-            .filter_map(|m| m["callRef"].as_str().map(str::to_owned))
-            .collect();
+        let unpaired = self.journal.unpaired_assistant_msg_indices(cid);
+        if unpaired.is_empty() {
+            return Ok(());
+        }
+        let mut paired_refs: HashSet<String> = self
+            .journal
+            .active_conversation_messages_meta(cid)
+            .map(|slots| {
+                slots
+                    .values()
+                    .filter(|s| s.meta.role == "tool")
+                    .filter_map(|s| s.meta.call_ref.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut changes = Vec::new();
         let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);
         let stamp = now();
-        for m in &msgs {
+        for (idx, seq) in unpaired {
+            let Some(m) = self.journal.read_message_at_seq(cid, idx, seq)? else {
+                continue;
+            };
             if m["role"].as_str() == Some("assistant")
                 && let Some(tcs) = m["toolCalls"].as_array()
             {
@@ -261,10 +265,9 @@ impl SessionState {
                     }
                     let call_obj = self
                         .journal
-                        .records()
-                        .get(&format!("call:{cref}"))
+                        .get_record(&format!("call:{cref}"))?
                         .filter(|v| v.is_object());
-                    let (rc, is_err) = match call_obj {
+                    let (rc, is_err) = match call_obj.as_ref() {
                         Some(co) if co["status"].as_str() != Some("running") => (
                             co["receiptContent"]
                                 .as_str()
@@ -301,7 +304,7 @@ impl SessionState {
                         "createdAt": stamp,
                     });
                     if !is_err
-                        && let Some(co) = call_obj
+                        && let Some(co) = call_obj.as_ref()
                         && let Some(rp) = co.get("receiptParts")
                     {
                         mrec["parts"] = rp.clone();
@@ -502,7 +505,7 @@ impl SessionCore {
         st: &SessionState,
         snap: &HostSurfaceSnapshot,
     ) -> Value {
-        let records = st.journal.records();
+        let records = st.journal.working_set();
         let root_pid = records
             .get(SESSION_META_KEY)
             .and_then(|m| m["rootProfileId"].as_str())
@@ -559,9 +562,16 @@ impl SessionCore {
         {
             return;
         }
-        let mut candidate = st.journal.records().clone();
+        let ws = st.journal.working_set();
+        let mut candidate: BTreeMap<String, Value> = ws
+            .iter()
+            .filter(|(k, _)| k.as_str() == SESSION_META_KEY || k.starts_with(CONVERSATION_PREFIX))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         for ch in out_changes.iter() {
-            if let Some(id) = ch["id"].as_str() {
+            if let Some(id) = ch["id"].as_str()
+                && (id == SESSION_META_KEY || id.starts_with(CONVERSATION_PREFIX))
+            {
                 candidate.insert(id.to_owned(), ch["value"].clone());
             }
         }
@@ -579,11 +589,7 @@ impl SessionCore {
             &seed_profiles,
             &active_models,
         );
-        let cur_bound = st
-            .journal
-            .records()
-            .get(BINDING_KEY)
-            .and_then(|b| b["boundHash"].as_str());
+        let cur_bound = ws.get(BINDING_KEY).and_then(|b| b["boundHash"].as_str());
         if cur_bound != Some(next_hash.as_str()) {
             out_changes.retain(|c| c["id"].as_str() != Some(BINDING_KEY));
             out_changes.push(json!({
@@ -615,7 +621,7 @@ impl SessionCore {
 
     pub(crate) fn foreground_id_locked(st: &SessionState) -> String {
         st.journal
-            .records()
+            .working_set()
             .get(SESSION_META_KEY)
             .and_then(|m| m["foregroundConversationId"].as_str())
             .unwrap_or("main")

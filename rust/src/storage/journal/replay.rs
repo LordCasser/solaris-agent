@@ -1,112 +1,464 @@
-//! Journal cold replay, torn-tail repair, lazy fast-prefix materialization, and derived index publication.
+//! Journal streaming cold replay, true warm-prefix lazy loading, pinned read-only snapshots,
+//! shallow `read_request_result` hydration, torn-tail repair, and derived index publication.
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
 use crate::errors::{Error, Result};
-
-use super::codec::{
-    changes_of, closure_ids, collect_codec_refs, corrupt_session, decode, fast_eligible,
-    physical_batch, read_exact_at, storage_failed,
+use crate::records::conversation::{
+    SESSION_META_KEY, SESSION_SCHEMA_VERSION, parse_message_key, parse_turn_key,
 };
-use super::{FastPrefix, Journal};
-use crate::storage::journal_index::{self, ClassifyOptions, IndexRow, SourceVerdict};
+use crate::records::summary::{ATTEMPT_PREFIX, REQUEST_PREFIX};
+
+use super::Journal;
+use super::codec::{
+    MAX_RECORD_BYTES, collect_codec_refs, corrupt_session, decode, fast_eligible_first_line,
+    storage_failed,
+};
+use crate::storage::journal_index::{
+    self, ClassifyOptions, IndexRow, NULL_VALUE_DIGEST, RejectReason, SourceVerdict,
+    find_last_newline, observe_file_metadata, observe_path_metadata, open_readonly_shared,
+    read_exact_at_full, read_first_line_from_file,
+};
 use crate::storage::response;
 
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Internal error discriminating index `value_digest` drift on an intact `journal.jsonl` line
+/// (recoverable via dense streaming replay of the authoritative log) from genuine log/artifact
+/// corruption or storage errors (`503 corrupt-session` / `503 storage-failed`).
+enum ReadRecordError {
+    DigestDrift,
+    Fatal(Error),
+}
+
+impl ReadRecordError {
+    fn into_error(self) -> Error {
+        match self {
+            ReadRecordError::DigestDrift => corrupt_session(),
+            ReadRecordError::Fatal(err) => err,
+        }
+    }
+}
+
 impl Journal {
-    /// 索引源在这次 load 里只观察一次。loop/generation 且整份分类通过时，
-    /// 已发布前缀不重放，只留下偏移表；未发布尾部和尾修仍走现有解码。
-    pub(super) fn load(&mut self, initial_data: Option<Vec<u8>>) -> Result<()> {
-        let data = match initial_data {
-            Some(bytes) => bytes,
-            None => match fs::read(&self.path) {
-                Ok(data) => data,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(_) => return Err(storage_failed()),
-            },
-        };
-        let complete = data
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |last| last + 1);
-        if self.read_only {
+    /// Load journal in either writable or read-only mode without ever calling `fs::read(&self.path)`.
+    pub(super) fn load(
+        &mut self,
+        initial_data: Option<Vec<u8>>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if let Some(bytes) = initial_data {
+            let complete = bytes
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |last| last + 1);
             self.size = complete as u64;
-            self.replay(&data[..complete])?;
+            self.snapshot_limit_offset = Some(complete as u64);
+            self.initial_data = Some(bytes);
+            if self.read_only {
+                self.stream_cold_from_initial_data(complete, cancel_flag)?;
+                return Ok(());
+            }
+            // Writable with initial_data is unused in production; support cleanly anyway.
+            self.stream_cold_from_initial_data(complete, cancel_flag)?;
+            let writer = self.open_writer()?;
+            self.handle = Some(writer);
+            self.reader = open_readonly_shared(&self.path).ok();
             return Ok(());
         }
-        self.size = data.len() as u64;
-        let verdict = self.observe_index(&data);
-        let installed = if let Some(SourceVerdict::Accept(accepted)) = verdict.as_ref() {
-            self.try_fast(&data, accepted, complete)?
-        } else {
-            false
-        };
-        if !installed {
-            self.replay(&data[..complete])?;
+
+        if self.read_only {
+            let file = match open_readonly_shared(&self.path) {
+                Ok(f) => f,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.size = 0;
+                    self.snapshot_limit_offset = Some(0);
+                    return Ok(());
+                }
+                Err(_) => return Err(storage_failed()),
+            };
+            let limit = find_last_newline(&file).map_err(|_| storage_failed())?;
+            return self.load_pinned_readonly(file, limit, cancel_flag);
         }
+
+        // Writable mode: open read-only shared handle if file exists, NEVER `fs::read(&self.path)`.
+        let existing_file = match open_readonly_shared(&self.path) {
+            Ok(f) => Some(f),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err(storage_failed()),
+        };
+
+        let mut verdict: Option<SourceVerdict> = None;
+        let mut complete_offset = 0u64;
+        let mut raw_file_len = 0u64;
+
+        if let Some(file) = existing_file {
+            raw_file_len = file.metadata().map_err(|_| storage_failed())?.len();
+            complete_offset = find_last_newline(&file).map_err(|_| storage_failed())?;
+            self.size = complete_offset;
+            self.reader = Some(file);
+
+            if complete_offset > 0 {
+                let first_line = {
+                    let reader = self.reader.as_ref().expect("reader set");
+                    read_first_line_from_file(reader, complete_offset)
+                        .map_err(|_| storage_failed())?
+                };
+                if let Some(ref fl) = first_line
+                    && fast_eligible_first_line(fl)
+                {
+                    let v = self.observe_index_pinned(raw_file_len, false);
+                    let installed = if let SourceVerdict::Accept(ref accepted) = v {
+                        self.install_warm_prefix_and_tail(accepted, complete_offset, cancel_flag)?
+                    } else {
+                        false
+                    };
+                    if installed {
+                        verdict = Some(v);
+                    } else {
+                        self.reset_state_keep_reader();
+                        self.stream_range_from_reader(0, complete_offset, cancel_flag)?;
+                    }
+                } else {
+                    self.stream_range_from_reader(0, complete_offset, cancel_flag)?;
+                }
+            }
+        }
+
         let writer = self.open_writer()?;
         self.handle = Some(writer);
-        if let Ok(metadata) = fs::metadata(&self.path) {
-            self.size = metadata.len();
+        if self.reader.is_none() {
+            self.reader = open_readonly_shared(&self.path).ok();
         }
-        let tail = &data[complete..];
-        if !tail.is_empty() {
-            self.repair_tail(tail, complete as u64)?;
+
+        if raw_file_len > complete_offset {
+            let tail_len = raw_file_len - complete_offset;
+            if tail_len as usize > MAX_RECORD_BYTES {
+                self.truncate_tail(complete_offset)?;
+            } else {
+                let mut tail = vec![0u8; tail_len as usize];
+                let reader = self.reader.as_ref().ok_or_else(storage_failed)?;
+                let n = read_exact_at_full(reader, &mut tail, complete_offset)
+                    .map_err(|_| storage_failed())?;
+                tail.truncate(n);
+                self.repair_tail(&tail, complete_offset)?;
+            }
         }
-        self.settle_derived(verdict.as_ref());
+
+        if let Ok(meta) = fs::metadata(&self.path) {
+            self.size = meta.len();
+        }
+        self.settle_derived(if self.warm_prefix_installed {
+            verdict.as_ref()
+        } else {
+            None
+        });
         Ok(())
     }
 
-    /// 从完整行重建 records;seq 必须从 1 连续。
-    fn replay(&mut self, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
+    /// Load a strictly read-only Journal bound to `(file, snapshot_limit_offset)`:
+    /// - Zero path re-open, zero mutation, ignores uncommitted bytes >= `snapshot_limit_offset`.
+    /// - Uses warm `index/` with 1 bounded retry on `RejectReason::GenerationMissing` (`ENOENT`).
+    pub(super) fn load_pinned_readonly(
+        &mut self,
+        file: File,
+        snapshot_limit_offset: u64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<()> {
+        self.read_only = true;
+        self.size = snapshot_limit_offset;
+        self.snapshot_limit_offset = Some(snapshot_limit_offset);
+        self.reader = Some(file);
+
+        if snapshot_limit_offset == 0 {
             return Ok(());
         }
-        let text = std::str::from_utf8(data).map_err(|_| corrupt_session())?;
-        for line in text[..text.len() - 1].split('\n') {
-            let row = decode(line, self.seq + 1)?;
-            let batch = self.logical_batch(&row)?;
-            self.publish(batch);
+
+        let first_line = {
+            let reader = self.reader.as_ref().expect("reader set");
+            read_first_line_from_file(reader, snapshot_limit_offset)
+                .map_err(|_| storage_failed())?
+        };
+        if let Some(ref fl) = first_line
+            && fast_eligible_first_line(fl)
+        {
+            // Read-only index classification with 1 bounded retry on `GenerationMissing`
+            // (eliminates live-writer generation rotation TOCTOU race).
+            let mut verdict = self.observe_index_pinned(snapshot_limit_offset, true);
+            if matches!(verdict, SourceVerdict::Reject(RejectReason::GenerationMissing)) {
+                verdict = self.observe_index_pinned(snapshot_limit_offset, true);
+            }
+            if let SourceVerdict::Accept(ref accepted) = verdict
+                && self.install_warm_prefix_and_tail(accepted, snapshot_limit_offset, cancel_flag)?
+            {
+                return Ok(());
+            }
+            self.reset_state_keep_reader();
+        }
+
+        self.stream_range_from_reader(0, snapshot_limit_offset, cancel_flag)
+    }
+
+    fn observe_index_pinned(&mut self, effective_size: u64, is_readonly: bool) -> SourceVerdict {
+        self.index_observations += 1;
+        let reader = self.reader.as_ref().expect("reader must be open");
+        let stat = observe_file_metadata(reader, Some(effective_size));
+        // In read-only mode against a live writer, stat.mtime/ctime may advance if a torn tail was
+        // just written past `snapshot_limit_offset`; skip `stat_signals` only if file grew past
+        // `effective_size` (actual file length != effective_size), otherwise check normally.
+        let actual_len = reader.metadata().map(|m| m.len()).unwrap_or(effective_size);
+        let check_stat = !is_readonly || actual_len == effective_size;
+        journal_index::classify_source(
+            &self.path,
+            &stat,
+            ClassifyOptions {
+                verify_index: true,
+                stat_signals: check_stat,
+                file: Some(reader),
+                from: None,
+                index_dir: self.index_dir_override.as_deref(),
+                session_id: self.session_id_override.as_deref(),
+            },
+        )
+    }
+
+    fn install_warm_prefix_and_tail(
+        &mut self,
+        accepted: &journal_index::AcceptedSource,
+        complete_offset: u64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<bool> {
+        let Some(rows) = accepted.rows.as_ref() else {
+            return Ok(false);
+        };
+        let Some(ws) = accepted.working_set.as_ref() else {
+            return Ok(false);
+        };
+        if (rows.len() as u64) < accepted.frontier_seq {
+            return Ok(false);
+        }
+
+        // Load verified prefix `1..=frontier_seq` purely from `g/<gen>.idx` (ZERO prefix `pread`s!).
+        for row in rows.iter().take(accepted.frontier_seq as usize) {
+            if check_cancelled(cancel_flag) {
+                return Err(Error::new("operation-cancelled", 499));
+            }
+            self.secondary.apply_row(row, &mut self.order);
+            self.rows.push(row.clone());
+        }
+        self.seq = accepted.frontier_seq;
+        self.working_set = ws.records.clone();
+        self.secondary.max_pending_directive_seq = ws.max_pending_directive_seq;
+        self.secondary.max_schedule_terminal_order_by_turn =
+            ws.max_schedule_terminal_order_by_turn.clone();
+        self.warm_prefix_installed = true;
+
+        // Stream ONLY `[frontier_offset .. complete_offset]` tail!
+        // If tail hydration hits `DigestDrift` on a prefix row whose line digest matches
+        // `journal.jsonl`, return `Ok(false)` so the caller cleanly falls back to dense replay.
+        if complete_offset > accepted.frontier_offset {
+            match self.stream_range_from_reader_inner(
+                accepted.frontier_offset,
+                complete_offset,
+                cancel_flag,
+            ) {
+                Ok(()) => {}
+                Err(ReadRecordError::DigestDrift) => return Ok(false),
+                Err(ReadRecordError::Fatal(err)) => return Err(err),
+            }
+        }
+        Ok(true)
+    }
+
+    fn reset_state_keep_reader(&mut self) {
+        self.seq = 0;
+        self.working_set.clear();
+        self.order.clear();
+        self.rows.clear();
+        self.secondary.clear();
+        self.warm_prefix_installed = false;
+    }
+
+    /// Discard the derived warm index and rebuild the complete in-memory projection via streaming
+    /// dense replay of the authoritative `journal.jsonl` (respecting `snapshot_limit_offset` in
+    /// read-only mode, and marking writable journals for forced index self-healing on `close()`).
+    fn fallback_to_dense(&mut self) -> Result<()> {
+        if !self.warm_prefix_installed {
+            return Ok(());
+        }
+        let complete = self.snapshot_limit_offset.unwrap_or(self.size);
+        self.reset_state_keep_reader();
+        let replay_res = if self.initial_data.is_some() {
+            self.stream_cold_from_initial_data(complete as usize, None)
+        } else {
+            self.stream_range_from_reader(0, complete, None)
+        };
+        if let Err(err) = replay_res {
+            self.faulted = true;
+            return Err(err);
+        }
+        if !self.read_only {
+            self.derived.published = false;
+            self.derived.frontier_seq = 0;
+            self.derived.frontier_offset = 0;
+            self.derived.pending_batches = self.seq;
+            self.derived.pending_bytes = self.size;
+            self.derived.force = true;
         }
         Ok(())
     }
 
-    /// 尾修:内容完整的一批只补换行并保留,残缺写入才截断。
-    ///
-    /// 尾字节按下一批的完整判据解析(`json` 解析加 `version`/`seq`/`changes`
-    /// 形状校验):成立说明写入已经完成、只差终止符,于是补上新行并保留该批;
-    /// 否则是撕裂写入,按最后一个完整行截断。
-    fn repair_tail(&mut self, tail: &[u8], size: u64) -> Result<()> {
-        let row = match std::str::from_utf8(tail)
-            .map_err(|_| corrupt_session())
-            .and_then(|text| decode(text, self.seq + 1))
-        {
-            Ok(row) => row,
-            Err(_) => return self.truncate_tail(size),
-        };
-        // A complete outer batch must hydrate before even its newline is repaired.
-        self.prepare_changes(changes_of(&row))?;
-        let batch = self.logical_batch(&row)?;
-        self.write_line(b"\n")?;
-        let mut line = tail.to_vec();
-        line.push(b'\n');
-        self.publish(batch.clone());
-        self.record_pending(size, &line, &batch);
-        self.size = size + line.len() as u64;
+    /// Stream complete `\n`-terminated lines in `[start_offset .. end_offset)` from `self.reader`
+    /// using bounded 64 KiB chunks (NEVER reads the entire file into RAM).
+    fn stream_range_from_reader(
+        &mut self,
+        start_offset: u64,
+        end_offset: u64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<()> {
+        self.stream_range_from_reader_inner(start_offset, end_offset, cancel_flag)
+            .map_err(ReadRecordError::into_error)
+    }
+
+    fn stream_range_from_reader_inner(
+        &mut self,
+        start_offset: u64,
+        end_offset: u64,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> std::result::Result<(), ReadRecordError> {
+        if start_offset >= end_offset {
+            return Ok(());
+        }
+        let mut pos = start_offset;
+        let mut line_start_offset = start_offset;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+
+        while pos < end_offset {
+            if check_cancelled(cancel_flag) {
+                return Err(ReadRecordError::Fatal(Error::new("operation-cancelled", 499)));
+            }
+            let to_read = ((end_offset - pos) as usize).min(STREAM_CHUNK_BYTES);
+            let read = {
+                let reader = self
+                    .reader
+                    .as_ref()
+                    .ok_or_else(|| ReadRecordError::Fatal(storage_failed()))?;
+                read_exact_at_full(reader, &mut chunk[..to_read], pos)
+                    .map_err(|_| ReadRecordError::Fatal(storage_failed()))?
+            };
+            if read == 0 {
+                return Err(ReadRecordError::Fatal(corrupt_session()));
+            }
+            pos += read as u64;
+
+            let mut slice = &chunk[..read];
+            while let Some(nl_idx) = slice.iter().position(|&b| b == b'\n') {
+                let seg = &slice[..=nl_idx];
+                if pending.len() + seg.len() > MAX_RECORD_BYTES {
+                    return Err(ReadRecordError::Fatal(corrupt_session()));
+                }
+                let line_bytes: Vec<u8> = if pending.is_empty() {
+                    seg.to_vec()
+                } else {
+                    pending.extend_from_slice(seg);
+                    std::mem::take(&mut pending)
+                };
+                let line_len = line_bytes.len() as u64;
+                self.replay_single_line(&line_bytes, line_start_offset)?;
+                line_start_offset += line_len;
+                slice = &slice[nl_idx + 1..];
+            }
+            if !slice.is_empty() {
+                if pending.len() + slice.len() > MAX_RECORD_BYTES {
+                    return Err(ReadRecordError::Fatal(corrupt_session()));
+                }
+                pending.extend_from_slice(slice);
+            }
+        }
+        if !pending.is_empty() {
+            return Err(ReadRecordError::Fatal(corrupt_session()));
+        }
         Ok(())
     }
 
-    fn logical_batch(&self, row: &Value) -> Result<Vec<(String, Value)>> {
-        let changes = row["changes"].as_array().ok_or_else(corrupt_session)?;
+    fn stream_cold_from_initial_data(
+        &mut self,
+        complete: usize,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let mut offset = 0usize;
+        while offset < complete {
+            if check_cancelled(cancel_flag) {
+                return Err(Error::new("operation-cancelled", 499));
+            }
+            let line_bytes = {
+                let data = self.initial_data.as_ref().ok_or_else(storage_failed)?;
+                let rel = data[offset..complete]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .ok_or_else(corrupt_session)?;
+                data[offset..=offset + rel].to_vec()
+            };
+            let len = line_bytes.len();
+            self.replay_single_line(&line_bytes, offset as u64)
+                .map_err(ReadRecordError::into_error)?;
+            offset += len;
+        }
+        Ok(())
+    }
+
+    fn replay_single_line(
+        &mut self,
+        line_with_lf: &[u8],
+        offset: u64,
+    ) -> std::result::Result<(), ReadRecordError> {
+        if line_with_lf.is_empty() || line_with_lf.last() != Some(&b'\n') {
+            return Err(ReadRecordError::Fatal(corrupt_session()));
+        }
+        let text = std::str::from_utf8(&line_with_lf[..line_with_lf.len() - 1])
+            .map_err(|_| ReadRecordError::Fatal(corrupt_session()))?;
+        let row_json = decode(text, self.seq + 1).map_err(ReadRecordError::Fatal)?;
+        let batch = self.decode_logical_batch_once(&row_json)?;
+        let index_row = self
+            .build_row_from_logical(self.seq + 1, offset, line_with_lf, &batch)
+            .map_err(ReadRecordError::Fatal)?;
+        self.commit_row_in_memory(index_row, &batch);
+        Ok(())
+    }
+
+    /// Decode a physical JSONL batch into its logical `(id, Value)` pairs, resolving ONLY the
+    /// minimal codec references (`collect_codec_refs`) via shallow lookup.
+    fn decode_logical_batch_once(
+        &self,
+        row_json: &Value,
+    ) -> std::result::Result<Vec<(String, Value)>, ReadRecordError> {
+        let changes = row_json["changes"]
+            .as_array()
+            .ok_or_else(|| ReadRecordError::Fatal(corrupt_session()))?;
+        let ref_ids = collect_codec_refs(changes);
+        let in_batch: HashSet<&str> = changes.iter().filter_map(|c| c["id"].as_str()).collect();
+        let mut ref_records = BTreeMap::new();
+        for ref_id in ref_ids {
+            if in_batch.contains(ref_id.as_str()) {
+                continue;
+            }
+            if let Some(val) = self.get_record_for_codec_at_or_before_once(&ref_id, None)? {
+                ref_records.insert(ref_id, val);
+            }
+        }
         let logical = response::decode_with_dir(
             changes,
-            self.records(),
+            &ref_records,
             &self.path,
             self.response_artifacts_dir_override.as_deref(),
-        )?;
+        )
+        .map_err(ReadRecordError::Fatal)?;
         Ok(logical
             .into_iter()
             .map(|change| {
@@ -118,7 +470,436 @@ impl Journal {
             .collect())
     }
 
-    /// 尾修:按最后一个完整行截断并落盘。
+    fn decode_logical_batch_with_fallback(&mut self, row_json: &Value) -> Result<Vec<(String, Value)>> {
+        match self.decode_logical_batch_once(row_json) {
+            Ok(batch) => Ok(batch),
+            Err(ReadRecordError::DigestDrift) if self.warm_prefix_installed => {
+                self.fallback_to_dense()?;
+                self.decode_logical_batch_once(row_json)
+                    .map_err(ReadRecordError::into_error)
+            }
+            Err(err) => Err(err.into_error()),
+        }
+    }
+
+    /// Resolve one referenced record for `response::{encode_with_dir, decode_with_dir}` at the
+    /// current physical head, automatically falling back to dense replay on `DigestDrift`.
+    /// For `request:<ref>`, performs shallow result hydration ONLY (NEVER recursing into `request.messages`).
+    pub(super) fn get_record_for_codec(&mut self, id: &str) -> Result<Option<Value>> {
+        match self.get_record_for_codec_at_or_before_once(id, None) {
+            Ok(val) => Ok(val),
+            Err(ReadRecordError::DigestDrift) if self.warm_prefix_installed => {
+                self.fallback_to_dense()?;
+                self.get_record_for_codec_at_or_before_once(id, None)
+                    .map_err(ReadRecordError::into_error)
+            }
+            Err(err) => Err(err.into_error()),
+        }
+    }
+
+    fn get_record_for_codec_at_or_before_once(
+        &self,
+        id: &str,
+        max_seq: Option<u64>,
+    ) -> std::result::Result<Option<Value>, ReadRecordError> {
+        if let Some(req_ref) = id.strip_prefix(REQUEST_PREFIX) {
+            return self
+                .read_request_shallow_stub(req_ref, max_seq)
+                .map_err(ReadRecordError::Fatal);
+        }
+        let seq = match max_seq {
+            None => {
+                if let Some(val) = self.working_set.get(id) {
+                    return Ok(Some(val.clone()));
+                }
+                let Some(&seq) = self.secondary.latest_live_seq.get(id) else {
+                    return Ok(None);
+                };
+                seq
+            }
+            Some(limit) => {
+                let Some(slots) = self.secondary.version_seqs.get(id) else {
+                    return Ok(None);
+                };
+                let Some(&(seq, _)) = slots.iter().rev().find(|&&(s, _)| s <= limit) else {
+                    return Ok(None);
+                };
+                seq
+            }
+        };
+        let Some(val) = self.read_record_at_seq_once(id, seq)? else {
+            return Ok(None);
+        };
+        if val.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(val))
+        }
+    }
+
+    /// Read and SHA-256-verify a single raw physical JSONL line at commit `seq` from the persistent
+    /// read-only `File` handle (or `initial_data`).
+    fn read_raw_line_at(&self, seq: u64) -> Result<(&IndexRow, Value)> {
+        if seq == 0 {
+            return Err(corrupt_session());
+        }
+        let row = self
+            .rows
+            .get(seq as usize - 1)
+            .filter(|r| r.seq == seq)
+            .ok_or_else(corrupt_session)?;
+        let end = row
+            .offset
+            .checked_add(row.length)
+            .ok_or_else(corrupt_session)?;
+        if let Some(limit) = self.snapshot_limit_offset
+            && end > limit
+        {
+            return Err(corrupt_session());
+        }
+        let buffer = if let Some(ref data) = self.initial_data {
+            let start = row.offset as usize;
+            let stop = end as usize;
+            data.get(start..stop).ok_or_else(corrupt_session)?.to_vec()
+        } else {
+            let reader = self.reader.as_ref().ok_or_else(corrupt_session)?;
+            let mut buf = vec![0u8; row.length as usize];
+            let read =
+                read_exact_at_full(reader, &mut buf, row.offset).map_err(|_| corrupt_session())?;
+            self.pread_count.fetch_add(1, Ordering::Relaxed);
+            if read != buf.len() {
+                return Err(corrupt_session());
+            }
+            buf
+        };
+        if buffer.last() != Some(&b'\n') || journal_index::sha256_hex(&buffer) != row.digest {
+            return Err(corrupt_session());
+        }
+        let text =
+            std::str::from_utf8(&buffer[..buffer.len() - 1]).map_err(|_| corrupt_session())?;
+        let parsed = decode(text, seq)?;
+        Ok((row, parsed))
+    }
+
+    /// Global shallow request result hydration (`design.md` §2.3 #3):
+    /// - Looks up global latest non-null `request:<request_ref>` at or before `max_seq` (NOT
+    ///   filtered by `branch_seqs`).
+    /// - Reads ONLY that 1 journal line + at most 1 external `resultBody` artifact file.
+    /// - NEVER touches or recurses into `request.messages`.
+    pub(crate) fn read_request_result(
+        &self,
+        request_ref: &str,
+        max_seq: Option<u64>,
+    ) -> Result<(Option<String>, Option<String>, Value)> {
+        let req_key = format!("{REQUEST_PREFIX}{request_ref}");
+        let seq = self
+            .resolve_global_request_seq(&req_key, max_seq)
+            .ok_or_else(corrupt_session)?;
+        let (_, parsed) = self.read_raw_line_at(seq)?;
+        let changes = parsed["changes"].as_array().ok_or_else(corrupt_session)?;
+        let req_val = changes
+            .iter()
+            .find(|c| c["id"].as_str() == Some(req_key.as_str()))
+            .map(|c| &c["value"])
+            .ok_or_else(corrupt_session)?;
+        let result = response::decode_request_result_shallow(
+            &req_key,
+            req_val,
+            &self.path,
+            self.response_artifacts_dir_override.as_deref(),
+        )?;
+        let owner_cid = req_val
+            .pointer("/owner/conversationId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let owner_tid = req_val
+            .pointer("/owner/turnId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok((owner_cid, owner_tid, result))
+    }
+
+    fn resolve_global_request_seq(&self, req_key: &str, max_seq: Option<u64>) -> Option<u64> {
+        if let Some(limit) = max_seq
+            && let Some(slots) = self.secondary.version_seqs.get(req_key)
+        {
+            for &(s, _) in slots.iter().rev() {
+                if s > limit {
+                    continue;
+                }
+                if let Some(row) = self.rows.get(s as usize - 1)
+                    && row.id_digest(req_key).is_some_and(|d| d != NULL_VALUE_DIGEST)
+                {
+                    return Some(s);
+                }
+            }
+        }
+        self.secondary.latest_request_seq.get(req_key).copied()
+    }
+
+    /// Shallowly construct a `request:<ref>` stub containing `requestRef`, `owner`, and hydrated
+    /// `result` (WITHOUT hydrating `request.messages`) for `response::encode_with_dir` / `decode_with_dir`.
+    fn read_request_shallow_stub(
+        &self,
+        request_ref: &str,
+        max_seq: Option<u64>,
+    ) -> Result<Option<Value>> {
+        let req_key = format!("{REQUEST_PREFIX}{request_ref}");
+        let Some(seq) = self.resolve_global_request_seq(&req_key, max_seq) else {
+            return Ok(None);
+        };
+        let (_, parsed) = self.read_raw_line_at(seq)?;
+        let changes = parsed["changes"].as_array().ok_or_else(corrupt_session)?;
+        let Some(req_val) = changes
+            .iter()
+            .find(|c| c["id"].as_str() == Some(req_key.as_str()))
+            .map(|c| &c["value"])
+        else {
+            return Ok(None);
+        };
+        if req_val.is_null() {
+            return Ok(None);
+        }
+        let mut stub = serde_json::Map::new();
+        stub.insert("requestRef".into(), Value::String(request_ref.to_owned()));
+        if let Some(owner) = req_val.get("owner") {
+            stub.insert("owner".into(), owner.clone());
+        }
+        if req_val.get("result").is_some_and(|r| !r.is_null())
+            || req_val.get("resultBody").is_some()
+        {
+            let hydrated = response::decode_request_result_shallow(
+                &req_key,
+                req_val,
+                &self.path,
+                self.response_artifacts_dir_override.as_deref(),
+            )?;
+            stub.insert("result".into(), hydrated);
+        }
+        Ok(Some(Value::Object(stub)))
+    }
+
+    /// Global shallow read of `request:<ref>.announcedToolPool` (1 journal line, 0 artifacts,
+    /// zero `request.messages` hydration).
+    pub(crate) fn read_request_announced_tool_pool(&self, request_ref: &str) -> Result<Option<Value>> {
+        let req_key = format!("{REQUEST_PREFIX}{request_ref}");
+        let Some(&seq) = self.secondary.latest_request_seq.get(&req_key) else {
+            return Ok(None);
+        };
+        let (_, parsed) = self.read_raw_line_at(seq)?;
+        let changes = parsed["changes"].as_array().ok_or_else(corrupt_session)?;
+        let Some(req_val) = changes
+            .iter()
+            .find(|c| c["id"].as_str() == Some(req_key.as_str()))
+            .map(|c| &c["value"])
+        else {
+            return Ok(None);
+        };
+        Ok(req_val
+            .get("announcedToolPool")
+            .filter(|v| v.is_object())
+            .cloned())
+    }
+
+    /// Read and SHA-256-verify one logical record `(id, seq)` on demand via shallow `pread`.
+    ///
+    /// - Mid-file `journal.jsonl` corruption (`line_digest` mismatch) or missing/corrupt external
+    ///   `resultBody` artifact fails immediately with `503 corrupt-session`.
+    /// - If the raw line SHA-256 matches `journal.jsonl` and logical hydration succeeds, yet the
+    ///   derived `g/<gen>.idx` `value_digest` disagrees while `warm_prefix_installed == true`,
+    ///   the discardable warm index is dropped, dense replay rebuilds authoritative state from
+    ///   `journal.jsonl` (scheduling index self-healing on writable `close()`), and the read is
+    ///   retried cleanly.
+    pub(crate) fn read_record_at_seq(&mut self, id: &str, seq: u64) -> Result<Option<Value>> {
+        match self.read_record_at_seq_once(id, seq) {
+            Ok(val) => Ok(val),
+            Err(ReadRecordError::DigestDrift) if self.warm_prefix_installed => {
+                self.fallback_to_dense()?;
+                self.read_record_at_seq_once(id, seq)
+                    .map_err(ReadRecordError::into_error)
+            }
+            Err(err) => Err(err.into_error()),
+        }
+    }
+
+    fn read_record_at_seq_once(
+        &self,
+        id: &str,
+        seq: u64,
+    ) -> std::result::Result<Option<Value>, ReadRecordError> {
+        if self.secondary.latest_live_seq.get(id) == Some(&seq)
+            && let Some(val) = self.working_set.get(id)
+        {
+            return Ok(Some(val.clone()));
+        }
+        let (row, parsed) = self
+            .read_raw_line_at(seq)
+            .map_err(ReadRecordError::Fatal)?;
+        let changes = parsed["changes"]
+            .as_array()
+            .ok_or_else(|| ReadRecordError::Fatal(corrupt_session()))?;
+        let Some(change) = changes.iter().find(|c| c["id"].as_str() == Some(id)) else {
+            return Err(if self.warm_prefix_installed {
+                ReadRecordError::DigestDrift
+            } else {
+                ReadRecordError::Fatal(corrupt_session())
+            });
+        };
+        let raw_val = &change["value"];
+        let logical = if raw_val.is_null() {
+            Value::Null
+        } else if raw_val.is_object() {
+            if parse_message_key(id).is_some() && raw_val.get("responseRef").is_some() {
+                let rref = raw_val["responseRef"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ReadRecordError::Fatal(corrupt_session()))?;
+                let (owner_cid, _, result) = self
+                    .resolve_request_result_with_same_line(changes, rref, seq)
+                    .map_err(ReadRecordError::Fatal)?;
+                response::hydrate_single_message_shallow(
+                    id,
+                    raw_val,
+                    owner_cid.as_deref(),
+                    &result,
+                )
+                .map_err(ReadRecordError::Fatal)?
+            } else if parse_turn_key(id).is_some() && raw_val.get("responseRef").is_some() {
+                let rref = raw_val["responseRef"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ReadRecordError::Fatal(corrupt_session()))?;
+                let (owner_cid, owner_tid, result) = self
+                    .resolve_request_result_with_same_line(changes, rref, seq)
+                    .map_err(ReadRecordError::Fatal)?;
+                response::hydrate_single_turn_shallow(
+                    id,
+                    raw_val,
+                    owner_cid.as_deref(),
+                    owner_tid.as_deref(),
+                    &result,
+                )
+                .map_err(ReadRecordError::Fatal)?
+            } else if id.starts_with(ATTEMPT_PREFIX) && raw_val.get("responseRef").is_some() {
+                let rref = raw_val["responseRef"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ReadRecordError::Fatal(corrupt_session()))?;
+                let (_, _, result) = self
+                    .resolve_request_result_with_same_line(changes, rref, seq)
+                    .map_err(ReadRecordError::Fatal)?;
+                response::hydrate_single_attempt_shallow(id, raw_val, &result)
+                    .map_err(ReadRecordError::Fatal)?
+            } else if id.starts_with(REQUEST_PREFIX) {
+                // Full request decode (only reached by explicit full-record reads / unit tests).
+                let single = std::slice::from_ref(change);
+                let ref_ids = collect_codec_refs(single);
+                let mut ref_records = BTreeMap::new();
+                for rid in ref_ids {
+                    if rid != id
+                        && let Some(v) =
+                            self.get_record_for_codec_at_or_before_once(&rid, Some(seq))?
+                    {
+                        ref_records.insert(rid, v);
+                    }
+                }
+                let decoded = response::decode_with_dir(
+                    single,
+                    &ref_records,
+                    &self.path,
+                    self.response_artifacts_dir_override.as_deref(),
+                )
+                .map_err(ReadRecordError::Fatal)?;
+                decoded
+                    .into_iter()
+                    .next()
+                    .map(|c| c["value"].clone())
+                    .ok_or_else(|| ReadRecordError::Fatal(corrupt_session()))?
+            } else {
+                raw_val.clone()
+            }
+        } else {
+            raw_val.clone()
+        };
+
+        // Logical-value SHA-256 check against index row. Because `read_raw_line_at` already
+        // verified `line_digest` against `journal.jsonl` and hydration succeeded, a mismatch under
+        // a warm index indicates derived index drift rather than log corruption.
+        let Some(expected) = row.id_digest(id) else {
+            return Err(if self.warm_prefix_installed {
+                ReadRecordError::DigestDrift
+            } else {
+                ReadRecordError::Fatal(corrupt_session())
+            });
+        };
+        let actual = if logical.is_null() {
+            NULL_VALUE_DIGEST.to_owned()
+        } else {
+            journal_index::value_digest(&logical).map_err(ReadRecordError::Fatal)?
+        };
+        if actual != expected {
+            return Err(if self.warm_prefix_installed {
+                ReadRecordError::DigestDrift
+            } else {
+                ReadRecordError::Fatal(corrupt_session())
+            });
+        }
+        Ok(Some(logical))
+    }
+
+    fn resolve_request_result_with_same_line(
+        &self,
+        same_line_changes: &[Value],
+        request_ref: &str,
+        at_seq: u64,
+    ) -> Result<(Option<String>, Option<String>, Value)> {
+        let req_key = format!("{REQUEST_PREFIX}{request_ref}");
+        if let Some(same_req) = same_line_changes
+            .iter()
+            .find(|c| c["id"].as_str() == Some(req_key.as_str()))
+            .map(|c| &c["value"])
+            .filter(|v| v.is_object())
+        {
+            let result = response::decode_request_result_shallow(
+                &req_key,
+                same_req,
+                &self.path,
+                self.response_artifacts_dir_override.as_deref(),
+            )?;
+            let owner_cid = same_req
+                .pointer("/owner/conversationId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let owner_tid = same_req
+                .pointer("/owner/turnId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return Ok((owner_cid, owner_tid, result));
+        }
+        self.read_request_result(request_ref, Some(at_seq))
+    }
+
+    /// Torn-tail repair on writable open: complete outer batch gets its newline repaired after
+    /// verifying logical hydration; incomplete tail is truncated to `complete_offset`.
+    fn repair_tail(&mut self, tail: &[u8], complete_offset: u64) -> Result<()> {
+        let row_json = match std::str::from_utf8(tail)
+            .map_err(|_| corrupt_session())
+            .and_then(|text| decode(text, self.seq + 1))
+        {
+            Ok(row) => row,
+            Err(_) => return self.truncate_tail(complete_offset),
+        };
+        let batch = self.decode_logical_batch_with_fallback(&row_json)?;
+        self.write_line(b"\n")?;
+        let mut line = tail.to_vec();
+        line.push(b'\n');
+        let index_row =
+            self.build_row_from_logical(self.seq + 1, complete_offset, &line, &batch)?;
+        self.commit_row_in_memory(index_row, &batch);
+        self.size = complete_offset + line.len() as u64;
+        Ok(())
+    }
+
     fn truncate_tail(&mut self, size: u64) -> Result<()> {
         let handle = OpenOptions::new()
             .write(true)
@@ -130,29 +911,12 @@ impl Journal {
         Ok(())
     }
 
-
-    fn observe_index(&mut self, data: &[u8]) -> Option<SourceVerdict> {
-        self.index_observations += 1;
-        let (stat, _) = journal_index::observe_source(&self.path, Some(data));
-        Some(journal_index::classify_source(
-            &self.path,
-            &stat,
-            ClassifyOptions {
-                verify_index: true,
-                stat_signals: true,
-                logged_channel: None,
-                from: Some(data),
-                index_dir: self.index_dir_override.as_deref(),
-                session_id: self.session_id_override.as_deref(),
-            },
-        ))
-    }
-
     fn settle_derived(&mut self, verdict: Option<&SourceVerdict>) {
         if let Some(SourceVerdict::Accept(accepted)) = verdict {
             self.derived.published = true;
             self.derived.frontier_seq = accepted.frontier_seq;
             self.derived.frontier_offset = accepted.frontier_offset;
+            self.derived.last_generation = Some(accepted.manifest.index.generation.clone());
         }
         let (frontier_offset, frontier_seq) = if self.derived.published {
             (self.derived.frontier_offset, self.derived.frontier_seq)
@@ -161,348 +925,6 @@ impl Journal {
         };
         self.derived.pending_bytes = self.size.saturating_sub(frontier_offset);
         self.derived.pending_batches = self.seq.saturating_sub(frontier_seq);
-    }
-
-    fn try_fast(
-        &mut self,
-        data: &[u8],
-        accepted: &journal_index::AcceptedSource,
-        complete: usize,
-    ) -> Result<bool> {
-        if !fast_eligible(data) {
-            return Ok(false);
-        }
-        match self.install_fast(data, accepted, complete) {
-            Ok(()) => Ok(true),
-            Err(error) if error.code == "digest-drift" => {
-                self.reset_projection();
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn install_fast(
-        &mut self,
-        data: &[u8],
-        accepted: &journal_index::AcceptedSource,
-        complete: usize,
-    ) -> Result<()> {
-        let rows: Vec<IndexRow> = accepted
-            .rows
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|row| row.seq <= accepted.frontier_seq)
-            .collect();
-        if rows.len() as u64 != accepted.frontier_seq {
-            return Err(corrupt_session());
-        }
-        for row in &rows {
-            let start = row.offset as usize;
-            let end = start + row.length as usize;
-            let line = data.get(start..end).ok_or_else(corrupt_session)?;
-            if line.last() != Some(&b'\n') || journal_index::sha256_hex(line) != row.digest {
-                return Err(corrupt_session());
-            }
-            let text =
-                std::str::from_utf8(&line[..line.len() - 1]).map_err(|_| corrupt_session())?;
-            let parsed = decode(text, row.seq)?;
-            let batch = physical_batch(&parsed)?;
-            self.publish(batch);
-        }
-        self.fast = Some(FastPrefix {
-            rows,
-            frontier_seq: accepted.frontier_seq,
-            frontier_offset: accepted.frontier_offset,
-            logical: Cell::new(false),
-        });
-        if complete > accepted.frontier_offset as usize {
-            let tail = data
-                .get(accepted.frontier_offset as usize..complete)
-                .ok_or_else(corrupt_session)?;
-            self.replay_region(tail)?;
-        }
-        // 只解码 workflow 检查点闭包(最新缓存点名的正文)。records() 会把
-        // 整份前缀换成逻辑值,打开时就把已闭合历史正文读进来。
-        if self.records_raw().contains_key("workflow") && !self.logical_ids.contains("workflow") {
-            self.logicalize("workflow", &mut Vec::new())?;
-        }
-        Ok(())
-    }
-
-    fn replay_region(&mut self, data: &[u8]) -> Result<()> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let text = std::str::from_utf8(data).map_err(|_| corrupt_session())?;
-        if !text.ends_with('\n') {
-            return Err(corrupt_session());
-        }
-        for line in text[..text.len() - 1].split('\n') {
-            let row = decode(line, self.seq + 1)?;
-            self.prepare_changes(changes_of(&row))?;
-            let batch = self.logical_batch(&row)?;
-            self.publish(batch);
-        }
-        Ok(())
-    }
-
-    fn reset_projection(&mut self) {
-        *self.records_mut() = BTreeMap::new();
-        self.order.clear();
-        *self.batches_mut() = Vec::new();
-        self.versions_by_id.clear();
-        self.seq = 0;
-        self.fast = None;
-        self.logical_ids.clear();
-    }
-
-    /// `&self` 读路径上的整份回退。Journal 不是 `Sync`，这次重建期间没有别的借用。
-    #[allow(invalid_reference_casting)]
-    pub(super) fn fallback_dense_shared(&self) -> Result<()> {
-        let data = fs::read(&self.path).map_err(|_| storage_failed())?;
-        let complete = data
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-            .map_or(0, |last| last + 1);
-        let journal = unsafe { &mut *(self as *const Journal as *mut Journal) };
-        journal.reset_projection();
-        journal.replay(&data[..complete])
-    }
-
-    pub(super) fn prepare_changes(&mut self, changes: &[Value]) -> Result<()> {
-        if self.fast.is_none() {
-            return Ok(());
-        }
-        let (refs, timeline) = collect_codec_refs(changes);
-        let mut stack = Vec::new();
-        for id in refs {
-            self.logicalize(&id, &mut stack)?;
-        }
-        if timeline {
-            let timeline_ids = self.timeline_ids();
-            for id in timeline_ids {
-                self.logicalize(&id, &mut stack)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn logicalize(&mut self, id: &str, stack: &mut Vec<String>) -> Result<()> {
-        if self.fast.as_ref().is_some_and(|fast| fast.logical.get())
-            || self.logical_ids.contains(id)
-        {
-            return Ok(());
-        }
-        if stack.iter().any(|seen| seen == id) {
-            return Ok(());
-        }
-        let frontier = self
-            .fast
-            .as_ref()
-            .map(|fast| fast.frontier_seq)
-            .unwrap_or(0);
-        let Some(seq) = self.latest_prefix_seq(id, frontier) else {
-            return Ok(());
-        };
-        stack.push(id.to_owned());
-        let parsed = self.read_prefix_changes(seq)?;
-        let closure = closure_ids(&parsed, id);
-        let subset: Vec<Value> = parsed
-            .iter()
-            .filter(|change| closure.contains(change["id"].as_str().unwrap_or_default()))
-            .cloned()
-            .collect();
-        let (refs, timeline) = collect_codec_refs(&subset);
-        let cross: Vec<String> = refs
-            .into_iter()
-            .filter(|ref_id| !closure.contains(ref_id))
-            .collect();
-        for ref_id in cross {
-            self.logicalize(&ref_id, stack)?;
-        }
-        if timeline {
-            let timeline_ids = self.timeline_ids();
-            for ref_id in timeline_ids {
-                if !closure.contains(&ref_id) {
-                    self.logicalize(&ref_id, stack)?;
-                }
-            }
-        }
-        stack.pop();
-        let logical = self.decode_subset(&subset)?;
-        self.apply_logical(seq, &logical)
-    }
-
-    fn latest_prefix_seq(&self, id: &str, frontier: u64) -> Option<u64> {
-        self.versions_by_id
-            .get(id)?
-            .iter()
-            .rev()
-            .map(|slot| slot.seq)
-            .find(|seq| *seq <= frontier)
-    }
-
-    fn read_prefix_changes(&self, seq: u64) -> Result<Vec<Value>> {
-        let row = self
-            .fast
-            .as_ref()
-            .and_then(|fast| fast.rows.get(seq as usize - 1))
-            .filter(|row| row.seq == seq)
-            .ok_or_else(corrupt_session)?;
-        let file = File::open(&self.path).map_err(|_| corrupt_session())?;
-        let mut buffer = vec![0; row.length as usize];
-        let read = read_exact_at(&file, &mut buffer, row.offset).map_err(|_| corrupt_session())?;
-        if read != buffer.len() || journal_index::sha256_hex(&buffer) != row.digest {
-            return Err(corrupt_session());
-        }
-        let text =
-            std::str::from_utf8(&buffer[..buffer.len() - 1]).map_err(|_| corrupt_session())?;
-        let parsed = decode(text, seq)?;
-        let changes = parsed["changes"].as_array().ok_or_else(corrupt_session)?;
-        Ok(changes.clone())
-    }
-
-    fn decode_subset(&self, subset: &[Value]) -> Result<Vec<(String, Value)>> {
-        self.in_materialization.set(true);
-        let decoded = response::decode_with_dir(
-            subset,
-            self.records(),
-            &self.path,
-            self.response_artifacts_dir_override.as_deref(),
-        );
-        self.in_materialization.set(false);
-        Ok(decoded?
-            .into_iter()
-            .map(|change| {
-                (
-                    change["id"].as_str().unwrap_or_default().to_owned(),
-                    change["value"].clone(),
-                )
-            })
-            .collect())
-    }
-
-    fn apply_logical(&mut self, seq: u64, logical: &[(String, Value)]) -> Result<()> {
-        let row = self
-            .fast
-            .as_ref()
-            .and_then(|fast| fast.rows.get(seq as usize - 1))
-            .cloned()
-            .ok_or_else(corrupt_session)?;
-        for (id, value) in logical {
-            let expected = row.ids.get(id).ok_or_else(corrupt_session)?;
-            if &journal_index::value_digest(value)? != expected {
-                return Err(Error::new("digest-drift", 503));
-            }
-        }
-        {
-            let batch = &mut self.batches_mut()[seq as usize - 1];
-            for (id, value) in logical {
-                if let Some(slot) = batch.iter_mut().find(|(existing, _)| existing == id) {
-                    slot.1 = value.clone();
-                }
-            }
-        }
-        for (id, value) in logical {
-            let latest = self
-                .versions_by_id
-                .get(id)
-                .and_then(|slots| slots.last())
-                .map(|slot| slot.seq);
-            if latest == Some(seq) {
-                self.records_mut().insert(id.clone(), value.clone());
-                self.logical_ids.insert(id.clone());
-            }
-        }
-        Ok(())
-    }
-
-    fn timeline_ids(&self) -> Vec<String> {
-        self.order
-            .iter()
-            .filter(|id| {
-                id.starts_with("node:")
-                    || id.starts_with("branch:")
-                    || id.starts_with("point:")
-                    || *id == "current"
-            })
-            .cloned()
-            .collect()
-    }
-
-    pub(super) fn rebuild_logical_prefix(&self, frontier: u64) -> Result<()> {
-        let mut scratch = BTreeMap::new();
-        for seq in 1..=frontier {
-            let changes = self.read_prefix_changes(seq)?;
-            let decoded = response::decode_with_dir(
-                &changes,
-                &scratch,
-                &self.path,
-                self.response_artifacts_dir_override.as_deref(),
-            )?;
-            let pairs: Vec<(String, Value)> = decoded
-                .into_iter()
-                .map(|change| {
-                    (
-                        change["id"].as_str().unwrap_or_default().to_owned(),
-                        change["value"].clone(),
-                    )
-                })
-                .collect();
-            let row = self
-                .fast
-                .as_ref()
-                .and_then(|fast| fast.rows.get(seq as usize - 1))
-                .ok_or_else(corrupt_session)?;
-            for (id, value) in &pairs {
-                let expected = row.ids.get(id).ok_or_else(corrupt_session)?;
-                if &journal_index::value_digest(value)? != expected {
-                    return Err(Error::new("digest-drift", 503));
-                }
-            }
-            // 先写入已解码前缀，后面的 snapshot 才能看见逻辑历史。
-            unsafe {
-                let batches = &mut *self.batches.get();
-                batches[seq as usize - 1] = pairs.clone();
-            }
-            for (id, value) in pairs {
-                scratch.insert(id, value);
-            }
-        }
-        let tail: Vec<Vec<(String, Value)>> = self
-            .batches()
-            .iter()
-            .skip(frontier as usize)
-            .cloned()
-            .collect();
-        let records = unsafe { &mut *self.records.get() };
-        records.clear();
-        records.extend(scratch);
-        for batch in tail {
-            for (id, value) in batch {
-                records.insert(id, value);
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn record_pending(&mut self, offset: u64, line: &[u8], batch: &[(String, Value)]) {
-        let mut ids = BTreeMap::new();
-        for (id, value) in batch {
-            let Ok(digest) = journal_index::value_digest(value) else {
-                return;
-            };
-            ids.insert(id.clone(), digest);
-        }
-        self.derived.pending_rows.push(IndexRow {
-            seq: self.seq,
-            offset,
-            length: line.len() as u64,
-            digest: journal_index::sha256_hex(line),
-            ids,
-        });
     }
 
     pub(super) fn advance_publication(&mut self, bytes: u64) {
@@ -518,11 +940,22 @@ impl Journal {
         self.publish_derived();
     }
 
+    fn is_v6_indexable(&self) -> bool {
+        self.working_set
+            .get(SESSION_META_KEY)
+            .and_then(|m| m["schemaVersion"].as_u64())
+            == Some(SESSION_SCHEMA_VERSION)
+    }
+
     pub(super) fn publish_derived(&mut self) {
-        if self.read_only || self.faulted || self.handle.is_none() {
+        if self.read_only || self.faulted || self.handle.is_none() || self.rows.is_empty() {
             return;
         }
-        if !self.derived.force && self.derived.pending_batches == 0 {
+        if !self.is_v6_indexable() {
+            self.derived.force = false;
+            return;
+        }
+        if !self.derived.force && self.derived.pending_batches == 0 && self.derived.published {
             return;
         }
         self.derived.force = false;
@@ -531,14 +964,17 @@ impl Journal {
 
     fn publish_derived_inner(&mut self) -> Result<()> {
         self.seam("journal-fsynced");
-        let (rows, bytes) = self.build_publication()?;
-        let (stat, _) = journal_index::observe_source(&self.path, None);
+        let ws = self.current_generation_working_set();
+        let bytes = journal_index::serialize_generation(&self.rows, &ws);
+        let stat = observe_path_metadata(&self.path);
+        let summary = self.compute_summary();
         let manifest = journal_index::build_manifest(
             &self.path,
-            &rows,
+            &self.rows,
             &bytes,
             &stat,
             self.session_id_override.as_deref(),
+            summary,
         )
         .map_err(|_| storage_failed())?;
         let index_dir =
@@ -549,110 +985,19 @@ impl Journal {
         journal_index::publish_manifest_file(&index_dir, &manifest)
             .map_err(|_| storage_failed())?;
         self.seam("manifest-renamed");
-        journal_index::cleanup_generations(&index_dir, &manifest.index.generation);
+        let prev_gen = self.derived.last_generation.clone();
+        journal_index::cleanup_generations(
+            &index_dir,
+            &manifest.index.generation,
+            prev_gen.as_deref(),
+        );
         self.derived.published = true;
         self.derived.frontier_seq = manifest.frontier.seq;
         self.derived.frontier_offset = manifest.frontier.offset;
-        self.derived.pending_rows.clear();
+        self.derived.last_generation = Some(manifest.index.generation);
         self.derived.pending_bytes = 0;
         self.derived.pending_batches = 0;
-        if let Some(fast) = self.fast.as_mut() {
-            fast.rows = rows;
-            fast.frontier_seq = manifest.frontier.seq;
-            fast.frontier_offset = manifest.frontier.offset;
-            fast.logical.set(true);
-        }
         Ok(())
-    }
-
-    fn build_publication(&mut self) -> Result<(Vec<IndexRow>, Vec<u8>)> {
-        let (stat, _) = journal_index::observe_source(&self.path, None);
-        let logged = self
-            .records()
-            .get("session")
-            .and_then(|record| record["channel"].as_str())
-            .map(str::to_owned);
-        let mut prefix = Vec::new();
-        let mut start_seq = 0u64;
-        let mut start_offset = 0u64;
-        if self.derived.published {
-            let verdict = journal_index::classify_source(
-                &self.path,
-                &stat,
-                ClassifyOptions {
-                    verify_index: true,
-                    stat_signals: true,
-                    logged_channel: logged.as_deref(),
-                    from: None,
-                    index_dir: self.index_dir_override.as_deref(),
-                    session_id: self.session_id_override.as_deref(),
-                },
-            );
-            if let SourceVerdict::Accept(accepted) = verdict {
-                prefix = accepted
-                    .rows
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|row| row.seq <= accepted.frontier_seq)
-                    .collect();
-                start_seq = accepted.frontier_seq;
-                start_offset = accepted.frontier_offset;
-            }
-        }
-        if start_seq == 0 && self.fast.as_ref().is_some_and(|fast| !fast.logical.get()) {
-            self.ensure_logical()?;
-        }
-        let mut rows = prefix;
-        rows.extend(self.scan_region(start_seq, start_offset)?);
-        rows.extend(self.derived.pending_rows.iter().cloned());
-        let bytes = journal_index::serialize_rows(&rows);
-        Ok((rows, bytes))
-    }
-
-    fn scan_region(&self, start_seq: u64, start_offset: u64) -> Result<Vec<IndexRow>> {
-        let end = self
-            .derived
-            .pending_rows
-            .first()
-            .map(|row| row.offset)
-            .unwrap_or(self.size);
-        if end <= start_offset {
-            return Ok(Vec::new());
-        }
-        let file = File::open(&self.path).map_err(|_| storage_failed())?;
-        let mut region = vec![0; (end - start_offset) as usize];
-        let read = read_exact_at(&file, &mut region, start_offset).map_err(|_| storage_failed())?;
-        if read != region.len() {
-            return Err(storage_failed());
-        }
-        let mut rows = Vec::new();
-        let mut line_start = 0usize;
-        while line_start < region.len() {
-            let Some(relative_end) = region[line_start..].iter().position(|byte| *byte == b'\n')
-            else {
-                break;
-            };
-            let line_end = line_start + relative_end + 1;
-            let line = &region[line_start..line_end];
-            let seq = start_seq + rows.len() as u64 + 1;
-            let batch = self
-                .batches()
-                .get(seq as usize - 1)
-                .ok_or_else(storage_failed)?;
-            let mut ids = BTreeMap::new();
-            for (id, value) in batch {
-                ids.insert(id.clone(), journal_index::value_digest(value)?);
-            }
-            rows.push(IndexRow {
-                seq,
-                offset: start_offset + line_start as u64,
-                length: line.len() as u64,
-                digest: journal_index::sha256_hex(line),
-                ids,
-            });
-            line_start = line_end;
-        }
-        Ok(rows)
     }
 
     fn seam(&self, point: &str) {
@@ -666,9 +1011,12 @@ impl Journal {
     }
 }
 
+fn check_cancelled(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|f| f.load(Ordering::SeqCst))
+}
+
 #[cfg(test)]
 unsafe extern "C" {
     fn getpid() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
 }
-

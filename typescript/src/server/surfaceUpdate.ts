@@ -50,13 +50,7 @@ export class SurfaceReadWriteGate {
   private readonly readerQueue: Array<() => void> = [];
   private readonly writerQueue: Array<() => void> = [];
 
-  async acquireRead(): Promise<() => void> {
-    if (this.writerActive || this.waitingWriters > 0) {
-      await new Promise<void>(resolve => this.readerQueue.push(resolve));
-      // `activeReaders` was already incremented synchronously when `releaseWrite()` woke us.
-    } else {
-      this.activeReaders += 1;
-    }
+  private makeReadReleaser(): () => void {
     let released = false;
     return () => {
       if (released) return;
@@ -68,6 +62,23 @@ export class SurfaceReadWriteGate {
         wake();
       }
     };
+  }
+
+  /** Synchronously acquire a read slot when no writer is active or waiting (avoids microtask yield races). */
+  tryAcquireReadSync(): (() => void) | null {
+    if (this.writerActive || this.waitingWriters > 0) return null;
+    this.activeReaders += 1;
+    return this.makeReadReleaser();
+  }
+
+  async acquireRead(): Promise<() => void> {
+    if (this.writerActive || this.waitingWriters > 0) {
+      await new Promise<void>(resolve => this.readerQueue.push(resolve));
+      // `activeReaders` was already incremented synchronously when `releaseWrite()` woke us.
+    } else {
+      this.activeReaders += 1;
+    }
+    return this.makeReadReleaser();
   }
 
   async acquireWrite(): Promise<() => void> {

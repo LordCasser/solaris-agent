@@ -7,10 +7,17 @@ export type {
   AgentServerOptions,
   CreateSessionOptions,
   ForkSessionOptions,
+  InspectorConversationSummary,
+  InspectorSessionView,
+  InspectorToolFactsOptions,
+  InspectorToolValueOptions,
   ListSkillsFilter,
   ListToolsFilter,
+  OpenSessionOptions,
   ResolveSpawn,
   ServerToolView,
+  SessionSummary,
+  SessionSummaryStatus,
   SkillDefinition,
   SkillSummary,
   SpawnResolution,
@@ -22,6 +29,7 @@ export type {
   UpdateSurfacePatch,
   UpdateSurfaceResult,
 } from './server/agentServer.js';
+export { SessionInspector } from './session/inspector.js';
 export type { ToolGroupSnapshot } from './surface/snapshot.js';
 export type {
   OverrideScope,
@@ -295,7 +303,12 @@ export type {
 } from './runtime/context/request.js';
 export type { ActivityConversation, ActivityRequest, ActivityView, RequestStage } from './observation/activity.js';
 export type { ContextView } from './observation/context.js';
-export type { ToolFactView } from './observation/facts.js';
+export type {
+  ToolFactsByRefsOptions,
+  ToolFactsByRefsResult,
+  ToolFactView,
+} from './observation/facts.js';
+export type { CallContinuation, ContinuationKind } from './runtime/tools/records.js';
 export type { TurnListEntry } from './observation/inputs.js';
 export type { ResponseView } from './observation/response.js';
 export type { ToolEvent } from './observation/toolEvents.js';
@@ -311,8 +324,16 @@ export type {
   UsageView,
 } from './observation/usage.js';
 export type {
+  ConversationMessagesPageOptions,
+  ConversationMessageSummariesOptions,
   ImplementationView,
   MessagePage,
+  MessageRole,
+  MessagesPage,
+  MessagesPageOptions,
+  MessageSummariesOptions,
+  MessageSummary,
+  MessageSummaryPage,
   MessageView,
   SessionView,
   TurnResultView,

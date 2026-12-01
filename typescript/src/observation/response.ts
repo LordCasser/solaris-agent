@@ -1,6 +1,7 @@
 /** Complete canonical response view from one fixed snapshot (zero IAM). */
 import { ServiceError } from '../errors/serviceError.js';
 import type { ContentBlock } from '../llm/types.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import { parseSessionMeta, SESSION_META_KEY } from '../records/conversation.js';
 import { isJsonObject } from '../util/json.js';
 
@@ -25,6 +26,28 @@ export function projectResponseView(
     throw new ServiceError('response-not-found', 404);
   }
   const meta = parseSessionMeta(records.get(SESSION_META_KEY));
+  const metaView = getBranchMetaView(records);
+  if (metaView?.readRequestResponse !== undefined) {
+    const reqSlot = metaView.requestByRef(requestRef);
+    if (reqSlot === undefined || !reqSlot.meta.hasResult) {
+      throw new ServiceError('response-not-found', 404, { requestRef });
+    }
+    const shallow = metaView.readRequestResponse(requestRef);
+    if (shallow === null) {
+      throw new ServiceError('response-not-found', 404, { requestRef });
+    }
+    return {
+      sessionId: meta.sessionId,
+      requestRef,
+      commitSeq,
+      model: shallow.model,
+      purpose: shallow.purpose,
+      conversationId: shallow.conversationId,
+      text: shallow.result.text,
+      stop: shallow.result.stop,
+      blocks: shallow.result.blocks,
+    };
+  }
   const request = records.get(`request:${requestRef}`);
   if (!isJsonObject(request)) {
     throw new ServiceError('response-not-found', 404, { requestRef });

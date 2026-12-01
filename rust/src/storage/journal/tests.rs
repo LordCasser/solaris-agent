@@ -4,6 +4,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::records::conversation::SESSION_SCHEMA_VERSION;
+
 use super::{Journal, MAX_RECORD_BYTES, Sink, decode, valid_id};
 
 /// 前若干次写入失败的句柄替身:模拟一次真实的存储故障。
@@ -58,16 +60,16 @@ fn long_namespaced_keys_preserve_snapshots_replay_and_batch_rejections() {
     assert!(key.len() > 128);
     live.append(&[json!({"id": key, "value": {"version": 1}})])
         .unwrap();
-    let first = live.snapshot(Some(&BTreeSet::from([1])), None);
+    let first = live.snapshot_checked(Some(&BTreeSet::from([1])), None).unwrap();
     live.append(&[
         json!({"id": key, "value": {"version": 2}}),
         json!({"id": other, "value": null}),
     ])
     .unwrap();
     assert_eq!(first[&key]["version"], 1);
-    assert_eq!(live.snapshot(None, Some(1)), first);
-    assert_eq!(live.records()[&key]["version"], 2);
-    let latest = live.snapshot(None, None);
+    assert_eq!(live.snapshot_checked(None, Some(1)).unwrap(), first);
+    assert_eq!(live.all_records().unwrap()[&key]["version"], 2);
+    let latest = live.snapshot_checked(None, None).unwrap();
     let order = live.order().to_vec();
     let before = std::fs::read(&path).unwrap();
 
@@ -89,8 +91,8 @@ fn long_namespaced_keys_preserve_snapshots_replay_and_batch_rejections() {
     for changes in invalid {
         assert_eq!(live.append(&changes).unwrap_err().code, "invalid-change");
         assert_eq!(live.seq(), 2);
-        assert_eq!(live.snapshot(None, None), latest);
-        assert_eq!(live.records(), &latest);
+        assert_eq!(live.snapshot_checked(None, None).unwrap(), latest);
+        assert_eq!(live.all_records().unwrap(), latest);
         assert_eq!(live.order(), order);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
@@ -101,16 +103,20 @@ fn long_namespaced_keys_preserve_snapshots_replay_and_batch_rejections() {
         "record-too-large"
     );
     assert_eq!(live.seq(), 2);
-    assert_eq!(live.snapshot(None, None), latest);
+    assert_eq!(live.snapshot_checked(None, None).unwrap(), latest);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     live.close();
 
-    let cold = Journal::open(&path).unwrap();
+    let mut cold = Journal::open(&path).unwrap();
     assert_eq!(cold.seq(), 2);
-    assert_eq!(cold.records(), &latest);
+    assert_eq!(cold.all_records().unwrap(), latest);
     assert_eq!(cold.order(), order);
-    assert_eq!(cold.snapshot(None, None), latest);
-    assert_eq!(cold.snapshot(Some(&BTreeSet::from([1])), None), first);
+    assert_eq!(cold.snapshot_checked(None, None).unwrap(), latest);
+    assert_eq!(
+        cold.snapshot_checked(Some(&BTreeSet::from([1])), None)
+            .unwrap(),
+        first
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
@@ -149,7 +155,7 @@ fn append_failure_faults_the_journal_without_consuming_a_seq() {
     let mut journal = journal(directory.path());
     let init = json!({"id": "session", "value": {"createdAt": "t0"}});
     assert_eq!(journal.append(&[init]).unwrap(), 1);
-    let before = journal.snapshot(None, None);
+    let before = journal.snapshot_checked(None, None).unwrap();
     let size_before = std::fs::metadata(directory.path().join("session.jsonl"))
         .unwrap()
         .len();
@@ -165,11 +171,11 @@ fn append_failure_faults_the_journal_without_consuming_a_seq() {
     );
     assert_eq!(journal.seq(), 1, "a failed write does not consume a seq");
     assert!(
-        journal.records().get("input:r1").is_none(),
+        journal.all_records().unwrap().get("input:r1").is_none(),
         "a failed write commits no record"
     );
     assert_eq!(
-        journal.snapshot(None, None),
+        journal.snapshot_checked(None, None).unwrap(),
         before,
         "a failed write publishes no version"
     );
@@ -217,9 +223,8 @@ fn response_journal_sync_failure_faults_without_publishing_but_cold_replays_comp
     )));
     assert_eq!(journal.append(&changes).unwrap_err().code, "storage-failed");
     assert_eq!(journal.seq(), 0);
-    assert!(journal.records().is_empty());
-    assert!(journal.batches().is_empty());
-    assert!(journal.versions("request:r", None).is_empty());
+    assert!(journal.all_records().unwrap().is_empty());
+    assert!(journal.versions("request:r", None).unwrap().is_empty());
     let bytes = std::fs::read(&path).unwrap();
     assert!(!bytes.is_empty());
     assert_eq!(
@@ -231,19 +236,11 @@ fn response_journal_sync_failure_faults_without_publishing_but_cold_replays_comp
     );
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     journal.close();
-    let cold = Journal::open(&path).unwrap();
+    let mut cold = Journal::open(&path).unwrap();
     assert_eq!(cold.seq(), 1);
-    assert_eq!(
-        cold.batches()[0],
-        changes
-            .iter()
-            .map(|change| (
-                change["id"].as_str().unwrap().to_owned(),
-                change["value"].clone()
-            ))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(cold.records()["request:r"]["result"], result);
+    let cold_all = cold.all_records().unwrap();
+    assert_eq!(cold_all["request:r"]["result"], result);
+    assert_eq!(cold_all["attempt:r:1"], changes[1]["value"]);
 }
 
 #[test]
@@ -267,7 +264,7 @@ fn physical_line_limit_includes_the_newline() {
         } else {
             assert_eq!(appended.unwrap_err().code, "record-too-large");
             assert_eq!(journal.seq(), 0);
-            assert!(journal.batches().is_empty());
+            assert!(journal.all_records().unwrap().is_empty());
             assert!(std::fs::read(&path).unwrap().is_empty());
         }
     }
@@ -283,13 +280,13 @@ fn complete_tail_without_newline_is_kept_with_its_terminator() {
     );
     std::fs::write(directory.path().join("session.jsonl"), complete).unwrap();
 
-    let journal = journal(directory.path());
+    let mut journal = journal(directory.path());
     assert_eq!(
         journal.seq(),
         2,
         "a content-complete tail is a committed batch"
     );
-    assert_eq!(journal.records()["input:r1"]["status"], "completed");
+    assert_eq!(journal.all_records().unwrap()["input:r1"]["status"], "completed");
     let repaired = std::fs::read_to_string(directory.path().join("session.jsonl")).unwrap();
     assert_eq!(repaired, format!("{complete}\n"));
 }
@@ -369,19 +366,27 @@ fn snapshot_follows_the_seq_set_instead_of_a_contiguous_window() {
         .unwrap();
 
     let branch = BTreeSet::from([1, 2, 3, 5]);
-    let snapshot = journal.snapshot(Some(&branch), None);
+    let snapshot = journal.snapshot_checked(Some(&branch), None).unwrap();
     assert_eq!(snapshot["shared"]["version"], "B4");
     assert!(snapshot.get("nullable").is_some_and(Value::is_null));
     assert_eq!(snapshot["b4-only"], true);
     assert!(!snapshot.contains_key("a4-only"));
 
-    let bounded = journal.snapshot(Some(&branch), Some(4));
+    let bounded = journal.snapshot_checked(Some(&branch), Some(4)).unwrap();
     assert_eq!(bounded["shared"]["version"], "A3");
     assert!(!bounded.contains_key("a4-only"));
     assert!(!bounded.contains_key("b4-only"));
 
-    assert!(journal.snapshot(Some(&BTreeSet::new()), None).is_empty());
-    assert_eq!(journal.snapshot(None, None), journal.records().clone());
+    assert!(
+        journal
+            .snapshot_checked(Some(&BTreeSet::new()), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        journal.snapshot_checked(None, None).unwrap(),
+        journal.all_records().unwrap()
+    );
 }
 
 #[test]
@@ -396,34 +401,36 @@ fn live_and_cold_replay_publish_the_same_repaired_versions() {
         json!({"id": "tail", "value": true}),
     ])
     .unwrap();
-    let selected = live.snapshot(Some(&BTreeSet::from([1, 2])), Some(2));
-    let latest = live.snapshot(None, None);
-    let versions = live.versions("shared", None);
+    let selected = live
+        .snapshot_checked(Some(&BTreeSet::from([1, 2])), Some(2))
+        .unwrap();
+    let latest = live.snapshot_checked(None, None).unwrap();
+    let versions = live.versions("shared", None).unwrap();
     live.close();
-    assert_eq!(live.versions("shared", None), versions);
 
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(bytes.last(), Some(&b'\n'));
     std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-    let cold = Journal::open(&path).unwrap();
+    let mut cold = Journal::open(&path).unwrap();
     assert_eq!(cold.seq(), 2, "a content-complete tail is committed");
     assert_eq!(
-        cold.snapshot(Some(&BTreeSet::from([1, 2])), Some(2)),
+        cold.snapshot_checked(Some(&BTreeSet::from([1, 2])), Some(2))
+            .unwrap(),
         selected
     );
-    assert_eq!(cold.snapshot(None, None), latest);
-    assert_eq!(cold.versions("shared", None), versions);
+    assert_eq!(cold.snapshot_checked(None, None).unwrap(), latest);
+    assert_eq!(cold.versions("shared", None).unwrap(), versions);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     drop(cold);
 
     let complete = std::fs::read(&path).unwrap();
     let torn = [complete.as_slice(), b"{\"version\":1"].concat();
     std::fs::write(&path, torn).unwrap();
-    let reopened = Journal::open(&path).unwrap();
+    let mut reopened = Journal::open(&path).unwrap();
     assert_eq!(reopened.seq(), 2, "a torn tail is never committed");
-    assert_eq!(reopened.snapshot(None, None), latest);
-    assert_eq!(reopened.versions("shared", None), versions);
-    assert!(reopened.versions("missing", None).is_empty());
+    assert_eq!(reopened.snapshot_checked(None, None).unwrap(), latest);
+    assert_eq!(reopened.versions("shared", None).unwrap(), versions);
+    assert!(reopened.versions("missing", None).unwrap().is_empty());
     assert_eq!(std::fs::read(&path).unwrap(), complete);
 }
 
@@ -435,8 +442,8 @@ fn record_too_large_publishes_no_version_or_bytes() {
     journal
         .append(&[json!({"id": "accepted", "value": true})])
         .unwrap();
-    let before = journal.snapshot(None, None);
-    let versions = journal.versions("accepted", None);
+    let before = journal.snapshot_checked(None, None).unwrap();
+    let versions = journal.versions("accepted", None).unwrap();
     let bytes = std::fs::read(&path).unwrap();
 
     let oversized = "x".repeat(MAX_RECORD_BYTES);
@@ -448,10 +455,10 @@ fn record_too_large_publishes_no_version_or_bytes() {
         Some("record-too-large".into())
     );
     assert_eq!(journal.seq(), 1);
-    assert!(!journal.records().contains_key("oversized"));
-    assert!(journal.versions("oversized", None).is_empty());
-    assert_eq!(journal.versions("accepted", None), versions);
-    assert_eq!(journal.snapshot(None, None), before);
+    assert!(!journal.all_records().unwrap().contains_key("oversized"));
+    assert!(journal.versions("oversized", None).unwrap().is_empty());
+    assert_eq!(journal.versions("accepted", None).unwrap(), versions);
+    assert_eq!(journal.snapshot_checked(None, None).unwrap(), before);
     assert_eq!(
         std::fs::read(&path).unwrap(),
         bytes,
@@ -463,7 +470,7 @@ fn record_too_large_publishes_no_version_or_bytes() {
 fn versions_preserve_order_bounds_and_independent_values() {
     let directory = tempfile::tempdir().unwrap();
     let mut journal = journal(directory.path());
-    assert!(journal.versions("shared", None).is_empty());
+    assert!(journal.versions("shared", None).unwrap().is_empty());
     let mut original = json!({"nested": {"count": 1}, "items": [1]});
     journal
         .append(&[json!({"id": "shared", "value": original.clone()})])
@@ -476,35 +483,29 @@ fn versions_preserve_order_bounds_and_independent_values() {
         .unwrap();
     let upper = journal.seq();
     let expected = vec![(1, original.clone()), (3, Value::Null)];
-    let captured = journal.versions("shared", None);
+    let captured = journal.versions("shared", None).unwrap();
     assert_eq!(captured, expected);
-    assert!(journal.versions("missing", None).is_empty());
-    assert!(journal.versions("shared", Some(0)).is_empty());
-    assert_eq!(journal.versions("shared", Some(2)), expected[..1]);
-    assert_eq!(journal.versions("shared", Some(u64::MAX)), expected);
+    assert!(journal.versions("missing", None).unwrap().is_empty());
+    assert!(journal.versions("shared", Some(0)).unwrap().is_empty());
+    assert_eq!(journal.versions("shared", Some(2)).unwrap(), expected[..1]);
+    assert_eq!(journal.versions("shared", Some(u64::MAX)).unwrap(), expected);
     original["nested"]["count"] = json!(9);
     original["items"][0] = json!(9);
-    let mut returned = journal.versions("shared", None);
+    let mut returned = journal.versions("shared", None).unwrap();
     returned[0].1["nested"]["count"] = json!(8);
     returned[0].1["items"][0] = json!(8);
-    journal
-        .records_mut()
-        .insert("shared".into(), json!("projection changed"));
     journal
         .append(&[json!({"id": "shared", "value": {"next": true}})])
         .unwrap();
     assert_eq!(captured, expected);
-    assert_eq!(journal.versions("shared", Some(upper)), expected);
-    assert_eq!(
-        journal.versions("shared", None)[2],
-        (4, json!({"next": true}))
-    );
+    assert_eq!(journal.versions("shared", Some(upper)).unwrap(), expected);
+    let all_live = journal.versions("shared", None).unwrap();
+    assert_eq!(all_live[2], (4, json!({"next": true})));
+    assert_eq!(all_live.len(), 3);
     journal.close();
-    let closed = journal.versions("shared", None);
-    assert_eq!(closed.len(), 3);
-    let cold = Journal::open(directory.path().join("session.jsonl")).unwrap();
-    assert_eq!(cold.versions("shared", None), closed);
-    assert_eq!(cold.versions("shared", Some(upper)), expected);
+    let mut cold = Journal::open(directory.path().join("session.jsonl")).unwrap();
+    assert_eq!(cold.versions("shared", None).unwrap(), all_live);
+    assert_eq!(cold.versions("shared", Some(upper)).unwrap(), expected);
 }
 
 #[test]
@@ -516,38 +517,37 @@ fn snapshots_are_independent_clones_of_committed_versions() {
         .append(&[json!({"id": "value", "value": input.clone()})])
         .unwrap();
     let expected = input.clone();
-    let first = journal.snapshot(Some(&BTreeSet::from([1])), None);
+    let first = journal
+        .snapshot_checked(Some(&BTreeSet::from([1])), None)
+        .unwrap();
 
     input["nested"]["count"] = json!(2);
     input["items"][0]["count"] = json!(2);
-    assert_eq!(journal.records()["value"], expected);
+    assert_eq!(journal.all_records().unwrap()["value"], expected);
     assert_eq!(first["value"], expected);
 
-    let mut returned = journal.snapshot(None, None);
+    let mut returned = journal.snapshot_checked(None, None).unwrap();
     returned.get_mut("value").unwrap()["nested"]["count"] = json!(9);
     assert_eq!(first["value"], expected);
-    assert_eq!(journal.snapshot(None, None)["value"], expected);
+    assert_eq!(journal.snapshot_checked(None, None).unwrap()["value"], expected);
 
     journal
         .append(&[json!({"id": "value", "value": {"nested": {"count": 3}}})])
         .unwrap();
     assert_eq!(first["value"], expected);
     assert_eq!(
-        journal.snapshot(Some(&BTreeSet::from([1])), None)["value"],
+        journal
+            .snapshot_checked(Some(&BTreeSet::from([1])), None)
+            .unwrap()["value"],
         expected
     );
-    assert_eq!(journal.records()["value"]["nested"]["count"], 3);
+    assert_eq!(journal.all_records().unwrap()["value"]["nested"]["count"], 3);
     assert_eq!(
-        journal.snapshot(Some(&BTreeSet::from([2])), None)["value"]["nested"]["count"],
+        journal
+            .snapshot_checked(Some(&BTreeSet::from([2])), None)
+            .unwrap()["value"]["nested"]["count"],
         3
     );
-
-    journal.records_mut().get_mut("value").unwrap()["nested"]["count"] = json!(4);
-    assert_eq!(
-        journal.snapshot(Some(&BTreeSet::from([1])), None)["value"],
-        expected
-    );
-    assert_eq!(journal.snapshot(None, None)["value"]["nested"]["count"], 3);
 }
 
 #[test]
@@ -558,9 +558,9 @@ fn append_publishes_a_new_view_and_leaves_previous_returns_unchanged() {
     journal
         .append(&[json!({"id": "a", "value": {"n": 1, "items": [{"n": 1}]}})])
         .unwrap();
-    let before = journal.snapshot(None, None);
-    let versions = journal.versions("a", None);
-    let mut held = journal.snapshot(None, None);
+    let before = journal.snapshot_checked(None, None).unwrap();
+    let versions = journal.versions("a", None).unwrap();
+    let mut held = journal.snapshot_checked(None, None).unwrap();
     held.insert("a".into(), json!({"n": 99}));
     held.insert("extra".into(), json!(true));
     let mut version_list = versions.clone();
@@ -578,34 +578,39 @@ fn append_publishes_a_new_view_and_leaves_previous_returns_unchanged() {
     assert_eq!(before["a"]["items"][0]["n"], 1);
     assert_eq!(versions, vec![(1, json!({"n": 1, "items": [{"n": 1}]}))]);
     assert_eq!(version_list[0].1["n"], 8);
-    assert_eq!(journal.snapshot(None, None)["a"]["n"], 2);
-    assert_eq!(journal.snapshot(None, None)["b"], true);
-    assert!(!journal.snapshot(None, Some(1)).contains_key("b"));
+    assert_eq!(journal.snapshot_checked(None, None).unwrap()["a"]["n"], 2);
+    assert_eq!(journal.snapshot_checked(None, None).unwrap()["b"], true);
+    assert!(
+        !journal
+            .snapshot_checked(None, Some(1))
+            .unwrap()
+            .contains_key("b")
+    );
     assert_eq!(
-        journal.versions("a", None),
+        journal.versions("a", None).unwrap(),
         vec![
             (1, json!({"n": 1, "items": [{"n": 1}]})),
             (2, json!({"n": 2, "items": [{"n": 2}]})),
         ]
     );
     assert_eq!(
-        journal.versions("a", Some(1)),
+        journal.versions("a", Some(1)).unwrap(),
         vec![(1, json!({"n": 1, "items": [{"n": 1}]}))]
     );
-    assert_eq!(journal.versions("b", None), vec![(2, json!(true))]);
+    assert_eq!(journal.versions("b", None).unwrap(), vec![(2, json!(true))]);
     assert_eq!(journal.first_commit_seq("a", None), Some(1));
     assert_eq!(journal.first_commit_seq("b", Some(2)), Some(2));
     assert_eq!(journal.first_commit_seq("b", Some(1)), None);
-    let mut first = journal.snapshot(None, None);
-    let second = journal.snapshot(None, None);
+    let mut first = journal.snapshot_checked(None, None).unwrap();
+    let second = journal.snapshot_checked(None, None).unwrap();
     first.get_mut("a").unwrap()["n"] = json!(99);
     assert_eq!(second["a"]["n"], 2);
-    assert_eq!(journal.versions("a", None)[1].1["n"], 2);
-    let mut listed = journal.versions("a", None);
-    let again = journal.versions("a", None);
+    assert_eq!(journal.versions("a", None).unwrap()[1].1["n"], 2);
+    let mut listed = journal.versions("a", None).unwrap();
+    let again = journal.versions("a", None).unwrap();
     listed[0].1["n"] = json!(7);
     assert_eq!(again[0].1["n"], 1);
-    assert_eq!(journal.snapshot(None, None)["a"]["n"], 2);
+    assert_eq!(journal.snapshot_checked(None, None).unwrap()["a"]["n"], 2);
 }
 
 #[test]
@@ -626,12 +631,13 @@ fn first_commit_seq_matches_the_first_published_version() {
     journal
         .append(&[json!({"id": "input:a", "value": {"n": 2, "body": "later"}})])
         .unwrap();
-    let born = journal.versions("input:a", None)[0].0;
+    let born = journal.versions("input:a", None).unwrap()[0].0;
     assert_eq!(journal.first_commit_seq("input:a", None), Some(born));
     assert_eq!(
         journal.first_commit_seq("input:b", None),
         journal
             .versions("input:b", None)
+            .unwrap()
             .first()
             .map(|(seq, _)| *seq)
     );
@@ -640,7 +646,11 @@ fn first_commit_seq_matches_the_first_published_version() {
     assert_eq!(journal.first_commit_seq("missing", None), None);
     assert_eq!(
         journal.first_commit_seq("note", None),
-        journal.versions("note", None).first().map(|(seq, _)| *seq)
+        journal
+            .versions("note", None)
+            .unwrap()
+            .first()
+            .map(|(seq, _)| *seq)
     );
     assert_eq!(
         journal.first_commit_seq("input:a", None),
@@ -659,59 +669,37 @@ fn first_commit_seq_matches_the_first_published_version() {
     );
     assert_eq!(journal.seq(), seq);
     assert_eq!(journal.first_commit_seq("input:a", None), Some(born));
+    let b_born = journal.first_commit_seq("input:b", None);
     journal.close();
-    let cold = Journal::open(&path).unwrap();
+    let mut cold = Journal::open(&path).unwrap();
     assert_eq!(cold.first_commit_seq("input:a", None), Some(born));
-    assert_eq!(
-        cold.first_commit_seq("input:b", None),
-        journal.first_commit_seq("input:b", None)
-    );
-    assert_eq!(cold.versions("input:a", None)[0].0, born);
+    assert_eq!(cold.first_commit_seq("input:b", None), b_born);
+    assert_eq!(cold.versions("input:a", None).unwrap()[0].0, born);
 }
 
 #[test]
-fn first_commit_seq_touches_the_target_first_slot_only() {
+fn first_commit_seq_uses_zero_disk_preads() {
     let directory = tempfile::tempdir().unwrap();
     let mut journal = journal(directory.path());
     let body = "x".repeat(4096);
     for version in 0..12 {
         let mut changes =
-            vec![json!({"id": "input:target", "value": {"version": version, "body": body}})];
-        for other in 0..8 {
-            changes.push(json!({"id": format!("input:other-{other}"), "value": {"version": version, "body": body}}));
+            vec![json!({"id": "conv:main:msg:0", "value": {"index": 0, "role": "user", "content": body, "version": version}})];
+        for other in 1..9 {
+            changes.push(json!({"id": format!("conv:main:msg:{other}"), "value": {"index": other, "role": "user", "content": body}}));
         }
-        changes.push(json!({"id": format!("note:{version}"), "value": {"body": body}}));
         journal.append(&changes).unwrap();
     }
-    journal.trace_reads();
-    assert_eq!(journal.first_commit_seq("input:target", None), Some(1));
-    let trace = journal.take_traced_reads();
-    journal.stop_trace();
-    assert_eq!(trace.births, vec!["input:target".to_owned()]);
-    assert!(trace.versions.is_empty());
-    assert_eq!(trace.ids, 1);
-    assert_eq!(trace.slots, 1);
-    assert_eq!(trace.batches, 0);
-    assert_eq!(trace.clones, 0);
-    assert_eq!(journal.take_traced_reads().ids, 0);
-
-    journal.trace_reads();
-    let listed = journal.versions("input:target", Some(1));
-    let bounded = journal.take_traced_reads();
-    assert_eq!(listed.len(), 1);
+    journal.reset_pread_count();
+    assert_eq!(journal.first_commit_seq("conv:main:msg:0", None), Some(1));
     assert_eq!(
-        bounded.slots, 2,
-        "the slot past the bound is seen, then the walk stops"
+        journal.pread_count(),
+        0,
+        "first_commit_seq must use SecondaryMetaIndex with zero disk preads"
     );
-    assert_eq!(bounded.clones, 1);
-    assert_eq!(bounded.batches, 0);
-    let all = journal.versions("input:target", None);
-    let full = journal.take_traced_reads();
-    journal.stop_trace();
-    assert_eq!(all.len(), 12);
-    assert_eq!(full.slots, 12);
-    assert_eq!(full.clones, 12);
-    assert_eq!(full.batches, 0);
+    let listed = journal.versions("conv:main:msg:0", Some(1)).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(journal.pread_count(), 1);
 }
 
 #[test]
@@ -742,8 +730,8 @@ fn a_failed_write_does_not_publish_the_id_index() {
     journal
         .append(&[json!({"id": "kept", "value": {"n": 1}})])
         .unwrap();
-    let snapshot = journal.snapshot(None, None);
-    let versions = journal.versions("kept", None);
+    let snapshot = journal.snapshot_checked(None, None).unwrap();
+    let versions = journal.versions("kept", None).unwrap();
     let born = journal.first_commit_seq("kept", None);
     journal.handle = Some(Box::new(Failing { failures: 1 }));
     assert_eq!(
@@ -757,9 +745,9 @@ fn a_failed_write_does_not_publish_the_id_index() {
         "storage-failed"
     );
     assert_eq!(journal.seq(), 1);
-    assert_eq!(journal.snapshot(None, None), snapshot);
-    assert_eq!(journal.versions("kept", None), versions);
-    assert!(journal.versions("new", None).is_empty());
+    assert_eq!(journal.snapshot_checked(None, None).unwrap(), snapshot);
+    assert_eq!(journal.versions("kept", None).unwrap(), versions);
+    assert!(journal.versions("new", None).unwrap().is_empty());
     assert_eq!(journal.first_commit_seq("kept", None), born);
     assert_eq!(journal.first_commit_seq("new", None), None);
     assert_eq!(
@@ -769,15 +757,10 @@ fn a_failed_write_does_not_publish_the_id_index() {
             .code,
         "storage-failed"
     );
-    assert_eq!(journal.versions("kept", None), versions);
+    assert_eq!(journal.versions("kept", None).unwrap(), versions);
 }
 
 /// 缓存路径对照一份不看索引的全量重放。
-///
-/// 规模:40 批 × 8 个 id × 5 个上界(0、前一序号、当前序号、当前+3、u64::MAX),
-/// 每批另加当前上界 `None` 的一次 versions、一次缺失 id,以及 12 次 snapshot
-/// (全量、空 seq 集合、5 个上界、5 个上界×随机 seq 集合)。seq 被 17 整除的
-/// 2 批拒写后再比一次。冷开再比 2 次 snapshot 和每个 id 的 2 个上界。
 #[test]
 fn cached_reads_match_full_replay_across_a_random_append_sequence() {
     const BATCHES: u64 = 40;
@@ -817,19 +800,19 @@ fn cached_reads_match_full_replay_across_a_random_append_sequence() {
             Some(u64::MAX),
         ]
     };
-    let compare_snapshot = |journal: &Journal,
+    let compare_snapshot = |journal: &mut Journal,
                             lines: &[String],
                             seqs: Option<&BTreeSet<u64>>,
                             until: Option<u64>| {
         assert_eq!(
-            journal.snapshot(seqs, until),
+            journal.snapshot_checked(seqs, until).unwrap(),
             replay_snapshot(lines, seqs, until)
         );
         snapshot_compares.set(snapshot_compares.get() + 1);
     };
     let compare_versions =
-        |journal: &Journal, lines: &[String], id: &str, until: Option<u64>| {
-            let actual = journal.versions(id, until);
+        |journal: &mut Journal, lines: &[String], id: &str, until: Option<u64>| {
+            let actual = journal.versions(id, until).unwrap();
             let expected = replay_versions(lines, id, until);
             assert_eq!(actual, expected);
             assert_eq!(
@@ -855,8 +838,8 @@ fn cached_reads_match_full_replay_across_a_random_append_sequence() {
             .collect();
         lines.push(logical_line(batch, &changes));
         journal.append(&changes).unwrap();
-        compare_snapshot(&journal, &lines, None, None);
-        compare_snapshot(&journal, &lines, Some(&BTreeSet::new()), None);
+        compare_snapshot(&mut journal, &lines, None, None);
+        compare_snapshot(&mut journal, &lines, Some(&BTreeSet::new()), None);
         let mut selected = BTreeSet::new();
         for seq in 1..=batch {
             if random() % 10 < 3 {
@@ -865,14 +848,14 @@ fn cached_reads_match_full_replay_across_a_random_append_sequence() {
         }
         selected.insert(batch + 5);
         for until in bounds(batch) {
-            compare_snapshot(&journal, &lines, None, until);
-            compare_snapshot(&journal, &lines, Some(&selected), until);
+            compare_snapshot(&mut journal, &lines, None, until);
+            compare_snapshot(&mut journal, &lines, Some(&selected), until);
             for id in &ids {
-                compare_versions(&journal, &lines, id, until);
+                compare_versions(&mut journal, &lines, id, until);
             }
         }
-        compare_versions(&journal, &lines, &chosen[0], None);
-        compare_versions(&journal, &lines, "missing", Some(batch));
+        compare_versions(&mut journal, &lines, &chosen[0], None);
+        compare_versions(&mut journal, &lines, "missing", Some(batch));
         if batch % 17 == 0 {
             assert_eq!(
                 journal
@@ -884,25 +867,25 @@ fn cached_reads_match_full_replay_across_a_random_append_sequence() {
                     .code,
                 "invalid-change"
             );
-            compare_snapshot(&journal, &lines, None, None);
-            compare_versions(&journal, &lines, &chosen[0], None);
+            compare_snapshot(&mut journal, &lines, None, None);
+            compare_versions(&mut journal, &lines, &chosen[0], None);
         }
     }
 
     assert_eq!(journal.seq(), BATCHES);
     assert_eq!(lines.len(), BATCHES as usize);
     journal.close();
-    let cold = Journal::open(&path).unwrap();
-    compare_snapshot(&cold, &lines, None, None);
+    let mut cold = Journal::open(&path).unwrap();
+    compare_snapshot(&mut cold, &lines, None, None);
     compare_snapshot(
-        &cold,
+        &mut cold,
         &lines,
         Some(&BTreeSet::from([1, 20, BATCHES, 999])),
         Some(15),
     );
     for id in &ids {
-        compare_versions(&cold, &lines, id, None);
-        compare_versions(&cold, &lines, id, Some(10));
+        compare_versions(&mut cold, &lines, id, None);
+        compare_versions(&mut cold, &lines, id, Some(10));
     }
     let rejected = (1..=BATCHES).filter(|batch| batch % 17 == 0).count();
     assert_eq!(
@@ -915,91 +898,6 @@ fn cached_reads_match_full_replay_across_a_random_append_sequence() {
     );
     assert_eq!(version_compares.get(), 1_698);
     assert_eq!(snapshot_compares.get(), 484);
-}
-
-/// 同一生成器的公共前缀。B 与 2B 各自查自己的末端上界;
-/// `pinned` 只在前 4 批出现,版本数不随 B 增长。
-#[test]
-fn versions_cost_does_not_grow_linearly_with_batch_count() {
-    const B: u64 = 64;
-    const REPEATS: u32 = 200;
-    let (small_trace, small_once, small_repeat, small_versions) = measure_pinned(B, REPEATS);
-    let (large_trace, large_once, large_repeat, large_versions) =
-        measure_pinned(B * 2, REPEATS);
-    assert_eq!(small_versions, large_versions);
-    assert_eq!(small_versions.len(), 4);
-    assert_eq!(small_trace.slots, large_trace.slots);
-    assert_eq!(small_trace.slots, 4);
-    assert_eq!(small_trace.clones, 4);
-    assert_eq!(large_trace.clones, 4);
-    assert_eq!(small_trace.batches, 0);
-    assert_eq!(large_trace.batches, 0);
-    assert!(
-        large_trace.slots < B,
-        "slots {} must not track batch count {} / {}",
-        large_trace.slots,
-        B,
-        B * 2
-    );
-    eprintln!(
-        "VERSIONS_COST B={B} slots={} clones={} batches={} once_us={} repeat_us={}",
-        small_trace.slots,
-        small_trace.clones,
-        small_trace.batches,
-        small_once.as_micros(),
-        small_repeat.as_micros()
-    );
-    eprintln!(
-        "VERSIONS_COST 2B={} slots={} clones={} batches={} once_us={} repeat_us={}",
-        B * 2,
-        large_trace.slots,
-        large_trace.clones,
-        large_trace.batches,
-        large_once.as_micros(),
-        large_repeat.as_micros()
-    );
-}
-
-fn measure_pinned(
-    batches: u64,
-    repeats: u32,
-) -> (
-    super::ReadTrace,
-    std::time::Duration,
-    std::time::Duration,
-    Vec<(u64, Value)>,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    let mut journal = journal(directory.path());
-    extend_generated(&mut journal, batches);
-    journal.trace_reads();
-    let started = std::time::Instant::now();
-    let versions = journal.versions("pinned", Some(journal.seq()));
-    let once = started.elapsed();
-    let trace = journal.take_traced_reads();
-    journal.stop_trace();
-    let started = std::time::Instant::now();
-    for _ in 0..repeats {
-        std::hint::black_box(journal.versions("pinned", Some(journal.seq())));
-    }
-    let repeat = started.elapsed() / repeats;
-    (trace, once, repeat, versions)
-}
-
-fn extend_generated(journal: &mut Journal, batches: u64) {
-    for seq in 1..=batches {
-        let mut changes = vec![json!({
-            "id": format!("note:{seq}"),
-            "value": {"n": seq, "body": "x".repeat(32)}
-        })];
-        if seq <= 4 {
-            changes.push(json!({
-                "id": "pinned",
-                "value": {"n": seq, "body": "p".repeat(32)}
-            }));
-        }
-        journal.append(&changes).unwrap();
-    }
 }
 
 fn logical_line(seq: u64, changes: &[Value]) -> String {
@@ -1054,26 +952,58 @@ fn replay_versions(
     versions
 }
 
-fn loop_journal(dir: &Path) -> (std::path::PathBuf, Journal) {
-    let path = dir.join("tick").join("s1.jsonl");
+fn v6_journal(dir: &Path) -> (std::path::PathBuf, Journal) {
+    let path = dir.join("sessions").join("s1.jsonl");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     (path.clone(), Journal::open(&path).unwrap())
 }
 
-fn session_change(kind: &str) -> Value {
-    json!({"id":"session","value":{"kind":kind,"channel":"tick","createdAt":"t0","sessionId":"s1"}})
+fn v6_init_changes() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "session:meta",
+            "value": {
+                "schemaVersion": SESSION_SCHEMA_VERSION,
+                "sessionId": "s1",
+                "rootProfileId": "main",
+                "foregroundConversationId": "main",
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "updatedAt": "2026-12-01T00:00:00.000Z",
+            }
+        }),
+        json!({
+            "id": "conversation:main",
+            "value": {
+                "conversationId": "main",
+                "parentId": null,
+                "profileKey": "main",
+                "lifecycle": "idle",
+                "messageCount": 0,
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "updatedAt": "2026-12-01T00:00:00.000Z",
+            }
+        }),
+    ]
 }
 
 #[test]
-fn loop_publish_and_hydrate_match_dense_reads() {
+fn v6_publish_and_warm_hydrate_match_dense_reads_with_zero_prefix_preads() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal.append(&v6_init_changes()).unwrap();
     journal
-        .append(&[json!({"id":"input:r","value":{"status":"completed","n":1}})])
+        .append(&[json!({
+            "id": "conv:main:msg:0",
+            "value": {
+                "index": 0,
+                "role": "user",
+                "content": "hello world",
+                "createdAt": "2026-12-01T00:01:00.000Z",
+            }
+        })])
         .unwrap();
     journal
-        .append(&[json!({"id":"note","value":{"ok":true,"n":2}})])
+        .append(&[json!({"id": "note", "value": {"ok": true, "n": 2}})])
         .unwrap();
     assert!(
         !super::super::journal_index::index_directory_for(&path)
@@ -1087,48 +1017,74 @@ fn loop_publish_and_hydrate_match_dense_reads() {
     let generations = std::fs::read_dir(index.join("g")).unwrap().count();
     assert_eq!(generations, 1);
 
-    let hydrated = Journal::open(&path).unwrap();
+    let mut hydrated = Journal::open(&path).unwrap();
     assert!(hydrated.fast_installed());
     assert_eq!(hydrated.index_observations(), 1);
-    let snapshot = hydrated.snapshot(None, None);
-    let versions = hydrated.versions("note", None);
-    assert!(hydrated.versions("missing", None).is_empty());
-    assert!(hydrated.records().get("missing").is_none());
+    assert_eq!(
+        hydrated.pread_count(),
+        0,
+        "warm open must perform zero prefix preads"
+    );
+    // Active-branch message summary metadata is immediately available with 0 preads.
+    let meta_slot = hydrated
+        .active_conversation_messages_meta("main")
+        .unwrap()
+        .get(&0)
+        .unwrap();
+    assert_eq!(meta_slot.meta.preview, "hello world");
+    assert_eq!(hydrated.pread_count(), 0);
+
+    let snapshot = hydrated.snapshot_checked(None, None).unwrap();
+    let versions = hydrated.versions("note", None).unwrap();
+    assert!(hydrated.versions("missing", None).unwrap().is_empty());
+    assert!(hydrated.all_records().unwrap().get("missing").is_none());
     let digest =
-        super::super::journal_index::state_digest_of_records(hydrated.records()).unwrap();
+        super::super::journal_index::state_digest_of_records(&hydrated.all_records().unwrap())
+            .unwrap();
     drop(hydrated);
 
     super::super::journal_index::remove_index_directory(&path).unwrap();
-    let dense = Journal::open(&path).unwrap();
+    let mut dense = Journal::open(&path).unwrap();
     assert!(!dense.fast_installed());
-    assert_eq!(dense.snapshot(None, None), snapshot);
-    assert_eq!(dense.versions("note", None), versions);
+    assert_eq!(dense.snapshot_checked(None, None).unwrap(), snapshot);
+    assert_eq!(dense.versions("note", None).unwrap(), versions);
     assert_eq!(
-        super::super::journal_index::state_digest_of_records(dense.records()).unwrap(),
+        super::super::journal_index::state_digest_of_records(&dense.all_records().unwrap())
+            .unwrap(),
         digest
     );
 }
 
 #[test]
-fn interactive_close_publishes_but_reopen_stays_dense() {
+fn non_v6_sessions_do_not_publish_or_install_warm_index() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("interactive")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal
+        .append(&[json!({
+            "id": "session:meta",
+            "value": {"schemaVersion": 5, "sessionId": "s1"}
+        })])
+        .unwrap();
     journal.close();
+    assert!(
+        !super::super::journal_index::index_directory_for(&path)
+            .join("manifest.json")
+            .exists()
+    );
     let reopened = Journal::open(&path).unwrap();
     assert!(!reopened.fast_installed());
     assert_eq!(reopened.seq(), 1);
-    assert_eq!(reopened.index_observations(), 1);
+    assert_eq!(reopened.index_observations(), 0);
 }
 
 #[test]
 fn forced_publication_covers_the_tail_below_the_threshold() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal.append(&v6_init_changes()).unwrap();
     journal.request_forced_publication();
     journal
-        .append(&[json!({"id":"rewind","value":{"ok":true}})])
+        .append(&[json!({"id":"rewind:r1","value":{"ok":true}})])
         .unwrap();
     let manifest: Value = serde_json::from_slice(
         &std::fs::read(
@@ -1138,9 +1094,10 @@ fn forced_publication_covers_the_tail_below_the_threshold() {
     )
     .unwrap();
     assert_eq!(manifest["frontier"]["seq"], 2);
-    let cold = Journal::open(&path).unwrap();
+    assert_eq!(manifest["session"]["schemaVersion"], SESSION_SCHEMA_VERSION);
+    let mut cold = Journal::open(&path).unwrap();
     assert!(cold.fast_installed());
-    assert_eq!(cold.records()["rewind"]["ok"], true);
+    assert_eq!(cold.all_records().unwrap()["rewind:r1"]["ok"], true);
 }
 
 fn artifact_files(path: &Path) -> Vec<std::path::PathBuf> {
@@ -1157,140 +1114,130 @@ fn artifact_files(path: &Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-fn cached_round(round: u64, chars: usize) -> Vec<Value> {
-    let text = "字".repeat(chars);
-    let request_id = format!("in{round}");
+fn v6_response_round(round: u64, chars: usize, prior_msgs: &[Value]) -> (Vec<Value>, Value) {
+    let text = format!("round-{round}-{}", "字".repeat(chars));
     let reference = format!("r{round}");
-    vec![
-        json!({"id": format!("input:{request_id}"), "value": {
-            "requestId": request_id, "content": "c", "status": "completed",
-            "admittedSeq": round, "round": round
-        }}),
-        json!({"id": format!("request:{reference}"), "value": {
-            "requestRef": reference, "purpose": "answer", "origin": "loop-round",
-            "owner": {"submissionId": request_id},
-            "result": {"text": text, "blocks": [{"type": "text", "text": text}], "stop": "stop"}
-        }}),
-        json!({"id": "workflow", "value": {
-            "inputRef": request_id, "round": round,
-            "requests": {"stable": {
-                "status": "completed", "responseRef": reference, "text": text
-            }},
-            "investigations": {}, "state": {}, "saved": {}
-        }}),
-    ]
+    let turn_id = format!("t{round}");
+    let idx = round - 1;
+    let blocks = json!([{"type": "text", "text": text}]);
+    let msg_val = json!({
+        "index": idx,
+        "role": "assistant",
+        "turnId": turn_id,
+        "responseRef": reference,
+        "content": text,
+        "blocks": blocks,
+        "createdAt": format!("2026-12-01T00:{:02}:00.000Z", round % 60),
+    });
+    let req_val = json!({
+        "requestRef": reference,
+        "purpose": "turn",
+        "owner": {"conversationId": "main", "turnId": turn_id},
+        "model": "prov/fast",
+        "messages": prior_msgs,
+        "result": {"text": text, "blocks": blocks, "stop": "stop"},
+    });
+    let changes = vec![
+        json!({"id": format!("request:{reference}"), "value": req_val}),
+        json!({"id": format!("conv:main:msg:{idx}"), "value": msg_val}),
+    ];
+    (changes, msg_val)
 }
 
 #[test]
-fn hydrate_open_leaves_closed_bodies_unread() {
+fn warm_open_leaves_all_closed_bodies_unread_and_single_message_pread_is_o1_without_cascade() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal.append(&v6_init_changes()).unwrap();
+    let mut history: Vec<Value> = Vec::new();
     for (round, chars) in [(1_u64, 4000_usize), (2, 6000), (3, 8000)] {
-        journal.append(&cached_round(round, chars)).unwrap();
+        let (changes, msg_val) = v6_response_round(round, chars, &history);
+        journal.append(&changes).unwrap();
+        history.push(msg_val);
     }
     journal.close();
     let files = artifact_files(&path);
     assert_eq!(files.len(), 3);
-    let sizes: Vec<u64> = files
-        .iter()
-        .map(|file| std::fs::metadata(file).unwrap().len())
-        .collect();
-    assert_eq!(
-        sizes.iter().collect::<std::collections::HashSet<_>>().len(),
-        3
-    );
 
     super::super::response::reset_body_read_bytes();
     let mut opened = Journal::open(&path).unwrap();
-    let read = super::super::response::body_read_bytes();
     assert!(opened.fast_installed());
-    assert!(opened.prefix_lazy());
-    assert_eq!(sizes.iter().filter(|size| **size == read).count(), 1);
-    let keys = opened.record_keys().to_vec();
-    for id in &keys {
-        let needed = id == "session"
-            || id == "workflow"
-            || id == "loop"
-            || id == "stop"
-            || id == "binding"
-            || id.starts_with("input:")
-            || id.starts_with("inbox:");
-        if needed {
-            opened.materialize(id).unwrap();
-        }
-    }
-    assert_eq!(super::super::response::body_read_bytes(), read);
-    assert!(opened.prefix_lazy());
-    drop(opened);
+    assert_eq!(
+        opened.pread_count(),
+        0,
+        "warm open must do ZERO journal prefix preads"
+    );
+    assert_eq!(
+        super::super::response::body_read_bytes(),
+        0,
+        "warm open must read ZERO external responseBody artifacts"
+    );
 
-    let essential = files
+    // Reading ONLY the latest message (index 2, whose request:r3.messages embeds index 0 & 1!)
+    // MUST read ONLY line 4 + r3's artifact (<= 2 preads, 1 artifact), NEVER cascading into r1/r2!
+    let latest_seq = opened
+        .active_conversation_messages_meta("main")
+        .unwrap()
+        .get(&2)
+        .unwrap()
+        .seq;
+    let msg2 = opened
+        .read_message_at_seq("main", 2, latest_seq)
+        .unwrap()
+        .unwrap();
+    assert!(msg2["content"].as_str().unwrap().starts_with("round-3-"));
+    assert!(
+        opened.pread_count() <= 2,
+        "expected <= 2 preads for single responseRef message, got {}",
+        opened.pread_count()
+    );
+    let r3_body_bytes = super::super::response::body_read_bytes();
+    let sizes: Vec<u64> = files
         .iter()
-        .find(|file| std::fs::metadata(file).unwrap().len() == read)
+        .map(|f| std::fs::metadata(f).unwrap().len())
+        .collect();
+    assert_eq!(
+        sizes.iter().filter(|s| **s == r3_body_bytes).count(),
+        1,
+        "must read ONLY the single target responseBody artifact, not earlier request.messages bodies"
+    );
+
+    // Deleting r1 & r2's artifacts proves shallow read of index 2 NEVER touches them,
+    // while reading index 0 explicitly reports 503 corrupt-session (never panics!).
+    let r3_file = files
+        .iter()
+        .find(|f| std::fs::metadata(f).unwrap().len() == r3_body_bytes)
         .unwrap()
         .clone();
     for file in &files {
-        if file != &essential {
+        if file != &r3_file {
             std::fs::remove_file(file).unwrap();
         }
     }
-    super::super::response::reset_body_read_bytes();
-    let reopened = Journal::open(&path).unwrap();
-    assert!(reopened.prefix_lazy());
-    assert_eq!(super::super::response::body_read_bytes(), read);
-    let full = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = reopened.records();
-    }));
-    assert!(full.is_err(), "整份解码必须碰到已删除的闭合正文");
+    let msg2_again = opened
+        .read_message_at_seq("main", 2, latest_seq)
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg2_again["content"], msg2["content"]);
 
-    std::fs::remove_file(&essential).unwrap();
-    match Journal::open(&path) {
-        Ok(_) => panic!("缺正文必须拒绝打开"),
-        Err(error) => assert_eq!(error.code, "corrupt-session"),
-    }
-}
-
-#[test]
-fn hydrate_cold_open_skips_the_dense_body_scan() {
-    let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
-    journal.append(&cached_round(1, 4000)).unwrap();
-    for n in 0..1000 {
-        if n % 50 == 0 {
-            journal
-                .append(&cached_round((n as u64) + 2, 20_000))
-                .unwrap();
-        } else {
-            journal
-                .append(&[json!({"id": format!("note:{n}"), "value": {"n": n}})])
-                .unwrap();
-        }
-    }
-    journal.close();
-    let started = std::time::Instant::now();
-    let hydrated = Journal::open(&path).unwrap();
-    let hydrate_ms = started.elapsed().as_millis();
-    assert!(hydrated.fast_installed());
-    assert!(hydrated.prefix_lazy());
-    drop(hydrated);
-    super::super::journal_index::remove_index_directory(&path).unwrap();
-    let started = std::time::Instant::now();
-    let dense = Journal::open(&path).unwrap();
-    let dense_ms = started.elapsed().as_millis();
-    assert!(!dense.fast_installed());
-    eprintln!("hydrate_open_ms={hydrate_ms} dense_open_ms={dense_ms}");
-    assert!(
-        hydrate_ms < dense_ms,
-        "hydrate {hydrate_ms}ms should be cheaper than dense {dense_ms}ms"
-    );
+    let slot0_seq = opened
+        .active_conversation_messages_meta("main")
+        .unwrap()
+        .get(&0)
+        .unwrap()
+        .seq;
+    let err = opened
+        .read_message_at_seq("main", 0, slot0_seq)
+        .unwrap_err();
+    assert_eq!(err.code, "corrupt-session");
+    assert_eq!(err.status, 503);
 }
 
 #[test]
 fn a_broken_manifest_reopens_dense_and_matches() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal.append(&v6_init_changes()).unwrap();
     journal
         .append(&[json!({"id":"note","value":{"n":1}})])
         .unwrap();
@@ -1298,18 +1245,21 @@ fn a_broken_manifest_reopens_dense_and_matches() {
     let manifest =
         super::super::journal_index::index_directory_for(&path).join("manifest.json");
     std::fs::write(&manifest, b"{not json").unwrap();
-    let hydrated = Journal::open(&path).unwrap();
+    let mut hydrated = Journal::open(&path).unwrap();
     assert!(!hydrated.fast_installed());
     super::super::journal_index::remove_index_directory(&path).unwrap();
-    let dense = Journal::open(&path).unwrap();
-    assert_eq!(hydrated.snapshot(None, None), dense.snapshot(None, None));
+    let mut dense = Journal::open(&path).unwrap();
+    assert_eq!(
+        hydrated.snapshot_checked(None, None).unwrap(),
+        dense.snapshot_checked(None, None).unwrap()
+    );
 }
 
 #[test]
 fn faulted_journal_does_not_publish() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal.append(&v6_init_changes()).unwrap();
     journal.fail_append(false);
     assert_eq!(
         journal
@@ -1329,8 +1279,8 @@ fn faulted_journal_does_not_publish() {
 #[test]
 fn publication_failure_keeps_the_committed_batch() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal.append(&v6_init_changes()).unwrap();
     let index = super::super::journal_index::index_directory_for(&path);
     std::fs::write(&index, b"not-a-directory").unwrap();
     journal.request_forced_publication();
@@ -1338,7 +1288,7 @@ fn publication_failure_keeps_the_committed_batch() {
         .append(&[json!({"id":"note","value":{"kept":true}})])
         .unwrap();
     assert_eq!(journal.seq(), 2);
-    assert_eq!(journal.records()["note"]["kept"], true);
+    assert_eq!(journal.all_records().unwrap()["note"]["kept"], true);
     journal.close();
     let cold = Journal::open(&path).unwrap();
     assert_eq!(cold.seq(), 2);
@@ -1348,14 +1298,17 @@ fn publication_failure_keeps_the_committed_batch() {
 #[test]
 fn mtime_change_at_the_frontier_falls_back_to_dense() {
     let dir = tempfile::tempdir().unwrap();
-    let (path, mut journal) = loop_journal(dir.path());
-    journal.append(&[session_change("loop")]).unwrap();
+    let (path, mut journal) = v6_journal(dir.path());
+    journal.append(&v6_init_changes()).unwrap();
     journal.close();
     let touched = Command::new("touch").arg(&path).status().unwrap();
     assert!(touched.success());
-    let hydrated = Journal::open(&path).unwrap();
+    let mut hydrated = Journal::open(&path).unwrap();
     assert!(!hydrated.fast_installed());
-    assert_eq!(hydrated.snapshot(None, None)["session"]["kind"], "loop");
+    assert_eq!(
+        hydrated.snapshot_checked(None, None).unwrap()["session:meta"]["schemaVersion"],
+        SESSION_SCHEMA_VERSION
+    );
 }
 
 fn run_publish_child(dir: &Path, seam: &str) -> std::process::ExitStatus {
@@ -1376,7 +1329,7 @@ fn run_publish_child(dir: &Path, seam: &str) -> std::process::ExitStatus {
 fn publish_crash_windows_replay_the_batch_once() {
     if let Ok(seam) = std::env::var("SOLARIS_PUBLISH_CHILD") {
         let dir = std::env::var("SOLARIS_PUBLISH_DIR").unwrap();
-        let path = Path::new(&dir).join("tick").join("s1.jsonl");
+        let path = Path::new(&dir).join("sessions").join("s1.jsonl");
         let mut journal = Journal::open(&path).unwrap();
         journal.request_forced_publication();
         journal
@@ -1386,8 +1339,8 @@ fn publish_crash_windows_replay_the_batch_once() {
     }
     for seam in ["journal-fsynced", "generation-written", "manifest-renamed"] {
         let dir = tempfile::tempdir().unwrap();
-        let (path, mut journal) = loop_journal(dir.path());
-        journal.append(&[session_change("loop")]).unwrap();
+        let (path, mut journal) = v6_journal(dir.path());
+        journal.append(&v6_init_changes()).unwrap();
         journal.close();
         let before = std::fs::read(
             super::super::journal_index::index_directory_for(&path).join("manifest.json"),
@@ -1395,9 +1348,9 @@ fn publish_crash_windows_replay_the_batch_once() {
         .unwrap();
         let status = run_publish_child(dir.path(), seam);
         assert!(!status.success(), "{seam} child should die at the seam");
-        let cold = Journal::open(&path).unwrap();
+        let mut cold = Journal::open(&path).unwrap();
         assert_eq!(cold.seq(), 2, "{seam}");
-        assert_eq!(cold.versions("note", None).len(), 1, "{seam}");
+        assert_eq!(cold.versions("note", None).unwrap().len(), 1, "{seam}");
         let after = std::fs::read(
             super::super::journal_index::index_directory_for(&path).join("manifest.json"),
         )

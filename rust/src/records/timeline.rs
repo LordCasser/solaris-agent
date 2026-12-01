@@ -8,7 +8,7 @@
 //! 本层是纯函数:无 I/O、不持 session 状态,rewind 命令与读路径调用它,它不
 //! 反向依赖。分支归属的权威判据是祖先链上各 node 的 `seq` 集合,`baseSeq`/
 //! `untilSeq` 只是粗界——单独用窗口判定会错,反例见 [`index::visible`]。可安全
-//! 分叉点由 [`super::closure::point_ready`] 统一判定。
+//! 分叉点由 [`super::summary`] 的工作集/二级元数据分类配合 `Journal::is_point_ready` 统一判定。
 //!
 //! 分工:[`node`](node.rs) 是节点与它出生时固定的深度,[`branch`](branch.rs) 是
 //! 分支、安全分叉点与 current 标记的形状,[`checked`](checked.rs) 是冷重放校验,

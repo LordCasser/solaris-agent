@@ -4,8 +4,10 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { Change } from '../records/change.js';
 import {
   interactionChange,
+  interactionKey,
   isTerminalInteraction,
-  loadInteractions,
+  loadPendingInteractions,
+  parseInteraction,
   type InteractionKind,
   type InteractionRecord,
   type InteractionTimeoutBehavior,
@@ -391,6 +393,7 @@ function validateAndNormalizeResolution(
 
 export class InteractionChannelImpl implements InteractionChannel {
   private readonly records = new Map<string, InteractionRecord>();
+  private backingRecords: ReadonlyMap<string, unknown> | null = null;
   private readonly waiters = new Map<string, PendingWaiter>();
   private readonly timers = new Map<string, Timer>();
   private readonly subscribers = new Set<Subscriber>();
@@ -401,10 +404,20 @@ export class InteractionChannelImpl implements InteractionChannel {
   hydrate(journalRecords: ReadonlyMap<string, unknown>): void {
     this.clearAllTimers();
     this.records.clear();
-    const loaded = loadInteractions(journalRecords);
+    this.backingRecords = journalRecords;
+    const loaded = loadPendingInteractions(journalRecords);
     for (const [id, rec] of loaded) {
       this.records.set(id, clone(rec));
     }
+  }
+
+  private lookupRecord(interactionId: string): InteractionRecord | undefined {
+    const cached = this.records.get(interactionId);
+    if (cached !== undefined) return cached;
+    if (this.backingRecords === null) return undefined;
+    const raw = this.backingRecords.get(interactionKey(interactionId));
+    if (raw === undefined) return undefined;
+    return parseInteraction(interactionId, raw);
   }
 
   armPendingTimers(): void {
@@ -458,7 +471,7 @@ export class InteractionChannelImpl implements InteractionChannel {
   }
 
   get(interactionId: string): InteractionRecord | undefined {
-    const rec = this.records.get(interactionId);
+    const rec = this.lookupRecord(interactionId);
     return rec === undefined ? undefined : clone(rec);
   }
 
@@ -581,7 +594,7 @@ export class InteractionChannelImpl implements InteractionChannel {
   }
 
   waitForSettlement(interactionId: string): Promise<InteractionRecord> {
-    const existing = this.records.get(interactionId);
+    const existing = this.lookupRecord(interactionId);
     if (existing !== undefined && isTerminalInteraction(existing.status)) {
       return Promise.resolve(clone(existing));
     }
@@ -591,7 +604,7 @@ export class InteractionChannelImpl implements InteractionChannel {
   async resolve(interactionId: string, resolution: InteractionResolution): Promise<InteractionRecord> {
     return await this.port.runWithLock(async () => {
       if (this.closed) throw new ServiceError('session-closed', 503);
-      const current = this.records.get(interactionId);
+      const current = this.lookupRecord(interactionId);
       if (current === undefined) {
         throw new ServiceError('interaction-not-found', 404, { interactionId });
       }

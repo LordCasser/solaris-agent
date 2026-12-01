@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 use crate::records::binding::BINDING_KEY;
-use crate::records::closure::point_ready;
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, parse_compaction_key, parse_turn_key,
     session_meta_change,
@@ -21,6 +20,7 @@ use crate::records::timeline::{
 };
 use crate::util::ids::new_ref;
 
+use super::journal_index::read_exact_at_full;
 use super::layout::SessionPaths;
 
 const MAX_JOURNAL_RECORD_BYTES: usize = 1024 * 1024;
@@ -42,11 +42,14 @@ pub(crate) struct ForkPayload {
     pub referenced_digests: HashSet<String>,
 }
 
-pub(crate) fn is_quiescent_records(records: &BTreeMap<String, Value>) -> bool {
-    if !point_ready(records) {
+pub(crate) fn is_quiescent_working_set(
+    working_set: &BTreeMap<String, Value>,
+    is_point_ready: bool,
+) -> bool {
+    if !is_point_ready {
         return false;
     }
-    for (k, v) in records {
+    for (k, v) in working_set {
         if k.starts_with(CONVERSATION_PREFIX)
             && v.is_object()
             && matches!(v["lifecycle"].as_str(), Some("active" | "paused"))
@@ -57,26 +60,43 @@ pub(crate) fn is_quiescent_records(records: &BTreeMap<String, Value>) -> bool {
     true
 }
 
+/// Read exact `[0..end_offset]` prefix bytes from a pinned `File` handle (used by `fork_session`
+/// inside `spawn_blocking` so concurrent appends past `end_offset` are ignored).
+pub(crate) fn read_file_prefix(file: &File, end_offset: u64) -> io::Result<Vec<u8>> {
+    let len = usize::try_from(end_offset)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "prefix too large"))?;
+    let mut buf = vec![0u8; len];
+    let read = read_exact_at_full(file, &mut buf, 0)?;
+    buf.truncate(read);
+    Ok(buf)
+}
+
 /// Resolve the visible node ancestry and upper commit sequence for either a historical `point_id`
-/// fork or a quiescent head fork.
+/// fork or a quiescent head fork purely from the bounded `working_set` and precomputed
+/// `is_point_ready` (NEVER calling `journal.records()`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_fork_cut(
     source_session_id: &str,
     point_id: Option<&str>,
-    records: &BTreeMap<String, Value>,
+    working_set: &BTreeMap<String, Value>,
+    is_point_ready: bool,
     latest_seq: u64,
     live_busy: bool,
     src_is_compatible: bool,
     src_active_seeds: HashSet<String>,
     src_active_models: HashSet<String>,
 ) -> Result<ForkCutInfo> {
-    let live_limit_overrides = records
+    let live_limit_overrides = working_set
         .get(SESSION_META_KEY)
         .and_then(|m| m.get("limitOverrides"))
         .filter(|v| v.is_object())
         .cloned();
-    let live_binding = records.get(BINDING_KEY).filter(|v| v.is_object()).cloned();
+    let live_binding = working_set
+        .get(BINDING_KEY)
+        .filter(|v| v.is_object())
+        .cloned();
 
-    let idx = checked_timeline(records)?;
+    let idx = checked_timeline(working_set)?;
     if let Some(raw_pid) = point_id {
         let pid = raw_pid.trim();
         let pt = idx.points.get(pid).ok_or_else(|| {
@@ -103,7 +123,7 @@ pub(crate) fn resolve_fork_cut(
         })
     } else {
         // Unified quiescence check for both open & closed sessions when point_id is omitted.
-        if live_busy || !is_quiescent_records(records) {
+        if live_busy || !is_quiescent_working_set(working_set, is_point_ready) {
             return Err(Error::new("session-busy", 409)
                 .with_details(json!({"sessionId": source_session_id})));
         }

@@ -6,17 +6,18 @@
 
 pub(crate) mod fork;
 mod journal;
-mod journal_index;
+pub(crate) mod journal_index;
 mod layout;
 mod lock;
 mod response;
 
+pub(crate) use journal::MsgSlot;
 pub use journal::{Journal, JournalOpenOptions};
 pub(crate) use layout::{
-    FileIdentity, SessionPaths, detect_storage_layout_mismatch, file_identity, is_valid_session_id,
-    list_stored_session_ids, locked_cleanup_session_paths, session_paths_of, sessions_root_of,
-    skill_blobs_dir_of, validate_storage_options, verify_readonly_meta_from_bytes,
-    verify_readonly_meta_from_path,
+    FileIdentity, FirstLineSummaryCheck, SessionPaths, detect_storage_layout_mismatch,
+    file_identity, inspect_first_line_for_summary, is_valid_session_id, list_stored_session_ids,
+    locked_cleanup_session_paths, session_paths_of, sessions_root_of, skill_blobs_dir_of,
+    validate_storage_options, verify_readonly_meta_from_file, verify_readonly_meta_from_path,
 };
 pub use layout::{
     DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, StorageLayout,

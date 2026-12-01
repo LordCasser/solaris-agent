@@ -15,6 +15,7 @@ ERROR_STATUS: dict[str, int] = {
     "ask-user-timed-out": 408,
     "background-capacity": 429,
     "board-access-denied": 403,
+    "branch-not-found": 404,
     "cancelled": 499,
     "conflicting-behaviors": 400,
     "conversation-already-exists": 409,

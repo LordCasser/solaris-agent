@@ -3,10 +3,15 @@
 import asyncio
 import inspect
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from ..definitions.tool import ToolDefinition
 from ..errors import ServiceError
+from ..observation.indexed_reads import (
+    query_message_summaries,
+    query_messages_page,
+    query_tool_facts_by_refs,
+)
 from ..observation.usage import project_usage
 from ..observation.views import (
     project_conversation_activity,
@@ -30,8 +35,10 @@ from ..records.conversation import (
     load_pending_directives,
     session_meta_change,
     turn_change,
+    turn_key,
 )
 from ..records.interaction import load_interactions
+from ..records.summary import OverlayRecords
 from ..records.task_board import load_task_board
 from ..runtime.collaboration.inbox import load_queued_inbox
 from ..runtime.collaboration.wait_graph import DependencyWaitGraph
@@ -106,8 +113,9 @@ class Session:
         self._resources_closed = False
         self._close_task: asyncio.Task[None] | None = None
 
-        for key, val in self.journal.records.items():
-            if key.startswith(CONVERSATION_PREFIX) and val is not None:
+        for key in self.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = self.journal.records.get(key)
+            if val is not None:
                 check_conversation_record(val)
 
         self.artifacts_dir = (
@@ -243,14 +251,11 @@ class Session:
         if isinstance(cur_bind, dict) and cur_bind.get("boundHash") != pre_hash:
             return None
 
-        post_records = dict(self.journal.records)
+        overlay: dict[str, Any] = {}
         for ch in pending_changes:
             if isinstance(ch, dict) and isinstance(ch.get("id"), str):
-                val = ch.get("value")
-                if val is None:
-                    post_records.pop(ch["id"], None)
-                else:
-                    post_records[ch["id"]] = val
+                overlay[ch["id"]] = ch.get("value")
+        post_records = OverlayRecords(self.journal.records, overlay)
         post_root, post_profiles, post_models = extract_active_branch_seeds(post_records)
         post_hash = self._compute_impl_hash(post_root, post_profiles, post_models)
         if post_hash == pre_hash:
@@ -382,6 +387,62 @@ class Session:
         cid = conversation_id or self.conversations.foreground().id
         return clone(load_conversation_messages(self.journal.records, cid))
 
+    def messages_page(
+        self,
+        query: dict[str, Any] | None = None,
+        *,
+        mode: str | None = None,
+        limit: int | None = None,
+        index: int | None = None,
+        before: int | None = None,
+        after: int | None = None,
+        max_bytes: int | None = None,
+        conversation_id: str | None = None,
+        branch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Indexed O(log N + k) message pagination (``latest`` / ``before`` / ``after`` / ``around``)."""
+        self._ensure_open()
+        return query_messages_page(
+            self.journal,
+            query,
+            mode=mode,
+            limit=limit,
+            index=index,
+            before=before,
+            after=after,
+            max_bytes=max_bytes,
+            conversation_id=conversation_id,
+            branch_id=branch_id,
+        )
+
+    messagesPage = messages_page
+
+    def message_summaries(
+        self,
+        options: dict[str, Any] | None = None,
+        *,
+        conversation_id: str | None = None,
+        branch_id: str | None = None,
+        roles: Sequence[str] | None = None,
+        cursor: int | None = None,
+        limit: int | None = None,
+        max_preview_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Zero-body-pread lightweight message outline page."""
+        self._ensure_open()
+        return query_message_summaries(
+            self.journal,
+            options,
+            conversation_id=conversation_id,
+            branch_id=branch_id,
+            roles=roles,
+            cursor=cursor,
+            limit=limit,
+            max_preview_chars=max_preview_chars,
+        )
+
+    messageSummaries = message_summaries
+
     def activity(self, conversation_id: str | None = None) -> dict[str, Any]:
         self._ensure_open()
         cid = conversation_id or self.conversations.foreground().id
@@ -410,6 +471,7 @@ class Session:
         turn_id: str | None = None,
         limit: int | None = None,
         cursor: int = 0,
+        branch_id: str | None = None,
     ) -> list[dict[str, Any]]:
         self._ensure_open()
         return project_tool_facts(
@@ -418,11 +480,38 @@ class Session:
             turn_id=turn_id,
             limit=limit,
             cursor=cursor,
+            branch_id=branch_id,
         )
 
-    def tool_value(self, call_ref: str) -> Any:
+    def tool_facts_by_refs(
+        self,
+        call_refs: Sequence[str],
+        options: dict[str, Any] | None = None,
+        *,
+        include_values: bool | None = None,
+        branch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Orthogonal O(k) batch lookup of tool facts by ``callRefs`` (max 256)."""
         self._ensure_open()
-        return project_tool_value(self.journal.records, self.artifacts_dir, call_ref)
+        return query_tool_facts_by_refs(
+            self.journal,
+            self.artifacts_dir,
+            call_refs,
+            options,
+            include_values=include_values,
+            branch_id=branch_id,
+        )
+
+    toolFactsByRefs = tool_facts_by_refs
+
+    def tool_value(self, call_ref: str, *, branch_id: str | None = None) -> Any:
+        self._ensure_open()
+        return project_tool_value(
+            self.journal.records,
+            self.artifacts_dir,
+            call_ref,
+            branch_id=branch_id,
+        )
 
     def usage(
         self,
@@ -788,8 +877,9 @@ class Session:
         conv = self.get_conversation(cid)
         if conv is None:
             return None
-        turns = load_conversation_turns(self.journal.records, cid)
-        last_turn = turns[-1] if turns else None
+        latest_tid = self.journal.latest_turn_id(cid)
+        raw_last = self.journal.records.get(turn_key(cid, latest_tid)) if latest_tid else None
+        last_turn = raw_last if isinstance(raw_last, dict) else None
         out: dict[str, Any] = {
             "conversationId": cid,
             "parentId": conv.get("parentId"),
@@ -906,30 +996,27 @@ class Session:
                     if d._turn_task is not None and not d._turn_task.done()
                 ]
                 if not running_tasks:
-                    pending_idle = [
-                        val["conversationId"]
-                        for key, val in self.journal.records.items()
-                        if key.startswith(CONVERSATION_PREFIX)
-                        and isinstance(val, dict)
-                        and val.get("lifecycle") == "idle"
-                        and (
-                            load_pending_directives(self.journal.records, val["conversationId"], only_queued=True)
-                            or (
-                                any(
-                                    m.get("wake") == "always"
-                                    for m in load_queued_inbox(self.journal.records, val["conversationId"])
-                                )
-                                and not any(
-                                    r.get("kind") == "ask_user"
-                                    for r in load_interactions(
-                                        self.journal.records,
-                                        conversation_id=val["conversationId"],
-                                        status="pending",
-                                    )
+                    pending_idle: list[str] = []
+                    for key in self.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                        val = self.journal.records.get(key)
+                        if not isinstance(val, dict) or val.get("lifecycle") != "idle":
+                            continue
+                        cid_i = val["conversationId"]
+                        if load_pending_directives(self.journal.records, cid_i, only_queued=True) or (
+                            any(
+                                m.get("wake") == "always"
+                                for m in load_queued_inbox(self.journal.records, cid_i)
+                            )
+                            and not any(
+                                r.get("kind") == "ask_user"
+                                for r in load_interactions(
+                                    self.journal.records,
+                                    conversation_id=cid_i,
+                                    status="pending",
                                 )
                             )
-                        )
-                    ]
+                        ):
+                            pending_idle.append(cid_i)
                     if not pending_idle:
                         return
                     for cid in pending_idle:

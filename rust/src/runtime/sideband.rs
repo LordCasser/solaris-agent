@@ -22,9 +22,8 @@ use crate::definitions::{BoxFuture, ProfileDefinition, SidebandToolsMode};
 use crate::errors::{Error, Result};
 use crate::llm::attempt::run_model_attempt;
 use crate::records::attempt::{attempt_change, request_change};
-use crate::records::closure::closed_boundary_index;
 use crate::records::conversation::{
-    compaction_change, conversation_change, load_compaction_view, load_conversation_messages,
+    compaction_change, conversation_change, load_compaction_view,
 };
 use crate::runtime::context::messages::{
     assemble_system_prompt, build_model_messages_for_model, fold_tool_history_to_text,
@@ -307,10 +306,12 @@ pub(crate) async fn run_sideband(
         };
 
         let budget = resolve_context_budget(profile, &entry, resolved_max_out);
-        let records = st.journal.records();
-        let comp_view = load_compaction_view(records, conversation_id);
-        let raw_msgs = load_conversation_messages(records, conversation_id);
-        let closed_end = closed_boundary_index(&raw_msgs);
+        let ws = st.journal.working_set();
+        let comp_view = load_compaction_view(ws, conversation_id);
+        let closed_end = st.journal.closed_boundary_index(conversation_id);
+        let raw_msgs = st
+            .journal
+            .load_conversation_active_window_messages(conversation_id, comp_view.as_ref())?;
         let closed_msgs: Vec<Value> = raw_msgs
             .into_iter()
             .filter(|m| m["index"].as_u64().unwrap_or(u64::MAX) < closed_end)
@@ -436,7 +437,9 @@ pub(crate) async fn run_sideband(
             response_format,
         );
 
-        let branch_id = records
+        let branch_id = st
+            .journal
+            .working_set()
             .get("current")
             .and_then(|c| c["branchId"].as_str())
             .unwrap_or_default()
@@ -611,9 +614,7 @@ pub(crate) async fn run_sideband(
     core.with_state(|st| -> Result<()> {
         let mut req_val = st
             .journal
-            .records()
-            .get(&format!("request:{req_ref}"))
-            .cloned()
+            .get_record(&format!("request:{req_ref}"))?
             .unwrap_or_else(|| json!({"requestRef": req_ref}));
         req_val["result"] = json!({
             "text": outcome.text,
@@ -685,7 +686,7 @@ pub(crate) async fn run_sideband(
         core.with_state(|st| -> Result<()> {
             let live_branch = st
                 .journal
-                .records()
+                .working_set()
                 .get("current")
                 .and_then(|c| c["branchId"].as_str())
                 .unwrap_or_default();
@@ -728,7 +729,7 @@ pub(crate) async fn run_sideband(
             }
             let mut did_compact = false;
             if let Some(cv) = comp_view_opt {
-                let cur_view = load_compaction_view(st.journal.records(), conversation_id);
+                let cur_view = load_compaction_view(st.journal.working_set(), conversation_id);
                 let cur_gen = cur_view
                     .as_ref()
                     .and_then(|v| v["generation"].as_u64())

@@ -27,6 +27,7 @@ from ..records.closure import closed_boundary_index
 from ..records.conversation import (
     compaction_change,
     conversation_change,
+    load_active_window_messages,
     load_compaction_view,
     load_conversation_messages,
     load_session_overrides,
@@ -181,8 +182,10 @@ async def run_sideband(
 
         budget = resolve_context_budget(profile, entry, resolved_max_out)
         comp_view = load_compaction_view(host.records, conversation_id)
-        raw_msgs = load_conversation_messages(host.records, conversation_id)
-        closed_end = closed_boundary_index(host.records, conversation_id, raw_msgs)
+        raw_msgs = load_active_window_messages(host.records, conversation_id, comp_view)
+        closed_end = closed_boundary_index(
+            host.records, conversation_id, raw_msgs, compaction_view=comp_view
+        )
         closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
         staged = list(conv.get("stagedBackfills") or [])
         cur_branch = (host.records.get("current") or {}).get("branchId")

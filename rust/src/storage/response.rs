@@ -40,6 +40,139 @@ fn is_turn_id(id: &str) -> bool {
     parse_ortho_turn_key(id).is_some()
 }
 
+/// Shallowly decode ONLY `result.{text, blocks, stop}` of a physical `request:<ref>` record
+/// (reading at most 1 external `resultBody` artifact file), NEVER touching or recursing into
+/// `request.messages`.
+pub(super) fn decode_request_result_shallow(
+    id: &str,
+    value: &Value,
+    path: &Path,
+    artifacts_dir: Option<&Path>,
+) -> Result<Value> {
+    if !value.is_object() {
+        return Err(corrupt());
+    }
+    request_ref(id, value)?;
+    let result = value.get("result").filter(|r| !r.is_null()).ok_or_else(corrupt)?;
+    let blocks = if let Some(descriptor) = value.get("resultBody") {
+        exact_fields(result, &["stop"])?;
+        read_body(path, artifacts_dir, descriptor)?
+    } else {
+        exact_fields(result, &["blocks", "stop"])?;
+        result["blocks"].clone()
+    };
+    let hydrated = json!({
+        "text": blocks_text(&blocks)?,
+        "blocks": blocks,
+        "stop": result["stop"],
+    });
+    validate_result(&hydrated)?;
+    Ok(hydrated)
+}
+
+/// Shallowly hydrate a single physical `conv:<cid>:msg:<index>` record carrying `responseRef`
+/// using the shallowly decoded `result` + `owner` metadata of `request:<responseRef>`.
+pub(super) fn hydrate_single_message_shallow(
+    id: &str,
+    raw_msg: &Value,
+    request_owner_cid: Option<&str>,
+    result: &Value,
+) -> Result<Value> {
+    let (cid, parsed_idx) = parse_ortho_message_key(id).ok_or_else(corrupt)?;
+    let index = raw_msg["index"]
+        .as_u64()
+        .filter(|index| *index <= MAX_SAFE_INTEGER && *index == parsed_idx)
+        .ok_or_else(corrupt)?;
+    let _reference = nonempty_string(&raw_msg["responseRef"])?;
+    if raw_msg["role"] != "assistant" || index != parsed_idx {
+        return Err(corrupt());
+    }
+    if request_owner_cid != Some(cid) {
+        return Err(corrupt());
+    }
+    if raw_msg.get("content").is_some() || raw_msg.get("blocks").is_some() {
+        return Err(corrupt());
+    }
+    validate_result(result)?;
+    let mut out = raw_msg.clone();
+    out["content"] = result["text"].clone();
+    out["blocks"] = result["blocks"].clone();
+    Ok(out)
+}
+
+/// Shallowly hydrate a single physical `conv:<cid>:turn:<tid>` record carrying `responseRef`.
+pub(super) fn hydrate_single_turn_shallow(
+    id: &str,
+    raw_turn: &Value,
+    request_owner_cid: Option<&str>,
+    request_owner_tid: Option<&str>,
+    result: &Value,
+) -> Result<Value> {
+    let (cid, tid) = parse_ortho_turn_key(id).ok_or_else(corrupt)?;
+    let _reference = nonempty_string(&raw_turn["responseRef"])?;
+    if raw_turn["turnId"].as_str() != Some(tid)
+        || raw_turn["conversationId"].as_str() != Some(cid)
+        || raw_turn["status"] != "completed"
+    {
+        return Err(corrupt());
+    }
+    if request_owner_cid != Some(cid) || request_owner_tid != Some(tid) {
+        return Err(corrupt());
+    }
+    if raw_turn.get("output").is_some() {
+        return Err(corrupt());
+    }
+    validate_result(result)?;
+    if !matches!(result["stop"].as_str(), Some("stop" | "length")) {
+        return Err(corrupt());
+    }
+    let mut out = raw_turn.clone();
+    out["output"] = result["text"].clone();
+    Ok(out)
+}
+
+/// Shallowly hydrate a single physical `attempt:<ref>` record carrying `responseRef`.
+pub(super) fn hydrate_single_attempt_shallow(
+    id: &str,
+    raw_att: &Value,
+    result: &Value,
+) -> Result<Value> {
+    let key = id.strip_prefix("attempt:").ok_or_else(corrupt)?;
+    let number = raw_att["number"]
+        .as_u64()
+        .filter(|number| (1..=MAX_SAFE_INTEGER).contains(number))
+        .ok_or_else(corrupt)?;
+    let reference = match key.rsplit_once(':') {
+        Some((reference, ordinal)) if ordinal.parse::<u64>().is_ok() => {
+            if ordinal != number.to_string() {
+                return Err(corrupt());
+            }
+            reference
+        }
+        _ => key,
+    };
+    if reference.is_empty()
+        || raw_att["responseRef"].as_str() != Some(reference)
+        || raw_att
+            .get("requestRef")
+            .is_some_and(|value| value.as_str() != Some(reference))
+        || raw_att["status"] != "succeeded"
+    {
+        return Err(corrupt());
+    }
+    if raw_att.get("text").is_some()
+        || raw_att.get("blocks").is_some()
+        || raw_att.get("stop") != result.get("stop")
+    {
+        return Err(corrupt());
+    }
+    validate_result(result)?;
+    let mut out = raw_att.clone();
+    out["text"] = result["text"].clone();
+    out["blocks"] = result["blocks"].clone();
+    Ok(out)
+}
+
 /// Validate the entire logical batch before persisting any body files into an explicit artifacts directory.
 pub(super) fn encode_with_dir(
     changes: &[Value],

@@ -8,6 +8,7 @@ import {
 } from '../../definitions/tool.js';
 import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ContentBlock, ModelMessage, ModelTool } from '../../llm/types.js';
+import { getBranchMetaView } from '../../records/branchMetaView.js';
 import { newRef } from '../../util/ids.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
@@ -160,12 +161,41 @@ export function findLastCommittedTurnAnnouncedPool(
   conversationId: string,
   firstCommitSeq: (recordId: string) => number | undefined,
 ): AnnouncedToolPool | null {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    let bestSeq = -1;
+    let bestCreatedAt = '';
+    let bestRef: string | null = null;
+    for (const slot of metaView.requests(conversationId)) {
+      if (slot.meta.purpose !== 'turn' || !slot.meta.hasResult || slot.meta.hasAnnouncedToolPool !== true) continue;
+      const key = `request:${slot.meta.requestRef}`;
+      const seq = firstCommitSeq(key) ?? slot.seq;
+      const createdAt = slot.meta.createdAt ?? '';
+      if (seq > bestSeq || (seq === bestSeq && createdAt > bestCreatedAt)) {
+        bestSeq = seq;
+        bestCreatedAt = createdAt;
+        bestRef = slot.meta.requestRef;
+      }
+    }
+    if (bestRef === null) return null;
+    if (metaView.readRequestAnnouncedToolPool !== undefined) {
+      const pool = metaView.readRequestAnnouncedToolPool(bestRef);
+      return isJsonObject(pool) ? (pool as unknown as AnnouncedToolPool) : null;
+    }
+    const raw = records.get(`request:${bestRef}`);
+    return isJsonObject(raw) && isJsonObject(raw.announcedToolPool)
+      ? (raw.announcedToolPool as unknown as AnnouncedToolPool)
+      : null;
+  }
+
   let bestSeq = -1;
   let bestCreatedAt = '';
   let bestPool: AnnouncedToolPool | null = null;
 
-  for (const [key, value] of records) {
-    if (!key.startsWith('request:') || !isJsonObject(value)) continue;
+  for (const key of records.keys()) {
+    if (!key.startsWith('request:')) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value)) continue;
     if (value.purpose !== 'turn') continue;
     if (value.result === undefined || value.result === null) continue;
     if (!isJsonObject(value.owner) || value.owner.conversationId !== conversationId) continue;

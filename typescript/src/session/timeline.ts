@@ -2,6 +2,7 @@
 import { ServiceError } from '../errors/serviceError.js';
 import type { ImplementationView } from '../observation/views.js';
 import { BINDING_KEY, bindingRecord, checkedBinding } from '../records/binding.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   compactionViewPrefixFor,
   CONVERSATION_PREFIX,
@@ -11,6 +12,7 @@ import {
   type CompactionViewRecord,
   type PendingDirectiveRecord,
 } from '../records/conversation.js';
+import { OverlayRecords } from '../records/metaIndex.js';
 import {
   BRANCH_PREFIX,
   checkedTimeline,
@@ -76,10 +78,8 @@ export type RebindOptions = {
   readonly expectedHash?: string;
 };
 
-function candidateOf(before: ReadonlyMap<string, unknown>, changes: readonly Change[]): Map<string, unknown> {
-  const candidate = new Map(before);
-  for (const change of changes) candidate.set(change.id, change.value);
-  return candidate;
+function candidateOf(before: ReadonlyMap<string, unknown>, changes: readonly Change[]): ReadonlyMap<string, unknown> {
+  return new OverlayRecords(before, changes);
 }
 
 /** Attach Timeline node + active branch head + optional quiescent safe point to a business commit. */
@@ -185,6 +185,13 @@ export function collectPersistedProfileIdsAllBranches(
   for (const conv of registry.all()) {
     profileIds.add(conv.profileKey);
   }
+  const convRefs = journal.allPhysicalConversationRefs();
+  if (convRefs.length > 0) {
+    for (const slot of convRefs) {
+      if (slot.meta.profileKey !== undefined) profileIds.add(slot.meta.profileKey);
+    }
+    return profileIds;
+  }
   for (const key of journal.records.keys()) {
     if (!key.startsWith(CONVERSATION_PREFIX)) continue;
     const cid = key.slice(CONVERSATION_PREFIX.length);
@@ -212,19 +219,47 @@ export function collectReferencedModelsAllBranches(
     }
   };
 
-  for (const key of journal.records.keys()) {
-    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
-    const cid = key.slice(CONVERSATION_PREFIX.length);
-    for (const ver of journal.versions(key)) {
-      if (!isJsonObject(ver.value)) continue;
-      const rec = parseConversationRecord(cid, ver.value);
-      add(cid, rec.profileKey, rec.activeBinding.model);
+  const convRefs = journal.allPhysicalConversationRefs();
+  if (convRefs.length > 0) {
+    for (const slot of convRefs) {
+      if (slot.meta.profileKey !== undefined && slot.meta.model !== undefined) {
+        add(slot.meta.cid, slot.meta.profileKey, slot.meta.model);
+      }
+    }
+  } else {
+    for (const key of journal.records.keys()) {
+      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+      const cid = key.slice(CONVERSATION_PREFIX.length);
+      for (const ver of journal.versions(key)) {
+        if (!isJsonObject(ver.value)) continue;
+        const rec = parseConversationRecord(cid, ver.value);
+        add(cid, rec.profileKey, rec.activeBinding.model);
+      }
     }
   }
 
   const scanQueuedDirectives = (snap: ReadonlyMap<string, unknown>): void => {
-    for (const [key, raw] of snap) {
-      if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
+    const metaView = getBranchMetaView(snap);
+    if (metaView !== undefined) {
+      for (const slot of metaView.lifecycleByKind('pending-directive')) {
+        if (slot.meta.status !== 'queued') continue;
+        const raw = snap.get(slot.meta.id);
+        if (!isJsonObject(raw) || raw.status !== 'queued') continue;
+        const rec = raw as unknown as PendingDirectiveRecord;
+        const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
+        const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
+          ? convRaw.profileKey
+          : registry.peek(rec.conversationId)?.profileKey;
+        if (profileKey !== undefined && typeof rec.nextBinding?.model === 'string') {
+          add(rec.conversationId, profileKey, rec.nextBinding.model);
+        }
+      }
+      return;
+    }
+    for (const key of snap.keys()) {
+      if (!key.includes(':pending-directive:')) continue;
+      const raw = snap.get(key);
+      if (!isJsonObject(raw) || raw.status !== 'queued') continue;
       const rec = raw as unknown as PendingDirectiveRecord;
       const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
       const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
@@ -241,9 +276,7 @@ export function collectReferencedModelsAllBranches(
   for (const branch of timeline.branches.values()) {
     const range = visible(timeline, branch.branchId);
     if (range === null) continue;
-    const snap = range.seqs === null
-      ? journal.records
-      : journal.snapshot({ seqs: range.seqs });
+    const snap = journal.branchView(range.seqs);
     scanQueuedDirectives(snap);
   }
 
@@ -279,24 +312,60 @@ export function collectReferencedPresetsAllBranches(
     }
   };
 
-  for (const key of journal.records.keys()) {
-    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
-    const cid = key.slice(CONVERSATION_PREFIX.length);
-    for (const ver of journal.versions(key)) {
-      if (!isJsonObject(ver.value)) continue;
-      const rec = parseConversationRecord(cid, ver.value);
-      if (rec.activeBinding.instructionPreset !== undefined) {
-        addInst(cid, rec.profileKey, rec.activeBinding.instructionPreset);
+  const convRefs = journal.allPhysicalConversationRefs();
+  if (convRefs.length > 0) {
+    for (const slot of convRefs) {
+      if (slot.meta.profileKey === undefined) continue;
+      if (slot.meta.instructionPreset !== undefined) {
+        addInst(slot.meta.cid, slot.meta.profileKey, slot.meta.instructionPreset);
       }
-      if (typeof rec.activeBinding.settlePreset === 'string') {
-        addSettle(cid, rec.profileKey, rec.activeBinding.settlePreset);
+      if (slot.meta.settlePreset !== undefined) {
+        addSettle(slot.meta.cid, slot.meta.profileKey, slot.meta.settlePreset);
+      }
+    }
+  } else {
+    for (const key of journal.records.keys()) {
+      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+      const cid = key.slice(CONVERSATION_PREFIX.length);
+      for (const ver of journal.versions(key)) {
+        if (!isJsonObject(ver.value)) continue;
+        const rec = parseConversationRecord(cid, ver.value);
+        if (rec.activeBinding.instructionPreset !== undefined) {
+          addInst(cid, rec.profileKey, rec.activeBinding.instructionPreset);
+        }
+        if (typeof rec.activeBinding.settlePreset === 'string') {
+          addSettle(cid, rec.profileKey, rec.activeBinding.settlePreset);
+        }
       }
     }
   }
 
   const scanQueued = (snap: ReadonlyMap<string, unknown>): void => {
-    for (const [key, raw] of snap) {
-      if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
+    const metaView = getBranchMetaView(snap);
+    if (metaView !== undefined) {
+      for (const slot of metaView.lifecycleByKind('pending-directive')) {
+        if (slot.meta.status !== 'queued') continue;
+        const raw = snap.get(slot.meta.id);
+        if (!isJsonObject(raw) || raw.status !== 'queued') continue;
+        const rec = raw as unknown as PendingDirectiveRecord;
+        const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
+        const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
+          ? convRaw.profileKey
+          : registry.peek(rec.conversationId)?.profileKey;
+        if (profileKey === undefined || rec.nextBinding === undefined) continue;
+        if (typeof rec.nextBinding.instructionPreset === 'string') {
+          addInst(rec.conversationId, profileKey, rec.nextBinding.instructionPreset);
+        }
+        if (typeof rec.nextBinding.settlePreset === 'string') {
+          addSettle(rec.conversationId, profileKey, rec.nextBinding.settlePreset);
+        }
+      }
+      return;
+    }
+    for (const key of snap.keys()) {
+      if (!key.includes(':pending-directive:')) continue;
+      const raw = snap.get(key);
+      if (!isJsonObject(raw) || raw.status !== 'queued') continue;
       const rec = raw as unknown as PendingDirectiveRecord;
       const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
       const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
@@ -317,7 +386,7 @@ export function collectReferencedPresetsAllBranches(
   for (const branch of timeline.branches.values()) {
     const range = visible(timeline, branch.branchId);
     if (range === null) continue;
-    const snap = range.seqs === null ? journal.records : journal.snapshot({ seqs: range.seqs });
+    const snap = journal.branchView(range.seqs);
     scanQueued(snap);
   }
 
@@ -340,21 +409,53 @@ export function collectReferencedSkillsAllBranches(
     }
   };
 
-  for (const key of journal.records.keys()) {
-    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
-    const cid = key.slice(CONVERSATION_PREFIX.length);
-    for (const ver of journal.versions(key)) {
-      if (!isJsonObject(ver.value)) continue;
-      const rec = parseConversationRecord(cid, ver.value);
-      for (const sid of rec.activeBinding.loadedSkills) {
-        add(cid, rec.profileKey, sid);
+  const convRefs = journal.allPhysicalConversationRefs();
+  if (convRefs.length > 0) {
+    for (const slot of convRefs) {
+      if (slot.meta.profileKey === undefined || slot.meta.loadedSkills === undefined) continue;
+      for (const sid of slot.meta.loadedSkills) {
+        add(slot.meta.cid, slot.meta.profileKey, sid);
+      }
+    }
+  } else {
+    for (const key of journal.records.keys()) {
+      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+      const cid = key.slice(CONVERSATION_PREFIX.length);
+      for (const ver of journal.versions(key)) {
+        if (!isJsonObject(ver.value)) continue;
+        const rec = parseConversationRecord(cid, ver.value);
+        for (const sid of rec.activeBinding.loadedSkills) {
+          add(cid, rec.profileKey, sid);
+        }
       }
     }
   }
 
   const scanQueued = (snap: ReadonlyMap<string, unknown>): void => {
-    for (const [key, raw] of snap) {
-      if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
+    const metaView = getBranchMetaView(snap);
+    if (metaView !== undefined) {
+      for (const slot of metaView.lifecycleByKind('pending-directive')) {
+        if (slot.meta.status !== 'queued') continue;
+        const raw = snap.get(slot.meta.id);
+        if (!isJsonObject(raw) || raw.status !== 'queued') continue;
+        const rec = raw as unknown as PendingDirectiveRecord;
+        const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
+        const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
+          ? convRaw.profileKey
+          : registry.peek(rec.conversationId)?.profileKey;
+        if (profileKey === undefined || rec.nextBinding === undefined) continue;
+        if (Array.isArray(rec.nextBinding.loadedSkills)) {
+          for (const sid of rec.nextBinding.loadedSkills) {
+            if (typeof sid === 'string') add(rec.conversationId, profileKey, sid);
+          }
+        }
+      }
+      return;
+    }
+    for (const key of snap.keys()) {
+      if (!key.includes(':pending-directive:')) continue;
+      const raw = snap.get(key);
+      if (!isJsonObject(raw) || raw.status !== 'queued') continue;
       const rec = raw as unknown as PendingDirectiveRecord;
       const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
       const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
@@ -374,7 +475,7 @@ export function collectReferencedSkillsAllBranches(
   for (const branch of timeline.branches.values()) {
     const range = visible(timeline, branch.branchId);
     if (range === null) continue;
-    const snap = range.seqs === null ? journal.records : journal.snapshot({ seqs: range.seqs });
+    const snap = journal.branchView(range.seqs);
     scanQueued(snap);
   }
 
@@ -448,7 +549,7 @@ export async function executeSessionRewind(
     if (cutRange === null || cutRange.seqs === null) {
       throw new ServiceError('point-not-found', 404, { pointId });
     }
-    const cutRecords = ctx.journal.snapshot({ seqs: cutRange.seqs });
+    const cutRecords = ctx.journal.branchView(cutRange.seqs);
 
     const newBranchId = newRef();
     const forkNodeId = newRef();
@@ -480,10 +581,10 @@ export async function executeSessionRewind(
       });
     }
 
-    for (const [key, value] of cutRecords) {
+    for (const key of cutRecords.keys()) {
       if (!key.startsWith(CONVERSATION_PREFIX)) continue;
       const cid = key.slice(CONVERSATION_PREFIX.length);
-      const rec = parseConversationRecord(cid, value);
+      const rec = parseConversationRecord(cid, cutRecords.get(key));
       changes.push(conversationChange({ ...rec, activeBranchId: newBranchId }));
     }
 
@@ -581,8 +682,10 @@ export function allCompactionViewsOnBranch(
 ): CompactionViewRecord[] {
   const prefix = compactionViewPrefixFor(cid);
   const out: CompactionViewRecord[] = [];
-  for (const [key, value] of branchRecords) {
-    if (key.startsWith(prefix) && isJsonObject(value)) {
+  for (const key of branchRecords.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const value = branchRecords.get(key);
+    if (isJsonObject(value)) {
       out.push(value as unknown as CompactionViewRecord);
     }
   }
@@ -612,8 +715,17 @@ export function computeSessionOpenWork(params: {
   }
   queuedInputs += countQueuedInbox(branchRecords);
   let unpairedCalls = 0;
-  for (const [key, value] of branchRecords) {
-    if (key.startsWith('call:') && isJsonObject(value) && value.status === 'running') unpairedCalls += 1;
+  const metaView = getBranchMetaView(branchRecords);
+  if (metaView !== undefined) {
+    for (const slot of metaView.calls()) {
+      if (slot.meta.status === 'running') unpairedCalls += 1;
+    }
+  } else {
+    for (const key of branchRecords.keys()) {
+      if (!key.startsWith('call:')) continue;
+      const value = branchRecords.get(key);
+      if (isJsonObject(value) && value.status === 'running') unpairedCalls += 1;
+    }
   }
   let inFlightCompactions = 0;
   for (const driver of drivers.values()) {

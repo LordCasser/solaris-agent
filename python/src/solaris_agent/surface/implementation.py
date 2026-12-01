@@ -105,8 +105,11 @@ def extract_active_branch_seeds(records: dict[str, Any]) -> tuple[str, list[str]
         seed_profiles.add(root_pid)
     active_models: set[str] = set()
 
-    for key, val in records.items():
-        if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+    for key in records:
+        if not key.startswith(CONVERSATION_PREFIX):
+            continue
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         pid = val.get("profileKey")
         if isinstance(pid, str) and pid:
@@ -220,8 +223,11 @@ def check_active_branch_referential_integrity(
         missing_profiles.add(root_pid)
 
     conv_profile_map: dict[str, str] = {}
-    for key, val in records.items():
-        if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+    for key in records:
+        if not key.startswith(CONVERSATION_PREFIX):
+            continue
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         cid = val.get("conversationId")
         pid = val.get("profileKey")

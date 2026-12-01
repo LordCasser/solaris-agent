@@ -4,9 +4,10 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, un
 import { basename, dirname, extname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ServiceError } from '../errors/serviceError.js';
+import type { Change } from '../records/change.js';
 import { messageKey, parseMessageKey, parseTurnKey } from '../records/conversation.js';
+import type { ShallowRequestResponse } from '../records/metaIndex.js';
 import { isJsonObject } from '../util/json.js';
-import type { Change } from './journalCodec.js';
 
 const INLINE_BODY_BYTES = 8192;
 const REASONING_EXTRA_KEYS: ReadonlySet<string> = new Set([
@@ -236,14 +237,135 @@ function readBody(path: string, descriptor: unknown, responseArtifactsDir?: stri
   return decoded.blocks;
 }
 
+function withOverlay(
+  base: ReadonlyMap<string, unknown>,
+  extra: ReadonlyMap<string, unknown>,
+): ReadonlyMap<string, unknown> {
+  return {
+    get: (key: string) => (extra.has(key) ? extra.get(key) : base.get(key)),
+    has: (key: string) => extra.has(key) || base.has(key),
+  } as ReadonlyMap<string, unknown>;
+}
+
+/** Decode ONLY `request:<ref>.result` (at most 1 external `resultBody` read), NEVER touching `request.messages`. */
+export function decodeShallowRequestResult(
+  id: string,
+  rawValue: unknown,
+  path: string,
+  responseArtifactsDir?: string,
+): ShallowRequestResponse {
+  if (!id.startsWith('request:') || !isJsonObject(rawValue)) throw corrupt();
+  const ref = requestRef(id, rawValue);
+  if ((rawValue.result === undefined || rawValue.result === null) && !('resultBody' in rawValue)) {
+    throw corrupt();
+  }
+  const external = 'resultBody' in rawValue;
+  if (!exact(rawValue.result, external ? ['stop'] : ['blocks', 'stop'])) throw corrupt();
+  const blocks = external ? readBody(path, rawValue.resultBody, responseArtifactsDir) : rawValue.result.blocks;
+  const result = resultOf({ text: blocksText(blocks), blocks, stop: rawValue.result.stop });
+  const owner = isJsonObject(rawValue.owner) ? rawValue.owner : null;
+  return {
+    requestRef: ref,
+    model: typeof rawValue.model === 'string' ? rawValue.model : '',
+    purpose: typeof rawValue.purpose === 'string' ? rawValue.purpose : 'turn',
+    conversationId: owner !== null && typeof owner.conversationId === 'string' ? owner.conversationId : null,
+    turnId: owner !== null && typeof owner.turnId === 'string' ? owner.turnId : null,
+    result: {
+      text: result.text,
+      blocks: result.blocks.map(block => ({ ...block })),
+      stop: result.stop,
+    },
+  };
+}
+
+/** Hydrate a single physical `conv:<cid>:msg:<index>` using a shallow `ShallowRequestResponse` (zero `request.messages` cascade). */
+export function hydrateMessageShallow(
+  id: string,
+  rawValue: Record<string, unknown>,
+  shallow: ShallowRequestResponse,
+): Record<string, unknown> {
+  const parsed = parseMessageKey(id);
+  if (
+    parsed === null
+    || rawValue.index !== parsed.index
+    || rawValue.role !== 'assistant'
+    || !nonempty(rawValue.responseRef)
+    || rawValue.responseRef !== shallow.requestRef
+    || shallow.conversationId !== parsed.conversationId
+  ) {
+    throw corrupt();
+  }
+  if ('content' in rawValue || 'blocks' in rawValue) throw corrupt();
+  return {
+    ...rawValue,
+    content: shallow.result.text,
+    blocks: shallow.result.blocks.map(block => ({ ...block })),
+  };
+}
+
+/** Hydrate a single physical `attempt:*` using a shallow `ShallowRequestResponse`. */
+export function hydrateAttemptShallow(
+  id: string,
+  rawValue: Record<string, unknown>,
+  shallow: ShallowRequestResponse,
+): Record<string, unknown> {
+  const rest = id.slice('attempt:'.length);
+  const colon = rest.lastIndexOf(':');
+  const ref = colon < 0 ? rest : rest.slice(0, colon);
+  const ordinal = rest.slice(colon + 1);
+  if (
+    !Number.isSafeInteger(rawValue.number)
+    || (rawValue.number as number) < 1
+    || (colon >= 0 && (!/^[1-9][0-9]*$/.test(ordinal) || ordinal !== String(rawValue.number)))
+    || ref === ''
+    || rawValue.responseRef !== ref
+    || ('requestRef' in rawValue && rawValue.requestRef !== ref)
+    || rawValue.status !== 'succeeded'
+    || ref !== shallow.requestRef
+  ) {
+    throw corrupt();
+  }
+  if ('text' in rawValue || 'blocks' in rawValue || rawValue.stop !== shallow.result.stop) throw corrupt();
+  return {
+    ...rawValue,
+    text: shallow.result.text,
+    blocks: shallow.result.blocks.map(block => ({ ...block })),
+  };
+}
+
+/** Hydrate a single physical `conv:<cid>:turn:<turnId>` using a shallow `ShallowRequestResponse`. */
+export function hydrateTurnShallow(
+  id: string,
+  rawValue: Record<string, unknown>,
+  shallow: ShallowRequestResponse,
+): Record<string, unknown> {
+  const parsed = parseTurnKey(id);
+  if (
+    parsed === null
+    || rawValue.turnId !== parsed.turnId
+    || rawValue.conversationId !== parsed.conversationId
+    || rawValue.status !== 'completed'
+    || !nonempty(rawValue.responseRef)
+    || rawValue.responseRef !== shallow.requestRef
+    || shallow.conversationId !== parsed.conversationId
+    || shallow.turnId !== parsed.turnId
+    || (shallow.result.stop !== 'stop' && shallow.result.stop !== 'length')
+  ) {
+    throw corrupt();
+  }
+  if ('output' in rawValue) throw corrupt();
+  return { ...rawValue, output: shallow.result.text };
+}
+
 export function encodeResponses(
   changes: readonly Change[],
   records: ReadonlyMap<string, unknown>,
   path: string,
   responseArtifactsDir?: string,
 ): Change[] {
-  const candidate = new Map(records);
-  for (const change of changes) candidate.set(change.id, change.value);
+  const local = new Map<string, unknown>();
+  for (const change of changes) local.set(change.id, change.value);
+  const candidate = withOverlay(records, local);
   for (const { id, value } of changes) {
     if (!isJsonObject(value)) continue;
     if (id.startsWith('request:')) {
@@ -306,7 +428,8 @@ export function decodeResponses(
   path: string,
   responseArtifactsDir?: string,
 ): Change[] {
-  const candidate = new Map(records);
+  const local = new Map<string, unknown>();
+  const candidate = withOverlay(records, local);
   const logical = changes.map(change => {
     const { id, value } = change;
     let hydrated = value;
@@ -319,7 +442,7 @@ export function decodeResponses(
       const { resultBody: _body, ...request } = value;
       hydrated = { ...request, result: resultOf({ text: blocksText(blocks), blocks, stop: value.result.stop }) };
     }
-    candidate.set(id, hydrated);
+    local.set(id, hydrated);
     return { ...change, value: hydrated };
   });
   for (const change of logical) {
@@ -338,7 +461,7 @@ export function decodeResponses(
       if ('output' in value) throw corrupt();
       change.value = { ...value, output: result.text };
     }
-    candidate.set(id, change.value);
+    local.set(id, change.value);
   }
   for (const change of logical) {
     const { id, value } = change;
@@ -349,7 +472,7 @@ export function decodeResponses(
       return structuredClone(payloadOriginal(value, message, candidate).original);
     });
     change.value = { ...value, messages };
-    candidate.set(id, change.value);
+    local.set(id, change.value);
   }
   return logical;
 }

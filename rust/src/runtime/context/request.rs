@@ -1,20 +1,21 @@
 //! Frozen model request record, KV-identical wire payload builder, and unified Layer 7
 //! transient tail notices (`task_board_notice`, `tool_changes_notice`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::runtime::tools::registry::AnnouncedToolPool;
 use crate::definitions::ProfileDefinition;
+use crate::errors::Result;
 use crate::llm::chat_completions::estimate_input_tokens;
-use crate::records::conversation::load_conversation_messages;
 use crate::records::synthetic::{
     SYNTHETIC_TASK_BOARD_NOTICE_TOOL, SYNTHETIC_TOOL_CHANGES_NOTICE_TOOL,
 };
 use crate::records::task_board::load_task_board;
-use crate::runtime::taskboard::compute_task_board_notice;
+use crate::runtime::taskboard::compute_task_board_notice_from_meta;
+use crate::runtime::tools::registry::AnnouncedToolPool;
+use crate::storage::Journal;
 
 use super::selection::ContextBudget;
 
@@ -102,47 +103,17 @@ pub(crate) fn build_request_record(
 }
 
 /// Find the `announcedToolPool` of the most recent durably committed `purpose == "turn"` request
-/// on the current timeline branch for `conversation_id`.
-///
-/// Immune to failed/cancelled attempts (no committed `assistant` message / no terminal `stop`),
-/// `sideband`/`probe`/`compaction`/`conversation_ask` (`purpose != "turn"`), and automatically
-/// aligns across `open_session`, `rewind`, and `fork_session`!
+/// on the current timeline branch for `conversation_id` using O(1) shallow `pread` (never
+/// reading `request.messages` or historical messages).
 pub(crate) fn find_last_committed_turn_announced_pool(
-    records: &BTreeMap<String, Value>,
+    journal: &Journal,
     conversation_id: &str,
-) -> Option<AnnouncedToolPool> {
-    let msgs = load_conversation_messages(records, conversation_id);
-    for msg in msgs.iter().rev() {
-        if msg["role"].as_str() != Some("assistant") {
-            continue;
-        }
-        let Some(rref) = msg.get("responseRef").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(req) = records
-            .get(&format!("request:{rref}"))
-            .filter(|v| v.is_object())
-        else {
-            continue;
-        };
-        if req["purpose"].as_str() != Some("turn") {
-            continue;
-        }
-        let committed_stop = req
-            .pointer("/result/stop")
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s, "stop" | "tools" | "length"));
-        if !committed_stop {
-            continue;
-        }
-        if let Some(pool) = req
-            .get("announcedToolPool")
-            .and_then(AnnouncedToolPool::from_json)
-        {
-            return Some(pool);
-        }
-    }
-    None
+) -> Result<Option<AnnouncedToolPool>> {
+    let Some(pool_val) = journal.find_last_committed_turn_announced_pool_json(conversation_id)?
+    else {
+        return Ok(None);
+    };
+    Ok(AnnouncedToolPool::from_json(&pool_val))
 }
 
 fn xml_escape(input: &str) -> String {
@@ -346,22 +317,21 @@ pub(crate) fn compute_tool_changes_notice(
 
 /// Build the unified ordered Layer 7 notices (`[task_board_notice, tool_changes_notice]`).
 /// Shared between `project_context_budget` and `turn_driver::build_step_payload`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_layer7_notices(
-    records: &BTreeMap<String, Value>,
+    journal: &Journal,
     conversation_id: &str,
     profile: &ProfileDefinition,
-    raw_msgs: &[Value],
     comp_view: Option<&Value>,
     curr_announced_pool: &AnnouncedToolPool,
     has_search_tools: bool,
-) -> Vec<Layer7Notice> {
+) -> Result<Vec<Layer7Notice>> {
     let mut notices = Vec::new();
     if let Some(ref tb_cfg) = profile.task_board {
-        let board = load_task_board(records, conversation_id);
-        if let Some(tb) = compute_task_board_notice(
+        let board = load_task_board(journal.working_set(), conversation_id);
+        let slots = journal.active_conversation_messages_meta(conversation_id);
+        if let Some(tb) = compute_task_board_notice_from_meta(
             board.as_ref(),
-            raw_msgs,
+            slots,
             comp_view,
             tb_cfg.stale_steps_reminder,
         ) {
@@ -373,11 +343,13 @@ pub(crate) fn build_layer7_notices(
             });
         }
     }
-    let prev_pool = find_last_committed_turn_announced_pool(records, conversation_id);
-    if let Some(tc) = compute_tool_changes_notice(prev_pool.as_ref(), curr_announced_pool, has_search_tools) {
+    let prev_pool = find_last_committed_turn_announced_pool(journal, conversation_id)?;
+    if let Some(tc) =
+        compute_tool_changes_notice(prev_pool.as_ref(), curr_announced_pool, has_search_tools)
+    {
         notices.push(tc);
     }
-    notices
+    Ok(notices)
 }
 
 /// Single shared projection appending all Layer 7 transient notices as trailing synthetic tool pairs.

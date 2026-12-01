@@ -5,10 +5,20 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import type { ActivityView } from '../observation/activity.js';
 import type { ContextView } from '../observation/context.js';
+import type { ToolFactsByRefsOptions, ToolFactsByRefsResult } from '../observation/facts.js';
 import { projectTurns, type TurnListEntry } from '../observation/inputs.js';
-import type { MessagePage } from '../observation/views.js';
+import type {
+  ConversationMessagesPageOptions,
+  ConversationMessageSummariesOptions,
+  MessagePage,
+  MessagesPage,
+  MessageSummaryPage,
+} from '../observation/views.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   loadConversationMessages,
+  messageKey,
+  parseStoredMessage,
   validateConversationMetadata,
   type CompactionViewRecord,
   type ConversationRecord,
@@ -88,6 +98,9 @@ export type ConversationHandle = {
   probe<TOutput = string>(options: ProbeOptions): Promise<ProbeResult<TOutput>>;
   compact(options?: CompactionRunOptions): Promise<CompactionOutcome>;
   messages(options?: { readonly limit?: number; readonly cursor?: number }): MessagePage;
+  messagesPage(options?: ConversationMessagesPageOptions): MessagesPage;
+  messageSummaries(options?: ConversationMessageSummariesOptions): MessageSummaryPage;
+  toolFactsByRefs(callRefs: readonly string[], options?: ToolFactsByRefsOptions): ToolFactsByRefsResult;
   rawMessages(): StoredMessage[];
   turns(): TurnListEntry[];
   activity(): ActivityView;
@@ -115,6 +128,13 @@ export type ConversationHandleContext = {
   runSidebandOn<TOutput = string>(conversationId: string, spec: SidebandSpec<TOutput>): Promise<SidebandOutcome<TOutput>>;
   createSidebandPort(conversationId: string): SidebandPort;
   messages(options: { readonly conversationId: string; readonly limit?: number; readonly cursor?: number }): MessagePage;
+  messagesPage(conversationId: string, options?: ConversationMessagesPageOptions): MessagesPage;
+  messageSummaries(conversationId: string, options?: ConversationMessageSummariesOptions): MessageSummaryPage;
+  toolFactsByRefs(
+    conversationId: string,
+    callRefs: readonly string[],
+    options?: ToolFactsByRefsOptions,
+  ): ToolFactsByRefsResult;
   turns(conversationId: string): TurnListEntry[];
   activity(conversationId: string): ActivityView;
   taskBoard(conversationId: string): TaskBoardRecord | null;
@@ -154,6 +174,9 @@ export function createConversationHandle(
     probe: options => runConversationProbe(ctx.createSidebandPort(conversationId), options),
     compact: options => ctx.ensureDriver(conversationId).compactNow(options),
     messages: options => ctx.messages({ conversationId, ...options }),
+    messagesPage: options => ctx.messagesPage(conversationId, options),
+    messageSummaries: options => ctx.messageSummaries(conversationId, options),
+    toolFactsByRefs: (callRefs, options) => ctx.toolFactsByRefs(conversationId, callRefs, options),
     rawMessages: () => {
       ctx.requireOpen();
       return loadConversationMessages(ctx.getBranchRecords(), conversationId);
@@ -191,8 +214,38 @@ export function buildObserveItem(
   if (rec === undefined) return undefined;
   const convTurns = projectTurns(branchRecords, cid);
   const lastTurn = convTurns.at(-1);
-  const msgs = loadConversationMessages(branchRecords, cid);
-  const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant' && m.content.trim().length > 0);
+  let lastAssistantContent: string | undefined;
+  const metaView = getBranchMetaView(branchRecords);
+  if (metaView !== undefined) {
+    const slots = metaView.messagesForConversation(cid);
+    for (let i = slots.length - 1; i >= 0; i -= 1) {
+      const slot = slots[i]!;
+      if (slot.meta.role !== 'assistant' || slot.meta.contentBytes === 0) continue;
+      if (slot.meta.preview.trim().length === 0) {
+        const key = messageKey(cid, slot.meta.index);
+        const raw = branchRecords.get(key);
+        if (raw === undefined) continue;
+        const parsed = parseStoredMessage(key, cid, raw);
+        if (parsed.content.trim().length > 0) {
+          lastAssistantContent = parsed.content;
+          break;
+        }
+        continue;
+      }
+      const key = messageKey(cid, slot.meta.index);
+      const raw = branchRecords.get(key);
+      if (raw === undefined) continue;
+      const parsed = parseStoredMessage(key, cid, raw);
+      if (parsed.content.trim().length > 0) {
+        lastAssistantContent = parsed.content;
+        break;
+      }
+    }
+  } else {
+    const msgs = loadConversationMessages(branchRecords, cid);
+    const lastAssistant = [...msgs].reverse().find(m => m.role === 'assistant' && m.content.trim().length > 0);
+    lastAssistantContent = lastAssistant?.content;
+  }
   const callerConv = registry.peek(callerId);
   const canSeeBoard = canReadConversationTaskBoard({
     callerId,
@@ -215,7 +268,7 @@ export function buildObserveItem(
     ...(lastTurn !== undefined && lastTurn.status === 'failed'
       ? { lastTurnError: { code: lastTurn.code } }
       : {}),
-    ...(lastAssistant === undefined ? {} : { lastAssistantPreview: lastAssistant.content.slice(0, 200) }),
+    ...(lastAssistantContent === undefined ? {} : { lastAssistantPreview: lastAssistantContent.slice(0, 200) }),
     ...(board === null
       ? {}
       : {

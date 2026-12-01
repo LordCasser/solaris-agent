@@ -232,7 +232,7 @@ impl InteractionChannel {
         let core = self.core()?;
         core.with_state(|st| {
             Ok(load_interactions(
-                st.journal.records(),
+                st.journal.working_set(),
                 conversation_id,
                 Some("pending"),
             ))
@@ -242,7 +242,7 @@ impl InteractionChannel {
     /// Read all interactions (pending + settled), optionally filtered by conversation.
     pub fn list_all(&self, conversation_id: Option<&str>) -> Result<Vec<Value>> {
         let core = self.core()?;
-        core.with_state(|st| Ok(load_interactions(st.journal.records(), conversation_id, None)))
+        core.with_state(|st| st.journal.load_all_interactions(conversation_id))
     }
 
     /// Fetch a single interaction record by ID.
@@ -251,10 +251,8 @@ impl InteractionChannel {
         core.with_state(|st| {
             Ok(st
                 .journal
-                .records()
-                .get(&interaction_key(interaction_id))
-                .filter(|v| v.is_object())
-                .cloned())
+                .get_record(&interaction_key(interaction_id))?
+                .filter(|v| v.is_object()))
         })
     }
 
@@ -330,10 +328,8 @@ impl InteractionChannel {
         let rec_opt = core.with_state(|st| -> Result<Option<Value>> {
             let Some(existing) = st
                 .journal
-                .records()
-                .get(&interaction_key(interaction_id))
+                .get_record(&interaction_key(interaction_id))?
                 .filter(|v| v.is_object())
-                .cloned()
             else {
                 return Ok(None);
             };
@@ -425,10 +421,8 @@ impl InteractionChannel {
         let commit_res = core.with_state(|st| -> Result<(Value, bool)> {
             let existing = st
                 .journal
-                .records()
-                .get(&interaction_key(interaction_id))
+                .get_record(&interaction_key(interaction_id))?
                 .filter(|v| v.is_object())
-                .cloned()
                 .ok_or_else(|| {
                     Error::new("interaction-not-found", 404)
                         .with_details(json!({"interactionId": interaction_id}))
@@ -501,10 +495,8 @@ impl InteractionChannel {
             .with_state(|st| -> Result<Option<Value>> {
                 let Some(existing) = st
                     .journal
-                    .records()
-                    .get(&interaction_key(interaction_id))
+                    .get_record(&interaction_key(interaction_id))?
                     .filter(|v| v.is_object())
-                    .cloned()
                 else {
                     return Ok(None);
                 };

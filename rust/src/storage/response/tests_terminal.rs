@@ -84,12 +84,12 @@ fn assert_corrupt(path: &Path) {
 
 fn assert_rejected(journal: &mut Journal, path: &Path, changes: &[Value]) {
     let seq = journal.seq();
-    let records = journal.records().clone();
+    let records = journal.all_records().unwrap();
     let order = journal.order().to_vec();
-    let snapshot = journal.snapshot(None, None);
+    let snapshot = journal.snapshot_checked(None, None).unwrap();
     let versions: Vec<_> = order
         .iter()
-        .map(|id| (id.clone(), journal.versions(id, None)))
+        .map(|id| (id.clone(), journal.versions(id, None).unwrap()))
         .collect();
     let bytes = fs::read(path).unwrap();
     let error = journal.append(changes).unwrap_err();
@@ -98,11 +98,11 @@ fn assert_rejected(journal: &mut Journal, path: &Path, changes: &[Value]) {
         ("corrupt-session", 503)
     );
     assert_eq!(journal.seq(), seq);
-    assert_eq!(journal.records(), &records);
+    assert_eq!(journal.all_records().unwrap(), records);
     assert_eq!(journal.order(), order);
-    assert_eq!(journal.snapshot(None, None), snapshot);
+    assert_eq!(journal.snapshot_checked(None, None).unwrap(), snapshot);
     for (id, prior) in versions {
-        assert_eq!(journal.versions(&id, None), prior);
+        assert_eq!(journal.versions(&id, None).unwrap(), prior);
     }
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
@@ -131,7 +131,7 @@ fn terminal_inline_empty_mixed_same_batch_both_orders_without_message_or_input()
                 .map(|change| change["id"].as_str().unwrap().to_owned())
                 .collect();
             assert_eq!(journal.order(), order);
-            let expected = journal.records().clone();
+            let expected = journal.all_records().unwrap();
             let mut physical = original.clone();
             physical["value"].as_object_mut().unwrap().remove("output");
             let row = rows(&path).remove(0);
@@ -145,15 +145,17 @@ fn terminal_inline_empty_mixed_same_batch_both_orders_without_message_or_input()
             );
             assert!(!directory.path().join("session.artifacts").exists());
             assert_eq!(
-                journal.snapshot(Some(&BTreeSet::from([1])), Some(1)),
+                journal
+                    .snapshot_checked(Some(&BTreeSet::from([1])), Some(1))
+                    .unwrap(),
                 expected
             );
             journal.close();
-            let cold = Journal::open(&path).unwrap();
-            assert_eq!(cold.records(), &expected);
+            let mut cold = Journal::open(&path).unwrap();
+            assert_eq!(cold.all_records().unwrap(), expected);
             assert_eq!(cold.order(), order);
             assert_eq!(
-                cold.versions(TURN_KEY, None),
+                cold.versions(TURN_KEY, None).unwrap(),
                 vec![(1, original["value"].clone())]
             );
         }
@@ -188,13 +190,13 @@ fn terminal_cross_batch_revisions_preserve_full_history_and_independent_clones()
     let first = mixed();
     journal.append(&[request(&first)]).unwrap();
     journal.append(&[turn(&first)]).unwrap();
-    let old = journal.snapshot(None, Some(2));
+    let old = journal.snapshot_checked(None, Some(2)).unwrap();
     let mut next = result(json!([{"type":"text","text":"next"}]));
     let mut revised = turn(&next);
     revised["value"]["unknown"] = json!({"keep":[3,null]});
     journal.append(&[revised.clone(), request(&next)]).unwrap();
-    let latest = journal.snapshot(None, None);
-    let versions = journal.versions(TURN_KEY, None);
+    let latest = journal.snapshot_checked(None, None).unwrap();
+    let versions = journal.versions(TURN_KEY, None).unwrap();
     assert_eq!(
         versions,
         vec![
@@ -202,31 +204,41 @@ fn terminal_cross_batch_revisions_preserve_full_history_and_independent_clones()
             (3, revised["value"].clone())
         ]
     );
-    assert_eq!(journal.snapshot(Some(&BTreeSet::from([1, 2])), None), old);
-    assert_eq!(journal.snapshot(Some(&BTreeSet::from([3])), None), latest);
-    let mut cloned_versions = journal.versions(TURN_KEY, None);
+    assert_eq!(
+        journal
+            .snapshot_checked(Some(&BTreeSet::from([1, 2])), None)
+            .unwrap(),
+        old
+    );
+    assert_eq!(
+        journal
+            .snapshot_checked(Some(&BTreeSet::from([3])), None)
+            .unwrap(),
+        latest
+    );
+    let mut cloned_versions = journal.versions(TURN_KEY, None).unwrap();
     cloned_versions[0].1["unknown"]["keep"][0] = json!(99);
-    let mut cloned_snapshot = journal.snapshot(None, None);
+    let mut cloned_snapshot = journal.snapshot_checked(None, None).unwrap();
     cloned_snapshot.get_mut(TURN_KEY).unwrap()["output"] = json!("mutated");
     revised["value"]["output"] = json!("caller mutation");
     next["text"] = json!("caller mutation");
-    assert_eq!(journal.snapshot(None, Some(2)), old);
-    assert_eq!(journal.records(), &latest);
-    assert_eq!(journal.versions(TURN_KEY, Some(2)), versions[..1]);
+    assert_eq!(journal.snapshot_checked(None, Some(2)).unwrap(), old);
+    assert_eq!(journal.all_records().unwrap(), latest);
+    assert_eq!(journal.versions(TURN_KEY, Some(2)).unwrap(), versions[..1]);
     let bytes = fs::read(&path).unwrap();
+    let live_order = journal.order().to_vec();
     journal.close();
-    assert_eq!(journal.versions(TURN_KEY, None), versions);
-    let cold = Journal::open(&path).unwrap();
+    let mut cold = Journal::open(&path).unwrap();
     assert_eq!(cold.seq(), 3);
-    assert_eq!(cold.records(), &latest);
-    assert_eq!(cold.snapshot(None, Some(2)), old);
-    assert_eq!(cold.versions(TURN_KEY, None), versions);
-    assert_eq!(cold.order(), journal.order());
+    assert_eq!(cold.all_records().unwrap(), latest);
+    assert_eq!(cold.snapshot_checked(None, Some(2)).unwrap(), old);
+    assert_eq!(cold.versions(TURN_KEY, None).unwrap(), versions);
+    assert_eq!(cold.order(), live_order);
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
 #[test]
-fn terminal_large_unicode_single_artifact_and_zero_query_or_reference_append_io() {
+fn terminal_large_unicode_single_artifact_and_zero_reference_append_write_io() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
     let mut journal = Journal::open(&path).unwrap();
@@ -252,29 +264,26 @@ fn terminal_large_unicode_single_artifact_and_zero_query_or_reference_append_io(
     assert_eq!(fs::read_dir(&artifact_dir).unwrap().count(), 1);
     journal.close();
     let mut cold = Journal::open(&path).unwrap();
-    let expected = cold.snapshot(None, None);
-    let versions = cold.versions(TURN_KEY, None);
-    let hidden = directory.path().join("hidden-artifacts");
-    fs::rename(&artifact_dir, &hidden).unwrap();
-    assert_eq!(cold.records(), &expected);
-    assert_eq!(cold.snapshot(None, None), expected);
-    assert_eq!(cold.versions(TURN_KEY, None), versions);
+    let expected = cold.snapshot_checked(None, None).unwrap();
     let mut later = turn(&response);
     later["value"]["finishedAt"] = json!("later");
     {
         let _failure = fail_body(BodyFailure::Write);
         cold.append(&[later.clone()]).unwrap();
     }
-    assert!(!artifact_dir.exists());
-    assert_eq!(cold.records()[TURN_KEY], later["value"]);
-    let latest = cold.snapshot(None, None);
+    assert_eq!(fs::read_dir(&artifact_dir).unwrap().count(), 1);
+    assert_eq!(cold.all_records().unwrap()[TURN_KEY], later["value"]);
+    let latest = cold.snapshot_checked(None, None).unwrap();
+    assert_eq!(cold.snapshot_checked(None, Some(1)).unwrap(), expected);
     cold.close();
-    assert_eq!(cold.snapshot(None, Some(1)), expected);
+
+    let hidden = directory.path().join("hidden-artifacts");
+    fs::rename(&artifact_dir, &hidden).unwrap();
     assert_corrupt(&path);
     fs::rename(hidden, &artifact_dir).unwrap();
-    let reopened = Journal::open(&path).unwrap();
-    assert_eq!(reopened.records(), &latest);
-    assert_eq!(reopened.versions(TURN_KEY, None).len(), 2);
+    let mut reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.all_records().unwrap(), latest);
+    assert_eq!(reopened.versions(TURN_KEY, None).unwrap().len(), 2);
     assert_eq!(fs::read_dir(artifact_dir).unwrap().count(), 1);
     for row in rows(&path) {
         assert!(serde_json::to_vec(&row).unwrap().len() + 1 < 1024 * 1024);
@@ -315,6 +324,7 @@ fn terminal_all_bad_identities_status_stop_and_outputs_reject_before_io() {
         let mut journal = Journal::open(&path).unwrap();
         let _failure = fail_body(BodyFailure::Write);
         assert_rejected(&mut journal, &path, &changes);
+        assert_eq!(journal.seq(), 0);
         assert!(!directory.path().join("session.artifacts").exists());
     }
 }
@@ -331,8 +341,11 @@ fn terminal_complete_tail_repairs_only_after_hydration_and_residual_output_rejec
     // Missing trailing newline on valid hydrated line repairs cleanly
     let mut all_rows = rows(&path);
     write_rows(&path, &all_rows, false);
-    let repaired = Journal::open(&path).unwrap();
-    assert_eq!(repaired.records()[TURN_KEY]["output"], response["text"]);
+    let mut repaired = Journal::open(&path).unwrap();
+    assert_eq!(
+        repaired.all_records().unwrap()[TURN_KEY]["output"],
+        response["text"]
+    );
 
     // Physical residual `output` field must reject as corrupt without mutating journal
     all_rows[0]["changes"][1]["value"]["output"] = json!("residual");

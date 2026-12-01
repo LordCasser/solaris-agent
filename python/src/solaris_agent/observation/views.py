@@ -10,12 +10,16 @@ from ..records.closure import closed_boundary_index
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
+    SESSION_SCHEMA_VERSION,
+    load_active_window_messages,
     load_compaction_view,
     load_conversation_messages,
     load_conversation_turns,
     load_session_overrides,
+    turn_key,
 )
 from ..records.interaction import load_interactions
+from ..records.summary import extract_root_profile_id
 from ..records.task_board import load_task_board
 from ..records.timeline import checked_timeline
 from ..runtime.context.messages import assemble_system_prompt, build_model_messages
@@ -30,6 +34,7 @@ from ..runtime.tools.evidence import (
 from ..runtime.context.tool_assembly import assemble_conversation_tools
 from ..surface.skills import load_active_skills
 from ..util.json_copy import clone
+from .indexed_reads import format_tool_fact
 
 
 def project_tool_facts(
@@ -39,49 +44,123 @@ def project_tool_facts(
     turn_id: str | None = None,
     limit: int | None = None,
     cursor: int = 0,
+    branch_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return committed tool call fact summaries in journal order."""
-    items: list[dict[str, Any]] = []
-    for key, val in records.items():
-        if not key.startswith("call:") or not isinstance(val, dict):
+    """Return committed tool call fact summaries in journal order (branch-aware, lazy pread of target slice)."""
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "resolve_branch_seqs"):
+        _resolved_branch, branch_seqs, _tl = journal.resolve_branch_seqs(branch_id)
+        sec = journal.secondary_meta
+        matching_keys: list[tuple[str, int]] = []
+        if branch_seqs is None:
+            for key in sec.key_order:
+                if not key.startswith("call:"):
+                    continue
+                cref = key[len("call:"):]
+                entry = sec.active_calls.get(cref)
+                if entry is None:
+                    continue
+                seq, c_meta = entry
+                if conversation_id is not None and c_meta.get("conversationId") != conversation_id:
+                    continue
+                if turn_id is not None and c_meta.get("turnId") != turn_id:
+                    continue
+                matching_keys.append((cref, seq))
+        else:
+            for key in sec.key_order:
+                if not key.startswith("call:"):
+                    continue
+                cref = key[len("call:"):]
+                seq = sec.latest_seq_in(key, branch_seqs)
+                if seq is None or not sec.is_non_null_at(key, seq):
+                    continue
+                c_meta = sec.calls_meta_at.get((cref, seq))
+                if c_meta is not None:
+                    if conversation_id is not None and c_meta.get("conversationId") != conversation_id:
+                        continue
+                    if turn_id is not None and c_meta.get("turnId") != turn_id:
+                        continue
+                matching_keys.append((cref, seq))
+        sliced_keys = matching_keys[cursor:]
+        if limit is not None:
+            sliced_keys = sliced_keys[:limit]
+        items: list[dict[str, Any]] = []
+        for cref, seq in sliced_keys:
+            val = journal.read_record_at_seq(f"call:{cref}", seq)
+            if isinstance(val, dict):
+                items.append(format_tool_fact(val, fallback_call_ref=cref))
+        return items
+
+    items = []
+    for key in records:
+        if not key.startswith("call:"):
+            continue
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         if conversation_id is not None and val.get("conversationId") != conversation_id:
             continue
         if turn_id is not None and val.get("turnId") != turn_id:
             continue
-        fact: dict[str, Any] = {
-            "callRef": val.get("callRef"),
-            "conversationId": val.get("conversationId"),
-            "name": val.get("name"),
-            "status": val.get("status"),
-            "turnId": val.get("turnId"),
-            "requestId": val.get("requestId"),
-            "dispatchStarted": bool(val.get("dispatchStarted", False)),
-        }
-        if "interactionId" in val:
-            fact["interactionId"] = val["interactionId"]
-        if "error" in val:
-            fact["error"] = val["error"]
-        if "evidence" in val and isinstance(val["evidence"], dict):
-            fact["evidenceBytes"] = val["evidence"].get("bytes")
-            if "artifactRef" in val["evidence"]:
-                fact["artifactRef"] = val["evidence"]["artifactRef"]
-        if isinstance(val.get("continuation"), dict):
-            fact["continuation"] = clone(val["continuation"])
-            if "artifactRef" not in fact and isinstance(val["continuation"].get("p1"), str):
-                fact["artifactRef"] = val["continuation"]["p1"]
-        items.append(fact)
+        items.append(format_tool_fact(val, fallback_call_ref=key[len("call:"):]))
     sliced = items[cursor:]
     if limit is not None:
         sliced = sliced[:limit]
     return sliced
 
 
-def project_tool_value(records: dict[str, Any], artifacts_dir: Path, call_ref: str) -> Any:
-    raw = records.get(f"call:{call_ref}")
+def project_tool_value(
+    records: dict[str, Any],
+    artifacts_dir: Path,
+    call_ref: str,
+    *,
+    branch_id: str | None = None,
+) -> Any:
+    journal = getattr(records, "_journal", None)
+    if branch_id is not None:
+        if not isinstance(branch_id, str) or not branch_id:
+            raise ServiceError("invalid-arguments", 400, {"field": "branchId"})
+        if journal is not None and hasattr(journal, "resolve_branch_seqs"):
+            _rb, branch_seqs, _tl = journal.resolve_branch_seqs(branch_id)
+            raw = journal.read_record_in_branch(f"call:{call_ref}", branch_seqs)
+        else:
+            raw = records.get(f"call:{call_ref}")
+    else:
+        raw = records.get(f"call:{call_ref}")
     if not isinstance(raw, dict):
         return None
     return load_evidence_value(raw.get("evidence"), artifacts_dir)
+
+
+def _project_conversation_summaries(records: dict[str, Any]) -> list[dict[str, Any]]:
+    convs: list[dict[str, Any]] = []
+    journal = getattr(records, "_journal", None)
+    conv_keys = (
+        sorted(journal.secondary_meta.active_conversation_keys)
+        if journal is not None and hasattr(journal, "secondary_meta")
+        else [k for k in records if k.startswith(CONVERSATION_PREFIX)]
+    )
+    for key in conv_keys:
+        val = records.get(key)
+        if not isinstance(val, dict):
+            continue
+        board = load_task_board(records, val["conversationId"])
+        convs.append({
+            "conversationId": val["conversationId"],
+            "parentId": val.get("parentId"),
+            "depth": val["depth"],
+            "remainingDepth": val["remainingDepth"],
+            "profileKey": val["profileKey"],
+            "retention": val["retention"],
+            "lifecycle": val["lifecycle"],
+            **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
+            **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
+            **({"metadata": clone(val["metadata"])} if "metadata" in val else {}),
+            "activeHeadline": board["activeHeadline"] if board is not None else None,
+            **({"taskBoard": clone(board["summary"])} if board is not None else {}),
+            "messageCount": val["messageCount"],
+        })
+    return convs
 
 
 def project_session_view(
@@ -93,25 +172,7 @@ def project_session_view(
     meta = records.get(SESSION_META_KEY) or {}
     tl = checked_timeline(records)
     branch = tl.get("current")
-    convs: list[dict[str, Any]] = []
-    for key, val in records.items():
-        if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
-            board = load_task_board(records, val["conversationId"])
-            convs.append({
-                "conversationId": val["conversationId"],
-                "parentId": val.get("parentId"),
-                "depth": val["depth"],
-                "remainingDepth": val["remainingDepth"],
-                "profileKey": val["profileKey"],
-                "retention": val["retention"],
-                "lifecycle": val["lifecycle"],
-                **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
-                **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
-                **({"metadata": clone(val["metadata"])} if "metadata" in val else {}),
-                "activeHeadline": board["activeHeadline"] if board is not None else None,
-                **({"taskBoard": clone(board["summary"])} if board is not None else {}),
-                "messageCount": val["messageCount"],
-            })
+    convs = _project_conversation_summaries(records)
     pending_interactions = load_interactions(records, status="pending")
     return {
         "sessionId": session_id,
@@ -128,6 +189,39 @@ def project_session_view(
     }
 
 
+def project_inspector_session_view(
+    *,
+    journal: Any,
+    session_id: str,
+) -> dict[str, Any]:
+    """Build the dedicated 11-field read-only ``InspectorSessionView`` (omits ``implementation``)."""
+    records = journal.records
+    meta = records.get(SESSION_META_KEY) or {}
+    tl = checked_timeline(records)
+    branch = tl.get("current")
+    summary = journal.compute_active_summary()
+    convs = _project_conversation_summaries(records)
+    pending_interactions = load_interactions(records, status="pending")
+    root_conv = records.get("conversation:main")
+    root_profile_id = extract_root_profile_id(
+        meta if isinstance(meta, dict) else None,
+        root_conv if isinstance(root_conv, dict) else None,
+    )
+    return {
+        "sessionId": session_id,
+        "schemaVersion": SESSION_SCHEMA_VERSION,
+        "rootProfileId": root_profile_id,
+        "foregroundConversationId": summary["foregroundConversationId"],
+        "createdAt": summary["createdAt"],
+        "updatedAt": summary["updatedAt"],
+        "commitSeq": journal.seq,
+        "branch": clone(branch) if isinstance(branch, dict) else None,
+        "metadata": clone(meta["metadata"]) if isinstance(meta.get("metadata"), dict) else None,
+        "conversations": convs,
+        "pendingInteractionCount": len(pending_interactions),
+    }
+
+
 def project_conversation_activity(
     records: dict[str, Any],
     conversation_id: str,
@@ -135,8 +229,13 @@ def project_conversation_activity(
     live_phase: str | None = None,
 ) -> dict[str, Any]:
     conv = records.get(f"{CONVERSATION_PREFIX}{conversation_id}") or {}
-    turns = load_conversation_turns(records, conversation_id)
-    active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "active_running_turn_id"):
+        active_turn_id = journal.active_running_turn_id(conversation_id)
+    else:
+        turns = load_conversation_turns(records, conversation_id)
+        active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+        active_turn_id = active_turn["turnId"] if active_turn else None
     pending = load_interactions(records, conversation_id=conversation_id, status="pending")
     board = load_task_board(records, conversation_id)
     lc = conv.get("lifecycle", "idle")
@@ -152,7 +251,7 @@ def project_conversation_activity(
         **({"pauseReason": conv["pauseReason"]} if "pauseReason" in conv else {}),
         **({"pauseNote": conv["pauseNote"]} if "pauseNote" in conv else {}),
         "phase": live_phase or default_phase,
-        "activeTurnId": active_turn["turnId"] if active_turn else None,
+        "activeTurnId": active_turn_id,
         "pendingInteractions": [p["interactionId"] for p in pending],
         "activeHeadline": board["activeHeadline"] if board is not None else None,
         **({"taskBoard": clone(board["summary"])} if board is not None else {}),
@@ -170,14 +269,29 @@ def project_watch_snapshot(
     """Build the initial ``snapshot`` event delivered immediately upon ``watch()`` subscription."""
     convs: list[dict[str, Any]] = []
     total_pending = 0
-    for key, val in records.items():
-        if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+    journal = getattr(records, "_journal", None)
+    conv_keys = (
+        [f"{CONVERSATION_PREFIX}{conversation_id}"]
+        if conversation_id is not None
+        else (
+            sorted(journal.secondary_meta.active_conversation_keys)
+            if journal is not None and hasattr(journal, "secondary_meta")
+            else [k for k in records if k.startswith(CONVERSATION_PREFIX)]
+        )
+    )
+    for key in conv_keys:
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         cid = val["conversationId"]
         if conversation_id is not None and cid != conversation_id:
             continue
-        turns = load_conversation_turns(records, cid)
-        active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+        if journal is not None and hasattr(journal, "active_running_turn_id"):
+            active_turn_id = journal.active_running_turn_id(cid)
+        else:
+            turns = load_conversation_turns(records, cid)
+            active_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+            active_turn_id = active_turn["turnId"] if active_turn else None
         pending = load_interactions(records, conversation_id=cid, status="pending")
         total_pending += len(pending)
         board = load_task_board(records, cid)
@@ -199,7 +313,7 @@ def project_watch_snapshot(
             **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
             **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
             "phase": phase,
-            "activeTurnId": active_turn["turnId"] if active_turn else None,
+            "activeTurnId": active_turn_id,
             "pendingInteractions": len(pending),
             "activeHeadline": board["activeHeadline"] if board is not None else None,
             **({"taskBoard": clone(board["summary"])} if board is not None else {}),
@@ -240,8 +354,8 @@ def project_live_conversation_budget_and_context(
     )
     raw_budget = resolve_context_budget(profile, model_entry, resolved_max_out)
 
-    raw_msgs = load_conversation_messages(session.records, conversation_id)
     comp_view = load_compaction_view(session.records, conversation_id)
+    raw_msgs = load_active_window_messages(session.records, conversation_id, comp_view)
     has_compacted_span = bool(
         isinstance(comp_view, dict)
         and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
@@ -325,7 +439,9 @@ def project_live_conversation_budget_and_context(
         "blockingTriggerTokens": raw_budget["blockingTriggerTokens"],
     }
 
-    closed_end = closed_boundary_index(session.records, conversation_id, raw_msgs)
+    closed_end = closed_boundary_index(
+        session.records, conversation_id, raw_msgs, compaction_view=comp_view
+    )
     closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
     units, _, _ = build_logical_units(closed_msgs, comp_view)
     closed_units_view = [
@@ -339,10 +455,11 @@ def project_live_conversation_budget_and_context(
         for u in units
     ]
 
+    total_msg_count = int(conv.get("messageCount", len(raw_msgs)))
     context_view: dict[str, Any] = {
         "conversationId": conversation_id,
         "commitSeq": session.journal.seq,
-        "messageCount": len(raw_msgs),
+        "messageCount": total_msg_count,
         "compaction": clone(comp_view) if comp_view is not None else None,
         "closedUnits": closed_units_view,
         "budget": clone(budget_snapshot),
@@ -352,16 +469,35 @@ def project_live_conversation_budget_and_context(
 
 
 def project_conversation_context(records: dict[str, Any], conversation_id: str) -> dict[str, Any]:
-    msgs = load_conversation_messages(records, conversation_id)
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "get_conversation_message_slots"):
+        msg_count = len(journal.get_conversation_message_slots(conversation_id, None))
+    else:
+        msg_count = len(load_conversation_messages(records, conversation_id))
     comp = load_compaction_view(records, conversation_id)
     return {
         "conversationId": conversation_id,
-        "messageCount": len(msgs),
+        "messageCount": msg_count,
         "compaction": comp,
     }
 
 
 def project_last_response(records: dict[str, Any], conversation_id: str) -> dict[str, Any] | None:
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "latest_turn_id"):
+        tid = journal.latest_turn_id(conversation_id, status="completed")
+        if tid is None:
+            return None
+        t = records.get(turn_key(conversation_id, tid))
+        if isinstance(t, dict) and t.get("status") == "completed":
+            return {
+                "turnId": t["turnId"],
+                "requestId": t.get("requestId"),
+                "output": t.get("output"),
+                "responseRef": t.get("responseRef"),
+                "finishedAt": t.get("finishedAt"),
+            }
+        return None
     turns = load_conversation_turns(records, conversation_id)
     for t in reversed(turns):
         if t.get("status") == "completed":

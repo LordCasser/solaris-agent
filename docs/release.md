@@ -4,7 +4,8 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.9.0`）**　三语言包与锁文件统一升至 `0.9.0`（核心零新增第三方依赖），交付独立 `agentskills.io` 磁盘发现与解析器（`discoverSkills`/`parseSkillDir`/`parseSkillMarkdown`）、服务器级 `HostSurface.skills` 与卷级无锁 CAS `.skill-blobs/<sha256>.md` + 轻量 `skills.json` v2、统一两阶段子对话派生解析钩子 `resolveSpawn`（移除 `resolveSpawnMetadata`）与 `inheritSkills`、保 KV Cache 的 `load_skill({ id })`（32 KiB 内联 + `> 32 KiB` `p1.` 溢出，永不改写 Layer 3）与非静默两阶段披露、三语言统一终态自封顶 `read_artifact({ artifactRef, offset?, limit? })`（严格 `<= 8192` UTF-8 JSON 字节）、结构化 `implementation_hash`（Descriptor v6，软内容/技能热更零 `409`）与 `SESSION_SCHEMA_VERSION = 6`，并完成全仓 pre-v0.4–v0.8 遗留死代码与旧规格清理；涉及 5 项共同 Schema 升版（`session-configuration@0.6.0`、`conversation-runtime@0.5.0`、`conversation-delegation@0.7.0`、`tool-conversations@0.8.0`、`session-service@0.9.0`）。[变更与升级说明](../CHANGELOG.md)
+- **当前本地发布基线（`0.10.0`）**　三语言包与锁文件统一升至 `0.10.0`（继续沿用 `SESSION_SCHEMA_VERSION = 6`，兼容 `0.9.0` 会话数据卷，核心零新增第三方依赖），交付 O(working_set) 惰性前缀冷开与可重算 v6 派生索引（`manifest.summary`、有序 `ids`、四类逻辑二级元数据、保留最近 2 代索引、浅结果水合 `readRequestResult`、钉死复用只读句柄、`SecondaryMetaIndex`、Overlay 零全表拷贝提交与 Rust 零整文件读/零 `panic!`/零 `unsafe`）、三处一致索引化读原语（`messagesPage` 四模式字节上限无洞分页、`toolFactsByRefs` 批量元数据与严格验签、`messageSummaries` 零正文 `pread` 轻量摘要）、非阻塞异步冷开/分叉与取消安全（Rust `spawn_blocking` + RAII 守卫、Python `to_thread` + `asyncio.Condition`、TS 非阻塞 `fs/promises` + 同步原子发布）、容错无锁 `listSessionSummaries()` 以及 100% 无锁只读 `inspectSession(sessionId)`；涉及 3 项共同 Schema 升版（`session-service@0.10.0`、`tool-conversations@0.9.0`、`timeline-branches@0.4.0`）。[变更与升级说明](../CHANGELOG.md)
+- **历史基线（`0.9.0`）**　独立 `agentskills.io` 解析器、卷级 CAS `.skill-blobs/`、`resolveSpawn` + `inheritSkills`、保 KV Cache `load_skill`、统一终态 `read_artifact`、结构化 `implementation_hash` v6 与 `SESSION_SCHEMA_VERSION = 6`（tag `v0.9.0`）。
 - **历史基线（`0.8.0`）**　动态 Host Surface（`updateSurface`）、中性 `toolPool`、统一工具分类、三层会话覆盖栈、Layer 7 `<tool_changes>`、`sideband.toolsMode` 与 `SESSION_SCHEMA_VERSION = 5`（tag `v0.8.0`）。
 - **最近带附注 tag 的早期基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）；**首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
 - **许可证与分发范围**：本项目采用 **Proprietary / All rights reserved** 许可（见 [LICENSE](../LICENSE)）。三个语言包仅允许上传至私有 registry 或在书面许可下交付，不得发布到公共 npm、PyPI 或 crates.io。
@@ -74,6 +75,22 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.10.0 本地发布基线（2026-12-01）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.10.0`（沿用 `SESSION_SCHEMA_VERSION = 6`，核心零新增第三方依赖） |
+| 升版的 3 项共同 schema | `session-service@0.10.0`、`tool-conversations@0.9.0`、`timeline-branches@0.4.0` |
+| 维持原版的 9 项共同 schema | `conversation-runtime@0.5.0`、`async-execution-engine@0.3.0`、`sideband-and-collaboration@0.2.0`、`context-compaction@0.2.0`、`human-interaction@0.1.0`、`session-configuration@0.6.0`、`model-catalog@0.4.0`、`usage-statistics@0.3.0`、`conversation-delegation@0.7.0` |
+| 规格与代码独立审查 | 根规格经独立 `software-architect` 2 轮对抗审查并修补全部 5 P0 / 8 P1 / 4 P2；三语言实现各经 2–3 轮独立架构师代码审查及跨语言边界交叉验证（含 `DigestDrift` 尾回放/自愈、`manifest.frontier.seq` 篡改回退、开放态删除免刷盘、异步取消门控原子性）全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，三语言 6 层 DAG 均保持 `0` 向上依赖、`0` SCC |
+| 交付状态 | 附注 tag `v0.10.0`（归档 [2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads](../openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/proposal.md)）；私有 registry 上传待执行 |
+
+| 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
+|---|---|---|
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：378 / 378 通过（113 文件 0 向上/0 SCC） | `npm run test:package`：PASS（`0.10.0`, 243 entries, 8 prompts） |
+| Python | `.venv/bin/python -m pytest -q tests`：225 passed, 249 subtests passed（110 模块 0 向上/0 SCC，`dependencies = []`） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.10.0-py3-none-any.whl`, 129 entries, 8 prompts） |
+| Rust | `cargo test --locked --all-targets --all-features`：266 passed, 0 failed（0 warnings）；`--all-targets`：264 passed, 0 failed（0 warnings；0 新增 crate；0 向上/0 SCC） | `python3 scripts/check-package.py`：OK（`solaris-agent-0.10.0.crate`, 184 entries, 8 prompts，全量 v0.10.0 公开 API 覆盖；已清理 `rust/target`） |
 
 ### v0.9.0 本地发布基线（2026-12-01）
 

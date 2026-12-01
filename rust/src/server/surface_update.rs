@@ -193,7 +193,7 @@ impl AgentServer {
         let mut per_session_all_branch_skills: Vec<BTreeSet<(String, String)>> =
             Vec::with_capacity(locked_sessions.len());
 
-        for (sid, _, st) in &locked_sessions {
+        for (sid, _, st) in &mut locked_sessions {
             let mut ref_profiles: BTreeSet<String> = BTreeSet::new();
             let mut ref_models: BTreeSet<(String, String)> = BTreeSet::new();
             let mut ref_inst_presets: BTreeSet<(String, String)> = BTreeSet::new();
@@ -201,55 +201,61 @@ impl AgentServer {
             let mut ref_loaded_skills: BTreeSet<(String, String)> = BTreeSet::new();
             let mut conv_profile_by_id: HashMap<String, String> = HashMap::new();
 
-            st.journal.for_each_batch_change(|_seq, id, val| {
-                if !val.is_object() {
-                    return;
-                }
-                if id == SESSION_META_KEY {
-                    if let Some(rpid) = val["rootProfileId"].as_str()
-                        && !rpid.is_empty()
-                    {
-                        ref_profiles.insert(rpid.to_owned());
+            let versioned = st.journal.versions_matching(|id| {
+                id == SESSION_META_KEY || id.starts_with(CONVERSATION_PREFIX)
+            })?;
+            for (id, versions) in versioned {
+                for (_seq, val) in versions {
+                    if !val.is_object() {
+                        continue;
                     }
-                } else if id.starts_with(CONVERSATION_PREFIX) {
-                    let pk = val["profileKey"].as_str().unwrap_or_default();
-                    if !pk.is_empty() {
-                        ref_profiles.insert(pk.to_owned());
-                        if let Some(cid) = val["conversationId"].as_str() {
-                            conv_profile_by_id.insert(cid.to_owned(), pk.to_owned());
+                    if id == SESSION_META_KEY {
+                        if let Some(rpid) = val["rootProfileId"].as_str()
+                            && !rpid.is_empty()
+                        {
+                            ref_profiles.insert(rpid.to_owned());
                         }
-                    }
-                    if let Some(m) = val.pointer("/activeBinding/model").and_then(Value::as_str)
-                        && !m.is_empty()
-                    {
-                        ref_models.insert((pk.to_owned(), m.to_owned()));
-                    }
-                    if let Some(ip) = val
-                        .pointer("/activeBinding/instructionPreset")
-                        .and_then(Value::as_str)
-                        && !ip.is_empty()
-                    {
-                        ref_inst_presets.insert((pk.to_owned(), ip.to_owned()));
-                    }
-                    if let Some(sp) = val
-                        .pointer("/activeBinding/settlePreset")
-                        .and_then(Value::as_str)
-                        && !sp.is_empty()
-                    {
-                        ref_settle_presets.insert((pk.to_owned(), sp.to_owned()));
-                    }
-                    if let Some(skills_arr) = val
-                        .pointer("/activeBinding/loadedSkills")
-                        .and_then(Value::as_array)
-                    {
-                        for s in skills_arr.iter().filter_map(Value::as_str) {
-                            if !s.is_empty() {
-                                ref_loaded_skills.insert((pk.to_owned(), s.to_owned()));
+                    } else if id.starts_with(CONVERSATION_PREFIX) {
+                        let pk = val["profileKey"].as_str().unwrap_or_default();
+                        if !pk.is_empty() {
+                            ref_profiles.insert(pk.to_owned());
+                            if let Some(cid) = val["conversationId"].as_str() {
+                                conv_profile_by_id.insert(cid.to_owned(), pk.to_owned());
+                            }
+                        }
+                        if let Some(m) =
+                            val.pointer("/activeBinding/model").and_then(Value::as_str)
+                            && !m.is_empty()
+                        {
+                            ref_models.insert((pk.to_owned(), m.to_owned()));
+                        }
+                        if let Some(ip) = val
+                            .pointer("/activeBinding/instructionPreset")
+                            .and_then(Value::as_str)
+                            && !ip.is_empty()
+                        {
+                            ref_inst_presets.insert((pk.to_owned(), ip.to_owned()));
+                        }
+                        if let Some(sp) = val
+                            .pointer("/activeBinding/settlePreset")
+                            .and_then(Value::as_str)
+                            && !sp.is_empty()
+                        {
+                            ref_settle_presets.insert((pk.to_owned(), sp.to_owned()));
+                        }
+                        if let Some(skills_arr) = val
+                            .pointer("/activeBinding/loadedSkills")
+                            .and_then(Value::as_array)
+                        {
+                            for s in skills_arr.iter().filter_map(Value::as_str) {
+                                if !s.is_empty() {
+                                    ref_loaded_skills.insert((pk.to_owned(), s.to_owned()));
+                                }
                             }
                         }
                     }
                 }
-            });
+            }
 
             // Also include live in-flight `conversation_spawn` target profile reservations!
             for pid in st.pending_spawn_profiles.values() {
@@ -258,8 +264,8 @@ impl AgentServer {
                 }
             }
 
-            // Include all queued `PendingDirective` target models, presets, and skills!
-            for (id, val) in st.journal.records() {
+            // Include all queued `PendingDirective` target models, presets, and skills from working_set!
+            for (id, val) in st.journal.working_set() {
                 if let Some((cid, _)) = parse_pending_directive_key(id)
                     && val.is_object()
                     && val["status"].as_str() == Some("queued")
@@ -499,7 +505,7 @@ impl AgentServer {
             if changed {
                 let sess_ov = st.session_overrides();
                 let mut cmap = BTreeMap::new();
-                for (k, v) in st.journal.records() {
+                for (k, v) in st.journal.working_set() {
                     if k.starts_with(CONVERSATION_PREFIX)
                         && v.is_object()
                         && v["lifecycle"].as_str() != Some("closed")
@@ -507,7 +513,7 @@ impl AgentServer {
                         && let Some(pk) = v["profileKey"].as_str()
                         && let Some(prof) = old_snap.profiles.get(pk)
                     {
-                        let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                        let has_comp = load_compaction_view(st.journal.working_set(), cid).is_some();
                         let has_bg = sess.background_tasks().has_active_for_conversation(cid);
                         let eval = evaluate_conversation_tools(
                             &old_eff,
@@ -582,7 +588,7 @@ impl AgentServer {
                 let sess_ov = st.session_overrides();
                 let before_map = &pre_tool_snaps[idx];
                 let mut events = Vec::new();
-                for (k, v) in st.journal.records() {
+                for (k, v) in st.journal.working_set() {
                     if k.starts_with(CONVERSATION_PREFIX)
                         && v.is_object()
                         && v["lifecycle"].as_str() != Some("closed")
@@ -590,7 +596,7 @@ impl AgentServer {
                         && let Some(pk) = v["profileKey"].as_str()
                         && let Some(prof) = new_snap.profiles.get(pk)
                     {
-                        let has_comp = load_compaction_view(st.journal.records(), cid).is_some();
+                        let has_comp = load_compaction_view(st.journal.working_set(), cid).is_some();
                         let has_bg = sess.background_tasks().has_active_for_conversation(cid);
                         let eval = evaluate_conversation_tools(
                             &new_eff,

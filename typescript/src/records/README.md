@@ -15,11 +15,13 @@
 |---|---|
 | [change.ts](change.ts) | 零依赖变更项叶类型 `Change = { id: string; value: unknown }`，供 `records/` 向下产出变更并由 [storage/journalCodec.ts](../storage/journalCodec.ts) 重导出 |
 | [message.ts](message.ts) | 持久消息叶类型 `StoredToolCallEntry` 与 `StoredMessage`（仅依赖 `definitions/content.ts`），供 `conversation.ts` 与 `synthetic.ts` 单向共享 |
-| [conversation.ts](conversation.ts) | 定义 `SESSION_SCHEMA_VERSION = 6`、`assertSupportedSessionSchema`、正交键构造/解析器与 `SessionMetaRecord`、`SessionOverridesRecord`、`ConversationToolPool`、`ActiveBinding`（`loadedSkills`、`instructionPreset`）、`ConversationRecord`、`TurnRecord`、`InboxMessageRecord`、`PendingDirectiveRecord`、`CompactionViewRecord`、`SidebandRunRecord` 及加载校验函数（并重导出 `StoredMessage` / `StoredToolCallEntry`） |
+| [branchMetaView.ts](branchMetaView.ts) | 零同级 `records/*` 依赖的 L1 二级元数据 DTO（`MessageMeta`、`AttemptMeta`、`CallMeta`、`RequestMeta`、`LifecycleMeta`、`TimelineRowMeta`、`RowMeta`、`JournalManifestSummary`、`ShallowRequestResponse`、`BranchMetaView`）与 `WeakMap` 绑定器（`attachBranchMetaView`、`getBranchMetaView`），供 L1–L5 按分支执行 O(working_set) 零全表 `pread` 查询 |
+| [metaIndex.ts](metaIndex.ts) | 共享中性键前缀、Unicode 标量码点安全截断（`truncateCodePoints`）与 `preview`/`contentBytes` 提取器（纯图片消息 `contentBytes = 0` 且回退 `"[image]"`）、逻辑响应还原后的 `extractRowMeta`、零拷贝增量叠层 `OverlayRecords` 及 `computeBranchSummary` 摘要构造器 |
+| [conversation.ts](conversation.ts) | 定义 `SESSION_SCHEMA_VERSION = 6`、`assertSupportedSessionSchema`、正交键构造/解析器与 `SessionMetaRecord`、`SessionOverridesRecord`、`ConversationToolPool`、`ActiveBinding`（`loadedSkills`、`instructionPreset`）、`ConversationRecord`、`TurnRecord`、`InboxMessageRecord`、`PendingDirectiveRecord`、`CompactionViewRecord`、`SidebandRunRecord` 及按 `BranchMetaView`/活跃窗口加载校验函数（`loadActiveWindowMessages`、`loadQueuedPendingDirectives` 等，并重导出 `StoredMessage` / `StoredToolCallEntry`） |
 | [taskBoard.ts](taskBoard.ts) | 重导出 `definitions/taskBoard.ts` 类型，提供 `conv:<cid>:board` 键构造、初始化/更新校验（`applyTaskBoardUpdate`）与冷重放解析（Layer 7 XML 提醒与结算守卫位于 [runtime/taskboard.ts](../runtime/taskboard.ts)） |
 | [synthetic.ts](synthetic.ts) | 定义 `SyntheticExchangeRecord` 与 `SyntheticExchangeKind`，实现严格成对 `synthetic: true` 工具交换构造与物化为连续 `StoredMessage` 序列（零伪造 `role: 'user'`） |
-| [interaction.ts](interaction.ts) | 定义 `InteractionRecord`、`InteractionKind`、`InteractionStatus`、`InteractionTimeoutBehavior`，实现 `interaction:<id>` 键解析、构造与冷重放校验 |
-| [timeline.ts](timeline.ts) | 定义 `TimelineNode`、`TimelineBranch`、`TimelinePoint`、`CurrentMarker` 与 `TimelineIndex`，实现 `checkedTimeline`、前驱链推导 `chain`/`visible`、静止安全点判据 `pointReady` 与 `CompactionView` 分支继承 |
-| [closure.ts](closure.ts) | 定义 `ClosureMessage`，计算已完全闭合的工具与对话步边界 |
+| [interaction.ts](interaction.ts) | 定义 `InteractionRecord`、`InteractionKind`、`InteractionStatus`、`InteractionTimeoutBehavior`，实现 `interaction:<id>` 键解析、构造、冷重放校验及基于 `BranchMetaView` 的零全表 `loadPendingInteractions` |
+| [timeline.ts](timeline.ts) | 定义 `TimelineNode`、`TimelineBranch`、`TimelinePoint`、`CurrentMarker` 与 `TimelineIndex`，实现基于键集的 `checkedTimeline`、前驱链推导 `chain`/`visible`、基于 `BranchMetaView` 的零全表静止安全点判据 `pointReady` 与 `CompactionView` 分支继承 |
+| [closure.ts](closure.ts) | 定义 `ClosureMessage`，优先经 `BranchMetaView` 零全表计算已完全闭合的工具与对话步边界 |
 | [attempt.ts](attempt.ts) | 定义 `AttemptKey` 与 `IdentifiedAttempt`，提供 `attemptKey`、`parseAttemptKey`、`uniqueAttemptForms` 与 `requestAttempts`（具体尝试载荷结构位于 [llm/attempt.ts](../llm/attempt.ts)） |
 | [binding.ts](binding.ts) | 定义 `BindingRecord` 与 `BINDING_KEY`，提供 `bindingRecord` 构造器与 `checkedBinding` 重放校验 |

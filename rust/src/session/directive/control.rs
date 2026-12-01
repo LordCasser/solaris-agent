@@ -7,9 +7,8 @@ use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
-    conversation_change, directive_change, load_conversation_messages,
-    load_conversation_turns, load_pending_directives, message_change, pending_directive_change,
-    turn_change,
+    conversation_change, directive_change, load_conversation_turns, load_pending_directives,
+    message_change, pending_directive_change, turn_change,
 };
 use crate::runtime::execution::turn_driver::apply_binding_behaviors;
 use crate::runtime::interaction::InteractionChannel;
@@ -42,7 +41,7 @@ impl Session {
             })?;
             let lc = conv["lifecycle"].as_str().unwrap_or_default();
             if lc == "idle" {
-                if !load_pending_directives(st.journal.records(), Some(&cid), true).is_empty() {
+                if !load_pending_directives(st.journal.working_set(), Some(&cid), true).is_empty() {
                     should_drain = true;
                     return Ok(json!({"conversationId": cid, "status": "draining"}));
                 }
@@ -54,7 +53,7 @@ impl Session {
                     .with_details(json!({"conversationId": cid, "lifecycle": lc})));
             }
             let stamp = now();
-            let turns = load_conversation_turns(st.journal.records(), &cid);
+            let turns = load_conversation_turns(st.journal.working_set(), &cid);
             let running_turn = turns
                 .iter()
                 .rev()
@@ -129,7 +128,7 @@ impl Session {
                 let mut q = VecDeque::from([cid.to_owned()]);
                 let mut seen = HashSet::from([cid.to_owned()]);
                 while let Some(cur) = q.pop_front() {
-                    for child in children_of_in_records(st.journal.records(), &cur, false) {
+                    for child in children_of_in_records(st.journal.working_set(), &cur, false) {
                         if let Some(chid) = child["conversationId"].as_str()
                             && seen.insert(chid.to_owned())
                         {
@@ -160,7 +159,7 @@ impl Session {
         let res = self.with_state(|st| -> Result<Value> {
             let stamp = now();
             let mut changes: Vec<Value> = Vec::new();
-            let records_snap = st.journal.records().clone();
+            let records_snap = st.journal.working_set().clone();
 
             for tid in &target_ids {
                 let Some(conv) = st.get_conversation(tid) else {
@@ -239,62 +238,75 @@ impl Session {
 
                 let mut upd = conv;
                 let mut cursor = upd["messageCount"].as_u64().unwrap_or(0);
-                let msgs = load_conversation_messages(&records_snap, tid);
-                let mut paired_refs: HashSet<String> = msgs
-                    .iter()
-                    .filter(|m| m["role"].as_str() == Some("tool"))
-                    .filter_map(|m| m["callRef"].as_str().map(str::to_owned))
-                    .collect();
-                for m in &msgs {
-                    if m["role"].as_str() == Some("assistant")
-                        && let Some(tcs) = m["toolCalls"].as_array()
-                    {
-                        for tc in tcs {
-                            let Some(cref) = tc["callRef"].as_str() else {
-                                continue;
-                            };
-                            if !paired_refs.insert(cref.to_owned()) {
-                                continue;
-                            }
-                            let call_obj = updated_calls.get(cref).or_else(|| {
-                                records_snap
-                                    .get(&format!("call:{cref}"))
-                                    .filter(|v| v.is_object())
-                            });
-                            let (rc, is_err) = match call_obj {
-                                Some(co)
-                                    if co["status"].as_str() != Some("running")
-                                        && co["receiptContent"].is_string() =>
-                                {
-                                    (
-                                        co["receiptContent"]
-                                            .as_str()
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                        co["receiptIsError"].as_bool().unwrap_or(false),
-                                    )
+                let unpaired = st.journal.unpaired_assistant_msg_indices(tid);
+                if !unpaired.is_empty() {
+                    let mut paired_refs: HashSet<String> = st
+                        .journal
+                        .active_conversation_messages_meta(tid)
+                        .map(|slots| {
+                            slots
+                                .values()
+                                .filter(|s| s.meta.role == "tool")
+                                .filter_map(|s| s.meta.call_ref.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (idx, seq) in unpaired {
+                        let Some(m) = st.journal.read_message_at_seq(tid, idx, seq)? else {
+                            continue;
+                        };
+                        if m["role"].as_str() == Some("assistant")
+                            && let Some(tcs) = m["toolCalls"].as_array()
+                        {
+                            for tc in tcs {
+                                let Some(cref) = tc["callRef"].as_str() else {
+                                    continue;
+                                };
+                                if !paired_refs.insert(cref.to_owned()) {
+                                    continue;
                                 }
-                                _ => (
-                                    error_content("cancelled", Some("Conversation was cancelled.")),
-                                    true,
-                                ),
-                            };
-                            changes.push(message_change(
-                                tid,
-                                json!({
-                                    "index": cursor,
-                                    "role": "tool",
-                                    "content": rc,
-                                    "callRef": cref,
-                                    "callId": tc["id"],
-                                    "name": tc["name"],
-                                    "isError": is_err,
-                                    "turnId": m["turnId"].as_str().or(active_turn_id.as_deref()).unwrap_or("cancelled"),
-                                    "requestId": m["requestId"].as_str().or(active_req_id.as_deref()).unwrap_or("cancelled"),
-                                    "createdAt": stamp,
-                                }),
-                            ));
-                            cursor += 1;
+                                let call_obj = if let Some(u) = updated_calls.get(cref) {
+                                    Some(u.clone())
+                                } else {
+                                    st.journal
+                                        .get_record(&format!("call:{cref}"))?
+                                        .filter(|v| v.is_object())
+                                };
+                                let (rc, is_err) = match call_obj.as_ref() {
+                                    Some(co)
+                                        if co["status"].as_str() != Some("running")
+                                            && co["receiptContent"].is_string() =>
+                                    {
+                                        (
+                                            co["receiptContent"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .to_owned(),
+                                            co["receiptIsError"].as_bool().unwrap_or(false),
+                                        )
+                                    }
+                                    _ => (
+                                        error_content("cancelled", Some("Conversation was cancelled.")),
+                                        true,
+                                    ),
+                                };
+                                changes.push(message_change(
+                                    tid,
+                                    json!({
+                                        "index": cursor,
+                                        "role": "tool",
+                                        "content": rc,
+                                        "callRef": cref,
+                                        "callId": tc["id"],
+                                        "name": tc["name"],
+                                        "isError": is_err,
+                                        "turnId": m["turnId"].as_str().or(active_turn_id.as_deref()).unwrap_or("cancelled"),
+                                        "requestId": m["requestId"].as_str().or(active_req_id.as_deref()).unwrap_or("cancelled"),
+                                        "createdAt": stamp,
+                                    }),
+                                ));
+                                cursor += 1;
+                            }
                         }
                     }
                 }
@@ -384,7 +396,7 @@ impl Session {
                 if conv["lifecycle"].as_str() != Some("idle") || self.is_driver_running(cid) {
                     return Ok(None);
                 }
-                let queued = load_pending_directives(st.journal.records(), Some(cid), true);
+                let queued = load_pending_directives(st.journal.working_set(), Some(cid), true);
                 let Some(nxt) = queued.into_iter().next() else {
                     return Ok(None);
                 };

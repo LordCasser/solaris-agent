@@ -55,11 +55,27 @@ def _original_producer_call_ref(
 ) -> str:
     """Preserve original producer's ``callRef`` across multi-hop inbox forwarding."""
     if matched_call.get("conversationId") != caller_id:
+        journal = getattr(records, "_journal", None)
+        sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+        if sec is not None:
+            imap = sec.active_inboxes.get(caller_id) or {}
+            for key, (_seq, meta) in imap.items():
+                if meta.get("status") != "delivered" or not meta.get("hasArtifactRefs"):
+                    continue
+                val = records.get(key)
+                if not isinstance(val, dict) or val.get("status") != "delivered":
+                    continue
+                producers = val.get("artifactProducers")
+                if isinstance(producers, dict) and isinstance(producers.get(ref), str) and producers[ref]:
+                    return producers[ref]
+            return str(matched_call.get("callRef") or "")
+
         prefix = f"conv:{caller_id}:inbox:"
-        for key, val in records.items():
-            if not key.startswith(prefix) or not isinstance(val, dict):
+        for key in records:
+            if not key.startswith(prefix):
                 continue
-            if val.get("status") != "delivered":
+            val = records.get(key)
+            if not isinstance(val, dict) or val.get("status") != "delivered":
                 continue
             producers = val.get("artifactProducers")
             if isinstance(producers, dict) and isinstance(producers.get(ref), str) and producers[ref]:

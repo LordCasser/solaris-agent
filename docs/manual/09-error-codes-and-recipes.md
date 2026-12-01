@@ -38,7 +38,7 @@
 | `deadlock-detected` / `self-target-forbidden` / `conversation-cycle` | `400` | `conversation_observe`/`ask` 等待环、自问或非法 `reparent` 成环 |
 | `tool-outside-pool` | `403` | `Directive({ type: 'tools', tools })` 请求的工具超出该对话 `toolPool` 边界（取代历史 `tool-outside-birth-scope`） |
 | `not-descendant` / `board-access-denied` / `approval-denied` | `403` | 越权取消非后代、越出 `TaskBoard.visibility` 读取黑板、审批被拒 |
-| `safe-point-not-found` / `rewind-point-not-found` / `interaction-not-found` / `artifact-not-found` / `skill-not-found` / `profile-not-found` | `404` | 目标安全点、交互单、同树附件、允许集外技能或缺失 Profile 不可达 |
+| `safe-point-not-found` / `rewind-point-not-found` / `branch-not-found` / `conversation-not-found` / `interaction-not-found` / `artifact-not-found` / `skill-not-found` / `profile-not-found` | `404` | 目标安全点、时间线分支、对话、交互单、同树附件、允许集外技能或缺失 Profile 不可达 |
 | `tool-name-conflict` / `surface-in-use` / `model-in-use` / `skill-in-use` / `reentrant-surface-update` | `409` | 装配或 `updateSurface` 存在跨组重名、删除在用 Profile/预设/模型/固定技能（全分支/`PendingDirective`）、或在持 `commitMutex` 回调内重入 `updateSurface` |
 | `request-id-conflict` / `stale-branch` / `interaction-already-settled` / `sideband-commit-closed` / `target-closed` / `max-active-children` / `delegation-depth-exceeded` | `409` | 幂等键载荷冲突、过期分支头、交互单已结、旁路提交已封口、发往已关闭对话或拓扑容量/深度超限 |
 | `turn-duration-exceeded` / `tool-timeout` / `ask-user-timed-out` / `approval-timed-out` | `408` | 单轮时间、单工具看门狗或 HITL 超时 |
@@ -70,7 +70,8 @@
 | 热更新与工具枚举 | `server.updateSurface(patch)` / `server.listTools(filter)` | `server.update_surface(...)` / `server.list_tools(...)` | `server.update_surface(patch)` / `server.list_tools(filter)` |
 | 会话覆盖与 6 态视图 | `session.setOverrides(patch)` / `session.listTools(filter)` | `session.set_overrides(...)` / `session.list_tools(...)` | `session.set_overrides(patch)` / `session.list_tools(filter)` |
 | 协议装饰基元 | `defaultProtocol` | `DefaultProtocol` | `DefaultProtocol` |
-| 会话管理 | `createSession` / `openSession` / `forkSession` / `deleteSession` / `listSessions` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` |
+| 会话管理与无锁只读 | `createSession` / `openSession` / `forkSession` / `deleteSession` / `listSessions` / `listSessionSummaries` / `inspectSession` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` / `list_session_summaries` / `inspect_session` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` / `list_session_summaries` / `inspect_session` |
+| 索引化只读查询 | `messagesPage` / `messageSummaries` / `toolFactsByRefs` | `messages_page` / `message_summaries` / `tool_facts_by_refs` | `messages_page` / `message_summaries` / `tool_facts_by_refs` |
 | 指令控制 | `conv.directive` / `followUp` / `steer` / `interrupt` / `cancel` | `conv.directive` / `follow_up` / `steer` / `interrupt` / `cancel` | `conv.directive` / `submit` / `submit_parts` / `steer` / `interrupt` / `cancel` |
 | 异步事件 | `session.postEvent(opts)` | `session.post_event(...)` | `session.post_event(opts)` |
 | 旁路与探针 | `conv.sideband({ ..., toolsMode })` / `conv.probe({ ..., toolsMode })` | `conv.sideband(..., tools_mode=...)` / `conv.probe(..., tools_mode=...)` | `conv.sideband(opts)` / `conv.probe(opts)`（`SidebandToolsMode`） |

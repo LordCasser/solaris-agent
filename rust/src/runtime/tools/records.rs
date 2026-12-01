@@ -1,6 +1,4 @@
-//! Tool CallRecord helpers, structured error receipts, and schedule terminal ordering.
-
-use std::collections::BTreeMap;
+//! Tool CallRecord helpers and structured error receipts.
 
 use serde_json::{Value, json};
 
@@ -19,17 +17,4 @@ pub(crate) fn error_content(code: &str, message: Option<&str>) -> String {
         err["message"] = json!(m);
     }
     json!({"error": err}).to_string()
-}
-
-pub(crate) fn next_schedule_terminal_order(records: &BTreeMap<String, Value>, turn_id: &str) -> u64 {
-    let mut highest = 0u64;
-    for (k, v) in records {
-        if !k.starts_with("call:") || v["turnId"].as_str() != Some(turn_id) {
-            continue;
-        }
-        if let Some(order) = v["schedule"]["terminalOrder"].as_u64() {
-            highest = highest.max(order);
-        }
-    }
-    highest + 1
 }

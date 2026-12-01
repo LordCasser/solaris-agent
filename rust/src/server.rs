@@ -3,6 +3,7 @@
 
 pub mod agent_server;
 mod lifecycle;
+mod readonly;
 mod surface_update;
 
 /// Backwards-compatible public re-export of surface option & view types moved to `crate::surface`.
@@ -14,6 +15,10 @@ pub mod surface {
     };
 }
 
+pub use crate::observation::indexed::{
+    InspectorSessionView, SessionSummary, SessionSummaryStatus,
+};
+pub use crate::session::SessionInspector;
 pub use crate::storage::{
     DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, StorageLayout,
     StorageLockScope, StorageOptions,

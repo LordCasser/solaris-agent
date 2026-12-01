@@ -1,34 +1,70 @@
-/** Append-only JSONL journal: cold replay, tail repair, fsynced batches, physical snapshots,
-    the derived publication (offset rows + manifest), and the slice 4 hydrate path: with a
-    verified manifest, open materializes the published prefix on demand — per line,
-    digest-verified, decoded through the existing codec against a sparse reference
-    candidate — and replays only the unpublished tail through the dense decode. Any
-    mismatch or damage discards the whole candidate and replays dense; no partial
-    authority is ever served. */
-import { closeSync, fsyncSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
+/** Append-only JSONL journal with O(working_set) lazy prefix open, unified SecondaryMetaIndex,
+ *  shallow `readRequestResult` hydration, persistent pinned read-only fd, and non-blocking async open. */
+import {
+  closeSync,
+  fstat,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
+  mkdirSync,
+  open,
+  openSync,
+  read,
+  writeSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
 import { clone, isJsonObject, persistableReplacer } from '../util/json.js';
-import { SESSION_META_KEY } from '../records/conversation.js';
-import { decodeResponses, encodeResponses } from './response.js';
+import { parseMessageKey, parseTurnKey, SESSION_META_KEY } from '../records/conversation.js';
 import {
-  buildManifest, classifySource, cleanupGenerations, indexDirectoryFor, observeSource,
-  publishManifestFile, serializeRows, valueDigestOf, writeGenerationFile,
-  PUBLISH_PENDING_BYTES, PUBLISH_PENDING_BATCHES,
+  attachBranchMetaView,
+  computeBranchSummary,
+  extractRowMeta,
+  REQUEST_PREFIX,
+  type BranchMetaView,
+  type RowMeta,
+  type ShallowRequestResponse,
+} from '../records/metaIndex.js';
+import { BRANCH_PREFIX, checkedTimeline, REWIND_PREFIX, visible } from '../records/timeline.js';
+import {
+  decodeResponses,
+  decodeShallowRequestResult,
+  encodeResponses,
+  hydrateAttemptShallow,
+  hydrateMessageShallow,
+  hydrateTurnShallow,
+} from './response.js';
+import {
+  buildManifest,
+  classifySource,
+  classifySourceAsync,
+  cleanupGenerations,
+  indexDirectoryFor,
+  observeSource,
+  publishManifestFile,
+  RejectReason,
+  serializeRows,
+  valueDigestOf,
+  writeGenerationFile,
+  PUBLISH_PENDING_BATCHES,
+  PUBLISH_PENDING_BYTES,
 } from './journalIndex.js';
-import type { IndexRow, JournalManifest, SourceVerdict } from './journalIndex.js';
+import type { IndexRow, JournalManifest, SourceObservation, SourceVerdict } from './journalIndex.js';
 import {
   collectCodecRefs,
   corrupt,
   decodeRow,
   DigestDrift,
+  findLastNewlineOffsetSync,
   isErrno,
   isolate,
   LazyRecords,
   MAX_RECORD_BYTES,
-  readRegion,
+  readRegionFromFd,
   storageFailure,
+  STREAM_CHUNK_BYTES,
+  streamLinesSyncFromFd,
   validChange,
   type Change,
   type FastPrefix,
@@ -36,46 +72,20 @@ import {
   type JournalRow,
   type StoredVersion,
 } from './journalCodec.js';
+import { LazyBranchView, SecondaryMetaIndex, type LazyBranchHost } from './secondaryIndex.js';
 
-export { MAX_RECORD_BYTES, type Change };
+export { MAX_RECORD_BYTES, type Change, LazyBranchView, SecondaryMetaIndex };
 
 type Publication = { manifest: JournalManifest; generationBytes: Buffer };
 
-/** A publication that failed is recorded by the pending counters alone: they
-    keep their values, so the next threshold crossing or close retries once. */
 type DerivedState = {
-  /** The loaded sidecar's verified frontier, or null without a trusted one. */
   published: { manifest: JournalManifest; frontierSeq: number; frontierOffset: number } | null;
-  /** Rows recorded by this writer (appends and a kept repaired tail). */
-  readonly pendingRows: IndexRow[];
-  /** Unpublished bytes and batches counted from the loaded frontier. */
   pendingBytes: number;
   pendingBatches: number;
-  /** 片 5 钩子：timeline.fork 在 rewind 批次提交前置位，该批无视阈值发布。 */
   forcePublish: boolean;
+  previousGeneration: string | undefined;
 };
 
-/** Append-only session log: replayed on open, fsynced on every append.
-
-    Single process, single writer. `records` is the state rebuilt from the log
-    at open time and kept current by every committed append, so readers see
-    one record per id with its latest committed value. A committed batch never
-    changes, so it is parsed once into `batches` and `versionsById` (the index
-    points at the same parsed values; the JSON text is not kept). `snapshot`
-    and `versions` clone from that index instead of reparsing.
-    `firstCommitSeq` returns only the earliest commit seq and does not clone.
-    Once a write or fsync fails the journal is faulted: every later append is
-    rejected with `storage-failed`, never retried or continued.
-
-    Hydrate path: with a verified manifest over a conversation session, the
-    published prefix is not replayed at open. Its values materialize on demand
-    — per line, from digest-verified journal bytes, decoded by the existing
-    codec and reconciled against the published per-id value digests before
-    caching — and only the unpublished tail replays densely. Dense replay
-    remains the whole-candidate fallback for every mismatch, for damaged
-    sidecars, and for journals without a verified index. A rewind batch is
-    still published into that frontier; the frontier is not the authority for
-    current or branch ownership. */
 export type JournalOptions = {
   /** Explicit session identifier used in derived index manifests instead of basename(path). */
   readonly sessionId?: string;
@@ -85,130 +95,571 @@ export type JournalOptions = {
   readonly indexDir?: string;
   /** Strictly read-only snapshot mode: never creates dirs, never opens writer, never repairs tail, never writes index. */
   readonly readOnly?: boolean;
-  /** Optional pre-read journal bytes for single-read TOCTOU-free read-only loading. */
+  /** Optional pre-read journal bytes for single-read testing. */
   readonly initialData?: Buffer;
+  /** Optional cancellation signal for `Journal.openAsync`. */
+  readonly signal?: AbortSignal;
 };
 
-export class Journal {
+export type JournalReadStats = {
+  readonly preadCount: number;
+  readonly preadBytes: number;
+  readonly warmIndexUsed: boolean;
+};
+
+// Low-level callback-based fs wrappers over raw numeric `fd` for non-blocking libuv I/O + instant synchronous close.
+function openFdAsync(path: string, flags: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    open(path, flags, (err, fd) => (err ? reject(err) : resolve(fd)));
+  });
+}
+
+function fstatBigIntAsync(fd: number): Promise<{ size: bigint; mtimeNs: bigint; ctimeNs: bigint }> {
+  return new Promise((resolve, reject) => {
+    fstat(fd, { bigint: true }, (err, st) => (err ? reject(err) : resolve(st)));
+  });
+}
+
+function preadFdAsync(fd: number, buffer: Buffer, offset: number, length: number, position: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    read(fd, buffer, offset, length, position, (err, bytesRead) => (err ? reject(err) : resolve(bytesRead)));
+  });
+}
+
+async function readRegionAsyncFromFd(
+  fd: number,
+  start: number,
+  end: number,
+  limitOffset?: number,
+): Promise<Buffer | null> {
+  if (start < 0 || end < start) return null;
+  if (limitOffset !== undefined && end > limitOffset) return null;
+  const length = end - start;
+  if (length === 0) return Buffer.alloc(0);
+  const buf = Buffer.alloc(length);
+  try {
+    let total = 0;
+    while (total < length) {
+      const n = await preadFdAsync(fd, buf, total, length - total, start + total);
+      if (n === 0) break;
+      total += n;
+    }
+    return total === length ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+async function findLastNewlineAsyncFromFd(fd: number, fileSize: number, signal?: AbortSignal): Promise<number> {
+  if (fileSize <= 0) return 0;
+  let pos = fileSize;
+  const chunkSize = Math.min(STREAM_CHUNK_BYTES, fileSize);
+  const buf = Buffer.alloc(chunkSize);
+  while (pos > 0) {
+    if (signal?.aborted) throw new ServiceError('cancelled');
+    const start = Math.max(0, pos - chunkSize);
+    const len = pos - start;
+    let total = 0;
+    while (total < len) {
+      const n = await preadFdAsync(fd, buf, total, len - total, start + total);
+      if (n === 0) break;
+      total += n;
+    }
+    const idx = buf.subarray(0, total).lastIndexOf(0x0a);
+    if (idx >= 0) return start + idx + 1;
+    pos = start;
+  }
+  return 0;
+}
+
+async function streamLinesAsyncFromFd(
+  fd: number,
+  startOffset: number,
+  endOffset: number,
+  onLine: (lineText: string, lineOffset: number, rawLineWithLf: Buffer) => boolean | void,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (endOffset <= startOffset) return;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunk = Buffer.alloc(Math.min(STREAM_CHUNK_BYTES, endOffset - startOffset));
+  let filePos = startOffset;
+  let carry = Buffer.alloc(0);
+  let carryStart = startOffset;
+
+  while (filePos < endOffset) {
+    if (signal?.aborted) throw new ServiceError('cancelled');
+    const want = Math.min(chunk.length, endOffset - filePos);
+    let total = 0;
+    while (total < want) {
+      const n = await preadFdAsync(fd, chunk, total, want - total, filePos + total);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total === 0) throw corrupt();
+    const slice = chunk.subarray(0, total);
+    const data = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+    const baseOffset = carry.length > 0 ? carryStart : filePos;
+    let cursor = 0;
+    while (cursor < data.length) {
+      const nl = data.indexOf(0x0a, cursor);
+      if (nl < 0) break;
+      const rawLine = Buffer.from(data.subarray(cursor, nl + 1));
+      if (rawLine.length > MAX_RECORD_BYTES + 1) throw corrupt();
+      let text: string;
+      try {
+        text = decoder.decode(rawLine.subarray(0, rawLine.length - 1));
+      } catch {
+        throw corrupt();
+      }
+      if (onLine(text, baseOffset + cursor, rawLine) === false) return;
+      cursor = nl + 1;
+    }
+    if (cursor < data.length) {
+      const rem = data.subarray(cursor);
+      if (rem.length > MAX_RECORD_BYTES + 1) throw corrupt();
+      carry = Buffer.from(rem);
+      carryStart = baseOffset + cursor;
+    } else {
+      carry = Buffer.alloc(0);
+      carryStart = filePos + total;
+    }
+    filePos += total;
+  }
+  if (carry.length > 0) throw corrupt();
+}
+
+function streamLinesFromBuffer(
+  data: Buffer,
+  startOffset: number,
+  endOffset: number,
+  onLine: (lineText: string, lineOffset: number, rawLineWithLf: Buffer) => boolean | void,
+): void {
+  if (endOffset <= startOffset) return;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let cursor = startOffset;
+  while (cursor < endOffset) {
+    const nl = data.indexOf(0x0a, cursor);
+    if (nl < 0 || nl >= endOffset) throw corrupt();
+    const rawLine = data.subarray(cursor, nl + 1);
+    if (rawLine.length > MAX_RECORD_BYTES + 1) throw corrupt();
+    let text: string;
+    try {
+      text = decoder.decode(rawLine.subarray(0, rawLine.length - 1));
+    } catch {
+      throw corrupt();
+    }
+    if (onLine(text, cursor, Buffer.from(rawLine)) === false) return;
+    cursor = nl + 1;
+  }
+}
+
+export class Journal implements LazyBranchHost {
   readonly path: string;
   private readonly sessionIdOption: string | undefined;
   private readonly responseArtifactsDirOption: string | undefined;
   private readonly indexDirOption: string | undefined;
   private readonly readOnly: boolean;
   seq = 0;
-  /** Latest value per id on the dense path; on the hydrate path this stays
-      empty and the lazy view below serves the same contract. */
+
+  /** Unified in-memory secondary index populated identically across warm prefix, tail, dense replay, and append. */
+  readonly secondaryIndex = new SecondaryMetaIndex();
+  /** Full row offset/digest/meta table 1..seq kept in writer/reader memory (no full journal rescan on publish). */
+  private readonly rowIndex: IndexRow[] = [];
+
   private readonly denseRecords = new Map<string, unknown>();
-  /** The lazy record view of the hydrate path; installed with the fast prefix. */
   private recordsView: LazyRecords | null = null;
-  /** `records` is one record per id with its latest committed value — the map
-      dense replay rebuilds at open, or (hydrate path) the view that resolves
-      published-prefix ids on demand. */
   get records(): Map<string, unknown> {
     return this.recordsView ?? this.denseRecords;
   }
-  /** Logical changes per committed seq, immutable after `remember`. Prefix
-      entries of the hydrate path fill in as their lines materialize. */
+
   private readonly batches: Change[][] = [];
-  /** Versions of one id in ascending commit order. Values alias `batches`. */
   private readonly versionsById = new Map<string, StoredVersion[]>();
-  /** Test observation of which ids, slots, batches and clones a read touched. Production leaves this unset. */
+  private readonly shallowRequestResults = new Map<string, ShallowRequestResponse>();
   private traced: { births: string[]; versions: string[]; ids: number; slots: number; batches: number; clones: number } | null = null;
   private handle: number | null = null;
+  private readFd: number | null = null;
+  private initialBuffer: Buffer | null = null;
+  private snapshotLimitOffset: number | undefined = undefined;
   private faulted = false;
-  /** Physical journal length, maintained from open across appends and tail repair. */
+  private isClosedFlag = false;
+  private derivedPublicationSuppressed = false;
   private size = 0;
-  /** Verified published prefix of the hydrate path; null on the dense path. */
   private fast: FastPrefix | null = null;
-  /** Restore window: from the hydrate install until the first public read or
-      append. Inside it, whole-map iteration yields parsed physical values —
-      the only consumer is the restore path's input adoption (input records
-      carry no codec bodies, so physical = logical there) — and no closed
-      history body is read. Any public read flips to steady state, where
-      iteration materializes each id exactly as `records.get` would. Reads that
-      the restore path itself triggers (the codec's continuation checks call
-      the snapshot callback while an essential record materializes) do not
-      flip: the window only ends for the session's own first public read. */
+  private warmIndexUsed = false;
   private openWindow = false;
   private inMaterialization = false;
-  /** Slice 3 write-side publication state. Feeds the next generation; feeds
-      the read path only through the verified frontier of the hydrate path. */
-  private readonly derived: DerivedState = { published: null, pendingRows: [], pendingBytes: 0, pendingBatches: 0, forcePublish: false };
+  private preadCount = 0;
+  private preadBytes = 0;
+  private readonly derived: DerivedState = {
+    published: null,
+    pendingBytes: 0,
+    pendingBatches: 0,
+    forcePublish: false,
+    previousGeneration: undefined,
+  };
 
-  constructor(path: string, options: JournalOptions = {}) {
+  constructor(path: string, options: JournalOptions = {}, deferLoad = false) {
     this.path = path;
     this.sessionIdOption = options.sessionId;
     this.responseArtifactsDirOption = options.responseArtifactsDir;
     this.indexDirOption = options.indexDir;
     this.readOnly = options.readOnly === true;
-    if (!this.readOnly) {
+    this.attachMetaViewTo(this.denseRecords);
+    if (!deferLoad) {
+      if (!this.readOnly) {
+        try {
+          mkdirSync(dirname(path), { recursive: true });
+        } catch {
+          throw storageFailure();
+        }
+      }
+      this.loadSync(options.initialData);
+    }
+  }
+
+  /** Non-blocking async Journal open using bounded chunked `fs.read` I/O over a single pinned read fd. */
+  static async openAsync(path: string, options: JournalOptions = {}): Promise<Journal> {
+    if (options.signal?.aborted) throw new ServiceError('cancelled');
+    const journal = new Journal(path, options, true);
+    if (!journal.readOnly) {
       try {
         mkdirSync(dirname(path), { recursive: true });
       } catch {
         throw storageFailure();
       }
     }
-    this.load(options.initialData);
+    await journal.loadAsync(options.initialData, undefined, undefined, undefined, options.signal);
+    return journal;
   }
 
-  /** Replay, repair or hydrate the journal's committed bytes.
+  /** Non-blocking async read-only Journal open over an ALREADY-OPEN pinned numeric `fd` (zero reopen TOCTOU).
+   *  Takes ownership of `fd` (closes it on error or when `journal.close()` is called). */
+  static async openFromPinnedFdAsync(params: {
+    readonly fd: number;
+    readonly path: string;
+    readonly snapshotLimitOffset: number;
+    readonly stat: SourceObservation;
+    readonly sessionId?: string;
+    readonly responseArtifactsDir?: string;
+    readonly indexDir?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<Journal> {
+    const journal = new Journal(
+      params.path,
+      {
+        sessionId: params.sessionId,
+        responseArtifactsDir: params.responseArtifactsDir,
+        indexDir: params.indexDir,
+        readOnly: true,
+        signal: params.signal,
+      },
+      true,
+    );
+    await journal.loadAsync(undefined, params.fd, params.stat, params.snapshotLimitOffset, params.signal);
+    return journal;
+  }
 
-      尾修先于 manifest 判定之外的一次完整分类（grok §5.4 残尾规则：残尾按现规则
-      处理后，前沿判定所依据的字节不再含未完成尾；截断不会越过前沿，保留批落在
-      前沿之后）。分类一次；接受且会话形状在快速路径范围内时，frontier 内的行按
-      需物化（不读已闭合历史正文），frontier 之后的完整尾行走现有 dense 解码，
-      残尾交给 repairTail；其余一切形状整体回退 dense 重放。 */
-  private load(initialData?: Buffer): void {
-    let data: Buffer;
+  private attachMetaViewTo(target: ReadonlyMap<string, unknown>): void {
+    const self = this;
+    const view: BranchMetaView = {
+      messagesForConversation: cid => self.secondaryIndex.messagesForConversation(cid, null),
+      allMessages: () => self.secondaryIndex.allMessages(null),
+      calls: cid => self.secondaryIndex.calls(null, cid),
+      callByRef: ref => self.secondaryIndex.callByRef(ref, null),
+      attempts: () => self.secondaryIndex.attempts(null),
+      allPhysicalAttempts: () => self.secondaryIndex.allPhysicalAttempts(),
+      requests: cid => self.secondaryIndex.requests(null, cid),
+      requestByRef: ref => self.secondaryIndex.requestByRef(ref, null),
+      lifecycleByKind: (kind, cid) => self.secondaryIndex.lifecycleByKind(kind, null, cid),
+      firstCommitSeq: id => self.firstCommitSeq(id),
+      readRequestAnnouncedToolPool: ref => self.readRequestAnnouncedToolPool(ref),
+      readRequestResponse: ref => self.readRequestResponse(ref),
+    };
+    attachBranchMetaView(target, view);
+  }
+
+  /** Create a zero-copy lazy branch-scoped view (`LazyBranchView`) backed by `SecondaryMetaIndex`. */
+  branchView(seqs: ReadonlySet<number> | null): LazyBranchView {
+    return new LazyBranchView(this, seqs);
+  }
+
+  /** Exact physical byte offset right after committed batch `seq` (for bounded `forkSession` slicing). */
+  rowEndOffset(seq: number): number | undefined {
+    const row = this.rowIndex[seq - 1];
+    return row === undefined ? undefined : row.offset + row.length;
+  }
+
+  /** Internal diagnostic counters for pread instrumentation tests (not exported from package root). */
+  getReadStats(): JournalReadStats {
+    return {
+      preadCount: this.preadCount,
+      preadBytes: this.preadBytes,
+      warmIndexUsed: this.warmIndexUsed,
+    };
+  }
+
+  /** Reset pread instrumentation counters (tests only). */
+  resetReadStats(): void {
+    this.preadCount = 0;
+    this.preadBytes = 0;
+  }
+
+  // ==================== Synchronous Load (never full-file readFileSync) ====================
+
+  private loadSync(initialData?: Buffer): void {
     if (initialData !== undefined) {
-      data = initialData;
-    } else {
-      try {
-        data = readFileSync(this.path);
-      } catch (error) {
-        if (!isErrno(error, 'ENOENT')) throw storageFailure();
-        data = Buffer.alloc(0);
+      this.initialBuffer = initialData;
+      const complete = initialData.lastIndexOf(0x0a) + 1;
+      const stat: SourceObservation = { size: initialData.length, mtimeNs: null, ctimeNs: null };
+      if (this.readOnly) {
+        this.snapshotLimitOffset = complete;
+        this.size = complete;
+        const verdict = this.observeIndexSync(stat, complete, initialData);
+        const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
+        const hydratePath = accepted !== null && this.fastPathEligibleFromBuffer(accepted, initialData);
+        if (hydratePath) {
+          this.installFastPath(accepted);
+          this.replayRegionFromBuffer(initialData, accepted.frontierOffset, complete);
+        } else {
+          this.replayRegionFromBuffer(initialData, 0, complete);
+        }
+        return;
       }
-    }
-    const complete = data.lastIndexOf(0x0a) + 1;
-    if (this.readOnly) {
-      this.size = complete;
-      this.replay(data.subarray(0, complete));
+      const torn = complete !== initialData.length;
+      const verdict = this.observeIndexSync(stat, complete, initialData);
+      const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
+      const hydratePath = accepted !== null && this.fastPathEligibleFromBuffer(accepted, initialData);
+      if (hydratePath) this.installFastPath(accepted);
+      const handle = this.openWriter();
+      try {
+        if (hydratePath && accepted !== null) this.replayRegionFromBuffer(initialData, accepted.frontierOffset, complete);
+        else this.replayRegionFromBuffer(initialData, 0, complete);
+        if (torn) this.repairTail(initialData.subarray(complete), complete, handle);
+      } catch (error) {
+        this.closeHandlesOnLoadError();
+        throw error;
+      }
+      this.settleDerivedAccounting(accepted);
       return;
     }
-    const torn = complete !== data.length;
-    const verdict = this.observeIndex(data);
-    const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
-    const hydratePath = accepted !== null && this.fastPathEligible(accepted, data);
-    if (hydratePath) this.installFastPath(accepted);
-    const handle = this.openWriter();
+
+    let fileSize = 0;
+    let stat: SourceObservation = { size: 0, mtimeNs: null, ctimeNs: null };
     try {
-      if (hydratePath && accepted !== null) this.replayTail(data, accepted.frontierOffset, complete);
-      else this.replay(data.subarray(0, complete));
-      if (torn) this.repairTail(data.subarray(complete), complete, handle);
+      this.readFd = openSync(this.path, 'r');
+      const st = fstatSync(this.readFd, { bigint: true });
+      fileSize = Number(st.size);
+      stat = { size: fileSize, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
     } catch (error) {
-      this.handle = null;
-      try { closeSync(handle); } catch { /* Preserve the original recovery error. */ }
+      if (!isErrno(error, 'ENOENT')) throw storageFailure();
+      this.readFd = null;
+      fileSize = 0;
+    }
+
+    try {
+      const complete = this.readFd === null ? 0 : findLastNewlineOffsetSync(this.readFd, fileSize);
+      if (this.readOnly) {
+        this.snapshotLimitOffset = complete;
+        this.size = complete;
+        if (this.readFd === null || complete === 0) return;
+        const verdict = this.observeIndexSync(stat, complete);
+        const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
+        const hydratePath = accepted !== null && this.fastPathEligibleFromFd(accepted, this.readFd, complete);
+        if (hydratePath) {
+          this.installFastPath(accepted);
+          this.replayRegionSync(this.readFd, accepted.frontierOffset, complete);
+        } else {
+          this.replayRegionSync(this.readFd, 0, complete);
+        }
+        return;
+      }
+
+      const torn = complete !== fileSize;
+      const verdict = this.readFd !== null && complete > 0 ? this.observeIndexSync(stat, complete) : null;
+      const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
+      const hydratePath = accepted !== null && this.readFd !== null && this.fastPathEligibleFromFd(accepted, this.readFd, complete);
+      if (hydratePath) this.installFastPath(accepted);
+
+      const handle = this.openWriter();
+      if (this.readFd === null) {
+        try {
+          this.readFd = openSync(this.path, 'r');
+        } catch {
+          throw storageFailure();
+        }
+      }
+
+      if (hydratePath && accepted !== null) {
+        this.replayRegionSync(this.readFd, accepted.frontierOffset, complete);
+      } else if (complete > 0) {
+        this.replayRegionSync(this.readFd, 0, complete);
+      }
+      if (torn) {
+        const tornLen = fileSize - complete;
+        if (tornLen > MAX_RECORD_BYTES) {
+          this.truncateTail(complete);
+        } else {
+          const tailBytes = readRegionFromFd(this.readFd, complete, fileSize);
+          if (tailBytes === null) throw storageFailure();
+          this.repairTail(tailBytes, complete, handle);
+        }
+      }
+      this.settleDerivedAccounting(accepted);
+    } catch (error) {
+      this.closeHandlesOnLoadError();
       throw error;
     }
-    this.settleDerivedAccounting(accepted);
   }
 
-  /** Rebuild records from complete lines; seq must be contiguous from 1. */
-  private replay(data: Buffer): void {
-    if (data.length === 0) return;
-    let text: string;
+  // ==================== Non-Blocking Async Load ====================
+
+  private async loadAsync(
+    initialData?: Buffer,
+    pinnedFd?: number,
+    pinnedStat?: SourceObservation,
+    pinnedLimitOffset?: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (initialData !== undefined) {
+      this.loadSync(initialData);
+      return;
+    }
+
+    let fileSize = 0;
+    let stat: SourceObservation = { size: 0, mtimeNs: null, ctimeNs: null };
+    if (pinnedFd !== undefined) {
+      this.readFd = pinnedFd;
+      if (pinnedStat !== undefined) {
+        stat = pinnedStat;
+        fileSize = pinnedStat.size;
+      } else {
+        const st = await fstatBigIntAsync(pinnedFd);
+        fileSize = Number(st.size);
+        stat = { size: fileSize, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+      }
+    } else {
+      try {
+        this.readFd = await openFdAsync(this.path, 'r');
+        const st = await fstatBigIntAsync(this.readFd);
+        fileSize = Number(st.size);
+        stat = { size: fileSize, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+      } catch (error) {
+        if (!isErrno(error, 'ENOENT')) throw storageFailure();
+        this.readFd = null;
+        fileSize = 0;
+      }
+    }
+
     try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(data);
-    } catch {
-      throw corrupt();
-    }
-    for (const line of text.slice(0, -1).split('\n')) {
-      this.publish(this.hydrate(decodeRow(line, this.seq + 1)));
+      if (signal?.aborted) throw new ServiceError('cancelled');
+      const complete = pinnedLimitOffset !== undefined
+        ? pinnedLimitOffset
+        : this.readFd === null
+          ? 0
+          : await findLastNewlineAsyncFromFd(this.readFd, fileSize, signal);
+
+      if (this.readOnly) {
+        this.snapshotLimitOffset = complete;
+        this.size = complete;
+        if (this.readFd === null || complete === 0) return;
+        const verdict = await this.observeIndexAsync(stat, complete);
+        if (signal?.aborted) throw new ServiceError('cancelled');
+        const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
+        const hydratePath = accepted !== null && await this.fastPathEligibleFromFdAsync(accepted, this.readFd, complete);
+        if (hydratePath) {
+          this.installFastPath(accepted);
+          await this.replayRegionAsync(this.readFd, accepted.frontierOffset, complete, signal);
+        } else {
+          await this.replayRegionAsync(this.readFd, 0, complete, signal);
+        }
+        return;
+      }
+
+      const torn = complete !== fileSize;
+      const verdict = this.readFd !== null && complete > 0 ? await this.observeIndexAsync(stat, complete) : null;
+      if (signal?.aborted) throw new ServiceError('cancelled');
+      const accepted = verdict !== null && verdict.kind === 'accept' ? verdict : null;
+      const hydratePath = accepted !== null && this.readFd !== null
+        && await this.fastPathEligibleFromFdAsync(accepted, this.readFd, complete);
+      if (hydratePath) this.installFastPath(accepted);
+
+      const handle = this.openWriter();
+      if (this.readFd === null) {
+        this.readFd = await openFdAsync(this.path, 'r');
+      }
+
+      if (hydratePath && accepted !== null) {
+        await this.replayRegionAsync(this.readFd, accepted.frontierOffset, complete, signal);
+      } else if (complete > 0) {
+        await this.replayRegionAsync(this.readFd, 0, complete, signal);
+      }
+      if (signal?.aborted) throw new ServiceError('cancelled');
+      if (torn) {
+        const tornLen = fileSize - complete;
+        if (tornLen > MAX_RECORD_BYTES) {
+          this.truncateTail(complete);
+        } else {
+          const tailBytes = await readRegionAsyncFromFd(this.readFd, complete, fileSize);
+          if (tailBytes === null) throw storageFailure();
+          this.repairTail(tailBytes, complete, handle);
+        }
+      }
+      this.settleDerivedAccounting(accepted);
+    } catch (error) {
+      this.closeHandlesOnLoadError();
+      throw error;
     }
   }
 
-  /** Tail repair: rewrite the file without the torn last line. */
+  private closeHandlesOnLoadError(): void {
+    const h = this.handle;
+    this.handle = null;
+    if (h !== null) {
+      try { closeSync(h); } catch { /* preserve error */ }
+    }
+    const r = this.readFd;
+    this.readFd = null;
+    if (r !== null) {
+      try { closeSync(r); } catch { /* preserve error */ }
+    }
+  }
+
+  // ==================== Streaming Replay Helpers ====================
+
+  private replayOneLine(lineText: string, lineOffset: number, rawLineWithLf: Buffer): boolean {
+    const hadFast = this.fast !== null;
+    const physicalRow = decodeRow(lineText, this.seq + 1);
+    const logicalRow = this.hydrate(physicalRow);
+    if (hadFast && this.fast === null) {
+      // `hydrate()` hit `DigestDrift` and `fallbackToDense()` already replayed `[0 .. complete]`.
+      return false;
+    }
+    this.publishReplayed(logicalRow, lineOffset, rawLineWithLf);
+    return true;
+  }
+
+  private replayRegionSync(fd: number, startOffset: number, endOffset: number): void {
+    streamLinesSyncFromFd(fd, startOffset, endOffset, (text, offset, raw) =>
+      this.replayOneLine(text, offset, raw),
+    );
+  }
+
+  private async replayRegionAsync(fd: number, startOffset: number, endOffset: number, signal?: AbortSignal): Promise<void> {
+    await streamLinesAsyncFromFd(
+      fd,
+      startOffset,
+      endOffset,
+      (text, offset, raw) => this.replayOneLine(text, offset, raw),
+      signal,
+    );
+  }
+
+  private replayRegionFromBuffer(data: Buffer, startOffset: number, endOffset: number): void {
+    streamLinesFromBuffer(data, startOffset, endOffset, (text, offset, raw) =>
+      this.replayOneLine(text, offset, raw),
+    );
+  }
+
   private truncateTail(size: number): void {
     try {
       const fd = openSync(this.path, 'r+');
@@ -224,13 +675,6 @@ export class Journal {
     this.size = size;
   }
 
-  /** Keep one content-complete tail batch; drop a torn one.
-
-      A tail is content-complete when it parses as the next well-formed
-      batch (JSON.parse plus the version/seq/changes shape checks): the write
-      finished and only the newline is missing, so the terminator is
-      persisted and the batch is kept. An invalid outer batch is truncated;
-      a complete batch with a damaged mandatory response body is rejected. */
   private repairTail(tail: Buffer, size: number, handle: number): void {
     let parsed: JournalRow;
     try {
@@ -247,18 +691,10 @@ export class Journal {
     } catch {
       throw storageFailure();
     }
-    this.publish(logical);
+    this.publishReplayed(logical, size, terminated);
     this.size = size + terminated.length;
-    this.recordPendingRow(size, terminated, logical.changes);
   }
 
-  /** Resolve mandatory bodies for the whole batch before publishing any member.
-
-      Dense replay resolves against the full record map. On the hydrate path
-      the candidate is the sparse reference closure of this batch — the codec
-      only ever looks up what `collectCodecRefs` collects — with prefix values
-      materialized as-of this batch, the same versions a dense replay would
-      have had in its map at this line. */
   private hydrate(row: JournalRow): JournalRow {
     const candidate = this.fast === null ? this.records : this.afterDrift(() => this.candidateFor(row.changes, this.seq + 1));
     return {
@@ -272,14 +708,13 @@ export class Journal {
     };
   }
 
-  private publish(row: JournalRow): void {
-    // Same canonical JSON the old string index stored, parsed once.
+  private publishReplayed(row: JournalRow, offset: number, rawLineWithLf: Buffer): void {
     const canonical = JSON.parse(JSON.stringify(row)) as JournalRow;
     for (const change of row.changes) this.records.set(change.id, change.value);
     this.remember(canonical.changes);
+    this.recordRowAndMeta(offset, rawLineWithLf, canonical.changes);
   }
 
-  /** Publish one already-canonical batch. Call only after the bytes are durable. */
   private remember(changes: readonly Change[]): void {
     const seq = this.seq + 1;
     const stored: Change[] = [];
@@ -291,15 +726,53 @@ export class Journal {
         this.versionsById.set(change.id, versions);
       }
       versions.push({ commitSeq: seq, value: change.value });
+      if (change.id.startsWith(REQUEST_PREFIX) && isJsonObject(change.value) && isJsonObject(change.value.result)) {
+        this.cacheShallowFromLogicalRequest(change.id, change.value);
+      }
     }
-    // Indexed, not pushed: on the hydrate path the prefix entries before the
-    // frontier are holes until their lines materialize, so a tail batch must
-    // land at its own seq (identical to push on the dense path).
     this.batches[seq - 1] = stored;
     this.seq = seq;
   }
 
-  /** Open the append handle after the complete prefix replays cleanly. */
+  private cacheShallowFromLogicalRequest(id: string, value: Record<string, unknown>): void {
+    const ref = id.slice(REQUEST_PREFIX.length);
+    const res = value.result;
+    if (!isJsonObject(res) || typeof res.text !== 'string' || !Array.isArray(res.blocks)) return;
+    const stop = res.stop;
+    if (stop !== 'stop' && stop !== 'tools' && stop !== 'length') return;
+    const owner = isJsonObject(value.owner) ? value.owner : null;
+    this.shallowRequestResults.set(ref, {
+      requestRef: ref,
+      model: typeof value.model === 'string' ? value.model : '',
+      purpose: typeof value.purpose === 'string' ? value.purpose : 'turn',
+      conversationId: owner !== null && typeof owner.conversationId === 'string' ? owner.conversationId : null,
+      turnId: owner !== null && typeof owner.turnId === 'string' ? owner.turnId : null,
+      result: {
+        text: res.text,
+        blocks: (res.blocks as Array<Record<string, unknown>>).map(b => ({ ...b })) as ShallowRequestResponse['result']['blocks'],
+        stop,
+      },
+    });
+  }
+
+  private recordRowAndMeta(offset: number, rawLineWithLf: Buffer, logicalChanges: readonly Change[]): void {
+    const orderedIds: Array<readonly [string, string]> = logicalChanges.map(ch => [ch.id, valueDigestOf(ch.value)]);
+    const meta: RowMeta | undefined = extractRowMeta(
+      logicalChanges,
+      ref => this.secondaryIndex.latestPhysicalRequestMeta(ref),
+    );
+    const indexRow: IndexRow = {
+      seq: this.seq,
+      offset,
+      length: rawLineWithLf.length,
+      digest: createHash('sha256').update(rawLineWithLf).digest('hex'),
+      ids: orderedIds,
+      ...(meta === undefined ? {} : { meta }),
+    };
+    this.rowIndex[this.seq - 1] = indexRow;
+    this.secondaryIndex.ingestRow(this.seq, orderedIds, meta);
+  }
+
   private openWriter(): number {
     try {
       this.handle = openSync(this.path, 'a');
@@ -310,16 +783,13 @@ export class Journal {
     return this.handle;
   }
 
-  /** Write the whole buffer to the append handle. */
   private writeAll(handle: number, buffer: Buffer): void {
     let offset = 0;
     while (offset < buffer.length) offset += writeSync(handle, buffer, offset);
   }
 
-  /** Rebuild an isolated view from selected physical commit versions.
+  // ==================== Public & Internal Read Methods ====================
 
-      Walks the parsed batches (no JSON.parse). First-seen key order among the
-      selected commits matches a full replay. Returned values are clones. */
   snapshot(options: { seqs?: ReadonlySet<number>; untilSeq?: number } = {}): Map<string, unknown> {
     if (!this.inMaterialization) this.openWindow = false;
     return this.afterDrift(() => {
@@ -339,12 +809,6 @@ export class Journal {
     });
   }
 
-  /** Read isolated versions of one record through a fixed physical commit.
-
-      Cost follows this id's version count, not the batch count. The array and
-      each value are new; the index itself is not shared. Hydrate-path versions
-      materialize their lines first; the dense stored list only ever holds the
-      tail and live versions (prefix versions resolve through the index rows). */
   versions(identifier: string, options: { untilSeq?: number } = {}): readonly { commitSeq: number; value: unknown }[] {
     if (!this.inMaterialization) this.openWindow = false;
     return this.afterDrift(() => {
@@ -360,18 +824,15 @@ export class Journal {
         for (const seq of prefixVersions) {
           if (!(seq <= untilSeq)) break;
           if (traced !== null) traced.slots += 1;
-          this.materializeLine(seq);
-          const change = this.batchAt(seq).find(candidate => candidate.id === identifier);
-          if (change === undefined) throw corrupt();
+          const val = this.materializeRecord(identifier, seq);
           if (traced !== null) traced.clones += 1;
-          versions.push({ commitSeq: seq, value: isolate(change.value) });
+          versions.push({ commitSeq: seq, value: isolate(val) });
         }
       }
       const stored = this.versionsById.get(identifier);
       if (stored === undefined) return versions;
       for (const version of stored) {
         if (traced !== null) traced.slots += 1;
-        // `<=` so NaN and other non-ordered bounds exclude every seq, as a scan would.
         if (!(version.commitSeq <= untilSeq)) break;
         if (traced !== null) traced.clones += 1;
         versions.push({ commitSeq: version.commitSeq, value: isolate(version.value) });
@@ -380,13 +841,6 @@ export class Journal {
     });
   }
 
-  /** First committed seq of one id at or before `untilSeq`, without its value.
-
-      One lookup of the earliest indexed version. Unknown ids, and births after
-      the bound, return undefined — a non-ordered bound such as NaN excludes
-      every seq, matching `versions`. This knows nothing about inputs, rounds
-      or checkpoints. It is not a value read and is not exported from the
-      package root; callers that need the value use `versions`. */
   firstCommitSeq(identifier: string, options: { untilSeq?: number } = {}): number | undefined {
     if (!this.inMaterialization) this.openWindow = false;
     const traced = this.traced;
@@ -394,34 +848,128 @@ export class Journal {
       traced.births.push(identifier);
       traced.ids += 1;
     }
-    const prefixFirst = this.fast?.versionSeqs.get(identifier)?.[0];
-    const storedFirst = this.versionsById.get(identifier)?.[0];
-    let first: number | undefined;
-    if (prefixFirst !== undefined && storedFirst !== undefined) first = Math.min(prefixFirst, storedFirst.commitSeq);
-    else if (prefixFirst !== undefined) first = prefixFirst;
-    else if (storedFirst !== undefined) first = storedFirst.commitSeq;
+    const untilSeq = options.untilSeq ?? this.seq;
+    const first = this.secondaryIndex.firstCommitSeq(identifier, untilSeq);
     if (first === undefined) return undefined;
     if (traced !== null) traced.slots += 1;
-    const untilSeq = options.untilSeq ?? this.seq;
-    if (!(first <= untilSeq)) return undefined;
     return first;
   }
 
-  /** Record ids and read counts until `stopTrace`. Test observation only.
+  /** Read ONE record's logical value at an exact commit `seq` (shallow, zero full-branch materialization). */
+  readRecordAtSeq(id: string, seq: number): unknown {
+    if (!this.inMaterialization) this.openWindow = false;
+    return this.afterDrift(() => {
+      const storedBatch = this.batches[seq - 1];
+      if (storedBatch !== undefined) {
+        const hit = storedBatch.find(c => c.id === id);
+        if (hit !== undefined) return hit.value;
+      }
+      if (this.fast !== null && seq >= 1 && seq <= this.fast.frontierSeq) {
+        return this.materializeRecord(id, seq);
+      }
+      const stored = this.versionsById.get(id);
+      if (stored !== undefined) {
+        for (let i = stored.length - 1; i >= 0; i -= 1) {
+          if (stored[i]!.commitSeq === seq) return stored[i]!.value;
+        }
+      }
+      return undefined;
+    });
+  }
 
-      Left unset, reads allocate no trace and do not count. Not a storage
-      contract and not a package export. */
+  /** Shallow result hydration for `request:<requestRef>` (<= 1 journal line pread + <= 1 artifact file; NEVER recurses into `request.messages`). */
+  readRequestResult(requestRef: string): ShallowRequestResponse {
+    const cached = this.shallowRequestResults.get(requestRef);
+    if (cached !== undefined) return cached;
+
+    const id = `${REQUEST_PREFIX}${requestRef}`;
+    const reqSeq = this.secondaryIndex.latestPhysicalRequestSeq(requestRef);
+    if (reqSeq === undefined) throw corrupt();
+
+    const storedBatch = this.batches[reqSeq - 1];
+    if (storedBatch !== undefined) {
+      const hit = storedBatch.find(c => c.id === id);
+      if (hit !== undefined && isJsonObject(hit.value) && isJsonObject(hit.value.result)) {
+        this.cacheShallowFromLogicalRequest(id, hit.value);
+        const after = this.shallowRequestResults.get(requestRef);
+        if (after !== undefined) return after;
+      }
+    }
+
+    if (this.fast !== null && reqSeq <= this.fast.frontierSeq) {
+      const parsed = this.readVerifiedPrefixRow(reqSeq);
+      const change = parsed.changes.find(c => c.id === id);
+      if (change === undefined) throw corrupt();
+      const shallow = decodeShallowRequestResult(id, change.value, this.path, this.responseArtifactsDirOption);
+      this.shallowRequestResults.set(requestRef, shallow);
+      return shallow;
+    }
+
+    const stored = this.versionsById.get(id);
+    if (stored !== undefined && stored.length > 0) {
+      const last = stored[stored.length - 1]!.value;
+      if (isJsonObject(last) && isJsonObject(last.result)) {
+        this.cacheShallowFromLogicalRequest(id, last);
+        const after = this.shallowRequestResults.get(requestRef);
+        if (after !== undefined) return after;
+      }
+    }
+    throw corrupt();
+  }
+
+  /** Shallow response lookup returning `null` if `request:<requestRef>` does not exist or has no committed `result`. */
+  readRequestResponse(requestRef: string): ShallowRequestResponse | null {
+    const meta = this.secondaryIndex.latestPhysicalRequestMeta(requestRef);
+    if (meta === undefined || !meta.hasResult) return null;
+    return this.readRequestResult(requestRef);
+  }
+
+  /** Shallow read of ONLY `request:<requestRef>.announcedToolPool` (<= 1 journal line pread; NEVER hydrates `request.messages` or `resultBody`). */
+  readRequestAnnouncedToolPool(requestRef: string): unknown | null {
+    const id = `${REQUEST_PREFIX}${requestRef}`;
+    const reqSeq = this.secondaryIndex.latestPhysicalRequestSeq(requestRef);
+    if (reqSeq === undefined) return null;
+
+    const storedBatch = this.batches[reqSeq - 1];
+    if (storedBatch !== undefined) {
+      const hit = storedBatch.find(c => c.id === id);
+      if (hit !== undefined && isJsonObject(hit.value) && isJsonObject(hit.value.announcedToolPool)) {
+        return clone(hit.value.announcedToolPool);
+      }
+      return null;
+    }
+
+    if (this.fast !== null && reqSeq <= this.fast.frontierSeq) {
+      const parsed = this.readVerifiedPrefixRow(reqSeq);
+      const change = parsed.changes.find(c => c.id === id);
+      if (change === undefined || !isJsonObject(change.value) || !isJsonObject(change.value.announcedToolPool)) {
+        return null;
+      }
+      return clone(change.value.announcedToolPool);
+    }
+
+    return null;
+  }
+
+  /** All physical `conversation:*` lifecycle slots across every branch (zero `pread`s for `updateSurface`). */
+  allPhysicalConversationRefs() {
+    return this.secondaryIndex.allPhysicalConversationRefs();
+  }
+
   traceReads(): void {
     this.traced = { births: [], versions: [], ids: 0, slots: 0, batches: 0, clones: 0 };
   }
 
-  /** Copy and clear the trace started by `traceReads`. An idle trace is empty. */
   takeTracedReads(): { births: readonly string[]; versions: readonly string[]; ids: number; slots: number; batches: number; clones: number } {
     const traced = this.traced;
     if (traced === null) return { births: [], versions: [], ids: 0, slots: 0, batches: 0, clones: 0 };
     const snapshot = {
-      births: [...traced.births], versions: [...traced.versions],
-      ids: traced.ids, slots: traced.slots, batches: traced.batches, clones: traced.clones,
+      births: [...traced.births],
+      versions: [...traced.versions],
+      ids: traced.ids,
+      slots: traced.slots,
+      batches: traced.batches,
+      clones: traced.clones,
     };
     traced.births.length = 0;
     traced.versions.length = 0;
@@ -432,12 +980,12 @@ export class Journal {
     return snapshot;
   }
 
-  /** Drop the id trace so later reads allocate nothing. */
   stopTrace(): void {
     this.traced = null;
   }
 
-  /** Validate one batch and append it as a single fsynced JSONL line. */
+  // ==================== Append & Close ====================
+
   append(changes: readonly Change[]): number {
     if (this.handle === null) throw new ServiceError('session-closed', 503);
     if (this.faulted) throw storageFailure();
@@ -479,63 +1027,54 @@ export class Journal {
     }
     for (const change of changes) this.records.set(change.id, change.value);
     this.remember(row.changes);
-    this.recordPendingRow(offset, line, row.changes);
+    this.recordRowAndMeta(offset, line, row.changes);
     this.advanceDerivedPublication(line.length, 1);
     return this.seq;
   }
 
-  /** Whether the append handle has been closed; reads never reopen it. */
   get closed(): boolean {
-    return this.handle === null;
+    return this.isClosedFlag || (!this.readOnly && this.handle === null);
   }
 
-  /** Close the append handle; later appends are rejected.
-
-      A non-empty unpublished tail is published once while the volume lock is
-      still held (every open journal implies its server's lock). A publication
-      failure keeps the old manifest for the next open's tail replay and never
-      upgrades into a new close error. */
   close(): void {
+    if (this.isClosedFlag) return;
+    this.isClosedFlag = true;
     const handle = this.handle;
-    if (handle === null) return;
-    try {
-      this.publishDerived();
-    } catch { /* Derived state stays behind; the canonical journal is the authority. */ }
-    this.handle = null;
-    try {
-      closeSync(handle);
-    } catch {
-      throw storageFailure();
+    const readFd = this.readFd;
+    if (handle !== null) {
+      try {
+        this.publishDerived();
+      } catch { /* Derived state stays behind; the canonical journal is the authority. */ }
+      this.handle = null;
     }
+    this.readFd = null;
+    let closeError = false;
+    if (handle !== null) {
+      try {
+        closeSync(handle);
+      } catch {
+        closeError = true;
+      }
+    }
+    if (readFd !== null) {
+      try {
+        closeSync(readFd);
+      } catch {
+        closeError = true;
+      }
+    }
+    if (closeError) throw storageFailure();
   }
 
-  /** 片 5 钩子（rewind 同代发布）：转换提交（rewind 的冻结旧分支、新分支起点、
-      当前标记与回执是同一次原子批次）无视 1MiB/128 批阈值强制发布新代。
-
-      `timeline.fork` 在该批次 commit 前调用。置位本身不写盘；随后那次 append
-      返回时新代已尝试发布。发布失败只留下待发布尾部，不改变 append 的成功语义。
-      幂等 `replay` 不调用本方法。调用本身不改变任何公开读语义。 */
   requestForcedPublication(): void {
     this.derived.forcePublish = true;
   }
 
-  /** Record one durable batch's physical facts for the next generation.
-
-      Called after the line's bytes are fsynced and the batch is remembered:
-      the canonical journal is already the authority, this only leaves the
-      offset, line digest and per-id logical value digests in writer memory
-      (process-local state, not a second authority). */
-  private recordPendingRow(offset: number, line: Buffer, changes: readonly Change[]): void {
-    const ids: Record<string, string> = {};
-    for (const change of changes) ids[change.id] = valueDigestOf(change.value);
-    this.derived.pendingRows.push({ seq: this.seq, offset, length: line.length, digest: createHash('sha256').update(line).digest('hex'), ids });
+  /** Suppress derived index publication during close (used when deleting an open session). */
+  suppressDerivedPublication(): void {
+    this.derivedPublicationSuppressed = true;
   }
 
-  /** Account the batch and publish when a threshold (or the 片 5 hook) fires.
-
-      推进条件：未发布字节 ≥1MiB 或未发布批数 ≥128，先到为准；rewind 钩子置位
-      时无视阈值。canonical 字节此刻已提交、append 必须成功返回：发布失败只留
-      下待发布状态（下次推进或 close 重试），绝不改变 append 的成功语义。 */
   private advanceDerivedPublication(bytes: number, batches: number): void {
     this.size += bytes;
     this.derived.pendingBytes += bytes;
@@ -546,47 +1085,75 @@ export class Journal {
     } catch { /* Derived state stays behind; the canonical journal is the authority. */ }
   }
 
-  /** Classify the sidecar once per open — the single index-source observation
-      of a load, and the hydrate path's decision entry.
+  // ==================== Index Observation & Fast Prefix ====================
 
-      Full verification (generation digest, cut alignment, state fold, stat
-      signals, source identity): any mismatch or damage discards the manifest
-      as a whole and the load stays dense. The verdict also seeds the write
-      side's unpublished accounting through `settleDerivedAccounting`. */
-  private observeIndex(data: Buffer): SourceVerdict | null {
-    try {
-      const observation = observeSource(this.path, { data });
-      return classifySource(this.path, observation.stat, {
+  private observeIndexSync(stat: SourceObservation, limitOffset: number, fromData?: Buffer): SourceVerdict | null {
+    const attempt = (): SourceVerdict =>
+      classifySource(this.path, stat, {
         verifyIndex: true,
         statSignals: true,
-        from: { data },
+        ...(fromData === undefined ? {} : { from: { data: fromData } }),
+        ...(this.readFd === null ? {} : { fd: this.readFd }),
+        limitOffset,
         indexDir: this.indexDirOption,
         sessionId: this.sessionIdOption,
       });
-    } catch { /* Sidecar trouble never fails open. */ }
-    return null;
+    try {
+      const verdict = attempt();
+      if (this.readOnly && verdict.kind === 'reject' && verdict.reason === RejectReason.generationMissing) {
+        return attempt();
+      }
+      return verdict;
+    } catch {
+      return null;
+    }
   }
 
-  /** Write-side accounting after the load settled (replay, tail repair). */
+  private async observeIndexAsync(stat: SourceObservation, limitOffset: number): Promise<SourceVerdict | null> {
+    const readFd = this.readFd;
+    const readWindowAsync = readFd === null
+      ? undefined
+      : (start: number, length: number): Promise<Buffer | null> =>
+          readRegionAsyncFromFd(readFd, start, start + length, limitOffset);
+    const attempt = async (): Promise<SourceVerdict> =>
+      classifySourceAsync(this.path, stat, {
+        verifyIndex: true,
+        statSignals: true,
+        ...(readFd === null ? {} : { fd: readFd, readWindowAsync }),
+        limitOffset,
+        indexDir: this.indexDirOption,
+        sessionId: this.sessionIdOption,
+      });
+    try {
+      const verdict = await attempt();
+      if (this.readOnly && verdict.kind === 'reject' && verdict.reason === RejectReason.generationMissing) {
+        return await attempt();
+      }
+      return verdict;
+    } catch {
+      return null;
+    }
+  }
+
   private settleDerivedAccounting(verdict: SourceVerdict | null): void {
-    if (verdict?.kind === 'accept') {
-      this.derived.published = { manifest: verdict.manifest, frontierSeq: verdict.frontierSeq, frontierOffset: verdict.frontierOffset };
+    if (verdict?.kind === 'accept' && this.warmIndexUsed) {
+      this.derived.published = {
+        manifest: verdict.manifest,
+        frontierSeq: verdict.frontierSeq,
+        frontierOffset: verdict.frontierOffset,
+      };
+      this.derived.previousGeneration = verdict.manifest.index.generation;
     }
     const published = this.derived.published;
     this.derived.pendingBytes = Math.max(0, this.size - (published?.frontierOffset ?? 0));
     this.derived.pendingBatches = Math.max(0, this.seq - (published?.frontierSeq ?? 0));
   }
 
-  /** Whether the accepted publication may drive the hydrate path.
-
-      The fast path serves session journals initialized with a session meta
-      record whose open and reads resolve published-prefix values on demand. */
-  private fastPathEligible(accepted: Extract<SourceVerdict, { kind: 'accept' }>, data: Buffer): boolean {
-    if (accepted.rows === undefined) return false;
-    const end = data.indexOf(0x0a);
+  private checkFirstLineSessionMeta(firstLineBuf: Buffer): boolean {
+    const end = firstLineBuf.indexOf(0x0a);
     if (end < 0) return false;
     try {
-      const row: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, end)));
+      const row: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(firstLineBuf.subarray(0, end)));
       if (!isJsonObject(row) || !Array.isArray(row.changes)) return false;
       return row.changes.some(change => isJsonObject(change) && change.id === SESSION_META_KEY && isJsonObject(change.value));
     } catch {
@@ -594,10 +1161,27 @@ export class Journal {
     }
   }
 
-  /** Install the verified publication as the on-demand decoding structure for
-      the published prefix. Nothing is parsed here beyond the row list: values
-      materialize per line on first touch, so open residency holds the offset
-      table plus whatever the essential set pulls in — never the whole prefix. */
+  private fastPathEligibleFromBuffer(accepted: Extract<SourceVerdict, { kind: 'accept' }>, data: Buffer): boolean {
+    if (accepted.rows === undefined) return false;
+    return this.checkFirstLineSessionMeta(data.subarray(0, Math.min(data.length, MAX_RECORD_BYTES + 1)));
+  }
+
+  private fastPathEligibleFromFd(accepted: Extract<SourceVerdict, { kind: 'accept' }>, fd: number, complete: number): boolean {
+    if (accepted.rows === undefined) return false;
+    const head = readRegionFromFd(fd, 0, Math.min(complete, MAX_RECORD_BYTES + 1));
+    return head !== null && this.checkFirstLineSessionMeta(head);
+  }
+
+  private async fastPathEligibleFromFdAsync(
+    accepted: Extract<SourceVerdict, { kind: 'accept' }>,
+    fd: number,
+    complete: number,
+  ): Promise<boolean> {
+    if (accepted.rows === undefined) return false;
+    const head = await readRegionAsyncFromFd(fd, 0, Math.min(complete, MAX_RECORD_BYTES + 1));
+    return head !== null && this.checkFirstLineSessionMeta(head);
+  }
+
   private installFastPath(accepted: Extract<SourceVerdict, { kind: 'accept' }>): void {
     const frontierSeq = accepted.frontierSeq;
     const journal = this;
@@ -606,10 +1190,15 @@ export class Journal {
     const keyset = new Set<string>();
     const versionSeqs = new Map<string, number[]>();
     const latest = new Map<string, number>();
+    const rowDigests: ReadonlyMap<string, string>[] = [];
+    const recordValues = new Map<string, unknown>();
+
     for (const row of rows) {
-      // Object key order of a row's ids is the batch's change order, so the
-      // first-seen walk below matches a dense replay's key order exactly.
-      for (const id of Object.keys(row.ids)) {
+      this.rowIndex[row.seq - 1] = row;
+      this.secondaryIndex.ingestRow(row.seq, row.ids, row.meta);
+      const digestMap = new Map<string, string>();
+      for (const [id, digest] of row.ids) {
+        digestMap.set(id, digest);
         let versions = versionSeqs.get(id);
         if (versions === undefined) {
           versions = [];
@@ -620,9 +1209,44 @@ export class Journal {
         versions.push(row.seq);
         latest.set(id, row.seq);
       }
+      rowDigests[row.seq - 1] = digestMap;
+      const tl = row.meta?.timeline;
+      if (tl !== undefined) {
+        for (const item of tl.nodes ?? []) {
+          if (digestMap.get(item.id) === valueDigestOf(item.value)) {
+            recordValues.set(`${item.id}@${row.seq}`, item.value);
+          }
+        }
+        for (const item of tl.branches ?? []) {
+          if (digestMap.get(item.id) === valueDigestOf(item.value)) {
+            recordValues.set(`${item.id}@${row.seq}`, item.value);
+          }
+        }
+        for (const item of tl.points ?? []) {
+          if (digestMap.get(item.id) === valueDigestOf(item.value)) {
+            recordValues.set(`${item.id}@${row.seq}`, item.value);
+          }
+        }
+        if (tl.current !== undefined && digestMap.get('current') === valueDigestOf(tl.current)) {
+          recordValues.set(`current@${row.seq}`, tl.current);
+        }
+      }
     }
+
     this.seq = frontierSeq;
-    const fast: FastPrefix = { frontierSeq, frontierOffset: accepted.frontierOffset, rows, keyOrder, keyset, versionSeqs, latest, lines: new Map(), recordValues: new Map() };
+    this.warmIndexUsed = true;
+    const fast: FastPrefix = {
+      frontierSeq,
+      frontierOffset: accepted.frontierOffset,
+      rows,
+      rowDigests,
+      keyOrder,
+      keyset,
+      versionSeqs,
+      latest,
+      lines: new Map(),
+      recordValues,
+    };
     this.fast = fast;
     this.openWindow = true;
     const owner: JournalInternals = {
@@ -632,50 +1256,73 @@ export class Journal {
       afterDrift: read => journal.afterDrift(read),
     };
     this.recordsView = new LazyRecords(owner);
+    this.attachMetaViewTo(this.recordsView);
   }
 
-  /** Decode the complete unpublished tail batches after a verified frontier.
+  // ==================== Shallow & Sparse On-Demand Materialization ====================
 
-      The tail is unpublished — it has no "already verified" standing — so every
-      batch goes through the existing decodeRow + codec resolution exactly as a
-      dense replay of the same line would, and every reference the tail names,
-      including historical bodies it cites, is read and validated now. */
-  private replayTail(data: Buffer, frontierOffset: number, complete: number): void {
-    if (complete <= frontierOffset) return;
-    let text: string;
-    try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(frontierOffset, complete));
-    } catch {
-      throw corrupt();
-    }
-    for (const line of text.slice(0, -1).split('\n')) {
-      this.publish(this.hydrate(decodeRow(line, this.seq + 1)));
-    }
-  }
-
-  /** Sparse codec candidate: every record this batch's validation may look up,
-      with its logical value as of `beforeSeq` (latest version strictly before
-      it, the same versions a dense replay would hold in its map at that line). */
   private candidateFor(changes: readonly Change[], beforeSeq: number): ReadonlyMap<string, unknown> {
     const fast = this.fast;
     if (fast === null) return this.records;
     const ids = collectCodecRefs(changes);
     const candidate = new Map<string, unknown>();
     for (const id of ids) {
+      if (id.startsWith(REQUEST_PREFIX)) {
+        // Only supply shallow request result unless the batch itself is decoding a full request.
+        const ref = id.slice(REQUEST_PREFIX.length);
+        const shallow = this.tryReadRequestForCandidate(ref, beforeSeq);
+        if (shallow !== undefined) {
+          candidate.set(id, shallow);
+          continue;
+        }
+      }
       const value = this.valueOfAsOf(id, beforeSeq);
       if (value !== undefined) candidate.set(id, value);
     }
     return candidate;
   }
 
-  /** One id's logical value at its latest committed version strictly before
-      `beforeSeq`; absent from the candidate when it has none, matching a dense
-      lookup. Stored (tail/live) versions sort after every prefix version. */
+  private tryReadRequestForCandidate(ref: string, beforeSeq: number): Record<string, unknown> | undefined {
+    const id = `${REQUEST_PREFIX}${ref}`;
+    const stored = this.versionsById.get(id);
+    if (stored !== undefined && stored.length > 0) {
+      for (let i = stored.length - 1; i >= 0; i -= 1) {
+        const ver = stored[i]!;
+        if (ver.commitSeq < beforeSeq && isJsonObject(ver.value)) return ver.value;
+      }
+    }
+    const prefixVersions = this.fast?.versionSeqs.get(id);
+    if (prefixVersions !== undefined) {
+      for (let i = prefixVersions.length - 1; i >= 0; i -= 1) {
+        const s = prefixVersions[i]!;
+        if (s < beforeSeq) {
+          try {
+            const shallow = this.readRequestResult(ref);
+            return {
+              requestRef: shallow.requestRef,
+              model: shallow.model,
+              purpose: shallow.purpose,
+              owner: {
+                ...(shallow.conversationId === null ? {} : { conversationId: shallow.conversationId }),
+                ...(shallow.turnId === null ? {} : { turnId: shallow.turnId }),
+              },
+              result: shallow.result,
+            };
+          } catch {
+            return undefined;
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
   private valueOfAsOf(id: string, beforeSeq: number): unknown {
     const stored = this.versionsById.get(id);
     if (stored !== undefined && stored.length > 0) {
-      const last = stored[stored.length - 1]!;
-      if (last.commitSeq < beforeSeq) return last.value;
+      for (let i = stored.length - 1; i >= 0; i -= 1) {
+        if (stored[i]!.commitSeq < beforeSeq) return stored[i]!.value;
+      }
     }
     const prefixVersions = this.fast?.versionSeqs.get(id);
     if (prefixVersions !== undefined) {
@@ -687,19 +1334,11 @@ export class Journal {
     return undefined;
   }
 
-  /** The records-layer logical value of ONE change, decoded sparsely.
-
-      解码粒度是单条 change 加上同行内它可达的引用闭包（按行内原序），而不是
-      整行：codec 对该闭包的校验只依赖 collectCodecRefs 的跨行引用与同行累积，
-      与 dense 的整行解码逐值一致，且不把同行里无关变更（及其已闭合正文）拉进
-      本条记录的读取。行字节仍经摘要核对，解码值与发布 valueDigest 对账后才
-      缓存。 */
   private materializeRecord(id: string, seq: number): unknown {
     const fast = this.fast;
     if (fast === null) return undefined;
     const cacheKey = `${id}@${seq}`;
-    const cached = fast.recordValues.get(cacheKey);
-    if (cached !== undefined) return cached;
+    if (fast.recordValues.has(cacheKey)) return fast.recordValues.get(cacheKey);
     const previous = this.inMaterialization;
     this.inMaterialization = true;
     try {
@@ -713,13 +1352,43 @@ export class Journal {
     const fast = this.fast;
     if (fast === null) return undefined;
     const row = fast.rows[seq - 1];
-    if (row === undefined || row.seq !== seq) throw corrupt();
+    const digestMap = fast.rowDigests[seq - 1];
+    if (row === undefined || digestMap === undefined || row.seq !== seq) throw corrupt();
+    const expectedDigest = digestMap.get(id);
+    if (expectedDigest === undefined) throw corrupt();
+
     const parsed = this.readVerifiedPrefixRow(seq);
-    // Same-line reference closure: the codec validates a change against the
-    // records its own batch already hydrated, so the sparse decode decodes the
-    // subset of the line the target reaches, in the line's original order.
     const byId = new Map(parsed.changes.map(change => [change.id, change]));
-    if (!byId.has(id)) throw corrupt();
+    const target = byId.get(id);
+    if (target === undefined) throw corrupt();
+
+    // Shallow fast path for non-request records: zero recursion into `request.messages`!
+    if (!id.startsWith(REQUEST_PREFIX)) {
+      const val = target.value;
+      let logicalVal: unknown = val;
+      if (isJsonObject(val) && typeof val.responseRef === 'string' && val.responseRef !== '') {
+        const isMsg = parseMessageKey(id) !== null;
+        const isAtt = id.startsWith('attempt:');
+        const isReplyTurn = parseTurnKey(id) !== null && val.outputKind === 'reply';
+        if (isMsg || isAtt || isReplyTurn) {
+          const reqId = `${REQUEST_PREFIX}${val.responseRef}`;
+          const sameLineReq = byId.get(reqId);
+          const shallow = sameLineReq !== undefined
+            ? decodeShallowRequestResult(reqId, sameLineReq.value, this.path, this.responseArtifactsDirOption)
+            : this.readRequestResult(val.responseRef);
+          if (isMsg) logicalVal = hydrateMessageShallow(id, val, shallow);
+          else if (isAtt) logicalVal = hydrateAttemptShallow(id, val, shallow);
+          else logicalVal = hydrateTurnShallow(id, val, shallow);
+        }
+      }
+      if (valueDigestOf(logicalVal) !== expectedDigest) {
+        throw new DigestDrift('published value digest mismatch');
+      }
+      fast.recordValues.set(`${id}@${seq}`, logicalVal);
+      return logicalVal;
+    }
+
+    // Full decode path when caller explicitly reads a complete `request:<ref>` record.
     const closure = new Set<string>([id]);
     let grew = true;
     while (grew) {
@@ -742,21 +1411,16 @@ export class Journal {
       this.responseArtifactsDirOption,
     );
     for (const hydrated of logical) {
-      if (valueDigestOf(hydrated.value) !== row.ids[hydrated.id]) throw new DigestDrift('published value digest mismatch');
+      if (valueDigestOf(hydrated.value) !== digestMap.get(hydrated.id)) {
+        throw new DigestDrift('published value digest mismatch');
+      }
       fast.recordValues.set(`${hydrated.id}@${seq}`, hydrated.value);
     }
     const value = fast.recordValues.get(`${id}@${seq}`);
-    if (value === undefined) throw corrupt();
+    if (value === undefined && !fast.recordValues.has(`${id}@${seq}`)) throw corrupt();
     return value;
   }
 
-  /** Materialize one published-prefix line and cache it.
-
-      位置读取 + 行摘要核对 + 现有 codec 还原 + 每 id 值摘要对账，之后才缓存：
-      值来自 journal 原文的解码，与发布时的 valueDigest 逐 id 核对。行摘要不符
-      是损坏（前缀被原地改写，快速路径按约定在读取该行时发现）；值摘要不符说明
-      打开侧 codec 与发布侧对同一已提交字节推导出不同逻辑值（DigestDrift）——
-      整体丢弃候选回退 dense，绝不把半物化对象混入结果。 */
   private materializeLine(seq: number): void {
     const fast = this.fast;
     if (fast === null || fast.lines.has(seq)) return;
@@ -773,7 +1437,8 @@ export class Journal {
     const fast = this.fast;
     if (fast === null || fast.lines.has(seq)) return;
     const row = fast.rows[seq - 1];
-    if (row === undefined || row.seq !== seq) throw corrupt();
+    const digestMap = fast.rowDigests[seq - 1];
+    if (row === undefined || digestMap === undefined || row.seq !== seq) throw corrupt();
     const parsed = this.readVerifiedPrefixRow(seq);
     const logical = decodeResponses(
       parsed.changes,
@@ -784,7 +1449,9 @@ export class Journal {
     const values = new Map<string, unknown>();
     const stored: Change[] = [];
     for (const change of logical) {
-      if (valueDigestOf(change.value) !== row.ids[change.id]) throw new DigestDrift('published value digest mismatch');
+      if (valueDigestOf(change.value) !== digestMap.get(change.id)) {
+        throw new DigestDrift('published value digest mismatch');
+      }
       values.set(change.id, change.value);
       stored.push({ id: change.id, value: clone(change.value) });
     }
@@ -792,16 +1459,12 @@ export class Journal {
     fast.lines.set(seq, { values, changes: stored });
   }
 
-  /** The value one record id resolves to right now: the latest committed
-      logical value, materializing its line on first touch and caching it into
-      the record view. Tail and live values sit in the view's backing already;
-      unknown ids read as absent, matching a dense map. */
   private recordValue(id: string): unknown {
-    const fast = this.fast;
-    if (fast === null) return undefined;
     const view = this.recordsView;
     const live = view === null ? undefined : view.peek(id);
     if (live !== undefined) return live;
+    const fast = this.fast;
+    if (fast === null) return view !== null ? view.peek(id) : this.denseRecords.get(id);
     const seq = fast.latest.get(id);
     if (seq === undefined) return undefined;
     const value = this.materializeRecord(id, seq);
@@ -810,13 +1473,6 @@ export class Journal {
     return value;
   }
 
-  /** Whole-map iteration of the record view.
-
-      恢复窗口内：逐 id 给出其最新版本的物理值——行字节经摘要核对后按行解析
-      （不走 codec、不读任何已闭合历史正文），只在本次迭代内缓存行解析结果，
-      不写入记录视图。Session.restore 认领 input 时只走 keys() 再按 id 取值，
-      不会为了跳过非 input 记录把整表解析出来。翻转后的稳态：逐 id 走
-      `recordValue`，与 dense 的 records 逐值一致。 */
   private *journalEntries(): Generator<[string, unknown], void, undefined> {
     const fast = this.fast;
     const view = this.recordsView;
@@ -846,15 +1502,24 @@ export class Journal {
     for (const id of fast.keyOrder) yield [id, this.recordValue(id)];
   }
 
-  /** Read and digest-verify one published-prefix line, parsed to its physical
-      batch shape. The line digest pins the bytes to the verified cut; the
-      codec and any body I/O happen only in `materializeLine`. */
+  /** Read and SHA-256 verify ONE published-prefix line via the pinned reusable `readFd` (enforcing `snapshotLimitOffset`). */
   private readVerifiedPrefixRow(seq: number): JournalRow {
     const fast = this.fast;
     const row = fast?.rows[seq - 1];
     if (fast === null || row === undefined || row.seq !== seq) throw corrupt();
-    const bytes = readRegion(this.path, row.offset, row.offset + row.length);
+    let bytes: Buffer | null;
+    if (this.initialBuffer !== null) {
+      const end = row.offset + row.length;
+      if (this.snapshotLimitOffset !== undefined && end > this.snapshotLimitOffset) throw corrupt();
+      bytes = end <= this.initialBuffer.length ? this.initialBuffer.subarray(row.offset, end) : null;
+    } else if (this.readFd !== null) {
+      bytes = readRegionFromFd(this.readFd, row.offset, row.offset + row.length, this.snapshotLimitOffset);
+    } else {
+      throw corrupt();
+    }
     if (bytes === null) throw corrupt();
+    this.preadCount += 1;
+    this.preadBytes += bytes.length;
     if (createHash('sha256').update(bytes).digest('hex') !== row.digest) throw corrupt();
     let text: string;
     try {
@@ -865,9 +1530,6 @@ export class Journal {
     return decodeRow(text, seq);
   }
 
-  /** The parsed logical changes of one committed seq, materializing the
-      published-prefix line on first touch. Dense instances keep every batch,
-      so only the hydrate path ever materializes here. */
   private batchAt(seq: number): Change[] {
     const stored = this.batches[seq - 1];
     if (stored !== undefined) return stored;
@@ -878,33 +1540,35 @@ export class Journal {
     throw corrupt();
   }
 
-  /** Discard the whole fast candidate and re-derive every value with the dense
-      replay when a materialized value contradicts its published digest.
-
-      The lazy record view stays installed: its keyspace and first-seen order
-      are the journal's own, and the replay republishes every value into it, so
-      after the fallback the instance is indistinguishable from a dense open. */
   private fallbackToDense(): void {
     if (this.fast === null) return;
     this.fast = null;
+    this.warmIndexUsed = false;
     this.batches.length = 0;
     this.versionsById.clear();
-    this.seq = 0;
-    let data: Buffer;
-    try {
-      data = readFileSync(this.path);
-    } catch (error) {
-      if (!isErrno(error, 'ENOENT')) throw storageFailure();
-      data = Buffer.alloc(0);
+    this.rowIndex.length = 0;
+    this.secondaryIndex.clear();
+    this.shallowRequestResults.clear();
+    this.denseRecords.clear();
+    if (this.recordsView !== null) {
+      Map.prototype.clear.call(this.recordsView);
     }
-    const complete = data.lastIndexOf(0x0a) + 1;
-    this.replay(data.subarray(0, complete));
-    this.derived.pendingBatches = Math.max(0, this.seq - (this.derived.published?.frontierSeq ?? 0));
+    this.seq = 0;
+
+    if (this.initialBuffer !== null) {
+      const complete = this.snapshotLimitOffset ?? (this.initialBuffer.lastIndexOf(0x0a) + 1);
+      this.replayRegionFromBuffer(this.initialBuffer, 0, complete);
+    } else if (this.readFd !== null) {
+      const st = fstatSync(this.readFd, { bigint: true });
+      const complete = this.snapshotLimitOffset ?? findLastNewlineOffsetSync(this.readFd, Number(st.size));
+      this.replayRegionSync(this.readFd, 0, complete);
+    }
+    this.derived.published = null;
+    this.derived.forcePublish = !this.readOnly;
+    this.derived.pendingBatches = this.seq;
+    this.derived.pendingBytes = this.size;
   }
 
-  /** Run one hydrate-path read; a digest-drift failure falls back to dense and
-      retries once against the re-derived state. Any other error is the read's
-      own (corruption classifies at its endpoint, exactly as dense reports it). */
   private afterDrift<T>(read: () => T): T {
     try {
       return read();
@@ -915,15 +1579,11 @@ export class Journal {
     }
   }
 
-  /** Publish the derived generation and manifest after canonical durability.
+  // ==================== Derived Index Publication ====================
 
-      顺序固定 canonical → index → manifest：生成文件写到新路径（内容寻址，不
-      覆盖被引用旧代）→ fsync 文件 → fsync 目录 → `manifest.json.tmp` → fsync →
-      同目录原子 rename → fsync 目录。rename 前崩溃旧 manifest 仍有效；rename 后
-      新前沿成立。失败保持旧 manifest，不升级错误；faulted 之后不发布。公开读
-      取不消费本派生物（片 3 恒为 dense）。 */
   private publishDerived(): void {
-    if (this.faulted || this.handle === null) return;
+    if (this.faulted || this.handle === null || this.readOnly || this.derivedPublicationSuppressed) return;
+    if (this.seq === 0) return;
     if (!this.derived.forcePublish && this.derived.pendingBatches === 0) return;
     this.derived.forcePublish = false;
     const publication = this.buildPublication();
@@ -931,33 +1591,43 @@ export class Journal {
     this.publishManifest(publication);
   }
 
-  /** Assemble the full row list 1..seq and its manifest.
-
-      Prefix rows come from the previous verified generation; the region a
-      restart inherited (its lines are durable but their offsets were never in
-      this writer's memory) is scanned from the journal bytes; this process's
-      recorded rows finish the list. Without a trusted sidecar the scan starts
-      from zero — the once-per-process cost that re-derives everything. */
-  private buildPublication(): Publication {
-    const stat = observeSource(this.path).stat;
-    let prefix: IndexRow[] = [];
-    let startSeq = 0;
-    let startOffset = 0;
-    if (this.derived.published !== null) {
-      const verdict = classifySource(this.path, stat, {
-        verifyIndex: true,
-        statSignals: true,
-        indexDir: this.indexDirOption,
-        sessionId: this.sessionIdOption,
-      });
-      if (verdict.kind === 'accept') {
-        prefix = (verdict.rows ?? []).filter(row => row.seq <= verdict.frontierSeq);
-        startSeq = verdict.frontierSeq;
-        startOffset = verdict.frontierOffset;
+  /** Compute the deterministic active-branch manifest summary (zero historical message/turn preads). */
+  computeSummary(): ReturnType<typeof computeBranchSummary> {
+    if (!this.records.has(SESSION_META_KEY)) return null;
+    try {
+      const timeline = checkedTimeline(this.records);
+      const range = visible(timeline);
+      const activeBranchId = range?.branchId ?? null;
+      const activeBranchRecord = activeBranchId !== null
+        ? (this.records.get(`${BRANCH_PREFIX}${activeBranchId}`) as Record<string, unknown> | undefined) ?? null
+        : null;
+      const rewinds: Record<string, unknown>[] = [];
+      if (activeBranchId !== null) {
+        for (const key of this.records.keys()) {
+          if (!key.startsWith(REWIND_PREFIX)) continue;
+          const rw = this.records.get(key);
+          if (isJsonObject(rw) && rw.toBranchId === activeBranchId) {
+            rewinds.push(rw);
+          }
+        }
       }
+      const view = this.branchView(range?.seqs ?? null);
+      return computeBranchSummary({
+        branchRecords: view,
+        activeBranchId,
+        activeBranchRecord,
+        rewindRecordsToActiveBranch: rewinds,
+      });
+    } catch {
+      return null;
     }
-    const rows = [...prefix, ...this.scanRegionRows(startSeq, startOffset), ...this.derived.pendingRows];
+  }
+
+  private buildPublication(): Publication {
+    const stat = observeSource(this.path, undefined, this.readFd ?? undefined).stat;
+    const rows = this.rowIndex.slice(0, this.seq);
     const generationBytes = serializeRows(rows);
+    const summary = this.computeSummary() ?? undefined;
     return {
       manifest: buildManifest({
         journalPath: this.path,
@@ -965,40 +1635,12 @@ export class Journal {
         rows,
         generationBytes,
         stat,
+        summary,
       }),
       generationBytes,
     };
   }
 
-  /** Line facts of the durable-but-unrecorded region between `startOffset`
-      and this writer's first recorded row. Value digests come from the
-      replayed logical batches in memory, never from the physical line. */
-  private scanRegionRows(startSeq: number, startOffset: number): IndexRow[] {
-    const firstPending = this.derived.pendingRows[0];
-    const endOffset = firstPending === undefined ? this.size : firstPending.offset;
-    if (endOffset <= startOffset) return [];
-    const region = readRegion(this.path, startOffset, endOffset);
-    if (region === null) throw new Error('journal region unreadable');
-    const rows: IndexRow[] = [];
-    let lineStart = 0;
-    while (lineStart < region.length) {
-      const lineEnd = region.indexOf(0x0a, lineStart);
-      if (lineEnd < 0) break;
-      const line = region.subarray(lineStart, lineEnd + 1);
-      const seq = startSeq + rows.length + 1;
-      const batch = this.batchAt(seq);
-      if (batch === undefined) throw new Error('journal region outpaces the replayed state');
-      const ids: Record<string, string> = {};
-      for (const change of batch) ids[change.id] = valueDigestOf(change.value);
-      rows.push({ seq, offset: startOffset + lineStart, length: line.length, digest: createHash('sha256').update(line).digest('hex'), ids });
-      lineStart = lineEnd + 1;
-    }
-    return rows;
-  }
-
-  /** Publication step 2: the immutable generation file. A seam for the crash
-      windows the adversarial tests exercise (generation written, manifest not
-      renamed). */
   private writeGenerationArtifact(publication: Publication): void {
     writeGenerationFile(
       indexDirectoryFor(this.path, this.indexDirOption),
@@ -1007,18 +1649,16 @@ export class Journal {
     );
   }
 
-  /** Publication step 3: rename the manifest, fsync the directory, retire the
-      orphans, and commit the writer's derived state. */
   private publishManifest(publication: Publication): void {
     const indexDir = indexDirectoryFor(this.path, this.indexDirOption);
     publishManifestFile(indexDir, publication.manifest);
-    cleanupGenerations(indexDir, publication.manifest.index.generation);
+    cleanupGenerations(indexDir, publication.manifest.index.generation, this.derived.previousGeneration);
+    this.derived.previousGeneration = publication.manifest.index.generation;
     this.derived.published = {
       manifest: publication.manifest,
       frontierSeq: publication.manifest.frontier.seq,
       frontierOffset: publication.manifest.frontier.offset,
     };
-    this.derived.pendingRows.length = 0;
     this.derived.pendingBytes = 0;
     this.derived.pendingBatches = 0;
   }

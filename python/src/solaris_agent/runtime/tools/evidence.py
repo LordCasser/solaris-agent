@@ -247,18 +247,40 @@ def encode_artifact_page(
 
 def has_delivered_inbox_artifacts(records: dict[str, Any], cid: str) -> bool:
     """True when ``cid`` has at least one delivered inbox item carrying ``artifactRefs``."""
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None:
+        imap = sec.active_inboxes.get(cid)
+        if not imap:
+            return False
+        return any(
+            meta.get("status") == "delivered" and meta.get("hasArtifactRefs") is True
+            for _seq, meta in imap.values()
+        )
     prefix = f"conv:{cid}:inbox:"
-    for key, val in records.items():
-        if key.startswith(prefix) and isinstance(val, dict) and val.get("status") == "delivered":
-            if val.get("artifactRefs"):
-                return True
+    for key in records:
+        if not key.startswith(prefix):
+            continue
+        val = records.get(key)
+        if isinstance(val, dict) and val.get("status") == "delivered" and val.get("artifactRefs"):
+            return True
     return False
 
 
 def has_own_persisted_artifacts(records: dict[str, Any], cid: str) -> bool:
     """True when ``cid`` has at least one readable call record with a persisted continuation or evidence artifact."""
-    for key, val in records.items():
-        if not key.startswith("call:") or not isinstance(val, dict):
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None:
+        return any(
+            c_meta.get("conversationId") == cid and c_meta.get("isOwnArtifact") is True
+            for _seq, c_meta in sec.active_calls.values()
+        )
+    for key in records:
+        if not key.startswith("call:"):
+            continue
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         if val.get("conversationId") != cid:
             continue
@@ -290,9 +312,26 @@ def can_conversation_access_artifact(
     }
     if not candidate_refs:
         return False
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None:
+        imap = sec.active_inboxes.get(caller_cid)
+        if not imap:
+            return False
+        for key, (_seq, meta) in imap.items():
+            if meta.get("status") != "delivered" or not meta.get("hasArtifactRefs"):
+                continue
+            val = records.get(key)
+            if isinstance(val, dict) and val.get("status") == "delivered":
+                if any(r in candidate_refs for r in (val.get("artifactRefs") or ())):
+                    return True
+        return False
     prefix = f"conv:{caller_cid}:inbox:"
-    for key, val in records.items():
-        if not key.startswith(prefix) or not isinstance(val, dict):
+    for key in records:
+        if not key.startswith(prefix):
+            continue
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         if val.get("status") != "delivered":
             continue
@@ -316,14 +355,38 @@ def find_accessible_call_for_artifact_ref(
         return None, None
 
     is_p1 = artifact_ref.startswith("p1.")
-    for key, val in records.items():
-        if not key.startswith("call:") or not isinstance(val, dict):
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None:
+        for cref, (_seq, c_meta) in sec.active_calls.items():
+            if c_meta.get("status") not in _READABLE_CALL_STATUSES:
+                continue
+            matched_digest: str | None = None
+            if is_p1:
+                if c_meta.get("p1") == artifact_ref and isinstance(c_meta.get("continuationDigest"), str):
+                    matched_digest = c_meta["continuationDigest"]
+            else:
+                if c_meta.get("continuationDigest") == artifact_ref:
+                    matched_digest = artifact_ref
+                elif c_meta.get("evidenceArtifactRef") == artifact_ref:
+                    matched_digest = artifact_ref
+            if matched_digest is not None:
+                val = records.get(f"call:{cref}")
+                if isinstance(val, dict) and can_conversation_access_artifact(records, caller_cid, val):
+                    return val, matched_digest
+        return None, None
+
+    for key in records:
+        if not key.startswith("call:"):
+            continue
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         if val.get("status") not in _READABLE_CALL_STATUSES:
             continue
         cont = val.get("continuation")
         ev = val.get("evidence")
-        matched_digest: str | None = None
+        matched_digest = None
         if is_p1:
             if isinstance(cont, dict) and cont.get("p1") == artifact_ref and isinstance(cont.get("digest"), str):
                 matched_digest = cont["digest"]

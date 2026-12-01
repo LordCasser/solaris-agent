@@ -50,34 +50,66 @@ def project_usage(
     by_model: dict[str, dict[str, Any]] = {}
     by_purpose: dict[str, dict[str, Any]] = {}
 
-    for key, val in records.items():
-        if not key.startswith("attempt:") or not isinstance(val, dict):
-            continue
-        status = val.get("status")
-        usage = val.get("usage")
-        has_usage = isinstance(usage, dict) and bool(usage)
-        if status != "succeeded" and not has_usage:
-            continue
-        cid = val.get("conversationId")
-        tid = val.get("turnId")
-        if conversation_id is not None and cid != conversation_id:
-            continue
-        if turn_id is not None and tid != turn_id:
-            continue
-        if not isinstance(usage, dict):
-            usage = {}
-        _add_usage(totals, usage)
-        if isinstance(cid, str) and cid:
-            bucket = by_conv.setdefault(cid, _empty_bucket())
-            _add_usage(bucket, usage)
-        model_key = val.get("model")
-        if isinstance(model_key, str) and model_key:
-            mb = by_model.setdefault(model_key, _empty_bucket())
-            _add_usage(mb, usage)
-        purpose = val.get("purpose") or "turn"
-        if isinstance(purpose, str) and purpose:
-            pb = by_purpose.setdefault(purpose, _empty_bucket())
-            _add_usage(pb, usage)
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "iter_attempt_metas"):
+        for val in journal.iter_attempt_metas():
+            status = val.get("status")
+            usage = val.get("usage")
+            has_usage = isinstance(usage, dict) and bool(usage)
+            if status != "succeeded" and not has_usage:
+                continue
+            cid = val.get("conversationId")
+            tid = val.get("turnId")
+            if conversation_id is not None and cid != conversation_id:
+                continue
+            if turn_id is not None and tid != turn_id:
+                continue
+            if not isinstance(usage, dict):
+                usage = {}
+            _add_usage(totals, usage)
+            if isinstance(cid, str) and cid:
+                bucket = by_conv.setdefault(cid, _empty_bucket())
+                _add_usage(bucket, usage)
+            model_key = val.get("model")
+            if isinstance(model_key, str) and model_key:
+                mb = by_model.setdefault(model_key, _empty_bucket())
+                _add_usage(mb, usage)
+            purpose = val.get("purpose") or "turn"
+            if isinstance(purpose, str) and purpose:
+                pb = by_purpose.setdefault(purpose, _empty_bucket())
+                _add_usage(pb, usage)
+    else:
+        for key in records:
+            if not key.startswith("attempt:"):
+                continue
+            val = records.get(key)
+            if not isinstance(val, dict):
+                continue
+            status = val.get("status")
+            usage = val.get("usage")
+            has_usage = isinstance(usage, dict) and bool(usage)
+            if status != "succeeded" and not has_usage:
+                continue
+            cid = val.get("conversationId")
+            tid = val.get("turnId")
+            if conversation_id is not None and cid != conversation_id:
+                continue
+            if turn_id is not None and tid != turn_id:
+                continue
+            if not isinstance(usage, dict):
+                usage = {}
+            _add_usage(totals, usage)
+            if isinstance(cid, str) and cid:
+                bucket = by_conv.setdefault(cid, _empty_bucket())
+                _add_usage(bucket, usage)
+            model_key = val.get("model")
+            if isinstance(model_key, str) and model_key:
+                mb = by_model.setdefault(model_key, _empty_bucket())
+                _add_usage(mb, usage)
+            purpose = val.get("purpose") or "turn"
+            if isinstance(purpose, str) and purpose:
+                pb = by_purpose.setdefault(purpose, _empty_bucket())
+                _add_usage(pb, usage)
 
     by_conversation = [
         {"conversationId": cid, "usage": by_conv[cid]}

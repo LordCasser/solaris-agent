@@ -1,29 +1,39 @@
-//! 日志派生索引：不可变生成文件加一份小 manifest。
+//! 日志派生索引（v6 统一格式）：不可变生成文件 `g/<sha256>.idx` 加轻量 `manifest.json`。
 //!
-//! JSONL 仍是唯一权威。`<stem>.index/` 可以整份丢掉重算：`g/<sha256>.idx`
-//! 每个已提交批次一行（偏移、长度、行摘要、每个 id 的逻辑值摘要），文件名就是
-//! 这批字节的 sha256；`manifest.json` 是唯一会被替换的文件，绑住四样身份。
-//! 缺失、损坏或对不上的 sidecar 整份废弃，回退 dense 重放，不允许部分权威。
-//!
-//! 这是语言内部格式（`INDEX_VERSION` / `VALIDATION_FAMILY`），不是 schema 发布。
+//! JSONL 与 `artifacts/` 仍是唯一权威事实源。`index/` 为 100% 可丢弃重算衍生副产物：
+//! - `manifest.json` 含 `session`（`sessionId`、`schemaVersion: 6`、`initializationCommitDigest`）、
+//!   `frontier`、`index`、`verification` 及 O(1) `summary` 摘要头（含 `conversationMessageCounts`）；
+//! - `g/<sha256>.idx` 每提交行保存有序 `ids: [[id, sha256], ...]` 与四类轻量二级元数据
+//!   （`messages`、`attempts`、`calls`、`requests` 及可选 `turns`），尾部附带经 `ids` 摘要交叉校验的
+//!   工作集快照；
+//! - `cleanup_generations` 保留最新 2 代 `.idx` 文件，配合 `read_only` 路径 1 次 `GenerationMissing`
+//!   有界重试消除并发轮换读空竞态。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::errors::{Error, Result};
+use crate::records::conversation::SESSION_SCHEMA_VERSION;
+use crate::records::summary::{RowMeta, is_always_working_set_key};
 
-pub(crate) const INDEX_VERSION: u64 = 1;
-pub(crate) const VALIDATION_FAMILY: &str = "journal-dense-v1";
+pub(crate) const INDEX_VERSION: u64 = 6;
+pub(crate) const VALIDATION_FAMILY: &str = "journal-v6";
 pub(crate) const PUBLISH_PENDING_BYTES: u64 = 1024 * 1024;
 pub(crate) const PUBLISH_PENDING_BATCHES: u64 = 128;
 
+/// SHA-256 of canonical JSON `"null"` (`Value::Null`), distinguishing tombstones in `IndexRow.ids`.
+pub(crate) const NULL_VALUE_DIGEST: &str =
+    "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b";
+
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-const MAX_LINE_WINDOW: u64 = 1024 * 1024 + 1;
+pub(crate) const MAX_LINE_WINDOW: u64 = 1024 * 1024 + 1;
+const KEEP_GENERATIONS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IndexRow {
@@ -31,22 +41,110 @@ pub(crate) struct IndexRow {
     pub offset: u64,
     pub length: u64,
     pub digest: String,
-    pub ids: BTreeMap<String, String>,
+    /// Ordered `(id, sha256(canon(logical_val)))` preserving physical batch change order.
+    pub ids: Vec<(String, String)>,
+    pub meta: RowMeta,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl IndexRow {
+    pub(crate) fn id_digest(&self, id: &str) -> Option<&str> {
+        self.ids
+            .iter()
+            .rev()
+            .find(|(k, _)| k == id)
+            .map(|(_, d)| d.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct GenerationWorkingSet {
+    pub records: BTreeMap<String, Value>,
+    pub max_pending_directive_seq: u64,
+    pub max_schedule_terminal_order_by_turn: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ManifestSummary {
+    pub created_at: String,
+    pub updated_at: String,
+    pub root_profile_id: String,
+    pub foreground_conversation_id: String,
+    pub conversation_message_counts: BTreeMap<String, u64>,
+    pub metadata: Option<Value>,
+    pub active_branch_id: Option<String>,
+}
+
+impl ManifestSummary {
+    pub(crate) fn to_json(&self) -> Value {
+        let mut counts = Map::new();
+        for (cid, cnt) in &self.conversation_message_counts {
+            counts.insert(cid.clone(), json!(cnt));
+        }
+        let mut obj = Map::new();
+        obj.insert("createdAt".into(), json!(self.created_at));
+        obj.insert("updatedAt".into(), json!(self.updated_at));
+        obj.insert("rootProfileId".into(), json!(self.root_profile_id));
+        obj.insert(
+            "foregroundConversationId".into(),
+            json!(self.foreground_conversation_id),
+        );
+        obj.insert("conversationMessageCounts".into(), Value::Object(counts));
+        if let Some(ref meta) = self.metadata {
+            obj.insert("metadata".into(), meta.clone());
+        }
+        if let Some(ref bid) = self.active_branch_id {
+            obj.insert("activeBranchId".into(), json!(bid));
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn from_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let created_at = obj.get("createdAt")?.as_str()?.to_owned();
+        let updated_at = obj.get("updatedAt")?.as_str()?.to_owned();
+        let root_profile_id = obj.get("rootProfileId")?.as_str()?.to_owned();
+        let foreground_conversation_id =
+            obj.get("foregroundConversationId")?.as_str()?.to_owned();
+        let counts_obj = obj.get("conversationMessageCounts")?.as_object()?;
+        let mut conversation_message_counts = BTreeMap::new();
+        for (cid, cnt_val) in counts_obj {
+            conversation_message_counts.insert(cid.clone(), safe_u64(Some(cnt_val))?);
+        }
+        let metadata = match obj.get("metadata") {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v.clone()),
+            Some(_) => return None,
+        };
+        let active_branch_id = match obj.get("activeBranchId") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str()?.to_owned()),
+        };
+        Some(Self {
+            created_at,
+            updated_at,
+            root_profile_id,
+            foreground_conversation_id,
+            conversation_message_counts,
+            metadata,
+            active_branch_id,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Manifest {
     pub index_version: u64,
     pub session: ManifestSession,
     pub frontier: ManifestFrontier,
     pub index: ManifestIndex,
     pub verification: ManifestVerification,
+    pub summary: ManifestSummary,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ManifestSession {
-    pub channel: String,
     pub session_id: String,
+    pub schema_version: u64,
     pub initialization_commit_digest: String,
 }
 
@@ -81,11 +179,12 @@ impl Manifest {
         let frontier = object.get("frontier")?.as_object()?;
         let index = object.get("index")?.as_object()?;
         let verification = object.get("verification")?.as_object()?;
+        let summary = ManifestSummary::from_json(object.get("summary")?)?;
         Some(Self {
             index_version: object.get("indexVersion")?.as_u64()?,
             session: ManifestSession {
-                channel: session.get("channel")?.as_str()?.to_owned(),
                 session_id: session.get("sessionId")?.as_str()?.to_owned(),
+                schema_version: session.get("schemaVersion")?.as_u64()?,
                 initialization_commit_digest: session
                     .get("initializationCommitDigest")?
                     .as_str()?
@@ -108,34 +207,36 @@ impl Manifest {
                 family: verification.get("family")?.as_str()?.to_owned(),
                 state_digest: verification.get("stateDigest")?.as_str()?.to_owned(),
             },
+            summary,
         })
     }
 
     fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&json!({
-            "frontier": {
-                "ctimeNs": self.frontier.ctime_ns,
-                "lineDigest": self.frontier.line_digest,
-                "mtimeNs": self.frontier.mtime_ns,
-                "offset": self.frontier.offset,
-                "seq": self.frontier.seq,
-                "sizeAtPublish": self.frontier.size_at_publish,
-            },
-            "index": {
-                "bytes": self.index.bytes,
-                "generation": self.index.generation,
-                "sha256": self.index.sha256,
-            },
             "indexVersion": self.index_version,
             "session": {
-                "channel": self.session.channel,
-                "initializationCommitDigest": self.session.initialization_commit_digest,
                 "sessionId": self.session.session_id,
+                "schemaVersion": self.session.schema_version,
+                "initializationCommitDigest": self.session.initialization_commit_digest,
+            },
+            "frontier": {
+                "seq": self.frontier.seq,
+                "offset": self.frontier.offset,
+                "lineDigest": self.frontier.line_digest,
+                "sizeAtPublish": self.frontier.size_at_publish,
+                "mtimeNs": self.frontier.mtime_ns,
+                "ctimeNs": self.frontier.ctime_ns,
+            },
+            "index": {
+                "generation": self.index.generation,
+                "sha256": self.index.sha256,
+                "bytes": self.index.bytes,
             },
             "verification": {
                 "family": self.verification.family,
                 "stateDigest": self.verification.state_digest,
             },
+            "summary": self.summary.to_json(),
         }))
         .unwrap_or_default()
     }
@@ -160,18 +261,18 @@ pub(crate) struct SourceObservation {
 pub(crate) struct ClassifyOptions<'a> {
     pub verify_index: bool,
     pub stat_signals: bool,
-    pub logged_channel: Option<&'a str>,
+    pub file: Option<&'a File>,
     pub from: Option<&'a [u8]>,
     pub index_dir: Option<&'a Path>,
     pub session_id: Option<&'a str>,
 }
 
-impl<'a> Default for ClassifyOptions<'a> {
+impl Default for ClassifyOptions<'_> {
     fn default() -> Self {
         Self {
             verify_index: false,
             stat_signals: false,
-            logged_channel: None,
+            file: None,
             from: None,
             index_dir: None,
             session_id: None,
@@ -185,7 +286,6 @@ pub(crate) enum RejectReason {
     MalformedManifest,
     UnsupportedVersion,
     SessionMismatch,
-    ChannelMismatch,
     InitializationMismatch,
     FrontierBeyondFile,
     FrontierLineMismatch,
@@ -197,43 +297,109 @@ pub(crate) enum RejectReason {
     StateDigestMismatch,
 }
 
-impl RejectReason {
-    #[allow(dead_code)]
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::NoManifest => "no-manifest",
-            Self::MalformedManifest => "malformed-manifest",
-            Self::UnsupportedVersion => "unsupported-version",
-            Self::SessionMismatch => "session-mismatch",
-            Self::ChannelMismatch => "channel-mismatch",
-            Self::InitializationMismatch => "initialization-mismatch",
-            Self::FrontierBeyondFile => "frontier-beyond-file",
-            Self::FrontierLineMismatch => "frontier-line-mismatch",
-            Self::MtimeChanged => "mtime-changed",
-            Self::CtimeChanged => "ctime-changed",
-            Self::GenerationMissing => "generation-missing",
-            Self::GenerationDigestMismatch => "generation-digest-mismatch",
-            Self::GenerationMalformed => "generation-malformed",
-            Self::StateDigestMismatch => "state-digest-mismatch",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct AcceptedSource {
-    #[allow(dead_code)]
-    pub tail_candidate: bool,
     pub frontier_seq: u64,
     pub frontier_offset: u64,
-    #[allow(dead_code)]
     pub manifest: Manifest,
     pub rows: Option<Vec<IndexRow>>,
+    pub working_set: Option<GenerationWorkingSet>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum SourceVerdict {
     Accept(AcceptedSource),
-    Reject(#[allow(dead_code)] RejectReason),
+    Reject(RejectReason),
+}
+
+/// Open a read-only file handle compatible with concurrent live writers and deleters on all OSes
+/// (POSIX `O_CLOEXEC`; Windows `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`).
+pub(crate) fn open_readonly_shared(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(7);
+    }
+    opts.open(path)
+}
+
+/// Positional read from an immutable `&File` handle, looping over partial reads until `buffer`
+/// is filled or EOF is reached.
+pub(crate) fn read_exact_at_full(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buffer.len() {
+        let n = read_at_once(file, &mut buffer[total..], offset + total as u64)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+fn read_at_once(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buffer, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buffer, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read(buffer)
+    }
+}
+
+/// Locate the byte offset immediately after the last `\n` in `file` (<= current file length),
+/// enabling O(1) snapshot pinning without reading the full file.
+pub(crate) fn find_last_newline(file: &File) -> io::Result<u64> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    // Fast path: well-formed files end with `\n`.
+    let mut last_byte = [0u8; 1];
+    if read_exact_at_full(file, &mut last_byte, len - 1)? == 1 && last_byte[0] == b'\n' {
+        return Ok(len);
+    }
+    const CHUNK: u64 = 64 * 1024;
+    let mut end = len;
+    let mut buf = vec![0u8; CHUNK as usize];
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        let to_read = (end - start) as usize;
+        let read = read_exact_at_full(file, &mut buf[..to_read], start)?;
+        if let Some(pos) = buf[..read].iter().rposition(|&b| b == b'\n') {
+            return Ok(start + pos as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// Read the bounded first line (`<= MAX_LINE_WINDOW` bytes) from a pinned `File` up to `limit`.
+pub(crate) fn read_first_line_from_file(file: &File, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let window_len = limit.min(MAX_LINE_WINDOW) as usize;
+    if window_len == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; window_len];
+    let read = read_exact_at_full(file, &mut buf, 0)?;
+    buf.truncate(read);
+    let Some(nl) = buf.iter().position(|&b| b == b'\n') else {
+        return Ok(None);
+    };
+    buf.truncate(nl + 1);
+    Ok(Some(buf))
 }
 
 pub(crate) fn index_directory_for(journal_path: &Path) -> PathBuf {
@@ -255,25 +421,18 @@ pub(crate) fn index_directory_for_with(
     }
 }
 
-pub(crate) fn source_identity(
+pub(crate) fn expected_session_id(
     journal_path: &Path,
     explicit_session_id: Option<&str>,
-) -> (String, String) {
-    let channel = journal_path
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    let session_id = match explicit_session_id {
+) -> String {
+    match explicit_session_id {
         Some(sid) => sid.to_owned(),
         None => journal_path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_owned(),
-    };
-    (channel, session_id)
+    }
 }
 
 pub(crate) fn canonical_json(value: &Value) -> Result<String> {
@@ -296,7 +455,7 @@ pub(crate) fn fold_state_digest(mut entries: Vec<(String, String)>) -> String {
     hex_of(hasher)
 }
 
-pub(crate) fn fold_rows_latest(rows: &[IndexRow], through_seq: u64) -> String {
+pub(crate) fn fold_rows_latest_map(rows: &[IndexRow], through_seq: u64) -> BTreeMap<String, String> {
     let mut latest = BTreeMap::new();
     for row in rows {
         if row.seq > through_seq {
@@ -306,7 +465,11 @@ pub(crate) fn fold_rows_latest(rows: &[IndexRow], through_seq: u64) -> String {
             latest.insert(id.clone(), digest.clone());
         }
     }
-    fold_state_digest(latest.into_iter().collect())
+    latest
+}
+
+pub(crate) fn fold_rows_latest(rows: &[IndexRow], through_seq: u64) -> String {
+    fold_state_digest(fold_rows_latest_map(rows, through_seq).into_iter().collect())
 }
 
 #[cfg(test)]
@@ -332,48 +495,50 @@ fn hex_of(hasher: Sha256) -> String {
         .collect()
 }
 
-pub(crate) fn serialize_rows(rows: &[IndexRow]) -> Vec<u8> {
+pub(crate) fn serialize_generation(rows: &[IndexRow], working_set: &GenerationWorkingSet) -> Vec<u8> {
     let mut out = Vec::new();
     for row in rows {
-        let ids = Value::Object(
-            row.ids
-                .iter()
-                .map(|(id, digest)| (id.clone(), Value::String(digest.clone())))
-                .collect(),
-        );
+        let ids_json: Vec<Value> = row
+            .ids
+            .iter()
+            .map(|(id, digest)| json!([id, digest]))
+            .collect();
         let line = json!({
             "seq": row.seq,
             "offset": row.offset,
             "length": row.length,
             "digest": row.digest,
-            "ids": ids,
+            "ids": ids_json,
+            "meta": row.meta.to_json(),
         });
-        // 字段顺序固定为声明顺序，保证同一批行的内容地址稳定。
-        let text = ordered_row(&line);
+        let text = serde_json::to_string(&line).unwrap_or_default();
         out.extend_from_slice(text.as_bytes());
         out.push(b'\n');
     }
+    let ws_line = json!({
+        "workingSet": working_set.records,
+        "maxPendingDirectiveSeq": working_set.max_pending_directive_seq,
+        "maxScheduleTerminalOrderByTurn": working_set.max_schedule_terminal_order_by_turn,
+    });
+    let ws_text = serde_json::to_string(&ws_line).unwrap_or_default();
+    out.extend_from_slice(ws_text.as_bytes());
+    out.push(b'\n');
     out
 }
 
-fn ordered_row(line: &Value) -> String {
-    format!(
-        "{{\"seq\":{},\"offset\":{},\"length\":{},\"digest\":{},\"ids\":{}}}",
-        line["seq"],
-        line["offset"],
-        line["length"],
-        serde_json::to_string(&line["digest"]).unwrap_or_else(|_| "\"\"".to_owned()),
-        serde_json::to_string(&line["ids"]).unwrap_or_else(|_| "{}".to_owned()),
-    )
-}
-
-pub(crate) fn parse_generation(bytes: &[u8]) -> std::result::Result<Vec<IndexRow>, ()> {
+pub(crate) fn parse_generation(
+    bytes: &[u8],
+) -> std::result::Result<(Vec<IndexRow>, GenerationWorkingSet), ()> {
     if bytes.is_empty() || !bytes.ends_with(b"\n") {
         return Err(());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
-    let mut rows = Vec::new();
-    for line in text[..text.len() - 1].split('\n') {
+    let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
+    if lines.len() < 2 {
+        return Err(());
+    }
+    let mut rows = Vec::with_capacity(lines.len() - 1);
+    for &line in &lines[..lines.len() - 1] {
         let value: Value = serde_json::from_str(line).map_err(|_| ())?;
         let object = value.as_object().ok_or(())?;
         let seq = safe_u64(object.get("seq"))
@@ -387,27 +552,130 @@ pub(crate) fn parse_generation(bytes: &[u8]) -> std::result::Result<Vec<IndexRow
         if !is_hex64(digest) {
             return Err(());
         }
-        let ids_value = object.get("ids").and_then(Value::as_object).ok_or(())?;
-        let mut ids = BTreeMap::new();
-        for (id, digest) in ids_value {
-            if id.is_empty() {
+        let ids_arr = object.get("ids").and_then(Value::as_array).ok_or(())?;
+        let mut ids = Vec::with_capacity(ids_arr.len());
+        let mut seen = HashSet::with_capacity(ids_arr.len());
+        for pair in ids_arr {
+            let pair_arr = pair.as_array().filter(|a| a.len() == 2).ok_or(())?;
+            let id = pair_arr[0].as_str().filter(|s| !s.is_empty()).ok_or(())?;
+            let d = pair_arr[1].as_str().filter(|s| is_hex64(s)).ok_or(())?;
+            if !seen.insert(id.to_owned()) {
                 return Err(());
             }
-            let digest = digest
-                .as_str()
-                .filter(|digest| is_hex64(digest))
-                .ok_or(())?;
-            ids.insert(id.clone(), digest.to_owned());
+            ids.push((id.to_owned(), d.to_owned()));
         }
+        let meta = RowMeta::from_json(object.get("meta").ok_or(())?).ok_or(())?;
         rows.push(IndexRow {
             seq,
             offset,
             length,
             digest: digest.to_owned(),
             ids,
+            meta,
         });
     }
-    Ok(rows)
+
+    let ws_val: Value = serde_json::from_str(lines[lines.len() - 1]).map_err(|_| ())?;
+    let ws_obj = ws_val.as_object().ok_or(())?;
+    let ws_map = ws_obj.get("workingSet").and_then(Value::as_object).ok_or(())?;
+    let mut records = BTreeMap::new();
+    for (k, v) in ws_map {
+        records.insert(k.clone(), v.clone());
+    }
+    let max_pending_directive_seq = ws_obj
+        .get("maxPendingDirectiveSeq")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut max_schedule_terminal_order_by_turn = BTreeMap::new();
+    if let Some(sched_obj) = ws_obj
+        .get("maxScheduleTerminalOrderByTurn")
+        .and_then(Value::as_object)
+    {
+        for (tid, ord) in sched_obj {
+            max_schedule_terminal_order_by_turn.insert(tid.clone(), ord.as_u64().ok_or(())?);
+        }
+    }
+
+    Ok((
+        rows,
+        GenerationWorkingSet {
+            records,
+            max_pending_directive_seq,
+            max_schedule_terminal_order_by_turn,
+        },
+    ))
+}
+
+fn verify_working_set_against_rows(
+    rows: &[IndexRow],
+    frontier_seq: u64,
+    ws: &GenerationWorkingSet,
+) -> bool {
+    let latest = fold_rows_latest_map(rows, frontier_seq);
+    // 1. Every entry cached in `ws.records` MUST match its authoritative latest value digest.
+    for (id, val) in &ws.records {
+        let Some(expected) = latest.get(id) else {
+            return false;
+        };
+        if expected == NULL_VALUE_DIGEST {
+            return false;
+        }
+        let Ok(actual) = value_digest(val) else {
+            return false;
+        };
+        if actual != *expected {
+            return false;
+        }
+    }
+    // 2. Every always-working-set key whose latest value is non-null MUST be present in `ws.records`.
+    for (id, digest) in &latest {
+        if digest == NULL_VALUE_DIGEST {
+            continue;
+        }
+        if is_always_working_set_key(id) && !ws.records.contains_key(id) {
+            return false;
+        }
+    }
+    // 3. Every non-terminal turn / call / attempt in `rows` whose latest value is non-null MUST be in `ws.records`.
+    let mut latest_turn_running: HashMap<String, bool> = HashMap::new();
+    let mut latest_call_active: HashMap<String, bool> = HashMap::new();
+    let mut latest_attempt_pending: HashMap<String, bool> = HashMap::new();
+    for row in rows.iter().take(frontier_seq as usize) {
+        for (id, digest) in &row.ids {
+            if digest == NULL_VALUE_DIGEST {
+                latest_turn_running.remove(id);
+                latest_call_active.remove(id);
+                latest_attempt_pending.remove(id);
+            }
+        }
+        for t in &row.meta.turns {
+            let k = format!("conv:{}:turn:{}", t.cid, t.turn_id);
+            latest_turn_running.insert(k, t.status == "running");
+        }
+        for c in &row.meta.calls {
+            let k = format!("call:{}", c.call_ref);
+            latest_call_active.insert(k, c.status == "running" || c.has_undelivered_schedule);
+        }
+        for a in &row.meta.attempts {
+            latest_attempt_pending.insert(a.key.clone(), a.status == "pending");
+        }
+    }
+    for (k, active) in latest_turn_running {
+        if active && !ws.records.contains_key(&k) {
+            return false;
+        }
+    }
+    for (k, active) in latest_call_active {
+        if active && !ws.records.contains_key(&k) {
+            return false;
+        }
+    }
+    for (k, active) in latest_attempt_pending {
+        if active && !ws.records.contains_key(&k) {
+            return false;
+        }
+    }
+    true
 }
 
 fn safe_u64(value: Option<&Value>) -> Option<u64> {
@@ -424,6 +692,7 @@ fn is_hex64(value: &str) -> bool {
 
 fn manifest_shape(manifest: &Manifest) -> bool {
     manifest.index_version <= MAX_SAFE_INTEGER
+        && !manifest.session.session_id.is_empty()
         && is_hex64(&manifest.session.initialization_commit_digest)
         && (1..=MAX_SAFE_INTEGER).contains(&manifest.frontier.seq)
         && (1..=MAX_SAFE_INTEGER).contains(&manifest.frontier.offset)
@@ -435,11 +704,26 @@ fn manifest_shape(manifest: &Manifest) -> bool {
         && is_hex64(&manifest.verification.state_digest)
 }
 
-pub(crate) fn observe_source(
-    journal_path: &Path,
-    from: Option<&[u8]>,
-) -> (SourceObservation, Option<String>) {
-    let observation = match fs::metadata(journal_path) {
+pub(crate) fn observe_file_metadata(file: &File, size_override: Option<u64>) -> SourceObservation {
+    match file.metadata() {
+        Ok(metadata) => {
+            let (mtime_ns, ctime_ns) = timestamps(&metadata);
+            SourceObservation {
+                size: size_override.unwrap_or_else(|| metadata.len()),
+                mtime_ns,
+                ctime_ns,
+            }
+        }
+        Err(_) => SourceObservation {
+            size: size_override.unwrap_or(0),
+            mtime_ns: None,
+            ctime_ns: None,
+        },
+    }
+}
+
+pub(crate) fn observe_path_metadata(journal_path: &Path) -> SourceObservation {
+    match fs::metadata(journal_path) {
         Ok(metadata) => {
             let (mtime_ns, ctime_ns) = timestamps(&metadata);
             SourceObservation {
@@ -453,12 +737,10 @@ pub(crate) fn observe_source(
             mtime_ns: None,
             ctime_ns: None,
         },
-    };
-    let digest = head_digest(journal_path, from);
-    (observation, digest)
+    }
 }
 
-fn timestamps(metadata: &fs::Metadata) -> (Option<String>, Option<String>) {
+pub(crate) fn timestamps(metadata: &fs::Metadata) -> (Option<String>, Option<String>) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -468,17 +750,26 @@ fn timestamps(metadata: &fs::Metadata) -> (Option<String>, Option<String>) {
     }
     #[cfg(not(unix))]
     {
-        let _ = metadata;
-        (None, None)
+        let mtime = metadata.modified().ok().map(|t| {
+            match t.duration_since(SystemTime::UNIX_EPOCH) {
+                Ok(d) => (d.as_nanos() as i128).to_string(),
+                Err(e) => (-(e.duration().as_nanos() as i128)).to_string(),
+            }
+        });
+        (mtime, None)
     }
 }
 
-fn head_digest(journal_path: &Path, from: Option<&[u8]>) -> Option<String> {
-    if let Some(data) = from {
+fn head_digest(journal_path: &Path, options: ClassifyOptions<'_>) -> Option<String> {
+    if let Some(data) = options.from {
         let window = &data[..data.len().min(MAX_LINE_WINDOW as usize)];
         return first_line_digest(window);
     }
-    let window = read_window(journal_path, 0, MAX_LINE_WINDOW)?;
+    if let Some(file) = options.file {
+        let window = read_window_from_file(file, 0, MAX_LINE_WINDOW)?;
+        return first_line_digest(&window);
+    }
+    let window = read_window_from_path(journal_path, 0, MAX_LINE_WINDOW)?;
     first_line_digest(&window)
 }
 
@@ -502,27 +793,16 @@ fn frontier_line_digest(window: &[u8], window_start: u64, frontier_offset: u64) 
     Some(sha256_hex(&window[start..end]))
 }
 
-fn read_window(path: &Path, start: u64, length: u64) -> Option<Vec<u8>> {
-    let file = File::open(path).ok()?;
+fn read_window_from_file(file: &File, start: u64, length: u64) -> Option<Vec<u8>> {
     let mut window = vec![0; length as usize];
-    let read = read_at(&file, &mut window, start).ok()?;
+    let read = read_exact_at_full(file, &mut window, start).ok()?;
     window.truncate(read);
     Some(window)
 }
 
-fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_at(buffer, offset)
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = file.try_clone()?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read(buffer)
-    }
+fn read_window_from_path(path: &Path, start: u64, length: u64) -> Option<Vec<u8>> {
+    let file = open_readonly_shared(path).ok()?;
+    read_window_from_file(&file, start, length)
 }
 
 pub(crate) fn classify_source(
@@ -541,19 +821,15 @@ pub(crate) fn classify_source(
         }
         Err(_) => return SourceVerdict::Reject(RejectReason::MalformedManifest),
     };
-    if manifest.index_version != INDEX_VERSION || manifest.verification.family != VALIDATION_FAMILY
+    if manifest.index_version != INDEX_VERSION
+        || manifest.verification.family != VALIDATION_FAMILY
+        || manifest.session.schema_version != SESSION_SCHEMA_VERSION
     {
         return SourceVerdict::Reject(RejectReason::UnsupportedVersion);
     }
-    let (channel, session_id) = source_identity(journal_path, options.session_id);
-    if manifest.session.channel != channel || manifest.session.session_id != session_id {
+    let session_id = expected_session_id(journal_path, options.session_id);
+    if manifest.session.session_id != session_id {
         return SourceVerdict::Reject(RejectReason::SessionMismatch);
-    }
-    if options
-        .logged_channel
-        .is_some_and(|logged| logged != manifest.session.channel)
-    {
-        return SourceVerdict::Reject(RejectReason::ChannelMismatch);
     }
     if observation.size < manifest.frontier.offset {
         return SourceVerdict::Reject(RejectReason::FrontierBeyondFile);
@@ -562,65 +838,83 @@ pub(crate) fn classify_source(
         frontier_line_digest(data, 0, manifest.frontier.offset)
     } else {
         let window_start = manifest.frontier.offset.saturating_sub(MAX_LINE_WINDOW);
-        read_window(
-            journal_path,
-            window_start,
-            manifest.frontier.offset - window_start,
-        )
-        .and_then(|window| frontier_line_digest(&window, window_start, manifest.frontier.offset))
+        let window_len = manifest.frontier.offset - window_start;
+        let window = match options.file {
+            Some(file) => read_window_from_file(file, window_start, window_len),
+            None => read_window_from_path(journal_path, window_start, window_len),
+        };
+        window.and_then(|w| frontier_line_digest(&w, window_start, manifest.frontier.offset))
     };
     if frontier_digest.as_deref() != Some(manifest.frontier.line_digest.as_str()) {
         return SourceVerdict::Reject(RejectReason::FrontierLineMismatch);
     }
-    let initialization = head_digest(journal_path, options.from);
+    let initialization = head_digest(journal_path, options);
     if initialization.as_deref() != Some(manifest.session.initialization_commit_digest.as_str()) {
         return SourceVerdict::Reject(RejectReason::InitializationMismatch);
     }
     if observation.size == manifest.frontier.offset && options.stat_signals {
-        if !same_timestamp(
-            observation.mtime_ns.as_deref(),
-            manifest.frontier.mtime_ns.as_deref(),
-        ) {
+        // Cross-platform available-timestamp comparison:
+        // - Always verify `mtimeNs` when observed or published;
+        // - Verify `ctimeNs` ONLY when the current OS provides `ctimeNs` (Unix); never reject
+        //   on Windows where `ctimeNs` is `None`.
+        if (observation.mtime_ns.is_some() || manifest.frontier.mtime_ns.is_some())
+            && !same_timestamp(
+                observation.mtime_ns.as_deref(),
+                manifest.frontier.mtime_ns.as_deref(),
+            )
+        {
             return SourceVerdict::Reject(RejectReason::MtimeChanged);
         }
-        if !same_timestamp(
-            observation.ctime_ns.as_deref(),
-            manifest.frontier.ctime_ns.as_deref(),
-        ) {
+        if observation.ctime_ns.is_some()
+            && !same_timestamp(
+                observation.ctime_ns.as_deref(),
+                manifest.frontier.ctime_ns.as_deref(),
+            )
+        {
             return SourceVerdict::Reject(RejectReason::CtimeChanged);
         }
     }
     let mut rows = None;
+    let mut working_set = None;
     if options.verify_index {
         let path = index_dir
             .join("g")
             .join(format!("{}.idx", manifest.index.generation));
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(_) => return SourceVerdict::Reject(RejectReason::GenerationMissing),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return SourceVerdict::Reject(RejectReason::GenerationMissing);
+            }
+            Err(_) => return SourceVerdict::Reject(RejectReason::GenerationMalformed),
         };
         if bytes.len() as u64 != manifest.index.bytes || sha256_hex(&bytes) != manifest.index.sha256
         {
             return SourceVerdict::Reject(RejectReason::GenerationDigestMismatch);
         }
-        let parsed = match parse_generation(&bytes) {
-            Ok(rows) => rows,
+        let (parsed_rows, parsed_ws) = match parse_generation(&bytes) {
+            Ok(pair) => pair,
             Err(()) => return SourceVerdict::Reject(RejectReason::GenerationMalformed),
         };
-        if !rows_aligned(&parsed, &manifest) {
+        if !rows_aligned(&parsed_rows, &manifest) {
             return SourceVerdict::Reject(RejectReason::GenerationMalformed);
         }
-        if fold_rows_latest(&parsed, manifest.frontier.seq) != manifest.verification.state_digest {
+        if fold_rows_latest(&parsed_rows, manifest.frontier.seq)
+            != manifest.verification.state_digest
+        {
             return SourceVerdict::Reject(RejectReason::StateDigestMismatch);
         }
-        rows = Some(parsed);
+        if !verify_working_set_against_rows(&parsed_rows, manifest.frontier.seq, &parsed_ws) {
+            return SourceVerdict::Reject(RejectReason::StateDigestMismatch);
+        }
+        rows = Some(parsed_rows);
+        working_set = Some(parsed_ws);
     }
     SourceVerdict::Accept(AcceptedSource {
-        tail_candidate: observation.size > manifest.frontier.offset,
         frontier_seq: manifest.frontier.seq,
         frontier_offset: manifest.frontier.offset,
         manifest,
         rows,
+        working_set,
     })
 }
 
@@ -662,6 +956,7 @@ pub(crate) fn build_manifest(
     generation_bytes: &[u8],
     stat: &SourceObservation,
     explicit_session_id: Option<&str>,
+    summary: ManifestSummary,
 ) -> std::result::Result<Manifest, &'static str> {
     let Some(last) = rows.last() else {
         return Err("publication rows must cover 1..seq from offset 0");
@@ -673,12 +968,12 @@ pub(crate) fn build_manifest(
         return Err("journal size moved during publication");
     }
     let generation = sha256_hex(generation_bytes);
-    let (channel, session_id) = source_identity(journal_path, explicit_session_id);
+    let session_id = expected_session_id(journal_path, explicit_session_id);
     Ok(Manifest {
         index_version: INDEX_VERSION,
         session: ManifestSession {
-            channel,
             session_id,
+            schema_version: SESSION_SCHEMA_VERSION,
             initialization_commit_digest: rows[0].digest.clone(),
         },
         frontier: ManifestFrontier {
@@ -698,6 +993,7 @@ pub(crate) fn build_manifest(
             family: VALIDATION_FAMILY.to_owned(),
             state_digest: fold_rows_latest(rows, last.seq),
         },
+        summary,
     })
 }
 
@@ -709,19 +1005,31 @@ pub(crate) fn write_generation_file(
     let directory = index_dir.join("g");
     fs::create_dir_all(&directory)?;
     let target = directory.join(format!("{generation}.idx"));
-    let mut file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&target)
+    if let Ok(existing) = fs::read(&target)
+        && existing.len() == bytes.len()
+        && sha256_hex(&existing) == generation
     {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fsync_directory(&directory)
+        return Ok(());
+    }
+    let temporary = directory.join(format!(
+        ".{generation}-{}.tmp",
+        crate::util::ids::new_ref()
+    ));
+    let res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &target)?;
+        fsync_directory(&directory)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    res
 }
 
 pub(crate) fn publish_manifest_file(index_dir: &Path, manifest: &Manifest) -> io::Result<()> {
@@ -741,17 +1049,46 @@ pub(crate) fn publish_manifest_file(index_dir: &Path, manifest: &Manifest) -> io
     fsync_directory(index_dir)
 }
 
-pub(crate) fn cleanup_generations(index_dir: &Path, keep: &str) {
+/// Retain the newly published generation PLUS the most recent previous generation (2 generations
+/// total) to eliminate live-writer rotation `ENOENT` races for concurrent `inspect_session` /
+/// `list_session_summaries` readers.
+pub(crate) fn cleanup_generations(index_dir: &Path, keep_latest: &str, keep_previous: Option<&str>) {
     let directory = index_dir.join("g");
     let Ok(entries) = fs::read_dir(&directory) else {
         return;
     };
-    let keep_name = format!("{keep}.idx");
+    let keep_latest_name = format!("{keep_latest}.idx");
+    let keep_prev_name = keep_previous
+        .filter(|p| *p != keep_latest)
+        .map(|p| format!("{p}.idx"));
+
+    let mut others: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
-        if entry.file_name() == keep_name.as_str() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".idx") {
             continue;
         }
-        let _ = fs::remove_file(entry.path());
+        if name == keep_latest_name {
+            continue;
+        }
+        if keep_prev_name.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        others.push((mtime, name, entry.path()));
+    }
+
+    let extra_to_keep = if keep_prev_name.is_some() {
+        KEEP_GENERATIONS.saturating_sub(2)
+    } else {
+        KEEP_GENERATIONS.saturating_sub(1)
+    };
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, path) in others.into_iter().skip(extra_to_keep) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -785,26 +1122,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generation_rows_roundtrip_and_ignore_past_the_cut() {
+    fn null_value_digest_matches_sha256_of_null() {
+        assert_eq!(value_digest(&Value::Null).unwrap(), NULL_VALUE_DIGEST);
+    }
+
+    #[test]
+    fn generation_rows_preserve_order_and_roundtrip() {
         let rows = vec![IndexRow {
             seq: 1,
             offset: 0,
             length: 12,
             digest: "ab".repeat(32),
-            ids: BTreeMap::from([("b".into(), "cd".repeat(32)), ("a".into(), "ef".repeat(32))]),
+            ids: vec![
+                ("z:first".into(), "cd".repeat(32)),
+                ("a:second".into(), "ef".repeat(32)),
+            ],
+            meta: RowMeta::default(),
         }];
-        let bytes = serialize_rows(&rows);
-        let parsed = parse_generation(&bytes).unwrap();
-        assert_eq!(parsed, rows);
-        assert!(bytes.starts_with(br#"{"seq":1,"offset":0,"length":12,"digest":"#));
-        let digest = fold_rows_latest(&parsed, 1);
+        let ws = GenerationWorkingSet {
+            records: BTreeMap::new(),
+            max_pending_directive_seq: 3,
+            max_schedule_terminal_order_by_turn: BTreeMap::from([("t1".into(), 2)]),
+        };
+        let bytes = serialize_generation(&rows, &ws);
+        let (parsed_rows, parsed_ws) = parse_generation(&bytes).unwrap();
+        assert_eq!(parsed_rows, rows);
+        assert_eq!(parsed_rows[0].ids[0].0, "z:first");
+        assert_eq!(parsed_rows[0].ids[1].0, "a:second");
+        assert_eq!(parsed_ws, ws);
+        let digest = fold_rows_latest(&parsed_rows, 1);
         assert_eq!(digest.len(), 64);
     }
 
     #[test]
-    fn canonical_value_digest_sorts_object_keys() {
-        let left = json!({"b": 1, "a": {"d": true, "c": [1, 2]}});
-        let right = json!({"a": {"c": [1, 2], "d": true}, "b": 1});
-        assert_eq!(value_digest(&left).unwrap(), value_digest(&right).unwrap());
+    fn cleanup_generations_retains_latest_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx_dir = dir.path().join("index");
+        write_generation_file(&idx_dir, &"11".repeat(32), b"a\n").unwrap();
+        write_generation_file(&idx_dir, &"22".repeat(32), b"b\n").unwrap();
+        write_generation_file(&idx_dir, &"33".repeat(32), b"c\n").unwrap();
+        cleanup_generations(&idx_dir, &"33".repeat(32), Some(&"22".repeat(32)));
+        let remaining: Vec<String> = fs::read_dir(idx_dir.join("g"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&format!("{}.idx", "33".repeat(32))));
+        assert!(remaining.contains(&format!("{}.idx", "22".repeat(32))));
     }
 }

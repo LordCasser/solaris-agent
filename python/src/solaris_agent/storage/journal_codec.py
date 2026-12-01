@@ -118,6 +118,13 @@ class _LazyRecords(dict):
     def clear_backing(self) -> None:
         super().clear()
 
+    def iter_keys_with_prefix(self, prefix: str):
+        fast = self._journal.fast
+        keys = super().__iter__() if fast is None else iter(fast["key_order"])
+        for key in keys:
+            if key.startswith(prefix):
+                yield key
+
     def __contains__(self, key) -> bool:
         fast = self._journal.fast
         return super().__contains__(key) or (fast is not None and key in fast["keyset"])
@@ -136,6 +143,9 @@ class _LazyRecords(dict):
         fast = self._journal.fast
         if fast is None or key not in fast["keyset"]:
             return default
+        tl_cached = self._journal._secondary.timeline_latest.get(key, _ABSENT)
+        if tl_cached is not _ABSENT:
+            return tl_cached
         value = self._journal._after_drift(lambda: self._journal._record_value(key))
         return default if value is _ABSENT else value
 
@@ -171,6 +181,12 @@ class _LazyRecords(dict):
         if self._journal.fast is None:
             return super().values()
         return [value for _, value in self.items()]
+
+    def __copy__(self):
+        return dict(self.items())
+
+    def __deepcopy__(self, memo):
+        return copy.deepcopy(dict(self.items()), memo)
 
     def __eq__(self, other):
         # Dict equality reads the backing table and would miss unmaterialized

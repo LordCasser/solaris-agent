@@ -197,9 +197,8 @@ class ConversationTurnDriver:
         else:
             self.quota_tracker.resume_clock()
             if not recovered_pending_calls:
-                msgs = load_conversation_messages(self.host.records, self.cid)
-                if msgs:
-                    tail = msgs[-1]
+                tail = self.host.journal.get_last_conversation_message(self.cid)
+                if tail is not None:
                     if (
                         tail.get("turnId") == turn_id
                         and tail.get("role") == "tool"

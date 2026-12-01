@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Value, json};
@@ -19,20 +20,23 @@ use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    ConversationToolPool, SESSION_META_KEY, SESSION_SCHEMA_VERSION,
-    conversation_change, session_meta_change, validate_session_schema_version,
+    ConversationToolPool, SESSION_META_KEY, SESSION_SCHEMA_VERSION, conversation_change,
+    session_meta_change, validate_session_schema_version,
 };
 use crate::records::task_board::{build_initial_task_board, task_board_change};
+use crate::runtime::host::commit_with_timeline;
 use crate::runtime::interaction::InteractionCallbackFn;
 use crate::runtime::tools::registry::child_cap_tools;
-use crate::runtime::host::commit_with_timeline;
 use crate::session::{CredentialResolverFn, Session};
-use crate::storage::fork::{materialize_fork_files, resolve_fork_cut, rewrite_fork_journal};
+use crate::storage::fork::{
+    materialize_fork_files, read_file_prefix, resolve_fork_cut, rewrite_fork_journal,
+};
+use crate::storage::journal_index::{find_last_newline, open_readonly_shared};
 use crate::storage::{
     Journal, JournalOpenOptions, StorageLayout, StorageLockScope, StorageOptions, VolumeLock,
     detect_storage_layout_mismatch, file_identity, is_valid_session_id, list_stored_session_ids,
     locked_cleanup_session_paths, sessions_root_of, validate_storage_options,
-    verify_readonly_meta_from_bytes, verify_readonly_meta_from_path,
+    verify_readonly_meta_from_file, verify_readonly_meta_from_path,
 };
 use crate::surface::implementation::{
     check_active_branch_referential_integrity, compute_session_implementation_hash,
@@ -49,7 +53,9 @@ use crate::util::ids::new_ref;
 use crate::util::time::now;
 
 use super::lifecycle::{
-    ServerLifecycle, ServerOpGuard,
+    CancelOnDrop, ForkDestCleanup, ForkReaderGuard, HeldSessionLockGuard, PendingOpenGuard,
+    ServerLifecycle, ServerOpGuard, acquire_existing_session_lock_path,
+    acquire_new_session_lock_path,
 };
 
 pub use crate::definitions::{
@@ -305,7 +311,6 @@ impl AgentServer {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .contains_key(&sid)
-                        || paths.journal_path.exists()
                     {
                         return Err(Error::new("session-already-exists", 409)
                             .with_details(json!({"sessionId": sid})));
@@ -314,8 +319,8 @@ impl AgentServer {
                     lc.opening_sessions += 1;
                     lc.exclusive_ops.insert(sid.clone());
                     Some(ServerOpGuard {
-                        lifecycle: &self.lifecycle,
-                        notify: &self.lifecycle_notify,
+                        lifecycle: Arc::clone(&self.lifecycle),
+                        notify: Arc::clone(&self.lifecycle_notify),
                         exclusive_session_id: Some(sid.clone()),
                         counts_as_opening: true,
                     })
@@ -326,6 +331,11 @@ impl AgentServer {
             }
             notified.await;
         };
+
+        if paths.journal_path.exists() {
+            return Err(Error::new("session-already-exists", 409)
+                .with_details(json!({"sessionId": sid})));
+        }
 
         let surface = self.surface_snapshot();
         let resolved_profile_id = if opts.profile_id.is_empty() {
@@ -424,6 +434,7 @@ impl AgentServer {
                 index_dir: Some(paths.index_dir.clone()),
                 read_only: false,
                 initial_data: None,
+                cancel_flag: None,
             },
         ) {
             Ok(j) => j,
@@ -573,14 +584,15 @@ impl AgentServer {
         Ok(session)
     }
 
-    /// Open an existing session from disk (cold replay via Journal).
+    /// Open an existing session from disk (warm lazy prefix or cold dense replay on `spawn_blocking`,
+    /// with cancellation-safe `PendingOpenGuard` handoff and zero lock-held disk I/O).
     pub async fn open_session(&self, session_id: &str) -> Result<Arc<Session>> {
         let paths = self.paths_for(session_id)?;
 
         // Wait for any in-flight exclusive op (`open_session`/`create_session`/`delete_session`/`fork_session`)
         // on `session_id` so concurrent dual-open returns the live handle idempotently and concurrent
-        // open+delete never resurrects a zombie empty `journal.jsonl`.
-        let _op_guard = loop {
+        // open+delete never resurrects a zombie empty `journal.jsonl`. ZERO disk I/O under locks!
+        let op_guard = loop {
             let mut notified = pin!(self.lifecycle_notify.notified());
             notified.as_mut().enable();
             let step = {
@@ -603,28 +615,6 @@ impl AgentServer {
                     }
                     return Ok(existing);
                 }
-                // Case-insensitive filesystem alias guard: reject if the underlying journal file
-                // belongs to another currently open or deleting session.
-                if paths.journal_path.is_file()
-                    && let Some(ident) = file_identity(&paths.journal_path)
-                {
-                    if lc
-                        .open_by_identity
-                        .get(&ident)
-                        .is_some_and(|other| other != session_id)
-                    {
-                        return Err(Error::new("session-already-open", 409).with_details(json!({
-                            "constraint": "storage-owner",
-                            "sessionId": session_id,
-                        })));
-                    }
-                    if !lc.exclusive_ops.contains(session_id)
-                        && lc.deleting_by_identity.contains(&ident)
-                    {
-                        return Err(Error::new("session-busy", 409)
-                            .with_details(json!({"sessionId": session_id})));
-                    }
-                }
                 if lc.surface_updating || lc.exclusive_ops.contains(session_id) {
                     None
                 } else {
@@ -632,8 +622,8 @@ impl AgentServer {
                     lc.opening_sessions += 1;
                     lc.exclusive_ops.insert(session_id.to_owned());
                     Some(ServerOpGuard {
-                        lifecycle: &self.lifecycle,
-                        notify: &self.lifecycle_notify,
+                        lifecycle: Arc::clone(&self.lifecycle),
+                        notify: Arc::clone(&self.lifecycle_notify),
                         exclusive_session_id: Some(session_id.to_owned()),
                         counts_as_opening: true,
                     })
@@ -645,37 +635,87 @@ impl AgentServer {
             notified.await;
         };
 
-        if !paths.journal_path.is_file() {
-            return Err(Error::new("session-not-found", 404)
-                .with_details(json!({"sessionId": session_id})));
-        }
-        let acquired_lock = if self.storage.lock_scope == StorageLockScope::Session {
-            Some(self.acquire_existing_session_lock(&paths)?)
-        } else {
-            None
-        };
-        verify_readonly_meta_from_path(&paths.journal_path, session_id)?;
-        let (session, registered) = self.open_journal_and_build_session(session_id, &paths)?;
-        let journal_ident = file_identity(&paths.journal_path);
-        if let Err((err, mut returned_lock)) = self.register_opened_session(
-            session_id,
-            &session,
-            &registered,
-            acquired_lock,
-            journal_ident,
-        ) {
-            // `registered` is still false -> `session.close()` will NOT invoke host callbacks.
-            session.close().await;
-            if let Some(mut lk) = returned_lock.take() {
-                lk.close();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
+        let ctx = self.build_context();
+        let lock_scope = self.storage.lock_scope;
+        let sid = session_id.to_owned();
+
+        let pending = tokio::task::spawn_blocking(move || -> Result<PendingOpenGuard> {
+            // Declared FIRST so on any early error return it drops LAST (after `held_lock`).
+            let op_guard = op_guard;
+            let check_cancelled = || {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    Err(Error::new("cancelled", 499))
+                } else {
+                    Ok(())
+                }
+            };
+
+            check_cancelled()?;
+            if !paths.journal_path.is_file() {
+                return Err(Error::new("session-not-found", 404)
+                    .with_details(json!({"sessionId": sid})));
             }
-            return Err(err);
-        }
-        Ok(session)
+            // Case-insensitive filesystem alias guard (outside lifecycle lock for stat, brief lock for map check).
+            if let Some(ident) = file_identity(&paths.journal_path) {
+                let lc = ctx.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc
+                    .open_by_identity
+                    .get(&ident)
+                    .is_some_and(|other| other != &sid)
+                {
+                    return Err(Error::new("session-already-open", 409).with_details(json!({
+                        "constraint": "storage-owner",
+                        "sessionId": sid,
+                    })));
+                }
+                if lc.deleting_by_identity.contains(&ident) {
+                    return Err(Error::new("session-busy", 409)
+                        .with_details(json!({"sessionId": sid})));
+                }
+            }
+
+            check_cancelled()?;
+            let mut held_lock = HeldSessionLockGuard::new(
+                if lock_scope == StorageLockScope::Session {
+                    Some(acquire_existing_session_lock_path(&paths)?)
+                } else {
+                    None
+                },
+            );
+
+            check_cancelled()?;
+            verify_readonly_meta_from_path(&paths.journal_path, &sid)?;
+            check_cancelled()?;
+
+            let (session, registered) =
+                ctx.open_journal_and_build_session(&sid, &paths, Some(Arc::clone(&cancel_flag)))?;
+            if cancel_flag.load(Ordering::SeqCst) {
+                session.close_unregistered_sync();
+                return Err(Error::new("cancelled", 499));
+            }
+            let journal_ident = file_identity(&paths.journal_path);
+            Ok(PendingOpenGuard {
+                session: Some(session),
+                registered,
+                lock: held_lock.take(),
+                journal_ident,
+                fork_cleanup: None,
+                op_guard: Some(op_guard),
+            })
+        })
+        .await
+        .map_err(|_| Error::new("storage-failed", 503))??;
+
+        cancel_guard.disarm();
+        self.commit_pending_open(session_id, pending)
     }
 
     /// Storage-layer clone of a quiescent session or any historical `pointId` (even across dead branches
     /// or while the source session is currently active/paused on a later turn or held by another process).
+    /// All blocking disk I/O runs on `spawn_blocking` with `fork_readers` protecting the source from
+    /// concurrent `delete_session` and `PendingOpenGuard` guaranteeing cancellation-safe teardown.
     pub async fn fork_session(
         &self,
         source_session_id: &str,
@@ -698,7 +738,9 @@ impl AgentServer {
             );
         }
 
-        let (_op_guard, existing_source) = loop {
+        // Acquire `new_sid` exclusivity + `fork_readers[source_session_id]` pin under `lifecycle`
+        // with ZERO disk I/O under locks.
+        let (op_guard, fork_reader_guard, existing_source) = loop {
             let mut notified = pin!(self.lifecycle_notify.notified());
             notified.as_mut().enable();
             let acquired = {
@@ -706,39 +748,20 @@ impl AgentServer {
                 if lc.closed {
                     return Err(Error::new("server-closed", 503));
                 }
-                if opts.point_id.is_none()
-                    && (lc.closing.contains(source_session_id)
-                        || lc.exclusive_ops.contains(source_session_id))
-                {
+                if opts.point_id.is_none() && lc.closing.contains(source_session_id) {
                     return Err(self.transitioning_error(source_session_id));
                 }
                 let open = self
                     .open_sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let src_sess = open
-                    .get(source_session_id)
-                    .cloned()
-                    .filter(|s| !s.is_closing());
-                if src_sess.is_none() {
-                    if !source_paths.journal_path.is_file() {
-                        return Err(Error::new("session-not-found", 404)
-                            .with_details(json!({"sessionId": source_session_id})));
-                    }
-                    if let Some(ident) = file_identity(&source_paths.journal_path)
-                        && lc
-                            .open_by_identity
-                            .get(&ident)
-                            .is_some_and(|other| other != source_session_id)
-                    {
-                        return Err(Error::new("session-not-found", 404)
-                            .with_details(json!({"sessionId": source_session_id})));
-                    }
-                    verify_readonly_meta_from_path(&source_paths.journal_path, source_session_id)?;
+                let raw_src = open.get(source_session_id).cloned();
+                if opts.point_id.is_none() && raw_src.as_ref().is_some_and(|s| s.is_closing()) {
+                    return Err(self.transitioning_error(source_session_id));
                 }
-                if new_sid == source_session_id
-                    || open.contains_key(&new_sid)
-                    || dest_paths.journal_path.exists()
+                let src_sess = raw_src.filter(|s| !s.is_closing());
+                if src_sess.is_some()
+                    && (new_sid == source_session_id || open.contains_key(&new_sid))
                 {
                     return Err(Error::new("session-already-exists", 409)
                         .with_details(json!({"sessionId": new_sid})));
@@ -746,259 +769,406 @@ impl AgentServer {
                 if lc.closing.contains(&new_sid) {
                     return Err(self.transitioning_error(&new_sid));
                 }
-                if lc.surface_updating || lc.exclusive_ops.contains(&new_sid) {
+                if lc.surface_updating
+                    || lc.exclusive_ops.contains(&new_sid)
+                    || lc.exclusive_ops.contains(source_session_id)
+                {
                     None
                 } else {
+                    // Cold head fork (`point_id.is_none()` on a closed source) acquires the OS
+                    // `VolumeLock` on `source_session_id` inside `spawn_blocking`. Hold
+                    // `exclusive_ops[source_session_id]` until AFTER `source_lock` is closed so
+                    // cancellation or concurrent `open_session`/`fork_session` never collides with
+                    // a still-held `source_lock` (`409 session-already-open`).
+                    let holds_source_exclusive = opts.point_id.is_none()
+                        && src_sess.is_none()
+                        && source_session_id != new_sid;
                     lc.active_ops += 1;
                     lc.opening_sessions += 1;
                     lc.exclusive_ops.insert(new_sid.clone());
+                    if holds_source_exclusive {
+                        lc.exclusive_ops.insert(source_session_id.to_owned());
+                    }
+                    *lc.fork_readers
+                        .entry(source_session_id.to_owned())
+                        .or_insert(0) += 1;
                     let guard = ServerOpGuard {
-                        lifecycle: &self.lifecycle,
-                        notify: &self.lifecycle_notify,
+                        lifecycle: Arc::clone(&self.lifecycle),
+                        notify: Arc::clone(&self.lifecycle_notify),
                         exclusive_session_id: Some(new_sid.clone()),
                         counts_as_opening: true,
                     };
-                    Some((guard, src_sess))
+                    let reader_guard = ForkReaderGuard {
+                        lifecycle: Arc::clone(&self.lifecycle),
+                        notify: Arc::clone(&self.lifecycle_notify),
+                        source_session_id: source_session_id.to_owned(),
+                        holds_source_exclusive,
+                    };
+                    Some((guard, reader_guard, src_sess))
                 }
             };
-            if let Some(pair) = acquired {
-                break pair;
+            if let Some(triple) = acquired {
+                break triple;
             }
             notified.await;
         };
 
         let surface_for_fork = self.surface_snapshot();
-        let src_compat_and_coverage =
-            |records: &BTreeMap<String, Value>| -> (bool, HashSet<String>, HashSet<String>) {
-                let src_root_pid = records
-                    .get(SESSION_META_KEY)
-                    .and_then(|m| m["rootProfileId"].as_str())
-                    .unwrap_or_default();
-                let (src_seeds, src_models) = extract_active_branch_seeds(records, src_root_pid);
-                let src_avail_hash = compute_session_implementation_hash(
-                    src_root_pid,
-                    &surface_for_fork.profiles,
-                    &surface_for_fork.providers,
-                    &surface_for_fork.core_tools,
-                    &src_seeds,
-                    &src_models,
-                );
-                let src_bound_hash = records
-                    .get(BINDING_KEY)
-                    .and_then(|b| b["boundHash"].as_str())
-                    .unwrap_or(&src_avail_hash);
-                let integrity = check_active_branch_referential_integrity(
-                    records,
-                    &surface_for_fork.profiles,
-                    &surface_for_fork.providers,
-                );
-                let mut covered_seeds: HashSet<String> = src_seeds.into_iter().collect();
-                if !src_root_pid.is_empty() {
-                    covered_seeds.insert(src_root_pid.to_owned());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
+        let ctx = self.build_context();
+        let lock_scope = self.storage.lock_scope;
+        let sessions_root = self.sessions_root.clone();
+        let src_sid = source_session_id.to_owned();
+        let new_sid_bg = new_sid.clone();
+        let point_id = opts.point_id;
+        let metadata = opts.metadata;
+        let transitioning_new_err = self.transitioning_error(&new_sid);
+
+        let pending = tokio::task::spawn_blocking(move || -> Result<PendingOpenGuard> {
+            // Declared FIRST so `op_guard` drops LAST on any error return.
+            let op_guard = op_guard;
+            let mut fork_reader_guard = Some(fork_reader_guard);
+            let check_cancelled = || {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    Err(Error::new("cancelled", 499))
+                } else {
+                    Ok(())
                 }
-                let mut covered_models: HashSet<String> = src_models.into_iter().collect();
-                for pid in &covered_seeds {
-                    if let Some(prof) = surface_for_fork.profiles.get(pid) {
-                        covered_models.insert(prof.models.default.clone());
+            };
+            check_cancelled()?;
+
+            let src_compat_and_coverage =
+                |records: &BTreeMap<String, Value>| -> (bool, HashSet<String>, HashSet<String>) {
+                    let src_root_pid = records
+                        .get(SESSION_META_KEY)
+                        .and_then(|m| m["rootProfileId"].as_str())
+                        .unwrap_or_default();
+                    let (src_seeds, src_models) =
+                        extract_active_branch_seeds(records, src_root_pid);
+                    let src_avail_hash = compute_session_implementation_hash(
+                        src_root_pid,
+                        &surface_for_fork.profiles,
+                        &surface_for_fork.providers,
+                        &surface_for_fork.core_tools,
+                        &src_seeds,
+                        &src_models,
+                    );
+                    let src_bound_hash = records
+                        .get(BINDING_KEY)
+                        .and_then(|b| b["boundHash"].as_str())
+                        .unwrap_or(&src_avail_hash);
+                    let integrity = check_active_branch_referential_integrity(
+                        records,
+                        &surface_for_fork.profiles,
+                        &surface_for_fork.providers,
+                    );
+                    let mut covered_seeds: HashSet<String> = src_seeds.into_iter().collect();
+                    if !src_root_pid.is_empty() {
+                        covered_seeds.insert(src_root_pid.to_owned());
+                    }
+                    let mut covered_models: HashSet<String> = src_models.into_iter().collect();
+                    for pid in &covered_seeds {
+                        if let Some(prof) = surface_for_fork.profiles.get(pid) {
+                            covered_models.insert(prof.models.default.clone());
+                        }
+                    }
+                    (
+                        src_bound_hash == src_avail_hash && integrity.is_ok(),
+                        covered_seeds,
+                        covered_models,
+                    )
+                };
+
+            let mut source_lock = HeldSessionLockGuard::new(None);
+            let (cut, raw_bytes) = if let Some(sess) = existing_source {
+                if dest_paths.journal_path.exists() {
+                    return Err(Error::new("session-already-exists", 409)
+                        .with_details(json!({"sessionId": new_sid_bg})));
+                }
+                let comp_busy = sess.compactor().has_in_flight();
+                // ZERO disk I/O inside `with_state`: resolve cut + snapshot offset purely from `working_set`.
+                let (cut, snapshot_offset) = sess.with_state(|st| {
+                    let live_busy =
+                        comp_busy || sess.is_busy_locked(st) || !st.pending_spawn_ids.is_empty();
+                    let ws = st.journal.working_set();
+                    let (src_ok, src_seeds, src_models) = src_compat_and_coverage(ws);
+                    let cut = resolve_fork_cut(
+                        &src_sid,
+                        point_id.as_deref(),
+                        ws,
+                        st.journal.is_point_ready(),
+                        st.journal.seq(),
+                        live_busy,
+                        src_ok,
+                        src_seeds,
+                        src_models,
+                    )?;
+                    let snapshot_offset = st
+                        .journal
+                        .row_end_offset(cut.upper_seq)
+                        .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                    Ok((cut, snapshot_offset))
+                })?;
+                check_cancelled()?;
+                let file = match open_readonly_shared(&source_paths.journal_path) {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Err(Error::new("session-not-found", 404)
+                            .with_details(json!({"sessionId": src_sid})));
+                    }
+                    Err(_) => return Err(Error::new("storage-failed", 503)),
+                };
+                let bytes = read_file_prefix(&file, snapshot_offset)
+                    .map_err(|_| Error::new("storage-failed", 503))?;
+                (cut, bytes)
+            } else {
+                if !source_paths.journal_path.is_file() {
+                    return Err(Error::new("session-not-found", 404)
+                        .with_details(json!({"sessionId": src_sid})));
+                }
+                if let Some(ident) = file_identity(&source_paths.journal_path) {
+                    let lc = ctx.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    if lc
+                        .open_by_identity
+                        .get(&ident)
+                        .is_some_and(|other| other != &src_sid)
+                    {
+                        return Err(Error::new("session-not-found", 404)
+                            .with_details(json!({"sessionId": src_sid})));
                     }
                 }
-                (
-                    src_bound_hash == src_avail_hash && integrity.is_ok(),
-                    covered_seeds,
-                    covered_models,
-                )
-            };
-
-        let mut source_lock: Option<VolumeLock> = None;
-        let (cut, raw_bytes) = if let Some(sess) = existing_source {
-            let comp_busy = sess.compactor().has_in_flight();
-            sess.with_state(|st| {
-                let live_busy =
-                    comp_busy || sess.is_busy_locked(st) || !st.pending_spawn_ids.is_empty();
-                let recs = st.journal.records();
-                let (src_ok, src_seeds, src_models) = src_compat_and_coverage(recs);
+                if lock_scope == StorageLockScope::Session && point_id.is_none() {
+                    source_lock = HeldSessionLockGuard::new(Some(
+                        acquire_existing_session_lock_path(&source_paths)?,
+                    ));
+                }
+                let file = match open_readonly_shared(&source_paths.journal_path) {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Err(Error::new("session-not-found", 404)
+                            .with_details(json!({"sessionId": src_sid})));
+                    }
+                    Err(_) => return Err(Error::new("storage-failed", 503)),
+                };
+                let last_nl = find_last_newline(&file)
+                    .map_err(|_| Error::new("storage-failed", 503))?;
+                verify_readonly_meta_from_file(&file, last_nl, &src_sid)?;
+                if new_sid_bg == src_sid
+                    || ctx
+                        .open_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&new_sid_bg)
+                    || dest_paths.journal_path.exists()
+                {
+                    return Err(Error::new("session-already-exists", 409)
+                        .with_details(json!({"sessionId": new_sid_bg})));
+                }
+                check_cancelled()?;
+                let cloned = file
+                    .try_clone()
+                    .map_err(|_| Error::new("storage-failed", 503))?;
+                let tmp_journal = Journal::open_pinned_readonly(
+                    &source_paths.journal_path,
+                    cloned,
+                    last_nl,
+                    JournalOpenOptions {
+                        session_id: Some(src_sid.clone()),
+                        response_artifacts_dir: Some(source_paths.artifacts_dir.clone()),
+                        index_dir: Some(source_paths.index_dir.clone()),
+                        read_only: true,
+                        initial_data: None,
+                        cancel_flag: Some(Arc::clone(&cancel_flag)),
+                    },
+                )?;
+                let ws = tmp_journal.working_set();
+                let Some(meta) = ws.get(SESSION_META_KEY) else {
+                    return Err(Error::new("corrupt-session", 503));
+                };
+                if meta["sessionId"].as_str() != Some(src_sid.as_str()) {
+                    return Err(Error::new("session-not-found", 404)
+                        .with_details(json!({"sessionId": src_sid})));
+                }
+                validate_session_schema_version(ws)?;
+                let (src_ok, src_seeds, src_models) = src_compat_and_coverage(ws);
                 let cut = resolve_fork_cut(
-                    source_session_id,
-                    opts.point_id.as_deref(),
-                    recs,
-                    st.journal.seq(),
-                    live_busy,
+                    &src_sid,
+                    point_id.as_deref(),
+                    ws,
+                    tmp_journal.is_point_ready(),
+                    tmp_journal.seq(),
+                    false,
                     src_ok,
                     src_seeds,
                     src_models,
                 )?;
-                let bytes = fs::read(&source_paths.journal_path)
+                let snapshot_offset = tmp_journal
+                    .row_end_offset(cut.upper_seq)
+                    .ok_or_else(|| Error::new("corrupt-session", 503))?;
+                drop(tmp_journal);
+                check_cancelled()?;
+                let bytes = read_file_prefix(&file, snapshot_offset)
                     .map_err(|_| Error::new("storage-failed", 503))?;
-                Ok((cut, bytes))
-            })?
-        } else {
-            if self.storage.lock_scope == StorageLockScope::Session && opts.point_id.is_none() {
-                source_lock = Some(self.acquire_existing_session_lock(&source_paths)?);
-            }
-            let bytes = match fs::read(&source_paths.journal_path) {
-                Ok(b) => b,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    return Err(Error::new("session-not-found", 404)
-                        .with_details(json!({"sessionId": source_session_id})));
-                }
-                Err(_) => return Err(Error::new("storage-failed", 503)),
+                (cut, bytes)
             };
-            verify_readonly_meta_from_bytes(&bytes, source_session_id)?;
-            let tmp_journal = Journal::open_with(
-                &source_paths.journal_path,
-                JournalOpenOptions {
-                    session_id: Some(source_session_id.to_owned()),
-                    response_artifacts_dir: Some(source_paths.artifacts_dir.clone()),
-                    index_dir: Some(source_paths.index_dir.clone()),
-                    read_only: true,
-                    initial_data: Some(bytes.clone()),
+
+            check_cancelled()?;
+            let payload = rewrite_fork_journal(
+                &raw_bytes,
+                cut,
+                &new_sid_bg,
+                point_id.as_deref(),
+                metadata.as_ref(),
+                |f_root_pid, f_convs| {
+                    let mut f_seeds: Vec<String> = f_convs
+                        .values()
+                        .filter_map(|v| v["profileKey"].as_str().map(str::to_owned))
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .collect();
+                    f_seeds.sort();
+                    let mut f_models: Vec<String> = f_convs
+                        .values()
+                        .filter_map(|v| {
+                            v.pointer("/activeBinding/model")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect::<HashSet<_>>()
+                        .into_iter()
+                        .collect();
+                    f_models.sort();
+                    let f_hash = compute_session_implementation_hash(
+                        f_root_pid,
+                        &surface_for_fork.profiles,
+                        &surface_for_fork.providers,
+                        &surface_for_fork.core_tools,
+                        &f_seeds,
+                        &f_models,
+                    );
+                    binding_record(&f_hash, &now())
                 },
             )?;
-            let Some(meta) = tmp_journal.records().get(SESSION_META_KEY) else {
-                return Err(Error::new("corrupt-session", 503));
-            };
-            if meta["sessionId"].as_str() != Some(source_session_id) {
-                return Err(Error::new("session-not-found", 404)
-                    .with_details(json!({"sessionId": source_session_id})));
-            }
-            validate_session_schema_version(tmp_journal.records())?;
-            let recs = tmp_journal.records();
-            let (src_ok, src_seeds, src_models) = src_compat_and_coverage(recs);
-            let cut = resolve_fork_cut(
-                source_session_id,
-                opts.point_id.as_deref(),
-                recs,
-                tmp_journal.seq(),
-                false,
-                src_ok,
-                src_seeds,
-                src_models,
-            )?;
-            (cut, bytes)
-        };
 
-        let payload = rewrite_fork_journal(
-            &raw_bytes,
-            cut,
-            &new_sid,
-            opts.point_id.as_deref(),
-            opts.metadata.as_ref(),
-            |f_root_pid, f_convs| {
-                let mut f_seeds: Vec<String> = f_convs
-                    .values()
-                    .filter_map(|v| v["profileKey"].as_str().map(str::to_owned))
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect();
-                f_seeds.sort();
-                let mut f_models: Vec<String> = f_convs
-                    .values()
-                    .filter_map(|v| {
-                        v.pointer("/activeBinding/model")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .collect::<HashSet<_>>()
-                    .into_iter()
-                    .collect();
-                f_models.sort();
-                let f_hash = compute_session_implementation_hash(
-                    f_root_pid,
-                    &surface_for_fork.profiles,
-                    &surface_for_fork.providers,
-                    &surface_for_fork.core_tools,
-                    &f_seeds,
-                    &f_models,
-                );
-                binding_record(&f_hash, &now())
-            },
-        )?;
-
-        {
-            let lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            if lc.closed {
-                return Err(Error::new("server-closed", 503));
+            check_cancelled()?;
+            {
+                let lc = ctx.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if lc.closed {
+                    return Err(Error::new("server-closed", 503));
+                }
+                if lc.closing.contains(&new_sid_bg) {
+                    return Err(transitioning_new_err);
+                }
             }
-            if lc.closing.contains(&new_sid) {
-                return Err(self.transitioning_error(&new_sid));
+            if ctx
+                .open_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&new_sid_bg)
+                || dest_paths.journal_path.exists()
+            {
+                return Err(Error::new("session-already-exists", 409)
+                    .with_details(json!({"sessionId": new_sid_bg})));
             }
-        }
-        if self
-            .open_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&new_sid)
-            || dest_paths.journal_path.exists()
-        {
-            return Err(Error::new("session-already-exists", 409)
-                .with_details(json!({"sessionId": new_sid})));
-        }
 
-        let (dest_lock, dest_dir_created) =
-            if self.storage.lock_scope == StorageLockScope::Session {
-                let (lk, created) = self.acquire_new_session_lock(&dest_paths)?;
+            let (dest_lock_opt, dest_dir_created) = if lock_scope == StorageLockScope::Session {
+                let (lk, created) = acquire_new_session_lock_path(&dest_paths)?;
                 (Some(lk), created)
             } else {
                 let created = dest_paths.session_dir.as_ref().is_some_and(|d| !d.exists());
                 (None, created)
             };
+            let mut dest_lock = HeldSessionLockGuard::new(dest_lock_opt);
 
-        let write_res = materialize_fork_files(
-            &self.sessions_root,
-            &source_paths,
-            &dest_paths,
-            &new_sid,
-            &payload,
-            || {
-                if let Some(mut slk) = source_lock.take() {
-                    slk.close();
-                }
-            },
-        );
-        if let Some(mut slk) = source_lock.take() {
-            slk.close();
-        }
-        if let Err(io_err) = write_res {
-            locked_cleanup_session_paths(
-                &self.sessions_root,
+            let write_res = materialize_fork_files(
+                &sessions_root,
+                &source_paths,
                 &dest_paths,
-                dest_lock,
-                dest_dir_created,
+                &new_sid_bg,
+                &payload,
+                || {
+                    if let Some(mut slk) = source_lock.take() {
+                        slk.close();
+                    }
+                },
             );
-            if io_err.kind() == io::ErrorKind::NotFound {
-                return Err(Error::new("artifact-unavailable", 503));
+            if let Some(mut slk) = source_lock.take() {
+                slk.close();
             }
-            return Err(Error::new("storage-failed", 503));
-        }
+            // Source reads & artifact copies are complete: release `fork_readers` pin immediately.
+            drop(fork_reader_guard.take());
 
-        let (session, registered) = match self.open_journal_and_build_session(&new_sid, &dest_paths)
-        {
-            Ok(pair) => pair,
-            Err(err) => {
+            if let Err(io_err) = write_res {
                 locked_cleanup_session_paths(
-                    &self.sessions_root,
+                    &sessions_root,
                     &dest_paths,
-                    dest_lock,
+                    dest_lock.take(),
                     dest_dir_created,
                 );
-                return Err(err);
+                if io_err.kind() == io::ErrorKind::NotFound {
+                    return Err(Error::new("artifact-unavailable", 503));
+                }
+                return Err(Error::new("storage-failed", 503));
             }
-        };
 
-        let dest_ident = file_identity(&dest_paths.journal_path);
-        if let Err((err, returned_lock)) =
-            self.register_opened_session(&new_sid, &session, &registered, dest_lock, dest_ident)
-        {
-            session.close().await;
-            locked_cleanup_session_paths(
-                &self.sessions_root,
+            if cancel_flag.load(Ordering::SeqCst) {
+                locked_cleanup_session_paths(
+                    &sessions_root,
+                    &dest_paths,
+                    dest_lock.take(),
+                    dest_dir_created,
+                );
+                return Err(Error::new("cancelled", 499));
+            }
+
+            let (session, registered) = match ctx.open_journal_and_build_session(
+                &new_sid_bg,
                 &dest_paths,
-                returned_lock,
-                dest_dir_created,
-            );
-            return Err(err);
-        }
-        Ok(session)
+                Some(Arc::clone(&cancel_flag)),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    locked_cleanup_session_paths(
+                        &sessions_root,
+                        &dest_paths,
+                        dest_lock.take(),
+                        dest_dir_created,
+                    );
+                    return Err(err);
+                }
+            };
+
+            if cancel_flag.load(Ordering::SeqCst) {
+                session.close_unregistered_sync();
+                locked_cleanup_session_paths(
+                    &sessions_root,
+                    &dest_paths,
+                    dest_lock.take(),
+                    dest_dir_created,
+                );
+                return Err(Error::new("cancelled", 499));
+            }
+
+            let dest_ident = file_identity(&dest_paths.journal_path);
+            Ok(PendingOpenGuard {
+                session: Some(session),
+                registered,
+                lock: dest_lock.take(),
+                journal_ident: dest_ident,
+                fork_cleanup: Some(ForkDestCleanup {
+                    sessions_root,
+                    dest_paths,
+                    dir_created: dest_dir_created,
+                }),
+                op_guard: Some(op_guard),
+            })
+        })
+        .await
+        .map_err(|_| Error::new("storage-failed", 503))??;
+
+        cancel_guard.disarm();
+        self.commit_pending_open(&new_sid, pending)
     }
 
 }
@@ -1109,6 +1279,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
             surface_updating: false,
             closing: HashSet::new(),
             exclusive_ops: HashSet::new(),
+            fork_readers: HashMap::new(),
             open_by_identity: HashMap::new(),
             identity_by_session: HashMap::new(),
             deleting_by_identity: HashSet::new(),

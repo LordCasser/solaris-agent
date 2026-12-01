@@ -7,6 +7,8 @@ index is derived from the records alone, so a cold replay rebuilds the same
 paths without keeping a second copy of history.
 """
 
+from collections.abc import Mapping
+
 from ..errors import ServiceError
 
 NODE_PREFIX = "node:"
@@ -176,21 +178,56 @@ def checked_timeline(records) -> dict:
     The index holds the replayed records as they are, so later batches replace
     entries in the journal without changing this reconstruction.
     """
-    if not isinstance(records, dict):
+    if not isinstance(records, Mapping):
         raise _corrupt()
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "iter_timeline_items"):
+        nodes, branches, points = {}, {}, {}
+        current = None
+        for key, value in journal.iter_timeline_items():
+            if value is None:
+                continue
+            if key.startswith(NODE_PREFIX):
+                node = _checked_node(key, value)
+                nodes[node["nodeId"]] = node
+            elif key.startswith(BRANCH_PREFIX):
+                branch = _checked_branch(key, value)
+                branches[branch["branchId"]] = branch
+            elif key.startswith(POINT_PREFIX):
+                point = _checked_point(key, value)
+                points[point["pointId"]] = point
+            elif key == CURRENT_KEY:
+                current = _checked_current(value)
+        index = {"nodes": nodes, "branches": branches, "points": points,
+                 "current": current}
+        if nodes or branches or points or current is not None:
+            _checked_relations(index)
+        return index
     nodes, branches, points = {}, {}, {}
     current = None
-    for key, value in records.items():
+    for key in records:
         if key.startswith(NODE_PREFIX):
+            value = records.get(key)
+            if value is None:
+                continue
             node = _checked_node(key, value)
             nodes[node["nodeId"]] = node
         elif key.startswith(BRANCH_PREFIX):
+            value = records.get(key)
+            if value is None:
+                continue
             branch = _checked_branch(key, value)
             branches[branch["branchId"]] = branch
         elif key.startswith(POINT_PREFIX):
+            value = records.get(key)
+            if value is None:
+                continue
             point = _checked_point(key, value)
             points[point["pointId"]] = point
         elif key == CURRENT_KEY:
+            value = records.get(key)
+            if value is None:
+                continue
             current = _checked_current(value)
     index = {"nodes": nodes, "branches": branches, "points": points,
              "current": current}

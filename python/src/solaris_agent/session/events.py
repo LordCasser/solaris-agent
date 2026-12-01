@@ -30,8 +30,34 @@ def _merge_wake_mode(existing: Any, incoming: str) -> str:
 
 
 def _is_session_artifact_reachable(records: dict[str, Any], ref: str) -> bool:
-    for key, val in records.items():
-        if key.startswith("call:") and isinstance(val, dict):
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None:
+        for _seq, c_meta in sec.active_calls.values():
+            if c_meta.get("status") not in ("succeeded", "backgrounded"):
+                continue
+            if (
+                c_meta.get("evidenceArtifactRef") == ref
+                or c_meta.get("p1") == ref
+                or c_meta.get("continuationDigest") == ref
+                or c_meta.get("continuationArtifactRef") == ref
+            ):
+                return True
+            rrefs = c_meta.get("receiptImageRefs")
+            if rrefs and ref in rrefs:
+                return True
+        for conv_map in sec.active_conv_messages.values():
+            for _seq, m_meta in conv_map.values():
+                irefs = m_meta.get("imageArtifactRefs")
+                if irefs and ref in irefs:
+                    return True
+        return False
+
+    for key in records:
+        if key.startswith("call:"):
+            val = records.get(key)
+            if not isinstance(val, dict):
+                continue
             if val.get("status") not in ("succeeded", "backgrounded"):
                 continue
             ev = val.get("evidence")
@@ -50,7 +76,10 @@ def _is_session_artifact_reachable(records: dict[str, Any], ref: str) -> bool:
                 for p in rparts
             ):
                 return True
-        elif key.startswith("conv:") and ":msg:" in key and isinstance(val, dict):
+        elif key.startswith("conv:") and ":msg:" in key:
+            val = records.get(key)
+            if not isinstance(val, dict):
+                continue
             parts = val.get("parts")
             if isinstance(parts, list) and any(
                 isinstance(p, dict) and ref in (p.get("artifactRef"), p.get("sha256"))

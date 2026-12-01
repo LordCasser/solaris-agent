@@ -3,10 +3,13 @@ import { isDeepStrictEqual } from 'node:util';
 import type { ToolContext, ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { StoredMessagePart } from '../../llm/types.js';
+import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
   conversationChange,
   loadConversationMessages,
   messageChange,
+  messageKey,
+  parseStoredMessage,
   SIDEBAND_PREFIX,
   sidebandChange,
   turnChange,
@@ -15,11 +18,7 @@ import {
   type StoredMessage,
   type TurnRecord,
 } from '../../records/conversation.js';
-import {
-  INTERACTION_PREFIX,
-  parseInteraction,
-  type InteractionRecord,
-} from '../../records/interaction.js';
+import { type InteractionRecord } from '../../records/interaction.js';
 import type { Change } from '../../storage/journal.js';
 import { runDetachedFromCommitLock, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
 import { clone, isJsonObject } from '../../util/json.js';
@@ -78,28 +77,38 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
   const changes: Change[] = [];
   const stamp = now();
 
-  // 1. Offline-expired HITL interactions
+  const metaView = getBranchMetaView(ctx.branchRecords);
+
+  // 1. Offline-expired HITL interactions (lazy lookup avoids scanning historical settled interactions)
   const expiry = ctx.interactionChannel.buildRecoveryExpiryChanges();
   changes.push(...expiry.changes);
 
-  const interactionState = new Map<string, ReturnType<InteractionChannelImpl['get']>>();
-  for (const [key, raw] of ctx.branchRecords) {
-    if (!key.startsWith(INTERACTION_PREFIX)) continue;
-    const id = key.slice(INTERACTION_PREFIX.length);
-    interactionState.set(id, parseInteraction(id, raw));
-  }
+  const expiredById = new Map<string, InteractionRecord>();
   for (const exp of expiry.expiredRecords) {
-    interactionState.set(exp.interactionId, exp);
+    expiredById.set(exp.interactionId, exp);
   }
+  const lookupInteraction = (interactionId: string): InteractionRecord | undefined => {
+    return expiredById.get(interactionId) ?? ctx.interactionChannel.get(interactionId);
+  };
 
   // 2. Pending model attempts -> stop-unknown
   const attemptChanges = ctx.pendingAttemptChanges();
   changes.push(...attemptChanges);
 
   // 3. Running sidebands -> failed
-  for (const [key, raw] of ctx.branchRecords) {
-    if (!key.startsWith(SIDEBAND_PREFIX) || !isJsonObject(raw)) continue;
-    if (raw.status === 'running') {
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('sideband')) {
+      if (slot.meta.status !== 'running') continue;
+      const raw = ctx.branchRecords.get(slot.meta.id);
+      if (!isJsonObject(raw) || raw.status !== 'running') continue;
+      const run = raw as unknown as SidebandRunRecord;
+      changes.push(sidebandChange({ ...run, status: 'failed', finishedAt: stamp }));
+    }
+  } else {
+    for (const key of ctx.branchRecords.keys()) {
+      if (!key.startsWith(SIDEBAND_PREFIX)) continue;
+      const raw = ctx.branchRecords.get(key);
+      if (!isJsonObject(raw) || raw.status !== 'running') continue;
       const run = raw as unknown as SidebandRunRecord;
       changes.push(sidebandChange({ ...run, status: 'failed', finishedAt: stamp }));
     }
@@ -121,27 +130,60 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
   >();
   const callIdByRef = new Map<string, string>();
   for (const conv of convUpdates.values()) {
-    const msgs = loadConversationMessages(ctx.branchRecords, conv.conversationId);
     const paired = new Set<string>();
     const decls: Array<{ readonly callRef: string; readonly callId: string; readonly name: string; readonly turnId?: string; readonly requestId?: string }> = [];
-    for (const msg of msgs) {
-      if (msg.role === 'assistant') {
+    if (metaView !== undefined) {
+      const slots = metaView.messagesForConversation(conv.conversationId);
+      for (const slot of slots) {
+        if (slot.meta.role === 'tool' && typeof slot.meta.callRef === 'string' && slot.meta.callRef.length > 0) {
+          paired.add(slot.meta.callRef);
+        }
+      }
+      // Only pread assistant messages that actually declare at least one unpaired callRef (0 preads when clean!).
+      for (const slot of slots) {
+        const refs = slot.meta.assistantToolCallRefs;
+        if (slot.meta.role !== 'assistant' || refs === undefined || refs.length === 0) continue;
+        if (!refs.some(ref => !paired.has(ref))) continue;
+        const key = messageKey(conv.conversationId, slot.meta.index);
+        const raw = ctx.branchRecords.get(key);
+        if (raw === undefined) continue;
+        const msg = parseStoredMessage(key, conv.conversationId, raw);
         for (const tc of msg.toolCalls ?? []) {
           callIdByRef.set(tc.callRef, tc.id);
-          decls.push({
-            callRef: tc.callRef,
-            callId: tc.id,
-            name: tc.name,
-            turnId: msg.turnId,
-            requestId: msg.requestId,
-          });
+          if (!paired.has(tc.callRef)) {
+            decls.push({
+              callRef: tc.callRef,
+              callId: tc.id,
+              name: tc.name,
+              turnId: msg.turnId,
+              requestId: msg.requestId,
+            });
+          }
         }
-      } else if (msg.role === 'tool' && msg.callRef) {
-        paired.add(msg.callRef);
       }
+      pairedByConv.set(conv.conversationId, paired);
+      unpairedDeclByConv.set(conv.conversationId, decls);
+    } else {
+      const msgs = loadConversationMessages(ctx.branchRecords, conv.conversationId);
+      for (const msg of msgs) {
+        if (msg.role === 'assistant') {
+          for (const tc of msg.toolCalls ?? []) {
+            callIdByRef.set(tc.callRef, tc.id);
+            decls.push({
+              callRef: tc.callRef,
+              callId: tc.id,
+              name: tc.name,
+              turnId: msg.turnId,
+              requestId: msg.requestId,
+            });
+          }
+        } else if (msg.role === 'tool' && msg.callRef) {
+          paired.add(msg.callRef);
+        }
+      }
+      pairedByConv.set(conv.conversationId, paired);
+      unpairedDeclByConv.set(conv.conversationId, decls.filter(d => !paired.has(d.callRef)));
     }
-    pairedByConv.set(conv.conversationId, paired);
-    unpairedDeclByConv.set(conv.conversationId, decls.filter(d => !paired.has(d.callRef)));
   }
 
   const appendRecoveredReceipt = (
@@ -216,7 +258,7 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
   const settleRunningCall = (call: CallRecord, callId: string): void => {
     const cid = call.conversationId;
     if (call.interactionId !== undefined) {
-      const inter = interactionState.get(call.interactionId);
+      const inter = lookupInteraction(call.interactionId);
       if (inter !== undefined && inter.status === 'pending') {
         pendingInteractionConvs.add(cid);
         const bucket = pendingRecoveryByConv.get(cid) ?? [];
@@ -292,7 +334,16 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
         : 'interrupted-unknown';
     const status: CallRecord['status'] = notStarted ? 'not-executed' : 'failed';
     const receipt = errorContent(code, `Tool "${call.name}" interrupted by process restart.`);
-    changes.push(callChange({ ...call, status, receiptContent: receipt, receiptIsError: true, error: { code } }));
+    changes.push(
+      callChange({
+        ...call,
+        status,
+        ...(code === 'interrupted-unknown' ? { effectUncertain: true } : {}),
+        receiptContent: receipt,
+        receiptIsError: true,
+        error: { code },
+      }),
+    );
     appendRecoveredReceipt(cid, call.callRef, callId, call.name, receipt, true, call.turnId, call.requestId);
     settledCalls += 1;
   };
@@ -330,15 +381,30 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
   }
 
   // Pass 4b: Settle any stray `running` call records not covered by an unpaired assistant message
-  for (const [key, raw] of ctx.branchRecords) {
-    if (!key.startsWith('call:') || !isJsonObject(raw)) continue;
-    const callRef = key.slice('call:'.length);
-    if (processedCallRefs.has(callRef)) continue;
-    const call = parseCall(callRef, raw);
-    if (call.status !== 'running') continue;
-    if (!convUpdates.has(call.conversationId)) continue;
-    const callId = callIdByRef.get(callRef) ?? call.schedule?.callId ?? callRef;
-    settleRunningCall(call, callId);
+  if (metaView !== undefined) {
+    for (const slot of metaView.calls()) {
+      if (slot.meta.status !== 'running' || processedCallRefs.has(slot.meta.callRef)) continue;
+      if (!convUpdates.has(slot.meta.conversationId)) continue;
+      const raw = ctx.branchRecords.get(`call:${slot.meta.callRef}`);
+      if (!isJsonObject(raw)) continue;
+      const call = parseCall(slot.meta.callRef, raw);
+      if (call.status !== 'running') continue;
+      const callId = callIdByRef.get(slot.meta.callRef) ?? call.schedule?.callId ?? slot.meta.callRef;
+      settleRunningCall(call, callId);
+    }
+  } else {
+    for (const key of ctx.branchRecords.keys()) {
+      if (!key.startsWith('call:')) continue;
+      const callRef = key.slice('call:'.length);
+      if (processedCallRefs.has(callRef)) continue;
+      const raw = ctx.branchRecords.get(key);
+      if (!isJsonObject(raw)) continue;
+      const call = parseCall(callRef, raw);
+      if (call.status !== 'running') continue;
+      if (!convUpdates.has(call.conversationId)) continue;
+      const callId = callIdByRef.get(callRef) ?? call.schedule?.callId ?? callRef;
+      settleRunningCall(call, callId);
+    }
   }
 
   // 5. Conversations left `active` (preserving `paused` untouched!)

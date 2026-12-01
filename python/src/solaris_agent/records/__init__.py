@@ -1,6 +1,6 @@
 """Persistent journal record schemas, orthogonal key helpers, timeline, and HITL."""
 
-from . import attempt, binding, closure, conversation, interaction, synthetic, task_board, timeline
+from . import attempt, binding, closure, conversation, interaction, summary, synthetic, task_board, timeline
 
 __all__ = [
     "attempt",
@@ -8,6 +8,7 @@ __all__ = [
     "closure",
     "conversation",
     "interaction",
+    "summary",
     "synthetic",
     "task_board",
     "timeline",

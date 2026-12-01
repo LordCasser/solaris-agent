@@ -11,9 +11,7 @@ use crate::definitions::{ProfileDefinition, ToolDefinition};
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
 use crate::records::attempt::{attempt_change, request_change};
-use crate::records::conversation::{
-    conversation_change, load_compaction_view, load_conversation_messages, message_change,
-};
+use crate::records::conversation::{conversation_change, load_compaction_view, message_change};
 use crate::runtime::context::messages::{assemble_system_prompt, build_model_messages_for_model};
 use crate::runtime::context::request::{
     Layer7Notice, append_layer7_notices, build_layer7_notices, build_request_record,
@@ -106,9 +104,9 @@ impl ConversationTurnDriver {
 
         let build_step_payload = || -> Result<StepPayloadBuilt> {
             self.core.with_state(|st| {
-                let records = st.journal.records();
+                let ws = st.journal.working_set();
                 let live_conv = st.get_conversation(&self.cid).unwrap_or_else(|| conv.clone());
-                let live_comp = load_compaction_view(records, &self.cid);
+                let live_comp = load_compaction_view(ws, &self.cid);
                 let has_compact = live_comp
                     .as_ref()
                     .and_then(|v| v["entries"].as_array())
@@ -133,7 +131,9 @@ impl ConversationTurnDriver {
                     has_compact,
                     has_bg,
                 );
-                let raw_msgs = load_conversation_messages(records, &self.cid);
+                let raw_msgs = st
+                    .journal
+                    .load_conversation_active_window_messages(&self.cid, live_comp.as_ref())?;
                 let loaded_ids: Vec<String> = active_binding["loadedSkills"]
                     .as_array()
                     .into_iter()
@@ -165,7 +165,7 @@ impl ConversationTurnDriver {
                     assembled.scheduling_limit,
                 );
                 let sched_msgs = if scheduling_enabled {
-                    build_scheduling_delivery_messages(records, &self.cid, turn_id)
+                    build_scheduling_delivery_messages(st.journal.working_set(), &self.cid, turn_id)
                 } else {
                     Vec::new()
                 };
@@ -184,14 +184,13 @@ impl ConversationTurnDriver {
                     Some(&model_key),
                 )?;
                 let layer7_notices = build_layer7_notices(
-                    records,
+                    &st.journal,
                     &self.cid,
                     &profile,
-                    &raw_msgs,
                     live_comp.as_ref(),
                     &assembled.announced_tool_pool,
                     assembled.has_search_tools,
-                );
+                )?;
                 append_layer7_notices(&mut wire_msgs, &layer7_notices);
                 let payload = build_wire_payload(
                     &model_entry,
@@ -552,9 +551,7 @@ impl ConversationTurnDriver {
                     let stamp = now();
                     let mut req_val = st
                         .journal
-                        .records()
-                        .get(&format!("request:{req_ref}"))
-                        .cloned()
+                        .get_record(&format!("request:{req_ref}"))?
                         .unwrap_or_else(|| json!({"requestRef": req_ref}));
                     req_val["result"] = json!({
                         "text": outcome.text,
@@ -595,9 +592,7 @@ impl ConversationTurnDriver {
             let stamp = now();
             let mut req_val = st
                 .journal
-                .records()
-                .get(&format!("request:{req_ref}"))
-                .cloned()
+                .get_record(&format!("request:{req_ref}"))?
                 .unwrap_or_else(|| json!({"requestRef": req_ref}));
             req_val["result"] = json!({
                 "text": outcome.text,

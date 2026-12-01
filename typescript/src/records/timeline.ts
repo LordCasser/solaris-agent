@@ -10,6 +10,7 @@ import {
   type CompactionViewRecord,
 } from './conversation.js';
 import { INTERACTION_PREFIX } from './interaction.js';
+import { getBranchMetaView } from './metaIndex.js';
 
 export const NODE_PREFIX = 'node:';
 export const BRANCH_PREFIX = 'branch:';
@@ -194,18 +195,18 @@ export function checkedTimeline(records: ReadonlyMap<string, unknown>): Timeline
   const branches = new Map<string, TimelineBranch>();
   const points = new Map<string, TimelinePoint>();
   let current: CurrentMarker | null = null;
-  for (const [key, value] of records) {
+  for (const key of records.keys()) {
     if (key.startsWith(NODE_PREFIX)) {
-      const node = checkedNode(key, value);
+      const node = checkedNode(key, records.get(key));
       nodes.set(node.nodeId, node);
     } else if (key.startsWith(BRANCH_PREFIX)) {
-      const branch = checkedBranch(key, value);
+      const branch = checkedBranch(key, records.get(key));
       branches.set(branch.branchId, branch);
     } else if (key.startsWith(POINT_PREFIX)) {
-      const point = checkedPoint(key, value);
+      const point = checkedPoint(key, records.get(key));
       points.set(point.pointId, point);
     } else if (key === CURRENT_KEY) {
-      current = checkedCurrent(value);
+      current = checkedCurrent(records.get(key));
     }
   }
   const index: TimelineIndex = { nodes, branches, points, current };
@@ -273,8 +274,10 @@ export function resolveEffectiveCompactionView(
 ): CompactionViewRecord | null {
   const prefix = compactionViewPrefixFor(cid);
   let best: CompactionViewRecord | null = null;
-  for (const [key, value] of records) {
-    if (!key.startsWith(prefix) || !isJsonObject(value)) continue;
+  for (const key of records.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value)) continue;
     const view = value as unknown as CompactionViewRecord;
     const committedAt = firstCommitSeqOf(key);
     if (committedAt !== undefined && committedAt > maxCommitSeq) continue;
@@ -289,28 +292,85 @@ export function resolveEffectiveCompactionView(
 /** Check whether a branch record snapshot is completely quiescent across all conversations, calls,
  *  attempts, interactions, sidebands, staged backfills, and inbox/directive queues. */
 export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
-  const calls = new Set<string>();
-  const receipts = new Set<string>();
-  for (const [id, value] of records) {
-    if (!isJsonObject(value)) continue;
-    if (id.startsWith(CONVERSATION_PREFIX)) {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const key of records.keys()) {
+      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+      const value = records.get(key);
+      if (!isJsonObject(value)) continue;
       if (value.lifecycle === 'active') return false;
       if (Array.isArray(value.stagedBackfills) && value.stagedBackfills.length > 0) return false;
-    } else if (parseTurnKey(id) !== null) {
+    }
+    for (const slot of metaView.lifecycleByKind('turn')) {
+      if (slot.meta.status === 'running') return false;
+    }
+    for (const slot of metaView.calls()) {
+      if (slot.meta.status === 'running') return false;
+    }
+    for (const slot of metaView.attempts()) {
+      if (slot.meta.status === 'pending') return false;
+    }
+    for (const slot of metaView.lifecycleByKind('interaction')) {
+      if (slot.meta.status === 'pending') return false;
+    }
+    for (const slot of metaView.lifecycleByKind('sideband')) {
+      if (slot.meta.status === 'running') return false;
+    }
+    for (const slot of metaView.lifecycleByKind('inbox')) {
+      if (slot.meta.status === 'queued') return false;
+    }
+    for (const slot of metaView.lifecycleByKind('pending-directive')) {
+      if (slot.meta.status === 'queued') return false;
+    }
+    const calls = new Set<string>();
+    const receipts = new Set<string>();
+    for (const slot of metaView.allMessages()) {
+      if (slot.meta.assistantToolCallRefs !== undefined) {
+        for (const callRef of slot.meta.assistantToolCallRefs) calls.add(callRef);
+      }
+      if (slot.meta.role === 'tool' && typeof slot.meta.callRef === 'string' && slot.meta.callRef.length > 0) {
+        receipts.add(slot.meta.callRef);
+      }
+    }
+    for (const callRef of calls) {
+      if (!receipts.has(callRef)) return false;
+    }
+    return true;
+  }
+
+  const calls = new Set<string>();
+  const receipts = new Set<string>();
+  for (const id of records.keys()) {
+    const isConv = id.startsWith(CONVERSATION_PREFIX);
+    const isTurn = !isConv && parseTurnKey(id) !== null;
+    const isCall = !isConv && !isTurn && id.startsWith('call:');
+    const isAttempt = !isConv && !isTurn && !isCall && id.startsWith('attempt:');
+    const isInter = !isConv && !isTurn && !isCall && !isAttempt && id.startsWith(INTERACTION_PREFIX);
+    const isSideband = !isConv && !isTurn && !isCall && !isAttempt && !isInter && id.startsWith(SIDEBAND_PREFIX);
+    const isInbox = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && id.includes(':inbox:');
+    const isDirective = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isInbox && id.includes(':pending-directive:');
+    const isMsg = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isInbox && !isDirective && parseMessageKey(id) !== null;
+    if (!isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isInbox && !isDirective && !isMsg) continue;
+    const value = records.get(id);
+    if (!isJsonObject(value)) continue;
+    if (isConv) {
+      if (value.lifecycle === 'active') return false;
+      if (Array.isArray(value.stagedBackfills) && value.stagedBackfills.length > 0) return false;
+    } else if (isTurn) {
       if (value.status === 'running') return false;
-    } else if (id.startsWith('call:')) {
+    } else if (isCall) {
       if (value.status === 'running') return false;
-    } else if (id.startsWith('attempt:')) {
+    } else if (isAttempt) {
       if (value.status === 'pending') return false;
-    } else if (id.startsWith(INTERACTION_PREFIX)) {
+    } else if (isInter) {
       if (value.status === 'pending') return false;
-    } else if (id.startsWith(SIDEBAND_PREFIX)) {
+    } else if (isSideband) {
       if (value.status === 'running') return false;
-    } else if (id.includes(':inbox:')) {
+    } else if (isInbox) {
       if (value.status === 'queued') return false;
-    } else if (id.includes(':pending-directive:')) {
+    } else if (isDirective) {
       if (value.status === 'queued') return false;
-    } else if (parseMessageKey(id) !== null) {
+    } else if (isMsg) {
       if (Array.isArray(value.toolCalls)) {
         for (const call of value.toolCalls) {
           if (isJsonObject(call) && typeof call.callRef === 'string') calls.add(call.callRef);

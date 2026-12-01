@@ -1,6 +1,6 @@
 # 08 · 崩溃恢复、时间线分支与跨会话安全点分叉
 
-> 对应共同合同：[session-service@0.9.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.3.0](../../openspec/specs/timeline-branches/spec.md)
+> 对应共同合同：[session-service@0.10.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.4.0](../../openspec/specs/timeline-branches/spec.md)
 
 本层规范 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检、进程 `SIGKILL` 强制终止后的确定性两阶段恢复、单会话内同文件多分支 `rewind` 时间线（含离线结构漂移守卫与 `BINDING_KEY` 原子对账），以及存储层原生跨会话安全点分叉 `forkSession`。
 
@@ -49,7 +49,7 @@
 
 ### 2.1 安全点列举：`listSafePoints()` / `safePoints()`
 - 每次对话进入完整闭合静止边界（会话初始点、轮次完成静止点）时，内核自动记录不可变安全点 `point:<pointId>`（指向时间线节点 `node:<nodeId>`）。
-- 宿主可通过 `session.listSafePoints({ branchId?, limit?, cursor? })` 分页获取安全点列表及当前活动分支头 `{ branchId, head }`。
+- 宿主可通过 `session.listSafePoints({ branchId?, limit?, cursor? })` 分页获取安全点列表及当前活动分支头 `{ branchId, head }`；指定未知 `branchId` 时三语言统一返回 **`404 branch-not-found`**（与 `messagesPage` / `messageSummaries` / `toolFactsByRefs` 冻结分支查询保持一致）。
 
 ### 2.2 空闲分支回退：`session.rewind()`
 - **静止前提**：调用 `rewind` 时全会话必须处于静止边界（无活跃对话、无待决交互或排队指令），否则拒绝 **`409 rewind-busy`**。

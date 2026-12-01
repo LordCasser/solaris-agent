@@ -11,20 +11,24 @@
 
 ## 核心能力
 
-1. **声明式存储布局与路径解析（`layout.ts`）**：校验与规范化 `StorageOptions`（`lockScope`、`lockFile`、`layout`、`sessionsDir`、`journalFile`），禁止 `sessionsDir` 首段及双锁粒度下的 `lockFile`（含 `-journal`/`-wal`/`-shm` sidecar）与数据卷级 `.skill-blobs` 冲突；提供 `skillBlobsDirOf(dataDir)`、启动期零写入布局错配探测 `detectStorageLayoutMismatch` 与显式 `SessionPaths`。
+1. **声明式存储布局与路径解析（`layout.ts`）**：校验与规范化 `StorageOptions`（`lockScope`、`lockFile`、`layout`、`sessionsDir`、`journalFile`），禁止 `sessionsDir` 首段及双锁粒度下的 `lockFile`（含 `-journal`/`-wal`/`-shm` sidecar）与数据卷级 `.skill-blobs` 冲突；提供 `skillBlobsDirOf(dataDir)`、启动期零写入布局错配探测 `detectStorageLayoutMismatch`、异步会话列表枚举 `listStoredSessionIdsAsync` 与显式 `SessionPaths`。
 2. **OS 级自动回收的数据卷与会话独占锁（`lock.ts`）**：使用 Node.js >= 24 内置 `node:sqlite` 开启中性默认锁文件 `.lock` 的 `BEGIN EXCLUSIVE` 事务并配合进程内规范路径集与 POSIX `(dev, ino)` 探测 fd 复核重试机制防并发删除/重建双写；支持 `'volume'` 与 `'session'` 两种粒度，进程退出或 `SIGKILL` 后内核自动释放锁。
-3. **正交键响应正文物理去重（`response.ts`）**：将权威 `blocks` 保存在 `request:<ref>.result`（紧凑 UTF-8 超过 8,192 字节时先行 `fsync` 落盘至会话附件目录并以 `{artifactRef, bytes}` 引用），同批或后续的 `attempt`、`msg` 与 `turn` 通过 `responseRef` 引用权威请求并省略重复正文；冷重放时按阶段校验摘要并精确还原。
-4. **日志引擎、编解码与派生读索引（`journal.ts`、`journalCodec.ts`、`journalIndex.ts`）**：在内存维护不可变批次数组与版本链，支持严格只读快照（`readOnly`），并将行解码、范围切分与结构校验分离至 `journalCodec.ts`；达阈值或 `rewind` 时按 `canonical → index → manifest` 原子发布派生索引，失配时无感回退全量重放。
-5. **原生跨会话安全点分叉与零触盘首行门禁（`fork.ts`）**：实现零副作用首行元信息/Schema v6 预检（`verifyFirstLineSessionMeta`）、按目标安全点裁剪并重写单分支 JSONL 载荷（`prepareForkPayload`）以及按存储槽位精准硬链接/复制被引用的不可变附件（含 `continuation.digest + ".json"`，缺失报 `503 artifact-unavailable`）与轻量 `skills.json` 复制（`writeForkedSessionFiles`）。
+3. **正交键响应正文物理去重与浅结果水合（`response.ts`）**：将权威 `blocks` 保存在 `request:<ref>.result`（紧凑 UTF-8 超过 8,192 字节时先行 `fsync` 落盘至会话附件目录并以 `{artifactRef, bytes}` 引用），同批或后续的 `attempt`、`msg` 与 `turn` 通过 `responseRef` 引用权威请求并省略重复正文；v0.10.0 新增零全表拷贝叠层 `withOverlay` 与浅水合路径（`decodeShallowRequestResult`、`hydrateMessageShallow`/`hydrateAttemptShallow`/`hydrateTurnShallow`），读取单条 `responseRef` 消息仅读 `<= 2` 个日志行 + `<= 1` 个响应附件，绝不递归解开 `request.messages`。
+4. **O(working_set) 惰性前缀日志、统一 `SecondaryMetaIndex` 与索引 v3（`journal.ts`、`secondaryIndex.ts`、`journalCodec.ts`、`journalIndex.ts`）**：
+   - `journalIndex.ts`（`INDEX_VERSION = 3`、`VALIDATION_FAMILY = 'journal-dense-v3'`）保存有序 `ids` 键值摘要对、每行逻辑二级元数据（`messages`/`attempts`/`calls`/`requests`/`lifecycle`/`timeline`）与 `manifest.summary`（含 `conversationMessageCounts`、确定性活动分支 `updatedAt` 与 `rootProfileId` 回退）；发布时保留最近 2 代索引文件防并发只读检视读空，`checkStatSignals` 兼容 Windows `ctimeNs === null`。
+   - `journal.ts` 彻底消除整文件 `readFileSync`，支持非阻塞分块 `Journal.openAsync` 与钉死只读句柄 `Journal.openFromPinnedFdAsync`（钉死复用 `readFd` + `snapshotLimitOffset`，`readOnly` 模式启用只读暖索引并带 1 次 `generationMissing` 重试且零写盘）；热前缀仅读取尾部 `[frontier.offset .. EOF]`，预暖经摘要核验的 `timeline` 记录，按需 `pread` 中间行时逐行校验 SHA-256（篡改报 `503 corrupt-session`）；实现浅 `readRequestResult`/`readRequestAnnouncedToolPool` 与全分支零 `pread` `allPhysicalConversationRefs`。
+   - `secondaryIndex.ts` 在暖前缀加载、尾部增量重放、冷重放、实时 `append` 与 `rewind` 中统一维护内存 `SecondaryMetaIndex`（永不丢弃历史版本），并提供实现 `ReadonlyMap<string, unknown>` + `BranchMetaView` 的 `LazyBranchView`（活动与任意冻结分支统一按 `visible(timeline, branchId).seqs` 解析，零全表快照物化）。
+5. **原生跨会话安全点分叉与有界异步首行门禁（`fork.ts`）**：实现有界首行读取的 `verifyFirstLineSessionMeta`/`verifyFirstLineSessionMetaAsync`/`inspectFirstLineMetaFromFdAsync`（绝不整文件读盘）、直接基于 `Journal` 解析分叉切点的 `resolveForkCutFromJournal` 与非阻塞异步分叉引擎（`prepareForkPayloadAsync` / `writeForkedSessionFilesAsync`，按引用精准硬链接/复制附件并复制轻量 `skills.json`，缺失报 `503 artifact-unavailable`）。
 
 ## 文件说明
 
 | 文件 | 功能说明 |
 |---|---|
-| [layout.ts](layout.ts) | 定义与校验 `StorageOptions`（含 `.skill-blobs` 与 sidecar 冲突防线），提供 `SKILL_BLOBS_DIR`/`skillBlobsDirOf`、`'per-session-dir'`（默认）与 `'flat'` 布局的 `SessionPaths` 计算、布局错配探测与会话枚举 |
+| [layout.ts](layout.ts) | 定义与校验 `StorageOptions`（含 `.skill-blobs` 与 sidecar 冲突防线），提供 `SKILL_BLOBS_DIR`/`skillBlobsDirOf`、`'per-session-dir'`（默认）与 `'flat'` 布局的 `SessionPaths` 计算、布局错配探测与同步/异步会话枚举 |
 | [lock.ts](lock.ts) | 实现 `VolumeLock` 与 `cleanupLockArtifacts`：基于 `node:sqlite` `BEGIN EXCLUSIVE` 事务、POSIX 探测 fd 复核与进程内规范路径集实现卷级或会话级排他锁 |
-| [journalCodec.ts](journalCodec.ts) | 定义 `MAX_RECORD_BYTES`、`JournalRow` 与延迟记录容器（并重导出 [records/change.ts](../records/change.ts) 的 `Change`），提供单行校验/解码、区域扫描、引用收集与隔离深拷贝辅助函数 |
-| [journal.ts](journal.ts) | 实现 `Journal`：管理单会话 `.jsonl` 文件的冷重放、尾修、严格只读快照、单行 1 MiB 校验、`fsyncSync` 追加、内存版本索引、`snapshot`/`versions` 查询及派生发布触发 |
-| [response.ts](response.ts) | 实现适配 `request:*`、`attempt:*`、`conv:<cid>:msg:<seq>` 与 `conv:<cid>:turn:<turnId>` 的响应正文去重编码、外部 `.json` 正文附件落盘与冷重放还原校验 |
-| [journalIndex.ts](journalIndex.ts) | 实现派生读索引目录与 `manifest.json` 的生成（支持显式 `indexDir` 与 `sessionId` 绑定）、SHA-256 校验、按需物化与失配回退 |
-| [fork.ts](fork.ts) | 实现 `verifyFirstLineSessionMeta`、`persistedSessionIdOf`、`collectRequiredArtifacts`、`prepareForkPayload` 与 `writeForkedSessionFiles`，支撑冷打开前置门禁与跨会话 `forkSession` |
+| [journalCodec.ts](journalCodec.ts) | 定义 `MAX_RECORD_BYTES`、`JournalRow` 与延迟记录容器（并重导出 [records/change.ts](../records/change.ts) 的 `Change`），提供单行校验/解码、流式行迭代器、`readRegionFromFd`、异步尾换行定位 `findLastNewlineOffsetAsync`、引用收集与隔离深拷贝辅助函数 |
+| [secondaryIndex.ts](secondaryIndex.ts) | 实现跨暖/冷/实时/`rewind` 统一维护的 `SecondaryMetaIndex`（每对话数值消息索引、调用/尝试/请求/生命周期及 `allPhysicalAttempts`/`allPhysicalConversationRefs`）与按分支 `seqs` 懒物化的 `LazyBranchView` |
+| [journal.ts](journal.ts) | 实现 `Journal`：管理单会话 `.jsonl` 文件的同步/非阻塞异步打开（`openAsync`/`openFromPinnedFdAsync`）、O(working_set) 暖前缀懒物化与钉死复用 `readFd`/`snapshotLimitOffset`、浅 `readRequestResult`/`readRequestAnnouncedToolPool`、`branchView`、`computeSummary`、`getReadStats`、尾修、单行 1 MiB 校验、`fsyncSync` 追加与派生索引发布 |
+| [response.ts](response.ts) | 实现适配 `request:*`、`attempt:*`、`conv:<cid>:msg:<seq>` 与 `conv:<cid>:turn:<turnId>` 的响应正文去重编码、零全表拷贝叠层 `withOverlay`、外部 `.json` 正文附件落盘、冷重放还原校验及浅结果水合（`decodeShallowRequestResult`、`hydrate*Shallow`） |
+| [journalIndex.ts](journalIndex.ts) | 实现派生读索引 v3 目录与 `manifest.json`（含 `summary`）的生成、有序 `ids` 与 `RowMeta` 序列化校验、保留最近 2 代索引文件的 `cleanupGenerations`、Windows 安全 `checkStatSignals`、异步 `classifySourceAsync` 与失配全量回退 |
+| [fork.ts](fork.ts) | 实现有界首行预检 `verifyFirstLineSessionMeta`/`Async`/`FromFdAsync`、`inspectFirstLineMetaFromFdAsync`、`resolveForkCutFromJournal`、`collectRequiredArtifacts`、`prepareForkPayload`/`Async` 与 `writeForkedSessionFiles`/`Async`，支撑冷打开门禁、只读摘要扫描与跨会话 `forkSession` |

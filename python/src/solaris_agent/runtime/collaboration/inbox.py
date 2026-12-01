@@ -10,15 +10,32 @@ from ...util.time import now
 
 def load_queued_inbox(records: dict[str, Any], cid: str) -> list[dict[str, Any]]:
     """Return undelivered inbox messages for ``cid`` in FIFO arrival order."""
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None:
+        imap = sec.active_inboxes.get(cid)
+        if not imap:
+            return []
+        items: list[dict[str, Any]] = []
+        for key, (_seq, meta) in imap.items():
+            if meta.get("status") != "queued":
+                continue
+            val = records.get(key)
+            if isinstance(val, dict) and val.get("status") == "queued":
+                items.append(val)
+        items.sort(key=lambda m: (m.get("createdAt", ""), m.get("messageId", "")))
+        return items
+
     prefix = f"conv:{cid}:inbox:"
-    items: list[dict[str, Any]] = []
-    for key, val in records.items():
-        if not key.startswith(prefix) or not isinstance(val, dict):
+    items = []
+    for key in records:
+        if not key.startswith(prefix):
             continue
         parsed = parse_inbox_key(key)
         if parsed is None or parsed[0] != cid:
             continue
-        if val.get("status") == "queued":
+        val = records.get(key)
+        if isinstance(val, dict) and val.get("status") == "queued":
             items.append(val)
     items.sort(key=lambda m: (m.get("createdAt", ""), m.get("messageId", "")))
     return items

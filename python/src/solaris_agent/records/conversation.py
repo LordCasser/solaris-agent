@@ -200,15 +200,73 @@ def post_event_change(record: dict[str, Any]) -> dict[str, Any]:
 
 def load_conversation_messages(records: dict[str, Any], cid: str) -> list[dict[str, Any]]:
     """Return physical messages of ``cid`` in ascending index order."""
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "get_conversation_message_slots"):
+        slots = journal.get_conversation_message_slots(cid, None)
+        out: list[dict[str, Any]] = []
+        for idx, seq in slots:
+            val = journal.read_record_at_seq(message_key(cid, idx), seq)
+            if isinstance(val, dict):
+                out.append(val)
+        return out
     prefix = f"conv:{cid}:msg:"
     items: list[tuple[int, dict[str, Any]]] = []
-    for key, value in records.items():
-        if not key.startswith(prefix) or not isinstance(value, dict):
+    for key in records:
+        if not key.startswith(prefix):
             continue
         parsed = parse_message_key(key)
         if parsed is None or parsed[0] != cid:
             continue
+        value = records.get(key)
+        if not isinstance(value, dict):
+            continue
         items.append((parsed[1], value))
+    items.sort(key=lambda pair: pair[0])
+    return [item[1] for item in items]
+
+
+def load_active_window_messages(
+    records: dict[str, Any],
+    cid: str,
+    compaction_view: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Load only messages needed for active model context (kept spans + uncompacted tail)."""
+    if not isinstance(compaction_view, dict):
+        return load_conversation_messages(records, cid)
+    covered_through = compaction_view.get("coveredThroughMsgIndex", -1)
+    needed_indices: set[int] = set()
+    for entry in compaction_view.get("entries") or ():
+        if isinstance(entry, dict) and entry.get("kind") == "keep":
+            s_idx = entry.get("startMsgIndex")
+            e_idx = entry.get("endMsgIndex")
+            if type(s_idx) is int and type(e_idx) is int:
+                for idx in range(s_idx, e_idx + 1):
+                    needed_indices.add(idx)
+
+    journal = getattr(records, "_journal", None)
+    if journal is not None and hasattr(journal, "get_conversation_message_slots"):
+        slots = journal.get_conversation_message_slots(cid, None)
+        out: list[dict[str, Any]] = []
+        for idx, seq in slots:
+            if idx > covered_through or idx in needed_indices:
+                val = journal.read_record_at_seq(message_key(cid, idx), seq)
+                if isinstance(val, dict):
+                    out.append(val)
+        return out
+
+    prefix = f"conv:{cid}:msg:"
+    items: list[tuple[int, dict[str, Any]]] = []
+    for key in records:
+        if not key.startswith(prefix):
+            continue
+        parsed = parse_message_key(key)
+        if parsed is None or parsed[0] != cid:
+            continue
+        idx = parsed[1]
+        if idx > covered_through or idx in needed_indices:
+            value = records.get(key)
+            if isinstance(value, dict):
+                items.append((idx, value))
     items.sort(key=lambda pair: pair[0])
     return [item[1] for item in items]
 
@@ -216,10 +274,13 @@ def load_conversation_messages(records: dict[str, Any], cid: str) -> list[dict[s
 def load_conversation_turns(records: dict[str, Any], cid: str) -> list[dict[str, Any]]:
     """Return turns of ``cid`` in creation order."""
     prefix = f"conv:{cid}:turn:"
-    turns = [
-        value for key, value in records.items()
-        if key.startswith(prefix) and isinstance(value, dict)
-    ]
+    turns: list[dict[str, Any]] = []
+    for key in records:
+        if not key.startswith(prefix):
+            continue
+        value = records.get(key)
+        if isinstance(value, dict):
+            turns.append(value)
     turns.sort(key=lambda t: (t.get("createdAt", ""), t.get("turnId", "")))
     return turns
 
@@ -231,15 +292,32 @@ def load_pending_directives(
     only_queued: bool = True,
 ) -> list[dict[str, Any]]:
     """Return persisted PendingDirective records sorted by creation order."""
+    journal = getattr(records, "_journal", None)
+    if (
+        only_queued
+        and journal is not None
+        and hasattr(journal, "iter_queued_pending_directive_keys")
+    ):
+        items: list[dict[str, Any]] = []
+        for key in journal.iter_queued_pending_directive_keys(cid):
+            value = records.get(key)
+            if isinstance(value, dict) and value.get("status") == "queued":
+                items.append(value)
+        items.sort(key=lambda d: (d.get("sequence", 0), d.get("createdAt", ""), d.get("requestId", "")))
+        return items
+
     prefix = f"conv:{cid}:pending-directive:" if cid is not None else "conv:"
-    items: list[dict[str, Any]] = []
-    for key, value in records.items():
-        if not key.startswith(prefix) or not isinstance(value, dict):
+    items = []
+    for key in records:
+        if not key.startswith(prefix) or ":pending-directive:" not in key:
             continue
         parsed = parse_pending_directive_key(key)
         if parsed is None:
             continue
         if cid is not None and parsed[0] != cid:
+            continue
+        value = records.get(key)
+        if not isinstance(value, dict):
             continue
         if only_queued and value.get("status") != "queued":
             continue

@@ -250,25 +250,6 @@ pub(crate) fn directive_change(value: Value) -> Value {
     json!({"id": directive_key(&cid, &rid), "value": value})
 }
 
-pub(crate) fn load_conversation_messages(records: &BTreeMap<String, Value>, cid: &str) -> Vec<Value> {
-    let prefix = format!("conv:{cid}:msg:");
-    let mut items: Vec<(u64, Value)> = records
-        .iter()
-        .filter_map(|(k, v)| {
-            if !k.starts_with(&prefix) || !v.is_object() {
-                return None;
-            }
-            let (parsed_cid, idx) = parse_message_key(k)?;
-            if parsed_cid != cid {
-                return None;
-            }
-            Some((idx, v.clone()))
-        })
-        .collect();
-    items.sort_by_key(|(idx, _)| *idx);
-    items.into_iter().map(|(_, v)| v).collect()
-}
-
 pub(crate) fn load_conversation_turns(records: &BTreeMap<String, Value>, cid: &str) -> Vec<Value> {
     let prefix = format!("conv:{cid}:turn:");
     let mut turns: Vec<Value> = records

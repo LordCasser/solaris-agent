@@ -78,8 +78,9 @@ async def set_session_overrides(
         before_sess_ov = load_session_overrides(session.journal.records)
         before_mem_ov = session._memory_overrides
         before_states: dict[str, dict[str, Any]] = {}
-        for key, val in session.journal.records.items():
-            if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+        for key in session.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = session.journal.records.get(key)
+            if not isinstance(val, dict):
                 continue
             if val.get("lifecycle") == "closed":
                 continue
@@ -130,8 +131,9 @@ async def set_session_overrides(
         session._overrides_rev += 1
         after_mem_ov = session._memory_overrides
 
-        for key, val in session.journal.records.items():
-            if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+        for key in session.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = session.journal.records.get(key)
+            if not isinstance(val, dict):
                 continue
             if val.get("lifecycle") == "closed":
                 continue

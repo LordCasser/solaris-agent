@@ -1,5 +1,6 @@
 /** Cross-conversation inbox queueing, host `postEvent` coalescing, synthetic draining, and same-session artifact handoff (Layer 3 & v0.5.0). */
 import { ServiceError } from '../../errors/serviceError.js';
+import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
   inboxChange,
   inboxPrefixFor,
@@ -128,9 +129,18 @@ export function validatePostEventInput(options: unknown): ValidatedPostEventInpu
 
 /** Whether `conversationId` has any inbox message (queued or delivered) carrying artifact references. */
 export function hasConversationInboxArtifacts(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('inbox', conversationId)) {
+      if (slot.meta.hasArtifacts === true) return true;
+    }
+    return false;
+  }
   const prefix = inboxPrefixFor(conversationId);
-  for (const [key, value] of records) {
-    if (!key.startsWith(prefix) || !isJsonObject(value)) continue;
+  for (const key of records.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value)) continue;
     if (typeof value.artifactRef === 'string' && value.artifactRef.length > 0) return true;
     if (Array.isArray(value.artifactRefs) && value.artifactRefs.length > 0) return true;
   }
@@ -139,8 +149,17 @@ export function hasConversationInboxArtifacts(records: ReadonlyMap<string, unkno
 
 /** Whether `conversationId` owns any committed call record with a persisted evidence artifact or `p1.` continuation. */
 export function hasConversationPersistedArtifacts(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
-  for (const [key, value] of records) {
-    if (!key.startsWith('call:') || !isJsonObject(value)) continue;
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.calls(conversationId)) {
+      if (slot.meta.isOwnArtifact === true) return true;
+    }
+    return false;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith('call:')) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value)) continue;
     if (value.conversationId !== conversationId) continue;
     if (isJsonObject(value.continuation)) return true;
     if (isJsonObject(value.evidence) && typeof value.evidence.artifactRef === 'string') return true;
@@ -150,11 +169,23 @@ export function hasConversationPersistedArtifacts(records: ReadonlyMap<string, u
 
 /** Load all queued inbox records addressed to `conversationId` in ascending creation order. */
 export function loadQueuedInbox(records: ReadonlyMap<string, unknown>, conversationId: string): InboxMessageRecord[] {
-  const prefix = inboxPrefixFor(conversationId);
   const queued: InboxMessageRecord[] = [];
-  for (const [key, value] of records) {
-    if (!key.startsWith(prefix) || !isJsonObject(value)) continue;
-    if (value.status !== 'queued') continue;
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('inbox', conversationId)) {
+      if (slot.meta.status !== 'queued') continue;
+      const value = records.get(slot.meta.id);
+      if (!isJsonObject(value) || value.status !== 'queued') continue;
+      queued.push(value as unknown as InboxMessageRecord);
+    }
+    queued.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.messageId.localeCompare(b.messageId));
+    return queued;
+  }
+  const prefix = inboxPrefixFor(conversationId);
+  for (const key of records.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value) || value.status !== 'queued') continue;
     queued.push(value as unknown as InboxMessageRecord);
   }
   queued.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.messageId.localeCompare(b.messageId));
@@ -163,19 +194,44 @@ export function loadQueuedInbox(records: ReadonlyMap<string, unknown>, conversat
 
 /** Whether `conversationId` has any queued inbox record that should wake an `Idle` conversation (`wake === 'always'`). */
 export function hasIdleWakeableInbox(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('inbox', conversationId)) {
+      if (slot.meta.status === 'queued' && (slot.meta.wake === undefined || slot.meta.wake === 'always')) return true;
+    }
+    return false;
+  }
   return loadQueuedInbox(records, conversationId).some(item => (item.wake ?? 'always') === 'always');
 }
 
 /** Whether `conversationId` has any queued inbox record that should wake active `Coalescing` / `CompletionGate` / `observe(wait=true)` (`wake !== 'never'`). */
 export function hasActiveWakeableInbox(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('inbox', conversationId)) {
+      if (slot.meta.status === 'queued' && (slot.meta.wake ?? 'always') !== 'never') return true;
+    }
+    return false;
+  }
   return loadQueuedInbox(records, conversationId).some(item => (item.wake ?? 'always') !== 'never');
 }
 
 /** Count wakeable queued inbox messages across the session (`wake === 'always'` or default). */
 export function countQueuedInbox(records: ReadonlyMap<string, unknown>): number {
   let count = 0;
-  for (const [key, value] of records) {
-    if (key.includes(':inbox:') && isJsonObject(value) && value.status === 'queued') {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('inbox')) {
+      if (slot.meta.status === 'queued' && (slot.meta.wake === undefined || slot.meta.wake === 'always')) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+  for (const key of records.keys()) {
+    if (!key.includes(':inbox:')) continue;
+    const value = records.get(key);
+    if (isJsonObject(value) && value.status === 'queued') {
       if (value.wake === undefined || value.wake === 'always') count += 1;
     }
   }
@@ -242,8 +298,24 @@ export function prepareHostPostEvent(
 }
 
 function findAnySessionProducer(records: ReadonlyMap<string, unknown>, artifactRef: string): string | undefined {
-  for (const [key, value] of records) {
-    if (!key.startsWith('call:') || !isJsonObject(value)) continue;
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.calls()) {
+      if (slot.meta.isResultProducer !== true) continue;
+      if (
+        slot.meta.evidenceArtifactRef === artifactRef
+        || slot.meta.p1 === artifactRef
+        || slot.meta.continuationDigest === artifactRef
+      ) {
+        return slot.meta.callRef;
+      }
+    }
+    return undefined;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith('call:')) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value)) continue;
     const call: CallRecord = parseCall(key.slice('call:'.length), value);
     if (!isCallResultProducer(call)) continue;
     if (call.evidence && 'artifactRef' in call.evidence && call.evidence.artifactRef === artifactRef) {
@@ -257,9 +329,17 @@ function findAnySessionProducer(records: ReadonlyMap<string, unknown>, artifactR
 }
 
 function hasCommittedMessageImageRef(records: ReadonlyMap<string, unknown>, artifactRef: string): boolean {
-  for (const [key, value] of records) {
-    if (!key.startsWith('conv:') || !key.includes(':msg:') || !isJsonObject(value)) continue;
-    if (!Array.isArray(value.parts)) continue;
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.allMessages()) {
+      if (slot.meta.imageArtifactRefs?.includes(artifactRef)) return true;
+    }
+    return false;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith('conv:') || !key.includes(':msg:')) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value) || !Array.isArray(value.parts)) continue;
     for (const part of value.parts) {
       if (!isJsonObject(part) || part.type !== 'image') continue;
       if (part.artifactRef === artifactRef || part.sha256 === artifactRef) {
@@ -296,9 +376,39 @@ export function resolveSessionArtifactProducer(
   if (!ARTIFACT_REF.test(artifactRef) && !CONTINUATION_REF.test(artifactRef)) {
     throw new ServiceError('artifact-not-found', 404, { artifactRef });
   }
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    // 1. Direct producer lookup owned by `senderConversationId` (zero preads).
+    for (const slot of metaView.calls(senderConversationId)) {
+      if (slot.meta.isResultProducer !== true) continue;
+      if (
+        slot.meta.evidenceArtifactRef === artifactRef
+        || slot.meta.p1 === artifactRef
+        || slot.meta.continuationDigest === artifactRef
+      ) {
+        return slot.meta.callRef;
+      }
+    }
+    // 2. Multi-hop / host-posted handoff: only pread delivered inbox entries that carry artifacts.
+    for (const slot of metaView.lifecycleByKind('inbox', senderConversationId)) {
+      if (slot.meta.status !== 'delivered' || slot.meta.hasArtifacts !== true) continue;
+      const value = records.get(slot.meta.id);
+      if (!isJsonObject(value) || value.status !== 'delivered') continue;
+      if (value.artifactRef === artifactRef && typeof value.producerCallRef === 'string' && value.producerCallRef !== '') {
+        return value.producerCallRef;
+      }
+      if (Array.isArray(value.artifactRefs) && value.artifactRefs.includes(artifactRef)) {
+        const producer = findAnySessionProducer(records, artifactRef);
+        if (producer !== undefined) return producer;
+      }
+    }
+    throw new ServiceError('artifact-not-found', 404, { artifactRef });
+  }
   // 1. Direct producer lookup owned by `senderConversationId`.
-  for (const [key, value] of records) {
-    if (!key.startsWith('call:') || !isJsonObject(value)) continue;
+  for (const key of records.keys()) {
+    if (!key.startsWith('call:')) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value)) continue;
     const call: CallRecord = parseCall(key.slice('call:'.length), value);
     if (call.conversationId !== senderConversationId || !isCallResultProducer(call)) continue;
     if (call.evidence && 'artifactRef' in call.evidence && call.evidence.artifactRef === artifactRef) {
@@ -310,9 +420,10 @@ export function resolveSessionArtifactProducer(
   }
   // 2. Multi-hop / host-posted handoff: previously delivered to `senderConversationId` via inbox.
   const senderInboxPrefix = inboxPrefixFor(senderConversationId);
-  for (const [key, value] of records) {
-    if (!key.startsWith(senderInboxPrefix) || !isJsonObject(value)) continue;
-    if (value.status !== 'delivered') continue;
+  for (const key of records.keys()) {
+    if (!key.startsWith(senderInboxPrefix)) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value) || value.status !== 'delivered') continue;
     if (value.artifactRef === artifactRef && typeof value.producerCallRef === 'string' && value.producerCallRef !== '') {
       return value.producerCallRef;
     }

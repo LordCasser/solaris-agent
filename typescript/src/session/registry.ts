@@ -133,10 +133,10 @@ export class ConversationRegistry {
     this.map.clear();
     this.children.clear();
     this.metaRecord = assertSupportedSessionSchema(records);
-    for (const [key, value] of records) {
+    for (const key of records.keys()) {
       if (!key.startsWith(CONVERSATION_PREFIX)) continue;
       const cid = key.slice(CONVERSATION_PREFIX.length);
-      const record = parseConversationRecord(cid, value);
+      const record = parseConversationRecord(cid, records.get(key));
       this.insertInMemory(record);
     }
     if (!this.map.has(this.metaRecord.rootConversationId)) {

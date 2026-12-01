@@ -44,6 +44,7 @@ export type CallRecord = {
   prepared: unknown;
   status: 'running' | 'succeeded' | 'failed' | 'not-executed' | 'backgrounded';
   dispatchStarted?: boolean;
+  effectUncertain?: boolean;
   /** Frozen schema/metadata fingerprint copied from `FrozenRequest.toolFingerprints[name]` at `BatchAdmit`. */
   toolFingerprint?: string;
   schedule?: CallSchedule;
@@ -79,6 +80,7 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   if (typeof value.name !== 'string' || typeof value.rawArguments !== 'string') throw corrupt();
   if (typeof value.status !== 'string' || !CALL_STATUSES.includes(value.status)) throw corrupt();
   if (value.dispatchStarted !== undefined && typeof value.dispatchStarted !== 'boolean') throw corrupt();
+  if (value.effectUncertain !== undefined && typeof value.effectUncertain !== 'boolean') throw corrupt();
   if (value.toolFingerprint !== undefined && (typeof value.toolFingerprint !== 'string' || value.toolFingerprint === '')) throw corrupt();
   if (typeof value.turnId !== 'string' || typeof value.requestId !== 'string') throw corrupt();
   if (value.conversationId !== undefined && typeof value.conversationId !== 'string') throw corrupt();

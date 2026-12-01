@@ -83,9 +83,11 @@ export function uniqueAttemptForms<T extends { status?: unknown }, F extends Ide
     decided start here instead of scanning rows again. */
 export function requestAttempts(records: ReadonlyMap<string, unknown>, requestRef: string): IdentifiedAttempt<Record<string, unknown>>[] {
   const forms: IdentifiedAttempt<Record<string, unknown>>[] = [];
-  for (const [id, value] of records) {
+  for (const id of records.keys()) {
     const parsed = parseAttemptKey(id);
-    if (parsed === null || parsed.requestRef !== requestRef || !isJsonObject(value)) continue;
+    if (parsed === null || parsed.requestRef !== requestRef) continue;
+    const value = records.get(id);
+    if (!isJsonObject(value)) continue;
     const number = parsed.number ?? (typeof value.number === 'number' ? value.number : 0);
     if (!Number.isSafeInteger(number) || number < 1) continue;
     forms.push({ id, value, requestRef, number });

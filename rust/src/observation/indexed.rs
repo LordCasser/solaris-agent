@@ -1,0 +1,1194 @@
+//! Indexed, branch-aware read projections (`messages_page`, `tool_facts_by_refs`,
+//! `message_summaries`, `InspectorSessionView`, and `SessionSummary`) built on `Journal`'s
+//! `SecondaryMetaIndex` and shallow on-demand `pread` (Layer 5).
+
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::errors::{Error, Result};
+use crate::records::conversation::{
+    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_SCHEMA_VERSION, conversation_key,
+};
+use crate::records::interaction::load_interactions;
+use crate::records::summary::{DEFAULT_PREVIEW_CHARS, MAX_PREVIEW_CHARS, truncate_unicode_scalars};
+use crate::records::timeline::{checked_timeline, visible};
+use crate::runtime::tools::evidence::load_evidence_value;
+use crate::storage::journal_index::ManifestSummary;
+use crate::storage::{Journal, MsgSlot};
+
+const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+const MAX_MESSAGES_PAGE_LIMIT: usize = 500;
+const MAX_TOOL_FACTS_BY_REFS: usize = 256;
+const MAX_SUMMARIES_LIMIT: usize = 1000;
+const DEFAULT_MESSAGES_PAGE_LIMIT: usize = 50;
+const DEFAULT_SUMMARIES_LIMIT: usize = 200;
+
+// ==================== Public Strongly-Typed API Types ====================
+
+/// Mutually-exclusive range locator for `messages_page`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessagesPageQuery {
+    Latest { limit: usize },
+    Before { index: u64, limit: usize },
+    After { index: u64, limit: usize },
+    Around { index: u64, before: usize, after: usize },
+}
+
+impl Default for MessagesPageQuery {
+    fn default() -> Self {
+        Self::Latest {
+            limit: DEFAULT_MESSAGES_PAGE_LIMIT,
+        }
+    }
+}
+
+/// Options for indexed message paging (`Session::messages_page`, `ConversationHandle::messages_page`,
+/// `SessionInspector::messages_page`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessagesPageOptions {
+    pub conversation_id: Option<String>,
+    pub branch_id: Option<String>,
+    pub query: MessagesPageQuery,
+    pub max_bytes: Option<usize>,
+}
+
+impl MessagesPageOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn latest(limit: usize) -> Self {
+        Self {
+            query: MessagesPageQuery::Latest { limit },
+            ..Self::default()
+        }
+    }
+
+    pub fn before(index: u64, limit: usize) -> Self {
+        Self {
+            query: MessagesPageQuery::Before { index, limit },
+            ..Self::default()
+        }
+    }
+
+    pub fn after(index: u64, limit: usize) -> Self {
+        Self {
+            query: MessagesPageQuery::After { index, limit },
+            ..Self::default()
+        }
+    }
+
+    pub fn around(index: u64, before: usize, after: usize) -> Self {
+        Self {
+            query: MessagesPageQuery::Around {
+                index,
+                before,
+                after,
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn with_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id = Some(conversation_id.into());
+        self
+    }
+
+    pub fn with_branch_id(mut self, branch_id: impl Into<String>) -> Self {
+        self.branch_id = Some(branch_id.into());
+        self
+    }
+
+    pub fn with_query(mut self, query: MessagesPageQuery) -> Self {
+        self.query = query;
+        self
+    }
+
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+}
+
+/// Result of indexed message paging (`items` always strictly ascending by `index`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessagesPage {
+    pub conversation_id: String,
+    pub branch_id: Option<String>,
+    pub commit_seq: u64,
+    pub total_messages: usize,
+    pub items: Vec<Value>,
+    pub has_older: bool,
+    pub has_newer: bool,
+}
+
+impl MessagesPage {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "conversationId": self.conversation_id,
+            "branchId": self.branch_id,
+            "commitSeq": self.commit_seq,
+            "totalMessages": self.total_messages,
+            "items": self.items,
+            "hasOlder": self.has_older,
+            "hasNewer": self.has_newer,
+        })
+    }
+}
+
+/// Options for batch tool fact lookup (`tool_facts_by_refs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolFactsByRefsOptions {
+    pub include_values: bool,
+    pub branch_id: Option<String>,
+}
+
+impl ToolFactsByRefsOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_include_values(mut self, include_values: bool) -> Self {
+        self.include_values = include_values;
+        self
+    }
+
+    pub fn with_branch_id(mut self, branch_id: impl Into<String>) -> Self {
+        self.branch_id = Some(branch_id.into());
+        self
+    }
+}
+
+/// Result of `tool_facts_by_refs`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolFactsByRefsResult {
+    pub items: Vec<Value>,
+    pub missing: Vec<String>,
+    pub commit_seq: u64,
+}
+
+impl ToolFactsByRefsResult {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "items": self.items,
+            "missing": self.missing,
+            "commitSeq": self.commit_seq,
+        })
+    }
+}
+
+/// Options for zero-body-pread message outline queries (`message_summaries`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageSummariesOptions {
+    pub conversation_id: Option<String>,
+    pub branch_id: Option<String>,
+    pub roles: Option<Vec<String>>,
+    pub cursor: usize,
+    pub limit: usize,
+    pub max_preview_chars: usize,
+}
+
+impl Default for MessageSummariesOptions {
+    fn default() -> Self {
+        Self {
+            conversation_id: None,
+            branch_id: None,
+            roles: None,
+            cursor: 0,
+            limit: DEFAULT_SUMMARIES_LIMIT,
+            max_preview_chars: DEFAULT_PREVIEW_CHARS,
+        }
+    }
+}
+
+impl MessageSummariesOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id = Some(conversation_id.into());
+        self
+    }
+
+    pub fn with_branch_id(mut self, branch_id: impl Into<String>) -> Self {
+        self.branch_id = Some(branch_id.into());
+        self
+    }
+
+    pub fn with_roles<I, S>(mut self, roles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.roles = Some(roles.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_cursor(mut self, cursor: usize) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub fn with_max_preview_chars(mut self, max_preview_chars: usize) -> Self {
+        self.max_preview_chars = max_preview_chars;
+        self
+    }
+}
+
+/// Neutral per-message outline item returned by `message_summaries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageSummary {
+    pub index: u64,
+    pub role: String,
+    pub turn_id: Option<String>,
+    pub created_at: Option<String>,
+    pub has_tool_calls: bool,
+    pub tool_call_count: usize,
+    pub content_bytes: usize,
+    pub preview: String,
+    pub synthetic: bool,
+    pub call_ref: Option<String>,
+    pub name: Option<String>,
+    pub is_error: Option<bool>,
+}
+
+impl MessageSummary {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "index": self.index,
+            "role": self.role,
+            "turnId": self.turn_id,
+            "createdAt": if self.role == "tool" { Value::Null } else { json!(self.created_at) },
+            "hasToolCalls": self.has_tool_calls,
+            "toolCallCount": self.tool_call_count,
+            "contentBytes": self.content_bytes,
+            "preview": self.preview,
+            "synthetic": self.synthetic,
+        });
+        if self.role == "tool" {
+            if let Some(ref cr) = self.call_ref {
+                obj["callRef"] = json!(cr);
+            }
+            if let Some(ref n) = self.name {
+                obj["name"] = json!(n);
+            }
+            if let Some(ie) = self.is_error {
+                obj["isError"] = json!(ie);
+            }
+        }
+        obj
+    }
+}
+
+/// Paginated outline result returned by `message_summaries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageSummaryPage {
+    pub conversation_id: String,
+    pub branch_id: Option<String>,
+    pub commit_seq: u64,
+    pub total_messages: usize,
+    pub total_matching: usize,
+    pub items: Vec<MessageSummary>,
+    pub next_cursor: Option<usize>,
+}
+
+impl MessageSummaryPage {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "conversationId": self.conversation_id,
+            "branchId": self.branch_id,
+            "commitSeq": self.commit_seq,
+            "totalMessages": self.total_messages,
+            "totalMatching": self.total_matching,
+            "items": self.items.iter().map(MessageSummary::to_json).collect::<Vec<_>>(),
+            "nextCursor": self.next_cursor,
+        })
+    }
+}
+
+/// Dedicated 11-field read-only session view returned by `SessionInspector::view()`
+/// (deliberately omits `implementation` since lock-free inspection does not bind a runtime surface).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InspectorSessionView {
+    pub session_id: String,
+    pub schema_version: u64,
+    pub root_profile_id: Option<String>,
+    pub foreground_conversation_id: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub commit_seq: u64,
+    pub branch: Value,
+    pub metadata: Option<Value>,
+    pub conversations: Vec<Value>,
+    pub pending_interaction_count: usize,
+}
+
+impl InspectorSessionView {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "sessionId": self.session_id,
+            "schemaVersion": self.schema_version,
+            "rootProfileId": self.root_profile_id,
+            "foregroundConversationId": self.foreground_conversation_id,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+            "commitSeq": self.commit_seq,
+            "branch": self.branch,
+            "metadata": self.metadata,
+            "conversations": self.conversations,
+            "pendingInteractionCount": self.pending_interaction_count,
+        })
+    }
+}
+
+/// Per-item health status in `AgentServer::list_session_summaries()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionSummaryStatus {
+    Ok,
+    UnsupportedSchema,
+    Corrupt,
+}
+
+impl SessionSummaryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionSummaryStatus::Ok => "ok",
+            SessionSummaryStatus::UnsupportedSchema => "unsupported_schema",
+            SessionSummaryStatus::Corrupt => "corrupt",
+        }
+    }
+}
+
+/// Fault-tolerant per-session summary entry returned by `AgentServer::list_session_summaries()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub status: SessionSummaryStatus,
+    pub is_open: bool,
+    pub schema_version: Option<u64>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub root_profile_id: Option<String>,
+    pub foreground_conversation_id: Option<String>,
+    pub message_count: Option<u64>,
+    pub conversation_count: Option<usize>,
+    pub metadata: Option<Value>,
+    pub error_code: Option<String>,
+}
+
+impl SessionSummary {
+    pub(crate) fn from_manifest_summary(
+        session_id: String,
+        is_open: bool,
+        s: &ManifestSummary,
+    ) -> Self {
+        let fg = if s.foreground_conversation_id.is_empty() {
+            "main".to_owned()
+        } else {
+            s.foreground_conversation_id.clone()
+        };
+        let msg_count = s
+            .conversation_message_counts
+            .get(&fg)
+            .copied()
+            .unwrap_or(0);
+        let conv_count = s.conversation_message_counts.len();
+        Self {
+            session_id,
+            status: SessionSummaryStatus::Ok,
+            is_open,
+            schema_version: Some(SESSION_SCHEMA_VERSION),
+            created_at: Some(s.created_at.clone()).filter(|v| !v.is_empty()),
+            updated_at: Some(s.updated_at.clone()).filter(|v| !v.is_empty()),
+            root_profile_id: Some(s.root_profile_id.clone()).filter(|v| !v.is_empty()),
+            foreground_conversation_id: Some(fg),
+            message_count: Some(msg_count),
+            conversation_count: Some(conv_count),
+            metadata: s.metadata.clone(),
+            error_code: None,
+        }
+    }
+
+    pub(crate) fn unsupported_schema(session_id: String, found: Option<u64>) -> Self {
+        Self {
+            session_id,
+            status: SessionSummaryStatus::UnsupportedSchema,
+            is_open: false,
+            schema_version: found,
+            created_at: None,
+            updated_at: None,
+            root_profile_id: None,
+            foreground_conversation_id: None,
+            message_count: None,
+            conversation_count: None,
+            metadata: None,
+            error_code: Some("session-schema-unsupported".to_owned()),
+        }
+    }
+
+    pub(crate) fn corrupt(session_id: String) -> Self {
+        Self {
+            session_id,
+            status: SessionSummaryStatus::Corrupt,
+            is_open: false,
+            schema_version: None,
+            created_at: None,
+            updated_at: None,
+            root_profile_id: None,
+            foreground_conversation_id: None,
+            message_count: None,
+            conversation_count: None,
+            metadata: None,
+            error_code: Some("corrupt-session".to_owned()),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("sessionId".to_owned(), json!(self.session_id));
+        obj.insert("status".to_owned(), json!(self.status.as_str()));
+        obj.insert("isOpen".to_owned(), json!(self.is_open));
+        if let Some(sv) = self.schema_version {
+            obj.insert("schemaVersion".to_owned(), json!(sv));
+        }
+        if let Some(ref ca) = self.created_at {
+            obj.insert("createdAt".to_owned(), json!(ca));
+        }
+        if let Some(ref ua) = self.updated_at {
+            obj.insert("updatedAt".to_owned(), json!(ua));
+        }
+        if let Some(ref rp) = self.root_profile_id {
+            obj.insert("rootProfileId".to_owned(), json!(rp));
+        }
+        if let Some(ref fg) = self.foreground_conversation_id {
+            obj.insert("foregroundConversationId".to_owned(), json!(fg));
+        }
+        if let Some(mc) = self.message_count {
+            obj.insert("messageCount".to_owned(), json!(mc));
+        }
+        if let Some(cc) = self.conversation_count {
+            obj.insert("conversationCount".to_owned(), json!(cc));
+        }
+        if let Some(ref meta) = self.metadata {
+            obj.insert("metadata".to_owned(), meta.clone());
+        }
+        if let Some(ref ec) = self.error_code {
+            obj.insert("errorCode".to_owned(), json!(ec));
+        }
+        Value::Object(obj)
+    }
+}
+
+// ==================== Branch & Conversation Resolution ====================
+
+struct ResolvedBranch {
+    branch_id: Option<String>,
+    branch_seqs: Option<std::collections::BTreeSet<u64>>,
+}
+
+fn resolve_branch_view(journal: &Journal, branch_id: Option<&str>) -> Result<ResolvedBranch> {
+    let tl = checked_timeline(journal.working_set())?;
+    if tl.current.is_none() && branch_id.is_none() {
+        return Ok(ResolvedBranch {
+            branch_id: None,
+            branch_seqs: None,
+        });
+    }
+    let vis = visible(&tl, branch_id, None)?.ok_or_else(|| {
+        Error::new("branch-not-found", 404).with_details(json!({"branchId": branch_id}))
+    })?;
+    let is_active = branch_id.is_none()
+        || tl
+            .current
+            .as_ref()
+            .is_some_and(|c| Some(c.branch_id.as_str()) == vis.branch_id.as_deref());
+    Ok(ResolvedBranch {
+        branch_id: vis.branch_id,
+        branch_seqs: if is_active { None } else { vis.seqs },
+    })
+}
+
+fn resolve_conversation_in_branch(
+    journal: &mut Journal,
+    requested_cid: Option<&str>,
+    branch_seqs: Option<&std::collections::BTreeSet<u64>>,
+) -> Result<String> {
+    let cid = match requested_cid {
+        Some(c) => c.to_owned(),
+        None => {
+            let meta = match branch_seqs {
+                None => journal.working_set().get(SESSION_META_KEY).cloned(),
+                Some(seqs) => journal.get_record_in_branch(SESSION_META_KEY, Some(seqs))?,
+            };
+            meta.as_ref()
+                .and_then(|m| m["foregroundConversationId"].as_str())
+                .unwrap_or("main")
+                .to_owned()
+        }
+    };
+    let exists = match branch_seqs {
+        None => journal
+            .working_set()
+            .get(&conversation_key(&cid))
+            .is_some_and(Value::is_object),
+        Some(seqs) => journal
+            .get_record_in_branch(&conversation_key(&cid), Some(seqs))?
+            .is_some_and(|v| v.is_object()),
+    };
+    if !exists {
+        return Err(Error::new("conversation-not-found", 404)
+            .with_details(json!({"conversationId": cid})));
+    }
+    Ok(cid)
+}
+
+// ==================== messages_page ====================
+
+fn validate_messages_page_options(opts: &MessagesPageOptions) -> Result<()> {
+    if let Some(mb) = opts.max_bytes
+        && mb < 1
+    {
+        return Err(Error::new("invalid-arguments", 400)
+            .with_details(json!({"field": "maxBytes", "maxBytes": mb})));
+    }
+    match opts.query {
+        MessagesPageQuery::Latest { limit } => {
+            if !(1..=MAX_MESSAGES_PAGE_LIMIT).contains(&limit) {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "limit", "limit": limit})));
+            }
+        }
+        MessagesPageQuery::Before { index, limit } | MessagesPageQuery::After { index, limit } => {
+            if index > MAX_SAFE_INTEGER {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "index", "index": index})));
+            }
+            if !(1..=MAX_MESSAGES_PAGE_LIMIT).contains(&limit) {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "limit", "limit": limit})));
+            }
+        }
+        MessagesPageQuery::Around {
+            index,
+            before,
+            after,
+        } => {
+            if index > MAX_SAFE_INTEGER {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "index", "index": index})));
+            }
+            if before > MAX_MESSAGES_PAGE_LIMIT {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "before", "before": before})));
+            }
+            if after > MAX_MESSAGES_PAGE_LIMIT {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "after", "after": after})));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Branch-aware, compact UTF-8 JSON byte-budgeted, O(page) lazy message paging.
+pub(crate) fn project_messages_page(
+    journal: &mut Journal,
+    opts: &MessagesPageOptions,
+) -> Result<MessagesPage> {
+    validate_messages_page_options(opts)?;
+    let resolved = resolve_branch_view(journal, opts.branch_id.as_deref())?;
+    let cid = resolve_conversation_in_branch(
+        journal,
+        opts.conversation_id.as_deref(),
+        resolved.branch_seqs.as_ref(),
+    )?;
+
+    let commit_seq = journal.seq();
+    let (total_messages, min_idx, max_idx, candidates) = {
+        let owned_slots: Option<BTreeMap<u64, MsgSlot>>;
+        let slots: &BTreeMap<u64, MsgSlot> = match resolved.branch_seqs.as_ref() {
+            None => match journal.active_conversation_messages_meta(&cid) {
+                Some(s) => s,
+                None => {
+                    owned_slots = Some(BTreeMap::new());
+                    owned_slots.as_ref().unwrap()
+                }
+            },
+            Some(seqs) => {
+                owned_slots = Some(journal.resolve_branch_messages_meta(&cid, Some(seqs)));
+                owned_slots.as_ref().unwrap()
+            }
+        };
+
+        let total_messages = slots.len();
+        if total_messages == 0 {
+            return Ok(MessagesPage {
+                conversation_id: cid,
+                branch_id: resolved.branch_id,
+                commit_seq,
+                total_messages: 0,
+                items: Vec::new(),
+                has_older: false,
+                has_newer: false,
+            });
+        }
+
+        let min_idx = *slots.keys().next().unwrap();
+        let max_idx = *slots.keys().next_back().unwrap();
+
+        let candidates: Vec<(u64, u64)> = match opts.query {
+            MessagesPageQuery::Latest { limit } => slots
+                .iter()
+                .rev()
+                .take(limit)
+                .map(|(&idx, s)| (idx, s.seq))
+                .collect(),
+            MessagesPageQuery::Before { index, limit } => slots
+                .range(..index)
+                .rev()
+                .take(limit)
+                .map(|(&idx, s)| (idx, s.seq))
+                .collect(),
+            MessagesPageQuery::After { index, limit } => slots
+                .range((Bound::Excluded(index), Bound::Unbounded))
+                .take(limit)
+                .map(|(&idx, s)| (idx, s.seq))
+                .collect(),
+            MessagesPageQuery::Around {
+                index,
+                before,
+                after,
+            } => {
+                let lo = index.saturating_sub(before as u64);
+                let hi = index.saturating_add(after as u64);
+                let mut order = Vec::new();
+                if let Some(anchor) = slots.get(&index) {
+                    order.push((index, anchor.seq));
+                }
+                let left_desc: Vec<(u64, u64)> = slots
+                    .range(lo..index)
+                    .rev()
+                    .map(|(&idx, s)| (idx, s.seq))
+                    .collect();
+                let right_asc: Vec<(u64, u64)> = slots
+                    .range((Bound::Excluded(index), Bound::Included(hi)))
+                    .map(|(&idx, s)| (idx, s.seq))
+                    .collect();
+                let max_steps = left_desc.len().max(right_asc.len());
+                for step in 0..max_steps {
+                    if let Some(&item) = left_desc.get(step) {
+                        order.push(item);
+                    }
+                    if let Some(&item) = right_asc.get(step) {
+                        order.push(item);
+                    }
+                }
+                order
+            }
+        };
+        (total_messages, min_idx, max_idx, candidates)
+    };
+
+    let mut picked: Vec<(u64, Value)> = Vec::new();
+    let mut used_bytes: usize = 0;
+
+    for (idx, seq) in candidates {
+        // Early stop BEFORE extra pread once budget is already exhausted on at least 1 accepted item:
+        // every valid JSON object is >= 2 bytes, so `used_bytes >= cap` guarantees the next item overflows.
+        if !picked.is_empty()
+            && let Some(cap) = opts.max_bytes
+            && used_bytes >= cap
+        {
+            break;
+        }
+        let Some(msg) = journal.read_message_at_seq(&cid, idx, seq)? else {
+            continue;
+        };
+        let item_bytes = serde_json::to_string(&msg)
+            .map_err(|_| Error::new("corrupt-session", 503))?
+            .len();
+        if picked.is_empty() {
+            // 1-item progress floor: always accept the closest candidate even if > max_bytes.
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            picked.push((idx, msg));
+            if let Some(cap) = opts.max_bytes
+                && used_bytes > cap
+            {
+                break;
+            }
+        } else {
+            if let Some(cap) = opts.max_bytes
+                && used_bytes.saturating_add(item_bytes) > cap
+            {
+                // Immediate stop preserves strict gapless contiguity (especially in `Around`).
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            picked.push((idx, msg));
+        }
+    }
+
+    picked.sort_by_key(|(idx, _)| *idx);
+    let (has_older, has_newer) = if !picked.is_empty() {
+        let first_idx = picked.first().unwrap().0;
+        let last_idx = picked.last().unwrap().0;
+        (first_idx > min_idx, last_idx < max_idx)
+    } else {
+        match opts.query {
+            MessagesPageQuery::Before { index, .. } => (false, index <= max_idx),
+            MessagesPageQuery::After { index, .. } => (index >= min_idx, false),
+            MessagesPageQuery::Around {
+                index,
+                before,
+                after,
+            } => (
+                index.saturating_sub(before as u64) > min_idx,
+                index.saturating_add(after as u64) < max_idx,
+            ),
+            MessagesPageQuery::Latest { .. } => (false, false),
+        }
+    };
+
+    let items: Vec<Value> = picked.into_iter().map(|(_, v)| v).collect();
+    Ok(MessagesPage {
+        conversation_id: cid,
+        branch_id: resolved.branch_id,
+        commit_seq,
+        total_messages,
+        items,
+        has_older,
+        has_newer,
+    })
+}
+
+// ==================== tool_facts & tool_facts_by_refs ====================
+
+pub(crate) fn build_tool_fact(val: &Value) -> Value {
+    let mut fact = json!({
+        "callRef": val["callRef"],
+        "conversationId": val["conversationId"],
+        "name": val["name"],
+        "status": val["status"],
+        "turnId": val["turnId"],
+        "requestId": val["requestId"],
+        "dispatchStarted": val["dispatchStarted"].as_bool().unwrap_or(false),
+    });
+    if let Some(iid) = val.get("interactionId").filter(|v| !v.is_null()) {
+        fact["interactionId"] = iid.clone();
+    }
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        fact["error"] = err.clone();
+    }
+    if let Some(eu) = val.get("effectUncertain").filter(|v| !v.is_null()) {
+        fact["effectUncertain"] = eu.clone();
+    }
+    if let Some(ev) = val.get("evidence").and_then(Value::as_object) {
+        if let Some(bytes) = ev.get("bytes") {
+            fact["evidenceBytes"] = bytes.clone();
+        }
+        if let Some(aref) = ev.get("artifactRef") {
+            fact["artifactRef"] = aref.clone();
+        }
+    }
+    if let Some(cont) = val.get("continuation").filter(|v| v.is_object()) {
+        fact["continuation"] = cont.clone();
+        if fact.get("artifactRef").is_none()
+            && let Some(p1) = cont.get("p1")
+        {
+            fact["artifactRef"] = p1.clone();
+        }
+    }
+    fact
+}
+
+/// Indexed, lazy `tool_facts` filtering through `SecondaryMetaIndex` first and `pread`ing ONLY
+/// the sliced `[cursor..cursor+limit]` page.
+pub(crate) fn project_tool_facts_from_journal(
+    journal: &mut Journal,
+    conversation_id: Option<&str>,
+    turn_id: Option<&str>,
+    limit: Option<usize>,
+    cursor: usize,
+) -> Result<Vec<Value>> {
+    let slice: Vec<(String, u64)> = {
+        let active_calls = &journal.secondary().active_calls;
+        let mut matched: Vec<(&str, u64)> = Vec::new();
+        for key in journal.order() {
+            let Some((seq, meta)) = active_calls.get(key) else {
+                continue;
+            };
+            if let Some(cid) = conversation_id
+                && meta.conversation_id != cid
+            {
+                continue;
+            }
+            if let Some(tid) = turn_id
+                && meta.turn_id.as_deref() != Some(tid)
+            {
+                continue;
+            }
+            matched.push((key.as_str(), *seq));
+        }
+        let tail = if cursor < matched.len() {
+            &matched[cursor..]
+        } else {
+            &[]
+        };
+        let sliced = match limit {
+            Some(lim) => &tail[..tail.len().min(lim)],
+            None => tail,
+        };
+        sliced.iter().map(|&(k, s)| (k.to_owned(), s)).collect()
+    };
+    let mut items = Vec::with_capacity(slice.len());
+    for (key, seq) in slice {
+        if let Some(val) = journal.read_record_at_seq(&key, seq)?
+            && val.is_object()
+        {
+            items.push(build_tool_fact(&val));
+        }
+    }
+    Ok(items)
+}
+
+/// Branch-aware, O(1)-`pread` `tool_value` lookup (`503 artifact-unavailable` on missing/tampered/corrupt artifact).
+pub(crate) fn project_tool_value_from_journal(
+    journal: &mut Journal,
+    artifacts_dir: &Path,
+    call_ref: &str,
+    branch_id: Option<&str>,
+) -> Result<Option<Value>> {
+    let resolved = resolve_branch_view(journal, branch_id)?;
+    let Some(seq) = journal
+        .resolve_call_meta_in_branch(call_ref, resolved.branch_seqs.as_ref())
+        .map(|(s, _)| s)
+    else {
+        return Ok(None);
+    };
+    let key = format!("call:{call_ref}");
+    let Some(raw) = journal.read_record_at_seq(&key, seq)? else {
+        return Ok(None);
+    };
+    if !raw.is_object() {
+        return Ok(None);
+    }
+    load_evidence_value(&raw["evidence"], artifacts_dir)
+}
+
+/// Batch, deduplicated, branch- and conversation-scoped O(k) tool fact lookup.
+pub(crate) fn project_tool_facts_by_refs(
+    journal: &mut Journal,
+    artifacts_dir: &Path,
+    call_refs: &[&str],
+    opts: &ToolFactsByRefsOptions,
+    conversation_scope: Option<&str>,
+) -> Result<ToolFactsByRefsResult> {
+    if call_refs.len() > MAX_TOOL_FACTS_BY_REFS {
+        return Err(Error::new("invalid-arguments", 400).with_details(json!({
+            "field": "callRefs",
+            "max": MAX_TOOL_FACTS_BY_REFS,
+            "actual": call_refs.len(),
+        })));
+    }
+    let mut dedup: Vec<&str> = Vec::with_capacity(call_refs.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(call_refs.len());
+    for &raw_ref in call_refs {
+        if raw_ref.is_empty() || raw_ref.trim().is_empty() {
+            return Err(Error::new("invalid-arguments", 400)
+                .with_details(json!({"field": "callRefs", "reason": "empty-call-ref"})));
+        }
+        if seen.insert(raw_ref) {
+            dedup.push(raw_ref);
+        }
+    }
+
+    let resolved = resolve_branch_view(journal, opts.branch_id.as_deref())?;
+    let commit_seq = journal.seq();
+    if dedup.is_empty() {
+        return Ok(ToolFactsByRefsResult {
+            items: Vec::new(),
+            missing: Vec::new(),
+            commit_seq,
+        });
+    }
+
+    let mut items = Vec::with_capacity(dedup.len());
+    let mut missing = Vec::new();
+    for cref in dedup {
+        let Some((seq, in_scope)) = journal
+            .resolve_call_meta_in_branch(cref, resolved.branch_seqs.as_ref())
+            .map(|(s, meta)| {
+                (
+                    s,
+                    conversation_scope.is_none_or(|scope_cid| meta.conversation_id == scope_cid),
+                )
+            })
+        else {
+            missing.push(cref.to_owned());
+            continue;
+        };
+        if !in_scope {
+            missing.push(cref.to_owned());
+            continue;
+        }
+        let key = format!("call:{cref}");
+        let Some(val) = journal.read_record_at_seq(&key, seq)? else {
+            missing.push(cref.to_owned());
+            continue;
+        };
+        if !val.is_object() {
+            missing.push(cref.to_owned());
+            continue;
+        }
+        let mut fact = build_tool_fact(&val);
+        if opts.include_values
+            && let Some(ev) = val.get("evidence")
+            && let Some(loaded) = load_evidence_value(ev, artifacts_dir)?
+        {
+            fact["value"] = loaded;
+        }
+        items.push(fact);
+    }
+
+    Ok(ToolFactsByRefsResult {
+        items,
+        missing,
+        commit_seq,
+    })
+}
+
+// ==================== message_summaries ====================
+
+fn validate_summaries_options(opts: &MessageSummariesOptions) -> Result<Option<HashSet<&str>>> {
+    if !(1..=MAX_SUMMARIES_LIMIT).contains(&opts.limit) {
+        return Err(Error::new("invalid-arguments", 400)
+            .with_details(json!({"field": "limit", "limit": opts.limit})));
+    }
+    if opts.max_preview_chars > MAX_PREVIEW_CHARS {
+        return Err(Error::new("invalid-arguments", 400).with_details(json!({
+            "field": "maxPreviewChars",
+            "maxPreviewChars": opts.max_preview_chars,
+        })));
+    }
+    if (opts.cursor as u64) > MAX_SAFE_INTEGER {
+        return Err(Error::new("invalid-arguments", 400)
+            .with_details(json!({"field": "cursor", "cursor": opts.cursor})));
+    }
+    if let Some(ref roles) = opts.roles {
+        let mut set = HashSet::with_capacity(roles.len());
+        for r in roles {
+            if !matches!(r.as_str(), "user" | "assistant" | "tool" | "system") {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "roles", "role": r})));
+            }
+            set.insert(r.as_str());
+        }
+        Ok(Some(set))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Zero-body-pread message outline query strictly powered by `SecondaryMetaIndex`.
+pub(crate) fn project_message_summaries(
+    journal: &mut Journal,
+    opts: &MessageSummariesOptions,
+) -> Result<MessageSummaryPage> {
+    let role_filter = validate_summaries_options(opts)?;
+    let resolved = resolve_branch_view(journal, opts.branch_id.as_deref())?;
+    let cid = resolve_conversation_in_branch(
+        journal,
+        opts.conversation_id.as_deref(),
+        resolved.branch_seqs.as_ref(),
+    )?;
+
+    let owned_slots: Option<BTreeMap<u64, MsgSlot>>;
+    let slots: &BTreeMap<u64, MsgSlot> = match resolved.branch_seqs.as_ref() {
+        None => match journal.active_conversation_messages_meta(&cid) {
+            Some(s) => s,
+            None => {
+                owned_slots = Some(BTreeMap::new());
+                owned_slots.as_ref().unwrap()
+            }
+        },
+        Some(seqs) => {
+            owned_slots = Some(journal.resolve_branch_messages_meta(&cid, Some(seqs)));
+            owned_slots.as_ref().unwrap()
+        }
+    };
+
+    let total_messages = slots.len();
+    let commit_seq = journal.seq();
+    let matching: Vec<&MsgSlot> = slots
+        .values()
+        .filter(|s| {
+            role_filter
+                .as_ref()
+                .is_none_or(|rf| rf.contains(s.meta.role.as_str()))
+        })
+        .collect();
+    let total_matching = matching.len();
+
+    if opts.cursor >= total_matching {
+        return Ok(MessageSummaryPage {
+            conversation_id: cid,
+            branch_id: resolved.branch_id,
+            commit_seq,
+            total_messages,
+            total_matching,
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    }
+
+    let end = (opts.cursor + opts.limit).min(total_matching);
+    let next_cursor = if end < total_matching {
+        Some(end)
+    } else {
+        None
+    };
+
+    let items: Vec<MessageSummary> = matching[opts.cursor..end]
+        .iter()
+        .map(|slot| {
+            let m = &slot.meta;
+            let is_tool = m.role == "tool";
+            MessageSummary {
+                index: m.index,
+                role: m.role.clone(),
+                turn_id: m.turn_id.clone(),
+                created_at: if is_tool { None } else { m.created_at.clone() },
+                has_tool_calls: m.has_tool_calls,
+                tool_call_count: m.tool_call_count as usize,
+                content_bytes: m.content_bytes as usize,
+                preview: truncate_unicode_scalars(&m.preview, opts.max_preview_chars),
+                synthetic: m.synthetic,
+                call_ref: if is_tool { m.call_ref.clone() } else { None },
+                name: if is_tool { m.name.clone() } else { None },
+                is_error: if is_tool { m.is_error } else { None },
+            }
+        })
+        .collect();
+
+    Ok(MessageSummaryPage {
+        conversation_id: cid,
+        branch_id: resolved.branch_id,
+        commit_seq,
+        total_messages,
+        total_matching,
+        items,
+        next_cursor,
+    })
+}
+
+// ==================== Last Response & Inspector Views ====================
+
+/// O(1) last completed turn response lookup (at most 1 `pread` for the latest completed turn).
+pub(crate) fn project_last_response_from_journal(
+    journal: &mut Journal,
+    conversation_id: &str,
+) -> Result<Option<Value>> {
+    let Some((key, seq)) = journal
+        .find_last_turn_meta(conversation_id, |m| m.status == "completed")
+        .map(|(k, s, _)| (k, s))
+    else {
+        return Ok(None);
+    };
+    let Some(t) = journal.read_record_at_seq(&key, seq)? else {
+        return Ok(None);
+    };
+    if !t.is_object() {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "turnId": t["turnId"],
+        "requestId": t["requestId"],
+        "output": t["output"],
+        "responseRef": t["responseRef"],
+        "finishedAt": t["finishedAt"],
+    })))
+}
+
+/// Active-branch conversation summaries sorted by `(createdAt, conversationId)` (0 `pread`s).
+pub(crate) fn project_conversations_summary(journal: &Journal) -> Vec<Value> {
+    let mut convs: Vec<(&str, &str, Value)> = Vec::new();
+    for (k, val) in journal.working_set() {
+        if !k.starts_with(CONVERSATION_PREFIX) || !val.is_object() {
+            continue;
+        }
+        let mut item = json!({
+            "conversationId": val["conversationId"],
+            "parentId": val["parentId"],
+            "depth": val["depth"],
+            "remainingDepth": val["remainingDepth"],
+            "profileKey": val["profileKey"],
+            "retention": val["retention"],
+            "lifecycle": val["lifecycle"],
+            "messageCount": val["messageCount"],
+        });
+        if let Some(pr) = val.get("pauseReason").filter(|v| !v.is_null()) {
+            item["pauseReason"] = pr.clone();
+        }
+        if let Some(pn) = val.get("pauseNote").filter(|v| !v.is_null()) {
+            item["pauseNote"] = pn.clone();
+        }
+        if let Some(meta) = val.get("metadata").filter(|v| v.is_object()) {
+            item["metadata"] = meta.clone();
+        }
+        convs.push((
+            val["createdAt"].as_str().unwrap_or_default(),
+            val["conversationId"].as_str().unwrap_or_default(),
+            item,
+        ));
+    }
+    convs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    convs.into_iter().map(|(_, _, v)| v).collect()
+}
+
+/// Dedicated 11-field read-only `InspectorSessionView` (0 `pread`s).
+pub(crate) fn project_inspector_session_view(
+    journal: &Journal,
+    session_id: &str,
+) -> Result<InspectorSessionView> {
+    let ws = journal.working_set();
+    let meta = ws.get(SESSION_META_KEY).unwrap_or(&Value::Null);
+    let summary = journal.compute_summary();
+    let tl = checked_timeline(ws)?;
+    let branch = tl
+        .current
+        .as_ref()
+        .map(|c| json!({"branchId": c.branch_id, "head": c.head}))
+        .unwrap_or(Value::Null);
+    let conversations = project_conversations_summary(journal);
+    let pending_interaction_count = load_interactions(ws, None, Some("pending")).len();
+    let schema_version = meta["schemaVersion"]
+        .as_u64()
+        .unwrap_or(SESSION_SCHEMA_VERSION);
+
+    Ok(InspectorSessionView {
+        session_id: session_id.to_owned(),
+        schema_version,
+        root_profile_id: Some(summary.root_profile_id).filter(|v| !v.is_empty()),
+        foreground_conversation_id: if summary.foreground_conversation_id.is_empty() {
+            "main".to_owned()
+        } else {
+            summary.foreground_conversation_id
+        },
+        created_at: Some(summary.created_at).filter(|v| !v.is_empty()),
+        updated_at: Some(summary.updated_at).filter(|v| !v.is_empty()),
+        commit_seq: journal.seq(),
+        branch,
+        metadata: summary.metadata,
+        conversations,
+        pending_interaction_count,
+    })
+}

@@ -14,104 +14,18 @@ use crate::runtime::context::selection::{lookup_catalog_model, resolve_context_b
 use crate::surface::skills::{
     LoadedSkillSnapshot, evaluate_skill_disclosure, load_active_skills,
 };
-use crate::runtime::tools::evidence::load_evidence_value;
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, load_compaction_view, load_conversation_messages,
-    load_conversation_turns,
+    CONVERSATION_PREFIX, SESSION_META_KEY, load_compaction_view, load_conversation_turns,
 };
 use crate::records::interaction::load_interactions;
 use crate::records::task_board::load_task_board;
 use crate::records::timeline::checked_timeline;
 use crate::surface::{EffectiveSurface, OverridesLayer};
 use crate::storage::Journal;
-
-pub(crate) fn project_tool_facts(
-    records: &BTreeMap<String, Value>,
-    order: &[String],
-    conversation_id: Option<&str>,
-    turn_id: Option<&str>,
-    limit: Option<usize>,
-    cursor: usize,
-) -> Vec<Value> {
-    let mut items = Vec::new();
-    for key in order {
-        if !key.starts_with("call:") {
-            continue;
-        }
-        let Some(val) = records.get(key).filter(|v| v.is_object()) else {
-            continue;
-        };
-        if let Some(cid) = conversation_id
-            && val["conversationId"].as_str() != Some(cid)
-        {
-            continue;
-        }
-        if let Some(tid) = turn_id
-            && val["turnId"].as_str() != Some(tid)
-        {
-            continue;
-        }
-        let mut fact = json!({
-            "callRef": val["callRef"],
-            "conversationId": val["conversationId"],
-            "name": val["name"],
-            "status": val["status"],
-            "turnId": val["turnId"],
-            "requestId": val["requestId"],
-            "dispatchStarted": val["dispatchStarted"].as_bool().unwrap_or(false),
-        });
-        if let Some(iid) = val.get("interactionId") {
-            fact["interactionId"] = iid.clone();
-        }
-        if let Some(err) = val.get("error") {
-            fact["error"] = err.clone();
-        }
-        if let Some(eu) = val.get("effectUncertain") {
-            fact["effectUncertain"] = eu.clone();
-        }
-        if let Some(ev) = val.get("evidence").and_then(Value::as_object) {
-            if let Some(bytes) = ev.get("bytes") {
-                fact["evidenceBytes"] = bytes.clone();
-            }
-            if let Some(aref) = ev.get("artifactRef") {
-                fact["artifactRef"] = aref.clone();
-            }
-        }
-        if let Some(cont) = val.get("continuation").filter(|v| v.is_object()) {
-            fact["continuation"] = cont.clone();
-            if fact.get("artifactRef").is_none()
-                && let Some(p1) = cont.get("p1")
-            {
-                fact["artifactRef"] = p1.clone();
-            }
-        }
-        items.push(fact);
-    }
-    let sliced = if cursor < items.len() {
-        &items[cursor..]
-    } else {
-        &[]
-    };
-    match limit {
-        Some(lim) => sliced.iter().take(lim).cloned().collect(),
-        None => sliced.to_vec(),
-    }
-}
-
-pub(crate) fn project_tool_value(
-    records: &BTreeMap<String, Value>,
-    artifacts_dir: &Path,
-    call_ref: &str,
-) -> Result<Option<Value>> {
-    let Some(raw) = records.get(&format!("call:{call_ref}")).filter(|v| v.is_object()) else {
-        return Ok(None);
-    };
-    load_evidence_value(&raw["evidence"], artifacts_dir)
-}
 
 pub(crate) fn project_session_view(
     records: &BTreeMap<String, Value>,
@@ -269,7 +183,7 @@ pub(crate) fn project_watch_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_context_budget(
-    journal: &Journal,
+    journal: &mut Journal,
     conversation_id: &str,
     surface: &EffectiveSurface,
     session_overrides: &OverridesLayer,
@@ -279,14 +193,19 @@ pub(crate) fn project_context_budget(
     data_dir: &Path,
     artifacts_dir: &Path,
 ) -> Result<Value> {
-    let records = journal.records();
-    let conv = records
-        .get(&format!("{CONVERSATION_PREFIX}{conversation_id}"))
-        .filter(|v| v.is_object())
-        .ok_or_else(|| {
-            Error::new("conversation-not-found", 404)
-                .with_details(json!({"conversationId": conversation_id}))
-        })?;
+    let (conv, comp) = {
+        let ws = journal.working_set();
+        let conv = ws
+            .get(&format!("{CONVERSATION_PREFIX}{conversation_id}"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| {
+                Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": conversation_id}))
+            })?;
+        let comp = load_compaction_view(ws, conversation_id);
+        (conv, comp)
+    };
     let profile_key = conv["profileKey"].as_str().unwrap_or_default();
     let profile = surface.profiles().get(profile_key).ok_or_else(|| {
         Error::new("profile-not-found", 404).with_details(json!({"profileId": profile_key}))
@@ -311,7 +230,6 @@ pub(crate) fn project_context_budget(
     };
 
     let budget = resolve_context_budget(profile, model_entry, resolved_max_out);
-    let comp = load_compaction_view(records, conversation_id);
     let has_compact = comp
         .as_ref()
         .and_then(|v| v["entries"].as_array())
@@ -319,7 +237,7 @@ pub(crate) fn project_context_budget(
     let assembled = evaluate_conversation_tools(
         surface,
         profile,
-        conv,
+        &conv,
         session_overrides,
         memory_overrides,
         journal,
@@ -327,7 +245,7 @@ pub(crate) fn project_context_budget(
         has_compact,
         has_active_bg_task,
     );
-    let raw_msgs = load_conversation_messages(records, conversation_id);
+    let raw_msgs = journal.load_conversation_active_window_messages(conversation_id, comp.as_ref())?;
     let loaded_ids: Vec<String> = active_binding["loadedSkills"]
         .as_array()
         .into_iter()
@@ -366,14 +284,13 @@ pub(crate) fn project_context_budget(
     )?;
     // Single shared Layer 7 notice projection (`[task_board_notice, tool_changes_notice]`).
     let layer7_notices = build_layer7_notices(
-        records,
+        journal,
         conversation_id,
         profile,
-        &raw_msgs,
         comp.as_ref(),
         &assembled.announced_tool_pool,
         assembled.has_search_tools,
-    );
+    )?;
     append_layer7_notices(&mut wire_msgs, &layer7_notices);
     let payload = build_wire_payload(
         model_entry,
@@ -410,7 +327,7 @@ pub(crate) fn project_context_budget(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_conversation_context_full(
-    journal: &Journal,
+    journal: &mut Journal,
     conversation_id: &str,
     surface: &EffectiveSurface,
     session_overrides: &OverridesLayer,
@@ -431,10 +348,10 @@ pub(crate) fn project_conversation_context_full(
         data_dir,
         artifacts_dir,
     )?;
-    let records = journal.records();
     let commit_seq = journal.seq();
-    let msgs = load_conversation_messages(records, conversation_id);
-    let comp = load_compaction_view(records, conversation_id);
+    let comp = load_compaction_view(journal.working_set(), conversation_id);
+    let msgs = journal.load_conversation_active_window_messages(conversation_id, comp.as_ref())?;
+    let total_msg_count = journal.active_conversation_message_count(conversation_id);
     let (units, _, _) = build_logical_units(&msgs, comp.as_ref());
     let closed_units: Vec<Value> = units
         .into_iter()
@@ -464,29 +381,10 @@ pub(crate) fn project_conversation_context_full(
     Ok(json!({
         "conversationId": conversation_id,
         "commitSeq": commit_seq,
-        "messageCount": msgs.len(),
+        "messageCount": total_msg_count,
         "budget": budget,
         "compaction": comp,
         "activeCompactionView": comp,
         "closedUnits": closed_units,
     }))
-}
-
-pub(crate) fn project_last_response(
-    records: &BTreeMap<String, Value>,
-    conversation_id: &str,
-) -> Option<Value> {
-    let turns = load_conversation_turns(records, conversation_id);
-    for t in turns.into_iter().rev() {
-        if t["status"].as_str() == Some("completed") {
-            return Some(json!({
-                "turnId": t["turnId"],
-                "requestId": t["requestId"],
-                "output": t["output"],
-                "responseRef": t["responseRef"],
-                "finishedAt": t["finishedAt"],
-            }));
-        }
-    }
-    None
 }

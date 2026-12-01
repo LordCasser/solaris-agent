@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 from .definitions import (
     DEFAULT_MAX_SETTLE_BOUNCES,
@@ -41,7 +41,7 @@ from .observation import WatchStream
 from .records.conversation import SESSION_SCHEMA_VERSION
 from .runtime.interaction import InteractionChannel
 from .server import AgentServer, create_agent_server
-from .session import ConversationHandle, ConversationRegistry, Session
+from .session import ConversationHandle, ConversationRegistry, Session, SessionInspector
 from .storage.layout import StorageOptions
 from .surface import (
     HostSurfaceSnapshot,
@@ -80,6 +80,7 @@ __all__ = [
     "SKILL_INLINE_RECEIPT_BYTES",
     "ServiceError",
     "Session",
+    "SessionInspector",
     "SkillDefinition",
     "SkillDirParseResult",
     "SkillDiscoveryDiagnostic",

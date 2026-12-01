@@ -5,9 +5,12 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::runtime::collaboration::inbox::build_inbox_record;
-use crate::runtime::tools::evidence::{find_accessible_artifact_producer, is_valid_artifact_ref};
+use crate::runtime::tools::evidence::{
+    find_accessible_artifact_producer_in_journal, is_valid_artifact_ref,
+};
 use crate::errors::{Error, Result};
 use crate::records::conversation::inbox_change;
+use crate::storage::Journal;
 
 pub(crate) fn parse_send_arguments(raw: &Value) -> Result<Value> {
     let obj = raw
@@ -73,7 +76,7 @@ pub(crate) fn prepare_conversation_send_locked(
     args: &Value,
     caller_id: &str,
     call_ref: &str,
-    records: &BTreeMap<String, Value>,
+    journal: &Journal,
 ) -> Result<(Value, String, String, Option<String>)> {
     let target_id = args["targetId"].as_str().unwrap_or_default();
     if target_id == caller_id {
@@ -81,7 +84,8 @@ pub(crate) fn prepare_conversation_send_locked(
             Error::new("self-target-forbidden", 400).with_details(json!({"conversationId": caller_id}))
         );
     }
-    let target = records
+    let target = journal
+        .working_set()
         .get(&crate::records::conversation::conversation_key(target_id))
         .filter(|v| v.is_object())
         .ok_or_else(|| {
@@ -104,16 +108,14 @@ pub(crate) fn prepare_conversation_send_locked(
     let mut artifact_origins: BTreeMap<String, String> = BTreeMap::new();
     if let Some(ref refs) = artifact_refs {
         for r in refs {
-            let Some((producer_call, _)) =
-                find_accessible_artifact_producer(records, caller_id, r)
+            let Some((orig_call_ref, _)) =
+                find_accessible_artifact_producer_in_journal(journal, caller_id, r)
             else {
                 return Err(
                     Error::new("artifact-not-found", 404).with_details(json!({"artifactRef": r}))
                 );
             };
-            if let Some(orig_call_ref) = producer_call["callRef"].as_str() {
-                artifact_origins.insert(r.clone(), orig_call_ref.to_owned());
-            }
+            artifact_origins.insert(r.clone(), orig_call_ref);
         }
     }
 

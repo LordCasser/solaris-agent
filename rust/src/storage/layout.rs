@@ -1,7 +1,6 @@
 //! Declarative storage layout, neutral lock naming, configuration validation, and explicit per-session paths.
 
 use std::fs::{self, File};
-use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -10,7 +9,9 @@ use crate::errors::{Error, Result};
 use crate::records::conversation::{SESSION_META_KEY, SESSION_SCHEMA_VERSION};
 use crate::util::ids::new_ref;
 
-use super::journal_index::remove_index_directory_at;
+use super::journal_index::{
+    MAX_LINE_WINDOW, open_readonly_shared, read_first_line_from_file, remove_index_directory_at,
+};
 pub use super::lock::DEFAULT_LOCK_FILE;
 use super::lock::{VolumeLock, cleanup_lock_file};
 
@@ -598,35 +599,82 @@ fn verify_readonly_first_line_meta(first_line: &str, expected_session_id: &str) 
     Ok(())
 }
 
+/// Outcome of bounded first-line inspection for fault-tolerant `list_session_summaries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FirstLineSummaryCheck {
+    Ok,
+    UnsupportedSchema(Option<u64>),
+    Corrupt,
+}
+
+/// Strictly inspect line 1 of an already-opened pinned journal `File` (bounded to `MAX_LINE_WINDOW`)
+/// for `list_session_summaries`.
+pub(crate) fn inspect_first_line_for_summary(
+    file: &File,
+    limit: u64,
+    expected_session_id: &str,
+) -> FirstLineSummaryCheck {
+    let Ok(Some(line_bytes)) = read_first_line_from_file(file, limit) else {
+        return FirstLineSummaryCheck::Corrupt;
+    };
+    let Ok(first_line) = std::str::from_utf8(&line_bytes) else {
+        return FirstLineSummaryCheck::Corrupt;
+    };
+    let trimmed = first_line.strip_suffix('\n').unwrap_or(first_line);
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return FirstLineSummaryCheck::Corrupt;
+    };
+    if parsed["version"].as_u64() != Some(1) || parsed["seq"].as_u64() != Some(1) {
+        return FirstLineSummaryCheck::Corrupt;
+    }
+    let Some(changes) = parsed.get("changes").and_then(Value::as_array) else {
+        return FirstLineSummaryCheck::Corrupt;
+    };
+    for ch in changes {
+        if !ch.is_object() || !ch["id"].is_string() || ch.get("value").is_none() {
+            return FirstLineSummaryCheck::Corrupt;
+        }
+    }
+    let Some(meta) = changes
+        .iter()
+        .find(|ch| ch.get("id").and_then(Value::as_str) == Some(SESSION_META_KEY))
+        .and_then(|ch| ch.get("value"))
+        .filter(|v| v.is_object())
+    else {
+        return FirstLineSummaryCheck::Corrupt;
+    };
+    if meta.get("sessionId").and_then(Value::as_str) != Some(expected_session_id) {
+        return FirstLineSummaryCheck::Corrupt;
+    }
+    let found = meta.get("schemaVersion").and_then(Value::as_u64);
+    if found != Some(SESSION_SCHEMA_VERSION) {
+        return FirstLineSummaryCheck::UnsupportedSchema(found);
+    }
+    FirstLineSummaryCheck::Ok
+}
+
+pub(crate) fn verify_readonly_meta_from_file(
+    file: &File,
+    limit: u64,
+    expected_session_id: &str,
+) -> Result<()> {
+    let Ok(Some(line_bytes)) = read_first_line_from_file(file, limit) else {
+        return Ok(());
+    };
+    let Ok(first_line) = std::str::from_utf8(&line_bytes) else {
+        return Ok(());
+    };
+    verify_readonly_first_line_meta(first_line, expected_session_id)
+}
+
 pub(crate) fn verify_readonly_meta_from_path(
     journal_path: &Path,
     expected_session_id: &str,
 ) -> Result<()> {
-    let Ok(file) = File::open(journal_path) else {
+    let Ok(file) = open_readonly_shared(journal_path) else {
         return Ok(());
     };
-    let mut reader = io::BufReader::new(file);
-    let mut first_line = String::new();
-    let Ok(n) = io::BufRead::read_line(&mut reader, &mut first_line) else {
-        return Ok(());
-    };
-    if n == 0 {
-        return Ok(());
-    }
-    verify_readonly_first_line_meta(&first_line, expected_session_id)
-}
-
-pub(crate) fn verify_readonly_meta_from_bytes(
-    bytes: &[u8],
-    expected_session_id: &str,
-) -> Result<()> {
-    let Some(nl_pos) = bytes.iter().position(|&b| b == b'\n') else {
-        return Ok(());
-    };
-    let Ok(first_line) = std::str::from_utf8(&bytes[..=nl_pos]) else {
-        return Ok(());
-    };
-    verify_readonly_first_line_meta(first_line, expected_session_id)
+    verify_readonly_meta_from_file(&file, MAX_LINE_WINDOW, expected_session_id)
 }
 
 /// Atomically remove session artifacts and release `held_lock` without ANY post-unlock recursive

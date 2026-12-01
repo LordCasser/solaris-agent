@@ -360,12 +360,16 @@ impl ConversationCompactor {
                 if conv["lifecycle"].as_str() == Some("closed") {
                     return Ok(false);
                 }
-                let msgs = crate::records::conversation::load_conversation_messages(
-                    st.journal.records(),
+                let comp_view = crate::records::conversation::load_compaction_view(
+                    st.journal.working_set(),
                     conversation_id,
-                );
-                let comp_view = conv.get("compactionView").filter(|v| v.is_object());
-                let (units, _, _) = build_logical_units(&msgs, comp_view);
+                )
+                .or_else(|| conv.get("compactionView").filter(|v| v.is_object()).cloned());
+                let msgs = st.journal.load_conversation_active_window_messages(
+                    conversation_id,
+                    comp_view.as_ref(),
+                )?;
+                let (units, _, _) = build_logical_units(&msgs, comp_view.as_ref());
                 Ok(units.len() >= 2)
             })
             .unwrap_or(false);

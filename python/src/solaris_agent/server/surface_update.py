@@ -124,6 +124,34 @@ def validate_open_sessions_referential_integrity(
             return mkey in allowed
         return mkey == prof.models["default"]
 
+    def _allowed_models_of(prof: ProfileDefinition) -> set[str]:
+        allowed = prof.models.get("allowed")
+        if allowed is not None:
+            return set(allowed)
+        return {prof.models["default"]}
+
+    # Fast O(1) check: if no profile, provider model, allowed-model set, instruction preset,
+    # or settle preset was removed/narrowed, no open session can fail referential integrity.
+    surface_shrunk = bool(set(old.profiles) - set(candidate.profiles)) or bool(old_models - candidate_models)
+    if not surface_shrunk:
+        for pid, old_prof in old.profiles.items():
+            new_prof = candidate.profiles[pid]
+            if not _allowed_models_of(old_prof).issubset(_allowed_models_of(new_prof)):
+                surface_shrunk = True
+                break
+            old_ip = set((old_prof.instruction_presets or {}).keys())
+            new_ip = set((new_prof.instruction_presets or {}).keys())
+            if not old_ip.issubset(new_ip):
+                surface_shrunk = True
+                break
+            old_sp = set(((old_prof.completion or {}).get("settlePresets") or {}).keys())
+            new_sp = set(((new_prof.completion or {}).get("settlePresets") or {}).keys())
+            if not old_sp.issubset(new_sp):
+                surface_shrunk = True
+                break
+    if not surface_shrunk:
+        return
+
     for sid, sess in open_sessions:
         used_profiles: set[str] = set()
         used_profile_models: set[tuple[str, str]] = set()
@@ -132,7 +160,11 @@ def validate_open_sessions_referential_integrity(
         conv_profiles: dict[str, set[str]] = {}
 
         journal = sess.journal
-        all_keys = set(journal.records.keys())
+        all_keys = (
+            journal.all_known_keys()
+            if hasattr(journal, "all_known_keys")
+            else set(journal.records.keys())
+        )
         if hasattr(journal, "_versions") and isinstance(journal._versions, dict):
             all_keys.update(journal._versions.keys())
 
@@ -170,7 +202,12 @@ def validate_open_sessions_referential_integrity(
             if isinstance(target_pid, str) and target_pid and isinstance(target_model, str) and target_model:
                 used_profile_models.add((target_pid, target_model))
 
-        for key in all_keys:
+        queued_pd_keys = (
+            journal.iter_queued_pending_directive_keys()
+            if hasattr(journal, "iter_queued_pending_directive_keys")
+            else [k for k in all_keys if parse_pending_directive_key(k) is not None]
+        )
+        for key in queued_pd_keys:
             parsed_pd = parse_pending_directive_key(key)
             if parsed_pd is None:
                 continue
@@ -279,7 +316,11 @@ def _plan_open_session_skill_refreshes(
         used_profile_skills: set[tuple[str, str]] = set()
 
         journal = sess.journal
-        all_keys = set(journal.records.keys())
+        all_keys = (
+            journal.all_known_keys()
+            if hasattr(journal, "all_known_keys")
+            else set(journal.records.keys())
+        )
         if hasattr(journal, "_versions") and isinstance(journal._versions, dict):
             all_keys.update(journal._versions.keys())
 
@@ -308,7 +349,12 @@ def _plan_open_session_skill_refreshes(
             if isinstance(target_pid, str) and target_pid:
                 all_branch_profiles.add(target_pid)
 
-        for key in all_keys:
+        queued_pd_keys = (
+            journal.iter_queued_pending_directive_keys()
+            if hasattr(journal, "iter_queued_pending_directive_keys")
+            else [k for k in all_keys if parse_pending_directive_key(k) is not None]
+        )
+        for key in queued_pd_keys:
             parsed_pd = parse_pending_directive_key(key)
             if parsed_pd is None:
                 continue
@@ -449,7 +495,12 @@ async def execute_update_surface(
     if type(do_refresh_skills) is not bool:
         raise ServiceError("invalid-configuration", 400, {"field": "refreshOpenSessionSkills"})
 
-    async with server._update_lock:
+    async with server._state_cond:
+        while server._surface_updating or server._opening_sessions > 0:
+            await server._state_cond.wait()
+        server._ensure_open()
+        server._surface_updating = True
+    try:
         server._ensure_open()
         open_list = sorted(
             ((sid, sess) for sid, sess in server._open_sessions.items() if not sess._closed),
@@ -578,8 +629,9 @@ async def execute_update_surface(
                 pre_session_info[sid] = (bool(impl["compatible"]), str(impl["availableHash"]))
                 sess_ov = load_session_overrides(sess.journal.records)
                 mem_ov = sess._memory_overrides
-                for key, val in sess.journal.records.items():
-                    if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+                for key in sess.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                    val = sess.journal.records.get(key)
+                    if not isinstance(val, dict):
                         continue
                     if val.get("lifecycle") == "closed":
                         continue
@@ -620,8 +672,9 @@ async def execute_update_surface(
 
                 sess_ov = load_session_overrides(sess.journal.records)
                 mem_ov = sess._memory_overrides
-                for key, val in sess.journal.records.items():
-                    if not key.startswith(CONVERSATION_PREFIX) or not isinstance(val, dict):
+                for key in sess.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                    val = sess.journal.records.get(key)
+                    if not isinstance(val, dict):
                         continue
                     if val.get("lifecycle") == "closed":
                         continue
@@ -660,3 +713,5 @@ async def execute_update_surface(
             if binding_failures:
                 result["bindingFailures"] = binding_failures
             return result
+    finally:
+        await server._finish_gate_release(clear_surface_updating=True)

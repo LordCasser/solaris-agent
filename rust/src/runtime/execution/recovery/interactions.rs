@@ -568,10 +568,8 @@ impl ConversationTurnDriver {
         let _ = self.core.with_state(|st| -> Result<()> {
             let mut upd = st
                 .journal
-                .records()
-                .get(&format!("call:{cref}"))
+                .get_record(&format!("call:{cref}"))?
                 .filter(|v| v.is_object())
-                .cloned()
                 .unwrap_or_else(|| call_rec.clone());
             upd["status"] = json!(status);
             upd["receiptContent"] = json!(content);

@@ -26,7 +26,7 @@ use crate::runtime::interaction::ASK_USER_TOOL_NAME;
 use crate::runtime::scheduler::scheduling_turn::SchedulingTurn;
 use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
 use crate::runtime::tools::arguments::reference_prepared;
-use crate::runtime::tools::records::{call_change, error_content, next_schedule_terminal_order};
+use crate::runtime::tools::records::{call_change, error_content};
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::runtime::tools::submit_turn_output::{SUBMIT_TURN_OUTPUT_NAME, evaluate_turn_output};
 use crate::surface::skills::LoadedSkillSnapshot;
@@ -126,7 +126,7 @@ impl ConversationTurnDriver {
             return DispatchCheckResult::Disabled;
         };
         let sess_ov = st.session_overrides();
-        let has_comp = load_compaction_view(st.journal.records(), &self.cid).is_some();
+        let has_comp = load_compaction_view(st.journal.working_set(), &self.cid).is_some();
         let has_bg = self
             .core
             .background_tasks()
@@ -219,12 +219,10 @@ impl ConversationTurnDriver {
                     let _ = sess.with_state(|st| -> Result<()> {
                         let existing = st
                             .journal
-                            .records()
-                            .get(&format!("call:{}", entry.call_ref))
-                            .filter(|v| v.is_object())
-                            .cloned();
+                            .get_record(&format!("call:{}", entry.call_ref))?
+                            .filter(|v| v.is_object());
                         let order = if scheduling_enabled {
-                            Some(next_schedule_terminal_order(st.journal.records(), &tid))
+                            Some(st.journal.next_schedule_terminal_order(&tid))
                         } else {
                             None
                         };
@@ -462,7 +460,7 @@ impl ConversationTurnDriver {
                                 .core
                                 .with_state(|st| {
                                     Ok(!collect_undelivered_late_settled(
-                                        st.journal.records(),
+                                        st.journal.working_set(),
                                         &drv_start.cid,
                                         &tid_s,
                                     )
@@ -758,10 +756,8 @@ impl ConversationTurnDriver {
                 // Still running under async scheduling: emit compact ACK!
                 let raw_call = st
                     .journal
-                    .records()
-                    .get(&format!("call:{}", entry.call_ref))
-                    .filter(|v| v.is_object())
-                    .cloned();
+                    .get_record(&format!("call:{}", entry.call_ref))?
+                    .filter(|v| v.is_object());
                 let ack = if raw_call
                     .as_ref()
                     .and_then(|c| c["dispatchStarted"].as_bool())

@@ -475,7 +475,7 @@ impl ConversationTurnDriver {
                 };
                 let res = self.core.with_state(|st| {
                     read_artifact_slice(
-                        st.journal.records(),
+                        &st.journal,
                         self.core.artifacts_dir(),
                         &self.cid,
                         aref,
@@ -508,7 +508,7 @@ impl ConversationTurnDriver {
                         self.core.surface_snapshot(),
                     );
                     let sess_ov = st.session_overrides();
-                    let has_comp = load_compaction_view(st.journal.records(), &self.cid).is_some();
+                    let has_comp = load_compaction_view(st.journal.working_set(), &self.cid).is_some();
                     let has_bg = self
                         .core
                         .background_tasks()
@@ -685,7 +685,7 @@ impl ConversationTurnDriver {
                             Error::new("conversation-not-found", 404)
                                 .with_details(json!({"conversationId": self.cid}))
                         })?;
-                        let existing = load_task_board(st.journal.records(), &self.cid);
+                        let existing = load_task_board(st.journal.working_set(), &self.cid);
                         let stamp = now();
                         let msg_count = conv["messageCount"].as_i64().unwrap_or(0);
                         let msg_index = (msg_count - 1).max(0);
@@ -715,7 +715,7 @@ impl ConversationTurnDriver {
                 TaskBoardToolArgs::Read { conversation_id } => {
                     let target_id = conversation_id.unwrap_or_else(|| self.cid.clone());
                     let val = self.core.with_state(|st| -> Result<Value> {
-                        let records = st.journal.records();
+                        let records = st.journal.working_set();
                         let target_conv = st.get_conversation(&target_id).ok_or_else(|| {
                             Error::new("conversation-not-found", 404)
                                 .with_details(json!({"conversationId": target_id}))

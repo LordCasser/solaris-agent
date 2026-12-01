@@ -97,11 +97,11 @@ fn assert_cold_unchanged(path: &Path) {
 
 fn assert_rejected(journal: &mut Journal, path: &Path, changes: &[Value], label: &str) {
     let seq = journal.seq();
-    let snapshot = journal.snapshot(None, None);
+    let snapshot = journal.snapshot_checked(None, None).unwrap();
     let order = journal.order().to_vec();
     let versions: Vec<_> = order
         .iter()
-        .map(|id| (id.clone(), journal.versions(id, None)))
+        .map(|id| (id.clone(), journal.versions(id, None).unwrap()))
         .collect();
     let bytes = fs::read(path).unwrap();
     let error = journal.append(changes).err().expect(label);
@@ -111,11 +111,19 @@ fn assert_rejected(journal: &mut Journal, path: &Path, changes: &[Value], label:
         "{label}"
     );
     assert_eq!(journal.seq(), seq, "{label}");
-    assert_eq!(journal.records(), &snapshot, "{label}");
-    assert_eq!(journal.snapshot(None, None), snapshot, "{label}");
+    assert_eq!(journal.all_records().unwrap(), snapshot, "{label}");
+    assert_eq!(
+        journal.snapshot_checked(None, None).unwrap(),
+        snapshot,
+        "{label}"
+    );
     assert_eq!(journal.order(), order, "{label}");
     for (id, expected) in versions {
-        assert_eq!(journal.versions(&id, None), expected, "{label}: {id}");
+        assert_eq!(
+            journal.versions(&id, None).unwrap(),
+            expected,
+            "{label}: {id}"
+        );
     }
     assert_eq!(fs::read(path).unwrap(), bytes, "{label}");
 }
@@ -150,7 +158,7 @@ fn payload_same_batch_both_orders_and_own_result_restore_exact_logical_values() 
             .iter()
             .map(|change| change["id"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(journal.records(), &expected);
+        assert_eq!(journal.all_records().unwrap(), expected);
         assert_eq!(journal.order(), order);
         let physical = rows(&path);
         let encoded = physical[0]["changes"]
@@ -169,18 +177,20 @@ fn payload_same_batch_both_orders_and_own_result_restore_exact_logical_values() 
             next["value"]["result"]["blocks"]
         );
         assert_eq!(
-            journal.snapshot(Some(&BTreeSet::from([1])), Some(1)),
+            journal
+                .snapshot_checked(Some(&BTreeSet::from([1])), Some(1))
+                .unwrap(),
             expected
         );
         journal.close();
-        let cold = Journal::open(&path).unwrap();
-        assert_eq!(cold.records(), &expected);
+        let mut cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.all_records().unwrap(), expected);
         assert_eq!(cold.order(), order);
         assert_eq!(
-            cold.versions("request:next", None),
+            cold.versions("request:next", None).unwrap(),
             vec![(1, next["value"].clone())]
         );
-        assert_eq!(cold.snapshot(None, None), expected);
+        assert_eq!(cold.snapshot_checked(None, None).unwrap(), expected);
     }
 }
 
@@ -201,12 +211,15 @@ fn payload_cross_batch_revisions_and_large_body_deduplicate_without_extra_artifa
     }
     let artifact_dir = directory.path().join("session.artifacts");
     assert_eq!(fs::read_dir(&artifact_dir).unwrap().count(), 1);
-    let expected = journal.records().clone();
+    let expected = journal.all_records().unwrap();
     journal.close();
 
-    let cold = Journal::open(&path).unwrap();
-    assert_eq!(cold.records(), &expected);
-    assert_eq!(cold.versions("request:next", None), vec![(2, next["value"].clone())]);
+    let mut cold = Journal::open(&path).unwrap();
+    assert_eq!(cold.all_records().unwrap(), expected);
+    assert_eq!(
+        cold.versions("request:next", None).unwrap(),
+        vec![(2, next["value"].clone())]
+    );
 }
 
 #[test]

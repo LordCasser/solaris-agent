@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { ProfileDefinition } from '../definitions/profile.js';
 import { modelBindingHash } from '../definitions/provider.js';
 import { DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND, type ToolDefinition } from '../definitions/tool.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   CONVERSATION_PREFIX,
   parseConversationRecord,
@@ -40,8 +41,10 @@ export function extractActiveBranchImplementationSeeds(
   const profileIds = new Set<string>();
   const boundModels = new Set<string>();
 
-  for (const [key, val] of branchRecords) {
-    if (!key.startsWith(CONVERSATION_PREFIX) || !isJsonObject(val)) continue;
+  for (const key of branchRecords.keys()) {
+    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+    const val = branchRecords.get(key);
+    if (!isJsonObject(val)) continue;
     const cid = key.slice(CONVERSATION_PREFIX.length);
     const rec = parseConversationRecord(cid, val);
     profileIds.add(rec.profileKey);
@@ -305,20 +308,37 @@ export function checkSessionReferentialIntegrity(
     }
   };
 
-  for (const [key, val] of branchRecords) {
-    if (!key.startsWith(CONVERSATION_PREFIX) || !isJsonObject(val)) continue;
+  for (const key of branchRecords.keys()) {
+    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+    const val = branchRecords.get(key);
+    if (!isJsonObject(val)) continue;
     const cid = key.slice(CONVERSATION_PREFIX.length);
     const rec = parseConversationRecord(cid, val);
     convProfileById.set(cid, rec.profileKey);
     checkBinding(cid, rec.profileKey, rec.activeBinding);
   }
 
-  for (const [key, raw] of branchRecords) {
-    if (!key.includes(':pending-directive:') || !isJsonObject(raw) || raw.status !== 'queued') continue;
-    const rec = raw as unknown as PendingDirectiveRecord;
-    const profileId = convProfileById.get(rec.conversationId);
-    if (profileId === undefined || rec.nextBinding === undefined) continue;
-    checkBinding(rec.conversationId, profileId, rec.nextBinding);
+  const metaView = getBranchMetaView(branchRecords);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('pending-directive')) {
+      if (slot.meta.status !== 'queued') continue;
+      const raw = branchRecords.get(slot.meta.id);
+      if (!isJsonObject(raw) || raw.status !== 'queued') continue;
+      const rec = raw as unknown as PendingDirectiveRecord;
+      const profileId = convProfileById.get(rec.conversationId);
+      if (profileId === undefined || rec.nextBinding === undefined) continue;
+      checkBinding(rec.conversationId, profileId, rec.nextBinding);
+    }
+  } else {
+    for (const key of branchRecords.keys()) {
+      if (!key.includes(':pending-directive:')) continue;
+      const raw = branchRecords.get(key);
+      if (!isJsonObject(raw) || raw.status !== 'queued') continue;
+      const rec = raw as unknown as PendingDirectiveRecord;
+      const profileId = convProfileById.get(rec.conversationId);
+      if (profileId === undefined || rec.nextBinding === undefined) continue;
+      checkBinding(rec.conversationId, profileId, rec.nextBinding);
+    }
   }
 
   const missingProfiles = [...missingProfilesSet].sort(asciiCompare);

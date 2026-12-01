@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use super::summary::{AttemptMeta, AttemptUsageMeta};
+
 pub(crate) fn request_key(request_ref: &str) -> String {
     format!("request:{request_ref}")
 }
@@ -35,19 +37,14 @@ struct UsageBucket {
 }
 
 impl UsageBucket {
-    fn add(&mut self, usage: &Value) {
+    fn add_meta(&mut self, u: &AttemptUsageMeta) {
         self.attempts += 1;
-        let inp = usage["input"].as_u64().unwrap_or(0);
-        let out = usage["output"].as_u64().unwrap_or(0);
-        let cr = usage["cacheRead"].as_u64().unwrap_or(0);
-        let cw = usage["cacheWrite"].as_u64().unwrap_or(0);
-        let rs = usage["reasoning"].as_u64().unwrap_or(0);
-        self.input += inp;
-        self.output += out;
-        self.cache_read += cr;
-        self.cache_write += cw;
-        self.reasoning += rs;
-        self.total += inp + out;
+        self.input += u.input;
+        self.output += u.output;
+        self.cache_read += u.cache_read;
+        self.cache_write += u.cache_write;
+        self.reasoning += u.reasoning;
+        self.total += u.input + u.output;
     }
 
     fn to_json(&self) -> Value {
@@ -65,9 +62,10 @@ impl UsageBucket {
     }
 }
 
-/// Pure aggregation over persisted `attempt:*` records (`totals`, `byConversation`, `byModel`, `byPurpose`, `snapshot`).
-pub(crate) fn project_usage(
-    records: &BTreeMap<String, Value>,
+/// Zero-pread 5-dimensional usage aggregation over `SecondaryMetaIndex` `AttemptMeta` entries
+/// across all physical branches.
+pub(crate) fn project_usage_from_attempts<'a>(
+    attempts: impl IntoIterator<Item = &'a AttemptMeta>,
     conversation_id: Option<&str>,
     turn_id: Option<&str>,
     commit_seq: u64,
@@ -77,18 +75,12 @@ pub(crate) fn project_usage(
     let mut by_model: BTreeMap<String, UsageBucket> = BTreeMap::new();
     let mut by_purpose: BTreeMap<String, UsageBucket> = BTreeMap::new();
 
-    for (key, val) in records {
-        if !key.starts_with("attempt:") || !val.is_object() {
+    for att in attempts {
+        if att.status != "succeeded" && !att.has_usage {
             continue;
         }
-        let status = val["status"].as_str().unwrap_or_default();
-        let usage = val.get("usage").unwrap_or(&Value::Null);
-        let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
-        if status != "succeeded" && !has_usage {
-            continue;
-        }
-        let cid = val["conversationId"].as_str();
-        let tid = val["turnId"].as_str();
+        let cid = att.conversation_id.as_deref();
+        let tid = att.turn_id.as_deref();
         if let Some(target_cid) = conversation_id
             && cid != Some(target_cid)
         {
@@ -99,18 +91,28 @@ pub(crate) fn project_usage(
         {
             continue;
         }
-        totals.add(usage);
+        totals.add_meta(&att.usage);
         if let Some(cid_str) = cid.filter(|s| !s.is_empty()) {
-            by_conv.entry(cid_str.to_owned()).or_default().add(usage);
+            by_conv
+                .entry(cid_str.to_owned())
+                .or_default()
+                .add_meta(&att.usage);
         }
-        if let Some(model_key) = val["model"].as_str().filter(|s| !s.is_empty()) {
-            by_model.entry(model_key.to_owned()).or_default().add(usage);
+        if let Some(model_key) = att.model.as_deref().filter(|s| !s.is_empty()) {
+            by_model
+                .entry(model_key.to_owned())
+                .or_default()
+                .add_meta(&att.usage);
         }
-        let purpose = val["purpose"]
-            .as_str()
+        let purpose = att
+            .purpose
+            .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("turn");
-        by_purpose.entry(purpose.to_owned()).or_default().add(usage);
+        by_purpose
+            .entry(purpose.to_owned())
+            .or_default()
+            .add_meta(&att.usage);
     }
 
     let by_conversation: Vec<Value> = by_conv

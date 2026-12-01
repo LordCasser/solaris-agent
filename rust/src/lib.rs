@@ -48,7 +48,8 @@ pub use crate::runtime::tools::mcp::{McpConnection, connect_stdio_mcp};
 pub use crate::server::{
     AgentServer, AgentServerOptions, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
     DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, EffectiveOverrideScope, ForkSessionOptions,
-    OverrideScope, OverridesLayer, ServerToolEntry, SessionOverridesPatch, SessionOverridesView,
+    InspectorSessionView, OverrideScope, OverridesLayer, ServerToolEntry, SessionInspector,
+    SessionOverridesPatch, SessionOverridesView, SessionSummary, SessionSummaryStatus,
     SessionToolEntry, StorageLayout, StorageLockScope, StorageOptions, ToolGroupUpdate,
     ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
     create_agent_server,
@@ -56,8 +57,10 @@ pub use crate::server::{
 pub use crate::session::{
     ConversationHandle, ConversationRegistry, CreateConversationOptions, CredentialResolverFn,
     DirectiveBehavior, DirectiveOptions, InteractionCallbackFn, InteractionChannel,
-    InteractionSubscription, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS, PostEventOptions,
-    ProbeOptions, Session, WatchStream,
+    InteractionSubscription, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
+    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
+    MessagesPageOptions, MessagesPageQuery, PostEventOptions, ProbeOptions, Session,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult, WatchStream,
 };
 pub use crate::surface::{discover_skills, parse_skill_dir, parse_skill_markdown};
 pub use crate::util::time::{Clock, Timer, use_clock};

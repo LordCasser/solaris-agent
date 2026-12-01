@@ -5,11 +5,31 @@ import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, ProviderProtocol } from '../llm/types.js';
 import { projectActivityView, type ActivityView } from '../observation/activity.js';
 import { projectContextView, type ContextView } from '../observation/context.js';
-import { projectToolFact, projectToolFacts, type ToolFactView } from '../observation/facts.js';
+import {
+  projectToolFact,
+  projectToolFacts,
+  projectToolFactsByRefs,
+  type ToolFactsByRefsOptions,
+  type ToolFactsByRefsResult,
+  type ToolFactView,
+} from '../observation/facts.js';
 import { projectTurns, type TurnListEntry } from '../observation/inputs.js';
 import { projectResponseView, type ResponseView } from '../observation/response.js';
 import { cumulativeSessionTokens, projectUsageView, type UsageQuery, type UsageView } from '../observation/usage.js';
-import { projectMessagePage, projectSessionView, type ImplementationView, type MessagePage, type SessionView } from '../observation/views.js';
+import {
+  projectMessagePage,
+  projectMessagesPage,
+  projectMessageSummaries,
+  projectSessionView,
+  type ImplementationView,
+  type MessagePage,
+  type MessagesPage,
+  type MessagesPageOptions,
+  type MessageSummariesOptions,
+  type MessageSummaryPage,
+  type SessionSummary,
+  type SessionView,
+} from '../observation/views.js';
 import { SessionWatchObserver, type WatchOptions, type WatchStream } from '../observation/watch.js';
 import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '../records/binding.js';
 import {
@@ -27,6 +47,7 @@ import {
   type SessionOverridesPatch,
   type SessionOverridesView,
 } from '../records/conversation.js';
+import { OverlayRecords } from '../records/metaIndex.js';
 import { loadTaskBoard, type TaskBoardItemInput, type TaskBoardRecord } from '../records/taskBoard.js';
 import {
   checkedTimeline,
@@ -49,6 +70,7 @@ import { BackgroundTasks } from '../runtime/scheduler/background.js';
 import { runConversationSideband, type SidebandOutcome, type SidebandPort, type SidebandSpec } from '../runtime/sideband.js';
 import { artifactsDirOf } from '../runtime/tools/evidence.js';
 import { Journal, type Change } from '../storage/journal.js';
+import type { LazyBranchView } from '../storage/secondaryIndex.js';
 import {
   checkSessionReferentialIntegrity,
   extractActiveBranchImplementationSeeds,
@@ -224,6 +246,8 @@ export type SessionServerControl = {
   adoptSkillSnapshot(snapshot: LoadedSkillSnapshot): void;
   captureToolWatchStates(): Map<string, ConversationToolWatchSnapshot>;
   emitToolsChangedDiff(before: ReadonlyMap<string, ConversationToolWatchSnapshot>, generation: number): void;
+  sessionSummary(): SessionSummary;
+  suppressDerivedPublication(): void;
 };
 
 const sessionServerControls = new WeakMap<Session, SessionServerControl>();
@@ -261,7 +285,7 @@ export class Session {
   private sessionOverrides: MutableOverridesLayer = { toolGroups: {}, tools: {} };
   private overridesRev = 0;
   private skillSnapshot: LoadedSkillSnapshot;
-  private branchRecords = new Map<string, unknown>();
+  private branchRecords!: LazyBranchView;
   private currentAvailableHash: string;
   private closed = false;
   private closePromise: Promise<void> | null = null;
@@ -315,6 +339,10 @@ export class Session {
       captureToolWatchStates: () => captureConversationToolWatchStates(this.overridesContext()),
       emitToolsChangedDiff: (before, generation) => {
         emitToolsChangedDiff(this.overridesContext(), before, generation);
+      },
+      sessionSummary: () => this.computeLiveSessionSummary(),
+      suppressDerivedPublication: () => {
+        this.journal.suppressDerivedPublication();
       },
     });
 
@@ -604,6 +632,43 @@ export class Session {
     return projectMessagePage(raw, options.limit ?? 100, options.cursor ?? 0);
   }
 
+  messagesPage(options: MessagesPageOptions = {}): MessagesPage {
+    this.requireOpen();
+    if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    const { records, branchId } = this.resolveBranchForQuery(options.branchId);
+    return projectMessagesPage({
+      records,
+      branchId,
+      commitSeq: this.journal.seq,
+      options,
+    });
+  }
+
+  messageSummaries(options: MessageSummariesOptions = {}): MessageSummaryPage {
+    this.requireOpen();
+    if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    const { records, branchId } = this.resolveBranchForQuery(options.branchId);
+    return projectMessageSummaries({
+      records,
+      branchId,
+      commitSeq: this.journal.seq,
+      options,
+    });
+  }
+
+  toolFactsByRefs(callRefs: readonly string[], options: ToolFactsByRefsOptions = {}): ToolFactsByRefsResult {
+    this.requireOpen();
+    if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    const { records } = this.resolveBranchForQuery(options.branchId);
+    return projectToolFactsByRefs({
+      records,
+      artifactsDir: this.artifactsDir,
+      commitSeq: this.journal.seq,
+      callRefs,
+      includeValues: options.includeValues,
+    });
+  }
+
   turns(conversationId?: string): TurnListEntry[] {
     this.requireOpen();
     return projectTurns(this.branchRecords, conversationId);
@@ -864,13 +929,73 @@ export class Session {
     return timeline.current.branchId;
   }
 
+  private resolveBranchForQuery(
+    requestedBranchId?: string,
+  ): { readonly records: ReadonlyMap<string, unknown>; readonly branchId: string | null } {
+    const timeline = checkedTimeline(this.journal.records);
+    if (requestedBranchId === undefined) {
+      return { records: this.branchRecords, branchId: timeline.current?.branchId ?? null };
+    }
+    if (typeof requestedBranchId !== 'string') {
+      throw new ServiceError('invalid-arguments', 400, { field: 'branchId' });
+    }
+    if (!timeline.branches.has(requestedBranchId)) {
+      throw new ServiceError('branch-not-found', 404, { branchId: requestedBranchId });
+    }
+    if (timeline.current !== null && requestedBranchId === timeline.current.branchId) {
+      return { records: this.branchRecords, branchId: requestedBranchId };
+    }
+    const range = visible(timeline, requestedBranchId);
+    if (range === null) {
+      throw new ServiceError('branch-not-found', 404, { branchId: requestedBranchId });
+    }
+    return { records: this.journal.branchView(range.seqs), branchId: requestedBranchId };
+  }
+
+  private computeLiveSessionSummary(): SessionSummary {
+    const meta = this.registry.meta;
+    const summary = this.journal.computeSummary();
+    if (summary === null) {
+      const rootProfileId = this.registry.peek(meta.rootConversationId)?.profileKey ?? '';
+      const convs = this.registry.all();
+      const fg = this.registry.peek(meta.foregroundConversationId);
+      return {
+        sessionId: this.sessionId,
+        status: 'ok',
+        isOpen: true,
+        schemaVersion: meta.schemaVersion,
+        createdAt: meta.createdAt,
+        updatedAt: meta.createdAt,
+        rootProfileId,
+        foregroundConversationId: meta.foregroundConversationId,
+        messageCount: fg?.messageCount ?? 0,
+        conversationCount: convs.length,
+        ...(meta.metadata === undefined ? {} : { metadata: clone(meta.metadata) }),
+      };
+    }
+    return {
+      sessionId: this.sessionId,
+      status: 'ok',
+      isOpen: true,
+      schemaVersion: meta.schemaVersion,
+      createdAt: summary.createdAt,
+      updatedAt: summary.updatedAt,
+      rootProfileId: summary.rootProfileId,
+      foregroundConversationId: summary.foregroundConversationId,
+      messageCount: summary.conversationMessageCounts[summary.foregroundConversationId] ?? 0,
+      conversationCount: Object.keys(summary.conversationMessageCounts).length,
+      ...(summary.metadata === undefined ? {} : { metadata: clone(summary.metadata) }),
+    };
+  }
+
   private hydrateCurrentBranch(): void {
     const timeline = checkedTimeline(this.journal.records);
     const range = visible(timeline);
-    if (range === null || range.seqs === null) {
-      this.branchRecords = new Map(this.journal.records);
+    const branchSeqs = range === null || range.seqs === null ? null : new Set(range.seqs);
+    if (this.branchRecords === undefined) {
+      this.branchRecords = this.journal.branchView(branchSeqs);
     } else {
-      this.branchRecords = this.journal.snapshot({ seqs: range.seqs });
+      this.branchRecords.setBranchSeqs(branchSeqs);
     }
     this.registry.hydrate(this.branchRecords);
     this.interactionChannel.hydrate(this.branchRecords);
@@ -881,6 +1006,8 @@ export class Session {
       toolGroups: { ...loadedOverrides.toolGroups },
       tools: { ...loadedOverrides.tools },
     };
+    // Warm tiny active-branch binding control record once during open so `view()` / `updateSurface()` do 0 prefix preads.
+    this.branchRecords.get(BINDING_KEY);
     this.skillSnapshot = loadSkillSnapshot(this.deps.dataDir, this.journal.path, this.deps.skillsPath);
   }
 
@@ -1007,8 +1134,7 @@ export class Session {
     const touchesConversation = changes.some(c => c.id.startsWith(CONVERSATION_PREFIX));
     const hasExplicitBinding = changes.some(c => c.id === BINDING_KEY);
     if (touchesConversation && !hasExplicitBinding && this.implementationStatus()?.compatible === true) {
-      const candRecords = new Map(this.branchRecords);
-      for (const change of changes) candRecords.set(change.id, change.value);
+      const candRecords = new OverlayRecords(this.branchRecords, changes);
       const seeds = extractActiveBranchImplementationSeeds(candRecords, this.deps.getSurface().defaultProfileId);
       const nextHash = this.deps.computeAvailableHash(seeds);
       if (nextHash !== this.currentAvailableHash) {
@@ -1031,9 +1157,7 @@ export class Session {
     if (pendingNextAvailableHash !== undefined) {
       this.currentAvailableHash = pendingNextAvailableHash;
     }
-    for (const change of decorated.changes) {
-      this.branchRecords.set(change.id, clone(change.value));
-    }
+    this.branchRecords.addCommitSeq(seq);
     this.observations.settle(decorated.changes, this.branchRecords);
     publishSessionWatchEvents(
       {
@@ -1159,6 +1283,29 @@ export class Session {
         runSidebandOn: (cid, spec) => this.runSidebandOn(cid, spec),
         createSidebandPort: cid => this.createSidebandPort(cid),
         messages: opts => this.messages(opts),
+        messagesPage: (cid, opts) => {
+          this.requireOpen();
+          if (opts !== undefined && !isJsonObject(opts)) throw new ServiceError('invalid-arguments', 400);
+          return this.messagesPage({ ...(opts ?? {}), conversationId: cid });
+        },
+        messageSummaries: (cid, opts) => {
+          this.requireOpen();
+          if (opts !== undefined && !isJsonObject(opts)) throw new ServiceError('invalid-arguments', 400);
+          return this.messageSummaries({ ...(opts ?? {}), conversationId: cid });
+        },
+        toolFactsByRefs: (cid, callRefs, opts) => {
+          this.requireOpen();
+          if (opts !== undefined && !isJsonObject(opts)) throw new ServiceError('invalid-arguments', 400);
+          const { records } = this.resolveBranchForQuery(opts?.branchId);
+          return projectToolFactsByRefs({
+            records,
+            artifactsDir: this.artifactsDir,
+            commitSeq: this.journal.seq,
+            callRefs,
+            includeValues: opts?.includeValues,
+            conversationId: cid,
+          });
+        },
         turns: cid => this.turns(cid),
         activity: cid => this.activity(cid),
         taskBoard: cid => this.taskBoard(cid),

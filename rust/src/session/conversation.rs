@@ -6,7 +6,12 @@ use serde_json::{Value, json};
 
 use crate::definitions::{ContentPart, SidebandToolsMode};
 use crate::errors::{Error, Result};
-use crate::observation::views::{project_conversation_activity, project_last_response};
+use crate::observation::indexed::{
+    MessageSummariesOptions, MessageSummaryPage, MessagesPage, MessagesPageOptions,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult, project_last_response_from_journal,
+    project_tool_facts_by_refs,
+};
+use crate::observation::views::project_conversation_activity;
 use crate::records::conversation::ConversationToolPool;
 use crate::runtime::execution::compaction::CompactOptions;
 use crate::runtime::sideband::SidebandOptions;
@@ -129,6 +134,38 @@ impl ConversationHandle {
         self.session.messages(Some(&self.id))
     }
 
+    /// Indexed range pagination fixed to this conversation.
+    pub fn messages_page(&self, mut options: MessagesPageOptions) -> Result<MessagesPage> {
+        options.conversation_id = Some(self.id.clone());
+        self.session.messages_page(options)
+    }
+
+    /// Zero-body-pread message outline pagination fixed to this conversation.
+    pub fn message_summaries(
+        &self,
+        mut options: MessageSummariesOptions,
+    ) -> Result<MessageSummaryPage> {
+        options.conversation_id = Some(self.id.clone());
+        self.session.message_summaries(options)
+    }
+
+    /// Batch O(k) tool fact lookup strictly scoped to this conversation (`call.conversationId == self.id`).
+    pub fn tool_facts_by_refs(
+        &self,
+        call_refs: &[&str],
+        options: ToolFactsByRefsOptions,
+    ) -> Result<ToolFactsByRefsResult> {
+        self.session.with_state(|st| {
+            project_tool_facts_by_refs(
+                &mut st.journal,
+                self.session.artifacts_dir(),
+                call_refs,
+                &options,
+                Some(&self.id),
+            )
+        })
+    }
+
     pub fn turns(&self) -> Result<Vec<Value>> {
         self.session.turns(Some(&self.id))
     }
@@ -137,7 +174,7 @@ impl ConversationHandle {
         let phase = self.session.driver_phase(&self.id);
         self.session.with_state(|st| {
             Ok(project_conversation_activity(
-                st.journal.records(),
+                st.journal.working_set(),
                 &self.id,
                 phase.as_deref(),
             ))
@@ -154,7 +191,7 @@ impl ConversationHandle {
 
     pub fn response(&self) -> Result<Option<Value>> {
         self.session
-            .with_state(|st| Ok(project_last_response(st.journal.records(), &self.id)))
+            .with_state(|st| project_last_response_from_journal(&mut st.journal, &self.id))
     }
 
     pub fn task_board(&self) -> Result<Option<Value>> {

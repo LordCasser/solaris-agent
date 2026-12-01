@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
 import { parseAttemptKey, requestAttempts } from '../../records/attempt.js';
+import { getBranchMetaView } from '../../records/branchMetaView.js';
 import { isJsonObject } from '../../util/json.js';
 import { callLater, epochMs, now, type Timer } from '../../util/time.js';
 import {
@@ -48,9 +49,19 @@ function scheduledCall(callRef: string, value: unknown, turnId: string): Schedul
 }
 
 function* scheduledCallsAt(records: ReadonlyMap<string, unknown>, turnId: string): Iterable<ScheduledCallRecord> {
-  for (const [key, value] of records) {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.calls()) {
+      if (slot.meta.turnId !== turnId || slot.meta.hasSchedule !== true) continue;
+      const value = records.get(`${CALL_PREFIX}${slot.meta.callRef}`);
+      const call = scheduledCall(slot.meta.callRef, value, turnId);
+      if (call !== undefined) yield call;
+    }
+    return;
+  }
+  for (const key of records.keys()) {
     if (!key.startsWith(CALL_PREFIX)) continue;
-    const call = scheduledCall(key.slice(CALL_PREFIX.length), value, turnId);
+    const call = scheduledCall(key.slice(CALL_PREFIX.length), records.get(key), turnId);
     if (call !== undefined) yield call;
   }
 }
@@ -154,10 +165,27 @@ export function isAttemptInterrupted(records: ReadonlyMap<string, unknown>, requ
 export function scheduleDeliveredAt(records: ReadonlyMap<string, unknown>, turnId: string): ReadonlySet<string> {
   const calls = callsByRef(records, turnId);
   const delivered = new Set<string>();
-  for (const [key, value] of records) {
-    if (!isJsonObject(value) || value.schedulingAccepted !== true) continue;
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.attempts()) {
+      if (slot.meta.turnId !== turnId || slot.meta.status !== 'succeeded') continue;
+      const value = records.get(slot.meta.key);
+      if (!isJsonObject(value) || value.schedulingAccepted !== true) continue;
+      const identity = parseAttemptKey(slot.meta.key);
+      if (identity === null || identity.number === null || identity.number !== value.number) continue;
+      const { requestRef, number } = identity;
+      if (isAttemptInterrupted(records, requestRef, number)) continue;
+      const answer = scheduledAnswer(records.get(`${REQUEST_PREFIX}${requestRef}`), turnId);
+      if (answer === undefined || !adoptedForDelivery(answer, requestRef, value)) continue;
+      for (const callRef of includedResults(answer, calls)) delivered.add(callRef);
+    }
+    return delivered;
+  }
+  for (const key of records.keys()) {
     const identity = parseAttemptKey(key);
-    if (identity === null || identity.number === null || identity.number !== value.number) continue;
+    if (identity === null || identity.number === null) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value) || value.schedulingAccepted !== true || identity.number !== value.number) continue;
     const { requestRef, number } = identity;
     if (isAttemptInterrupted(records, requestRef, number)) continue;
     const answer = scheduledAnswer(records.get(`${REQUEST_PREFIX}${requestRef}`), turnId);

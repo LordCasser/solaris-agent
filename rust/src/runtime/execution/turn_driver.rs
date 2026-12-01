@@ -12,8 +12,7 @@ use crate::definitions::{BoxFuture, SettleCandidate, ToolDefinition};
 use crate::errors::{Error, Result};
 use crate::records::attempt::attempt_change;
 use crate::records::conversation::{
-    conversation_change, load_conversation_messages, load_conversation_turns, message_change,
-    turn_change,
+    conversation_change, message_change, turn_change, turn_key,
 };
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::collaboration::wait_graph::DependencyWaitGraph;
@@ -332,7 +331,7 @@ impl ConversationTurnDriver {
             }
         }
         self.core
-            .with_state(|st| Ok(has_wakeable_inbox(st.journal.records(), &self.cid)))
+            .with_state(|st| Ok(has_wakeable_inbox(st.journal.working_set(), &self.cid)))
             .unwrap_or(false)
     }
 
@@ -448,8 +447,7 @@ impl ConversationTurnDriver {
             // turn re-enters `CompletionGate` directly without duplicate sampling!
             self.core
                 .with_state(|st| {
-                    let msgs = load_conversation_messages(st.journal.records(), &self.cid);
-                    let Some(tail) = msgs.last() else {
+                    let Some(tail) = st.journal.load_last_conversation_message(&self.cid)? else {
                         return Ok(None);
                     };
                     if tail["turnId"].as_str() != Some(turn_id.as_str()) {
@@ -461,8 +459,7 @@ impl ConversationTurnDriver {
                         && let Some(cref) = tail["callRef"].as_str()
                         && let Some(call_rec) = st
                             .journal
-                            .records()
-                            .get(&format!("call:{cref}"))
+                            .get_record(&format!("call:{cref}"))?
                             .filter(|v| v["status"].as_str() == Some("succeeded"))
                         && let Some(ev) = call_rec.get("evidence")
                     {
@@ -836,10 +833,10 @@ impl ConversationTurnDriver {
                 return Ok(());
             };
             let stamp = now();
-            let turns = load_conversation_turns(st.journal.records(), &self.cid);
-            let existing = turns
-                .into_iter()
-                .find(|t| t["turnId"].as_str() == Some(turn_id));
+            let existing = st
+                .journal
+                .get_record(&turn_key(&self.cid, turn_id))?
+                .filter(|v| v.is_object());
             let mut turn_rec = existing.unwrap_or_else(|| {
                 json!({
                     "turnId": turn_id,
@@ -894,7 +891,7 @@ impl ConversationTurnDriver {
 
             // P0-3: Cancel all pending HITL interactions for this conversation atomically.
             for mut inter in crate::records::interaction::load_interactions(
-                st.journal.records(),
+                st.journal.working_set(),
                 Some(&self.cid),
                 Some("pending"),
             ) {
@@ -907,7 +904,7 @@ impl ConversationTurnDriver {
 
             // P0-3: Settle all open "running" CallRecords for this conversation/turn atomically.
             let mut settled_calls: HashMap<String, (String, bool)> = HashMap::new();
-            for (k, v) in st.journal.records() {
+            for (k, v) in st.journal.working_set() {
                 if !k.starts_with("call:") || !v.is_object() {
                     continue;
                 }
@@ -931,66 +928,76 @@ impl ConversationTurnDriver {
             }
 
             // P0-3: Pair every unpaired assistant(toolCalls) message so 100% pairing invariant holds!
-            let msgs = load_conversation_messages(st.journal.records(), &self.cid);
-            let mut paired_refs: HashSet<String> = msgs
-                .iter()
-                .filter(|m| m["role"].as_str() == Some("tool"))
-                .filter_map(|m| m["callRef"].as_str().map(str::to_owned))
-                .collect();
-            for m in &msgs {
-                if m["role"].as_str() == Some("assistant")
-                    && let Some(tcs) = m["toolCalls"].as_array()
-                {
-                    for tc in tcs {
-                        let Some(cref) = tc["callRef"].as_str() else {
-                            continue;
-                        };
-                        if paired_refs.contains(cref) {
-                            continue;
+            let unpaired = st.journal.unpaired_assistant_msg_indices(&self.cid);
+            if !unpaired.is_empty() {
+                let mut paired_refs: HashSet<String> = st
+                    .journal
+                    .active_conversation_messages_meta(&self.cid)
+                    .map(|slots| {
+                        slots
+                            .values()
+                            .filter(|s| s.meta.role == "tool")
+                            .filter_map(|s| s.meta.call_ref.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (idx, seq) in unpaired {
+                    let Some(m) = st.journal.read_message_at_seq(&self.cid, idx, seq)? else {
+                        continue;
+                    };
+                    if m["role"].as_str() == Some("assistant")
+                        && let Some(tcs) = m["toolCalls"].as_array()
+                    {
+                        for tc in tcs {
+                            let Some(cref) = tc["callRef"].as_str() else {
+                                continue;
+                            };
+                            if paired_refs.contains(cref) {
+                                continue;
+                            }
+                            let (rc, is_err) = if let Some((c, e)) = settled_calls.get(cref) {
+                                (c.clone(), *e)
+                            } else if let Some(co) = st
+                                .journal
+                                .get_record(&format!("call:{cref}"))?
+                                .filter(|v| v.is_object())
+                            {
+                                (
+                                    co["receiptContent"]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| error_content(code, Some(message))),
+                                    co["receiptIsError"].as_bool().unwrap_or(true),
+                                )
+                            } else {
+                                (error_content(code, Some(message)), true)
+                            };
+                            paired_refs.insert(cref.to_owned());
+                            changes.push(message_change(
+                                &self.cid,
+                                json!({
+                                    "index": cursor,
+                                    "role": "tool",
+                                    "content": rc,
+                                    "callRef": cref,
+                                    "callId": tc["id"],
+                                    "name": tc["name"],
+                                    "isError": is_err,
+                                    "turnId": turn_id,
+                                    "requestId": request_id,
+                                    "createdAt": stamp,
+                                }),
+                            ));
+                            cursor += 1;
                         }
-                        let (rc, is_err) = if let Some((c, e)) = settled_calls.get(cref) {
-                            (c.clone(), *e)
-                        } else if let Some(co) = st
-                            .journal
-                            .records()
-                            .get(&format!("call:{cref}"))
-                            .filter(|v| v.is_object())
-                        {
-                            (
-                                co["receiptContent"]
-                                    .as_str()
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| error_content(code, Some(message))),
-                                co["receiptIsError"].as_bool().unwrap_or(true),
-                            )
-                        } else {
-                            (error_content(code, Some(message)), true)
-                        };
-                        paired_refs.insert(cref.to_owned());
-                        changes.push(message_change(
-                            &self.cid,
-                            json!({
-                                "index": cursor,
-                                "role": "tool",
-                                "content": rc,
-                                "callRef": cref,
-                                "callId": tc["id"],
-                                "name": tc["name"],
-                                "isError": is_err,
-                                "turnId": turn_id,
-                                "requestId": request_id,
-                                "createdAt": stamp,
-                            }),
-                        ));
-                        cursor += 1;
                     }
                 }
             }
 
-            let turns = load_conversation_turns(st.journal.records(), &self.cid);
-            let existing = turns
-                .into_iter()
-                .find(|t| t["turnId"].as_str() == Some(turn_id));
+            let existing = st
+                .journal
+                .get_record(&turn_key(&self.cid, turn_id))?
+                .filter(|v| v.is_object());
             let mut turn_rec = existing.unwrap_or_else(|| {
                 json!({
                     "turnId": turn_id,

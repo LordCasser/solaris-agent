@@ -6,7 +6,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [../observation.rs](../observation.rs) | 父模块声明，聚合 `watch`、`views` 与 `usage` 子模块 |
+| [../observation.rs](../observation.rs) | 父模块声明，聚合 `indexed`、`views` 与 `watch` 子模块 |
+| [indexed.rs](indexed.rs) | 面向 `Journal` `SecondaryMetaIndex` 与浅 `pread` 的分支感知索引化读路径与公开类型：`MessagesPageQuery`/`MessagesPageOptions`/`MessagesPage`（4 模式 + 紧凑 UTF-8 JSON `max_bytes` 无洞连续与单条保底）、`ToolFactsByRefsOptions`/`ToolFactsByRefsResult`（上限 256 稳定去重与 `503 artifact-unavailable`）、`MessageSummariesOptions`/`MessageSummary`/`MessageSummaryPage`（热索引零正文 `pread`）、11 字段 `InspectorSessionView`、`SessionSummaryStatus`/`SessionSummary`、`project_last_response_from_journal` 及对应投影函数 |
+| [views.rs](views.rs) | 纯同步只读投影：`project_conversation_activity`、`project_context_budget`、`project_conversation_context_full`、`project_session_view` 与 `project_watch_snapshot`（热路径均消费 `Journal` 工作集与 `SecondaryMetaIndex`，不触发历史全表 `pread`） |
 | [watch.rs](watch.rs) | `WatchHub`（实现 `WatchEventSink`）、提交变更事件派生 `derive_commit_watch_events` 及每订阅者有界队列（128 条 / 1 MiB）异步 `WatchStream`（14 类事件族，溢出返回 `503 slow-observer(lastCommitSeq)`；经 `session::watch` 与 crate 根公开导出） |
-| [views.rs](views.rs) | 纯同步只读投影：`project_tool_facts`、`project_tool_value`、`project_conversation_activity`、`project_last_response`、`project_context_budget`、`project_conversation_context_full`、`project_session_view` 与 `project_watch_snapshot` |
-| [usage.rs](usage.rs) | 五维 Token 用量聚合门面，重导出 L1 [../records/attempt.rs](../records/attempt.rs) 中的纯扫描函数 `project_usage` |

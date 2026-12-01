@@ -272,12 +272,39 @@ assert.ok(main.activeCompactionView() !== null);
 await session.rewind(spBefore);
 assert.equal(session.conversations.get('main').activeCompactionView(), null);
 
+// v0.10.0: indexed reads (messagesPage, messageSummaries, toolFactsByRefs), listSessionSummaries & lock-free inspectSession
+const pageLatest = main.messagesPage({ mode: 'latest', limit: 3 });
+assert.ok(pageLatest.items.length >= 1 && pageLatest.totalMessages >= pageLatest.items.length);
+const summariesPage = main.messageSummaries({ roles: ['user', 'assistant', 'tool'], limit: 10, maxPreviewChars: 32 });
+assert.equal(summariesPage.totalMessages, pageLatest.totalMessages);
+assert.ok(summariesPage.items.some(s => s.role === 'tool' && s.createdAt === null));
+const toolSummaryRef = summariesPage.items.find(s => s.role === 'tool' && s.callRef)?.callRef;
+assert.ok(toolSummaryRef);
+const byRefs = main.toolFactsByRefs([toolSummaryRef, 'missing_call_ref']);
+assert.equal(byRefs.items.length, 1);
+assert.equal(byRefs.items[0].value, undefined);
+assert.deepEqual(byRefs.missing, ['missing_call_ref']);
+const srvSummaries = await server.listSessionSummaries();
+assert.ok(srvSummaries.some(s => s.sessionId === session.sessionId && s.status === 'ok' && s.isOpen === true));
+
 // Layer 1: child conversation create + forkSession + cold reopen + default neutral .lock & per-session-dir layout
 const child = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
 assert.equal(child.record().depth, 1);
 const forked = await server.forkSession(session.sessionId, { metadata: { forkedFromPkg: true } });
 assert.notEqual(forked.sessionId, session.sessionId);
 assert.equal(forked.taskBoard('main')?.summary.done, 1);
+const inspector = await server.inspectSession(session.sessionId);
+const inspView = inspector.view();
+assert.equal(inspView.sessionId, session.sessionId);
+assert.equal(inspView.schemaVersion, 6);
+assert.ok(inspector.messagesPage({ mode: 'latest', limit: 2 }).items.length >= 1);
+assert.ok(inspector.messageSummaries({ limit: 5 }).items.length >= 1);
+assert.equal(inspector.toolFactsByRefs([toolSummaryRef]).items.length, 1);
+assert.notEqual(inspector.toolValue(toolSummaryRef), undefined);
+assert.equal(inspector.usage().snapshot.commitSeq, inspView.commitSeq);
+assert.ok(inspector.listSafePoints().items.length >= 1);
+inspector.close();
+assert.throws(() => inspector.view(), err => err instanceof ServiceError && err.code === 'session-closed' && err.status === 503);
 await server.close();
 
 // v0.7.0: session-scoped multi-server lock + custom neutral lockFile & flat/empty sessionsDir
@@ -318,6 +345,7 @@ const CONSUMER_TS = `import {
   ModelError,
   SESSION_SCHEMA_VERSION,
   ServiceError,
+  SessionInspector,
   anthropicMessages,
   chatCompletions,
   createAgentServer,
@@ -334,14 +362,27 @@ const CONSUMER_TS = `import {
   type AgentServer,
   type CompactionOutcome,
   type ConversationHandle,
+  type ConversationMessagesPageOptions,
+  type ConversationMessageSummariesOptions,
   type ConversationToolPool,
   type DirectiveBehavior,
   type DiscoveredSkill,
   type ForkSessionOptions,
   type InputContentPart,
+  type InspectorConversationSummary,
+  type InspectorSessionView,
+  type InspectorToolFactsOptions,
+  type InspectorToolValueOptions,
   type InteractionChannel,
   type ListSkillsFilter,
   type ListToolsFilter,
+  type MessageRole,
+  type MessagesPage,
+  type MessagesPageOptions,
+  type MessageSummariesOptions,
+  type MessageSummary,
+  type MessageSummaryPage,
+  type OpenSessionOptions,
   type OverrideScope,
   type PostEventOptions,
   type PostEventResult,
@@ -350,6 +391,8 @@ const CONSUMER_TS = `import {
   type ServerToolView,
   type SessionOverridesPatch,
   type SessionOverridesView,
+  type SessionSummary,
+  type SessionSummaryStatus,
   type SessionToolStatus,
   type SessionToolView,
   type SidebandSpec,
@@ -364,6 +407,8 @@ const CONSUMER_TS = `import {
   type StorageOptions,
   type TaskBoardRecord,
   type ToolDelivery,
+  type ToolFactsByRefsOptions,
+  type ToolFactsByRefsResult,
   type ToolGroupUpdate,
   type ToolOwner,
   type ToolPoolOptions,
@@ -496,6 +541,41 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void probe;
   void compact;
   void interactions.listPending();
+  const openOpts: OpenSessionOptions = {};
+  const opened = await server.openSession(session.sessionId, openOpts);
+  const mpOpts: MessagesPageOptions = { mode: 'latest', limit: 10, maxBytes: 4096 };
+  const cmpOpts: ConversationMessagesPageOptions = { mode: 'before', index: 5, limit: 5 };
+  const mp: MessagesPage = opened.messagesPage(mpOpts);
+  const cmp: MessagesPage = handle.messagesPage(cmpOpts);
+  const roleFilter: MessageRole[] = ['user', 'assistant', 'tool'];
+  const msOpts: MessageSummariesOptions = { roles: roleFilter, cursor: 0, limit: 20, maxPreviewChars: 80 };
+  const cmsOpts: ConversationMessageSummariesOptions = { roles: roleFilter, limit: 20 };
+  const ms: MessageSummaryPage = opened.messageSummaries(msOpts);
+  const cms: MessageSummaryPage = handle.messageSummaries(cmsOpts);
+  const firstSummary: MessageSummary | undefined = ms.items[0];
+  const tfOpts: ToolFactsByRefsOptions = { includeValues: false };
+  const tfRes: ToolFactsByRefsResult = opened.toolFactsByRefs(['c1'], tfOpts);
+  const hTfRes: ToolFactsByRefsResult = handle.toolFactsByRefs(['c1'], tfOpts);
+  const summaries: SessionSummary[] = await server.listSessionSummaries();
+  const sStatus: SessionSummaryStatus | undefined = summaries[0]?.status;
+  const inspector: SessionInspector = await server.inspectSession(session.sessionId);
+  const iv: InspectorSessionView = inspector.view();
+  const iconvs: InspectorConversationSummary[] = inspector.conversations();
+  const itfOpts: InspectorToolFactsOptions = { includeValues: false };
+  const itvOpts: InspectorToolValueOptions = {};
+  void inspector.toolFacts(itfOpts);
+  void inspector.toolValue('c1', itvOpts);
+  inspector.close();
+  void SessionInspector;
+  void mp;
+  void cmp;
+  void cms;
+  void firstSummary;
+  void tfRes;
+  void hTfRes;
+  void sStatus;
+  void iv;
+  void iconvs;
 }
 `;
 

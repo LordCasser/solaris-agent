@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 from ..errors import ServiceError
+from ..observation.indexed_reads import (
+    query_message_summaries,
+    query_messages_page,
+    query_tool_facts_by_refs,
+)
 from ..observation.views import (
     project_conversation_activity,
     project_last_response,
@@ -33,6 +38,82 @@ class ConversationHandle:
     def messages(self) -> list[dict[str, Any]]:
         self._session._ensure_open()
         return clone(load_conversation_messages(self._session.records, self.id))
+
+    def messages_page(
+        self,
+        query: dict[str, Any] | None = None,
+        *,
+        mode: str | None = None,
+        limit: int | None = None,
+        index: int | None = None,
+        before: int | None = None,
+        after: int | None = None,
+        max_bytes: int | None = None,
+        branch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Indexed range pagination fixed to this conversation."""
+        self._session._ensure_open()
+        return query_messages_page(
+            self._session.journal,
+            query,
+            mode=mode,
+            limit=limit,
+            index=index,
+            before=before,
+            after=after,
+            max_bytes=max_bytes,
+            branch_id=branch_id,
+            scoped_conversation_id=self.id,
+        )
+
+    messagesPage = messages_page
+
+    def message_summaries(
+        self,
+        options: dict[str, Any] | None = None,
+        *,
+        branch_id: str | None = None,
+        roles: Sequence[str] | None = None,
+        cursor: int | None = None,
+        limit: int | None = None,
+        max_preview_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Zero-body-pread lightweight outline page fixed to this conversation."""
+        self._session._ensure_open()
+        return query_message_summaries(
+            self._session.journal,
+            options,
+            branch_id=branch_id,
+            roles=roles,
+            cursor=cursor,
+            limit=limit,
+            max_preview_chars=max_preview_chars,
+            scoped_conversation_id=self.id,
+        )
+
+    messageSummaries = message_summaries
+
+    def tool_facts_by_refs(
+        self,
+        call_refs: Sequence[str],
+        options: dict[str, Any] | None = None,
+        *,
+        include_values: bool | None = None,
+        branch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Orthogonal O(k) batch lookup of tool facts scoped strictly to this conversation."""
+        self._session._ensure_open()
+        return query_tool_facts_by_refs(
+            self._session.journal,
+            self._session.artifacts_dir,
+            call_refs,
+            options,
+            include_values=include_values,
+            branch_id=branch_id,
+            scoped_conversation_id=self.id,
+        )
+
+    toolFactsByRefs = tool_facts_by_refs
 
     def turns(self) -> list[dict[str, Any]]:
         self._session._ensure_open()

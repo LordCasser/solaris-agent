@@ -11,6 +11,7 @@ import {
 } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { canPersist, clone, isJsonObject } from '../util/json.js';
+import { getBranchMetaView } from './branchMetaView.js';
 import type { Change } from './change.js';
 import type { StoredMessage, StoredToolCallEntry } from './message.js';
 import { parseSyntheticExchange, type SyntheticExchangeRecord } from './synthetic.js';
@@ -307,11 +308,23 @@ export function loadQueuedPendingDirectives(
   records: ReadonlyMap<string, unknown>,
   cid: string,
 ): PendingDirectiveRecord[] {
-  const prefix = pendingDirectivePrefixFor(cid);
   const out: PendingDirectiveRecord[] = [];
-  for (const [key, value] of records) {
-    if (!key.startsWith(prefix) || !isJsonObject(value)) continue;
-    if (value.status !== 'queued') continue;
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('pending-directive', cid)) {
+      if (slot.meta.status !== 'queued') continue;
+      const value = records.get(slot.meta.id);
+      if (!isJsonObject(value) || value.status !== 'queued') continue;
+      out.push(value as unknown as PendingDirectiveRecord);
+    }
+    out.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
+    return out;
+  }
+  const prefix = pendingDirectivePrefixFor(cid);
+  for (const key of records.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value) || value.status !== 'queued') continue;
     out.push(value as unknown as PendingDirectiveRecord);
   }
   out.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
@@ -522,11 +535,68 @@ export function parseStoredMessage(key: string, cid: string, value: unknown): St
 
 /** Extract all stored messages for one conversation in ascending index order. */
 export function loadConversationMessages(records: ReadonlyMap<string, unknown>, cid: string): StoredMessage[] {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    const slots = metaView.messagesForConversation(cid);
+    const items: StoredMessage[] = [];
+    for (const slot of slots) {
+      const key = messageKey(cid, slot.meta.index);
+      const value = records.get(key);
+      if (value !== undefined) items.push(parseStoredMessage(key, cid, value));
+    }
+    items.sort((a, b) => a.index - b.index);
+    return items;
+  }
   const prefix = messagePrefixFor(cid);
   const items: StoredMessage[] = [];
-  for (const [key, value] of records) {
+  for (const key of records.keys()) {
     if (!key.startsWith(prefix)) continue;
-    items.push(parseStoredMessage(key, cid, value));
+    items.push(parseStoredMessage(key, cid, records.get(key)));
+  }
+  items.sort((a, b) => a.index - b.index);
+  return items;
+}
+
+/** Extract only the uncompacted active-window messages (kept spans + indices > `coveredThroughMsgIndex`).
+ *  When `activeView` is null, falls back to loading all conversation messages. */
+export function loadActiveWindowMessages(
+  records: ReadonlyMap<string, unknown>,
+  cid: string,
+  activeView: CompactionViewRecord | null,
+): StoredMessage[] {
+  if (activeView === null) return loadConversationMessages(records, cid);
+  const keepSpans: Array<{ start: number; end: number }> = [];
+  for (const entry of activeView.entries) {
+    if (entry.action === 'keep') {
+      keepSpans.push({ start: entry.startMsgIndex, end: entry.endMsgIndex });
+    }
+  }
+  const inWindow = (idx: number): boolean => {
+    if (idx > activeView.coveredThroughMsgIndex) return true;
+    for (const span of keepSpans) {
+      if (idx >= span.start && idx <= span.end) return true;
+    }
+    return false;
+  };
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    const items: StoredMessage[] = [];
+    for (const slot of metaView.messagesForConversation(cid)) {
+      if (!inWindow(slot.meta.index)) continue;
+      const key = messageKey(cid, slot.meta.index);
+      const value = records.get(key);
+      if (value !== undefined) items.push(parseStoredMessage(key, cid, value));
+    }
+    items.sort((a, b) => a.index - b.index);
+    return items;
+  }
+  const prefix = messagePrefixFor(cid);
+  const items: StoredMessage[] = [];
+  for (const key of records.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const parsed = parseMessageKey(key);
+    if (parsed !== null && !inWindow(parsed.index)) continue;
+    items.push(parseStoredMessage(key, cid, records.get(key)));
   }
   items.sort((a, b) => a.index - b.index);
   return items;

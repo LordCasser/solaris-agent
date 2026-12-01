@@ -62,7 +62,7 @@ impl ConversationRegistry {
         let cid = self.session.with_state(|st| {
             Ok(st
                 .journal
-                .records()
+                .working_set()
                 .get(SESSION_META_KEY)
                 .and_then(|m| m["foregroundConversationId"].as_str())
                 .unwrap_or("main")
@@ -75,7 +75,7 @@ impl ConversationRegistry {
         self.session.with_state(|st| {
             let mut out: Vec<Value> = st
                 .journal
-                .records()
+                .working_set()
                 .iter()
                 .filter(|(k, v)| k.starts_with(CONVERSATION_PREFIX) && v.is_object())
                 .map(|(_, v)| v.clone())
@@ -95,13 +95,23 @@ impl ConversationRegistry {
     }
 
     pub fn children_of(&self, parent_id: &str, include_closed: bool) -> Result<Vec<Value>> {
-        self.session
-            .with_state(|st| Ok(children_of_in_records(st.journal.records(), parent_id, include_closed)))
+        self.session.with_state(|st| {
+            Ok(children_of_in_records(
+                st.journal.working_set(),
+                parent_id,
+                include_closed,
+            ))
+        })
     }
 
     pub fn is_descendant(&self, ancestor_id: &str, target_id: &str) -> Result<bool> {
-        self.session
-            .with_state(|st| Ok(is_descendant_in_records(st.journal.records(), ancestor_id, target_id)))
+        self.session.with_state(|st| {
+            Ok(is_descendant_in_records(
+                st.journal.working_set(),
+                ancestor_id,
+                target_id,
+            ))
+        })
     }
 
     pub async fn set_foreground(&self, conversation_id: &str) -> Result<()> {
@@ -116,7 +126,7 @@ impl ConversationRegistry {
             }
             let mut meta = st
                 .journal
-                .records()
+                .working_set()
                 .get(SESSION_META_KEY)
                 .cloned()
                 .unwrap_or_else(|| json!({}));
@@ -264,7 +274,7 @@ impl ConversationRegistry {
 
             // P0-2 / P1-1: Enforce maxActiveChildren on BOTH delegation AND host create including pending spawn reservations!
             if let Some(deleg) = parent_deleg {
-                let non_closed = children_of_in_records(st.journal.records(), parent_id, false)
+                let non_closed = children_of_in_records(st.journal.working_set(), parent_id, false)
                     .len()
                     + st.pending_spawn_counts_by_parent
                         .get(parent_id)
@@ -426,7 +436,7 @@ impl ConversationRegistry {
 
         let branch_id = st
             .journal
-            .records()
+            .working_set()
             .get("current")
             .and_then(|c| c["branchId"].as_str())
             .unwrap_or("main")
@@ -525,7 +535,7 @@ impl ConversationRegistry {
         self.session.ensure_compatible()?;
 
         let updated = self.session.with_state(|st| -> Result<Value> {
-            let records = st.journal.records();
+            let records = st.journal.working_set();
             let target = st.get_conversation(conversation_id).ok_or_else(|| {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": conversation_id}))
@@ -828,7 +838,7 @@ impl Session {
                     Error::new("conversation-not-found", 404)
                         .with_details(json!({"conversationId": parent_cid}))
                 })?;
-                let active_tid = load_conversation_turns(st.journal.records(), parent_cid)
+                let active_tid = load_conversation_turns(st.journal.working_set(), parent_cid)
                     .into_iter()
                     .rev()
                     .find(|t| t["status"].as_str() == Some("running"))
@@ -1026,7 +1036,7 @@ impl Session {
                 let parent = st
                     .get_conversation(parent_cid)
                     .ok_or_else(|| Error::new("cancelled", 499))?;
-                let active_tid = load_conversation_turns(st.journal.records(), parent_cid)
+                let active_tid = load_conversation_turns(st.journal.working_set(), parent_cid)
                     .into_iter()
                     .rev()
                     .find(|t| t["status"].as_str() == Some("running"))
@@ -1275,7 +1285,7 @@ impl Session {
             return ids.to_vec();
         }
         self.with_state(|st| {
-            Ok(children_of_in_records(st.journal.records(), caller_id, true)
+            Ok(children_of_in_records(st.journal.working_set(), caller_id, true)
                 .into_iter()
                 .filter_map(|c| c["conversationId"].as_str().map(str::to_owned))
                 .collect())
@@ -1285,12 +1295,17 @@ impl Session {
 
     pub(crate) fn snapshot_observe_item(&self, caller_id: &str, cid: &str) -> Option<Value> {
         self.with_state(|st| {
-            let records = st.journal.records();
             let Some(conv) = st.get_conversation(cid) else {
                 return Ok(None);
             };
-            let turns = load_conversation_turns(records, cid);
-            let last_turn = turns.last();
+            let last_turn = match st
+                .journal
+                .find_last_turn_meta(cid, |_| true)
+                .map(|(key, seq, _)| (key, seq))
+            {
+                Some((key, seq)) => st.journal.read_record_at_seq(&key, seq)?,
+                None => None,
+            };
             let mut out = json!({
                 "conversationId": cid,
                 "parentId": conv["parentId"],
@@ -1305,7 +1320,7 @@ impl Session {
             if let Some(pn) = conv.get("pauseNote").filter(|v| !v.is_null()) {
                 out["pauseNote"] = pn.clone();
             }
-            if let Some(lt) = last_turn {
+            if let Some(ref lt) = last_turn {
                 out["lastTurnStatus"] = lt["status"].clone();
                 if lt["status"].as_str() == Some("completed") {
                     out["lastOutput"] = lt["output"].clone();
@@ -1320,15 +1335,16 @@ impl Session {
             let target_prof = conv["profileKey"]
                 .as_str()
                 .and_then(|pk| snap.profiles.get(pk));
+            let ws = st.journal.working_set();
             let can_see_board = can_read_conversation_task_board(
                 caller_id,
                 cid,
                 caller_prof,
                 target_prof,
-                |anc, tgt| is_descendant_in_records(records, anc, tgt),
+                |anc, tgt| is_descendant_in_records(ws, anc, tgt),
             );
             if can_see_board
-                && let Some(board) = load_task_board(records, cid)
+                && let Some(board) = load_task_board(ws, cid)
             {
                 out["activeHeadline"] = board["activeHeadline"].clone();
                 out["taskBoard"] = board["summary"].clone();

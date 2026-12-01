@@ -3,12 +3,14 @@ import type { ProfileDefinition } from '../../definitions/profile.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ContentBlock } from '../../llm/types.js';
+import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
   conversationChange,
   loadConversationMessages,
   loadQueuedPendingDirectives,
   messageChange,
   messageKey,
+  parseStoredMessage,
   pendingDirectiveChange,
   turnChange,
   type ConversationRecord,
@@ -36,7 +38,7 @@ import type { AssembledCapabilities } from '../context/selection.js';
 import { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import type { SidebandSnapshot } from '../sideband.js';
 import { errorContent } from '../tools/projection.js';
-import { callChange, parseCall } from '../tools/records.js';
+import { callChange, parseCall, type CallRecord } from '../tools/records.js';
 import {
   applyDirectiveToConv,
   assembleDriverCapabilities,
@@ -463,50 +465,92 @@ export class ConversationTurnDriver implements DriverExecutionContext {
         const changes: Change[] = [...prepared.changes, ...reclaimChanges];
         let nextConv = latest;
         if (latest !== undefined && latest.lifecycle !== 'closed') {
-          const existingMsgs = loadConversationMessages(this.host.records, this.host.conversationId);
-          const pairedRefs = new Set<string>();
-          const callIdByRef = new Map<string, string>();
-          for (const msg of existingMsgs) {
-            if (msg.role === 'assistant') {
-              for (const tc of msg.toolCalls ?? []) callIdByRef.set(tc.callRef, tc.id);
-            } else if (msg.role === 'tool' && msg.callRef) {
-              pairedRefs.add(msg.callRef);
+          const metaView = getBranchMetaView(this.host.records);
+          const runningCalls: CallRecord[] = [];
+          if (metaView !== undefined) {
+            for (const slot of metaView.calls(this.host.conversationId)) {
+              if (slot.meta.status !== 'running') continue;
+              const raw = this.host.records.get(`call:${slot.meta.callRef}`);
+              if (!isJsonObject(raw)) continue;
+              const call = parseCall(slot.meta.callRef, raw);
+              if (call.conversationId === this.host.conversationId && call.status === 'running') {
+                runningCalls.push(call);
+              }
+            }
+          } else {
+            for (const key of this.host.records.keys()) {
+              if (!key.startsWith('call:')) continue;
+              const raw = this.host.records.get(key);
+              if (!isJsonObject(raw)) continue;
+              const callRef = key.slice('call:'.length);
+              const call = parseCall(callRef, raw);
+              if (call.conversationId === this.host.conversationId && call.status === 'running') {
+                runningCalls.push(call);
+              }
             }
           }
           let msgCursor = latest.messageCount;
-          for (const [key, raw] of this.host.records) {
-            if (!key.startsWith('call:') || !isJsonObject(raw)) continue;
-            const callRef = key.slice('call:'.length);
-            const call = parseCall(callRef, raw);
-            if (call.conversationId !== this.host.conversationId || call.status !== 'running') continue;
-            const receipt = errorContent('cancelled', `Tool "${call.name}" cancelled.`);
-            changes.push(
-              callChange({
-                ...call,
-                status: 'failed',
-                receiptContent: receipt,
-                receiptIsError: true,
-                error: { code: 'cancelled' },
-              }),
-            );
-            if (!pairedRefs.has(callRef)) {
-              const callId = callIdByRef.get(callRef) ?? call.schedule?.callId ?? callRef;
+          if (runningCalls.length > 0) {
+            const pairedRefs = new Set<string>();
+            const callIdByRef = new Map<string, string>();
+            if (metaView !== undefined) {
+              const runningRefSet = new Set(runningCalls.map(c => c.callRef));
+              const slots = metaView.messagesForConversation(this.host.conversationId);
+              for (const slot of slots) {
+                if (slot.meta.role === 'tool' && typeof slot.meta.callRef === 'string') {
+                  pairedRefs.add(slot.meta.callRef);
+                }
+              }
+              for (const slot of slots) {
+                const refs = slot.meta.assistantToolCallRefs;
+                if (slot.meta.role !== 'assistant' || refs === undefined || !refs.some(r => runningRefSet.has(r))) continue;
+                const key = messageKey(this.host.conversationId, slot.meta.index);
+                const rawMsg = this.host.records.get(key);
+                if (rawMsg === undefined) continue;
+                const msg = parseStoredMessage(key, this.host.conversationId, rawMsg);
+                for (const tc of msg.toolCalls ?? []) callIdByRef.set(tc.callRef, tc.id);
+              }
+            } else {
+              const existingMsgs = loadConversationMessages(this.host.records, this.host.conversationId);
+              for (const msg of existingMsgs) {
+                if (msg.role === 'assistant') {
+                  for (const tc of msg.toolCalls ?? []) callIdByRef.set(tc.callRef, tc.id);
+                } else if (msg.role === 'tool' && msg.callRef) {
+                  pairedRefs.add(msg.callRef);
+                }
+              }
+            }
+            for (const call of runningCalls) {
+              const callRef = call.callRef;
+              const receipt = errorContent('cancelled', `Tool "${call.name}" cancelled.`);
               changes.push(
-                messageChange(this.host.conversationId, {
-                  index: msgCursor,
-                  role: 'tool',
-                  content: receipt,
-                  callRef,
-                  callId,
-                  name: call.name,
-                  isError: true,
-                  turnId: call.turnId,
-                  requestId: call.requestId,
-                  createdAt: stamp,
+                callChange({
+                  ...call,
+                  status: 'failed',
+                  receiptContent: receipt,
+                  receiptIsError: true,
+                  error: { code: 'cancelled' },
                 }),
               );
-              msgCursor += 1;
-              pairedRefs.add(callRef);
+              if (!pairedRefs.has(callRef)) {
+                const callId = callIdByRef.get(callRef) ?? call.schedule?.callId ?? callRef;
+                changes.push(
+                  messageChange(this.host.conversationId, {
+                    index: msgCursor,
+                    role: 'tool',
+                    content: receipt,
+                    callRef,
+                    callId,
+                    name: call.name,
+                    isError: true,
+                    turnId: call.turnId,
+                    requestId: call.requestId,
+                    createdAt: stamp,
+                  }),
+                );
+                msgCursor += 1;
+                pairedRefs.add(callRef);
+              }
             }
           }
           if (latest.activeTurnId !== null) {

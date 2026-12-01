@@ -7,10 +7,11 @@ import {
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
+import { getBranchMetaView } from '../../records/branchMetaView.js';
 import { latestClosedMessageIndex } from '../../records/closure.js';
 import {
   conversationChange,
-  loadConversationMessages,
+  loadActiveWindowMessages,
   loadQueuedPendingDirectives,
   messageChange,
   pendingDirectiveChange,
@@ -233,7 +234,7 @@ export function captureDriverSidebandSnapshot(ctx: DriverExecutionContext): Side
   }
   const caps = ctx.assembleCapabilities(conv);
   const activeView = ctx.host.getActiveCompactionView(conv.conversationId);
-  const rawMessages = loadConversationMessages(ctx.host.records, conv.conversationId);
+  const rawMessages = loadActiveWindowMessages(ctx.host.records, conv.conversationId, activeView);
   const maxClosedIndex = latestClosedMessageIndex(ctx.host.records, conv.conversationId, rawMessages);
   const closedRaw = maxClosedIndex < 0 ? [] : rawMessages.filter(m => m.index <= maxClosedIndex);
   const derived = deriveContextUnits(
@@ -283,7 +284,7 @@ export function computeDriverContextBudget(ctx: DriverExecutionContext): Context
   const profile = ctx.activeProfile(surface);
   const caps = ctx.assembleCapabilities(conv, surface);
   const activeView = ctx.host.getActiveCompactionView(conv.conversationId);
-  const rawMessages = loadConversationMessages(ctx.host.records, conv.conversationId);
+  const rawMessages = loadActiveWindowMessages(ctx.host.records, conv.conversationId, activeView);
   const projected = projectEffectiveMessages(rawMessages, activeView);
   const logical = buildConversationMessages(projected);
   const messages: ModelMessage[] = [
@@ -537,7 +538,7 @@ export async function prepareFrozenRequest(
     const latestProfile = ctx.activeProfile(surface);
     const capabilities = ctx.assembleCapabilities(latestConv, surface);
     const activeView = ctx.host.getActiveCompactionView(cid);
-    const rawMessages = loadConversationMessages(ctx.host.records, cid);
+    const rawMessages = loadActiveWindowMessages(ctx.host.records, cid, activeView);
     const projected = projectEffectiveMessages(rawMessages, activeView);
     const logical = buildConversationMessages(projected);
     const messages: ModelMessage[] = [
@@ -546,11 +547,15 @@ export async function prepareFrozenRequest(
     ];
 
     const layer7Notices: Layer7Notice[] = [];
+    const metaView = getBranchMetaView(ctx.host.records);
+    const boardMessages = metaView !== undefined
+      ? metaView.messagesForConversation(cid).map(s => s.meta)
+      : rawMessages;
     const taskBoardProj = latestProfile.taskBoard === undefined
       ? undefined
       : computeTaskBoardNotice({
           board: loadTaskBoard(ctx.host.records, cid),
-          rawMessages,
+          rawMessages: boardMessages,
           activeCompactionView: activeView,
           staleStepsReminder: latestProfile.taskBoard.staleStepsReminder,
         });

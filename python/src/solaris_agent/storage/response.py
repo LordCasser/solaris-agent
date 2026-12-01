@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..errors import ServiceError
 from ..records.conversation import message_key, parse_message_key, parse_turn_key
+from ..records.summary import MutableOverlay
 
 INLINE_BODY_BYTES = 8192
 _MAX_SAFE_INTEGER = 9007199254740991
@@ -293,14 +294,134 @@ def _read_body(path, descriptor, artifacts_dir=None):
     return decoded["blocks"]
 
 
+def decode_request_result_shallow(identifier, raw_request, path, *, artifacts_dir=None):
+    """Shallowly hydrate ONLY ``request.result`` (+ optional ``resultBody`` artifact) without touching ``request.messages``."""
+    if not isinstance(raw_request, dict):
+        raise _corrupt()
+    _request_ref(identifier, raw_request)
+    if raw_request.get("result") is None and "resultBody" not in raw_request:
+        raise _corrupt()
+    result = raw_request.get("result")
+    expected = {"stop"} if "resultBody" in raw_request else {"stop", "blocks"}
+    if not isinstance(result, dict) or set(result) != expected:
+        raise _corrupt()
+    blocks = (
+        _read_body(path, raw_request["resultBody"], artifacts_dir)
+        if "resultBody" in raw_request
+        else result["blocks"]
+    )
+    hydrated_result = _result({
+        "text": _blocks_text(blocks),
+        "blocks": blocks,
+        "stop": result["stop"],
+    })
+    return {
+        "owner": raw_request.get("owner"),
+        "result": hydrated_result,
+    }
+
+
+def hydrate_message_shallow(identifier, raw_value, request_info):
+    """Hydrate one ``conv:<cid>:msg:<index>`` carrying ``responseRef`` using shallow ``request_info``."""
+    if not isinstance(raw_value, dict):
+        raise _corrupt()
+    parsed = parse_message_key(identifier)
+    if parsed is None:
+        raise _corrupt()
+    cid, parsed_idx = parsed
+    index = raw_value.get("index")
+    ref = raw_value.get("responseRef")
+    if (
+        type(index) is not int
+        or not 0 <= index <= _MAX_SAFE_INTEGER
+        or index != parsed_idx
+        or raw_value.get("role") != "assistant"
+        or not isinstance(ref, str)
+        or not ref
+    ):
+        raise _corrupt()
+    if "content" in raw_value or "blocks" in raw_value:
+        raise _corrupt()
+    owner = request_info.get("owner")
+    if not isinstance(owner, dict) or owner.get("conversationId") != cid:
+        raise _corrupt()
+    result = request_info["result"]
+    return {
+        **raw_value,
+        "content": result["text"],
+        "blocks": [dict(block) for block in result["blocks"]],
+    }
+
+
+def hydrate_attempt_shallow(identifier, raw_value, request_info):
+    """Hydrate one ``attempt:<ref>`` carrying ``responseRef`` using shallow ``request_info``."""
+    if not isinstance(raw_value, dict):
+        raise _corrupt()
+    rest = identifier[len("attempt:"):]
+    number = raw_value.get("number")
+    if type(number) is not int or not 1 <= number <= _MAX_SAFE_INTEGER:
+        raise _corrupt()
+    if ":" in rest:
+        ref, ordinal = rest.rsplit(":", 1)
+        if _ORDINAL.fullmatch(ordinal) is None or ordinal != str(number):
+            raise _corrupt()
+    else:
+        ref = rest
+    if (
+        not ref
+        or raw_value.get("responseRef") != ref
+        or ("requestRef" in raw_value and raw_value["requestRef"] != ref)
+        or raw_value.get("status") != "succeeded"
+    ):
+        raise _corrupt()
+    result = request_info["result"]
+    if "text" in raw_value or "blocks" in raw_value or raw_value.get("stop") != result["stop"]:
+        raise _corrupt()
+    return {
+        **raw_value,
+        "text": result["text"],
+        "blocks": [dict(block) for block in result["blocks"]],
+    }
+
+
+def hydrate_turn_shallow(identifier, raw_value, request_info):
+    """Hydrate one ``conv:<cid>:turn:<tid>`` carrying ``responseRef`` using shallow ``request_info``."""
+    if not isinstance(raw_value, dict):
+        raise _corrupt()
+    parsed = parse_turn_key(identifier)
+    if parsed is None:
+        raise _corrupt()
+    cid, tid = parsed
+    ref = raw_value.get("responseRef")
+    if (
+        raw_value.get("turnId") != tid
+        or raw_value.get("conversationId") != cid
+        or raw_value.get("status") != "completed"
+        or not isinstance(ref, str)
+        or not ref
+    ):
+        raise _corrupt()
+    owner = request_info.get("owner")
+    if (
+        not isinstance(owner, dict)
+        or owner.get("conversationId") != cid
+        or owner.get("turnId") != tid
+    ):
+        raise _corrupt()
+    result = request_info["result"]
+    if result["stop"] not in ("stop", "length") or "output" in raw_value:
+        raise _corrupt()
+    return {**raw_value, "output": result["text"]}
+
+
 def encode(changes, records, path, *, artifacts_dir=None):
     """Return physical changes, leaving logical inputs and records untouched.
 
     Inputs are Journal's already JSON-isolated batch. Explicit references
     carry complete logical blocks; validate the whole batch before body I/O.
     """
-    candidate = dict(records)
-    candidate.update((change["id"], change["value"]) for change in changes)
+    candidate = MutableOverlay(records)
+    candidate.update_pairs((change["id"], change["value"]) for change in changes)
     for change in changes:
         identifier, value = change["id"], change["value"]
         if identifier.startswith("request:") and isinstance(value, dict):
@@ -366,7 +487,7 @@ def encode(changes, records, path, *, artifacts_dir=None):
 
 def decode(changes, records, path, *, artifacts_dir=None):
     """Hydrate explicit references; preserve original batch order."""
-    candidate = dict(records)
+    candidate = MutableOverlay(records)
     logical = [{**change} for change in changes]
     for change in logical:
         identifier, value = change["id"], change["value"]

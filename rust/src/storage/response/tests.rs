@@ -68,7 +68,7 @@ fn response_same_batch_both_orders_and_later_reference_keep_exact_logical_versio
         let original = changes.clone();
         journal.append(&changes).unwrap();
         assert_eq!(changes, original);
-        let expected = journal.records().clone();
+        let expected = journal.all_records().unwrap();
         let order = journal.order().to_vec();
         assert_eq!(
             order,
@@ -77,23 +77,25 @@ fn response_same_batch_both_orders_and_later_reference_keep_exact_logical_versio
                 .map(|change| change["id"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(journal.snapshot(None, None), expected);
+        assert_eq!(journal.snapshot_checked(None, None).unwrap(), expected);
         assert_eq!(
-            journal.snapshot(Some(&BTreeSet::from([1])), Some(1)),
+            journal
+                .snapshot_checked(Some(&BTreeSet::from([1])), Some(1))
+                .unwrap(),
             expected
         );
         assert_eq!(
-            journal.versions("request:r", None),
+            journal.versions("request:r", None).unwrap(),
             vec![(1, request("r", &response)["value"].clone())]
         );
         assert_eq!(
-            journal.versions("attempt:r:1", None),
+            journal.versions("attempt:r:1", None).unwrap(),
             vec![(1, attempt("r", &response)["value"].clone())]
         );
-        let first = journal.snapshot(None, Some(1));
-        let mut changed = journal.versions("request:r", None);
+        let first = journal.snapshot_checked(None, Some(1)).unwrap();
+        let mut changed = journal.versions("request:r", None).unwrap();
         changed[0].1["result"]["blocks"][0]["text"] = json!("changed clone");
-        assert_eq!(journal.snapshot(None, Some(1)), first);
+        assert_eq!(journal.snapshot_checked(None, Some(1)).unwrap(), first);
         let physical = row(&path);
         let physical_request = physical["changes"]
             .as_array()
@@ -121,26 +123,25 @@ fn response_same_batch_both_orders_and_later_reference_keep_exact_logical_versio
         next["id"] = json!("attempt:r:2");
         next["value"]["number"] = json!(2);
         journal.append(&[next]).unwrap();
-        let latest = journal.snapshot(None, None);
-        assert_eq!(journal.snapshot(None, Some(1)), first);
+        let latest = journal.snapshot_checked(None, None).unwrap();
+        assert_eq!(journal.snapshot_checked(None, Some(1)).unwrap(), first);
+        let live_req_versions = journal.versions("request:r", None).unwrap();
+        let live_att2_versions = journal.versions("attempt:r:2", None).unwrap();
         journal.close();
-        let cold = Journal::open(&path).unwrap();
-        assert_eq!(cold.records(), &latest);
-        assert_eq!(cold.snapshot(None, Some(1)), first);
+        let mut cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.all_records().unwrap(), latest);
+        assert_eq!(cold.snapshot_checked(None, Some(1)).unwrap(), first);
         assert_eq!(cold.order()[..2], order);
+        assert_eq!(cold.versions("request:r", None).unwrap(), live_req_versions);
         assert_eq!(
-            cold.versions("request:r", None),
-            journal.versions("request:r", None)
-        );
-        assert_eq!(
-            cold.versions("attempt:r:2", None),
-            journal.versions("attempt:r:2", None)
+            cold.versions("attempt:r:2", None).unwrap(),
+            live_att2_versions
         );
     }
 }
 
 #[test]
-fn response_large_unicode_body_has_one_canonical_copy_and_queries_need_no_io() {
+fn response_large_unicode_body_has_one_canonical_copy_and_detects_missing_artifact() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
     let mut journal = Journal::open(&path).unwrap();
@@ -149,8 +150,8 @@ fn response_large_unicode_body_has_one_canonical_copy_and_queries_need_no_io() {
     let changes = vec![attempt("large", &response), request("large", &response)];
     assert!(serde_json::to_vec(&changes).unwrap().len() > 1024 * 1024);
     journal.append(&changes).unwrap();
-    let logical = journal.snapshot(None, None);
-    let versions = journal.versions("request:large", None);
+    let logical = journal.snapshot_checked(None, None).unwrap();
+    let versions = journal.versions("request:large", None).unwrap();
     let order = journal.order().to_vec();
     let physical = row(&path);
     let encoded_request = &physical["changes"][1]["value"];
@@ -167,15 +168,21 @@ fn response_large_unicode_body_has_one_canonical_copy_and_queries_need_no_io() {
     assert!(fs::read(&path).unwrap().len() < 1024);
     journal.close();
     let mut cold = Journal::open(&path).unwrap();
-    assert_eq!(cold.records(), &logical);
+    assert_eq!(cold.all_records().unwrap(), logical);
     assert_eq!(cold.order(), order);
-    assert_eq!(cold.versions("request:large", None), versions);
+    assert_eq!(cold.versions("request:large", None).unwrap(), versions);
+    // In v0.10.0, disk-resident response bodies are NOT held in RAM: deleting the backing
+    // artifact causes subsequent on-demand reads and cold reopens to report 503 corrupt-session.
     fs::remove_file(&artifact).unwrap();
-    assert_eq!(cold.snapshot(None, None), logical);
-    assert_eq!(cold.versions("request:large", None), versions);
-    assert_eq!(cold.records(), &logical);
+    assert_eq!(
+        cold.snapshot_checked(None, None).unwrap_err().code,
+        "corrupt-session"
+    );
+    assert_eq!(
+        cold.versions("request:large", None).unwrap_err().code,
+        "corrupt-session"
+    );
     cold.close();
-    assert_eq!(cold.snapshot(None, None), logical);
     assert_corrupt(&path);
 }
 
@@ -190,32 +197,40 @@ fn response_preserves_legacy_colon_reference_and_each_original_batch_version() {
     journal
         .append(&[legacy, request("legacy:ref", &response)])
         .unwrap();
-    let old = journal.snapshot(None, None);
-    let prior_attempt = journal.versions("attempt:legacy:ref", None);
+    let old = journal.snapshot_checked(None, None).unwrap();
+    let prior_attempt = journal.versions("attempt:legacy:ref", None).unwrap();
     let next = small_result();
     let mut revised = attempt("legacy:ref", &next);
     revised["id"] = json!("attempt:legacy:ref");
     journal
         .append(&[request("legacy:ref", &next), revised])
         .unwrap();
-    let latest = journal.snapshot(None, None);
+    let latest = journal.snapshot_checked(None, None).unwrap();
     let order = journal.order().to_vec();
-    assert_eq!(journal.snapshot(None, Some(1)), old);
-    assert_eq!(journal.snapshot(Some(&BTreeSet::from([2])), None), latest);
-    let versions = journal.versions("request:legacy:ref", None);
+    assert_eq!(journal.snapshot_checked(None, Some(1)).unwrap(), old);
+    assert_eq!(
+        journal
+            .snapshot_checked(Some(&BTreeSet::from([2])), None)
+            .unwrap(),
+        latest
+    );
+    let versions = journal.versions("request:legacy:ref", None).unwrap();
     assert_eq!(versions.len(), 2);
     assert_eq!(versions[0].1["result"], response);
     assert_eq!(versions[1].1["result"], next);
     assert_eq!(
-        journal.versions("attempt:legacy:ref", Some(1)),
+        journal.versions("attempt:legacy:ref", Some(1)).unwrap(),
         prior_attempt
     );
     journal.close();
-    let cold = Journal::open(&path).unwrap();
-    assert_eq!(cold.snapshot(None, Some(1)), old);
-    assert_eq!(cold.snapshot(None, None), latest);
-    assert_eq!(cold.versions("request:legacy:ref", None), versions);
-    assert_eq!(cold.versions("attempt:legacy:ref", Some(1)), prior_attempt);
+    let mut cold = Journal::open(&path).unwrap();
+    assert_eq!(cold.snapshot_checked(None, Some(1)).unwrap(), old);
+    assert_eq!(cold.snapshot_checked(None, None).unwrap(), latest);
+    assert_eq!(cold.versions("request:legacy:ref", None).unwrap(), versions);
+    assert_eq!(
+        cold.versions("attempt:legacy:ref", Some(1)).unwrap(),
+        prior_attempt
+    );
     assert_eq!(cold.order(), order);
 }
 
@@ -247,8 +262,8 @@ fn response_inline_threshold_counts_compact_utf8_bytes() {
             bytes > INLINE_BODY_BYTES
         );
         journal.close();
-        let cold = Journal::open(&path).unwrap();
-        assert_eq!(cold.records()["request:r"]["result"], response);
+        let mut cold = Journal::open(&path).unwrap();
+        assert_eq!(cold.all_records().unwrap()["request:r"]["result"], response);
     }
 }
 
@@ -276,12 +291,15 @@ fn response_empty_blocks_adjacent_blocks_and_legacy_rows_round_trip() {
         ];
         let mut journal = Journal::open(&path).unwrap();
         journal.append(&changes).unwrap();
-        let expected = journal.snapshot(None, None);
+        let expected = journal.snapshot_checked(None, None).unwrap();
         let physical = row(&path);
         assert_eq!(physical["changes"].as_array().unwrap()[2..], changes[2..]);
-        assert_eq!(journal.records()["attempt:r"]["blocks"], response["blocks"]);
+        assert_eq!(
+            journal.all_records().unwrap()["attempt:r"]["blocks"],
+            response["blocks"]
+        );
         journal.close();
-        assert_eq!(Journal::open(&path).unwrap().records(), &expected);
+        assert_eq!(Journal::open(&path).unwrap().all_records().unwrap(), expected);
     }
 }
 
@@ -352,7 +370,7 @@ fn response_bad_logical_values_reject_without_append_or_publication() {
             .append(&[json!({"id":"prior", "value":true})])
             .unwrap();
         let before = fs::read(&path).unwrap();
-        let snapshot = journal.snapshot(None, None);
+        let snapshot = journal.snapshot_checked(None, None).unwrap();
         let order = journal.order().to_vec();
         assert_eq!(
             journal.append(&changes).unwrap_err().code,
@@ -360,7 +378,7 @@ fn response_bad_logical_values_reject_without_append_or_publication() {
             "{changes:?}"
         );
         assert_eq!(journal.seq(), 1);
-        assert_eq!(journal.snapshot(None, None), snapshot);
+        assert_eq!(journal.snapshot_checked(None, None).unwrap(), snapshot);
         assert_eq!(journal.order(), order);
         assert_eq!(fs::read(&path).unwrap(), before);
         journal
@@ -387,7 +405,7 @@ fn response_equal_text_does_not_resolve_a_different_request() {
     );
     assert_eq!(journal.seq(), 1);
     assert_eq!(fs::read(&path).unwrap(), before);
-    assert!(journal.versions("attempt:r:1", None).is_empty());
+    assert!(journal.versions("attempt:r:1", None).unwrap().is_empty());
 }
 
 struct ResetFailure;
@@ -406,7 +424,7 @@ fn response_body_write_and_sync_failures_allow_small_journal_cleanup() {
         journal
             .append(&[json!({"id":"prior", "value":true})])
             .unwrap();
-        let snapshot = journal.snapshot(None, None);
+        let snapshot = journal.snapshot_checked(None, None).unwrap();
         let bytes = fs::read(&path).unwrap();
         BODY_FAILURE.with(|point| point.set(Some(failure)));
         let reset = ResetFailure;
@@ -419,8 +437,8 @@ fn response_body_write_and_sync_failures_allow_small_journal_cleanup() {
             "storage-failed"
         );
         assert_eq!(journal.seq(), 1);
-        assert_eq!(journal.snapshot(None, None), snapshot);
-        assert!(journal.versions("request:large", None).is_empty());
+        assert_eq!(journal.snapshot_checked(None, None).unwrap(), snapshot);
+        assert!(journal.versions("request:large", None).unwrap().is_empty());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         // The failing body seam is still active: small failure cleanup needs no body I/O.
         journal
@@ -490,9 +508,9 @@ fn response_real_oversize_other_field_rejects_and_orphan_is_never_adopted() {
         "record-too-large"
     );
     assert_eq!(journal.seq(), 0);
-    assert!(journal.records().is_empty());
-    assert!(journal.snapshot(None, None).is_empty());
-    assert!(journal.versions("request:r", None).is_empty());
+    assert!(journal.all_records().unwrap().is_empty());
+    assert!(journal.snapshot_checked(None, None).unwrap().is_empty());
+    assert!(journal.versions("request:r", None).unwrap().is_empty());
     assert!(fs::read(&path).unwrap().is_empty());
     assert_eq!(
         fs::read_dir(directory.path().join("session.artifacts"))
@@ -503,10 +521,10 @@ fn response_real_oversize_other_field_rejects_and_orphan_is_never_adopted() {
     journal.close();
     let mut cold = Journal::open(&path).unwrap();
     assert_eq!(cold.seq(), 0);
-    assert!(cold.records().is_empty());
+    assert!(cold.all_records().unwrap().is_empty());
     cold.append(&[json!({"id":"small", "value":true})]).unwrap();
     assert_eq!(cold.seq(), 1);
-    assert!(!cold.records().contains_key("request:r"));
+    assert!(!cold.all_records().unwrap().contains_key("request:r"));
 }
 
 #[test]
@@ -639,14 +657,14 @@ fn response_complete_large_tail_hydrates_before_publish_and_restores_newline() {
     journal
         .append(&[attempt("r", &response), request("r", &response)])
         .unwrap();
-    let expected = journal.snapshot(None, None);
+    let expected = journal.snapshot_checked(None, None).unwrap();
     let order = journal.order().to_vec();
     journal.close();
     let bytes = fs::read(&path).unwrap();
     fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-    let cold = Journal::open(&path).unwrap();
+    let mut cold = Journal::open(&path).unwrap();
     assert_eq!(cold.seq(), 1);
-    assert_eq!(cold.snapshot(None, None), expected);
+    assert_eq!(cold.snapshot_checked(None, None).unwrap(), expected);
     assert_eq!(cold.order(), order);
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }

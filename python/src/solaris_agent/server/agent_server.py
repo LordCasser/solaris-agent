@@ -1,9 +1,10 @@
-"""In-process AgentServer: startup, storage layout, ownership locks, and Session lifecycle."""
+"""In-process AgentServer: startup, storage layout, non-blocking lifecycle gates, summaries, and lock-free inspection."""
 
 import asyncio
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Callable
 
 from ..definitions.mcp_tool import McpToolSource, convert_face
@@ -15,27 +16,31 @@ from ..llm.default_protocol import DefaultProtocol
 from ..records import binding as binding_rec
 from ..records.closure import point_ready
 from ..records.conversation import (
+    CONVERSATION_PREFIX,
     SESSION_META_KEY,
     SESSION_SCHEMA_VERSION,
+    check_conversation_record,
     check_session_schema_version,
     conversation_change,
     session_meta_change,
     validate_conversation_metadata,
 )
 from ..records.task_board import build_initial_task_board, task_board_change
+from ..session.inspector import SessionInspector
 from ..session.session import Session
 from ..session.timeline import commit_with_timeline
 from ..storage.fork import (
     copy_fork_bundle_and_write_journal,
-    extract_fork_cut,
+    extract_fork_plan,
     first_line_meta_info,
     meta_session_id,
     parse_fork_options,
     read_cold_fork_cut,
+    read_fork_raw_rows_from_slice,
     rewrite_fork_journal,
     validate_first_line_meta,
 )
-from ..storage.journal import Journal
+from ..storage.journal import Journal, JournalOpenCancelled
 from ..storage.layout import (
     SessionPaths,
     StorageOptions,
@@ -68,6 +73,11 @@ from ..surface.tool_pool import initial_root_tool_pool, list_registered_surface_
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
+from .summaries import (
+    format_ok_session_summary,
+    open_session_inspector_sync,
+    scan_single_session_summary,
+)
 from .surface_update import _UNSET, ToolLeaseTracker, execute_update_surface
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -97,7 +107,16 @@ class AgentServer:
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self._lock = lock
         self._surface = surface
-        self._update_lock = asyncio.Lock()
+
+        # Fine-grained async lifecycle coordination (replaces coarse _update_lock across disk I/O)
+        self._state_cond = asyncio.Condition()
+        self._surface_updating = False
+        self._opening_sessions = 0
+        self._exclusive_ops: dict[str, str] = {}
+        self._fork_readers: dict[str, int] = {}
+        self._inflight_readonly_ops = 0
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
         self._mcp_sources = mcp_sources
         self._resolve_credential = resolve_credential
         self.protocol = protocol
@@ -301,20 +320,52 @@ class AgentServer:
 
     def _attach_opened_session(
         self,
-        paths: SessionPaths,
-        acquired_lock: VolumeLock | None,
         *,
-        release_lock_on_error: bool = True,
+        paths: SessionPaths,
+        journal: Journal,
+        skill_snap: Any,
+        acquired_lock: VolumeLock | None = None,
     ) -> Session:
-        journal: Journal | None = None
+        session = Session(
+            session_id=paths.session_id,
+            journal=journal,
+            get_surface=lambda: self._surface,
+            acquire_tool_lease=self.acquire_tool_lease,
+            resolve_credential=self._resolve_credential,
+            protocol=self.protocol,
+            compute_impl_hash=self._compute_hash,
+            on_interaction=self._on_interaction,
+            resolve_spawn=self._resolve_spawn,
+            artifacts_dir=paths.artifacts_dir,
+            blobs_dir=self.blobs_dir,
+            skills_path=paths.skills_path,
+            skill_snapshot=skill_snap,
+            on_close=self._on_session_close,
+        )
+        self._register_open_session(paths.session_id, session, paths.journal_path)
+        if acquired_lock is not None:
+            self._session_locks[paths.session_id] = acquired_lock
+        return session
+
+    def _open_journal_and_skills_sync(
+        self,
+        paths: SessionPaths,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[Journal, Any]:
+        validate_first_line_meta(first_line_meta_info(paths.journal_path), paths.session_id)
+        if cancel_event is not None and cancel_event.is_set():
+            raise JournalOpenCancelled()
+        journal = Journal(
+            paths.journal_path,
+            session_id=paths.session_id,
+            response_artifacts_dir=paths.artifacts_dir,
+            index_dir=paths.index_dir,
+            cancel_event=cancel_event,
+        )
         try:
-            validate_first_line_meta(first_line_meta_info(paths.journal_path), paths.session_id)
-            journal = Journal(
-                paths.journal_path,
-                session_id=paths.session_id,
-                response_artifacts_dir=paths.artifacts_dir,
-                index_dir=paths.index_dir,
-            )
+            if cancel_event is not None and cancel_event.is_set():
+                raise JournalOpenCancelled()
             if SESSION_META_KEY not in journal.records:
                 raise ServiceError("corrupt-session", 503)
             meta_sid = meta_session_id(journal.records)
@@ -328,38 +379,19 @@ class AgentServer:
                 journal._derived["pending_batches"] = 0
                 journal._derived["force_publish"] = False
                 raise
+            if cancel_event is not None and cancel_event.is_set():
+                raise JournalOpenCancelled()
             skill_snap = load_skill_snapshot(paths.skills_path, blobs_dir=self.blobs_dir)
-            session = Session(
-                session_id=paths.session_id,
-                journal=journal,
-                get_surface=lambda: self._surface,
-                acquire_tool_lease=self.acquire_tool_lease,
-                resolve_credential=self._resolve_credential,
-                protocol=self.protocol,
-                compute_impl_hash=self._compute_hash,
-                on_interaction=self._on_interaction,
-                resolve_spawn=self._resolve_spawn,
-                artifacts_dir=paths.artifacts_dir,
-                blobs_dir=self.blobs_dir,
-                skills_path=paths.skills_path,
-                skill_snapshot=skill_snap,
-                on_close=self._on_session_close,
-            )
-            self._register_open_session(paths.session_id, session, paths.journal_path)
-            if acquired_lock is not None:
-                self._session_locks[paths.session_id] = acquired_lock
-            return session
-        except Exception:
-            if journal is not None:
-                try:
-                    journal.close()
-                except Exception:
-                    pass
-            if release_lock_on_error and acquired_lock is not None:
-                try:
-                    acquired_lock.close()
-                except Exception:
-                    pass
+            for key in journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                val = journal.records.get(key)
+                if val is not None:
+                    check_conversation_record(val)
+            return journal, skill_snap
+        except BaseException:
+            try:
+                journal.close()
+            except Exception:
+                pass
             raise
 
     def _compute_hash(
@@ -378,9 +410,303 @@ class AgentServer:
             active_models=active_models,
         )
 
+    def _spawn_bg_task(self, coro: Any) -> asyncio.Task[Any]:
+        """Create and strongly track a background cleanup task until completion."""
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    async def _release_gate(
+        self,
+        *,
+        exclusive_sids: tuple[str, ...] = (),
+        dec_opening: bool = False,
+        dec_fork_reader_sid: str | None = None,
+        dec_readonly: bool = False,
+        clear_surface_updating: bool = False,
+        clear_deleting_sid: str | None = None,
+        clear_deleting_ident: _FileIdentity | None = None,
+        deleting_future: asyncio.Future[None] | None = None,
+    ) -> None:
+        async with self._state_cond:
+            for sid in exclusive_sids:
+                self._exclusive_ops.pop(sid, None)
+            if dec_opening:
+                self._opening_sessions = max(0, self._opening_sessions - 1)
+            if dec_fork_reader_sid is not None:
+                rem = self._fork_readers.get(dec_fork_reader_sid, 0) - 1
+                if rem <= 0:
+                    self._fork_readers.pop(dec_fork_reader_sid, None)
+                else:
+                    self._fork_readers[dec_fork_reader_sid] = rem
+            if dec_readonly:
+                self._inflight_readonly_ops = max(0, self._inflight_readonly_ops - 1)
+            if clear_surface_updating:
+                self._surface_updating = False
+            if clear_deleting_ident is not None:
+                self._deleting_by_identity.discard(clear_deleting_ident)
+            if clear_deleting_sid is not None:
+                self._deleting_sessions.pop(clear_deleting_sid, None)
+            if deleting_future is not None and not deleting_future.done():
+                deleting_future.set_result(None)
+            self._state_cond.notify_all()
+
+    async def _finish_gate_release(
+        self,
+        *,
+        cancelling: bool = False,
+        exclusive_sids: tuple[str, ...] = (),
+        dec_opening: bool = False,
+        dec_fork_reader_sid: str | None = None,
+        dec_readonly: bool = False,
+        clear_surface_updating: bool = False,
+        clear_deleting_sid: str | None = None,
+        clear_deleting_ident: _FileIdentity | None = None,
+        deleting_future: asyncio.Future[None] | None = None,
+    ) -> None:
+        """Uncancelable gate release: awaits shield normally; detaches strongly-held task if cancelling."""
+        task = self._spawn_bg_task(
+            self._release_gate(
+                exclusive_sids=exclusive_sids,
+                dec_opening=dec_opening,
+                dec_fork_reader_sid=dec_fork_reader_sid,
+                dec_readonly=dec_readonly,
+                clear_surface_updating=clear_surface_updating,
+                clear_deleting_sid=clear_deleting_sid,
+                clear_deleting_ident=clear_deleting_ident,
+                deleting_future=deleting_future,
+            )
+        )
+        cur = asyncio.current_task()
+        if cancelling or (cur is not None and cur.cancelling() > 0):
+            return
+        await asyncio.shield(task)
+
+    def _schedule_gate_release_from_thread(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        exclusive_sids: tuple[str, ...] = (),
+        dec_opening: bool = False,
+        dec_fork_reader_sid: str | None = None,
+        dec_readonly: bool = False,
+        clear_deleting_sid: str | None = None,
+        clear_deleting_ident: _FileIdentity | None = None,
+        deleting_future: asyncio.Future[None] | None = None,
+    ) -> None:
+        def _spawn() -> None:
+            self._spawn_bg_task(
+                self._release_gate(
+                    exclusive_sids=exclusive_sids,
+                    dec_opening=dec_opening,
+                    dec_fork_reader_sid=dec_fork_reader_sid,
+                    dec_readonly=dec_readonly,
+                    clear_deleting_sid=clear_deleting_sid,
+                    clear_deleting_ident=clear_deleting_ident,
+                    deleting_future=deleting_future,
+                )
+            )
+
+        try:
+            loop.call_soon_threadsafe(_spawn)
+        except RuntimeError:
+            pass
+
     def list_sessions(self) -> list[str]:
         self._ensure_open()
         return list_stored_session_ids(self.data_dir, self.storage, _SESSION_ID_RE)
+
+    async def list_session_summaries(self) -> list[dict[str, Any]]:
+        """Lock-free, zero-side-effect, cancellation-safe, per-item fault-tolerant enumeration of all sessions."""
+        self._ensure_open()
+        async with self._state_cond:
+            self._ensure_open()
+            self._inflight_readonly_ops += 1
+            open_summaries: dict[str, dict[str, Any]] = {}
+            for sid, sess in list(self._open_sessions.items()):
+                if not sess._closed:
+                    open_summaries[sid] = format_ok_session_summary(
+                        sid,
+                        sess.journal.compute_active_summary(),
+                        is_open=True,
+                    )
+
+        loop = asyncio.get_running_loop()
+        cancel_event = threading.Event()
+        handoff_lock = threading.Lock()
+        handoff = {
+            "cancelled": False,
+            "worker_finished": False,
+            "gate_scheduled": False,
+        }
+        result_box: dict[str, Any] = {}
+
+        def _scan_all() -> None:
+            try:
+                if cancel_event.is_set():
+                    return
+                stored_ids = list_stored_session_ids(self.data_dir, self.storage, _SESSION_ID_RE)
+                all_ids = sorted(set(stored_ids) | set(open_summaries.keys()))
+                results: list[dict[str, Any]] = []
+                for sid in all_ids:
+                    if cancel_event.is_set():
+                        return
+                    if sid in open_summaries:
+                        results.append(open_summaries[sid])
+                        continue
+                    paths = session_paths_of(self.data_dir, self.storage, sid)
+                    item = scan_single_session_summary(paths)
+                    if item is not None:
+                        results.append(item)
+                result_box["results"] = results
+            except BaseException as exc:
+                result_box["error"] = exc
+            finally:
+                should_schedule = False
+                with handoff_lock:
+                    handoff["worker_finished"] = True
+                    if handoff["cancelled"] and not handoff["gate_scheduled"]:
+                        handoff["gate_scheduled"] = True
+                        should_schedule = True
+                if should_schedule:
+                    self._schedule_gate_release_from_thread(loop, dec_readonly=True)
+
+        worker_task = asyncio.create_task(asyncio.to_thread(_scan_all))
+        try:
+            await asyncio.shield(worker_task)
+        except BaseException:
+            cancel_event.set()
+            schedule_now = False
+            with handoff_lock:
+                handoff["cancelled"] = True
+                if handoff["worker_finished"] and not handoff["gate_scheduled"]:
+                    handoff["gate_scheduled"] = True
+                    schedule_now = True
+            if schedule_now:
+                self._schedule_gate_release_from_thread(loop, dec_readonly=True)
+            raise
+
+        try:
+            if "error" in result_box:
+                raise result_box["error"]
+            return result_box.get("results", [])
+        finally:
+            await self._finish_gate_release(dec_readonly=True)
+
+    listSessionSummaries = list_session_summaries
+
+    async def inspect_session(self, session_id: str) -> SessionInspector:
+        """Open a 100% lock-free, zero-side-effect, cancellation-safe point-in-time read-only ``SessionInspector``."""
+        self._ensure_open()
+        paths = self._paths_for(session_id)
+        async with self._state_cond:
+            self._ensure_open()
+            self._inflight_readonly_ops += 1
+
+        loop = asyncio.get_running_loop()
+        cancel_event = threading.Event()
+        handoff_lock = threading.Lock()
+        handoff = {
+            "cancelled": False,
+            "worker_finished": False,
+            "transferred": False,
+            "gate_scheduled": False,
+        }
+        result_box: dict[str, Any] = {}
+
+        def _inspect_worker() -> None:
+            inspector: SessionInspector | None = None
+            local_ok = False
+            try:
+                if cancel_event.is_set():
+                    return
+                inspector = open_session_inspector_sync(paths, cancel_event=cancel_event)
+                if cancel_event.is_set():
+                    return
+                result_box["inspector"] = inspector
+                local_ok = True
+            except JournalOpenCancelled:
+                pass
+            except BaseException as exc:
+                result_box["error"] = exc
+            finally:
+                need_cleanup = False
+                with handoff_lock:
+                    if local_ok and not handoff["cancelled"]:
+                        handoff["transferred"] = True
+                        handoff["worker_finished"] = True
+                    else:
+                        need_cleanup = True
+                if need_cleanup:
+                    if inspector is not None:
+                        try:
+                            inspector.close()
+                        except Exception:
+                            pass
+                    should_schedule = False
+                    with handoff_lock:
+                        handoff["worker_finished"] = True
+                        if handoff["cancelled"] and not handoff["gate_scheduled"]:
+                            handoff["gate_scheduled"] = True
+                            should_schedule = True
+                    if should_schedule:
+                        # Strictly decrement _inflight_readonly_ops AFTER inspector/fd is closed and worker exits!
+                        self._schedule_gate_release_from_thread(loop, dec_readonly=True)
+
+        worker_task = asyncio.create_task(asyncio.to_thread(_inspect_worker))
+        try:
+            await asyncio.shield(worker_task)
+        except BaseException:
+            cancel_event.set()
+            cleanup_insp: SessionInspector | None = None
+            schedule_now = False
+            with handoff_lock:
+                handoff["cancelled"] = True
+                if handoff["worker_finished"]:
+                    if handoff["transferred"]:
+                        handoff["transferred"] = False
+                        cleanup_insp = result_box.get("inspector")
+                    if not handoff["gate_scheduled"]:
+                        handoff["gate_scheduled"] = True
+                        schedule_now = True
+            if cleanup_insp is not None:
+                try:
+                    cleanup_insp.close()
+                except Exception:
+                    pass
+            if schedule_now:
+                self._schedule_gate_release_from_thread(loop, dec_readonly=True)
+            raise
+
+        inspector_out: SessionInspector | None = None
+        gate_released = False
+        returned = False
+        try:
+            if "error" in result_box:
+                raise result_box["error"]
+            inspector_out = result_box.get("inspector")
+            if inspector_out is None:
+                raise ServiceError("cancelled", 499)
+            gate_released = True
+            await self._finish_gate_release(dec_readonly=True)
+            returned = True
+            return inspector_out
+        except BaseException as exc:
+            if not returned and inspector_out is not None:
+                try:
+                    inspector_out.close()
+                except Exception:
+                    pass
+            if not gate_released:
+                gate_released = True
+                await self._finish_gate_release(
+                    cancelling=isinstance(exc, asyncio.CancelledError),
+                    dec_readonly=True,
+                )
+            raise
+
+    inspectSession = inspect_session
 
     async def create_session(
         self,
@@ -394,8 +720,23 @@ class AgentServer:
     ) -> Session:
         """Create a new durable Session initialized with root ``main`` Conversation, schema v6, and start safePoint."""
         self._ensure_open()
-        async with self._update_lock:
+        sid = session_id if session_id is not None else new_ref()
+        paths = self._paths_for(sid)
+
+        async with self._state_cond:
+            while self._surface_updating or (
+                sid in self._exclusive_ops and self._exclusive_ops[sid] != "delete"
+            ):
+                await self._state_cond.wait()
             self._ensure_open()
+            if sid in self._deleting_sessions or self._exclusive_ops.get(sid) == "delete":
+                raise ServiceError("session-busy", 409, {"sessionId": sid})
+            if sid in self._open_sessions:
+                raise ServiceError("session-already-exists", 409, {"sessionId": sid})
+            self._exclusive_ops[sid] = "create"
+            self._opening_sessions += 1
+
+        try:
             surf = self._surface
             eff_profile_id = profile_id if profile_id is not None else surf.default_profile_id
             profile = surf.profiles.get(eff_profile_id)
@@ -410,21 +751,21 @@ class AgentServer:
             allowed_skill_ids = set(resolve_profile_allowed_skill_ids(profile, surf.skills))
             if skills is None:
                 loaded_skills = [
-                    sid
-                    for sid in ((profile.knowledge or {}).get("defaultSkills") or ())
-                    if sid in allowed_skill_ids
+                    sk_id
+                    for sk_id in ((profile.knowledge or {}).get("defaultSkills") or ())
+                    if sk_id in allowed_skill_ids
                 ]
             else:
                 if not isinstance(skills, (list, tuple)):
                     raise ServiceError("skill-not-allowed", 400, {"field": "skills"})
                 loaded_skills = []
                 seen_sk: set[str] = set()
-                for sid in skills:
-                    if not is_valid_skill_id(sid) or sid not in allowed_skill_ids:
-                        raise ServiceError("skill-not-allowed", 400, {"skillId": sid, "profileId": eff_profile_id})
-                    if sid not in seen_sk:
-                        seen_sk.add(sid)
-                        loaded_skills.append(sid)
+                for sk_id in skills:
+                    if not is_valid_skill_id(sk_id) or sk_id not in allowed_skill_ids:
+                        raise ServiceError("skill-not-allowed", 400, {"skillId": sk_id, "profileId": eff_profile_id})
+                    if sk_id not in seen_sk:
+                        seen_sk.add(sk_id)
+                        loaded_skills.append(sk_id)
 
             if profile.task_board is None and initial_tasks is not None:
                 if not isinstance(initial_tasks, (list, tuple)) or len(initial_tasks) > 0:
@@ -433,11 +774,7 @@ class AgentServer:
                         400,
                         {"field": "initialTasks", "reason": "task-board-disabled"},
                     )
-            sid = session_id if session_id is not None else new_ref()
-            paths = self._paths_for(sid)
-            if sid in self._deleting_sessions:
-                raise ServiceError("session-busy", 409, {"sessionId": sid})
-            if sid in self._open_sessions or paths.journal_path.exists():
+            if paths.journal_path.exists():
                 raise ServiceError("session-already-exists", 409, {"sessionId": sid})
             validated_metadata = validate_conversation_metadata(metadata)
             stamp = now()
@@ -535,25 +872,12 @@ class AgentServer:
                     emit_safe_point=True,
                     initial_branch_id=initial_branch_id,
                 )
-                session = Session(
-                    session_id=sid,
+                session = self._attach_opened_session(
+                    paths=paths,
                     journal=journal,
-                    get_surface=lambda: self._surface,
-                    acquire_tool_lease=self.acquire_tool_lease,
-                    resolve_credential=self._resolve_credential,
-                    protocol=self.protocol,
-                    compute_impl_hash=self._compute_hash,
-                    on_interaction=self._on_interaction,
-                    resolve_spawn=self._resolve_spawn,
-                    artifacts_dir=paths.artifacts_dir,
-                    blobs_dir=self.blobs_dir,
-                    skills_path=paths.skills_path,
-                    skill_snapshot=skill_snap,
-                    on_close=self._on_session_close,
+                    skill_snap=skill_snap,
+                    acquired_lock=acquired_lock,
                 )
-                self._register_open_session(sid, session, paths.journal_path)
-                if acquired_lock is not None:
-                    self._session_locks[sid] = acquired_lock
                 return session
             except Exception:
                 if journal is not None:
@@ -568,44 +892,220 @@ class AgentServer:
                     rollback=True,
                 )
                 raise
+        finally:
+            await self._finish_gate_release(exclusive_sids=(sid,), dec_opening=True)
 
     async def open_session(self, session_id: str) -> Session:
-        """Open an existing session from disk (cold replay via Journal, schema v6 check first)."""
+        """Non-blocking, cancellation-safe, O(working_set) session open (idempotent on concurrent open)."""
         self._ensure_open()
         paths = self._paths_for(session_id)
-        if session_id in self._deleting_sessions:
-            raise ServiceError("session-busy", 409, {"sessionId": session_id})
-        existing = self._open_sessions.get(session_id)
-        if existing is not None:
-            if not existing._closed:
-                return existing
-            await existing.close()
-        async with self._update_lock:
-            self._ensure_open()
-            if session_id in self._deleting_sessions:
-                raise ServiceError("session-busy", 409, {"sessionId": session_id})
-            rechecked = self._open_sessions.get(session_id)
-            if rechecked is not None and not rechecked._closed:
-                return rechecked
-            if not paths.journal_path.is_file():
-                raise ServiceError("session-not-found", 404, {"sessionId": session_id})
-            ident = _file_identity(paths.journal_path)
-            if ident is not None:
-                other_sid = self._open_by_identity.get(ident)
-                if other_sid is not None and other_sid != session_id:
-                    raise ServiceError(
-                        "session-already-open",
-                        409,
-                        {"constraint": "storage-owner", "sessionId": session_id},
-                    )
-                if ident in self._deleting_by_identity:
+
+        while True:
+            closing_session: Session | None = None
+            async with self._state_cond:
+                self._ensure_open()
+                if session_id in self._deleting_sessions or self._exclusive_ops.get(session_id) == "delete":
                     raise ServiceError("session-busy", 409, {"sessionId": session_id})
-            acquired_lock = (
-                self._acquire_existing_session_lock(paths)
-                if self.storage.lock_scope == "session"
-                else None
-            )
-            return self._attach_opened_session(paths, acquired_lock)
+                existing = self._open_sessions.get(session_id)
+                if existing is not None:
+                    if not existing._closed:
+                        return existing
+                    closing_session = existing
+                elif self._surface_updating or session_id in self._exclusive_ops:
+                    await self._state_cond.wait()
+                    continue
+                else:
+                    self._exclusive_ops[session_id] = "open"
+                    self._opening_sessions += 1
+                    open_by_ident_snap = dict(self._open_by_identity)
+                    del_by_ident_snap = set(self._deleting_by_identity)
+                    break
+
+            if closing_session is not None:
+                await closing_session.close()
+
+        loop = asyncio.get_running_loop()
+        cancel_event = threading.Event()
+        handoff_lock = threading.Lock()
+        handoff: dict[str, Any] = {
+            "cancelled": False,
+            "worker_finished": False,
+            "transferred": False,
+            "gate_scheduled": False,
+        }
+        result_box: dict[str, Any] = {}
+
+        def _open_worker() -> None:
+            acquired_lock: VolumeLock | None = None
+            journal: Journal | None = None
+            local_ok = False
+            try:
+                if cancel_event.is_set():
+                    return
+                if not paths.journal_path.is_file():
+                    raise ServiceError("session-not-found", 404, {"sessionId": session_id})
+                ident = _file_identity(paths.journal_path)
+                if ident is not None:
+                    other_sid = open_by_ident_snap.get(ident)
+                    if other_sid is not None and other_sid != session_id:
+                        raise ServiceError(
+                            "session-already-open",
+                            409,
+                            {"constraint": "storage-owner", "sessionId": session_id},
+                        )
+                    if ident in del_by_ident_snap:
+                        raise ServiceError("session-busy", 409, {"sessionId": session_id})
+
+                if cancel_event.is_set():
+                    return
+                if self.storage.lock_scope == "session":
+                    acquired_lock = self._acquire_existing_session_lock(paths)
+                if cancel_event.is_set():
+                    return
+                journal, skill_snap = self._open_journal_and_skills_sync(
+                    paths,
+                    cancel_event=cancel_event,
+                )
+                if cancel_event.is_set():
+                    return
+                result_box["journal"] = journal
+                result_box["acquired_lock"] = acquired_lock
+                result_box["skill_snap"] = skill_snap
+                result_box["ident"] = _file_identity(paths.journal_path)
+                local_ok = True
+            except JournalOpenCancelled:
+                pass
+            except BaseException as exc:
+                result_box["error"] = exc
+            finally:
+                need_cleanup = False
+                with handoff_lock:
+                    if local_ok and not handoff["cancelled"]:
+                        handoff["transferred"] = True
+                        handoff["worker_finished"] = True
+                    else:
+                        need_cleanup = True
+                if need_cleanup:
+                    if journal is not None:
+                        try:
+                            journal.close()
+                        except Exception:
+                            pass
+                    if acquired_lock is not None:
+                        try:
+                            acquired_lock.close()
+                        except Exception:
+                            pass
+                    should_schedule_gate = False
+                    with handoff_lock:
+                        handoff["worker_finished"] = True
+                        if handoff["cancelled"] and not handoff["gate_scheduled"]:
+                            handoff["gate_scheduled"] = True
+                            should_schedule_gate = True
+                    if should_schedule_gate:
+                        # STRICT ordering: Journal & VolumeLock are ALREADY closed before gate release!
+                        self._schedule_gate_release_from_thread(
+                            loop,
+                            exclusive_sids=(session_id,),
+                            dec_opening=True,
+                        )
+
+        worker_task = asyncio.create_task(asyncio.to_thread(_open_worker))
+        try:
+            await asyncio.shield(worker_task)
+        except BaseException:
+            cancel_event.set()
+            cleanup_here_journal: Journal | None = None
+            cleanup_here_lock: VolumeLock | None = None
+            schedule_gate_now = False
+            with handoff_lock:
+                handoff["cancelled"] = True
+                if handoff["worker_finished"]:
+                    if handoff["transferred"]:
+                        handoff["transferred"] = False
+                        cleanup_here_journal = result_box.get("journal")
+                        cleanup_here_lock = result_box.get("acquired_lock")
+                    if not handoff["gate_scheduled"]:
+                        handoff["gate_scheduled"] = True
+                        schedule_gate_now = True
+            if cleanup_here_journal is not None:
+                try:
+                    cleanup_here_journal.close()
+                except Exception:
+                    pass
+            if cleanup_here_lock is not None:
+                try:
+                    cleanup_here_lock.close()
+                except Exception:
+                    pass
+            if schedule_gate_now:
+                self._schedule_gate_release_from_thread(
+                    loop,
+                    exclusive_sids=(session_id,),
+                    dec_opening=True,
+                )
+            raise
+
+        gate_released = False
+        attached = False
+        journal: Journal | None = None
+        acquired_lock: VolumeLock | None = None
+        try:
+            if "error" in result_box:
+                raise result_box["error"]
+
+            journal = result_box.get("journal")
+            acquired_lock = result_box.get("acquired_lock")
+            skill_snap = result_box.get("skill_snap")
+            ident = result_box.get("ident")
+
+            if journal is None:
+                raise ServiceError("cancelled", 499)
+
+            async with self._state_cond:
+                self._ensure_open()
+                if ident is not None:
+                    other_sid = self._open_by_identity.get(ident)
+                    if other_sid is not None and other_sid != session_id:
+                        raise ServiceError(
+                            "session-already-open",
+                            409,
+                            {"constraint": "storage-owner", "sessionId": session_id},
+                        )
+                    if ident in self._deleting_by_identity:
+                        raise ServiceError("session-busy", 409, {"sessionId": session_id})
+                session = self._attach_opened_session(
+                    paths=paths,
+                    journal=journal,
+                    skill_snap=skill_snap,
+                    acquired_lock=acquired_lock,
+                )
+                attached = True
+                self._exclusive_ops.pop(session_id, None)
+                self._opening_sessions = max(0, self._opening_sessions - 1)
+                self._state_cond.notify_all()
+                gate_released = True
+            return session
+        except BaseException as exc:
+            if not attached:
+                if journal is not None:
+                    try:
+                        journal.close()
+                    except Exception:
+                        pass
+                if acquired_lock is not None:
+                    try:
+                        acquired_lock.close()
+                    except Exception:
+                        pass
+            if not gate_released:
+                gate_released = True
+                await self._finish_gate_release(
+                    cancelling=isinstance(exc, asyncio.CancelledError),
+                    exclusive_sids=(session_id,),
+                    dec_opening=True,
+                )
+            raise
 
     async def fork_session(
         self,
@@ -616,7 +1116,7 @@ class AgentServer:
         new_session_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> Session:
-        """Fork ``source_session_id`` into an independent ``Session`` from its quiescent head or ``point_id``."""
+        """Non-blocking, cancellation-safe fork of ``source_session_id`` with source ``_fork_readers`` protection."""
         self._ensure_open()
         eff_point_id, eff_new_sid, eff_meta_raw = parse_fork_options(
             options,
@@ -630,38 +1130,48 @@ class AgentServer:
         dest_sid = eff_new_sid if eff_new_sid is not None else new_ref()
         dest_paths = self._paths_for(dest_sid)
 
-        if source_session_id in self._deleting_sessions:
-            raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
-        if dest_sid in self._deleting_sessions:
-            raise ServiceError("session-busy", 409, {"sessionId": dest_sid})
+        source_exclusive_held = False
+        async with self._state_cond:
+            while self._surface_updating or (
+                source_session_id in self._exclusive_ops
+                and self._exclusive_ops[source_session_id] != "delete"
+            ):
+                await self._state_cond.wait()
+            self._ensure_open()
+            if source_session_id in self._deleting_sessions or self._exclusive_ops.get(source_session_id) == "delete":
+                raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
+            if dest_sid in self._deleting_sessions or self._exclusive_ops.get(dest_sid) == "delete":
+                raise ServiceError("session-busy", 409, {"sessionId": dest_sid})
+            if dest_sid in self._open_sessions:
+                raise ServiceError("session-already-exists", 409, {"sessionId": dest_sid})
 
-        opened_source = self._open_sessions.get(source_session_id)
-        if opened_source is None:
-            if not source_paths.journal_path.is_file():
-                raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
-            src_ident = _file_identity(source_paths.journal_path)
-            if src_ident is not None:
-                if src_ident in self._deleting_by_identity:
-                    raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
-                other_src_sid = self._open_by_identity.get(src_ident)
-                if other_src_sid is not None and other_src_sid != source_session_id:
+            opened_source = self._open_sessions.get(source_session_id)
+            if opened_source is None:
+                if not source_paths.journal_path.is_file():
                     raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
-        if dest_sid in self._open_sessions or dest_paths.journal_path.exists():
-            raise ServiceError("session-already-exists", 409, {"sessionId": dest_sid})
+                src_ident = _file_identity(source_paths.journal_path)
+                if src_ident is not None:
+                    if src_ident in self._deleting_by_identity:
+                        raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
+                    other_src_sid = self._open_by_identity.get(src_ident)
+                    if other_src_sid is not None and other_src_sid != source_session_id:
+                        raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
+            if dest_paths.journal_path.exists():
+                raise ServiceError("session-already-exists", 409, {"sessionId": dest_sid})
 
-        source_lock: VolumeLock | None = None
-        try:
-            if opened_source is not None and not opened_source._closed:
-                def _extract_from_open() -> dict[str, Any]:
-                    try:
-                        raw_bytes = source_paths.journal_path.read_bytes()
-                    except FileNotFoundError:
-                        raise ServiceError("session-not-found", 404, {"sessionId": source_session_id}) from None
-                    except OSError:
-                        raise ServiceError("storage-failed", 503) from None
-                    return extract_fork_cut(
+            self._fork_readers[source_session_id] = self._fork_readers.get(source_session_id, 0) + 1
+            self._opening_sessions += 1
+            if opened_source is None and eff_point_id is None:
+                self._exclusive_ops[source_session_id] = "fork_source"
+                source_exclusive_held = True
+
+        phase1_excl: tuple[str, ...] = (source_session_id,) if source_exclusive_held else ()
+        open_plan: dict[str, Any] | None = None
+        if opened_source is not None and not opened_source._closed:
+            try:
+                def _extract_plan_locked() -> dict[str, Any]:
+                    return extract_fork_plan(
                         src_journal=opened_source.journal,
-                        raw_bytes=raw_bytes,
                         source_session_id=source_session_id,
                         point_id=eff_point_id,
                         live_is_busy=opened_source.is_busy(),
@@ -669,40 +1179,67 @@ class AgentServer:
                         compute_hash=self._compute_hash,
                     )
 
-                cut = await opened_source.run_with_commit_lock(_extract_from_open)
+                open_plan = await opened_source.run_with_commit_lock(_extract_plan_locked)
+            except BaseException as exc:
+                await self._finish_gate_release(
+                    cancelling=isinstance(exc, asyncio.CancelledError),
+                    exclusive_sids=phase1_excl,
+                    dec_opening=True,
+                    dec_fork_reader_sid=source_session_id,
+                )
+                raise
+        elif opened_source is not None and eff_point_id is None:
+            await self._finish_gate_release(
+                exclusive_sids=phase1_excl,
+                dec_opening=True,
+                dec_fork_reader_sid=source_session_id,
+            )
+            raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
 
+        # Phase 2: reserve dest_sid exclusively only after source commit-lock snapshot completes
+        try:
+            async with self._state_cond:
+                while (
+                    dest_sid in self._exclusive_ops and self._exclusive_ops[dest_sid] != "delete"
+                ):
+                    await self._state_cond.wait()
                 self._ensure_open()
-                if dest_sid in self._deleting_sessions:
+                if dest_sid in self._deleting_sessions or self._exclusive_ops.get(dest_sid) == "delete":
                     raise ServiceError("session-busy", 409, {"sessionId": dest_sid})
                 if dest_sid in self._open_sessions or dest_paths.journal_path.exists():
                     raise ServiceError("session-already-exists", 409, {"sessionId": dest_sid})
-            elif opened_source is not None and eff_point_id is None:
-                raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
-            else:
-                if self.storage.lock_scope == "session" and eff_point_id is None:
-                    source_lock = self._acquire_existing_session_lock(source_paths)
-                cut = read_cold_fork_cut(
-                    source_paths=source_paths,
-                    source_session_id=source_session_id,
-                    point_id=eff_point_id,
-                    profiles=self.profiles,
-                    compute_hash=self._compute_hash,
-                )
-
-            jsonl_payload, req_artifacts, req_responses, opt_digests = rewrite_fork_journal(
-                cut,
-                dest_sid=dest_sid,
-                clean_metadata=clean_metadata,
+                self._exclusive_ops[dest_sid] = "fork_dest"
+        except BaseException as exc:
+            await self._finish_gate_release(
+                cancelling=isinstance(exc, asyncio.CancelledError),
+                exclusive_sids=phase1_excl,
+                dec_opening=True,
+                dec_fork_reader_sid=source_session_id,
             )
+            raise
 
+        all_excl: tuple[str, ...] = (dest_sid, source_session_id) if source_exclusive_held else (dest_sid,)
+
+        loop = asyncio.get_running_loop()
+        cancel_event = threading.Event()
+        handoff_lock = threading.Lock()
+        handoff: dict[str, Any] = {
+            "cancelled": False,
+            "worker_finished": False,
+            "transferred": False,
+            "gate_scheduled": False,
+        }
+        result_box: dict[str, Any] = {}
+        profiles_snap = self.profiles
+
+        def _fork_worker() -> None:
+            source_lock: VolumeLock | None = None
             dest_lock: VolumeLock | None = None
             dest_dir_created = False
-            if self.storage.lock_scope == "session":
-                dest_lock, dest_dir_created = self._acquire_new_session_lock(dest_paths)
-            else:
-                dest_dir_created = dest_paths.session_dir is not None and not dest_paths.session_dir.exists()
-
+            dest_journal: Journal | None = None
             tmp_path = dest_paths.journal_path.parent / f".fork-{new_ref()}.tmp"
+            local_ok = False
+            dest_touched = False
 
             def _release_source_lock_after_copy() -> None:
                 nonlocal source_lock
@@ -714,6 +1251,48 @@ class AgentServer:
                         pass
 
             try:
+                if cancel_event.is_set():
+                    return
+                if open_plan is not None:
+                    raw_rows = read_fork_raw_rows_from_slice(
+                        source_paths.journal_path,
+                        open_plan["snapshot_offset"],
+                        open_plan["read_until_seq"],
+                        source_session_id=source_session_id,
+                    )
+                    cut = {**open_plan, "raw_rows": raw_rows}
+                else:
+                    if self.storage.lock_scope == "session" and eff_point_id is None:
+                        source_lock = self._acquire_existing_session_lock(source_paths)
+                    if cancel_event.is_set():
+                        return
+                    cut = read_cold_fork_cut(
+                        source_paths=source_paths,
+                        source_session_id=source_session_id,
+                        point_id=eff_point_id,
+                        profiles=profiles_snap,
+                        compute_hash=self._compute_hash,
+                        cancel_event=cancel_event,
+                    )
+
+                if cancel_event.is_set():
+                    return
+                jsonl_payload, req_artifacts, req_responses, opt_digests = rewrite_fork_journal(
+                    cut,
+                    dest_sid=dest_sid,
+                    clean_metadata=clean_metadata,
+                )
+                if cancel_event.is_set():
+                    return
+
+                if self.storage.lock_scope == "session":
+                    dest_lock, dest_dir_created = self._acquire_new_session_lock(dest_paths)
+                else:
+                    dest_dir_created = dest_paths.session_dir is not None and not dest_paths.session_dir.exists()
+                dest_touched = True
+
+                if cancel_event.is_set():
+                    return
                 copy_fork_bundle_and_write_journal(
                     source_paths=source_paths,
                     dest_paths=dest_paths,
@@ -724,31 +1303,180 @@ class AgentServer:
                     tmp_path=tmp_path,
                     on_source_copied=_release_source_lock_after_copy,
                 )
-                async with self._update_lock:
-                    self._ensure_open()
-                    return self._attach_opened_session(
-                        dest_paths,
-                        dest_lock,
-                        release_lock_on_error=False,
-                    )
-            except Exception:
+                if cancel_event.is_set():
+                    return
+                dest_journal, skill_snap = self._open_journal_and_skills_sync(
+                    dest_paths,
+                    cancel_event=cancel_event,
+                )
+                if cancel_event.is_set():
+                    return
+                result_box["journal"] = dest_journal
+                result_box["dest_lock"] = dest_lock
+                result_box["skill_snap"] = skill_snap
+                result_box["dest_dir_created"] = dest_dir_created
+                local_ok = True
+            except JournalOpenCancelled:
+                pass
+            except BaseException as exc:
+                result_box["error"] = exc
+            finally:
+                if source_lock is not None:
+                    try:
+                        source_lock.close()
+                    except Exception:
+                        pass
+                need_cleanup = False
+                with handoff_lock:
+                    if local_ok and not handoff["cancelled"]:
+                        handoff["transferred"] = True
+                        handoff["worker_finished"] = True
+                    else:
+                        need_cleanup = True
+                if need_cleanup:
+                    if dest_journal is not None:
+                        try:
+                            dest_journal.close()
+                        except Exception:
+                            pass
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    if dest_touched:
+                        self._atomic_cleanup_session_files(
+                            dest_paths,
+                            dest_lock,
+                            remove_session_dir=dest_dir_created,
+                            rollback=True,
+                        )
+                    elif dest_lock is not None:
+                        try:
+                            dest_lock.close()
+                        except Exception:
+                            pass
+                    should_schedule_gate = False
+                    with handoff_lock:
+                        handoff["worker_finished"] = True
+                        if handoff["cancelled"] and not handoff["gate_scheduled"]:
+                            handoff["gate_scheduled"] = True
+                            should_schedule_gate = True
+                    if should_schedule_gate:
+                        self._schedule_gate_release_from_thread(
+                            loop,
+                            exclusive_sids=all_excl,
+                            dec_opening=True,
+                            dec_fork_reader_sid=source_session_id,
+                        )
+
+        worker_task = asyncio.create_task(asyncio.to_thread(_fork_worker))
+        try:
+            await asyncio.shield(worker_task)
+        except BaseException:
+            cancel_event.set()
+            cleanup_journal: Journal | None = None
+            cleanup_lock: VolumeLock | None = None
+            cleanup_dir_created = False
+            schedule_gate_now = False
+            with handoff_lock:
+                handoff["cancelled"] = True
+                if handoff["worker_finished"]:
+                    if handoff["transferred"]:
+                        handoff["transferred"] = False
+                        cleanup_journal = result_box.get("journal")
+                        cleanup_lock = result_box.get("dest_lock")
+                        cleanup_dir_created = bool(result_box.get("dest_dir_created", False))
+                    if not handoff["gate_scheduled"]:
+                        handoff["gate_scheduled"] = True
+                        schedule_gate_now = True
+            if cleanup_journal is not None:
                 try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
+                    cleanup_journal.close()
+                except Exception:
                     pass
                 self._atomic_cleanup_session_files(
                     dest_paths,
-                    dest_lock,
-                    remove_session_dir=dest_dir_created,
+                    cleanup_lock,
+                    remove_session_dir=cleanup_dir_created,
                     rollback=True,
                 )
-                raise
-        finally:
-            if source_lock is not None:
+            elif cleanup_lock is not None:
                 try:
-                    source_lock.close()
+                    cleanup_lock.close()
                 except Exception:
                     pass
+            if schedule_gate_now:
+                self._schedule_gate_release_from_thread(
+                    loop,
+                    exclusive_sids=all_excl,
+                    dec_opening=True,
+                    dec_fork_reader_sid=source_session_id,
+                )
+            raise
+
+        gate_released = False
+        attached = False
+        dest_journal: Journal | None = None
+        dest_lock: VolumeLock | None = None
+        dest_dir_created = False
+        try:
+            if "error" in result_box:
+                raise result_box["error"]
+
+            dest_journal = result_box.get("journal")
+            dest_lock = result_box.get("dest_lock")
+            skill_snap = result_box.get("skill_snap")
+            dest_dir_created = bool(result_box.get("dest_dir_created", False))
+            if dest_journal is None:
+                raise ServiceError("cancelled", 499)
+
+            async with self._state_cond:
+                self._ensure_open()
+                session = self._attach_opened_session(
+                    paths=dest_paths,
+                    journal=dest_journal,
+                    skill_snap=skill_snap,
+                    acquired_lock=dest_lock,
+                )
+                attached = True
+                for ex_sid in all_excl:
+                    self._exclusive_ops.pop(ex_sid, None)
+                self._opening_sessions = max(0, self._opening_sessions - 1)
+                rem = self._fork_readers.get(source_session_id, 0) - 1
+                if rem <= 0:
+                    self._fork_readers.pop(source_session_id, None)
+                else:
+                    self._fork_readers[source_session_id] = rem
+                self._state_cond.notify_all()
+                gate_released = True
+            return session
+        except BaseException as exc:
+            if not attached:
+                if dest_journal is not None:
+                    try:
+                        dest_journal.close()
+                    except Exception:
+                        pass
+                    self._atomic_cleanup_session_files(
+                        dest_paths,
+                        dest_lock,
+                        remove_session_dir=dest_dir_created,
+                        rollback=True,
+                    )
+                elif dest_lock is not None:
+                    try:
+                        dest_lock.close()
+                    except Exception:
+                        pass
+            if not gate_released:
+                gate_released = True
+                await self._finish_gate_release(
+                    cancelling=isinstance(exc, asyncio.CancelledError),
+                    exclusive_sids=all_excl,
+                    dec_opening=True,
+                    dec_fork_reader_sid=source_session_id,
+                )
+            raise
 
     forkSession = fork_session
 
@@ -756,11 +1484,19 @@ class AgentServer:
         """Delete a quiescent session's journal, artifacts, and index files; reject active sessions with 409 session-busy."""
         self._ensure_open()
         paths = self._paths_for(session_id)
-        if session_id in self._deleting_sessions:
-            raise ServiceError("session-busy", 409, {"sessionId": session_id})
         del_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._deleting_sessions[session_id] = del_done
+
+        async with self._state_cond:
+            while self._fork_readers.get(session_id, 0) > 0:
+                await self._state_cond.wait()
+            self._ensure_open()
+            if session_id in self._deleting_sessions or session_id in self._exclusive_ops:
+                raise ServiceError("session-busy", 409, {"sessionId": session_id})
+            self._exclusive_ops[session_id] = "delete"
+            self._deleting_sessions[session_id] = del_done
+
         deleting_ident: _FileIdentity | None = None
+        gate_owned_by_worker = False
         try:
             held_lock: VolumeLock | None = None
             opened = self._open_sessions.get(session_id)
@@ -779,16 +1515,26 @@ class AgentServer:
                     opened._closed = True
 
                 await opened.run_with_commit_lock(_check_idle_and_reserve)
+                opened.journal.suppress_derived_publication()
                 self._suppress_unlock_on_close.add(session_id)
                 try:
                     await opened.close()
-                except Exception:
+                except BaseException:
                     self._suppress_unlock_on_close.discard(session_id)
-                    self._release_session_lock(session_id)
+                    if session_id not in self._open_sessions or (
+                        opened._close_task is None or opened._close_task.done()
+                    ):
+                        self._release_session_lock(session_id)
                     raise
                 finally:
                     self._suppress_unlock_on_close.discard(session_id)
                 held_lock = self._session_locks.pop(session_id, None)
+                self._atomic_cleanup_session_files(
+                    paths,
+                    held_lock,
+                    remove_session_dir=True,
+                    rollback=False,
+                )
             else:
                 if not paths.journal_path.is_file():
                     raise ServiceError("session-not-found", 404, {"sessionId": session_id})
@@ -805,46 +1551,124 @@ class AgentServer:
                         raise ServiceError("session-busy", 409, {"sessionId": session_id})
                     deleting_ident = ident
                     self._deleting_by_identity.add(deleting_ident)
-                if self.storage.lock_scope == "session":
-                    held_lock = self._acquire_existing_session_lock(paths)
-                try:
-                    validate_first_line_meta(first_line_meta_info(paths.journal_path), session_id)
-                    journal = Journal(
-                        paths.journal_path,
-                        session_id=session_id,
-                        response_artifacts_dir=paths.artifacts_dir,
-                        index_dir=paths.index_dir,
-                        read_only=True,
-                    )
-                    try:
-                        meta_sid = meta_session_id(journal.records)
-                        if SESSION_META_KEY in journal.records and meta_sid != session_id:
-                            raise ServiceError("session-not-found", 404, {"sessionId": session_id})
-                        check_session_schema_version(journal.records)
-                        if not point_ready(journal.records):
-                            raise ServiceError("session-busy", 409, {"sessionId": session_id})
-                    finally:
-                        journal.close()
-                except Exception:
-                    if held_lock is not None:
-                        try:
-                            held_lock.close()
-                        except Exception:
-                            pass
-                    raise
 
-            self._atomic_cleanup_session_files(
-                paths,
-                held_lock,
-                remove_session_dir=True,
-                rollback=False,
-            )
+                loop = asyncio.get_running_loop()
+                cancel_event = threading.Event()
+                handoff_lock = threading.Lock()
+                handoff = {
+                    "cancelled": False,
+                    "worker_finished": False,
+                    "gate_scheduled": False,
+                }
+                result_box: dict[str, Any] = {}
+
+                def _cold_delete_worker() -> None:
+                    cold_lock: VolumeLock | None = None
+                    journal: Journal | None = None
+                    try:
+                        if cancel_event.is_set():
+                            return
+                        if self.storage.lock_scope == "session":
+                            cold_lock = self._acquire_existing_session_lock(paths)
+                        if cancel_event.is_set():
+                            return
+                        validate_first_line_meta(first_line_meta_info(paths.journal_path), session_id)
+                        if cancel_event.is_set():
+                            return
+                        journal = Journal(
+                            paths.journal_path,
+                            session_id=session_id,
+                            response_artifacts_dir=paths.artifacts_dir,
+                            index_dir=paths.index_dir,
+                            read_only=True,
+                            cancel_event=cancel_event,
+                        )
+                        try:
+                            if cancel_event.is_set():
+                                return
+                            meta_sid = meta_session_id(journal.records)
+                            if SESSION_META_KEY in journal.records and meta_sid != session_id:
+                                raise ServiceError("session-not-found", 404, {"sessionId": session_id})
+                            check_session_schema_version(journal.records)
+                            if not point_ready(journal.records, journal=journal):
+                                raise ServiceError("session-busy", 409, {"sessionId": session_id})
+                        finally:
+                            j_to_close, journal = journal, None
+                            if j_to_close is not None:
+                                try:
+                                    j_to_close.close()
+                                except Exception:
+                                    pass
+                        if cancel_event.is_set():
+                            return
+                        lock_for_cleanup, cold_lock = cold_lock, None
+                        self._atomic_cleanup_session_files(
+                            paths,
+                            lock_for_cleanup,
+                            remove_session_dir=True,
+                            rollback=False,
+                        )
+                    except JournalOpenCancelled:
+                        pass
+                    except BaseException as exc:
+                        result_box["error"] = exc
+                    finally:
+                        if journal is not None:
+                            try:
+                                journal.close()
+                            except Exception:
+                                pass
+                        if cold_lock is not None:
+                            try:
+                                cold_lock.close()
+                            except Exception:
+                                pass
+                        should_schedule_gate = False
+                        with handoff_lock:
+                            handoff["worker_finished"] = True
+                            if handoff["cancelled"] and not handoff["gate_scheduled"]:
+                                handoff["gate_scheduled"] = True
+                                should_schedule_gate = True
+                        if should_schedule_gate:
+                            self._schedule_gate_release_from_thread(
+                                loop,
+                                exclusive_sids=(session_id,),
+                                clear_deleting_sid=session_id,
+                                clear_deleting_ident=deleting_ident,
+                                deleting_future=del_done,
+                            )
+
+                worker_task = asyncio.create_task(asyncio.to_thread(_cold_delete_worker))
+                try:
+                    await asyncio.shield(worker_task)
+                except BaseException:
+                    cancel_event.set()
+                    schedule_now = False
+                    with handoff_lock:
+                        handoff["cancelled"] = True
+                        if handoff["worker_finished"] and not handoff["gate_scheduled"]:
+                            handoff["gate_scheduled"] = True
+                            schedule_now = True
+                    gate_owned_by_worker = True
+                    if schedule_now:
+                        self._schedule_gate_release_from_thread(
+                            loop,
+                            exclusive_sids=(session_id,),
+                            clear_deleting_sid=session_id,
+                            clear_deleting_ident=deleting_ident,
+                            deleting_future=del_done,
+                        )
+                    raise
+                if "error" in result_box:
+                    raise result_box["error"]
         finally:
-            if deleting_ident is not None:
-                self._deleting_by_identity.discard(deleting_ident)
-            self._deleting_sessions.pop(session_id, None)
-            if not del_done.done():
-                del_done.set_result(None)
+            if not gate_owned_by_worker:
+                await self._finish_gate_release(
+                    exclusive_sids=(session_id,),
+                    clear_deleting_sid=session_id,
+                    clear_deleting_ident=deleting_ident,
+                    deleting_future=del_done,
+                )
 
     async def close(self) -> None:
         if self._close_task is not None:
@@ -857,9 +1681,14 @@ class AgentServer:
 
         async def _do_close() -> None:
             try:
-                pending_deletes = list(self._deleting_sessions.values())
-                if pending_deletes:
-                    await asyncio.gather(*pending_deletes, return_exceptions=True)
+                async with self._state_cond:
+                    while (
+                        self._opening_sessions > 0
+                        or self._inflight_readonly_ops > 0
+                        or self._surface_updating
+                        or bool(self._deleting_sessions)
+                    ):
+                        await self._state_cond.wait()
                 for sess in list(self._open_sessions.values()):
                     try:
                         await sess.close()

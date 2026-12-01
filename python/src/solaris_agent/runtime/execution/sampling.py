@@ -10,6 +10,7 @@ from ...llm.chat_completions import estimate_input_tokens
 from ...records.attempt import attempt_change, request_change
 from ...records.conversation import (
     conversation_change,
+    load_active_window_messages,
     load_compaction_view,
     load_conversation_messages,
     load_session_overrides,
@@ -77,7 +78,7 @@ def build_step_payload(
         has_own_persisted_artifacts=has_own_persisted_artifacts(host.records, cid),
         has_active_background_tasks=host.background_tasks.has_active_for_conversation(cid),
     )
-    raw_msgs = load_conversation_messages(host.records, cid)
+    raw_msgs = load_active_window_messages(host.records, cid, live_comp)
     loaded_skills = load_active_skills(
         active_binding.get("loadedSkills") or [],
         skill_snapshot=pinned_skill_snap,

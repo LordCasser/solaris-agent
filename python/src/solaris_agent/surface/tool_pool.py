@@ -295,7 +295,52 @@ def derive_admitted_deferred_tools(
     if vis is not None and vis["nodes"]:
         visible_seqs = {idx["nodes"][nid]["seq"] for nid in vis["nodes"]}
 
-    decl_order: dict[str, tuple[int, int]] = {}
+    sec = getattr(journal, "secondary_meta", None)
+    if sec is not None:
+        decl_order: dict[str, tuple[int, int]] = {}
+        conv_map = sec.active_conv_messages.get(conversation_id) or {}
+        for m_idx in sec.active_sorted_message_indices(conversation_id):
+            m_meta = conv_map[m_idx][1]
+            if m_meta.get("role") == "assistant":
+                refs = m_meta.get("assistantToolCallRefs")
+                if refs:
+                    for pos, cref in enumerate(refs):
+                        decl_order[cref] = (m_idx, pos)
+
+        admitted_events: list[tuple[int, int, int, int, list[str]]] = []
+        for cref, (latest_seq, c_meta) in sec.active_calls.items():
+            if (
+                c_meta.get("conversationId") != conversation_id
+                or not c_meta.get("isAdmittedSearchTools")
+            ):
+                continue
+            names = c_meta.get("admittedToolNames") or []
+            if not names:
+                continue
+            commit_seq = latest_seq
+            change_index = int(c_meta.get("changeIndex", 0))
+            for seq in sec.version_seqs.get(f"call:{cref}") or ():
+                if visible_seqs is not None and seq not in visible_seqs:
+                    continue
+                ver_meta = sec.calls_meta_at.get((cref, seq))
+                if ver_meta is not None and ver_meta.get("status") == "succeeded":
+                    commit_seq = seq
+                    change_index = int(ver_meta.get("changeIndex", 0))
+                    break
+            m_idx, pos = decl_order.get(cref, (10**9, 10**9))
+            admitted_events.append((commit_seq, m_idx, pos, change_index, names))
+
+        admitted_events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for _, _, _, _, names in admitted_events:
+            for n in names:
+                if n in effective_deferred_set and n not in seen:
+                    seen.add(n)
+                    ordered.append(n)
+        return ordered
+
+    decl_order = {}
     for msg in load_conversation_messages(records, conversation_id):
         if msg.get("role") == "assistant" and msg.get("toolCalls"):
             m_idx = int(msg.get("index", 0))
@@ -304,9 +349,12 @@ def derive_admitted_deferred_tools(
                 if isinstance(cref, str) and cref:
                     decl_order[cref] = (m_idx, pos)
 
-    admitted_events: list[tuple[int, int, int, list[str]]] = []
-    for key, val in records.items():
-        if not key.startswith("call:") or not isinstance(val, dict):
+    admitted_events_fallback: list[tuple[int, int, int, list[str]]] = []
+    for key in records:
+        if not key.startswith("call:"):
+            continue
+        val = records.get(key)
+        if not isinstance(val, dict):
             continue
         if (
             val.get("conversationId") != conversation_id
@@ -314,7 +362,7 @@ def derive_admitted_deferred_tools(
             or val.get("status") != "succeeded"
         ):
             continue
-        names: list[str] = []
+        names = []
         disc = val.get("discovery")
         if isinstance(disc, dict) and isinstance(disc.get("admitted"), list):
             names = [n for n in disc["admitted"] if isinstance(n, str)]
@@ -336,12 +384,12 @@ def derive_admitted_deferred_tools(
                 break
         cref = val.get("callRef", "")
         m_idx, pos = decl_order.get(cref, (10**9, 10**9))
-        admitted_events.append((commit_seq, m_idx, pos, names))
+        admitted_events_fallback.append((commit_seq, m_idx, pos, names))
 
-    admitted_events.sort(key=lambda item: (item[0], item[1], item[2]))
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for _, _, _, names in admitted_events:
+    admitted_events_fallback.sort(key=lambda item: (item[0], item[1], item[2]))
+    ordered = []
+    seen = set()
+    for _, _, _, names in admitted_events_fallback:
         for n in names:
             if n in effective_deferred_set and n not in seen:
                 seen.add(n)
@@ -706,6 +754,33 @@ def find_last_announced_tool_pool(
     conversation_id: str,
 ) -> dict[str, Any] | None:
     """Return ``announcedToolPool`` of the latest durably committed ``purpose='turn'`` request on this branch."""
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None and hasattr(journal, "read_request_announced_tool_pool"):
+        conv_map = sec.active_conv_messages.get(conversation_id)
+        if not conv_map:
+            return None
+        for m_idx in reversed(sec.active_sorted_message_indices(conversation_id)):
+            m_meta = conv_map[m_idx][1]
+            if m_meta.get("role") != "assistant" or m_meta.get("synthetic") is True:
+                continue
+            resp_ref = m_meta.get("responseRef")
+            if not isinstance(resp_ref, str) or not resp_ref:
+                continue
+            req_entry = sec.requests_latest.get(resp_ref)
+            if req_entry is None:
+                continue
+            req_meta = req_entry[1]
+            if (
+                req_meta.get("purpose") == "turn"
+                and req_meta.get("hasResult") is True
+                and req_meta.get("hasAnnouncedToolPool") is True
+            ):
+                pool = journal.read_request_announced_tool_pool(resp_ref)
+                if isinstance(pool, dict):
+                    return pool
+        return None
+
     msgs = load_conversation_messages(records, conversation_id)
     for msg in reversed(msgs):
         if msg.get("role") != "assistant" or msg.get("synthetic") is True:

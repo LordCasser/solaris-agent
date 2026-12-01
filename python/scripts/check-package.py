@@ -8,6 +8,8 @@ Layers 1–5 + v0.6.0 SettleGate, TaskBoard, fork_session + v0.7.0 StorageOption
 and session-scoped locking + v0.8.0 dynamic HostSurface, ToolPool, 3-layer
 overrides, list_tools, and sideband tools_mode + v0.9.0 Agent Skills discovery,
 volume CAS skills.json v2, resolve_spawn, load_skill, read_artifact, and Schema v6
++ v0.10.0 lazy session open, indexed reads (messages_page, message_summaries,
+tool_facts_by_refs), list_session_summaries, and lock-free inspect_session
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -59,6 +61,7 @@ from solaris_agent import (
     ModelError,
     SESSION_SCHEMA_VERSION,
     ServiceError,
+    SessionInspector,
     SpawnResolution,
     StorageOptions,
     ToolGroupUpdate,
@@ -227,9 +230,10 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 / v0.9.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools, sideband tools_mode,
-        # Agent Skills discovery, volume CAS .skill-blobs, resolve_spawn, and KV-safe load_skill
-        assert __version__ == "0.9.0"
+        # v0.8.0 / v0.9.0 / v0.10.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools, sideband tools_mode,
+        # Agent Skills discovery, volume CAS .skill-blobs, resolve_spawn, KV-safe load_skill, lazy index,
+        # indexed reads, list_session_summaries, and lock-free inspect_session
+        assert __version__ == "0.10.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -299,7 +303,44 @@ async def main():
 
             pr_dis = await sd.conversations.foreground().probe(prompt="status", tools_mode="disabled")
             assert pr_dis["text"] == "probe-disabled-ok"
+
+            # v0.10.0 indexed reads, list_session_summaries, and lock-free SessionInspector
+            page = sd.messages_page({"mode": "latest", "limit": 2})
+            assert page["conversationId"] == "main" and len(page["items"]) == 2
+            sums = sd.message_summaries(roles=["user", "assistant"], max_preview_chars=16)
+            assert sums["totalMatching"] >= 2 and all(len(it["preview"]) <= 16 for it in sums["items"])
+            tf_all = sd.tool_facts()
+            assert len(tf_all) == 1
+            batch_tf = sd.tool_facts_by_refs([tf_all[0]["callRef"], "missing-ref"])
+            assert len(batch_tf["items"]) == 1 and batch_tf["missing"] == ["missing-ref"]
+
+            # Lock-free inspect_session while S_DYN is still open and locked!
+            insp = await srv_dyn.inspect_session("S_DYN")
+            assert isinstance(insp, SessionInspector)
+            try:
+                iview = insp.view()
+                assert iview["sessionId"] == "S_DYN" and "implementation" not in iview
+                assert insp.messages_page(mode="latest", limit=2)["items"] == page["items"]
+                assert insp.message_summaries(roles=["user", "assistant"], max_preview_chars=16)["items"] == sums["items"]
+                assert insp.tool_facts_by_refs([tf_all[0]["callRef"]])["items"][0]["callRef"] == tf_all[0]["callRef"]
+                assert insp.usage() == sd.usage()
+                assert insp.usage()["totals"]["tokens"]["total"] > 0
+                assert len(insp.list_safe_points()["items"]) >= 1
+            finally:
+                insp.close()
+                insp.close()  # idempotent
+            try:
+                insp.view()
+                raise SystemExit("expected 503 session-closed after inspector.close()")
+            except ServiceError as exc:
+                assert exc.code == "session-closed" and exc.status == 503
+
+            open_summaries = await srv_dyn.list_session_summaries()
+            assert len(open_summaries) == 1 and open_summaries[0]["status"] == "ok" and open_summaries[0]["isOpen"] is True
             await sd.close()
+            assert (dyn_dir / "sessions" / "S_DYN" / "index" / "manifest.json").is_file()
+            closed_summaries = await srv_dyn.list_session_summaries()
+            assert len(closed_summaries) == 1 and closed_summaries[0]["status"] == "ok" and closed_summaries[0]["isOpen"] is False
         finally:
             await srv_dyn.close()
 

@@ -10,6 +10,7 @@ import {
   type ReActPhase,
 } from '../records/conversation.js';
 import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import { loadTaskBoard, type TaskBoardSummary } from '../records/taskBoard.js';
 import { clone, isJsonObject } from '../util/json.js';
 
@@ -60,65 +61,131 @@ export function projectActivityView(
   conversationId?: string,
 ): ActivityView {
   const meta = parseSessionMeta(records.get(SESSION_META_KEY));
+  const metaView = getBranchMetaView(records);
 
-  // Index latest attempt status per requestRef
-  const forms: Array<{ id: string; requestRef: string; number: number; value: Record<string, unknown> }> = [];
-  for (const [key, value] of records) {
-    if (!key.startsWith(ATTEMPT_PREFIX) || !isJsonObject(value)) continue;
-    const identity = parseAttemptKey(key);
-    if (identity === null || typeof value.number !== 'number') continue;
-    forms.push({ id: key, requestRef: identity.requestRef, number: identity.number ?? value.number, value });
-  }
-  const attemptsByReq = new Map<string, Array<{ number: number; status: string }>>();
-  for (const form of uniqueAttemptForms(forms)) {
-    const list = attemptsByReq.get(form.requestRef) ?? [];
-    list.push({ number: form.number, status: String(form.value.status) });
-    attemptsByReq.set(form.requestRef, list);
-  }
-
-  // Project requests
   const requests: ActivityRequest[] = [];
   const modelCallsByConv = new Map<string, number>();
-  for (const [key, value] of records) {
-    if (!key.startsWith('request:') || !isJsonObject(value)) continue;
-    const requestRef = key.slice('request:'.length);
-    const ownerCid = isJsonObject(value.owner) && typeof value.owner.conversationId === 'string'
-      ? value.owner.conversationId
-      : null;
-    const attempts = attemptsByReq.get(requestRef) ?? [];
-    if (ownerCid !== null) {
-      modelCallsByConv.set(ownerCid, (modelCallsByConv.get(ownerCid) ?? 0) + attempts.length);
-    }
-    const latest = attempts.at(-1);
-    let status: RequestStage = 'pending';
-    if (attempts.some(a => a.status === 'succeeded') || value.result !== undefined) status = 'completed';
-    else if (latest?.status === 'cancelled') status = 'cancelled';
-    else if (latest?.status === 'failed') status = 'failed';
-    else if (latest?.status === 'pending') status = runtime?.activeRequests?.has(requestRef) ? 'running' : 'unknown';
+  const toolCallsByConv = new Map<string, number>();
 
-    if (conversationId === undefined || ownerCid === conversationId) {
-      requests.push({
-        requestRef,
-        purpose: typeof value.purpose === 'string' ? value.purpose : 'turn',
-        status,
-        conversationId: ownerCid,
+  if (metaView !== undefined) {
+    // O(working_set) projection using SecondaryMetaIndex (zero historical request/attempt/call preads).
+    const forms: Array<{ id: string; requestRef: string; number: number; value: { status: string; digest: string } }> = [];
+    for (const slot of metaView.attempts()) {
+      if (slot.meta.number < 1) continue;
+      forms.push({
+        id: slot.meta.key,
+        requestRef: slot.meta.ref,
+        number: slot.meta.number,
+        value: { status: slot.meta.status, digest: slot.digest },
       });
     }
-  }
+    const attemptsByReq = new Map<string, Array<{ number: number; status: string }>>();
+    for (const form of uniqueAttemptForms(forms)) {
+      const list = attemptsByReq.get(form.requestRef) ?? [];
+      list.push({ number: form.number, status: form.value.status });
+      attemptsByReq.set(form.requestRef, list);
+    }
+    for (const list of attemptsByReq.values()) {
+      list.sort((a, b) => a.number - b.number);
+    }
 
-  // Count tool calls per conversation
-  const toolCallsByConv = new Map<string, number>();
-  for (const [key, value] of records) {
-    if (!key.startsWith('call:') || !isJsonObject(value)) continue;
-    if (typeof value.conversationId === 'string') {
-      toolCallsByConv.set(value.conversationId, (toolCallsByConv.get(value.conversationId) ?? 0) + 1);
+    for (const slot of metaView.requests()) {
+      const requestRef = slot.meta.requestRef;
+      const ownerCid = slot.meta.conversationId;
+      const attempts = attemptsByReq.get(requestRef) ?? [];
+      if (ownerCid !== null) {
+        modelCallsByConv.set(ownerCid, (modelCallsByConv.get(ownerCid) ?? 0) + attempts.length);
+      }
+      const latest = attempts.at(-1);
+      let status: RequestStage = 'pending';
+      if (attempts.some(a => a.status === 'succeeded') || slot.meta.hasResult) status = 'completed';
+      else if (latest?.status === 'cancelled') status = 'cancelled';
+      else if (latest?.status === 'failed') status = 'failed';
+      else if (latest?.status === 'pending') status = runtime?.activeRequests?.has(requestRef) ? 'running' : 'unknown';
+
+      if (conversationId === undefined || ownerCid === conversationId) {
+        requests.push({
+          requestRef,
+          purpose: slot.meta.purpose || 'turn',
+          status,
+          conversationId: ownerCid,
+        });
+      }
+    }
+
+    for (const slot of metaView.calls()) {
+      const cid = slot.meta.conversationId;
+      if (cid.length > 0) {
+        toolCallsByConv.set(cid, (toolCallsByConv.get(cid) ?? 0) + 1);
+      }
+    }
+  } else {
+    // Index latest attempt status per requestRef
+    const forms: Array<{ id: string; requestRef: string; number: number; value: Record<string, unknown> }> = [];
+    for (const key of records.keys()) {
+      if (!key.startsWith(ATTEMPT_PREFIX)) continue;
+      const value = records.get(key);
+      if (!isJsonObject(value)) continue;
+      const identity = parseAttemptKey(key);
+      if (identity === null || typeof value.number !== 'number') continue;
+      forms.push({ id: key, requestRef: identity.requestRef, number: identity.number ?? value.number, value });
+    }
+    const attemptsByReq = new Map<string, Array<{ number: number; status: string }>>();
+    for (const form of uniqueAttemptForms(forms)) {
+      const list = attemptsByReq.get(form.requestRef) ?? [];
+      list.push({ number: form.number, status: String(form.value.status) });
+      attemptsByReq.set(form.requestRef, list);
+    }
+    for (const list of attemptsByReq.values()) {
+      list.sort((a, b) => a.number - b.number);
+    }
+
+    // Project requests
+    for (const key of records.keys()) {
+      if (!key.startsWith('request:')) continue;
+      const value = records.get(key);
+      if (!isJsonObject(value)) continue;
+      const requestRef = key.slice('request:'.length);
+      const ownerCid = isJsonObject(value.owner) && typeof value.owner.conversationId === 'string'
+        ? value.owner.conversationId
+        : null;
+      const attempts = attemptsByReq.get(requestRef) ?? [];
+      if (ownerCid !== null) {
+        modelCallsByConv.set(ownerCid, (modelCallsByConv.get(ownerCid) ?? 0) + attempts.length);
+      }
+      const latest = attempts.at(-1);
+      let status: RequestStage = 'pending';
+      if (attempts.some(a => a.status === 'succeeded') || value.result !== undefined) status = 'completed';
+      else if (latest?.status === 'cancelled') status = 'cancelled';
+      else if (latest?.status === 'failed') status = 'failed';
+      else if (latest?.status === 'pending') status = runtime?.activeRequests?.has(requestRef) ? 'running' : 'unknown';
+
+      if (conversationId === undefined || ownerCid === conversationId) {
+        requests.push({
+          requestRef,
+          purpose: typeof value.purpose === 'string' ? value.purpose : 'turn',
+          status,
+          conversationId: ownerCid,
+        });
+      }
+    }
+
+    // Count tool calls per conversation
+    for (const key of records.keys()) {
+      if (!key.startsWith('call:')) continue;
+      const value = records.get(key);
+      if (!isJsonObject(value)) continue;
+      if (typeof value.conversationId === 'string') {
+        toolCallsByConv.set(value.conversationId, (toolCallsByConv.get(value.conversationId) ?? 0) + 1);
+      }
     }
   }
 
   const conversations: ActivityConversation[] = [];
-  for (const [key, value] of records) {
+  for (const key of records.keys()) {
     if (!key.startsWith(CONVERSATION_PREFIX)) continue;
     const cid = key.slice(CONVERSATION_PREFIX.length);
+    const value = records.get(key);
     const rec = parseConversationRecord(cid, value);
     if (conversationId !== undefined && cid !== conversationId) continue;
     const defaultPhase: ReActPhase =

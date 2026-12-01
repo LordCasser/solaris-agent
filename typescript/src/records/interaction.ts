@@ -1,6 +1,7 @@
 /** Persistent HITL interaction records for the non-destructive pending-reply queue (Layer 5). */
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject } from '../util/json.js';
+import { getBranchMetaView } from './branchMetaView.js';
 import type { Change } from './change.js';
 
 export const INTERACTION_PREFIX = 'interaction:';
@@ -70,10 +71,35 @@ export function parseInteraction(interactionId: string, value: unknown): Interac
 
 export function loadInteractions(records: ReadonlyMap<string, unknown>): Map<string, InteractionRecord> {
   const out = new Map<string, InteractionRecord>();
-  for (const [key, value] of records) {
+  for (const key of records.keys()) {
     if (!key.startsWith(INTERACTION_PREFIX)) continue;
     const id = key.slice(INTERACTION_PREFIX.length);
-    out.set(id, parseInteraction(id, value));
+    out.set(id, parseInteraction(id, records.get(key)));
+  }
+  return out;
+}
+
+/** Load only currently pending interactions (O(pending) using BranchMetaView when available). */
+export function loadPendingInteractions(records: ReadonlyMap<string, unknown>): Map<string, InteractionRecord> {
+  const out = new Map<string, InteractionRecord>();
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('interaction')) {
+      if (slot.meta.status !== 'pending') continue;
+      if (!slot.meta.id.startsWith(INTERACTION_PREFIX)) continue;
+      const id = slot.meta.id.slice(INTERACTION_PREFIX.length);
+      const raw = records.get(slot.meta.id);
+      if (raw === undefined) continue;
+      const parsed = parseInteraction(id, raw);
+      if (parsed.status === 'pending') out.set(id, parsed);
+    }
+    return out;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith(INTERACTION_PREFIX)) continue;
+    const id = key.slice(INTERACTION_PREFIX.length);
+    const parsed = parseInteraction(id, records.get(key));
+    if (parsed.status === 'pending') out.set(id, parsed);
   }
   return out;
 }

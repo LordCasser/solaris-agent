@@ -46,11 +46,10 @@ def commit_with_timeline(
     emit_safe_point: bool = True,
     initial_branch_id: str | None = None,
 ) -> int:
-    """Append changes alongside timeline node, branch advance, current marker, and optional safePoint."""
-    candidate = dict(journal.records)
-    for ch in changes:
-        candidate[ch["id"]] = ch["value"]
+    """Append changes alongside timeline node, branch advance, current marker, and optional safePoint.
 
+    Uses zero-copy overlay checks (never cloning ``journal.records``) so commits stay O(len(changes)).
+    """
     idx = timeline.checked_timeline(journal.records)
     next_seq = journal.seq + 1
     node_id = new_ref()
@@ -78,7 +77,7 @@ def commit_with_timeline(
             {"id": timeline.CURRENT_KEY, "value": cur_rec},
         ])
 
-    if emit_safe_point and point_ready(candidate):
+    if emit_safe_point and point_ready(journal.records, journal=journal, pending_changes=changes):
         point_id = new_ref()
         pt = timeline.new_point(point_id, node_id, kind)
         extra.append({"id": timeline.POINT_PREFIX + point_id, "value": pt})
@@ -102,7 +101,7 @@ def list_safe_points(
     idx = timeline.checked_timeline(records)
     vis = timeline.visible(idx, branch_id=branch_id)
     if vis is None:
-        raise ServiceError("invalid-branch-id", 404)
+        raise ServiceError("branch-not-found", 404, {"branchId": branch_id})
     node_order = {nid: pos for pos, nid in enumerate(vis["nodes"])}
 
     items: list[dict[str, Any]] = []
@@ -255,10 +254,17 @@ def rewind_to_safe_point(
         if journal.records.get(key) != val:
             changes.append({"id": key, "value": clone(val)})
 
-    for key, val in journal.records.items():
+    sec = getattr(journal, "secondary_meta", None)
+    for key in list(journal.records):
         if key in handled_keys or not _is_branch_scoped_key(key):
             continue
-        if key not in snap and val is not None:
+        if key not in snap:
+            if sec is not None:
+                lseq = sec.latest_seq.get(key)
+                if lseq is not None and not sec.is_non_null_at(key, lseq):
+                    continue
+            elif journal.records.get(key) is None:
+                continue
             handled_keys.add(key)
             changes.append({"id": key, "value": None})
 

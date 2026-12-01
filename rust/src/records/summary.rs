@@ -1,0 +1,1111 @@
+//! Neutral L1 record key constants, cross-language Unicode scalar `preview`/`contentBytes`
+//! extraction, working-set classification, and secondary metadata types shared by L2–L5.
+
+use std::collections::HashSet;
+
+use serde_json::{Map, Value, json};
+
+use super::binding::BINDING_KEY;
+use super::conversation::{
+    CONVERSATION_PREFIX, DIRECTIVE_PREFIX, parse_compaction_key, parse_inbox_key,
+    parse_message_key, parse_pending_directive_key, parse_turn_key,
+};
+use super::task_board::parse_task_board_key;
+use super::timeline::{BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX};
+
+pub(crate) const SESSION_PREFIX: &str = "session:";
+pub(crate) const CALL_PREFIX: &str = "call:";
+pub(crate) const REQUEST_PREFIX: &str = "request:";
+pub(crate) const ATTEMPT_PREFIX: &str = "attempt:";
+pub(crate) const INTERACTION_PREFIX: &str = "interaction:";
+pub(crate) const REWIND_PREFIX: &str = "rewind:";
+pub(crate) const REWIND_OP_PREFIX: &str = "rewind-op:";
+pub(crate) const SIDEBAND_PREFIX: &str = "sideband:";
+
+pub(crate) const DEFAULT_PREVIEW_CHARS: usize = 160;
+pub(crate) const MAX_PREVIEW_CHARS: usize = 512;
+
+/// Truncate `text` to at most `max_chars` Unicode scalar values (never splitting UTF-8 or
+/// UTF-16 surrogate pairs). Returns empty string when `max_chars == 0`.
+pub(crate) fn truncate_unicode_scalars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
+        return String::new();
+    }
+    text.chars().take(max_chars).collect()
+}
+
+/// Extract deterministic `(content_bytes, preview)` from a post-hydration logical message.
+///
+/// Cross-language rules (`design.md` §3.3):
+/// - Real text: non-empty `content`, else `"\n"`-joined non-empty `type == "text"` parts, else `""`.
+/// - `content_bytes`: UTF-8 byte length of real text (`0` for image-only messages).
+/// - `preview_source`: real text if non-empty, else `"[image]"` if any `type == "image"` part
+///   exists, else `""`.
+/// - `preview`: first `max_preview_chars` Unicode scalar code points of `preview_source`.
+pub(crate) fn extract_message_text_stats(msg: &Value, max_preview_chars: usize) -> (u64, String) {
+    let content = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let parts = msg.get("parts").and_then(Value::as_array);
+
+    let real_text = if let Some(c) = content {
+        c.to_owned()
+    } else if let Some(arr) = parts {
+        let mut texts: Vec<&str> = Vec::new();
+        for p in arr {
+            if p.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = p.get("text").and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                texts.push(t);
+            }
+        }
+        texts.join("\n")
+    } else {
+        String::new()
+    };
+
+    let content_bytes = real_text.len() as u64;
+    let preview_source: &str = if !real_text.is_empty() {
+        &real_text
+    } else if parts.is_some_and(|arr| {
+        arr.iter()
+            .any(|p| p.get("type").and_then(Value::as_str) == Some("image"))
+    }) {
+        "[image]"
+    } else {
+        ""
+    };
+
+    (
+        content_bytes,
+        truncate_unicode_scalars(preview_source, max_preview_chars),
+    )
+}
+
+/// Extract deduplicated image `artifactRef` / `sha256` strings from a `parts` / `receiptParts` array.
+pub(crate) fn extract_image_artifact_refs(parts: Option<&Value>) -> Vec<String> {
+    let Some(arr) = parts.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for p in arr {
+        for field in ["artifactRef", "sha256"] {
+            if let Some(s) = p.get(field).and_then(Value::as_str)
+                && !s.is_empty()
+                && seen.insert(s.to_owned())
+            {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Extract admitted deferred tool names from a `search_tools` `CallRecord` (single source of truth
+/// shared by L2 derived index metadata and L3 `surface::tool_pool`).
+pub(crate) fn extract_search_tools_admitted(call_val: &Value) -> Vec<String> {
+    if let Some(arr) = call_val
+        .pointer("/evidence/value/admitted")
+        .and_then(Value::as_array)
+    {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    if let Some(rc) = call_val.get("receiptContent").and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Value>(rc)
+    {
+        if let Some(arr) = parsed.get("admitted").and_then(Value::as_array) {
+            return arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+        }
+        if let Some(arr) = parsed.get("tools").and_then(Value::as_array) {
+            return arr
+                .iter()
+                .filter_map(|v| v["name"].as_str().map(str::to_owned))
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn is_event_req_key(key: &str) -> bool {
+    key.starts_with("conv:") && key.contains(":event-req:")
+}
+
+/// Return `true` for keys that MUST ALWAYS reside in the bounded in-memory working set whenever
+/// their latest value is non-null.
+pub(crate) fn is_always_working_set_key(key: &str) -> bool {
+    key.starts_with(SESSION_PREFIX)
+        || key == BINDING_KEY
+        || key == CURRENT_KEY
+        || key.starts_with(BRANCH_PREFIX)
+        || key.starts_with(NODE_PREFIX)
+        || key.starts_with(POINT_PREFIX)
+        || key.starts_with(REWIND_PREFIX)
+        || key.starts_with(REWIND_OP_PREFIX)
+        || key.starts_with(CONVERSATION_PREFIX)
+        || parse_task_board_key(key).is_some()
+        || parse_compaction_key(key).is_some()
+}
+
+/// Return `true` when `(key, value)` belongs in the bounded in-memory working set.
+/// Historical `conv:*:msg:*`, `request:*`, `directive:*`, `conv:*:event-req:*`, and terminal
+/// `turn`/`call`/`attempt`/`interaction`/`inbox`/`pending-directive`/`sideband` stay on disk.
+pub(crate) fn should_keep_in_working_set(key: &str, value: &Value) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    if parse_message_key(key).is_some()
+        || key.starts_with(REQUEST_PREFIX)
+        || key.starts_with(DIRECTIVE_PREFIX)
+        || is_event_req_key(key)
+    {
+        return false;
+    }
+    if parse_turn_key(key).is_some() {
+        return value["status"].as_str() == Some("running");
+    }
+    if key.starts_with(CALL_PREFIX) {
+        if value["status"].as_str() == Some("running") {
+            return true;
+        }
+        let undelivered_sched = value.get("schedule").and_then(Value::as_object).is_some_and(|s| {
+            matches!(s.get("ack").and_then(Value::as_str), Some("running" | "queued"))
+                && s.get("delivered").and_then(Value::as_bool) != Some(true)
+        });
+        return undelivered_sched;
+    }
+    if key.starts_with(ATTEMPT_PREFIX) {
+        return value["status"].as_str() == Some("pending");
+    }
+    if key.starts_with(INTERACTION_PREFIX) {
+        return value["status"].as_str() == Some("pending");
+    }
+    if parse_inbox_key(key).is_some() {
+        let st = value["status"].as_str();
+        if st == Some("queued") {
+            return true;
+        }
+        // Retain delivered inbox records that carry artifactRefs for O(working_set) read_artifact auth.
+        return st == Some("delivered")
+            && value["artifactRefs"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty());
+    }
+    if parse_pending_directive_key(key).is_some() {
+        return value["status"].as_str() == Some("queued");
+    }
+    if key.starts_with(SIDEBAND_PREFIX) {
+        return value["status"].as_str() == Some("running");
+    }
+    true
+}
+
+/// Update `best` with `candidate` when `candidate` is a lexicographically larger non-empty ISO-8601 UTC string.
+pub(crate) fn max_iso_timestamp(best: &mut String, candidate: Option<&str>) {
+    if let Some(ts) = candidate
+        && !ts.is_empty()
+        && ts > best.as_str()
+    {
+        *best = ts.to_owned();
+    }
+}
+
+// ==================== Lightweight Secondary Metadata Records ====================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MessageMeta {
+    pub cid: String,
+    pub index: u64,
+    pub role: String,
+    pub turn_id: Option<String>,
+    /// Public `createdAt` (`None` when `role == "tool"` per root spec).
+    pub created_at: Option<String>,
+    /// Stored raw `createdAt` timestamp for deterministic `updatedAt` derivation on tool messages.
+    pub raw_created_at: Option<String>,
+    pub has_tool_calls: bool,
+    pub tool_call_count: u64,
+    pub content_bytes: u64,
+    /// Up to `MAX_PREVIEW_CHARS` (512) Unicode scalar code points.
+    pub preview: String,
+    pub synthetic: bool,
+    pub image_artifact_refs: Vec<String>,
+    pub call_ref: Option<String>,
+    pub call_id: Option<String>,
+    pub name: Option<String>,
+    pub is_error: Option<bool>,
+    pub assistant_tool_call_refs: Vec<String>,
+    pub response_ref: Option<String>,
+}
+
+impl MessageMeta {
+    pub(crate) fn from_logical(cid: &str, index: u64, msg: &Value) -> Option<Self> {
+        if !msg.is_object() {
+            return None;
+        }
+        let role = msg["role"].as_str().unwrap_or_default().to_owned();
+        let turn_id = msg["turnId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let stored_created_at = msg["createdAt"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let created_at = if role == "tool" {
+            None
+        } else {
+            stored_created_at.clone()
+        };
+        let tool_calls = msg.get("toolCalls").and_then(Value::as_array);
+        let tool_call_count = tool_calls.map_or(0, |a| a.len() as u64);
+        let has_tool_calls = tool_call_count > 0;
+        let (content_bytes, preview) = extract_message_text_stats(msg, MAX_PREVIEW_CHARS);
+        let synthetic = msg["synthetic"].as_bool().unwrap_or(false);
+        let image_artifact_refs = extract_image_artifact_refs(msg.get("parts"));
+        let (call_ref, call_id, name, is_error) = if role == "tool" {
+            (
+                msg["callRef"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                msg["callId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                msg["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                msg["isError"].as_bool(),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        let assistant_tool_call_refs = if role == "assistant" {
+            tool_calls
+                .into_iter()
+                .flatten()
+                .filter_map(|tc| {
+                    tc["callRef"]
+                        .as_str()
+                        .or_else(|| tc["id"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let response_ref = if role == "assistant" {
+            msg["responseRef"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        Some(Self {
+            cid: cid.to_owned(),
+            index,
+            role,
+            turn_id,
+            created_at,
+            raw_created_at: stored_created_at,
+            has_tool_calls,
+            tool_call_count,
+            content_bytes,
+            preview,
+            synthetic,
+            image_artifact_refs,
+            call_ref,
+            call_id,
+            name,
+            is_error,
+            assistant_tool_call_refs,
+            response_ref,
+        })
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("cid".into(), json!(self.cid));
+        obj.insert("index".into(), json!(self.index));
+        obj.insert("role".into(), json!(self.role));
+        obj.insert("turnId".into(), json!(self.turn_id));
+        obj.insert("createdAt".into(), json!(self.created_at));
+        if self.role == "tool"
+            && let Some(ref raw_ts) = self.raw_created_at
+        {
+            obj.insert("rawCreatedAt".into(), json!(raw_ts));
+        }
+        obj.insert("hasToolCalls".into(), json!(self.has_tool_calls));
+        obj.insert("toolCallCount".into(), json!(self.tool_call_count));
+        obj.insert("contentBytes".into(), json!(self.content_bytes));
+        obj.insert("preview".into(), json!(self.preview));
+        obj.insert("synthetic".into(), json!(self.synthetic));
+        if !self.image_artifact_refs.is_empty() {
+            obj.insert("imageArtifactRefs".into(), json!(self.image_artifact_refs));
+        }
+        if let Some(ref cr) = self.call_ref {
+            obj.insert("callRef".into(), json!(cr));
+        }
+        if let Some(ref cid) = self.call_id {
+            obj.insert("callId".into(), json!(cid));
+        }
+        if let Some(ref n) = self.name {
+            obj.insert("name".into(), json!(n));
+        }
+        if let Some(ie) = self.is_error {
+            obj.insert("isError".into(), json!(ie));
+        }
+        if !self.assistant_tool_call_refs.is_empty() {
+            obj.insert(
+                "assistantToolCallRefs".into(),
+                json!(self.assistant_tool_call_refs),
+            );
+        }
+        if let Some(ref rref) = self.response_ref {
+            obj.insert("responseRef".into(), json!(rref));
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn from_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let cid = obj.get("cid")?.as_str()?.to_owned();
+        let index = obj.get("index")?.as_u64()?;
+        let role = obj.get("role")?.as_str()?.to_owned();
+        let turn_id = opt_str_field(obj, "turnId")?;
+        let created_at = opt_str_field(obj, "createdAt")?;
+        let raw_created_at = if role == "tool" {
+            opt_str_field(obj, "rawCreatedAt")?
+        } else {
+            created_at.clone()
+        };
+        let has_tool_calls = obj.get("hasToolCalls")?.as_bool()?;
+        let tool_call_count = obj.get("toolCallCount")?.as_u64()?;
+        let content_bytes = obj.get("contentBytes")?.as_u64()?;
+        let preview = obj.get("preview")?.as_str()?.to_owned();
+        let synthetic = obj.get("synthetic")?.as_bool()?;
+        let image_artifact_refs = opt_str_vec_field(obj, "imageArtifactRefs")?;
+        let call_ref = opt_str_field(obj, "callRef")?;
+        let call_id = opt_str_field(obj, "callId")?;
+        let name = opt_str_field(obj, "name")?;
+        let is_error = match obj.get("isError") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool()?),
+        };
+        let assistant_tool_call_refs = opt_str_vec_field(obj, "assistantToolCallRefs")?;
+        let response_ref = opt_str_field(obj, "responseRef")?;
+        let is_tool = role == "tool";
+        Some(Self {
+            cid,
+            index,
+            role,
+            turn_id,
+            created_at: if is_tool { None } else { created_at },
+            raw_created_at,
+            has_tool_calls,
+            tool_call_count,
+            content_bytes,
+            preview,
+            synthetic,
+            image_artifact_refs,
+            call_ref,
+            call_id,
+            name,
+            is_error,
+            assistant_tool_call_refs,
+            response_ref,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttemptUsageMeta {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttemptMeta {
+    pub key: String,
+    pub request_ref: String,
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub model: Option<String>,
+    pub purpose: Option<String>,
+    pub status: String,
+    pub has_usage: bool,
+    pub usage: AttemptUsageMeta,
+}
+
+impl AttemptMeta {
+    pub(crate) fn from_logical(key: &str, val: &Value) -> Option<Self> {
+        if !val.is_object() {
+            return None;
+        }
+        let rest = key.strip_prefix(ATTEMPT_PREFIX)?;
+        let request_ref = val["requestRef"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                rest.rsplit_once(':')
+                    .map_or(rest, |(head, _)| head)
+                    .to_owned()
+            });
+        let usage_val = val.get("usage");
+        let has_usage = usage_val
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        let usage = if let Some(u) = usage_val.filter(|v| v.is_object()) {
+            AttemptUsageMeta {
+                input: u["input"].as_u64().unwrap_or(0),
+                output: u["output"].as_u64().unwrap_or(0),
+                cache_read: u["cacheRead"].as_u64().unwrap_or(0),
+                cache_write: u["cacheWrite"].as_u64().unwrap_or(0),
+                reasoning: u["reasoning"].as_u64().unwrap_or(0),
+            }
+        } else {
+            AttemptUsageMeta::default()
+        };
+        Some(Self {
+            key: key.to_owned(),
+            request_ref,
+            conversation_id: val["conversationId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            turn_id: val["turnId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            model: val["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            purpose: val["purpose"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            status: val["status"].as_str().unwrap_or_default().to_owned(),
+            has_usage,
+            usage,
+        })
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("ref".into(), json!(self.key));
+        obj.insert("requestRef".into(), json!(self.request_ref));
+        obj.insert("conversationId".into(), json!(self.conversation_id));
+        obj.insert("turnId".into(), json!(self.turn_id));
+        obj.insert("model".into(), json!(self.model));
+        obj.insert("purpose".into(), json!(self.purpose));
+        obj.insert("status".into(), json!(self.status));
+        if self.has_usage {
+            obj.insert(
+                "usage".into(),
+                json!({
+                    "input": self.usage.input,
+                    "output": self.usage.output,
+                    "cacheRead": self.usage.cache_read,
+                    "cacheWrite": self.usage.cache_write,
+                    "reasoning": self.usage.reasoning,
+                }),
+            );
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn from_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let key = obj.get("ref")?.as_str()?.to_owned();
+        let request_ref = obj.get("requestRef")?.as_str()?.to_owned();
+        let conversation_id = opt_str_field(obj, "conversationId")?;
+        let turn_id = opt_str_field(obj, "turnId")?;
+        let model = opt_str_field(obj, "model")?;
+        let purpose = opt_str_field(obj, "purpose")?;
+        let status = obj.get("status")?.as_str()?.to_owned();
+        let (has_usage, usage) = match obj.get("usage") {
+            None | Some(Value::Null) => (false, AttemptUsageMeta::default()),
+            Some(u) => {
+                let uobj = u.as_object()?;
+                (
+                    true,
+                    AttemptUsageMeta {
+                        input: uobj.get("input").and_then(Value::as_u64).unwrap_or(0),
+                        output: uobj.get("output").and_then(Value::as_u64).unwrap_or(0),
+                        cache_read: uobj.get("cacheRead").and_then(Value::as_u64).unwrap_or(0),
+                        cache_write: uobj.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0),
+                        reasoning: uobj.get("reasoning").and_then(Value::as_u64).unwrap_or(0),
+                    },
+                )
+            }
+        };
+        Some(Self {
+            key,
+            request_ref,
+            conversation_id,
+            turn_id,
+            model,
+            purpose,
+            status,
+            has_usage,
+            usage,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CallMeta {
+    pub call_ref: String,
+    pub conversation_id: String,
+    pub turn_id: Option<String>,
+    pub name: String,
+    pub status: String,
+    pub dispatch_started: bool,
+    pub change_index: usize,
+    pub is_admitted_search_tools: bool,
+    pub admitted_tool_names: Vec<String>,
+    pub p1: Option<String>,
+    pub continuation_digest: Option<String>,
+    pub evidence_artifact_ref: Option<String>,
+    pub args_artifact_ref: Option<String>,
+    pub receipt_image_refs: Vec<String>,
+    pub is_own_artifact: bool,
+    pub has_undelivered_schedule: bool,
+    pub schedule_terminal_order: Option<u64>,
+}
+
+impl CallMeta {
+    pub(crate) fn from_logical(key: &str, val: &Value, change_index: usize) -> Option<Self> {
+        if !val.is_object() {
+            return None;
+        }
+        let suffix = key.strip_prefix(CALL_PREFIX)?;
+        let call_ref = val["callRef"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(suffix)
+            .to_owned();
+        let conversation_id = val["conversationId"].as_str().unwrap_or_default().to_owned();
+        let turn_id = val["turnId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let name = val["name"].as_str().unwrap_or_default().to_owned();
+        let status = val["status"].as_str().unwrap_or_default().to_owned();
+        let dispatch_started = val["dispatchStarted"].as_bool().unwrap_or(false);
+        let admitted_tool_names = if name == "search_tools" && status == "succeeded" {
+            extract_search_tools_admitted(val)
+        } else {
+            Vec::new()
+        };
+        let is_admitted_search_tools = !admitted_tool_names.is_empty();
+        let p1 = val
+            .pointer("/continuation/p1")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let continuation_digest = val
+            .pointer("/continuation/digest")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let evidence_artifact_ref = val
+            .pointer("/evidence/artifactRef")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let args_artifact_ref = val
+            .pointer("/rawArguments/artifactRef")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("argumentsRef").and_then(Value::as_str))
+            .or_else(|| val.pointer("/argumentsRef/artifactRef").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let receipt_image_refs = extract_image_artifact_refs(val.get("receiptParts"));
+        let is_own_artifact = matches!(status.as_str(), "succeeded" | "backgrounded")
+            && (continuation_digest.is_some() || evidence_artifact_ref.is_some());
+        let sched = val.get("schedule").and_then(Value::as_object);
+        let has_undelivered_schedule = sched.is_some_and(|s| {
+            matches!(s.get("ack").and_then(Value::as_str), Some("running" | "queued"))
+                && s.get("delivered").and_then(Value::as_bool) != Some(true)
+        });
+        let schedule_terminal_order = sched
+            .and_then(|s| s.get("terminalOrder"))
+            .and_then(Value::as_u64);
+
+        Some(Self {
+            call_ref,
+            conversation_id,
+            turn_id,
+            name,
+            status,
+            dispatch_started,
+            change_index,
+            is_admitted_search_tools,
+            admitted_tool_names,
+            p1,
+            continuation_digest,
+            evidence_artifact_ref,
+            args_artifact_ref,
+            receipt_image_refs,
+            is_own_artifact,
+            has_undelivered_schedule,
+            schedule_terminal_order,
+        })
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("callRef".into(), json!(self.call_ref));
+        obj.insert("conversationId".into(), json!(self.conversation_id));
+        obj.insert("turnId".into(), json!(self.turn_id));
+        obj.insert("name".into(), json!(self.name));
+        obj.insert("status".into(), json!(self.status));
+        obj.insert("dispatchStarted".into(), json!(self.dispatch_started));
+        obj.insert("changeIndex".into(), json!(self.change_index));
+        if self.is_admitted_search_tools {
+            obj.insert("isAdmittedSearchTools".into(), json!(true));
+            obj.insert("admittedToolNames".into(), json!(self.admitted_tool_names));
+        }
+        if let Some(ref p1) = self.p1 {
+            obj.insert("p1".into(), json!(p1));
+        }
+        if let Some(ref cd) = self.continuation_digest {
+            obj.insert("continuationDigest".into(), json!(cd));
+        }
+        if let Some(ref er) = self.evidence_artifact_ref {
+            obj.insert("evidenceArtifactRef".into(), json!(er));
+        }
+        if let Some(ref ar) = self.args_artifact_ref {
+            obj.insert("argsArtifactRef".into(), json!(ar));
+        }
+        if !self.receipt_image_refs.is_empty() {
+            obj.insert("receiptImageRefs".into(), json!(self.receipt_image_refs));
+        }
+        if self.is_own_artifact {
+            obj.insert("isOwnArtifact".into(), json!(true));
+        }
+        if self.has_undelivered_schedule {
+            obj.insert("hasUndeliveredSchedule".into(), json!(true));
+        }
+        if let Some(ord) = self.schedule_terminal_order {
+            obj.insert("scheduleTerminalOrder".into(), json!(ord));
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn from_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let call_ref = obj.get("callRef")?.as_str()?.to_owned();
+        let conversation_id = obj.get("conversationId")?.as_str()?.to_owned();
+        let turn_id = opt_str_field(obj, "turnId")?;
+        let name = obj.get("name")?.as_str()?.to_owned();
+        let status = obj.get("status")?.as_str()?.to_owned();
+        let dispatch_started = obj.get("dispatchStarted")?.as_bool()?;
+        let change_index = obj.get("changeIndex")?.as_u64()? as usize;
+        let is_admitted_search_tools = obj
+            .get("isAdmittedSearchTools")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let admitted_tool_names = opt_str_vec_field(obj, "admittedToolNames")?;
+        let p1 = opt_str_field(obj, "p1")?;
+        let continuation_digest = opt_str_field(obj, "continuationDigest")?;
+        let evidence_artifact_ref = opt_str_field(obj, "evidenceArtifactRef")?;
+        let args_artifact_ref = opt_str_field(obj, "argsArtifactRef")?;
+        let receipt_image_refs = opt_str_vec_field(obj, "receiptImageRefs")?;
+        let is_own_artifact = obj
+            .get("isOwnArtifact")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_undelivered_schedule = obj
+            .get("hasUndeliveredSchedule")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let schedule_terminal_order = match obj.get("scheduleTerminalOrder") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64()?),
+        };
+        Some(Self {
+            call_ref,
+            conversation_id,
+            turn_id,
+            name,
+            status,
+            dispatch_started,
+            change_index,
+            is_admitted_search_tools,
+            admitted_tool_names,
+            p1,
+            continuation_digest,
+            evidence_artifact_ref,
+            args_artifact_ref,
+            receipt_image_refs,
+            is_own_artifact,
+            has_undelivered_schedule,
+            schedule_terminal_order,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RequestMeta {
+    pub request_ref: String,
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub model: Option<String>,
+    pub purpose: Option<String>,
+    pub has_result: bool,
+    pub has_announced_tool_pool: bool,
+}
+
+impl RequestMeta {
+    pub(crate) fn from_logical(key: &str, val: &Value) -> Option<Self> {
+        if !val.is_object() {
+            return None;
+        }
+        let suffix = key.strip_prefix(REQUEST_PREFIX)?;
+        let request_ref = val["requestRef"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(suffix)
+            .to_owned();
+        let conversation_id = val
+            .pointer("/owner/conversationId")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("conversationId").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let turn_id = val
+            .pointer("/owner/turnId")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("turnId").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let model = val["model"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let purpose = val["purpose"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let has_result = val
+            .pointer("/result/stop")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "stop" | "tools" | "length"));
+        let has_announced_tool_pool = val
+            .get("announcedToolPool")
+            .is_some_and(Value::is_object);
+        Some(Self {
+            request_ref,
+            conversation_id,
+            turn_id,
+            model,
+            purpose,
+            has_result,
+            has_announced_tool_pool,
+        })
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("requestRef".into(), json!(self.request_ref));
+        obj.insert("conversationId".into(), json!(self.conversation_id));
+        if let Some(ref tid) = self.turn_id {
+            obj.insert("turnId".into(), json!(tid));
+        }
+        obj.insert("model".into(), json!(self.model));
+        obj.insert("purpose".into(), json!(self.purpose));
+        obj.insert("hasResult".into(), json!(self.has_result));
+        if self.has_announced_tool_pool {
+            obj.insert("hasAnnouncedToolPool".into(), json!(true));
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn from_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let request_ref = obj.get("requestRef")?.as_str()?.to_owned();
+        let conversation_id = opt_str_field(obj, "conversationId")?;
+        let turn_id = opt_str_field(obj, "turnId")?;
+        let model = opt_str_field(obj, "model")?;
+        let purpose = opt_str_field(obj, "purpose")?;
+        let has_result = obj.get("hasResult")?.as_bool()?;
+        let has_announced_tool_pool = obj
+            .get("hasAnnouncedToolPool")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some(Self {
+            request_ref,
+            conversation_id,
+            turn_id,
+            model,
+            purpose,
+            has_result,
+            has_announced_tool_pool,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnMeta {
+    pub cid: String,
+    pub turn_id: String,
+    pub status: String,
+    pub created_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+impl TurnMeta {
+    pub(crate) fn from_logical(cid: &str, turn_id: &str, val: &Value) -> Option<Self> {
+        if !val.is_object() {
+            return None;
+        }
+        Some(Self {
+            cid: cid.to_owned(),
+            turn_id: turn_id.to_owned(),
+            status: val["status"].as_str().unwrap_or_default().to_owned(),
+            created_at: val["createdAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            completed_at: val["completedAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            finished_at: val["finishedAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("cid".into(), json!(self.cid));
+        obj.insert("turnId".into(), json!(self.turn_id));
+        obj.insert("status".into(), json!(self.status));
+        if let Some(ref c) = self.created_at {
+            obj.insert("createdAt".into(), json!(c));
+        }
+        if let Some(ref c) = self.completed_at {
+            obj.insert("completedAt".into(), json!(c));
+        }
+        if let Some(ref f) = self.finished_at {
+            obj.insert("finishedAt".into(), json!(f));
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn from_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        Some(Self {
+            cid: obj.get("cid")?.as_str()?.to_owned(),
+            turn_id: obj.get("turnId")?.as_str()?.to_owned(),
+            status: obj.get("status")?.as_str()?.to_owned(),
+            created_at: opt_str_field(obj, "createdAt")?,
+            completed_at: opt_str_field(obj, "completedAt")?,
+            finished_at: opt_str_field(obj, "finishedAt")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowMeta {
+    pub messages: Vec<MessageMeta>,
+    pub attempts: Vec<AttemptMeta>,
+    pub calls: Vec<CallMeta>,
+    pub requests: Vec<RequestMeta>,
+    pub turns: Vec<TurnMeta>,
+}
+
+impl RowMeta {
+    /// Extract all lightweight metadata entries from a POST-HYDRATION logical batch.
+    pub(crate) fn from_logical_batch(batch: &[(String, Value)]) -> Self {
+        let mut meta = Self::default();
+        for (change_index, (id, val)) in batch.iter().enumerate() {
+            if !val.is_object() {
+                continue;
+            }
+            if let Some((cid, idx)) = parse_message_key(id) {
+                if let Some(m) = MessageMeta::from_logical(cid, idx, val) {
+                    meta.messages.push(m);
+                }
+            } else if id.starts_with(ATTEMPT_PREFIX) {
+                if let Some(a) = AttemptMeta::from_logical(id, val) {
+                    meta.attempts.push(a);
+                }
+            } else if id.starts_with(CALL_PREFIX) {
+                if let Some(c) = CallMeta::from_logical(id, val, change_index) {
+                    meta.calls.push(c);
+                }
+            } else if id.starts_with(REQUEST_PREFIX) {
+                if let Some(r) = RequestMeta::from_logical(id, val) {
+                    meta.requests.push(r);
+                }
+            } else if let Some((cid, tid)) = parse_turn_key(id)
+                && let Some(t) = TurnMeta::from_logical(cid, tid, val)
+            {
+                meta.turns.push(t);
+            }
+        }
+        meta
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert(
+            "messages".into(),
+            Value::Array(self.messages.iter().map(MessageMeta::to_json).collect()),
+        );
+        obj.insert(
+            "attempts".into(),
+            Value::Array(self.attempts.iter().map(AttemptMeta::to_json).collect()),
+        );
+        obj.insert(
+            "calls".into(),
+            Value::Array(self.calls.iter().map(CallMeta::to_json).collect()),
+        );
+        obj.insert(
+            "requests".into(),
+            Value::Array(self.requests.iter().map(RequestMeta::to_json).collect()),
+        );
+        if !self.turns.is_empty() {
+            obj.insert(
+                "turns".into(),
+                Value::Array(self.turns.iter().map(TurnMeta::to_json).collect()),
+            );
+        }
+        Value::Object(obj)
+    }
+
+    pub(crate) fn from_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let parse_vec = |field: &str| -> Option<&[Value]> {
+            obj.get(field)?.as_array().map(Vec::as_slice)
+        };
+        let mut messages = Vec::new();
+        for item in parse_vec("messages")? {
+            messages.push(MessageMeta::from_json(item)?);
+        }
+        let mut attempts = Vec::new();
+        for item in parse_vec("attempts")? {
+            attempts.push(AttemptMeta::from_json(item)?);
+        }
+        let mut calls = Vec::new();
+        for item in parse_vec("calls")? {
+            calls.push(CallMeta::from_json(item)?);
+        }
+        let mut requests = Vec::new();
+        for item in parse_vec("requests")? {
+            requests.push(RequestMeta::from_json(item)?);
+        }
+        let mut turns = Vec::new();
+        if let Some(turn_arr) = obj.get("turns").and_then(Value::as_array) {
+            for item in turn_arr {
+                turns.push(TurnMeta::from_json(item)?);
+            }
+        }
+        Some(Self {
+            messages,
+            attempts,
+            calls,
+            requests,
+            turns,
+        })
+    }
+}
+
+fn opt_str_field(obj: &Map<String, Value>, key: &str) -> Option<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => v.as_str().map(|s| Some(s.to_owned())),
+    }
+}
+
+fn opt_str_vec_field(obj: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(v) => {
+            let arr = v.as_array()?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(item.as_str()?.to_owned());
+            }
+            Some(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_and_content_bytes_handle_multibyte_emoji_and_image_only() {
+        // 4-byte emoji + 3-byte CJK
+        let msg = json!({
+            "index": 0,
+            "role": "user",
+            "content": "😀中文测试🚀ABC",
+        });
+        let (bytes, preview) = extract_message_text_stats(&msg, 4);
+        assert_eq!(bytes, "😀中文测试🚀ABC".len() as u64);
+        assert_eq!(preview, "😀中文测");
+        assert_eq!(preview.chars().count(), 4);
+
+        let (_, empty_preview) = extract_message_text_stats(&msg, 0);
+        assert_eq!(empty_preview, "");
+
+        // Image-only parts -> contentBytes = 0, preview = "[image]"
+        let img_msg = json!({
+            "index": 1,
+            "role": "user",
+            "content": "",
+            "parts": [{"type": "image", "artifactRef": "aa".repeat(32)}],
+        });
+        let (img_bytes, img_preview) = extract_message_text_stats(&img_msg, 160);
+        assert_eq!(img_bytes, 0);
+        assert_eq!(img_preview, "[image]");
+
+        let (img_bytes_trunc, img_preview_trunc) = extract_message_text_stats(&img_msg, 3);
+        assert_eq!(img_bytes_trunc, 0);
+        assert_eq!(img_preview_trunc, "[im");
+
+        // Tool message createdAt is always None in MessageMeta
+        let tool_msg = json!({
+            "index": 2,
+            "role": "tool",
+            "content": "ok",
+            "callRef": "c1",
+            "callId": "cid1",
+            "name": "echo",
+            "isError": false,
+            "createdAt": "2026-12-01T00:00:00.000Z",
+        });
+        let meta = MessageMeta::from_logical("main", 2, &tool_msg).unwrap();
+        assert_eq!(meta.created_at, None);
+        assert_eq!(
+            meta.raw_created_at.as_deref(),
+            Some("2026-12-01T00:00:00.000Z")
+        );
+        assert_eq!(meta.call_ref.as_deref(), Some("c1"));
+    }
+}

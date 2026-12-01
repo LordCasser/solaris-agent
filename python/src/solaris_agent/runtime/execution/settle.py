@@ -12,6 +12,7 @@ from ...records.conversation import (
     load_conversation_turns,
     message_change,
     turn_change,
+    turn_key,
 )
 from ...records.synthetic import (
     SYNTHETIC_COMPLETION_REMINDER_TOOL,
@@ -86,17 +87,44 @@ async def drain_scheduled_tools_for_gate(
     cid = driver.cid
 
     def _running_refs() -> list[str]:
-        refs: list[str] = []
-        for key, val in host.records.items():
-            if not key.startswith("call:") or not isinstance(val, dict):
+        sec = getattr(host.journal, "secondary_meta", None)
+        if sec is not None:
+            refs: list[str] = []
+            for cref in sec.active_running_calls:
+                entry = sec.active_calls.get(cref)
+                if entry is not None:
+                    cm = entry[1]
+                    if cm.get("conversationId") == cid and cm.get("turnId") == turn_id:
+                        refs.append(cref)
+            return refs
+        refs = []
+        for key in host.records:
+            if not key.startswith("call:"):
                 continue
-            if val.get("conversationId") == cid and val.get("turnId") == turn_id and val.get("status") == "running":
+            val = host.records.get(key)
+            if isinstance(val, dict) and val.get("conversationId") == cid and val.get("turnId") == turn_id and val.get("status") == "running":
                 refs.append(val["callRef"])
         return refs
 
     def _has_new_failure() -> bool:
-        for key, val in host.records.items():
-            if not key.startswith("call:") or not isinstance(val, dict):
+        sec = getattr(host.journal, "secondary_meta", None)
+        if sec is not None:
+            for cref, (_seq, cm) in sec.active_calls.items():
+                if cm.get("conversationId") != cid or cm.get("turnId") != turn_id:
+                    continue
+                if cm.get("scheduleAck") not in ("running", "queued"):
+                    continue
+                if cm.get("scheduleDelivered") is True:
+                    continue
+                if cm.get("status") == "failed" and cref not in driver._seen_failed_call_refs:
+                    driver._seen_failed_call_refs.add(cref)
+                    return True
+            return False
+        for key in host.records:
+            if not key.startswith("call:"):
+                continue
+            val = host.records.get(key)
+            if not isinstance(val, dict):
                 continue
             if val.get("conversationId") != cid or val.get("turnId") != turn_id:
                 continue
@@ -587,8 +615,8 @@ async def complete_turn(
         if conv is None:
             return
         stamp = now()
-        turns = load_conversation_turns(host.records, cid)
-        existing_turn = next((t for t in turns if t["turnId"] == turn_id), None)
+        raw_turn = host.records.get(turn_key(cid, turn_id))
+        existing_turn = raw_turn if isinstance(raw_turn, dict) else None
         turn_rec: dict[str, Any] = {
             **(existing_turn or {
                 "turnId": turn_id,
@@ -632,8 +660,8 @@ async def fail_turn(driver: Any, turn_id: str, request_id: str, code: str, messa
         if conv is None:
             return
         stamp = now()
-        turns = load_conversation_turns(host.records, cid)
-        existing_turn = next((t for t in turns if t["turnId"] == turn_id), None)
+        raw_turn = host.records.get(turn_key(cid, turn_id))
+        existing_turn = raw_turn if isinstance(raw_turn, dict) else None
         turn_rec: dict[str, Any] = {
             **(existing_turn or {
                 "turnId": turn_id,

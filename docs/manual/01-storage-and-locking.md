@@ -1,6 +1,6 @@
 # 01 · 物理存储、声明式布局与双粒度排他锁
 
-> 对应共同合同：[session-service@0.9.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md)
+> 对应共同合同：[session-service@0.10.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md) · [2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads](../../openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/design.md)
 
 本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性以及启动期防护机制。
 
@@ -152,7 +152,11 @@
 2. **先附件后日志**：大于 `8,192` 字节的响应正文、工具原始证据、多模态图片（`> 8 KiB`）与大于 `65,536` 字节的工具参数，均先写同文件系统临时文件 → `fsync` → 原子 `rename` 至 `artifacts/<sha256>.{json|bin}`，最后才提交携带摘要引用的日志批次。孤立未引用附件不影响恢复；已引用附件缺失或 SHA-256 失配立即判定损坏。
 3. **故障熔断**：任意 `write`/`fsync` 失败立即将当前 `Journal` 标记为 `faulted`，拒绝本次及全部后续写入（`503 storage-failed`），不沿旧内存继续推进。
 4. **损坏分级**：完整区域（最后一个 `\n` 之前）的中间坏行或 UTF-8 解码错误立即以 `503 corrupt-session` 拒绝且**绝不改写原文件**；仅对可写打开时末尾无换行符的残缺尾字节按规则补换行（若批次完整合法）或 `ftruncate + fsync` 截断修复。
-5. **只读模式（`readOnly: true`）**：跨进程安全点 `forkSession(pointId)` 与未打开会话 `deleteSession` 静止检查均使用只读快照：截断至最后一个完整 `0x0a` 字节后解析，绝不创建目录、绝不修尾、绝不写入或覆盖 `index/`。
+5. **只读模式（`readOnly: true`）与钉死只读快照**：跨进程安全点 `forkSession(pointId)`、未打开会话 `deleteSession` 静止检查、无锁 `inspectSession(sessionId)` 与 `listSessionSummaries()` 均使用单次钉死的只读文件句柄（Windows `share_mode(7)`）与 `snapshotLimitOffset`（截断至最后一个完整 `0x0a` 字节）：绝不创建目录、绝不修尾、绝不写入或覆盖 `index/`，并复用已验真的只读索引（代际轮换 `ENOENT` 时有界重试 1 次）。
+6. **O(working_set) 惰性前缀冷开与可重算 v6 派生索引（`v0.10.0`）**：
+   - `index/manifest.json`（含 `sessionId`、`schemaVersion: 6`、`initializationCommitDigest`、跨平台 `statSignals` 与 O(1) `summary`）与 `index/g/<sha256>.idx`（有序 `ids` + 四类逻辑二级元数据 `messages`/`attempts`/`calls`/`requests`，始终保留最近 **2** 代防止并发轮换读空）100% 为可丢弃重建的派生缓存；
+   - 暖冷开仅物化活跃工作集与末尾未索引增量，历史消息/轮次/调用记录通过钉死复用只读句柄按需 `pread` 并做浅结果水合 `readRequestResult`（`<= 2` 行 + `<= 1` 产物，绝不级联加载 `request.messages`）；
+   - 日志正文篡改（`lineDigest` 失配）立即报 `503 corrupt-session`；派生 `.idx` `valueDigest` 漂移或 `manifest.frontier.seq` 篡改则自动退回致密 `journal.jsonl` 重放（只读零写入，可写会话在 `close()` 原子覆写自愈，删除开放会话时自动跳过冗余 `publishDerived()`）。
 
 ---
 

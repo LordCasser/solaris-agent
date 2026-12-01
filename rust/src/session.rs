@@ -4,6 +4,7 @@
 pub(crate) mod conversation;
 pub mod directive;
 pub(crate) mod events;
+pub(crate) mod inspector;
 pub(crate) mod overrides;
 pub mod registry;
 pub mod session;
@@ -23,9 +24,15 @@ pub mod watch {
     };
 }
 
+pub use crate::observation::indexed::{
+    InspectorSessionView, MessageSummariesOptions, MessageSummary, MessageSummaryPage,
+    MessagesPage, MessagesPageOptions, MessagesPageQuery, SessionSummary, SessionSummaryStatus,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult,
+};
 pub use conversation::{ConversationHandle, CreateConversationOptions, ProbeOptions};
 pub use directive::{DirectiveBehavior, DirectiveOptions};
 pub use events::PostEventOptions;
+pub use inspector::SessionInspector;
 pub use interactions::{InteractionCallbackFn, InteractionChannel, InteractionSubscription};
 pub use registry::ConversationRegistry;
 pub use session::{CredentialResolverFn, Session};

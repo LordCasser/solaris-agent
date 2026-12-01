@@ -27,7 +27,13 @@ from ..util.json_copy import clone
 from ..util.time import now
 from .journal import Journal
 from .journal_codec import MAX_RECORD_BYTES, _decode as _decode_journal_line
-from .journal_index import _fsync_directory
+from .journal_index import (
+    _fsync_directory,
+    find_last_newline_offset,
+    open_readonly_shared,
+    read_first_line_fd,
+    read_region_fd,
+)
 from .layout import SessionPaths
 
 INLINE_ARGUMENT_BYTES = 64 * 1024
@@ -129,6 +135,49 @@ def validate_first_line_meta(meta_info: tuple[str | None, Any, bool], expected_s
             409,
             {"found": first_schema_ver, "supported": SESSION_SCHEMA_VERSION},
         )
+
+
+def first_line_meta_info_fd(
+    fd: int,
+    limit_offset: int,
+    *,
+    lock: Any = None,
+) -> tuple[str | None, Any, bool]:
+    """Bounded line-1 ``session:meta`` peek from a pinned read-only fd (zero mutation)."""
+    first = read_first_line_fd(fd, limit_offset, lock=lock)
+    if first is None:
+        return (None, None, False)
+    return _first_line_meta_info_from_line(first)
+
+
+def first_line_root_profile_from_line(first: bytes) -> str:
+    """Extract ``session:meta.rootProfileId ?? conversation:<root>.profileKey`` from line 1."""
+    if not first.endswith(b"\n"):
+        return ""
+    try:
+        row = json.loads(first.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ""
+    if not isinstance(row, dict) or not isinstance(row.get("changes"), list):
+        return ""
+    meta_rp = ""
+    conv_pk = ""
+    for ch in row["changes"]:
+        if not isinstance(ch, dict):
+            continue
+        cid_key = ch.get("id")
+        val = ch.get("value")
+        if not isinstance(val, dict):
+            continue
+        if cid_key == SESSION_META_KEY:
+            rp = val.get("rootProfileId")
+            if isinstance(rp, str) and rp:
+                meta_rp = rp
+        elif isinstance(cid_key, str) and cid_key.startswith(CONVERSATION_PREFIX):
+            pk = val.get("profileKey")
+            if isinstance(pk, str) and pk and (cid_key == "conversation:main" or not conv_pk):
+                conv_pk = pk
+    return meta_rp or conv_pk
 
 
 def parse_raw_rows(raw_bytes: bytes, read_until_seq: int) -> list[dict[str, Any]]:
@@ -276,17 +325,16 @@ def collect_required_artifacts(
     return required_artifacts, required_responses, optional_digests
 
 
-def extract_fork_cut(
+def extract_fork_plan(
     *,
     src_journal: Journal,
-    raw_bytes: bytes,
     source_session_id: str,
     point_id: str | None,
     live_is_busy: bool,
     profiles: dict[str, Any],
     compute_hash: Callable[[str, list[str], list[str]], str],
 ) -> dict[str, Any]:
-    """Validate schema/quiescence and extract the visible branch cut from ``src_journal``."""
+    """Validate schema/quiescence and compute lazy fork cut metadata + ``snapshot_offset`` without full file read."""
     check_session_schema_version(src_journal.records)
     idx = timeline.checked_timeline(src_journal.records)
     live_limit_overrides: dict[str, int] | None = None
@@ -296,10 +344,10 @@ def extract_fork_cut(
             raise ServiceError("corrupt-session", 503)
         if live_is_busy:
             raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
-        if not point_ready(src_journal.records) or any(
-            isinstance(v, dict) and v.get("lifecycle") in ("active", "paused")
-            for k, v in src_journal.records.items()
-            if k.startswith(CONVERSATION_PREFIX)
+        if not point_ready(src_journal.records, journal=src_journal) or any(
+            isinstance(src_journal.records.get(k), dict)
+            and src_journal.records.get(k).get("lifecycle") in ("active", "paused")
+            for k in src_journal.iter_keys_with_prefix(CONVERSATION_PREFIX)
         ):
             raise ServiceError("session-busy", 409, {"sessionId": source_session_id})
         path_nodes = list(vis["nodes"])
@@ -326,33 +374,49 @@ def extract_fork_cut(
 
     visible_node_ids = set(path_nodes)
     visible_node_seqs = {idx["nodes"][nid]["seq"] for nid in path_nodes}
-    branch_snap = src_journal.snapshot(seqs=visible_node_seqs, until_seq=target_seq)
-    visible_turn_ids = {
-        v["turnId"]
-        for k, v in branch_snap.items()
-        if parse_turn_key(k) is not None and isinstance(v, dict) and isinstance(v.get("turnId"), str)
-    }
-    visible_response_refs = {
-        v["responseRef"]
-        for v in branch_snap.values()
-        if isinstance(v, dict) and isinstance(v.get("responseRef"), str)
-    }
+
+    sec = src_journal.secondary_meta
+    visible_turn_ids: set[str] = set()
+    visible_response_refs: set[str] = set()
+    for key in sec.key_order:
+        if key.startswith("conv:") and ":turn:" in key:
+            parsed_t = parse_turn_key(key)
+            if parsed_t is not None:
+                seq = sec.latest_seq_in(key, visible_node_seqs)
+                if seq is not None and seq <= target_seq and sec.is_non_null_at(key, seq):
+                    visible_turn_ids.add(parsed_t[1])
+                    t_meta = sec.turns_meta_at.get((parsed_t[0], parsed_t[1], seq))
+                    if t_meta is not None:
+                        if isinstance(t_meta.get("responseRef"), str):
+                            visible_response_refs.add(t_meta["responseRef"])
+                    else:
+                        t_rec = src_journal.read_record_at_seq(key, seq)
+                        if isinstance(t_rec, dict) and isinstance(t_rec.get("responseRef"), str):
+                            visible_response_refs.add(t_rec["responseRef"])
+        elif key.startswith("conv:") and ":msg:" in key:
+            parsed_m = parse_message_key(key)
+            if parsed_m is not None:
+                seq = sec.latest_seq_in(key, visible_node_seqs)
+                if seq is not None and seq <= target_seq and sec.is_non_null_at(key, seq):
+                    m_meta = sec.msg_meta_at.get((parsed_m[0], parsed_m[1], seq))
+                    if m_meta is not None and isinstance(m_meta.get("responseRef"), str):
+                        visible_response_refs.add(m_meta["responseRef"])
 
     src_meta = src_journal.records.get(SESSION_META_KEY) or {}
     src_root_pid = src_meta.get("rootProfileId", "") if isinstance(src_meta, dict) else ""
-    src_profiles = sorted({
-        v["profileKey"]
-        for k, v in src_journal.records.items()
-        if k.startswith(CONVERSATION_PREFIX) and isinstance(v, dict) and isinstance(v.get("profileKey"), str)
-    })
-    src_models = sorted({
-        v["activeBinding"]["model"]
-        for k, v in src_journal.records.items()
-        if k.startswith(CONVERSATION_PREFIX)
-        and isinstance(v, dict)
-        and isinstance(v.get("activeBinding"), dict)
-        and isinstance(v["activeBinding"].get("model"), str)
-    })
+    src_profiles_set: set[str] = set()
+    src_models_set: set[str] = set()
+    for k in src_journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+        v = src_journal.records.get(k)
+        if not isinstance(v, dict):
+            continue
+        if isinstance(v.get("profileKey"), str):
+            src_profiles_set.add(v["profileKey"])
+        ab = v.get("activeBinding")
+        if isinstance(ab, dict) and isinstance(ab.get("model"), str):
+            src_models_set.add(ab["model"])
+    src_profiles = sorted(src_profiles_set)
+    src_models = sorted(src_models_set)
     src_bind = src_journal.records.get(binding_rec.BINDING_KEY)
     src_is_compatible = False
     if (
@@ -362,24 +426,27 @@ def extract_fork_cut(
     ):
         src_is_compatible = src_bind.get("boundHash") == compute_hash(src_root_pid, src_profiles, src_models)
 
-    fork_meta = branch_snap.get(SESSION_META_KEY)
+    fork_meta = src_journal.read_record_in_branch(SESSION_META_KEY, visible_node_seqs)
     if not isinstance(fork_meta, dict):
         fork_meta = src_meta if isinstance(src_meta, dict) else {}
     fork_root_pid = fork_meta.get("rootProfileId", "")
-    fork_profiles = sorted({
-        v["profileKey"]
-        for k, v in branch_snap.items()
-        if k.startswith(CONVERSATION_PREFIX) and isinstance(v, dict) and isinstance(v.get("profileKey"), str)
-    })
-    fork_models = sorted({
-        v["activeBinding"]["model"]
-        for k, v in branch_snap.items()
-        if k.startswith(CONVERSATION_PREFIX)
-        and isinstance(v, dict)
-        and isinstance(v.get("activeBinding"), dict)
-        and isinstance(v["activeBinding"].get("model"), str)
-    })
+    fork_profiles_set: set[str] = set()
+    fork_models_set: set[str] = set()
+    for k in sec.key_order:
+        if not k.startswith(CONVERSATION_PREFIX):
+            continue
+        v = src_journal.read_record_in_branch(k, visible_node_seqs)
+        if not isinstance(v, dict):
+            continue
+        if isinstance(v.get("profileKey"), str):
+            fork_profiles_set.add(v["profileKey"])
+        ab = v.get("activeBinding")
+        if isinstance(ab, dict) and isinstance(ab.get("model"), str):
+            fork_models_set.add(ab["model"])
+    fork_profiles = sorted(fork_profiles_set)
+    fork_models = sorted(fork_models_set)
 
+    branch_bind = src_journal.read_record_in_branch(binding_rec.BINDING_KEY, visible_node_seqs)
     effective_binding_rec: dict[str, Any] | None = None
     if point_id is None and isinstance(src_bind, dict):
         effective_binding_rec = clone(src_bind)
@@ -389,7 +456,6 @@ def extract_fork_cut(
         and all(pid in profiles for pid in fork_profiles)
     ):
         target_hash = compute_hash(fork_root_pid, fork_profiles, fork_models)
-        branch_bind = branch_snap.get(binding_rec.BINDING_KEY)
         introduces_unverified = bool(
             (set(fork_profiles) - set(src_profiles))
             or (set(fork_models) - set(src_models))
@@ -402,14 +468,14 @@ def extract_fork_cut(
             effective_binding_rec = clone(branch_bind)
         else:
             effective_binding_rec = binding_rec.record(target_hash, now())
-    elif isinstance(branch_snap.get(binding_rec.BINDING_KEY), dict):
-        effective_binding_rec = clone(branch_snap[binding_rec.BINDING_KEY])
+    elif isinstance(branch_bind, dict):
+        effective_binding_rec = clone(branch_bind)
     elif isinstance(src_bind, dict):
         effective_binding_rec = clone(src_bind)
 
-    raw_rows = parse_raw_rows(raw_bytes, read_until_seq)
     return {
-        "raw_rows": raw_rows,
+        "snapshot_offset": src_journal._size,
+        "read_until_seq": read_until_seq,
         "visible_node_ids": visible_node_ids,
         "visible_node_seqs": visible_node_seqs,
         "visible_turn_ids": visible_turn_ids,
@@ -419,6 +485,55 @@ def extract_fork_cut(
     }
 
 
+def extract_fork_cut(
+    *,
+    src_journal: Journal,
+    raw_bytes: bytes,
+    source_session_id: str,
+    point_id: str | None,
+    live_is_busy: bool,
+    profiles: dict[str, Any],
+    compute_hash: Callable[[str, list[str], list[str]], str],
+) -> dict[str, Any]:
+    """Validate schema/quiescence and extract the visible branch cut from ``src_journal``."""
+    plan = extract_fork_plan(
+        src_journal=src_journal,
+        source_session_id=source_session_id,
+        point_id=point_id,
+        live_is_busy=live_is_busy,
+        profiles=profiles,
+        compute_hash=compute_hash,
+    )
+    raw_rows = parse_raw_rows(raw_bytes, plan["read_until_seq"])
+    return {
+        **plan,
+        "raw_rows": raw_rows,
+    }
+
+
+def read_fork_raw_rows_from_slice(
+    journal_path: Path,
+    snapshot_offset: int,
+    read_until_seq: int,
+    *,
+    source_session_id: str,
+) -> list[dict[str, Any]]:
+    """Read ONLY ``[0..snapshot_offset]`` outside locks and parse the first ``read_until_seq`` raw rows."""
+    try:
+        fd = open_readonly_shared(journal_path)
+    except FileNotFoundError:
+        raise ServiceError("session-not-found", 404, {"sessionId": source_session_id}) from None
+    except OSError:
+        raise ServiceError("storage-failed", 503) from None
+    try:
+        raw_bytes = read_region_fd(fd, 0, snapshot_offset)
+        if raw_bytes is None:
+            raise ServiceError("storage-failed", 503)
+    finally:
+        os.close(fd)
+    return parse_raw_rows(raw_bytes, read_until_seq)
+
+
 def read_cold_fork_cut(
     *,
     source_paths: SessionPaths,
@@ -426,40 +541,64 @@ def read_cold_fork_cut(
     point_id: str | None,
     profiles: dict[str, Any],
     compute_hash: Callable[[str, list[str], list[str]], str],
+    cancel_event: Any = None,
 ) -> dict[str, Any]:
-    """Read-only zero-side-effect snapshot read and fork cut extraction for a closed/external session."""
-    temp_journal: Journal | None = None
+    """Read-only zero-side-effect pinned-fd snapshot read and fork cut extraction for a closed/external session."""
     try:
-        try:
-            raw_bytes = source_paths.journal_path.read_bytes()
-        except FileNotFoundError:
-            raise ServiceError("session-not-found", 404, {"sessionId": source_session_id}) from None
-        except OSError:
-            raise ServiceError("storage-failed", 503) from None
-        validate_first_line_meta(first_line_meta_info_from_bytes(raw_bytes), source_session_id)
+        fd = open_readonly_shared(source_paths.journal_path)
+    except FileNotFoundError:
+        raise ServiceError("session-not-found", 404, {"sessionId": source_session_id}) from None
+    except OSError:
+        raise ServiceError("storage-failed", 503) from None
+
+    temp_journal: Journal | None = None
+    fd_transferred = False
+    try:
+        raw_size = os.fstat(fd).st_size
+        complete = find_last_newline_offset(fd, raw_size)
+        validate_first_line_meta(first_line_meta_info_fd(fd, complete), source_session_id)
         temp_journal = Journal(
             source_paths.journal_path,
             session_id=source_session_id,
             response_artifacts_dir=source_paths.artifacts_dir,
             index_dir=source_paths.index_dir,
             read_only=True,
-            initial_data=raw_bytes,
+            pinned_fd=fd,
+            snapshot_limit_offset=complete,
+            cancel_event=cancel_event,
         )
+        fd_transferred = True
         src_meta_sid = meta_session_id(temp_journal.records)
         if src_meta_sid != source_session_id:
             raise ServiceError("session-not-found", 404, {"sessionId": source_session_id})
-        return extract_fork_cut(
+        plan = extract_fork_plan(
             src_journal=temp_journal,
-            raw_bytes=raw_bytes,
             source_session_id=source_session_id,
             point_id=point_id,
             live_is_busy=False,
             profiles=profiles,
             compute_hash=compute_hash,
         )
+        # Read [0..complete] through the SAME pinned fd owned by temp_journal!
+        raw_bytes = read_region_fd(
+            temp_journal._read_fd,
+            0,
+            complete,
+            limit_offset=complete,
+            lock=temp_journal._fd_lock,
+        )
+        if raw_bytes is None:
+            raise ServiceError("storage-failed", 503)
+        raw_rows = parse_raw_rows(raw_bytes, plan["read_until_seq"])
+        return {**plan, "raw_rows": raw_rows}
     finally:
         if temp_journal is not None:
             temp_journal.close()
+        elif not fd_transferred:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def rewrite_fork_journal(

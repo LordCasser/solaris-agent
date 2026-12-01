@@ -662,73 +662,7 @@ pub(crate) fn derive_admitted_deferred_order(
     cid: &str,
     effective_deferred_names: &HashSet<String>,
 ) -> Vec<String> {
-    if effective_deferred_names.is_empty() {
-        return Vec::new();
-    }
-    let records = journal.records();
-    let mut succeeded_searches: Vec<((u64, usize), Vec<String>)> = Vec::new();
-
-    for (key, val) in records {
-        if !key.starts_with("call:") || !val.is_object() {
-            continue;
-        }
-        if val["conversationId"].as_str() != Some(cid)
-            || val["name"].as_str() != Some("search_tools")
-            || val["status"].as_str() != Some("succeeded")
-        {
-            continue;
-        }
-        let admitted_list = extract_search_tools_admitted(val);
-        if admitted_list.is_empty() {
-            continue;
-        }
-        let order = journal
-            .first_matching_commit_order(key, |v| v["status"].as_str() == Some("succeeded"))
-            .unwrap_or((u64::MAX, usize::MAX));
-        succeeded_searches.push((order, admitted_list));
-    }
-
-    succeeded_searches.sort_by_key(|(order, _)| *order);
-
-    let mut ordered = Vec::new();
-    let mut seen = HashSet::new();
-    for (_, names) in succeeded_searches {
-        for name in names {
-            if effective_deferred_names.contains(&name) && seen.insert(name.clone()) {
-                ordered.push(name);
-            }
-        }
-    }
-    ordered
-}
-
-fn extract_search_tools_admitted(call_val: &Value) -> Vec<String> {
-    if let Some(arr) = call_val
-        .pointer("/evidence/value/admitted")
-        .and_then(Value::as_array)
-    {
-        return arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
-    }
-    if let Some(rc) = call_val.get("receiptContent").and_then(Value::as_str)
-        && let Ok(parsed) = serde_json::from_str::<Value>(rc)
-    {
-        if let Some(arr) = parsed.get("admitted").and_then(Value::as_array) {
-            return arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-        }
-        if let Some(arr) = parsed.get("tools").and_then(Value::as_array) {
-            return arr
-                .iter()
-                .filter_map(|v| v["name"].as_str().map(str::to_owned))
-                .collect();
-        }
-    }
-    Vec::new()
+    journal.derive_admitted_deferred_order(cid, effective_deferred_names)
 }
 
 pub(crate) fn resolve_group_switch(

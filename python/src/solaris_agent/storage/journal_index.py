@@ -1,20 +1,26 @@
-"""Derived publication sidecar for one journal.
+"""Derived publication sidecar for one v6 journal (manifest.summary + ordered ids + 4 logical meta kinds).
 
-The JSONL file stays the only authority. ``<stem>.index/`` is a rebuildable
-derivative: one immutable generation file per publication, plus the single
-replaced ``manifest.json``. A missing or mismatched sidecar is discarded as a
-whole. This module is storage-internal and is not re-exported from the package.
+The JSONL file stays the only authority. ``index/`` (or ``<stem>.index/`` in flat layout) is a 100%
+discardable, rebuildable derivative: immutable content-addressed ``g/<gen>.idx`` files (retaining the
+latest 2 generations to eliminate concurrent rotation races) plus atomically replaced ``manifest.json``.
+A missing or mismatched sidecar is discarded as a whole without affecting correctness.
+This module is storage-internal (Layer 2) and imports ONLY stdlib, L0, and L1 ``records/``.
 """
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import threading
+from typing import Any
 
-INDEX_VERSION = 1
-VALIDATION_FAMILY = "journal-dense-v1"
+from ..records.conversation import SESSION_SCHEMA_VERSION
+
+INDEX_VERSION = 6
+VALIDATION_FAMILY = "journal-v6-meta"
 PUBLISH_PENDING_BYTES = 1024 * 1024
 PUBLISH_PENDING_BATCHES = 128
+RETAIN_GENERATIONS = 2
 
 _MAX_SAFE = 2**53 - 1
 _MAX_LINE_WINDOW = 1024 * 1024 + 1
@@ -24,7 +30,7 @@ NO_MANIFEST = "no-manifest"
 MALFORMED_MANIFEST = "malformed-manifest"
 UNSUPPORTED_VERSION = "unsupported-version"
 SESSION_MISMATCH = "session-mismatch"
-CHANNEL_MISMATCH = "channel-mismatch"
+SCHEMA_MISMATCH = "schema-mismatch"
 INITIALIZATION_MISMATCH = "initialization-mismatch"
 FRONTIER_BEYOND_FILE = "frontier-beyond-file"
 FRONTIER_LINE_MISMATCH = "frontier-line-mismatch"
@@ -36,12 +42,8 @@ GENERATION_MALFORMED = "generation-malformed"
 STATE_DIGEST_MISMATCH = "state-digest-mismatch"
 
 
-def canonical_json(value) -> str:
-    """TS ``canonicalJson``: sorted keys, no whitespace, JS number spelling.
-
-    Booleans stay ``true``/``false``. Integral floats spell like JS ``String``
-    (``1.0`` is ``1``). A non-finite number is not JSON data.
-    """
+def canonical_json(value: Any) -> str:
+    """TS ``canonicalJson``: sorted keys, no whitespace, JS number spelling."""
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -72,11 +74,11 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _hex64(value) -> bool:
+def _hex64(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(char in _HEX for char in value)
 
 
-def _safe_int(value, minimum: int) -> int | None:
+def _safe_int(value: Any, minimum: int) -> int | None:
     """A TS safe integer, or None. Integral floats are accepted; bools are not."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -89,7 +91,7 @@ def _safe_int(value, minimum: int) -> int | None:
     return None
 
 
-def index_directory_for(journal_path, index_dir=None) -> str:
+def index_directory_for(journal_path: str | Path, index_dir: str | Path | None = None) -> str:
     """The derived index directory for one journal file."""
     if index_dir is not None:
         return str(index_dir)
@@ -100,19 +102,17 @@ def index_directory_for(journal_path, index_dir=None) -> str:
 
 
 def source_identity_of(
-    journal_path,
+    journal_path: str | Path,
     session_id: str | None = None,
-    channel: str | None = None,
-) -> dict:
-    """Session identity using explicit ``session_id``/``channel`` when supplied."""
+) -> dict[str, str]:
+    """Session identity using explicit ``session_id`` when supplied."""
     path = Path(journal_path)
     return {
-        "channel": path.parent.name if channel is None else channel,
         "sessionId": path.stem if session_id is None else session_id,
     }
 
 
-def value_digest_of(value) -> str:
+def value_digest_of(value: Any) -> str:
     """sha256 of one committed logical value's canonical JSON."""
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
@@ -126,43 +126,100 @@ def fold_state_digest(entries) -> str:
     return digest.hexdigest()
 
 
-def fold_rows_latest(rows, through_seq: int) -> str:
+def row_id_pairs(row: dict[str, Any]) -> list[list[str]]:
+    """Return ordered ``[[id, digest], ...]`` pairs for one index row."""
+    ids = row["ids"]
+    if isinstance(ids, list):
+        return ids
+    return [[k, v] for k, v in ids.items()]
+
+
+def row_id_digest(row: dict[str, Any], identifier: str) -> str | None:
+    """Lookup one key's logical digest in an index row (caching a dict lookup lazily)."""
+    lookup = row.get("_id_map")
+    if lookup is None:
+        ids = row["ids"]
+        if isinstance(ids, list):
+            lookup = {pair[0]: pair[1] for pair in ids}
+        else:
+            lookup = ids
+        row["_id_map"] = lookup
+    return lookup.get(identifier)
+
+
+def fold_rows_latest(rows: list[dict[str, Any]], through_seq: int) -> str:
     """Latest value digest per id across rows through ``through_seq``."""
-    latest = {}
+    latest: dict[str, str] = {}
     for row in rows:
         if row["seq"] > through_seq:
             continue
-        for identifier, digest in row["ids"].items():
+        for identifier, digest in row_id_pairs(row):
             latest[identifier] = digest
     return fold_state_digest(latest.items())
 
 
-def state_digest_of_records(records) -> str:
+def state_digest_of_records(records: dict[str, Any]) -> str:
     """Fold of a journal's live records — the manifest fold at its frontier."""
     return fold_state_digest(
-        (identifier, value_digest_of(value)) for identifier, value in records.items())
+        (identifier, value_digest_of(value)) for identifier, value in records.items()
+    )
 
 
-def serialize_rows(rows) -> bytes:
-    """One compact JSON object per row, insertion order, trailing newline."""
-    lines = []
+def serialize_rows(rows: list[dict[str, Any]]) -> bytes:
+    """One compact JSON object per row with ordered ``ids`` pairs and ``meta``, trailing newline."""
+    lines: list[str] = []
     for row in rows:
-        lines.append(json.dumps(
-            {"seq": row["seq"], "offset": row["offset"], "length": row["length"],
-             "digest": row["digest"], "ids": row["ids"]},
-            ensure_ascii=False, separators=(",", ":")))
+        payload = {
+            "seq": row["seq"],
+            "offset": row["offset"],
+            "length": row["length"],
+            "digest": row["digest"],
+            "ids": row_id_pairs(row),
+            "meta": row.get("meta") or {"messages": [], "attempts": [], "calls": [], "requests": []},
+        }
+        lines.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def parse_generation(data: bytes) -> list:
-    """Parse generation bytes. Any shape deviation raises."""
+def _valid_meta_section(meta: Any) -> dict[str, Any] | None:
+    if not isinstance(meta, dict):
+        return None
+    for required_list in ("messages", "attempts", "calls", "requests"):
+        val = meta.get(required_list)
+        if not isinstance(val, list):
+            return None
+        for item in val:
+            if not isinstance(item, dict):
+                return None
+    for opt_list in ("turns", "interactions", "inboxes", "pendingDirectives", "sidebands", "rewinds"):
+        if opt_list in meta:
+            val = meta[opt_list]
+            if not isinstance(val, list) or any(not isinstance(item, dict) for item in val):
+                return None
+    if "timeline" in meta:
+        tl = meta["timeline"]
+        if not isinstance(tl, list):
+            return None
+        for item in tl:
+            if (
+                not isinstance(item, list)
+                or len(item) != 2
+                or not isinstance(item[0], str)
+                or not isinstance(item[1], dict)
+            ):
+                return None
+    return meta
+
+
+def parse_generation(data: bytes) -> list[dict[str, Any]]:
+    """Parse v6 generation bytes. Any shape deviation raises ``ValueError``."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("generation encoding") from None
     if not text or not text.endswith("\n"):
         raise ValueError("generation must end with a newline")
-    rows = []
+    rows: list[dict[str, Any]] = []
     for line in text[:-1].split("\n"):
         try:
             row = json.loads(line)
@@ -177,32 +234,71 @@ def parse_generation(data: bytes) -> list:
             raise ValueError("row bounds")
         if not _hex64(row.get("digest")):
             raise ValueError("row digest")
-        ids = row.get("ids")
-        if not isinstance(ids, dict):
-            raise ValueError("row ids")
-        copied = {}
-        for identifier, digest in ids.items():
-            if not isinstance(identifier, str) or not identifier or not _hex64(digest):
+        raw_ids = row.get("ids")
+        if not isinstance(raw_ids, list):
+            raise ValueError("row ids must be ordered list")
+        copied_ids: list[list[str]] = []
+        seen_ids: set[str] = set()
+        for pair in raw_ids:
+            if (
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not pair[0]
+                or pair[0] in seen_ids
+                or not _hex64(pair[1])
+            ):
                 raise ValueError("row id digest")
-            copied[identifier] = digest
-        rows.append({"seq": seq, "offset": offset, "length": length,
-                     "digest": row["digest"], "ids": copied})
+            seen_ids.add(pair[0])
+            copied_ids.append([pair[0], pair[1]])
+        meta = _valid_meta_section(row.get("meta"))
+        if meta is None:
+            raise ValueError("row meta")
+        rows.append({
+            "seq": seq,
+            "offset": offset,
+            "length": length,
+            "digest": row["digest"],
+            "ids": copied_ids,
+            "meta": meta,
+        })
     return rows
 
 
-def _manifest_shape(value) -> dict | None:
+def _summary_shape(summary: Any) -> dict[str, Any] | None:
+    if not isinstance(summary, dict):
+        return None
+    for field in ("createdAt", "updatedAt", "rootProfileId", "foregroundConversationId"):
+        if not isinstance(summary.get(field), str):
+            return None
+    counts = summary.get("conversationMessageCounts")
+    if not isinstance(counts, dict):
+        return None
+    for cid, cnt in counts.items():
+        if not isinstance(cid, str) or not cid:
+            return None
+        if _safe_int(cnt, 0) is None:
+            return None
+    if "metadata" in summary and summary["metadata"] is not None and not isinstance(summary["metadata"], dict):
+        return None
+    return summary
+
+
+def _manifest_shape(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
     if _safe_int(value.get("indexVersion"), -_MAX_SAFE) is None:
         return None
-    for section in ("session", "frontier", "index", "verification"):
+    for section in ("session", "frontier", "index", "verification", "summary"):
         if not isinstance(value.get(section), dict):
             return None
     session = value["session"]
     frontier = value["frontier"]
     index = value["index"]
     verification = value["verification"]
-    if not isinstance(session.get("channel"), str) or not isinstance(session.get("sessionId"), str):
+    if not isinstance(session.get("sessionId"), str) or not session["sessionId"]:
+        return None
+    if _safe_int(session.get("schemaVersion"), 1) is None:
         return None
     if not _hex64(session.get("initializationCommitDigest")):
         return None
@@ -222,17 +318,13 @@ def _manifest_shape(value) -> dict | None:
         return None
     if not isinstance(verification.get("family"), str) or not _hex64(verification.get("stateDigest")):
         return None
+    if _summary_shape(value["summary"]) is None:
+        return None
     return value
 
 
-def _timestamp_of(value) -> str | None:
+def _timestamp_of(value: Any) -> str | None:
     return None if value is None else str(value)
-
-
-def _same_timestamp(observed, published) -> bool:
-    if observed is None or published is None:
-        return False
-    return str(observed) == published
 
 
 def _first_line_digest(head: bytes) -> str | None:
@@ -257,26 +349,168 @@ def _binary_flag(flags: int) -> int:
     return flags | getattr(os, "O_BINARY", 0)
 
 
-def _positioned_read(fd: int, length: int, offset: int) -> bytes:
-    """One window owns this fd, so seek/read matches ``pread`` here.
+def open_readonly_shared(path: str | Path) -> int:
+    """Open a read-only ``CLOEXEC`` fd without blocking concurrent writers or deletion (incl. Windows share flags)."""
+    path_str = os.fspath(path)
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
 
-    POSIX keeps ``pread``. Windows has no ``pread``; the fallback must not
-    share the descriptor with another reader.
-    """
+            GENERIC_READ = 0x80000000
+            FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+            OPEN_EXISTING = 3
+            FILE_ATTRIBUTE_NORMAL = 0x80
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            CreateFileW = ctypes.windll.kernel32.CreateFileW
+            CreateFileW.restype = ctypes.c_void_p
+            handle = CreateFileW(
+                str(path_str),
+                GENERIC_READ,
+                FILE_SHARE_ALL,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle == INVALID_HANDLE_VALUE or handle is None:
+                err = ctypes.get_last_error()
+                if err in (2, 3):
+                    raise FileNotFoundError(err, "file not found", str(path_str))
+                raise OSError(err, "CreateFileW failed", str(path_str))
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            os.set_inheritable(fd, False)
+            return fd
+        except (ImportError, AttributeError):
+            pass
+    fd = os.open(path_str, _binary_flag(os.O_RDONLY))
+    try:
+        os.set_inheritable(fd, False)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _positioned_read(fd: int, length: int, offset: int, lock: threading.Lock | None = None) -> bytes:
+    """Positioned read using ``os.pread`` on POSIX, falling back to locked ``lseek+read`` on Windows."""
     pread = getattr(os, "pread", None)
     if pread is not None:
         return pread(fd, length, offset)
+    if lock is not None:
+        with lock:
+            os.lseek(fd, offset, os.SEEK_SET)
+            return os.read(fd, length)
     os.lseek(fd, offset, os.SEEK_SET)
     return os.read(fd, length)
 
 
-def _read_window(journal_path, start: int, length: int) -> bytes | None:
+def read_window_fd(
+    fd: int,
+    start: int,
+    length: int,
+    *,
+    limit_offset: int | None = None,
+    lock: threading.Lock | None = None,
+) -> bytes | None:
+    """Read up to ``length`` bytes starting at ``start`` from a pinned fd, clamping/rejecting beyond ``limit_offset``."""
+    if start < 0 or length < 0:
+        return None
+    if length == 0:
+        return b""
+    effective_len = length
+    if limit_offset is not None:
+        if start >= limit_offset:
+            return b""
+        effective_len = min(length, limit_offset - start)
+    chunks: list[bytes] = []
+    remaining = effective_len
+    pos = start
+    while remaining > 0:
+        try:
+            block = _positioned_read(fd, remaining, pos, lock)
+        except OSError:
+            return None
+        if not block:
+            break
+        chunks.append(block)
+        n = len(block)
+        pos += n
+        remaining -= n
+    return b"".join(chunks)
+
+
+def read_region_fd(
+    fd: int,
+    start: int,
+    end: int,
+    *,
+    limit_offset: int | None = None,
+    lock: threading.Lock | None = None,
+) -> bytes | None:
+    """Exact positioned read of ``[start, end)`` on a pinned fd. Refuses any read past ``limit_offset``."""
+    if start < 0 or end < start:
+        return None
+    if limit_offset is not None and end > limit_offset:
+        return None
+    length = end - start
+    if length == 0:
+        return b""
+    data = read_window_fd(fd, start, length, limit_offset=limit_offset, lock=lock)
+    if data is None or len(data) != length:
+        return None
+    return data
+
+
+def find_last_newline_offset(
+    fd: int,
+    size: int,
+    *,
+    lock: threading.Lock | None = None,
+    chunk_size: int = 65536,
+) -> int:
+    """Return byte offset immediately after the last ``\\n`` in ``[0, size)`` without reading the full file."""
+    if size <= 0:
+        return 0
+    end = size
+    while end > 0:
+        start = max(0, end - chunk_size)
+        chunk = read_region_fd(fd, start, end, lock=lock)
+        if chunk is None:
+            return 0
+        pos = chunk.rfind(b"\n")
+        if pos >= 0:
+            return start + pos + 1
+        end = start
+    return 0
+
+
+def read_first_line_fd(
+    fd: int,
+    limit_offset: int,
+    *,
+    lock: threading.Lock | None = None,
+) -> bytes | None:
+    """Read only line 1 (up to ``_MAX_LINE_WINDOW`` bytes, within ``limit_offset``) from a pinned fd."""
+    if limit_offset <= 0:
+        return None
+    want = min(limit_offset, _MAX_LINE_WINDOW)
+    head = read_window_fd(fd, 0, want, limit_offset=limit_offset, lock=lock)
+    if not head:
+        return None
+    nl = head.find(b"\n")
+    if nl < 0:
+        return None
+    return head[:nl + 1]
+
+
+def _read_window(journal_path: str | Path, start: int, length: int) -> bytes | None:
     try:
-        fd = os.open(journal_path, _binary_flag(os.O_RDONLY))
+        fd = open_readonly_shared(journal_path)
     except OSError:
         return None
     try:
-        chunks = []
+        chunks: list[bytes] = []
         remaining = length
         while remaining:
             try:
@@ -292,38 +526,67 @@ def _read_window(journal_path, start: int, length: int) -> bytes | None:
         os.close(fd)
 
 
-def _head_digest(journal_path, from_data: bytes | None) -> str | None:
+def _head_digest(
+    journal_path: str | Path,
+    from_data: bytes | None,
+    *,
+    fd: int | None = None,
+    limit_offset: int | None = None,
+    fd_lock: threading.Lock | None = None,
+) -> str | None:
     if from_data is not None:
         return _first_line_digest(from_data[:_MAX_LINE_WINDOW])
+    if fd is not None:
+        head = read_window_fd(fd, 0, _MAX_LINE_WINDOW, limit_offset=limit_offset, lock=fd_lock)
+        return None if head is None else _first_line_digest(head)
     head = _read_window(journal_path, 0, _MAX_LINE_WINDOW)
     return None if head is None else _first_line_digest(head)
 
 
-def observe_source(journal_path, from_data: bytes | None = None) -> dict:
-    """Journal stat plus the first-line digest. ``from_data`` skips a re-read."""
+def observe_source(
+    journal_path: str | Path,
+    from_data: bytes | None = None,
+    *,
+    fd: int | None = None,
+    limit_offset: int | None = None,
+    fd_lock: threading.Lock | None = None,
+) -> dict[str, Any]:
+    """Journal stat plus the first-line digest (pinned fd avoids reopening by path)."""
     size = 0
     mtime_ns = None
     ctime_ns = None
     try:
-        stat = os.stat(journal_path)
-        size = stat.st_size
-        mtime_ns = stat.st_mtime_ns
-        ctime_ns = stat.st_ctime_ns
+        st = os.fstat(fd) if fd is not None else os.stat(journal_path)
+        size = st.st_size
+        mtime_ns = st.st_mtime_ns
+        ctime_ns = None if os.name == "nt" else st.st_ctime_ns
     except OSError:
         pass
+    effective_size = min(size, limit_offset) if limit_offset is not None else size
     return {
-        "stat": {"size": size, "mtimeNs": mtime_ns, "ctimeNs": ctime_ns},
-        "initializationCommitDigest": _head_digest(journal_path, from_data),
+        "stat": {
+            "size": effective_size,
+            "rawSize": size,
+            "mtimeNs": mtime_ns,
+            "ctimeNs": ctime_ns,
+        },
+        "initializationCommitDigest": _head_digest(
+            journal_path,
+            from_data,
+            fd=fd,
+            limit_offset=limit_offset,
+            fd_lock=fd_lock,
+        ),
     }
 
 
-def _reject(reason: str) -> dict:
+def _reject(reason: str) -> dict[str, Any]:
     return {"kind": "reject", "reason": reason}
 
 
-def _rows_aligned(rows, manifest) -> bool:
+def _rows_aligned(rows: list[dict[str, Any]], manifest: dict[str, Any]) -> bool:
     frontier_seq = manifest["frontier"]["seq"]
-    if frontier_seq > len(rows):
+    if frontier_seq < 1 or frontier_seq > len(rows):
         return False
     offset = 0
     for index in range(frontier_seq):
@@ -331,21 +594,46 @@ def _rows_aligned(rows, manifest) -> bool:
         if row["seq"] != index + 1 or row["offset"] != offset:
             return False
         offset += row["length"]
+    if rows[0]["digest"] != manifest["session"]["initializationCommitDigest"]:
+        return False
     frontier = rows[frontier_seq - 1]
     return offset == manifest["frontier"]["offset"] and frontier["digest"] == manifest["frontier"]["lineDigest"]
 
 
-def classify_source(journal_path, observation: dict, *, verify_index=False,
-                    stat_signals=False, logged_channel=None,
-                    from_data: bytes | None = None,
-                    index_dir=None, session_id: str | None = None,
-                    channel: str | None = None) -> dict:
-    """Whether the sidecar may be trusted for the observed journal.
+def _stat_signals_reject_reason(observation: dict[str, Any], manifest: dict[str, Any]) -> str | None:
+    """Cross-platform timestamp check when file size equals frontier offset.
 
-    Every reject reason discards the candidate as a whole. Stat timestamps are
-    a same-length mismatch signal only; the frontier line digest is the hit.
-    Inode is not part of the binding.
+    On POSIX checks both ``mtimeNs`` and ``ctimeNs`` (when present). On Windows or
+    when ``ctimeNs`` is ``None`` on either side, checks ``mtimeNs`` only so missing
+    ``ctimeNs`` never causes permanent slow-path fallback.
     """
+    obs_m = observation.get("mtimeNs")
+    pub_m = manifest["frontier"].get("mtimeNs")
+    if obs_m is not None or pub_m is not None:
+        if obs_m is None or pub_m is None or str(obs_m) != pub_m:
+            return MTIME_CHANGED
+    if os.name != "nt":
+        obs_c = observation.get("ctimeNs")
+        pub_c = manifest["frontier"].get("ctimeNs")
+        if obs_c is not None and pub_c is not None:
+            if str(obs_c) != pub_c:
+                return CTIME_CHANGED
+    return None
+
+
+def _classify_once(
+    journal_path: str | Path,
+    observation: dict[str, Any],
+    *,
+    verify_index: bool,
+    stat_signals: bool,
+    from_data: bytes | None,
+    index_dir: str | Path | None,
+    session_id: str | None,
+    fd: int | None,
+    limit_offset: int | None,
+    fd_lock: threading.Lock | None,
+) -> dict[str, Any]:
     resolved_index_dir = index_directory_for(journal_path, index_dir)
     manifest_path = os.path.join(resolved_index_dir, "manifest.json")
     try:
@@ -357,41 +645,76 @@ def classify_source(journal_path, observation: dict, *, verify_index=False,
         return _reject(NO_MANIFEST)
     except (OSError, ValueError, UnicodeError):
         return _reject(MALFORMED_MANIFEST)
-    if (manifest["indexVersion"] != INDEX_VERSION
-            or manifest["verification"]["family"] != VALIDATION_FAMILY):
+
+    if (
+        manifest["indexVersion"] != INDEX_VERSION
+        or manifest["verification"]["family"] != VALIDATION_FAMILY
+    ):
         return _reject(UNSUPPORTED_VERSION)
-    identity = source_identity_of(journal_path, session_id=session_id, channel=channel)
-    if (manifest["session"]["channel"] != identity["channel"]
-            or manifest["session"]["sessionId"] != identity["sessionId"]):
+    if manifest["session"]["schemaVersion"] != SESSION_SCHEMA_VERSION:
+        return _reject(SCHEMA_MISMATCH)
+
+    identity = source_identity_of(journal_path, session_id=session_id)
+    if manifest["session"]["sessionId"] != identity["sessionId"]:
         return _reject(SESSION_MISMATCH)
-    if logged_channel is not None and manifest["session"]["channel"] != logged_channel:
-        return _reject(CHANNEL_MISMATCH)
-    if observation["size"] < manifest["frontier"]["offset"]:
+
+    observed_size = observation["size"]
+    if observed_size < manifest["frontier"]["offset"]:
         return _reject(FRONTIER_BEYOND_FILE)
+
+    frontier_offset = manifest["frontier"]["offset"]
     if from_data is not None:
-        frontier_digest = _frontier_line_digest(from_data, 0, manifest["frontier"]["offset"])
+        frontier_digest = _frontier_line_digest(from_data, 0, frontier_offset)
+    elif fd is not None:
+        window_start = max(0, frontier_offset - _MAX_LINE_WINDOW)
+        window = read_window_fd(
+            fd,
+            window_start,
+            frontier_offset - window_start,
+            limit_offset=limit_offset,
+            lock=fd_lock,
+        )
+        frontier_digest = (
+            None
+            if window is None
+            else _frontier_line_digest(window, window_start, frontier_offset)
+        )
     else:
-        window_start = max(0, manifest["frontier"]["offset"] - _MAX_LINE_WINDOW)
-        window = _read_window(
-            journal_path, window_start, manifest["frontier"]["offset"] - window_start)
-        frontier_digest = None if window is None else _frontier_line_digest(
-            window, window_start, manifest["frontier"]["offset"])
+        window_start = max(0, frontier_offset - _MAX_LINE_WINDOW)
+        window = _read_window(journal_path, window_start, frontier_offset - window_start)
+        frontier_digest = (
+            None
+            if window is None
+            else _frontier_line_digest(window, window_start, frontier_offset)
+        )
     if frontier_digest is None or frontier_digest != manifest["frontier"]["lineDigest"]:
         return _reject(FRONTIER_LINE_MISMATCH)
-    initialization = _head_digest(journal_path, from_data)
+
+    initialization = _head_digest(
+        journal_path,
+        from_data,
+        fd=fd,
+        limit_offset=limit_offset,
+        fd_lock=fd_lock,
+    )
     if initialization is None or initialization != manifest["session"]["initializationCommitDigest"]:
         return _reject(INITIALIZATION_MISMATCH)
-    if observation["size"] == manifest["frontier"]["offset"] and stat_signals:
-        if not _same_timestamp(observation["mtimeNs"], manifest["frontier"]["mtimeNs"]):
-            return _reject(MTIME_CHANGED)
-        if not _same_timestamp(observation["ctimeNs"], manifest["frontier"]["ctimeNs"]):
-            return _reject(CTIME_CHANGED)
+
+    raw_size = observation.get("rawSize", observed_size)
+    if stat_signals and raw_size == frontier_offset and observed_size == frontier_offset:
+        ts_reason = _stat_signals_reject_reason(observation, manifest)
+        if ts_reason is not None:
+            return _reject(ts_reason)
+
     rows = None
     if verify_index:
         generation_path = os.path.join(
-            resolved_index_dir, "g", manifest["index"]["generation"] + ".idx")
+            resolved_index_dir, "g", manifest["index"]["generation"] + ".idx"
+        )
         try:
             data = Path(generation_path).read_bytes()
+        except FileNotFoundError:
+            return _reject(GENERATION_MISSING)
         except OSError:
             return _reject(GENERATION_MISSING)
         if len(data) != manifest["index"]["bytes"] or _sha256(data) != manifest["index"]["sha256"]:
@@ -404,11 +727,12 @@ def classify_source(journal_path, observation: dict, *, verify_index=False,
             return _reject(GENERATION_MALFORMED)
         if fold_rows_latest(rows, manifest["frontier"]["seq"]) != manifest["verification"]["stateDigest"]:
             return _reject(STATE_DIGEST_MISMATCH)
-    verdict = {
+
+    verdict: dict[str, Any] = {
         "kind": "accept",
-        "tailCandidate": observation["size"] > manifest["frontier"]["offset"],
+        "tailCandidate": observed_size > frontier_offset,
         "frontierSeq": manifest["frontier"]["seq"],
-        "frontierOffset": manifest["frontier"]["offset"],
+        "frontierOffset": frontier_offset,
         "manifest": manifest,
     }
     if rows is not None:
@@ -416,7 +740,44 @@ def classify_source(journal_path, observation: dict, *, verify_index=False,
     return verdict
 
 
-def _rows_cover_prefix(rows) -> bool:
+def classify_source(
+    journal_path: str | Path,
+    observation: dict[str, Any],
+    *,
+    verify_index: bool = False,
+    stat_signals: bool = False,
+    from_data: bytes | None = None,
+    index_dir: str | Path | None = None,
+    session_id: str | None = None,
+    fd: int | None = None,
+    limit_offset: int | None = None,
+    fd_lock: threading.Lock | None = None,
+    retry_on_generation_missing: int = 0,
+) -> dict[str, Any]:
+    """Validate whether the sidecar may be trusted, with optional bounded retry on ``GENERATION_MISSING``."""
+    attempts = 1 + max(0, int(retry_on_generation_missing))
+    verdict: dict[str, Any] = _reject(NO_MANIFEST)
+    for attempt in range(attempts):
+        verdict = _classify_once(
+            journal_path,
+            observation,
+            verify_index=verify_index,
+            stat_signals=stat_signals,
+            from_data=from_data,
+            index_dir=index_dir,
+            session_id=session_id,
+            fd=fd,
+            limit_offset=limit_offset,
+            fd_lock=fd_lock,
+        )
+        if verdict["kind"] == "accept" or verdict.get("reason") != GENERATION_MISSING:
+            return verdict
+        if attempt + 1 >= attempts:
+            return verdict
+    return verdict
+
+
+def _rows_cover_prefix(rows: list[dict[str, Any]]) -> bool:
     offset = 0
     for index, row in enumerate(rows):
         if row["seq"] != index + 1 or row["offset"] != offset:
@@ -425,21 +786,30 @@ def _rows_cover_prefix(rows) -> bool:
     return True
 
 
-def build_manifest(*, journal_path, rows, generation_bytes: bytes, stat: dict,
-                   session_id: str | None = None, channel: str | None = None) -> dict:
-    """Manifest of one publication. ``stat.size`` must equal the frontier end."""
+def build_manifest(
+    *,
+    journal_path: str | Path,
+    rows: list[dict[str, Any]],
+    generation_bytes: bytes,
+    stat: dict[str, Any],
+    summary: dict[str, Any],
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Manifest of one v6 publication. ``stat.size`` must equal the frontier end."""
     if not rows or len(rows) != rows[-1]["seq"] or not _rows_cover_prefix(rows):
         raise ValueError("publication rows must cover 1..seq from offset 0")
     last = rows[-1]
     if stat["size"] != last["offset"] + last["length"]:
         raise ValueError("journal size moved during publication")
+    if _summary_shape(summary) is None:
+        raise ValueError("invalid manifest summary shape")
     generation = _sha256(generation_bytes)
-    identity = source_identity_of(journal_path, session_id=session_id, channel=channel)
+    identity = source_identity_of(journal_path, session_id=session_id)
     return {
         "indexVersion": INDEX_VERSION,
         "session": {
-            "channel": identity["channel"],
             "sessionId": identity["sessionId"],
+            "schemaVersion": SESSION_SCHEMA_VERSION,
             "initializationCommitDigest": rows[0]["digest"],
         },
         "frontier": {
@@ -450,11 +820,16 @@ def build_manifest(*, journal_path, rows, generation_bytes: bytes, stat: dict,
             "mtimeNs": _timestamp_of(stat["mtimeNs"]),
             "ctimeNs": _timestamp_of(stat["ctimeNs"]),
         },
-        "index": {"generation": generation, "sha256": generation, "bytes": len(generation_bytes)},
+        "index": {
+            "generation": generation,
+            "sha256": generation,
+            "bytes": len(generation_bytes),
+        },
         "verification": {
             "family": VALIDATION_FAMILY,
             "stateDigest": fold_rows_latest(rows, last["seq"]),
         },
+        "summary": summary,
     }
 
 
@@ -466,12 +841,7 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def _fsync_directory(path: str) -> None:
-    """POSIX directory entry durability. Windows has no equivalent fsync.
-
-    The sidecar is disposable. A crash may drop the directory entry; readers
-    then rebuild from the journal. POSIX still syncs the directory. The
-    authoritative journal fsync is unchanged.
-    """
+    """POSIX directory entry durability. Windows has no equivalent fsync."""
     if os.name == "nt":
         return
     fd = os.open(path, os.O_RDONLY)
@@ -482,13 +852,36 @@ def _fsync_directory(path: str) -> None:
 
 
 def write_generation_file(index_dir: str, generation: str, data: bytes) -> None:
-    """Content-addressed generation. An existing same-name file is reused."""
+    """Content-addressed generation. Reuses an intact existing file; atomically replaces if tampered."""
     directory = os.path.join(index_dir, "g")
     os.makedirs(directory, exist_ok=True)
     target = os.path.join(directory, generation + ".idx")
     try:
         fd = os.open(target, _binary_flag(os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except FileExistsError:
+        if not (_hex64(generation) and _sha256(data) == generation):
+            return
+        try:
+            existing = Path(target).read_bytes()
+            if len(existing) == len(data) and _sha256(existing) == generation:
+                return
+        except OSError:
+            pass
+        tmp = os.path.join(directory, f".{generation}.{os.getpid()}.tmp")
+        fd = os.open(tmp, _binary_flag(os.O_CREAT | os.O_TRUNC | os.O_WRONLY))
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        os.replace(tmp, target)
+        _fsync_directory(directory)
         return
     try:
         _write_all(fd, data)
@@ -498,13 +891,8 @@ def write_generation_file(index_dir: str, generation: str, data: bytes) -> None:
     _fsync_directory(directory)
 
 
-def publish_manifest_file(index_dir: str, manifest: dict) -> None:
-    """``manifest.json.tmp``, fsync, same-directory rename, fsync the directory.
-
-    Directory fsync is omitted on Windows. A failed replace leaves the previous
-    ``manifest.json``. Callers still accept the sidecar only after hash and
-    manifest checks; a missing or damaged index falls back to the journal.
-    """
+def publish_manifest_file(index_dir: str, manifest: dict[str, Any]) -> None:
+    """``manifest.json.tmp``, fsync, same-directory rename, fsync the directory."""
     os.makedirs(index_dir, exist_ok=True)
     temporary = os.path.join(index_dir, "manifest.json.tmp")
     payload = canonical_json(manifest).encode("utf-8")
@@ -518,16 +906,48 @@ def publish_manifest_file(index_dir: str, manifest: dict) -> None:
     _fsync_directory(index_dir)
 
 
-def cleanup_generations(index_dir: str, keep: str) -> None:
-    """Drop generations the renamed manifest no longer references. Best effort."""
+def cleanup_generations(
+    index_dir: str,
+    keep: str,
+    *,
+    previous: str | None = None,
+    keep_count: int = RETAIN_GENERATIONS,
+) -> None:
+    """Retain the latest ``keep_count`` (default 2) generations to protect concurrent read-only openers."""
     directory = os.path.join(index_dir, "g")
     try:
         entries = os.listdir(directory)
     except OSError:
         return
-    kept = keep + ".idx"
+
+    kept: set[str] = {keep + ".idx"}
+    if previous is not None and previous != keep and len(kept) < keep_count:
+        prev_name = previous + ".idx"
+        if prev_name in entries:
+            kept.add(prev_name)
+
+    others: list[tuple[int, str]] = []
     for entry in entries:
-        if entry == kept:
+        if entry in kept:
+            continue
+        if not entry.endswith(".idx"):
+            others.append((-1, entry))
+            continue
+        try:
+            st = os.stat(os.path.join(directory, entry))
+            others.append((st.st_mtime_ns, entry))
+        except OSError:
+            others.append((0, entry))
+
+    others.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    idx_others = [entry for mtime, entry in others if mtime >= 0 and entry.endswith(".idx")]
+    for entry in idx_others:
+        if len(kept) >= keep_count:
+            break
+        kept.add(entry)
+
+    for entry in entries:
+        if entry in kept:
             continue
         try:
             os.unlink(os.path.join(directory, entry))
@@ -535,8 +955,8 @@ def cleanup_generations(index_dir: str, keep: str) -> None:
             pass
 
 
-def read_region(journal_path, start: int, end: int) -> bytes | None:
-    """Positioned read of one byte range. None when the range cannot be read."""
+def read_region(journal_path: str | Path, start: int, end: int) -> bytes | None:
+    """Positioned read of one byte range by path. None when the range cannot be read."""
     length = end - start
     if length <= 0:
         return b""

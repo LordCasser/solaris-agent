@@ -13,7 +13,7 @@ use crate::records::conversation::{conversation_change, inbox_change, turn_chang
 use crate::records::interaction::load_interactions;
 use crate::runtime::collaboration::inbox::build_or_coalesce_external_inbox_record;
 use crate::runtime::execution::turn_driver::ConversationTurnDriver;
-use crate::runtime::tools::evidence::{is_closed_artifact_producer, is_valid_artifact_ref};
+use crate::runtime::tools::evidence::is_valid_artifact_ref;
 use crate::session::Session;
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -58,7 +58,7 @@ impl Session {
                     .with_details(json!({"conversationId": cid})));
             }
             let snap = project_watch_snapshot(
-                st.journal.records(),
+                st.journal.working_set(),
                 self.session_id(),
                 st.journal.seq(),
                 conversation_id,
@@ -163,8 +163,7 @@ impl Session {
                     let req_key = format!("conv:{cid}:event-req:{rid}");
                     if let Some(existing) = st
                         .journal
-                        .records()
-                        .get(&req_key)
+                        .get_record(&req_key)?
                         .filter(|v| v.is_object())
                     {
                         if existing["fingerprint"].as_str() != Some(fp_doc.as_str()) {
@@ -184,65 +183,22 @@ impl Session {
                         .with_details(json!({"conversationId": cid})));
                 }
 
-                // Verify every `artifactRef` exists & is reachable on this session's active branch,
-                // and capture original producer `callRef`s (`sourceCallRef` + `artifactOrigins`).
+                // Zero-pread verification that every `artifactRef` exists & is reachable on this
+                // session's active branch via `SecondaryMetaIndex` (`CallMeta` + `MessageMeta`).
                 let mut artifact_origins: std::collections::BTreeMap<String, String> =
                     std::collections::BTreeMap::new();
                 if let Some(ref refs) = clean_artifact_refs {
-                    let recs = st.journal.records();
                     for r in refs {
                         let is_p1 = r.starts_with("p1.");
-                        let mut found = false;
-                        let mut origin_call_ref: Option<String> = None;
-                        // Prefer continuation matches first (exact display bytes), then evidence.artifactRef.
-                        for (k, v) in recs {
-                            if k.starts_with("call:") && v.is_object() && is_closed_artifact_producer(v) {
-                                let matched = if is_p1 {
-                                    v["continuation"]["p1"].as_str() == Some(r.as_str())
-                                } else {
-                                    v["continuation"]["digest"].as_str() == Some(r.as_str())
-                                };
-                                if matched {
-                                    found = true;
-                                    origin_call_ref = v["callRef"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned);
-                                    break;
-                                }
-                            }
-                        }
-                        if !found && !is_p1 {
-                            for (k, v) in recs {
-                                if k.starts_with("call:")
-                                    && v.is_object()
-                                    && is_closed_artifact_producer(v)
-                                    && v["evidence"]["artifactRef"].as_str() == Some(r.as_str())
-                                {
-                                    found = true;
-                                    origin_call_ref = v["callRef"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned);
-                                    break;
-                                }
-                            }
-                        }
-                        if !found && !is_p1 {
-                            for (k, v) in recs {
-                                if k.contains(":msg:")
-                                    && v.is_object()
-                                    && let Some(parts) = v["parts"].as_array()
-                                    && parts.iter().any(|p| {
-                                        p["artifactRef"].as_str() == Some(r.as_str())
-                                            || p["sha256"].as_str() == Some(r.as_str())
-                                    })
-                                {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
+                        let matches = st.journal.find_matching_artifact_producers(r);
+                        let (found, origin_call_ref) = if let Some((meta, _)) = matches.first() {
+                            let cr = (!meta.call_ref.is_empty()).then(|| meta.call_ref.clone());
+                            (true, cr)
+                        } else if !is_p1 && st.journal.has_committed_message_image_ref(r) {
+                            (true, None)
+                        } else {
+                            (false, None)
+                        };
                         if !found {
                             return Err(Error::new("artifact-not-found", 404)
                                 .with_details(json!({"artifactRef": r})));
@@ -266,7 +222,7 @@ impl Session {
 
                 let (inbox_rec, coalesced, coalesce_count, effective_wake) =
                     build_or_coalesce_external_inbox_record(
-                        st.journal.records(),
+                        st.journal.working_set(),
                         &cid,
                         &source,
                         &opts.content,
@@ -289,7 +245,7 @@ impl Session {
 
                 // Strictly respect `Paused` and pending `ask_user`!
                 let has_pending_ask =
-                    load_interactions(st.journal.records(), Some(&cid), Some("pending"))
+                    load_interactions(st.journal.working_set(), Some(&cid), Some("pending"))
                         .iter()
                         .any(|i| i["kind"].as_str() == Some("ask_user"));
 

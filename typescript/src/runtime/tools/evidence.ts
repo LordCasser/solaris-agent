@@ -338,8 +338,20 @@ function alignEnd(data: Buffer, start: number, limit: number): number {
   return end;
 }
 
-/** Read one committed call's full evidence value back, inline or from its artifact. */
+/** Read one committed call's full evidence value back, inline or from its artifact.
+ *  Missing, length-mismatched, SHA-256-mismatched, or invalid-JSON external evidence files fail with `503 artifact-unavailable`. */
 export function evidenceValue(artifactsDir: string, evidence: CallEvidence): unknown {
   if ('value' in evidence) return clone(evidence.value);
-  return JSON.parse(artifactBytes(artifactsDir, evidence.artifactRef).toString('utf8')) as unknown;
+  let data: Buffer;
+  try {
+    data = artifactBytes(artifactsDir, evidence.artifactRef);
+  } catch {
+    throw unavailable();
+  }
+  if (data.byteLength !== evidence.bytes) throw unavailable();
+  try {
+    return JSON.parse(UTF8_DECODER.decode(data)) as unknown;
+  } catch {
+    throw unavailable();
+  }
 }

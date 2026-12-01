@@ -8,6 +8,7 @@ import {
   type ToolDelivery,
   type ToolOwner,
 } from '../definitions/tool.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   emptyOverridesLayer,
   loadConversationMessages,
@@ -284,6 +285,61 @@ export function deriveAdmittedDeferredTools(
 ): string[] {
   const declOrderByCallRef = new Map<string, number>();
   let declCounter = 0;
+
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.messagesForConversation(conversationId)) {
+      if (slot.meta.role === 'assistant' && slot.meta.assistantToolCallRefs !== undefined) {
+        for (const callRef of slot.meta.assistantToolCallRefs) {
+          declOrderByCallRef.set(callRef, declCounter);
+          declCounter += 1;
+        }
+      }
+    }
+
+    const hits: Array<{
+      readonly commitSeq: number;
+      readonly declOrder: number;
+      readonly changeIndex: number;
+      readonly callRef: string;
+      readonly names: readonly string[];
+    }> = [];
+
+    for (const slot of metaView.calls(conversationId)) {
+      if (slot.meta.isAdmittedSearchTools !== true || slot.meta.admittedToolNames === undefined || slot.meta.admittedToolNames.length === 0) {
+        continue;
+      }
+      const key = `call:${slot.meta.callRef}`;
+      hits.push({
+        commitSeq: firstCommitSeq(key) ?? slot.seq,
+        declOrder: declOrderByCallRef.get(slot.meta.callRef) ?? Number.MAX_SAFE_INTEGER,
+        changeIndex: slot.meta.changeIndex,
+        callRef: slot.meta.callRef,
+        names: slot.meta.admittedToolNames,
+      });
+    }
+
+    hits.sort(
+      (a, b) =>
+        a.commitSeq - b.commitSeq
+        || a.declOrder - b.declOrder
+        || a.changeIndex - b.changeIndex
+        || asciiCompare(a.callRef, b.callRef),
+    );
+
+    const admitted: string[] = [];
+    const seen = new Set<string>();
+    for (const hit of hits) {
+      for (const name of hit.names) {
+        if (!seen.has(name)) {
+          seen.add(name);
+          admitted.push(name);
+        }
+      }
+    }
+    return admitted;
+  }
+
   for (const msg of loadConversationMessages(records, conversationId)) {
     if (msg.role === 'assistant' && msg.toolCalls !== undefined) {
       for (const tc of msg.toolCalls) {
@@ -300,8 +356,10 @@ export function deriveAdmittedDeferredTools(
     readonly names: readonly string[];
   }> = [];
 
-  for (const [key, value] of records) {
-    if (!key.startsWith('call:') || !isJsonObject(value)) continue;
+  for (const key of records.keys()) {
+    if (!key.startsWith('call:')) continue;
+    const value = records.get(key);
+    if (!isJsonObject(value)) continue;
     if (value.conversationId !== conversationId || value.status !== 'succeeded' || value.name !== 'search_tools') continue;
     if (!isJsonObject(value.discovery) || !Array.isArray(value.discovery.candidates)) continue;
     const callRef = key.slice('call:'.length);

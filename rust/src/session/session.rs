@@ -14,18 +14,21 @@ use tokio::sync::{Notify, watch};
 use crate::definitions::{BoxFuture, ProfileDefinition, ResolveSpawnFn};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
-use crate::observation::usage::project_usage;
+use crate::observation::indexed::{
+    MessageSummariesOptions, MessageSummaryPage, MessagesPage, MessagesPageOptions,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult, project_message_summaries,
+    project_messages_page, project_tool_facts_by_refs, project_tool_facts_from_journal,
+    project_tool_value_from_journal,
+};
 use crate::observation::views::{
     project_context_budget, project_conversation_activity, project_conversation_context_full,
-    project_session_view, project_tool_facts, project_tool_value,
+    project_session_view,
 };
 use crate::observation::watch::WatchHub;
 use crate::records::attempt::attempt_change;
-use crate::records::closure::point_ready;
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, conversation_change, conversation_key,
-    load_conversation_messages, load_conversation_turns, load_pending_directives, message_change,
-    turn_change,
+    load_conversation_turns, load_pending_directives, message_change, turn_change,
 };
 use crate::records::task_board::load_task_board;
 use crate::runtime::collaboration::wait_graph::DependencyWaitGraph;
@@ -94,7 +97,7 @@ impl Session {
     ) -> Arc<Self> {
         let initial_surface = Arc::clone(&surface.read().unwrap_or_else(|e| e.into_inner()));
         let max_bg = journal
-            .records()
+            .working_set()
             .get(SESSION_META_KEY)
             .and_then(|m| m["rootProfileId"].as_str())
             .and_then(|pid| initial_surface.profiles.get(pid))
@@ -102,14 +105,8 @@ impl Session {
             .and_then(|b| b.max_tasks)
             .unwrap_or(DEFAULT_MAX_BACKGROUND_TASKS);
 
-        // P1-7: Restore pending_directive_seq monotonic watermark from existing journal records on cold reopen!
-        let initial_pd_seq = journal
-            .records()
-            .iter()
-            .filter(|(k, v)| k.contains(":pending-directive:") && v.is_object())
-            .filter_map(|(_, v)| v["sequence"].as_u64())
-            .max()
-            .unwrap_or(0);
+        // P1-7: Restore pending_directive_seq monotonic watermark from SecondaryMetaIndex (0 preads)!
+        let initial_pd_seq = journal.max_pending_directive_seq();
 
         let watch_hub = Arc::new(WatchHub::new(128));
         let event_sink: Arc<dyn WatchEventSink> = Arc::clone(&watch_hub) as Arc<dyn WatchEventSink>;
@@ -337,12 +334,28 @@ impl Session {
         if self.any_driver_running() {
             return true;
         }
-        !point_ready(st.journal.records())
+        !st.journal.is_point_ready()
+    }
+
+    /// Synchronous drop-safe teardown for a freshly constructed [`Session`] that was cancelled
+    /// before being registered in `AgentServer::open_sessions` (zero disk writes).
+    pub(crate) fn close_unregistered_sync(&self) {
+        self.core.mark_closing();
+        {
+            let mut st = self.core.lock_state_raw();
+            st.closed = true;
+            st.journal.close_without_publish();
+        }
+        self.interactions.close();
+        self.watch_hub.close();
+        self.notify_state_change();
+        self.close_done_tx.send_replace(true);
     }
 
     /// Atomically verify session is idle and reserve it for deletion (R2-P2-5, R3-P1-1).
-    /// Marks `st.closed = true` and closes the journal under the commit lock while leaving
-    /// `resources_closed = false` so the caller's subsequent `Session::close().await` runs
+    /// Marks `st.closed = true` and releases journal handles without publishing derived `index/`
+    /// files (zero blocking disk write/fsync under `AgentServer.lifecycle` + `SessionCore.state`),
+    /// leaving `resources_closed = false` so the caller's subsequent `Session::close().await` runs
     /// `interactions.close()`, `watch_hub.close()`, and `on_close` (`open_sessions.remove`).
     pub(crate) fn reserve_for_deletion(&self) -> Result<()> {
         self.with_state(|st| {
@@ -351,7 +364,7 @@ impl Session {
                     .with_details(json!({"sessionId": self.session_id()})));
             }
             st.closed = true;
-            st.journal.close();
+            st.journal.close_without_publish();
             Ok(())
         })?;
         self.notify_state_change();
@@ -378,7 +391,7 @@ impl Session {
     pub fn view(&self) -> Result<Value> {
         self.with_state(|st| {
             let impl_info = self.implementation_info_locked(st);
-            project_session_view(st.journal.records(), impl_info, self.session_id())
+            project_session_view(st.journal.working_set(), impl_info, self.session_id())
         })
     }
 
@@ -387,7 +400,7 @@ impl Session {
             let cid = conversation_id
                 .map(str::to_owned)
                 .unwrap_or_else(|| Self::foreground_id_locked(st));
-            Ok(load_conversation_turns(st.journal.records(), &cid))
+            st.journal.load_conversation_turns(&cid)
         })
     }
 
@@ -396,8 +409,21 @@ impl Session {
             let cid = conversation_id
                 .map(str::to_owned)
                 .unwrap_or_else(|| Self::foreground_id_locked(st));
-            Ok(load_conversation_messages(st.journal.records(), &cid))
+            st.journal.load_conversation_messages(&cid)
         })
+    }
+
+    /// Indexed range pagination (`latest` / `before` / `after` / `around`) with compact UTF-8 JSON `max_bytes`.
+    pub fn messages_page(&self, options: MessagesPageOptions) -> Result<MessagesPage> {
+        self.with_state(|st| project_messages_page(&mut st.journal, &options))
+    }
+
+    /// Zero-body-pread message outline pagination.
+    pub fn message_summaries(
+        &self,
+        options: MessageSummariesOptions,
+    ) -> Result<MessageSummaryPage> {
+        self.with_state(|st| project_message_summaries(&mut st.journal, &options))
     }
 
     pub fn task_board(&self, conversation_id: Option<&str>) -> Result<Option<Value>> {
@@ -409,7 +435,7 @@ impl Session {
                 return Err(Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": cid})));
             }
-            Ok(load_task_board(st.journal.records(), &cid))
+            Ok(load_task_board(st.journal.working_set(), &cid))
         })
     }
 
@@ -427,7 +453,7 @@ impl Session {
         let phase = self.driver_phase(&cid);
         self.with_state(|st| {
             Ok(project_conversation_activity(
-                st.journal.records(),
+                st.journal.working_set(),
                 &cid,
                 phase.as_deref(),
             ))
@@ -442,32 +468,50 @@ impl Session {
         cursor: usize,
     ) -> Result<Vec<Value>> {
         self.with_state(|st| {
-            Ok(project_tool_facts(
-                st.journal.records(),
-                st.journal.order(),
-                conversation_id,
-                turn_id,
-                limit,
-                cursor,
-            ))
+            project_tool_facts_from_journal(&mut st.journal, conversation_id, turn_id, limit, cursor)
+        })
+    }
+
+    /// Batch O(k) tool fact lookup by `call_refs` (max 256, stable dedup, branch-aware).
+    pub fn tool_facts_by_refs(
+        &self,
+        call_refs: &[&str],
+        options: ToolFactsByRefsOptions,
+    ) -> Result<ToolFactsByRefsResult> {
+        self.with_state(|st| {
+            project_tool_facts_by_refs(
+                &mut st.journal,
+                self.artifacts_dir(),
+                call_refs,
+                &options,
+                None,
+            )
         })
     }
 
     pub fn tool_value(&self, call_ref: &str) -> Result<Option<Value>> {
+        self.tool_value_in_branch(call_ref, None)
+    }
+
+    /// Branch-aware tool evidence value lookup (`404 branch-not-found` on unknown `branch_id`,
+    /// `503 artifact-unavailable` on missing/tampered/corrupt artifact file).
+    pub fn tool_value_in_branch(
+        &self,
+        call_ref: &str,
+        branch_id: Option<&str>,
+    ) -> Result<Option<Value>> {
         self.with_state(|st| {
-            project_tool_value(st.journal.records(), self.artifacts_dir(), call_ref)
+            project_tool_value_from_journal(
+                &mut st.journal,
+                self.artifacts_dir(),
+                call_ref,
+                branch_id,
+            )
         })
     }
 
     pub fn usage(&self, conversation_id: Option<&str>, turn_id: Option<&str>) -> Result<Value> {
-        self.with_state(|st| {
-            Ok(project_usage(
-                st.journal.records(),
-                conversation_id,
-                turn_id,
-                st.journal.seq(),
-            ))
-        })
+        self.with_state(|st| Ok(st.journal.project_usage(conversation_id, turn_id)))
     }
 
     pub fn context(&self, conversation_id: Option<&str>) -> Result<Value> {
@@ -479,7 +523,7 @@ impl Session {
             let sess_ov = st.session_overrides();
             let has_bg = self.background_tasks().has_active_for_conversation(&cid);
             project_conversation_context_full(
-                &st.journal,
+                &mut st.journal,
                 &cid,
                 &surface,
                 &sess_ov,
@@ -501,7 +545,7 @@ impl Session {
             let sess_ov = st.session_overrides();
             let has_bg = self.background_tasks().has_active_for_conversation(&cid);
             project_context_budget(
-                &st.journal,
+                &mut st.journal,
                 &cid,
                 &surface,
                 &sess_ov,
@@ -576,7 +620,7 @@ impl Session {
                 tokio::task::yield_now().await;
                 if !self.any_driver_running() {
                     let (has_active_conv, pending_idle) = self.with_state(|st| {
-                        let records = st.journal.records();
+                        let records = st.journal.working_set();
                         let mut any_active = false;
                         let mut cids = Vec::new();
                         for (k, v) in records {
@@ -700,7 +744,7 @@ impl Session {
             let mut st = self.core.lock_state_raw();
             if !st.closed {
                 let stamp = now();
-                let records_snap = st.journal.records().clone();
+                let records_snap = st.journal.working_set().clone();
                 let mut changes: Vec<Value> = Vec::new();
                 let mut closed_call_receipts: HashMap<String, (String, bool)> = HashMap::new();
 
@@ -790,62 +834,78 @@ impl Session {
                         }
                     }
 
-                    let msgs = load_conversation_messages(&records_snap, cid);
-                    let mut paired_refs: HashSet<String> = msgs
-                        .iter()
-                        .filter(|m| m["role"].as_str() == Some("tool"))
-                        .filter_map(|m| m["callRef"].as_str().map(str::to_owned))
-                        .collect();
+                    let unpaired = st.journal.unpaired_assistant_msg_indices(cid);
                     let mut cursor = val["messageCount"].as_u64().unwrap_or(0);
                     let mut added_msg = false;
-                    for m in &msgs {
-                        if m["role"].as_str() == Some("assistant")
-                            && let Some(tcs) = m["toolCalls"].as_array()
-                        {
-                            for tc in tcs {
-                                let Some(cref) = tc["callRef"].as_str() else {
-                                    continue;
-                                };
-                                if !paired_refs.insert(cref.to_owned()) {
-                                    continue;
+                    if !unpaired.is_empty() {
+                        let mut paired_refs: HashSet<String> = st
+                            .journal
+                            .active_conversation_messages_meta(cid)
+                            .map(|slots| {
+                                slots
+                                    .values()
+                                    .filter(|s| s.meta.role == "tool")
+                                    .filter_map(|s| s.meta.call_ref.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (idx, seq) in unpaired {
+                            let Ok(Some(m)) = st.journal.read_message_at_seq(cid, idx, seq) else {
+                                continue;
+                            };
+                            if m["role"].as_str() == Some("assistant")
+                                && let Some(tcs) = m["toolCalls"].as_array()
+                            {
+                                for tc in tcs {
+                                    let Some(cref) = tc["callRef"].as_str() else {
+                                        continue;
+                                    };
+                                    if !paired_refs.insert(cref.to_owned()) {
+                                        continue;
+                                    }
+                                    let (rc, is_err) = if let Some((c, e)) =
+                                        closed_call_receipts.get(cref)
+                                    {
+                                        (c.clone(), *e)
+                                    } else if let Ok(Some(co)) =
+                                        st.journal.get_record(&format!("call:{cref}"))
+                                        && co.is_object()
+                                        && co["receiptContent"].is_string()
+                                    {
+                                        (
+                                            co["receiptContent"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .to_owned(),
+                                            co["receiptIsError"].as_bool().unwrap_or(true),
+                                        )
+                                    } else {
+                                        (
+                                            error_content(
+                                                "session-closed",
+                                                Some("Session closed before tool completed."),
+                                            ),
+                                            true,
+                                        )
+                                    };
+                                    changes.push(message_change(
+                                        cid,
+                                        json!({
+                                            "index": cursor,
+                                            "role": "tool",
+                                            "content": rc,
+                                            "callRef": cref,
+                                            "callId": tc["id"],
+                                            "name": tc["name"],
+                                            "isError": is_err,
+                                            "turnId": m["turnId"].as_str().or(active_tid.as_deref()).unwrap_or("closed"),
+                                            "requestId": m["requestId"].as_str().or(active_rid.as_deref()).unwrap_or("closed"),
+                                            "createdAt": stamp,
+                                        }),
+                                    ));
+                                    cursor += 1;
+                                    added_msg = true;
                                 }
-                                let (rc, is_err) = if let Some((c, e)) = closed_call_receipts.get(cref) {
-                                    (c.clone(), *e)
-                                } else if let Some(co) = records_snap
-                                    .get(&format!("call:{cref}"))
-                                    .filter(|v| v.is_object())
-                                    && co["receiptContent"].is_string()
-                                {
-                                    (
-                                        co["receiptContent"].as_str().unwrap_or_default().to_owned(),
-                                        co["receiptIsError"].as_bool().unwrap_or(true),
-                                    )
-                                } else {
-                                    (
-                                        error_content(
-                                            "session-closed",
-                                            Some("Session closed before tool completed."),
-                                        ),
-                                        true,
-                                    )
-                                };
-                                changes.push(message_change(
-                                    cid,
-                                    json!({
-                                        "index": cursor,
-                                        "role": "tool",
-                                        "content": rc,
-                                        "callRef": cref,
-                                        "callId": tc["id"],
-                                        "name": tc["name"],
-                                        "isError": is_err,
-                                        "turnId": m["turnId"].as_str().or(active_tid.as_deref()).unwrap_or("closed"),
-                                        "requestId": m["requestId"].as_str().or(active_rid.as_deref()).unwrap_or("closed"),
-                                        "createdAt": stamp,
-                                    }),
-                                ));
-                                cursor += 1;
-                                added_msg = true;
                             }
                         }
                     }

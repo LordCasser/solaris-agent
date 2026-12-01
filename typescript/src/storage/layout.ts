@@ -1,5 +1,6 @@
 /** Declarative storage layout, neutral lock naming, and explicit per-session paths. */
 import { existsSync, readdirSync, statSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject } from '../util/json.js';
@@ -357,4 +358,42 @@ export function listStoredSessionIds(
     if (idPattern.test(stem)) ids.push(stem);
   }
   return ids.sort();
+}
+
+/** Non-blocking enumeration of stored session IDs matching `idPattern` in ascending ASCII code-point order. */
+export async function listStoredSessionIdsAsync(
+  dataDir: string,
+  storage: ResolvedStorageOptions,
+  idPattern: RegExp,
+): Promise<string[]> {
+  const root = sessionsRootOf(dataDir, storage);
+  let entries;
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const asciiCompare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  if (storage.layout === 'per-session-dir') {
+    const ids: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !idPattern.test(entry.name)) continue;
+      const journalPath = join(root, entry.name, storage.journalFile);
+      try {
+        const st = await stat(journalPath);
+        if (st.isFile()) ids.push(entry.name);
+      } catch {
+        // Ignore directories without a committed journal file or concurrently deleted dirs.
+      }
+    }
+    return ids.sort(asciiCompare);
+  }
+
+  const ids: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+    const stem = entry.name.slice(0, -'.jsonl'.length);
+    if (idPattern.test(stem)) ids.push(stem);
+  }
+  return ids.sort(asciiCompare);
 }

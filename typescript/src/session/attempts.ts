@@ -2,17 +2,51 @@
 import type { Usage, UsageField } from '../llm/types.js';
 import { AttemptObservation } from '../observation/observation.js';
 import { attemptKey, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import { parseMessageKey, parseTurnKey } from '../records/conversation.js';
 import { stoppedUnknownAttempt, type AttemptRecord } from '../llm/attempt.js';
 import type { Change } from '../storage/journal.js';
 import { isJsonObject } from '../util/json.js';
 
 export function pendingAttemptChanges(records: ReadonlyMap<string, unknown>, requestRef?: string): Change[] {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    // Only pread attempt records for (requestRef, number) identities that actually have a pending slot.
+    const pendingIdentities = new Set<string>();
+    const allSlots = metaView.attempts();
+    for (const slot of allSlots) {
+      if (requestRef !== undefined && slot.meta.ref !== requestRef) continue;
+      if (slot.meta.status === 'pending' && slot.meta.number >= 1) {
+        pendingIdentities.add(JSON.stringify([slot.meta.ref, slot.meta.number]));
+      }
+    }
+    if (pendingIdentities.size === 0) return [];
+    const forms: Array<{ id: string; value: AttemptRecord; requestRef: string; number: number }> = [];
+    for (const slot of allSlots) {
+      if (requestRef !== undefined && slot.meta.ref !== requestRef) continue;
+      if (slot.meta.number < 1) continue;
+      if (!pendingIdentities.has(JSON.stringify([slot.meta.ref, slot.meta.number]))) continue;
+      const value = records.get(slot.meta.key);
+      if (!isJsonObject(value)) continue;
+      forms.push({
+        id: slot.meta.key,
+        value: value as AttemptRecord,
+        requestRef: slot.meta.ref,
+        number: slot.meta.number,
+      });
+    }
+    return uniqueAttemptForms(forms)
+      .filter(form => form.value.status === 'pending')
+      .map(form => ({ id: form.id, value: stoppedUnknownAttempt(form.value) }));
+  }
+
   const forms: Array<{ id: string; value: AttemptRecord; requestRef: string; number: number }> = [];
-  for (const [id, value] of records) {
+  for (const id of records.keys()) {
     const parsed = parseAttemptKey(id);
-    if (parsed === null || !isJsonObject(value)) continue;
+    if (parsed === null) continue;
     if (requestRef !== undefined && parsed.requestRef !== requestRef) continue;
+    const value = records.get(id);
+    if (!isJsonObject(value)) continue;
     const number = parsed.number ?? value.number;
     if (typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1) continue;
     forms.push({ id, value: value as AttemptRecord, requestRef: parsed.requestRef, number });
@@ -97,8 +131,14 @@ export class AttemptObservations {
         if (observation === undefined) continue;
         observation.seal();
         if (attempt.status === 'succeeded') {
-          const request = records.get(`request:${identity.requestRef}`);
-          if (isJsonObject(request) && request.purpose === 'turn') {
+          const metaView = getBranchMetaView(records);
+          const isTurn = metaView !== undefined
+            ? metaView.requestByRef(identity.requestRef)?.meta.purpose === 'turn'
+            : (() => {
+                const request = records.get(`request:${identity.requestRef}`);
+                return isJsonObject(request) && request.purpose === 'turn';
+              })();
+          if (isTurn) {
             observation.retained = true;
             continue;
           }
@@ -127,11 +167,17 @@ export class AttemptObservations {
 
   private dropRetainedByTurn(turnId: string, records: ReadonlyMap<string, unknown>): void {
     if (!turnId) return;
+    const metaView = getBranchMetaView(records);
     for (const [key, obs] of [...this.observations]) {
       const id = parseAttemptKey(key);
       if (id === null || !obs.retained) continue;
-      const req = records.get(`request:${id.requestRef}`);
-      if (isJsonObject(req) && isJsonObject(req.owner) && req.owner.turnId === turnId) {
+      const matches = metaView !== undefined
+        ? metaView.requestByRef(id.requestRef)?.meta.turnId === turnId
+        : (() => {
+            const req = records.get(`request:${id.requestRef}`);
+            return isJsonObject(req) && isJsonObject(req.owner) && req.owner.turnId === turnId;
+          })();
+      if (matches) {
         obs.discard();
         this.observations.delete(key);
       }

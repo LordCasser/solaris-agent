@@ -99,10 +99,8 @@ impl ConversationTurnDriver {
                 DispatchCheckResult::Allowed(live_tdef) => {
                     let mut base = st
                         .journal
-                        .records()
-                        .get(&format!("call:{}", entry.call_ref))
+                        .get_record(&format!("call:{}", entry.call_ref))?
                         .filter(|v| v.is_object())
-                        .cloned()
                         .unwrap_or_else(|| {
                             json!({
                                 "callRef": entry.call_ref,

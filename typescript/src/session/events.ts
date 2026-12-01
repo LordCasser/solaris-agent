@@ -5,6 +5,7 @@ import type { DeltaBody } from '../observation/observation.js';
 import { extractToolEvents } from '../observation/toolEvents.js';
 import type { SessionWatchObserver } from '../observation/watch.js';
 import { BINDING_KEY } from '../records/binding.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   CONV_PREFIX,
   CONVERSATION_PREFIX,
@@ -268,6 +269,12 @@ export function collectTouchedConversationIds(
       const rest = id.slice('attempt:'.length);
       const lastColon = rest.lastIndexOf(':');
       const reqRef = lastColon > 0 ? rest.slice(0, lastColon) : rest;
+      const metaView = getBranchMetaView(branchRecords);
+      if (metaView !== undefined) {
+        const reqCid = metaView.requestByRef(reqRef)?.meta.conversationId;
+        if (typeof reqCid === 'string') touchedCids.add(reqCid);
+        continue;
+      }
       const req = branchRecords.get(`request:${reqRef}`);
       if (isJsonObject(req) && isJsonObject(req.owner) && typeof req.owner.conversationId === 'string') {
         touchedCids.add(req.owner.conversationId);

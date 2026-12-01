@@ -664,8 +664,9 @@ async def _execute_directive(
             upd_conv["activeBinding"] = apply_binding_behaviors(upd_conv["activeBinding"], parsed["behaviors"])
             changes = []
             cursor = upd_conv["messageCount"]
-            turns = load_conversation_turns(session.journal.records, cid)
-            running_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+            running_tid = session.journal.active_running_turn_id(cid)
+            raw_rt = session.journal.records.get(f"conv:{cid}:turn:{running_tid}") if running_tid else None
+            running_turn = raw_rt if isinstance(raw_rt, dict) and raw_rt.get("status") == "running" else None
             turn_id = running_turn["turnId"] if running_turn else new_ref()
             fresh = running_turn is None
 
@@ -929,8 +930,9 @@ async def resume_conversation(session: Any, *, conversation_id: str | None = Non
             raise ServiceError("not-paused", 409, {"conversationId": cid, "lifecycle": conv["lifecycle"]})
 
         stamp = now()
-        turns = load_conversation_turns(session.journal.records, cid)
-        running_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
+        running_tid = session.journal.active_running_turn_id(cid)
+        raw_rt = session.journal.records.get(f"conv:{cid}:turn:{running_tid}") if running_tid else None
+        running_turn = raw_rt if isinstance(raw_rt, dict) and raw_rt.get("status") == "running" else None
         turn_id = running_turn["turnId"] if running_turn else new_ref()
         req_id = running_turn["requestId"] if running_turn else new_ref()
         fresh = running_turn is None
@@ -1020,14 +1022,27 @@ async def cancel_session_conversation(
 
             active_turn_id = None
             active_req_id = None
-            for t in load_conversation_turns(session.journal.records, tid):
-                if t.get("status") == "running":
+            sec = getattr(session.journal, "secondary_meta", None)
+            running_turn_ids = (
+                list(sec.active_running_turns.get(tid) or ())
+                if sec is not None
+                else [t["turnId"] for t in load_conversation_turns(session.journal.records, tid) if t.get("status") == "running"]
+            )
+            for rt_id in running_turn_ids:
+                t = session.journal.records.get(f"conv:{tid}:turn:{rt_id}")
+                if isinstance(t, dict) and t.get("status") == "running":
                     active_turn_id = t["turnId"]
                     active_req_id = t.get("requestId")
                     changes.append(turn_change({**t, "status": "cancelled", "finishedAt": stamp}))
 
-            for key, val in session.journal.records.items():
-                if not key.startswith("call:") or not isinstance(val, dict):
+            running_call_keys = (
+                [f"call:{cref}" for cref in list(sec.active_running_calls)]
+                if sec is not None
+                else [k for k in session.journal.records if k.startswith("call:")]
+            )
+            for key in running_call_keys:
+                val = session.journal.records.get(key)
+                if not isinstance(val, dict):
                     continue
                 if val.get("conversationId") == tid and val.get("status") == "running":
                     rc = error_content("cancelled", "Conversation was cancelled.")
@@ -1044,13 +1059,23 @@ async def cancel_session_conversation(
 
             upd = clone(conv)
             cursor = upd["messageCount"]
-            msgs = load_conversation_messages(session.journal.records, tid)
-            paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
+            if sec is not None:
+                unpaired_refs, assistant_indices = sec.find_unpaired_tool_refs(tid)
+                msgs = [
+                    m
+                    for idx in assistant_indices
+                    if isinstance((m := session.journal.records.get(f"conv:{tid}:msg:{idx}")), dict)
+                ]
+                paired_refs: set[str] = set()
+            else:
+                msgs = load_conversation_messages(session.journal.records, tid)
+                paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
+                unpaired_refs = None
             for m in msgs:
                 if m.get("role") == "assistant" and m.get("toolCalls"):
                     for tc in m["toolCalls"]:
                         cref = tc.get("callRef")
-                        if cref and cref not in paired_refs:
+                        if cref and cref not in paired_refs and (unpaired_refs is None or cref in unpaired_refs):
                             paired_refs.add(cref)
                             call_obj = session.journal.records.get(f"call:{cref}")
                             rc = (

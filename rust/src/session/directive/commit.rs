@@ -183,8 +183,7 @@ impl Session {
         let replayed = self.with_state(|st| -> Result<Option<Value>> {
             if let Some(existing_d) = st
                 .journal
-                .records()
-                .get(&directive_key(cid, req_id))
+                .get_record(&directive_key(cid, req_id))?
                 .filter(|v| v.is_object())
             {
                 if existing_d["fingerprint"].as_str() != Some(fingerprint) {
@@ -268,8 +267,7 @@ impl Session {
                 // Check committed directive idempotency record
                 if let Some(prior) = st
                     .journal
-                    .records()
-                    .get(&directive_key(cid, req_id))
+                    .get_record(&directive_key(cid, req_id))?
                     .filter(|v| v.is_object())
                 {
                     if prior["fingerprint"].as_str() != Some(parsed.fingerprint.as_str()) {
@@ -277,7 +275,7 @@ impl Session {
                             .with_details(json!({"requestId": req_id})));
                     }
                     let pd_key = format!("conv:{cid}:pending-directive:{req_id}");
-                    if let Some(pd_rec) = st.journal.records().get(&pd_key).filter(|v| v.is_object())
+                    if let Some(pd_rec) = st.journal.get_record(&pd_key)?.filter(|v| v.is_object())
                         && pd_rec["status"].as_str() == Some("queued")
                         && conv["lifecycle"].as_str() == Some("idle")
                     {
@@ -314,7 +312,7 @@ impl Session {
                 }
 
                 let has_queued =
-                    !load_pending_directives(st.journal.records(), Some(cid), true).is_empty();
+                    !load_pending_directives(st.journal.working_set(), Some(cid), true).is_empty();
 
                 // Case 1: IDLE -> atomic opening batch (unless followUp must preserve FIFO behind existing queued directives)!
                 if lc == Some("idle")
@@ -334,7 +332,7 @@ impl Session {
                         let mut changes = vec![directive_change(d_rec)];
                         if reclaim_queued_inputs {
                             for mut pd in
-                                load_pending_directives(st.journal.records(), Some(cid), true)
+                                load_pending_directives(st.journal.working_set(), Some(cid), true)
                             {
                                 if pd["control"].as_str() == Some("followUp") {
                                     pd["status"] = json!("cancelled");
@@ -411,7 +409,7 @@ impl Session {
                         launch_info = Some((tid.clone(), req_id.to_owned(), true));
                     }
                     if control == "interrupt" && reclaim_queued_inputs {
-                        for mut pd in load_pending_directives(st.journal.records(), Some(cid), true)
+                        for mut pd in load_pending_directives(st.journal.working_set(), Some(cid), true)
                         {
                             if pd["control"].as_str() == Some("followUp") {
                                 pd["status"] = json!("cancelled");
@@ -449,7 +447,7 @@ impl Session {
                         upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
                     let mut changes = Vec::new();
                     let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
-                    let turns = load_conversation_turns(st.journal.records(), cid);
+                    let turns = load_conversation_turns(st.journal.working_set(), cid);
                     let running_turn = turns
                         .iter()
                         .rev()
@@ -496,7 +494,7 @@ impl Session {
                         launch_info = Some((turn_id.clone(), req_id.to_owned(), fresh));
                     }
                     if control == "interrupt" && reclaim_queued_inputs {
-                        for mut pd in load_pending_directives(st.journal.records(), Some(cid), true)
+                        for mut pd in load_pending_directives(st.journal.working_set(), Some(cid), true)
                         {
                             if pd["control"].as_str() == Some("followUp") {
                                 pd["status"] = json!("cancelled");
@@ -540,7 +538,8 @@ impl Session {
                 if let Some(max_q) = eff_lim.max_queued_inputs
                     && control == "followUp"
                 {
-                    let cur_q = load_pending_directives(st.journal.records(), Some(cid), true).len();
+                    let cur_q =
+                        load_pending_directives(st.journal.working_set(), Some(cid), true).len();
                     if cur_q >= max_q {
                         return Err(
                             Error::new("queue-full", 429).with_details(json!({"limit": max_q})),
@@ -577,14 +576,16 @@ impl Session {
                 if control == "interrupt" && parsed.cancel_running_tools {
                     let (h_ch, h_cancelled) =
                         InteractionChannel::build_cancel_changes_for_conversation_locked(
-                            st.journal.records(),
+                            st.journal.working_set(),
                             cid,
                         );
                     changes.extend(h_ch);
                     cancelled_hitl.extend(h_cancelled);
                 }
                 if control == "interrupt" && reclaim_queued_inputs {
-                    for mut pd in load_pending_directives(st.journal.records(), Some(cid), true) {
+                    for mut pd in
+                        load_pending_directives(st.journal.working_set(), Some(cid), true)
+                    {
                         if pd["control"].as_str() == Some("followUp") {
                             pd["status"] = json!("cancelled");
                             pd["cancelledAt"] = json!(stamp);

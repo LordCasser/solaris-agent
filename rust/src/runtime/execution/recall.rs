@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
-use crate::records::conversation::{load_compaction_view, load_conversation_messages};
+use crate::records::conversation::load_compaction_view;
 use crate::runtime::context::units::resolve_unit_physical_range;
 use crate::runtime::host::SessionCore;
 use crate::runtime::sideband::{SidebandOptions, run_sideband};
@@ -83,9 +83,8 @@ pub(crate) async fn run_recall_context(
 
     let (start_idx, end_idx, verbatim, serialized, synthesis_enabled) =
         session.with_state(|st| -> Result<_> {
-            let records = st.journal.records();
-            let raw_msgs = load_conversation_messages(records, conversation_id);
-            let comp_view = load_compaction_view(records, conversation_id);
+            let raw_msgs = st.journal.load_conversation_messages(conversation_id)?;
+            let comp_view = load_compaction_view(st.journal.working_set(), conversation_id);
 
             let start_range = resolve_unit_physical_range(&start_uid, &raw_msgs, comp_view.as_ref());
             let end_range = resolve_unit_physical_range(&end_uid, &raw_msgs, comp_view.as_ref());

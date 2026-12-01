@@ -30,6 +30,10 @@ REQUIRED_ENTRIES = (
     "LICENSE",
     "src/lib.rs",
     "src/definitions/skill.rs",
+    "src/records/summary.rs",
+    "src/observation/indexed.rs",
+    "src/server/readonly.rs",
+    "src/session/inspector.rs",
     "src/surface/skill_parser.rs",
     "src/surface/snapshot.rs",
     "src/storage/layout.rs",
@@ -47,6 +51,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_7_0_storage_layout_and_session_locks.rs",
     "tests/v0_8_0_dynamic_host_surface_and_tool_pool.rs",
     "tests/v0_9_0_agent_skills_and_spawn_resolution.rs",
+    "tests/v0_10_0_lazy_open_and_indexed_reads.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -98,15 +103,18 @@ use solaris_agent::{
     AgentServerOptions, CompletionPolicy, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
     DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol,
     DirectiveBehavior, DiscoverSkillsOptions, EffectiveOverrideScope, Error, ForkSessionOptions,
-    HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions, MetadataOverride, ModelStream,
-    OverrideScope, ParseSkillOptions, ProbeOptions, ProfileOptions, Protocol, ResolveSpawnFn,
-    SESSION_SCHEMA_VERSION, Session, SessionOverridesPatch, SettleCandidate, SettleDecision,
-    SettleProbeOptions, SidebandToolsMode, SkillDefinition, SkillDisclosureMode, SpawnResolution,
-    SpawnResolveContext, StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig,
-    TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolGroupUpdate, ToolListFilter,
-    ToolOptions, ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions,
-    ToolStatus, TurnSettleContext, UpdateSurfacePatch, create_agent_server, define_profile,
-    define_tool, discover_skills, parse_skill_dir, parse_skill_markdown,
+    HumanInteractionOptions, InheritSkillsMode, InspectorSessionView, KnowledgeOptions,
+    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage, MessagesPageOptions,
+    MessagesPageQuery, MetadataOverride, ModelStream, OverrideScope, ParseSkillOptions,
+    ProbeOptions, ProfileOptions, Protocol, ResolveSpawnFn, SESSION_SCHEMA_VERSION, Session,
+    SessionInspector, SessionOverridesPatch, SessionSummary, SessionSummaryStatus,
+    SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode, SkillDefinition,
+    SkillDisclosureMode, SpawnResolution, SpawnResolveContext, StorageLayout, StorageLockScope,
+    StorageOptions, TaskBoardConfig, TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolGroupUpdate, ToolListFilter, ToolOptions,
+    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
+    TurnSettleContext, UpdateSurfacePatch, create_agent_server, define_profile, define_tool,
+    discover_skills, parse_skill_dir, parse_skill_markdown,
 };
 
 struct ScriptedProtocol {
@@ -302,6 +310,62 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         json!({"result": "PASS"})
     );
     forked.close().await;
+
+    // v0.10.0 crate-root indexed reads, lock-free SessionInspector, and list_session_summaries
+    let page: MessagesPage = reopened
+        .messages_page(
+            MessagesPageOptions::new().with_query(MessagesPageQuery::Latest { limit: 10 }),
+        )
+        .unwrap();
+    assert!(!page.items.is_empty());
+    let summary_page: MessageSummaryPage = reopened
+        .message_summaries(MessageSummariesOptions::new().with_limit(20))
+        .unwrap();
+    let first_summary: &MessageSummary = &summary_page.items[0];
+    assert_eq!(first_summary.role, "user");
+    let first_call_ref = reopened
+        .tool_facts(Some("main"), None, None, 0)
+        .unwrap()[0]["callRef"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let by_refs: ToolFactsByRefsResult = reopened
+        .tool_facts_by_refs(
+            &[first_call_ref.as_str(), "missing-ref"],
+            ToolFactsByRefsOptions::new().with_include_values(true),
+        )
+        .unwrap();
+    assert_eq!(by_refs.items.len(), 1);
+    assert_eq!(by_refs.missing, vec!["missing-ref".to_owned()]);
+
+    let summaries: Vec<SessionSummary> = srv2.list_session_summaries().await.unwrap();
+    let pkg_summary = summaries
+        .iter()
+        .find(|s| s.session_id == "pkg-s1")
+        .unwrap();
+    assert_eq!(pkg_summary.status, SessionSummaryStatus::Ok);
+    assert!(pkg_summary.is_open);
+
+    let inspector: SessionInspector = srv2.inspect_session("pkg-s1").await.unwrap();
+    let insp_view: InspectorSessionView = inspector.view().unwrap();
+    assert_eq!(insp_view.session_id, "pkg-s1");
+    assert_eq!(
+        inspector
+            .messages_page(MessagesPageOptions::latest(10))
+            .unwrap()
+            .total_messages,
+        page.total_messages
+    );
+    assert_eq!(
+        inspector
+            .message_summaries(MessageSummariesOptions::new())
+            .unwrap()
+            .total_messages,
+        summary_page.total_messages
+    );
+    inspector.close();
+    assert_eq!(inspector.view().unwrap_err().code, "session-closed");
+
     reopened.close().await;
     srv2.close().await;
 

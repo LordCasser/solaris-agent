@@ -1,4 +1,4 @@
-//! Journal JSONL line codec, validation, record reference graph, and low-level I/O helpers.
+//! Journal JSONL line codec, validation, v6 record reference graph, and low-level I/O helpers.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -7,6 +7,9 @@ use std::io::{self, Write};
 use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
+use crate::records::conversation::{
+    SESSION_META_KEY, SESSION_SCHEMA_VERSION, parse_message_key, parse_turn_key,
+};
 
 pub(super) const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
@@ -26,12 +29,11 @@ impl Sink for File {
     }
 }
 
-
-pub(super) fn fast_eligible(data: &[u8]) -> bool {
-    let Some(end) = data.iter().position(|byte| *byte == b'\n') else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(&data[..end]) else {
+/// Check whether line 1 belongs to a `SESSION_SCHEMA_VERSION = 6` (`session:meta`) session
+/// eligible for derived index fast-prefix loading and publication.
+pub(super) fn fast_eligible_first_line(first_line: &[u8]) -> bool {
+    let trimmed = first_line.strip_suffix(b"\n").unwrap_or(first_line);
+    let Ok(text) = std::str::from_utf8(trimmed) else {
         return false;
     };
     let Ok(row) = serde_json::from_str::<Value>(text) else {
@@ -39,137 +41,62 @@ pub(super) fn fast_eligible(data: &[u8]) -> bool {
     };
     row["changes"].as_array().is_some_and(|changes| {
         changes.iter().any(|change| {
-            change["id"] == "session"
-                && matches!(
-                    change["value"]["kind"].as_str(),
-                    Some("loop" | "generation")
-                )
+            change["id"].as_str() == Some(SESSION_META_KEY)
+                && change["value"]["schemaVersion"].as_u64() == Some(SESSION_SCHEMA_VERSION)
         })
     })
 }
 
-pub(super) fn physical_batch(row: &Value) -> Result<Vec<(String, Value)>> {
-    let changes = row["changes"].as_array().ok_or_else(corrupt_session)?;
-    Ok(changes
-        .iter()
-        .map(|change| {
-            (
-                change["id"].as_str().unwrap_or_default().to_owned(),
-                change["value"].clone(),
-            )
-        })
-        .collect())
-}
-
-pub(super) fn closure_ids(changes: &[Value], id: &str) -> HashSet<String> {
-    let mut closure = HashSet::from([id.to_owned()]);
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for change in changes {
-            let change_id = change["id"].as_str().unwrap_or_default();
-            if !closure.contains(change_id) {
-                continue;
-            }
-            let (refs, _) = collect_codec_refs(std::slice::from_ref(change));
-            for ref_id in refs {
-                if changes.iter().any(|candidate| candidate["id"] == ref_id)
-                    && closure.insert(ref_id)
-                {
-                    grew = true;
-                }
-            }
-        }
-    }
-    closure
-}
-
-pub(super) fn collect_codec_refs(changes: &[Value]) -> (HashSet<String>, bool) {
+/// Collect cross-record response codec dependencies for v6 `conv:<cid>:msg:<index>`,
+/// `conv:<cid>:turn:<tid>`, `attempt:<ref>`, and `request:<ref>` changes.
+pub(super) fn collect_codec_refs(changes: &[Value]) -> HashSet<String> {
     let mut ids = HashSet::new();
-    let mut timeline = false;
     for change in changes {
         let id = change["id"].as_str().unwrap_or_default();
         let value = &change["value"];
         if !value.is_object() {
             continue;
         }
-        if let Some(rest) = id.strip_prefix("request:") {
-            let _ = rest;
+        if id.starts_with("request:") {
             let Some(messages) = value.get("messages").and_then(Value::as_array) else {
                 continue;
             };
-            let source = value
-                .get("historySource")
-                .filter(|source| source.is_object());
-            let source_key = source.and_then(|source| nonempty(source.get("conversationKey")));
-            let source_cid = source.and_then(|source| nonempty(source.get("conversationId")));
+            let owner_cid = value
+                .pointer("/owner/conversationId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !s.contains(':'));
             for message in messages {
                 let Some(reference) = message
                     .as_object()
-                    .and_then(|message| nonempty(message.get("responseRef")))
+                    .and_then(|m| nonempty(m.get("responseRef")))
                 else {
                     continue;
                 };
-                if let (Some(key), Some(cid), Some(index)) = (
-                    source_key,
-                    source_cid,
-                    message.get("index").and_then(Value::as_u64),
-                ) {
-                    let message_id = if key == "conversation" {
-                        format!("message:{index}")
-                    } else {
-                        format!("message:{cid}:{index}")
-                    };
-                    ids.insert(message_id);
+                if let (Some(cid), Some(index)) =
+                    (owner_cid, message.get("index").and_then(Value::as_u64))
+                {
+                    ids.insert(format!("conv:{cid}:msg:{index}"));
                 }
                 ids.insert(format!("request:{reference}"));
             }
         } else if let Some(rest) = id.strip_prefix("attempt:") {
             if value.get("responseRef").is_some() {
-                let reference = rest.rsplit_once(':').map(|(head, _)| head).unwrap_or(rest);
+                let reference = rest.rsplit_once(':').map_or(rest, |(head, _)| head);
                 ids.insert(format!("request:{reference}"));
             }
-        } else if id.starts_with("message:") || id.starts_with("turn:") {
+        } else if parse_message_key(id).is_some() || parse_turn_key(id).is_some() {
             if let Some(reference) = nonempty(value.get("responseRef")) {
                 ids.insert(format!("request:{reference}"));
             }
-        } else if id == "workflow" {
-            if let Some(requests) = value.get("requests").and_then(Value::as_object) {
-                for entry in requests.values() {
-                    if let Some(reference) = nonempty(entry.get("responseRef")) {
-                        ids.insert(format!("request:{reference}"));
-                        timeline = true;
-                    }
-                }
-            }
-            if let Some(reference) = nonempty(value.get("inputRef")) {
-                ids.insert(format!("input:{reference}"));
-            }
-            ids.insert("session".to_owned());
         }
     }
-    (ids, timeline)
+    ids
 }
 
 pub(super) fn nonempty(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
-}
-
-pub(super) fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_at(buffer, offset)
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = file.try_clone()?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read(buffer)
-    }
 }
 
 /// 一次写入加落盘;两步任一失败都不算这一批已提交。
@@ -179,10 +106,6 @@ pub(super) fn write_batch(handle: &mut Box<dyn Sink>, bytes: &[u8]) -> io::Resul
 }
 
 /// 解析一行重放记录;任何偏离批次形状都按损坏处理。
-pub(super) fn changes_of(row: &Value) -> &[Value] {
-    row["changes"].as_array().map(Vec::as_slice).unwrap_or(&[])
-}
-
 pub(super) fn decode(line: &str, expected_seq: u64) -> Result<Value> {
     let row: Value = serde_json::from_str(line).map_err(|_| corrupt_session())?;
     if row["version"].as_u64() != Some(1) || row["seq"].as_u64() != Some(expected_seq) {
@@ -246,4 +169,3 @@ pub(super) fn corrupt_session() -> Error {
 pub(super) fn storage_failed() -> Error {
     Error::new("storage-failed", 503)
 }
-

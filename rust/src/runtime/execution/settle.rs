@@ -52,7 +52,7 @@ impl ConversationTurnDriver {
             sess_r
                 .with_state(|st| {
                     let mut refs = Vec::new();
-                    for (k, v) in st.journal.records() {
+                    for (k, v) in st.journal.working_set() {
                         if k.starts_with("call:")
                             && v.is_object()
                             && v["conversationId"].as_str() == Some(cid_r.as_str())
@@ -75,7 +75,7 @@ impl ConversationTurnDriver {
             let mut found_ref: Option<String> = None;
             let _ = sess_f.with_state(|st| {
                 let seen = &self.state.lock().unwrap().seen_failed_call_refs;
-                for (k, v) in st.journal.records() {
+                for (k, v) in st.journal.working_set() {
                     if !k.starts_with("call:") || !v.is_object() {
                         continue;
                     }
@@ -147,7 +147,7 @@ impl ConversationTurnDriver {
                 .core
                 .with_state(|st| {
                     Ok(!collect_undelivered_late_settled(
-                        st.journal.records(),
+                        st.journal.working_set(),
                         &self.cid,
                         turn_id,
                     )
@@ -190,7 +190,7 @@ impl ConversationTurnDriver {
 
             let (wakeable_inbox, has_active_children, eff_turn_dur_ms) =
                 self.core.with_state(|st| {
-                    let records = st.journal.records();
+                    let records = st.journal.working_set();
                     let wakeable = has_wakeable_inbox(records, &self.cid);
                     let active_child = children_of_in_records(records, &self.cid, false)
                         .iter()
@@ -283,7 +283,7 @@ impl ConversationTurnDriver {
                 .core
                 .with_state(|st| {
                     Ok(!collect_undelivered_late_settled(
-                        st.journal.records(),
+                        st.journal.working_set(),
                         &self.cid,
                         turn_id,
                     )
@@ -347,7 +347,7 @@ impl ConversationTurnDriver {
             .is_some_and(|tb| tb.require_clean_on_settle)
         {
             let reminded = self.core.with_state(|st| -> Result<bool> {
-                let Some(board) = load_task_board(st.journal.records(), &self.cid) else {
+                let Some(board) = load_task_board(st.journal.working_set(), &self.cid) else {
                     return Ok(false);
                 };
                 let rev = board["rev"].as_u64().unwrap_or(0);
@@ -403,7 +403,7 @@ impl ConversationTurnDriver {
                     .as_ref()
                     .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
                     .or(eff.turn_duration_ms);
-                let tb = load_task_board(st.journal.records(), &self.cid);
+                let tb = load_task_board(st.journal.working_set(), &self.cid);
                 Ok((conv, dur, tb))
             })?;
         let Some(conv_snap) = conv_snap else {

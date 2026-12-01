@@ -39,9 +39,32 @@ def load_interactions(
     status: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return persisted InteractionRecords filtered and sorted by creation time."""
-    out: list[dict[str, Any]] = []
-    for key, value in records.items():
-        if not key.startswith(INTERACTION_PREFIX) or not isinstance(value, dict):
+    journal = getattr(records, "_journal", None)
+    if (
+        status == "pending"
+        and journal is not None
+        and hasattr(journal, "iter_pending_interaction_keys")
+    ):
+        out: list[dict[str, Any]] = []
+        for key in journal.iter_pending_interaction_keys(conversation_id):
+            value = records.get(key)
+            if not isinstance(value, dict):
+                continue
+            rec = parse_interaction_record(value)
+            if conversation_id is not None and rec["conversationId"] != conversation_id:
+                continue
+            if rec["status"] != "pending":
+                continue
+            out.append(rec)
+        out.sort(key=lambda r: (r["createdAt"], r["interactionId"]))
+        return out
+
+    out = []
+    for key in records:
+        if not key.startswith(INTERACTION_PREFIX):
+            continue
+        value = records.get(key)
+        if not isinstance(value, dict):
             continue
         rec = parse_interaction_record(value)
         if conversation_id is not None and rec["conversationId"] != conversation_id:

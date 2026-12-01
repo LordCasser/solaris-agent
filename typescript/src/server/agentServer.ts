@@ -1,4 +1,4 @@
-/** AgentServer entrypoint: declarative Profiles, Providers, Tools, MCP sources, and Session lifecycle (zero IAM). */
+/** AgentServer entrypoint: declarative Profiles, Providers, Tools, MCP sources, non-blocking Session lifecycle, and lock-free inspection (zero IAM). */
 import {
   existsSync,
   mkdirSync,
@@ -20,7 +20,12 @@ import { type ToolDefinition } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { defaultProtocol } from '../llm/defaultProtocol.js';
 import type { ProviderProtocol } from '../llm/types.js';
-import { convertFace, type McpToolSource } from '../runtime/tools/mcpTool.js';
+import type {
+  InspectorConversationSummary,
+  InspectorSessionView,
+  SessionSummary,
+  SessionSummaryStatus,
+} from '../observation/views.js';
 import {
   assertSupportedSessionSchema,
   validateConversationMetadata,
@@ -28,8 +33,15 @@ import {
 import type { TaskBoardItemInput } from '../records/taskBoard.js';
 import { checkedTimeline, pointReady, visible } from '../records/timeline.js';
 import type { InteractionHook } from '../runtime/interaction.js';
+import { convertFace, type McpToolSource } from '../runtime/tools/mcpTool.js';
+import type {
+  InspectorToolFactsOptions,
+  InspectorToolValueOptions,
+  SessionInspector,
+} from '../session/inspector.js';
 import type { TopologyPolicy } from '../session/registry.js';
 import {
+  getSessionServerControl,
   Session,
   type ResolveCredential,
   type ResolveSpawn,
@@ -38,14 +50,17 @@ import {
 } from '../session/session.js';
 import {
   persistedSessionIdOf,
-  prepareForkPayload,
-  verifyFirstLineSessionMeta,
-  writeForkedSessionFiles,
+  prepareForkPayloadAsync,
+  resolveForkCutFromJournal,
+  verifyFirstLineSessionMetaAsync,
+  writeForkedSessionFilesAsync,
+  type ForkCut,
 } from '../storage/fork.js';
 import { Journal } from '../storage/journal.js';
 import {
   detectStorageLayoutMismatch,
   listStoredSessionIds,
+  listStoredSessionIdsAsync,
   resolveStorageOptions,
   sessionPathsOf,
   sessionsRootOf,
@@ -79,13 +94,21 @@ import {
 } from '../surface/toolPool.js';
 import { newRef } from '../util/ids.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
+import { openPinnedInspectorAsync, scanClosedSessionSummaryAsync } from './sessionReadOnly.js';
 import { executeSurfaceUpdate, SurfaceReadWriteGate } from './surfaceUpdate.js';
 
 export type {
+  InspectorConversationSummary,
+  InspectorSessionView,
+  InspectorToolFactsOptions,
+  InspectorToolValueOptions,
   ListSkillsFilter,
   ListToolsFilter,
   ResolveSpawn,
   ServerToolView,
+  SessionInspector,
+  SessionSummary,
+  SessionSummaryStatus,
   SkillDefinition,
   SkillSummary,
   SpawnResolution,
@@ -126,6 +149,10 @@ export type CreateSessionOptions = {
   readonly maxSessionTokens?: number | null;
 };
 
+export type OpenSessionOptions = {
+  readonly signal?: AbortSignal;
+};
+
 export type ForkSessionOptions = {
   readonly pointId?: string;
   readonly newSessionId?: string;
@@ -134,10 +161,12 @@ export type ForkSessionOptions = {
 
 export type AgentServer = {
   createSession(options?: CreateSessionOptions): Promise<Session>;
-  openSession(sessionId: string): Promise<Session>;
+  openSession(sessionId: string, options?: OpenSessionOptions): Promise<Session>;
   forkSession(sourceSessionId: string, options?: ForkSessionOptions): Promise<Session>;
   deleteSession(sessionId: string): Promise<void>;
   listSessions(): string[];
+  listSessionSummaries(): Promise<SessionSummary[]>;
+  inspectSession(sessionId: string): Promise<SessionInspector>;
   profiles(): readonly ProfileDefinition[];
   listTools(filter?: ListToolsFilter): ServerToolView[];
   listSkills(filter?: ListSkillsFilter): SkillSummary[];
@@ -146,6 +175,10 @@ export type AgentServer = {
 };
 
 const SESSION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 /** Stable on-disk identity for a journal file (guards against case-insensitive FS aliasing on macOS/Windows). */
 function fileIdentityOf(path: string): string | null {
@@ -158,6 +191,21 @@ function fileIdentityOf(path: string): string | null {
     return null;
   }
 }
+
+type OpeningWaiter = {
+  settled: boolean;
+  readonly signal?: AbortSignal;
+  onAbort?: () => void;
+  readonly resolve: (session: Session) => void;
+  readonly reject: (err: unknown) => void;
+};
+
+type OpeningSessionEntry = {
+  readonly abortController: AbortController;
+  readonly waiters: Set<OpeningWaiter>;
+  published: boolean;
+  readonly cleanupDone: Promise<void>;
+};
 
 /** Create a Solaris AgentServer configured with declarative storage layout and volume- or session-scoped locking. */
 export async function createAgentServer(options: AgentServerOptions): Promise<AgentServer> {
@@ -323,8 +371,14 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   const suppressUnlockOnClose = new Set<string>();
   const deletingSessions = new Set<string>();
   const deletingByIdentity = new Set<string>();
+  const exclusiveSessionOps = new Set<string>();
+  const openingSessions = new Map<string, OpeningSessionEntry>();
+  const forkReaders = new Map<string, number>();
   const inFlightDeletes = new Set<Promise<void>>();
   const inFlightUpdates = new Set<Promise<unknown>>();
+  const inFlightOpens = new Set<Promise<unknown>>();
+  const inFlightForks = new Set<Promise<unknown>>();
+  const inFlightReads = new Set<Promise<unknown>>();
   let serverClosed = false;
   let serverClosePromise: Promise<void> | null = null;
 
@@ -344,6 +398,18 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         openByIdentity.delete(ident);
       }
     }
+  };
+
+  const acquireForkReader = (sourceSessionId: string): (() => void) => {
+    forkReaders.set(sourceSessionId, (forkReaders.get(sourceSessionId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = forkReaders.get(sourceSessionId) ?? 0;
+      if (cur <= 1) forkReaders.delete(sourceSessionId);
+      else forkReaders.set(sourceSessionId, cur - 1);
+    };
   };
 
   const pathsFor = (sessionId: string): SessionPaths => sessionPathsOf(options.dataDir, storage, sessionId);
@@ -524,20 +590,41 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     return { lock, dirCreated };
   };
 
-  const attachOpenedSession = (
+  /** Non-blocking session open & atomic attachment with cancellation safety and APFS `(dev, ino)` identity re-check. */
+  const attachOpenedSessionAsync = async (
     sessionId: string,
     paths: SessionPaths,
     acquiredLock: VolumeLock | null,
     releaseLockOnError = true,
-  ): Session => {
+    signal?: AbortSignal,
+    publishEntry?: OpeningSessionEntry,
+  ): Promise<Session> => {
     let journal: Journal | null = null;
     try {
-      verifyFirstLineSessionMeta(paths.journalPath, sessionId);
-      journal = new Journal(paths.journalPath, {
+      if (signal?.aborted) throw new ServiceError('cancelled');
+      await verifyFirstLineSessionMetaAsync(paths.journalPath, sessionId);
+      if (signal?.aborted) throw new ServiceError('cancelled');
+      journal = await Journal.openAsync(paths.journalPath, {
         sessionId,
         responseArtifactsDir: paths.responseArtifactsDir,
         indexDir: paths.indexDir,
+        signal,
       });
+      if (signal?.aborted) throw new ServiceError('cancelled');
+      assertOpen();
+      if (deletingSessions.has(sessionId)) {
+        throw new ServiceError('session-busy', 409, { sessionId });
+      }
+      const ident = fileIdentityOf(paths.journalPath);
+      if (ident !== null) {
+        if (deletingByIdentity.has(ident)) {
+          throw new ServiceError('session-busy', 409, { sessionId });
+        }
+        const ownerSid = openByIdentity.get(ident);
+        if (ownerSid !== undefined && ownerSid !== sessionId) {
+          throw new ServiceError('session-already-open', 409, { constraint: 'storage-owner', sessionId });
+        }
+      }
       const persistedSid = persistedSessionIdOf(journal.records);
       if (persistedSid !== null && persistedSid !== sessionId) {
         throw new ServiceError('session-not-found', 404, { sessionId });
@@ -545,10 +632,8 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       assertSupportedSessionSchema(journal.records);
       const timeline = checkedTimeline(journal.records);
       const range = visible(timeline);
-      const branchRecords = range === null || range.seqs === null
-        ? journal.records
-        : journal.snapshot({ seqs: range.seqs });
-      const seeds = extractActiveBranchImplementationSeeds(branchRecords, currentSurface.defaultProfileId);
+      const branchView = journal.branchView(range?.seqs ?? null);
+      const seeds = extractActiveBranchImplementationSeeds(branchView, currentSurface.defaultProfileId);
       const availableHash = availableHashFor(seeds);
       const session = new Session({
         sessionId,
@@ -574,10 +659,30 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           }
         },
       });
+      // Atomic synchronous publication check (zero microtask gap between publish and settling waiters).
+      if (
+        signal?.aborted
+        || (publishEntry !== undefined && (publishEntry.waiters.size === 0 || publishEntry.abortController.signal.aborted))
+      ) {
+        await session.close().catch(() => undefined);
+        throw new ServiceError('cancelled');
+      }
       openSessions.set(sessionId, session);
       trackOpenIdentity(sessionId, paths.journalPath);
       if (acquiredLock !== null) {
         sessionLocks.set(sessionId, acquiredLock);
+      }
+      if (publishEntry !== undefined) {
+        publishEntry.published = true;
+        for (const waiter of [...publishEntry.waiters]) {
+          if (waiter.settled) continue;
+          waiter.settled = true;
+          if (waiter.signal !== undefined && waiter.onAbort !== undefined) {
+            waiter.signal.removeEventListener('abort', waiter.onAbort);
+          }
+          waiter.resolve(session);
+        }
+        publishEntry.waiters.clear();
       }
       return session;
     } catch (error) {
@@ -599,17 +704,55 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     }
   };
 
+  /** Synchronously register a waiter on one single-flight `OpeningSessionEntry`, guaranteeing zero microtask race
+   *  between `openSessions.set(...)` publication and caller `AbortSignal` firing. */
+  const registerOpeningWaiter = (
+    entry: OpeningSessionEntry,
+    signal?: AbortSignal,
+  ): Promise<Session> => {
+    if (signal?.aborted) {
+      return Promise.reject(new ServiceError('cancelled'));
+    }
+    return new Promise<Session>((resolve, reject) => {
+      const waiter: OpeningWaiter = {
+        settled: false,
+        signal,
+        resolve,
+        reject,
+      };
+      if (signal !== undefined) {
+        const onAbort = (): void => {
+          if (waiter.settled || entry.published) return;
+          waiter.settled = true;
+          entry.waiters.delete(waiter);
+          if (entry.waiters.size === 0) {
+            entry.abortController.abort(new ServiceError('cancelled'));
+            void entry.cleanupDone.then(() => {
+              reject(new ServiceError('cancelled'));
+            });
+          } else {
+            reject(new ServiceError('cancelled'));
+          }
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      entry.waiters.add(waiter);
+    });
+  };
+
   const server: AgentServer = {
     async createSession(createOpts: CreateSessionOptions = {}): Promise<Session> {
       assertOpen();
       const releaseRead = await surfaceGate.acquireRead();
+      let trackedExclusiveSid: string | null = null;
       try {
         assertOpen();
         const sessionId = createOpts.sessionId ?? newRef();
         if (!SESSION_ID_SHAPE.test(sessionId)) {
           throw new ServiceError('invalid-session-id', 400, { sessionId });
         }
-        if (deletingSessions.has(sessionId)) {
+        if (deletingSessions.has(sessionId) || exclusiveSessionOps.has(sessionId) || openingSessions.has(sessionId)) {
           throw new ServiceError('session-busy', 409, { sessionId });
         }
         const profileId = createOpts.profileId ?? currentSurface.defaultProfileId;
@@ -620,6 +763,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         if (openSessions.has(sessionId) || existsSync(paths.journalPath)) {
           throw new ServiceError('session-already-exists', 409, { sessionId });
         }
+        exclusiveSessionOps.add(sessionId);
+        trackedExclusiveSid = sessionId;
+
         let acquiredLock: VolumeLock | null = null;
         let dirCreated = false;
         if (storage.lockScope === 'session') {
@@ -694,18 +840,30 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           throw error;
         }
       } finally {
+        if (trackedExclusiveSid !== null) {
+          exclusiveSessionOps.delete(trackedExclusiveSid);
+        }
         releaseRead();
       }
     },
 
-    async openSession(sessionId: string): Promise<Session> {
+    async openSession(sessionId: string, openOpts?: OpenSessionOptions): Promise<Session> {
       assertOpen();
-      const releaseRead = await surfaceGate.acquireRead();
-      try {
+      if (typeof sessionId !== 'string' || !SESSION_ID_SHAPE.test(sessionId)) {
+        throw new ServiceError('invalid-session-id', 400, { sessionId });
+      }
+      if (openOpts !== undefined && !isJsonObject(openOpts)) {
+        throw new ServiceError('invalid-arguments', 400);
+      }
+      const signal = openOpts?.signal;
+      if (signal?.aborted) {
+        throw new ServiceError('cancelled');
+      }
+
+      let followerRetried = false;
+      for (;;) {
         assertOpen();
-        if (!SESSION_ID_SHAPE.test(sessionId)) {
-          throw new ServiceError('invalid-session-id', 400, { sessionId });
-        }
+        if (signal?.aborted) throw new ServiceError('cancelled');
         if (deletingSessions.has(sessionId)) {
           throw new ServiceError('session-busy', 409, { sessionId });
         }
@@ -716,136 +874,322 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           }
           return existing;
         }
+
+        // Single-flight convergence for concurrent `openSession(sid)` calls on the same `sessionId`.
+        const inFlight = openingSessions.get(sessionId);
+        if (inFlight !== undefined) {
+          if (inFlight.abortController.signal.aborted) {
+            await inFlight.cleanupDone;
+            continue;
+          }
+          try {
+            return await registerOpeningWaiter(inFlight, signal);
+          } catch (err) {
+            if (!signal?.aborted && !followerRetried && !serverClosed) {
+              followerRetried = true;
+              await inFlight.cleanupDone;
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        if (exclusiveSessionOps.has(sessionId)) {
+          throw new ServiceError('session-busy', 409, { sessionId });
+        }
+
+        const releaseRead = surfaceGate.tryAcquireReadSync() ?? await surfaceGate.acquireRead();
+        if (serverClosed) {
+          releaseRead();
+          throw new ServiceError('server-closed', 503);
+        }
+        if (signal?.aborted) {
+          releaseRead();
+          throw new ServiceError('cancelled');
+        }
+        if (deletingSessions.has(sessionId)) {
+          releaseRead();
+          throw new ServiceError('session-busy', 409, { sessionId });
+        }
+        const liveExisting = openSessions.get(sessionId);
+        if (liveExisting !== undefined) {
+          releaseRead();
+          if (liveExisting.isClosed) {
+            throw new ServiceError('session-busy', 409, { sessionId });
+          }
+          return liveExisting;
+        }
+        const liveInFlight = openingSessions.get(sessionId);
+        if (liveInFlight !== undefined) {
+          releaseRead();
+          if (liveInFlight.abortController.signal.aborted) {
+            await liveInFlight.cleanupDone;
+            continue;
+          }
+          try {
+            return await registerOpeningWaiter(liveInFlight, signal);
+          } catch (err) {
+            if (!signal?.aborted && !followerRetried && !serverClosed) {
+              followerRetried = true;
+              await liveInFlight.cleanupDone;
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (exclusiveSessionOps.has(sessionId)) {
+          releaseRead();
+          throw new ServiceError('session-busy', 409, { sessionId });
+        }
+
         const paths = pathsFor(sessionId);
         if (!existsSync(paths.journalPath)) {
+          releaseRead();
           throw new ServiceError('session-not-found', 404, { sessionId });
         }
         const existingIdent = fileIdentityOf(paths.journalPath);
         if (existingIdent !== null) {
           if (deletingByIdentity.has(existingIdent)) {
+            releaseRead();
             throw new ServiceError('session-busy', 409, { sessionId });
           }
           const ownerSid = openByIdentity.get(existingIdent);
           if (ownerSid !== undefined && ownerSid !== sessionId) {
+            releaseRead();
             throw new ServiceError('session-already-open', 409, { constraint: 'storage-owner', sessionId });
           }
         }
-        const acquiredLock = storage.lockScope === 'session' ? acquireExistingSessionLock(paths) : null;
-        return attachOpenedSession(sessionId, paths, acquiredLock);
-      } finally {
-        releaseRead();
+
+        // Enter per-session exclusive gate and launch single-flight non-blocking open.
+        exclusiveSessionOps.add(sessionId);
+        const openAbort = new AbortController();
+        const cleanupDeferred = Promise.withResolvers<void>();
+        const entry: OpeningSessionEntry = {
+          abortController: openAbort,
+          waiters: new Set(),
+          published: false,
+          cleanupDone: cleanupDeferred.promise,
+        };
+        const leaderPromise = registerOpeningWaiter(entry, signal);
+        openingSessions.set(sessionId, entry);
+
+        let runOpen!: Promise<void>;
+        runOpen = (async (): Promise<void> => {
+          let acquiredLock: VolumeLock | null = null;
+          let openError: unknown = undefined;
+          try {
+            if (openAbort.signal.aborted || entry.waiters.size === 0) throw new ServiceError('cancelled');
+            acquiredLock = storage.lockScope === 'session' ? acquireExistingSessionLock(paths) : null;
+            await attachOpenedSessionAsync(sessionId, paths, acquiredLock, true, openAbort.signal, entry);
+          } catch (err) {
+            openError = err;
+          } finally {
+            // Strictly release per-session gate ONLY AFTER attachOpenedSessionAsync has closed Journal & VolumeLock on error/cancel!
+            if (openingSessions.get(sessionId) === entry) {
+              openingSessions.delete(sessionId);
+            }
+            exclusiveSessionOps.delete(sessionId);
+            inFlightOpens.delete(runOpen);
+            releaseRead();
+            cleanupDeferred.resolve();
+            if (!entry.published) {
+              const failure = openError ?? new ServiceError('cancelled');
+              for (const waiter of [...entry.waiters]) {
+                if (waiter.settled) continue;
+                waiter.settled = true;
+                if (waiter.signal !== undefined && waiter.onAbort !== undefined) {
+                  waiter.signal.removeEventListener('abort', waiter.onAbort);
+                }
+                waiter.reject(failure);
+              }
+              entry.waiters.clear();
+            }
+          }
+        })();
+
+        if (openingSessions.get(sessionId) === entry) {
+          inFlightOpens.add(runOpen);
+        }
+
+        return await leaderPromise;
       }
     },
 
     async forkSession(sourceSessionId: string, forkOpts: ForkSessionOptions = {}): Promise<Session> {
       assertOpen();
-      const releaseRead = await surfaceGate.acquireRead();
-      try {
-        assertOpen();
-        if (!SESSION_ID_SHAPE.test(sourceSessionId)) {
-          throw new ServiceError('invalid-session-id', 400, { sessionId: sourceSessionId });
-        }
-        if (!isJsonObject(forkOpts)) {
-          throw new ServiceError('invalid-input', 400);
-        }
-        onlyKeys(forkOpts, ['pointId', 'newSessionId', 'metadata'], 'invalid-input');
-        if (forkOpts.pointId !== undefined && (typeof forkOpts.pointId !== 'string' || forkOpts.pointId.trim().length === 0)) {
-          throw new ServiceError('invalid-input', 400, { field: 'pointId' });
-        }
-        const newSessionId = forkOpts.newSessionId ?? newRef();
-        if (!SESSION_ID_SHAPE.test(newSessionId)) {
-          throw new ServiceError('invalid-session-id', 400, { sessionId: newSessionId });
-        }
-        if (deletingSessions.has(sourceSessionId) || deletingSessions.has(newSessionId)) {
-          throw new ServiceError('session-busy', 409, {
-            sessionId: deletingSessions.has(sourceSessionId) ? sourceSessionId : newSessionId,
-          });
-        }
-        const sourcePaths = pathsFor(sourceSessionId);
-        const existingSource = openSessions.get(sourceSessionId);
-        if (existingSource !== undefined && existingSource.isClosed) {
-          throw new ServiceError('session-busy', 409, { sessionId: sourceSessionId });
-        }
-        if (existingSource === undefined && !existsSync(sourcePaths.journalPath)) {
-          throw new ServiceError('session-not-found', 404, { sessionId: sourceSessionId });
-        }
-        if (existingSource === undefined) {
-          const srcIdent = fileIdentityOf(sourcePaths.journalPath);
-          if (srcIdent !== null && deletingByIdentity.has(srcIdent)) {
+      if (!SESSION_ID_SHAPE.test(sourceSessionId)) {
+        throw new ServiceError('invalid-session-id', 400, { sessionId: sourceSessionId });
+      }
+      if (!isJsonObject(forkOpts)) {
+        throw new ServiceError('invalid-input', 400);
+      }
+      onlyKeys(forkOpts, ['pointId', 'newSessionId', 'metadata'], 'invalid-input');
+      if (forkOpts.pointId !== undefined && (typeof forkOpts.pointId !== 'string' || forkOpts.pointId.trim().length === 0)) {
+        throw new ServiceError('invalid-input', 400, { field: 'pointId' });
+      }
+      const newSessionId = forkOpts.newSessionId ?? newRef();
+      if (!SESSION_ID_SHAPE.test(newSessionId)) {
+        throw new ServiceError('invalid-session-id', 400, { sessionId: newSessionId });
+      }
+      const sourceBusy = deletingSessions.has(sourceSessionId)
+        || openingSessions.has(sourceSessionId)
+        || exclusiveSessionOps.has(sourceSessionId);
+      const destBusy = deletingSessions.has(newSessionId)
+        || exclusiveSessionOps.has(newSessionId)
+        || openingSessions.has(newSessionId);
+      if (sourceBusy || destBusy) {
+        throw new ServiceError('session-busy', 409, {
+          sessionId: sourceBusy ? sourceSessionId : newSessionId,
+        });
+      }
+      const cleanMetadata = validateConversationMetadata(forkOpts.metadata);
+
+      // Register source `forkReaders` refcount, reserve `newSessionId`, and (for closed-source head forks)
+      // hold `exclusiveSessionOps` on `sourceSessionId` SYNCHRONOUSLY before awaiting `surfaceGate` so
+      // concurrent `deleteSession(sourceSessionId)` and `openSession(sourceSessionId)` are immediately blocked.
+      const releaseForkReader = acquireForkReader(sourceSessionId);
+      exclusiveSessionOps.add(newSessionId);
+      let heldSourceExclusive = false;
+      if (
+        !openSessions.has(sourceSessionId)
+        && forkOpts.pointId === undefined
+        && sourceSessionId !== newSessionId
+      ) {
+        exclusiveSessionOps.add(sourceSessionId);
+        heldSourceExclusive = true;
+      }
+
+      const runFork = (async (): Promise<Session> => {
+        let releaseRead: (() => void) | null = null;
+        try {
+          releaseRead = await surfaceGate.acquireRead();
+          assertOpen();
+          const sourceStillBusy = deletingSessions.has(sourceSessionId)
+            || openingSessions.has(sourceSessionId)
+            || (!heldSourceExclusive && sourceSessionId !== newSessionId && exclusiveSessionOps.has(sourceSessionId));
+          if (sourceStillBusy || deletingSessions.has(newSessionId)) {
+            throw new ServiceError('session-busy', 409, {
+              sessionId: sourceStillBusy ? sourceSessionId : newSessionId,
+            });
+          }
+          const sourcePaths = pathsFor(sourceSessionId);
+          const existingSource = openSessions.get(sourceSessionId);
+          if (existingSource !== undefined && existingSource.isClosed) {
             throw new ServiceError('session-busy', 409, { sessionId: sourceSessionId });
           }
-        }
-        const destPaths = pathsFor(newSessionId);
-        if (openSessions.has(newSessionId) || existsSync(destPaths.journalPath)) {
-          throw new ServiceError('session-already-exists', 409, { sessionId: newSessionId });
-        }
-        const cleanMetadata = validateConversationMetadata(forkOpts.metadata);
-
-        // Head fork holds an exclusive source lock through artifact copy in session-lock mode;
-        // historical safePoint fork reads committed lines strictly read-only.
-        const sourceLock = (
-          existingSource === undefined
-          && storage.lockScope === 'session'
-          && forkOpts.pointId === undefined
-        )
-          ? acquireExistingSessionLock(sourcePaths)
-          : null;
-
-        try {
-          const payload = prepareForkPayload({
-            sourceSessionId,
-            newSessionId,
-            sourcePaths,
-            pointId: forkOpts.pointId,
-            cleanMetadata,
-            openSource: existingSource === undefined
-              ? undefined
-              : {
-                  journal: existingSource.journal,
-                  hasActiveWork: () => existingSource.hasActiveWork(),
-                },
-          });
-
-          let destLock: VolumeLock | null = null;
-          let destDirCreated = false;
-          if (storage.lockScope === 'session') {
-            const res = acquireNewSessionLock(destPaths);
-            destLock = res.lock;
-            destDirCreated = res.dirCreated;
-          } else {
-            destDirCreated = destPaths.sessionDir !== null && !existsSync(destPaths.sessionDir);
+          if (
+            existingSource === undefined
+            && forkOpts.pointId === undefined
+            && !heldSourceExclusive
+            && sourceSessionId !== newSessionId
+          ) {
+            exclusiveSessionOps.add(sourceSessionId);
+            heldSourceExclusive = true;
           }
-
-          const destJournalDir = dirname(destPaths.journalPath);
-          const tempPath = join(destJournalDir, `.fork-${newRef()}.tmp`);
-
-          try {
-            writeForkedSessionFiles({
-              sourceSessionId,
-              sourcePaths,
-              destPaths,
-              tempPath,
-              payload,
-            });
-            return attachOpenedSession(newSessionId, destPaths, destLock, false);
-          } catch (error) {
-            cleanupSessionLocked(destPaths, destLock, {
-              removeWholeSessionDir: destDirCreated,
-              tempFiles: [tempPath],
-            });
-            throw error;
+          if (existingSource === undefined && !existsSync(sourcePaths.journalPath)) {
+            throw new ServiceError('session-not-found', 404, { sessionId: sourceSessionId });
           }
-        } finally {
-          if (sourceLock !== null) {
-            try {
-              sourceLock.close();
-            } catch {
-              // Ignore cleanup error.
+          if (existingSource === undefined) {
+            const srcIdent = fileIdentityOf(sourcePaths.journalPath);
+            if (srcIdent !== null && deletingByIdentity.has(srcIdent)) {
+              throw new ServiceError('session-busy', 409, { sessionId: sourceSessionId });
             }
           }
+          const destPaths = pathsFor(newSessionId);
+          if (openSessions.has(newSessionId) || existsSync(destPaths.journalPath)) {
+            throw new ServiceError('session-already-exists', 409, { sessionId: newSessionId });
+          }
+
+          // Head fork holds an exclusive source lock through artifact copy in session-lock mode;
+          // historical safePoint fork reads committed lines strictly read-only.
+          const sourceLock = (
+            existingSource === undefined
+            && storage.lockScope === 'session'
+            && forkOpts.pointId === undefined
+          )
+            ? acquireExistingSessionLock(sourcePaths)
+            : null;
+
+          try {
+            let preResolvedCut: ForkCut | undefined;
+            if (existingSource !== undefined) {
+              // Resolve cut inside a short commitMutex (0 disk reads); copy `[0..snapshotOffset]` outside lock!
+              const ctrl = getSessionServerControl(existingSource);
+              preResolvedCut = await ctrl.commitMutex.run(() => {
+                if (existingSource.isClosed) {
+                  throw new ServiceError('session-busy', 409, { sessionId: sourceSessionId });
+                }
+                return resolveForkCutFromJournal({
+                  journal: existingSource.journal,
+                  sourceSessionId,
+                  pointId: forkOpts.pointId,
+                  hasActiveWork: () => existingSource.hasActiveWork(),
+                });
+              });
+            }
+
+            const payload = await prepareForkPayloadAsync({
+              sourceSessionId,
+              newSessionId,
+              sourcePaths,
+              pointId: forkOpts.pointId,
+              cleanMetadata,
+              preResolvedCut,
+            });
+
+            let destLock: VolumeLock | null = null;
+            let destDirCreated = false;
+            if (storage.lockScope === 'session') {
+              const res = acquireNewSessionLock(destPaths);
+              destLock = res.lock;
+              destDirCreated = res.dirCreated;
+            } else {
+              destDirCreated = destPaths.sessionDir !== null && !existsSync(destPaths.sessionDir);
+            }
+
+            const destJournalDir = dirname(destPaths.journalPath);
+            const tempPath = join(destJournalDir, `.fork-${newRef()}.tmp`);
+
+            try {
+              await writeForkedSessionFilesAsync({
+                sourceSessionId,
+                sourcePaths,
+                destPaths,
+                tempPath,
+                payload,
+              });
+              return await attachOpenedSessionAsync(newSessionId, destPaths, destLock, false);
+            } catch (error) {
+              cleanupSessionLocked(destPaths, destLock, {
+                removeWholeSessionDir: destDirCreated,
+                tempFiles: [tempPath],
+              });
+              throw error;
+            }
+          } finally {
+            if (sourceLock !== null) {
+              try {
+                sourceLock.close();
+              } catch {
+                // Ignore cleanup error.
+              }
+            }
+          }
+        } finally {
+          if (heldSourceExclusive) {
+            exclusiveSessionOps.delete(sourceSessionId);
+          }
+          exclusiveSessionOps.delete(newSessionId);
+          releaseForkReader();
+          releaseRead?.();
         }
+      })();
+
+      inFlightForks.add(runFork);
+      try {
+        return await runFork;
       } finally {
-        releaseRead();
+        inFlightForks.delete(runFork);
       }
     },
 
@@ -854,10 +1198,16 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       if (!SESSION_ID_SHAPE.test(sessionId)) {
         throw new ServiceError('invalid-session-id', 400, { sessionId });
       }
-      if (deletingSessions.has(sessionId)) {
+      if (
+        deletingSessions.has(sessionId)
+        || exclusiveSessionOps.has(sessionId)
+        || openingSessions.has(sessionId)
+        || (forkReaders.get(sessionId) ?? 0) > 0
+      ) {
         throw new ServiceError('session-busy', 409, { sessionId });
       }
       deletingSessions.add(sessionId);
+      exclusiveSessionOps.add(sessionId);
 
       const runDelete = (async (): Promise<void> => {
         let trackedDeleteIdent: string | null = null;
@@ -875,6 +1225,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
               trackedDeleteIdent = openIdent;
             }
             suppressUnlockOnClose.add(sessionId);
+            getSessionServerControl(existing).suppressDerivedPublication();
             try {
               await existing.close();
             } catch (closeErr) {
@@ -906,8 +1257,8 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
             }
             let tempJournal: Journal | null = null;
             try {
-              verifyFirstLineSessionMeta(paths.journalPath, sessionId);
-              tempJournal = new Journal(paths.journalPath, {
+              await verifyFirstLineSessionMetaAsync(paths.journalPath, sessionId);
+              tempJournal = await Journal.openAsync(paths.journalPath, {
                 sessionId,
                 responseArtifactsDir: paths.responseArtifactsDir,
                 indexDir: paths.indexDir,
@@ -920,10 +1271,8 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
               assertSupportedSessionSchema(tempJournal.records);
               const timeline = checkedTimeline(tempJournal.records);
               const range = visible(timeline);
-              const snap = range?.seqs === null || range === null
-                ? tempJournal.records
-                : tempJournal.snapshot({ seqs: range.seqs });
-              if (!pointReady(snap)) {
+              const view = tempJournal.branchView(range?.seqs ?? null);
+              if (!pointReady(view)) {
                 throw new ServiceError('session-busy', 409, { sessionId });
               }
             } catch (error) {
@@ -944,6 +1293,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           if (trackedDeleteIdent !== null) {
             deletingByIdentity.delete(trackedDeleteIdent);
           }
+          exclusiveSessionOps.delete(sessionId);
           deletingSessions.delete(sessionId);
         }
       })();
@@ -959,6 +1309,52 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     listSessions(): string[] {
       assertOpen();
       return listStoredSessionIds(options.dataDir, storage, SESSION_ID_SHAPE);
+    },
+
+    async listSessionSummaries(): Promise<SessionSummary[]> {
+      assertOpen();
+      const runList = (async (): Promise<SessionSummary[]> => {
+        const storedIds = await listStoredSessionIdsAsync(options.dataDir, storage, SESSION_ID_SHAPE);
+        const allIdSet = new Set<string>(storedIds);
+        for (const [sid, session] of openSessions) {
+          if (!session.isClosed) allIdSet.add(sid);
+        }
+        const sortedIds = [...allIdSet].sort(asciiCompare);
+        const summaries: SessionSummary[] = [];
+        for (const sid of sortedIds) {
+          const open = openSessions.get(sid);
+          if (open !== undefined && !open.isClosed) {
+            summaries.push(getSessionServerControl(open).sessionSummary());
+            continue;
+          }
+          const summary = await scanClosedSessionSummaryAsync(sid, pathsFor(sid));
+          if (summary !== null) {
+            summaries.push(summary);
+          }
+        }
+        return summaries;
+      })();
+
+      inFlightReads.add(runList);
+      try {
+        return await runList;
+      } finally {
+        inFlightReads.delete(runList);
+      }
+    },
+
+    async inspectSession(sessionId: string): Promise<SessionInspector> {
+      assertOpen();
+      if (typeof sessionId !== 'string' || !SESSION_ID_SHAPE.test(sessionId)) {
+        throw new ServiceError('invalid-session-id', 400, { sessionId });
+      }
+      const runInspect = openPinnedInspectorAsync(sessionId, pathsFor(sessionId));
+      inFlightReads.add(runInspect);
+      try {
+        return await runInspect;
+      } finally {
+        inFlightReads.delete(runInspect);
+      }
     },
 
     profiles(): readonly ProfileDefinition[] {
@@ -1002,6 +1398,15 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       serverClosePromise = (async () => {
         for (const pendingUpdate of [...inFlightUpdates]) {
           await pendingUpdate.catch(() => undefined);
+        }
+        for (const pendingOpen of [...inFlightOpens]) {
+          await pendingOpen.catch(() => undefined);
+        }
+        for (const pendingFork of [...inFlightForks]) {
+          await pendingFork.catch(() => undefined);
+        }
+        for (const pendingRead of [...inFlightReads]) {
+          await pendingRead.catch(() => undefined);
         }
         for (const pendingDelete of [...inFlightDeletes]) {
           await pendingDelete.catch(() => undefined);
