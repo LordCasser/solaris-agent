@@ -55,6 +55,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_9_0_agent_skills_and_spawn_resolution.rs",
     "tests/v0_10_0_lazy_open_and_indexed_reads.rs",
     "tests/v0_11_0_live_skill_loader_metadata_and_trajectory_reads.rs",
+    "tests/v0_11_1_openai_responses_reasoning_and_synthetic.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",

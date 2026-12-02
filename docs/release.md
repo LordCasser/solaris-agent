@@ -4,7 +4,8 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.11.0`）**　统一内存 **`SkillLoader`**（多根加载、`staticSkills`、`transform`、只读枚举、零依赖防抖目录与附属资源监控、合并单飞 `reload()`、1-to-1 后置原子绑定与 `409 skill-loader-managed`，彻底删除 `.skill-blobs/`、`skills.json`、`refreshOpenSessionSkills` 与 `409 skill-in-use`，新增第 15 类 `WatchStream` 事件 `skills_changed`）、**`Session.updateMetadata`** 原子合并更新（与 `Conversation.metadata` 严格隔离，三语言对齐 `Session.view()` / `rewind()` `forkNode` / `forkSession`）、完整只读轨迹闭环（**`branches()`**、`SessionInspector.turns()`、`turns`/`toolFacts` 全分支 `branchId`、受控验签分片读取 **`readArtifact()`** 与强制递增派生 `INDEX_VERSION`），沿用 `SESSION_SCHEMA_VERSION = 6`、零新增第三方依赖、升版 6 项共同 Schema 并清理 Rust 2 条 `dead_code` 告警。[变更与升级说明](../CHANGELOG.md)
+- **当前本地发布基线（`0.11.1`，补丁修复）**　三语言同步修复 `openai-responses` 线协议兼容性与跨语言齐平项：扩展 `reasoning` 块可选 `reasoningFormat`（`'content' | 'summary'`）与 `reasoningSummary` 实现 DeepSeek `content[reasoning_text]` 思考通道无损多步回放（同时保持官方 OpenAI `store: false` + `summary_text` + `encrypted_content` 零回归）；在 `openai-responses` 线层将尾部 Layer 7 通知（`task_board_notice`/`tool_changes_notice`）与全部 6 类 `synthetic: true` 合成工具对无损投影为结构化 `role: "user"` 项（保留多模态图片，持久化日志不变）；补齐 D1–D8/D10 三语言协议齐平与入站 SSE 单调槽位防碰撞。沿用 `SESSION_SCHEMA_VERSION = 6`、零新增第三方依赖、全部 12 项共同 Schema 维持 `0.11.0` 版本不变。[变更与升级说明](../CHANGELOG.md)
+- **历史基线（`0.11.0`）**　统一内存 **`SkillLoader`**（多根加载、`staticSkills`、`transform`、只读枚举、零依赖防抖目录与附属资源监控、合并单飞 `reload()`、1-to-1 后置原子绑定与 `409 skill-loader-managed`，彻底删除 `.skill-blobs/`、`skills.json`、`refreshOpenSessionSkills` 与 `409 skill-in-use`，新增第 15 类 `WatchStream` 事件 `skills_changed`）、**`Session.updateMetadata`** 原子合并更新（与 `Conversation.metadata` 严格隔离，三语言对齐 `Session.view()` / `rewind()` `forkNode` / `forkSession`）、完整只读轨迹闭环（**`branches()`**、`SessionInspector.turns()`、`turns`/`toolFacts` 全分支 `branchId`、受控验签分片读取 **`readArtifact()`** 与强制递增派生 `INDEX_VERSION`）（tag `v0.11.0`，沿用 `SESSION_SCHEMA_VERSION = 6`）。
 - **历史基线（`0.10.1`）**　补丁修复发布（tag `v0.10.1`）：Rust 统一递归按键排序规范 JSON（免疫 Cargo `serde_json/preserve_order` 特性统一，修复 `responseRef` 浅水合 `503 corrupt-session`），共同 Schema 与 `SESSION_SCHEMA_VERSION = 6` 不变。
 - **历史基线（`0.10.0`）**　O(working_set) 惰性前缀冷开与可重算 v6 派生索引、`messagesPage`/`toolFactsByRefs`/`messageSummaries`、非阻塞异步冷开/分叉与取消安全、容错 `listSessionSummaries()` 及无锁只读 `inspectSession(sessionId)`（tag `v0.10.0`，沿用 `SESSION_SCHEMA_VERSION = 6`）。
 - **历史基线（`0.9.0`）**　独立 `agentskills.io` 解析器、卷级 CAS `.skill-blobs/`、`resolveSpawn` + `inheritSkills`、保 KV Cache `load_skill`、统一终态 `read_artifact`、结构化 `implementation_hash` v6 与 `SESSION_SCHEMA_VERSION = 6`（tag `v0.9.0`）。
@@ -77,6 +78,22 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.11.1 本地发布基线（2026-12-02，补丁修复）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.11.1`（沿用 `SESSION_SCHEMA_VERSION = 6`，核心零新增第三方依赖） |
+| 共同 Schema 变化 | 无（全部 12 项共同 Schema 维持 `0.11.0` 版本） |
+| 修复范围 | 1) 三语言 `reasoning` 块可选 `reasoningFormat`/`reasoningSummary`（严格非空校验）与 `openai-responses` `reasoning_text` 通道无损多步回放（零回归官方 OpenAI `summary_text` + `encrypted_content` 路径）；2) `openai-responses` 线层剥离尾部 Layer 7 通知与投影全部 6 类非 Layer 7 `synthetic: true` 工具对为结构化 `role: "user"` 项（保留多模态 `input_image`，持久化日志原样不变）；3) 补齐 Carbon 审视识别的 D1–D8/D10 三语言协议齐平项与入站 SSE 空 `delta` / 无 `output_index` 单调槽位防碰撞 / 交错纯加密块保序 |
+| 独立代码审查 | 三语言实现各经 2–3 轮独立 `software-architect` 对抗审查与跨语言边界交叉验证全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，三语言 6 层 DAG 均保持 `0` 向上依赖、`0` SCC |
+| 交付状态 | 附注 tag `v0.11.1`；私有 registry 上传待执行 |
+
+| 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
+|---|---|---|
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：**392 / 392 通过**（115 文件 0 向上/0 SCC） | `npm run test:package`：PASS（`0.11.1`, 247 entries, 8 prompts） |
+| Python | `.venv/bin/python -m pytest -q tests`：**244 passed, 249 subtests passed**（111 模块 0 向上/0 SCC，`dependencies = []`） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.11.1-py3-none-any.whl`, 130 entries, 8 prompts） |
+| Rust | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**291 passed, 0 failed（0 warnings）**；`--all-targets`：**289 passed, 0 failed（0 warnings）**（0 新增 crate；0 向上/0 SCC） | `python3 scripts/check-package.py`：OK（`solaris-agent-0.11.1.crate`, 188 entries, 8 prompts，**`default + preserve_order` 双模式源码外消费通过**；已清理 `rust/target`） |
 
 ### v0.11.0 本地发布基线（2026-12-02）
 

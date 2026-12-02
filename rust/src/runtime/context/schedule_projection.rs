@@ -58,6 +58,7 @@ pub(crate) fn materialize_late_scheduling_results(
     }
     let mut settled_items = Vec::with_capacity(undelivered.len());
     let mut call_updates = Vec::with_capacity(undelivered.len());
+    let mut extra_images: Vec<Value> = Vec::new();
     for rec in undelivered {
         let sched = rec["schedule"].as_object();
         let status = rec["status"].as_str().unwrap_or_default();
@@ -68,6 +69,15 @@ pub(crate) fn materialize_late_scheduling_results(
         let is_err = rec["receiptIsError"]
             .as_bool()
             .unwrap_or(matches!(status, "failed" | "not-executed"));
+        if !is_err
+            && let Some(parts) = rec.get("receiptParts").and_then(Value::as_array)
+        {
+            for p in parts {
+                if p["type"].as_str() == Some("image") {
+                    extra_images.push(p.clone());
+                }
+            }
+        }
         settled_items.push(json!({
             "callId": sched.and_then(|s| s.get("callId")).or_else(|| rec.get("callId")),
             "callRef": rec["callRef"],
@@ -88,7 +98,13 @@ pub(crate) fn materialize_late_scheduling_results(
         json!({"settled": settled_items}),
         false,
     );
-    let (a_msg, t_msg) = materialize_synthetic_pair(&ex, next_msg_index, Some(turn_id), Some(request_id));
+    let (a_msg, mut t_msg) =
+        materialize_synthetic_pair(&ex, next_msg_index, Some(turn_id), Some(request_id));
+    if !extra_images.is_empty() {
+        let mut combined = vec![json!({"type": "text", "text": t_msg["content"]})];
+        combined.extend(extra_images);
+        t_msg["parts"] = Value::Array(combined);
+    }
     (call_updates, vec![a_msg, t_msg], next_msg_index + 2)
 }
 

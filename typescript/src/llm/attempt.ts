@@ -470,6 +470,8 @@ const REASONING_OPTIONAL_KEYS: readonly string[] = [
   'redactedData',
   'encryptedContent',
   'reasoningId',
+  'reasoningFormat',
+  'reasoningSummary',
 ];
 
 function responseBlocks(text: string, value: unknown): ContentBlock[] {
@@ -509,6 +511,9 @@ function responseBlocks(text: string, value: unknown): ContentBlock[] {
         }
         const fieldVal = rec[key];
         if (typeof fieldVal !== 'string' || fieldVal === '') {
+          throw new ModelError('invalid-stream');
+        }
+        if (key === 'reasoningFormat' && fieldVal !== 'content' && fieldVal !== 'summary') {
           throw new ModelError('invalid-stream');
         }
         (copied as Record<string, unknown>)[key] = fieldVal;

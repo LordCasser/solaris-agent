@@ -424,7 +424,7 @@ export function computeContextBudget(params: {
 /** Project one frozen request into the provider-ready payload copy (leaving frozen logical history intact). */
 export function providerRequest(request: FrozenRequest): FrozenRequest {
   const logical = clone(request.messages) as LogicalModelMessage[];
-  const base = providerToolReceiptMessages(logical);
+  const base = providerToolReceiptMessages(logical, request.model);
   const scheduled = request.scheduling === undefined
     ? base
     : schedulingMessages(base, request.scheduling, request.schedulingHistory ?? []);

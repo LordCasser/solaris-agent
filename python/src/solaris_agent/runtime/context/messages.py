@@ -175,7 +175,8 @@ def provider_tool_receipt_messages(
                 if same_origin:
                     projected_blocks.append(dict(b))
                 elif b.get("type") == "reasoning":
-                    # Strip opaque cross-model / cross-gateway signatures & encrypted payloads
+                    # Strip cross-model / cross-gateway origin-bound fields
+                    # (reasoningFormat, reasoningSummary, reasoningId, encryptedContent, signature, redactedData)
                     text = b.get("text", "")
                     if isinstance(text, str) and text:
                         projected_blocks.append({"type": "reasoning", "text": text})
@@ -297,7 +298,11 @@ def fold_tool_history_to_text(wire_messages: list[dict[str, Any]]) -> list[dict[
 
             base_content = m.get("content", "")
             new_content = f"{base_content}\n{call_text}" if base_content else call_text
-            new_blocks = [dict(b) for b in (m.get("blocks") or ())]
+            new_blocks = [
+                dict(b)
+                for b in (m.get("blocks") or ())
+                if not (isinstance(b, dict) and b.get("type") == "reasoning")
+            ]
             has_non_empty_text = any(
                 isinstance(b, dict)
                 and b.get("type") == "text"

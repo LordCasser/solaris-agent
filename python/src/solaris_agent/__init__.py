@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
 
 from .definitions import (
     DEFAULT_MAX_SETTLE_BOUNCES,

@@ -48,6 +48,47 @@ impl Protocol for DefaultProtocol {
     }
 }
 
+/// Derive the canonical `<providerId>/<modelId>` key for L2 same-origin reasoning checks.
+pub(crate) fn active_model_key(
+    provider: &Value,
+    entry: &Value,
+    payload: &Value,
+) -> Option<String> {
+    let pid = provider
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let mid = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })?;
+    Some(format!("{pid}/{mid}"))
+}
+
+/// L2 defense-in-depth same-origin check for opaque reasoning replay.
+///
+/// Synthetic messages and messages without a non-empty origin `model` are never trusted;
+/// when `active_model_key` is known, `msg.model` must match it verbatim.
+pub(crate) fn is_same_origin_model(msg: &Value, active_model_key: Option<&str>) -> bool {
+    if msg.get("synthetic").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let Some(origin) = msg
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    active_model_key.is_none_or(|target| origin == target)
+}
+
 /// 按 `provider.type` 将已选定目录项的冻结请求路由至内置 wire 适配器。
 pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
     let kind = request

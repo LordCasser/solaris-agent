@@ -51,4 +51,6 @@ export type ContentBlock =
       redactedData?: string;
       encryptedContent?: string;
       reasoningId?: string;
+      reasoningFormat?: 'content' | 'summary';
+      reasoningSummary?: string;
     };

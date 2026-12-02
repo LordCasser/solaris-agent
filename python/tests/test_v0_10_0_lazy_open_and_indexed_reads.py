@@ -120,7 +120,7 @@ def _compact_utf8_len(obj: Any) -> int:
 
 
 def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equivalence(tmp_path: Path):
-    assert __version__ == "0.11.0"
+    assert __version__ == "0.11.1"
     assert SESSION_SCHEMA_VERSION == 6
 
     async def run() -> None:

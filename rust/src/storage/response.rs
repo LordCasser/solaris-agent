@@ -410,8 +410,17 @@ fn blocks_text(blocks: &Value) -> Result<String> {
                 for (k, v) in obj {
                     match k.as_str() {
                         "type" | "text" => {}
-                        "signature" | "redactedData" | "encryptedContent" | "reasoningId" => {
-                            if !v.is_string() {
+                        "signature"
+                        | "redactedData"
+                        | "encryptedContent"
+                        | "reasoningId"
+                        | "reasoningSummary" => {
+                            if !v.as_str().is_some_and(|s| !s.is_empty()) {
+                                return Err(corrupt());
+                            }
+                        }
+                        "reasoningFormat" => {
+                            if !matches!(v.as_str(), Some("content" | "summary")) {
                                 return Err(corrupt());
                             }
                         }

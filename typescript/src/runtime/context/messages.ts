@@ -132,15 +132,60 @@ function hasStructuredToolError(content: string): boolean {
   }
 }
 
-export function providerToolReceiptMessages(messages: LogicalModelMessage[]): ModelMessage[] {
-  if (!messages.some(message => message.role === 'tool' && message.isError === true)) return messages;
+function stripForeignReasoningMetadata(
+  message: Extract<ModelMessage, { role: 'assistant' }>,
+  targetModelKey: string,
+): Extract<ModelMessage, { role: 'assistant' }> {
+  if (message.blocks === undefined || message.blocks.length === 0) return message;
+  const hasOrigin = typeof message.model === 'string' && message.model !== '';
+  const sameOriginModel = message.synthetic !== true && hasOrigin && message.model === targetModelKey;
+  if (sameOriginModel) return message;
+
+  let changed = false;
+  const sanitized: ContentBlock[] = [];
+  for (const block of message.blocks) {
+    if (block.type !== 'reasoning') {
+      sanitized.push(block);
+      continue;
+    }
+    const hasOriginFields = block.signature !== undefined
+      || block.redactedData !== undefined
+      || block.encryptedContent !== undefined
+      || block.reasoningId !== undefined
+      || block.reasoningFormat !== undefined
+      || block.reasoningSummary !== undefined;
+    if (block.text === '') {
+      // Omit pure opaque/redacted/encrypted reasoning blocks with no visible text across models.
+      changed = true;
+      continue;
+    }
+    if (hasOriginFields) {
+      changed = true;
+      sanitized.push({ type: 'reasoning', text: block.text });
+    } else {
+      sanitized.push(block);
+    }
+  }
+  if (!changed) return message;
+  return { ...message, blocks: sanitized };
+}
+
+export function providerToolReceiptMessages(
+  messages: LogicalModelMessage[],
+  targetModelKey?: string,
+): ModelMessage[] {
+  const hasToolError = messages.some(message => message.role === 'tool' && message.isError === true);
+  if (!hasToolError && targetModelKey === undefined) return messages;
   let batch = 0;
   let position = 0;
   const failures: [batch: number, receipt: number][] = [];
   const projected = messages.map(message => {
-    if (message.role === 'assistant' && message.toolCalls?.length) {
-      batch += 1;
-      position = 0;
+    if (message.role === 'assistant') {
+      if (message.toolCalls?.length) {
+        batch += 1;
+        position = 0;
+      }
+      return targetModelKey === undefined ? message : stripForeignReasoningMetadata(message, targetModelKey);
     }
     if (message.role !== 'tool') return message;
     position += 1;

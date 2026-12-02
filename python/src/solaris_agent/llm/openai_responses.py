@@ -10,6 +10,7 @@ import time
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
+from ..definitions.tool import LAYER7_NOTICE_NAMES
 from ..errors import ModelError
 from .chat_completions import (
     _FRAME_LIMIT,
@@ -78,8 +79,72 @@ def _encode_user_parts(message: dict[str, Any]) -> list[dict[str, Any]]:
                     "type": "input_image",
                     "image_url": f"data:{p['mediaType']};base64,{p['data']}",
                 })
-        return out
+        if out:
+            return out
     return [{"type": "input_text", "text": message.get("content", "")}]
+
+
+def _push_user_parts(items: list[dict[str, Any]], parts: list[dict[str, Any]]) -> None:
+    if not parts:
+        return
+    if (
+        items
+        and items[-1].get("type") == "message"
+        and items[-1].get("role") == "user"
+        and isinstance(items[-1].get("content"), list)
+    ):
+        items[-1]["content"].extend(parts)
+    else:
+        items.append({
+            "type": "message",
+            "role": "user",
+            "content": list(parts),
+        })
+
+
+def _format_synthetic_tool_parts(
+    tool_name: str,
+    args: str,
+    message: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if tool_name == "compacted_context_anchor":
+        return _encode_user_parts(message)
+    content = message.get("content", "")
+    args_stripped = args.strip() if isinstance(args, str) else ""
+    if args_stripped and args_stripped != "{}":
+        event_text = (
+            f'<runtime_event name="{tool_name}">\n'
+            f"<arguments>{args_stripped}</arguments>\n"
+            f"<result>{content}</result>\n"
+            "</runtime_event>"
+        )
+    else:
+        event_text = f'<runtime_event name="{tool_name}">{content}</runtime_event>'
+    out: list[dict[str, Any]] = [{"type": "input_text", "text": event_text}]
+    for p in message.get("parts") or ():
+        if isinstance(p, dict) and p.get("type") == "image" and isinstance(p.get("data"), str):
+            out.append({
+                "type": "input_image",
+                "image_url": f"data:{p['mediaType']};base64,{p['data']}",
+            })
+    return out
+
+
+def _extract_reasoning_parts(raw_parts: Any, expected_type: str) -> str:
+    if isinstance(raw_parts, str):
+        return raw_parts
+    if not isinstance(raw_parts, list):
+        return ""
+    out: list[str] = []
+    for part in raw_parts:
+        if isinstance(part, str):
+            out.append(part)
+        elif isinstance(part, dict):
+            ptype = part.get("type")
+            ptext = part.get("text")
+            if isinstance(ptext, str) and ptype in (expected_type, None, "text"):
+                out.append(ptext)
+    return "".join(out)
 
 
 def _encode_tool_output(message: dict[str, Any]) -> str | list[dict[str, Any]]:
@@ -103,10 +168,33 @@ def _wire_input(
     *,
     target_model_key: str | None = None,
 ) -> dict[str, Any]:
+    raw_messages = list(payload["messages"])
+    trailing_notices_rev: list[str] = []
+    while len(raw_messages) >= 2:
+        prev = raw_messages[-2]
+        tail = raw_messages[-1]
+        tcs = prev.get("toolCalls") or ()
+        if (
+            prev.get("role") == "assistant"
+            and prev.get("synthetic") is True
+            and len(tcs) == 1
+            and tcs[0].get("name") in LAYER7_NOTICE_NAMES
+            and tail.get("role") == "tool"
+            and tail.get("callId") == tcs[0].get("id")
+        ):
+            notice_text = tail.get("content", "")
+            if notice_text:
+                trailing_notices_rev.append(notice_text)
+            raw_messages = raw_messages[:-2]
+        else:
+            break
+    trailing_notices = list(reversed(trailing_notices_rev))
+
     system_parts: list[str] = []
     items: list[dict[str, Any]] = []
+    synthetic_calls: dict[str, tuple[str, str]] = {}
 
-    for message in payload["messages"]:
+    for message in raw_messages:
         role = message["role"]
         if role == "system":
             content = message.get("content", "")
@@ -115,17 +203,28 @@ def _wire_input(
             continue
 
         if role == "user":
-            items.append({
-                "type": "message",
-                "role": "user",
-                "content": _encode_user_parts(message),
-            })
+            _push_user_parts(items, _encode_user_parts(message))
             continue
 
         if role == "assistant":
+            is_synthetic = message.get("synthetic") is True
+            tool_calls = message.get("toolCalls") or ()
+            if is_synthetic and tool_calls:
+                for call in tool_calls:
+                    raw_args = call.get("arguments", "")
+                    if not isinstance(raw_args, str):
+                        raw_args = json.dumps(raw_args, ensure_ascii=False, separators=(",", ":"))
+                    synthetic_calls[call["id"]] = (call["name"], raw_args)
+                if message.get("content"):
+                    items.append({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": message["content"]}],
+                    })
+                continue
+
             blocks = message.get("blocks") or []
             emitted_text = False
-            is_synthetic = message.get("synthetic") is True
             msg_origin = message.get("model")
             if is_synthetic:
                 origin_ok = False
@@ -140,19 +239,35 @@ def _wire_input(
             for block in blocks:
                 btype = block.get("type")
                 if btype == "reasoning":
-                    # Stateless store=false: ONLY replay same-origin reasoning items carrying encryptedContent!
-                    enc = block.get("encryptedContent") if origin_ok else None
-                    if isinstance(enc, str) and enc:
-                        summary = (
-                            [{"type": "summary_text", "text": block["text"]}]
-                            if block.get("text")
-                            else []
-                        )
-                        items.append({
+                    if not origin_ok:
+                        continue
+                    rtext = block.get("text") if isinstance(block.get("text"), str) else ""
+                    enc = block.get("encryptedContent") if isinstance(block.get("encryptedContent"), str) else ""
+                    rid = block.get("reasoningId") if isinstance(block.get("reasoningId"), str) else ""
+                    rsum = block.get("reasoningSummary") if isinstance(block.get("reasoningSummary"), str) else ""
+                    if block.get("reasoningFormat") == "content":
+                        if rtext or enc:
+                            r_item: dict[str, Any] = {
+                                "type": "reasoning",
+                                "summary": [{"type": "summary_text", "text": rsum}] if rsum else [],
+                            }
+                            if rid and enc:
+                                r_item["id"] = rid
+                            if rtext:
+                                r_item["content"] = [{"type": "reasoning_text", "text": rtext}]
+                            if enc:
+                                r_item["encrypted_content"] = enc
+                            items.append(r_item)
+                    elif enc:
+                        # Official OpenAI store=false: ONLY replay encrypted reasoning items, never emit `content`.
+                        r_item = {
                             "type": "reasoning",
-                            "summary": summary,
+                            "summary": [{"type": "summary_text", "text": rtext}] if rtext else [],
                             "encrypted_content": enc,
-                        })
+                        }
+                        if rid:
+                            r_item["id"] = rid
+                        items.append(r_item)
                 elif btype == "text" and block.get("text"):
                     emitted_text = True
                     items.append({
@@ -166,7 +281,7 @@ def _wire_input(
                     "role": "assistant",
                     "content": [{"type": "output_text", "text": message["content"]}],
                 })
-            for call in message.get("toolCalls") or ():
+            for call in tool_calls:
                 items.append({
                     "type": "function_call",
                     "call_id": call["id"],
@@ -176,11 +291,24 @@ def _wire_input(
             continue
 
         if role == "tool":
-            items.append({
-                "type": "function_call_output",
-                "call_id": message["callId"],
-                "output": _encode_tool_output(message),
-            })
+            call_id = message.get("callId", "")
+            if call_id in synthetic_calls or message.get("synthetic") is True:
+                if call_id in synthetic_calls:
+                    tool_name, args = synthetic_calls[call_id]
+                else:
+                    raw_name = message.get("name")
+                    tool_name = raw_name if isinstance(raw_name, str) and raw_name else "runtime_event"
+                    args = ""
+                _push_user_parts(items, _format_synthetic_tool_parts(tool_name, args, message))
+            else:
+                items.append({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": _encode_tool_output(message),
+                })
+
+    if trailing_notices:
+        _push_user_parts(items, [{"type": "input_text", "text": n} for n in trailing_notices])
 
     result: dict[str, Any] = {
         "store": False,
@@ -204,10 +332,11 @@ def _wire_input(
             result["tool_choice"] = payload["toolChoice"]
 
     effort = payload.get("reasoningEffort")
-    if effort is not None:
+    if effort == "none":
+        result["reasoning"] = {"effort": "none"}
+    elif effort is not None:
         result["reasoning"] = {"effort": effort, "summary": "auto"}
-        if effort != "none":
-            result["include"] = ["reasoning.encrypted_content"]
+        result["include"] = ["reasoning.encrypted_content"]
 
     rf = payload.get("responseFormat")
     if isinstance(rf, dict):
@@ -282,9 +411,11 @@ class OpenAIResponses:
         else:
             headers[auth.get("header", "x-api-key")] = secret
 
+        pid = provider.get("id")
+        mid = (entry.get("id") if isinstance(entry, dict) else None) or payload.get("model")
         target_model_key = (
-            f"{provider['id']}/{entry['id']}"
-            if isinstance(provider.get("id"), str) and isinstance(entry, dict) and isinstance(entry.get("id"), str)
+            f"{pid}/{mid}"
+            if isinstance(pid, str) and pid and isinstance(mid, str) and mid
             else None
         )
         limit_field = provider.get("outputLimitField") or "max_output_tokens"
@@ -351,12 +482,15 @@ class OpenAIResponses:
 
                 text = ""
                 blocks: list[dict[str, Any]] = []
-                # output_index -> block index in `blocks`
-                reasoning_block_by_out: dict[int, int] = {}
+                # output_index -> per-item reasoning accumulator
+                reasoning_by_out: dict[int, dict[str, Any]] = {}
                 message_text_streamed: set[int] = set()
+                saw_unindexed_text_delta = False
                 # output_index -> tool call dict
                 calls: dict[int, dict[str, Any]] = {}
+                next_out_index = 0
                 item_id_to_out: dict[str, int] = {}
+                out_idx_to_item_id: dict[int, str] = {}
 
                 finish: str | None = None
                 terminal_seen = False
@@ -364,22 +498,79 @@ class OpenAIResponses:
                 final_fields: list[str] = []
                 tally = _usage_tally()
 
-                def _resolve_out_index(raw_ev: dict[str, Any]) -> int:
+                def _claim_out_index(idx: int) -> int:
+                    nonlocal next_out_index
+                    if idx + 1 > next_out_index:
+                        next_out_index = idx + 1
+                    return idx
+
+                def _alloc_out_index() -> int:
+                    nonlocal next_out_index
+                    slot = next_out_index
+                    next_out_index += 1
+                    return slot
+
+                def _bind_item_id(iid: Any, out_idx: int) -> None:
+                    if isinstance(iid, str) and iid:
+                        if iid not in item_id_to_out and len(item_id_to_out) >= 512:
+                            raise _invalid_stream()
+                        item_id_to_out[iid] = out_idx
+                        out_idx_to_item_id[out_idx] = iid
+
+                def _resolve_out_index(raw_ev: dict[str, Any], item_id: str | None = None) -> int:
                     oidx = raw_ev.get("output_index")
-                    if type(oidx) is int and 0 <= oidx < 128:
+                    ev_iid = raw_ev.get("item_id")
+                    if type(oidx) is int and oidx >= 0:
+                        _claim_out_index(oidx)
+                        _bind_item_id(ev_iid, oidx)
+                        _bind_item_id(item_id, oidx)
                         return oidx
-                    iid = raw_ev.get("item_id")
-                    if isinstance(iid, str) and iid in item_id_to_out:
-                        return item_id_to_out[iid]
-                    return 0
+                    if isinstance(ev_iid, str) and ev_iid in item_id_to_out:
+                        return item_id_to_out[ev_iid]
+                    if isinstance(item_id, str) and item_id in item_id_to_out:
+                        return item_id_to_out[item_id]
+                    id_key = (ev_iid if isinstance(ev_iid, str) and ev_iid else None) or item_id
+                    if id_key is not None:
+                        slot = _alloc_out_index()
+                        _bind_item_id(ev_iid, slot)
+                        _bind_item_id(item_id, slot)
+                        return slot
+                    return _claim_out_index(0)
+
+                def _get_reasoning_state(out_idx: int) -> dict[str, Any]:
+                    state = reasoning_by_out.get(out_idx)
+                    if state is None:
+                        if len(reasoning_by_out) >= 128:
+                            raise _invalid_stream()
+                        state = {
+                            "summary_text": "",
+                            "content_text": "",
+                            "saw_summary_delta": False,
+                            "saw_content_delta": False,
+                            "reasoning_id": "",
+                            "encrypted_content": "",
+                            "block_idx": None,
+                        }
+                        reasoning_by_out[out_idx] = state
+                    return state
 
                 def _ensure_reasoning_block(out_idx: int) -> int:
-                    if out_idx in reasoning_block_by_out:
-                        return reasoning_block_by_out[out_idx]
+                    state = _get_reasoning_state(out_idx)
+                    if state["block_idx"] is not None:
+                        return state["block_idx"]
                     pos = len(blocks)
                     blocks.append({"type": "reasoning", "text": ""})
-                    reasoning_block_by_out[out_idx] = pos
+                    state["block_idx"] = pos
                     return pos
+
+                def _ensure_call_slot(out_idx: int) -> dict[str, Any]:
+                    slot = calls.get(out_idx)
+                    if slot is None:
+                        if len(calls) >= 64:
+                            raise _invalid_stream()
+                        slot = {"id": "", "name": "", "arguments": "", "saw_delta": False}
+                        calls[out_idx] = slot
+                    return slot
 
                 async for chunk in response.content.iter_chunked(8192):
                     total += len(chunk)
@@ -441,16 +632,16 @@ class OpenAIResponses:
                             raise _stream_error(err_val, started, total)
 
                         if ev_type == "response.output_item.added":
-                            out_idx = _resolve_out_index(raw)
                             item = raw.get("item")
                             if not isinstance(item, dict):
                                 raise _invalid_stream()
                             iid = item.get("id")
-                            if isinstance(iid, str) and iid:
-                                item_id_to_out[iid] = out_idx
+                            item_id_arg = iid if isinstance(iid, str) and iid else None
+                            out_idx = _resolve_out_index(raw, item_id=item_id_arg)
+                            _bind_item_id(item_id_arg, out_idx)
                             itype = item.get("type")
                             if itype == "function_call":
-                                if len(calls) >= 64 and out_idx not in calls:
+                                if out_idx not in calls and len(calls) >= 64:
                                     raise _invalid_stream()
                                 calls[out_idx] = {
                                     "id": str(item.get("call_id") or item.get("id") or ""),
@@ -459,21 +650,32 @@ class OpenAIResponses:
                                     "saw_delta": False,
                                 }
                             elif itype == "reasoning":
+                                state = _get_reasoning_state(out_idx)
+                                if item_id_arg is not None:
+                                    state["reasoning_id"] = item_id_arg
                                 enc = item.get("encrypted_content")
-                                bpos = _ensure_reasoning_block(out_idx)
                                 if isinstance(enc, str) and enc:
-                                    blocks[bpos]["encryptedContent"] = enc
+                                    state["encrypted_content"] = enc
+                                    _ensure_reasoning_block(out_idx)
                             continue
 
                         if ev_type == "response.output_text.delta":
                             delta_str = raw.get("delta")
                             if not isinstance(delta_str, str):
                                 raise _invalid_stream()
+                            oidx_raw = raw.get("output_index")
+                            ev_iid = raw.get("item_id")
+                            has_explicit_out = (
+                                (type(oidx_raw) is int and oidx_raw >= 0)
+                                or (isinstance(ev_iid, str) and bool(ev_iid))
+                            )
                             out_idx = _resolve_out_index(raw)
-                            message_text_streamed.add(out_idx)
                             semantic = _add_semantic(semantic, delta_str, semantic_limit)
                             text += delta_str
                             if delta_str:
+                                message_text_streamed.add(out_idx)
+                                if not has_explicit_out:
+                                    saw_unindexed_text_delta = True
                                 if blocks and blocks[-1]["type"] == "text":
                                     bpos = len(blocks) - 1
                                     blocks[bpos]["text"] += delta_str
@@ -483,16 +685,68 @@ class OpenAIResponses:
                                 yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": delta_str}
                             continue
 
-                        if ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+                        if ev_type == "response.reasoning_summary_text.delta":
                             delta_str = raw.get("delta")
                             if not isinstance(delta_str, str):
                                 raise _invalid_stream()
                             out_idx = _resolve_out_index(raw)
+                            state = _get_reasoning_state(out_idx)
+                            iid = raw.get("item_id")
+                            if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                                state["reasoning_id"] = iid
                             semantic = _add_semantic(semantic, delta_str, semantic_limit)
                             if delta_str:
+                                state["summary_text"] += delta_str
+                                state["saw_summary_delta"] = True
                                 bpos = _ensure_reasoning_block(out_idx)
-                                blocks[bpos]["text"] += delta_str
                                 yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": delta_str}
+                            continue
+
+                        if ev_type == "response.reasoning_text.delta":
+                            delta_str = raw.get("delta")
+                            if not isinstance(delta_str, str):
+                                raise _invalid_stream()
+                            out_idx = _resolve_out_index(raw)
+                            state = _get_reasoning_state(out_idx)
+                            iid = raw.get("item_id")
+                            if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                                state["reasoning_id"] = iid
+                            semantic = _add_semantic(semantic, delta_str, semantic_limit)
+                            if delta_str:
+                                state["content_text"] += delta_str
+                                state["saw_content_delta"] = True
+                                bpos = _ensure_reasoning_block(out_idx)
+                                yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": delta_str}
+                            continue
+
+                        if ev_type == "response.reasoning_summary_text.done":
+                            out_idx = _resolve_out_index(raw)
+                            done_text = raw.get("text")
+                            if isinstance(done_text, str) and done_text:
+                                state = _get_reasoning_state(out_idx)
+                                iid = raw.get("item_id")
+                                if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                                    state["reasoning_id"] = iid
+                                if not state["saw_summary_delta"]:
+                                    semantic = _add_semantic(semantic, done_text, semantic_limit)
+                                    state["summary_text"] += done_text
+                                    bpos = _ensure_reasoning_block(out_idx)
+                                    yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": done_text}
+                            continue
+
+                        if ev_type == "response.reasoning_text.done":
+                            out_idx = _resolve_out_index(raw)
+                            done_text = raw.get("text")
+                            if isinstance(done_text, str) and done_text:
+                                state = _get_reasoning_state(out_idx)
+                                iid = raw.get("item_id")
+                                if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                                    state["reasoning_id"] = iid
+                                if not state["saw_content_delta"]:
+                                    semantic = _add_semantic(semantic, done_text, semantic_limit)
+                                    state["content_text"] += done_text
+                                    bpos = _ensure_reasoning_block(out_idx)
+                                    yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": done_text}
                             continue
 
                         if ev_type == "response.function_call_arguments.delta":
@@ -501,42 +755,60 @@ class OpenAIResponses:
                                 raise _invalid_stream()
                             out_idx = _resolve_out_index(raw)
                             semantic = _add_semantic(semantic, delta_str, semantic_limit)
-                            slot = calls.setdefault(
-                                out_idx,
-                                {"id": "", "name": "", "arguments": "", "saw_delta": False},
-                            )
+                            slot = _ensure_call_slot(out_idx)
                             slot["arguments"] += delta_str
                             slot["saw_delta"] = True
                             continue
 
                         if ev_type == "response.output_item.done":
-                            out_idx = _resolve_out_index(raw)
                             item = raw.get("item")
                             if not isinstance(item, dict):
                                 raise _invalid_stream()
+                            iid = item.get("id")
+                            item_id_arg = iid if isinstance(iid, str) and iid else None
+                            out_idx = _resolve_out_index(raw, item_id=item_id_arg)
+                            _bind_item_id(item_id_arg, out_idx)
                             itype = item.get("type")
                             if itype == "reasoning":
-                                summary_list = item.get("summary")
-                                summary_text = ""
-                                if isinstance(summary_list, list):
-                                    summary_text = "".join(
-                                        s.get("text", "")
-                                        for s in summary_list
-                                        if isinstance(s, dict) and isinstance(s.get("text"), str)
-                                    )
                                 enc = item.get("encrypted_content")
-                                if summary_text or (isinstance(enc, str) and enc) or out_idx in reasoning_block_by_out:
-                                    bpos = _ensure_reasoning_block(out_idx)
-                                    if not blocks[bpos]["text"] and summary_text:
-                                        semantic = _add_semantic(semantic, summary_text, semantic_limit)
-                                        blocks[bpos]["text"] = summary_text
-                                    if isinstance(enc, str) and enc:
-                                        blocks[bpos]["encryptedContent"] = enc
+                                has_enc = isinstance(enc, str) and bool(enc)
+                                summary_fallback = _extract_reasoning_parts(item.get("summary"), "summary_text")
+                                content_fallback = _extract_reasoning_parts(item.get("content"), "reasoning_text")
+                                if (
+                                    out_idx in reasoning_by_out
+                                    or has_enc
+                                    or summary_fallback
+                                    or content_fallback
+                                    or item_id_arg is not None
+                                ):
+                                    state = _get_reasoning_state(out_idx)
+                                    if item_id_arg is not None:
+                                        state["reasoning_id"] = item_id_arg
+                                    if has_enc:
+                                        state["encrypted_content"] = enc
+                                        _ensure_reasoning_block(out_idx)
+                                    if not state["saw_summary_delta"] and not state["summary_text"] and summary_fallback:
+                                        semantic = _add_semantic(semantic, summary_fallback, semantic_limit)
+                                        state["summary_text"] = summary_fallback
+                                        bpos = _ensure_reasoning_block(out_idx)
+                                        yield {
+                                            "type": "delta",
+                                            "kind": "reasoning",
+                                            "blockIndex": bpos,
+                                            "text": summary_fallback,
+                                        }
+                                    if not state["saw_content_delta"] and not state["content_text"] and content_fallback:
+                                        semantic = _add_semantic(semantic, content_fallback, semantic_limit)
+                                        state["content_text"] = content_fallback
+                                        bpos = _ensure_reasoning_block(out_idx)
+                                        yield {
+                                            "type": "delta",
+                                            "kind": "reasoning",
+                                            "blockIndex": bpos,
+                                            "text": content_fallback,
+                                        }
                             elif itype == "function_call":
-                                slot = calls.setdefault(
-                                    out_idx,
-                                    {"id": "", "name": "", "arguments": "", "saw_delta": False},
-                                )
+                                slot = _ensure_call_slot(out_idx)
                                 if isinstance(item.get("call_id"), str) and item["call_id"]:
                                     slot["id"] = item["call_id"]
                                 elif not slot["id"] and isinstance(item.get("id"), str):
@@ -547,17 +819,21 @@ class OpenAIResponses:
                                     semantic = _add_semantic(semantic, item["arguments"], semantic_limit)
                                     slot["arguments"] = item["arguments"]
                             elif itype == "message":
-                                if out_idx not in message_text_streamed:
+                                if out_idx not in message_text_streamed and not saw_unindexed_text_delta:
                                     for cpart in item.get("content") or ():
                                         if isinstance(cpart, dict) and cpart.get("type") == "output_text":
                                             tval = cpart.get("text", "")
                                             if isinstance(tval, str) and tval:
+                                                message_text_streamed.add(out_idx)
                                                 semantic = _add_semantic(semantic, tval, semantic_limit)
                                                 text += tval
                                                 if blocks and blocks[-1]["type"] == "text":
-                                                    blocks[-1]["text"] += tval
+                                                    bpos = len(blocks) - 1
+                                                    blocks[bpos]["text"] += tval
                                                 else:
+                                                    bpos = len(blocks)
                                                     blocks.append({"type": "text", "text": tval})
+                                                yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": tval}
                             continue
 
                         if ev_type in ("response.completed", "response.incomplete"):
@@ -567,24 +843,139 @@ class OpenAIResponses:
                             # Reconcile any output items present only in final response.output
                             out_items = resp_obj.get("output")
                             if isinstance(out_items, list):
+                                pre_terminal_call_indices = set(calls)
                                 for idx, item in enumerate(out_items):
                                     if not isinstance(item, dict):
                                         continue
                                     itype = item.get("type")
                                     if itype == "reasoning":
+                                        iid = item.get("id")
+                                        iid_str = iid if isinstance(iid, str) and iid else None
+                                        if iid_str is not None and iid_str in item_id_to_out:
+                                            r_out_idx = item_id_to_out[iid_str]
+                                        else:
+                                            collides = (
+                                                idx in calls
+                                                or idx in message_text_streamed
+                                                or (idx in out_idx_to_item_id and out_idx_to_item_id[idx] != iid_str)
+                                                or (
+                                                    idx in reasoning_by_out
+                                                    and reasoning_by_out[idx]["reasoning_id"] not in ("", iid_str or "")
+                                                )
+                                            )
+                                            r_out_idx = _alloc_out_index() if collides else _claim_out_index(idx)
                                         enc = item.get("encrypted_content")
-                                        if isinstance(enc, str) and enc:
-                                            bpos = _ensure_reasoning_block(idx)
-                                            blocks[bpos]["encryptedContent"] = enc
-                                    elif itype == "function_call" and idx not in calls:
-                                        args_s = str(item.get("arguments") or "{}")
-                                        semantic = _add_semantic(semantic, args_s, semantic_limit)
-                                        calls[idx] = {
-                                            "id": str(item.get("call_id") or item.get("id") or ""),
-                                            "name": str(item.get("name") or ""),
-                                            "arguments": args_s,
-                                            "saw_delta": True,
-                                        }
+                                        has_enc = isinstance(enc, str) and bool(enc)
+                                        summary_fallback = _extract_reasoning_parts(item.get("summary"), "summary_text")
+                                        content_fallback = _extract_reasoning_parts(item.get("content"), "reasoning_text")
+                                        if (
+                                            r_out_idx in reasoning_by_out
+                                            or has_enc
+                                            or summary_fallback
+                                            or content_fallback
+                                        ):
+                                            state = _get_reasoning_state(r_out_idx)
+                                            if iid_str is not None:
+                                                state["reasoning_id"] = iid_str
+                                                _bind_item_id(iid_str, r_out_idx)
+                                            if has_enc:
+                                                state["encrypted_content"] = enc
+                                                _ensure_reasoning_block(r_out_idx)
+                                            if not state["saw_summary_delta"] and not state["summary_text"] and summary_fallback:
+                                                semantic = _add_semantic(semantic, summary_fallback, semantic_limit)
+                                                state["summary_text"] = summary_fallback
+                                                bpos = _ensure_reasoning_block(r_out_idx)
+                                                yield {
+                                                    "type": "delta",
+                                                    "kind": "reasoning",
+                                                    "blockIndex": bpos,
+                                                    "text": summary_fallback,
+                                                }
+                                            if not state["saw_content_delta"] and not state["content_text"] and content_fallback:
+                                                semantic = _add_semantic(semantic, content_fallback, semantic_limit)
+                                                state["content_text"] = content_fallback
+                                                bpos = _ensure_reasoning_block(r_out_idx)
+                                                yield {
+                                                    "type": "delta",
+                                                    "kind": "reasoning",
+                                                    "blockIndex": bpos,
+                                                    "text": content_fallback,
+                                                }
+                                    elif itype == "function_call":
+                                        iid = item.get("id")
+                                        iid_str = iid if isinstance(iid, str) and iid else None
+                                        raw_call_id = item.get("call_id")
+                                        effective_cid = (
+                                            raw_call_id
+                                            if isinstance(raw_call_id, str) and raw_call_id
+                                            else (iid_str or "")
+                                        )
+                                        fc_out_idx: int | None = None
+                                        if iid_str is not None and iid_str in item_id_to_out:
+                                            fc_out_idx = item_id_to_out[iid_str]
+                                        elif effective_cid:
+                                            for existing_idx in pre_terminal_call_indices:
+                                                if calls[existing_idx]["id"] == effective_cid:
+                                                    fc_out_idx = existing_idx
+                                                    break
+                                        if fc_out_idx is None:
+                                            collides = (
+                                                idx in reasoning_by_out
+                                                or idx in message_text_streamed
+                                                or (idx in out_idx_to_item_id and out_idx_to_item_id[idx] != iid_str)
+                                                or (idx in calls and calls[idx]["id"] not in ("", effective_cid))
+                                            )
+                                            fc_out_idx = _alloc_out_index() if collides else _claim_out_index(idx)
+                                        slot = _ensure_call_slot(fc_out_idx)
+                                        _bind_item_id(iid_str, fc_out_idx)
+                                        if isinstance(raw_call_id, str) and raw_call_id:
+                                            slot["id"] = raw_call_id
+                                        elif not slot["id"] and iid_str is not None:
+                                            slot["id"] = iid_str
+                                        if isinstance(item.get("name"), str) and item["name"]:
+                                            slot["name"] = item["name"]
+                                        if (
+                                            not slot["saw_delta"]
+                                            and not slot["arguments"]
+                                            and isinstance(item.get("arguments"), str)
+                                        ):
+                                            args_s = item["arguments"]
+                                            if args_s:
+                                                semantic = _add_semantic(semantic, args_s, semantic_limit)
+                                                slot["arguments"] = args_s
+                                    elif itype == "message":
+                                        iid = item.get("id")
+                                        iid_str = iid if isinstance(iid, str) and iid else None
+                                        if iid_str is not None and iid_str in item_id_to_out:
+                                            m_out_idx = item_id_to_out[iid_str]
+                                        else:
+                                            collides = (
+                                                idx in calls
+                                                or idx in reasoning_by_out
+                                                or (idx in out_idx_to_item_id and out_idx_to_item_id[idx] != iid_str)
+                                            )
+                                            m_out_idx = _alloc_out_index() if collides else _claim_out_index(idx)
+                                        _bind_item_id(iid_str, m_out_idx)
+                                        if m_out_idx not in message_text_streamed and not saw_unindexed_text_delta:
+                                            for cpart in item.get("content") or ():
+                                                if isinstance(cpart, dict) and cpart.get("type") == "output_text":
+                                                    tval = cpart.get("text", "")
+                                                    if isinstance(tval, str) and tval:
+                                                        message_text_streamed.add(m_out_idx)
+                                                        semantic = _add_semantic(semantic, tval, semantic_limit)
+                                                        text += tval
+                                                        if blocks and blocks[-1]["type"] == "text":
+                                                            bpos = len(blocks) - 1
+                                                            blocks[bpos]["text"] += tval
+                                                        else:
+                                                            bpos = len(blocks)
+                                                            blocks.append({"type": "text", "text": tval})
+                                                        yield {
+                                                            "type": "delta",
+                                                            "kind": "text",
+                                                            "blockIndex": bpos,
+                                                            "text": tval,
+                                                        }
 
                             if resp_obj.get("usage") is not None:
                                 if not isinstance(resp_obj["usage"], dict):
@@ -617,6 +1008,9 @@ class OpenAIResponses:
                 if not terminal_seen or finish is None or buffer.strip():
                     raise ModelError("incomplete-stream", True)
 
+                if payload.get("toolChoice") == "none" and calls:
+                    raise _invalid_stream()
+
                 completed_calls: list[dict[str, str]] = []
                 if finish != "length":
                     seen_ids: set[str] = set()
@@ -627,15 +1021,34 @@ class OpenAIResponses:
                             raise _invalid_stream()
                         seen_ids.add(cid)
                         completed_calls.append({"id": cid, "name": cname, "arguments": cargs or "{}"})
-                    if payload.get("toolChoice") == "none" and completed_calls:
-                        raise _invalid_stream()
                     if completed_calls:
                         finish = "tools"
 
-                # Drop empty reasoning blocks that carry neither text nor encryptedContent
+                for state in reasoning_by_out.values():
+                    bpos = state["block_idx"]
+                    if bpos is None:
+                        continue
+                    rblock: dict[str, Any] = {"type": "reasoning"}
+                    if state["content_text"]:
+                        rblock["text"] = state["content_text"]
+                        rblock["reasoningFormat"] = "content"
+                        if state["summary_text"]:
+                            rblock["reasoningSummary"] = state["summary_text"]
+                    else:
+                        rblock["text"] = state["summary_text"]
+                    if state["encrypted_content"]:
+                        rblock["encryptedContent"] = state["encrypted_content"]
+                    if state["reasoning_id"]:
+                        rblock["reasoningId"] = state["reasoning_id"]
+                    blocks[bpos] = rblock
+
+                # Drop empty reasoning blocks that carry no text, encryptedContent, or reasoningSummary
                 clean_blocks = [
                     b for b in blocks
-                    if b["type"] != "reasoning" or b["text"] or b.get("encryptedContent")
+                    if b["type"] != "reasoning"
+                    or b["text"]
+                    or b.get("encryptedContent")
+                    or b.get("reasoningSummary")
                 ]
                 result_ev: dict[str, Any] = {
                     "type": "result",

@@ -1,5 +1,6 @@
 /** Built-in stateless OpenAI Responses API (`POST /responses`, `store: false`) streaming adapter. */
 import type { ProviderModel } from '../definitions/provider.js';
+import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
 import {
   boundedBody,
@@ -43,11 +44,33 @@ type PartialResponsesCall = {
 type ActiveReasoningItem = {
   block: Extract<ContentBlock, { type: 'reasoning' }>;
   attached: boolean;
-  sawDelta: boolean;
+  summaryText: string;
+  contentText: string;
+  sawSummaryDelta: boolean;
+  sawContentDelta: boolean;
+  reasoningId?: string;
+  encryptedContent?: string;
 };
 
 function hasImagePart(parts: readonly ModelMessagePart[] | undefined): boolean {
   return parts !== undefined && parts.some(p => p.type === 'image' && typeof p.data === 'string' && p.data !== '');
+}
+
+function pushUserParts(
+  input: Array<Record<string, unknown>>,
+  parts: readonly Record<string, unknown>[],
+): void {
+  if (parts.length === 0) return;
+  const last = input.at(-1);
+  if (last !== undefined && last.type === 'message' && last.role === 'user' && Array.isArray(last.content)) {
+    last.content.push(...parts);
+    return;
+  }
+  input.push({
+    type: 'message',
+    role: 'user',
+    content: [...parts],
+  });
 }
 
 function encodeUserContent(message: Extract<ModelMessage, { role: 'user' }>): Array<Record<string, unknown>> {
@@ -66,6 +89,57 @@ function encodeUserContent(message: Extract<ModelMessage, { role: 'user' }>): Ar
     if (out.length > 0) return out;
   }
   return [{ type: 'input_text', text: message.content }];
+}
+
+function encodeSyntheticAnchorParts(
+  message: Extract<ModelMessage, { role: 'tool' }>,
+): Array<Record<string, unknown>> {
+  if (message.parts !== undefined && message.parts.length > 0) {
+    const out: Array<Record<string, unknown>> = [];
+    let sawText = false;
+    for (const part of message.parts) {
+      if (part.type === 'text') {
+        sawText = true;
+        if (part.text.length > 0) out.push({ type: 'input_text', text: part.text });
+      } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
+        out.push({
+          type: 'input_image',
+          image_url: `data:${part.mediaType};base64,${part.data}`,
+        });
+      }
+    }
+    if (!sawText && message.content.length > 0) {
+      out.unshift({ type: 'input_text', text: message.content });
+    }
+    if (out.length > 0) return out;
+  }
+  return [{ type: 'input_text', text: message.content }];
+}
+
+function encodeSyntheticEventParts(
+  toolName: string,
+  args: string,
+  message: Extract<ModelMessage, { role: 'tool' }>,
+): Array<Record<string, unknown>> {
+  if (toolName === 'compacted_context_anchor') {
+    return encodeSyntheticAnchorParts(message);
+  }
+  const trimmedArgs = args.trim();
+  const text = trimmedArgs !== '' && trimmedArgs !== '{}'
+    ? `<runtime_event name="${toolName}">\n<arguments>${trimmedArgs}</arguments>\n<result>${message.content}</result>\n</runtime_event>`
+    : `<runtime_event name="${toolName}">${message.content}</runtime_event>`;
+  const out: Array<Record<string, unknown>> = [{ type: 'input_text', text }];
+  if (message.parts !== undefined) {
+    for (const part of message.parts) {
+      if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
+        out.push({
+          type: 'input_image',
+          image_url: `data:${part.mediaType};base64,${part.data}`,
+        });
+      }
+    }
+  }
+  return out;
 }
 
 function encodeToolOutput(
@@ -93,6 +167,27 @@ function encodeToolOutput(
   return out;
 }
 
+function extractReasoningParts(
+  parts: unknown,
+  expectedType: 'summary_text' | 'reasoning_text',
+): string {
+  if (typeof parts === 'string') return parts;
+  if (!Array.isArray(parts)) return '';
+  const segments: string[] = [];
+  for (const part of parts) {
+    if (typeof part === 'string') {
+      segments.push(part);
+    } else if (
+      isRecord(part)
+      && typeof part.text === 'string'
+      && (part.type === undefined || part.type === expectedType || part.type === 'text')
+    ) {
+      segments.push(part.text);
+    }
+  }
+  return segments.join('');
+}
+
 /** Build the stateless OpenAI Responses JSON payload (`store: false`, never `previous_response_id`). */
 export function wireOpenaiResponsesInput(
   payload: ModelPayload,
@@ -101,7 +196,33 @@ export function wireOpenaiResponsesInput(
   const systemParts: string[] = [];
   const input: Array<Record<string, unknown>> = [];
 
-  for (const message of payload.messages) {
+  // Strip ALL consecutive trailing transient Layer 7 synthetic pairs (`task_board_notice`, `tool_changes_notice`)
+  // and fold them onto the tail `user` message at the end of `input`.
+  let sourceMessages = payload.messages;
+  const trailingNotices: string[] = [];
+  while (sourceMessages.length >= 2) {
+    const prev = sourceMessages[sourceMessages.length - 2]!;
+    const tail = sourceMessages[sourceMessages.length - 1]!;
+    if (
+      prev.role === 'assistant'
+      && prev.synthetic === true
+      && prev.toolCalls?.length === 1
+      && LAYER7_NOTICE_NAMES.has(prev.toolCalls[0]!.name)
+      && tail.role === 'tool'
+      && tail.callId === prev.toolCalls[0]!.id
+    ) {
+      sourceMessages = sourceMessages.slice(0, -2);
+      if (tail.content.length > 0) {
+        trailingNotices.unshift(tail.content);
+      }
+    } else {
+      break;
+    }
+  }
+
+  const syntheticCalls = new Map<string, { name: string; arguments: string }>();
+
+  for (const message of sourceMessages) {
     if (message.role === 'system') {
       if (message.content.length > 0) systemParts.push(message.content);
       continue;
@@ -115,18 +236,52 @@ export function wireOpenaiResponsesInput(
       continue;
     }
     if (message.role === 'assistant') {
+      if (message.synthetic === true && message.toolCalls !== undefined && message.toolCalls.length > 0) {
+        for (const call of message.toolCalls) {
+          syntheticCalls.set(call.id, { name: call.name, arguments: call.arguments });
+        }
+        if (message.content.length > 0) {
+          input.push({
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: message.content }],
+          });
+        }
+        continue;
+      }
+
       const hasNonEmptyOriginModel = typeof message.model === 'string' && message.model !== '';
       const sameOriginModel = message.synthetic !== true
         && hasNonEmptyOriginModel
         && (activeModelKey === undefined || message.model === activeModelKey);
       if (sameOriginModel) {
         for (const block of message.blocks ?? []) {
-          if (block.type === 'reasoning' && typeof block.encryptedContent === 'string' && block.encryptedContent !== '') {
+          if (block.type !== 'reasoning') continue;
+          const enc = typeof block.encryptedContent === 'string' && block.encryptedContent !== ''
+            ? block.encryptedContent
+            : undefined;
+          const rid = typeof block.reasoningId === 'string' && block.reasoningId !== ''
+            ? block.reasoningId
+            : undefined;
+          if (block.reasoningFormat === 'content') {
+            if (block.text.length > 0 || enc !== undefined) {
+              const summaryText = typeof block.reasoningSummary === 'string' && block.reasoningSummary !== ''
+                ? block.reasoningSummary
+                : undefined;
+              input.push({
+                type: 'reasoning',
+                ...(rid !== undefined && enc !== undefined ? { id: rid } : {}),
+                summary: summaryText !== undefined ? [{ type: 'summary_text', text: summaryText }] : [],
+                ...(block.text.length > 0 ? { content: [{ type: 'reasoning_text', text: block.text }] } : {}),
+                ...(enc !== undefined ? { encrypted_content: enc } : {}),
+              });
+            }
+          } else if (enc !== undefined) {
             input.push({
               type: 'reasoning',
-              ...(typeof block.reasoningId === 'string' && block.reasoningId !== '' ? { id: block.reasoningId } : {}),
+              ...(rid !== undefined ? { id: rid } : {}),
               summary: block.text.length > 0 ? [{ type: 'summary_text', text: block.text }] : [],
-              encrypted_content: block.encryptedContent,
+              encrypted_content: enc,
             });
           }
         }
@@ -149,12 +304,26 @@ export function wireOpenaiResponsesInput(
       continue;
     }
     if (message.role === 'tool') {
+      const synCall = syntheticCalls.get(message.callId);
+      if (synCall !== undefined || message.synthetic === true) {
+        const toolName = synCall?.name ?? 'runtime_event';
+        const args = synCall?.arguments ?? '';
+        pushUserParts(input, encodeSyntheticEventParts(toolName, args, message));
+        continue;
+      }
       input.push({
         type: 'function_call_output',
         call_id: message.callId,
         output: encodeToolOutput(message),
       });
     }
+  }
+
+  if (trailingNotices.length > 0) {
+    pushUserParts(
+      input,
+      trailingNotices.map(text => ({ type: 'input_text', text })),
+    );
   }
 
   const tools = payload.tools?.map(tool => ({
@@ -171,10 +340,17 @@ export function wireOpenaiResponsesInput(
     max_output_tokens: payload.maxOutputTokens,
     ...(systemParts.length > 0 ? { instructions: systemParts.join('\n\n') } : {}),
     input,
-    ...(tools ? { tools } : {}),
-    ...(payload.toolChoice !== undefined ? { tool_choice: payload.toolChoice } : {}),
+    ...(tools !== undefined ? { tools } : {}),
+    ...(tools !== undefined && tools.length > 0 && payload.toolChoice !== undefined
+      ? { tool_choice: payload.toolChoice }
+      : {}),
     ...(payload.effort !== undefined
-      ? { reasoning: { effort: payload.effort, summary: 'auto' } }
+      ? payload.effort === 'none'
+        ? { reasoning: { effort: 'none' } }
+        : {
+            reasoning: { effort: payload.effort, summary: 'auto' },
+            include: ['reasoning.encrypted_content'],
+          }
       : {}),
     ...(payload.responseFormat !== undefined
       ? {
@@ -309,15 +485,22 @@ export async function* streamOpenaiResponses(
   let text = '';
   const blocks: ContentBlock[] = [];
   const reasoningByIndex = new Map<number, ActiveReasoningItem>();
-  const messageSawTextDelta = new Set<number>();
+  const messageTextCaptured = new Set<number>();
+  let sawUnindexedTextDelta = false;
   const toolCallsByIndex = new Map<number, PartialResponsesCall>();
   const indexByItemId = new Map<string, number>();
+  let nextOutputIndex = 0;
 
   let finish: ModelResult['stop'] | undefined;
   let completed = false;
   let tally: UsageTally = { usage: {}, final: new Set() };
   let finalUsage: Usage | undefined;
   let finalFields: UsageField[] = [];
+
+  const claimOutputIndex = (idx: number): number => {
+    if (idx + 1 > nextOutputIndex) nextOutputIndex = idx + 1;
+    return idx;
+  };
 
   const appendText = (value: string): void => {
     if (!value) return;
@@ -326,20 +509,59 @@ export async function* streamOpenaiResponses(
     else blocks.push({ type: 'text', text: value });
   };
 
-  const getOrCreateReasoning = (outputIndex: number, itemId?: string, encryptedContent?: string): ActiveReasoningItem => {
+  const syncReasoningBlock = (active: ActiveReasoningItem): void => {
+    if (active.contentText.length > 0) {
+      active.block.text = active.contentText;
+      active.block.reasoningFormat = 'content';
+      if (active.summaryText.length > 0) {
+        active.block.reasoningSummary = active.summaryText;
+      } else {
+        delete active.block.reasoningSummary;
+      }
+    } else {
+      active.block.text = active.summaryText;
+      delete active.block.reasoningFormat;
+      delete active.block.reasoningSummary;
+    }
+    if (active.reasoningId) {
+      active.block.reasoningId = active.reasoningId;
+    } else {
+      delete active.block.reasoningId;
+    }
+    if (active.encryptedContent) {
+      active.block.encryptedContent = active.encryptedContent;
+    } else {
+      delete active.block.encryptedContent;
+    }
+  };
+
+  const getOrCreateReasoning = (
+    outputIndex: number,
+    itemId?: string,
+    encryptedContent?: string,
+  ): ActiveReasoningItem => {
     let active = reasoningByIndex.get(outputIndex);
     if (active === undefined) {
       const block: Extract<ContentBlock, { type: 'reasoning' }> = {
         type: 'reasoning',
         text: '',
+      };
+      active = {
+        block,
+        attached: false,
+        summaryText: '',
+        contentText: '',
+        sawSummaryDelta: false,
+        sawContentDelta: false,
         ...(itemId ? { reasoningId: itemId } : {}),
         ...(encryptedContent ? { encryptedContent } : {}),
       };
-      active = { block, attached: false, sawDelta: false };
+      syncReasoningBlock(active);
       reasoningByIndex.set(outputIndex, active);
     } else {
-      if (itemId && !active.block.reasoningId) active.block.reasoningId = itemId;
-      if (encryptedContent) active.block.encryptedContent = encryptedContent;
+      if (itemId && !active.reasoningId) active.reasoningId = itemId;
+      if (encryptedContent) active.encryptedContent = encryptedContent;
+      syncReasoningBlock(active);
     }
     return active;
   };
@@ -351,17 +573,64 @@ export async function* streamOpenaiResponses(
     }
   };
 
-  const resolveOutputIndex = (raw: Record<string, unknown>): number => {
+  const applyReasoningItem = (
+    outIdx: number,
+    item: Record<string, unknown>,
+    itemId: string | undefined,
+  ): string[] => {
+    const enc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
+      ? item.encrypted_content
+      : undefined;
+    const summaryFallback = extractReasoningParts(item.summary, 'summary_text');
+    const contentFallback = extractReasoningParts(item.content, 'reasoning_text');
+    const existing = reasoningByIndex.get(outIdx);
+    if (existing === undefined && enc === undefined && summaryFallback === '' && contentFallback === '') {
+      return [];
+    }
+    const active = getOrCreateReasoning(outIdx, itemId, enc);
+    const emittedDeltas: string[] = [];
+    if (active.summaryText.length === 0 && summaryFallback.length > 0) {
+      semantic = countSemantic(semantic, summaryFallback, semanticLimit);
+      active.summaryText = summaryFallback;
+      emittedDeltas.push(summaryFallback);
+    }
+    if (active.contentText.length === 0 && contentFallback.length > 0) {
+      semantic = countSemantic(semantic, contentFallback, semanticLimit);
+      active.contentText = contentFallback;
+      emittedDeltas.push(contentFallback);
+    }
+    syncReasoningBlock(active);
+    if (active.block.text.length > 0 || active.summaryText.length > 0 || active.encryptedContent !== undefined) {
+      attachReasoningIfNeeded(active);
+    }
+    return emittedDeltas;
+  };
+
+  const resolveOutputIndex = (raw: Record<string, unknown>, fallbackItemId?: string): number => {
+    const rawItemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+    const fbItemId = fallbackItemId !== undefined && fallbackItemId !== '' ? fallbackItemId : undefined;
     if (typeof raw.output_index === 'number' && Number.isInteger(raw.output_index) && raw.output_index >= 0) {
-      if (typeof raw.item_id === 'string' && raw.item_id !== '') {
-        indexByItemId.set(raw.item_id, raw.output_index);
+      const idx = claimOutputIndex(raw.output_index);
+      if (rawItemId !== undefined) indexByItemId.set(rawItemId, idx);
+      if (fbItemId !== undefined) indexByItemId.set(fbItemId, idx);
+      return idx;
+    }
+    if (rawItemId !== undefined && indexByItemId.has(rawItemId)) {
+      return indexByItemId.get(rawItemId)!;
+    }
+    if (fbItemId !== undefined && indexByItemId.has(fbItemId)) {
+      return indexByItemId.get(fbItemId)!;
+    }
+    const idKey = rawItemId ?? fbItemId;
+    if (idKey !== undefined) {
+      const allocated = nextOutputIndex++;
+      indexByItemId.set(idKey, allocated);
+      if (fbItemId !== undefined && fbItemId !== idKey) {
+        indexByItemId.set(fbItemId, allocated);
       }
-      return raw.output_index;
+      return allocated;
     }
-    if (typeof raw.item_id === 'string' && indexByItemId.has(raw.item_id)) {
-      return indexByItemId.get(raw.item_id)!;
-    }
-    return 0;
+    return claimOutputIndex(0);
   };
 
   try {
@@ -423,8 +692,8 @@ export async function* streamOpenaiResponses(
         if (eventType === 'response.output_item.added') {
           const item = raw.item;
           if (!isRecord(item)) continue;
-          const outIdx = resolveOutputIndex(raw);
           const itemId = typeof item.id === 'string' ? item.id : '';
+          const outIdx = resolveOutputIndex(raw, itemId || undefined);
           if (itemId) indexByItemId.set(itemId, outIdx);
 
           if (item.type === 'function_call') {
@@ -453,8 +722,11 @@ export async function* streamOpenaiResponses(
 
         if (eventType === 'response.output_text.delta') {
           if (typeof raw.delta !== 'string') throw new ModelError('invalid-stream');
+          const hasExplicitIndex = (typeof raw.output_index === 'number' && Number.isInteger(raw.output_index) && raw.output_index >= 0)
+            || (typeof raw.item_id === 'string' && indexByItemId.has(raw.item_id));
+          if (!hasExplicitIndex) sawUnindexedTextDelta = true;
           const outIdx = resolveOutputIndex(raw);
-          messageSawTextDelta.add(outIdx);
+          messageTextCaptured.add(outIdx);
           semantic = countSemantic(semantic, raw.delta, semanticLimit);
           text += raw.delta;
           appendText(raw.delta);
@@ -464,16 +736,66 @@ export async function* streamOpenaiResponses(
           continue;
         }
 
-        if (eventType === 'response.reasoning_summary_text.delta' || eventType === 'response.reasoning_text.delta') {
+        if (eventType === 'response.reasoning_summary_text.delta') {
           if (typeof raw.delta !== 'string') throw new ModelError('invalid-stream');
           const outIdx = resolveOutputIndex(raw);
+          const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
           semantic = countSemantic(semantic, raw.delta, semanticLimit);
-          const active = getOrCreateReasoning(outIdx);
-          active.sawDelta = true;
+          const active = getOrCreateReasoning(outIdx, itemId);
           if (raw.delta.length > 0) {
+            active.sawSummaryDelta = true;
+            active.summaryText += raw.delta;
+            syncReasoningBlock(active);
             attachReasoningIfNeeded(active);
-            active.block.text += raw.delta;
             yield { type: 'delta', kind: 'reasoning', text: raw.delta };
+          }
+          continue;
+        }
+
+        if (eventType === 'response.reasoning_text.delta') {
+          if (typeof raw.delta !== 'string') throw new ModelError('invalid-stream');
+          const outIdx = resolveOutputIndex(raw);
+          const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+          semantic = countSemantic(semantic, raw.delta, semanticLimit);
+          const active = getOrCreateReasoning(outIdx, itemId);
+          if (raw.delta.length > 0) {
+            active.sawContentDelta = true;
+            active.contentText += raw.delta;
+            syncReasoningBlock(active);
+            attachReasoningIfNeeded(active);
+            yield { type: 'delta', kind: 'reasoning', text: raw.delta };
+          }
+          continue;
+        }
+
+        if (eventType === 'response.reasoning_summary_text.done') {
+          if (typeof raw.text === 'string' && raw.text.length > 0) {
+            const outIdx = resolveOutputIndex(raw);
+            const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+            const active = getOrCreateReasoning(outIdx, itemId);
+            if (!active.sawSummaryDelta || active.summaryText.length === 0) {
+              semantic = countSemantic(semantic, raw.text, semanticLimit);
+              active.summaryText += raw.text;
+              syncReasoningBlock(active);
+              attachReasoningIfNeeded(active);
+              yield { type: 'delta', kind: 'reasoning', text: raw.text };
+            }
+          }
+          continue;
+        }
+
+        if (eventType === 'response.reasoning_text.done') {
+          if (typeof raw.text === 'string' && raw.text.length > 0) {
+            const outIdx = resolveOutputIndex(raw);
+            const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+            const active = getOrCreateReasoning(outIdx, itemId);
+            if (!active.sawContentDelta || active.contentText.length === 0) {
+              semantic = countSemantic(semantic, raw.text, semanticLimit);
+              active.contentText += raw.text;
+              syncReasoningBlock(active);
+              attachReasoningIfNeeded(active);
+              yield { type: 'delta', kind: 'reasoning', text: raw.text };
+            }
           }
           continue;
         }
@@ -506,28 +828,14 @@ export async function* streamOpenaiResponses(
         if (eventType === 'response.output_item.done') {
           const item = raw.item;
           if (!isRecord(item)) continue;
-          const outIdx = resolveOutputIndex(raw);
           const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
+          const outIdx = resolveOutputIndex(raw, itemId);
+          if (itemId) indexByItemId.set(itemId, outIdx);
 
           if (item.type === 'reasoning') {
-            const enc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
-              ? item.encrypted_content
-              : undefined;
-            const active = getOrCreateReasoning(outIdx, itemId, enc);
-            if (!active.sawDelta && Array.isArray(item.summary)) {
-              const summaryText = item.summary
-                .filter((s): s is Record<string, unknown> => isRecord(s) && typeof s.text === 'string')
-                .map(s => s.text as string)
-                .join('');
-              if (summaryText.length > 0) {
-                semantic = countSemantic(semantic, summaryText, semanticLimit);
-                active.block.text += summaryText;
-                attachReasoningIfNeeded(active);
-                yield { type: 'delta', kind: 'reasoning', text: summaryText };
-              }
-            }
-            if (active.block.text.length > 0 || active.block.encryptedContent !== undefined) {
-              attachReasoningIfNeeded(active);
+            const deltas = applyReasoningItem(outIdx, item, itemId);
+            for (const d of deltas) {
+              yield { type: 'delta', kind: 'reasoning', text: d };
             }
           } else if (item.type === 'function_call') {
             if (!toolCallsByIndex.has(outIdx) && toolCallsByIndex.size >= 64) {
@@ -549,15 +857,23 @@ export async function* streamOpenaiResponses(
               existing.arguments = item.arguments;
             }
             toolCallsByIndex.set(outIdx, existing);
-          } else if (item.type === 'message' && !messageSawTextDelta.has(outIdx) && Array.isArray(item.content)) {
+          } else if (
+            item.type === 'message'
+            && !messageTextCaptured.has(outIdx)
+            && !(sawUnindexedTextDelta && text.length > 0)
+            && Array.isArray(item.content)
+          ) {
+            let extractedAny = false;
             for (const part of item.content) {
               if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) {
+                extractedAny = true;
                 semantic = countSemantic(semantic, part.text, semanticLimit);
                 text += part.text;
                 appendText(part.text);
                 yield { type: 'delta', kind: 'text', text: part.text };
               }
             }
+            if (extractedAny) messageTextCaptured.add(outIdx);
           }
           continue;
         }
@@ -581,6 +897,120 @@ export async function* streamOpenaiResponses(
           if (status === 'failed') {
             throw streamError(respObj.error ?? respObj, started, total);
           }
+
+          // Fallback extraction from `response.output` when items were not already streamed.
+          if (Array.isArray(respObj.output)) {
+            for (const [idx, item] of respObj.output.entries()) {
+              if (!isRecord(item)) continue;
+              const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
+              if (item.type === 'reasoning') {
+                let outIdx: number;
+                if (itemId !== undefined && indexByItemId.has(itemId)) {
+                  outIdx = indexByItemId.get(itemId)!;
+                } else {
+                  const existingAtIdx = reasoningByIndex.get(idx);
+                  const itemSummaryText = extractReasoningParts(item.summary, 'summary_text');
+                  const itemContentText = extractReasoningParts(item.content, 'reasoning_text');
+                  const itemEnc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
+                    ? item.encrypted_content
+                    : undefined;
+                  const collidesWithOtherSlot = toolCallsByIndex.has(idx) || messageTextCaptured.has(idx);
+                  const collidesWithOtherReasoning = existingAtIdx !== undefined && (
+                    existingAtIdx.reasoningId !== undefined
+                    || (existingAtIdx.contentText.length > 0 && itemContentText !== '' && existingAtIdx.contentText !== itemContentText)
+                    || (existingAtIdx.summaryText.length > 0 && itemSummaryText !== '' && existingAtIdx.summaryText !== itemSummaryText)
+                    || (existingAtIdx.encryptedContent !== undefined && itemEnc !== undefined && existingAtIdx.encryptedContent !== itemEnc)
+                  );
+                  outIdx = (collidesWithOtherSlot || collidesWithOtherReasoning)
+                    ? nextOutputIndex++
+                    : claimOutputIndex(idx);
+                  if (itemId !== undefined) indexByItemId.set(itemId, outIdx);
+                }
+                const deltas = applyReasoningItem(outIdx, item, itemId);
+                for (const d of deltas) {
+                  yield { type: 'delta', kind: 'reasoning', text: d };
+                }
+              } else if (item.type === 'message') {
+                const outIdx = itemId !== undefined && indexByItemId.has(itemId)
+                  ? indexByItemId.get(itemId)!
+                  : claimOutputIndex(idx);
+                if (!messageTextCaptured.has(outIdx) && !(sawUnindexedTextDelta && text.length > 0) && Array.isArray(item.content)) {
+                  let extractedAny = false;
+                  for (const part of item.content) {
+                    if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) {
+                      extractedAny = true;
+                      semantic = countSemantic(semantic, part.text, semanticLimit);
+                      text += part.text;
+                      appendText(part.text);
+                      yield { type: 'delta', kind: 'text', text: part.text };
+                    }
+                  }
+                  if (extractedAny) {
+                    messageTextCaptured.add(outIdx);
+                    if (itemId !== undefined) indexByItemId.set(itemId, outIdx);
+                  }
+                }
+              } else if (item.type === 'function_call') {
+                const itemCallId = typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : '';
+                let existing: PartialResponsesCall | undefined;
+                if (itemId !== undefined && indexByItemId.has(itemId)) {
+                  existing = toolCallsByIndex.get(indexByItemId.get(itemId)!);
+                }
+                if (existing === undefined && (itemCallId !== '' || itemId !== undefined)) {
+                  for (const candidate of toolCallsByIndex.values()) {
+                    if (
+                      (itemCallId !== '' && candidate.callId === itemCallId)
+                      || (itemId !== undefined && candidate.itemId === itemId)
+                    ) {
+                      existing = candidate;
+                      break;
+                    }
+                  }
+                }
+                if (existing === undefined) {
+                  const atIdx = toolCallsByIndex.get(idx);
+                  if (
+                    atIdx !== undefined
+                    && (itemCallId === '' || atIdx.callId === '' || atIdx.callId === itemCallId)
+                    && (itemId === undefined || atIdx.itemId === '' || atIdx.itemId === itemId)
+                  ) {
+                    existing = atIdx;
+                  }
+                }
+                if (existing === undefined) {
+                  if (toolCallsByIndex.size >= 64) {
+                    throw new ModelError('invalid-stream');
+                  }
+                  const slotIdx = (toolCallsByIndex.has(idx) || reasoningByIndex.has(idx) || messageTextCaptured.has(idx))
+                    ? nextOutputIndex++
+                    : claimOutputIndex(idx);
+                  if (itemId !== undefined) indexByItemId.set(itemId, slotIdx);
+                  const args = typeof item.arguments === 'string' ? item.arguments : '';
+                  if (args.length > 0) semantic = countSemantic(semantic, args, semanticLimit);
+                  toolCallsByIndex.set(slotIdx, {
+                    outputIndex: slotIdx,
+                    itemId: itemId ?? '',
+                    callId: itemCallId,
+                    name: typeof item.name === 'string' ? item.name : '',
+                    arguments: args,
+                    sawDelta: false,
+                  });
+                } else {
+                  if (itemCallId !== '' && existing.callId === '') existing.callId = itemCallId;
+                  if (itemId !== undefined && existing.itemId === '') existing.itemId = itemId;
+                  if (itemId !== undefined && !indexByItemId.has(itemId)) indexByItemId.set(itemId, existing.outputIndex);
+                  if (typeof item.name === 'string' && item.name !== '' && existing.name === '') {
+                    existing.name = item.name;
+                  }
+                  if (!existing.sawDelta && typeof item.arguments === 'string' && existing.arguments === '' && item.arguments.length > 0) {
+                    semantic = countSemantic(semantic, item.arguments, semanticLimit);
+                    existing.arguments = item.arguments;
+                  }
+                }
+              }
+            }
+          }
+
           if (status === 'incomplete' || eventType === 'response.incomplete') {
             const details = isRecord(respObj.incomplete_details) ? respObj.incomplete_details : undefined;
             if (details?.reason === 'max_output_tokens') {
@@ -599,6 +1029,12 @@ export async function* streamOpenaiResponses(
 
     if (!completed || !finish || buffer.trim()) {
       throw new ModelError('incomplete-stream', true);
+    }
+    for (const active of reasoningByIndex.values()) {
+      syncReasoningBlock(active);
+    }
+    if (payload.toolChoice === 'none' && toolCallsByIndex.size > 0) {
+      throw new ModelError('invalid-stream');
     }
     const completedCalls = finish === 'length' ? [] : finalizeToolCalls(toolCallsByIndex);
     if (finish === 'stop' && completedCalls.length > 0) finish = 'tools';

@@ -104,7 +104,11 @@ fn push_user_blocks(
     }));
 }
 
-pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
+pub(crate) fn wire_body(
+    payload: &Value,
+    entry: &Value,
+    active_model_key: Option<&str>,
+) -> Value {
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
 
@@ -184,12 +188,16 @@ pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
             "assistant" => {
                 let mut ablocks: Vec<Value> = Vec::new();
                 let mut saw_text_block = false;
+                let same_origin_model = crate::llm::is_same_origin_model(msg, active_model_key);
                 if let Some(b_arr) = msg.get("blocks").and_then(Value::as_array) {
                     for b in b_arr {
                         match b["type"].as_str() {
                             Some("reasoning") => {
-                                // Strictly replay ONLY signed `thinking` or `redacted_thinking` blocks;
-                                // unsigned reasoning from cross-model history is safely omitted!
+                                // Strictly replay ONLY same-origin signed `thinking` or `redacted_thinking` blocks;
+                                // foreign, unsigned, or synthetic reasoning history is safely omitted!
+                                if !same_origin_model {
+                                    continue;
+                                }
                                 if let Some(sig) = b
                                     .get("signature")
                                     .and_then(Value::as_str)
@@ -382,6 +390,9 @@ pub(crate) fn wire_body(payload: &Value, entry: &Value) -> Value {
             if m["role"].as_str() != Some("assistant") {
                 return true;
             }
+            if !crate::llm::is_same_origin_model(m, active_model_key) {
+                return false;
+            }
             m.get("blocks")
                 .and_then(Value::as_array)
                 .is_some_and(|bs| {
@@ -528,7 +539,8 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
         .and_then(Value::as_str)
         .ok_or_else(|| Error::new("invalid-request", 400))?;
     let disallow_tools = payload.get("toolChoice").and_then(Value::as_str) == Some("none");
-    let body = wire_body(payload, entry);
+    let active_key = crate::llm::active_model_key(provider, entry, payload);
+    let body = wire_body(payload, entry, active_key.as_deref());
     let (response, started) = open_sse_response(
         provider,
         "messages",
@@ -647,11 +659,14 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
                                         .and_then(Value::as_str)
                                         .unwrap_or_default();
                                     let pos = blocks.len();
-                                    blocks.push(json!({
+                                    let mut b = json!({
                                         "type": "reasoning",
                                         "text": "",
-                                        "redactedData": rdata,
-                                    }));
+                                    });
+                                    if !rdata.is_empty() {
+                                        b["redactedData"] = json!(rdata);
+                                    }
+                                    blocks.push(b);
                                     open_blocks.insert(cidx, OpenBlock::RedactedThinking { _block_pos: pos });
                                 }
                                 Some("tool_use") => {
@@ -874,6 +889,7 @@ mod tests {
                 {"role": "user", "content": "Hello"},
                 {
                     "role": "assistant",
+                    "model": "anth/claude-sonnet-4-5",
                     "content": "Let me check",
                     "blocks": [
                         {"type": "reasoning", "text": "thinking...", "signature": "sig_valid_1"},
@@ -910,7 +926,7 @@ mod tests {
             ],
         });
 
-        let body = wire_body(&payload, &entry);
+        let body = wire_body(&payload, &entry, Some("anth/claude-sonnet-4-5"));
         // Extended Thinking MUST remain enabled (unsigned synthetic assistant pairs were stripped first!).
         assert_eq!(body["thinking"]["type"], json!("enabled"));
 
@@ -965,7 +981,7 @@ mod tests {
         });
 
         // 1. Anthropic Messages
-        let anth = wire_body(&payload, &entry);
+        let anth = wire_body(&payload, &entry, Some("anth/claude-sonnet-4-5"));
         assert!(anth.get("tools").is_none());
         assert!(anth.get("tool_choice").is_none());
         let anth_s = anth["messages"].to_string();
@@ -976,7 +992,7 @@ mod tests {
         assert!(anth_s.contains("[tool_result id=c1]"));
 
         // 2. OpenAI Responses
-        let oai = crate::llm::openai_responses::wire_body(&payload);
+        let oai = crate::llm::openai_responses::wire_body(&payload, Some("oai/gpt-5"));
         assert!(oai.get("tools").is_none());
         assert!(oai.get("tool_choice").is_none());
         let oai_s = oai["input"].to_string();
@@ -996,5 +1012,62 @@ mod tests {
         assert!(cc_s.contains("Calling ping"));
         assert!(cc_s.contains("[tool_call name=ping"));
         assert!(cc_s.contains("[tool_result id=c1]"));
+    }
+
+    #[test]
+    fn d3_l2_same_origin_check_strips_foreign_missing_and_synthetic_thinking() {
+        let entry = json!({
+            "id": "claude-sonnet-4-5",
+            "contextWindow": 200_000,
+            "maxOutputTokens": 64_000,
+            "reasoningEfforts": ["low", "medium", "high"],
+        });
+        for bad_asst in [
+            json!({
+                "role": "assistant",
+                "model": "anth/claude-opus-4-1",
+                "content": "foreign",
+                "blocks": [
+                    {"type": "reasoning", "text": "foreign thought", "signature": "sig_foreign"},
+                    {"type": "text", "text": "foreign"},
+                ],
+            }),
+            json!({
+                "role": "assistant",
+                "content": "missing model",
+                "blocks": [
+                    {"type": "reasoning", "text": "no model", "signature": "sig_missing"},
+                    {"type": "text", "text": "missing model"},
+                ],
+            }),
+            json!({
+                "role": "assistant",
+                "model": "anth/claude-sonnet-4-5",
+                "synthetic": true,
+                "content": "synthetic",
+                "blocks": [
+                    {"type": "reasoning", "text": "syn", "signature": "sig_syn"},
+                    {"type": "text", "text": "synthetic"},
+                ],
+            }),
+        ] {
+            let payload = json!({
+                "model": "claude-sonnet-4-5",
+                "reasoningEffort": "high",
+                "maxOutputTokens": 16_000,
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    bad_asst,
+                ],
+            });
+            let body = wire_body(&payload, &entry, Some("anth/claude-sonnet-4-5"));
+            assert!(
+                body.get("thinking").is_none(),
+                "L2 must disable thinking when tail assistant is foreign/missing/synthetic"
+            );
+            let serialized = body["messages"].to_string();
+            assert!(!serialized.contains("\"thinking\""));
+            assert!(!serialized.contains("sig_"));
+        }
     }
 }

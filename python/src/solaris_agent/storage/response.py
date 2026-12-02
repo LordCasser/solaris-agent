@@ -22,6 +22,18 @@ def _corrupt():
     return ServiceError("corrupt-session", 503)
 
 
+_REASONING_OPTIONAL_KEYS = (
+    "signature",
+    "redactedData",
+    "encryptedContent",
+    "reasoningId",
+    "reasoningFormat",
+    "reasoningSummary",
+)
+_REASONING_ALLOWED_KEYS = frozenset({"type", "text", *_REASONING_OPTIONAL_KEYS})
+_REASONING_FORMATS = frozenset({"content", "summary"})
+
+
 def _blocks_text(blocks):
     if not isinstance(blocks, list):
         raise _corrupt()
@@ -34,12 +46,16 @@ def _blocks_text(blocks):
                 raise _corrupt()
         elif btype == "reasoning":
             if (
-                not set(block).issubset({"type", "text", "signature", "redactedData", "encryptedContent"})
+                not set(block).issubset(_REASONING_ALLOWED_KEYS)
                 or "text" not in block
                 or not isinstance(block["text"], str)
                 or any(
                     key in block and (not isinstance(block[key], str) or not block[key])
-                    for key in ("signature", "redactedData", "encryptedContent")
+                    for key in _REASONING_OPTIONAL_KEYS
+                )
+                or (
+                    "reasoningFormat" in block
+                    and block["reasoningFormat"] not in _REASONING_FORMATS
                 )
             ):
                 raise _corrupt()

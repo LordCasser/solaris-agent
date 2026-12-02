@@ -1,6 +1,6 @@
 # `solaris-agent` — Rust 原生云端 Agent SDK
 
-`rust/` 是 Solaris Agent 云端运行时 SDK 的 Rust 原生实现（`0.11.0`，Edition 2024，MSRV `1.89`），完整交付 **Layers 1–5 + v0.5.0–v0.11.0** 统一正交架构：进程内零新增依赖实时 `SkillLoader`（含防抖 `lstat` 监听器、单飞合并 `reload()`、1-to-1 `AgentServer` 绑定与第 15 类 `WatchStream` 事件 `skills_changed`，彻底移除 `.skill-blobs/` 与 `skills.json`）、`Session::update_metadata`（顶层合并保留嵌套 `null`、16 KiB 校验、键序无关零写短路、与 `rewind` 统一 `forkNode` 及 `fork_session` 元数据严格隔离）、`Session`/`SessionInspector` 完整只读轨迹闭环（`branches()`、`turns_in_branch()`/`turns()`、`tool_facts_in_branch()` 与分支归属验签 `read_artifact()`）、O(working_set) 惰性前缀冷开与可丢弃重算 v7 派生读索引（`INDEX_VERSION = 7`，`family = "journal-v7"`，含 `prepared_artifact_ref`、预水合按 `seq` 索引 `RequestMeta.result_body_artifact_ref` 时间线区间分支隔离与最近 2 代保留）、复用只读 `File` 句柄浅水合 `read_request_result`、强类型索引化读路径（`messages_page`、`tool_facts_by_refs`、`message_summaries`）、基于 `tokio::task::spawn_blocking` 的非阻塞异步冷开/分叉/删除/枚举与取消安全 RAII 交接、100% 无锁只读 `AgentServer::list_session_summaries` 与 `AgentServer::inspect_session`、零新增依赖的独立 `agentskills.io` 解析与发现原语、纯声明式 `Profile.knowledge`、统一 `resolve_spawn`、保 KV Cache `load_skill`、终态自封顶 `read_artifact`、`SESSION_SCHEMA_VERSION = 6` 纯结构 `implementation_hash`、动态 `HostSurfaceSnapshot`/`update_surface`、中性 `ToolPool`、三层会话覆盖栈、声明式存储布局与双粒度排他锁、内置三协议流式适配器、多模态附件、5 泳道调度、通用 `CompletionGate`、可选 `TaskBoard`、选择性压缩与持久化 HITL 崩溃恢复。
+`rust/` 是 Solaris Agent 云端运行时 SDK 的 Rust 原生实现（`0.11.1`，Edition 2024，MSRV `1.89`），完整交付 **Layers 1–5 + v0.5.0–v0.11.1** 统一正交架构：进程内零新增依赖实时 `SkillLoader`（含防抖 `lstat` 监听器、单飞合并 `reload()`、1-to-1 `AgentServer` 绑定与第 15 类 `WatchStream` 事件 `skills_changed`，彻底移除 `.skill-blobs/` 与 `skills.json`）、`Session::update_metadata`（顶层合并保留嵌套 `null`、16 KiB 校验、键序无关零写短路、与 `rewind` 统一 `forkNode` 及 `fork_session` 元数据严格隔离）、`Session`/`SessionInspector` 完整只读轨迹闭环（`branches()`、`turns_in_branch()`/`turns()`、`tool_facts_in_branch()` 与分支归属验签 `read_artifact()`）、O(working_set) 惰性前缀冷开与可丢弃重算 v7 派生读索引（`INDEX_VERSION = 7`，`family = "journal-v7"`，含 `prepared_artifact_ref`、预水合按 `seq` 索引 `RequestMeta.result_body_artifact_ref` 时间线区间分支隔离与最近 2 代保留）、复用只读 `File` 句柄浅水合 `read_request_result`、强类型索引化读路径（`messages_page`、`tool_facts_by_refs`、`message_summaries`）、基于 `tokio::task::spawn_blocking` 的非阻塞异步冷开/分叉/删除/枚举与取消安全 RAII 交接、100% 无锁只读 `AgentServer::list_session_summaries` 与 `AgentServer::inspect_session`、零新增依赖的独立 `agentskills.io` 解析与发现原语、纯声明式 `Profile.knowledge`、统一 `resolve_spawn`、保 KV Cache `load_skill`、终态自封顶 `read_artifact`、`SESSION_SCHEMA_VERSION = 6` 纯结构 `implementation_hash`、动态 `HostSurfaceSnapshot`/`update_surface`、中性 `ToolPool`、三层会话覆盖栈、声明式存储布局与双粒度排他锁、内置三协议流式适配器（含 `openai-responses` 无损 `reasoning_text`/`summary_text` 往返与 Layer 7/`synthetic: true` 合成工具对线级投影）、多模态附件、5 泳道调度、通用 `CompletionGate`、可选 `TaskBoard`、选择性压缩与持久化 HITL 崩溃恢复。
 
 根合同规格见 [../openspec/specs/](../openspec/specs/)，跨语言进展见 [../docs/implementation-matrix.md](../docs/implementation-matrix.md)。
 
@@ -17,7 +17,7 @@
 ## 模块目录导航
 
 - [src/](src/README.md)：6 层无环核心源码树，包含 L0 [util/](src/util/README.md)、L1 [definitions/](src/definitions/README.md) / [records/](src/records/README.md)、L2 [storage/](src/storage/README.md) / [llm/](src/llm/README.md)、L3 [surface/](src/surface/README.md)、L4 [runtime/](src/runtime/README.md)、L5 [observation/](src/observation/README.md) / [session/](src/session/README.md) / [server/](src/server/README.md)
-- [tests/](tests/README.md)：Layers 1–5 + v0.5.0–v0.11.0 集成测试、对抗回归与真实 OS `SIGKILL` 崩溃恢复测试
+- [tests/](tests/README.md)：Layers 1–5 + v0.5.0–v0.11.1 集成测试、对抗回归与真实 OS `SIGKILL` 崩溃恢复测试
 - [examples/](examples/README.md)：不随 crate 分发的最小 HTTP/SSE 参考交付层
 - [scripts/](scripts/README.md)：源码外 `.crate` 打包与独立消费者验证脚本
 
@@ -28,6 +28,12 @@
 3. **锁文件为 SDK 内部资源（零磁盘技能副本）**：卷锁或会话锁文件（默认 `.lock`）由 `VolumeLock` 托管，宿主进程内代码不得直接读写或删除；访问同一 `data_dir` 的协作进程须使用一致的 `StorageOptions::lock_scope` 与 `lock_file`。技能全部纯内存承载，不再创建 `.skill-blobs/` 或 `skills.json`；`inspect_session` 与 `list_session_summaries` 100% 无锁、零修尾、零 `index/` 修改。
 4. **可选依赖按需编译**：MCP 协议契约类型位于 L1 `definitions::mcp_tool`，stdio 客户端与 `rmcp` 依赖隔离在 `runtime/tools/mcp.rs` 并仅在 `--features mcp` 下编译；默认构建零 MCP 运行时依赖。
 5. **纯计费提交分离**：`probe()`、失败/取消的旁路及普通请求计费走 `commit_accounting_changes`（仅追加 `request:*`/`attempt:*`），不推进 `timeline:current.head`。
+
+## 从 `0.11.0` 升级到 `0.11.1`
+
+- **保持 `SESSION_SCHEMA_VERSION = 6`（零迁移，零新增依赖）**：`storage/response.rs` 扩展 `type: "reasoning"` 允许字段为 `reasoningFormat`（严格枚举 `"content" | "summary"`）与 `reasoningSummary`，并收紧全部可选推理字符串字段为非空字符串校验；`anthropic-messages` 与 `openai-responses` 在 L2 线编码层统一校验同来源 `<providerId>/<modelId>`，防御跨模型/缺失来源/合成消息回传推理元数据。
+- **无损 `openai-responses` 推理往返与跨语言对齐**：`openai_responses.rs` 按 `output_index` 独立聚合 `summary_text` 与 `reasoning_text`（覆盖 `.delta`/`.done`/`output_item.done`/`response.completed` 全事件族），出站无损回传 DeepSeek 思考模式 `reasoning_text`（无 `encrypted_content` 时省略 `id`）同时 100% 保持官方 OpenAI `store: false` `summary_text` + `encrypted_content` 语义不变；启用推理力度时发送 `include: ["reasoning.encrypted_content"]`（`effort == "none"` 仅发 `{"effort": "none"}`），且不再为无正文助手消息输出空 `output_text: ""`。
+- **Layer 7 与 `synthetic: true` 合成工具对线级投影 + `sideband(tools_mode = Disabled)`**：`openai_responses::wire_body` 仅在出站线载荷剥离末尾全部 `LAYER7_NOTICE_NAMES` 并折叠至 `user` 输入项，并将 `conversation_inbox_delivery`/`conversation_consulted`/`completion_settle_feedback`/`completion_gate_reminder`/`completion_output_required`/`tool_scheduling_results`（保留多模态 `input_image`）与 `compacted_context_anchor` 投影为 `user` 输入项（绝不改写持久化日志）；`fold_tool_history_to_text` 同步过滤已折叠工具调用助手消息中的 `type: "reasoning"` 块；`materialize_late_scheduling_results` 同步保留迟到工具的 `receiptParts` 图片片段。
 
 ## 从 `0.10.x` 升级到 `0.11.0`
 

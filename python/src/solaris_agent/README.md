@@ -19,7 +19,7 @@ L5  observation/  session/  server/     只读视图与有界 WatchStream、asyn
 
 ## 文件说明
 
-- `__init__.py`：包根唯一公开导出面（含 `__version__ = "0.11.0"`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 内部实现）。
+- `__init__.py`：包根唯一公开导出面（含 `__version__ = "0.11.1"`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 内部实现）。
 - `errors.py`（L0）：结构化异常契约 `ServiceError`（自动经 `util/codes.py` 映射 HTTP-neutral `status`）与 `ModelError`（由 `llm/` 抛出、`runtime/execution/sampling.py` 决定重试或收敛）。
 
 ## 子模块

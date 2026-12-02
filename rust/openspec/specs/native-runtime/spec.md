@@ -63,14 +63,19 @@ Rust SHALL 在 `src/runtime/sideband.rs`、`src/runtime/execution/compaction.rs`
 - **THEN** `cancel_one()` 返回权威 `resolved` 记录，对话历史与下一轮模型请求保留该人类回答而非覆写为中断错误
 
 ### Requirement: 内置三协议适配器、内容寻址多模态附件与有界 WatchStream
-Rust SHALL 在 `src/llm/`、`src/runtime/tools/image_artifact.rs`、`src/observation/watch.rs` 与 `src/session/`（`session.rs`、`events.rs`）落地 `v0.5.0` 契约：
-1. `src/llm/` 同时内置 `chat_completions.rs`、`openai_responses.rs` 与 `anthropic_messages.rs`，按来源 `<providerId>/<modelId>` 隔离回传不透明推理签名；
-2. `image_artifact.rs` 校验 PNG/JPEG/WebP/GIF 魔数与 `20 MiB` 上限，并在提交锁外将 `> 8 KiB` 图像通过临时文件 `sync_all` + `rename` 原子持久化至 `artifacts_dir/<sha256>.bin`（`PerSessionDir` 默认 `<sid>/artifacts/`，`Flat` 为 `<sid>.artifacts/`）；
-3. `WatchStream::next(&mut self)` 返回 `Option<Result<Value>>`（支持 `into_stream()`），每订阅者维护有界队列（128 条 / 1 MiB）与已交付 `last_delivered_seq`，溢出时返回 `Some(Err(Error("slow-observer", 503)))`；`Session::post_event` 经持久化 `Inbox` 物化 `synthetic: true` 成对事件并保护 `Paused` 与挂起中的 `ask_user`。
+Rust SHALL 在 `src/llm/`、`src/storage/response.rs`、`src/runtime/context/{messages,schedule_projection}.rs`、`src/runtime/tools/image_artifact.rs`、`src/observation/watch.rs` 与 `src/session/`（`session.rs`、`events.rs`）落地 `v0.5.0` 与 `v0.11.1` 协议及附件契约（保持 `SESSION_SCHEMA_VERSION = 6` 与零新增 crate 依赖）：
+1. `src/llm/` 同时内置 `chat_completions.rs`、`openai_responses.rs` 与 `anthropic_messages.rs`，并在 `src/llm.rs` 提供 L2 同来源 `<providerId>/<modelId>` 校验助手（`active_model_key`/`is_same_origin_model`），确保 `openai_responses::wire_body` 与 `anthropic_messages::wire_body` 在线编码层独立隔离跨模型、缺失来源或 `synthetic: true` 的不透明推理回传；
+2. `src/storage/response.rs` 允许 `ContentBlock(type: "reasoning")` 携带可选非空字符串字段 `signature`/`redactedData`/`encryptedContent`/`reasoningId`/`reasoningSummary` 与严格枚举 `"content" | "summary"` 的 `reasoningFormat`（空字符串或非法枚举返回 `503 corrupt-session`）；`src/llm/openai_responses.rs` 按 `output_index`（`BTreeMap<u64, ReasoningAccum>`）独立解码 `response.output_item.added`/`response.reasoning_summary_text.{delta,done}`/`response.reasoning_text.{delta,done}`/`response.output_item.done` 与 `response.completed`/`response.incomplete` 中的推理项并确定性定型，出站对 `reasoningFormat == "content"` 无损回传 `content: [{"type": "reasoning_text", ...}]`（仅当同时携带 `encryptedContent` 时附带 `id`）且对 `summary`/缺省格式严格保持官方 OpenAI `store: false`（仅携带 `encryptedContent` 时回传且绝不发 `content`），启用 `reasoningEffort != "none"` 时发送 `include: ["reasoning.encrypted_content"]`（`effort == "none"` 仅发 `{"effort": "none"}`），普通助手消息仅在正文非空时输出 `output_text`，并在出站线载荷（不改写持久化日志）将尾部全部 `LAYER7_NOTICE_NAMES` 与其余 `synthetic: true` 合成工具对（含 `compacted_context_anchor` 原文与 `<runtime_event name="...">` + 多模态 `input_image`）投影合并至 `user` 输入项；`fold_tool_history_to_text` 在折叠含 `toolCalls` 助手消息时过滤 `type: "reasoning"` 块防止 `sideband(tools_mode = Disabled)` 回传孤立推理项；`materialize_late_scheduling_results` 保留迟到工具 `receiptParts` 图片片段；
+3. `image_artifact.rs` 校验 PNG/JPEG/WebP/GIF 魔数与 `20 MiB` 上限，并在提交锁外将 `> 8 KiB` 图像通过临时文件 `sync_all` + `rename` 原子持久化至 `artifacts_dir/<sha256>.bin`（`PerSessionDir` 默认 `<sid>/artifacts/`，`Flat` 为 `<sid>.artifacts/`）；
+4. `WatchStream::next(&mut self)` 返回 `Option<Result<Value>>`（支持 `into_stream()`），每订阅者维护有界队列（128 条 / 1 MiB）与已交付 `last_delivered_seq`，溢出时返回 `Some(Err(Error("slow-observer", 503)))`；`Session::post_event` 经持久化 `Inbox` 物化 `synthetic: true` 成对事件并保护 `Paused` 与挂起中的 `ask_user`。
 
 #### Scenario: WatchStream 慢消费溢出返回带已交付序号的 slow-observer 错误
 - **WHEN** Rust 调用方订阅 `WatchStream` 读取首帧 `snapshot` 后暂停拉取，直至待消费事件超出 128 条上限
 - **THEN** `watch.next().await` 返回 `Some(Err(err))`（`err.code == "slow-observer"` 且 `details.lastCommitSeq` 等于首帧序号），再次拉取返回 `None`
+
+#### Scenario: `openai-responses` 无损往返 `reasoning_text` 并在线级投影合成工具对且不改写持久化日志
+- **WHEN** `openai-responses` 对话接收上游 `reasoning_text` 思考链、触发多步工具调用、Layer 7 通知（`task_board_notice`/`tool_changes_notice`）、`post_event`/`on_before_settle` 合成工具对及 `sideband(tools_mode = Disabled)`
+- **THEN** 同来源续步无损回传 `content: [{"type": "reasoning_text", ...}]`（无 `encrypted_content` 时省略 `id`）且不重复发送推理 delta，线载荷中零合成 `function_call`/`function_call_output`（分别折叠或包装为 `<runtime_event>` 合并至 `user` 输入项）且 `sideband(tools_mode = Disabled)` 零孤立 `type: "reasoning"`，持久化日志仍完整保留原始 `synthetic: true` 记录与 `reasoningFormat: "content"` 并在 Schema v6 冷重开后无损还原
 
 ### Requirement: 公开默认协议装饰器、四回调元数据透传、通用完成门结算策略、可选任务板与存储层会话分叉
 Rust SHALL 在 `src/llm.rs`、`src/definitions/`、`src/records/task_board.rs`、`src/runtime/taskboard.rs`、`src/runtime/execution/settle.rs`、`src/session/`、`src/storage/fork.rs` 与 `src/server/agent_server.rs` 落地 `v0.6.0` 契约：

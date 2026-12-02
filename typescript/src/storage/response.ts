@@ -15,6 +15,8 @@ const REASONING_EXTRA_KEYS: ReadonlySet<string> = new Set([
   'redactedData',
   'encryptedContent',
   'reasoningId',
+  'reasoningFormat',
+  'reasoningSummary',
 ]);
 type Block =
   | { type: 'text'; text: string }
@@ -25,6 +27,8 @@ type Block =
       redactedData?: string;
       encryptedContent?: string;
       reasoningId?: string;
+      reasoningFormat?: 'content' | 'summary';
+      reasoningSummary?: string;
     };
 type Result = { text: string; blocks: Block[]; stop: 'stop' | 'tools' | 'length' };
 type Body = { artifactRef: string; bytes: number };
@@ -50,7 +54,9 @@ function isValidBlock(block: unknown): block is Block {
     for (const key of keys) {
       if (key === 'type' || key === 'text') continue;
       if (!REASONING_EXTRA_KEYS.has(key)) return false;
-      if (typeof block[key] !== 'string' || block[key] === '') return false;
+      const val = block[key];
+      if (typeof val !== 'string' || val === '') return false;
+      if (key === 'reasoningFormat' && val !== 'content' && val !== 'summary') return false;
     }
     return true;
   }

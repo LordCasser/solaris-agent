@@ -1,6 +1,6 @@
-# Solaris Agent Kernel Reference Manual（v0.11.0）
+# Solaris Agent Kernel Reference Manual（v0.11.1）
 
-本手册是 **Solaris Agent v0.11.0**（TypeScript / Python / Rust 三语言原生 SDK）的逐层权威技术参考与使用指南。文档风格参照操作系统内核文档（Linux `Documentation/`）：**只描述当前已交付代码树的精确机制、数据结构、锁规则、不变量、配置边界、错误码与实际用法**；设计愿景归 [架构设计](../design/README.md)，规范性 SHALL/MUST 条款归根 [OpenSpec](../../openspec/README.md)。
+本手册是 **Solaris Agent v0.11.1**（TypeScript / Python / Rust 三语言原生 SDK）的逐层权威技术参考与使用指南。文档风格参照操作系统内核文档（Linux `Documentation/`）：**只描述当前已交付代码树的精确机制、数据结构、锁规则、不变量、配置边界、错误码与实际用法**；设计愿景归 [架构设计](../design/README.md)，规范性 SHALL/MUST 条款归根 [OpenSpec](../../openspec/README.md)。
 
 ---
 
@@ -68,12 +68,12 @@ Solaris Agent 是进程内运行的**多对话异步执行内核**。业务宿�
 
 ## 3. 三语言公开入口与运行时前提
 
-三种原生实现严格遵守同一套根 [OpenSpec](../../openspec/README.md) 语义与 12 项共同 Schema（`v0.11.0` 递增 `session-configuration@0.7.0`、`session-service@0.11.0`、`tool-conversations@0.10.0`、`timeline-branches@0.5.0`、`conversation-runtime@0.6.0`、`conversation-delegation@0.8.0`，继续沿用 `SESSION_SCHEMA_VERSION = 6`），API 风格遵循各自语言惯例：
+三种原生实现严格遵守同一套根 [OpenSpec](../../openspec/README.md) 语义与 12 项共同 Schema（`v0.11.1` 沿用 `v0.11.0` 全部 12 项共同 Schema 与 `SESSION_SCHEMA_VERSION = 6`），API 风格遵循各自语言惯例：
 
 | 语言 | 包名 / 版本 | 运行时最低要求 | 公开入口 | 并发与 I/O 模型 |
 |---|---|---|---|---|
-| **TypeScript** | `solaris-agent@0.11.0` | Node.js `>= 24.0.0`（需内置 `node:sqlite`），ESM | `import { createAgentServer, createSkillLoader, discoverSkills, ... } from 'solaris-agent'` | 单事件循环 + `Promise`；`openSession`/`forkSession`/`inspectSession`/`listSessionSummaries`/`SkillLoader` 使用非阻塞 `fs/promises`；`Journal` 原子提交同步 `writeSync`/`fsyncSync` |
-| **Python** | `solaris-agent@0.11.0` | Python `>= 3.12`，核心零必选第三方依赖 | `from solaris_agent import create_agent_server, create_skill_loader, SkillLoader, discover_skills, ...` | `asyncio` 事件循环 + `asyncio.to_thread` 卸载阻塞磁盘冷开/分叉/检视/扫描/`SkillLoader` 与细粒度 `asyncio.Condition` 取消安全门控；可选 `[aiohttp]`、`[mcp]` extra |
-| **Rust** | `solaris-agent@0.11.0` | Rust Edition 2024，MSRV `1.89`（`File::try_lock`） | `use solaris_agent::{create_agent_server, SkillLoader, discover_skills, ...};` | `tokio` 多线程异步运行时 + `spawn_blocking` 卸载冷开/分叉/检视/扫描/`SkillLoader` 与 Drop 安全 RAII 守卫；短 `std::sync::Mutex` 状态转换、零持锁 I/O；可选 `mcp` feature |
+| **TypeScript** | `solaris-agent@0.11.1` | Node.js `>= 24.0.0`（需内置 `node:sqlite`），ESM | `import { createAgentServer, createSkillLoader, discoverSkills, ... } from 'solaris-agent'` | 单事件循环 + `Promise`；`openSession`/`forkSession`/`inspectSession`/`listSessionSummaries`/`SkillLoader` 使用非阻塞 `fs/promises`；`Journal` 原子提交同步 `writeSync`/`fsyncSync` |
+| **Python** | `solaris-agent@0.11.1` | Python `>= 3.12`，核心零必选第三方依赖 | `from solaris_agent import create_agent_server, create_skill_loader, SkillLoader, discover_skills, ...` | `asyncio` 事件循环 + `asyncio.to_thread` 卸载阻塞磁盘冷开/分叉/检视/扫描/`SkillLoader` 与细粒度 `asyncio.Condition` 取消安全门控；可选 `[aiohttp]`、`[mcp]` extra |
+| **Rust** | `solaris-agent@0.11.1` | Rust Edition 2024，MSRV `1.89`（`File::try_lock`） | `use solaris_agent::{create_agent_server, SkillLoader, discover_skills, ...};` | `tokio` 多线程异步运行时 + `spawn_blocking` 卸载冷开/分叉/检视/扫描/`SkillLoader` 与 Drop 安全 RAII 守卫；短 `std::sync::Mutex` 状态转换、零持锁 I/O；可选 `mcp` feature |
 
 > **包消费硬约束**：业务项目只能从上述公开包入口导入符号，严禁依赖 `src/storage/*`、`src/records/*` 等内部路径或直接解析/修改内部 JSONL 文件与派生索引格式。

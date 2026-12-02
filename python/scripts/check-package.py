@@ -236,7 +236,7 @@ async def main():
         # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools,
         # sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
         # branches(), turns(branch_id=...), read_artifact(), lazy index v7, list_session_summaries, inspect_session
-        assert __version__ == "0.11.0"
+        assert __version__ == "0.11.1"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 

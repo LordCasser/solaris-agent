@@ -668,3 +668,74 @@ fn response_complete_large_tail_hydrates_before_publish_and_restores_newline() {
     assert_eq!(cold.order(), order);
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
+
+#[test]
+fn reasoning_block_allowlist_and_d6_nonempty_validation() {
+    let valid_blocks = json!([
+        {
+            "type": "reasoning",
+            "text": "DeepSeek chain of thought",
+            "reasoningFormat": "content",
+            "reasoningSummary": "Brief summary",
+            "encryptedContent": "enc_blob_1",
+            "reasoningId": "rs_1"
+        },
+        {
+            "type": "reasoning",
+            "text": "OpenAI summary",
+            "reasoningFormat": "summary",
+            "encryptedContent": "enc_blob_2",
+            "reasoningId": "rs_2"
+        },
+        {
+            "type": "reasoning",
+            "text": "Anthropic thought",
+            "signature": "sig_1"
+        },
+        {
+            "type": "reasoning",
+            "text": "",
+            "redactedData": "redacted_1"
+        },
+        {"type": "text", "text": "Final answer"}
+    ]);
+    let res = result(valid_blocks.clone());
+    assert_eq!(res["text"], json!("Final answer"));
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reasoning_allowlist.jsonl");
+    let mut journal = Journal::open(&path).unwrap();
+    journal
+        .append(&[request("r_ok", &res), attempt("r_ok", &res)])
+        .unwrap();
+    journal.close();
+    let mut cold = Journal::open(&path).unwrap();
+    assert_eq!(
+        cold.snapshot_checked(None, None).unwrap()["request:r_ok"]["result"]["blocks"],
+        valid_blocks
+    );
+
+    // D6: every optional reasoning string key MUST be non-empty, and reasoningFormat MUST be "content" | "summary".
+    for bad_block in [
+        json!({"type": "reasoning", "text": "r", "signature": ""}),
+        json!({"type": "reasoning", "text": "r", "redactedData": ""}),
+        json!({"type": "reasoning", "text": "r", "encryptedContent": ""}),
+        json!({"type": "reasoning", "text": "r", "reasoningId": ""}),
+        json!({"type": "reasoning", "text": "r", "reasoningSummary": ""}),
+        json!({"type": "reasoning", "text": "r", "reasoningSummary": 42}),
+        json!({"type": "reasoning", "text": "r", "reasoningSummary": null}),
+        json!({"type": "reasoning", "text": "r", "reasoningFormat": ""}),
+        json!({"type": "reasoning", "text": "r", "reasoningFormat": "plain"}),
+        json!({"type": "reasoning", "text": "r", "reasoningFormat": "CONTENT"}),
+        json!({"type": "reasoning", "text": "r", "reasoningFormat": 123}),
+        json!({"type": "reasoning", "text": "r", "reasoningFormat": null}),
+    ] {
+        let bad_res = json!({"text": "", "blocks": [bad_block.clone()], "stop": "stop"});
+        let mut j = Journal::open(directory.path().join("bad_d6.jsonl")).unwrap();
+        assert_eq!(
+            j.append(&[request("r_bad", &bad_res)]).unwrap_err().code,
+            "corrupt-session",
+            "expected corrupt-session for {bad_block}"
+        );
+    }
+}

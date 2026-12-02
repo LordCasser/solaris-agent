@@ -489,9 +489,11 @@ class AnthropicMessages:
         else:
             headers[auth.get("header", "x-api-key")] = secret
 
+        pid = provider.get("id")
+        mid = (entry.get("id") if isinstance(entry, dict) else None) or payload.get("model")
         target_model_key = (
-            f"{provider['id']}/{entry['id']}"
-            if isinstance(provider.get("id"), str) and isinstance(entry, dict) and isinstance(entry.get("id"), str)
+            f"{pid}/{mid}"
+            if isinstance(pid, str) and pid and isinstance(mid, str) and mid
             else None
         )
         wire = _wire_input(
@@ -685,12 +687,11 @@ class AnthropicMessages:
                                 rdata = cb.get("data", "")
                                 if not isinstance(rdata, str):
                                     raise _invalid_stream()
-                                blk = {"type": "reasoning", "text": ""}
                                 if rdata:
-                                    blk["redactedData"] = rdata
-                                bpos = len(blocks)
-                                blocks.append(blk)
-                                block_map[idx] = bpos
+                                    blk = {"type": "reasoning", "text": "", "redactedData": rdata}
+                                    bpos = len(blocks)
+                                    blocks.append(blk)
+                                    block_map[idx] = bpos
                             elif cb_type == "tool_use":
                                 if len(calls) >= 64 and idx not in calls:
                                     raise _invalid_stream()

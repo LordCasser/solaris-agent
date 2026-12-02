@@ -12,7 +12,7 @@
 | 文件 | 功能说明 |
 |---|---|
 | [configOptions.ts](configOptions.ts) | 定义 `ReasoningEffort`、标识符正则与数值范围校验辅助函数 |
-| [content.ts](content.ts) | 零依赖叶类型：定义 `UsageField`、`Usage`、`ImageMediaType`、`InputContentPart`、`StoredMessagePart`、`ModelMessagePart` 与 `ContentBlock` |
+| [content.ts](content.ts) | 零依赖叶类型：定义 `UsageField`、`Usage`、`ImageMediaType`、`InputContentPart`、`StoredMessagePart`、`ModelMessagePart` 与 `ContentBlock`（`reasoning` 块支持 `signature`/`redactedData`/`encryptedContent`/`reasoningId`/`reasoningFormat`/`reasoningSummary`） |
 | [taskBoard.ts](taskBoard.ts) | 零依赖叶类型：定义 `TaskBoardStatus`、`TaskBoardItemInput`、`TaskBoardItem`、`TaskBoardSummary`、`TaskBoardRecord` 与 `TaskBoardNoticeProjection` |
 | [profile.ts](profile.ts) | 定义 `ProfileDefinition`、`ProfileInput`、`KnowledgeOptions`（纯声明式 `staticText`/`defaultSkills`/`allowedSkills`/`disclosure`/`catalogBudgetTokens`）、`SkillInheritancePolicy`、`ToolPoolOptions`、`ToolPoolMode`、`ToolDiscoveryMode`、`SidebandToolsMode`、`CompletionPolicy`、`SettlePolicyFn`、`TurnSettleContext`、`SettleDecision`、`TaskBoardOptions`、`TaskBoardVisibility`、`RetentionPolicy`、`ProfileLimits`、`ToolSchedulingOptions`、`DelegationOptions`、`ContextOptions`、`HumanInteractionOptions`、`BackgroundOptions` 与 `defineProfile` 声明工厂 |
 | [skill.ts](skill.ts) | 定义 Agent Skills 纯数据 DTO（`SkillDefinition`、`ParsedSkill`、`DiscoveredSkill`、`SkillSummary`、`SkillResourceEntry`、`SkillDiscoveryDiagnostic`、`ListSkillsFilter`、`SkillDisclosurePolicy` 等）、容量常量、统一 ASCII `SKILL_ID`/`SKILL_PATTERN` 校验器与宿主路径剥离规范化函数 `normalizeSkillDefinition` |

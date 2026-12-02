@@ -64,14 +64,14 @@
 | 协议 (`provider.type`) | 端点默认拼接 | 核心线协议机制 |
 |---|---|---|
 | **`chat-completions`** | `<baseUrl>/chat/completions` | 解析 `delta.content` 与 `delta.reasoning_content` 为有序 `ContentBlock`；同帧正文先于推理；所有含 `tool_calls` 的 `synthetic: true` 助手消息自动注入 `"reasoning_content": ""` 兼容强制校验网关；含图工具回执就地文本占位，绝不伪造 `role: "user"` |
-| **`openai-responses`** | `<baseUrl>/responses` | **强制无状态**：固定 `"store": false`、禁用 `previous_response_id`、输出上限固定 `max_output_tokens`；支持 `encrypted_content` 推理签名透传（严格按源 `<providerId>/<modelId>` 隔离） |
+| **`openai-responses`** | `<baseUrl>/responses` | **强制无状态**：固定 `"store": false`、禁用 `previous_response_id`、输出上限固定 `max_output_tokens`；非 `'none'` 推理档位自动发送 `reasoning: { effort, summary: "auto" }` 与 `include: ["reasoning.encrypted_content"]`（`effort: "none"` 仅发 `reasoning: { effort: "none" }`）；同时无损支持官方 OpenAI `summary_text` + `encrypted_content` 与 DeepSeek 等兼容网关的 `content[reasoning_text]` 推理通道（通过 `reasoningFormat` / `reasoningSummary` 区分，严格按源 `<providerId>/<modelId>` 隔离）；在线层剥离尾部 Layer 7 通知（`task_board_notice`/`tool_changes_notice`）并将所有剩余 `synthetic: true` 合成工具对投影为结构化 `role: "user"` 项（保留多模态 `input_image`，持久化日志不变），彻底避免未声明合成 `function_call` 引发 HTTP 400 |
 | **`anthropic-messages`** | `<baseUrl>/messages` | 自动注入 `anthropic-version: 2023-06-01`；最多安放 **4 个 `cache_control: { type: "ephemeral" }` 前缀断点**；`effort` 映射为 `thinking.budget_tokens` 并自动夹取预留 `>= 1024` 非思考输出余量；若尾部助手消息无签名（如 `postEvent` 唤醒、压缩锚点、跨模型切换后）自动省略 `thinking` 避免 HTTP 400，待下一真实用户轮自动恢复；按总量语义归一化 `Usage.input` |
 
 ### 2.3 跨模型不透明推理签名隔离
 
-每条非合成 `assistant` 消息持久化生成它的精确目录键 `model: "<providerId>/<modelId>"`。重放上下文时：
-- **目标模型 + 网关绑定与历史源一致**：原样回放不透明推理签名（`signature` / `redactedData` / `encryptedContent`）。
-- **热切模型或切换网关**：自动剥离异源签名，保证跨厂商/跨模型平滑续跑不触发上游 400 验签报错。
+每条非合成 `assistant` 消息持久化生成它的精确目录键 `model: "<providerId>/<modelId>"`。重放上下文时（L4 上下文装配与 L2 线协议双层门控）：
+- **目标模型 + 网关绑定与历史源一致**：原样回放不透明推理签名与通道元数据（`signature` / `redactedData` / `encryptedContent` / `reasoningId` / `reasoningFormat` / `reasoningSummary`）。
+- **热切模型或切换网关**：自动剥离全部 6 项源绑定推理元数据，保证跨厂商/跨模型平滑续跑不触发上游 400 验签或格式报错。
 
 ### 2.4 双独立输出上限与可重试分类
 

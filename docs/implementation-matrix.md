@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.11.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.11.1）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-02 OpenAI Responses 无损 `reasoning_text` 回放、Layer 7 / `synthetic: true` 线层投影与三语言协议齐平补丁（v0.11.1）
+
+针对 DeepSeek `/v1/responses` 等采用 `content[reasoning_text]` 通道且严格校验同轮次 `function_call` 必须配对 `reasoning` 的兼容网关（经 Grow v3 9 组线上实测探针验证，并经独立 `software-architect` 架构审视），三语言同步以补丁版本 `0.11.1`（沿用 `SESSION_SCHEMA_VERSION = 6`、零新增第三方依赖、12 项共同 Schema 维持 `0.11.0` 版本不变）落地：`reasoning` 块可选 `reasoningFormat`/`reasoningSummary`（严格非空/枚举校验与 L4+L2 同源 `<providerId>/<modelId>` 剥离）、按 `output_index` 的无损 `reasoning_text` 与 `summary_text` 入站/出站编解码（零回归官方 OpenAI `store: false` + `encrypted_content` 路径）、`openai-responses` 线层尾部 Layer 7 剥离折叠与全部 6 类非 Layer 7 `synthetic: true` 工具对的 `role: "user"` 投影（保留多模态 `input_image`，持久化日志不变）、Carbon D1–D8/D10 三语言齐平项（Python `reasoningId`、三语言 `include: ["reasoning.encrypted_content"]` 与 `effort: "none"`、Rust L2 同源检查/多 `output_index`/D6/D7/晚到调度图片保留、TS `tool_choice` 与 `response.completed` 回退、Python/Rust `fold_tool_history_to_text` 剥离 `reasoning`）以及三语言入站 SSE 空 `delta` 防误翻、单调 `nextOutputIndex` 槽位防碰撞与交错纯加密块保序。三语言实现各经 2–3 轮独立架构师代码审查与跨语言边界交叉验证全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**392/392 通过**（含 `v0-11-1-openai-responses-reasoning-and-synthetic.test.ts` 全套真实本地 HTTP SSE 对抗回归） | `npm run test:package`：**PASS**（`0.11.1`, 247 entries, 8 prompts） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，115 文件 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**244 passed, 249 subtests passed**（核心 `dependencies = []`，含 `test_v0_11_1_openai_responses_reasoning_and_synthetic.py` 真实 `aiohttp` SSE 全套回归） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.11.1-py3-none-any.whl`, 130 entries, 8 prompts；`uv lock --check` 通过） | 3 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，111 模块 0 向上/0 SCC） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**291 passed, 0 failed（0 warnings）**；`--all-targets`：**289 passed, 0 failed（0 warnings）**（`0` 新增 crate，含 `v0_11_1_openai_responses_reasoning_and_synthetic.rs` 7 项真实 SSE 集成测试） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.11.1.crate`, 188 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 3 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 向上/0 SCC） |
 
 ## 2026-12-02 统一内存 `SkillLoader`、`Session.updateMetadata` 与只读轨迹闭环（v0.11.0 三语言齐平归档）
 

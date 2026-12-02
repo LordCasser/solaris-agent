@@ -2237,9 +2237,12 @@ def test_r1_p1_4_and_p2_regressions(tmp_path: Path):
             },
         ])
         a_msg_2 = folded_reasoning_only[0]
-        assert a_msg_2["blocks"][0] == {"type": "reasoning", "text": "Need to inspect logs."}
-        assert a_msg_2["blocks"][1] == {"type": "text", "text": "Running verification."}
-        assert a_msg_2["blocks"][2] == {"type": "text", "text": "[tool_call name=read_logs id=tc2] {}"}
+        # v0.11.1 D8: reasoning blocks are stripped from folded tool-calling assistants so
+        # openai-responses never replays orphaned reasoning items, while assistant.content is preserved.
+        assert a_msg_2["blocks"] == [
+            {"type": "text", "text": "Running verification."},
+            {"type": "text", "text": "[tool_call name=read_logs id=tc2] {}"},
+        ]
 
         # Verify Anthropic wire adapter carries the preserved assistant text block (never drops it!)
         anth_wire = anthropic_wire_input(

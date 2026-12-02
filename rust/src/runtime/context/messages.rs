@@ -276,18 +276,9 @@ pub(crate) fn provider_tool_receipt_messages_for_model(
                 out.push(entry);
             }
             Some("assistant") => {
-                // P1-2④: Missing `model` MUST be treated as foreign when `active_model_key` is known
-                // (and never trusted on `synthetic: true` messages).
-                let same_origin = match (
-                    m.get("model")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                    active_model_key,
-                ) {
-                    (Some(origin), Some(target)) => origin == target,
-                    (Some(_), None) => m["synthetic"].as_bool() != Some(true),
-                    (None, _) => false,
-                };
+                // P1-2④ / P2-2: Reuse L2 `is_same_origin_model` as single source of truth
+                // (always rejects `synthetic: true`, missing/empty `model`, or foreign `model`).
+                let same_origin = crate::llm::is_same_origin_model(m, active_model_key);
                 let blocks = filter_blocks_for_target_model(m.get("blocks"), same_origin);
                 let mut entry = json!({
                     "role": "assistant",
@@ -407,11 +398,14 @@ pub(crate) fn fold_tool_history_to_text(wire_messages: Vec<Value>) -> Vec<Value>
                 } else {
                     format!("{existing_content}\n{folded_text}")
                 };
-                let mut blocks = msg
+                let mut blocks: Vec<Value> = msg
                     .get("blocks")
                     .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b["type"].as_str() != Some("reasoning"))
                     .cloned()
-                    .unwrap_or_default();
+                    .collect();
                 if !existing_content.is_empty()
                     && !blocks.iter().any(|b| b["type"].as_str() == Some("text"))
                 {
@@ -464,4 +458,83 @@ pub(crate) fn fold_tool_history_to_text(wire_messages: Vec<Value>) -> Vec<Value>
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2_2_synthetic_assistant_with_matching_model_strips_all_6_origin_bound_reasoning_keys() {
+        let msgs = vec![
+            json!({
+                "role": "assistant",
+                "synthetic": true,
+                "model": "ds/deepseek-reasoner",
+                "content": "synthetic",
+                "blocks": [
+                    {
+                        "type": "reasoning",
+                        "text": "syn thought",
+                        "signature": "sig_syn",
+                        "redactedData": "red_syn",
+                        "encryptedContent": "enc_syn",
+                        "reasoningId": "rs_syn",
+                        "reasoningFormat": "content",
+                        "reasoningSummary": "syn sum",
+                    },
+                    {
+                        "type": "reasoning",
+                        "text": "",
+                        "redactedData": "red_empty_syn",
+                    },
+                    {"type": "text", "text": "synthetic"},
+                ],
+            }),
+            json!({
+                "role": "assistant",
+                "model": "ds/deepseek-reasoner",
+                "content": "real",
+                "blocks": [
+                    {
+                        "type": "reasoning",
+                        "text": "real thought",
+                        "signature": "sig_real",
+                        "redactedData": "red_real",
+                        "encryptedContent": "enc_real",
+                        "reasoningId": "rs_real",
+                        "reasoningFormat": "content",
+                        "reasoningSummary": "real sum",
+                    },
+                    {"type": "text", "text": "real"},
+                ],
+            }),
+        ];
+
+        let projected = provider_tool_receipt_messages_for_model(
+            &msgs,
+            None,
+            false,
+            Some("ds/deepseek-reasoner"),
+        )
+        .unwrap();
+
+        // Synthetic assistant MUST strip all 6 origin-bound reasoning keys even when `model == active_model_key`
+        let syn_blocks = projected[0]["blocks"].as_array().unwrap();
+        assert_eq!(syn_blocks.len(), 2);
+        assert_eq!(
+            syn_blocks[0],
+            json!({"type": "reasoning", "text": "syn thought"})
+        );
+        assert_eq!(syn_blocks[1], json!({"type": "text", "text": "synthetic"}));
+
+        // Real same-origin assistant preserves all 6 keys intact
+        let real_r = &projected[1]["blocks"][0];
+        assert_eq!(real_r["signature"], json!("sig_real"));
+        assert_eq!(real_r["redactedData"], json!("red_real"));
+        assert_eq!(real_r["encryptedContent"], json!("enc_real"));
+        assert_eq!(real_r["reasoningId"], json!("rs_real"));
+        assert_eq!(real_r["reasoningFormat"], json!("content"));
+        assert_eq!(real_r["reasoningSummary"], json!("real sum"));
+    }
 }

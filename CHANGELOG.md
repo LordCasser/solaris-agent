@@ -2,6 +2,30 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.11.1 — `openai-responses` 无损 `reasoning_text` 回放、Layer 7 / `synthetic: true` 线层投影与三语言协议齐平补丁（2026-12-02）
+
+- **COMPATIBLE · `openai-responses` 无损 `reasoning_text` 通道编解码与 `ContentBlock(type: 'reasoning')` 可选字段扩展（沿用 `SESSION_SCHEMA_VERSION = 6`，零新增公开配置与第三方依赖）**：
+  - 针对 DeepSeek `/v1/responses` 等使用 `reasoning.content[{ type: "reasoning_text", text }]` 思考通道且严格要求同轮次 `function_call` 必须附带 `reasoning` 的兼容网关（经 9 组真实网关探针验证），在三语言 `storage/response`（及 TS `definitions/content`、`llm/attempt`）为 `reasoning` 块白名单新增两个可选非空字符串键：**`reasoningFormat?: 'content' | 'summary'`**（严格校验取值集）与 **`reasoningSummary?: string`**（仅当上游同时返回非空 `content[reasoning_text]` 与 `summary[summary_text]` 时落盘）；官方 OpenAI `summary_text` 路径与历史 v6 会话零新增字段、零磁盘膨胀；
+  - 入站解码按 `output_index` 独立跟踪 `summaryText` / `contentText` / `sawSummaryDelta` / `sawContentDelta` / `reasoningId` / `encryptedContent`（覆盖 `output_item.added`、`reasoning_summary_text.{delta,done}`、`reasoning_text.{delta,done}`、`output_item.done` 与 `response.completed`/`response.incomplete` 回退，支持裸字符串与数组形态、空 `delta: ""` 不误翻格式且不抑制回退、单调 `nextOutputIndex` 消除无 `output_index` 条目及 `response.completed` 槽位覆盖冲突、交错纯加密块保序）；
+  - 出站重放严格按 L4 + L2 同源 `<providerId>/<modelId>` 门控（跨模型/跨网关自动剥离全部 6 个源绑定字段 `signature`/`redactedData`/`encryptedContent`/`reasoningId`/`reasoningFormat`/`reasoningSummary`）：`reasoningFormat === 'content'` 按无损 `content: [{ type: "reasoning_text", text }]` 回放（无论是否存在 `encrypted_content`，且仅在 `reasoningId` 与 `encryptedContent` 同时存在时附带 `id`）；默认/官方 OpenAI 路径维持仅在存在 `encryptedContent` 时回放且绝不输出 `content` 字段。
+- **COMPATIBLE · `openai-responses` 线层 Layer 7 与全量 `synthetic: true` 工具对投影（零持久化日志改动）**：
+  - 保持持久化 `SessionJournal`、`messages()`、`messagesPage()`、`watch` 与 `announcedToolPool` ACK 不变量 100% 不变；
+  - 在 `openai-responses` 出站编码中，先按尾部 `while` 循环剥离全部连续 Layer 7 通知对（`task_board_notice`、`tool_changes_notice`）并按原序合并或追加为尾部 `role: "user"` `input_text` 项（保留 Prefix KV Cache）；
+  - 同步将历史中其余全部 6 类 `synthetic: true` 工具对（`conversation_inbox_delivery`、`conversation_consulted`、`completion_settle_feedback`、`completion_gate_reminder`/`completion_output_required`、`compacted_context_anchor`、`tool_scheduling_results`）在线层投影为结构化 `role: "user"` 项（`compacted_context_anchor` 透传、其余确定性包裹 `<runtime_event name="...">...</runtime_event>` 并保留多模态 `input_image` 块，纯文本模型自动降级占位），彻底消除向 Responses 网关发送未声明合成 `function_call` 或伪造 `reasoning` 引发的 HTTP 400（含模式/工具切换、动态 MCP 工具组、`postEvent`、`onBeforeSettle` 与冷启动首轮事件投递）。
+- **COMPATIBLE · 三语言协议与运行时齐平修复（Carbon D1–D8 / D10）**：
+  - **D1（Python）**：`storage/response.py` 白名单与 `llm/openai_responses.py` 补齐 `reasoningId` 编解码；
+  - **D2（三语言）**：非 `'none'` 推理档位统一发送 `reasoning: { effort, summary: "auto" }` 与 `include: ["reasoning.encrypted_content"]`，`effort === 'none'` 仅发送 `reasoning: { effort: "none" }`（省略 `summary` 与 `include`）；
+  - **D3（Rust & Python）**：Rust 为 `llm/openai_responses.rs` 与 `llm/anthropic_messages.rs` 补齐共享 L2 同源检查（并统一由 L4 `messages.rs` 复用），Python 补齐 `entry=None` 时回退 `payload["model"]` 的 L2 同源检查；
+  - **D4（Rust）**：重构 `openai_responses.rs` 入站解码为按 `output_index` 追踪与完整 `response.completed` 回退提取；
+  - **D5（三语言）**：`tools` 为空时省略 `tool_choice`；`toolChoice === 'none'` 在含 `response.incomplete(max_output_tokens)` 的全终态路径下严格拒绝意外 `function_call`；
+  - **D6（Rust & Python）**：Rust `storage/response.rs` 全面收紧全部可选推理键拒绝空字符串 `""` 并校验 `reasoningFormat` 枚举；Rust/Python `anthropic-messages` 防护空 `redacted_thinking.data`；
+  - **D7（Rust）**：`openai_responses.rs` 仅在 `!final_text.is_empty()` 时输出助手 `output_text`；
+  - **D8（Rust & Python）**：`fold_tool_history_to_text`（`sideband(toolsMode='disabled')`）剥离折叠助手消息中的 `reasoning` 块，与 TypeScript 对齐；Rust 同步修复 `materialize_late_scheduling_results` 保留 `receiptParts` 图片块；
+  - **D10（TypeScript）**：修正 `typescript/src/llm/README.md` 中关于 `chat-completions` 含图工具回执降级的过时表述。
+- **升级与兼容说明**：
+  - `0.11.1` 可直接无缝打开所有 `0.9.0`–`0.11.0` v6 会话卷（`SESSION_SCHEMA_VERSION = 6` 与全部 12 项共同 Schema 版本不变）；官方 OpenAI `summary_text` 会话在 `0.11.1` 下零新增持久键；使用 DeepSeek `reasoning_text` 通道在 `0.11.1` 新写入含 `reasoningFormat`/`reasoningSummary` 的日志记录须由 `>= 0.11.1` SDK 读取（旧版 `<= 0.11.0` 的严格键白名单不会识别这两个新增可选键）。
+- **版本与验证证据**：整体与三语言包统一递增至 `0.11.1`，全部 12 项共同 Schema 维持 `0.11.0` 版本不变。三语言实现各经 2–3 轮独立 `software-architect` 对抗审查及跨语言交叉核验全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**（TS `392/392` + `test:package` 247 entries；Python `244 passed + 249 subtests` + `check-package.py` 130 entries；Rust `291/291` `--all-features` / `289/289` default / 0 warnings + `check-package.py` `default + preserve_order` 188 entries）。
+
 ## 0.11.0 — 统一内存 `SkillLoader`（彻底消除 `.skill-blobs/` 与 `skills.json`）、`Session.updateMetadata` 与只读轨迹闭环（2026-12-02）
 
 - **BREAKING · 统一内存 `SkillLoader` 与目录变动监控，彻底移除 `.skill-blobs/`、`skills.json`、`refreshOpenSessionSkills` 与 `409 skill-in-use`（`session-configuration@0.7.0`、`conversation-runtime@0.6.0`、`tool-conversations@0.10.0`、`conversation-delegation@0.8.0`、`session-service@0.11.0`）**：
