@@ -10,7 +10,9 @@ overrides, list_tools, and sideband tools_mode + v0.9.0 Agent Skills discovery,
 resolve_spawn, load_skill, read_artifact, and Schema v6 + v0.10.0 lazy session open,
 indexed reads (messages_page, message_summaries, tool_facts_by_refs),
 list_session_summaries, and lock-free inspect_session + v0.11.0 unified in-memory
-SkillLoader, Session.update_metadata, branches, turns, tool_facts, and read_artifact
+SkillLoader, Session.update_metadata, branches, turns, tool_facts, and read_artifact +
+v0.12.0 binding-only followUp drain, tool callId/arguments/schedule inspection,
+zero-disk-I/O artifact_source, and 16th WatchStream usage event
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -117,6 +119,7 @@ class OfflineProto:
             "stop": item.get("stop", "stop"),
             **({"toolCalls": item["toolCalls"]} if item.get("toolCalls") else {}),
             "usage": {"input": 10, "output": 5},
+            "finalFields": ["input", "output"],
         }
 
 async def main():
@@ -233,10 +236,11 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools,
+        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 / v0.12.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools,
         # sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
-        # branches(), turns(branch_id=...), read_artifact(), lazy index v7, list_session_summaries, inspect_session
-        assert __version__ == "0.11.1"
+        # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage WatchEvent,
+        # lazy index v7, list_session_summaries, inspect_session
+        assert __version__ == "0.12.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -302,11 +306,27 @@ async def main():
             sd = await srv_dyn.create_session(session_id="S_DYN", profile_id="dyn", metadata={"k": "v1"})
             assert not (dyn_dir / ".skill-blobs").exists()
             assert not (dyn_dir / "sessions" / "S_DYN" / "skills.json").exists()
+            watch_stream = sd.watch()
+            snap_ev = await watch_stream.__anext__()
+            assert snap_ev["type"] == "snapshot"
             await sd.submit("load demo")
+            # v0.12.0: binding-only followUp while active must be absorbed after turn without ghost turn!
+            await sd.directive("followUp", [{"type": "maxOutputTokens", "maxOutputTokens": 2048}])
             await sd.when_idle(timeout_s=5.0)
+            assert len(sd.turns("main")) == 1
             assert sd.turns("main")[-1]["output"] == "loaded-ok"
+            assert sd.conversations.foreground().record()["activeBinding"]["maxOutputTokens"] == 2048
             # KV-cache safe: load_skill does NOT mutate activeBinding.loadedSkills
             assert sd.conversations.foreground().record()["activeBinding"]["loadedSkills"] == []
+            watch_events = []
+            while watch_stream._queue:
+                watch_events.append(await watch_stream.__anext__())
+            await watch_stream.aclose()
+            tool_evs = [ev for ev in watch_events if ev.get("type") == "tool"]
+            usage_evs = [ev for ev in watch_events if ev.get("type") == "usage"]
+            assert any(ev.get("callId") == "ls1" and "rawArguments" in ev for ev in tool_evs)
+            assert len(usage_evs) >= 2 and usage_evs[0].get("finalFields") == ["input", "output"]
+            assert usage_evs[0]["usage"] == {"input": 10, "output": 5}
 
             # v0.11.0 update_metadata + Session.view() + branches() + turns() + read_artifact()
             updated_meta = await sd.update_metadata({"k": "v2", "nested": {"keep": None}}, touch_updated_at=True)
@@ -337,11 +357,19 @@ async def main():
             assert sums["totalMatching"] >= 2 and all(len(it["preview"]) <= 16 for it in sums["items"])
             tf_all = sd.tool_facts()
             assert len(tf_all) == 2
+            assert all("callId" in f and "rawArguments" not in f for f in tf_all)
+            tf_with_args = sd.tool_facts(include_arguments=True)
+            ls_fact = next(f for f in tf_with_args if f["name"] == "load_skill")
+            assert ls_fact["callId"] == "ls1" and "domain/demo" in ls_fact["rawArguments"]
             ev_ref = next(f["artifactRef"] for f in tf_all if f["name"] == "big_echo")
+            ev_src = sd.artifact_source(ev_ref)
+            assert ev_src is not None and ev_src["kind"] == "tool_evidence" and ev_src["toolName"] == "big_echo"
             art_slice = sd.read_artifact(ev_ref, offset=0, limit=128)
             assert art_slice["kind"] == "json" and len(art_slice["bytes"]) == 128 and art_slice["done"] is False
-            batch_tf = sd.tool_facts_by_refs([tf_all[0]["callRef"], "missing-ref"])
+            assert art_slice["source"] == ev_src
+            batch_tf = sd.tool_facts_by_refs([tf_all[0]["callRef"], "missing-ref"], include_arguments=True)
             assert len(batch_tf["items"]) == 1 and batch_tf["missing"] == ["missing-ref"]
+            assert "rawArguments" in batch_tf["items"][0]
 
             branches = sd.branches()
             assert len(branches) == 1 and branches[0]["isCurrent"] is True and branches[0]["frozen"] is False
@@ -357,10 +385,12 @@ async def main():
                 assert iview["metadata"] == updated_meta
                 assert insp.branches() == branches
                 assert insp.turns(branch_id=b_id) == sd.turns(branch_id=b_id)
+                assert insp.artifact_source(ev_ref) == ev_src
                 assert insp.read_artifact(ev_ref, offset=0, limit=128) == art_slice
+                assert insp.tool_facts(include_arguments=True) == tf_with_args
                 assert insp.messages_page(mode="latest", limit=2)["items"] == page["items"]
                 assert insp.message_summaries(roles=["user", "assistant"], max_preview_chars=16)["items"] == sums["items"]
-                assert insp.tool_facts_by_refs([tf_all[0]["callRef"]])["items"][0]["callRef"] == tf_all[0]["callRef"]
+                assert insp.tool_facts_by_refs([tf_all[0]["callRef"]], include_arguments=True)["items"][0]["rawArguments"] == batch_tf["items"][0]["rawArguments"]
                 assert insp.usage() == sd.usage()
                 assert insp.usage()["totals"]["tokens"]["total"] > 0
                 assert len(insp.list_safe_points()["items"]) >= 1

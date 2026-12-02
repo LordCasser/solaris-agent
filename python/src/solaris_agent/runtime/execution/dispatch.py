@@ -105,6 +105,11 @@ class BatchContext:
             next_rec["receiptParts"] = parts
         if existing_dict.get("argumentsOversized") or entry.get("isOversized"):
             next_rec["argumentsOversized"] = True
+            arg_bytes = existing_dict.get("argumentsBytes")
+            if type(arg_bytes) is not int and isinstance(entry.get("rawArguments"), str):
+                arg_bytes = len(entry["rawArguments"].encode("utf-8"))
+            if type(arg_bytes) is int and arg_bytes >= 0:
+                next_rec["argumentsBytes"] = arg_bytes
         if evidence is not None:
             next_rec["evidence"] = evidence
         if continuation is not None:

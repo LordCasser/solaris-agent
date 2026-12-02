@@ -5,6 +5,20 @@ from typing import Any, Callable
 
 from ..errors import ModelError
 
+_USAGE_FIELD_SET = frozenset({"input", "output", "cacheRead", "cacheWrite", "reasoning"})
+
+
+def _normalize_final_fields(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item in _USAGE_FIELD_SET and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
 
 async def run_model_attempt(
     *,
@@ -26,6 +40,7 @@ async def run_model_attempt(
     idle_seconds = (stream_idle_timeout_ms / 1000.0) if stream_idle_timeout_ms is not None else None
     result_event: dict[str, Any] | None = None
     last_usage: dict[str, int] = {}
+    last_final_fields: list[str] = []
     aiter = stream.__aiter__()
 
     try:
@@ -43,8 +58,13 @@ async def run_model_attempt(
             if not isinstance(event, dict):
                 raise ModelError("invalid-stream")
             etype = event.get("type")
-            if etype == "usage" and isinstance(event.get("usage"), dict):
-                last_usage = {**last_usage, **event["usage"]}
+            if etype == "usage":
+                if isinstance(event.get("usage"), dict):
+                    last_usage = {**last_usage, **event["usage"]}
+                if "finalFields" in event:
+                    for field in _normalize_final_fields(event.get("finalFields")):
+                        if field not in last_final_fields:
+                            last_final_fields.append(field)
             if on_event is not None:
                 try:
                     on_event(event)
@@ -80,11 +100,16 @@ async def run_model_attempt(
         blocks = [{"type": "text", "text": text}] if text else []
     usage = result_event.get("usage")
     merged_usage = {**last_usage, **(usage if isinstance(usage, dict) else {})}
+    res_final_fields = _normalize_final_fields(result_event.get("finalFields"))
+    final_fields = res_final_fields if res_final_fields else last_final_fields
 
-    return {
+    out: dict[str, Any] = {
         "text": text,
         "blocks": blocks,
         "stop": stop,
         "toolCalls": tool_calls,
         "usage": merged_usage,
     }
+    if final_fields:
+        out["finalFields"] = final_fields
+    return out

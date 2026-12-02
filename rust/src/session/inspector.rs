@@ -8,12 +8,13 @@ use serde_json::Value;
 
 use crate::errors::{Error, Result};
 use crate::observation::indexed::{
-    ArtifactSlice, BranchSummary, InspectorSessionView, MessageSummariesOptions,
+    ArtifactSlice, ArtifactSource, BranchSummary, InspectorSessionView, MessageSummariesOptions,
     MessageSummaryPage, MessagesPage, MessagesPageOptions, ReadArtifactOptions,
-    ToolFactsByRefsOptions, ToolFactsByRefsResult, project_branches, project_conversations_summary,
-    project_inspector_session_view, project_message_summaries, project_messages_page,
-    project_read_artifact, project_tool_facts_by_refs, project_tool_facts_from_journal,
-    project_tool_value_from_journal, project_turns_in_branch,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolFactsOptions, project_artifact_source,
+    project_branches, project_conversations_summary, project_inspector_session_view,
+    project_message_summaries, project_messages_page, project_read_artifact,
+    project_tool_facts_by_refs, project_tool_facts_from_journal, project_tool_value_from_journal,
+    project_turns_in_branch,
 };
 use crate::session::timeline::list_safe_points as project_safe_points;
 use crate::storage::Journal;
@@ -126,16 +127,33 @@ impl SessionInspector {
         limit: Option<usize>,
         cursor: usize,
     ) -> Result<Vec<Value>> {
-        self.with_inner(|inner| {
-            project_tool_facts_from_journal(
-                &mut inner.journal,
-                conversation_id,
-                turn_id,
-                branch_id,
-                limit,
-                cursor,
-            )
+        self.tool_facts_with_options(ToolFactsOptions {
+            conversation_id: conversation_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            branch_id: branch_id.map(str::to_owned),
+            limit,
+            cursor,
+            include_values: false,
+            include_arguments: false,
         })
+    }
+
+    /// Branch-aware paginated tool call facts with optional `include_values` and `include_arguments`
+    /// (zero `artifacts/` disk reads when both are `false`; `503 artifact-unavailable` on missing/tampered artifacts).
+    pub fn tool_facts_with_options(&self, options: ToolFactsOptions) -> Result<Vec<Value>> {
+        self.with_inner(|inner| {
+            project_tool_facts_from_journal(&mut inner.journal, &inner.artifacts_dir, &options)
+        })
+    }
+
+    /// Zero-disk-I/O, zero-`pread` artifact provenance lookup scoped to the active or specified `branch_id`
+    /// (`503 session-closed`, `400 invalid-arguments`, `404 branch-not-found`, `Ok(None)` when unowned).
+    pub fn artifact_source(
+        &self,
+        artifact_ref: &str,
+        branch_id: Option<&str>,
+    ) -> Result<Option<ArtifactSource>> {
+        self.with_inner(|inner| project_artifact_source(&inner.journal, artifact_ref, branch_id))
     }
 
     /// Branch-scoped, symlink-safe, full-file SHA-256-verified read-only artifact slicing.

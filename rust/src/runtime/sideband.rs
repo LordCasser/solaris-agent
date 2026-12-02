@@ -620,23 +620,27 @@ pub(crate) async fn run_sideband(
             "blocks": outcome.blocks,
             "stop": outcome.stop,
         });
+        let mut att_rec = json!({
+            "requestRef": req_ref,
+            "number": 1,
+            "status": "succeeded",
+            "responseRef": req_ref,
+            "conversationId": conversation_id,
+            "purpose": purpose,
+            "model": snap.model_key,
+            "text": outcome.text,
+            "blocks": outcome.blocks,
+            "stop": outcome.stop,
+            "usage": outcome.usage,
+            "createdAt": started_at,
+            "finishedAt": finished_at,
+        });
+        if !outcome.final_fields.is_empty() {
+            att_rec["finalFields"] = json!(outcome.final_fields);
+        }
         st.commit_accounting_changes(&[
             request_change(req_val),
-            attempt_change(json!({
-                "requestRef": req_ref,
-                "number": 1,
-                "status": "succeeded",
-                "responseRef": req_ref,
-                "conversationId": conversation_id,
-                "purpose": purpose,
-                "model": snap.model_key,
-                "text": outcome.text,
-                "blocks": outcome.blocks,
-                "stop": outcome.stop,
-                "usage": outcome.usage,
-                "createdAt": started_at,
-                "finishedAt": finished_at,
-            })),
+            attempt_change(att_rec),
         ])?;
         Ok(())
     })?;

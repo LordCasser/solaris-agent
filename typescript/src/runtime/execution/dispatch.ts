@@ -145,6 +145,7 @@ export async function executeToolBatch(
       for (const entry of batchEntries) {
         const record: CallRecord = {
           callRef: entry.callRef,
+          callId: entry.callId,
           conversationId: cid,
           name: entry.name,
           rawArguments: entry.persistedRawArguments,
@@ -178,6 +179,7 @@ export async function executeToolBatch(
         const fp = existing?.toolFingerprint ?? entry.expectedFingerprint;
         const nextRecord: CallRecord = {
           callRef: entry.callRef,
+          callId: existing?.callId ?? entry.callId,
           conversationId: cid,
           name: entry.name,
           rawArguments: entry.persistedRawArguments,
@@ -413,6 +415,7 @@ export async function executeToolBatch(
             const blockedRecord: CallRecord = {
               ...(existing ?? {
                 callRef: entry.callRef,
+                callId: entry.callId,
                 conversationId: cid,
                 name: entry.name,
                 rawArguments: entry.persistedRawArguments,
@@ -421,6 +424,7 @@ export async function executeToolBatch(
                 turnId,
                 requestId,
               }),
+              callId: existing?.callId ?? entry.callId,
               prepared: persistedPrepared,
               status: 'not-executed',
               dispatchStarted: false,
@@ -446,6 +450,7 @@ export async function executeToolBatch(
           const started: CallRecord = {
             ...(existing ?? {
               callRef: entry.callRef,
+              callId: entry.callId,
               conversationId: cid,
               name: entry.name,
               rawArguments: entry.persistedRawArguments,
@@ -454,6 +459,7 @@ export async function executeToolBatch(
               turnId,
               requestId,
             }),
+            callId: existing?.callId ?? entry.callId,
             prepared: persistedPrepared,
             dispatchStarted: true,
             ...(fp === undefined ? {} : { toolFingerprint: fp }),
@@ -796,6 +802,7 @@ export async function executeToolBatch(
                     ? parseCall(entry.callRef, rawCall)
                     : {
                         callRef: entry.callRef,
+                        callId: entry.callId,
                         conversationId: cid,
                         name: entry.name,
                         rawArguments: entry.persistedRawArguments,
@@ -809,6 +816,7 @@ export async function executeToolBatch(
                   return [
                     callChange({
                       ...base,
+                      callId: base.callId ?? entry.callId,
                       prepared: persistedPrepared,
                       interactionId,
                       dispatchStarted: false,

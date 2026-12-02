@@ -363,6 +363,18 @@ async def run_sideband(
 
     await host.run_with_commit_lock(_record_pending)
 
+    stream_usage: dict[str, Any] = {}
+    stream_final_fields: list[str] = []
+
+    def _on_sb_event(ev: dict[str, Any]) -> None:
+        if ev.get("type") == "usage":
+            if isinstance(ev.get("usage"), dict):
+                stream_usage.update(ev["usage"])
+            if isinstance(ev.get("finalFields"), list):
+                for f in ev["finalFields"]:
+                    if isinstance(f, str) and f not in stream_final_fields:
+                        stream_final_fields.append(f)
+
     try:
         outcome = await run_model_attempt(
             protocol=host.protocol,
@@ -371,22 +383,26 @@ async def run_sideband(
             payload=snap["payload"],
             secret=secret,
             stream_idle_timeout_ms=snap["stream_idle_timeout_ms"],
+            on_event=_on_sb_event,
         )
     except asyncio.CancelledError:
         def _record_cancel() -> None:
-            host.commit_accounting_changes([
-                attempt_change({
-                    "requestRef": req_ref,
-                    "number": 1,
-                    "status": "cancelled",
-                    "conversationId": conversation_id,
-                    "purpose": purpose,
-                    "model": snap["model_key"],
-                    "error": {"code": "cancelled"},
-                    "createdAt": started_at,
-                    "finishedAt": now(),
-                })
-            ])
+            rec: dict[str, Any] = {
+                "requestRef": req_ref,
+                "number": 1,
+                "status": "cancelled",
+                "conversationId": conversation_id,
+                "purpose": purpose,
+                "model": snap["model_key"],
+                "error": {"code": "cancelled"},
+                "createdAt": started_at,
+                "finishedAt": now(),
+            }
+            if stream_usage:
+                rec["usage"] = dict(stream_usage)
+            if stream_final_fields:
+                rec["finalFields"] = list(stream_final_fields)
+            host.commit_accounting_changes([attempt_change(rec)])
 
         try:
             await host.run_with_commit_lock(_record_cancel)
@@ -395,19 +411,22 @@ async def run_sideband(
         raise
     except Exception as exc:
         def _record_fail() -> None:
-            host.commit_accounting_changes([
-                attempt_change({
-                    "requestRef": req_ref,
-                    "number": 1,
-                    "status": "failed",
-                    "conversationId": conversation_id,
-                    "purpose": purpose,
-                    "model": snap["model_key"],
-                    "error": {"code": getattr(exc, "code", "model-error")},
-                    "createdAt": started_at,
-                    "finishedAt": now(),
-                })
-            ])
+            rec: dict[str, Any] = {
+                "requestRef": req_ref,
+                "number": 1,
+                "status": "failed",
+                "conversationId": conversation_id,
+                "purpose": purpose,
+                "model": snap["model_key"],
+                "error": {"code": getattr(exc, "code", "model-error")},
+                "createdAt": started_at,
+                "finishedAt": now(),
+            }
+            if stream_usage:
+                rec["usage"] = dict(stream_usage)
+            if stream_final_fields:
+                rec["finalFields"] = list(stream_final_fields)
+            host.commit_accounting_changes([attempt_change(rec)])
 
         await host.run_with_commit_lock(_record_fail)
         raise
@@ -436,6 +455,7 @@ async def run_sideband(
                 "blocks": outcome["blocks"],
                 "stop": outcome["stop"],
                 "usage": outcome["usage"],
+                **({"finalFields": outcome["finalFields"]} if outcome.get("finalFields") else {}),
                 "createdAt": started_at,
                 "finishedAt": finished_at,
             }),

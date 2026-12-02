@@ -12,7 +12,7 @@ use crate::definitions::{
 };
 use crate::errors::{Error, Result};
 use crate::records::interaction::{interaction_change, interaction_key, load_interactions};
-use crate::runtime::host::SessionCore;
+use crate::runtime::host::{SessionCore, SessionState};
 pub(crate) use crate::runtime::tools::builtin_catalog::ASK_USER_TOOL_NAME;
 use crate::util::ids::new_ref;
 use crate::util::time::{Timer, call_later, deadline_after, expired, now, remaining};
@@ -369,7 +369,7 @@ impl InteractionChannel {
         payload: Value,
         timeout_ms: u64,
         timeout_behavior: &str,
-        build_extra_changes: impl FnOnce(&str) -> Vec<Value>,
+        build_extra_changes: impl FnOnce(&str, &SessionState) -> Vec<Value>,
     ) -> Result<(Value, watch::Receiver<Option<Value>>)> {
         let iid = new_ref();
         let created_at = now();
@@ -391,7 +391,7 @@ impl InteractionChannel {
 
         core.with_state(|st| -> Result<()> {
             let mut changes = vec![interaction_change(record.clone())];
-            changes.extend(build_extra_changes(&iid));
+            changes.extend(build_extra_changes(&iid, st));
             st.commit_changes(&changes)?;
             self.inner.lock().unwrap().waiters.insert(
                 iid.clone(),

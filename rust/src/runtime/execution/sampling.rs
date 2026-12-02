@@ -445,6 +445,7 @@ impl ConversationTurnDriver {
                     "failed",
                     &model_err.code,
                     None,
+                    None,
                 );
                 return Err(model_err);
             }
@@ -462,6 +463,7 @@ impl ConversationTurnDriver {
                     &started_at,
                     status,
                     status,
+                    None,
                     None,
                 );
                 if *self.cancel_rx.borrow() {
@@ -481,6 +483,7 @@ impl ConversationTurnDriver {
                     &started_at,
                     if is_int { "interrupted" } else { "cancelled" },
                     &quota_or_cancel_err.code,
+                    None,
                     None,
                 );
                 if *self.cancel_rx.borrow() {
@@ -504,6 +507,7 @@ impl ConversationTurnDriver {
                 "interrupted",
                 "interrupted",
                 Some(&outcome.usage),
+                Some(&outcome.final_fields),
             );
             return Ok(StepSamplingOutcome::RetryLoop);
         }
@@ -554,24 +558,28 @@ impl ConversationTurnDriver {
                         "blocks": outcome.blocks,
                         "stop": outcome.stop,
                     });
+                    let mut att_rec = json!({
+                        "requestRef": req_ref,
+                        "number": 1,
+                        "status": "succeeded",
+                        "responseRef": req_ref,
+                        "conversationId": self.cid,
+                        "turnId": turn_id,
+                        "purpose": "turn",
+                        "model": model_key,
+                        "text": outcome.text,
+                        "blocks": outcome.blocks,
+                        "stop": outcome.stop,
+                        "usage": outcome.usage,
+                        "createdAt": started_at,
+                        "finishedAt": stamp,
+                    });
+                    if !outcome.final_fields.is_empty() {
+                        att_rec["finalFields"] = json!(outcome.final_fields);
+                    }
                     st.commit_accounting_changes(&[
                         request_change(req_val),
-                        attempt_change(json!({
-                            "requestRef": req_ref,
-                            "number": 1,
-                            "status": "succeeded",
-                            "responseRef": req_ref,
-                            "conversationId": self.cid,
-                            "turnId": turn_id,
-                            "purpose": "turn",
-                            "model": model_key,
-                            "text": outcome.text,
-                            "blocks": outcome.blocks,
-                            "stop": outcome.stop,
-                            "usage": outcome.usage,
-                            "createdAt": started_at,
-                            "finishedAt": stamp,
-                        })),
+                        attempt_change(att_rec),
                     ])?;
                     Ok(())
                 })?;
@@ -634,24 +642,28 @@ impl ConversationTurnDriver {
             upd_conv["messageCount"] = json!(msg_idx + 1);
             upd_conv["updatedAt"] = json!(stamp);
 
+            let mut att_rec = json!({
+                "requestRef": req_ref,
+                "number": 1,
+                "status": "succeeded",
+                "responseRef": req_ref,
+                "conversationId": self.cid,
+                "turnId": turn_id,
+                "purpose": "turn",
+                "model": model_key,
+                "text": outcome.text,
+                "blocks": outcome.blocks,
+                "stop": outcome.stop,
+                "usage": outcome.usage,
+                "createdAt": started_at,
+                "finishedAt": stamp,
+            });
+            if !outcome.final_fields.is_empty() {
+                att_rec["finalFields"] = json!(outcome.final_fields);
+            }
             let mut changes = vec![
                 request_change(req_val),
-                attempt_change(json!({
-                    "requestRef": req_ref,
-                    "number": 1,
-                    "status": "succeeded",
-                    "responseRef": req_ref,
-                    "conversationId": self.cid,
-                    "turnId": turn_id,
-                    "purpose": "turn",
-                    "model": model_key,
-                    "text": outcome.text,
-                    "blocks": outcome.blocks,
-                    "stop": outcome.stop,
-                    "usage": outcome.usage,
-                    "createdAt": started_at,
-                    "finishedAt": stamp,
-                })),
+                attempt_change(att_rec),
                 message_change(&self.cid, msg_rec),
                 conversation_change(upd_conv),
             ];
@@ -675,6 +687,7 @@ impl ConversationTurnDriver {
                 }
                 if e.is_oversized {
                     call_rec["argumentsOversized"] = json!(true);
+                    call_rec["argumentsBytes"] = json!(e.raw_arguments.len());
                 }
                 if scheduling_enabled {
                     call_rec["schedule"] = json!({"batchRef": req_ref, "callId": e.call_id});

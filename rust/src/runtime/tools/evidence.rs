@@ -2,8 +2,8 @@
 //! binary-search `encode_artifact_page` (<= 8192 UTF-8 JSON bytes), and strictly scoped `read_artifact`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -75,21 +75,51 @@ fn write_cas_artifact_bytes(artifacts_dir: &Path, digest: &str, raw: &[u8]) -> R
     Ok(())
 }
 
-fn read_cas_artifact_bytes_verified(artifacts_dir: &Path, digest: &str) -> Result<Vec<u8>> {
-    if !is_lower_hex_64(digest) {
-        return Err(Error::new("artifact-unavailable", 503));
+pub(crate) fn read_verified_artifact_file(
+    artifacts_dir: &Path,
+    filename: &str,
+    expected_sha256: &str,
+    err_artifact_ref: &str,
+) -> Result<Vec<u8>> {
+    let unavailable = || {
+        Error::new("artifact-unavailable", 503)
+            .with_details(json!({"artifactRef": err_artifact_ref}))
+    };
+    if !is_lower_hex_64(expected_sha256) {
+        return Err(unavailable());
     }
-    let target = artifacts_dir.join(format!("{digest}.json"));
-    let meta = fs::symlink_metadata(&target).map_err(|_| Error::new("artifact-unavailable", 503))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(Error::new("artifact-unavailable", 503));
+    let dir_meta = fs::symlink_metadata(artifacts_dir).map_err(|_| unavailable())?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(unavailable());
     }
-    let bytes = fs::read(&target).map_err(|_| Error::new("artifact-unavailable", 503))?;
-    let actual = format!("{:x}", Sha256::digest(&bytes));
-    if actual != digest {
-        return Err(Error::new("artifact-unavailable", 503));
+    let target = artifacts_dir.join(filename);
+    let file_meta = fs::symlink_metadata(&target).map_err(|_| unavailable())?;
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return Err(unavailable());
     }
-    Ok(bytes)
+    let mut file = File::open(&target).map_err(|_| unavailable())?;
+    let opened_meta = file.metadata().map_err(|_| unavailable())?;
+    if !opened_meta.is_file() {
+        return Err(unavailable());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (file_meta.dev(), file_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(unavailable());
+        }
+    }
+    let mut raw = Vec::with_capacity(opened_meta.len() as usize);
+    file.read_to_end(&mut raw).map_err(|_| unavailable())?;
+    let actual_sha256 = format!("{:x}", Sha256::digest(&raw));
+    if actual_sha256 != expected_sha256 {
+        return Err(unavailable());
+    }
+    Ok(raw)
+}
+
+pub(crate) fn read_cas_artifact_bytes_verified(artifacts_dir: &Path, digest: &str) -> Result<Vec<u8>> {
+    read_verified_artifact_file(artifacts_dir, &format!("{digest}.json"), digest, digest)
 }
 
 /// Persist raw (un-re-JSON-encoded) display UTF-8 bytes to `<artifacts_dir>/<sha256>.json`

@@ -18,6 +18,7 @@ from ..records.summary import (
     VALID_MESSAGE_ROLES,
     truncate_preview,
 )
+from ..runtime.tools.arguments import INLINE_ARGUMENT_BYTES
 from ..runtime.tools.evidence import ARTIFACT_REF_RE, load_evidence_value
 from ..util.json_copy import clone
 
@@ -48,11 +49,123 @@ def _compact_json_utf8_bytes(item: dict[str, Any]) -> int:
     return len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def _extract_artifact_stub(value: Any, *, alt_key: str | None = None) -> tuple[str, int] | None:
+    """Return ``(sha256, bytes)`` ONLY for genuine offloaded argument/prepared markers (``bytes > 65536``)."""
+    if not isinstance(value, dict):
+        return None
+    keys = set(value)
+    if keys == {"artifactRef", "bytes"}:
+        ref_key = "artifactRef"
+    elif alt_key is not None and keys == {alt_key, "bytes"}:
+        ref_key = alt_key
+    else:
+        return None
+    ref = value.get(ref_key)
+    nbytes = value.get("bytes")
+    if (
+        isinstance(ref, str)
+        and _HEX64_RE.fullmatch(ref) is not None
+        and _is_safe_int(nbytes)
+        and nbytes > INLINE_ARGUMENT_BYTES
+    ):
+        return ref, nbytes
+    return None
+
+
+def extract_call_id(val: dict[str, Any]) -> str | None:
+    """Resolve top-level ``callId`` with backward-compatible fallback to ``schedule.callId``."""
+    cid = val.get("callId")
+    if isinstance(cid, str) and cid:
+        return cid
+    sched = val.get("schedule")
+    if isinstance(sched, dict):
+        scid = sched.get("callId")
+        if isinstance(scid, str) and scid:
+            return scid
+    return None
+
+
+def extract_schedule_view(val: dict[str, Any]) -> dict[str, Any] | None:
+    """Project public ``ToolScheduleView`` (``batchRef``, optional ``ack`` and ``delivered: True``)."""
+    sched = val.get("schedule")
+    if not isinstance(sched, dict):
+        return None
+    batch_ref = sched.get("batchRef")
+    if not isinstance(batch_ref, str) or not batch_ref:
+        return None
+    out: dict[str, Any] = {"batchRef": batch_ref}
+    ack = sched.get("ack")
+    if ack in ("running", "queued"):
+        out["ack"] = ack
+    if sched.get("delivered") is True:
+        out["delivered"] = True
+    return out
+
+
+def extract_call_arguments_meta(
+    val: dict[str, Any],
+) -> tuple[int | None, str | None, bool, str | None, str | None]:
+    """Zero-disk-I/O extraction of ``(argumentsBytes, argumentsArtifactRef, argumentsOversized, inlineRaw, preparedArtifactRef)``."""
+    oversized = val.get("argumentsOversized") is True
+    raw_args = val.get("rawArguments")
+    arguments_bytes: int | None = None
+    arguments_artifact_ref: str | None = None
+    inline_raw: str | None = None
+
+    if oversized:
+        rec_bytes = val.get("argumentsBytes")
+        if _is_safe_int(rec_bytes):
+            arguments_bytes = rec_bytes
+    else:
+        arg_stub = _extract_artifact_stub(raw_args, alt_key="argumentsRef")
+        if arg_stub is not None:
+            arguments_artifact_ref, arguments_bytes = arg_stub
+        elif isinstance(raw_args, str):
+            inline_raw = raw_args
+            arguments_bytes = len(raw_args.encode("utf-8"))
+
+    prep_stub = _extract_artifact_stub(val.get("prepared"), alt_key="preparedRef")
+    prepared_artifact_ref = prep_stub[0] if prep_stub is not None else None
+    return (
+        arguments_bytes,
+        arguments_artifact_ref,
+        oversized,
+        inline_raw,
+        prepared_artifact_ref,
+    )
+
+
+def _load_offloaded_raw_arguments(artifacts_dir: Path | None, sha256: str) -> str:
+    if artifacts_dir is None:
+        raise ServiceError("artifact-unavailable", 503, {"sha256": sha256})
+    raw = _read_verified_artifact_file(artifacts_dir / f"{sha256}.json", sha256)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ServiceError("artifact-unavailable", 503, {"sha256": sha256}) from None
+    if isinstance(parsed, dict) and isinstance(parsed.get("raw"), str):
+        return parsed["raw"]
+    if isinstance(parsed, str):
+        return parsed
+    raise ServiceError("artifact-unavailable", 503, {"sha256": sha256})
+
+
+def _load_offloaded_prepared(artifacts_dir: Path | None, sha256: str) -> Any:
+    if artifacts_dir is None:
+        raise ServiceError("artifact-unavailable", 503, {"sha256": sha256})
+    raw = _read_verified_artifact_file(artifacts_dir / f"{sha256}.json", sha256)
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ServiceError("artifact-unavailable", 503, {"sha256": sha256}) from None
+
+
 def format_tool_fact(
     val: dict[str, Any],
     *,
     fallback_call_ref: str | None = None,
     include_value: bool = False,
+    include_arguments: bool = False,
     artifacts_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Project one persisted ``CallRecord`` into the cross-language unified ``ToolFact`` shape."""
@@ -65,6 +178,9 @@ def format_tool_fact(
         "status": val.get("status"),
         "dispatchStarted": bool(val.get("dispatchStarted", False)),
     }
+    call_id = extract_call_id(val)
+    if call_id is not None:
+        fact["callId"] = call_id
     if "interactionId" in val and val["interactionId"] is not None:
         fact["interactionId"] = val["interactionId"]
     if "error" in val and val["error"] is not None:
@@ -82,9 +198,39 @@ def format_tool_fact(
         fact["continuation"] = clone(cont)
         if "artifactRef" not in fact and isinstance(cont.get("p1"), str):
             fact["artifactRef"] = cont["p1"]
+
+    arg_bytes, arg_art_ref, arg_oversized, inline_raw, prep_art_ref = extract_call_arguments_meta(val)
+    if arg_bytes is not None:
+        fact["argumentsBytes"] = arg_bytes
+    if arg_art_ref is not None:
+        fact["argumentsArtifactRef"] = arg_art_ref
+    if arg_oversized:
+        fact["argumentsOversized"] = True
+    if prep_art_ref is not None:
+        fact["preparedArtifactRef"] = prep_art_ref
+
+    sched_view = extract_schedule_view(val)
+    if sched_view is not None:
+        fact["schedule"] = sched_view
+
     if include_value and artifacts_dir is not None and isinstance(ev, dict):
         if "value" in ev or "artifactRef" in ev:
             fact["value"] = clone(load_evidence_value(ev, artifacts_dir))
+
+    if include_arguments:
+        if not arg_oversized:
+            if inline_raw is not None:
+                fact["rawArguments"] = inline_raw
+            elif arg_art_ref is not None:
+                fact["rawArguments"] = _load_offloaded_raw_arguments(artifacts_dir, arg_art_ref)
+        raw_prep = val.get("prepared")
+        if prep_art_ref is not None:
+            loaded_prep = _load_offloaded_prepared(artifacts_dir, prep_art_ref)
+            if loaded_prep is not None:
+                fact["prepared"] = clone(loaded_prep)
+        elif raw_prep is not None:
+            fact["prepared"] = clone(raw_prep)
+
     return fact
 
 
@@ -363,6 +509,7 @@ def query_tool_facts_by_refs(
     options: dict[str, Any] | None = None,
     *,
     include_values: bool | None = None,
+    include_arguments: bool | None = None,
     branch_id: str | None = None,
     scoped_conversation_id: str | None = None,
 ) -> dict[str, Any]:
@@ -381,15 +528,25 @@ def query_tool_facts_by_refs(
             dedup_refs.append(ref)
 
     eff_include_values = include_values
+    eff_include_arguments = include_arguments
     eff_branch_id = branch_id
     if options is not None:
         if not isinstance(options, dict):
             raise _invalid_arg("options")
-        extra = set(options) - {"includeValues", "include_values", "branchId", "branch_id"}
+        extra = set(options) - {
+            "includeValues",
+            "include_values",
+            "includeArguments",
+            "include_arguments",
+            "branchId",
+            "branch_id",
+        }
         if extra:
             raise _invalid_arg("options", {"unknownFields": sorted(extra)})
         if "includeValues" in options and "include_values" in options:
             raise _invalid_arg("includeValues")
+        if "includeArguments" in options and "include_arguments" in options:
+            raise _invalid_arg("includeArguments")
         if "branchId" in options and "branch_id" in options:
             raise _invalid_arg("branchId")
         if eff_include_values is None:
@@ -397,6 +554,11 @@ def query_tool_facts_by_refs(
                 eff_include_values = options["includeValues"]
             elif "include_values" in options:
                 eff_include_values = options["include_values"]
+        if eff_include_arguments is None:
+            if "includeArguments" in options:
+                eff_include_arguments = options["includeArguments"]
+            elif "include_arguments" in options:
+                eff_include_arguments = options["include_arguments"]
         if eff_branch_id is None:
             if "branchId" in options:
                 eff_branch_id = options["branchId"]
@@ -407,6 +569,10 @@ def query_tool_facts_by_refs(
         eff_include_values = False
     if type(eff_include_values) is not bool:
         raise _invalid_arg("includeValues")
+    if eff_include_arguments is None:
+        eff_include_arguments = False
+    if type(eff_include_arguments) is not bool:
+        raise _invalid_arg("includeArguments")
     if eff_branch_id is not None and (not isinstance(eff_branch_id, str) or not eff_branch_id):
         raise _invalid_arg("branchId")
 
@@ -429,6 +595,7 @@ def query_tool_facts_by_refs(
                 val,
                 fallback_call_ref=ref,
                 include_value=eff_include_values,
+                include_arguments=eff_include_arguments,
                 artifacts_dir=artifacts_dir,
             )
         )
@@ -761,6 +928,286 @@ def _read_verified_artifact_file(path: Path, expected_sha: str) -> bytes:
     return raw
 
 
+def _call_admission_sort_key(
+    sec: Any,
+    cref: str,
+    latest_seq: int,
+    visible_node_seqs: set[int] | None,
+) -> tuple[int, int, str]:
+    """Deterministic ``(firstCommitSeq ASC, changeIndex ASC, callRef ASC)`` key for CAS tie-breaking."""
+    key = f"call:{cref}"
+    versions = sec.version_seqs.get(key) or ()
+    first_seq: int | None = None
+    for s in versions:
+        if visible_node_seqs is not None and s not in visible_node_seqs:
+            continue
+        if sec.is_non_null_at(key, s):
+            first_seq = s
+            break
+    if first_seq is None:
+        first_seq = latest_seq
+    first_meta = sec.calls_meta_at.get((cref, first_seq))
+    first_change_idx = int(first_meta.get("changeIndex", 0)) if isinstance(first_meta, dict) else 0
+    return (first_seq, first_change_idx, cref)
+
+
+def _build_call_artifact_source(
+    *,
+    artifact_ref: str,
+    sha256: str,
+    content_kind: str,
+    kind: str,
+    cm: dict[str, Any],
+) -> dict[str, Any]:
+    src: dict[str, Any] = {
+        "artifactRef": artifact_ref,
+        "sha256": sha256,
+        "contentKind": content_kind,
+        "kind": kind,
+        "callRef": cm["callRef"],
+        "toolName": cm.get("name"),
+        "conversationId": cm.get("conversationId"),
+    }
+    tid = cm.get("turnId")
+    if isinstance(tid, str) and tid:
+        src["turnId"] = tid
+    return src
+
+
+def _build_message_image_source(
+    *,
+    artifact_ref: str,
+    m_meta: dict[str, Any],
+) -> dict[str, Any]:
+    src: dict[str, Any] = {
+        "artifactRef": artifact_ref,
+        "sha256": artifact_ref,
+        "contentKind": "binary",
+        "kind": "message_image",
+        "conversationId": m_meta["cid"],
+        "messageIndex": m_meta["index"],
+        "role": m_meta["role"],
+    }
+    tid = m_meta.get("turnId")
+    if isinstance(tid, str) and tid:
+        src["turnId"] = tid
+    cref = m_meta.get("callRef")
+    if isinstance(cref, str) and cref:
+        src["callRef"] = cref
+    tname = m_meta.get("name")
+    if isinstance(tname, str) and tname:
+        src["toolName"] = tname
+    return src
+
+
+def _resolve_artifact_target(
+    journal: Any,
+    artifacts_dir: Path,
+    artifact_ref: str,
+    *,
+    branch_id: str | None = None,
+) -> tuple[Path, str, str, dict[str, Any]] | None:
+    """Pure in-memory deterministic branch-scoped artifact resolver (0 disk reads, 0 journal preads)."""
+    resolved_branch_id, branch_seqs, tl_idx = journal.resolve_branch_seqs(branch_id)
+    if branch_seqs is not None:
+        visible_node_seqs: set[int] | None = branch_seqs
+    elif resolved_branch_id is not None:
+        vis = timeline_rec.visible(tl_idx, branch_id=resolved_branch_id)
+        visible_node_seqs = (
+            {int(tl_idx["nodes"][nid]["seq"]) for nid in vis["nodes"]}
+            if vis is not None
+            else None
+        )
+    else:
+        visible_node_seqs = None
+
+    sec = journal.secondary_meta
+    if branch_seqs is None:
+        visible_call_entries = [
+            (cref, entry[0], entry[1])
+            for cref, entry in sec.active_calls.items()
+        ]
+    else:
+        visible_call_entries = []
+        for key in sec.key_order:
+            if not key.startswith("call:"):
+                continue
+            cref = key[5:]
+            seq = sec.latest_seq_in(key, branch_seqs)
+            if seq is not None and sec.is_non_null_at(key, seq):
+                c_meta = sec.calls_meta_at.get((cref, seq))
+                if c_meta is not None:
+                    visible_call_entries.append((cref, seq, c_meta))
+
+    visible_call_entries.sort(
+        key=lambda item: _call_admission_sort_key(sec, item[0], item[1], visible_node_seqs)
+    )
+    ordered_calls = [item[2] for item in visible_call_entries]
+
+    # Tier 0: p1.<64-hex> -> CallMeta.p1 (earliest firstCommitSeq ASC, changeIndex ASC)
+    if artifact_ref.startswith("p1."):
+        for cm in ordered_calls:
+            if cm.get("p1") == artifact_ref:
+                digest = cm.get("continuationDigest")
+                if isinstance(digest, str) and _HEX64_RE.fullmatch(digest) is not None:
+                    source = _build_call_artifact_source(
+                        artifact_ref=artifact_ref,
+                        sha256=digest,
+                        content_kind="text",
+                        kind="tool_continuation",
+                        cm=cm,
+                    )
+                    return artifacts_dir / f"{digest}.json", digest, "text", source
+        return None
+
+    # Tier (a1): CallMeta.evidenceArtifactRef -> tool_evidence (json)
+    for cm in ordered_calls:
+        if cm.get("evidenceArtifactRef") == artifact_ref:
+            source = _build_call_artifact_source(
+                artifact_ref=artifact_ref,
+                sha256=artifact_ref,
+                content_kind="json",
+                kind="tool_evidence",
+                cm=cm,
+            )
+            return artifacts_dir / f"{artifact_ref}.json", artifact_ref, "json", source
+
+    # Tier (a2): CallMeta.argsArtifactRef -> tool_arguments (json)
+    for cm in ordered_calls:
+        if cm.get("argsArtifactRef") == artifact_ref:
+            source = _build_call_artifact_source(
+                artifact_ref=artifact_ref,
+                sha256=artifact_ref,
+                content_kind="json",
+                kind="tool_arguments",
+                cm=cm,
+            )
+            return artifacts_dir / f"{artifact_ref}.json", artifact_ref, "json", source
+
+    # Tier (a3): CallMeta.preparedArtifactRef -> tool_prepared (json)
+    for cm in ordered_calls:
+        if cm.get("preparedArtifactRef") == artifact_ref:
+            source = _build_call_artifact_source(
+                artifact_ref=artifact_ref,
+                sha256=artifact_ref,
+                content_kind="json",
+                kind="tool_prepared",
+                cm=cm,
+            )
+            return artifacts_dir / f"{artifact_ref}.json", artifact_ref, "json", source
+
+    # Tier (b): RequestMeta.resultBodyArtifactRef -> response_body (json), earliest (commitSeq ASC, requestRef ASC)
+    matching_reqs: list[tuple[int, str]] = []
+    for rref, req_seq in sec.request_refs_by_result_body.get(artifact_ref) or ():
+        if not sec.is_non_null_at(f"request:{rref}", req_seq):
+            continue
+        if is_seq_visible_in_branch(tl_idx, resolved_branch_id, visible_node_seqs, req_seq):
+            matching_reqs.append((req_seq, rref))
+    if matching_reqs:
+        matching_reqs.sort(key=lambda pair: (pair[0], pair[1]))
+        best_seq, best_rref = matching_reqs[0]
+        r_meta = sec.requests_meta_at.get((best_rref, best_seq))
+        if r_meta is None:
+            latest_entry = sec.requests_latest.get(best_rref)
+            r_meta = latest_entry[1] if latest_entry is not None else {}
+        resp_dir = getattr(journal, "_response_artifacts_dir", None) or artifacts_dir
+        source = {
+            "artifactRef": artifact_ref,
+            "sha256": artifact_ref,
+            "contentKind": "json",
+            "kind": "response_body",
+            "requestRef": best_rref,
+            "conversationId": r_meta.get("conversationId") if isinstance(r_meta, dict) else None,
+            "model": r_meta.get("model") if isinstance(r_meta, dict) else None,
+            "purpose": r_meta.get("purpose") if isinstance(r_meta, dict) else None,
+        }
+        if isinstance(r_meta, dict) and isinstance(r_meta.get("turnId"), str) and r_meta["turnId"]:
+            source["turnId"] = r_meta["turnId"]
+        return Path(resp_dir) / f"{artifact_ref}.json", artifact_ref, "json", source
+
+    # Tier (c): CallMeta.continuationDigest -> tool_continuation (text)
+    for cm in ordered_calls:
+        if cm.get("continuationDigest") == artifact_ref:
+            source = _build_call_artifact_source(
+                artifact_ref=artifact_ref,
+                sha256=artifact_ref,
+                content_kind="text",
+                kind="tool_continuation",
+                cm=cm,
+            )
+            return artifacts_dir / f"{artifact_ref}.json", artifact_ref, "text", source
+
+    # Tier (d1): CallMeta.receiptImageRefs -> tool_image (binary), strictly BEFORE MessageMeta.imageArtifactRefs
+    for cm in ordered_calls:
+        if artifact_ref in (cm.get("receiptImageRefs") or ()):
+            source = _build_call_artifact_source(
+                artifact_ref=artifact_ref,
+                sha256=artifact_ref,
+                content_kind="binary",
+                kind="tool_image",
+                cm=cm,
+            )
+            return artifacts_dir / f"{artifact_ref}.bin", artifact_ref, "binary", source
+
+    # Tier (d2): MessageMeta.imageArtifactRefs -> message_image (binary), earliest (conversationId ASC, messageIndex ASC)
+    if branch_seqs is None:
+        for cid in sorted(sec.active_conv_messages):
+            conv_map = sec.active_conv_messages[cid]
+            for idx in sec.active_sorted_message_indices(cid):
+                m_meta = conv_map[idx][1]
+                if artifact_ref in (m_meta.get("imageArtifactRefs") or ()):
+                    source = _build_message_image_source(artifact_ref=artifact_ref, m_meta=m_meta)
+                    return artifacts_dir / f"{artifact_ref}.bin", artifact_ref, "binary", source
+    else:
+        for cid in sorted(sec.conv_msg_all_indices):
+            metas = sec.get_conversation_message_metas(cid, branch_seqs)
+            for m_meta in metas:
+                if artifact_ref in (m_meta.get("imageArtifactRefs") or ()):
+                    source = _build_message_image_source(artifact_ref=artifact_ref, m_meta=m_meta)
+                    return artifacts_dir / f"{artifact_ref}.bin", artifact_ref, "binary", source
+
+    return None
+
+
+def query_artifact_source(
+    journal: Any,
+    artifacts_dir: Path,
+    artifact_ref: str,
+    options: dict[str, Any] | None = None,
+    *,
+    branch_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Zero-disk-I/O, zero-journal-pread deterministic provenance lookup for ``artifact_ref``."""
+    if not isinstance(artifact_ref, str) or ARTIFACT_REF_RE.fullmatch(artifact_ref) is None:
+        raise _invalid_arg("artifactRef")
+
+    eff_branch_id = branch_id
+    if options is not None:
+        if not isinstance(options, dict):
+            raise _invalid_arg("options")
+        extra = set(options) - {"branchId", "branch_id"}
+        if extra:
+            raise _invalid_arg("options", {"unknownFields": sorted(extra)})
+        if "branchId" in options and "branch_id" in options:
+            raise _invalid_arg("branchId")
+        if eff_branch_id is None:
+            if "branchId" in options:
+                eff_branch_id = options["branchId"]
+            elif "branch_id" in options:
+                eff_branch_id = options["branch_id"]
+
+    if eff_branch_id is not None and (not isinstance(eff_branch_id, str) or not eff_branch_id):
+        raise _invalid_arg("branchId")
+
+    resolved = _resolve_artifact_target(
+        journal,
+        artifacts_dir,
+        artifact_ref,
+        branch_id=eff_branch_id,
+    )
+    return None if resolved is None else resolved[3]
+
+
 def query_read_artifact(
     journal: Any,
     artifacts_dir: Path,
@@ -807,114 +1254,16 @@ def query_read_artifact(
     if type(eff_limit) is not int or not 1 <= eff_limit <= MAX_HOST_ARTIFACT_LIMIT:
         raise _invalid_arg("limit")
 
-    resolved_branch_id, branch_seqs, tl_idx = journal.resolve_branch_seqs(eff_branch_id)
-    if branch_seqs is not None:
-        visible_node_seqs: set[int] | None = branch_seqs
-    elif resolved_branch_id is not None:
-        vis = timeline_rec.visible(tl_idx, branch_id=resolved_branch_id)
-        visible_node_seqs = (
-            {int(tl_idx["nodes"][nid]["seq"]) for nid in vis["nodes"]}
-            if vis is not None
-            else None
-        )
-    else:
-        visible_node_seqs = None
-
-    sec = journal.secondary_meta
-    if branch_seqs is None:
-        visible_calls = [entry[1] for entry in sec.active_calls.values()]
-    else:
-        visible_calls = []
-        for key in sec.key_order:
-            if not key.startswith("call:"):
-                continue
-            cref = key[5:]
-            seq = sec.latest_seq_in(key, branch_seqs)
-            if seq is not None and sec.is_non_null_at(key, seq):
-                c_meta = sec.calls_meta_at.get((cref, seq))
-                if c_meta is not None:
-                    visible_calls.append(c_meta)
-
-    target_path: Path | None = None
-    expected_sha: str | None = None
-    kind: str | None = None
-
-    if artifact_ref.startswith("p1."):
-        for cm in visible_calls:
-            if cm.get("p1") == artifact_ref:
-                digest = cm.get("continuationDigest")
-                if isinstance(digest, str) and _HEX64_RE.fullmatch(digest) is not None:
-                    expected_sha = digest
-                    target_path = artifacts_dir / f"{digest}.json"
-                    kind = "text"
-                    break
-    else:
-        # Strict precedence:
-        # (a) CallMeta.{evidenceArtifactRef, argsArtifactRef, preparedArtifactRef} -> json
-        for cm in visible_calls:
-            if (
-                cm.get("evidenceArtifactRef") == artifact_ref
-                or cm.get("argsArtifactRef") == artifact_ref
-                or cm.get("preparedArtifactRef") == artifact_ref
-            ):
-                expected_sha = artifact_ref
-                target_path = artifacts_dir / f"{artifact_ref}.json"
-                kind = "json"
-                break
-
-        # (b) RequestMeta.resultBodyArtifactRef -> json (branch-isolated via timeline intervals)
-        if target_path is None:
-            for rref, req_seq in sec.request_refs_by_result_body.get(artifact_ref) or ():
-                if not sec.is_non_null_at(f"request:{rref}", req_seq):
-                    continue
-                if is_seq_visible_in_branch(tl_idx, resolved_branch_id, visible_node_seqs, req_seq):
-                    resp_dir = getattr(journal, "_response_artifacts_dir", None) or artifacts_dir
-                    expected_sha = artifact_ref
-                    target_path = Path(resp_dir) / f"{artifact_ref}.json"
-                    kind = "json"
-                    break
-
-        # (c) CallMeta.continuationDigest -> text
-        if target_path is None:
-            for cm in visible_calls:
-                if cm.get("continuationDigest") == artifact_ref:
-                    expected_sha = artifact_ref
-                    target_path = artifacts_dir / f"{artifact_ref}.json"
-                    kind = "text"
-                    break
-
-        # (d) Externalized MessageMeta.imageArtifactRefs / CallMeta.receiptImageRefs -> binary
-        if target_path is None:
-            matched_image = any(
-                artifact_ref in (cm.get("receiptImageRefs") or ())
-                for cm in visible_calls
-            )
-            if not matched_image:
-                if branch_seqs is None:
-                    for conv_map in sec.active_conv_messages.values():
-                        if any(
-                            artifact_ref in (m_meta.get("imageArtifactRefs") or ())
-                            for _mseq, m_meta in conv_map.values()
-                        ):
-                            matched_image = True
-                            break
-                else:
-                    for cid in sec.conv_msg_all_indices:
-                        metas = sec.get_conversation_message_metas(cid, branch_seqs)
-                        if any(
-                            artifact_ref in (m_meta.get("imageArtifactRefs") or ())
-                            for m_meta in metas
-                        ):
-                            matched_image = True
-                            break
-            if matched_image:
-                expected_sha = artifact_ref
-                target_path = artifacts_dir / f"{artifact_ref}.bin"
-                kind = "binary"
-
-    if target_path is None or expected_sha is None or kind is None:
+    resolved = _resolve_artifact_target(
+        journal,
+        artifacts_dir,
+        artifact_ref,
+        branch_id=eff_branch_id,
+    )
+    if resolved is None:
         raise ServiceError("artifact-not-found", 404, {"artifactRef": artifact_ref})
 
+    target_path, expected_sha, kind, source = resolved
     raw = _read_verified_artifact_file(target_path, expected_sha)
     total_bytes = len(raw)
     if eff_offset >= total_bytes:
@@ -933,4 +1282,5 @@ def query_read_artifact(
         "offset": eff_offset,
         "totalBytes": total_bytes,
         "done": done,
+        "source": source,
     }

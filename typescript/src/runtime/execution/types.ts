@@ -148,6 +148,7 @@ export type TurnDriverHost = {
   readonly firstCommitSeq: (recordId: string) => number | undefined;
   readonly getSurface: () => HostSurfaceSnapshot;
   readonly getOverrides: () => SessionOverridesPair;
+  readonly isCompatible: () => boolean;
   readonly acquireToolLease: (def: ToolDefinition) => () => void;
   readonly hasTreePeers: () => boolean;
   readonly getConversation: (cid?: string) => ConversationRecord | undefined;

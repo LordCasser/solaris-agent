@@ -23,6 +23,7 @@ from ...surface.tool_pool import recheck_domain_tool_dispatch
 from ...util.ids import new_ref
 from ...util.json_copy import clone
 from ...util.time import expired, now
+from ..collaboration.inbox import load_queued_inbox
 from ..interaction import (
     approval_denied_receipt,
     approval_timeout_receipt,
@@ -398,8 +399,17 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 upd["updatedAt"] = stamp
                 changes.append(conversation_change(upd))
                 recovered_convs.append(cid)
-            elif val["lifecycle"] == "idle":
-                if load_pending_directives(host.journal.records, cid, only_queued=True):
+
+            if val["lifecycle"] == "idle" and cid not in idle_to_drain:
+                has_queued_pd = bool(load_pending_directives(host.journal.records, cid, only_queued=True))
+                has_wake_inbox = any(
+                    m.get("wake") == "always"
+                    for m in load_queued_inbox(host.journal.records, cid)
+                ) and not any(
+                    r.get("kind") == "ask_user"
+                    for r in load_interactions(host.journal.records, conversation_id=cid, status="pending")
+                )
+                if has_queued_pd or has_wake_inbox:
                     idle_to_drain.append(cid)
 
         if changes:

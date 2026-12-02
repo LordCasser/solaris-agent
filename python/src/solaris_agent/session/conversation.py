@@ -99,6 +99,7 @@ class ConversationHandle:
         options: dict[str, Any] | None = None,
         *,
         include_values: bool | None = None,
+        include_arguments: bool | None = None,
         branch_id: str | None = None,
     ) -> dict[str, Any]:
         """Orthogonal O(k) batch lookup of tool facts scoped strictly to this conversation."""
@@ -109,6 +110,7 @@ class ConversationHandle:
             call_refs,
             options,
             include_values=include_values,
+            include_arguments=include_arguments,
             branch_id=branch_id,
             scoped_conversation_id=self.id,
         )

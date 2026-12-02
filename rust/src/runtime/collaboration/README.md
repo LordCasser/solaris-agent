@@ -7,7 +7,7 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../collaboration.rs](../collaboration.rs) | 父模块声明 |
-| [inbox.rs](inbox.rs) | 持久化收件箱记录构造（含多跳原生产者 `artifactOrigins` 保留）、外部事件按键合并 `build_or_coalesce_external_inbox_record`、边界排空转合成配对 `drain_inbox_to_synthetic_changes` 与唤醒判据 `has_wakeable_inbox` |
+| [inbox.rs](inbox.rs) | 持久化收件箱记录构造（含多跳原生产者 `artifactOrigins` 保留）、外部事件按键合并 `build_or_coalesce_external_inbox_record`、边界排空转合成配对 `drain_inbox_to_synthetic_changes`、唤醒判据 `has_wakeable_inbox`/`has_always_wake_inbox` 及挂起 `ask_user` 保护检查 `has_pending_ask_user` |
 | [wait_graph.rs](wait_graph.rs) | 实时跨对话依赖等待图 `DependencyWaitGraph` 与 RAII `WaitLease`，同步 DFS 环路检测拦截循环等待（`409 deadlock-detected`） |
 | [spawn.rs](spawn.rs) | `conversation_spawn` 参数解析与校验（含可选 `skills` 上限 64 项与严禁 `metadata`） |
 | [observe.rs](observe.rs) | `conversation_observe` 参数解析、即时快照与阻塞等待变化（集成 `WaitLease`） |

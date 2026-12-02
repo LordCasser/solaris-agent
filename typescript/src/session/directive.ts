@@ -8,12 +8,14 @@ import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, StoredMessagePart } from '../llm/types.js';
 import {
+  loadQueuedPendingDirectives,
   pendingDirectiveKey,
   type ActiveBinding,
   type ConversationRecord,
   type PauseReason,
 } from '../records/conversation.js';
 import { effectiveMaxOutputTokens } from '../runtime/context/request.js';
+import { applyBindingDelta } from '../runtime/execution/boundary.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { DirectiveControl, ReducedBehaviorSet } from '../runtime/execution/types.js';
 import {
@@ -653,8 +655,46 @@ export async function executeSessionDirective(
       if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
 
       const availableSkills = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
+      let projectedBinding = conv.activeBinding;
+      if (existingDriver !== undefined && existingDriver.isRunning) {
+        if (existingDriver.pendingInterrupt !== null) {
+          projectedBinding = applyBindingDelta(
+            projectedBinding,
+            existingDriver.pendingInterrupt.reduced,
+            surface.modelCatalog,
+          );
+        }
+        for (const queuedSteer of existingDriver.steerQueue) {
+          projectedBinding = applyBindingDelta(projectedBinding, queuedSteer.reduced, surface.modelCatalog);
+        }
+        if (control === 'followUp') {
+          for (const queuedFollowUp of existingDriver.followUpQueue) {
+            projectedBinding = applyBindingDelta(projectedBinding, queuedFollowUp.reduced, surface.modelCatalog);
+          }
+        }
+      } else if (conv.lifecycle === 'idle' && control === 'followUp') {
+        const durableQueued = loadQueuedPendingDirectives(branchRecords, conversationId);
+        for (const rec of durableQueued) {
+          if (rec.control !== 'followUp') {
+            projectedBinding = applyBindingDelta(
+              projectedBinding,
+              rec.reduced as ReducedBehaviorSet,
+              surface.modelCatalog,
+            );
+          }
+        }
+        for (const rec of durableQueued) {
+          if (rec.control === 'followUp') {
+            projectedBinding = applyBindingDelta(
+              projectedBinding,
+              rec.reduced as ReducedBehaviorSet,
+              surface.modelCatalog,
+            );
+          }
+        }
+      }
       const checked = preflightDirectiveBinding({
-        conversation: conv,
+        conversation: { ...conv, activeBinding: projectedBinding },
         profile,
         reduced,
         catalog: surface.modelCatalog,
@@ -681,6 +721,7 @@ export async function executeSessionDirective(
         turnId?: string;
         lifecycle: ConversationRecord['lifecycle'];
         pauseReason?: PauseReason;
+        binding?: ActiveBinding;
       }): readonly Change[] => {
         const res: DirectiveResult = {
           control,
@@ -691,7 +732,7 @@ export async function executeSessionDirective(
           ...(applied.turnId === undefined ? {} : { turnId: applied.turnId }),
           lifecycle: applied.lifecycle,
           ...(applied.pauseReason === undefined ? {} : { pauseReason: applied.pauseReason }),
-          binding: checked.nextBinding,
+          binding: applied.binding ?? checked.nextBinding,
         };
         outcome = res;
         return [{
@@ -704,6 +745,7 @@ export async function executeSessionDirective(
         turnId?: string;
         lifecycle: ConversationRecord['lifecycle'];
         pauseReason?: PauseReason;
+        binding?: ActiveBinding;
       } = control === 'followUp'
         ? driver.submitFollowUp(pendingItem, buildIdemChanges)
         : control === 'steer'
@@ -720,7 +762,7 @@ export async function executeSessionDirective(
         ...(applied.turnId === undefined ? {} : { turnId: applied.turnId }),
         lifecycle: applied.lifecycle,
         ...(applied.pauseReason === undefined ? {} : { pauseReason: applied.pauseReason }),
-        binding: checked.nextBinding,
+        binding: applied.binding ?? checked.nextBinding,
       };
     });
   })();

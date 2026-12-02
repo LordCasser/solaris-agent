@@ -34,10 +34,10 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../runtime.rs](../runtime.rs) | 父模块声明，聚合 L4 全部 10 个内核子模块 |
-| [host.rs](host.rs) | L4 共享会话宿主边界：同步短锁 `SessionState`、`Arc<SessionCore>`、`commit_with_timeline`、纯结构 `implementation_info` 与原子 `BINDING_KEY` 对账及 `WatchEventSink` trait（供 L5 `WatchHub` 实现） |
+| [host.rs](host.rs) | L4 共享会话宿主边界：同步短锁 `SessionState`、`Arc<SessionCore>`、`commit_with_timeline`、`commit_accounting_changes`（落盘成功后且 `!closed` 时经 `WatchEventSink` 扇出 `usage` 等派生事件，带 `working_set` 回退 `Journal::latest_attempt_status` 终态去重）、纯结构 `implementation_info` 与原子 `BINDING_KEY` 对账及 `WatchEventSink` trait（供 L5 `WatchHub` 实现） |
 | [taskboard.rs](taskboard.rs) | 内聚任务板运行时：Lane 1 `task_board` 参数解析、跨对话拓扑可见性授权 `can_read_conversation_task_board` 与 KV-cache 安全 Layer 7 XML 投影 `compute_task_board_notice` |
-| [interaction.rs](interaction.rs) | 内聚 HITL 人机交互平面：持久化 `InteractionChannel`（持有 `Weak<SessionCore>` + `Weak<Self>` 驱动定时过期，零反向依赖）、`InteractionSubscription`、`ask_user` 解析/超时回执与 `ApprovalGate` 审批评估 |
-| [sideband.rs](sideband.rs) | 内聚双模式（`Inherit \| Disabled`）非侵入旁路采样 `run_sideband`、`SidebandOptions`、`SidebandCompleteFn` 与四重 CAS 原子提交句柄 `SidebandCommit` |
+| [interaction.rs](interaction.rs) | 内聚 HITL 人机交互平面：持久化 `InteractionChannel`（持有 `Weak<SessionCore>` + `Weak<Self>` 驱动定时过期，零反向依赖；`create_pending` 向回调暴露只读 `&SessionState` 以保留原调用 `createdAt`/`schedule`）、`InteractionSubscription`、`ask_user` 解析/超时回执与 `ApprovalGate` 审批评估 |
+| [sideband.rs](sideband.rs) | 内聚双模式（`Inherit \| Disabled`）非侵入旁路采样 `run_sideband`（将协议确认 `finalFields` 持久化至终态 `attempt:*` 并经 `commit_accounting_changes` 扇出 `usage` Watch 事件）、`SidebandOptions`、`SidebandCompleteFn` 与四重 CAS 原子提交句柄 `SidebandCommit` |
 | [prompts.rs](prompts.rs) | 通过 `include_str!` 加载并导出 [prompts/](prompts/README.md) 下全部 8 份提示词文本 |
 | [tools.rs](tools.rs) | 工具基础设施父模块声明 |
 | [scheduler.rs](scheduler.rs) | 调度器父模块声明 |

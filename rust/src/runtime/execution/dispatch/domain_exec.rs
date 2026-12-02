@@ -152,13 +152,15 @@ impl ConversationTurnDriver {
             let cref_p = entry.call_ref.clone();
             let name_p = tdef.name.clone();
             Arc::new(move |progress: &str| {
+                let summary: String = progress.chars().take(512).collect();
                 sess_p.emit_watch(json!({
                     "type": "tool_progress",
                     "conversationId": cid_p,
                     "turnId": tid_p,
                     "callRef": cref_p,
                     "name": name_p,
-                    "progress": progress,
+                    "summary": summary,
+                    "progress": summary,
                 }));
             })
         };

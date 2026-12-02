@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::records::conversation::{inbox_change, parse_inbox_key};
+use crate::records::interaction::load_interactions;
 use crate::records::synthetic::{
     SYNTHETIC_INBOX_TOOL, build_synthetic_exchange, materialize_synthetic_pair,
 };
@@ -214,6 +215,18 @@ pub(crate) fn has_wakeable_inbox(records: &BTreeMap<String, Value>, cid: &str) -
     load_queued_inbox(records, cid)
         .into_iter()
         .any(|m| m["wake"].as_str() != Some("never"))
+}
+
+pub(crate) fn has_always_wake_inbox(records: &BTreeMap<String, Value>, cid: &str) -> bool {
+    load_queued_inbox(records, cid)
+        .into_iter()
+        .any(|m| m["wake"].as_str().unwrap_or("always") == "always")
+}
+
+pub(crate) fn has_pending_ask_user(records: &BTreeMap<String, Value>, cid: &str) -> bool {
+    load_interactions(records, Some(cid), Some("pending"))
+        .iter()
+        .any(|i| i["kind"].as_str() == Some("ask_user"))
 }
 
 /// Drain queued inbox messages into `delivered` inbox changes + paired `synthetic: true` messages.

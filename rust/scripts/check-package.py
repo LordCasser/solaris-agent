@@ -56,6 +56,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_10_0_lazy_open_and_indexed_reads.rs",
     "tests/v0_11_0_live_skill_loader_metadata_and_trajectory_reads.rs",
     "tests/v0_11_1_openai_responses_reasoning_and_synthetic.rs",
+    "tests/v0_12_0_observation_watch_and_followup.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -104,24 +105,24 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServerOptions, ArtifactKind, ArtifactSlice, BranchSummary, CompletionPolicy,
-    CreateSessionOptions, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES,
-    DEFAULT_SESSIONS_DIR, DefaultProtocol, DirectiveBehavior, DiscoverSkillsOptions,
-    EffectiveOverrideScope, Error, ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode,
-    InspectorSessionView, KnowledgeOptions, MessageSummariesOptions, MessageSummary,
-    MessageSummaryPage, MessagesPage, MessagesPageOptions, MessagesPageQuery, MetadataOverride,
-    ModelStream, OverrideScope, ParseSkillOptions, PostEventOptions, ProbeOptions, ProfileOptions,
-    Protocol, ReadArtifactOptions, ResolveSpawnFn, SESSION_SCHEMA_VERSION, Session,
-    SessionInspector, SessionOverridesPatch, SessionSummary, SessionSummaryStatus,
-    SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode, SkillDefinition,
-    SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn, SkillReloadEvent,
-    SkillReloadResult, SkillTransformFn, SkillWatchOptions, SpawnResolution, SpawnResolveContext,
-    StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig, TaskBoardVisibility,
-    ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions, ToolFactsByRefsResult,
-    ToolGroupUpdate, ToolListFilter, ToolOptions, ToolOverrideState, ToolOwner, ToolPoolConfig,
-    ToolPoolMode, ToolSchedulingOptions, ToolStatus, TurnSettleContext, UpdateMetadataOptions,
-    UpdateSurfacePatch, create_agent_server, define_profile, define_tool, discover_skills,
-    parse_skill_dir, parse_skill_markdown,
+    AgentServerOptions, ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind,
+    BranchSummary, CompletionPolicy, CreateSessionOptions, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
+    DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol, DirectiveBehavior,
+    DirectiveOptions, DiscoverSkillsOptions, EffectiveOverrideScope, Error, ForkSessionOptions,
+    HumanInteractionOptions, InheritSkillsMode, InspectorSessionView, KnowledgeOptions,
+    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage, MessagesPageOptions,
+    MessagesPageQuery, MetadataOverride, ModelStream, OverrideScope, ParseSkillOptions,
+    PostEventOptions, ProbeOptions, ProfileOptions, Protocol, ReadArtifactOptions, ResolveSpawnFn,
+    SESSION_SCHEMA_VERSION, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
+    SessionSummaryStatus, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
+    SkillDefinition, SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
+    SkillReloadEvent, SkillReloadResult, SkillTransformFn, SkillWatchOptions, SpawnResolution,
+    SpawnResolveContext, StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig,
+    TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions,
+    ToolFactsByRefsResult, ToolFactsOptions, ToolGroupUpdate, ToolListFilter, ToolOptions,
+    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
+    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, create_agent_server,
+    define_profile, define_tool, discover_skills, parse_skill_dir, parse_skill_markdown,
 };
 
 struct ScriptedProtocol {
@@ -344,11 +345,42 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     let by_refs: ToolFactsByRefsResult = reopened
         .tool_facts_by_refs(
             &[first_call_ref.as_str(), "missing-ref"],
-            ToolFactsByRefsOptions::new().with_include_values(true),
+            ToolFactsByRefsOptions::new()
+                .with_include_values(true)
+                .with_include_arguments(true),
         )
         .unwrap();
     assert_eq!(by_refs.items.len(), 1);
     assert_eq!(by_refs.missing, vec!["missing-ref".to_owned()]);
+    assert!(by_refs.items[0].get("callId").and_then(Value::as_str).is_some());
+    assert!(by_refs.items[0].get("rawArguments").and_then(Value::as_str).is_some());
+
+    let tf_opts_items = reopened
+        .tool_facts_with_options(
+            ToolFactsOptions::new()
+                .with_conversation_id("main")
+                .with_include_arguments(true),
+        )
+        .unwrap();
+    assert!(!tf_opts_items.is_empty());
+    assert!(tf_opts_items[0].get("rawArguments").and_then(Value::as_str).is_some());
+
+    // v0.12.0 Pillar A: Session::resume is Send (spawnable on multi-thread tokio) + idle binding-only followUp
+    let reopened_for_spawn = Arc::clone(&reopened);
+    let resume_err = tokio::spawn(async move { reopened_for_spawn.resume(Some("main")).await })
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(resume_err.code, "not-paused");
+    let idle_bind = reopened
+        .directive(
+            "followUp",
+            vec![DirectiveBehavior::MaxOutputTokens(2048).to_json()],
+            DirectiveOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert!(idle_bind.get("turnId").is_none());
 
     let summaries: Vec<SessionSummary> = srv2.list_session_summaries().await.unwrap();
     let pkg_summary = summaries
@@ -374,6 +406,17 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
             .unwrap()
             .total_messages,
         summary_page.total_messages
+    );
+    assert_eq!(
+        inspector
+            .tool_facts_with_options(
+                ToolFactsOptions::new()
+                    .with_conversation_id("main")
+                    .with_include_arguments(true),
+            )
+            .unwrap()
+            .len(),
+        tf_opts_items.len()
     );
     inspector.close();
     assert_eq!(inspector.view().unwrap_err().code, "session-closed");
@@ -651,8 +694,22 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     assert_eq!(std::fs::metadata(&jpath_v11).unwrap().len(), sz_before);
     assert_eq!(v11_sess.view().unwrap()["metadata"]["title"], json!("v11"));
 
+    let mut v11_watch = v11_sess.watch(Some("main")).unwrap();
+    let _v11_snap = v11_watch.next().await.unwrap().unwrap();
     v11_sess.submit("trigger externalized resultBody", None, None).await.unwrap();
     v11_sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    let mut saw_usage_ev = false;
+    let mut saw_turn_done = false;
+    while let Ok(Some(Ok(ev))) = tokio::time::timeout(Duration::from_millis(80), v11_watch.next()).await {
+        if ev["type"] == "usage" && ev["purpose"] == "turn" {
+            assert!(!saw_turn_done, "usage watch event must emit before turn_completed");
+            saw_usage_ev = true;
+        } else if ev["type"] == "turn_completed" {
+            saw_turn_done = true;
+        }
+    }
+    assert!(saw_usage_ev && saw_turn_done);
+    drop(v11_watch);
     let v11_branches: Vec<BranchSummary> = v11_sess.branches().unwrap();
     assert_eq!(v11_branches.len(), 1);
     assert_eq!(
@@ -678,10 +735,13 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
             name.strip_suffix(".json").map(str::to_owned)
         })
         .unwrap();
+    let src_sess: ArtifactSource = v11_sess.artifact_source(&art_sha, None).unwrap().unwrap();
+    assert_eq!(src_sess.kind, ArtifactSourceKind::ResponseBody);
     let sl_sess: ArtifactSlice = v11_sess
         .read_artifact(&art_sha, ReadArtifactOptions::new().with_limit(64))
         .unwrap();
     assert_eq!(sl_sess.kind, ArtifactKind::Json);
+    assert_eq!(sl_sess.source, src_sess);
     assert_eq!(sl_sess.bytes.len(), 64);
     assert!(!sl_sess.done);
 
@@ -689,10 +749,13 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     assert_eq!(v11_insp.branches().unwrap().len(), 1);
     assert_eq!(v11_insp.turns(None, None).unwrap().len(), 1);
     assert!(v11_insp.tool_facts_in_branch(None, None, None, None, 0).unwrap().is_empty());
+    let src_insp = v11_insp.artifact_source(&art_sha, None).unwrap().unwrap();
+    assert_eq!(src_insp, src_sess);
     let sl_insp = v11_insp
         .read_artifact(&art_sha, ReadArtifactOptions::new())
         .unwrap();
     assert_eq!(sl_insp.kind, ArtifactKind::Json);
+    assert_eq!(sl_insp.source, src_sess);
     assert!(sl_insp.done);
     v11_insp.close();
 

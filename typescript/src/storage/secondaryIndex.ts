@@ -288,6 +288,11 @@ export class SecondaryMetaIndex {
     return undefined;
   }
 
+  /** Earliest committed `changeIndex` of `call:<callRef>` (from its initial BatchAdmit row). */
+  firstCallChangeIndex(callRef: string): number | undefined {
+    return this.callSlotsByRef.get(callRef)?.[0]?.meta.changeIndex;
+  }
+
   /** Visible attempts on one branch (`branchSeqs`). */
   attempts(branchSeqs: ReadonlySet<number> | null): IndexedAttemptSlot[] {
     const out: IndexedAttemptSlot[] = [];
@@ -302,6 +307,18 @@ export class SecondaryMetaIndex {
       }
     }
     return out;
+  }
+
+  /** Single visible attempt metadata on one branch (`O(1)` in-memory lookup, zero disk I/O). */
+  attemptByKey(key: string, branchSeqs: ReadonlySet<number> | null): IndexedAttemptSlot | undefined {
+    const targetSeq = this.resolveSeq(key, branchSeqs);
+    if (targetSeq === undefined) return undefined;
+    const slots = this.attemptSlotsByKey.get(key);
+    if (slots === undefined) return undefined;
+    for (let i = slots.length - 1; i >= 0; i -= 1) {
+      if (slots[i]!.seq === targetSeq) return slots[i]!;
+    }
+    return undefined;
   }
 
   /** ALL physical attempts across every branch (latest physical version of each attempt key, per `usage-statistics/spec.md`). */
@@ -399,7 +416,9 @@ export class LazyBranchView implements ReadonlyMap<string, unknown> {
       allMessages: () => self.host.secondaryIndex.allMessages(self.branchSeqs),
       calls: cid => self.host.secondaryIndex.calls(self.branchSeqs, cid),
       callByRef: callRef => self.host.secondaryIndex.callByRef(callRef, self.branchSeqs),
+      firstCallChangeIndex: callRef => self.host.secondaryIndex.firstCallChangeIndex(callRef),
       attempts: () => self.host.secondaryIndex.attempts(self.branchSeqs),
+      attemptByKey: key => self.host.secondaryIndex.attemptByKey(key, self.branchSeqs),
       allPhysicalAttempts: () => self.host.secondaryIndex.allPhysicalAttempts(),
       requests: cid => self.host.secondaryIndex.requests(self.branchSeqs, cid),
       allPhysicalRequests: () => self.host.secondaryIndex.allPhysicalRequests(),

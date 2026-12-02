@@ -1,6 +1,7 @@
 /** Built-in system tool lane admission and execution (`submit_turn_output`, `ask_user`, collaboration, discovery, recall, task_board, background_task). */
 import { DEFAULT_ASK_TIMEOUT_MS, type ProfileDefinition } from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
+import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { loadConversationMessages } from '../../records/conversation.js';
 import {
@@ -35,7 +36,7 @@ import {
   recallPage,
   searchCompactedRecall,
 } from '../context/recall.js';
-import { pendingAttempt, runAttempt, succeededAttempt } from '../../llm/attempt.js';
+import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../llm/attempt.js';
 import { computeContextBudget, effectiveMaxOutputTokens, providerRequest, type FrozenRequest } from '../context/request.js';
 import type { AssembledCapabilities } from '../context/selection.js';
 import { buildRecallSynthesisMessages, validateSynthesisResult } from '../context/synthesis.js';
@@ -196,6 +197,7 @@ export function admitAskUser(env: BuiltinAdmissionEnv, entry: BatchEntry, rawPar
           buildExtraChanges: interactionId => [
             callChange({
               callRef: entry.callRef,
+              callId: entry.callId,
               conversationId: cid,
               name: entry.name,
               rawArguments: entry.persistedRawArguments,
@@ -737,6 +739,7 @@ export async function executeBuiltinTool(
             { id: `attempt:${reqRef}:1`, value: pending },
           ]);
         });
+        let attemptSettled = false;
         try {
           const secret = await ctx.host.resolveSecret(binding.provider);
           const res = await runAttempt(ctx.host.protocol, binding.provider, synthReq, secret, {
@@ -748,6 +751,7 @@ export async function executeBuiltinTool(
               { id: `attempt:${reqRef}:1`, value: succeededAttempt(res, pending.startedAt) },
             ]);
           });
+          attemptSettled = true;
           recallRequestRef = reqRef;
           const allowedRefs = new Set(baseFormatted.result.evidence.map(e => e.ref));
           const validated = validateSynthesisResult(res, allowedRefs);
@@ -758,7 +762,23 @@ export async function executeBuiltinTool(
           } else {
             synthesisStatus = 'unavailable';
           }
-        } catch {
+        } catch (err) {
+          if (!attemptSettled) {
+            const code = err instanceof AttemptAborted
+              ? (err.reason === 'deadline' ? 'deadline' : 'cancelled')
+              : err instanceof ModelError || err instanceof ServiceError
+                ? err.code
+                : 'model-failed';
+            try {
+              await ctx.host.runWithCommitLock(async () => {
+                ctx.host.commitChanges([
+                  { id: `attempt:${reqRef}:1`, value: failedAttempt(code, pending.startedAt, err) },
+                ]);
+              });
+            } catch {
+              // Best-effort failed attempt persistence when session is closing.
+            }
+          }
           synthesisStatus = 'unavailable';
         }
       }

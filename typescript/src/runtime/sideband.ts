@@ -363,7 +363,11 @@ export async function runConversationSideband<TOutput = string>(
       { role: 'user', content: promptText },
     ];
     const hasTools = toolsMode === 'inherit' && snapshot.lockedTools.length > 0;
-    const purpose: RequestPurpose = spec.kind === 'compaction' ? 'compaction' : 'sideband';
+    const purpose: RequestPurpose = spec.kind === 'compaction'
+      ? 'compaction'
+      : spec.kind === 'probe'
+        ? 'probe'
+        : 'sideband';
     const budget = computeContextBudget({
       entry: modelChoice.entry,
       maxOutputTokens: modelChoice.maxOutputTokens,

@@ -1,10 +1,13 @@
 //! Phase 1 `BoundaryCommit` funnel: applies pending steers, interrupts, inbox messages,
 //! late scheduling results, staged backfills, dynamic tool pool updates, and `activeBinding` mutations.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::definitions::ProfileDefinition;
+use crate::definitions::provider::lookup_catalog_model;
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
     conversation_change, message_change, pending_directive_change,
@@ -18,19 +21,41 @@ use crate::util::time::now;
 use super::turn_driver::ConversationTurnDriver;
 
 /// Merge validated non-message behaviors into a copy of `activeBinding`.
-pub(crate) fn apply_binding_behaviors(binding: &Value, behaviors: &[Value]) -> Value {
+///
+/// Whenever `behaviors` changes `model` to a different target model `M_new` without explicitly
+/// specifying `effort` or `maxOutputTokens`, clears any inherited/profile-default `effort` not
+/// supported by `M_new` (writing explicit `null` so `profile.models.default_effort` cannot
+/// re-inject an illegal effort) and clamps inherited `maxOutputTokens` to `M_new.maxOutputTokens`.
+pub(crate) fn apply_binding_behaviors(
+    binding: &Value,
+    behaviors: &[Value],
+    profile: Option<&ProfileDefinition>,
+    providers: Option<&BTreeMap<String, Value>>,
+) -> Value {
+    let prev_model = binding["model"]
+        .as_str()
+        .or_else(|| profile.map(|p| p.models.default.as_str()));
     let mut next_b = binding.clone();
+    let mut explicit_model: Option<String> = None;
+    let mut explicit_effort = false;
+    let mut explicit_max_output_tokens = false;
+
     for b in behaviors {
         match b["type"].as_str() {
             Some("model") => {
                 next_b["model"] = b["model"].clone();
+                if let Some(m) = b["model"].as_str() {
+                    explicit_model = Some(m.to_owned());
+                }
             }
             Some("effort") => {
                 // P1-4: Preserve explicit null so cleared effort never falls back to defaultEffort!
                 next_b["effort"] = b["effort"].clone();
+                explicit_effort = true;
             }
             Some("maxOutputTokens") => {
                 next_b["maxOutputTokens"] = b["maxOutputTokens"].clone();
+                explicit_max_output_tokens = true;
             }
             Some("instructions") => {
                 if let Some(preset) = b.get("preset") {
@@ -77,6 +102,44 @@ pub(crate) fn apply_binding_behaviors(binding: &Value, behaviors: &[Value]) -> V
             _ => {}
         }
     }
+
+    if let Some(ref new_model) = explicit_model
+        && Some(new_model.as_str()) != prev_model
+        && let Some(provs) = providers
+        && let Ok((_, entry)) = lookup_catalog_model(provs, new_model)
+    {
+        if !explicit_effort {
+            let cur_effort: Option<&str> = if next_b
+                .as_object()
+                .is_some_and(|m| m.contains_key("effort"))
+            {
+                next_b["effort"].as_str()
+            } else {
+                profile.and_then(|p| p.models.default_effort.as_deref())
+            };
+            if let Some(eff) = cur_effort {
+                let supported = entry
+                    .get("reasoningEfforts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(eff)));
+                if !supported {
+                    next_b["effort"] = Value::Null;
+                }
+            }
+        }
+        if !explicit_max_output_tokens {
+            let entry_max = entry["maxOutputTokens"].as_u64().unwrap_or(4096);
+            let cur_max = next_b["maxOutputTokens"]
+                .as_u64()
+                .or_else(|| profile.and_then(|p| p.models.max_output_tokens));
+            if let Some(m) = cur_max
+                && m > entry_max
+            {
+                next_b["maxOutputTokens"] = json!(entry_max);
+            }
+        }
+    }
+
     next_b
 }
 
@@ -216,8 +279,12 @@ impl ConversationTurnDriver {
                     should_pause_interrupt = true;
                 } else {
                     should_pause_interrupt = false;
-                    updated["activeBinding"] =
-                        apply_binding_behaviors(&updated["activeBinding"], &item.behaviors);
+                    updated["activeBinding"] = apply_binding_behaviors(
+                        &updated["activeBinding"],
+                        &item.behaviors,
+                        Some(profile),
+                        Some(&pinned_core.providers),
+                    );
                     for b in &item.behaviors {
                         if b["type"].as_str() == Some("message") {
                             let mut mrec = json!({
@@ -259,8 +326,12 @@ impl ConversationTurnDriver {
                     {
                         continue;
                     }
-                    updated["activeBinding"] =
-                        apply_binding_behaviors(&updated["activeBinding"], &item.behaviors);
+                    updated["activeBinding"] = apply_binding_behaviors(
+                        &updated["activeBinding"],
+                        &item.behaviors,
+                        Some(profile),
+                        Some(&pinned_core.providers),
+                    );
                     for b in &item.behaviors {
                         if b["type"].as_str() == Some("message") {
                             let mut mrec = json!({

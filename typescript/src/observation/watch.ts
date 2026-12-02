@@ -2,15 +2,32 @@
 import type { ActivityView } from './activity.js';
 import type { ToolEvent } from './toolEvents.js';
 import { ServiceError } from '../errors/serviceError.js';
-import type { ContentBlock } from '../llm/types.js';
+import type { ContentBlock, Usage, UsageField } from '../llm/types.js';
 import type { ConversationLifecycle, PauseReason, ReActPhase } from '../records/conversation.js';
 import type { InteractionRecord } from '../records/interaction.js';
 import type { TaskBoardItem, TaskBoardSummary } from '../records/taskBoard.js';
+import type { RequestPurpose } from '../runtime/context/request.js';
 import { clone } from '../util/json.js';
 
 export type WatchCompactionTrigger = 'background' | 'blocking' | 'manual';
 
 export type WatchCompactionStatus = 'committed' | 'noop' | 'cancelled' | 'failed';
+
+export type WatchUsageAttemptStatus = 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+
+export type UsageWatchEvent = {
+  readonly type: 'usage';
+  readonly commitSeq: number;
+  readonly conversationId: string;
+  readonly turnId?: string;
+  readonly requestRef: string;
+  readonly attempt: number;
+  readonly purpose: RequestPurpose;
+  readonly model: string;
+  readonly status: WatchUsageAttemptStatus;
+  readonly usage: Usage;
+  readonly finalFields?: readonly UsageField[];
+};
 
 export type WatchEvent =
   | (ActivityView & { readonly type: 'snapshot' | 'activity' })
@@ -72,6 +89,7 @@ export type WatchEvent =
       readonly activeTurnId: string | null;
     }
   | ToolEvent
+  | UsageWatchEvent
   | {
       readonly type: 'tool_progress';
       readonly conversationId: string;

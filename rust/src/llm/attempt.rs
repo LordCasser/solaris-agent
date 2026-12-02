@@ -9,6 +9,22 @@ use serde_json::{Map, Value, json};
 use crate::errors::{Error, Result};
 use crate::llm::{self, Protocol};
 
+const VALID_USAGE_FIELDS: [&str; 5] = ["input", "output", "cacheRead", "cacheWrite", "reasoning"];
+
+fn merge_final_fields(dest: &mut Vec<String>, raw: Option<&Value>) {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return;
+    };
+    for v in arr {
+        if let Some(s) = v.as_str()
+            && VALID_USAGE_FIELDS.contains(&s)
+            && !dest.iter().any(|x| x == s)
+        {
+            dest.push(s.to_owned());
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AttemptOutcome {
     pub text: String,
@@ -16,6 +32,7 @@ pub(crate) struct AttemptOutcome {
     pub stop: String,
     pub tool_calls: Vec<Value>,
     pub usage: Value,
+    pub final_fields: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -51,6 +68,7 @@ pub(crate) async fn run_model_attempt(
 
     let mut result_event: Option<Value> = None;
     let mut last_usage = Map::new();
+    let mut final_fields: Vec<String> = Vec::new();
 
     loop {
         let next_item = if let Some(ms) = stream_idle_timeout_ms {
@@ -68,12 +86,13 @@ pub(crate) async fn run_model_attempt(
         if !event.is_object() {
             return Err(Error::model("invalid-stream", false));
         }
-        if event["type"] == "usage"
-            && let Some(u) = event["usage"].as_object()
-        {
-            for (k, v) in u {
-                last_usage.insert(k.clone(), v.clone());
+        if event["type"] == "usage" {
+            if let Some(u) = event["usage"].as_object() {
+                for (k, v) in u {
+                    last_usage.insert(k.clone(), v.clone());
+                }
             }
+            merge_final_fields(&mut final_fields, event.get("finalFields"));
         }
         if let Some(cb) = on_event {
             cb(&event);
@@ -118,6 +137,7 @@ pub(crate) async fn run_model_attempt(
             last_usage.insert(k.clone(), v.clone());
         }
     }
+    merge_final_fields(&mut final_fields, res.get("finalFields"));
 
     Ok(AttemptOutcome {
         text,
@@ -125,5 +145,6 @@ pub(crate) async fn run_model_attempt(
         stop,
         tool_calls,
         usage: Value::Object(last_usage),
+        final_fields,
     })
 }

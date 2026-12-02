@@ -45,10 +45,14 @@ def project_tool_facts(
     limit: int | None = None,
     cursor: int = 0,
     branch_id: str | None = None,
+    include_arguments: bool = False,
+    artifacts_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Return committed tool call fact summaries in journal order (branch-aware, lazy pread of target slice)."""
     if branch_id is not None and (not isinstance(branch_id, str) or not branch_id):
         raise ServiceError("invalid-arguments", 400, {"field": "branchId"})
+    if type(include_arguments) is not bool:
+        raise ServiceError("invalid-arguments", 400, {"field": "includeArguments"})
     journal = getattr(records, "_journal", None)
     if journal is not None and hasattr(journal, "resolve_branch_seqs"):
         _resolved_branch, branch_seqs, _tl = journal.resolve_branch_seqs(branch_id)
@@ -90,7 +94,14 @@ def project_tool_facts(
         for cref, seq in sliced_keys:
             val = journal.read_record_at_seq(f"call:{cref}", seq)
             if isinstance(val, dict):
-                items.append(format_tool_fact(val, fallback_call_ref=cref))
+                items.append(
+                    format_tool_fact(
+                        val,
+                        fallback_call_ref=cref,
+                        include_arguments=include_arguments,
+                        artifacts_dir=artifacts_dir,
+                    )
+                )
         return items
 
     items = []
@@ -104,7 +115,14 @@ def project_tool_facts(
             continue
         if turn_id is not None and val.get("turnId") != turn_id:
             continue
-        items.append(format_tool_fact(val, fallback_call_ref=key[len("call:"):]))
+        items.append(
+            format_tool_fact(
+                val,
+                fallback_call_ref=key[len("call:"):],
+                include_arguments=include_arguments,
+                artifacts_dir=artifacts_dir,
+            )
+        )
     sliced = items[cursor:]
     if limit is not None:
         sliced = sliced[:limit]

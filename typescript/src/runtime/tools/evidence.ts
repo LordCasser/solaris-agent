@@ -1,6 +1,19 @@
 /** Evidence persistence: inline values under the byte bound, artifact files above it. */
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { ServiceError } from '../../errors/serviceError.js';
 import { clone, persistableReplacer } from '../../util/json.js';
@@ -338,16 +351,46 @@ function alignEnd(data: Buffer, start: number, limit: number): number {
   return end;
 }
 
+/** Open regular non-symlink artifact file (`lstatSync` + `O_NOFOLLOW` + `fstatSync`) and verify full-file SHA-256.
+ *  Throws `503 artifact-unavailable` on missing file, symlink, non-regular file, read error, or hash mismatch. */
+export function readVerifiedRegularArtifact(filePath: string, expectedSha256: string): Buffer {
+  let fd: number | null = null;
+  try {
+    const lst = lstatSync(filePath);
+    if (!lst.isFile()) {
+      throw unavailable();
+    }
+    const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+    fd = openSync(filePath, constants.O_RDONLY | noFollow);
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw unavailable();
+    }
+    const raw = readFileSync(fd);
+    if (createHash('sha256').update(raw).digest('hex') !== expectedSha256) {
+      throw unavailable();
+    }
+    return raw;
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    throw unavailable();
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore fd close error after read.
+      }
+    }
+  }
+}
+
 /** Read one committed call's full evidence value back, inline or from its artifact.
- *  Missing, length-mismatched, SHA-256-mismatched, or invalid-JSON external evidence files fail with `503 artifact-unavailable`. */
+ *  Missing, symlink, length-mismatched, SHA-256-mismatched, or invalid-JSON external evidence files fail with `503 artifact-unavailable`. */
 export function evidenceValue(artifactsDir: string, evidence: CallEvidence): unknown {
   if ('value' in evidence) return clone(evidence.value);
-  let data: Buffer;
-  try {
-    data = artifactBytes(artifactsDir, evidence.artifactRef);
-  } catch {
-    throw unavailable();
-  }
+  if (!ARTIFACT_REF.test(evidence.artifactRef)) throw unavailable();
+  const data = readVerifiedRegularArtifact(join(artifactsDir, `${evidence.artifactRef}.json`), evidence.artifactRef);
   if (data.byteLength !== evidence.bytes) throw unavailable();
   try {
     return JSON.parse(UTF8_DECODER.decode(data)) as unknown;

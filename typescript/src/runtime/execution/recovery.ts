@@ -7,6 +7,7 @@ import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
   conversationChange,
   loadConversationMessages,
+  loadQueuedPendingDirectives,
   messageChange,
   messageKey,
   parseStoredMessage,
@@ -23,6 +24,7 @@ import type { Change } from '../../storage/journal.js';
 import { runDetachedFromCommitLock, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
+import { hasIdleWakeableInbox } from '../collaboration/inbox.js';
 import {
   approvalDeniedReceipt,
   approvalTimeoutReceipt,
@@ -67,6 +69,7 @@ export type SessionRecoveryContext = {
   readonly syncAllDrivers: () => void;
   readonly isCompatible: () => boolean;
   readonly resumeConversationPendingInteractions: (cid: string, items: readonly RecoveredPendingInteraction[]) => void;
+  readonly drainIdleConversation?: (cid: string) => void;
 };
 
 /** Phase 1+2 explicit `Session.recover()` convergence (caller MUST hold `commitMutex`):
@@ -389,7 +392,7 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       if (!isJsonObject(raw)) continue;
       const call = parseCall(slot.meta.callRef, raw);
       if (call.status !== 'running') continue;
-      const callId = callIdByRef.get(slot.meta.callRef) ?? call.schedule?.callId ?? slot.meta.callRef;
+      const callId = callIdByRef.get(slot.meta.callRef) ?? call.callId ?? call.schedule?.callId ?? slot.meta.callRef;
       settleRunningCall(call, callId);
     }
   } else {
@@ -402,7 +405,7 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       const call = parseCall(callRef, raw);
       if (call.status !== 'running') continue;
       if (!convUpdates.has(call.conversationId)) continue;
-      const callId = callIdByRef.get(callRef) ?? call.schedule?.callId ?? callRef;
+      const callId = callIdByRef.get(callRef) ?? call.callId ?? call.schedule?.callId ?? callRef;
       settleRunningCall(call, callId);
     }
   }
@@ -456,6 +459,19 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
   if (compatible && pendingRecoveryByConv.size > 0) {
     for (const [cid, items] of pendingRecoveryByConv) {
       ctx.resumeConversationPendingInteractions(cid, items);
+    }
+  }
+  if (compatible && ctx.drainIdleConversation !== undefined) {
+    for (const conv of ctx.allConversations()) {
+      if (conv.lifecycle !== 'idle' || pendingRecoveryByConv.has(conv.conversationId)) continue;
+      const hasQueuedDirectives = loadQueuedPendingDirectives(ctx.branchRecords, conv.conversationId).length > 0;
+      const hasWakeableInbox = hasIdleWakeableInbox(ctx.branchRecords, conv.conversationId)
+        && !ctx.interactionChannel
+          .listPending({ conversationId: conv.conversationId })
+          .some(item => item.kind === 'ask_user');
+      if (hasQueuedDirectives || hasWakeableInbox) {
+        ctx.drainIdleConversation(conv.conversationId);
+      }
     }
   }
 

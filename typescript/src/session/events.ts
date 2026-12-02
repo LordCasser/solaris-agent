@@ -1,9 +1,17 @@
 /** Session external event ingestion (`postEvent` coalescing + 3-state wake) and committed WatchStream fan-out. */
 import { ServiceError } from '../errors/serviceError.js';
+import type { Usage, UsageField } from '../llm/types.js';
+import { usageFields } from '../llm/usage.js';
 import type { ActivityView } from '../observation/activity.js';
 import type { DeltaBody } from '../observation/observation.js';
 import { extractToolEvents } from '../observation/toolEvents.js';
-import type { SessionWatchObserver } from '../observation/watch.js';
+import type {
+  SessionWatchObserver,
+  UsageWatchEvent,
+  WatchEvent,
+  WatchUsageAttemptStatus,
+} from '../observation/watch.js';
+import { parseAttemptKey } from '../records/attempt.js';
 import { BINDING_KEY } from '../records/binding.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
@@ -30,6 +38,7 @@ import {
   type PostEventOptions,
   type PostEventResult,
 } from '../runtime/collaboration/inbox.js';
+import type { RequestPurpose } from '../runtime/context/request.js';
 import type { CompactionLifecycleEvent } from '../runtime/execution/compaction.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { InteractionChannelImpl } from '../runtime/interaction.js';
@@ -307,11 +316,152 @@ export type WatchPublishContext = {
   activity(conversationId?: string): ActivityView;
 };
 
-/** Publish committed activity, turn lifecycle, conversation state, tool, interaction, and task board WatchEvents. */
+const TERMINAL_USAGE_STATUSES: ReadonlySet<WatchUsageAttemptStatus> = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'interrupted',
+]);
+
+const VALID_USAGE_PURPOSES: ReadonlySet<RequestPurpose> = new Set([
+  'turn',
+  'sideband',
+  'probe',
+  'compaction',
+  'recall',
+]);
+
+function extractUsageEvents(
+  branchRecords: ReadonlyMap<string, unknown>,
+  seq: number,
+  changes: readonly Change[],
+  prevAttemptStatuses?: ReadonlyMap<string, string | undefined>,
+): UsageWatchEvent[] {
+  const sameBatchRequests = new Map<
+    string,
+    { readonly conversationId: string; readonly turnId?: string; readonly model: string; readonly purpose: string }
+  >();
+  for (const ch of changes) {
+    if (!ch.id.startsWith('request:') || !isJsonObject(ch.value)) continue;
+    const reqRef = ch.id.slice('request:'.length);
+    if (reqRef.length === 0) continue;
+    const owner = isJsonObject(ch.value.owner) ? ch.value.owner : null;
+    const cid = owner !== null && typeof owner.conversationId === 'string' ? owner.conversationId : '';
+    const tid = owner !== null && typeof owner.turnId === 'string' && owner.turnId.length > 0 ? owner.turnId : undefined;
+    const model = typeof ch.value.model === 'string' ? ch.value.model : '';
+    const purpose = typeof ch.value.purpose === 'string' ? ch.value.purpose : '';
+    sameBatchRequests.set(reqRef, {
+      conversationId: cid,
+      ...(tid === undefined ? {} : { turnId: tid }),
+      model,
+      purpose,
+    });
+  }
+
+  const metaView = getBranchMetaView(branchRecords);
+  const events: UsageWatchEvent[] = [];
+
+  for (const ch of changes) {
+    const identity = parseAttemptKey(ch.id);
+    if (identity === null || !isJsonObject(ch.value)) continue;
+    const status = ch.value.status;
+    if (typeof status !== 'string' || !TERMINAL_USAGE_STATUSES.has(status as WatchUsageAttemptStatus)) continue;
+    if (prevAttemptStatuses !== undefined && prevAttemptStatuses.get(ch.id) === status) continue;
+
+    const attemptNum = identity.number ?? (typeof ch.value.number === 'number' ? ch.value.number : 0);
+    if (!Number.isSafeInteger(attemptNum) || attemptNum < 1) continue;
+
+    if (!isJsonObject(ch.value.usage)) continue;
+    const filteredUsage: Record<string, number> = {};
+    for (const field of usageFields) {
+      const v = ch.value.usage[field];
+      if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
+        filteredUsage[field] = v;
+      }
+    }
+    if (Object.keys(filteredUsage).length === 0) continue;
+
+    let filteredFinalFields: UsageField[] | undefined;
+    if (Array.isArray(ch.value.finalFields)) {
+      const seen = new Set<UsageField>();
+      const validFinals: UsageField[] = [];
+      for (const f of ch.value.finalFields) {
+        if (
+          typeof f === 'string'
+          && (usageFields as readonly string[]).includes(f)
+          && Object.hasOwn(filteredUsage, f)
+          && !seen.has(f as UsageField)
+        ) {
+          seen.add(f as UsageField);
+          validFinals.push(f as UsageField);
+        }
+      }
+      if (validFinals.length > 0) filteredFinalFields = validFinals;
+    }
+
+    let conversationId = '';
+    let turnId: string | undefined;
+    let model = '';
+    let purpose = '';
+
+    const sameBatch = sameBatchRequests.get(identity.requestRef);
+    if (sameBatch !== undefined) {
+      conversationId = sameBatch.conversationId;
+      turnId = sameBatch.turnId;
+      model = sameBatch.model;
+      purpose = sameBatch.purpose;
+    } else if (metaView !== undefined) {
+      const reqMeta = metaView.requestByRef(identity.requestRef)?.meta;
+      if (reqMeta !== undefined) {
+        conversationId = reqMeta.conversationId ?? '';
+        turnId = typeof reqMeta.turnId === 'string' && reqMeta.turnId.length > 0 ? reqMeta.turnId : undefined;
+        model = reqMeta.model;
+        purpose = reqMeta.purpose;
+      }
+    } else {
+      const reqRaw = branchRecords.get(`request:${identity.requestRef}`);
+      if (isJsonObject(reqRaw)) {
+        const owner = isJsonObject(reqRaw.owner) ? reqRaw.owner : null;
+        conversationId = owner !== null && typeof owner.conversationId === 'string' ? owner.conversationId : '';
+        turnId = owner !== null && typeof owner.turnId === 'string' && owner.turnId.length > 0 ? owner.turnId : undefined;
+        model = typeof reqRaw.model === 'string' ? reqRaw.model : '';
+        purpose = typeof reqRaw.purpose === 'string' ? reqRaw.purpose : '';
+      }
+    }
+
+    if (
+      conversationId.length === 0
+      || model.length === 0
+      || !VALID_USAGE_PURPOSES.has(purpose as RequestPurpose)
+    ) {
+      continue;
+    }
+
+    events.push({
+      type: 'usage',
+      commitSeq: seq,
+      conversationId,
+      ...(turnId === undefined ? {} : { turnId }),
+      requestRef: identity.requestRef,
+      attempt: attemptNum,
+      purpose: purpose as RequestPurpose,
+      model,
+      status: status as WatchUsageAttemptStatus,
+      usage: filteredUsage as Usage,
+      ...(filteredFinalFields === undefined ? {} : { finalFields: filteredFinalFields }),
+    });
+  }
+
+  return events;
+}
+
+/** Publish committed activity, turn_started, conversation_state, usage, tool, interaction, task_board,
+ *  and terminal turn lifecycle WatchEvents (strictly emitting `usage` BEFORE terminal `turn_*` in the same batch). */
 export function publishSessionWatchEvents(
   ctx: WatchPublishContext,
   seq: number,
   changes: readonly Change[],
+  prevAttemptStatuses?: ReadonlyMap<string, string | undefined>,
 ): void {
   if (ctx.watchers.size === 0) return;
   const branchRecords = ctx.getBranchRecords();
@@ -349,100 +499,125 @@ export function publishSessionWatchEvents(
     }
   }
 
+  const turnStartedEvents: Array<Extract<WatchEvent, { type: 'turn_started' }>> = [];
+  const terminalTurnEvents: Array<Extract<WatchEvent, { type: 'turn_completed' | 'turn_failed' | 'turn_cancelled' }>> = [];
+  const interactionEvents: Array<Extract<WatchEvent, { type: 'interaction' }>> = [];
+  const taskBoardEvents: Array<Extract<WatchEvent, { type: 'task_board' }>> = [];
+
+  for (const change of changes) {
+    const turnMeta = parseTurnKey(change.id);
+    if (turnMeta !== null && isJsonObject(change.value)) {
+      const turn = change.value as unknown as TurnRecord;
+      if (turn.status === 'running') {
+        turnStartedEvents.push({
+          type: 'turn_started',
+          commitSeq: seq,
+          conversationId: turn.conversationId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          branchId: turn.branchId,
+        });
+      } else if (turn.status === 'completed') {
+        terminalTurnEvents.push({
+          type: 'turn_completed',
+          commitSeq: seq,
+          conversationId: turn.conversationId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          branchId: turn.branchId,
+          output: turn.output,
+          ...(turn.outputKind === undefined ? {} : { outputKind: turn.outputKind }),
+        });
+      } else if (turn.status === 'failed') {
+        terminalTurnEvents.push({
+          type: 'turn_failed',
+          commitSeq: seq,
+          conversationId: turn.conversationId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          branchId: turn.branchId,
+          code: turn.error?.code ?? 'internal-error',
+          ...(turn.error?.details === undefined ? {} : { details: turn.error.details }),
+        });
+      } else if (turn.status === 'cancelled') {
+        terminalTurnEvents.push({
+          type: 'turn_cancelled',
+          commitSeq: seq,
+          conversationId: turn.conversationId,
+          turnId: turn.turnId,
+          requestId: turn.requestId,
+          branchId: turn.branchId,
+        });
+      }
+      continue;
+    }
+
+    if (change.id.startsWith(INTERACTION_PREFIX)) {
+      const inter = parseInteraction(change.id.slice(INTERACTION_PREFIX.length), change.value);
+      interactionEvents.push({
+        type: 'interaction',
+        commitSeq: seq,
+        conversationId: inter.conversationId,
+        interaction: inter,
+      });
+      continue;
+    }
+
+    const boardMeta = parseTaskBoardKey(change.id);
+    if (boardMeta !== null) {
+      const board = parseTaskBoardRecord(boardMeta.conversationId, change.value);
+      taskBoardEvents.push({
+        type: 'task_board',
+        commitSeq: seq,
+        conversationId: board.conversationId,
+        rev: board.rev,
+        activeHeadline: board.activeHeadline,
+        summary: board.summary,
+        items: board.items,
+      });
+    }
+  }
+
+  const usageEvents = extractUsageEvents(branchRecords, seq, changes, prevAttemptStatuses);
+
   for (const watcher of [...ctx.watchers]) {
     try {
       const matchesCid = (cid: string): boolean =>
         watcher.conversationId === undefined || watcher.conversationId === cid;
 
+      // Early phase: activity -> turn_started -> conversation_state -> usage -> tool -> interaction -> task_board
       if (watcher.conversationId === undefined || touchedSessionWide || touchedCids.has(watcher.conversationId)) {
         const view = ctx.activity(watcher.conversationId);
         watcher.push({ ...view, type: 'activity' });
       }
 
-      for (const change of changes) {
-        const turnMeta = parseTurnKey(change.id);
-        if (turnMeta === null || !isJsonObject(change.value)) continue;
-        const turn = change.value as unknown as TurnRecord;
-        if (!matchesCid(turn.conversationId)) continue;
-        if (turn.status === 'running') {
-          watcher.push({
-            type: 'turn_started',
-            commitSeq: seq,
-            conversationId: turn.conversationId,
-            turnId: turn.turnId,
-            requestId: turn.requestId,
-            branchId: turn.branchId,
-          });
-        } else if (turn.status === 'completed') {
-          watcher.push({
-            type: 'turn_completed',
-            commitSeq: seq,
-            conversationId: turn.conversationId,
-            turnId: turn.turnId,
-            requestId: turn.requestId,
-            branchId: turn.branchId,
-            output: turn.output,
-            ...(turn.outputKind === undefined ? {} : { outputKind: turn.outputKind }),
-          });
-        } else if (turn.status === 'failed') {
-          watcher.push({
-            type: 'turn_failed',
-            commitSeq: seq,
-            conversationId: turn.conversationId,
-            turnId: turn.turnId,
-            requestId: turn.requestId,
-            branchId: turn.branchId,
-            code: turn.error?.code ?? 'internal-error',
-            ...(turn.error?.details === undefined ? {} : { details: turn.error.details }),
-          });
-        } else if (turn.status === 'cancelled') {
-          watcher.push({
-            type: 'turn_cancelled',
-            commitSeq: seq,
-            conversationId: turn.conversationId,
-            turnId: turn.turnId,
-            requestId: turn.requestId,
-            branchId: turn.branchId,
-          });
-        }
+      for (const started of turnStartedEvents) {
+        if (matchesCid(started.conversationId)) watcher.push(started);
       }
 
       for (const st of stateEvents) {
         if (matchesCid(st.conversationId)) watcher.push(st);
       }
 
+      for (const usageEvent of usageEvents) {
+        if (matchesCid(usageEvent.conversationId)) watcher.push(usageEvent);
+      }
+
       for (const toolEvent of extractToolEvents(branchRecords, seq, changedIds, watcher.conversationId)) {
         watcher.push(toolEvent);
       }
 
-      for (const change of changes) {
-        if (!change.id.startsWith(INTERACTION_PREFIX)) continue;
-        const inter = parseInteraction(change.id.slice(INTERACTION_PREFIX.length), change.value);
-        if (matchesCid(inter.conversationId)) {
-          watcher.push({
-            type: 'interaction',
-            commitSeq: seq,
-            conversationId: inter.conversationId,
-            interaction: inter,
-          });
-        }
+      for (const interEvent of interactionEvents) {
+        if (matchesCid(interEvent.conversationId)) watcher.push(interEvent);
       }
 
-      for (const change of changes) {
-        const boardMeta = parseTaskBoardKey(change.id);
-        if (boardMeta === null) continue;
-        const board = parseTaskBoardRecord(boardMeta.conversationId, change.value);
-        if (matchesCid(board.conversationId)) {
-          watcher.push({
-            type: 'task_board',
-            commitSeq: seq,
-            conversationId: board.conversationId,
-            rev: board.rev,
-            activeHeadline: board.activeHeadline,
-            summary: board.summary,
-            items: board.items,
-          });
-        }
+      for (const boardEvent of taskBoardEvents) {
+        if (matchesCid(boardEvent.conversationId)) watcher.push(boardEvent);
+      }
+
+      // Terminal phase: turn_completed / turn_failed / turn_cancelled strictly AFTER `usage` & other early events
+      for (const terminal of terminalTurnEvents) {
+        if (matchesCid(terminal.conversationId)) watcher.push(terminal);
       }
     } catch {
       // Never allow observer errors to break durable commits.

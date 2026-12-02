@@ -17,6 +17,7 @@ use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
 use crate::runtime::tools::arguments::reference_prepared;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::runtime::tools::schema::argument_violation;
+use crate::util::time::now;
 
 use super::BatchDispatchCtx;
 use crate::runtime::execution::turn_driver::{
@@ -284,7 +285,15 @@ impl ConversationTurnDriver {
                             payload_obj,
                             timeout_ms,
                             "deny",
-                            |iid| {
+                            |iid, st| {
+                                let existing = st
+                                    .journal
+                                    .working_set()
+                                    .get(&format!("call:{}", e_s.call_ref))
+                                    .filter(|v| v.is_object());
+                                let created_at = existing
+                                    .and_then(|e| e["createdAt"].as_str().map(str::to_owned))
+                                    .unwrap_or_else(now);
                                 let mut c = json!({
                                     "callRef": e_s.call_ref,
                                     "callId": e_s.call_id,
@@ -297,13 +306,24 @@ impl ConversationTurnDriver {
                                     "interactionId": iid,
                                     "turnId": tid_s,
                                     "requestId": rid_s,
+                                    "createdAt": created_at,
                                 });
                                 if let Some(ref fp) = e_s.tool_fingerprint {
                                     c["toolFingerprint"] = json!(fp);
                                 }
+                                if e_s.is_oversized {
+                                    c["argumentsOversized"] = json!(true);
+                                    c["argumentsBytes"] = json!(e_s.raw_arguments.len());
+                                }
                                 if scheduling_enabled {
-                                    c["schedule"] =
-                                        json!({"batchRef": rref_s, "callId": e_s.call_id});
+                                    let sched = existing
+                                        .and_then(|e| {
+                                            e.get("schedule").filter(|v| v.is_object()).cloned()
+                                        })
+                                        .unwrap_or_else(|| {
+                                            json!({"batchRef": rref_s, "callId": e_s.call_id})
+                                        });
+                                    c["schedule"] = sched;
                                 }
                                 vec![call_change(c)]
                             },

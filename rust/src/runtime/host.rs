@@ -46,6 +46,7 @@ pub(crate) trait WatchEventSink: Send + Sync {
     fn derive_commit_events(
         &self,
         prev_records: &BTreeMap<String, Value>,
+        prev_attempt_statuses: &HashMap<String, String>,
         changes: &[Value],
         commit_seq: u64,
     ) -> Vec<Value>;
@@ -185,22 +186,51 @@ impl SessionState {
         lim
     }
 
+    fn derive_commit_events_locked(&self, changes: &[Value], next_seq: u64) -> Vec<Value> {
+        let mut prev_attempt_statuses: HashMap<String, String> = HashMap::new();
+        for ch in changes {
+            if let Some(id) = ch.get("id").and_then(Value::as_str)
+                && id.starts_with("attempt:")
+                && !prev_attempt_statuses.contains_key(id)
+                && let Some(prev_st) = self
+                    .journal
+                    .working_set()
+                    .get(id)
+                    .and_then(|v| v["status"].as_str())
+                    .or_else(|| self.journal.latest_attempt_status(id))
+            {
+                prev_attempt_statuses.insert(id.to_owned(), prev_st.to_owned());
+            }
+        }
+        self.event_sink.derive_commit_events(
+            self.journal.working_set(),
+            &prev_attempt_statuses,
+            changes,
+            next_seq,
+        )
+    }
+
     /// P0-1: Every branch-scoped commit advances the active branch's timeline node chain!
     pub(crate) fn commit_changes(&mut self, changes: &[Value]) -> Result<u64> {
         let next_seq = self.journal.seq() + 1;
-        let watch_events =
-            self.event_sink
-                .derive_commit_events(self.journal.working_set(), changes, next_seq);
+        let watch_events = self.derive_commit_events_locked(changes, next_seq);
         let seq = commit_with_timeline(&mut self.journal, changes, "conversation-turn", false, None)?;
-        if !watch_events.is_empty() {
+        if !watch_events.is_empty() && !self.closed {
             self.event_sink.emit_many(watch_events);
         }
         Ok(seq)
     }
 
     /// R2-P1-1: Session-global request/attempt accounting MUST NOT advance timeline:current.head!
+    /// P2-3: Derive watch events before append and emit ONLY AFTER append succeeds and `!closed`.
     pub(crate) fn commit_accounting_changes(&mut self, changes: &[Value]) -> Result<u64> {
-        self.journal.append(changes)
+        let next_seq = self.journal.seq() + 1;
+        let watch_events = self.derive_commit_events_locked(changes, next_seq);
+        let seq = self.journal.append(changes)?;
+        if !watch_events.is_empty() && !self.closed {
+            self.event_sink.emit_many(watch_events);
+        }
+        Ok(seq)
     }
 
     pub(crate) fn commit_with_timeline_point(
@@ -209,11 +239,9 @@ impl SessionState {
         kind: &str,
     ) -> Result<u64> {
         let next_seq = self.journal.seq() + 1;
-        let watch_events =
-            self.event_sink
-                .derive_commit_events(self.journal.working_set(), changes, next_seq);
+        let watch_events = self.derive_commit_events_locked(changes, next_seq);
         let seq = commit_with_timeline(&mut self.journal, changes, kind, true, None)?;
-        if !watch_events.is_empty() {
+        if !watch_events.is_empty() && !self.closed {
             self.event_sink.emit_many(watch_events);
         }
         Ok(seq)

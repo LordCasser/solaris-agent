@@ -11,9 +11,9 @@
 | 文件 | 功能说明 |
 |---|---|
 | [watchdog.ts](watchdog.ts) | 零同级依赖叶工具：实现 Tier 2 单工具超时看门狗 `createToolWatchdog`（支持 `heartbeat()` 续期与父信号级联中止） |
-| [records.ts](records.ts) | 定义 `MODEL_OUTPUT_BYTES` 常量与持久 `CallRecord`（含 `toolFingerprint`、`dispatchStarted`、`effectUncertain`、`schedule`、`evidence` 与 `receipt*`），提供 `callChange` 构造器与 `parseCall` 校验器 |
-| [arguments.ts](arguments.ts) | 实现工具原始参数与 `prepared` 快照的 64 KiB 引用化（`argumentsRef`/`preparedRef`）与 1 MiB 派发前上限校验（`prepare`、`referenceArguments`、`referencePrepared`、`originalPrepared`、`oversizedRaw`、`oversizedPrepared`） |
-| [evidence.ts](evidence.ts) | 实现工具证据 8 KiB 内联/外部内容寻址 `.json` 落盘（`storeEvidence`、`evidenceValue`［缺失/篡改/长度不符/JSON 损坏报 `503 artifact-unavailable`］、`addressDisplay`）、终态自封顶 `read_artifact` 严格 UTF-8 分页读取（`<= 8192` 真实 JSON 字节上限、含 `totalBytes`、限幅 `limit > 8192`、多字节单码点严格推进与 `404 artifact-not-found`）及 `artifactsDirOf` 路径解析 |
+| [records.ts](records.ts) | 定义 `MODEL_OUTPUT_BYTES` 常量与持久 `CallRecord`（含顶层 `callId`［向后兼容回退 `schedule.callId`］、`toolFingerprint`、`dispatchStarted`、`effectUncertain`、`schedule`［含 `delivered?: boolean`］、`evidence` 与 `receipt*`），提供 `callChange`、`parseCall`、`resolveCallId`、`ToolScheduleView` 与 `projectToolScheduleView` |
+| [arguments.ts](arguments.ts) | 实现工具原始参数与 `prepared` 快照的 64 KiB 引用化（`argumentsRef`/`preparedRef`）、1 MiB 派发前上限校验（`prepare`、`referenceArguments`、`referencePrepared`、`originalPrepared`、`oversizedRaw`、`oversizedPrepared`）、严格 JSON 标记分类（`inspectRawArguments`/`inspectPreparedArtifactRef`）与防符号链接整文件 SHA-256 验签加载（`loadOffloadedRawArguments`/`loadOffloadedPrepared`，缺失或篡改报 `503 artifact-unavailable`） |
+| [evidence.ts](evidence.ts) | 实现防符号链接与整文件 SHA-256 验签辅助 `readVerifiedRegularArtifact`（`lstatSync` + `O_NOFOLLOW` + `fstatSync`）、工具证据 8 KiB 内联/外部内容寻址 `.json` 落盘（`storeEvidence`、`evidenceValue`［缺失/符号链接/篡改/长度不符/JSON 损坏报 `503 artifact-unavailable`］、`addressDisplay`）、终态自封顶 `read_artifact` 严格 UTF-8 分页读取（`<= 8192` 真实 JSON 字节上限、含 `totalBytes`、限幅 `limit > 8192`、多字节单码点严格推进与 `404 artifact-not-found`）及 `artifactsDirOf` 路径解析 |
 | [projection.ts](projection.ts) | 实现工具成功/失败回执的文本与多模态 `toModelParts` 投影（多文本段统一 `"\n"` 拼接并在超 `MODEL_OUTPUT_BYTES` 时经 `addressDisplay` 挂接 `p1.` `continuation` 同时保留全部图片块）及统一错误 JSON 编码 |
 | [imageArtifact.ts](imageArtifact.ts) | 校验多模态图片 MIME/魔数/尺寸/20 MiB 上限，将 `> 8 KiB` 图片原子落盘为 `.bin` 附件，并在模型派发前按 `inputModalities` 还原 Base64 或降级占位符 |
 | [schema.ts](schema.ts) | 实现面向工具参数的 JSON Schema 子集校验（`argumentViolation`）与结构化错误位置定位 |

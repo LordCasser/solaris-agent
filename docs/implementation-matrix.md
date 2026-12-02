@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.11.1）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.12.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-03 观测面与 WatchHub 补全、binding-only `followUp` 语义收口与 Rust `Send` 加固（v0.12.0 三语言齐平归档）
+
+[v0-12-0-observation-watch-and-followup-semantics](../openspec/changes/archive/2026-12-03-v0-12-0-observation-watch-and-followup-semantics/tasks.md) 在正式编码前经独立 `software-architect` 2 轮对抗规格审查清零全部 2 P0 / 5 P1 / 3 P2（`APPROVED: 0 P0 / 0 P1 / 0 P2`），随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地 16 事件 `WatchStream`（新增步级实时 `usage` 事件并打通会计提交与 `AttemptObservation` 批次、对齐 TS `probe` 用途与 Py/Rs 协议 `finalFields`、增强 `tool` 事件含 `callId` / `<= 4096 B` 非标记内联 `rawArguments` / `schedule`、修复 Python 差量过滤并补齐 Rust `tool_progress.summary`）、`ToolFact` 默认元数据与按需验签 `includeArguments`（含顶层 `callId`、TS `schedule.delivered: true` 严格门控、三语言 `bytes > 65,536` 严格外置桩校验）、纯内存零盘读 `artifactSource` 与 `ArtifactSlice.source`（8 级跨语言确定性 CAS 决胜序）、binding-only `followUp`/`steer` 零幽灵轮次排空（含 TS 同步 `drainPromise`/`nextBinding` 修复、`paused` 预检隔离、竞态驱动队列清理、Rust 补齐 `wake: "always"` 排空与 `when_idle` 双漂移守卫）以及 Rust `Session::resume` `!Send`/死锁修复与全部 46 个公开 `async fn` 编译期 `Send` 静态守卫，沿用 `SESSION_SCHEMA_VERSION = 6` 与既有派生 `INDEX_VERSION` 不变。三语言实现各经 2 轮独立架构师代码审查及跨语言边界交叉验证全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**402/402 通过**（含 `v0-12-0-observation-watch-and-followup.test.ts` 全套 10 项对抗与审查回归） | `npm run test:package`：**PASS**（`0.12.0`, 247 entries, 8 prompts） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，115 文件 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**258 passed, 249 subtests passed**（核心 `dependencies = []`，含 `test_v0_12_0_observation_watch_and_followup.py` 14 项对抗与审查回归） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.12.0-py3-none-any.whl`, 130 entries, 8 prompts；`uv lock --check` 通过） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，109 模块 0 向上/0 SCC） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**304 passed, 0 failed（0 warnings）**；`--all-targets`：**302 passed, 0 failed（0 warnings）**（含全部 46 个公开 `async fn` 编译期 `Send` 校验与 `v0_12_0_observation_watch_and_followup.rs` 11 项集成测试，`0` 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.12.0.crate`, 189 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 向上/0 SCC） |
 
 ## 2026-12-02 OpenAI Responses 无损 `reasoning_text` 回放、Layer 7 / `synthetic: true` 线层投影与三语言协议齐平补丁（v0.11.1）
 

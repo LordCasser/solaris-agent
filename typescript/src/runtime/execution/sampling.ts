@@ -15,7 +15,7 @@ import type { ModelBinding } from '../../surface/snapshot.js';
 import { deadlineAfter, epochMs, now } from '../../util/time.js';
 import { providerRequest, type FrozenRequest } from '../context/request.js';
 import type { AssembledCapabilities } from '../context/selection.js';
-import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
+import { buildScheduleDeliveredChanges, type SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import { resolveModelMessagesModalities } from '../tools/imageArtifact.js';
 import type { DriverExecutionContext } from './types.js';
 
@@ -208,9 +208,13 @@ export async function executeSamplingPhase(
   };
 
   await ctx.host.runWithCommitLock(async () => {
+    const deliveredChanges = schedulingEnabled
+      ? buildScheduleDeliveredChanges(ctx.host.records, turnId, completedRequest, sampleResult.stop)
+      : [];
     ctx.host.commitChanges([
       { id: `request:${completedRequest.requestRef}`, value: completedRequest },
       { id: `attempt:${completedRequest.requestRef}:${attemptNumber}`, value: succeeded },
+      ...deliveredChanges,
     ]);
   });
   schedulingTurn.accepted(completedRequest.requestRef, completedRequest);

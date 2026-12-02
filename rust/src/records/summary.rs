@@ -84,8 +84,31 @@ pub(crate) fn extract_message_text_stats(msg: &Value, max_preview_chars: usize) 
     )
 }
 
+/// Argument offload threshold (`64 KiB`): legitimate offloaded `rawArguments` and `prepared`
+/// stubs carry exact 2 keys `{"artifactRef": <64-lower-hex>, "bytes": <u64>}` with
+/// `bytes > INLINE_ARGUMENT_BYTES`.
+pub(crate) const INLINE_ARGUMENT_BYTES: usize = 64 * 1024;
+
 fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Strictly classify an offloaded `rawArguments` / `prepared` CAS stub:
+/// exact 2 keys (`artifactRef`, `bytes`), lowercase 64-hex `artifactRef`, and
+/// `bytes > INLINE_ARGUMENT_BYTES`. Prevents misclassifying inline business objects
+/// such as `{"artifactRef": "<64-hex>", "bytes": 42}` as offloaded stubs.
+pub(crate) fn parse_offload_stub(val: &Value) -> Option<(&str, u64)> {
+    let obj = val.as_object()?;
+    if obj.len() != 2 {
+        return None;
+    }
+    let aref = obj.get("artifactRef").and_then(Value::as_str)?;
+    let bytes = obj.get("bytes").and_then(Value::as_u64)?;
+    if bytes > INLINE_ARGUMENT_BYTES as u64 && is_lower_hex_64(aref) {
+        Some((aref, bytes))
+    } else {
+        None
+    }
 }
 
 /// Extract deduplicated externalized image `artifactRef` strings from a `parts` / `receiptParts`
@@ -662,19 +685,24 @@ impl CallMeta {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let args_artifact_ref = val
-            .pointer("/rawArguments/artifactRef")
-            .and_then(Value::as_str)
-            .or_else(|| val.get("argumentsRef").and_then(Value::as_str))
-            .or_else(|| val.pointer("/argumentsRef/artifactRef").and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .get("rawArguments")
+            .and_then(parse_offload_stub)
+            .map(|(aref, _)| aref.to_owned())
+            .or_else(|| {
+                val.get("argumentsRef")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_lower_hex_64(s))
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                val.get("argumentsRef")
+                    .and_then(parse_offload_stub)
+                    .map(|(aref, _)| aref.to_owned())
+            });
         let prepared_artifact_ref = val
             .get("prepared")
-            .and_then(Value::as_object)
-            .filter(|obj| obj.len() == 2 && obj.get("bytes").and_then(Value::as_u64).is_some())
-            .and_then(|obj| obj.get("artifactRef").and_then(Value::as_str))
-            .filter(|s| is_lower_hex_64(s))
-            .map(str::to_owned);
+            .and_then(parse_offload_stub)
+            .map(|(aref, _)| aref.to_owned());
         let receipt_image_refs = extract_image_artifact_refs(val.get("receiptParts"));
         let is_own_artifact = matches!(status.as_str(), "succeeded" | "backgrounded")
             && (continuation_digest.is_some() || evidence_artifact_ref.is_some());

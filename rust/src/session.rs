@@ -25,10 +25,11 @@ pub mod watch {
 }
 
 pub use crate::observation::indexed::{
-    ArtifactKind, ArtifactSlice, BranchSummary, DEFAULT_READ_ARTIFACT_BYTES, InspectorSessionView,
-    MAX_READ_ARTIFACT_BYTES, MessageSummariesOptions, MessageSummary, MessageSummaryPage,
-    MessagesPage, MessagesPageOptions, MessagesPageQuery, ReadArtifactOptions, SessionSummary,
-    SessionSummaryStatus, ToolFactsByRefsOptions, ToolFactsByRefsResult,
+    ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind, BranchSummary,
+    DEFAULT_READ_ARTIFACT_BYTES, InspectorSessionView, MAX_READ_ARTIFACT_BYTES,
+    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
+    MessagesPageOptions, MessagesPageQuery, ReadArtifactOptions, SessionSummary,
+    SessionSummaryStatus, ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolFactsOptions,
 };
 pub use conversation::{ConversationHandle, CreateConversationOptions, ProbeOptions};
 pub use directive::{DirectiveBehavior, DirectiveOptions};

@@ -103,6 +103,8 @@ def normalize_and_validate_directive(
     providers: dict[str, dict[str, Any]],
     surface: HostSurfaceSnapshot | None = None,
     options: dict[str, Any] | None = None,
+    pending_directives: list[dict[str, Any]] | None = None,
+    skip_binding_preflight: bool = False,
 ) -> dict[str, Any]:
     """Validate Control, BehaviorSet slot uniqueness, and pre-flight B_next feasibility (Layer 2)."""
     if control not in VALID_CONTROLS:
@@ -268,16 +270,46 @@ def normalize_and_validate_directive(
             else:
                 raise ServiceError("invalid-settle-preset", 400, {"field": "settlePolicy.preset"})
 
-    if control != "cancel":
+    if control != "cancel" and not skip_binding_preflight:
         cur_binding = clone(conv["activeBinding"])
-        for b in normalized:
-            bt = b["type"]
-            if bt == "model":
-                cur_binding["model"] = b["model"]
-            elif bt == "effort":
-                cur_binding["effort"] = b["effort"]
-            elif bt == "maxOutputTokens":
-                cur_binding["maxOutputTokens"] = b["maxOutputTokens"]
+        if pending_directives:
+            for pd in pending_directives:
+                if pd.get("control") == "interrupt":
+                    pd_b = pd.get("behaviors") or []
+                    if pd_b:
+                        cur_binding = apply_binding_behaviors(
+                            cur_binding,
+                            pd_b,
+                            providers=providers,
+                            profile=profile,
+                        )
+            for pd in pending_directives:
+                if pd.get("control") == "steer":
+                    pd_b = pd.get("behaviors") or []
+                    if pd_b:
+                        cur_binding = apply_binding_behaviors(
+                            cur_binding,
+                            pd_b,
+                            providers=providers,
+                            profile=profile,
+                        )
+            if control == "followUp" and conv.get("lifecycle") != "paused":
+                for pd in pending_directives:
+                    if pd.get("control") == "followUp":
+                        pd_b = pd.get("behaviors") or []
+                        if pd_b:
+                            cur_binding = apply_binding_behaviors(
+                                cur_binding,
+                                pd_b,
+                                providers=providers,
+                                profile=profile,
+                            )
+        cur_binding = apply_binding_behaviors(
+            cur_binding,
+            normalized,
+            providers=providers,
+            profile=profile,
+        )
 
         eff_model = cur_binding.get("model", profile.models["default"])
         eff_effort = cur_binding["effort"] if "effort" in cur_binding else profile.models.get("defaultEffort")
@@ -424,6 +456,7 @@ async def execute_directive_entry(
             providers=dir_surf_snap.providers,
             surface=dir_surf_snap,
             options={"cancelRunningTools": cancel_running_tools, "cascadeChildren": cascade_children},
+            pending_directives=load_pending_directives(session.journal.records, cid, only_queued=True),
         )
         first_res = await asyncio.shield(existing_flight)
         if first_res.get("fingerprint") != check_parsed["fingerprint"]:
@@ -475,14 +508,17 @@ async def _execute_directive(
     cancelled_hitl: list[dict[str, Any]] = []
     launch_info: dict[str, Any] | None = None
     should_drain_replay = False
+    should_drain_after_commit = False
 
     def _commit() -> dict[str, Any]:
-        nonlocal launch_info, should_drain_replay
+        nonlocal launch_info, should_drain_replay, should_drain_after_commit
         conv = session.get_conversation(cid)
         if conv is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
         dir_surf = effective_directive_surface(session, cid, control)
         profile = dir_surf.profiles.get(conv["profileKey"]) or session.get_profile(conv["profileKey"])
+        prior = session.journal.records.get(directive_key(cid, req_id))
+        pending_q = load_pending_directives(session.journal.records, cid, only_queued=True)
         parsed = normalize_and_validate_directive(
             control=control,
             behaviors=behaviors,
@@ -491,9 +527,10 @@ async def _execute_directive(
             providers=dir_surf.providers,
             surface=dir_surf,
             options={"cancelRunningTools": cancel_running_tools, "cascadeChildren": cascade_children},
+            pending_directives=pending_q,
+            skip_binding_preflight=isinstance(prior, dict),
         )
 
-        prior = session.journal.records.get(directive_key(cid, req_id))
         if isinstance(prior, dict):
             if prior.get("fingerprint") != parsed["fingerprint"]:
                 raise ServiceError("request-id-conflict", 409, {"requestId": req_id})
@@ -520,7 +557,7 @@ async def _execute_directive(
         stamp = now()
         drv = session._driver_for(cid)
 
-        if conv["lifecycle"] == "idle" and not drv.is_running:
+        if conv["lifecycle"] == "idle" and not drv.is_running and not (control == "followUp" and pending_q):
             if control == "interrupt" and not parsed["behaviors"]:
                 d_rec = {
                     "conversationId": cid,
@@ -540,7 +577,12 @@ async def _execute_directive(
                 }
 
             upd_conv = clone(conv)
-            upd_conv["activeBinding"] = apply_binding_behaviors(upd_conv["activeBinding"], parsed["behaviors"])
+            upd_conv["activeBinding"] = apply_binding_behaviors(
+                upd_conv["activeBinding"],
+                parsed["behaviors"],
+                providers=dir_surf.providers,
+                profile=profile,
+            )
             changes: list[dict[str, Any]] = []
             cursor = upd_conv["messageCount"]
             turn_id = new_ref() if parsed["hasMessage"] else None
@@ -596,7 +638,10 @@ async def _execute_directive(
                 b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
                 if b_ch is not None:
                     changes.append(b_ch)
-            seq = session.commit_changes(changes)
+            if turn_id is None:
+                seq = session.commit_with_timeline_point(changes, kind="conversation-turn")
+            else:
+                seq = session.commit_changes(changes)
             return {
                 "requestId": req_id,
                 "conversationId": cid,
@@ -607,8 +652,31 @@ async def _execute_directive(
             }
 
         if conv["lifecycle"] == "paused" and not drv.is_running:
+            if control == "interrupt" and not parsed["behaviors"]:
+                d_rec = {
+                    "conversationId": cid,
+                    "requestId": req_id,
+                    "control": control,
+                    "fingerprint": parsed["fingerprint"],
+                    "commitSeq": session.journal.seq + 1,
+                    "createdAt": stamp,
+                }
+                seq = session.commit_changes([directive_change(d_rec)])
+                return {
+                    "requestId": req_id,
+                    "conversationId": cid,
+                    "control": control,
+                    "commitSeq": seq,
+                    "fingerprint": parsed["fingerprint"],
+                }
+
             upd_conv = clone(conv)
-            upd_conv["activeBinding"] = apply_binding_behaviors(upd_conv["activeBinding"], parsed["behaviors"])
+            upd_conv["activeBinding"] = apply_binding_behaviors(
+                upd_conv["activeBinding"],
+                parsed["behaviors"],
+                providers=dir_surf.providers,
+                profile=profile,
+            )
             changes = []
             cursor = upd_conv["messageCount"]
             running_tid = session.journal.active_running_turn_id(cid)
@@ -637,21 +705,20 @@ async def _execute_directive(
 
             upd_conv["messageCount"] = cursor
             upd_conv["updatedAt"] = stamp
-            if parsed["behaviors"]:
-                upd_conv["lifecycle"] = "active"
-                upd_conv.pop("pauseReason", None)
-                upd_conv.pop("pauseNote", None)
-                if fresh:
-                    changes.append(
-                        turn_change({
-                            "turnId": turn_id,
-                            "conversationId": cid,
-                            "requestId": req_id,
-                            "status": "running",
-                            "createdAt": stamp,
-                        })
-                    )
-                launch_info = {"turn_id": turn_id, "request_id": req_id, "fresh_turn": fresh}
+            upd_conv["lifecycle"] = "active"
+            upd_conv.pop("pauseReason", None)
+            upd_conv.pop("pauseNote", None)
+            if fresh:
+                changes.append(
+                    turn_change({
+                        "turnId": turn_id,
+                        "conversationId": cid,
+                        "requestId": req_id,
+                        "status": "running",
+                        "createdAt": stamp,
+                    })
+                )
+            launch_info = {"turn_id": turn_id, "request_id": req_id, "fresh_turn": fresh}
 
             d_rec = {
                 "conversationId": cid,
@@ -680,10 +747,13 @@ async def _execute_directive(
 
         max_q = session.effective_limits(profile).get("maxQueuedInputs")
         if max_q is not None and control == "followUp":
-            cur_q = len(load_pending_directives(session.journal.records, cid, only_queued=True))
-            if cur_q >= max_q:
+            if len(pending_q) >= max_q:
                 raise ServiceError("queue-full", 429, {"limit": max_q})
 
+        if pending_q:
+            max_seq = max(int(d.get("sequence", 0)) for d in pending_q)
+            if session._pending_directive_seq < max_seq:
+                session._pending_directive_seq = max_seq
         session._pending_directive_seq += 1
         pd_rec: dict[str, Any] = {
             "conversationId": cid,
@@ -725,6 +795,8 @@ async def _execute_directive(
                 "behaviors": parsed["behaviors"],
                 "cancel_running_tools": parsed["options"]["cancelRunningTools"],
             })
+        elif control == "followUp" and conv["lifecycle"] == "idle" and not drv.is_running:
+            should_drain_after_commit = True
 
         return {
             "requestId": req_id,
@@ -743,105 +815,178 @@ async def _execute_directive(
             request_id=launch_info["request_id"],
             fresh_turn=launch_info["fresh_turn"],
         )
-    if should_drain_replay:
+    if should_drain_replay or should_drain_after_commit:
         await drain_one_follow_up(session, cid)
     session.notify_state_change()
     return res
 
 
 async def drain_one_follow_up(session: Any, cid: str) -> None:
-    """Drain one queued followUp directive or wake='always' inbox event on an idle conversation."""
+    """Drain consecutive leading binding-only directives and at most one message/inbox turn on an idle conversation."""
     if session._closed:
         return
+    if not session.implementation_info()["compatible"]:
+        return
     launch_info: dict[str, Any] | None = None
+    did_commit = False
 
     def _commit() -> None:
-        nonlocal launch_info
+        nonlocal launch_info, did_commit
+        if session._closed or not session.implementation_info()["compatible"]:
+            return
         conv = session.get_conversation(cid)
         if conv is None or conv["lifecycle"] != "idle":
             return
         drv = session._driver_for(cid)
         if drv.is_running:
             return
+
         queued = load_pending_directives(session.journal.records, cid, only_queued=True)
-        if not queued:
-            wake_inbox = [m for m in load_queued_inbox(session.journal.records, cid) if m.get("wake") == "always"]
-            if not wake_inbox:
-                return
-            has_pending_ask_user = any(
-                r.get("kind") == "ask_user"
-                for r in load_interactions(session.journal.records, conversation_id=cid, status="pending")
+        stamp = now()
+        orig_model = conv["activeBinding"].get("model")
+        profile = session.profiles.get(conv["profileKey"])
+        upd_conv = clone(conv)
+        changes: list[dict[str, Any]] = []
+        absorbed_count = 0
+        absorbed_req_ids: set[str] = set()
+        message_pd: dict[str, Any] | None = None
+
+        def _prune_driver_queues() -> None:
+            if absorbed_req_ids:
+                drv._steer_queue[:] = [
+                    it for it in drv._steer_queue if it.get("request_id") not in absorbed_req_ids
+                ]
+                drv._interrupt_queue[:] = [
+                    it for it in drv._interrupt_queue if it.get("request_id") not in absorbed_req_ids
+                ]
+                if not drv._interrupt_queue:
+                    drv._interrupt_event.clear()
+
+        for pd in queued:
+            behaviors = pd.get("behaviors") or []
+            has_msg = bool(pd.get("hasMessage")) or any(
+                isinstance(b, dict) and b.get("type") == "message" for b in behaviors
             )
-            if has_pending_ask_user:
-                return
-            stamp = now()
+            if not has_msg:
+                if behaviors:
+                    upd_conv["activeBinding"] = apply_binding_behaviors(
+                        upd_conv["activeBinding"],
+                        behaviors,
+                        providers=session.providers,
+                        profile=profile,
+                    )
+                changes.append(pending_directive_change({**pd, "status": "absorbed", "absorbedAt": stamp}))
+                pd_req_id = pd.get("requestId")
+                if isinstance(pd_req_id, str) and pd_req_id:
+                    absorbed_req_ids.add(pd_req_id)
+                absorbed_count += 1
+                continue
+            message_pd = pd
+            break
+
+        if message_pd is not None:
+            behaviors = message_pd.get("behaviors") or []
+            upd_conv["activeBinding"] = apply_binding_behaviors(
+                upd_conv["activeBinding"],
+                behaviors,
+                providers=session.providers,
+                profile=profile,
+            )
+            changes.append(pending_directive_change({**message_pd, "status": "absorbed", "absorbedAt": stamp}))
+            msg_req_id = message_pd.get("requestId")
+            if isinstance(msg_req_id, str) and msg_req_id:
+                absorbed_req_ids.add(msg_req_id)
+            cursor = upd_conv["messageCount"]
             turn_id = new_ref()
-            turn_req_id = f"event_{wake_inbox[0]['messageId'][:12]}"
-            upd_conv = clone(conv)
+            for b in behaviors:
+                if isinstance(b, dict) and b.get("type") == "message":
+                    changes.append(
+                        message_change(
+                            cid,
+                            {
+                                "index": cursor,
+                                "role": "user",
+                                "content": b["content"],
+                                **({"parts": b["parts"]} if b.get("parts") else {}),
+                                "turnId": turn_id,
+                                "requestId": message_pd["requestId"],
+                                "createdAt": stamp,
+                            },
+                        )
+                    )
+                    cursor += 1
+            upd_conv["messageCount"] = cursor
             upd_conv["lifecycle"] = "active"
             upd_conv.pop("pauseReason", None)
             upd_conv.pop("pauseNote", None)
             upd_conv["updatedAt"] = stamp
-            session.commit_changes([
+            changes.append(
+                turn_change({
+                    "turnId": turn_id,
+                    "conversationId": cid,
+                    "requestId": message_pd["requestId"],
+                    "status": "running",
+                    "createdAt": stamp,
+                })
+            )
+            changes.append(conversation_change(upd_conv))
+            if upd_conv["activeBinding"].get("model") != orig_model:
+                b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
+                if b_ch is not None:
+                    changes.append(b_ch)
+            session.commit_changes(changes)
+            _prune_driver_queues()
+            launch_info = {"turn_id": turn_id, "request_id": message_pd["requestId"], "fresh_turn": True}
+            did_commit = True
+            return
+
+        wake_inbox = [m for m in load_queued_inbox(session.journal.records, cid) if m.get("wake") == "always"]
+        has_pending_ask_user = (
+            any(
+                r.get("kind") == "ask_user"
+                for r in load_interactions(session.journal.records, conversation_id=cid, status="pending")
+            )
+            if wake_inbox
+            else False
+        )
+        if wake_inbox and not has_pending_ask_user:
+            turn_id = new_ref()
+            turn_req_id = f"event_{wake_inbox[0]['messageId'][:12]}"
+            upd_conv["lifecycle"] = "active"
+            upd_conv.pop("pauseReason", None)
+            upd_conv.pop("pauseNote", None)
+            upd_conv["updatedAt"] = stamp
+            changes.append(
                 turn_change({
                     "turnId": turn_id,
                     "conversationId": cid,
                     "requestId": turn_req_id,
                     "status": "running",
                     "createdAt": stamp,
-                }),
-                conversation_change(upd_conv),
-            ])
+                })
+            )
+            changes.append(conversation_change(upd_conv))
+            if upd_conv["activeBinding"].get("model") != orig_model:
+                b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
+                if b_ch is not None:
+                    changes.append(b_ch)
+            session.commit_changes(changes)
+            _prune_driver_queues()
             launch_info = {"turn_id": turn_id, "request_id": turn_req_id, "fresh_turn": True}
+            did_commit = True
             return
-        nxt = queued[0]
-        stamp = now()
-        upd_conv = clone(conv)
-        behaviors = nxt.get("behaviors") or []
-        upd_conv["activeBinding"] = apply_binding_behaviors(upd_conv["activeBinding"], behaviors)
-        changes: list[dict[str, Any]] = [
-            pending_directive_change({**nxt, "status": "absorbed", "absorbedAt": stamp})
-        ]
-        cursor = upd_conv["messageCount"]
-        turn_id = new_ref()
-        for b in behaviors:
-            if b.get("type") == "message":
-                changes.append(
-                    message_change(
-                        cid,
-                        {
-                            "index": cursor,
-                            "role": "user",
-                            "content": b["content"],
-                            **({"parts": b["parts"]} if b.get("parts") else {}),
-                            "turnId": turn_id,
-                            "requestId": nxt["requestId"],
-                            "createdAt": stamp,
-                        },
-                    )
-                )
-                cursor += 1
-        upd_conv["messageCount"] = cursor
-        upd_conv["lifecycle"] = "active"
-        upd_conv.pop("pauseReason", None)
-        upd_conv.pop("pauseNote", None)
-        upd_conv["updatedAt"] = stamp
-        changes.append(
-            turn_change({
-                "turnId": turn_id,
-                "conversationId": cid,
-                "requestId": nxt["requestId"],
-                "status": "running",
-                "createdAt": stamp,
-            })
-        )
-        changes.append(conversation_change(upd_conv))
-        if upd_conv["activeBinding"].get("model") != conv["activeBinding"].get("model"):
-            b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
-            if b_ch is not None:
-                changes.append(b_ch)
-        session.commit_changes(changes)
-        launch_info = {"turn_id": turn_id, "request_id": nxt["requestId"], "fresh_turn": True}
+
+        if absorbed_count > 0:
+            upd_conv["lifecycle"] = "idle"
+            upd_conv["updatedAt"] = stamp
+            changes.append(conversation_change(upd_conv))
+            if upd_conv["activeBinding"].get("model") != orig_model:
+                b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
+                if b_ch is not None:
+                    changes.append(b_ch)
+            session.commit_with_timeline_point(changes, kind="conversation-turn")
+            _prune_driver_queues()
+            did_commit = True
 
     try:
         await session.run_with_commit_lock(_commit)
@@ -853,6 +998,8 @@ async def drain_one_follow_up(session: Any, cid: str) -> None:
             request_id=launch_info["request_id"],
             fresh_turn=True,
         )
+        session.notify_state_change()
+    elif did_commit:
         session.notify_state_change()
 
 

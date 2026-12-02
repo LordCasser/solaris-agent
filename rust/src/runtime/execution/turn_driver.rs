@@ -313,6 +313,33 @@ impl ConversationTurnDriver {
         self.core.notify_state_change();
     }
 
+    /// Remove already-absorbed durable directives from the driver's in-memory `steer_queue`
+    /// and `interrupt_queue` (clearing `interrupt_tx` when `interrupt_queue` becomes empty).
+    /// Must only be called after the durable commit succeeds while holding `Session.state` ->
+    /// `Session.drivers` (preserving `Session.state -> Session.drivers -> Driver.state` lock order).
+    pub(crate) fn prune_absorbed_locked(&self, absorbed_ids: &HashSet<String>) {
+        if absorbed_ids.is_empty() {
+            return;
+        }
+        let mut g = self.state.lock().unwrap();
+        g.steer_queue.retain(|e| !absorbed_ids.contains(&e.request_id));
+        g.interrupt_queue
+            .retain(|e| !absorbed_ids.contains(&e.request_id));
+        if g.interrupt_queue.is_empty() {
+            let _ = self.interrupt_tx.send(false);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_pending_queues(&self) -> (usize, usize, bool) {
+        let g = self.state.lock().unwrap();
+        (
+            g.steer_queue.len(),
+            g.interrupt_queue.len(),
+            *self.interrupt_rx.borrow(),
+        )
+    }
+
     pub(crate) fn has_external_boundary(&self) -> bool {
         if *self.cancel_rx.borrow() {
             return true;
@@ -756,6 +783,7 @@ impl ConversationTurnDriver {
     }
 
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::execution) fn record_attempt_terminal(
         &self,
         req_ref: &str,
@@ -765,6 +793,7 @@ impl ConversationTurnDriver {
         status: &str,
         code: &str,
         usage: Option<&Value>,
+        final_fields: Option<&[String]>,
     ) {
         let _ = self.core.with_state(|st| -> Result<()> {
             let mut rec = json!({
@@ -783,6 +812,11 @@ impl ConversationTurnDriver {
                 && u.as_object().is_some_and(|m| !m.is_empty())
             {
                 rec["usage"] = u.clone();
+            }
+            if let Some(ff) = final_fields
+                && !ff.is_empty()
+            {
+                rec["finalFields"] = json!(ff);
             }
             st.commit_accounting_changes(&[attempt_change(rec)])?;
             Ok(())

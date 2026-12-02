@@ -357,6 +357,7 @@ impl ConversationTurnDriver {
                                     "turnId": tid_rec_p,
                                     "callRef": cref_rec_p,
                                     "name": name_rec_p,
+                                    "summary": truncated,
                                     "progress": truncated,
                                 }));
                             });

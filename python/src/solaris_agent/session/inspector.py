@@ -5,6 +5,7 @@ from typing import Any, Sequence
 
 from ..errors import ServiceError
 from ..observation.indexed_reads import (
+    query_artifact_source,
     query_branches,
     query_message_summaries,
     query_messages_page,
@@ -142,6 +143,7 @@ class SessionInspector:
         limit: int | None = None,
         cursor: int = 0,
         branch_id: str | None = None,
+        include_arguments: bool = False,
     ) -> list[dict[str, Any]]:
         """Return committed tool call fact summaries on the selected branch."""
         self._ensure_open()
@@ -152,6 +154,8 @@ class SessionInspector:
             limit=limit,
             cursor=cursor,
             branch_id=branch_id,
+            include_arguments=include_arguments,
+            artifacts_dir=self._artifacts_dir,
         )
 
     toolFacts = tool_facts
@@ -162,6 +166,7 @@ class SessionInspector:
         options: dict[str, Any] | None = None,
         *,
         include_values: bool | None = None,
+        include_arguments: bool | None = None,
         branch_id: str | None = None,
     ) -> dict[str, Any]:
         """Orthogonal O(k) batch lookup of tool facts by ``callRefs`` (max 256)."""
@@ -172,6 +177,7 @@ class SessionInspector:
             call_refs,
             options,
             include_values=include_values,
+            include_arguments=include_arguments,
             branch_id=branch_id,
         )
 
@@ -188,6 +194,25 @@ class SessionInspector:
         )
 
     toolValue = tool_value
+
+    def artifact_source(
+        self,
+        artifact_ref: str,
+        options: dict[str, Any] | None = None,
+        *,
+        branch_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Pure in-memory zero-disk-I/O provenance lookup for ``artifact_ref`` on the target branch."""
+        self._ensure_open()
+        return query_artifact_source(
+            self._journal,
+            self._artifacts_dir,
+            artifact_ref,
+            options,
+            branch_id=branch_id,
+        )
+
+    artifactSource = artifact_source
 
     def read_artifact(
         self,

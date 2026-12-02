@@ -493,16 +493,19 @@ test('SIGKILL after active-turn queued followUp preserves message durably & drai
   const session = await server.openSession('crash-queued');
   const report = await session.recover();
   assert.equal(report.settledCalls, 1);
+  // v0.12.0: compatible `recover()` aligns across languages to drain durable queued followUps on idle conversations.
+  await session.whenIdle();
   assert.equal(session.conversations.foreground().record().lifecycle, 'idle');
 
-  // Replaying the exact accepted requestId wakes the durably persisted queued directive (zero message loss & zero retry deadlock!)
+  // Replaying the exact accepted requestId returns the original receipt idempotently with zero duplicate turns.
   const replayed = await session.directive('followUp', [{ type: 'message', content: 'CRITICAL_TURN_2_MSG' }], {
     requestId: 'req-queued-2',
   });
   assert.equal(replayed.replayed, true);
   await session.whenIdle();
 
-  assert.equal(sawCriticalMsg, true, 'durably queued followUp MUST survive SIGKILL and execute on replay/resume');
+  assert.equal(sawCriticalMsg, true, 'durably queued followUp MUST survive SIGKILL and execute cleanly on recover');
+  assert.equal(session.turns('main').length, 2, 'replay must not launch a duplicate Turn 3');
   const lastTurn = session.turns('main').at(-1);
   assert.equal(lastTurn?.status, 'completed');
   if (lastTurn?.status === 'completed') {

@@ -5,8 +5,12 @@ import type { InputContentPart, ProviderProtocol } from '../llm/types.js';
 import { projectActivityView, type ActivityView } from '../observation/activity.js';
 import {
   readBranchArtifact,
+  resolveBranchArtifactSource,
+  validateArtifactSourceInput,
   validateReadArtifactInput,
   type ArtifactSlice,
+  type ArtifactSource,
+  type ArtifactSourceOptions,
   type ReadArtifactOptions,
 } from '../observation/artifacts.js';
 import { projectContextView, type ContextView } from '../observation/context.js';
@@ -39,7 +43,9 @@ import {
   type SessionView,
 } from '../observation/views.js';
 import { SessionWatchObserver, type WatchOptions, type WatchStream } from '../observation/watch.js';
+import { ATTEMPT_PREFIX } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '../records/binding.js';
+import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   assertStrictMetadataPatch,
   CONVERSATION_PREFIX,
@@ -66,7 +72,7 @@ import {
   type OpenWork,
   type TimelinePoint,
 } from '../records/timeline.js';
-import type { PostEventOptions, PostEventResult } from '../runtime/collaboration/inbox.js';
+import { hasIdleWakeableInbox, type PostEventOptions, type PostEventResult } from '../runtime/collaboration/inbox.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import { isSessionTokenWatermarkReached } from '../runtime/execution/quotas.js';
 import { recoverSessionState, type RecoveryReport } from '../runtime/execution/recovery.js';
@@ -681,6 +687,11 @@ export class Session {
   toolFactsByRefs(callRefs: readonly string[], options: ToolFactsByRefsOptions = {}): ToolFactsByRefsResult {
     this.requireOpen();
     if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    for (const key of Object.keys(options)) {
+      if (key !== 'includeValues' && key !== 'includeArguments' && key !== 'branchId') {
+        throw new ServiceError('invalid-arguments', 400, { field: key });
+      }
+    }
     const { records } = this.resolveBranchForQuery(options.branchId);
     return projectToolFactsByRefs({
       records,
@@ -688,6 +699,7 @@ export class Session {
       commitSeq: this.journal.seq,
       callRefs,
       includeValues: options.includeValues,
+      includeArguments: options.includeArguments,
     });
   }
 
@@ -763,14 +775,14 @@ export class Session {
   toolFacts(options?: string | ToolFactsQueryOptions): ToolFactView[] {
     this.requireOpen();
     if (options === undefined) {
-      return projectToolFacts(this.branchRecords, this.artifactsDir, undefined, true);
+      return projectToolFacts(this.branchRecords, this.artifactsDir, undefined, true, false);
     }
     if (typeof options === 'string') {
-      return projectToolFacts(this.branchRecords, this.artifactsDir, options, true);
+      return projectToolFacts(this.branchRecords, this.artifactsDir, options, true, false);
     }
     if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
     for (const key of Object.keys(options)) {
-      if (key !== 'conversationId' && key !== 'branchId' && key !== 'includeValues') {
+      if (key !== 'conversationId' && key !== 'branchId' && key !== 'includeValues' && key !== 'includeArguments') {
         throw new ServiceError('invalid-arguments', 400, { field: key });
       }
     }
@@ -780,8 +792,32 @@ export class Session {
     if (options.includeValues !== undefined && typeof options.includeValues !== 'boolean') {
       throw new ServiceError('invalid-arguments', 400, { field: 'includeValues' });
     }
+    if (options.includeArguments !== undefined && typeof options.includeArguments !== 'boolean') {
+      throw new ServiceError('invalid-arguments', 400, { field: 'includeArguments' });
+    }
     const { records } = this.resolveBranchForQuery(options.branchId);
-    return projectToolFacts(records, this.artifactsDir, options.conversationId, options.includeValues ?? true);
+    return projectToolFacts(
+      records,
+      this.artifactsDir,
+      options.conversationId,
+      options.includeValues ?? true,
+      options.includeArguments ?? false,
+    );
+  }
+
+  /** Pure in-memory, zero-disk-I/O branch-scoped artifact provenance lookup (`null` if unowned on target branch). */
+  artifactSource(artifactRef: string, options?: ArtifactSourceOptions): ArtifactSource | null {
+    this.requireOpen();
+    const input = validateArtifactSourceInput(artifactRef, options);
+    const { records, branchId } = this.resolveBranchForQuery(input.branchId);
+    return resolveBranchArtifactSource({
+      input,
+      branchRecords: records,
+      journalRecords: this.journal.records,
+      targetBranchId: branchId,
+      artifactsDir: this.artifactsDir,
+      responseArtifactsDir: this.responseArtifactsDir,
+    });
   }
 
   /** Controlled, branch-scoped, anti-symlink, full-file SHA-256 verified read-only artifact slicing. */
@@ -869,11 +905,15 @@ export class Session {
     await this.commitMutex.run(async () => {
       this.requireOpen();
       this.requireCompatible();
+      const hasPendingAskUser = (cid: string): boolean =>
+        this.interactionChannel.listPending({ conversationId: cid }).some(item => item.kind === 'ask_user');
+      const hasIdleDrainableWork = (cid: string): boolean =>
+        loadQueuedPendingDirectives(this.branchRecords, cid).length > 0
+        || (hasIdleWakeableInbox(this.branchRecords, cid) && !hasPendingAskUser(cid));
       const targets = conversationId !== undefined
         ? [conversationId]
         : this.registry.all()
-            .filter(c => c.lifecycle === 'paused'
-              || (c.lifecycle === 'idle' && loadQueuedPendingDirectives(this.branchRecords, c.conversationId).length > 0))
+            .filter(c => c.lifecycle === 'paused' || (c.lifecycle === 'idle' && hasIdleDrainableWork(c.conversationId)))
             .map(c => c.conversationId);
 
       const meta = this.registry.meta;
@@ -890,8 +930,10 @@ export class Session {
             });
           }
           this.ensureDriver(cid).wakeForPendingWork('resume');
-        } else if (conv.lifecycle === 'idle' && loadQueuedPendingDirectives(this.branchRecords, cid).length > 0) {
-          this.ensureDriver(cid).wakeForPendingWork('queued');
+        } else if (conv.lifecycle === 'idle' && hasIdleDrainableWork(cid)) {
+          const driver = this.ensureDriver(cid);
+          driver.syncFromRecord();
+          driver.wakeForPendingWork('queued');
         }
       }
     });
@@ -931,6 +973,11 @@ export class Session {
         resumeConversationPendingInteractions: (cid, items) => {
           this.ensureDriver(cid).resumeRecoveredPendingInteractions(items);
         },
+        drainIdleConversation: cid => {
+          const driver = this.ensureDriver(cid);
+          driver.syncFromRecord();
+          driver.wakeForPendingWork('queued');
+        },
       });
     });
   }
@@ -943,7 +990,7 @@ export class Session {
     while (true) {
       let waited = false;
       for (const driver of [...this.drivers.values()]) {
-        if (driver.isRunning || driver.compaction.isInFlight()) {
+        if (driver.isRunning || driver.isDraining || driver.compaction.isInFlight()) {
           await driver.whenIdle();
           waited = true;
         }
@@ -1205,16 +1252,36 @@ export class Session {
       effectiveChanges,
       options?.safePoint ? 'quiescent-turn' : undefined,
     );
+    const shouldEmitWatch = options?.emitWatch !== false && this.watchers.size > 0;
+    let prevAttemptStatuses: Map<string, string | undefined> | undefined;
+    if (shouldEmitWatch) {
+      const metaView = getBranchMetaView(this.branchRecords);
+      for (const ch of decorated.changes) {
+        if (!ch.id.startsWith(ATTEMPT_PREFIX)) continue;
+        prevAttemptStatuses ??= new Map<string, string | undefined>();
+        if (metaView?.attemptByKey !== undefined) {
+          prevAttemptStatuses.set(ch.id, metaView.attemptByKey(ch.id)?.meta.status);
+        } else {
+          const prev = this.branchRecords.get(ch.id);
+          prevAttemptStatuses.set(
+            ch.id,
+            isJsonObject(prev) && typeof prev.status === 'string' ? prev.status : undefined,
+          );
+        }
+      }
+    }
     let seq = this.journal.seq;
+    let appendedBatch: readonly Change[] = decorated.changes;
     this.observations.append(decorated.changes, batch => {
+      appendedBatch = batch;
       seq = this.journal.append(batch);
     });
     if (pendingNextAvailableHash !== undefined) {
       this.currentAvailableHash = pendingNextAvailableHash;
     }
     this.branchRecords.addCommitSeq(seq);
-    this.observations.settle(decorated.changes, this.branchRecords);
-    if (options?.emitWatch !== false) {
+    this.observations.settle(appendedBatch, this.branchRecords);
+    if (shouldEmitWatch) {
       publishSessionWatchEvents(
         {
           watchers: this.watchers,
@@ -1224,7 +1291,8 @@ export class Session {
           activity: cid => this.activity(cid),
         },
         seq,
-        decorated.changes,
+        appendedBatch,
+        prevAttemptStatuses,
       );
     }
     return seq;
@@ -1253,6 +1321,7 @@ export class Session {
       firstCommitSeq: id => this.journal.firstCommitSeq(id),
       getSurface: () => this.deps.getSurface(),
       getOverrides: () => this.currentOverridesPair(),
+      isCompatible: () => this.implementationStatus()?.compatible ?? true,
       acquireToolLease: def => this.deps.retirementTracker.acquire(def),
       hasTreePeers: () => this.registry.hasTreePeers(conversationId),
       getConversation: cid => this.registry.get(cid ?? conversationId),
@@ -1349,7 +1418,14 @@ export class Session {
         },
         toolFactsByRefs: (cid, callRefs, opts) => {
           this.requireOpen();
-          if (opts !== undefined && !isJsonObject(opts)) throw new ServiceError('invalid-arguments', 400);
+          if (opts !== undefined) {
+            if (!isJsonObject(opts)) throw new ServiceError('invalid-arguments', 400);
+            for (const key of Object.keys(opts)) {
+              if (key !== 'includeValues' && key !== 'includeArguments' && key !== 'branchId') {
+                throw new ServiceError('invalid-arguments', 400, { field: key });
+              }
+            }
+          }
           const { records } = this.resolveBranchForQuery(opts?.branchId);
           return projectToolFactsByRefs({
             records,
@@ -1357,6 +1433,7 @@ export class Session {
             commitSeq: this.journal.seq,
             callRefs,
             includeValues: opts?.includeValues,
+            includeArguments: opts?.includeArguments,
             conversationId: cid,
           });
         },

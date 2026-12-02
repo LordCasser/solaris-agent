@@ -61,12 +61,15 @@ impl Session {
             let prof = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
                 Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
             })?;
+            let pending_q = load_pending_directives(st.journal.working_set(), Some(&cid), true);
             normalize_and_validate_directive(
                 control,
                 &behaviors,
                 &conv,
                 &prof,
                 &eff_surface,
+                &pending_q,
+                Some(&req_id),
                 options.cancel_running_tools,
                 options.cascade_children,
                 reclaim,
@@ -238,12 +241,16 @@ impl Session {
                 let profile = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
                     Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
                 })?;
+                let pending_q =
+                    load_pending_directives(st.journal.working_set(), Some(cid), true);
                 let mut parsed = normalize_and_validate_directive(
                     control,
                     behaviors,
                     &conv,
                     &profile,
                     &eff_surface,
+                    &pending_q,
+                    Some(req_id),
                     cancel_running_tools,
                     cascade_children,
                     reclaim_queued_inputs,
@@ -341,8 +348,12 @@ impl Session {
 
                     let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                     let mut upd_conv = conv.clone();
-                    upd_conv["activeBinding"] =
-                        apply_binding_behaviors(&upd_conv["activeBinding"], &parsed.behaviors);
+                    upd_conv["activeBinding"] = apply_binding_behaviors(
+                        &upd_conv["activeBinding"],
+                        &parsed.behaviors,
+                        Some(&profile),
+                        Some(eff_surface.providers()),
+                    );
                     let model_changed =
                         upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
                     let mut changes = Vec::new();
@@ -410,7 +421,11 @@ impl Session {
                         self.core
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                     }
-                    let seq = st.commit_changes(&changes)?;
+                    let seq = if turn_id.is_none() {
+                        st.commit_with_timeline_point(&changes, "conversation-turn")?
+                    } else {
+                        st.commit_changes(&changes)?
+                    };
                     let mut out = json!({
                         "requestId": req_id,
                         "conversationId": cid,
@@ -427,42 +442,46 @@ impl Session {
                 if lc == Some("paused") && !drv_running {
                     let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                     let mut upd_conv = conv.clone();
-                    upd_conv["activeBinding"] =
-                        apply_binding_behaviors(&upd_conv["activeBinding"], &parsed.behaviors);
+                    upd_conv["activeBinding"] = apply_binding_behaviors(
+                        &upd_conv["activeBinding"],
+                        &parsed.behaviors,
+                        Some(&profile),
+                        Some(eff_surface.providers()),
+                    );
                     let model_changed =
                         upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
                     let mut changes = Vec::new();
                     let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
-                    let turns = load_conversation_turns(st.journal.working_set(), cid);
-                    let running_turn = turns
-                        .iter()
-                        .rev()
-                        .find(|t| t["status"].as_str() == Some("running"));
-                    let (turn_id, fresh) = match running_turn {
-                        Some(t) => (t["turnId"].as_str().unwrap_or_default().to_owned(), false),
-                        None => (new_ref(), true),
-                    };
+                    let mut resumed_turn_id: Option<String> = None;
 
-                    for b in &parsed.behaviors {
-                        if b["type"].as_str() == Some("message") {
-                            let mut mrec = json!({
-                                "index": cursor,
-                                "role": "user",
-                                "content": b["content"],
-                                "turnId": turn_id,
-                                "requestId": req_id,
-                                "createdAt": stamp,
-                            });
-                            if let Some(parts) = b.get("parts") {
-                                mrec["parts"] = parts.clone();
-                            }
-                            changes.push(message_change(cid, mrec));
-                            cursor += 1;
-                        }
-                    }
-                    upd_conv["messageCount"] = json!(cursor);
-                    upd_conv["updatedAt"] = json!(stamp);
                     if !parsed.behaviors.is_empty() {
+                        let turns = load_conversation_turns(st.journal.working_set(), cid);
+                        let running_turn = turns
+                            .iter()
+                            .rev()
+                            .find(|t| t["status"].as_str() == Some("running"));
+                        let (turn_id, fresh) = match running_turn {
+                            Some(t) => (t["turnId"].as_str().unwrap_or_default().to_owned(), false),
+                            None => (new_ref(), true),
+                        };
+
+                        for b in &parsed.behaviors {
+                            if b["type"].as_str() == Some("message") {
+                                let mut mrec = json!({
+                                    "index": cursor,
+                                    "role": "user",
+                                    "content": b["content"],
+                                    "turnId": turn_id,
+                                    "requestId": req_id,
+                                    "createdAt": stamp,
+                                });
+                                if let Some(parts) = b.get("parts") {
+                                    mrec["parts"] = parts.clone();
+                                }
+                                changes.push(message_change(cid, mrec));
+                                cursor += 1;
+                            }
+                        }
                         upd_conv["lifecycle"] = json!("active");
                         if let Some(obj) = upd_conv.as_object_mut() {
                             obj.remove("pauseReason");
@@ -478,7 +497,10 @@ impl Session {
                             })));
                         }
                         launch_info = Some((turn_id.clone(), req_id.to_owned(), fresh));
+                        resumed_turn_id = Some(turn_id);
                     }
+                    upd_conv["messageCount"] = json!(cursor);
+                    upd_conv["updatedAt"] = json!(stamp);
                     if control == "interrupt" && reclaim_queued_inputs {
                         for mut pd in load_pending_directives(st.journal.working_set(), Some(cid), true)
                         {
@@ -491,15 +513,17 @@ impl Session {
                     }
 
                     let next_seq = st.journal.seq() + 1;
-                    let d_rec = json!({
+                    let mut d_rec = json!({
                         "conversationId": cid,
                         "requestId": req_id,
                         "control": control,
-                        "turnId": turn_id,
                         "fingerprint": parsed.fingerprint,
                         "commitSeq": next_seq,
                         "createdAt": stamp,
                     });
+                    if let Some(ref tid) = resumed_turn_id {
+                        d_rec["turnId"] = json!(tid);
+                    }
                     changes.push(conversation_change(upd_conv));
                     changes.push(directive_change(d_rec));
                     if model_changed {
@@ -507,16 +531,16 @@ impl Session {
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                     }
                     let seq = st.commit_changes(&changes)?;
-                    return Ok(Some((
-                        json!({
-                            "requestId": req_id,
-                            "conversationId": cid,
-                            "control": control,
-                            "turnId": turn_id,
-                            "commitSeq": seq,
-                        }),
-                        parsed.fingerprint,
-                    )));
+                    let mut out = json!({
+                        "requestId": req_id,
+                        "conversationId": cid,
+                        "control": control,
+                        "commitSeq": seq,
+                    });
+                    if let Some(tid) = resumed_turn_id {
+                        out["turnId"] = json!(tid);
+                    }
+                    return Ok(Some((out, parsed.fingerprint)));
                 }
 
                 // Case 3: ACTIVE -> durably commit PendingDirective + Directive in ONE atomic batch!

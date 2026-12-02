@@ -15,7 +15,7 @@ import { toolFingerprint } from '../../surface/snapshot.js';
 import { providerToolReceiptMessages, type LogicalModelMessage } from './messages.js';
 import { schedulingMessages, type ScheduleHistoryEntry, type ScheduleProjection } from '../scheduler/scheduleProjection.js';
 
-export type RequestPurpose = 'turn' | 'sideband' | 'compaction' | 'recall';
+export type RequestPurpose = 'turn' | 'sideband' | 'probe' | 'compaction' | 'recall';
 
 export type Layer7NoticeName = 'task_board_notice' | 'tool_changes_notice';
 

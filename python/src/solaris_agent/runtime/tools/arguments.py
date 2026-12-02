@@ -63,8 +63,14 @@ def reference_prepared(prepared: Any, artifacts_dir: Path) -> Any:
 
 
 def resolve_prepared_reference(value: Any, artifacts_dir: Path) -> Any:
-    """Hydrate a possibly artifact-offloaded prepared argument value."""
-    if isinstance(value, dict) and set(value) == {"artifactRef", "bytes"}:
+    """Hydrate a possibly artifact-offloaded prepared argument value (``bytes > 65536``)."""
+    if (
+        isinstance(value, dict)
+        and set(value) == {"artifactRef", "bytes"}
+        and isinstance(value.get("artifactRef"), str)
+        and type(value.get("bytes")) is int
+        and value["bytes"] > INLINE_ARGUMENT_BYTES
+    ):
         target = artifacts_dir / f"{value['artifactRef']}.json"
         if not target.is_file():
             raise ServiceError("artifact-unavailable", 503)

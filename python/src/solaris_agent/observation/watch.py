@@ -1,4 +1,4 @@
-"""Bounded per-subscriber WatchStream (15-event family), WatchHub, and durable commit watch projection."""
+"""Bounded per-subscriber WatchStream (16-event family), WatchHub, and durable commit watch projection."""
 
 import asyncio
 from collections import deque
@@ -9,9 +9,19 @@ from ..errors import ServiceError
 from ..records.conversation import CONVERSATION_PREFIX, parse_turn_key
 from ..records.task_board import parse_task_board_key
 from ..util.json_copy import clone
+from .indexed_reads import (
+    extract_call_arguments_meta,
+    extract_call_id,
+    extract_schedule_view,
+)
 
 MAX_WATCH_QUEUE_ITEMS = 128
 MAX_WATCH_QUEUE_BYTES = 1024 * 1024
+MAX_WATCH_RAW_ARGUMENTS_BYTES = 4096
+_TERMINAL_ATTEMPT_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
+_USAGE_FIELDS = ("input", "output", "cacheRead", "cacheWrite", "reasoning")
+_USAGE_FIELD_SET = frozenset(_USAGE_FIELDS)
+_MAX_SAFE_INT = 9007199254740991
 
 
 def _event_bytes(event: dict[str, Any]) -> int:
@@ -187,6 +197,130 @@ class WatchHub:
         self._streams.clear()
 
 
+def _call_watch_sig(rec: Any) -> Any:
+    if not isinstance(rec, dict):
+        return None
+    sched = rec.get("schedule") if isinstance(rec.get("schedule"), dict) else {}
+    return (
+        rec.get("status"),
+        bool(rec.get("dispatchStarted", False)),
+        rec.get("interactionId"),
+        sched.get("batchRef"),
+        sched.get("ack"),
+        bool(sched.get("delivered") is True),
+        rec.get("error"),
+        rec.get("effectUncertain"),
+    )
+
+
+def _build_tool_watch_event(key: str, val: dict[str, Any], seq: int) -> dict[str, Any]:
+    call_ev: dict[str, Any] = {
+        "type": "tool",
+        "commitSeq": seq,
+        "conversationId": val.get("conversationId"),
+        "turnId": val.get("turnId"),
+        "requestId": val.get("requestId"),
+        "callRef": val.get("callRef") or key[len("call:"):],
+        "name": val.get("name"),
+        "status": val.get("status"),
+        "dispatchStarted": bool(val.get("dispatchStarted", False)),
+    }
+    call_id = extract_call_id(val)
+    if call_id is not None:
+        call_ev["callId"] = call_id
+    if val.get("interactionId") is not None:
+        call_ev["interactionId"] = val["interactionId"]
+    err = val.get("error")
+    if isinstance(err, dict):
+        if isinstance(err.get("code"), str) and err["code"]:
+            call_ev["errorCode"] = err["code"]
+        call_ev["error"] = clone(err)
+    if val.get("effectUncertain") is not None:
+        call_ev["effectUncertain"] = bool(val["effectUncertain"])
+
+    arg_bytes, _arg_art_ref, arg_oversized, inline_raw, _prep_art_ref = extract_call_arguments_meta(val)
+    if arg_bytes is not None:
+        call_ev["argumentsBytes"] = arg_bytes
+    if (
+        not arg_oversized
+        and inline_raw is not None
+        and arg_bytes is not None
+        and arg_bytes <= MAX_WATCH_RAW_ARGUMENTS_BYTES
+    ):
+        call_ev["rawArguments"] = inline_raw
+    if arg_oversized:
+        call_ev["argumentsOversized"] = True
+
+    sched_view = extract_schedule_view(val)
+    if sched_view is not None:
+        call_ev["schedule"] = sched_view
+    return call_ev
+
+
+def _extract_valid_usage(raw: Any) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, int] = {}
+    for field in _USAGE_FIELDS:
+        val = raw.get(field)
+        if type(val) is int and 0 <= val <= _MAX_SAFE_INT:
+            out[field] = val
+    return out if out else None
+
+
+def _extract_final_fields(raw: Any) -> list[str] | None:
+    if not isinstance(raw, list):
+        return None
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item in _USAGE_FIELD_SET and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out if out else None
+
+
+def _build_usage_watch_event(val: dict[str, Any], prev: Any, seq: int) -> dict[str, Any] | None:
+    prev_st = prev.get("status") if isinstance(prev, dict) else None
+    new_st = val.get("status")
+    if new_st == prev_st or new_st not in _TERMINAL_ATTEMPT_STATUSES:
+        return None
+    valid_usage = _extract_valid_usage(val.get("usage"))
+    if valid_usage is None:
+        return None
+    cid = val.get("conversationId")
+    rref = val.get("requestRef")
+    att_num = val.get("number")
+    model = val.get("model")
+    purpose = val.get("purpose") or "turn"
+    if not (
+        isinstance(cid, str) and cid
+        and isinstance(rref, str) and rref
+        and type(att_num) is int and att_num >= 1
+        and isinstance(model, str) and model
+        and isinstance(purpose, str) and purpose
+    ):
+        return None
+    ev: dict[str, Any] = {
+        "type": "usage",
+        "commitSeq": seq,
+        "conversationId": cid,
+        "requestRef": rref,
+        "attempt": att_num,
+        "purpose": purpose,
+        "model": model,
+        "status": new_st,
+        "usage": valid_usage,
+    }
+    tid = val.get("turnId")
+    if isinstance(tid, str) and tid:
+        ev["turnId"] = tid
+    ff = _extract_final_fields(val.get("finalFields"))
+    if ff is not None:
+        ev["finalFields"] = ff
+    return ev
+
+
 def emit_commit_watch_events(
     *,
     emit_watch: Callable[[dict[str, Any]], None],
@@ -195,7 +329,11 @@ def emit_commit_watch_events(
     changes: list[dict[str, Any]],
     prev_map: dict[str, Any],
 ) -> None:
-    """Project committed record transitions onto durable WatchStream events."""
+    """Project committed record transitions onto durable WatchStream events (early -> terminal turn -> conv_state)."""
+    early_events: list[dict[str, Any]] = []
+    terminal_turn_events: list[dict[str, Any]] = []
+    conv_state_events: list[dict[str, Any]] = []
+
     for ch in changes:
         if not isinstance(ch, dict):
             continue
@@ -214,7 +352,7 @@ def emit_commit_watch_events(
                 tid = val["turnId"]
                 rid = val.get("requestId")
                 if new_st == "running":
-                    emit_watch({
+                    early_events.append({
                         "type": "turn_started",
                         "commitSeq": seq,
                         "conversationId": cid,
@@ -222,7 +360,7 @@ def emit_commit_watch_events(
                         "requestId": rid,
                     })
                 elif new_st == "completed":
-                    emit_watch({
+                    terminal_turn_events.append({
                         "type": "turn_completed",
                         "commitSeq": seq,
                         "conversationId": cid,
@@ -233,7 +371,7 @@ def emit_commit_watch_events(
                     })
                 elif new_st == "failed":
                     code = val.get("code") or (val.get("error") or {}).get("code") or "internal-error"
-                    emit_watch({
+                    terminal_turn_events.append({
                         "type": "turn_failed",
                         "commitSeq": seq,
                         "conversationId": cid,
@@ -243,7 +381,7 @@ def emit_commit_watch_events(
                         **({"error": clone(val["error"])} if "error" in val else {}),
                     })
                 elif new_st == "cancelled":
-                    emit_watch({
+                    terminal_turn_events.append({
                         "type": "turn_cancelled",
                         "commitSeq": seq,
                         "conversationId": cid,
@@ -270,7 +408,7 @@ def emit_commit_watch_events(
                     else "Idle"
                 )
                 phase = drv.phase if (drv is not None and drv.is_running) else default_phase
-                emit_watch({
+                conv_state_events.append({
                     "type": "conversation_state",
                     "commitSeq": seq,
                     "conversationId": cid,
@@ -282,7 +420,7 @@ def emit_commit_watch_events(
             continue
 
         if parse_task_board_key(key) is not None:
-            emit_watch({
+            early_events.append({
                 "type": "task_board",
                 "commitSeq": seq,
                 "conversationId": val["conversationId"],
@@ -294,36 +432,30 @@ def emit_commit_watch_events(
             continue
 
         if key.startswith("call:"):
-            prev_sig = (
-                (prev.get("status"), bool(prev.get("dispatchStarted", False)), prev.get("interactionId"))
-                if isinstance(prev, dict)
-                else None
-            )
-            new_sig = (val.get("status"), bool(val.get("dispatchStarted", False)), val.get("interactionId"))
-            if new_sig != prev_sig:
-                err = val.get("error")
-                emit_watch({
-                    "type": "tool",
-                    "commitSeq": seq,
-                    "conversationId": val.get("conversationId"),
-                    "turnId": val.get("turnId"),
-                    "callRef": val.get("callRef"),
-                    "callId": val.get("callId"),
-                    "name": val.get("name"),
-                    "status": val.get("status"),
-                    "dispatchStarted": bool(val.get("dispatchStarted", False)),
-                    **({"interactionId": val["interactionId"]} if "interactionId" in val else {}),
-                    **({"errorCode": err["code"]} if isinstance(err, dict) and "code" in err else {}),
-                })
+            if _call_watch_sig(val) != _call_watch_sig(prev):
+                early_events.append(_build_tool_watch_event(key, val, seq))
+            continue
+
+        if key.startswith("attempt:"):
+            usage_ev = _build_usage_watch_event(val, prev, seq)
+            if usage_ev is not None:
+                early_events.append(usage_ev)
             continue
 
         if key.startswith("interaction:"):
             prev_ist = prev.get("status") if isinstance(prev, dict) else None
             new_ist = val.get("status")
             if new_ist != prev_ist:
-                emit_watch({
+                early_events.append({
                     "type": "interaction",
                     "commitSeq": seq,
                     "conversationId": val.get("conversationId"),
                     "interaction": clone(val),
                 })
+
+    for ev in early_events:
+        emit_watch(ev)
+    for ev in terminal_turn_events:
+        emit_watch(ev)
+    for ev in conv_state_events:
+        emit_watch(ev)

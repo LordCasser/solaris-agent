@@ -1,6 +1,6 @@
 # 07 · Layer 5：HITL 交互通道、TaskBoard、会话覆盖、有界 Watch 与只读表面
 
-> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.10.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.9.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
+> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.12.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.11.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
 
 Layer 5 是内核面向外部世界（人类审批、前端 UI、运行时工具开关、状态大盘与计费审计）的完整出站与控制界面，严格遵循**非破坏性持久读取、三层覆盖隔离、有界背压保护与零副作用纯投影**四项原则。
 
@@ -125,28 +125,29 @@ await session.setOverrides({
 
 ---
 
-## 4. 15 事件统一有界观察流：`session.watch()`
+## 4. 16 事件统一有界观察流：`session.watch()`
 
 `session.watch({ conversationId?, signal? })` 向宿主提供统一实时事件流，既可观察整会话也可精确过滤单个子对话：
 
-### 4.1 15 类标准事件全表
+### 4.1 16 类标准事件全表
 
 | 事件 `type` | 持久化性质 | 核心字段与用途 |
 |---|---|---|
 | `snapshot` | 首帧必发 | 建立订阅立即推送当前 `commitSeq` 完整 `ActivityView`（含每个对话的 `activeHeadline` 与 `taskBoard` 摘要） |
-| `activity` | 边界快照 | 活动摘要变更推送 |
+| `activity` | 边界快照 | 活动摘要变更推送（TS 附发） |
 | `delta` | 瞬态预览 | 模型流式增量（`kind: 'text' \| 'reasoning'`、`blockIndex`、`text`、`sequence`），不落盘 |
 | `turn_started` | 持久边界 | 轮次启动（`commitSeq`、`conversationId`、`turnId`、`requestId`、`branchId`） |
 | `turn_completed` | 持久边界 | 轮次完成（含 `output` 与 `outputKind: 'reply' \| 'contract'`） |
 | `turn_failed` | 持久边界 | 轮次失败（`code`、`details`） |
 | `turn_cancelled` | 持久边界 | 轮次取消 |
 | `conversation_state` | 持久边界 | `lifecycle` 与 11 相位 `phase` 跃迁，含 `pauseReason`、`pauseNote`、`activeTurnId` |
-| `tool` | 持久边界 | 工具调用状态摘要（`callRef`、`name`、`status` 等，**不含大体积参数与结果原文**） |
-| `tool_progress` | 瞬态进度 | 领域工具调用 `ctx.reportProgress(summary)` 触发（`summary` 512 字符截断，零日志落盘） |
+| `tool` | 持久边界 | 工具调用状态摘要（`requestId`、`callRef`、`callId?`、`name`、`status`［5 态：`running`/`succeeded`/`failed`/`not-executed`/`backgrounded`］、`dispatchStarted`、`interactionId?`、`errorCode?`、`error?`、`effectUncertain?`、`argumentsBytes?`、`argumentsOversized?`、**`rawArguments?`（仅内联非标记且 `<= 4,096` UTF-8 字节）** 与 Async ReAct **`schedule?: { batchRef, ack?: 'running' \| 'queued', delivered?: boolean }`**；**绝不内联大体积参数或结果原文**） |
+| **`usage`** | **持久边界（含会计提交）** | **第 16 类事件**：任意 `attempt`（`turn \| sideband \| probe \| compaction \| recall`）首次进入终态（`succeeded \| failed \| cancelled \| interrupted`）且携带合法 5 维非负安全整数计量时派生 `{ commitSeq, conversationId, turnId?, requestRef, attempt, purpose, model, status, usage, finalFields? }`，在同批终态 `turn_*` 之前交付 |
+| `tool_progress` | 瞬态进度 | 领域工具调用 `ctx.reportProgress(summary)` 触发（`summary` 512 码点截断，零日志落盘；后台已交接任务终结前继续沿原 `callRef` 推送） |
 | `interaction` | 持久边界 | HITL 交互单创建/结算/超时/取消（完整 `InteractionRecord`） |
-| `task_board` | 持久边界 | 第 13 类事件：黑板修订变更（`rev`、`activeHeadline`、`summary`、`items`） |
-| **`tools_changed`** | **运行时变更通知** | **第 14 类事件**：`server.updateSurface`（规范变化）或 `session.setOverrides` 触发，携带 `{ conversationId, generation, overridesRev, addedGroups, removedGroups, disabledGroups, enabledGroups, addedTools, removedTools }`（同 Schema 闭包刷新不发此事件） |
-| **`skills_changed`** | **运行时变更通知** | **第 15 类事件**：`server.updateSurface`（含 `skills` 与 `profiles` 权限变更）或 `SkillLoader` 重载导致未关闭对话有效可见技能完整规范描述符变化时按受影响对话发射，携带 `{ conversationId, generation, addedSkills, removedSkills, updatedSkills }`（ASCII 排序，不含正文与宿主路径） |
+| `task_board` | 持久边界 | 黑板修订变更（`rev`、`activeHeadline`、`summary`、`items`） |
+| **`tools_changed`** | **运行时变更通知** | `server.updateSurface`（规范变化）或 `session.setOverrides` 触发，携带 `{ conversationId, generation, overridesRev, addedGroups, removedGroups, disabledGroups, enabledGroups, addedTools, removedTools }`（同 Schema 闭包刷新不发此事件） |
+| **`skills_changed`** | **运行时变更通知** | `server.updateSurface`（含 `skills` 与 `profiles` 权限变更）或 `SkillLoader` 重载导致未关闭对话有效可见技能完整规范描述符变化时按受影响对话发射，携带 `{ conversationId, generation, addedSkills, removedSkills, updatedSkills }`（ASCII 排序，不含正文与宿主路径） |
 | `compaction_started` / `compaction_settled` | 成对通知 | 压缩起止（`trigger: 'background' \| 'blocking' \| 'manual'`、`status: 'committed' \| 'noop' \| 'cancelled' \| 'failed'`、`beforeTokens`/`afterTokens`；凡发 `started` 必成对发 `settled`） |
 
 ### 4.2 有界背压与断流补差协议（`503 slow-observer`）
@@ -165,18 +166,19 @@ await session.setOverrides({
 |---|---|
 | `session.view()` | 会话级 `metadata`、派生 `updatedAt`、根/前台对话 ID、绑定状态、安全点概览 |
 | `branches()`（`Session` / `SessionInspector`） | 按 `(createdSeq ASC, branchId ASCII ASC)` 返回全部活跃与冻结分支拓扑摘要（`branchId`/`head`/`baseHead`/`headSeq`/`baseSeq`/`createdSeq`/`frozen`/`isCurrent`），零日志正文 `pread` |
-| `readArtifact(artifactRef, opts?)`（`Session` / `SessionInspector`） | 受控验签只读产物分片读取（支持 `p1.<64-hex>` 与 `<64-hex>` 工具证据/参数/预处理参数/响应正文 `.json`、续读文本与真实外置多模态图片 `.bin`）；按目标分支校验已提交归属（排除内联 `<= 8 KiB` 图片与排队指令附件），切片前强制防符号链接与整文件 SHA-256 验签，支持 `offset`/`limit`（默认 1 MiB，上限 20 MiB） |
+| `artifactSource(artifactRef, opts?)`（`Session` / `SessionInspector`） | 纯内存零磁盘 I/O 的分支归属产物溯源查询（8 级确定性 CAS 决胜序：`p1.` → `tool_evidence` → `tool_arguments` → `tool_prepared` → `response_body` → `tool_continuation` → `tool_image` → `message_image`）；未归属返 `null`/`None`，非法格式报 `400`，未知分支报 `404`，关闭报 `503` |
+| `readArtifact(artifactRef, opts?)`（`Session` / `SessionInspector`） | 受控验签只读产物分片读取（支持 `p1.<64-hex>` 与 `<64-hex>` 工具证据/参数/预处理参数/响应正文 `.json`、续读文本与真实外置多模态图片 `.bin`，并附带与 `artifactSource` 一致的 `source` 溯源元数据）；按目标分支校验已提交归属（排除内联 `<= 8 KiB` 图片与排队指令附件），切片前强制防符号链接与整文件 SHA-256 验签，支持 `offset`/`limit`（默认 1 MiB，上限 20 MiB） |
 | `session.listTools(filter?)` / `server.listTools(filter?)` | 分别返回当前对话 6 态实时工具视图（含 `overrideScope`）或服务器级全量工具目录（含 `owner`/`kind`/`group`/`delivery`/`fingerprint`） |
 | `session.messages({ conversationId?, limit?, cursor? })` | 统一公开分页 `{ messages, nextCursor }`（无更多页恒为 `null`）；游标绑定 `(sessionId, branchId, head, untilCommit, nextIndex)` 固定快照，跨会话/冲突分支报 `400 invalid-cursor`；工具回执固定字段集 `{ index, role: 'tool', content, turnId, callRef, callId, name, isError }` |
 | `messagesPage(query)`（`Session` / `ConversationHandle` / `SessionInspector`） | 索引化四模式消息分页（`latest` / `before` / `after` / `around`），按紧凑 UTF-8 JSON 字节计量 `maxBytes`（`around` 超限即停保无洞连续、单条保底推进、饱和无下溢 `hasOlder`/`hasNewer`、默认目标分支 `foregroundConversationId`、持久化 `tool.callId`、零内嵌工具证据、`404 branch-not-found` / `404 conversation-not-found`） |
 | `messageSummaries(opts?)`（`Session` / `ConversationHandle` / `SessionInspector`） | 暖索引零 `journal.jsonl` 正文 `pread` 的轻量消息摘要分页（含 `preview` 标量码点截断 `0..=512`、纯图片 `contentBytes = 0` & `"[image]"`、`tool.createdAt = null`、`cursor >= totalMatching` 返空页） |
-| `toolFactsByRefs(callRefs, opts?)`（`Session` / `ConversationHandle` / `SessionInspector`） | 按引用批量读取工具事实（上限 256 条、按首次出现稳定去重、按分支与对话范围过滤）；默认零 `artifacts/` 读并返回 `evidenceBytes`/`artifactRef`/`continuation`/`effectUncertain`，传 `includeValues: true` 时自有产物缺失或篡改快速返 `503 artifact-unavailable` |
+| `toolFactsByRefs(callRefs, opts?)`（`Session` / `ConversationHandle` / `SessionInspector`） | 按引用批量读取工具事实（上限 256 条、按首次出现稳定去重、按分支与对话范围过滤）；默认零 `artifacts/` 读并返回 `callId`/`evidenceBytes`/`artifactRef`/`continuation`/`effectUncertain`/`argumentsBytes`/`argumentsArtifactRef`/`argumentsOversized`/`preparedArtifactRef`/`schedule`，传 `includeValues: true` 或 `includeArguments: true` 时自有产物缺失/符号链接/篡改快速返 `503 artifact-unavailable` |
 | `server.listSessionSummaries()` | 不加锁、零磁盘写入、逐项容错的会话摘要列表（`status: 'ok' \| 'unsupported_schema' \| 'corrupt'`），优先读 `manifest.summary` + 精确尾部推进（含 `updateMetadata` 更新与清空），自动跳过并发 `ENOENT` |
-| `server.inspectSession(sessionId)` | 100% 无锁只读检视句柄 `SessionInspector`（单次钉死 `(fd, snapshotLimitOffset)`、容忍半尾行与代际轮换、11 字段 `InspectorSessionView`、同步 `branches`/`turns`/`messagesPage`/`messageSummaries`/`toolFacts`/`toolFactsByRefs`/`toolValue`/`readArtifact`/`view`/`usage`/`listSafePoints` 等与幂等 `close()` -> `503 session-closed`） |
+| `server.inspectSession(sessionId)` | 100% 无锁只读检视句柄 `SessionInspector`（单次钉死 `(fd, snapshotLimitOffset)`、容忍半尾行与代际轮换、11 字段 `InspectorSessionView`、同步 `branches`/`turns`/`messagesPage`/`messageSummaries`/`toolFacts`（含 `includeArguments`）/`toolFactsByRefs`/`toolValue`/`artifactSource`/`readArtifact`/`view`/`usage`/`listSafePoints` 等与幂等 `close()` -> `503 session-closed`） |
 | `turns(opts?)`（`Session` / `SessionInspector`） | 按物理接纳顺序的轮次与输入视图列表，三语言齐平支持可选 `branchId`（省略 `conversationId` 统一解析目标分支 `foregroundConversationId`，未知对话/分支分别返 `404`） |
 | `session.activity(conversationId?)` | 实时活动快照（各对话相位、在途请求与工具、`activeHeadline`、`taskBoard` 计数摘要） |
 | `session.taskBoard(conversationId?)` | 当前分支最新的 `TaskBoardRecord`（未启用返回 `null`） |
 | `session.context(conversationId?)` / `conv.contextBudget()` | 实时上下文窗口预算占用估算 |
-| `session.usage(query?)` | **五维总量语义**（`input` / `output` / `cacheRead` / `cacheWrite` / `reasoning`）逐字段确认计量；缺失字段保留未知绝不补零；支持按 `conversationId`、`turnId`、模型与用途（`turn \| sideband \| compaction \| recall`）分组聚合 |
-| `toolFacts(opts?)`（`Session` / `SessionInspector`） / `session.toolFact(callRef)` | 已提交工具事实与错误详情（三语言全分支支持可选 `branchId`，省略 `conversationId` 统一返回目标分支全部对话） |
+| `session.usage(query?)` | **五维总量语义**（`input` / `output` / `cacheRead` / `cacheWrite` / `reasoning`）逐字段确认计量；缺失字段保留未知绝不补零；支持按 `conversationId`、`turnId`、模型与用途（`turn \| sideband \| probe \| compaction \| recall`）分组聚合 |
+| `toolFacts(opts?)`（`Session` / `SessionInspector`；Rust 非破坏性扩展 `tool_facts_with_options`） / `session.toolFact(callRef)` | 已提交工具事实与错误详情（三语言全分支支持可选 `branchId` 与 `includeArguments`，省略 `conversationId` 统一返回目标分支全部对话） |
 | `session.response(requestRef)` | 冻结模型响应完整有序 `blocks`（含正文与 `reasoning` 块） |

@@ -13,9 +13,11 @@ import {
   parseStoredMessage,
   pendingDirectiveChange,
   turnChange,
+  type ActiveBinding,
   type ConversationRecord,
   type PauseReason,
   type ReActPhase,
+  type SessionMetaRecord,
   type TurnRecord,
 } from '../../records/conversation.js';
 import type { Change } from '../../storage/journal.js';
@@ -44,6 +46,7 @@ import {
   captureDriverSidebandSnapshot,
   computeDriverContextBudget,
   executeBoundaryCommit,
+  hasDirectiveMessage,
   prepareFrozenRequest,
   reclaimDurableDirectivesChanges,
   resolveEffectiveTurnSurface,
@@ -79,6 +82,8 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   activeTurnId: string | null = null;
   activeRequestId: string | null = null;
   loopPromise: Promise<void> | null = null;
+  drainPromise: Promise<void> | null = null;
+  private drainNeedsRescan = false;
   turnAbort: AbortController | null = null;
   streamAbort: AbortController | null = null;
   batchToolsAbort: AbortController | null = null;
@@ -171,6 +176,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     if (this.loopPromise === null) {
       this.followUpQueue.length = 0;
       this.steerQueue.length = 0;
+      this.pendingInterrupt = null;
       for (const rec of durableQueued) {
         const item: PendingDirectiveItem = {
           requestId: rec.requestId,
@@ -206,6 +212,33 @@ export class ConversationTurnDriver implements DriverExecutionContext {
 
   get isRunning(): boolean {
     return this.loopPromise !== null;
+  }
+
+  get isDraining(): boolean {
+    return this.drainPromise !== null;
+  }
+
+  private hasPendingAskUser(): boolean {
+    return this.host.interactions
+      .listPending({ conversationId: this.host.conversationId })
+      .some(item => item.kind === 'ask_user');
+  }
+
+  private pruneSettledQueues(settledRequestIds: ReadonlySet<string>): void {
+    if (settledRequestIds.size === 0) return;
+    for (let i = this.followUpQueue.length - 1; i >= 0; i -= 1) {
+      if (settledRequestIds.has(this.followUpQueue[i]!.requestId)) {
+        this.followUpQueue.splice(i, 1);
+      }
+    }
+    for (let i = this.steerQueue.length - 1; i >= 0; i -= 1) {
+      if (settledRequestIds.has(this.steerQueue[i]!.requestId)) {
+        this.steerQueue.splice(i, 1);
+      }
+    }
+    if (this.pendingInterrupt !== null && settledRequestIds.has(this.pendingInterrupt.requestId)) {
+      this.pendingInterrupt = null;
+    }
   }
 
   get activeToolRefs(): readonly string[] {
@@ -263,61 +296,170 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     return computeDriverContextBudget(this);
   }
 
-  /** Enqueue a validated `followUp` directive. Starts a turn immediately if currently `Idle` or `Paused`. */
+  private applyIdleBindingOnly(
+    conv: ConversationRecord,
+    item: PendingDirectiveItem,
+    leadingChanges: readonly Change[],
+    buildExtraChanges?: (applied: {
+      turnId?: string;
+      lifecycle: ConversationRecord['lifecycle'];
+      binding?: ActiveBinding;
+    }) => readonly Change[],
+  ): { lifecycle: 'idle'; binding: ActiveBinding } {
+    const stamp = now();
+    const changes: Change[] = [...leadingChanges];
+    const metaBox: { current: SessionMetaRecord | null } = { current: null };
+    const updatedConv: ConversationRecord = {
+      ...applyDirectiveToConv(
+        this,
+        conv,
+        item,
+        changes,
+        conv.messageCount,
+        stamp,
+        undefined,
+        metaBox,
+        this.host.getSurface().modelCatalog,
+      ),
+      lifecycle: 'idle',
+      pauseReason: undefined,
+      pauseNote: undefined,
+      activeTurnId: null,
+    };
+    const applied = { lifecycle: 'idle' as const, binding: updatedConv.activeBinding };
+    const extra = buildExtraChanges?.(applied) ?? [];
+    changes.push(conversationChange(updatedConv), ...extra);
+    this.host.commitChanges(changes, { safePoint: true });
+    if (metaBox.current !== null) this.host.adoptMeta(metaBox.current);
+    this.host.adoptConversation(updatedConv);
+    this.phaseValue = 'Idle';
+    this.host.onStateChanged?.();
+    return applied;
+  }
+
+  /** Enqueue a validated `followUp` directive.
+   *  - When `idle` and no durable queued directives exist: binding-only updates `activeBinding` in-place staying `idle`
+   *    (zero ghost turns); message-bearing opens a new Turn.
+   *  - When `idle` and durable queued directives already exist: appends behind queue (strict FIFO) and triggers drain.
+   *  - When `paused`: resumes paused turn (even if binding-only). */
   submitFollowUp(
     item: PendingDirectiveItem,
-    buildExtraChanges?: (applied: { turnId?: string; lifecycle: ConversationRecord['lifecycle'] }) => readonly Change[],
-  ): { turnId?: string; lifecycle: ConversationRecord['lifecycle'] } {
+    buildExtraChanges?: (applied: {
+      turnId?: string;
+      lifecycle: ConversationRecord['lifecycle'];
+      binding?: ActiveBinding;
+    }) => readonly Change[],
+  ): { turnId?: string; lifecycle: ConversationRecord['lifecycle']; binding?: ActiveBinding } {
     const conv = this.host.getConversation(this.host.conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404);
     if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409);
 
     const maxQueued = this.activeProfile().limits.maxQueuedInputs;
-    if (this.loopPromise !== null && maxQueued !== undefined && this.followUpQueue.length >= maxQueued) {
-      throw new ServiceError('queue-full', 429, { limit: maxQueued });
+    if (this.loopPromise !== null) {
+      if (maxQueued !== undefined && this.followUpQueue.length >= maxQueued) {
+        throw new ServiceError('queue-full', 429, { limit: maxQueued });
+      }
+      const stamp = now();
+      const applied = {
+        ...(this.activeTurnId === null ? {} : { turnId: this.activeTurnId }),
+        lifecycle: 'active' as const,
+        binding: item.nextBinding,
+      };
+      const extra = buildExtraChanges?.(applied) ?? [];
+      this.host.commitChanges([
+        pendingDirectiveChange(toPendingDirectiveRecord(this, item, 'queued', stamp)),
+        ...extra,
+      ]);
+      this.followUpQueue.push(item);
+      return applied;
     }
 
-    if (this.loopPromise === null) {
-      const resumeExisting = conv.lifecycle === 'paused';
-      const turnId = this.startLoop(item.requestId, {
-        resumeExistingTurn: resumeExisting,
-        openingDirective: item,
-        buildExtraChanges: tid => buildExtraChanges?.({ turnId: tid, lifecycle: 'active' }) ?? [],
-      });
-      return { turnId, lifecycle: 'active' };
+    if (conv.lifecycle === 'idle') {
+      const durableQueued = loadQueuedPendingDirectives(this.host.records, this.host.conversationId);
+      if (this.followUpQueue.length > 0 || durableQueued.length > 0) {
+        const queuedFollowUpCount = Math.max(
+          this.followUpQueue.length,
+          durableQueued.filter(rec => rec.control === 'followUp').length,
+        );
+        if (maxQueued !== undefined && queuedFollowUpCount >= maxQueued) {
+          throw new ServiceError('queue-full', 429, { limit: maxQueued });
+        }
+        for (const rec of durableQueued) {
+          if (rec.order > this.nextDirectiveOrder) this.nextDirectiveOrder = rec.order;
+        }
+        if (this.followUpQueue.length === 0 && durableQueued.length > 0) {
+          this.syncFromRecord();
+        }
+        const stamp = now();
+        const applied = { lifecycle: 'idle' as const, binding: item.nextBinding };
+        const extra = buildExtraChanges?.(applied) ?? [];
+        this.host.commitChanges([
+          pendingDirectiveChange(toPendingDirectiveRecord(this, item, 'queued', stamp)),
+          ...extra,
+        ]);
+        this.followUpQueue.push(item);
+        if (!this.host.sessionSignal.aborted && this.pendingCancel === null && this.host.isCompatible()) {
+          this.scheduleDrain();
+        }
+        return applied;
+      }
+
+      if (!hasDirectiveMessage(item.reduced)) {
+        return this.applyIdleBindingOnly(conv, item, [], buildExtraChanges);
+      }
     }
-    const stamp = now();
-    const applied = { ...(this.activeTurnId === null ? {} : { turnId: this.activeTurnId }), lifecycle: 'active' as const };
-    const extra = buildExtraChanges?.(applied) ?? [];
-    this.host.commitChanges([
-      pendingDirectiveChange(toPendingDirectiveRecord(this, item, 'queued', stamp)),
-      ...extra,
-    ]);
-    this.followUpQueue.push(item);
-    return applied;
+
+    const resumeExisting = conv.lifecycle === 'paused';
+    let appliedBinding: ActiveBinding | undefined;
+    const turnId = this.startLoop(item.requestId, {
+      resumeExistingTurn: resumeExisting,
+      openingDirective: item,
+      buildExtraChanges: (tid, binding) => {
+        appliedBinding = binding;
+        return buildExtraChanges?.({ turnId: tid, lifecycle: 'active', binding }) ?? [];
+      },
+    });
+    return { turnId, lifecycle: 'active', ...(appliedBinding === undefined ? {} : { binding: appliedBinding }) };
   }
 
-  /** Stage a validated `steer` directive. If `Idle` or `Paused`, starts/resumes the conversation. */
+  /** Stage a validated `steer` directive.
+   *  - When `idle` and binding-only: updates `activeBinding` in-place staying `idle` (zero ghost turns).
+   *  - When `paused` or message-bearing on `idle`: starts/resumes a Turn. */
   submitSteer(
     item: PendingDirectiveItem,
-    buildExtraChanges?: (applied: { turnId?: string; lifecycle: ConversationRecord['lifecycle'] }) => readonly Change[],
-  ): { turnId?: string; lifecycle: ConversationRecord['lifecycle'] } {
+    buildExtraChanges?: (applied: {
+      turnId?: string;
+      lifecycle: ConversationRecord['lifecycle'];
+      binding?: ActiveBinding;
+    }) => readonly Change[],
+  ): { turnId?: string; lifecycle: ConversationRecord['lifecycle']; binding?: ActiveBinding } {
     const conv = this.host.getConversation(this.host.conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404);
     if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409);
 
     if (this.loopPromise === null) {
+      if (conv.lifecycle === 'idle' && !hasDirectiveMessage(item.reduced)) {
+        return this.applyIdleBindingOnly(conv, item, [], buildExtraChanges);
+      }
       const resumeExisting = conv.lifecycle === 'paused';
+      let appliedBinding: ActiveBinding | undefined;
       const turnId = this.startLoop(item.requestId, {
         resumeExistingTurn: resumeExisting,
         openingDirective: item,
-        buildExtraChanges: tid => buildExtraChanges?.({ turnId: tid, lifecycle: 'active' }) ?? [],
+        buildExtraChanges: (tid, binding) => {
+          appliedBinding = binding;
+          return buildExtraChanges?.({ turnId: tid, lifecycle: 'active', binding }) ?? [];
+        },
       });
-      return { turnId, lifecycle: 'active' };
+      return { turnId, lifecycle: 'active', ...(appliedBinding === undefined ? {} : { binding: appliedBinding }) };
     }
 
     const stamp = now();
-    const applied = { ...(this.activeTurnId === null ? {} : { turnId: this.activeTurnId }), lifecycle: 'active' as const };
+    const applied = {
+      ...(this.activeTurnId === null ? {} : { turnId: this.activeTurnId }),
+      lifecycle: 'active' as const,
+      binding: item.nextBinding,
+    };
     const extra = buildExtraChanges?.(applied) ?? [];
     this.host.commitChanges([
       pendingDirectiveChange(toPendingDirectiveRecord(this, item, 'queued', stamp)),
@@ -331,8 +473,13 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   /** Apply an `interrupt` directive. */
   submitInterrupt(
     item: PendingDirectiveItem,
-    buildExtraChanges?: (applied: { turnId?: string; lifecycle: ConversationRecord['lifecycle']; pauseReason?: PauseReason }) => readonly Change[],
-  ): { turnId?: string; lifecycle: ConversationRecord['lifecycle']; pauseReason?: PauseReason } {
+    buildExtraChanges?: (applied: {
+      turnId?: string;
+      lifecycle: ConversationRecord['lifecycle'];
+      pauseReason?: PauseReason;
+      binding?: ActiveBinding;
+    }) => readonly Change[],
+  ): { turnId?: string; lifecycle: ConversationRecord['lifecycle']; pauseReason?: PauseReason; binding?: ActiveBinding } {
     const conv = this.host.getConversation(this.host.conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404);
     if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409);
@@ -366,19 +513,37 @@ export class ConversationTurnDriver implements DriverExecutionContext {
         this.host.onStateChanged?.();
         return applied;
       }
+      if (conv.lifecycle === 'idle' && !hasDirectiveMessage(item.reduced)) {
+        const preparedHitl = item.cancelRunningTools === true
+          ? this.host.interactions.prepareCancelForConversations(new Set([this.host.conversationId]), 'directive-interrupted')
+          : { changes: [] as Change[], cancelled: [] };
+        const result = this.applyIdleBindingOnly(
+          conv,
+          item,
+          [...preparedHitl.changes, ...reclaimChanges],
+          buildExtraChanges,
+        );
+        if (preparedHitl.cancelled.length > 0) this.host.interactions.adoptCancelled(preparedHitl.cancelled);
+        return result;
+      }
       const resumeExisting = conv.lifecycle === 'paused';
+      let appliedBinding: ActiveBinding | undefined;
       const turnId = this.startLoop(item.requestId, {
         resumeExistingTurn: resumeExisting,
         openingDirective: item,
-        buildExtraChanges: tid => [...reclaimChanges, ...(buildExtraChanges?.({ turnId: tid, lifecycle: 'active' }) ?? [])],
+        buildExtraChanges: (tid, binding) => {
+          appliedBinding = binding;
+          return [...reclaimChanges, ...(buildExtraChanges?.({ turnId: tid, lifecycle: 'active', binding }) ?? [])];
+        },
       });
-      return { turnId, lifecycle: 'active' };
+      return { turnId, lifecycle: 'active', ...(appliedBinding === undefined ? {} : { binding: appliedBinding }) };
     }
 
     const applied = {
       ...(this.activeTurnId === null ? {} : { turnId: this.activeTurnId }),
       lifecycle: (isEmpty ? 'paused' : 'active') as ConversationRecord['lifecycle'],
       ...(isEmpty ? { pauseReason: 'user_interrupt' as const } : {}),
+      binding: item.nextBinding,
     };
     const extra = buildExtraChanges?.(applied) ?? [];
     const preparedHitl = item.cancelRunningTools === true
@@ -527,7 +692,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
                 }),
               );
               if (!pairedRefs.has(callRef)) {
-                const callId = callIdByRef.get(callRef) ?? call.schedule?.callId ?? callRef;
+                const callId = callIdByRef.get(callRef) ?? call.callId ?? call.schedule?.callId ?? callRef;
                 changes.push(
                   messageChange(this.host.conversationId, {
                     index: msgCursor,
@@ -609,7 +774,154 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     return { cancelledInteractions };
   }
 
-  /** Auto-wake an `idle` + `persistent` conversation, wake a `Paused` conversation, or drain recovered queued directives. */
+  /** Synchronously schedule post-turn / idle FIFO queue drain with tracked `drainPromise` (awaited by `whenIdle()`). */
+  scheduleDrain(): void {
+    if (this.drainPromise !== null) {
+      this.drainNeedsRescan = true;
+      return;
+    }
+    let p!: Promise<void>;
+    p = runDetachedFromCommitLock(async () => {
+      try {
+        do {
+          this.drainNeedsRescan = false;
+          await this.host.runWithCommitLock(async () => {
+            this.drainFollowUpsLocked();
+          });
+        } while (
+          this.drainNeedsRescan
+          && this.loopPromise === null
+          && !this.host.sessionSignal.aborted
+          && this.pendingCancel === null
+        );
+      } catch {
+        // Isolate background drain errors from unhandledRejection.
+      } finally {
+        if (this.drainPromise === p) {
+          this.drainPromise = null;
+        }
+        if (this.loopPromise === null && this.drainPromise === null) {
+          this.wakeIdleWaiters();
+        }
+      }
+    });
+    this.drainPromise = p;
+  }
+
+  /** Atomically drain leading binding-only queued directives in FIFO order inside an already-held `commitMutex`.
+   *  - Consecutive leading binding-only directives apply sequentially onto `activeBinding` without launching ghost turns.
+   *  - If followed by a `message` directive: opens ONE single Turn with all merged bindings.
+   *  - Else if a `wake: 'always'` queued inbox exists (and no pending `ask_user`): opens ONE inbox Turn with merged bindings.
+   *  - Else if `absorbedCount > 0`: stays `idle`, commits with `{ safePoint: true }` (`pointReady`-gated), zero turn events. */
+  drainFollowUpsLocked(): string | null {
+    if (this.loopPromise !== null || this.host.sessionSignal.aborted || this.pendingCancel !== null) {
+      return null;
+    }
+    if (!this.host.isCompatible()) {
+      return null;
+    }
+    const fresh = this.host.getConversation(this.host.conversationId);
+    if (fresh === undefined || fresh.lifecycle !== 'idle') {
+      return null;
+    }
+
+    const rawDurableQueued = loadQueuedPendingDirectives(this.host.records, this.host.conversationId);
+    const durableQueued = [
+      ...rawDurableQueued.filter(rec => rec.control !== 'followUp'),
+      ...rawDurableQueued.filter(rec => rec.control === 'followUp'),
+    ];
+    const stamp = now();
+    const catalog = this.host.getSurface().modelCatalog;
+    let updConv: ConversationRecord = fresh;
+    const metaBox: { current: SessionMetaRecord | null } = { current: null };
+    const changes: Change[] = [];
+    let absorbedCount = 0;
+    let nextMessageItem: PendingDirectiveItem | null = null;
+    const settledRequestIds = new Set<string>();
+
+    for (const rec of durableQueued) {
+      const item: PendingDirectiveItem = {
+        requestId: rec.requestId,
+        control: rec.control,
+        reduced: clone(rec.reduced) as ReducedBehaviorSet,
+        nextBinding: clone(rec.nextBinding),
+        ...(rec.nextMaxSessionTokens === undefined ? {} : { nextMaxSessionTokens: rec.nextMaxSessionTokens }),
+        ...(rec.closeConversation === undefined ? {} : { closeConversation: rec.closeConversation }),
+        ...(rec.reclaimQueuedInputs === undefined ? {} : { reclaimQueuedInputs: rec.reclaimQueuedInputs }),
+        ...(rec.cancelRunningTools === undefined ? {} : { cancelRunningTools: rec.cancelRunningTools }),
+        ...(rec.discardUncommittedDraft === undefined ? {} : { discardUncommittedDraft: rec.discardUncommittedDraft }),
+      };
+      if (!hasDirectiveMessage(item.reduced)) {
+        if (Object.keys(item.reduced).length > 0) {
+          updConv = {
+            ...applyDirectiveToConv(
+              this,
+              updConv,
+              item,
+              changes,
+              updConv.messageCount,
+              stamp,
+              undefined,
+              metaBox,
+              catalog,
+            ),
+            lifecycle: 'idle',
+            pauseReason: undefined,
+            pauseNote: undefined,
+            activeTurnId: null,
+          };
+        }
+        changes.push(pendingDirectiveChange({ ...rec, status: 'included', settledAt: stamp }));
+        settledRequestIds.add(rec.requestId);
+        absorbedCount += 1;
+        continue;
+      }
+      nextMessageItem = item;
+      settledRequestIds.add(rec.requestId);
+      break;
+    }
+
+    if (nextMessageItem !== null) {
+      const turnId = this.startLoop(nextMessageItem.requestId, {
+        openingDirective: nextMessageItem,
+        preAppliedConv: updConv,
+        preChanges: changes,
+        prePendingMeta: metaBox.current,
+      });
+      this.pruneSettledQueues(settledRequestIds);
+      return turnId;
+    }
+
+    const canWakeInbox = hasIdleWakeableInbox(this.host.records, fresh.conversationId) && !this.hasPendingAskUser();
+    if (canWakeInbox) {
+      const turnId = this.startLoop(newRef(), {
+        preAppliedConv: updConv,
+        preChanges: changes,
+        prePendingMeta: metaBox.current,
+      });
+      this.pruneSettledQueues(settledRequestIds);
+      return turnId;
+    }
+
+    if (absorbedCount > 0) {
+      changes.push(conversationChange(updConv));
+      this.host.commitChanges(changes, { safePoint: true });
+      if (metaBox.current !== null) this.host.adoptMeta(metaBox.current);
+      this.host.adoptConversation(updConv);
+      this.phaseValue = 'Idle';
+      this.pruneSettledQueues(settledRequestIds);
+      this.host.onStateChanged?.();
+      return null;
+    }
+
+    // No durable queued directives and no wakeable inbox: ensure stale in-memory queues match durable state.
+    this.followUpQueue.length = 0;
+    this.steerQueue.length = 0;
+    this.pendingInterrupt = null;
+    return null;
+  }
+
+  /** Auto-wake an `idle` conversation, wake a `Paused` conversation, or drain recovered queued directives. */
   wakeForPendingWork(
     reason: 'inbox' | 'resume' | 'queued',
     options?: {
@@ -625,29 +937,20 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     }
     if (reason === 'inbox' && conv.lifecycle !== 'idle') return null;
     if (reason === 'queued') {
-      if (conv.lifecycle !== 'idle') return null;
-      if (this.followUpQueue.length > 0) {
-        const next = this.followUpQueue.shift()!;
-        return this.startLoop(next.requestId, { openingDirective: next });
-      }
-      if (this.steerQueue.length > 0) {
-        const next = this.steerQueue.shift()!;
-        return this.startLoop(next.requestId, { openingDirective: next });
-      }
-      return null;
+      return this.drainFollowUpsLocked();
     }
     if (reason === 'resume') {
       if (conv.lifecycle === 'paused') {
         return this.startLoop(newRef(), { resumeExistingTurn: true });
       }
-      if (conv.lifecycle === 'idle' && (this.followUpQueue.length > 0 || this.steerQueue.length > 0)) {
-        return this.wakeForPendingWork('queued');
+      if (conv.lifecycle === 'idle') {
+        return this.drainFollowUpsLocked();
       }
       return null;
     }
     return this.startLoop(options?.requestId ?? newRef(), {
       resumeExistingTurn: false,
-      ...(options?.buildExtraChanges === undefined ? {} : { buildExtraChanges: options.buildExtraChanges }),
+      ...(options?.buildExtraChanges === undefined ? {} : { buildExtraChanges: tid => options.buildExtraChanges!(tid) }),
     });
   }
 
@@ -667,9 +970,12 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   }
 
   async whenIdle(): Promise<void> {
-    while (this.loopPromise !== null || this.compaction.isInFlight()) {
+    while (this.loopPromise !== null || this.drainPromise !== null || this.compaction.isInFlight()) {
       if (this.loopPromise !== null) {
         await this.loopPromise.catch(() => undefined);
+      }
+      if (this.drainPromise !== null) {
+        await this.drainPromise.catch(() => undefined);
       }
       if (this.compaction.isInFlight()) {
         await this.compaction.waitForInFlight();
@@ -703,37 +1009,27 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       this.pinnedCoreSurface = null;
       this.schedulingTurn?.stop();
       this.schedulingTurn = null;
+      if (this.pendingInterrupt !== null && Object.keys(this.pendingInterrupt.reduced).length === 0) {
+        this.pendingInterrupt = null;
+      }
     }
     const latest = this.host.getConversation(this.host.conversationId);
-    const shouldRestart =
+    const shouldDrain =
       latest !== undefined
       && latest.lifecycle === 'idle'
       && !this.host.sessionSignal.aborted
       && this.pendingCancel === null
+      && this.host.isCompatible()
       && (
         this.followUpQueue.length > 0
         || this.steerQueue.length > 0
-        || (latest.retention === 'persistent' && hasIdleWakeableInbox(this.host.records, latest.conversationId))
+        || this.pendingInterrupt !== null
+        || loadQueuedPendingDirectives(this.host.records, latest.conversationId).length > 0
+        || (hasIdleWakeableInbox(this.host.records, latest.conversationId) && !this.hasPendingAskUser())
       );
-    if (shouldRestart) {
-      void runDetachedFromCommitLock(() => this.host.runWithCommitLock(async () => {
-        if (this.loopPromise !== null || this.host.sessionSignal.aborted || this.pendingCancel !== null) return;
-        const fresh = this.host.getConversation(this.host.conversationId);
-        if (fresh === undefined || fresh.lifecycle !== 'idle') return;
-        if (this.followUpQueue.length > 0) {
-          const next = this.followUpQueue.shift()!;
-          this.startLoop(next.requestId, { openingDirective: next });
-          return;
-        }
-        if (this.steerQueue.length > 0) {
-          const next = this.steerQueue.shift()!;
-          this.startLoop(next.requestId, { openingDirective: next });
-          return;
-        }
-        if (fresh.retention === 'persistent' && hasIdleWakeableInbox(this.host.records, fresh.conversationId)) {
-          this.startLoop(newRef());
-        }
-      })).catch(() => undefined);
+    if (shouldDrain) {
+      // Assign `this.drainPromise` synchronously BEFORE releasing control so `whenIdle()` always awaits it!
+      this.scheduleDrain();
       return;
     }
     this.wakeIdleWaiters();
@@ -745,10 +1041,13 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     options?: {
       readonly resumeExistingTurn?: boolean;
       readonly openingDirective?: PendingDirectiveItem;
-      readonly buildExtraChanges?: (turnId: string) => readonly Change[];
+      readonly preAppliedConv?: ConversationRecord;
+      readonly preChanges?: readonly Change[];
+      readonly prePendingMeta?: SessionMetaRecord | null;
+      readonly buildExtraChanges?: (turnId: string, binding: ActiveBinding) => readonly Change[];
     },
   ): string {
-    const conv = this.host.getConversation(this.host.conversationId)!;
+    const conv = options?.preAppliedConv ?? this.host.getConversation(this.host.conversationId)!;
     const isResuming = options?.resumeExistingTurn === true || conv.lifecycle === 'paused';
     const turnId = (isResuming && conv.activeTurnId !== null) ? conv.activeTurnId : newRef();
     this.pinnedCoreSurface = this.host.getSurface();
@@ -768,7 +1067,8 @@ export class ConversationTurnDriver implements DriverExecutionContext {
 
     const stamp = now();
     const existingTurn = this.host.records.get(`conv:${conv.conversationId}:turn:${turnId}`);
-    const changes: Change[] = [];
+    const changes: Change[] = [...(options?.preChanges ?? [])];
+    const metaBox: { current: SessionMetaRecord | null } = { current: options?.prePendingMeta ?? null };
     let activeConv: ConversationRecord = {
       ...conv,
       lifecycle: 'active',
@@ -777,7 +1077,17 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       activeTurnId: turnId,
     };
     if (options?.openingDirective !== undefined) {
-      activeConv = applyDirectiveToConv(this, activeConv, options.openingDirective, changes, activeConv.messageCount, stamp, turnId);
+      activeConv = applyDirectiveToConv(
+        this,
+        activeConv,
+        options.openingDirective,
+        changes,
+        activeConv.messageCount,
+        stamp,
+        turnId,
+        metaBox,
+        this.pinnedCoreSurface.modelCatalog,
+      );
       const settled = settleDurableDirectiveChange(this, options.openingDirective.requestId, 'included', stamp);
       if (settled !== null) changes.push(settled);
     }
@@ -823,17 +1133,21 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       };
       changes.push(turnChange(turnRecord));
     }
-    const extra = options?.buildExtraChanges?.(turnId) ?? [];
+    const extra = options?.buildExtraChanges?.(turnId, activeConv.activeBinding) ?? [];
     if (extra.length > 0) changes.push(...extra);
     this.host.commitChanges(changes);
+    if (metaBox.current !== null) this.host.adoptMeta(metaBox.current);
     this.host.adoptConversation(activeConv);
     this.host.onStateChanged?.();
 
-    const loop = runDetachedFromCommitLock(() => this.driveTurn(turnId, requestId))
-      .catch(() => undefined)
-      .finally(() => {
-        this.finishLoopCleanup(loop);
-      });
+    let loop!: Promise<void>;
+    loop = runDetachedFromCommitLock(() =>
+      this.driveTurn(turnId, requestId)
+        .catch(() => undefined)
+        .finally(() => {
+          this.finishLoopCleanup(loop);
+        }),
+    );
 
     this.loopPromise = loop;
     return turnId;

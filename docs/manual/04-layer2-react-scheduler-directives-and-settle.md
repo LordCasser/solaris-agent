@@ -1,6 +1,6 @@
 # 04 · Layer 2：ReAct 循环、五车道调度、正交指令与结算裁决
 
-> 对应共同合同：[async-execution-engine@0.3.0](../../openspec/specs/async-execution-engine/spec.md) · [tool-conversations@0.8.0](../../openspec/specs/tool-conversations/spec.md)
+> 对应共同合同：[async-execution-engine@0.4.0](../../openspec/specs/async-execution-engine/spec.md) · [tool-conversations@0.11.0](../../openspec/specs/tool-conversations/spec.md)
 
 Layer 2 是单对话的执行内核：将模型推理循环、异步多工具并行重叠、外部干预控制与轮次结算门控统一收敛在单一确定性状态机中。
 
@@ -78,8 +78,8 @@ Idle ──(followUp / inbox唤醒)──► BoundaryCommit ──(超0.95硬水
 
 | 动词 | 切入时机与核心语义 |
 |---|---|
-| **`followUp`** | 排队等待当前轮次完整结束后开启新轮次（受 `maxQueuedInputs` 限制，满队报 `429 queue-full`）；若对话空闲则立即开启新轮次 |
-| **`steer`** | 在活跃对话的下一个 `BoundaryCommit` 安全边界合并生效（共享当前轮次与剩余额度）；若对话处于 `Paused`，发送 `steer` 即原位解冻续跑；**纯配置 `steer`（无消息）不会误唤醒 `conversation_observe(wait=true)`** |
+| **`followUp`** | 活跃态或已有排队项时按 FIFO 排队等待当前轮次结束（受 `maxQueuedInputs` 限制，满队报 `429 queue-full`）；**不含 `message` 的纯绑定 `followUp`（空闲态直写或轮后排空）仅按序合并 `activeBinding` 与 `BINDING_KEY` 对账并保持 `idle`（零幽灵轮次，全会话 `pointReady` 时补发安全点），仅遇含 `message` 指令或可唤醒 `wake: 'always'` 收件箱才开启唯一新轮次**；`Paused` 态非空 `followUp` 直接作用于当前绑定解冻续跑 |
+| **`steer`** | 在活跃对话的下一个 `BoundaryCommit` 安全边界增量合并生效（共享当前轮次与剩余额度）；空闲态纯绑定 `steer` 仅原位更新绑定保持 `idle`；`Paused` 态发送非空 `steer` 即原位解冻续跑；**纯配置 `steer`（无消息）不会误唤醒 `conversation_observe(wait=true)`** |
 | **`interrupt`** | 三阶段原子打断：清理未提交流式草稿、按 `cancelRunningTools` 排空并配对在途工具回执；**若携带新消息则原位注入继续执行；若 `behaviors` 为空（`interrupt([])`）则将对话安全置入 `Paused(user_interrupt)`** |
 | **`cancel`** | 确定性终止活跃轮次并按三独立布尔策略收尾（无活跃工作且无关闭/回收目标时返 `409 nothing-to-cancel`） |
 

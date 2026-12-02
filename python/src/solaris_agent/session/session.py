@@ -9,6 +9,7 @@ from typing import Any, Callable, Sequence
 from ..definitions.tool import ToolDefinition
 from ..errors import ServiceError
 from ..observation.indexed_reads import (
+    query_artifact_source,
     query_branches,
     query_message_summaries,
     query_messages_page,
@@ -149,6 +150,7 @@ class Session:
         self.interactions = InteractionChannel(host=self, on_interaction=on_interaction)
         self.conversations = ConversationRegistry(self)
         self.drivers: dict[str, ConversationTurnDriver] = {}
+        self._drain_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def surface(self) -> HostSurfaceSnapshot:
@@ -318,7 +320,23 @@ class Session:
         return self._commit_and_emit(changes, emit_safe_point=False)
 
     def commit_accounting_changes(self, changes: list[dict[str, Any]]) -> int:
-        return self.journal.append(changes)
+        prev_map: dict[str, Any] = {}
+        for ch in changes:
+            if isinstance(ch, dict) and isinstance(ch.get("id"), str):
+                prev_map[ch["id"]] = self.journal.records.get(ch["id"])
+
+        seq = self.journal.append(changes)
+        if self._closed:
+            return seq
+
+        emit_commit_watch_events(
+            emit_watch=self.emit_watch,
+            drivers=self.drivers,
+            seq=seq,
+            changes=changes,
+            prev_map=prev_map,
+        )
+        return seq
 
     def commit_with_timeline_point(self, changes: list[dict[str, Any]], *, kind: str = "conversation-turn") -> int:
         return self._commit_and_emit(changes, kind=kind, emit_safe_point=True)
@@ -471,6 +489,7 @@ class Session:
         limit: int | None = None,
         cursor: int = 0,
         branch_id: str | None = None,
+        include_arguments: bool = False,
     ) -> list[dict[str, Any]]:
         self._ensure_open()
         return project_tool_facts(
@@ -480,6 +499,8 @@ class Session:
             limit=limit,
             cursor=cursor,
             branch_id=branch_id,
+            include_arguments=include_arguments,
+            artifacts_dir=self.artifacts_dir,
         )
 
     toolFacts = tool_facts
@@ -490,6 +511,7 @@ class Session:
         options: dict[str, Any] | None = None,
         *,
         include_values: bool | None = None,
+        include_arguments: bool | None = None,
         branch_id: str | None = None,
     ) -> dict[str, Any]:
         """Orthogonal O(k) batch lookup of tool facts by ``callRefs`` (max 256)."""
@@ -500,6 +522,7 @@ class Session:
             call_refs,
             options,
             include_values=include_values,
+            include_arguments=include_arguments,
             branch_id=branch_id,
         )
 
@@ -515,6 +538,25 @@ class Session:
         )
 
     toolValue = tool_value
+
+    def artifact_source(
+        self,
+        artifact_ref: str,
+        options: dict[str, Any] | None = None,
+        *,
+        branch_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Pure in-memory zero-disk-I/O provenance lookup for ``artifact_ref`` on the target branch."""
+        self._ensure_open()
+        return query_artifact_source(
+            self.journal,
+            self.artifacts_dir,
+            artifact_ref,
+            options,
+            branch_id=branch_id,
+        )
+
+    artifactSource = artifact_source
 
     def read_artifact(
         self,
@@ -698,7 +740,9 @@ class Session:
     def schedule_post_turn_drain(self, cid: str) -> None:
         if self._closed:
             return
-        asyncio.create_task(self._drain_one_follow_up(cid))
+        task = asyncio.create_task(self._drain_one_follow_up(cid))
+        self._drain_tasks.add(task)
+        task.add_done_callback(self._drain_tasks.discard)
 
     async def _drain_one_follow_up(self, cid: str) -> None:
         await drain_one_follow_up(self, cid)
@@ -1120,11 +1164,12 @@ class Session:
         loop = asyncio.get_running_loop()
         deadline = (loop.time() + timeout_s) if timeout_s is not None else None
         while True:
-            running_tasks = [
+            running_tasks: list[asyncio.Task[Any]] = [
                 d._turn_task
                 for d in list(self.drivers.values())
                 if d._turn_task is not None and not d._turn_task.done()
             ]
+            running_tasks.extend(t for t in list(self._drain_tasks) if not t.done())
             if not running_tasks:
                 await asyncio.sleep(0)
                 running_tasks = [
@@ -1132,7 +1177,11 @@ class Session:
                     for d in list(self.drivers.values())
                     if d._turn_task is not None and not d._turn_task.done()
                 ]
+                running_tasks.extend(t for t in list(self._drain_tasks) if not t.done())
                 if not running_tasks:
+                    # Double drift guard (P0-1): never drain queued work on an incompatible session.
+                    if not self.implementation_info()["compatible"]:
+                        return
                     pending_idle: list[str] = []
                     for key in self.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
                         val = self.journal.records.get(key)
@@ -1156,8 +1205,15 @@ class Session:
                             pending_idle.append(cid_i)
                     if not pending_idle:
                         return
+                    seq_before = self.journal.seq
                     for cid in pending_idle:
                         await self._drain_one_follow_up(cid)
+                    any_running_now = any(
+                        d._turn_task is not None and not d._turn_task.done()
+                        for d in list(self.drivers.values())
+                    ) or any(not t.done() for t in list(self._drain_tasks))
+                    if self.journal.seq == seq_before and not any_running_now:
+                        return
                     continue
             if deadline is not None:
                 raw_rem = deadline - loop.time()
@@ -1183,6 +1239,12 @@ class Session:
                 for drv in list(self.drivers.values()):
                     if drv.is_running:
                         await drv.abort_for_cancel()
+                pending_drains = [t for t in list(self._drain_tasks) if not t.done()]
+                for dt in pending_drains:
+                    dt.cancel()
+                if pending_drains:
+                    await asyncio.gather(*pending_drains, return_exceptions=True)
+                self._drain_tasks.clear()
                 await self.compactor.close()
                 await self.background_tasks.close()
                 self.interactions.close()

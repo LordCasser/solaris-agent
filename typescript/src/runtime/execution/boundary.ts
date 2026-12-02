@@ -17,6 +17,7 @@ import {
   pendingDirectiveChange,
   pendingDirectiveKey,
   sessionMetaChange,
+  type ActiveBinding,
   type CompactionViewRecord,
   type ConversationRecord,
   type PendingDirectiveRecord,
@@ -68,7 +69,7 @@ import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import type { SidebandSnapshot } from '../sideband.js';
 import { computeTaskBoardNotice } from '../taskboard.js';
 import { isSessionTokenWatermarkReached } from './quotas.js';
-import type { DriverExecutionContext, PendingDirectiveItem } from './types.js';
+import type { DriverExecutionContext, PendingDirectiveItem, ReducedBehaviorSet } from './types.js';
 
 /** Compose effective HostSurface for one conversation: pins core surface for the active turn
  *  while applying live dynamic `toolGroups` at every BoundaryCommit. */
@@ -353,6 +354,96 @@ export function reclaimDurableDirectivesChanges(
   return out;
 }
 
+/** Whether a reduced directive carries a user message payload (text or multimodal parts). */
+export function hasDirectiveMessage(reduced: ReducedBehaviorSet): boolean {
+  return reduced.message !== undefined || reduced.messageParts !== undefined;
+}
+
+/** Pure sequential binding delta application with cross-model `effort` clearing and `maxOutputTokens` clamping.
+ *  Shared by Stage 2 sequential preflight (`session/directive.ts`), `BoundaryCommit`, idle binding-only commit,
+ *  and post-turn / recovery `followUp` drain so queued directives NEVER clobber each other with stale snapshots. */
+export function applyBindingDelta(
+  base: ActiveBinding,
+  reduced: ReducedBehaviorSet,
+  catalog: ReadonlyMap<string, ModelBinding>,
+): ActiveBinding {
+  if (Object.keys(reduced).length === 0) {
+    return clone(base);
+  }
+  const nextModel = reduced.model ?? base.model;
+  const modelBinding = catalog.get(nextModel);
+
+  let nextEffort = reduced.effort !== undefined ? reduced.effort : base.effort;
+  if (reduced.model !== undefined && reduced.effort === undefined && nextEffort !== undefined && modelBinding !== undefined) {
+    const supportedEfforts = modelBinding.entry.reasoningEfforts;
+    if (supportedEfforts !== undefined && !supportedEfforts.includes(nextEffort)) {
+      nextEffort = undefined;
+    }
+  }
+
+  let nextMaxOutputTokens = reduced.maxOutputTokens !== undefined
+    ? reduced.maxOutputTokens
+    : base.maxOutputTokens;
+  if (nextMaxOutputTokens !== undefined && modelBinding !== undefined) {
+    const modelCap = effectiveMaxOutputTokens(modelBinding.entry, undefined, modelBinding.provider);
+    if (nextMaxOutputTokens > modelCap) {
+      nextMaxOutputTokens = modelCap;
+    }
+  }
+
+  const nextInstructionPreset = reduced.instructionPreset === undefined
+    ? base.instructionPreset
+    : reduced.instructionPreset === null
+      ? undefined
+      : reduced.instructionPreset;
+
+  const nextSettlePreset = reduced.settlePreset === undefined
+    ? base.settlePreset
+    : reduced.settlePreset;
+
+  const nextTools = reduced.tools === undefined
+    ? base.tools
+    : reduced.tools === null
+      ? undefined
+      : [...reduced.tools];
+
+  const nextAllowAskUser = reduced.allowAskUser !== undefined
+    ? reduced.allowAskUser
+    : base.allowAskUser;
+
+  const nextLoadedSkills = reduced.skills !== undefined
+    ? [...reduced.skills]
+    : [...base.loadedSkills];
+
+  const nextTurnDurationMs = reduced.turnDurationMs === undefined
+    ? base.turnDurationMs
+    : reduced.turnDurationMs === null
+      ? undefined
+      : reduced.turnDurationMs;
+
+  return clone({
+    model: nextModel,
+    ...(nextEffort === undefined ? {} : { effort: nextEffort }),
+    ...(nextMaxOutputTokens === undefined ? {} : { maxOutputTokens: nextMaxOutputTokens }),
+    ...(nextInstructionPreset === undefined ? {} : { instructionPreset: nextInstructionPreset }),
+    ...(nextSettlePreset === undefined ? {} : { settlePreset: nextSettlePreset }),
+    ...(nextTools === undefined ? {} : { tools: [...nextTools] }),
+    allowAskUser: nextAllowAskUser,
+    loadedSkills: [...nextLoadedSkills],
+    ...(nextTurnDurationMs === undefined ? {} : { turnDurationMs: nextTurnDurationMs }),
+  });
+}
+
+function upsertSessionMetaChange(changes: Change[], nextMeta: SessionMetaRecord): void {
+  const change = sessionMetaChange(nextMeta);
+  const idx = changes.findIndex(c => c.id === change.id);
+  if (idx >= 0) {
+    changes[idx] = change;
+  } else {
+    changes.push(change);
+  }
+}
+
 export function applyDirectiveToConv(
   ctx: DriverExecutionContext,
   conv: ConversationRecord,
@@ -360,31 +451,42 @@ export function applyDirectiveToConv(
   changes: Change[],
   msgCursor: number,
   stamp: string,
-  turnId: string,
+  turnId?: string,
+  metaBox?: { current: SessionMetaRecord | null },
+  catalogOverride?: ReadonlyMap<string, ModelBinding>,
 ): ConversationRecord {
   let nextCursor = msgCursor;
-  if (item.reduced.message !== undefined || item.reduced.messageParts !== undefined) {
+  if (hasDirectiveMessage(item.reduced)) {
     const userMsg: StoredMessage = {
       index: nextCursor,
       role: 'user',
       content: item.reduced.message ?? '',
       ...(item.reduced.messageParts === undefined ? {} : { parts: item.reduced.messageParts }),
-      turnId,
+      ...(turnId === undefined ? {} : { turnId }),
       requestId: item.requestId,
       createdAt: stamp,
     };
     changes.push(messageChange(conv.conversationId, userMsg));
     nextCursor += 1;
   }
-  if (item.nextMaxSessionTokens !== undefined) {
-    const meta = ctx.host.getSessionMeta();
-    const nextMeta: SessionMetaRecord = { ...meta, maxSessionTokens: item.nextMaxSessionTokens };
-    changes.push(sessionMetaChange(nextMeta));
-    ctx.host.adoptMeta(nextMeta);
+  const nextMaxSessionTokens = item.reduced.maxSessionTokens !== undefined
+    ? item.reduced.maxSessionTokens
+    : item.nextMaxSessionTokens;
+  if (nextMaxSessionTokens !== undefined) {
+    const baseMeta = metaBox?.current ?? ctx.host.getSessionMeta();
+    const nextMeta: SessionMetaRecord = { ...baseMeta, maxSessionTokens: nextMaxSessionTokens };
+    upsertSessionMetaChange(changes, nextMeta);
+    if (metaBox !== undefined) {
+      metaBox.current = nextMeta;
+    } else {
+      ctx.host.adoptMeta(nextMeta);
+    }
   }
+  const catalog = catalogOverride ?? ctx.effectiveTurnSurface().modelCatalog;
+  const nextBinding = applyBindingDelta(conv.activeBinding, item.reduced, catalog);
   return {
     ...conv,
-    activeBinding: item.nextBinding,
+    activeBinding: nextBinding,
     pauseReason: undefined,
     pauseNote: undefined,
     messageCount: nextCursor,
@@ -393,7 +495,7 @@ export function applyDirectiveToConv(
 
 /** BoundaryCommit:
  *  1. Drain `stagedBackfills` + queued `inbox` into paired synthetic messages (NEVER `role: 'user'`)
- *  2. Apply staged `interrupt` / `steer` Directives
+ *  2. Apply staged `interrupt` / `steer` Directives sequentially via delta merge
  *  3. Enforce Tier 3 `maxSessionTokens` -> `Paused(quota_paused)` */
 export async function executeBoundaryCommit(
   ctx: DriverExecutionContext,
@@ -411,6 +513,7 @@ export async function executeBoundaryCommit(
     }
     let conv = ctx.host.getConversation(cid)!;
     const changes: Change[] = [];
+    const metaBox: { current: SessionMetaRecord | null } = { current: null };
     let nextRequestId = currentRequestId;
     const initialMsgCount = conv.messageCount;
     let msgCursor = conv.messageCount;
@@ -448,10 +551,11 @@ export async function executeBoundaryCommit(
         };
         changes.push(conversationChange(pausedConv));
         ctx.host.commitChanges(changes);
+        if (metaBox.current !== null) ctx.host.adoptMeta(metaBox.current);
         ctx.host.adoptConversation(pausedConv);
         return { kind: 'paused' as const };
       }
-      conv = applyDirectiveToConv(ctx, conv, interruptItem, changes, msgCursor, stamp, turnId);
+      conv = applyDirectiveToConv(ctx, conv, interruptItem, changes, msgCursor, stamp, turnId, metaBox);
       msgCursor = conv.messageCount;
     }
 
@@ -460,7 +564,7 @@ export async function executeBoundaryCommit(
       nextRequestId = steer.requestId;
       const settledSteer = settleDurableDirectiveChange(ctx, steer.requestId, 'included', stamp);
       if (settledSteer !== null) changes.push(settledSteer);
-      conv = applyDirectiveToConv(ctx, conv, steer, changes, msgCursor, stamp, turnId);
+      conv = applyDirectiveToConv(ctx, conv, steer, changes, msgCursor, stamp, turnId, metaBox);
       msgCursor = conv.messageCount;
     }
 
@@ -474,7 +578,7 @@ export async function executeBoundaryCommit(
     }
 
     // Step 3: Tier 3 `maxSessionTokens` watermark check -> recoverable `Paused(quota_paused)`.
-    const meta = ctx.host.getSessionMeta();
+    const meta = metaBox.current ?? ctx.host.getSessionMeta();
     const totalTokens = ctx.host.getSessionTotalTokens();
     if (isSessionTokenWatermarkReached(totalTokens, meta.maxSessionTokens)) {
       const pausedConv: ConversationRecord = {
@@ -486,6 +590,7 @@ export async function executeBoundaryCommit(
       };
       changes.push(conversationChange(pausedConv));
       ctx.host.commitChanges(changes);
+      if (metaBox.current !== null) ctx.host.adoptMeta(metaBox.current);
       ctx.host.adoptConversation(pausedConv);
       return { kind: 'paused' as const };
     }
@@ -495,6 +600,7 @@ export async function executeBoundaryCommit(
       const withoutConv = changes.filter(c => c.id !== `conversation:${cid}`);
       withoutConv.push(conversationChange(finalConv));
       ctx.host.commitChanges(withoutConv);
+      if (metaBox.current !== null) ctx.host.adoptMeta(metaBox.current);
       ctx.host.adoptConversation(finalConv);
     }
 

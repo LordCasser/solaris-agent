@@ -310,20 +310,29 @@ export type {
   ContextBudgetSnapshot,
   Layer7Notice,
   Layer7NoticeName,
+  RequestPurpose,
 } from './runtime/context/request.js';
 export type { ActivityConversation, ActivityRequest, ActivityView, RequestStage } from './observation/activity.js';
 export { DEFAULT_READ_ARTIFACT_LIMIT, MAX_READ_ARTIFACT_LIMIT } from './observation/artifacts.js';
-export type { ArtifactKind, ArtifactSlice, ReadArtifactOptions } from './observation/artifacts.js';
+export type {
+  ArtifactKind,
+  ArtifactSlice,
+  ArtifactSource,
+  ArtifactSourceOptions,
+  ReadArtifactOptions,
+} from './observation/artifacts.js';
 export type { ContextView } from './observation/context.js';
 export type {
   ToolFactsByRefsOptions,
   ToolFactsByRefsResult,
   ToolFactsQueryOptions,
   ToolFactView,
+  ToolScheduleView,
 } from './observation/facts.js';
 export type { CallContinuation, ContinuationKind } from './runtime/tools/records.js';
 export type { TurnListEntry, TurnsQueryOptions } from './observation/inputs.js';
 export type { ResponseView } from './observation/response.js';
+export { MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES } from './observation/toolEvents.js';
 export type { ToolEvent } from './observation/toolEvents.js';
 export type {
   UsageCache,
@@ -353,11 +362,13 @@ export type {
   TurnResultView,
 } from './observation/views.js';
 export type {
+  UsageWatchEvent,
   WatchCompactionStatus,
   WatchCompactionTrigger,
   WatchEvent,
   WatchOptions,
   WatchStream,
+  WatchUsageAttemptStatus,
 } from './observation/watch.js';
 
 // Clock hook for deterministic testing

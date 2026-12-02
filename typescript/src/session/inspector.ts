@@ -2,8 +2,12 @@
 import { ServiceError } from '../errors/serviceError.js';
 import {
   readBranchArtifact,
+  resolveBranchArtifactSource,
+  validateArtifactSourceInput,
   validateReadArtifactInput,
   type ArtifactSlice,
+  type ArtifactSource,
+  type ArtifactSourceOptions,
   type ReadArtifactOptions,
 } from '../observation/artifacts.js';
 import {
@@ -51,7 +55,17 @@ export type InspectorToolValueOptions = {
 };
 
 const TURNS_OPTION_KEYS: ReadonlySet<string> = new Set(['conversationId', 'branchId']);
-const TOOL_FACTS_OPTION_KEYS: ReadonlySet<string> = new Set(['conversationId', 'branchId', 'includeValues']);
+const TOOL_FACTS_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'conversationId',
+  'branchId',
+  'includeValues',
+  'includeArguments',
+]);
+const TOOL_FACTS_BY_REFS_OPTION_KEYS: ReadonlySet<string> = new Set([
+  'includeValues',
+  'includeArguments',
+  'branchId',
+]);
 
 function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -190,10 +204,10 @@ export class SessionInspector {
   toolFacts(options?: InspectorToolFactsOptions | string): ToolFactView[] {
     this.requireOpen();
     if (options === undefined) {
-      return projectToolFacts(this.activeBranchRecords, this.artifactsDir, undefined, true);
+      return projectToolFacts(this.activeBranchRecords, this.artifactsDir, undefined, true, false);
     }
     if (typeof options === 'string') {
-      return projectToolFacts(this.activeBranchRecords, this.artifactsDir, options, true);
+      return projectToolFacts(this.activeBranchRecords, this.artifactsDir, options, true, false);
     }
     if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
     for (const key of Object.keys(options)) {
@@ -205,14 +219,26 @@ export class SessionInspector {
     if (options.includeValues !== undefined && typeof options.includeValues !== 'boolean') {
       throw new ServiceError('invalid-arguments', 400, { field: 'includeValues' });
     }
+    if (options.includeArguments !== undefined && typeof options.includeArguments !== 'boolean') {
+      throw new ServiceError('invalid-arguments', 400, { field: 'includeArguments' });
+    }
     const { records } = this.resolveBranchForQuery(options.branchId);
-    return projectToolFacts(records, this.artifactsDir, options.conversationId, options.includeValues ?? true);
+    return projectToolFacts(
+      records,
+      this.artifactsDir,
+      options.conversationId,
+      options.includeValues ?? true,
+      options.includeArguments ?? false,
+    );
   }
 
   /** Batch O(k) tool facts lookup by `callRefs` (max 256, stable dedup, default metadata-only). */
   toolFactsByRefs(callRefs: readonly string[], options: ToolFactsByRefsOptions = {}): ToolFactsByRefsResult {
     this.requireOpen();
     if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    for (const key of Object.keys(options)) {
+      if (!TOOL_FACTS_BY_REFS_OPTION_KEYS.has(key)) throw new ServiceError('invalid-arguments', 400, { field: key });
+    }
     const { records } = this.resolveBranchForQuery(options.branchId);
     return projectToolFactsByRefs({
       records,
@@ -220,6 +246,7 @@ export class SessionInspector {
       commitSeq: this.journal.seq,
       callRefs,
       includeValues: options.includeValues,
+      includeArguments: options.includeArguments,
     });
   }
 
@@ -229,6 +256,21 @@ export class SessionInspector {
     if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
     const { records } = this.resolveBranchForQuery(options.branchId);
     return projectToolValue(records, this.artifactsDir, callRef);
+  }
+
+  /** Pure in-memory, zero-disk-I/O branch-scoped artifact provenance lookup (`null` if unowned on target branch). */
+  artifactSource(artifactRef: string, options?: ArtifactSourceOptions): ArtifactSource | null {
+    this.requireOpen();
+    const input = validateArtifactSourceInput(artifactRef, options);
+    const { records, branchId } = this.resolveBranchForQuery(input.branchId);
+    return resolveBranchArtifactSource({
+      input,
+      branchRecords: records,
+      journalRecords: this.journal.records,
+      targetBranchId: branchId,
+      artifactsDir: this.artifactsDir,
+      responseArtifactsDir: this.responseArtifactsDir,
+    });
   }
 
   /** Controlled, branch-scoped, anti-symlink, full-file SHA-256 verified read-only artifact slicing. */

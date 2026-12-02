@@ -34,19 +34,34 @@ VALID_MESSAGE_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool", "s
 READABLE_CALL_STATUSES: frozenset[str] = frozenset({"succeeded", "backgrounded"})
 TERMINAL_SIDEBAND_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_INLINE_ARGUMENT_BYTES = 64 * 1024
 
 
-def _extract_artifact_ref_stub(value: Any) -> str | None:
-    """Return 64-hex digest ONLY for genuine offloaded ``{artifactRef, bytes}`` stubs (never inline user args)."""
+def _extract_artifact_ref_stub(
+    value: Any,
+    *,
+    alt_key: str | None = None,
+    min_bytes: int = 0,
+) -> str | None:
+    """Return 64-hex digest ONLY for genuine offloaded ``{refKey, bytes}`` stubs (never inline user args)."""
+    if not isinstance(value, dict):
+        return None
+    keys = set(value)
+    if keys == {"artifactRef", "bytes"}:
+        ref_key = "artifactRef"
+    elif alt_key is not None and keys == {alt_key, "bytes"}:
+        ref_key = alt_key
+    else:
+        return None
+    ref = value.get(ref_key)
+    nbytes = value.get("bytes")
     if (
-        isinstance(value, dict)
-        and set(value) == {"artifactRef", "bytes"}
-        and isinstance(value.get("artifactRef"), str)
-        and _HEX64_RE.fullmatch(value["artifactRef"]) is not None
-        and type(value.get("bytes")) is int
-        and value["bytes"] >= 0
+        isinstance(ref, str)
+        and _HEX64_RE.fullmatch(ref) is not None
+        and type(nbytes) is int
+        and (nbytes > min_bytes if min_bytes > 0 else nbytes >= 0)
     ):
-        return value["artifactRef"]
+        return ref
     return None
 
 
@@ -350,18 +365,20 @@ def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[
         entry["evidenceArtifactRef"] = ev_art_ref
 
     raw_args = val.get("rawArguments")
-    arg_ref = _extract_artifact_ref_stub(raw_args)
-    if arg_ref is None and isinstance(raw_args, dict) and isinstance(raw_args.get("argumentsRef"), str):
-        if _HEX64_RE.fullmatch(raw_args["argumentsRef"]) is not None:
-            arg_ref = raw_args["argumentsRef"]
+    arg_ref = _extract_artifact_ref_stub(
+        raw_args,
+        alt_key="argumentsRef",
+        min_bytes=_INLINE_ARGUMENT_BYTES,
+    )
     if arg_ref is not None:
         entry["argsArtifactRef"] = arg_ref
 
     prepared = val.get("prepared")
-    prep_ref = _extract_artifact_ref_stub(prepared)
-    if prep_ref is None and isinstance(prepared, dict) and isinstance(prepared.get("preparedRef"), str):
-        if _HEX64_RE.fullmatch(prepared["preparedRef"]) is not None:
-            prep_ref = prepared["preparedRef"]
+    prep_ref = _extract_artifact_ref_stub(
+        prepared,
+        alt_key="preparedRef",
+        min_bytes=_INLINE_ARGUMENT_BYTES,
+    )
     if prep_ref is not None:
         entry["preparedArtifactRef"] = prep_ref
 

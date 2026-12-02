@@ -16,7 +16,7 @@
 - `__init__.py`：声明 `runtime` 命名空间包（各调用方按职责显式导入，避免包初始化副作用与环路）。
 - `taskboard.py`（叶子模块）：Layer 5 渐进式 `task_board` 内置工具声明与参数校验（`TASK_BOARD_TOOL_NAME`、`build_task_board_tool`、`parse_task_board_arguments`）、拓扑可见性判定（`can_read_conversation_task_board`）、瞬态 Layer 7 提醒构造（`build_task_board_layer7_notice`）、单 `rev` 有界 `requireCleanOnSettle` 守卫（`check_task_board_clean_on_settle`）与工具执行器（`execute_task_board_tool`）。
 - `interaction.py`（叶子模块）：Layer 5 持久化人工交互层，收敛 `InteractionChannel`（基于 `Journal` 持久化、`asyncio.Future` 挂起与 `util.time.call_later` 有界计时）、`ask_user` 内置工具与超时降级回执（`ASK_USER_TOOL_NAME`、`build_ask_user_tool`、`parse_ask_user_arguments`、`ask_user_timeout_receipt`、`ask_user_fail_timeout_receipt`）以及 fail-closed 三级工具审批门控（`evaluate_tool_approval`、`approval_denied_receipt`、`approval_timeout_receipt`）。
-- `sideband.py`：Layer 3 非侵入旁路采样原语 `run_sideband` 与受控写回器 `SidebandCommit`（在单次同步 `_commit_lock` 内捕获闭合快照，支持 `tools_mode="inherit"|"disabled"`，在锁外执行 `on_complete` 并立即 `seal()` 后 CAS 写回 `stagedBackfills`/`CompactionView`）。
+- `sideband.py`：Layer 3 非侵入旁路采样原语 `run_sideband` 与受控写回器 `SidebandCommit`（在单次同步 `_commit_lock` 内捕获闭合快照，支持 `tools_mode="inherit"|"disabled"`，在成功/失败/取消路径完整落盘 `usage` 与协议确认 `finalFields` 以驱动 `WatchStream` `usage` 事件，在锁外执行 `on_complete` 并立即 `seal()` 后 CAS 写回 `stagedBackfills`/`CompactionView`）。
 
 ## 子模块
 

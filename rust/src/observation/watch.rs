@@ -11,12 +11,18 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::errors::{Error, Result};
+use crate::observation::indexed::{
+    build_tool_schedule_view, extract_call_id, inspect_call_arguments_meta,
+};
 use crate::records::conversation::{conversation_key, parse_turn_key};
 use crate::records::task_board::parse_task_board_key;
 use crate::runtime::host::WatchEventSink;
 
 pub const MAX_WATCH_QUEUE_ITEMS: usize = 128;
 pub const MAX_WATCH_QUEUE_BYTES: usize = 1024 * 1024;
+const MAX_WATCH_INLINE_RAW_ARGUMENTS_BYTES: usize = 4096;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const USAGE_KEYS: [&str; 5] = ["input", "output", "cacheRead", "cacheWrite", "reasoning"];
 
 struct ObserverMutable {
     queue: VecDeque<(Value, usize)>,
@@ -169,14 +175,51 @@ impl WatchHub {
     }
 }
 
+fn extract_valid_usage(val: &Value) -> Option<Value> {
+    let uobj = val.get("usage")?.as_object()?;
+    let mut out = serde_json::Map::new();
+    for key in USAGE_KEYS {
+        let Some(raw) = uobj.get(key) else {
+            continue;
+        };
+        // Accept strict non-negative safe integers only (accepts 0; rejects null, bool, negatives, floats).
+        if let Some(n) = raw.as_u64()
+            && n <= MAX_SAFE_INTEGER
+        {
+            out.insert(key.to_owned(), json!(n));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn extract_valid_final_fields(val: &Value) -> Option<Vec<Value>> {
+    let arr = val.get("finalFields")?.as_array()?;
+    let mut out: Vec<Value> = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str()
+            && USAGE_KEYS.contains(&s)
+            && !out.iter().any(|x| x.as_str() == Some(s))
+        {
+            out.push(json!(s));
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 pub(crate) fn derive_commit_watch_events(
     prev_records: &BTreeMap<String, Value>,
+    prev_attempt_statuses: &HashMap<String, String>,
     changes: &[Value],
     commit_seq: u64,
 ) -> Vec<Value> {
     let mut early_events: Vec<Value> = Vec::new();
     let mut terminal_turn_events: Vec<Value> = Vec::new();
     let mut conv_state_events: Vec<Value> = Vec::new();
+    let mut seen_attempt_statuses: HashMap<String, String> = prev_attempt_statuses.clone();
 
     for ch in changes {
         let Some(id) = ch.get("id").and_then(Value::as_str) else {
@@ -294,16 +337,103 @@ pub(crate) fn derive_commit_watch_events(
                 "dispatchStarted": val["dispatchStarted"].as_bool().unwrap_or(false),
                 "commitSeq": commit_seq,
             });
+            if let Some(call_id) = extract_call_id(val) {
+                ev["callId"] = json!(call_id);
+            }
             if let Some(iid) = val.get("interactionId").filter(|v| !v.is_null()) {
                 ev["interactionId"] = iid.clone();
             }
             if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                if let Some(code) = err
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    ev["errorCode"] = json!(code);
+                }
                 ev["error"] = err.clone();
             }
             if let Some(eu) = val.get("effectUncertain").filter(|v| !v.is_null()) {
                 ev["effectUncertain"] = eu.clone();
             }
+            let arg_meta = inspect_call_arguments_meta(val);
+            if let Some(bytes) = arg_meta.arguments_bytes {
+                ev["argumentsBytes"] = json!(bytes);
+            }
+            if !arg_meta.arguments_oversized
+                && let Some(raw) = arg_meta.inline_raw
+                && raw.len() <= MAX_WATCH_INLINE_RAW_ARGUMENTS_BYTES
+            {
+                ev["rawArguments"] = json!(raw);
+            }
+            if arg_meta.arguments_oversized {
+                ev["argumentsOversized"] = json!(true);
+            }
+            if let Some(sched) = build_tool_schedule_view(val) {
+                ev["schedule"] = sched;
+            }
             early_events.push(ev);
+        } else if id.starts_with("attempt:") {
+            if let Some(status) = val.get("status").and_then(Value::as_str) {
+                let prev_status = seen_attempt_statuses
+                    .get(id)
+                    .map(String::as_str)
+                    .or_else(|| prev_records.get(id).and_then(|v| v["status"].as_str()));
+                let transitioned = prev_status != Some(status);
+                seen_attempt_statuses.insert(id.to_owned(), status.to_owned());
+                if transitioned
+                    && matches!(status, "succeeded" | "failed" | "cancelled" | "interrupted")
+                    && let Some(valid_usage) = extract_valid_usage(val)
+                    && let Some(cid) = val
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    let suffix = id.strip_prefix("attempt:").unwrap_or_default();
+                    let (parsed_req, parsed_num) = match suffix.rsplit_once(':') {
+                        Some((h, t)) => (h, t.parse::<u64>().ok()),
+                        None => (suffix, None),
+                    };
+                    let request_ref = val
+                        .get("requestRef")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(parsed_req);
+                    let attempt_num = val
+                        .get("number")
+                        .and_then(Value::as_u64)
+                        .or(parsed_num)
+                        .unwrap_or(1);
+                    let purpose = val
+                        .get("purpose")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("turn");
+                    let model = val.get("model").and_then(Value::as_str).unwrap_or("");
+                    let mut ev = json!({
+                        "type": "usage",
+                        "commitSeq": commit_seq,
+                        "conversationId": cid,
+                        "requestRef": request_ref,
+                        "attempt": attempt_num,
+                        "purpose": purpose,
+                        "model": model,
+                        "status": status,
+                        "usage": valid_usage,
+                    });
+                    if let Some(tid) = val
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ev["turnId"] = json!(tid);
+                    }
+                    if let Some(ff) = extract_valid_final_fields(val) {
+                        ev["finalFields"] = Value::Array(ff);
+                    }
+                    early_events.push(ev);
+                }
+            }
         } else if id.starts_with("interaction:") {
             let mut ev = json!({
                 "type": "interaction",
@@ -341,10 +471,11 @@ impl WatchEventSink for WatchHub {
     fn derive_commit_events(
         &self,
         prev_records: &BTreeMap<String, Value>,
+        prev_attempt_statuses: &HashMap<String, String>,
         changes: &[Value],
         commit_seq: u64,
     ) -> Vec<Value> {
-        derive_commit_watch_events(prev_records, changes, commit_seq)
+        derive_commit_watch_events(prev_records, prev_attempt_statuses, changes, commit_seq)
     }
 
     fn emit(&self, event: Value) {

@@ -29,6 +29,7 @@ export type CallSchedule = {
   batchRef: string;
   callId: string;
   ack?: 'queued' | 'running';
+  delivered?: boolean;
   content?: string;
   terminalOrder?: number;
   originRefs?: readonly string[];
@@ -36,8 +37,15 @@ export type CallSchedule = {
   askRequestRef?: string;
 };
 
+export type ToolScheduleView = {
+  readonly batchRef: string;
+  readonly ack?: 'running' | 'queued';
+  readonly delivered?: boolean;
+};
+
 export type CallRecord = {
   callRef: string;
+  callId?: string;
   conversationId: string;
   name: string;
   rawArguments: string;
@@ -63,6 +71,23 @@ export type CallRecord = {
   requestId: string;
 };
 
+/** Resolve a call's provider-assigned `callId` (preferring top-level `callId`, falling back to legacy `schedule.callId`). */
+export function resolveCallId(call: CallRecord): string | undefined {
+  return call.callId ?? call.schedule?.callId;
+}
+
+/** Project public `ToolScheduleView` (`delivered` included only when `true`). */
+export function projectToolScheduleView(schedule: CallSchedule | undefined): ToolScheduleView | undefined {
+  if (schedule === undefined || typeof schedule.batchRef !== 'string' || schedule.batchRef.length === 0) {
+    return undefined;
+  }
+  return {
+    batchRef: schedule.batchRef,
+    ...(schedule.ack === undefined ? {} : { ack: schedule.ack }),
+    ...(schedule.delivered === true ? { delivered: true } : {}),
+  };
+}
+
 function corrupt(): ServiceError {
   return new ServiceError('corrupt-session', 503);
 }
@@ -77,6 +102,7 @@ export function callChange(record: CallRecord): Change {
 
 export function parseCall(callRef: string, value: unknown): CallRecord {
   if (!isJsonObject(value) || value.callRef !== callRef) throw corrupt();
+  if (value.callId !== undefined && (typeof value.callId !== 'string' || value.callId === '')) throw corrupt();
   if (typeof value.name !== 'string' || typeof value.rawArguments !== 'string') throw corrupt();
   if (typeof value.status !== 'string' || !CALL_STATUSES.includes(value.status)) throw corrupt();
   if (value.dispatchStarted !== undefined && typeof value.dispatchStarted !== 'boolean') throw corrupt();
@@ -108,6 +134,7 @@ function parseCallSchedule(value: unknown, callRef: string, name: string, status
   if (!isJsonObject(value) || typeof value.batchRef !== 'string' || value.batchRef === ''
     || typeof value.callId !== 'string' || value.callId === '') throw corrupt();
   if (value.ack !== undefined && value.ack !== 'queued' && value.ack !== 'running') throw corrupt();
+  if (value.delivered !== undefined && typeof value.delivered !== 'boolean') throw corrupt();
   if (value.content !== undefined && (status === 'running' || typeof value.content !== 'string'
     || Buffer.byteLength(value.content, 'utf8') > MODEL_OUTPUT_BYTES || !canPersist(value.content))) throw corrupt();
   if (value.terminalOrder !== undefined && (status === 'running' || !positiveInteger(value.terminalOrder))) throw corrupt();

@@ -166,6 +166,7 @@ def schedule_domain_tool_call(
             existing = host.records.get(f"call:{_e['callRef']}")
             base = dict(existing) if isinstance(existing, dict) else {
                 "callRef": _e["callRef"],
+                "callId": _e["callId"],
                 "conversationId": cid,
                 "name": _e["name"],
                 "rawArguments": _e["persistedRawArguments"],
@@ -609,6 +610,31 @@ def schedule_domain_tool_call(
                 }
                 if "metadata" in approval:
                     payload_obj["metadata"] = approval["metadata"]
+                def _build_approval_call_changes(iid: str) -> list[dict[str, Any]]:
+                    existing = host.records.get(f"call:{_e['callRef']}")
+                    existing_dict = dict(existing) if isinstance(existing, dict) else {}
+                    rec: dict[str, Any] = {
+                        **existing_dict,
+                        "callRef": _e["callRef"],
+                        "callId": _e["callId"],
+                        "conversationId": cid,
+                        "name": _e["name"],
+                        "rawArguments": _e["persistedRawArguments"],
+                        **({"toolFingerprint": _e["toolFingerprint"]} if _e.get("toolFingerprint") is not None else {}),
+                        "prepared": _pprep,
+                        "status": "running",
+                        "dispatchStarted": False,
+                        "interactionId": iid,
+                        "turnId": batch_ctx.turn_id,
+                        "requestId": batch_ctx.request_id,
+                    }
+                    if batch_ctx.scheduling_enabled:
+                        rec["schedule"] = existing_dict.get("schedule") or {
+                            "batchRef": batch_ctx.response_ref,
+                            "callId": _e["callId"],
+                        }
+                    return [call_change(rec)]
+
                 try:
                     inter_rec, settled_fut = await host.interactions.create_pending(
                         conversation_id=cid,
@@ -618,27 +644,7 @@ def schedule_domain_tool_call(
                         payload=payload_obj,
                         timeout_ms=timeout_ms,
                         timeout_behavior="deny_and_fail",
-                        build_extra_changes=lambda iid: [
-                            call_change({
-                                "callRef": _e["callRef"],
-                                "callId": _e["callId"],
-                                "conversationId": cid,
-                                "name": _e["name"],
-                                "rawArguments": _e["persistedRawArguments"],
-                                **({"toolFingerprint": _e["toolFingerprint"]} if _e.get("toolFingerprint") is not None else {}),
-                                "prepared": _pprep,
-                                "status": "running",
-                                "dispatchStarted": False,
-                                "interactionId": iid,
-                                "turnId": batch_ctx.turn_id,
-                                "requestId": batch_ctx.request_id,
-                                **(
-                                    {"schedule": {"batchRef": batch_ctx.response_ref, "callId": _e["callId"]}}
-                                    if batch_ctx.scheduling_enabled
-                                    else {}
-                                ),
-                            })
-                        ],
+                        build_extra_changes=_build_approval_call_changes,
                     )
                 except BaseException as exc:
                     exit_hitl()

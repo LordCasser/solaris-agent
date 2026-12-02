@@ -269,6 +269,7 @@ impl ConversationTurnDriver {
                         }
                         if entry.is_oversized {
                             next_rec["argumentsOversized"] = json!(true);
+                            next_rec["argumentsBytes"] = json!(entry.raw_arguments.len());
                         }
                         if let Some(ev) = evidence {
                             next_rec["evidence"] = ev;
@@ -291,17 +292,27 @@ impl ConversationTurnDriver {
                             .def
                             .as_ref()
                             .is_some_and(|d| d.system.is_some() && entry.name != "conversation_ask");
-                        if scheduling_enabled && !is_non_ack_system {
-                            let mut prev_sched = existing
+                        if scheduling_enabled {
+                            if !is_non_ack_system {
+                                let mut prev_sched = existing
+                                    .as_ref()
+                                    .and_then(|e| e.get("schedule").cloned())
+                                    .filter(|v| v.is_object())
+                                    .unwrap_or_else(|| {
+                                        json!({"batchRef": rref, "callId": entry.call_id})
+                                    });
+                                prev_sched["content"] = json!(content);
+                                if let Some(o) = order {
+                                    prev_sched["terminalOrder"] = json!(o);
+                                }
+                                next_rec["schedule"] = prev_sched;
+                            } else if let Some(prev_sched) = existing
                                 .as_ref()
                                 .and_then(|e| e.get("schedule").cloned())
                                 .filter(|v| v.is_object())
-                                .unwrap_or_else(|| json!({"batchRef": rref, "callId": entry.call_id}));
-                            prev_sched["content"] = json!(content);
-                            if let Some(o) = order {
-                                prev_sched["terminalOrder"] = json!(o);
+                            {
+                                next_rec["schedule"] = prev_sched;
                             }
-                            next_rec["schedule"] = prev_sched;
                         }
                         st.commit_changes(&[call_change(next_rec)])?;
                         Ok(())

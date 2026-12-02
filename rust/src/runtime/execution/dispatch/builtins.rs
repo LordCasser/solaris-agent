@@ -139,7 +139,15 @@ impl ConversationTurnDriver {
                     payload_obj,
                     timeout_ms,
                     timeout_behavior,
-                    |iid| {
+                    |iid, st| {
+                        let existing = st
+                            .journal
+                            .working_set()
+                            .get(&format!("call:{}", e_start.call_ref))
+                            .filter(|v| v.is_object());
+                        let created_at = existing
+                            .and_then(|e| e["createdAt"].as_str().map(str::to_owned))
+                            .unwrap_or_else(now);
                         let mut c = json!({
                             "callRef": e_start.call_ref,
                             "callId": e_start.call_id,
@@ -152,9 +160,15 @@ impl ConversationTurnDriver {
                             "interactionId": iid,
                             "turnId": tid_s,
                             "requestId": rid_s,
+                            "createdAt": created_at,
                         });
                         if scheduling_enabled {
-                            c["schedule"] = json!({"batchRef": rref_s, "callId": e_start.call_id});
+                            let sched = existing
+                                .and_then(|e| e.get("schedule").filter(|v| v.is_object()).cloned())
+                                .unwrap_or_else(|| {
+                                    json!({"batchRef": rref_s, "callId": e_start.call_id})
+                                });
+                            c["schedule"] = sched;
                         }
                         vec![call_change(c)]
                     },

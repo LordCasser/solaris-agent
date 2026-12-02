@@ -160,12 +160,26 @@ function parseSidebandKey(key: string): { readonly conversationId: string; reado
   return { conversationId: rest.slice(0, colon), runId: rest.slice(colon + 1) };
 }
 
+const ARGUMENTS_INLINE_BYTES = 64 * 1024;
+
 function extractRawArgsArtifactRef(value: Record<string, unknown>): string | undefined {
-  if (typeof value.rawArguments === 'string' && value.rawArguments.startsWith('{"argumentsRef":"') && value.rawArguments.endsWith('}')) {
+  if (typeof value.rawArguments === 'string' && value.rawArguments.startsWith('{') && value.rawArguments.endsWith('}')) {
     try {
-      const parsed = JSON.parse(value.rawArguments) as Record<string, unknown>;
-      if (isJsonObject(parsed) && typeof parsed.argumentsRef === 'string' && SHA256_HEX.test(parsed.argumentsRef)) {
-        return parsed.argumentsRef;
+      const parsed: unknown = JSON.parse(value.rawArguments);
+      if (isJsonObject(parsed)) {
+        const keys = Object.keys(parsed);
+        if (
+          keys.length === 2
+          && Object.hasOwn(parsed, 'argumentsRef')
+          && Object.hasOwn(parsed, 'bytes')
+          && typeof parsed.argumentsRef === 'string'
+          && SHA256_HEX.test(parsed.argumentsRef)
+          && typeof parsed.bytes === 'number'
+          && Number.isSafeInteger(parsed.bytes)
+          && parsed.bytes > ARGUMENTS_INLINE_BYTES
+        ) {
+          return parsed.argumentsRef;
+        }
       }
     } catch {
       // Ignore non-marker arguments text.
@@ -175,7 +189,18 @@ function extractRawArgsArtifactRef(value: Record<string, unknown>): string | und
 }
 
 function extractPreparedArtifactRef(value: Record<string, unknown>): string | undefined {
-  if (isJsonObject(value.prepared) && typeof value.prepared.preparedRef === 'string' && SHA256_HEX.test(value.prepared.preparedRef)) {
+  if (!isJsonObject(value.prepared)) return undefined;
+  const keys = Object.keys(value.prepared);
+  if (
+    keys.length === 2
+    && Object.hasOwn(value.prepared, 'preparedRef')
+    && Object.hasOwn(value.prepared, 'bytes')
+    && typeof value.prepared.preparedRef === 'string'
+    && SHA256_HEX.test(value.prepared.preparedRef)
+    && typeof value.prepared.bytes === 'number'
+    && Number.isSafeInteger(value.prepared.bytes)
+    && value.prepared.bytes > ARGUMENTS_INLINE_BYTES
+  ) {
     return value.prepared.preparedRef;
   }
   return undefined;
@@ -649,6 +674,11 @@ export class OverlayRecords implements ReadonlyMap<string, unknown> {
           }
           return baseMeta.callByRef(callRef);
         },
+        firstCallChangeIndex(callRef: string): number | undefined {
+          const baseIdx = baseMeta.firstCallChangeIndex?.(callRef);
+          if (baseIdx !== undefined) return baseIdx;
+          return overlayRow?.calls?.find(c => c.callRef === callRef)?.changeIndex;
+        },
         attempts(): readonly IndexedAttemptSlot[] {
           const baseAttempts = baseMeta.attempts();
           const added = overlayRow?.attempts ?? [];
@@ -657,6 +687,13 @@ export class OverlayRecords implements ReadonlyMap<string, unknown> {
             out.push({ seq: nextSeq, digest: digestOfCanonicalValue(valueMap.get(a.key)), meta: a });
           }
           return out;
+        },
+        attemptByKey(key: string): IndexedAttemptSlot | undefined {
+          if (overridden.has(key)) {
+            const hit = overlayRow?.attempts?.find(a => a.key === key);
+            return hit === undefined ? undefined : { seq: nextSeq, digest: digestOfCanonicalValue(valueMap.get(key)), meta: hit };
+          }
+          return baseMeta.attemptByKey?.(key);
         },
         allPhysicalAttempts(): readonly IndexedAttemptSlot[] {
           const baseAttempts = baseMeta.allPhysicalAttempts();

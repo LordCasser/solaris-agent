@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::runtime::context::selection::validate_model_for_profile;
+use crate::runtime::execution::turn_driver::apply_binding_behaviors;
 use crate::runtime::tools::image_artifact::{
     model_supports_image, store_validated_image, validate_image_part_json,
 };
@@ -283,6 +284,8 @@ pub(crate) fn normalize_and_validate_directive(
     conv: &Value,
     profile: &ProfileDefinition,
     surface: &EffectiveSurface,
+    pending_directives: &[Value],
+    current_request_id: Option<&str>,
     cancel_running_tools: bool,
     cascade_children: bool,
     reclaim_queued_inputs: bool,
@@ -599,22 +602,78 @@ pub(crate) fn normalize_and_validate_directive(
 
     if control != "cancel" {
         // Pre-flight validate merged target binding B_next BEFORE any state mutation or stream abort!
+        // Project pending `interrupt`/`steer` deltas first (matching BoundaryCommit order),
+        // then for `followUp` also project queued `followUp` deltas in strict FIFO order.
         let mut cur_binding = conv["activeBinding"].clone();
-        for b in &normalized {
-            match b["type"].as_str() {
-                Some("model") => {
-                    cur_binding["model"] = b["model"].clone();
-                }
-                Some("effort") => {
-                    // P1-4: Explicit null is kept as key "effort": null!
-                    cur_binding["effort"] = b["effort"].clone();
-                }
-                Some("maxOutputTokens") => {
-                    cur_binding["maxOutputTokens"] = b["maxOutputTokens"].clone();
-                }
-                _ => {}
+        let provs = surface.providers();
+        for pd in pending_directives {
+            if pd["control"].as_str() != Some("interrupt") {
+                continue;
+            }
+            if current_request_id.is_some()
+                && pd["requestId"].as_str() == current_request_id
+            {
+                break;
+            }
+            if let Some(p_behaviors) = pd["behaviors"].as_array()
+                && !p_behaviors.is_empty()
+            {
+                cur_binding = apply_binding_behaviors(
+                    &cur_binding,
+                    p_behaviors,
+                    Some(profile),
+                    Some(provs),
+                );
             }
         }
+        for pd in pending_directives {
+            if pd["control"].as_str() != Some("steer") {
+                continue;
+            }
+            if current_request_id.is_some()
+                && pd["requestId"].as_str() == current_request_id
+            {
+                break;
+            }
+            if let Some(p_behaviors) = pd["behaviors"].as_array()
+                && !p_behaviors.is_empty()
+            {
+                cur_binding = apply_binding_behaviors(
+                    &cur_binding,
+                    p_behaviors,
+                    Some(profile),
+                    Some(provs),
+                );
+            }
+        }
+        if control == "followUp" && conv["lifecycle"].as_str() != Some("paused") {
+            for pd in pending_directives {
+                if pd["control"].as_str() != Some("followUp") {
+                    continue;
+                }
+                if current_request_id.is_some()
+                    && pd["requestId"].as_str() == current_request_id
+                {
+                    break;
+                }
+                if let Some(p_behaviors) = pd["behaviors"].as_array()
+                    && !p_behaviors.is_empty()
+                {
+                    cur_binding = apply_binding_behaviors(
+                        &cur_binding,
+                        p_behaviors,
+                        Some(profile),
+                        Some(provs),
+                    );
+                }
+            }
+        }
+        cur_binding = apply_binding_behaviors(
+            &cur_binding,
+            &normalized,
+            Some(profile),
+            Some(provs),
+        );
         let eff_model = cur_binding["model"]
             .as_str()
             .unwrap_or(&profile.models.default);
@@ -628,7 +687,7 @@ pub(crate) fn normalize_and_validate_directive(
         };
         let eff_max_out = cur_binding["maxOutputTokens"].as_u64();
         let (_provider, entry, _resolved_max) =
-            validate_model_for_profile(profile, surface.providers(), eff_model, eff_effort, eff_max_out)?;
+            validate_model_for_profile(profile, provs, eff_model, eff_effort, eff_max_out)?;
         if has_image && !model_supports_image(entry) {
             return Err(Error::new("modality-not-supported", 400).with_details(json!({
                 "model": eff_model,

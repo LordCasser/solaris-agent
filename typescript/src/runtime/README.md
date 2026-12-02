@@ -15,7 +15,7 @@
 |---|---|
 | [taskboard.ts](taskboard.ts) | Layer 5 对话级任务黑板内置工具 `TASK_BOARD_TOOL`、拓扑可见性判定（`canReadConversationTaskBoard`）、支持 `MessageMeta` 零正文读取的 Layer 7 `<task_board>` 增量提醒投影（`computeTaskBoardNotice`）与结算洁净守卫（`checkTaskBoardCleanOnSettle`），零同级 `runtime/*` 依赖 |
 | [interaction.ts](interaction.ts) | Layer 5 持久化非破坏性 HITL 通道（`InteractionChannelImpl` 仅水化待决交互并按需惰性读取已结单交互、托管 `expiresAt` 定时器与规范 JSON 幂等比对）、零槽位 `ASK_USER_TOOL` 参数解析/超时回执及释放并发槽位的 `evaluateToolApproval` 审批门控 |
-| [sideband.ts](sideband.ts) | Layer 3 非侵入三阶段 `runConversationSideband`（支持 `toolsMode: 'inherit' | 'disabled'` 与 L2 `llm/attempt.ts` 调用）、单次有效封口 `SidebandCommit` 与只读 `runConversationProbe` |
+| [sideband.ts](sideband.ts) | Layer 3 非侵入三阶段 `runConversationSideband`（支持 `toolsMode: 'inherit' | 'disabled'` 与 L2 `llm/attempt.ts` 调用，并将 `kind: 'probe'` 归入独立 `RequestPurpose: 'probe'`）、单次有效封口 `SidebandCommit` 与只读 `runConversationProbe` |
 
 ## 子目录导航
 

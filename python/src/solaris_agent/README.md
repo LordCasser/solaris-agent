@@ -19,7 +19,7 @@ L5  observation/  session/  server/     只读视图与有界 WatchStream、asyn
 
 ## 文件说明
 
-- `__init__.py`：包根唯一公开导出面（含 `__version__ = "0.11.1"`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 内部实现）。
+- `__init__.py`：包根唯一公开导出面（含 `__version__ = "0.12.0"`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 内部实现）。
 - `errors.py`（L0）：结构化异常契约 `ServiceError`（自动经 `util/codes.py` 映射 HTTP-neutral `status`）与 `ModelError`（由 `llm/` 抛出、`runtime/execution/sampling.py` 决定重试或收敛）。
 
 ## 子模块
@@ -31,6 +31,6 @@ L5  observation/  session/  server/     只读视图与有界 WatchStream、asyn
 - [llm/](llm/README.md)（L2）：按需延迟导入 `aiohttp` 的三协议流式适配器（`ChatCompletions`、`OpenAIResponses`、`AnthropicMessages`）、单次模型尝试驱动（`attempt.py`）与 `DefaultProtocol` 路由。
 - [surface/](surface/README.md)（L3）：不可变版本化 `HostSurfaceSnapshot`（含服务器级内存 `skills`）、中性 `ToolPool` 与三层覆盖求值（接入 `SecondaryMetaIndex` 与浅 `announcedToolPool` 读取）、Layer 7 `<tool_changes>`、`tools_changed` 与 `skills_changed` 差分、独立 `agentskills.io` 解析发现器、统一内存 `SkillLoader`（`skill_loader.py` + `SkillSurfaceSink` 零向上依赖防抖监控与合并单飞重载）及 v6 活动分支结构化 `implementationHash`。
 - [runtime/](runtime/README.md)（L4）：五层执行内核——扁平模块 `taskboard.py`、`interaction.py`、`sideband.py` 与 `prompts/`、`tools/`、`scheduler/`、`collaboration/`、`context/`、`execution/` 子包，构成严格无环子包 DAG。
-- [observation/](observation/README.md)（L5）：索引化读路径（`indexed_reads.py`：`branches`/`turns`/`messages_page`/`message_summaries`/`tool_facts_by_refs`/`read_artifact`）、每订阅者独立有界的 15 类事件 `WatchStream` / `WatchHub`（含 `skills_changed`）、纯同步只读视图投影（含 `Session.view()` `metadata`/`updatedAt` 与 11 字段 `project_inspector_session_view`）及零 `pread` 五维 Token 用量聚合。
-- [session/](session/README.md)（L5）：精简 `Session` 异步协调门面（`session.py` 含 `update_metadata`/`branches`/`turns`/`read_artifact`、`conversation.py`、`registry.py`、`directive.py`、`overrides.py`、`timeline.py` 含 `forkNode` `rewind`、`events.py`）与 100% 无锁只读时间点检视句柄 `SessionInspector`（`inspector.py`）。
+- [observation/](observation/README.md)（L5）：索引化读路径（`indexed_reads.py`：`branches`/`turns`/`messages_page`/`message_summaries`/`tool_facts_by_refs(..., include_arguments=...)`/`artifact_source`/`read_artifact`）、每订阅者独立有界的 16 类事件 `WatchStream` / `WatchHub`（含 `skills_changed` 与第 16 类步级 `usage`）、纯同步只读视图投影（含 `Session.view()` `metadata`/`updatedAt`、`project_tool_facts(..., include_arguments=...)` 与 11 字段 `project_inspector_session_view`）及零 `pread` 五维 Token 用量聚合。
+- [session/](session/README.md)（L5）：精简 `Session` 异步协调门面（`session.py` 含 `update_metadata`/`branches`/`turns`/`tool_facts(..., include_arguments=...)`/`tool_facts_by_refs(..., include_arguments=...)`/`artifact_source`/`read_artifact`、`conversation.py`、`registry.py`、`directive.py`、`overrides.py`、`timeline.py` 含 `forkNode` `rewind`、`events.py`）与 100% 无锁只读时间点检视句柄 `SessionInspector`（`inspector.py`）。
 - [server/](server/README.md)（L5）：非阻塞 `AgentServer` 生命周期门面（`agent_server.py`，细粒度 `asyncio.Condition` 门禁 + `asyncio.to_thread` + 取消安全锁释放 + `SkillLoader` 1-to-1 后置绑定与优雅解绑）、容错摘要扫描与无锁检视打开（`summaries.py`）与单一原子热更新编排（`surface_update.py`）。

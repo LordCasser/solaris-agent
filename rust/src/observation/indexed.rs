@@ -3,13 +3,10 @@
 //! `SecondaryMetaIndex` and shallow on-demand `pread` (Layer 5).
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
 use std::ops::Bound;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
@@ -18,7 +15,10 @@ use crate::records::conversation::{
 use crate::records::interaction::load_interactions;
 use crate::records::summary::{DEFAULT_PREVIEW_CHARS, MAX_PREVIEW_CHARS, truncate_unicode_scalars};
 use crate::records::timeline::{checked_timeline, visible};
-use crate::runtime::tools::evidence::{is_valid_artifact_ref, load_evidence_value};
+use crate::runtime::tools::evidence::{
+    is_valid_artifact_ref, load_evidence_value, read_cas_artifact_bytes_verified,
+    read_verified_artifact_file,
+};
 use crate::storage::journal_index::ManifestSummary;
 use crate::storage::{Journal, MsgSlot};
 use crate::util::base64::encode as base64_encode;
@@ -145,10 +145,65 @@ impl MessagesPage {
     }
 }
 
+/// Options for paginated tool fact queries (`Session::tool_facts_with_options`,
+/// `SessionInspector::tool_facts_with_options`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolFactsOptions {
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub branch_id: Option<String>,
+    pub limit: Option<usize>,
+    pub cursor: usize,
+    pub include_values: bool,
+    pub include_arguments: bool,
+}
+
+impl ToolFactsOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_conversation_id(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation_id = Some(conversation_id.into());
+        self
+    }
+
+    pub fn with_turn_id(mut self, turn_id: impl Into<String>) -> Self {
+        self.turn_id = Some(turn_id.into());
+        self
+    }
+
+    pub fn with_branch_id(mut self, branch_id: impl Into<String>) -> Self {
+        self.branch_id = Some(branch_id.into());
+        self
+    }
+
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub fn with_cursor(mut self, cursor: usize) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
+    pub fn with_include_values(mut self, include_values: bool) -> Self {
+        self.include_values = include_values;
+        self
+    }
+
+    pub fn with_include_arguments(mut self, include_arguments: bool) -> Self {
+        self.include_arguments = include_arguments;
+        self
+    }
+}
+
 /// Options for batch tool fact lookup (`tool_facts_by_refs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolFactsByRefsOptions {
     pub include_values: bool,
+    pub include_arguments: bool,
     pub branch_id: Option<String>,
 }
 
@@ -159,6 +214,11 @@ impl ToolFactsByRefsOptions {
 
     pub fn with_include_values(mut self, include_values: bool) -> Self {
         self.include_values = include_values;
+        self
+    }
+
+    pub fn with_include_arguments(mut self, include_arguments: bool) -> Self {
+        self.include_arguments = include_arguments;
         self
     }
 
@@ -569,6 +629,106 @@ impl ArtifactKind {
     }
 }
 
+/// Producer provenance kind of a persisted artifact returned by [`ArtifactSource`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactSourceKind {
+    ToolContinuation,
+    ToolEvidence,
+    ToolArguments,
+    ToolPrepared,
+    ResponseBody,
+    ToolImage,
+    MessageImage,
+}
+
+impl ArtifactSourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolContinuation => "tool_continuation",
+            Self::ToolEvidence => "tool_evidence",
+            Self::ToolArguments => "tool_arguments",
+            Self::ToolPrepared => "tool_prepared",
+            Self::ResponseBody => "response_body",
+            Self::ToolImage => "tool_image",
+            Self::MessageImage => "message_image",
+        }
+    }
+}
+
+/// Zero-disk-I/O provenance metadata for a branch-owned persisted artifact returned by
+/// [`crate::Session::artifact_source`], [`crate::SessionInspector::artifact_source`],
+/// and attached as [`ArtifactSlice::source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactSource {
+    pub artifact_ref: String,
+    pub sha256: String,
+    pub content_kind: ArtifactKind,
+    pub kind: ArtifactSourceKind,
+    pub conversation_id: String,
+    pub turn_id: Option<String>,
+    pub call_ref: Option<String>,
+    pub tool_name: Option<String>,
+    pub request_ref: Option<String>,
+    pub model: Option<String>,
+    pub purpose: Option<String>,
+    pub message_index: Option<u64>,
+    pub role: Option<String>,
+}
+
+impl ArtifactSource {
+    pub fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("artifactRef".to_owned(), json!(self.artifact_ref));
+        obj.insert("sha256".to_owned(), json!(self.sha256));
+        obj.insert("contentKind".to_owned(), json!(self.content_kind.as_str()));
+        obj.insert("kind".to_owned(), json!(self.kind.as_str()));
+        obj.insert("conversationId".to_owned(), json!(self.conversation_id));
+        if let Some(ref tid) = self.turn_id {
+            obj.insert("turnId".to_owned(), json!(tid));
+        }
+        match self.kind {
+            ArtifactSourceKind::ToolContinuation
+            | ArtifactSourceKind::ToolEvidence
+            | ArtifactSourceKind::ToolArguments
+            | ArtifactSourceKind::ToolPrepared
+            | ArtifactSourceKind::ToolImage => {
+                if let Some(ref cr) = self.call_ref {
+                    obj.insert("callRef".to_owned(), json!(cr));
+                }
+                if let Some(ref tn) = self.tool_name {
+                    obj.insert("toolName".to_owned(), json!(tn));
+                }
+            }
+            ArtifactSourceKind::ResponseBody => {
+                if let Some(ref rr) = self.request_ref {
+                    obj.insert("requestRef".to_owned(), json!(rr));
+                }
+                if let Some(ref m) = self.model {
+                    obj.insert("model".to_owned(), json!(m));
+                }
+                if let Some(ref p) = self.purpose {
+                    obj.insert("purpose".to_owned(), json!(p));
+                }
+            }
+            ArtifactSourceKind::MessageImage => {
+                if let Some(idx) = self.message_index {
+                    obj.insert("messageIndex".to_owned(), json!(idx));
+                }
+                if let Some(ref r) = self.role {
+                    obj.insert("role".to_owned(), json!(r));
+                }
+                if let Some(ref cr) = self.call_ref {
+                    obj.insert("callRef".to_owned(), json!(cr));
+                }
+                if let Some(ref tn) = self.tool_name {
+                    obj.insert("toolName".to_owned(), json!(tn));
+                }
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
 /// Verified byte slice returned by [`crate::Session::read_artifact`] and [`crate::SessionInspector::read_artifact`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactSlice {
@@ -579,6 +739,7 @@ pub struct ArtifactSlice {
     pub offset: u64,
     pub total_bytes: u64,
     pub done: bool,
+    pub source: ArtifactSource,
 }
 
 impl ArtifactSlice {
@@ -591,6 +752,7 @@ impl ArtifactSlice {
             "offset": self.offset,
             "totalBytes": self.total_bytes,
             "done": self.done,
+            "source": self.source.to_json(),
         })
     }
 }
@@ -879,6 +1041,105 @@ pub(crate) fn project_messages_page(
 
 // ==================== tool_facts & tool_facts_by_refs ====================
 
+fn offload_marker_ref_bytes(val: Option<&Value>) -> Option<(&str, u64)> {
+    val.and_then(crate::records::summary::parse_offload_stub)
+}
+
+pub(crate) fn extract_call_id(val: &Value) -> Option<&str> {
+    val.get("callId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.pointer("/schedule/callId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+pub(crate) fn build_tool_schedule_view(val: &Value) -> Option<Value> {
+    let sched = val.get("schedule")?.as_object()?;
+    let batch_ref = sched
+        .get("batchRef")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let mut out = serde_json::Map::new();
+    out.insert("batchRef".to_owned(), json!(batch_ref));
+    if let Some(ack) = sched
+        .get("ack")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "running" | "queued"))
+    {
+        out.insert("ack".to_owned(), json!(ack));
+    }
+    if sched.get("delivered").and_then(Value::as_bool) == Some(true) {
+        out.insert("delivered".to_owned(), json!(true));
+    }
+    Some(Value::Object(out))
+}
+
+pub(crate) struct CallArgumentsMeta<'a> {
+    pub arguments_bytes: Option<u64>,
+    pub arguments_artifact_ref: Option<&'a str>,
+    pub arguments_oversized: bool,
+    pub inline_raw: Option<&'a str>,
+    pub prepared_artifact_ref: Option<&'a str>,
+}
+
+pub(crate) fn inspect_call_arguments_meta(val: &Value) -> CallArgumentsMeta<'_> {
+    let arguments_oversized =
+        val.get("argumentsOversized").and_then(Value::as_bool) == Some(true);
+    let (arguments_bytes, arguments_artifact_ref, inline_raw) = if arguments_oversized {
+        (val.get("argumentsBytes").and_then(Value::as_u64), None, None)
+    } else if let Some(s) = val.get("rawArguments").and_then(Value::as_str) {
+        (Some(s.len() as u64), None, Some(s))
+    } else if let Some((aref, bytes)) = offload_marker_ref_bytes(val.get("rawArguments")) {
+        (Some(bytes), Some(aref), None)
+    } else {
+        (None, None, None)
+    };
+    let prepared_artifact_ref =
+        offload_marker_ref_bytes(val.get("prepared")).map(|(aref, _)| aref);
+    CallArgumentsMeta {
+        arguments_bytes,
+        arguments_artifact_ref,
+        arguments_oversized,
+        inline_raw,
+        prepared_artifact_ref,
+    }
+}
+
+fn hydrate_tool_fact_arguments(fact: &mut Value, val: &Value, artifacts_dir: &Path) -> Result<()> {
+    let meta = inspect_call_arguments_meta(val);
+    if !meta.arguments_oversized {
+        if let Some(raw) = meta.inline_raw {
+            fact["rawArguments"] = json!(raw);
+        } else if let Some(aref) = meta.arguments_artifact_ref {
+            let bytes = read_cas_artifact_bytes_verified(artifacts_dir, aref)?;
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                Error::new("artifact-unavailable", 503).with_details(json!({"artifactRef": aref}))
+            })?;
+            let raw = parsed.get("raw").and_then(Value::as_str).ok_or_else(|| {
+                Error::new("artifact-unavailable", 503).with_details(json!({"artifactRef": aref}))
+            })?;
+            fact["rawArguments"] = json!(raw);
+        }
+    }
+    if let Some(prep) = val.get("prepared").filter(|v| !v.is_null()) {
+        if let Some(aref) = meta.prepared_artifact_ref {
+            let bytes = read_cas_artifact_bytes_verified(artifacts_dir, aref)?;
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                Error::new("artifact-unavailable", 503).with_details(json!({"artifactRef": aref}))
+            })?;
+            if !parsed.is_null() {
+                fact["prepared"] = parsed;
+            }
+        } else {
+            fact["prepared"] = prep.clone();
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn build_tool_fact(val: &Value) -> Value {
     let mut fact = json!({
         "callRef": val["callRef"],
@@ -889,6 +1150,9 @@ pub(crate) fn build_tool_fact(val: &Value) -> Value {
         "requestId": val["requestId"],
         "dispatchStarted": val["dispatchStarted"].as_bool().unwrap_or(false),
     });
+    if let Some(call_id) = extract_call_id(val) {
+        fact["callId"] = json!(call_id);
+    }
     if let Some(iid) = val.get("interactionId").filter(|v| !v.is_null()) {
         fact["interactionId"] = iid.clone();
     }
@@ -914,6 +1178,22 @@ pub(crate) fn build_tool_fact(val: &Value) -> Value {
             fact["artifactRef"] = p1.clone();
         }
     }
+    let arg_meta = inspect_call_arguments_meta(val);
+    if let Some(bytes) = arg_meta.arguments_bytes {
+        fact["argumentsBytes"] = json!(bytes);
+    }
+    if let Some(aref) = arg_meta.arguments_artifact_ref {
+        fact["argumentsArtifactRef"] = json!(aref);
+    }
+    if arg_meta.arguments_oversized {
+        fact["argumentsOversized"] = json!(true);
+    }
+    if let Some(pref) = arg_meta.prepared_artifact_ref {
+        fact["preparedArtifactRef"] = json!(pref);
+    }
+    if let Some(sched) = build_tool_schedule_view(val) {
+        fact["schedule"] = sched;
+    }
     fact
 }
 
@@ -921,35 +1201,32 @@ pub(crate) fn build_tool_fact(val: &Value) -> Value {
 /// the sliced `[cursor..cursor+limit]` page on the active or specified `branch_id`.
 pub(crate) fn project_tool_facts_from_journal(
     journal: &mut Journal,
-    conversation_id: Option<&str>,
-    turn_id: Option<&str>,
-    branch_id: Option<&str>,
-    limit: Option<usize>,
-    cursor: usize,
+    artifacts_dir: &Path,
+    opts: &ToolFactsOptions,
 ) -> Result<Vec<Value>> {
-    let resolved = resolve_branch_view(journal, branch_id)?;
+    let resolved = resolve_branch_view(journal, opts.branch_id.as_deref())?;
     let slice: Vec<(String, u64)> = {
         let calls = journal.resolve_branch_calls_meta(resolved.branch_seqs.as_ref());
         let mut matched: Vec<(String, u64)> = Vec::new();
         for (key, seq, meta) in calls {
-            if let Some(cid) = conversation_id
+            if let Some(cid) = opts.conversation_id.as_deref()
                 && meta.conversation_id != cid
             {
                 continue;
             }
-            if let Some(tid) = turn_id
+            if let Some(tid) = opts.turn_id.as_deref()
                 && meta.turn_id.as_deref() != Some(tid)
             {
                 continue;
             }
             matched.push((key, seq));
         }
-        let tail = if cursor < matched.len() {
-            &matched[cursor..]
+        let tail = if opts.cursor < matched.len() {
+            &matched[opts.cursor..]
         } else {
             &[]
         };
-        let sliced = match limit {
+        let sliced = match opts.limit {
             Some(lim) => &tail[..tail.len().min(lim)],
             None => tail,
         };
@@ -960,7 +1237,17 @@ pub(crate) fn project_tool_facts_from_journal(
         if let Some(val) = journal.read_record_at_seq(&key, seq)?
             && val.is_object()
         {
-            items.push(build_tool_fact(&val));
+            let mut fact = build_tool_fact(&val);
+            if opts.include_values
+                && let Some(ev) = val.get("evidence")
+                && let Some(loaded) = load_evidence_value(ev, artifacts_dir)?
+            {
+                fact["value"] = loaded;
+            }
+            if opts.include_arguments {
+                hydrate_tool_fact_arguments(&mut fact, &val, artifacts_dir)?;
+            }
+            items.push(fact);
         }
     }
     Ok(items)
@@ -1015,13 +1302,227 @@ pub(crate) fn project_turns_in_branch(
     journal.load_conversation_turns_in_branch(&cid, resolved.branch_seqs.as_ref())
 }
 
-/// Branch-scoped, symlink-safe, full-file SHA-256-verified read-only artifact slicing.
+fn tool_artifact_source(
+    artifact_ref: &str,
+    sha256: String,
+    content_kind: ArtifactKind,
+    kind: ArtifactSourceKind,
+    meta: &crate::records::summary::CallMeta,
+) -> ArtifactSource {
+    ArtifactSource {
+        artifact_ref: artifact_ref.to_owned(),
+        sha256,
+        content_kind,
+        kind,
+        conversation_id: meta.conversation_id.clone(),
+        turn_id: meta.turn_id.clone(),
+        call_ref: Some(meta.call_ref.clone()),
+        tool_name: Some(meta.name.clone()),
+        request_ref: None,
+        model: None,
+        purpose: None,
+        message_index: None,
+        role: None,
+    }
+}
+
+/// Deterministic zero-disk-I/O artifact ownership & provenance resolution over `SecondaryMetaIndex`.
 ///
-/// Strict precedence for `<64-hex>` refs:
-/// - (a) `CallMeta.{evidence, args, prepared}` -> `<ref>.json` (`Json`)
-/// - (b) branch-visible `RequestMeta.result_body_artifact_ref` -> `<ref>.json` (`Json`)
-/// - (c) `CallMeta.continuation_digest` -> `<ref>.json` (`Text`)
-/// - (d) `MessageMeta.image_artifact_refs` / `CallMeta.receipt_image_refs` -> `<ref>.bin` (`Binary`)
+/// Strict cross-language precedence & tie-breaking:
+/// - Tier 0 (`p1.<64-hex>`): `CallMeta.p1` earliest `(firstCommitSeq ASC, changeIndex ASC)`
+/// - Tier (a1) (`<64-hex>`): `CallMeta.evidence_artifact_ref` (`tool_evidence`, `Json`)
+/// - Tier (a2) (`<64-hex>`): `CallMeta.args_artifact_ref` (`tool_arguments`, `Json`)
+/// - Tier (a3) (`<64-hex>`): `CallMeta.prepared_artifact_ref` (`tool_prepared`, `Json`)
+/// - Tier (b) (`<64-hex>`): `RequestMeta.result_body_artifact_ref` earliest `(commitSeq ASC, requestRef ASCII ASC)` (`response_body`, `Json`)
+/// - Tier (c) (`<64-hex>`): `CallMeta.continuation_digest` (`tool_continuation`, `Text`)
+/// - Tier (d1) (`<64-hex>`): `CallMeta.receipt_image_refs` (`tool_image`, `Binary`)
+/// - Tier (d2) (`<64-hex>`): `MessageMeta.image_artifact_refs` earliest `(conversationId ASCII ASC, messageIndex ASC)` (`message_image`, `Binary`)
+fn resolve_artifact_source_in_branch(
+    journal: &Journal,
+    artifact_ref: &str,
+    branch_id: Option<&str>,
+) -> Result<Option<(ArtifactSource, String)>> {
+    if !is_valid_artifact_ref(artifact_ref) {
+        return Err(Error::new("invalid-arguments", 400)
+            .with_details(json!({"field": "artifactRef", "artifactRef": artifact_ref})));
+    }
+
+    let tl = checked_timeline(journal.working_set())?;
+    let (target_branch_id, vis_seqs, is_active) =
+        if tl.current.is_none() && branch_id.is_none() {
+            (None, None, true)
+        } else {
+            let vis = visible(&tl, branch_id, None)?.ok_or_else(|| {
+                Error::new("branch-not-found", 404).with_details(json!({"branchId": branch_id}))
+            })?;
+            let active = branch_id.is_none()
+                || tl
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| Some(c.branch_id.as_str()) == vis.branch_id.as_deref());
+            (vis.branch_id, vis.seqs, active)
+        };
+
+    let call_filter_seqs = if is_active { None } else { vis_seqs.as_ref() };
+    // Already deterministically sorted by `(firstCommitSeq ASC, changeIndex ASC, key ASCII ASC)`.
+    let branch_calls = journal.resolve_branch_calls_meta(call_filter_seqs);
+
+    if artifact_ref.starts_with("p1.") {
+        // Tier 0: `p1.<64-hex>` -> `CallMeta.p1`
+        for (_, _, meta) in &branch_calls {
+            if meta.p1.as_deref() == Some(artifact_ref)
+                && let Some(ref digest) = meta.continuation_digest
+            {
+                let src = tool_artifact_source(
+                    artifact_ref,
+                    digest.clone(),
+                    ArtifactKind::Text,
+                    ArtifactSourceKind::ToolContinuation,
+                    meta,
+                );
+                return Ok(Some((src, format!("{digest}.json"))));
+            }
+        }
+        return Ok(None);
+    }
+
+    // Tier (a1): `CallMeta.evidence_artifact_ref` -> `tool_evidence` (Json)
+    for (_, _, meta) in &branch_calls {
+        if meta.evidence_artifact_ref.as_deref() == Some(artifact_ref) {
+            let src = tool_artifact_source(
+                artifact_ref,
+                artifact_ref.to_owned(),
+                ArtifactKind::Json,
+                ArtifactSourceKind::ToolEvidence,
+                meta,
+            );
+            return Ok(Some((src, format!("{artifact_ref}.json"))));
+        }
+    }
+
+    // Tier (a2): `CallMeta.args_artifact_ref` -> `tool_arguments` (Json)
+    for (_, _, meta) in &branch_calls {
+        if meta.args_artifact_ref.as_deref() == Some(artifact_ref) {
+            let src = tool_artifact_source(
+                artifact_ref,
+                artifact_ref.to_owned(),
+                ArtifactKind::Json,
+                ArtifactSourceKind::ToolArguments,
+                meta,
+            );
+            return Ok(Some((src, format!("{artifact_ref}.json"))));
+        }
+    }
+
+    // Tier (a3): `CallMeta.prepared_artifact_ref` -> `tool_prepared` (Json)
+    for (_, _, meta) in &branch_calls {
+        if meta.prepared_artifact_ref.as_deref() == Some(artifact_ref) {
+            let src = tool_artifact_source(
+                artifact_ref,
+                artifact_ref.to_owned(),
+                ArtifactKind::Json,
+                ArtifactSourceKind::ToolPrepared,
+                meta,
+            );
+            return Ok(Some((src, format!("{artifact_ref}.json"))));
+        }
+    }
+
+    // Tier (b): Branch-visible `RequestMeta.result_body_artifact_ref` (sorted by `(commitSeq ASC, requestRef ASCII ASC)`)
+    let branch_requests = journal.resolve_branch_requests_meta(
+        &tl,
+        target_branch_id.as_deref(),
+        vis_seqs.as_ref(),
+    );
+    for (_, rm) in branch_requests {
+        if rm.result_body_artifact_ref.as_deref() == Some(artifact_ref) {
+            let src = ArtifactSource {
+                artifact_ref: artifact_ref.to_owned(),
+                sha256: artifact_ref.to_owned(),
+                content_kind: ArtifactKind::Json,
+                kind: ArtifactSourceKind::ResponseBody,
+                conversation_id: rm.conversation_id.clone().unwrap_or_default(),
+                turn_id: rm.turn_id.clone(),
+                call_ref: None,
+                tool_name: None,
+                request_ref: Some(rm.request_ref.clone()),
+                model: Some(rm.model.clone().unwrap_or_default()),
+                purpose: Some(
+                    rm.purpose
+                        .clone()
+                        .unwrap_or_else(|| "turn".to_owned()),
+                ),
+                message_index: None,
+                role: None,
+            };
+            return Ok(Some((src, format!("{artifact_ref}.json"))));
+        }
+    }
+
+    // Tier (c): `CallMeta.continuation_digest` -> `tool_continuation` (Text)
+    for (_, _, meta) in &branch_calls {
+        if meta.continuation_digest.as_deref() == Some(artifact_ref) {
+            let src = tool_artifact_source(
+                artifact_ref,
+                artifact_ref.to_owned(),
+                ArtifactKind::Text,
+                ArtifactSourceKind::ToolContinuation,
+                meta,
+            );
+            return Ok(Some((src, format!("{artifact_ref}.json"))));
+        }
+    }
+
+    // Tier (d1): `CallMeta.receipt_image_refs` -> `tool_image` (Binary)
+    for (_, _, meta) in &branch_calls {
+        if meta.receipt_image_refs.iter().any(|r| r == artifact_ref) {
+            let src = tool_artifact_source(
+                artifact_ref,
+                artifact_ref.to_owned(),
+                ArtifactKind::Binary,
+                ArtifactSourceKind::ToolImage,
+                meta,
+            );
+            return Ok(Some((src, format!("{artifact_ref}.bin"))));
+        }
+    }
+
+    // Tier (d2): `MessageMeta.image_artifact_refs` (sorted by `(conversationId ASCII ASC, messageIndex ASC)`) -> `message_image` (Binary)
+    let branch_messages = journal.resolve_all_branch_messages_meta(call_filter_seqs);
+    for mm in branch_messages {
+        if mm.image_artifact_refs.iter().any(|r| r == artifact_ref) {
+            let src = ArtifactSource {
+                artifact_ref: artifact_ref.to_owned(),
+                sha256: artifact_ref.to_owned(),
+                content_kind: ArtifactKind::Binary,
+                kind: ArtifactSourceKind::MessageImage,
+                conversation_id: mm.cid.clone(),
+                turn_id: mm.turn_id.clone(),
+                call_ref: mm.call_ref.clone(),
+                tool_name: mm.name.clone(),
+                request_ref: None,
+                model: None,
+                purpose: None,
+                message_index: Some(mm.index),
+                role: Some(mm.role.clone()),
+            };
+            return Ok(Some((src, format!("{artifact_ref}.bin"))));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Zero-disk-I/O, zero-`pread` artifact provenance lookup scoped to the active or specified `branch_id`.
+pub(crate) fn project_artifact_source(
+    journal: &Journal,
+    artifact_ref: &str,
+    branch_id: Option<&str>,
+) -> Result<Option<ArtifactSource>> {
+    Ok(resolve_artifact_source_in_branch(journal, artifact_ref, branch_id)?.map(|(src, _)| src))
+}
+
+/// Branch-scoped, symlink-safe, full-file SHA-256-verified read-only artifact slicing.
 ///
 /// Always checks symlink safety and verifies full-file SHA-256 BEFORE applying `offset`/`limit` slicing.
 pub(crate) fn project_read_artifact(
@@ -1047,144 +1548,16 @@ pub(crate) fn project_read_artifact(
         })));
     }
 
-    let tl = checked_timeline(journal.working_set())?;
-    let (target_branch_id, vis_seqs, is_active) =
-        if tl.current.is_none() && options.branch_id.is_none() {
-            (None, None, true)
-        } else {
-            let vis = visible(&tl, options.branch_id.as_deref(), None)?.ok_or_else(|| {
-                Error::new("branch-not-found", 404)
-                    .with_details(json!({"branchId": options.branch_id}))
-            })?;
-            let active = options.branch_id.is_none()
-                || tl
-                    .current
-                    .as_ref()
-                    .is_some_and(|c| Some(c.branch_id.as_str()) == vis.branch_id.as_deref());
-            (vis.branch_id, vis.seqs, active)
-        };
-
-    let call_filter_seqs = if is_active { None } else { vis_seqs.as_ref() };
-    let branch_calls = journal.resolve_branch_calls_meta(call_filter_seqs);
-
-    let resolved_target: Option<(String, ArtifactKind, String)> = if artifact_ref.starts_with("p1.") {
-        branch_calls.iter().find_map(|(_, _, meta)| {
-            if meta.p1.as_deref() == Some(artifact_ref)
-                && let Some(ref digest) = meta.continuation_digest
-            {
-                Some((
-                    digest.clone(),
-                    ArtifactKind::Text,
-                    format!("{digest}.json"),
-                ))
-            } else {
-                None
-            }
-        })
-    } else {
-        // (a) CallMeta.{evidence, args, prepared} -> Json
-        let from_call_json = branch_calls.iter().any(|(_, _, meta)| {
-            meta.evidence_artifact_ref.as_deref() == Some(artifact_ref)
-                || meta.args_artifact_ref.as_deref() == Some(artifact_ref)
-                || meta.prepared_artifact_ref.as_deref() == Some(artifact_ref)
-        });
-        if from_call_json {
-            Some((
-                artifact_ref.to_owned(),
-                ArtifactKind::Json,
-                format!("{artifact_ref}.json"),
-            ))
-        } else {
-            // (b) Branch-visible RequestMeta.result_body_artifact_ref -> Json
-            let branch_requests = journal.resolve_branch_requests_meta(
-                &tl,
-                target_branch_id.as_deref(),
-                vis_seqs.as_ref(),
-            );
-            let from_request_body = branch_requests
-                .iter()
-                .any(|rm| rm.result_body_artifact_ref.as_deref() == Some(artifact_ref));
-            if from_request_body {
-                Some((
-                    artifact_ref.to_owned(),
-                    ArtifactKind::Json,
-                    format!("{artifact_ref}.json"),
-                ))
-            } else {
-                // (c) CallMeta.continuation_digest -> Text
-                let from_continuation = branch_calls
-                    .iter()
-                    .any(|(_, _, meta)| meta.continuation_digest.as_deref() == Some(artifact_ref));
-                if from_continuation {
-                    Some((
-                        artifact_ref.to_owned(),
-                        ArtifactKind::Text,
-                        format!("{artifact_ref}.json"),
-                    ))
-                } else {
-                    // (d) Committed MessageMeta.image_artifact_refs / CallMeta.receipt_image_refs -> Binary
-                    let from_receipt_img = branch_calls.iter().any(|(_, _, meta)| {
-                        meta.receipt_image_refs.iter().any(|r| r == artifact_ref)
-                    });
-                    let from_msg_img = if from_receipt_img {
-                        true
-                    } else {
-                        journal
-                            .resolve_all_branch_messages_meta(call_filter_seqs)
-                            .iter()
-                            .any(|mm| mm.image_artifact_refs.iter().any(|r| r == artifact_ref))
-                    };
-                    if from_msg_img {
-                        Some((
-                            artifact_ref.to_owned(),
-                            ArtifactKind::Binary,
-                            format!("{artifact_ref}.bin"),
-                        ))
-                    } else {
-                        None
-                    }
-                }
-            }
-        }
-    };
-
-    let Some((expected_sha256, kind, filename)) = resolved_target else {
+    let Some((source, filename)) =
+        resolve_artifact_source_in_branch(journal, artifact_ref, options.branch_id.as_deref())?
+    else {
         return Err(Error::new("artifact-not-found", 404)
             .with_details(json!({"artifactRef": artifact_ref})));
     };
 
     // Always verify non-symlink regular file + full-file SHA-256 BEFORE slicing (even when
     // `offset >= total_bytes` or `total_bytes == 0`)!
-    let unavailable = || {
-        Error::new("artifact-unavailable", 503).with_details(json!({"artifactRef": artifact_ref}))
-    };
-    let dir_meta = fs::symlink_metadata(artifacts_dir).map_err(|_| unavailable())?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err(unavailable());
-    }
-    let target = artifacts_dir.join(&filename);
-    let file_meta = fs::symlink_metadata(&target).map_err(|_| unavailable())?;
-    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
-        return Err(unavailable());
-    }
-    let mut file = File::open(&target).map_err(|_| unavailable())?;
-    let opened_meta = file.metadata().map_err(|_| unavailable())?;
-    if !opened_meta.is_file() {
-        return Err(unavailable());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (file_meta.dev(), file_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
-            return Err(unavailable());
-        }
-    }
-    let mut raw = Vec::with_capacity(opened_meta.len() as usize);
-    file.read_to_end(&mut raw).map_err(|_| unavailable())?;
-    let actual_sha256 = format!("{:x}", Sha256::digest(&raw));
-    if actual_sha256 != expected_sha256 {
-        return Err(unavailable());
-    }
+    let raw = read_verified_artifact_file(artifacts_dir, &filename, &source.sha256, artifact_ref)?;
 
     let total_bytes = raw.len() as u64;
     let bytes = if options.offset >= total_bytes {
@@ -1198,12 +1571,13 @@ pub(crate) fn project_read_artifact(
 
     Ok(ArtifactSlice {
         artifact_ref: artifact_ref.to_owned(),
-        sha256: expected_sha256,
-        kind,
+        sha256: source.sha256.clone(),
+        kind: source.content_kind,
         bytes,
         offset: options.offset,
         total_bytes,
         done,
+        source,
     })
 }
 
@@ -1302,6 +1676,9 @@ pub(crate) fn project_tool_facts_by_refs(
             && let Some(loaded) = load_evidence_value(ev, artifacts_dir)?
         {
             fact["value"] = loaded;
+        }
+        if opts.include_arguments {
+            hydrate_tool_fact_arguments(&mut fact, &val, artifacts_dir)?;
         }
         items.push(fact);
     }

@@ -158,7 +158,9 @@ export interface BranchMetaView {
   allMessages(): readonly IndexedMessageSlot[];
   calls(cid?: string): readonly IndexedCallSlot[];
   callByRef(callRef: string): IndexedCallSlot | undefined;
+  firstCallChangeIndex?(callRef: string): number | undefined;
   attempts(): readonly IndexedAttemptSlot[];
+  attemptByKey?(key: string): IndexedAttemptSlot | undefined;
   allPhysicalAttempts(): readonly IndexedAttemptSlot[];
   requests(cid?: string): readonly IndexedRequestSlot[];
   allPhysicalRequests?(): readonly IndexedRequestSlot[];

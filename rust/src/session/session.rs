@@ -15,9 +15,10 @@ use crate::definitions::{BoxFuture, ProfileDefinition, ResolveSpawnFn};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::observation::indexed::{
-    ArtifactSlice, BranchSummary, MessageSummariesOptions, MessageSummaryPage, MessagesPage,
-    MessagesPageOptions, ReadArtifactOptions, ToolFactsByRefsOptions, ToolFactsByRefsResult,
-    project_branches, project_message_summaries, project_messages_page, project_read_artifact,
+    ArtifactSlice, ArtifactSource, BranchSummary, MessageSummariesOptions, MessageSummaryPage,
+    MessagesPage, MessagesPageOptions, ReadArtifactOptions, ToolFactsByRefsOptions,
+    ToolFactsByRefsResult, ToolFactsOptions, project_artifact_source, project_branches,
+    project_message_summaries, project_messages_page, project_read_artifact,
     project_tool_facts_by_refs, project_tool_facts_from_journal, project_tool_value_from_journal,
     project_turns_in_branch,
 };
@@ -32,6 +33,7 @@ use crate::records::conversation::{
     load_conversation_turns, load_pending_directives, message_change, turn_change,
 };
 use crate::records::task_board::load_task_board;
+use crate::runtime::collaboration::inbox::{has_always_wake_inbox, has_pending_ask_user};
 use crate::runtime::collaboration::wait_graph::DependencyWaitGraph;
 use crate::runtime::execution::compaction::{CompactOptions, ConversationCompactor};
 use crate::runtime::execution::recovery::recover_session;
@@ -452,16 +454,33 @@ impl Session {
         limit: Option<usize>,
         cursor: usize,
     ) -> Result<Vec<Value>> {
-        self.with_state(|st| {
-            project_tool_facts_from_journal(
-                &mut st.journal,
-                conversation_id,
-                turn_id,
-                branch_id,
-                limit,
-                cursor,
-            )
+        self.tool_facts_with_options(ToolFactsOptions {
+            conversation_id: conversation_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            branch_id: branch_id.map(str::to_owned),
+            limit,
+            cursor,
+            include_values: false,
+            include_arguments: false,
         })
+    }
+
+    /// Branch-aware paginated tool call facts with optional `include_values` and `include_arguments`
+    /// (zero `artifacts/` disk reads when both are `false`; `503 artifact-unavailable` on missing/tampered artifacts).
+    pub fn tool_facts_with_options(&self, options: ToolFactsOptions) -> Result<Vec<Value>> {
+        self.with_state(|st| {
+            project_tool_facts_from_journal(&mut st.journal, self.artifacts_dir(), &options)
+        })
+    }
+
+    /// Zero-disk-I/O, zero-`pread` artifact provenance lookup scoped to the active or specified `branch_id`
+    /// (`503 session-closed`, `400 invalid-arguments`, `404 branch-not-found`, `Ok(None)` when unowned).
+    pub fn artifact_source(
+        &self,
+        artifact_ref: &str,
+        branch_id: Option<&str>,
+    ) -> Result<Option<ArtifactSource>> {
+        self.with_state(|st| project_artifact_source(&st.journal, artifact_ref, branch_id))
     }
 
     /// Branch-scoped, symlink-safe, full-file SHA-256-verified read-only artifact slicing.
@@ -618,7 +637,11 @@ impl Session {
             if running_notifiers.is_empty() {
                 tokio::task::yield_now().await;
                 if !self.any_driver_running() {
-                    let (has_active_conv, pending_idle) = self.with_state(|st| {
+                    let (has_active_conv, pending_idle, seq_before) = self.with_state(|st| {
+                        let compatible = self.implementation_info_locked(st)["compatible"]
+                            .as_bool()
+                            == Some(true);
+                        let seq_now = st.journal.seq();
                         let records = st.journal.working_set();
                         let mut any_active = false;
                         let mut cids = Vec::new();
@@ -627,23 +650,34 @@ impl Session {
                                 let lc = v["lifecycle"].as_str();
                                 if lc == Some("active") {
                                     any_active = true;
-                                } else if lc == Some("idle")
+                                } else if compatible
+                                    && lc == Some("idle")
                                     && let Some(cid) = v["conversationId"].as_str()
-                                    && !load_pending_directives(records, Some(cid), true).is_empty()
+                                    && (!load_pending_directives(records, Some(cid), true)
+                                        .is_empty()
+                                        || (has_always_wake_inbox(records, cid)
+                                            && !has_pending_ask_user(records, cid)))
                                 {
                                     cids.push(cid.to_owned());
                                 }
                             }
                         }
-                        Ok((any_active, cids))
+                        Ok((any_active, cids, seq_now))
                     })?;
                     if !has_active_conv && pending_idle.is_empty() && !self.any_driver_running() {
                         return Ok(());
                     }
+                    let drained_any = !pending_idle.is_empty();
                     for cid in pending_idle {
                         self.drain_one_follow_up(&cid).await;
                     }
                     if !has_active_conv {
+                        if drained_any && !self.any_driver_running() {
+                            let seq_after = self.with_state(|st| Ok(st.journal.seq()))?;
+                            if seq_after == seq_before {
+                                return Ok(());
+                            }
+                        }
                         continue;
                     }
                 }

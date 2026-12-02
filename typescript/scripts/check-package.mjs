@@ -34,6 +34,7 @@ const CONSUMER_ESM = `import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
   LAYER7_NOTICE_NAMES,
+  MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
   SESSION_SCHEMA_VERSION,
   ServiceError,
   createAgentServer,
@@ -46,6 +47,7 @@ import {
 } from 'solaris-agent';
 
 assert.equal(SESSION_SCHEMA_VERSION, 6);
+assert.equal(MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES, 4096);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
 assert.deepEqual(intersectGroupPatterns(['mcp:*'], ['mcp:gh*']), ['mcp:gh*']);
 const parsedSkill = parseSkillMarkdown('---\\nname: smoke\\ndescription: Smoke test skill.\\n---\\n# Smoke\\nBody.');
@@ -136,6 +138,7 @@ const protocol = {
     }
     if (request.payload.toolChoice === 'none' || request.payload.tools === undefined) {
       sidebandSeen = true;
+      yield { type: 'usage', usage: { input: 12, output: 4 }, finalFields: ['input', 'output'] };
       yield { type: 'result', text: JSON.stringify({ ok: true }), stop: 'stop' };
       return;
     }
@@ -145,6 +148,7 @@ const protocol = {
       assert.ok((request.payload.tools ?? []).some(t => t.name === 'ask_user'));
       assert.ok((request.payload.tools ?? []).some(t => t.name === 'submit_turn_output'));
       assert.ok((request.payload.tools ?? []).some(t => t.name === 'task_board'));
+      yield { type: 'usage', usage: { input: 50, output: 10 }, finalFields: ['input', 'output'] };
       yield {
         type: 'result',
         text: '',
@@ -158,6 +162,7 @@ const protocol = {
       return;
     }
     if (phase === 2) {
+      yield { type: 'usage', usage: { input: 60, output: 8 }, finalFields: ['input', 'output'] };
       yield {
         type: 'result',
         text: '',
@@ -166,6 +171,7 @@ const protocol = {
       };
       return;
     }
+    yield { type: 'usage', usage: { input: 70, output: 12 }, finalFields: ['input', 'output'] };
     yield {
       type: 'result',
       text: '',
@@ -202,6 +208,20 @@ const session = await server.createSession({
 const main = session.conversations.get('main');
 assert.ok(main);
 assert.equal(main.taskBoard()?.activeHeadline, 'Deploy staging');
+
+// v0.12.0: idle binding-only followUp stays idle with zero ghost turns + watch captures usage & tool callId/rawArguments!
+const watchEvents = [];
+const watchStream = session.watch({ conversationId: 'main' });
+const watchPump = (async () => {
+  for await (const ev of watchStream) {
+    watchEvents.push(ev);
+  }
+})();
+
+const bindOnly = await main.directive('followUp', [{ type: 'effort', effort: 'medium' }]);
+assert.equal(bindOnly.lifecycle, 'idle');
+assert.equal(bindOnly.turnId, undefined);
+assert.equal(main.turns().length, 0);
 
 // Layer 1 + 2 + 5: start turn -> approve deploy (after slot release) -> answer ask_user -> contract output
 await main.followUp('run release ' + 'X'.repeat(600));
@@ -250,6 +270,11 @@ const probedDisabled = await main.probe({
   outputSchema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
 });
 assert.deepEqual(probedDisabled.output, { ok: true });
+await watchStream.return();
+await watchPump;
+assert.ok(watchEvents.some(e => e.type === 'usage' && e.purpose === 'turn' && e.usage.input === 50));
+assert.ok(watchEvents.some(e => e.type === 'usage' && e.purpose === 'probe' && e.usage.input === 12));
+assert.ok(watchEvents.some(e => e.type === 'tool' && e.callId === 'c1' && e.rawArguments === '{"env":"staging"}'));
 
 // v0.8.0: updateSurface dynamic tool group + server/session listTools + setOverrides
 const dynMcpTool = defineTool({
@@ -291,7 +316,13 @@ assert.ok(toolSummaryRef);
 const byRefs = main.toolFactsByRefs([toolSummaryRef, 'missing_call_ref']);
 assert.equal(byRefs.items.length, 1);
 assert.equal(byRefs.items[0].value, undefined);
+assert.equal(byRefs.items[0].rawArguments, undefined);
+assert.ok(typeof byRefs.items[0].callId === 'string' && byRefs.items[0].callId.length > 0);
+assert.ok(typeof byRefs.items[0].argumentsBytes === 'number');
+const byRefsWithArgs = main.toolFactsByRefs([toolSummaryRef], { includeArguments: true });
+assert.equal(typeof byRefsWithArgs.items[0].rawArguments, 'string');
 assert.deepEqual(byRefs.missing, ['missing_call_ref']);
+assert.equal(session.artifactSource('0'.repeat(64)), null);
 const srvSummaries = await server.listSessionSummaries();
 assert.ok(srvSummaries.some(s => s.sessionId === session.sessionId && s.status === 'ok' && s.isOpen === true));
 
@@ -321,7 +352,8 @@ assert.equal(inspector.branches().length, 2);
 assert.equal(inspector.turns({ branchId: branches[0].branchId }).length, 1);
 assert.ok(inspector.messagesPage({ mode: 'latest', limit: 2 }).items.length >= 1);
 assert.ok(inspector.messageSummaries({ limit: 5 }).items.length >= 1);
-assert.equal(inspector.toolFactsByRefs([toolSummaryRef]).items.length, 1);
+assert.equal(inspector.toolFactsByRefs([toolSummaryRef], { includeArguments: true }).items.length, 1);
+assert.equal(inspector.artifactSource('0'.repeat(64)), null);
 assert.notEqual(inspector.toolValue(toolSummaryRef), undefined);
 assert.throws(
   () => inspector.readArtifact('0'.repeat(64)),
@@ -369,6 +401,7 @@ console.log('CONSUMER_ESM_OK');
 
 const CONSUMER_TS = `import {
   LAYER7_NOTICE_NAMES,
+  MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
   ModelError,
   SESSION_SCHEMA_VERSION,
   ServiceError,
@@ -390,6 +423,8 @@ const CONSUMER_TS = `import {
   type AgentServer,
   type ArtifactKind,
   type ArtifactSlice,
+  type ArtifactSource,
+  type ArtifactSourceOptions,
   type BranchSummary,
   type CompactionOutcome,
   type ConversationHandle,
@@ -419,6 +454,7 @@ const CONSUMER_TS = `import {
   type PostEventResult,
   type ProbeResult,
   type ReadArtifactOptions,
+  type RequestPurpose,
   type ResolveSpawn,
   type ServerToolView,
   type SessionOverridesPatch,
@@ -451,12 +487,15 @@ const CONSUMER_TS = `import {
   type ToolGroupUpdate,
   type ToolOwner,
   type ToolPoolOptions,
+  type ToolScheduleView,
   type TurnSettleContext,
   type TurnsQueryOptions,
   type UpdateMetadataOptions,
   type UpdateSurfacePatch,
   type UpdateSurfaceResult,
+  type UsageWatchEvent,
   type WatchEvent,
+  type WatchUsageAttemptStatus,
 } from 'solaris-agent';
 
 export async function typeCheck(server: AgentServer): Promise<void> {
@@ -605,7 +644,7 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const ms: MessageSummaryPage = opened.messageSummaries(msOpts);
   const cms: MessageSummaryPage = handle.messageSummaries(cmsOpts);
   const firstSummary: MessageSummary | undefined = ms.items[0];
-  const tfOpts: ToolFactsByRefsOptions = { includeValues: false };
+  const tfOpts: ToolFactsByRefsOptions = { includeValues: false, includeArguments: true };
   const tfRes: ToolFactsByRefsResult = opened.toolFactsByRefs(['c1'], tfOpts);
   const hTfRes: ToolFactsByRefsResult = handle.toolFactsByRefs(['c1'], tfOpts);
   const summaries: SessionSummary[] = await server.listSessionSummaries();
@@ -613,17 +652,33 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const inspector: SessionInspector = await server.inspectSession(session.sessionId);
   const iv: InspectorSessionView = inspector.view();
   const iconvs: InspectorConversationSummary[] = inspector.conversations();
-  const itfOpts: InspectorToolFactsOptions = { includeValues: false };
+  const itfOpts: InspectorToolFactsOptions = { includeValues: false, includeArguments: true };
   const itvOpts: InspectorToolValueOptions = {};
   const metaOpts: UpdateMetadataOptions = { touchUpdatedAt: true };
   await opened.updateMetadata({ title: 'typed' }, metaOpts);
   const sBranches: BranchSummary[] = opened.branches();
   const iBranches: BranchSummary[] = inspector.branches();
   const tOpts: TurnsQueryOptions = { branchId: sBranches[0]?.branchId };
-  const tfqOpts: ToolFactsQueryOptions = { branchId: sBranches[0]?.branchId, includeValues: false };
+  const tfqOpts: ToolFactsQueryOptions = { branchId: sBranches[0]?.branchId, includeValues: false, includeArguments: true };
   const raOpts: ReadArtifactOptions = { branchId: sBranches[0]?.branchId, offset: 0, limit: 1024 };
+  const asOpts: ArtifactSourceOptions = { branchId: sBranches[0]?.branchId };
+  const sSrc: ArtifactSource | null = opened.artifactSource('0'.repeat(64), asOpts);
+  const iSrc: ArtifactSource | null = inspector.artifactSource('0'.repeat(64), asOpts);
   const slice: ArtifactSlice = inspector.readArtifact('0'.repeat(64), raOpts);
   const aKind: ArtifactKind = slice.kind;
+  const aSource: ArtifactSource = slice.source;
+  const schedView: ToolScheduleView | undefined = tfRes.items[0]?.schedule;
+  const purposeVal: RequestPurpose = 'probe';
+  const usageStatus: WatchUsageAttemptStatus = 'succeeded';
+  let _usageEv: UsageWatchEvent | undefined;
+  void MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES;
+  void sSrc;
+  void iSrc;
+  void aSource;
+  void schedView;
+  void purposeVal;
+  void usageStatus;
+  void _usageEv;
   void opened.turns(tOpts);
   void inspector.turns(tOpts);
   void opened.toolFacts(tfqOpts);

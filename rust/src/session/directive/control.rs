@@ -10,6 +10,9 @@ use crate::records::conversation::{
     conversation_change, directive_change, load_conversation_turns, load_pending_directives,
     message_change, pending_directive_change, turn_change,
 };
+use crate::runtime::collaboration::inbox::{
+    has_always_wake_inbox, has_pending_ask_user, load_queued_inbox,
+};
 use crate::runtime::execution::turn_driver::apply_binding_behaviors;
 use crate::runtime::interaction::InteractionChannel;
 use crate::runtime::tools::records::{call_change, error_content};
@@ -28,7 +31,9 @@ impl Session {
                 .unwrap_or_else(|| Self::foreground_id_locked(st)))
         })?;
         // P0-6: Await any finishing post-pause cleanup on the existing driver BEFORE launching a resumed turn!
-        if let Some(existing_drv) = self.drivers.lock().unwrap().get(&cid).cloned() {
+        // Bind outside `if let` so the `MutexGuard` is dropped BEFORE `.await` (keeps `resume()` `Send` and deadlock-free!).
+        let existing_drv = self.drivers.lock().unwrap().get(&cid).cloned();
+        if let Some(existing_drv) = existing_drv {
             existing_drv.wait_until_stopped().await;
         }
         let mut launch_info: Option<(String, String, bool)> = None;
@@ -41,7 +46,11 @@ impl Session {
             })?;
             let lc = conv["lifecycle"].as_str().unwrap_or_default();
             if lc == "idle" {
-                if !load_pending_directives(st.journal.working_set(), Some(&cid), true).is_empty() {
+                let has_queued_directives =
+                    !load_pending_directives(st.journal.working_set(), Some(&cid), true).is_empty();
+                let has_wake_inbox = has_always_wake_inbox(st.journal.working_set(), &cid)
+                    && !has_pending_ask_user(st.journal.working_set(), &cid);
+                if has_queued_directives || has_wake_inbox {
                     should_drain = true;
                     return Ok(json!({"conversationId": cid, "status": "draining"}));
                 }
@@ -388,83 +397,413 @@ impl Session {
     }
 
     pub(crate) async fn drain_one_follow_up(self: &Arc<Self>, cid: &str) {
-        let launch_info = self
-            .with_state(|st| -> Result<Option<(String, String)>> {
+        if self.core.is_closed_or_closing() {
+            return;
+        }
+        enum DrainOutcome {
+            None,
+            AbsorbedIdle,
+            LaunchTurn(String, String),
+        }
+
+        let outcome = self
+            .with_state(|st| -> Result<DrainOutcome> {
+                if self.implementation_info_locked(st)["compatible"].as_bool() != Some(true) {
+                    return Ok(DrainOutcome::None);
+                }
                 let Some(conv) = st.get_conversation(cid) else {
-                    return Ok(None);
+                    return Ok(DrainOutcome::None);
                 };
                 if conv["lifecycle"].as_str() != Some("idle") || self.is_driver_running(cid) {
-                    return Ok(None);
+                    return Ok(DrainOutcome::None);
                 }
-                let queued = load_pending_directives(st.journal.working_set(), Some(cid), true);
-                let Some(nxt) = queued.into_iter().next() else {
-                    return Ok(None);
-                };
+
+                let snap = self.surface_snapshot();
+                let pk = conv["profileKey"].as_str().unwrap_or_default();
+                let profile = snap.profiles.get(pk);
+                let raw_queued =
+                    load_pending_directives(st.journal.working_set(), Some(cid), true);
+                // P2-1: Partition strictly as `interrupt` (FIFO) -> `steer` (FIFO) -> `followUp` (FIFO),
+                // matching `boundary.rs` and `directive.rs`.
+                let mut queued = Vec::with_capacity(raw_queued.len());
+                for ctrl in ["interrupt", "steer", "followUp"] {
+                    for pd in &raw_queued {
+                        if pd["control"].as_str() == Some(ctrl) {
+                            queued.push(pd.clone());
+                        }
+                    }
+                }
+                for pd in raw_queued {
+                    if !matches!(
+                        pd["control"].as_str(),
+                        Some("interrupt" | "steer" | "followUp")
+                    ) {
+                        queued.push(pd);
+                    }
+                }
+
                 let stamp = now();
                 let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                 let mut upd_conv = conv;
-                let behaviors = nxt["behaviors"].as_array().cloned().unwrap_or_default();
-                upd_conv["activeBinding"] =
-                    apply_binding_behaviors(&upd_conv["activeBinding"], &behaviors);
-                let model_changed =
-                    upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
-                let mut absorbed_pd = nxt.clone();
-                absorbed_pd["status"] = json!("absorbed");
-                absorbed_pd["absorbedAt"] = json!(stamp);
-                let mut changes = vec![pending_directive_change(absorbed_pd)];
-                let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
-                let turn_id = new_ref();
-                let req_id = nxt["requestId"].as_str().unwrap_or_default().to_owned();
-                for b in &behaviors {
-                    if b["type"].as_str() == Some("message") {
-                        let mut mrec = json!({
-                            "index": cursor,
-                            "role": "user",
-                            "content": b["content"],
-                            "turnId": turn_id,
-                            "requestId": req_id,
-                            "createdAt": stamp,
-                        });
-                        if let Some(parts) = b.get("parts") {
-                            mrec["parts"] = parts.clone();
+                let mut changes: Vec<Value> = Vec::new();
+                let mut absorbed_count: usize = 0;
+                let mut absorbed_req_ids: HashSet<String> = HashSet::new();
+                let mut msg_directive: Option<Value> = None;
+
+                for pd in queued {
+                    let behaviors = pd["behaviors"].as_array().cloned().unwrap_or_default();
+                    let has_msg = pd["hasMessage"].as_bool().unwrap_or_else(|| {
+                        behaviors
+                            .iter()
+                            .any(|b| b["type"].as_str() == Some("message"))
+                    });
+                    if !has_msg {
+                        if !behaviors.is_empty() {
+                            upd_conv["activeBinding"] = apply_binding_behaviors(
+                                &upd_conv["activeBinding"],
+                                &behaviors,
+                                profile,
+                                Some(&snap.providers),
+                            );
                         }
-                        changes.push(message_change(cid, mrec));
-                        cursor += 1;
+                        if let Some(rid) = pd["requestId"].as_str().filter(|s| !s.is_empty()) {
+                            absorbed_req_ids.insert(rid.to_owned());
+                        }
+                        let mut absorbed_pd = pd;
+                        absorbed_pd["status"] = json!("absorbed");
+                        absorbed_pd["absorbedAt"] = json!(stamp);
+                        changes.push(pending_directive_change(absorbed_pd));
+                        absorbed_count += 1;
+                    } else {
+                        msg_directive = Some(pd);
+                        break;
                     }
                 }
-                upd_conv["messageCount"] = json!(cursor);
-                upd_conv["lifecycle"] = json!("active");
-                if let Some(obj) = upd_conv.as_object_mut() {
-                    obj.remove("pauseReason");
-                    obj.remove("pauseNote");
-                }
-                upd_conv["updatedAt"] = json!(stamp);
-                changes.push(turn_change(json!({
-                    "turnId": turn_id,
-                    "conversationId": cid,
-                    "requestId": req_id,
-                    "status": "running",
-                    "createdAt": stamp,
-                })));
-                changes.push(conversation_change(upd_conv));
-                if model_changed {
-                    self.core
-                        .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
-                }
-                st.commit_changes(&changes)?;
-                Ok(Some((turn_id, req_id)))
-            })
-            .ok()
-            .flatten();
 
-        if let Some((tid, rid)) = launch_info
-            && !self.is_closing()
-        {
-            self.driver_for(cid).start_turn(tid, rid, true, None);
-            self.notify_state_change();
+                let prune_driver_queues = |ids: &HashSet<String>| {
+                    if !ids.is_empty()
+                        && let Some(drv) = self.drivers.lock().unwrap().get(cid)
+                    {
+                        drv.prune_absorbed_locked(ids);
+                    }
+                };
+
+                if let Some(nxt) = msg_directive {
+                    let behaviors = nxt["behaviors"].as_array().cloned().unwrap_or_default();
+                    upd_conv["activeBinding"] = apply_binding_behaviors(
+                        &upd_conv["activeBinding"],
+                        &behaviors,
+                        profile,
+                        Some(&snap.providers),
+                    );
+                    let model_changed =
+                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                    let req_id = nxt["requestId"].as_str().unwrap_or_default().to_owned();
+                    if !req_id.is_empty() {
+                        absorbed_req_ids.insert(req_id.clone());
+                    }
+                    let mut absorbed_pd = nxt.clone();
+                    absorbed_pd["status"] = json!("absorbed");
+                    absorbed_pd["absorbedAt"] = json!(stamp);
+                    changes.push(pending_directive_change(absorbed_pd));
+                    let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
+                    let turn_id = new_ref();
+                    for b in &behaviors {
+                        if b["type"].as_str() == Some("message") {
+                            let mut mrec = json!({
+                                "index": cursor,
+                                "role": "user",
+                                "content": b["content"],
+                                "turnId": turn_id,
+                                "requestId": req_id,
+                                "createdAt": stamp,
+                            });
+                            if let Some(parts) = b.get("parts") {
+                                mrec["parts"] = parts.clone();
+                            }
+                            changes.push(message_change(cid, mrec));
+                            cursor += 1;
+                        }
+                    }
+                    upd_conv["messageCount"] = json!(cursor);
+                    upd_conv["lifecycle"] = json!("active");
+                    if let Some(obj) = upd_conv.as_object_mut() {
+                        obj.remove("pauseReason");
+                        obj.remove("pauseNote");
+                    }
+                    upd_conv["updatedAt"] = json!(stamp);
+                    changes.push(turn_change(json!({
+                        "turnId": turn_id,
+                        "conversationId": cid,
+                        "requestId": req_id,
+                        "status": "running",
+                        "createdAt": stamp,
+                    })));
+                    changes.push(conversation_change(upd_conv));
+                    if model_changed {
+                        self.core
+                            .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
+                    st.commit_changes(&changes)?;
+                    prune_driver_queues(&absorbed_req_ids);
+                    return Ok(DrainOutcome::LaunchTurn(turn_id, req_id));
+                }
+
+                // No message directive remains: check queued `wake == "always"` inbox when no pending `ask_user`.
+                let wake_inbox = if !has_pending_ask_user(st.journal.working_set(), cid) {
+                    load_queued_inbox(st.journal.working_set(), cid)
+                        .into_iter()
+                        .find(|m| m["wake"].as_str().unwrap_or("always") == "always")
+                } else {
+                    None
+                };
+                if let Some(inbox_item) = wake_inbox {
+                    let model_changed =
+                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                    let turn_id = new_ref();
+                    let msg_id = inbox_item["messageId"].as_str().unwrap_or_default();
+                    let short_id: String = if !msg_id.is_empty() {
+                        msg_id.chars().take(12).collect()
+                    } else {
+                        turn_id.chars().take(12).collect()
+                    };
+                    let req_id = format!("event_{short_id}");
+                    upd_conv["lifecycle"] = json!("active");
+                    if let Some(obj) = upd_conv.as_object_mut() {
+                        obj.remove("pauseReason");
+                        obj.remove("pauseNote");
+                    }
+                    upd_conv["updatedAt"] = json!(stamp);
+                    changes.push(turn_change(json!({
+                        "turnId": turn_id,
+                        "conversationId": cid,
+                        "requestId": req_id,
+                        "status": "running",
+                        "createdAt": stamp,
+                    })));
+                    changes.push(conversation_change(upd_conv));
+                    if model_changed {
+                        self.core
+                            .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
+                    st.commit_changes(&changes)?;
+                    prune_driver_queues(&absorbed_req_ids);
+                    return Ok(DrainOutcome::LaunchTurn(turn_id, req_id));
+                }
+
+                if absorbed_count > 0 {
+                    let model_changed =
+                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                    upd_conv["updatedAt"] = json!(stamp);
+                    changes.push(conversation_change(upd_conv));
+                    if model_changed {
+                        self.core
+                            .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
+                    st.commit_with_timeline_point(&changes, "conversation-turn")?;
+                    prune_driver_queues(&absorbed_req_ids);
+                    return Ok(DrainOutcome::AbsorbedIdle);
+                }
+
+                Ok(DrainOutcome::None)
+            })
+            .unwrap_or(DrainOutcome::None);
+
+        match outcome {
+            DrainOutcome::LaunchTurn(tid, rid) if !self.is_closing() => {
+                self.driver_for(cid).start_turn(tid, rid, true, None);
+                self.notify_state_change();
+            }
+            DrainOutcome::AbsorbedIdle => {
+                self.notify_state_change();
+            }
+            _ => {}
         }
     }
 
     // ==================== Explicit Crash Recovery (SIGKILL) ====================
 
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    use crate::definitions::{ProfileOptions, ToolOptions, define_profile, define_tool};
+    use crate::llm::{ModelStream, Protocol};
+    use crate::records::conversation::pending_directive_change;
+    use crate::runtime::execution::turn_driver::{InterruptEntry, SteerEntry};
+    use crate::server::{AgentServerOptions, CreateSessionOptions, create_agent_server};
+    use crate::session::directive::{DirectiveBehavior, DirectiveOptions};
+
+    #[tokio::test]
+    async fn p1_1_and_p2_1_drain_prunes_raced_driver_queues_and_orders_interrupt_steer_followup() {
+        let dir = tempfile::tempdir().unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let ent_c = Arc::clone(&entered);
+        let rel_c = Arc::clone(&release);
+        let gate_tool = define_tool(ToolOptions::new(
+            "gate",
+            "Gate tool",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(move |_, _| {
+                let e = Arc::clone(&ent_c);
+                let r = Arc::clone(&rel_c);
+                Box::pin(async move {
+                    e.notify_waiters();
+                    r.notified().await;
+                    Ok(json!({"ok": true}))
+                })
+            }),
+        ))
+        .unwrap();
+
+        struct TwoStepProto(AtomicUsize);
+        #[async_trait]
+        impl Protocol for TwoStepProto {
+            async fn stream(&self, _req: Value) -> crate::Result<ModelStream> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let ev = if n == 0 {
+                    json!({
+                        "type": "result",
+                        "text": "",
+                        "stop": "tools",
+                        "toolCalls": [{"id": "g1", "name": "gate", "arguments": "{}"}],
+                        "usage": {"input": 10, "output": 5}
+                    })
+                } else {
+                    json!({
+                        "type": "result",
+                        "text": format!("turn2-done-{n}"),
+                        "stop": "stop",
+                        "usage": {"input": 10, "output": 5}
+                    })
+                };
+                Ok(Box::pin(futures_util::stream::once(async move { Ok(ev) })))
+            }
+        }
+
+        let prov = json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "https://example.invalid/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [
+                {"id": "compact", "contextTokens": 32_000, "maxOutputTokens": 2048},
+                {"id": "smart", "contextTokens": 128_000, "maxOutputTokens": 8192, "reasoningEfforts": ["low", "medium", "high"]},
+            ],
+        });
+        let mut prof = ProfileOptions::new("main", "P1-1 test", "prov/compact");
+        prof.models.allowed = Some(vec!["prov/compact".into(), "prov/smart".into()]);
+        prof.tools = vec!["gate".into()];
+
+        let mut opts = AgentServerOptions::new(
+            dir.path(),
+            vec![define_profile(prof).unwrap()],
+            vec![prov],
+        );
+        opts.registered_tools = vec![gate_tool];
+        opts.protocol = Some(Arc::new(TwoStepProto(AtomicUsize::new(0))) as Arc<dyn Protocol>);
+        let srv = create_agent_server(opts).unwrap();
+        let sess = srv
+            .create_session(CreateSessionOptions::new("main"))
+            .await
+            .unwrap();
+
+        // Simulate raced durable + in-memory driver queues arriving right as Turn 1 finishes:
+        // - `steer-raced` (seq 1): switches model -> `prov/smart`
+        // - `int-raced` (seq 2): empty `interrupt([])` (higher priority than steer, must run FIRST & be pruned!)
+        // - `fu-raced` (seq 3): sets `effort: "high"` (valid on `prov/smart`!)
+        let drv = sess.driver_for("main");
+        sess.with_state(|st| {
+            st.commit_changes(&[
+                pending_directive_change(json!({
+                    "conversationId": "main",
+                    "requestId": "steer-raced",
+                    "control": "steer",
+                    "behaviors": [{"type": "model", "model": "prov/smart"}],
+                    "hasMessage": false,
+                    "status": "queued",
+                    "sequence": 1,
+                    "createdAt": "2026-12-03T00:00:00.000Z"
+                })),
+                pending_directive_change(json!({
+                    "conversationId": "main",
+                    "requestId": "int-raced",
+                    "control": "interrupt",
+                    "behaviors": [],
+                    "hasMessage": false,
+                    "status": "queued",
+                    "sequence": 2,
+                    "createdAt": "2026-12-03T00:00:00.001Z"
+                })),
+                pending_directive_change(json!({
+                    "conversationId": "main",
+                    "requestId": "fu-raced",
+                    "control": "followUp",
+                    "behaviors": [{"type": "effort", "effort": "high"}],
+                    "hasMessage": false,
+                    "status": "queued",
+                    "sequence": 3,
+                    "createdAt": "2026-12-03T00:00:00.002Z"
+                })),
+            ])?;
+            drv.stage_steer_locked(SteerEntry {
+                request_id: "steer-raced".into(),
+                behaviors: vec![json!({"type": "model", "model": "prov/smart"})],
+                has_message: false,
+            });
+            let _ = drv.stage_interrupt_locked(InterruptEntry {
+                request_id: "int-raced".into(),
+                behaviors: vec![],
+                cancel_running_tools: false,
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drv.debug_pending_queues(), (1, 1, true));
+
+        // Drain while idle -> MUST absorb all 3 in `interrupt -> steer -> followUp` order AND prune driver queues!
+        sess.drain_one_follow_up("main").await;
+        assert_eq!(
+            drv.debug_pending_queues(),
+            (0, 0, false),
+            "absorbed raced steer/interrupt MUST be pruned from driver queues and clear interrupt_tx"
+        );
+        let rec = sess.conversation("main").unwrap().record().unwrap();
+        assert_eq!(rec["lifecycle"], json!("idle"));
+        assert_eq!(rec["activeBinding"]["model"], json!("prov/smart"));
+        assert_eq!(rec["activeBinding"]["effort"], json!("high"));
+
+        // Launch Turn 2 and issue a mid-turn `steer` -> MUST NOT be paused by absorbed `int-raced` or clobbered by `steer-raced`!
+        sess.submit("turn 2 after pruned race", None, None)
+            .await
+            .unwrap();
+        entered.notified().await;
+        sess.directive(
+            "steer",
+            vec![DirectiveBehavior::Effort(Some("low".into())).to_json()],
+            DirectiveOptions::new(),
+        )
+        .await
+        .unwrap();
+        release.notify_waiters();
+        sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+
+        let rec2 = sess.conversation("main").unwrap().record().unwrap();
+        assert_eq!(rec2["lifecycle"], json!("idle"));
+        assert_eq!(rec2["activeBinding"]["effort"], json!("low"));
+        assert_eq!(sess.turns(Some("main")).unwrap().len(), 1);
+        assert_eq!(sess.turns(Some("main")).unwrap()[0]["status"], json!("completed"));
+
+        sess.close().await;
+        srv.close().await;
+    }
 }

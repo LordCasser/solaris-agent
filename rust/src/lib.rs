@@ -55,13 +55,14 @@ pub use crate::server::{
     create_agent_server,
 };
 pub use crate::session::{
-    ArtifactKind, ArtifactSlice, BranchSummary, ConversationHandle, ConversationRegistry,
-    CreateConversationOptions, CredentialResolverFn, DEFAULT_READ_ARTIFACT_BYTES,
-    DirectiveBehavior, DirectiveOptions, InteractionCallbackFn, InteractionChannel,
-    InteractionSubscription, MAX_READ_ARTIFACT_BYTES, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
-    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
-    MessagesPageOptions, MessagesPageQuery, PostEventOptions, ProbeOptions, ReadArtifactOptions,
-    Session, ToolFactsByRefsOptions, ToolFactsByRefsResult, UpdateMetadataOptions, WatchStream,
+    ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind, BranchSummary,
+    ConversationHandle, ConversationRegistry, CreateConversationOptions, CredentialResolverFn,
+    DEFAULT_READ_ARTIFACT_BYTES, DirectiveBehavior, DirectiveOptions, InteractionCallbackFn,
+    InteractionChannel, InteractionSubscription, MAX_READ_ARTIFACT_BYTES, MAX_WATCH_QUEUE_BYTES,
+    MAX_WATCH_QUEUE_ITEMS, MessageSummariesOptions, MessageSummary, MessageSummaryPage,
+    MessagesPage, MessagesPageOptions, MessagesPageQuery, PostEventOptions, ProbeOptions,
+    ReadArtifactOptions, Session, ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolFactsOptions,
+    UpdateMetadataOptions, WatchStream,
 };
 pub use crate::surface::{
     MIN_SKILL_WATCH_POLL_INTERVAL_MS, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,

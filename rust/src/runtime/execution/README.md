@@ -12,12 +12,12 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../execution.rs](../execution.rs) | 父模块声明 |
-| [turn_driver.rs](turn_driver.rs) | `ExecutionHost` trait 与精简 `ConversationTurnDriver` 编排器：状态守卫、Turn-Start 同步锁定不可变内存 `pinned_core`（`Arc<HostSurfaceSnapshot>`，零磁盘技能读取）、两阶段边界/打断信号、`start_turn`、`run_turn_loop`、主循环 `run_turn_body`、轮次终态提交与通道等待辅助 |
-| [boundary.rs](boundary.rs) | Phase 1 `BoundaryCommit` 漏斗与 `apply_binding_behaviors`：集中落地 steer/interrupt（含 `instructionPreset`/`loadedSkills` 与任意 `model` 切换同步对账 `BINDING_KEY`）、收件箱、迟到调度结果、回填、会话级 Token 配额校验（调用 L1 `records::attempt::project_usage`）与动态工具池变更 |
-| [sampling.rs](sampling.rs) | Phase 2–3：Tier 1 配额校验、冻结请求与 Layer 7 通知组装、压缩水位（背景/阻塞补压）、调用 L2 [../../llm/attempt.rs](../../llm/attempt.rs) `run_model_attempt` 流式采样及 Commit 1 落盘 |
-| [dispatch.rs](dispatch.rs) | Phase 4–7：`BatchDispatchCtx`、3 处派发前 `check_tool_dispatch_allowed_locked`、Lane 5 `submit_turn_output` 独占执行、分泳道准入调度（委托 [dispatch/](dispatch/README.md)）、Coalescing/Wait 与 `PairReceipts` |
+| [turn_driver.rs](turn_driver.rs) | `ExecutionHost` trait 与精简 `ConversationTurnDriver` 编排器：状态守卫、Turn-Start 同步锁定不可变内存 `pinned_core`（`Arc<HostSurfaceSnapshot>`，零磁盘技能读取）、两阶段边界/打断信号与已吸收队列裁剪 `prune_absorbed_locked`、`start_turn`、`run_turn_loop`、主循环 `run_turn_body`、轮次终态提交与 `record_attempt_terminal`（透传协议确认 `finalFields`）及通道等待辅助 |
+| [boundary.rs](boundary.rs) | Phase 1 `BoundaryCommit` 漏斗与 `apply_binding_behaviors`（支持跨模型切换时自动清除不兼容继承/默认 `effort` 写入显式 `null` 并钳位 `maxOutputTokens`）：集中落地 steer/interrupt（含 `instructionPreset`/`loadedSkills` 与任意 `model` 切换同步对账 `BINDING_KEY`）、收件箱、迟到调度结果、回填、会话级 Token 配额校验（调用 L1 `records::attempt::project_usage`）与动态工具池变更 |
+| [sampling.rs](sampling.rs) | Phase 2–3：Tier 1 配额校验、冻结请求与 Layer 7 通知组装、压缩水位（背景/阻塞补压）、调用 L2 [../../llm/attempt.rs](../../llm/attempt.rs) `run_model_attempt` 流式采样及 Commit 1 落盘（透传 `finalFields` 至终态 `attempt:*` 并在超大参数时持久化 `argumentsBytes`） |
+| [dispatch.rs](dispatch.rs) | Phase 4–7：`BatchDispatchCtx`、3 处派发前 `check_tool_dispatch_allowed_locked`、Lane 5 `submit_turn_output` 独占执行、分泳道准入调度（委托 [dispatch/](dispatch/README.md)）、非 ACK 系统工具终态保留原 `schedule: { batchRef, callId }`（不写 `content`/`terminalOrder`）、超大入参记录 `argumentsBytes`、Coalescing/Wait 与 `PairReceipts` |
 | [settle.rs](settle.rs) | Phase 8 通用 `CompletionGate`：异步工具与子对话排空、`strict`/`task_board` 清理护栏、统一 `settle_presets`/`on_before_settle` + `SettleProbeFn` 评估与 `Paused(host_pause)` 结算 |
-| [recovery.rs](recovery.rs) | Phase 1 会话级显式恢复 `recover_session(&Arc<dyn ExecutionHost>)`：结算离线过期 HITL、修复孤儿运行态 Call/Turn/Attempt、配对缺失回执、重挂未过期定时器并启动驱动恢复（驱动侧续接位于 [recovery/interactions.rs](recovery/interactions.rs)） |
+| [recovery.rs](recovery.rs) | Phase 1 会话级显式恢复 `recover_session(&Arc<dyn ExecutionHost>)`：结算离线过期 HITL、修复孤儿运行态 Call/Turn/Attempt、配对缺失回执、重挂未过期定时器、独立排空 `idle` 对话排队指令或无挂起 `ask_user` 的 `wake == "always"` 收件箱（不再因 `added_receipts` 漏排空）并启动驱动恢复（驱动侧续接位于 [recovery/interactions.rs](recovery/interactions.rs)） |
 | [quotas.rs](quotas.rs) | 三维配额与看门狗：`TurnQuotaTracker`（步数/模型调用/工具调用/轮次时长）与 Tier 2 `ToolWatchdog` |
 | [compaction.rs](compaction.rs) | 单飞 `ConversationCompactor`（按单调 `run_id` 管理后台/阻塞/手动聚焦补压，消费 `&Arc<SessionCore>` 与 `run_sideband`）与公开 `CompactOptions` |
 | [recall.rs](recall.rs) | 内置 `recall_context` 参数解析与 0-LLM-call 原文直返 / `run_sideband` 综合召回 `run_recall_context` |

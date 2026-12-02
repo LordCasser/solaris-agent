@@ -4,13 +4,14 @@ import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
 import { parseAttemptKey, requestAttempts } from '../../records/attempt.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
+import type { Change } from '../../records/change.js';
 import { isJsonObject } from '../../util/json.js';
 import { callLater, epochMs, now, type Timer } from '../../util/time.js';
 import {
   buildScheduleProjection, lastVisibleScheduleProjection, readScheduleProjection,
   type SchedulableRequest, type ScheduleProjection, type ScheduleView,
 } from './scheduleProjection.js';
-import { parseCall, type CallRecord, type CallSchedule } from '../tools/records.js';
+import { callChange, parseCall, type CallRecord, type CallSchedule } from '../tools/records.js';
 import { TurnScheduler } from './turnScheduler.js';
 
 const COALESCE_QUIET_MS = 250;
@@ -154,6 +155,44 @@ function callsByRef(records: ReadonlyMap<string, unknown>, turnId: string): Map<
   const calls = new Map<string, ScheduledCallRecord>();
   for (const call of scheduledCallsAt(records, turnId)) calls.set(call.callRef, call);
   return calls;
+}
+
+/** Build `call:<callRef>` updates marking newly delivered ACKed calls with `schedule.delivered = true`
+ *  for the same atomic commit as an adopted scheduling reply (`stop === 'stop' || stop === 'tools'`).
+ *  Covers BOTH `completedRequest.scheduling.results` (`item.callRef` + `call.schedule.deliveredRef`)
+ *  AND `immediateReceipts(completedRequest.messages, calls)` (`call.schedule.deliveredRef`). */
+export function buildScheduleDeliveredChanges(
+  records: ReadonlyMap<string, unknown>,
+  turnId: string,
+  completedRequest: SchedulableRequest,
+  stop: unknown,
+): Change[] {
+  if ((stop !== 'stop' && stop !== 'tools') || completedRequest.scheduling === undefined) {
+    return [];
+  }
+  const calls = callsByRef(records, turnId);
+  const deliveredRefs = includedResults(
+    { messages: completedRequest.messages, scheduling: completedRequest.scheduling },
+    calls,
+  );
+  const changes: Change[] = [];
+  for (const callRef of deliveredRefs) {
+    const existing = calls.get(callRef);
+    if (
+      existing !== undefined
+      && existing.status !== 'running'
+      && existing.schedule.ack !== undefined
+      && existing.schedule.delivered !== true
+    ) {
+      changes.push(
+        callChange({
+          ...existing,
+          schedule: { ...existing.schedule, delivered: true },
+        }),
+      );
+    }
+  }
+  return changes;
 }
 
 /** Whether a stream interrupt discarded this attempt. */

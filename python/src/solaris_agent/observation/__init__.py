@@ -2,9 +2,13 @@
 
 from .indexed_reads import (
     format_tool_fact,
+    query_artifact_source,
+    query_branches,
     query_message_summaries,
     query_messages_page,
+    query_read_artifact,
     query_tool_facts_by_refs,
+    query_turns,
 )
 from .usage import project_usage
 from .views import (
@@ -21,6 +25,7 @@ from .views import (
 from .watch import (
     MAX_WATCH_QUEUE_BYTES,
     MAX_WATCH_QUEUE_ITEMS,
+    MAX_WATCH_RAW_ARGUMENTS_BYTES,
     WatchHub,
     WatchStream,
     emit_commit_watch_events,
@@ -29,6 +34,7 @@ from .watch import (
 __all__ = [
     "MAX_WATCH_QUEUE_BYTES",
     "MAX_WATCH_QUEUE_ITEMS",
+    "MAX_WATCH_RAW_ARGUMENTS_BYTES",
     "WatchHub",
     "WatchStream",
     "emit_commit_watch_events",
@@ -43,7 +49,11 @@ __all__ = [
     "project_tool_value",
     "project_usage",
     "project_watch_snapshot",
+    "query_artifact_source",
+    "query_branches",
     "query_message_summaries",
     "query_messages_page",
+    "query_read_artifact",
     "query_tool_facts_by_refs",
+    "query_turns",
 ]

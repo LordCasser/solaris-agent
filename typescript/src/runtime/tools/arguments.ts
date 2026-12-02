@@ -11,10 +11,18 @@
     the journal, and every record — assistant message, call record, prepared
     snapshot — carries the `argumentsRef`/`preparedRef` marker instead, the
     same artifact mechanism tool evidence uses and `read_artifact` reads back. */
+import { join } from 'node:path';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
-import { artifactBytes, digestOf, serialize, writeArtifact } from './evidence.js';
+import {
+  ARTIFACT_REF,
+  artifactBytes,
+  digestOf,
+  readVerifiedRegularArtifact,
+  serialize,
+  writeArtifact,
+} from './evidence.js';
 import type { Schema } from './schema.js';
 import { argumentViolation } from './schema.js';
 
@@ -147,4 +155,126 @@ function hasMarkerFields(value: unknown, keys: readonly string[]): value is Reco
   if (!isJsonObject(value)) return false;
   const fields = Object.keys(value);
   return fields.length === keys.length && fields.every(key => keys.includes(key));
+}
+
+const ARGS_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export type InspectedRawArguments =
+  | { readonly kind: 'offloaded'; readonly argumentsArtifactRef: string; readonly argumentsBytes: number }
+  | { readonly kind: 'oversized'; readonly argumentsOversized: true; readonly argumentsBytes: number }
+  | { readonly kind: 'inline'; readonly rawArguments: string; readonly argumentsBytes: number };
+
+/** Classify persisted `call.rawArguments` BEFORE any `<= 4096 B` Watch check so internal markers NEVER leak:
+ *  - Exact keys `['argumentsRef', 'bytes']` (64-hex + safe int `bytes > 65536`) -> offloaded
+ *  - Exact key `['_oversizedBytes']` (safe int `> 1048576`) -> oversized
+ *  - Else -> inline (`argumentsBytes = Buffer.byteLength(rawArguments, 'utf8')`). */
+export function inspectRawArguments(rawArguments: string): InspectedRawArguments {
+  if (rawArguments.startsWith('{') && rawArguments.endsWith('}')) {
+    try {
+      const parsed: unknown = JSON.parse(rawArguments);
+      if (isJsonObject(parsed)) {
+        const keys = Object.keys(parsed);
+        if (
+          keys.length === 2
+          && Object.hasOwn(parsed, 'argumentsRef')
+          && Object.hasOwn(parsed, 'bytes')
+          && typeof parsed.argumentsRef === 'string'
+          && ARTIFACT_REF.test(parsed.argumentsRef)
+          && typeof parsed.bytes === 'number'
+          && Number.isSafeInteger(parsed.bytes)
+          && parsed.bytes > ARGUMENTS_INLINE_BYTES
+        ) {
+          return {
+            kind: 'offloaded',
+            argumentsArtifactRef: parsed.argumentsRef,
+            argumentsBytes: parsed.bytes,
+          };
+        }
+        if (
+          keys.length === 1
+          && Object.hasOwn(parsed, '_oversizedBytes')
+          && typeof parsed._oversizedBytes === 'number'
+          && Number.isSafeInteger(parsed._oversizedBytes)
+          && parsed._oversizedBytes > ARGUMENTS_MAX_BYTES
+        ) {
+          return {
+            kind: 'oversized',
+            argumentsOversized: true,
+            argumentsBytes: parsed._oversizedBytes,
+          };
+        }
+      }
+    } catch {
+      // Non-JSON rawArguments stays inline.
+    }
+  }
+  return {
+    kind: 'inline',
+    rawArguments,
+    argumentsBytes: Buffer.byteLength(rawArguments, 'utf8'),
+  };
+}
+
+/** Detect an offloaded `{ preparedRef, bytes }` marker on `call.prepared` (zero disk I/O). */
+export function inspectPreparedArtifactRef(
+  prepared: unknown,
+): { readonly preparedArtifactRef: string; readonly bytes: number } | null {
+  if (
+    hasMarkerFields(prepared, PREPARED_KEYS)
+    && typeof prepared.preparedRef === 'string'
+    && ARTIFACT_REF.test(prepared.preparedRef)
+    && typeof prepared.bytes === 'number'
+    && Number.isSafeInteger(prepared.bytes)
+    && prepared.bytes > ARGUMENTS_INLINE_BYTES
+  ) {
+    return { preparedArtifactRef: prepared.preparedRef, bytes: prepared.bytes };
+  }
+  return null;
+}
+
+/** Read and verify an offloaded `rawArguments` artifact (`<sha256>.json`: non-symlink + full-file SHA-256 + JSON string).
+ *  Throws `503 artifact-unavailable` on missing, symlink, tampered, length-mismatched, or corrupt JSON files. */
+export function loadOffloadedRawArguments(
+  artifactsDir: string,
+  artifactRef: string,
+  expectedBytes: number,
+): string {
+  if (!ARTIFACT_REF.test(artifactRef)) {
+    throw new ServiceError('artifact-unavailable', 503);
+  }
+  const data = readVerifiedRegularArtifact(join(artifactsDir, `${artifactRef}.json`), artifactRef);
+  if (data.byteLength !== expectedBytes) {
+    throw new ServiceError('artifact-unavailable', 503);
+  }
+  try {
+    const parsed: unknown = JSON.parse(ARGS_UTF8_DECODER.decode(data));
+    if (typeof parsed !== 'string') {
+      throw new ServiceError('artifact-unavailable', 503);
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    throw new ServiceError('artifact-unavailable', 503);
+  }
+}
+
+/** Read and verify an offloaded `prepared` artifact (`<sha256>.json`: non-symlink + full-file SHA-256 + JSON).
+ *  Throws `503 artifact-unavailable` on missing, symlink, tampered, length-mismatched, or corrupt JSON files. */
+export function loadOffloadedPrepared(
+  artifactsDir: string,
+  preparedRef: string,
+  expectedBytes: number,
+): unknown {
+  if (!ARTIFACT_REF.test(preparedRef)) {
+    throw new ServiceError('artifact-unavailable', 503);
+  }
+  const data = readVerifiedRegularArtifact(join(artifactsDir, `${preparedRef}.json`), preparedRef);
+  if (data.byteLength !== expectedBytes) {
+    throw new ServiceError('artifact-unavailable', 503);
+  }
+  try {
+    return JSON.parse(ARGS_UTF8_DECODER.decode(data)) as unknown;
+  } catch {
+    throw new ServiceError('artifact-unavailable', 503);
+  }
 }

@@ -73,10 +73,10 @@ test('sideband and probe preserve byte-identical systemPrefix + locked tools wit
   // Probe is strictly read-only: main history untouched (still only turn 1's 2 messages)
   assert.equal(main.messages().items.length, 2);
 
-  // Sideband tokens ARE counted in session usage under purpose === 'sideband'
+  // Probe tokens ARE counted in session usage under purpose === 'probe'
   const usage = session.usage();
   assert.equal(usage.totals.attempts, 2);
-  assert.equal(usage.byPurpose.find(g => g.purpose === 'sideband')?.usage.attempts, 1);
+  assert.equal(usage.byPurpose.find(g => g.purpose === 'probe')?.usage.attempts, 1);
 
   await session.close();
 });

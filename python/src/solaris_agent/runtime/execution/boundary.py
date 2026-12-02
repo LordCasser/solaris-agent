@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from ...errors import ServiceError
 from ...records.conversation import (
     conversation_change,
     message_change,
@@ -12,6 +13,7 @@ from ...util.json_copy import clone
 from ...util.time import now
 from ..collaboration.inbox import claim_inbox_changes_and_exchanges
 from ..context.schedule_projection import materialize_late_scheduling_results
+from ..context.selection import lookup_catalog_model
 
 
 class CallbackContext(dict[str, Any]):
@@ -32,18 +34,39 @@ def conv_meta_pair(conv: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def apply_binding_behaviors(binding: dict[str, Any], behaviors: list[dict[str, Any]]) -> dict[str, Any]:
-    """Merge validated non-message behaviors into a copy of ``activeBinding``."""
+def apply_binding_behaviors(
+    binding: dict[str, Any],
+    behaviors: list[dict[str, Any]],
+    *,
+    providers: dict[str, dict[str, Any]] | None = None,
+    profile: Any = None,
+) -> dict[str, Any]:
+    """Merge validated non-message behaviors into a copy of ``activeBinding``.
+
+    When ``behaviors`` switches ``model`` without explicitly setting ``effort`` or
+    ``maxOutputTokens``, and the target catalog model is resolvable via ``providers``,
+    incompatible inherited/profile-default ``effort`` is explicitly cleared to ``None``
+    and inherited/profile-default ``maxOutputTokens`` exceeding the new model's limit
+    is clamped to ``model_entry["maxOutputTokens"]``.
+    """
     next_binding = clone(binding)
+    prev_model = binding.get("model") or (profile.models.get("default") if profile is not None else None)
+    has_model = False
+    has_effort = False
+    has_max_out = False
+
     for b in behaviors:
         btype = b.get("type")
         if btype == "model":
             next_binding["model"] = b["model"]
+            has_model = True
         elif btype == "effort":
             # Preserve explicit None so cleared effort does NOT fall back to profile.models.defaultEffort.
             next_binding["effort"] = b.get("effort")
+            has_effort = True
         elif btype == "maxOutputTokens":
             next_binding["maxOutputTokens"] = b["maxOutputTokens"]
+            has_max_out = True
         elif btype == "instructions":
             if "preset" in b:
                 preset_val = b["preset"]
@@ -69,6 +92,34 @@ def apply_binding_behaviors(binding: dict[str, Any], behaviors: list[dict[str, A
             next_binding["turnDurationMs"] = b["turnDurationMs"]
         elif btype == "settlePolicy":
             next_binding["settlePreset"] = b["preset"]
+
+    if has_model and providers is not None and next_binding.get("model") != prev_model:
+        new_model = next_binding.get("model")
+        if isinstance(new_model, str) and new_model:
+            try:
+                _prov, target_entry = lookup_catalog_model(providers, new_model)
+            except ServiceError:
+                target_entry = None
+            if target_entry is not None:
+                if not has_effort:
+                    cur_eff = (
+                        next_binding["effort"]
+                        if "effort" in next_binding
+                        else (profile.models.get("defaultEffort") if profile is not None else None)
+                    )
+                    supported = target_entry.get("reasoningEfforts") or ()
+                    if cur_eff is not None and cur_eff not in supported:
+                        next_binding["effort"] = None
+                if not has_max_out:
+                    entry_max = int(target_entry["maxOutputTokens"])
+                    cur_max = next_binding.get("maxOutputTokens")
+                    if type(cur_max) is int:
+                        if cur_max > entry_max:
+                            next_binding["maxOutputTokens"] = entry_max
+                    elif cur_max is None and profile is not None:
+                        prof_max = profile.models.get("maxOutputTokens")
+                        if type(prof_max) is int and prof_max > entry_max:
+                            next_binding["maxOutputTokens"] = entry_max
     return next_binding
 
 
@@ -91,6 +142,11 @@ async def run_boundary_commit(
             return {"action": "cancelled"}
 
         profile = pinned_profile if pinned_profile is not None else host.get_profile(conv["profileKey"])
+        boundary_providers = (
+            driver._pinned_core.providers
+            if getattr(driver, "_pinned_core", None) is not None
+            else host.providers
+        )
         limits = host.effective_limits(profile)
         updated = clone(conv)
         changes: list[dict[str, Any]] = []
@@ -147,7 +203,12 @@ async def run_boundary_commit(
                     should_pause_interrupt = True
                 else:
                     should_pause_interrupt = False
-                    updated["activeBinding"] = apply_binding_behaviors(updated["activeBinding"], behaviors)
+                    updated["activeBinding"] = apply_binding_behaviors(
+                        updated["activeBinding"],
+                        behaviors,
+                        providers=boundary_providers,
+                        profile=profile,
+                    )
                     for b in behaviors:
                         if b.get("type") == "message":
                             changes.append(
@@ -176,7 +237,12 @@ async def run_boundary_commit(
             driver._steer_queue.clear()
             for item in pending_steers:
                 behaviors = item.get("behaviors") or []
-                updated["activeBinding"] = apply_binding_behaviors(updated["activeBinding"], behaviors)
+                updated["activeBinding"] = apply_binding_behaviors(
+                    updated["activeBinding"],
+                    behaviors,
+                    providers=boundary_providers,
+                    profile=profile,
+                )
                 for b in behaviors:
                     if b.get("type") == "message":
                         changes.append(

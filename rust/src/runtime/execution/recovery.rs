@@ -16,6 +16,7 @@ use crate::records::conversation::{
     message_change, turn_change,
 };
 use crate::records::interaction::{interaction_change, load_interactions};
+use crate::runtime::collaboration::inbox::has_always_wake_inbox;
 use crate::runtime::interaction::{
     approval_timeout_receipt, ask_user_fail_timeout_receipt, ask_user_timeout_receipt,
 };
@@ -477,16 +478,24 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                 if next_lc == "idle" {
                     idle_to_drain.push(cid);
                 }
-            } else if added_receipts {
-                let mut upd = val.clone();
-                upd["messageCount"] = json!(cursor);
-                upd["updatedAt"] = json!(stamp);
-                changes.push(conversation_change(upd));
-                recovered_convs.push(cid);
-            } else if val["lifecycle"].as_str() == Some("idle")
-                && !load_pending_directives(&records_snap, Some(&cid), true).is_empty()
-            {
-                idle_to_drain.push(cid);
+            } else {
+                if added_receipts {
+                    let mut upd = val.clone();
+                    upd["messageCount"] = json!(cursor);
+                    upd["updatedAt"] = json!(stamp);
+                    changes.push(conversation_change(upd));
+                    recovered_convs.push(cid.clone());
+                }
+                if val["lifecycle"].as_str() == Some("idle") {
+                    let has_pending_ask = unexpired_by_cid
+                        .get(&cid)
+                        .is_some_and(|list| list.iter().any(|i| i["kind"].as_str() == Some("ask_user")));
+                    if !load_pending_directives(&records_snap, Some(&cid), true).is_empty()
+                        || (!has_pending_ask && has_always_wake_inbox(&records_snap, &cid))
+                    {
+                        idle_to_drain.push(cid);
+                    }
+                }
             }
         }
 

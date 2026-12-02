@@ -9,8 +9,8 @@
 | [../tools.rs](../tools.rs) | 父模块声明 |
 | [builtin_catalog.rs](builtin_catalog.rs) | 全部内置系统工具 Schema 构造器与常量（`read_artifact({ artifactRef, offset?, limit? })`、`recall_context`、`search_tools`、`search_skills({ query, prefix?, limit? })`、`load_skill({ id })`、`ask_user`、`background_task`、`task_board`、`conversation_{spawn(含可选 skills，严禁 metadata), observe, ask, send, cancel}`） |
 | [registry.rs](registry.rs) | `evaluate_conversation_tools`：汇总内置能力工具（含同源 `read_artifact` 挂载谓词与非静默两阶段 `search_skills`/`load_skill` 挂载）与 L3 [surface/tool_pool.rs](../../surface/tool_pool.rs) 三层覆盖求值，生成 4 段出站 `tools` 数组、6 态 `SessionToolEntry`、`AnnouncedToolPool` 与 `toolFingerprints` |
-| [arguments.rs](arguments.rs) | 工具原始参数 1 MiB 边界校验、大 `prepared` 参数内容寻址落盘与恢复期引用还原 |
-| [evidence.rs](evidence.rs) | 工具执行证据内容寻址落盘（`<sha256>.json`）、统一 `address_display`（`p1.<sha256>` 原始 UTF-8 落盘）、二分编码器 `encode_artifact_page`（硬限 `<= 8192` UTF-8 JSON 字节）与字面 `p1.` `read_artifact_slice` |
+| [arguments.rs](arguments.rs) | 工具原始参数 1 MiB 边界校验、大 `prepared` 参数内容寻址落盘与恢复期引用还原（复用 L1 `records::summary::{INLINE_ARGUMENT_BYTES, parse_offload_stub}` 精确双键且 `bytes > 65_536` 判定） |
+| [evidence.rs](evidence.rs) | 工具执行证据内容寻址落盘（`<sha256>.json`）、统一 `address_display`（`p1.<sha256>` 原始 UTF-8 落盘）、二分编码器 `encode_artifact_page`（硬限 `<= 8192` UTF-8 JSON 字节）、字面 `p1.` `read_artifact_slice`，以及供观测层共享的非符号链接 + Unix `(dev, ino)` + 整文件 SHA-256 验签读原语 `read_verified_artifact_file`/`read_cas_artifact_bytes_verified` |
 | [projection.rs](projection.rs) | 工具结果与技能溢出面向模型投影（`to_model` / `to_model_parts` `"\n"` 拼接保 `image` / `p1.` 截断预览及 `format_skill_overflow_receipt` `<= 8192` 字节含资源截断预览） |
 | [image_artifact.rs](image_artifact.rs) | 多模态图像魔数校验（PNG/JPEG/WebP/GIF）、20 MiB 上限、`> 8 KiB` 原子落盘 `<sha256>.bin` 及模型视觉模态判定 |
 | [schema.rs](schema.rs) | 工具 JSON Schema 参数递归校验器 `argument_violation` |

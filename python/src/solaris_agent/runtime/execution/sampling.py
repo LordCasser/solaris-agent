@@ -193,6 +193,7 @@ async def record_attempt_terminal(
     status: str,
     code: str,
     usage: dict[str, Any] | None = None,
+    final_fields: list[str] | None = None,
 ) -> None:
     def _write() -> None:
         rec: dict[str, Any] = {
@@ -209,6 +210,8 @@ async def record_attempt_terminal(
         }
         if isinstance(usage, dict) and usage:
             rec["usage"] = usage
+        if isinstance(final_fields, list) and final_fields:
+            rec["finalFields"] = list(final_fields)
         driver.host.commit_accounting_changes([attempt_change(rec)])
 
     await driver.host.run_with_commit_lock(_write)
@@ -277,8 +280,12 @@ async def execute_sampling_step(
 
     await host.run_with_commit_lock(_commit_req_pending)
 
+    stream_usage: dict[str, Any] = {}
+    stream_final_fields: list[str] = []
+
     def _on_delta(ev: dict[str, Any]) -> None:
-        if ev.get("type") == "delta":
+        etype = ev.get("type")
+        if etype == "delta":
             host.emit_watch({
                 "type": "delta",
                 "conversationId": cid,
@@ -286,6 +293,13 @@ async def execute_sampling_step(
                 "kind": ev.get("kind"),
                 "text": ev.get("text", ""),
             })
+        elif etype == "usage":
+            if isinstance(ev.get("usage"), dict):
+                stream_usage.update(ev["usage"])
+            if isinstance(ev.get("finalFields"), list):
+                for f in ev["finalFields"]:
+                    if isinstance(f, str) and f not in stream_final_fields:
+                        stream_final_fields.append(f)
 
     attempt_coro = run_model_attempt(
         protocol=host.protocol,
@@ -306,14 +320,34 @@ async def execute_sampling_step(
             driver._cancel_event,
         )
     except asyncio.CancelledError:
-        await record_attempt_terminal(driver, req_ref, turn_id, model_key, started_at, "cancelled", "cancelled")
+        await record_attempt_terminal(
+            driver,
+            req_ref,
+            turn_id,
+            model_key,
+            started_at,
+            "cancelled",
+            "cancelled",
+            usage=stream_usage or None,
+            final_fields=stream_final_fields or None,
+        )
         if driver._cancel_event.is_set():
             return {"action": "return"}
         if driver._interrupt_event.is_set():
             return {"action": "continue"}
         raise
     except ModelError as exc:
-        await record_attempt_terminal(driver, req_ref, turn_id, model_key, started_at, "failed", exc.code)
+        await record_attempt_terminal(
+            driver,
+            req_ref,
+            turn_id,
+            model_key,
+            started_at,
+            "failed",
+            exc.code,
+            usage=stream_usage or None,
+            final_fields=stream_final_fields or None,
+        )
         await fail_turn_fn(turn_id, request_id, exc.code, str(exc))
         return {"action": "return"}
     finally:
@@ -329,6 +363,7 @@ async def execute_sampling_step(
             "interrupted",
             "interrupted",
             usage=outcome.get("usage"),
+            final_fields=outcome.get("finalFields"),
         )
         return {"action": "continue"}
 
@@ -380,6 +415,7 @@ async def execute_sampling_step(
                         "blocks": outcome["blocks"],
                         "stop": outcome["stop"],
                         "usage": outcome["usage"],
+                        **({"finalFields": outcome["finalFields"]} if outcome.get("finalFields") else {}),
                         "createdAt": started_at,
                         "finishedAt": stamp,
                     }),
@@ -449,6 +485,7 @@ async def execute_sampling_step(
                 "blocks": outcome["blocks"],
                 "stop": outcome["stop"],
                 "usage": outcome["usage"],
+                **({"finalFields": outcome["finalFields"]} if outcome.get("finalFields") else {}),
                 "createdAt": started_at,
                 "finishedAt": stamp,
             }),
@@ -462,7 +499,14 @@ async def execute_sampling_step(
                 "conversationId": cid,
                 "name": e["name"],
                 "rawArguments": e["persistedRawArguments"],
-                **({"argumentsOversized": True} if e["isOversized"] else {}),
+                **(
+                    {
+                        "argumentsOversized": True,
+                        "argumentsBytes": len(e["rawArguments"].encode("utf-8")),
+                    }
+                    if e["isOversized"]
+                    else {}
+                ),
                 **({"toolFingerprint": e["toolFingerprint"]} if e.get("toolFingerprint") is not None else {}),
                 "prepared": None,
                 "status": "running",
