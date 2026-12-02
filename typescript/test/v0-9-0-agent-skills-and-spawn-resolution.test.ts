@@ -46,8 +46,8 @@ import {
 } from '../src/index.js';
 import { buildLoadSkillReceipt } from '../src/runtime/context/discovery.js';
 import { raceWithAbort } from '../src/runtime/execution/types.js';
+import type { NormalizedSkill } from '../src/definitions/skill.js';
 import { MODEL_OUTPUT_BYTES } from '../src/runtime/tools/projection.js';
-import { writeSkillBlob, type LoadedSkillSnapshot } from '../src/surface/skills.js';
 import { canPersist } from '../src/util/json.js';
 import { DEFAULT_PROVIDER, MockProtocol, tempDataDir } from './fakes.js';
 
@@ -355,65 +355,23 @@ test('v0.9.0 T3: HostSurface.skills, listSkills(), Profile.knowledge validation,
     );
   }
 
-  // Exact unregistered skill in defaultSkills or allowedSkills -> 400 skill-not-registered
-  await assert.rejects(
-    () => createAgentServer({
-      dataDir: join(baseDir, 'unreg-1'),
-      profiles: [defineProfile({
-        id: 'main',
-        instructions: 'hi',
-        models: { default: 'prov/fast' },
-        knowledge: { defaultSkills: ['missing/skill'] },
-      })],
-      providers: [DEFAULT_PROVIDER],
-      skills: discovered.skills,
-      resolveCredential: () => 'k',
-      protocol: new MockProtocol(),
-    }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-registered' && e.status === 400,
-  );
-  await assert.rejects(
-    () => createAgentServer({
-      dataDir: join(baseDir, 'unreg-2'),
-      profiles: [defineProfile({
-        id: 'main',
-        instructions: 'hi',
-        models: { default: 'prov/fast' },
-        knowledge: { allowedSkills: ['missing/exact'] },
-      })],
-      providers: [DEFAULT_PROVIDER],
-      skills: discovered.skills,
-      resolveCredential: () => 'k',
-      protocol: new MockProtocol(),
-    }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-registered' && e.status === 400,
-  );
-
-  // `.skill-blobs` collisions for sessionsDir and lockFile (+ SQLite sidecars) under BOTH lockScopes
-  const minimalProf = defineProfile({ id: 'main', instructions: 'hi', models: { default: 'prov/fast' } });
-  const badStorages = [
-    { sessionsDir: '.skill-blobs' },
-    { sessionsDir: '.SKILL-BLOBS/sub' },
-    { lockScope: 'volume' as const, lockFile: '.skill-blobs' },
-    { lockScope: 'volume' as const, lockFile: '.SKILL-BLOBS-wal' },
-    { lockScope: 'volume' as const, lockFile: '.skill-blobs-shm' },
-    { lockScope: 'volume' as const, lockFile: '.skill-blobs-journal' },
-    { lockScope: 'session' as const, lockFile: '.skill-blobs' },
-    { lockScope: 'session' as const, lockFile: '.skill-blobs-wal' },
-  ];
-  for (let i = 0; i < badStorages.length; i += 1) {
-    await assert.rejects(
-      () => createAgentServer({
-        dataDir: join(baseDir, `bad-store-${i}`),
-        storage: badStorages[i],
-        profiles: [minimalProf],
-        providers: [DEFAULT_PROVIDER],
-        resolveCredential: () => 'k',
-        protocol: new MockProtocol(),
-      }),
-      (e: unknown) => e instanceof ServiceError && e.code === 'invalid-server-config' && e.status === 400,
-    );
-  }
+  // v0.11.0: Profile.knowledge defaultSkills / allowedSkills are syntax-only at startup (unregistered skill IDs allowed)
+  const srvUnreg1 = await createAgentServer({
+    dataDir: join(baseDir, 'unreg-1'),
+    profiles: [defineProfile({
+      id: 'main',
+      instructions: 'hi',
+      models: { default: 'prov/fast' },
+      knowledge: { defaultSkills: ['missing/skill'], allowedSkills: ['missing/exact'] },
+    })],
+    providers: [DEFAULT_PROVIDER],
+    skills: discovered.skills,
+    resolveCredential: () => 'k',
+    protocol: new MockProtocol(),
+  });
+  const sUnreg = await srvUnreg1.createSession({ sessionId: 'S_UNREG_DEF', profileId: 'main' });
+  assert.deepEqual(sUnreg.conversations.get('main')?.record().activeBinding.loadedSkills, []);
+  await srvUnreg1.close();
 
   // DiscoveredSkill direct ingestion strips host paths; listSkills + prefix; body edit bumps generation
   const server = await createAgentServer({
@@ -555,32 +513,29 @@ test('v0.9.0 T4: Volume CAS dedup, 0-skill omission, symlink/tamper corruption g
   const s1 = await srvA.createSession({ sessionId: 'S1', profileId: 'skilled_root' });
   const s2 = await srvB.createSession({ sessionId: 'S2', profileId: 'skilled_root' });
   assert.deepEqual(srvA.listSessions().sort(), ['S1', 'S2']);
+  // v0.11.0: zero `.skill-blobs/` and zero per-session `skills.json`!
   const blobsDir = join(dataDir, '.skill-blobs');
-  const alphaBlob = join(blobsDir, `${sha256Hex('ALPHA_V1_BODY')}.md`);
-  const betaBlob = join(blobsDir, `${sha256Hex('BETA_V1_BODY')}.md`);
-  assert.equal(existsSync(alphaBlob), true);
-  assert.equal(existsSync(betaBlob), true);
-  assert.equal(existsSync(join(dataDir, 'S1', 'skills.json')), true);
+  assert.equal(existsSync(blobsDir), false);
+  assert.equal(existsSync(join(dataDir, 'S1', 'skills.json')), false);
 
-  // deleteSession MUST NOT delete shared `.skill-blobs/`
+  // deleteSession cleanly deletes S2 without touching S1
   await s2.close();
   await srvB.deleteSession('S2');
-  assert.equal(existsSync(alphaBlob), true, 'deleteSession MUST NEVER remove shared .skill-blobs/');
+  assert.equal(existsSync(join(dataDir, 'S2')), false);
 
-  // forkSession copies lightweight skills.json & shares blobs
+  // forkSession works cleanly with zero `skills.json`
   const s1Fork = await srvA.forkSession('S1', { newSessionId: 'S1_FORK' });
-  assert.equal(existsSync(join(dataDir, 'S1_FORK', 'skills.json')), true);
+  assert.equal(existsSync(join(dataDir, 'S1_FORK', 'skills.json')), false);
   await s1Fork.close();
 
-  // 2) Turn-Start `pinnedSkillSnapshot` keeps Layer 3 byte-identical across mid-turn `refreshOpenSessionSkills: true`!
+  // 2) Turn-Start pinned `HostSurfaceSnapshot` keeps Layer 3 byte-identical across mid-turn `updateSurface`!
   const turnPromise = s1.submit('hold-mid-turn');
   await holdEntered.promise;
   // Mid-turn live refresh updating alpha body V1 -> V2
   const refreshMid = await srvA.updateSurface({
     skills: [sAlphaV2, sBeta],
-    refreshOpenSessionSkills: true,
   });
-  assert.equal(refreshMid.skillsRefreshed, true);
+  assert.equal(refreshMid.changed, true);
   holdRelease.resolve();
   await turnPromise;
   await s1.whenIdle();
@@ -588,30 +543,29 @@ test('v0.9.0 T4: Volume CAS dedup, 0-skill omission, symlink/tamper corruption g
   // Step 1 and Step 2 of Turn 1 MUST both see ALPHA_V1_BODY (100% KV-cache pinned mid-turn!)
   assert.equal(seenSystems.length, 2);
   assert.ok(seenSystems[0]!.includes('ALPHA_V1_BODY'));
-  assert.equal(seenSystems[1], seenSystems[0], 'Step 2 mid-turn MUST keep pinnedSkillSnapshot byte-identical');
+  assert.equal(seenSystems[1], seenSystems[0], 'Step 2 mid-turn MUST keep Turn-Start pinned HostSurfaceSnapshot byte-identical');
 
   // Turn 2 picks up ALPHA_V2_BODY!
   await s1.submit('turn-2');
   await s1.whenIdle();
   assert.ok(seenSystems[2]!.includes('ALPHA_V2_BODY'));
 
-  // 3) All-branch `409 skill-in-use`: deleting pinned `alpha` rejected even if unpinned on active branch (still pinned on safePoint!)
-  //    AND deleting a skill referenced ONLY in a queued Directive is also rejected!
-  await assert.rejects(
-    () => srvA.updateSurface({
-      profiles: [
-        rootZero,
-        defineProfile({ id: 'skilled_worker', instructions: 'w', models: { default: 'prov/fast' } }),
-        defineProfile({ id: 'skilled_root', instructions: 'r', models: { default: 'prov/fast' }, tools: ['hold_turn'], knowledge: { allowedSkills: ['beta'] } }),
-      ],
-      skills: [sBeta],
-      refreshOpenSessionSkills: true,
-    }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-in-use' && e.status === 409,
-  );
+  // 3) v0.11.0: deleting `alpha` succeeds without `409 skill-in-use`, and Turn 3 smoothly omits deleted `alpha`!
+  const dropRes = await srvA.updateSurface({
+    profiles: [
+      rootZero,
+      defineProfile({ id: 'skilled_worker', instructions: 'w', models: { default: 'prov/fast' } }),
+      defineProfile({ id: 'skilled_root', instructions: 'r', models: { default: 'prov/fast' }, tools: ['hold_turn'], knowledge: { allowedSkills: ['beta'] } }),
+    ],
+    skills: [sBeta],
+  });
+  assert.equal(dropRes.changed, true);
+  await s1.submit('turn-3');
+  await s1.whenIdle();
+  assert.ok(!seenSystems[3]!.includes('ALPHA_V2_BODY'));
   await s1.close();
 
-  // 4) Zero-skill root session omits `skills.json` at birth, then incrementally materializes on `conversations.create`!
+  // 4) Zero-skill root session & child creation never writes `skills.json`!
   const zeroIncDir = tempDataDir(t, 'solaris-v090-zero-inc-');
   const srvZero = await createAgentServer({
     dataDir: zeroIncDir,
@@ -628,20 +582,18 @@ test('v0.9.0 T4: Volume CAS dedup, 0-skill omission, symlink/tamper corruption g
 
   const zSess = await srvZero.createSession({ sessionId: 'SZ', profileId: 'plain_root' });
   const zSkillsPath = join(zeroIncDir, 'sessions', 'SZ', 'skills.json');
-  assert.equal(existsSync(zSkillsPath), false, '0-skill session MUST omit skills.json at creation');
+  assert.equal(existsSync(zSkillsPath), false);
 
   const child = await zSess.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'skilled_worker' });
   assert.deepEqual(child.record().activeBinding.loadedSkills, ['alpha']);
-  assert.equal(existsSync(zSkillsPath), true, 'incremental materialization MUST create skills.json');
-  const zManifest = JSON.parse(readFileSync(zSkillsPath, 'utf8')) as { version: number; profiles: Record<string, unknown> };
-  assert.equal(zManifest.version, 2);
-  assert.ok('skilled_worker' in zManifest.profiles);
+  assert.equal(existsSync(zSkillsPath), false, 'v0.11.0 MUST NOT write per-session skills.json');
   await zSess.close();
 
-  // 5) Corruption guards -> `503 corrupt-session` (corrupt JSON, v1 manifest, tampered blob, missing blob, symlink blob)
-  const corruptDir = tempDataDir(t, 'solaris-v090-corrupt-');
+  // 5) v0.11.0 legacy compatibility: leftover corrupt/v1 `skills.json` is silently ignored on openSession
+  //    and best-effort deleted on deleteSession!
+  const legacyDir = tempDataDir(t, 'solaris-v090-legacy-');
   const cSrv = await createAgentServer({
-    dataDir: corruptDir,
+    dataDir: legacyDir,
     profiles: [skilledWorker],
     providers: [DEFAULT_PROVIDER],
     skills: [sAlpha, sBeta],
@@ -650,53 +602,15 @@ test('v0.9.0 T4: Volume CAS dedup, 0-skill omission, symlink/tamper corruption g
   });
   t.after(() => cSrv.close());
 
-  const makeClosed = async (sid: string) => {
-    const s = await cSrv.createSession({ sessionId: sid, profileId: 'skilled_worker' });
-    await s.close();
-    return join(corruptDir, 'sessions', sid, 'skills.json');
-  };
-
-  // 5a. Corrupt JSON
-  const pJson = await makeClosed('C_JSON');
-  writeFileSync(pJson, '{not-json', 'utf8');
-  await assert.rejects(
-    () => cSrv.openSession('C_JSON'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'corrupt-session' && e.status === 503,
-  );
-
-  // 5b. Non-v2 manifest
-  const pV1 = await makeClosed('C_V1');
-  writeFileSync(pV1, JSON.stringify({ version: 1, skills: {}, profiles: {} }), 'utf8');
-  await assert.rejects(
-    () => cSrv.openSession('C_V1'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'corrupt-session' && e.status === 503,
-  );
-
-  // 5c. Tampered blob bytes
-  const pTamper = await makeClosed('C_TAMPER');
-  assert.equal(existsSync(pTamper), true);
-  const cAlphaBlob = join(corruptDir, '.skill-blobs', `${sha256Hex('ALPHA_V1_BODY')}.md`);
-  writeFileSync(cAlphaBlob, 'TAMPERED_DATA', 'utf8');
-  await assert.rejects(
-    () => cSrv.openSession('C_TAMPER'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'corrupt-session' && e.status === 503,
-  );
-
-  // 5d. Missing blob
-  rmSync(cAlphaBlob, { force: true });
-  await assert.rejects(
-    () => cSrv.openSession('C_TAMPER'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'corrupt-session' && e.status === 503,
-  );
-
-  // 5e. Pre-planted symlink at CAS blob path rejected on write with `503 storage-failed`
-  const decoy = join(corruptDir, 'decoy.md');
-  writeFileSync(decoy, 'ALPHA_V1_BODY', 'utf8');
-  symlinkSync(decoy, cAlphaBlob);
-  await assert.rejects(
-    () => cSrv.createSession({ sessionId: 'C_SYMLINK_WRITE', profileId: 'skilled_worker' }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'storage-failed' && e.status === 503,
-  );
+  const legacySess = await cSrv.createSession({ sessionId: 'LEGACY_SKILLS', profileId: 'skilled_worker' });
+  await legacySess.close();
+  const legacySkillsPath = join(legacyDir, 'sessions', 'LEGACY_SKILLS', 'skills.json');
+  writeFileSync(legacySkillsPath, '{not-json-legacy-v1', 'utf8');
+  const reopenedLegacy = await cSrv.openSession('LEGACY_SKILLS');
+  assert.deepEqual(reopenedLegacy.conversations.get('main')?.record().activeBinding.loadedSkills, ['alpha']);
+  await reopenedLegacy.close();
+  await cSrv.deleteSession('LEGACY_SKILLS');
+  assert.equal(existsSync(legacySkillsPath), false);
 });
 
 // ============================================================================
@@ -891,12 +805,11 @@ test('v0.9.0 T5: resolveSpawnMetadata rejected, symmetric birth, inheritSkills, 
   assert.ok(sess.conversations.get('c_reused') !== undefined);
   await sess.directive('cancel', [], { conversationId: 'c_reused', closeConversation: true });
 
-  // 8) Unlocked `updateSurface({ refreshOpenSessionSkills: true })` INSIDE `resolveSpawn` succeeds without `409 reentrant-surface-update`
+  // 8) Unlocked `updateSurface({ skills })` INSIDE `resolveSpawn` succeeds without `409 reentrant-surface-update`
   //    AND Phase-2 live re-validation catches newly added/removed skills!
   spawnHandler = async () => {
     await server.updateSurface({
       skills: [...skills, { id: 'shared/live', description: 'Hot added skill', body: 'LIVE_BODY' }],
-      refreshOpenSessionSkills: true,
     });
     return { skills: ['shared/live'] };
   };
@@ -1575,7 +1488,7 @@ test('v0.9.0 T9: conversation_spawn incremental materialization, queued-directiv
 
   await sInc.submit('spawn-hot');
   await sInc.whenIdle();
-  assert.equal(existsSync(incSkillsPath), true, 'conversation_spawn MUST incrementally materialize hot_worker into skills.json');
+  assert.equal(existsSync(incSkillsPath), false, 'v0.11.0 conversation_spawn reads live memory surface with zero skills.json');
   assert.deepEqual(sInc.conversations.get('hot_c')?.record().activeBinding.loadedSkills, ['ops/extra']);
 
   // 2) `catalogBudgetTokens: null` (unlimited inline) mounts ONLY `load_skill` (NOT `search_skills`) +
@@ -1650,7 +1563,6 @@ test('v0.9.0 T9: conversation_spawn incremental materialization, queued-directiv
   await srv2.updateSurface({
     profiles: [defineProfile({ id: 'unlimited', instructions: 'No skills left.', models: { default: 'prov/fast' } })],
     skills: [],
-    refreshOpenSessionSkills: true,
   });
   observedToolLists.length = 0;
   await sOwn.submit('after-skill-removal');
@@ -1658,7 +1570,8 @@ test('v0.9.0 T9: conversation_spawn incremental materialization, queued-directiv
   assert.equal(observedToolLists[0]!.includes('load_skill'), false);
   assert.equal(observedToolLists[0]!.includes('read_artifact'), true, 'read_artifact MUST remain mounted via hasOwnPersistedArtifacts');
 
-  // 3) Queued `PendingDirective({ type: 'skills', skills: ['ops/extra'] })` protected by `409 skill-in-use`!
+  // 3) v0.11.0: Queued `PendingDirective({ type: 'skills', skills: ['ops/extra'] })` survives skill deletion cleanly (no 409)
+  //    and Layer 3 smoothly omits the deleted skill when drained!
   const srv3 = await createAgentServer({
     dataDir: join(dataDir, 'queued-skill'),
     profiles: [defineProfile({
@@ -1684,22 +1597,18 @@ test('v0.9.0 T9: conversation_spawn incremental materialization, queued-directiv
     { type: 'skills', skills: ['ops/extra'] },
     { type: 'message', content: 'next-with-extra' },
   ]);
-  // Removing `ops/extra` with `refreshOpenSessionSkills: true` MUST fail with `409 skill-in-use`!
-  await assert.rejects(
-    () => srv3.updateSurface({
-      profiles: [defineProfile({ id: 'qprof', instructions: 'No skills.', models: { default: 'prov/fast' }, tools: ['hold_dir'] })],
-      skills: [],
-      refreshOpenSessionSkills: true,
-    }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-in-use' && e.status === 409,
-  );
+  // Removing `ops/extra` succeeds cleanly without `409 skill-in-use`!
+  await srv3.updateSurface({
+    profiles: [defineProfile({ id: 'qprof', instructions: 'No skills.', models: { default: 'prov/fast' }, tools: ['hold_dir'] })],
+    skills: [],
+  });
   holdRelease.resolve();
   await activeTurn;
   await sQ.whenIdle();
   assert.deepEqual(sQ.conversations.get('main')?.record().activeBinding.loadedSkills, ['ops/extra']);
 });
 
-test('v0.9.0 Review R1-1 (P1-1): mid-turn steer/interrupt skills intersects pinnedSkillSnapshot while followUp validates against live snapshot', async t => {
+test('v0.9.0 Review R1-1 (P1-1): mid-turn steer/interrupt skills validates against pinned HostSurface while followUp validates against live surface', async t => {
   const dataDir = tempDataDir(t, 'solaris-v090-r1-p1-1-');
   const s1: SkillDefinition = { id: 'ops/s1', description: 'Skill 1.', body: 'BODY_S1' };
   const s2: SkillDefinition = { id: 'ops/s2', description: 'Skill 2.', body: 'BODY_S2' };
@@ -1759,21 +1668,20 @@ test('v0.9.0 Review R1-1 (P1-1): mid-turn steer/interrupt skills intersects pinn
   const turn1 = session.submit('start-hold');
   await holdEntered.promise;
 
-  // Hot-add `ops/s2` and refresh open session's live `skills.json` while Turn 1 holds `pinnedSkillSnapshot = { ops/s1 }`.
+  // Hot-add `ops/s2` into live surface while Turn 1 holds Turn-Start pinned `HostSurfaceSnapshot = { ops/s1 }`.
   await server.updateSurface({
     skills: [s1, s2],
     profiles: [makeProf(['ops/s1', 'ops/s2'])],
-    refreshOpenSessionSkills: true,
   });
 
-  // Mid-turn `steer` and `interrupt` MUST reject `ops/s2` because it is absent from `pinnedSkillSnapshot`.
+  // Mid-turn `steer` and `interrupt` MUST reject `ops/s2` with `400 skill-not-registered` (absent from pinned surface).
   await assert.rejects(
     () => session.directive('steer', [{ type: 'skills', skills: ['ops/s2'] }]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-allowed' && e.status === 400,
+    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-registered' && e.status === 400,
   );
   await assert.rejects(
     () => session.directive('interrupt', [{ type: 'skills', skills: ['ops/s2'] }]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-allowed' && e.status === 400,
+    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-registered' && e.status === 400,
   );
 
   // Mid-turn `steer` for `ops/s1` (in intersection of pinned & live) succeeds.
@@ -1907,31 +1815,26 @@ test('v0.9.0 Review R1-3 (P1-3): buildLoadSkillReceipt overflow enforces UTF-8 c
 
   const body = '🎯'.repeat(12_000); // 48,000 UTF-8 bytes (> 32 KiB)
   const sha256 = createHash('sha256').update(body, 'utf8').digest('hex');
-  writeSkillBlob(dataDir, sha256, body);
+  const bytes = Buffer.byteLength(body, 'utf8');
 
   // Case A: huge supplementary-plane emoji description AND huge emoji compatibility
   const emojiDesc = '😀'.repeat(2_500); // 10,000 UTF-8 bytes
   const emojiCompat = '🚀'.repeat(2_500); // 10,000 UTF-8 bytes
-  const snapA: LoadedSkillSnapshot = {
-    dataDir,
-    manifest: {
-      version: 2,
-      skills: {
-        'ops/emoji': {
-          name: 'emoji',
-          description: emojiDesc,
-          compatibility: emojiCompat,
-          sha256,
-          bytes: Buffer.byteLength(body, 'utf8'),
-        },
-      },
-      profiles: {},
-    },
-  };
+  const skillsA = new Map<string, NormalizedSkill>([
+    ['ops/emoji', {
+      id: 'ops/emoji',
+      name: 'emoji',
+      description: emojiDesc,
+      body,
+      sha256,
+      bytes,
+      compatibility: emojiCompat,
+    }],
+  ]);
   const recA = buildLoadSkillReceipt({
     id: 'ops/emoji',
     allowedIds: new Set(['ops/emoji']),
-    snapshot: snapA,
+    serverSkills: skillsA,
     artifactsDir,
     sessionId: 'S_EMOJI',
     callRef: 'call-emoji-1',
@@ -1950,26 +1853,21 @@ test('v0.9.0 Review R1-3 (P1-3): buildLoadSkillReceipt overflow enforces UTF-8 c
 
   // Case B: short description + 9 KiB compatibility
   const hugeCompat = 'Env: ' + '🔥'.repeat(2_300); // > 9 KiB UTF-8
-  const snapB: LoadedSkillSnapshot = {
-    dataDir,
-    manifest: {
-      version: 2,
-      skills: {
-        'ops/compat': {
-          name: 'compat',
-          description: 'Short description.',
-          compatibility: hugeCompat,
-          sha256,
-          bytes: Buffer.byteLength(body, 'utf8'),
-        },
-      },
-      profiles: {},
-    },
-  };
+  const skillsB = new Map<string, NormalizedSkill>([
+    ['ops/compat', {
+      id: 'ops/compat',
+      name: 'compat',
+      description: 'Short description.',
+      body,
+      sha256,
+      bytes,
+      compatibility: hugeCompat,
+    }],
+  ]);
   const recB = buildLoadSkillReceipt({
     id: 'ops/compat',
     allowedIds: new Set(['ops/compat']),
-    snapshot: snapB,
+    serverSkills: skillsB,
     artifactsDir,
     sessionId: 'S_COMPAT',
     callRef: 'call-compat-1',
@@ -2045,7 +1943,7 @@ test('v0.9.0 Review R1-4 (P1-4 & P2-3): quote-aware flow metadata/allowed-tools 
   );
 });
 
-test('v0.9.0 Review R1-5 (P2-1): incremental profile materialization preserves already-frozen skills.json entries', async t => {
+test('v0.9.0 Review R1-5 (P2-1): live in-memory updateSurface delivers updated skills immediately to new turns and children with zero skills.json', async t => {
   const dataDir = tempDataDir(t, 'solaris-v090-r1-p2-1-');
   const sharedV1: SkillDefinition = { id: 'ops/shared', description: 'Shared v1.', body: 'FROZEN_SHARED_V1' };
   const sharedV2: SkillDefinition = { id: 'ops/shared', description: 'Shared v2.', body: 'MUTATED_SHARED_V2' };
@@ -2086,29 +1984,21 @@ test('v0.9.0 Review R1-5 (P2-1): incremental profile materialization preserves a
 
   const session = await server.createSession({ sessionId: 'S_R1_5', profileId: 'root_p' });
   const skillsPath = join(dataDir, 'sessions', 'S_R1_5', 'skills.json');
-  const v1Sha = createHash('sha256').update('FROZEN_SHARED_V1', 'utf8').digest('hex');
-  const extraSha = createHash('sha256').update('NEW_EXTRA_BODY', 'utf8').digest('hex');
 
-  // Hot-update `ops/shared` to v2 AND add `worker_p` + `ops/new-extra` WITHOUT `refreshOpenSessionSkills: true`!
+  // Hot-update `ops/shared` to v2 AND add `worker_p` + `ops/new-extra`!
   await server.updateSurface({
     skills: [sharedV2, extraSkill],
     profiles: [makeRootProf(['worker_p']), workerProf],
   });
 
-  // Introducing `worker_p` via `conversations.create` materializes `ops/new-extra` while preserving frozen `ops/shared` v1!
   const child = await session.conversations.create({ conversationId: 'child_1', profileId: 'worker_p' });
-  const manifest = JSON.parse(readFileSync(skillsPath, 'utf8')) as {
-    skills: Record<string, { sha256: string; description: string }>;
-  };
-  assert.equal(manifest.skills['ops/shared']?.sha256, v1Sha, 'already-frozen ops/shared MUST remain v1 without refreshOpenSessionSkills');
-  assert.equal(manifest.skills['ops/shared']?.description, 'Shared v1.');
-  assert.equal(manifest.skills['ops/new-extra']?.sha256, extraSha, 'newly introduced ops/new-extra MUST be materialized');
+  assert.equal(existsSync(skillsPath), false, 'v0.11.0 MUST NOT create skills.json');
 
   await child.directive('followUp', [{ type: 'message', content: 'hello' }]);
   await session.whenIdle();
-  assert.ok(observedChildSystem.at(-1)?.includes('FROZEN_SHARED_V1'));
+  assert.ok(observedChildSystem.at(-1)?.includes('MUTATED_SHARED_V2'));
   assert.ok(observedChildSystem.at(-1)?.includes('NEW_EXTRA_BODY'));
-  assert.equal(observedChildSystem.at(-1)?.includes('MUTATED_SHARED_V2'), false);
+  assert.equal(observedChildSystem.at(-1)?.includes('FROZEN_SHARED_V1'), false);
 });
 
 test('v0.9.0 Review R1-6 (P2-2): raceWithAbort suppresses unhandledRejection when signal is already aborted', async () => {

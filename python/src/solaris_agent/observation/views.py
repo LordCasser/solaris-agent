@@ -47,6 +47,8 @@ def project_tool_facts(
     branch_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return committed tool call fact summaries in journal order (branch-aware, lazy pread of target slice)."""
+    if branch_id is not None and (not isinstance(branch_id, str) or not branch_id):
+        raise ServiceError("invalid-arguments", 400, {"field": "branchId"})
     journal = getattr(records, "_journal", None)
     if journal is not None and hasattr(journal, "resolve_branch_seqs"):
         _resolved_branch, branch_seqs, _tl = journal.resolve_branch_seqs(branch_id)
@@ -174,11 +176,18 @@ def project_session_view(
     branch = tl.get("current")
     convs = _project_conversation_summaries(records)
     pending_interactions = load_interactions(records, status="pending")
+    journal = getattr(records, "_journal", None)
+    updated_at = (
+        journal.compute_active_summary()["updatedAt"]
+        if journal is not None and hasattr(journal, "compute_active_summary")
+        else meta.get("updatedAt")
+    )
     return {
         "sessionId": session_id,
         "rootProfileId": meta.get("rootProfileId"),
         "foregroundConversationId": meta.get("foregroundConversationId", "main"),
         **({"metadata": clone(meta["metadata"])} if isinstance(meta.get("metadata"), dict) else {}),
+        "updatedAt": updated_at,
         "maxSessionTokens": (meta.get("limitOverrides") or {}).get("maxSessionTokens")
         if isinstance(meta.get("limitOverrides"), dict)
         else None,
@@ -364,7 +373,6 @@ def project_live_conversation_budget_and_context(
         profile=profile,
         conv_record=conv,
         surface=session.surface,
-        skill_snapshot=session.skill_snapshot,
         memory_overrides=session._memory_overrides,
         session_overrides=load_session_overrides(session.records),
         journal=session.journal,
@@ -375,7 +383,8 @@ def project_live_conversation_budget_and_context(
     )
     loaded_skills = load_active_skills(
         active_binding.get("loadedSkills") or [],
-        skill_snapshot=session.skill_snapshot,
+        profile=profile,
+        surface=session.surface,
     )
     catalog_text = assembled["skill_disclosure"]["catalog_text"]
     sys_prompt = assemble_system_prompt(

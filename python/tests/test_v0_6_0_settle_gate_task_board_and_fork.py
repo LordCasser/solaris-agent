@@ -1482,11 +1482,12 @@ async def test_fork_session_errors_artifacts_rewind_filtering_and_cold_reopen(tm
     # Turn 1 created 3 artifacts (.bin image + .json tool blob + .json >8KB response), DeadB1 created 1, LiveB2 created 1 = 5 total!
     assert len(s1_files) == 5
 
-    # Fork RF_P1 at sp_turn1 -> ONLY Turn 1's 3 artifacts (excludes DeadB1 and LiveB2!)
+    # Fork RF_P1 at sp_turn1 -> ONLY Turn 1's 3 artifacts (excludes DeadB1 and LiveB2!) and pre-update_limits None
     rf_p1 = await srv.fork_session("RF_S1", {"pointId": sp_turn1, "newSessionId": "RF_P1", "metadata": {"tag": "fork-p1"}})
     p1_files = sorted(p.name for p in (tmp_path / "fork_suite" / "sessions" / "RF_P1" / "artifacts").iterdir() if p.is_file())
     assert len(p1_files) == 3
     assert len(rf_p1.turns()) == 1
+    assert rf_p1.view()["maxSessionTokens"] is None
 
     # Fork RF_P3 at sp_turn3 (after rewind!) -> ONLY 4 artifacts (Turn 1's 3 + LiveB2's 1; excludes DeadB1!),
     # dead_branch_id is absent, and independent evolution works!
@@ -1516,7 +1517,8 @@ async def test_fork_session_errors_artifacts_rewind_filtering_and_cold_reopen(tm
     cold_p3 = await srv2.open_session("RF_P3")
     assert cold_p3.view()["sessionId"] == "RF_P3"
     assert cold_p3.view()["metadata"] == {"tag": "fork-p3"}
-    assert cold_p3.view()["maxSessionTokens"] is None
+    # v0.11.0: rewind preserves live session-global limitOverrides into the new branch, so fork at sp_turn3 carries 999_999
+    assert cold_p3.view()["maxSessionTokens"] == 999_999
     assert cold_p3.task_board()["rev"] == 1
     assert len(cold_p3.turns()) == 3
     assert cold_p3.turns()[0]["output"].startswith("Done:Turn1:")

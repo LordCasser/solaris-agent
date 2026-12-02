@@ -1,5 +1,6 @@
 /** Built-in `conversation_spawn` delegation handler (Layer 1 & Layer 3). */
 import type { RetentionPolicy } from '../../definitions/profile.js';
+import { isValidSkillId } from '../../definitions/skill.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ConversationRecord } from '../../records/conversation.js';
 import { clone, isJsonObject, onlyKeys } from '../../util/json.js';
@@ -54,7 +55,7 @@ export function parseSpawnArguments(value: unknown): SpawnArguments {
     if (
       !Array.isArray(value.skills)
       || value.skills.length > MAX_SPAWN_SKILLS
-      || value.skills.some(s => typeof s !== 'string' || s.length === 0)
+      || value.skills.some(s => !isValidSkillId(s))
     ) {
       throw new ServiceError('invalid-arguments');
     }

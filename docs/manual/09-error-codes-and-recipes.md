@@ -39,11 +39,11 @@
 | `tool-outside-pool` | `403` | `Directive({ type: 'tools', tools })` 请求的工具超出该对话 `toolPool` 边界（取代历史 `tool-outside-birth-scope`） |
 | `not-descendant` / `board-access-denied` / `approval-denied` | `403` | 越权取消非后代、越出 `TaskBoard.visibility` 读取黑板、审批被拒 |
 | `safe-point-not-found` / `rewind-point-not-found` / `branch-not-found` / `conversation-not-found` / `interaction-not-found` / `artifact-not-found` / `skill-not-found` / `profile-not-found` | `404` | 目标安全点、时间线分支、对话、交互单、同树附件、允许集外技能或缺失 Profile 不可达 |
-| `tool-name-conflict` / `surface-in-use` / `model-in-use` / `skill-in-use` / `reentrant-surface-update` | `409` | 装配或 `updateSurface` 存在跨组重名、删除在用 Profile/预设/模型/固定技能（全分支/`PendingDirective`）、或在持 `commitMutex` 回调内重入 `updateSurface` |
+| `tool-name-conflict` / `surface-in-use` / `model-in-use` / `skill-loader-managed` / `reentrant-surface-update` | `409` | 装配或 `updateSurface` 存在跨组重名、删除在用 Profile/预设/模型（全分支/`PendingDirective`）、在已绑定 `skillLoader` 时直接调 `updateSurface({ skills })`、或在持 `commitMutex` 回调内重入 `updateSurface` / `skillLoader.reload()` |
 | `request-id-conflict` / `stale-branch` / `interaction-already-settled` / `sideband-commit-closed` / `target-closed` / `max-active-children` / `delegation-depth-exceeded` | `409` | 幂等键载荷冲突、过期分支头、交互单已结、旁路提交已封口、发往已关闭对话或拓扑容量/深度超限 |
 | `turn-duration-exceeded` / `tool-timeout` / `ask-user-timed-out` / `approval-timed-out` | `408` | 单轮时间、单工具看门狗或 HITL 超时 |
 | `queue-full` / `turn-step-limit` / `turn-model-limit` / `turn-tool-limit` / `background-capacity` | `429` | 排队输入、单轮软预算或后台任务容量达上限 |
-| `slow-observer` / `artifact-unavailable` | `503` | `WatchStream` 超出 `128` 条 / `1 MiB` 上限（携带 `{ constraint: 'observation', lastCommitSeq }`），或自有 `<64-hex>` 产物文件缺失/SHA-256 篡改 |
+| `slow-observer` / `artifact-unavailable` / `loader-closed` | `503` | `WatchStream` 超出 `128` 条 / `1 MiB` 上限（携带 `{ constraint: 'observation', lastCommitSeq }`）、自有 `<64-hex>`/`p1.` 产物文件缺失/符号链接/SHA-256 篡改，或对已关闭 `SkillLoader` 调用 `reload()` |
 | `tool-disabled` / `tool-changed`（工具 `isError: true` 回执码） | — | 3 点执行前复检发现工具在中途已被禁用/删除（`tool-disabled`）或规范 Schema 指纹漂移（`tool-changed`），零宿主调用并反馈模型重试 |
 
 ---
@@ -66,12 +66,12 @@
 | 创建服务 | `await createAgentServer(opts)` | `await create_agent_server(...)` | `create_agent_server(opts)?` |
 | 存储配置 | `storage: { lockScope, lockFile, layout, sessionsDir, journalFile }` | `StorageOptions(lock_scope=..., lock_file=..., ...)` | `StorageOptions::new().with_lock_scope(...).with_layout(...)` |
 | 声明画像/工具/MCP | `defineProfile` / `defineTool` / `defineMcpTools` | `define_profile` / `define_tool` / `define_mcp_tools` | `define_profile` / `define_tool` / `define_mcp_tools` |
-| 技能发现解析与枚举 | `discoverSkills` / `parseSkillDir` / `parseSkillMarkdown` / `server.listSkills` | `discover_skills` / `parse_skill_dir` / `parse_skill_markdown` / `server.list_skills` | `discover_skills` / `parse_skill_dir` / `parse_skill_markdown` / `server.list_skills` |
+| 统一内存技能加载与监控 | `createSkillLoader(opts)` / `discoverSkills` / `server.listSkills` | `SkillLoader` / `create_skill_loader` / `discover_skills` / `server.list_skills` | `SkillLoader::new(opts)` / `discover_skills` / `server.list_skills` |
 | 热更新与工具枚举 | `server.updateSurface(patch)` / `server.listTools(filter)` | `server.update_surface(...)` / `server.list_tools(...)` | `server.update_surface(patch)` / `server.list_tools(filter)` |
-| 会话覆盖与 6 态视图 | `session.setOverrides(patch)` / `session.listTools(filter)` | `session.set_overrides(...)` / `session.list_tools(...)` | `session.set_overrides(patch)` / `session.list_tools(filter)` |
+| 会话元数据与覆盖栈 | `session.updateMetadata(patch, opts)` / `session.setOverrides(patch)` / `session.listTools(filter)` | `session.update_metadata(patch, ...)` / `session.set_overrides(...)` / `session.list_tools(...)` | `session.update_metadata(patch, opts)` / `session.set_overrides(patch)` / `session.list_tools(filter)` |
 | 协议装饰基元 | `defaultProtocol` | `DefaultProtocol` | `DefaultProtocol` |
 | 会话管理与无锁只读 | `createSession` / `openSession` / `forkSession` / `deleteSession` / `listSessions` / `listSessionSummaries` / `inspectSession` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` / `list_session_summaries` / `inspect_session` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` / `list_session_summaries` / `inspect_session` |
-| 索引化只读查询 | `messagesPage` / `messageSummaries` / `toolFactsByRefs` | `messages_page` / `message_summaries` / `tool_facts_by_refs` | `messages_page` / `message_summaries` / `tool_facts_by_refs` |
+| 只读轨迹与产物闭环 | `branches` / `turns` / `messagesPage` / `messageSummaries` / `toolFacts` / `toolFactsByRefs` / `readArtifact` | `branches` / `turns` / `messages_page` / `message_summaries` / `tool_facts` / `tool_facts_by_refs` / `read_artifact` | `branches` / `turns_in_branch` / `messages_page` / `message_summaries` / `tool_facts_in_branch` / `tool_facts_by_refs` / `read_artifact` |
 | 指令控制 | `conv.directive` / `followUp` / `steer` / `interrupt` / `cancel` | `conv.directive` / `follow_up` / `steer` / `interrupt` / `cancel` | `conv.directive` / `submit` / `submit_parts` / `steer` / `interrupt` / `cancel` |
 | 异步事件 | `session.postEvent(opts)` | `session.post_event(...)` | `session.post_event(opts)` |
 | 旁路与探针 | `conv.sideband({ ..., toolsMode })` / `conv.probe({ ..., toolsMode })` | `conv.sideband(..., tools_mode=...)` / `conv.probe(..., tools_mode=...)` | `conv.sideband(opts)` / `conv.probe(opts)`（`SidebandToolsMode`） |
@@ -108,5 +108,5 @@
 - **后台并发热注入与断线重连**：每个 MCP 服务独立起异步协程建连，就绪后调用 `server.updateSurface({ toolGroups: { ['mcp:' + name]: { kind: 'mcp', delivery: 'deferred', enabled: true, tools } } })` 并发注入（互不覆盖），模型在下一轮通过 Layer 7 极简 `<tool_changes>` 标签获悉新 MCP 组上线并按需调用 `search_tools` 发现具体工具（KV Cache 零污染）；MCP 断线重连时再次以同 Schema 闭包调用 `updateSurface` 静默换连，等待 `await res.retired` 后关闭旧进程。
 - **两级禁用清晰分层**：
   - **仅在当前会话禁用（不落盘配置）**：调用 `session.setOverrides({ scope: 'memory', toolGroups: { 'mcp:github': { enabled: false } } })`（若希望随本会话重启/分叉保持，换用 `scope: 'session'`），3 点执行前复检立即拦截排队中调用为 `tool-disabled`；
-  - **全局禁用（落盘宿主配置文件）**：宿主落盘 `config.json` 后调用 `server.updateSurface({ toolGroups: { 'mcp:github': { kind: 'mcp', enabled: false, tools } } })`（或传 `null` 卸载整组），热重载 `skills/` 时同步携带 `refreshOpenSessionSkills: true` 触发两阶段原子技能刷新；
-  - **UI 工具面板枚举**：直接调用 `session.listTools(undefined, { kind: 'mcp' })` 一次获取全部 MCP 工具的 6 态（`active`/`deferred`/`narrowed_by_binding`/`disabled_by_session`/`disabled_by_server`/`outside_pool`）与 `overrideScope`（`'memory' | 'session' | 'none'`），并监听第 14 类 `tools_changed` 事件实时刷新面板。
+  - **全局禁用（落盘宿主配置文件）**：宿主落盘 `config.json` 后调用 `server.updateSurface({ toolGroups: { 'mcp:github': { kind: 'mcp', enabled: false, tools } } })`（或传 `null` 卸载整组），磁盘 `skills/` 变动直接由绑定到 `AgentServerOptions.skillLoader` 的统一内存 `SkillLoader` 自动防抖热重载并推送第 15 类 `skills_changed` 事件（零 `.skill-blobs/` 与 `skills.json` 落盘）；
+  - **UI 工具与轨迹只读表面**：调用 `session.listTools(undefined, { kind: 'mcp' })` 获取 6 态工具视图并监听 `tools_changed`/`skills_changed`；导出多分支轨迹与多媒体附件直接通过 `SessionInspector` 的 `branches()` / `turns()` / `messagesPage()` / `toolFacts()` / `readArtifact()` 零直读内部文件闭环。

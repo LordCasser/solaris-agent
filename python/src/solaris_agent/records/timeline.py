@@ -19,6 +19,7 @@ POINT_KINDS = (
     "conversation-start",
     "conversation-turn",
 )
+NODE_KINDS = ("rewind",)
 _NODE_FIELDS = {"nodeId", "parent", "seq", "depth"}
 _BRANCH_FIELDS = {"branchId", "head", "baseHead", "createdSeq"}
 _POINT_FIELDS = {"pointId", "nodeId", "kind"}
@@ -37,7 +38,7 @@ def _valid_count(value) -> bool:
     return type(value) is int and value >= 1
 
 
-def new_node(node_id: str, parent: dict | None, seq: int) -> dict:
+def new_node(node_id: str, parent: dict | None, seq: int, *, kind: str | None = None) -> dict:
     """One node record born at commit `seq`; its depth follows its parent.
 
     The root carries no parent and sits at depth 1, so a parent's sequence is
@@ -45,10 +46,18 @@ def new_node(node_id: str, parent: dict | None, seq: int) -> dict:
     """
     if not _valid_count(seq) or (parent is not None and parent["seq"] >= seq):
         raise ServiceError("invalid-change")
+    if kind is not None and kind not in NODE_KINDS:
+        raise ServiceError("invalid-change")
     depth = 1 if parent is None else parent["depth"] + 1
-    return {"nodeId": node_id,
-            "parent": None if parent is None else parent["nodeId"],
-            "seq": seq, "depth": depth}
+    out = {
+        "nodeId": node_id,
+        "parent": None if parent is None else parent["nodeId"],
+        "seq": seq,
+        "depth": depth,
+    }
+    if kind is not None:
+        out["kind"] = kind
+    return out
 
 
 def new_branch(branch_id: str, head: str, base_head: str,
@@ -85,13 +94,15 @@ def new_current(branch_id: str, head: str) -> dict:
 
 
 def _checked_node(key, value) -> dict:
-    if not isinstance(value, dict) or set(value) != _NODE_FIELDS:
+    if not isinstance(value, dict) or set(value) - {"kind"} != _NODE_FIELDS:
         raise _corrupt()
     if not _valid_id(value["nodeId"]) or key != NODE_PREFIX + value["nodeId"]:
         raise _corrupt()
     if not _valid_count(value["seq"]) or not _valid_count(value["depth"]):
         raise _corrupt()
     if value["parent"] is not None and not _valid_id(value["parent"]):
+        raise _corrupt()
+    if "kind" in value and value["kind"] not in NODE_KINDS:
         raise _corrupt()
     return value
 

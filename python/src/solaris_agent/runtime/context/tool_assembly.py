@@ -3,7 +3,7 @@
 from typing import Any
 
 from ...definitions.tool import ToolDefinition
-from ...surface.skills import LoadedSkillSnapshot, resolve_skill_disclosure
+from ...surface.skills import resolve_skill_disclosure
 from ...surface.snapshot import HostSurfaceSnapshot
 from ...surface.tool_pool import resolve_conversation_tool_states
 from ..interaction import ASK_USER_TOOL_NAME, build_ask_user_tool
@@ -226,7 +226,6 @@ def assemble_conversation_tools(
     profile: Any,
     conv_record: dict[str, Any],
     surface: HostSurfaceSnapshot,
-    skill_snapshot: LoadedSkillSnapshot | None = None,
     memory_overrides: dict[str, dict[str, str]] | None = None,
     session_overrides: dict[str, dict[str, str]] | None = None,
     journal: Any = None,
@@ -286,9 +285,9 @@ def assemble_conversation_tools(
 
     # Skills progressive disclosure (computed early so read_artifact mounts when load_skill is mounted)
     skill_disclosure = resolve_skill_disclosure(
-        profile_id=profile.id,
+        profile=profile,
         loaded_skill_ids=active_binding.get("loadedSkills") or (),
-        skill_snapshot=skill_snapshot,
+        surface=surface,
     )
     has_load_skill = bool(skill_disclosure["mount_load_skill"])
     has_search_skills = bool(skill_disclosure["mount_search_skills"])

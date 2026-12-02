@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
-use crate::definitions::skill::{SkillDefinition, SkillSummary, is_valid_skill_id};
+use crate::definitions::skill::{SkillDefinition, SkillSummary};
 use crate::definitions::{
     DEFAULT_TOOL_GROUP, McpToolSource, ProfileDefinition, ToolDefinition, ToolPoolMode,
 };
@@ -43,11 +43,11 @@ use crate::surface::implementation::{
     extract_active_branch_seeds,
 };
 use crate::surface::skills::{
-    collect_skill_snapshot_for_profiles, write_skill_blobs, write_skill_snapshot_atomic,
+    effective_allowed_skill_ids, effective_default_skill_ids, validate_explicit_skill_ids,
 };
 use crate::surface::{
-    EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker, ServerToolEntry, ToolGroupUpdate,
-    ToolListFilter, build_surface_snapshot, server_list_skills, server_list_tools,
+    EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker, ServerToolEntry, SkillLoader,
+    ToolGroupUpdate, ToolListFilter, build_surface_snapshot, server_list_skills, server_list_tools,
 };
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -57,6 +57,7 @@ use super::lifecycle::{
     ServerLifecycle, ServerOpGuard, acquire_existing_session_lock_path,
     acquire_new_session_lock_path,
 };
+use super::surface_update::{ServerSkillSink, SurfaceCoordinator};
 
 pub use crate::definitions::{
     MetadataOverride, ResolveSpawnFn, SpawnResolution, SpawnResolveContext,
@@ -80,7 +81,12 @@ pub struct AgentServerOptions {
     pub tool_groups: BTreeMap<String, ToolGroupUpdate>,
     pub mcp_sources: Vec<McpToolSource>,
     /// Server-level registered skills (pure data, host paths stripped).
+    /// Mutually exclusive with `skill_loader` (`400 invalid-server-config`).
     pub skills: Vec<SkillDefinition>,
+    /// Optional unified in-memory [`SkillLoader`] bound 1-to-1 to this `AgentServer`.
+    /// Mutually exclusive with `skills` (`400 invalid-server-config`).
+    pub skill_loader: Option<Arc<SkillLoader>>,
+    skills_explicitly_set: bool,
     pub workspace_instructions: Option<String>,
     pub resolve_credential: Option<CredentialResolverFn>,
     /// Unified child spawn resolution hook (replaces removed `resolve_spawn_metadata`).
@@ -105,6 +111,8 @@ impl AgentServerOptions {
             tool_groups: BTreeMap::new(),
             mcp_sources: Vec::new(),
             skills: Vec::new(),
+            skill_loader: None,
+            skills_explicitly_set: false,
             workspace_instructions: None,
             resolve_credential: None,
             resolve_spawn: None,
@@ -115,6 +123,12 @@ impl AgentServerOptions {
 
     pub fn with_skills(mut self, skills: Vec<SkillDefinition>) -> Self {
         self.skills = skills;
+        self.skills_explicitly_set = true;
+        self
+    }
+
+    pub fn with_skill_loader(mut self, skill_loader: Arc<SkillLoader>) -> Self {
+        self.skill_loader = Some(skill_loader);
         self
     }
 
@@ -223,7 +237,8 @@ pub struct AgentServer {
     pub(super) lock: Mutex<Option<VolumeLock>>,
     pub(super) session_locks: Arc<Mutex<HashMap<String, VolumeLock>>>,
     pub(super) surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
-    pub(super) update_mutex: tokio::sync::Mutex<()>,
+    pub(super) coordinator: Arc<SurfaceCoordinator>,
+    pub(super) skill_loader: Option<Arc<SkillLoader>>,
     pub(super) in_flight_tools: Arc<InFlightToolTracker>,
     pub(super) resolve_credential: CredentialResolverFn,
     pub(super) resolve_spawn: Option<ResolveSpawnFn>,
@@ -256,10 +271,11 @@ impl AgentServer {
     }
 
     /// Read-only list of server-registered skills sorted by `id`, optionally filtered by `prefix`.
+    /// Returns `400 invalid-skill-id` if `prefix` violates skill prefix syntax.
     pub fn list_skills(&self, prefix: Option<&str>) -> Result<Vec<SkillSummary>> {
         self.ensure_open()?;
         let snap = self.surface_snapshot();
-        Ok(server_list_skills(&snap, prefix))
+        server_list_skills(&snap, prefix)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -287,7 +303,8 @@ impl AgentServer {
         if let Some(ref m) = opts.metadata
             && (!m.is_object() || m.to_string().len() > 16_384)
         {
-            return Err(Error::new("invalid-input", 400).with_details(json!({"field": "metadata"})));
+            return Err(Error::new("invalid-input", 400)
+                .with_details(json!({"field": "metadata", "maxBytes": 16_384})));
         }
 
         // Atomically acquire per-session exclusivity, `active_ops`, and `opening_sessions` under
@@ -379,43 +396,13 @@ impl AgentServer {
             )?,
             None => None,
         };
-        let (skill_snapshot, skill_blobs) = collect_skill_snapshot_for_profiles(
-            &surface.profiles,
-            &surface.skills,
-            std::slice::from_ref(&resolved_profile_id),
-        );
-        let allowed_in_snap = skill_snapshot.allowed_skill_set_for(&resolved_profile_id);
+        let allowed_live = effective_allowed_skill_ids(profile, &surface.skills);
         let resolved_skills: Vec<String> = match &opts.skills {
             Some(requested) => {
-                let mut seen = HashSet::new();
-                let mut dedup = Vec::with_capacity(requested.len());
-                for s in requested {
-                    if !is_valid_skill_id(s)
-                        || !allowed_in_snap.contains(s.as_str())
-                        || !skill_snapshot.skills.contains_key(s)
-                    {
-                        return Err(Error::new("skill-not-allowed", 400).with_details(json!({
-                            "profileId": resolved_profile_id,
-                            "skillId": s,
-                        })));
-                    }
-                    if seen.insert(s.clone()) {
-                        dedup.push(s.clone());
-                    }
-                }
-                dedup
+                validate_explicit_skill_ids(requested, &surface.skills, &allowed_live)?
             }
-            None => skill_snapshot
-                .default_skills_for(&resolved_profile_id)
-                .into_iter()
-                .filter(|s| skill_snapshot.skills.contains_key(s))
-                .collect(),
+            None => effective_default_skill_ids(profile, &surface.skills),
         };
-
-        // Write shared CAS skill blobs to `<dataDir>/.skill-blobs/` BEFORE opening session journal.
-        if !skill_blobs.is_empty() {
-            write_skill_blobs(&self.data_dir, &skill_blobs)?;
-        }
 
         let (acquired_lock, dir_created) =
             if self.storage.lock_scope == StorageLockScope::Session {
@@ -443,14 +430,6 @@ impl AgentServer {
                 return Err(err);
             }
         };
-
-        if !skill_snapshot.has_no_skills()
-            && let Err(err) = write_skill_snapshot_atomic(&paths.skills_path, &skill_snapshot)
-        {
-            journal.close();
-            locked_cleanup_session_paths(&self.sessions_root, &paths, acquired_lock, dir_created);
-            return Err(err);
-        }
 
         let impl_hash = compute_session_implementation_hash(
             &resolved_profile_id,
@@ -559,10 +538,7 @@ impl AgentServer {
         let session = Session::new(
             sid.clone(),
             journal,
-            self.data_dir.clone(),
             paths.artifacts_dir.clone(),
-            paths.skills_path.clone(),
-            skill_snapshot,
             Arc::clone(&self.surface),
             Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
@@ -733,9 +709,8 @@ impl AgentServer {
         if let Some(ref m) = opts.metadata
             && (!m.is_object() || m.to_string().len() > 16_384)
         {
-            return Err(
-                Error::new("invalid-input", 400).with_details(json!({"field": "metadata"})),
-            );
+            return Err(Error::new("invalid-input", 400)
+                .with_details(json!({"field": "metadata", "maxBytes": 16_384})));
         }
 
         // Acquire `new_sid` exclusivity + `fork_readers[source_session_id]` pin under `lifecycle`
@@ -1181,6 +1156,14 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
             Error::new("invalid-server-config", 400).with_details(json!({"field": "dataDir"}))
         );
     }
+    if opts.skill_loader.is_some() && (!opts.skills.is_empty() || opts.skills_explicitly_set) {
+        return Err(Error::new("invalid-server-config", 400).with_details(json!({
+            "reason": "skills-and-skill-loader-mutually-exclusive",
+        })));
+    }
+    if let Some(ref loader) = opts.skill_loader {
+        loader.check_bindable()?;
+    }
     // Validate declarative storage configuration strictly BEFORE creating any directory or lock.
     validate_storage_options(&opts.storage)?;
 
@@ -1206,17 +1189,22 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         }
     }
 
-    // Build and cross-validate the initial immutable `HostSurfaceSnapshot` (generation = 1).
+    // Dry-run validate providers, profiles, tools, and initial skills BEFORE acquiring disk locks
+    // or binding `skill_loader` so invalid configs fail fast without side effects.
+    let precheck_skills = match opts.skill_loader {
+        Some(ref loader) => loader.snapshot(),
+        None => opts.skills,
+    };
     let initial_surface = build_surface_snapshot(
         1,
         &opts.providers,
-        opts.profiles,
-        opts.default_profile_id,
-        startup_mcp_tools,
-        opts.registered_tools,
-        opts.tool_groups,
-        opts.skills,
-        opts.workspace_instructions,
+        opts.profiles.clone(),
+        opts.default_profile_id.clone(),
+        startup_mcp_tools.clone(),
+        opts.registered_tools.clone(),
+        opts.tool_groups.clone(),
+        precheck_skills,
+        opts.workspace_instructions.clone(),
     )?;
 
     let sessions_root = sessions_root_of(&opts.data_dir, &opts.storage);
@@ -1254,6 +1242,72 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         Arc::new(|_ref: String| Box::pin(async { Ok("dummy-credential".to_owned()) }))
     });
 
+    let surface = Arc::new(RwLock::new(Arc::new(initial_surface)));
+    let in_flight_tools = Arc::new(InFlightToolTracker::new());
+    let open_sessions = Arc::new(Mutex::new(HashMap::new()));
+    let lifecycle = Arc::new(Mutex::new(ServerLifecycle {
+        closed: false,
+        active_ops: 0,
+        opening_sessions: 0,
+        surface_updating: false,
+        closing: HashSet::new(),
+        exclusive_ops: HashSet::new(),
+        fork_readers: HashMap::new(),
+        open_by_identity: HashMap::new(),
+        identity_by_session: HashMap::new(),
+        deleting_by_identity: HashSet::new(),
+    }));
+    let lifecycle_notify = Arc::new(Notify::new());
+    let coordinator = Arc::new(SurfaceCoordinator {
+        surface: Arc::clone(&surface),
+        update_mutex: tokio::sync::Mutex::new(()),
+        in_flight_tools: Arc::clone(&in_flight_tools),
+        open_sessions: Arc::clone(&open_sessions),
+        lifecycle: Arc::clone(&lifecycle),
+        lifecycle_notify: Arc::clone(&lifecycle_notify),
+    });
+
+    // Post-startup atomic 1-to-1 binding: hold `coordinator.update_mutex` while binding `loader`
+    // and installing the bind-time snapshot so any concurrent watcher reload waits until generation 1
+    // reflects the exact bind-time snapshot (zero TOCTOU!).
+    if let Some(ref loader) = opts.skill_loader {
+        let _bind_guard = coordinator
+            .update_mutex
+            .try_lock()
+            .expect("fresh SurfaceCoordinator update_mutex is uncontended");
+        let sink = ServerSkillSink::new(Arc::downgrade(&coordinator));
+        let bind_skills = match loader.bind(sink) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(mut lk) = volume_lock.take() {
+                    lk.close();
+                }
+                return Err(err);
+            }
+        };
+        let bound_surface = match build_surface_snapshot(
+            1,
+            &opts.providers,
+            opts.profiles,
+            opts.default_profile_id,
+            startup_mcp_tools,
+            opts.registered_tools,
+            opts.tool_groups,
+            bind_skills,
+            opts.workspace_instructions,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                loader.unbind();
+                if let Some(mut lk) = volume_lock.take() {
+                    lk.close();
+                }
+                return Err(err);
+            }
+        };
+        *surface.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(bound_surface);
+    }
+
     let (close_done_tx, _) = watch::channel(false);
 
     Ok(AgentServer {
@@ -1262,29 +1316,19 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         sessions_root,
         lock: Mutex::new(volume_lock),
         session_locks: Arc::new(Mutex::new(HashMap::new())),
-        surface: Arc::new(RwLock::new(Arc::new(initial_surface))),
-        update_mutex: tokio::sync::Mutex::new(()),
-        in_flight_tools: Arc::new(InFlightToolTracker::new()),
+        surface,
+        coordinator,
+        skill_loader: opts.skill_loader,
+        in_flight_tools,
         resolve_credential,
         resolve_spawn: opts.resolve_spawn,
         protocol: opts.protocol,
         on_interaction: opts.on_interaction,
-        open_sessions: Arc::new(Mutex::new(HashMap::new())),
+        open_sessions,
         #[cfg(feature = "mcp")]
         mcp_connections: Mutex::new(mcp_connections),
-        lifecycle: Arc::new(Mutex::new(ServerLifecycle {
-            closed: false,
-            active_ops: 0,
-            opening_sessions: 0,
-            surface_updating: false,
-            closing: HashSet::new(),
-            exclusive_ops: HashSet::new(),
-            fork_readers: HashMap::new(),
-            open_by_identity: HashMap::new(),
-            identity_by_session: HashMap::new(),
-            deleting_by_identity: HashSet::new(),
-        })),
-        lifecycle_notify: Arc::new(Notify::new()),
+        lifecycle,
+        lifecycle_notify,
         close_done_tx,
     })
 }

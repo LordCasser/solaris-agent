@@ -56,8 +56,10 @@ class SecondaryMetaIndex:
         self.active_calls: dict[str, tuple[int, dict[str, Any]]] = {}
         self.active_running_calls: set[str] = set()
 
-        # Requests (global latest non-null)
+        # Requests (per-seq + resultBody artifact index + global latest non-null)
         self.requests_latest: dict[str, tuple[int, dict[str, Any]]] = {}
+        self.requests_meta_at: dict[tuple[str, int], dict[str, Any]] = {}
+        self.request_refs_by_result_body: dict[str, list[tuple[str, int]]] = {}
 
         # Working-set & timeline tracking
         self.active_conversation_keys: set[str] = set()
@@ -145,6 +147,10 @@ class SecondaryMetaIndex:
             rref = r_meta.get("requestRef")
             if isinstance(rref, str) and rref:
                 self.requests_latest[rref] = (seq, r_meta)
+                self.requests_meta_at[(rref, seq)] = r_meta
+                rb_ref = r_meta.get("resultBodyArtifactRef")
+                if isinstance(rb_ref, str) and rb_ref:
+                    self.request_refs_by_result_body.setdefault(rb_ref, []).append((rref, seq))
 
         for t_meta in meta.get("turns") or ():
             cid = t_meta.get("cid")

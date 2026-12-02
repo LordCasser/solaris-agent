@@ -20,7 +20,6 @@ use crate::storage::{
     cleanup_lock_file, file_identity, is_valid_session_id, locked_cleanup_session_paths,
     session_paths_of, verify_readonly_meta_from_path,
 };
-use crate::surface::skills::load_skill_snapshot;
 use crate::util::ids::new_ref;
 
 use super::agent_server::AgentServer;
@@ -263,7 +262,6 @@ impl Drop for PendingOpenGuard {
 
 /// Owned snapshot of `AgentServer` fields needed to build a `Session` inside `spawn_blocking`.
 pub(super) struct SessionBuildContext {
-    pub(super) data_dir: PathBuf,
     pub(super) surface: Arc<std::sync::RwLock<Arc<crate::surface::HostSurfaceSnapshot>>>,
     pub(super) in_flight_tools: Arc<crate::surface::InFlightToolTracker>,
     pub(super) resolve_credential: crate::session::CredentialResolverFn,
@@ -322,15 +320,11 @@ impl SessionBuildContext {
             drop(journal);
             return Err(err);
         }
-        let skill_snapshot = load_skill_snapshot(&paths.skills_path, &self.data_dir)?;
         let (registered, on_closing, on_close) = self.make_session_hooks();
         let session = Session::new(
             session_id.to_owned(),
             journal,
-            self.data_dir.clone(),
             paths.artifacts_dir.clone(),
-            paths.skills_path.clone(),
-            skill_snapshot,
             Arc::clone(&self.surface),
             Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
@@ -470,7 +464,6 @@ fn make_session_hooks_parts(
 impl AgentServer {
     pub(super) fn build_context(&self) -> SessionBuildContext {
         SessionBuildContext {
-            data_dir: self.data_dir.clone(),
             surface: Arc::clone(&self.surface),
             in_flight_tools: Arc::clone(&self.in_flight_tools),
             resolve_credential: Arc::clone(&self.resolve_credential),
@@ -863,6 +856,12 @@ impl AgentServer {
             tx: &self.close_done_tx,
         };
 
+        // Close order: FIRST unbind `skill_loader`, stop its background watcher, and drain any
+        // in-flight `reload()` (absorbing `503 server-closed`), THEN close sessions & release locks.
+        if let Some(ref loader) = self.skill_loader {
+            loader.stop_and_drain_for_server_close().await;
+        }
+
         loop {
             let sessions: Vec<Arc<Session>> = self
                 .open_sessions
@@ -929,6 +928,9 @@ impl AgentServer {
 
 impl Drop for AgentServer {
     fn drop(&mut self) {
+        if let Some(ref loader) = self.skill_loader {
+            loader.detach_on_server_drop();
+        }
         {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             lc.closed = true;

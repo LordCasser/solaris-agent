@@ -26,7 +26,6 @@ use crate::runtime::scheduler::scheduling_turn::SchedulingTurn;
 use crate::runtime::tools::evidence::load_evidence_value;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::runtime::tools::submit_turn_output::SUBMIT_TURN_OUTPUT_NAME;
-use crate::surface::skills::LoadedSkillSnapshot;
 use crate::surface::HostSurfaceSnapshot;
 use crate::util::time::now;
 
@@ -106,7 +105,6 @@ pub(in crate::runtime::execution) struct DriverMutable {
     pub(in crate::runtime::execution) phase: String,
     pub(in crate::runtime::execution) turn_task: Option<tokio::task::JoinHandle<()>>,
     pub(in crate::runtime::execution) active_pinned_core: Option<Arc<HostSurfaceSnapshot>>,
-    pub(in crate::runtime::execution) active_pinned_skill_snapshot: Option<Arc<LoadedSkillSnapshot>>,
     pub(in crate::runtime::execution) active_model_abort: Option<tokio::task::AbortHandle>,
     pub(in crate::runtime::execution) scheduling_turn: Option<Arc<SchedulingTurn>>,
     pub(in crate::runtime::execution) batch_abort_tx: Option<watch::Sender<bool>>,
@@ -233,7 +231,6 @@ impl ConversationTurnDriver {
                 phase: "Idle".to_owned(),
                 turn_task: None,
                 active_pinned_core: None,
-                active_pinned_skill_snapshot: None,
                 active_model_abort: None,
                 scheduling_turn: None,
                 batch_abort_tx: None,
@@ -253,10 +250,6 @@ impl ConversationTurnDriver {
     /// 3) inside commit lock on recovered pending approval resumption.
     pub(crate) fn active_pinned_core(&self) -> Option<Arc<HostSurfaceSnapshot>> {
         self.state.lock().unwrap().active_pinned_core.clone()
-    }
-
-    pub(crate) fn active_pinned_skill_snapshot(&self) -> Option<Arc<LoadedSkillSnapshot>> {
-        self.state.lock().unwrap().active_pinned_skill_snapshot.clone()
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -484,28 +477,13 @@ impl ConversationTurnDriver {
                 .ok()
                 .flatten()
         };
-        // Pin core HostSurfaceSnapshot AND session LoadedSkillSnapshot atomically inside a single
-        // `Session.state -> surface.read()` critical section BEFORE spawning the turn task so
-        // concurrent mid-turn `update_surface({ refresh_open_session_skills: true })` or
-        // `steer`/`interrupt` directives NEVER observe torn `(core, skill_snapshot)` pairs!
-        let (pinned_core, pinned_skill_snapshot) = self
-            .core
-            .with_state(|st| {
-                Ok((
-                    self.core.surface_snapshot(),
-                    Arc::new(st.skill_snapshot.clone()),
-                ))
-            })
-            .unwrap_or_else(|_| {
-                (
-                    self.core.surface_snapshot(),
-                    Arc::new(LoadedSkillSnapshot::default()),
-                )
-            });
+        // Pin immutable `HostSurfaceSnapshot` (including live in-memory `skills`) at Turn Start
+        // BEFORE spawning the turn task so concurrent `update_surface` / `SkillLoader::reload`
+        // NEVER mutates Layer 3 or `load_skill` mid-turn (KV-cache stability!).
+        let pinned_core = self.core.surface_snapshot();
         {
             let mut g = self.state.lock().unwrap();
             g.active_pinned_core = Some(Arc::clone(&pinned_core));
-            g.active_pinned_skill_snapshot = Some(Arc::clone(&pinned_skill_snapshot));
             g.accepted_contract_output = None;
             g.pending_settle_candidate = rehydrated_candidate;
             g.seen_failed_call_refs.clear();
@@ -531,14 +509,12 @@ impl ConversationTurnDriver {
                 req_run,
                 recovered_pending_calls,
                 pinned_core,
-                pinned_skill_snapshot,
             )
             .await;
             drv.quota_tracker.pause_clock();
             let sched = {
                 let mut g = drv.state.lock().unwrap();
                 g.active_pinned_core = None;
-                g.active_pinned_skill_snapshot = None;
                 g.scheduling_turn.take()
             };
             if let Some(st) = sched {
@@ -563,7 +539,6 @@ impl ConversationTurnDriver {
         request_id: String,
         recovered_pending_calls: Option<Vec<RecoveredPendingCall>>,
         pinned_core: Arc<HostSurfaceSnapshot>,
-        pinned_skill_snapshot: Arc<LoadedSkillSnapshot>,
     ) {
         let init = self.core.with_state(|st| -> Result<_> {
             let Some(conv) = st.get_conversation(&self.cid) else {
@@ -602,7 +577,6 @@ impl ConversationTurnDriver {
                 scheduling_enabled,
                 &sched_turn,
                 &pinned_core,
-                &pinned_skill_snapshot,
             )
             .await;
 
@@ -624,7 +598,6 @@ impl ConversationTurnDriver {
         scheduling_enabled: bool,
         sched_turn: &Arc<SchedulingTurn>,
         pinned_core: &Arc<HostSurfaceSnapshot>,
-        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
     ) -> Result<()> {
         if let Some(pending_calls) = recovered_pending_calls
             && !pending_calls.is_empty()
@@ -635,7 +608,6 @@ impl ConversationTurnDriver {
                 pending_calls,
                 sched_turn,
                 pinned_core,
-                pinned_skill_snapshot,
             )
             .await?;
         }
@@ -696,7 +668,6 @@ impl ConversationTurnDriver {
                     &profile,
                     scheduling_enabled,
                     pinned_core,
-                    pinned_skill_snapshot,
                 )
                 .await?
             {
@@ -724,7 +695,6 @@ impl ConversationTurnDriver {
                     &profile,
                     sched_turn,
                     pinned_core,
-                    pinned_skill_snapshot,
                 )
                 .await?;
                 if *self.cancel_rx.borrow() {

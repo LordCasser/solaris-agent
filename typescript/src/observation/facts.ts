@@ -24,6 +24,12 @@ export type ToolFactView = {
   readonly value?: unknown;
 };
 
+export type ToolFactsQueryOptions = {
+  readonly conversationId?: string;
+  readonly branchId?: string;
+  readonly includeValues?: boolean;
+};
+
 export type ToolFactsByRefsOptions = {
   readonly includeValues?: boolean;
   readonly branchId?: string;

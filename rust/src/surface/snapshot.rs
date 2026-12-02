@@ -18,7 +18,9 @@ use crate::definitions::{
     valid_tool_group, valid_tool_group_pattern, valid_tool_kind,
 };
 use crate::errors::{Error, Result};
-use crate::surface::skills::{NormalizedSkill, normalize_skill_definition};
+use crate::surface::skills::{
+    NormalizedSkill, normalize_skill_definition, validate_skill_list_prefix,
+};
 
 tokio::task_local! {
     /// Task-local flag checked alongside [`IN_COMMIT_THREAD_DEPTH`]; callers that explicitly scope
@@ -125,9 +127,6 @@ pub struct UpdateSurfacePatch {
     pub skills: Option<Vec<SkillDefinition>>,
     /// `None` = unchanged; `Some(None)` = clear; `Some(Some(text))` = set workspace instructions.
     pub workspace_instructions: Option<Option<String>>,
-    /// When `true`, strictly validate & atomically refresh `skills.json` and in-memory skill snapshots
-    /// for all open sessions using a two-phase staging protocol.
-    pub refresh_open_session_skills: bool,
 }
 
 impl UpdateSurfacePatch {
@@ -190,11 +189,6 @@ impl UpdateSurfacePatch {
         self.workspace_instructions = Some(instructions);
         self
     }
-
-    pub fn with_refresh_open_session_skills(mut self, refresh: bool) -> Self {
-        self.refresh_open_session_skills = refresh;
-        self
-    }
 }
 
 /// Result returned by [`crate::AgentServer::update_surface`].
@@ -203,9 +197,7 @@ pub struct UpdateSurfaceResult {
     pub changed: bool,
     /// Resolves once all in-flight tool calls referencing replaced/removed tools have completed.
     pub retired: BoxFuture<()>,
-    pub skills_refreshed: bool,
     pub binding_failures: BTreeMap<String, String>,
-    pub skill_refresh_failures: BTreeMap<String, String>,
 }
 
 
@@ -280,6 +272,10 @@ impl EffectiveSurface {
 
     pub(crate) fn workspace_instructions(&self) -> Option<&str> {
         self.core.workspace_instructions.as_deref()
+    }
+
+    pub(crate) fn skills(&self) -> &BTreeMap<String, NormalizedSkill> {
+        &self.core.skills
     }
 
     /// Iterate all visible registered tools (pinned core + non-colliding live dynamic group tools).
@@ -632,13 +628,6 @@ pub(crate) fn build_surface_snapshot(
                         "skillId": sid,
                     })));
                 }
-                if !skills_map.contains_key(sid) {
-                    return Err(Error::new("skill-not-registered", 400).with_details(json!({
-                        "profile": prof.id,
-                        "field": "knowledge.defaultSkills",
-                        "skillId": sid,
-                    })));
-                }
             }
             for pat in &k.allowed_skills {
                 if !is_valid_skill_pattern(pat) {
@@ -646,13 +635,6 @@ pub(crate) fn build_surface_snapshot(
                         "profile": prof.id,
                         "field": "knowledge.allowedSkills",
                         "pattern": pat,
-                    })));
-                }
-                if !pat.contains('*') && !skills_map.contains_key(pat) {
-                    return Err(Error::new("skill-not-registered", 400).with_details(json!({
-                        "profile": prof.id,
-                        "field": "knowledge.allowedSkills",
-                        "skillId": pat,
                     })));
                 }
             }
@@ -678,15 +660,19 @@ pub(crate) fn build_surface_snapshot(
 pub(crate) fn server_list_skills(
     snap: &HostSurfaceSnapshot,
     prefix: Option<&str>,
-) -> Vec<SkillSummary> {
-    snap.skills
+) -> Result<Vec<SkillSummary>> {
+    if let Some(p) = prefix {
+        validate_skill_list_prefix(p)?;
+    }
+    Ok(snap
+        .skills
         .values()
         .filter(|ns| match prefix {
             Some(p) if !p.is_empty() => ns.id.starts_with(p),
             _ => true,
         })
         .map(NormalizedSkill::to_summary)
-        .collect()
+        .collect())
 }
 
 fn approval_policy_tag(pol: Option<&ApprovalPolicy>) -> &'static str {

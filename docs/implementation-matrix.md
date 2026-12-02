@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.10.1）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.11.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-02 统一内存 `SkillLoader`、`Session.updateMetadata` 与只读轨迹闭环（v0.11.0 三语言齐平归档）
+
+[v0-11-0-live-skill-loader-metadata-and-trajectory-reads](../openspec/changes/archive/2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads/tasks.md) 在正式编码前经独立 `software-architect` 3 轮对抗规格审查（全部 5 P0 / 6 P1 / 4 P2 / R2 3 项清零），随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地统一内存 `SkillLoader`（多根加载、`staticSkills` 深拷贝、`transform`、只读枚举与严格 `SKILL_ID` 前缀校验、零依赖防抖目录与附属资源监控、合并单飞 `reload()`、重入快速失败 `409 reentrant-surface-update`、1-to-1 后置原子绑定与 `409 skill-loader-managed` 单一写入源、`503 loader-closed` 与关闭后冻结读，彻底消除 `.skill-blobs/`、`skills.json`、`refreshOpenSessionSkills` 与 `409 skill-in-use`，单会话目录恢复 100% 自包含且保留 `deleteSession` 遗留清理，新增第 15 类 `WatchStream` 事件 `skills_changed`）、`Session.updateMetadata` 原子合并更新（与 `Conversation.metadata` 严格隔离、对齐三语言 `Session.view()` / `rewind()` `forkNode` / `forkSession`）、完整只读轨迹闭环（`branches()`、`SessionInspector.turns()`、`turns`/`toolFacts` 全分支 `branchId` 与受控验签分片 `readArtifact()`，修复三语言内联 `<= 8 KiB` 图片 `sha256` 误索引，补齐 `preparedArtifactRef` 与预水合 `RequestMeta.resultBodyArtifactRef` 及零字段时间线区间会计请求可见性，强制递增派生 `INDEX_VERSION` 至 TS `4` / Py `7` / Rust `7`），沿用 `SESSION_SCHEMA_VERSION = 6` 并清理 Rust 2 条 `dead_code` 告警。三语言实现各经 2–3 轮独立架构师代码审查及跨语言边界交叉验证全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**386/386 通过**（含 `v0-11-0-live-skill-loader-metadata-and-trajectory-reads.test.ts` 全套对抗与审查回归） | `npm run test:package`：**PASS**（`0.11.0`, 247 entries, 8 prompts） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，115 文件 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**235 passed, 249 subtests passed**（核心 `dependencies = []`，含 `test_v0_11_0_live_skill_loader_metadata_and_trajectory_reads.py` 10 项对抗套件 5× 零抖动） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.11.0-py3-none-any.whl`, 130 entries, 8 prompts） | 3 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，111 模块 0 向上/0 SCC） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**276 passed, 0 failed（0 warnings）**；`--all-targets`：**274 passed, 0 failed（0 warnings）**（`0` 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.11.0.crate`, 187 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 向上/0 SCC） |
 
 ## 2026-12-01 Rust `serde_json/preserve_order` 特性统一兼容补丁（v0.10.1）
 

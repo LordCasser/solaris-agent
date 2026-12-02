@@ -72,7 +72,7 @@ def _is_session_artifact_reachable(records: dict[str, Any], ref: str) -> bool:
                 return True
             rparts = val.get("receiptParts")
             if isinstance(rparts, list) and any(
-                isinstance(p, dict) and ref in (p.get("artifactRef"), p.get("sha256"))
+                isinstance(p, dict) and "data" not in p and p.get("artifactRef") == ref
                 for p in rparts
             ):
                 return True
@@ -82,7 +82,7 @@ def _is_session_artifact_reachable(records: dict[str, Any], ref: str) -> bool:
                 continue
             parts = val.get("parts")
             if isinstance(parts, list) and any(
-                isinstance(p, dict) and ref in (p.get("artifactRef"), p.get("sha256"))
+                isinstance(p, dict) and "data" not in p and p.get("artifactRef") == ref
                 for p in parts
             ):
                 return True

@@ -25,15 +25,17 @@ pub mod watch {
 }
 
 pub use crate::observation::indexed::{
-    InspectorSessionView, MessageSummariesOptions, MessageSummary, MessageSummaryPage,
-    MessagesPage, MessagesPageOptions, MessagesPageQuery, SessionSummary, SessionSummaryStatus,
-    ToolFactsByRefsOptions, ToolFactsByRefsResult,
+    ArtifactKind, ArtifactSlice, BranchSummary, DEFAULT_READ_ARTIFACT_BYTES, InspectorSessionView,
+    MAX_READ_ARTIFACT_BYTES, MessageSummariesOptions, MessageSummary, MessageSummaryPage,
+    MessagesPage, MessagesPageOptions, MessagesPageQuery, ReadArtifactOptions, SessionSummary,
+    SessionSummaryStatus, ToolFactsByRefsOptions, ToolFactsByRefsResult,
 };
 pub use conversation::{ConversationHandle, CreateConversationOptions, ProbeOptions};
 pub use directive::{DirectiveBehavior, DirectiveOptions};
 pub use events::PostEventOptions;
 pub use inspector::SessionInspector;
 pub use interactions::{InteractionCallbackFn, InteractionChannel, InteractionSubscription};
+pub use overrides::UpdateMetadataOptions;
 pub use registry::ConversationRegistry;
 pub use session::{CredentialResolverFn, Session};
 pub use watch::{MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS, WatchStream};

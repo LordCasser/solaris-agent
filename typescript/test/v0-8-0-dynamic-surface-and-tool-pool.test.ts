@@ -871,14 +871,13 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   assert.equal(s2.view().implementation?.compatible, true);
   assert.equal(s3Cold.view().implementation?.compatible, false);
 
-  // Two-phase skill refresh FAILURE test: unregistered skill aborts Phase 1 BEFORE swapping surface!
+  // Invalid skill ID in updateSurface MUST abort Phase 1 BEFORE swapping surface!
   await assert.rejects(
     () => server3.updateSurface({
-      profiles: [makeProfWithSkill(true, 'missing_skill')],
+      skills: [{ id: '../bad-skill', description: 'Bad', body: 'Bad' }],
       workspaceInstructions: 'WS_ABORTED',
-      refreshOpenSessionSkills: true,
     }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-not-registered' && e.status === 400,
+    (e: unknown) => e instanceof ServiceError && e.code === 'invalid-skill' && e.status === 400,
   );
   // Confirm surface was NOT mutated on abort!
   await s2.submit('still v2');
@@ -886,7 +885,7 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   assert.ok(protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('WS_V2'));
   assert.ok(!protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('WS_ABORTED'));
 
-  // Update skill to V2 + update core tool schema + `workspaceInstructions: 'WS_V3'` + `refreshOpenSessionSkills: true`
+  // Update skill to V2 + update core tool schema + `workspaceInstructions: 'WS_V3'` (in-memory live surface)
   const coreAV3 = defineTool({
     name: 'core_a',
     description: 'Tool core_a v3',
@@ -897,12 +896,9 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
     registeredTools: [coreAV3],
     skills: [skillV2],
     workspaceInstructions: 'WS_V3',
-    refreshOpenSessionSkills: true,
   });
   assert.equal(upRes.changed, true);
-  assert.equal(upRes.skillsRefreshed, true);
   assert.equal(upRes.bindingFailures, undefined);
-  assert.equal(upRes.skillRefreshFailures, undefined);
 
   // S2 (was compatible) advanced BINDING_KEY synchronously & sees WS_V3 + SKILL_BODY_V2!
   assert.equal(s2.view().implementation?.compatible, true);
@@ -915,7 +911,7 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   assert.ok(sysPromptV3.includes('WS_V3'));
   assert.ok(sysPromptV3.includes('SKILL_BODY_V2'));
 
-  // Cold reopen S2 STILL loads SKILL_BODY_V2 from frozen skills.json + CAS `.skill-blobs/` AND stays compatible: true!
+  // Cold reopen S2 reads live in-memory SKILL_BODY_V2 from HostSurface AND stays compatible: true!
   await s2.close();
   await s3Cold.close();
 
@@ -925,26 +921,19 @@ test('v0.8.0 P0-5: dynamic MCP offline compat, sync BINDING_KEY advance (never w
   await s2Reopened.whenIdle();
   assert.ok(protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('SKILL_BODY_V2'));
 
-  // Removing a skill pinned in any branch's `loadedSkills` MUST be rejected with `409 skill-in-use`!
-  await assert.rejects(
-    () => server3.updateSurface({
-      profiles: [makeProfWithSkill(false)],
-      skills: [],
-      refreshOpenSessionSkills: true,
-    }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'skill-in-use' && e.status === 409,
-  );
-  await s2Reopened.close();
-
-  // For a session whose skills are unpinned (`skills: []` at birth, on-demand only), empty skill refresh
-  // overwrites old `skills.json` so old skills do NOT resurrect on cold reopen!
-  const s2OnDemand = await server3.createSession({ sessionId: 'S2-ondemand', profileId: 'main', skills: [] });
-  const clearSkillsRes = await server3.updateSurface({
+  // v0.11.0: removing a skill pinned in `loadedSkills` succeeds cleanly (no `409 skill-in-use`) and omits it on next turn!
+  const clearPinnedRes = await server3.updateSurface({
     profiles: [makeProfWithSkill(false)],
     skills: [],
-    refreshOpenSessionSkills: true,
   });
-  assert.equal(clearSkillsRes.skillsRefreshed, true);
+  assert.equal(clearPinnedRes.changed, true);
+  await s2Reopened.submit('after clearing pinned skill');
+  await s2Reopened.whenIdle();
+  assert.ok(!protocol3.requests.at(-1)!.payload.messages[0]!.content.includes('SKILL_BODY_V2'));
+  await s2Reopened.close();
+
+  // For a session whose skills are unpinned (`skills: []` at birth), cold reopen stays clean with zero skills!
+  const s2OnDemand = await server3.createSession({ sessionId: 'S2-ondemand', profileId: 'main', skills: [] });
   await s2OnDemand.close();
 
   const s2Cleared = await server3.openSession('S2-ondemand');

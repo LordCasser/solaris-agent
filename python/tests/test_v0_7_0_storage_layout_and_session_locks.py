@@ -382,8 +382,6 @@ def test_v0_7_0_invalid_storage_options_rejected_synchronously_without_touching_
         {"lockScope": "session", "layout": "per-session-dir", "lockFile": "ARTIFACTS"},
         {"lockScope": "session", "layout": "per-session-dir", "lockFile": "index"},
         {"lockScope": "session", "layout": "per-session-dir", "lockFile": "Index"},
-        {"lockScope": "session", "layout": "per-session-dir", "lockFile": "skills.json"},
-        {"lockScope": "session", "layout": "per-session-dir", "lockFile": "SKILLS.JSON"},
         {"lockScope": "session", "layout": "per-session-dir", "lockFile": "journal.jsonl"},
         {"lockScope": "session", "layout": "per-session-dir", "lockFile": "Journal.JSONL"},
         {"lockScope": "session", "layout": "per-session-dir", "journalFile": "events.jsonl", "lockFile": "EVENTS.jsonl"},
@@ -396,8 +394,6 @@ def test_v0_7_0_invalid_storage_options_rejected_synchronously_without_touching_
         {"lockScope": "session", "layout": "flat", "lockFile": "foo.ARTIFACTS"},
         {"lockScope": "session", "layout": "flat", "lockFile": ".index"},
         {"lockScope": "session", "layout": "flat", "lockFile": "foo.index"},
-        {"lockScope": "session", "layout": "flat", "lockFile": ".skills.json"},
-        {"lockScope": "session", "layout": "flat", "lockFile": "foo.SKILLS.JSON"},
         # [P0-2] Volume lock collisions (case-insensitive sessionsDir first segment, and root-level session-ID prefix!)
         {"lockScope": "volume", "sessionsDir": "sessions", "lockFile": "sessions"},
         {"lockScope": "volume", "sessionsDir": "sessions", "lockFile": "SESSIONS"},

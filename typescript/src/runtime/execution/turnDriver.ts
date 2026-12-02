@@ -19,7 +19,6 @@ import {
   type TurnRecord,
 } from '../../records/conversation.js';
 import type { Change } from '../../storage/journal.js';
-import type { LoadedSkillSnapshot } from '../../surface/skills.js';
 import {
   runDetachedFromCommitLock,
   type HostSurfaceSnapshot,
@@ -98,7 +97,6 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   private readonly idleWaiters = new Set<() => void>();
   readonly activeToolCallRefs = new Set<string>();
   pinnedCoreSurface: HostSurfaceSnapshot | null = null;
-  pinnedSkillSnapshot: LoadedSkillSnapshot | null = null;
   acceptedContractOutput: { hasOutput: boolean; value: unknown } = { hasOutput: false, value: undefined };
   pendingReplyCandidate: ReplyCandidate | null = null;
   settleBounceCount = 0;
@@ -131,10 +129,6 @@ export class ConversationTurnDriver implements DriverExecutionContext {
 
   effectiveTurnSurface(): HostSurfaceSnapshot {
     return resolveEffectiveTurnSurface(this.pinnedCoreSurface, this.host.getSurface());
-  }
-
-  effectiveSkillSnapshot(): LoadedSkillSnapshot {
-    return this.pinnedSkillSnapshot ?? this.host.getSkillSnapshot();
   }
 
   activeProfile(surface?: HostSurfaceSnapshot): ProfileDefinition {
@@ -707,7 +701,6 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       this.turnAbort = null;
       this.streamAbort = null;
       this.pinnedCoreSurface = null;
-      this.pinnedSkillSnapshot = null;
       this.schedulingTurn?.stop();
       this.schedulingTurn = null;
     }
@@ -759,7 +752,6 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     const isResuming = options?.resumeExistingTurn === true || conv.lifecycle === 'paused';
     const turnId = (isResuming && conv.activeTurnId !== null) ? conv.activeTurnId : newRef();
     this.pinnedCoreSurface = this.host.getSurface();
-    this.pinnedSkillSnapshot = this.host.getSkillSnapshot();
     this.activeTurnId = turnId;
     this.activeRequestId = requestId;
     this.turnAbort = new AbortController();

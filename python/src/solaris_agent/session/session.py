@@ -2,15 +2,19 @@
 
 import asyncio
 import inspect
+import json
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..definitions.tool import ToolDefinition
 from ..errors import ServiceError
 from ..observation.indexed_reads import (
+    query_branches,
     query_message_summaries,
     query_messages_page,
+    query_read_artifact,
     query_tool_facts_by_refs,
+    query_turns,
 )
 from ..observation.usage import project_usage
 from ..observation.views import (
@@ -26,6 +30,7 @@ from ..records import binding as binding_rec
 from ..records.closure import point_ready
 from ..records.conversation import (
     CONVERSATION_PREFIX,
+    MAX_CONVERSATION_METADATA_BYTES,
     SESSION_META_KEY,
     check_conversation_record,
     conversation_change,
@@ -36,6 +41,7 @@ from ..records.conversation import (
     session_meta_change,
     turn_change,
     turn_key,
+    validate_json_persistable,
 )
 from ..records.interaction import load_interactions
 from ..records.summary import OverlayRecords
@@ -50,12 +56,10 @@ from ..runtime.scheduler.background import BackgroundTaskManager
 from ..runtime.sideband import run_sideband
 from ..runtime.taskboard import can_read_conversation_task_board
 from ..storage.journal import Journal
-from ..storage.layout import skill_blobs_dir_of
 from ..surface.implementation import (
     check_active_branch_referential_integrity,
     extract_active_branch_seeds,
 )
-from ..surface.skills import LoadedSkillSnapshot
 from ..surface.snapshot import IN_COMMIT_LOCK_SESSIONS, HostSurfaceSnapshot
 from ..util.ids import new_ref
 from ..util.json_copy import clone
@@ -95,9 +99,6 @@ class Session:
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
         resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
         artifacts_dir: str | Path | None = None,
-        blobs_dir: str | Path | None = None,
-        skills_path: str | Path | None = None,
-        skill_snapshot: LoadedSkillSnapshot | None = None,
         on_close: Callable[[str], None] | None = None,
     ) -> None:
         self.session_id = session_id
@@ -122,17 +123,6 @@ class Session:
             Path(artifacts_dir)
             if artifacts_dir is not None
             else Path(journal.path).with_name(Path(journal.path).stem + ".artifacts")
-        )
-        self.blobs_dir: Path = (
-            Path(blobs_dir)
-            if blobs_dir is not None
-            else skill_blobs_dir_of(Path(journal.path).parent)
-        )
-        self.skills_path: Path | None = Path(skills_path) if skills_path is not None else None
-        self.skill_snapshot: LoadedSkillSnapshot = (
-            skill_snapshot
-            if skill_snapshot is not None
-            else LoadedSkillSnapshot(blobs_dir=self.blobs_dir)
         )
         self._commit_lock = asyncio.Lock()
         self._state_listeners: list[Callable[[], None]] = []
@@ -377,10 +367,19 @@ class Session:
             session_id=self.session_id,
         )
 
-    def turns(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
+    def branches(self) -> list[dict[str, Any]]:
+        """Return deterministic topology of all active and frozen branches (0 journal body pread)."""
         self._ensure_open()
-        cid = conversation_id or self.conversations.foreground().id
-        return clone(load_conversation_turns(self.journal.records, cid))
+        return query_branches(self.journal)
+
+    def turns(
+        self,
+        conversation_id: str | None = None,
+        *,
+        branch_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self._ensure_open()
+        return query_turns(self.journal, conversation_id, branch_id=branch_id)
 
     def messages(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
         self._ensure_open()
@@ -483,6 +482,8 @@ class Session:
             branch_id=branch_id,
         )
 
+    toolFacts = tool_facts
+
     def tool_facts_by_refs(
         self,
         call_refs: Sequence[str],
@@ -512,6 +513,31 @@ class Session:
             call_ref,
             branch_id=branch_id,
         )
+
+    toolValue = tool_value
+
+    def read_artifact(
+        self,
+        artifact_ref: str,
+        options: dict[str, Any] | None = None,
+        *,
+        branch_id: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Controlled, branch-scoped, SHA-256-verified bounded slice read of one session artifact."""
+        self._ensure_open()
+        return query_read_artifact(
+            self.journal,
+            self.artifacts_dir,
+            artifact_ref,
+            options,
+            branch_id=branch_id,
+            offset=offset,
+            limit=limit,
+        )
+
+    readArtifact = read_artifact
 
     def usage(
         self,
@@ -683,7 +709,118 @@ class Session:
     async def recover(self) -> dict[str, Any]:
         return await recover_session(self)
 
-    # ==================== Limits, Compaction, Events, Rebind, Rewind, Sideband ====================
+    # ==================== Metadata, Limits, Compaction, Events, Rebind, Rewind, Sideband ====================
+
+    async def update_metadata(
+        self,
+        patch: dict[str, Any],
+        options: dict[str, Any] | None = None,
+        *,
+        touch_updated_at: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically top-level merge-patch ``session:meta.metadata`` via standard timeline commit (never touches Conversation.metadata)."""
+        self._ensure_open()
+        if not isinstance(patch, dict):
+            raise ServiceError("invalid-input", 400, {"field": "metadata"})
+        validate_json_persistable(patch, field="metadata")
+
+        eff_touch = False
+        if options is not None:
+            if not isinstance(options, dict):
+                raise ServiceError("invalid-input", 400, {"field": "options"})
+            extra = set(options) - {"touchUpdatedAt", "touch_updated_at"}
+            if extra:
+                raise ServiceError("invalid-input", 400, {"unknownFields": sorted(extra)})
+            if "touchUpdatedAt" in options and "touch_updated_at" in options:
+                raise ServiceError("invalid-input", 400, {"field": "touchUpdatedAt"})
+            if "touchUpdatedAt" in options:
+                raw_t = options["touchUpdatedAt"]
+                if type(raw_t) is not bool:
+                    raise ServiceError("invalid-input", 400, {"field": "touchUpdatedAt"})
+                eff_touch = raw_t
+            elif "touch_updated_at" in options:
+                raw_t = options["touch_updated_at"]
+                if type(raw_t) is not bool:
+                    raise ServiceError("invalid-input", 400, {"field": "touchUpdatedAt"})
+                eff_touch = raw_t
+
+        if touch_updated_at is not None:
+            if type(touch_updated_at) is not bool:
+                raise ServiceError("invalid-input", 400, {"field": "touchUpdatedAt"})
+            eff_touch = touch_updated_at
+
+        clean_patch = clone(patch)
+
+        def _canonical_meta(val: dict[str, Any] | None) -> str | None:
+            if val is None:
+                return None
+            return json.dumps(val, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+        def _commit() -> dict[str, Any] | None:
+            meta = self.journal.records.get(SESSION_META_KEY)
+            if not isinstance(meta, dict):
+                raise ServiceError("corrupt-session", 503)
+            raw_existing = meta.get("metadata")
+            has_existing_key = "metadata" in meta
+            existing_is_legacy_empty = has_existing_key and (
+                not isinstance(raw_existing, dict) or len(raw_existing) == 0
+            )
+            merged: dict[str, Any] = clone(raw_existing) if isinstance(raw_existing, dict) else {}
+
+            for k, v in clean_patch.items():
+                if v is None:
+                    merged.pop(k, None)
+                else:
+                    merged[k] = clone(v)
+
+            if merged:
+                encoded = json.dumps(
+                    merged,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                if len(encoded) > MAX_CONVERSATION_METADATA_BYTES:
+                    raise ServiceError(
+                        "invalid-input",
+                        400,
+                        {"field": "metadata", "maxBytes": MAX_CONVERSATION_METADATA_BYTES},
+                    )
+                next_meta_val: dict[str, Any] | None = merged
+            else:
+                next_meta_val = None
+
+            existing_canonical = (
+                None
+                if existing_is_legacy_empty
+                else (_canonical_meta(raw_existing) if isinstance(raw_existing, dict) else None)
+            )
+            next_canonical = _canonical_meta(next_meta_val)
+            meta_changed = existing_is_legacy_empty or (existing_canonical != next_canonical)
+
+            if not meta_changed and not eff_touch:
+                return clone(next_meta_val) if next_meta_val is not None else None
+
+            next_rec = clone(meta)
+            if next_meta_val is not None:
+                next_rec["metadata"] = clone(next_meta_val)
+            else:
+                next_rec.pop("metadata", None)
+            if eff_touch:
+                next_rec["updatedAt"] = now()
+
+            # Standard timeline commit without emitting a safe point or WatchStream event.
+            commit_with_timeline(
+                self.journal,
+                [session_meta_change(next_rec)],
+                kind="conversation-turn",
+                emit_safe_point=False,
+            )
+            return clone(next_meta_val) if next_meta_val is not None else None
+
+        return await self.run_with_commit_lock(_commit)
+
+    updateMetadata = update_metadata
 
     async def update_limits(self, limits: dict[str, int]) -> dict[str, int]:
         """Update session-level quota watermarks (e.g. raising ``maxSessionTokens`` before ``resume()``)."""

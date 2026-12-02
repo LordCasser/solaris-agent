@@ -115,9 +115,8 @@ class ConversationHandle:
 
     toolFactsByRefs = tool_facts_by_refs
 
-    def turns(self) -> list[dict[str, Any]]:
-        self._session._ensure_open()
-        return clone(load_conversation_turns(self._session.records, self.id))
+    def turns(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
+        return self._session.turns(self.id, branch_id=branch_id)
 
     def activity(self) -> dict[str, Any]:
         self._session._ensure_open()

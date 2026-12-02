@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 
+use crate::definitions::skill::is_valid_skill_id;
 use crate::errors::{Error, Result};
 
 pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
@@ -90,7 +91,7 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
                 .with_details(json!({"field": "skills", "maxItems": 64})));
         }
         for v in arr {
-            if !v.as_str().is_some_and(|s| !s.is_empty()) {
+            if !v.as_str().is_some_and(is_valid_skill_id) {
                 return Err(Error::new("invalid-arguments", 400)
                     .with_details(json!({"field": "skills"})));
             }

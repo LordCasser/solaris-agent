@@ -1,17 +1,27 @@
 /** Lock-free point-in-time read-only `SessionInspector` backed by one pinned read-only `Journal` handle. */
 import { ServiceError } from '../errors/serviceError.js';
 import {
+  readBranchArtifact,
+  validateReadArtifactInput,
+  type ArtifactSlice,
+  type ReadArtifactOptions,
+} from '../observation/artifacts.js';
+import {
   projectToolFacts,
   projectToolFactsByRefs,
   projectToolValue,
   type ToolFactsByRefsOptions,
   type ToolFactsByRefsResult,
+  type ToolFactsQueryOptions,
   type ToolFactView,
 } from '../observation/facts.js';
+import { projectTurns, type TurnListEntry, type TurnsQueryOptions } from '../observation/inputs.js';
 import { projectUsageView, type UsageQuery, type UsageView } from '../observation/usage.js';
 import {
+  projectBranches,
   projectMessagesPage,
   projectMessageSummaries,
+  type BranchSummary,
   type InspectorConversationSummary,
   type InspectorSessionView,
   type MessagesPage,
@@ -20,6 +30,7 @@ import {
   type MessageSummaryPage,
 } from '../observation/views.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
+import { maxIsoTimestamp } from '../records/metaIndex.js';
 import {
   assertSupportedSessionSchema,
   CONVERSATION_PREFIX,
@@ -33,15 +44,14 @@ import type { LazyBranchView } from '../storage/secondaryIndex.js';
 import { clone, isJsonObject } from '../util/json.js';
 import { listSessionSafePoints, type SafePointsPage } from './timeline.js';
 
-export type InspectorToolFactsOptions = {
-  readonly conversationId?: string;
-  readonly branchId?: string;
-  readonly includeValues?: boolean;
-};
+export type InspectorToolFactsOptions = ToolFactsQueryOptions;
 
 export type InspectorToolValueOptions = {
   readonly branchId?: string;
 };
+
+const TURNS_OPTION_KEYS: ReadonlySet<string> = new Set(['conversationId', 'branchId']);
+const TOOL_FACTS_OPTION_KEYS: ReadonlySet<string> = new Set(['conversationId', 'branchId', 'includeValues']);
 
 function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -53,6 +63,7 @@ export class SessionInspector {
   readonly sessionId: string;
   private readonly journal: Journal;
   private readonly artifactsDir: string;
+  private readonly responseArtifactsDir: string;
   private readonly activeBranchRecords: LazyBranchView;
   private readonly meta: SessionMetaRecord;
   private closed = false;
@@ -61,10 +72,12 @@ export class SessionInspector {
     readonly sessionId: string;
     readonly journal: Journal;
     readonly artifactsDir?: string;
+    readonly responseArtifactsDir?: string;
   }) {
     this.sessionId = params.sessionId;
     this.journal = params.journal;
     this.artifactsDir = params.artifactsDir ?? artifactsDirOf(params.journal.path);
+    this.responseArtifactsDir = params.responseArtifactsDir ?? this.artifactsDir;
 
     const timeline = checkedTimeline(this.journal.records);
     const range = visible(timeline);
@@ -107,7 +120,7 @@ export class SessionInspector {
       rootProfileId,
       foregroundConversationId: summary?.foregroundConversationId ?? this.meta.foregroundConversationId,
       createdAt: summary?.createdAt ?? this.meta.createdAt,
-      updatedAt: summary?.updatedAt ?? this.meta.createdAt,
+      updatedAt: summary?.updatedAt ?? maxIsoTimestamp(this.meta.createdAt, this.meta.updatedAt) ?? this.meta.createdAt,
       commitSeq: this.journal.seq,
       branch,
       ...(this.meta.metadata === undefined ? {} : { metadata: clone(this.meta.metadata) }),
@@ -121,6 +134,30 @@ export class SessionInspector {
     this.requireOpen();
     const summary = this.journal.computeSummary();
     return this.buildConversations(summary?.conversationMessageCounts);
+  }
+
+  /** Complete topology enumeration of all active and frozen branches sorted by `(createdSeq ASC, branchId ASCII ASC)`.
+   *  Performs zero `journal.jsonl` body `pread`s on a warm index. */
+  branches(): BranchSummary[] {
+    this.requireOpen();
+    return projectBranches(this.journal.records);
+  }
+
+  /** List turns on the target branch in physical admission order (defaults to target branch's `foregroundConversationId`). */
+  turns(options?: string | TurnsQueryOptions): TurnListEntry[] {
+    this.requireOpen();
+    if (options === undefined) {
+      return projectTurns(this.activeBranchRecords, undefined);
+    }
+    if (typeof options === 'string') {
+      return projectTurns(this.activeBranchRecords, options);
+    }
+    if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    for (const key of Object.keys(options)) {
+      if (!TURNS_OPTION_KEYS.has(key)) throw new ServiceError('invalid-arguments', 400, { field: key });
+    }
+    const { records } = this.resolveBranchForQuery(options.branchId);
+    return projectTurns(records, options.conversationId);
   }
 
   /** Indexed range pagination (`latest` / `before` / `after` / `around`) with O(page_size) shallow `pread`. */
@@ -159,6 +196,12 @@ export class SessionInspector {
       return projectToolFacts(this.activeBranchRecords, this.artifactsDir, options, true);
     }
     if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    for (const key of Object.keys(options)) {
+      if (!TOOL_FACTS_OPTION_KEYS.has(key)) throw new ServiceError('invalid-arguments', 400, { field: key });
+    }
+    if (options.conversationId !== undefined && typeof options.conversationId !== 'string') {
+      throw new ServiceError('invalid-arguments', 400, { field: 'conversationId' });
+    }
     if (options.includeValues !== undefined && typeof options.includeValues !== 'boolean') {
       throw new ServiceError('invalid-arguments', 400, { field: 'includeValues' });
     }
@@ -186,6 +229,21 @@ export class SessionInspector {
     if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
     const { records } = this.resolveBranchForQuery(options.branchId);
     return projectToolValue(records, this.artifactsDir, callRef);
+  }
+
+  /** Controlled, branch-scoped, anti-symlink, full-file SHA-256 verified read-only artifact slicing. */
+  readArtifact(artifactRef: string, options?: ReadArtifactOptions): ArtifactSlice {
+    this.requireOpen();
+    const input = validateReadArtifactInput(artifactRef, options);
+    const { records, branchId } = this.resolveBranchForQuery(input.branchId);
+    return readBranchArtifact({
+      input,
+      branchRecords: records,
+      journalRecords: this.journal.records,
+      targetBranchId: branchId,
+      artifactsDir: this.artifactsDir,
+      responseArtifactsDir: this.responseArtifactsDir,
+    });
   }
 
   /** Aggregate token usage across ALL physical branches (zero `journal.jsonl` body `pread`s). */

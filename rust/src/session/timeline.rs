@@ -13,8 +13,8 @@ use crate::records::conversation::{
 };
 use crate::records::task_board::parse_task_board_key;
 use crate::records::timeline::{
-    BRANCH_PREFIX, CURRENT_KEY, branch_record, chain, checked_timeline, current_record, freeze,
-    new_branch, new_current, visible,
+    BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, branch_record, chain, checked_timeline,
+    current_record, freeze, new_branch, new_current, new_node, node_record, visible,
 };
 use crate::runtime::context::units::trim_compaction_view_to_messages;
 use crate::session::session::Session;
@@ -162,16 +162,19 @@ where
 
     let next_seq = journal.seq() + 1;
     let new_branch_id = new_ref();
+    let fork_node_id = new_ref();
     let cur_branch = idx
         .branches
         .get(&current.branch_id)
         .ok_or_else(|| Error::new("corrupt-session", 503))?;
     let frozen_old = freeze(cur_branch);
-    let nb = new_branch(&new_branch_id, &target_node_id, &target_node_id, next_seq)?;
-    let new_cur = new_current(&new_branch_id, &target_node_id);
+    let fork_node = new_node(&fork_node_id, Some(target_node), next_seq)?;
+    let nb = new_branch(&new_branch_id, &fork_node_id, &target_node_id, next_seq)?;
+    let new_cur = new_current(&new_branch_id, &fork_node_id);
 
     let mut changes: Vec<Value> = vec![
         json!({"id": format!("{BRANCH_PREFIX}{}", current.branch_id), "value": branch_record(&frozen_old)}),
+        json!({"id": format!("{NODE_PREFIX}{fork_node_id}"), "value": node_record(&fork_node)}),
         json!({"id": format!("{BRANCH_PREFIX}{new_branch_id}"), "value": branch_record(&nb)}),
         json!({"id": CURRENT_KEY, "value": current_record(&new_cur)}),
     ];
@@ -179,19 +182,37 @@ where
     let live_ws = journal.working_set();
     let mut handled: HashSet<String> = HashSet::new();
 
-    // R2-P0-1: Restore session:meta (foregroundConversationId) while preserving session-global limitOverrides.
+    // Preserve live session-global fields (`metadata`, `updatedAt`, `limitOverrides`) while
+    // restoring `foregroundConversationId` from `snap`, and ALWAYS write `session:meta` inside the
+    // `forkNode` atomic batch so head `fork_session` after `rewind()` preserves post-rewind state.
     if let Some(snap_meta) = snap.get(SESSION_META_KEY).filter(|v| v.is_object()) {
         let mut restored_meta = snap_meta.clone();
-        if let Some(live_overrides) = live_ws
+        if let Some(live_meta) = live_ws
             .get(SESSION_META_KEY)
-            .and_then(|m| m.get("limitOverrides"))
-            .filter(|v| v.is_object())
+            .and_then(Value::as_object)
+            && let Some(obj) = restored_meta.as_object_mut()
         {
-            restored_meta["limitOverrides"] = live_overrides.clone();
+            match live_meta.get("metadata").filter(|v| v.is_object()) {
+                Some(m) => {
+                    obj.insert("metadata".to_owned(), m.clone());
+                }
+                None => {
+                    obj.remove("metadata");
+                }
+            }
+            if let Some(u) = live_meta.get("updatedAt").and_then(Value::as_str) {
+                obj.insert("updatedAt".to_owned(), json!(u));
+            }
+            match live_meta.get("limitOverrides").filter(|v| v.is_object()) {
+                Some(lo) => {
+                    obj.insert("limitOverrides".to_owned(), lo.clone());
+                }
+                None => {
+                    obj.remove("limitOverrides");
+                }
+            }
         }
-        if live_ws.get(SESSION_META_KEY) != Some(&restored_meta) {
-            changes.push(json!({"id": SESSION_META_KEY, "value": restored_meta}));
-        }
+        changes.push(json!({"id": SESSION_META_KEY, "value": restored_meta}));
         handled.insert(SESSION_META_KEY.to_owned());
     }
 
@@ -210,7 +231,7 @@ where
             let max_idx: i64 = (msg_count as i64) - 1;
             let trimmed = trim_compaction_view_to_messages(snap_comp.as_ref(), max_idx);
             if let Some(tv) = trimmed {
-                if live_ws.get(&ckey) != Some(&tv) {
+                if live_ws.get(&ckey) != Some(&tv) || snap.get(&ckey) != Some(&tv) {
                     changes.push(compaction_change(&cid, tv));
                 }
             } else if live_ws.get(&ckey).is_some_and(|v| !v.is_null()) {
@@ -268,7 +289,7 @@ where
                 "operationId": op_id,
                 "pointId": point_id,
                 "branchId": new_branch_id,
-                "head": target_node_id,
+                "head": fork_node_id,
                 "createdAt": now(),
             }
         }));
@@ -278,7 +299,7 @@ where
     journal.append(&changes)?;
     Ok(json!({
         "branchId": new_branch_id,
-        "head": target_node_id,
+        "head": fork_node_id,
         "pointId": point_id,
     }))
 }
@@ -434,7 +455,12 @@ impl Session {
                     })));
                 }
 
-                if cur_bound.as_deref() == Some(new_hash.as_str()) {
+                let target_bound = target_snap
+                    .get(BINDING_KEY)
+                    .and_then(|b| b["boundHash"].as_str());
+                if cur_bound.as_deref() == Some(new_hash.as_str())
+                    && target_bound == Some(new_hash.as_str())
+                {
                     return Ok(None);
                 }
                 Ok(Some(json!({

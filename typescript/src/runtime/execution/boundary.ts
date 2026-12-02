@@ -221,7 +221,6 @@ export function assembleDriverCapabilities(
     hasActiveBackgroundTasks: ctx.host.backgroundTasks.hasActiveForConversation(ctx.host.conversationId),
     hasInboxArtifacts: hasConversationInboxArtifacts(ctx.host.records, ctx.host.conversationId),
     hasOwnPersistedArtifacts: hasConversationPersistedArtifacts(ctx.host.records, ctx.host.conversationId),
-    skillSnapshot: ctx.effectiveSkillSnapshot(),
     effort: record.activeBinding.effort,
   });
 }

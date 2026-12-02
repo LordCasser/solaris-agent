@@ -3,14 +3,11 @@ import {
   isValidSkillId,
   isValidSkillPrefixFilter,
   SKILL_INLINE_RECEIPT_BYTES,
+  type NormalizedSkill,
 } from '../../definitions/skill.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import {
-  readSkillBody,
-  type LoadedSkillSnapshot,
-  type SkillCatalogEntry,
-} from '../../surface/skills.js';
+import type { SkillCatalogEntry } from '../../surface/skills.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
 import { isJsonObject, onlyKeys } from '../../util/json.js';
 import { addressDisplay, producerRef, storeEvidence } from '../tools/evidence.js';
@@ -195,18 +192,18 @@ export type LoadSkillReceiptResult = {
 export function buildLoadSkillReceipt(params: {
   readonly id: string;
   readonly allowedIds: ReadonlySet<string>;
-  readonly snapshot: LoadedSkillSnapshot;
+  readonly serverSkills: ReadonlyMap<string, NormalizedSkill>;
   readonly artifactsDir: string;
   readonly sessionId: string;
   readonly callRef: string;
 }): LoadSkillReceiptResult {
-  const { id, allowedIds, snapshot, artifactsDir, sessionId, callRef } = params;
-  const entry = snapshot.manifest.skills[id];
+  const { id, allowedIds, serverSkills, artifactsDir, sessionId, callRef } = params;
+  const entry = serverSkills.get(id);
   if (!allowedIds.has(id) || entry === undefined) {
     throw new ServiceError('skill-not-found', 404, { id });
   }
 
-  const body = readSkillBody(snapshot, id);
+  const body = entry.body;
   const allResourcePaths = entry.resources?.map(r => r.path) ?? [];
 
   const fullReceipt: Record<string, unknown> = {

@@ -23,8 +23,8 @@ import type {
 } from '../records/metaIndex.js';
 import { canonicalJson, isJsonObject } from '../util/json.js';
 
-export const INDEX_VERSION = 3;
-export const VALIDATION_FAMILY = 'journal-dense-v3';
+export const INDEX_VERSION = 4;
+export const VALIDATION_FAMILY = 'journal-dense-v4';
 export const PUBLISH_PENDING_BYTES = 1024 * 1024;
 export const PUBLISH_PENDING_BATCHES = 128;
 
@@ -229,6 +229,7 @@ function validateCallMeta(raw: unknown): CallMeta {
   if (raw.continuationDigest !== undefined && typeof raw.continuationDigest !== 'string') throw new Error('call continuationDigest');
   if (raw.evidenceArtifactRef !== undefined && typeof raw.evidenceArtifactRef !== 'string') throw new Error('call evidenceArtifactRef');
   if (raw.argsArtifactRef !== undefined && typeof raw.argsArtifactRef !== 'string') throw new Error('call argsArtifactRef');
+  if (raw.preparedArtifactRef !== undefined && typeof raw.preparedArtifactRef !== 'string') throw new Error('call preparedArtifactRef');
   if (raw.receiptImageRefs !== undefined && !isStringArray(raw.receiptImageRefs)) throw new Error('call receiptImageRefs');
   if (raw.isOwnArtifact !== undefined && raw.isOwnArtifact !== true) throw new Error('call isOwnArtifact');
   if (raw.isResultProducer !== undefined && raw.isResultProducer !== true) throw new Error('call isResultProducer');
@@ -246,6 +247,9 @@ function validateRequestMeta(raw: unknown): RequestMeta {
   if (raw.turnId !== null && typeof raw.turnId !== 'string') throw new Error('request turnId');
   if (typeof raw.model !== 'string' || typeof raw.purpose !== 'string') throw new Error('request model');
   if (typeof raw.hasResult !== 'boolean') throw new Error('request hasResult');
+  if (raw.resultBodyArtifactRef !== undefined && (typeof raw.resultBodyArtifactRef !== 'string' || !HEX64.test(raw.resultBodyArtifactRef))) {
+    throw new Error('request resultBodyArtifactRef');
+  }
   if (raw.hasAnnouncedToolPool !== undefined && raw.hasAnnouncedToolPool !== true) throw new Error('request pool');
   if (raw.createdAt !== undefined && typeof raw.createdAt !== 'string') throw new Error('request createdAt');
   if (raw.replaces !== undefined && typeof raw.replaces !== 'string') throw new Error('request replaces');

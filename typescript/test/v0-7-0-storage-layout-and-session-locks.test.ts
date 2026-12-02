@@ -112,7 +112,7 @@ test('v0.7.0 default storage uses neutral .lock and cohesive per-session-dir lay
   const sessionDir = join(dataDir, 'sessions', 'S_DEFAULT');
   assert.equal(existsSync(join(sessionDir, 'journal.jsonl')), true);
   assert.equal(existsSync(join(sessionDir, 'artifacts')), true);
-  assert.equal(existsSync(join(sessionDir, 'skills.json')), true);
+  assert.equal(existsSync(join(sessionDir, 'skills.json')), false);
   // No legacy scattered flat files.
   assert.equal(existsSync(join(dataDir, 'sessions', 'S_DEFAULT.jsonl')), false);
   assert.equal(existsSync(join(dataDir, 'sessions', 'S_DEFAULT.artifacts')), false);
@@ -271,7 +271,6 @@ test('v0.7.0 rejects invalid storage options synchronously with 400 invalid-serv
     { lockFile: 'bad\u0000.lock' },
     { lockScope: 'session', layout: 'per-session-dir', lockFile: 'artifacts' },
     { lockScope: 'session', layout: 'per-session-dir', lockFile: 'index' },
-    { lockScope: 'session', layout: 'per-session-dir', lockFile: 'skills.json' },
     { lockScope: 'session', layout: 'per-session-dir', lockFile: 'journal.jsonl' },
     { lockScope: 'session', layout: 'flat', lockFile: '.jsonl' },
     { lockScope: 'session', layout: 'flat', lockFile: 'artifacts' },
@@ -623,7 +622,6 @@ test('v0.7.0 Adversarial review regressions (P0-1..P2-2): case-insensitive/suffi
     { lockScope: 'session', layout: 'per-session-dir', lockFile: 'JOURNAL.JSONL' },
     { lockScope: 'session', layout: 'per-session-dir', lockFile: 'Artifacts' },
     { lockScope: 'session', layout: 'per-session-dir', lockFile: 'INDEX' },
-    { lockScope: 'session', layout: 'per-session-dir', lockFile: 'Skills.JSON' },
     { lockScope: 'session', layout: 'per-session-dir', journalFile: 'Events.jsonl', lockFile: 'events.jsonl' },
     { lockScope: 'volume', sessionsDir: 'sessions', lockFile: 'Sessions' },
     { lockScope: 'volume', sessionsDir: 'app-journal', lockFile: 'app' },
@@ -632,7 +630,6 @@ test('v0.7.0 Adversarial review regressions (P0-1..P2-2): case-insensitive/suffi
     { lockScope: 'session', layout: 'flat', lockFile: 'app.JSONL' },
     { lockScope: 'session', layout: 'flat', lockFile: 'x.artifacts' },
     { lockScope: 'session', layout: 'flat', lockFile: '.x.INDEX' },
-    { lockScope: 'session', layout: 'flat', lockFile: 'x.skills.json' },
     // P0-2: volume lock colliding with root sessions when sessionsDir === ''
     { lockScope: 'volume', layout: 'flat', sessionsDir: '', lockFile: 'app.lock' },
     { lockScope: 'volume', layout: 'per-session-dir', sessionsDir: '', lockFile: 'app.lock' },

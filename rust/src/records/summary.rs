@@ -1,7 +1,7 @@
 //! Neutral L1 record key constants, cross-language Unicode scalar `preview`/`contentBytes`
 //! extraction, working-set classification, and secondary metadata types shared by L2–L5.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -84,7 +84,12 @@ pub(crate) fn extract_message_text_stats(msg: &Value, max_preview_chars: usize) 
     )
 }
 
-/// Extract deduplicated image `artifactRef` / `sha256` strings from a `parts` / `receiptParts` array.
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Extract deduplicated externalized image `artifactRef` strings from a `parts` / `receiptParts`
+/// array (strictly `type == "image"` with explicit 64-hex `artifactRef`, NEVER inline `sha256`).
 pub(crate) fn extract_image_artifact_refs(parts: Option<&Value>) -> Vec<String> {
     let Some(arr) = parts.and_then(Value::as_array) else {
         return Vec::new();
@@ -92,13 +97,38 @@ pub(crate) fn extract_image_artifact_refs(parts: Option<&Value>) -> Vec<String> 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for p in arr {
-        for field in ["artifactRef", "sha256"] {
-            if let Some(s) = p.get(field).and_then(Value::as_str)
-                && !s.is_empty()
-                && seen.insert(s.to_owned())
-            {
-                out.push(s.to_owned());
-            }
+        if p.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        if let Some(s) = p.get("artifactRef").and_then(Value::as_str)
+            && is_lower_hex_64(s)
+            && seen.insert(s.to_owned())
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+/// Extract pre-hydration `request:<ref> -> resultBody.artifactRef` mappings from physical JSONL
+/// changes BEFORE `response::decode_with_dir` strips `resultBody`.
+pub(crate) fn extract_physical_request_result_body_refs(
+    changes: &[Value],
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for ch in changes {
+        let Some(id) = ch["id"].as_str() else {
+            continue;
+        };
+        if !id.starts_with(REQUEST_PREFIX) {
+            continue;
+        }
+        if let Some(aref) = ch
+            .pointer("/value/resultBody/artifactRef")
+            .and_then(Value::as_str)
+            && is_lower_hex_64(aref)
+        {
+            out.insert(id.to_owned(), aref.to_owned());
         }
     }
     out
@@ -584,6 +614,7 @@ pub(crate) struct CallMeta {
     pub continuation_digest: Option<String>,
     pub evidence_artifact_ref: Option<String>,
     pub args_artifact_ref: Option<String>,
+    pub prepared_artifact_ref: Option<String>,
     pub receipt_image_refs: Vec<String>,
     pub is_own_artifact: bool,
     pub has_undelivered_schedule: bool,
@@ -637,6 +668,13 @@ impl CallMeta {
             .or_else(|| val.pointer("/argumentsRef/artifactRef").and_then(Value::as_str))
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let prepared_artifact_ref = val
+            .get("prepared")
+            .and_then(Value::as_object)
+            .filter(|obj| obj.len() == 2 && obj.get("bytes").and_then(Value::as_u64).is_some())
+            .and_then(|obj| obj.get("artifactRef").and_then(Value::as_str))
+            .filter(|s| is_lower_hex_64(s))
+            .map(str::to_owned);
         let receipt_image_refs = extract_image_artifact_refs(val.get("receiptParts"));
         let is_own_artifact = matches!(status.as_str(), "succeeded" | "backgrounded")
             && (continuation_digest.is_some() || evidence_artifact_ref.is_some());
@@ -663,6 +701,7 @@ impl CallMeta {
             continuation_digest,
             evidence_artifact_ref,
             args_artifact_ref,
+            prepared_artifact_ref,
             receipt_image_refs,
             is_own_artifact,
             has_undelivered_schedule,
@@ -694,6 +733,9 @@ impl CallMeta {
         }
         if let Some(ref ar) = self.args_artifact_ref {
             obj.insert("argsArtifactRef".into(), json!(ar));
+        }
+        if let Some(ref pr) = self.prepared_artifact_ref {
+            obj.insert("preparedArtifactRef".into(), json!(pr));
         }
         if !self.receipt_image_refs.is_empty() {
             obj.insert("receiptImageRefs".into(), json!(self.receipt_image_refs));
@@ -728,6 +770,7 @@ impl CallMeta {
         let continuation_digest = opt_str_field(obj, "continuationDigest")?;
         let evidence_artifact_ref = opt_str_field(obj, "evidenceArtifactRef")?;
         let args_artifact_ref = opt_str_field(obj, "argsArtifactRef")?;
+        let prepared_artifact_ref = opt_str_field(obj, "preparedArtifactRef")?;
         let receipt_image_refs = opt_str_vec_field(obj, "receiptImageRefs")?;
         let is_own_artifact = obj
             .get("isOwnArtifact")
@@ -755,6 +798,7 @@ impl CallMeta {
             continuation_digest,
             evidence_artifact_ref,
             args_artifact_ref,
+            prepared_artifact_ref,
             receipt_image_refs,
             is_own_artifact,
             has_undelivered_schedule,
@@ -772,10 +816,15 @@ pub(crate) struct RequestMeta {
     pub purpose: Option<String>,
     pub has_result: bool,
     pub has_announced_tool_pool: bool,
+    pub result_body_artifact_ref: Option<String>,
 }
 
 impl RequestMeta {
-    pub(crate) fn from_logical(key: &str, val: &Value) -> Option<Self> {
+    pub(crate) fn from_logical(
+        key: &str,
+        val: &Value,
+        pre_hydration_result_body_ref: Option<&str>,
+    ) -> Option<Self> {
         if !val.is_object() {
             return None;
         }
@@ -812,6 +861,9 @@ impl RequestMeta {
         let has_announced_tool_pool = val
             .get("announcedToolPool")
             .is_some_and(Value::is_object);
+        let result_body_artifact_ref = pre_hydration_result_body_ref
+            .filter(|s| is_lower_hex_64(s))
+            .map(str::to_owned);
         Some(Self {
             request_ref,
             conversation_id,
@@ -820,6 +872,7 @@ impl RequestMeta {
             purpose,
             has_result,
             has_announced_tool_pool,
+            result_body_artifact_ref,
         })
     }
 
@@ -836,6 +889,9 @@ impl RequestMeta {
         if self.has_announced_tool_pool {
             obj.insert("hasAnnouncedToolPool".into(), json!(true));
         }
+        if let Some(ref rb) = self.result_body_artifact_ref {
+            obj.insert("resultBodyArtifactRef".into(), json!(rb));
+        }
         Value::Object(obj)
     }
 
@@ -851,6 +907,7 @@ impl RequestMeta {
             .get("hasAnnouncedToolPool")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let result_body_artifact_ref = opt_str_field(obj, "resultBodyArtifactRef")?;
         Some(Self {
             request_ref,
             conversation_id,
@@ -859,6 +916,7 @@ impl RequestMeta {
             purpose,
             has_result,
             has_announced_tool_pool,
+            result_body_artifact_ref,
         })
     }
 }
@@ -937,8 +995,13 @@ pub(crate) struct RowMeta {
 }
 
 impl RowMeta {
-    /// Extract all lightweight metadata entries from a POST-HYDRATION logical batch.
-    pub(crate) fn from_logical_batch(batch: &[(String, Value)]) -> Self {
+    /// Extract all lightweight metadata entries from a POST-HYDRATION logical batch,
+    /// injecting pre-hydration `request:<ref> -> resultBody.artifactRef` links captured before
+    /// `response::decode_with_dir` stripped `resultBody`.
+    pub(crate) fn from_logical_batch(
+        batch: &[(String, Value)],
+        request_result_body_refs: &HashMap<String, String>,
+    ) -> Self {
         let mut meta = Self::default();
         for (change_index, (id, val)) in batch.iter().enumerate() {
             if !val.is_object() {
@@ -957,7 +1020,8 @@ impl RowMeta {
                     meta.calls.push(c);
                 }
             } else if id.starts_with(REQUEST_PREFIX) {
-                if let Some(r) = RequestMeta::from_logical(id, val) {
+                let rb = request_result_body_refs.get(id).map(String::as_str);
+                if let Some(r) = RequestMeta::from_logical(id, val, rb) {
                     meta.requests.push(r);
                 }
             } else if let Some((cid, tid)) = parse_turn_key(id)

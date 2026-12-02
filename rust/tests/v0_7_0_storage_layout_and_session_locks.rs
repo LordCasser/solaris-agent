@@ -433,18 +433,6 @@ fn v070_rejects_invalid_storage_options_matrix_before_touching_disk() {
                 .with_lock_file("Index"),
         ),
         (
-            "per-session lock=skills.json",
-            StorageOptions::new()
-                .with_lock_scope(StorageLockScope::Session)
-                .with_lock_file("skills.json"),
-        ),
-        (
-            "per-session lock=SKILLS.JSON",
-            StorageOptions::new()
-                .with_lock_scope(StorageLockScope::Session)
-                .with_lock_file("SKILLS.JSON"),
-        ),
-        (
             "per-session lock=journal.jsonl",
             StorageOptions::new()
                 .with_lock_scope(StorageLockScope::Session)
@@ -505,13 +493,6 @@ fn v070_rejects_invalid_storage_options_matrix_before_touching_disk() {
                 .with_lock_scope(StorageLockScope::Session)
                 .with_layout(StorageLayout::Flat)
                 .with_lock_file("foo.index"),
-        ),
-        (
-            "flat session lock=foo.skills.json",
-            StorageOptions::new()
-                .with_lock_scope(StorageLockScope::Session)
-                .with_layout(StorageLayout::Flat)
-                .with_lock_file("foo.skills.json"),
         ),
         // Volume lock vs sessions_dir collisions (case-insensitive + [P0-2] empty sessions_dir)
         (
@@ -882,9 +863,15 @@ async fn v070_session_lock_scope_multiprocess_concurrency_live_fork_atomic_delet
         .await
         .unwrap();
     assert_eq!(s3.session_id(), "S3");
+    let s3_view = s3.view().unwrap();
     assert_eq!(
-        s3.view().unwrap()["conversations"][0]["metadata"],
-        json!({"forkedLive": true})
+        s3_view["metadata"],
+        json!({"forkedLive": true}),
+        "v0.11.0: fork_session(metadata) overrides session:meta.metadata"
+    );
+    assert!(
+        s3_view["conversations"][0].get("metadata").is_none(),
+        "v0.11.0: fork_session(metadata) MUST NOT overwrite conversation:main.metadata"
     );
     let s3_fact = &s3.tool_facts(Some("main"), None, None, 0).unwrap()[0];
     let s3_val = s3

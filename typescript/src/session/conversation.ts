@@ -1,6 +1,5 @@
 /** ConversationHandle facade, SidebandPort wiring, peer observe projection, and unified `resolveSpawn` child delegation. */
 import { isReasoningEffort } from '../definitions/configOptions.js';
-import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import type { ActivityView } from '../observation/activity.js';
@@ -43,7 +42,11 @@ import {
 } from '../runtime/sideband.js';
 import { canReadConversationTaskBoard } from '../runtime/taskboard.js';
 import type { Change } from '../storage/journal.js';
-import { resolveProfileAllowedSkillIds, type LoadedSkillSnapshot } from '../surface/skills.js';
+import {
+  resolveProfileAllowedSkillIds,
+  resolveProfileDefaultSkillIds,
+  validateExplicitSkillIds,
+} from '../surface/skills.js';
 import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
 import type { ListToolsFilter, SessionToolView } from '../surface/toolPool.js';
 import { newRef } from '../util/ids.js';
@@ -394,8 +397,6 @@ export type SpawnChildContext = {
   readonly resolveSpawn?: ResolveSpawn;
   requireOpen(): void;
   getSurface(): HostSurfaceSnapshot;
-  getSkillSnapshot(): LoadedSkillSnapshot;
-  ensureProfileSkillSnapshot(profileId: string): LoadedSkillSnapshot;
   currentBranchId(): string;
   currentSeq(): number;
   commitInternal(changes: readonly Change[]): number;
@@ -535,23 +536,23 @@ export async function spawnChildConversation(
       branchId: ctx.currentBranchId(),
     });
 
-    // Validate model-requested `skills` strictly against `parentVisibleSkills ∩ childAllowedSkills` BEFORE `resolveSpawn`.
+    // Validate model-requested `skills` strictly against `surface.skills` (`skill-not-registered`)
+    // and `parentVisibleSkills ∩ childAllowedSkills` (`skill-not-allowed`) BEFORE `resolveSpawn`.
     if (args.skills !== undefined) {
       const surface = ctx.getSurface();
-      const snapshot = ctx.getSkillSnapshot();
-      const parentVisible = new Set<string>([
-        ...(snapshot.manifest.profiles[parentConv.profileKey]?.allowedSkillIds ?? []),
-        ...parentConv.activeBinding.loadedSkills,
-      ]);
+      const parentProfile = surface.profiles.get(parentConv.profileKey);
+      const parentVisible = parentProfile === undefined
+        ? new Set<string>()
+        : new Set(resolveProfileAllowedSkillIds(parentProfile, surface.skills));
       const childProfile = surface.profiles.get(args.profileId)!;
-      const childAllowed = Object.hasOwn(snapshot.manifest.profiles, args.profileId)
-        ? new Set(snapshot.manifest.profiles[args.profileId]!.allowedSkillIds)
-        : new Set(resolveProfileAllowedSkillIds(childProfile, surface.skills));
-      for (const sid of args.skills) {
-        if (!isValidSkillId(sid) || !parentVisible.has(sid) || !childAllowed.has(sid)) {
-          throw new ServiceError('skill-not-allowed', 400, { skillId: sid, profileId: args.profileId });
-        }
-      }
+      const childAllowed = new Set(resolveProfileAllowedSkillIds(childProfile, surface.skills));
+      const intersection = new Set([...parentVisible].filter(id => childAllowed.has(id)));
+      validateExplicitSkillIds({
+        skills: args.skills,
+        serverSkills: surface.skills,
+        allowedSet: intersection,
+        profileId: args.profileId,
+      });
     }
 
     ctx.pendingSpawnIds.add(childConversationId);
@@ -586,8 +587,8 @@ export async function spawnChildConversation(
       parsedResolution = parseRawSpawnResolution(raced);
     }
 
-    // Phase 2 (re-acquiring `commitMutex`): re-read live surface & live `skills.json`, incrementally materialize
-    // `childProfile` if needed, recompute & re-validate `baseSkills` / `resolution.skills`, commit, and launch first turn.
+    // Phase 2 (re-acquiring `commitMutex`): re-read live immutable `HostSurfaceSnapshot`,
+    // recompute & re-validate `baseSkills` / `resolution.skills`, commit, and launch first turn.
     return await ctx.commitMutex.run(async () => {
       ctx.requireOpen();
       if (effectiveSignal.aborted) {
@@ -605,28 +606,26 @@ export async function spawnChildConversation(
       }
       const liveParentProfile = liveSurface.profiles.get(liveParent.profileKey);
 
-      // Incrementally materialize `childProfile` into `.skill-blobs/` and `skills.json` if newly introduced!
-      const liveSkillSnapshot = ctx.ensureProfileSkillSnapshot(args.profileId);
-      const childProfileSnap = liveSkillSnapshot.manifest.profiles[args.profileId];
-      const childAllowedSet = new Set<string>(childProfileSnap?.allowedSkillIds ?? []);
-      const childDefaultSkills = (childProfileSnap?.defaultSkills ?? []).filter(id => childAllowedSet.has(id));
+      const childAllowedSet = new Set<string>(resolveProfileAllowedSkillIds(liveChildProfile, liveSurface.skills));
+      const childDefaultSkills = resolveProfileDefaultSkillIds(liveChildProfile, liveSurface.skills);
 
-      // Re-validate model `requestedSkills` against LIVE `parentVisibleSkills ∩ childAllowedSkills` (TOCTOU guard!).
-      const liveParentVisible = new Set<string>([
-        ...(liveSkillSnapshot.manifest.profiles[liveParent.profileKey]?.allowedSkillIds ?? []),
-        ...liveParent.activeBinding.loadedSkills,
-      ]);
+      // Re-validate model `requestedSkills` against LIVE `surface.skills` and `parentVisible ∩ childAllowed` (TOCTOU guard!).
+      const liveParentVisible = liveParentProfile === undefined
+        ? new Set<string>()
+        : new Set<string>(resolveProfileAllowedSkillIds(liveParentProfile, liveSurface.skills));
       if (args.skills !== undefined) {
-        for (const sid of args.skills) {
-          if (!isValidSkillId(sid) || !liveParentVisible.has(sid) || !childAllowedSet.has(sid)) {
-            throw new ServiceError('skill-not-allowed', 400, { skillId: sid, profileId: args.profileId });
-          }
-        }
+        const liveIntersection = new Set([...liveParentVisible].filter(id => childAllowedSet.has(id)));
+        validateExplicitSkillIds({
+          skills: args.skills,
+          serverSkills: liveSurface.skills,
+          allowedSet: liveIntersection,
+          profileId: args.profileId,
+        });
       }
 
-      // Compute LIVE `baseSkills = dedup(childDefault + (inheritSkills==='intersect' ? parentPinned ∩ childAllowed : []) + requestedSkills)`.
+      // Compute LIVE `baseSkills = dedup((childDefault ∩ liveCatalog) + (inheritSkills==='intersect' ? parentPinned ∩ liveCatalog ∩ childAllowed : []) + requestedSkills)`.
       const inheritSkills = liveParentProfile?.delegation?.inheritSkills === 'intersect'
-        ? liveParent.activeBinding.loadedSkills.filter(sid => childAllowedSet.has(sid))
+        ? liveParent.activeBinding.loadedSkills.filter(sid => liveSurface.skills.has(sid) && childAllowedSet.has(sid))
         : [];
       const baseSkills = dedupPreserveOrder([
         ...childDefaultSkills,
@@ -636,12 +635,12 @@ export async function spawnChildConversation(
 
       let finalLoadedSkills: readonly string[];
       if (parsedResolution.skills !== undefined) {
-        for (const sid of parsedResolution.skills) {
-          if (!isValidSkillId(sid) || !childAllowedSet.has(sid)) {
-            throw new ServiceError('skill-not-allowed', 400, { skillId: sid, profileId: args.profileId });
-          }
-        }
-        finalLoadedSkills = dedupPreserveOrder(parsedResolution.skills);
+        finalLoadedSkills = validateExplicitSkillIds({
+          skills: parsedResolution.skills,
+          serverSkills: liveSurface.skills,
+          allowedSet: childAllowedSet,
+          profileId: args.profileId,
+        });
       } else {
         finalLoadedSkills = baseSkills;
       }

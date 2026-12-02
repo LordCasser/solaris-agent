@@ -8,6 +8,8 @@ from ..definitions.profile import ProfileDefinition
 from ..definitions.provider import split_model, validate_provider
 from ..definitions.skill import (
     SkillDefinition,
+    is_valid_skill_id,
+    is_valid_skill_pattern,
     is_valid_skill_prefix,
     normalize_skill_definition,
     skill_canonical_descriptor,
@@ -441,11 +443,11 @@ def build_surface_snapshot(
 
         if isinstance(prof.knowledge, dict):
             for sid in prof.knowledge.get("defaultSkills") or ():
-                if sid not in skill_map:
-                    raise ServiceError("skill-not-registered", 400, {"profileId": prof.id, "skillId": sid})
+                if not is_valid_skill_id(sid):
+                    raise ServiceError("invalid-skill-id", 400, {"profileId": prof.id, "skillId": sid})
             for pat in prof.knowledge.get("allowedSkills") or ():
-                if "*" not in pat and pat not in skill_map:
-                    raise ServiceError("skill-not-registered", 400, {"profileId": prof.id, "skillId": pat})
+                if not is_valid_skill_pattern(pat):
+                    raise ServiceError("invalid-profile", 400, {"profileId": prof.id, "pattern": pat})
 
     tool_fingerprints = {name: tool_fingerprint(tdef) for name, tdef in all_tools.items()}
     canonical_desc = _build_canonical_descriptor(
@@ -623,7 +625,7 @@ def list_registered_skills(
         if prefix is None and "prefix" in filter:
             prefix = filter["prefix"]
     if prefix is not None and not is_valid_skill_prefix(prefix):
-        raise ServiceError("invalid-input", 400, {"field": "prefix", "prefix": prefix})
+        raise ServiceError("invalid-skill-id", 400, {"field": "prefix", "prefix": prefix})
 
     out: list[dict[str, Any]] = []
     for sid in sorted(surface.skills):

@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from ..definitions.mcp_tool import McpToolSource, convert_face
 from ..definitions.profile import ProfileDefinition
@@ -49,7 +49,6 @@ from ..storage.layout import (
     resolve_storage_options,
     session_paths_of,
     sessions_root_of,
-    skill_blobs_dir_of,
 )
 from ..storage.lock import (
     FileIdentity as _FileIdentity,
@@ -59,12 +58,13 @@ from ..storage.lock import (
     release_and_remove_lock as _release_and_remove_lock,
 )
 from ..surface.implementation import compute_session_implementation_hash
+from ..surface.skill_loader import SkillLoader
 from ..surface.skills import (
-    capture_skill_snapshot,
-    load_skill_snapshot,
     resolve_profile_allowed_skill_ids,
+    resolve_profile_default_skill_ids,
 )
 from ..surface.snapshot import (
+    IN_COMMIT_LOCK_SESSIONS,
     HostSurfaceSnapshot,
     build_surface_snapshot,
     list_registered_skills,
@@ -83,6 +83,36 @@ from .surface_update import _UNSET, ToolLeaseTracker, execute_update_surface
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
+class _ServerSkillSurfaceSink:
+    """L5 adapter implementing L3 ``SkillSurfaceSink`` to push loader updates into ``AgentServer``."""
+
+    def __init__(self, server: "AgentServer") -> None:
+        self._server = server
+
+    def assert_not_reentrant(self) -> None:
+        if IN_COMMIT_LOCK_SESSIONS.get():
+            raise ServiceError("reentrant-surface-update", 409)
+
+    async def apply_skills(self, skills: Sequence[SkillDefinition]) -> dict[str, Any]:
+        return await execute_update_surface(
+            self._server,
+            skills=list(skills),
+            _from_skill_loader=True,
+        )
+
+    async def apply_skills_with_commit(
+        self,
+        skills: Sequence[SkillDefinition],
+        on_commit: Callable[[], None],
+    ) -> dict[str, Any]:
+        return await execute_update_surface(
+            self._server,
+            skills=list(skills),
+            _from_skill_loader=True,
+            _on_surface_commit=on_commit,
+        )
+
+
 class AgentServer:
     """In-process Solaris Agent host managing versioned HostSurface, storage layout, locks, and Sessions."""
 
@@ -99,14 +129,15 @@ class AgentServer:
         owns_protocol: bool,
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
         resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
+        skill_loader: SkillLoader | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.storage = storage
         self.sessions_dir = sessions_root_of(data_dir, storage)
-        self.blobs_dir = skill_blobs_dir_of(data_dir)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self._lock = lock
         self._surface = surface
+        self._skill_loader = skill_loader
 
         # Fine-grained async lifecycle coordination (replaces coarse _update_lock across disk I/O)
         self._state_cond = asyncio.Condition()
@@ -157,6 +188,10 @@ class AgentServer:
     @property
     def skills(self) -> dict[str, SkillDefinition]:
         return self._surface.skills
+
+    @property
+    def skill_loader(self) -> SkillLoader | None:
+        return self._skill_loader
 
     @property
     def workspace_instructions(self) -> str | None:
@@ -212,9 +247,9 @@ class AgentServer:
         tool_groups: Any = _UNSET,
         skills: Any = _UNSET,
         workspace_instructions: Any = _UNSET,
-        refresh_open_session_skills: bool | None = None,
     ) -> dict[str, Any]:
-        """Single atomic hot-update entry with deterministic lock order, reentrancy guard, and two-phase skill refresh."""
+        """Single atomic hot-update entry with deterministic lock order, reentrancy guard, and WatchStream diffing."""
+        self._ensure_skill_watcher()
         return await execute_update_surface(
             self,
             patch,
@@ -225,7 +260,6 @@ class AgentServer:
             tool_groups=tool_groups,
             skills=skills,
             workspace_instructions=workspace_instructions,
-            refresh_open_session_skills=refresh_open_session_skills,
         )
 
     updateSurface = update_surface
@@ -233,6 +267,10 @@ class AgentServer:
     def _ensure_open(self) -> None:
         if self._closed:
             raise ServiceError("server-closed", 503)
+
+    def _ensure_skill_watcher(self) -> None:
+        if not self._closed and self._skill_loader is not None:
+            self._skill_loader.ensure_watcher_started()
 
     def _register_open_session(self, session_id: str, session: Session, journal_path: Path) -> None:
         self._open_sessions[session_id] = session
@@ -323,7 +361,6 @@ class AgentServer:
         *,
         paths: SessionPaths,
         journal: Journal,
-        skill_snap: Any,
         acquired_lock: VolumeLock | None = None,
     ) -> Session:
         session = Session(
@@ -337,9 +374,6 @@ class AgentServer:
             on_interaction=self._on_interaction,
             resolve_spawn=self._resolve_spawn,
             artifacts_dir=paths.artifacts_dir,
-            blobs_dir=self.blobs_dir,
-            skills_path=paths.skills_path,
-            skill_snapshot=skill_snap,
             on_close=self._on_session_close,
         )
         self._register_open_session(paths.session_id, session, paths.journal_path)
@@ -347,12 +381,12 @@ class AgentServer:
             self._session_locks[paths.session_id] = acquired_lock
         return session
 
-    def _open_journal_and_skills_sync(
+    def _open_journal_sync(
         self,
         paths: SessionPaths,
         *,
         cancel_event: threading.Event | None = None,
-    ) -> tuple[Journal, Any]:
+    ) -> Journal:
         validate_first_line_meta(first_line_meta_info(paths.journal_path), paths.session_id)
         if cancel_event is not None and cancel_event.is_set():
             raise JournalOpenCancelled()
@@ -381,12 +415,11 @@ class AgentServer:
                 raise
             if cancel_event is not None and cancel_event.is_set():
                 raise JournalOpenCancelled()
-            skill_snap = load_skill_snapshot(paths.skills_path, blobs_dir=self.blobs_dir)
             for key in journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
                 val = journal.records.get(key)
                 if val is not None:
                     check_conversation_record(val)
-            return journal, skill_snap
+            return journal
         except BaseException:
             try:
                 journal.close()
@@ -520,6 +553,7 @@ class AgentServer:
     async def list_session_summaries(self) -> list[dict[str, Any]]:
         """Lock-free, zero-side-effect, cancellation-safe, per-item fault-tolerant enumeration of all sessions."""
         self._ensure_open()
+        self._ensure_skill_watcher()
         async with self._state_cond:
             self._ensure_open()
             self._inflight_readonly_ops += 1
@@ -599,6 +633,7 @@ class AgentServer:
     async def inspect_session(self, session_id: str) -> SessionInspector:
         """Open a 100% lock-free, zero-side-effect, cancellation-safe point-in-time read-only ``SessionInspector``."""
         self._ensure_open()
+        self._ensure_skill_watcher()
         paths = self._paths_for(session_id)
         async with self._state_cond:
             self._ensure_open()
@@ -720,6 +755,7 @@ class AgentServer:
     ) -> Session:
         """Create a new durable Session initialized with root ``main`` Conversation, schema v6, and start safePoint."""
         self._ensure_open()
+        self._ensure_skill_watcher()
         sid = session_id if session_id is not None else new_ref()
         paths = self._paths_for(sid)
 
@@ -750,18 +786,18 @@ class AgentServer:
                     raise ServiceError("invalid-instruction-preset", 400, {"preset": instruction_preset})
             allowed_skill_ids = set(resolve_profile_allowed_skill_ids(profile, surf.skills))
             if skills is None:
-                loaded_skills = [
-                    sk_id
-                    for sk_id in ((profile.knowledge or {}).get("defaultSkills") or ())
-                    if sk_id in allowed_skill_ids
-                ]
+                loaded_skills = resolve_profile_default_skill_ids(profile, surf.skills)
             else:
                 if not isinstance(skills, (list, tuple)):
-                    raise ServiceError("skill-not-allowed", 400, {"field": "skills"})
+                    raise ServiceError("invalid-input", 400, {"field": "skills"})
                 loaded_skills = []
                 seen_sk: set[str] = set()
                 for sk_id in skills:
-                    if not is_valid_skill_id(sk_id) or sk_id not in allowed_skill_ids:
+                    if not is_valid_skill_id(sk_id):
+                        raise ServiceError("invalid-skill-id", 400, {"skillId": sk_id})
+                    if sk_id not in surf.skills:
+                        raise ServiceError("skill-not-registered", 400, {"skillId": sk_id})
+                    if sk_id not in allowed_skill_ids:
                         raise ServiceError("skill-not-allowed", 400, {"skillId": sk_id, "profileId": eff_profile_id})
                     if sk_id not in seen_sk:
                         seen_sk.add(sk_id)
@@ -852,12 +888,6 @@ class AgentServer:
                     response_artifacts_dir=paths.artifacts_dir,
                     index_dir=paths.index_dir,
                 )
-                skill_snap = capture_skill_snapshot(
-                    skills_path=paths.skills_path,
-                    blobs_dir=self.blobs_dir,
-                    root_profile_id=eff_profile_id,
-                    surface=surf,
-                )
                 init_changes: list[dict[str, Any]] = [
                     session_meta_change(meta_rec),
                     {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(impl_hash, stamp)},
@@ -875,7 +905,6 @@ class AgentServer:
                 session = self._attach_opened_session(
                     paths=paths,
                     journal=journal,
-                    skill_snap=skill_snap,
                     acquired_lock=acquired_lock,
                 )
                 return session
@@ -898,6 +927,7 @@ class AgentServer:
     async def open_session(self, session_id: str) -> Session:
         """Non-blocking, cancellation-safe, O(working_set) session open (idempotent on concurrent open)."""
         self._ensure_open()
+        self._ensure_skill_watcher()
         paths = self._paths_for(session_id)
 
         while True:
@@ -962,7 +992,7 @@ class AgentServer:
                     acquired_lock = self._acquire_existing_session_lock(paths)
                 if cancel_event.is_set():
                     return
-                journal, skill_snap = self._open_journal_and_skills_sync(
+                journal = self._open_journal_sync(
                     paths,
                     cancel_event=cancel_event,
                 )
@@ -970,7 +1000,6 @@ class AgentServer:
                     return
                 result_box["journal"] = journal
                 result_box["acquired_lock"] = acquired_lock
-                result_box["skill_snap"] = skill_snap
                 result_box["ident"] = _file_identity(paths.journal_path)
                 local_ok = True
             except JournalOpenCancelled:
@@ -1056,7 +1085,6 @@ class AgentServer:
 
             journal = result_box.get("journal")
             acquired_lock = result_box.get("acquired_lock")
-            skill_snap = result_box.get("skill_snap")
             ident = result_box.get("ident")
 
             if journal is None:
@@ -1077,7 +1105,6 @@ class AgentServer:
                 session = self._attach_opened_session(
                     paths=paths,
                     journal=journal,
-                    skill_snap=skill_snap,
                     acquired_lock=acquired_lock,
                 )
                 attached = True
@@ -1118,6 +1145,7 @@ class AgentServer:
     ) -> Session:
         """Non-blocking, cancellation-safe fork of ``source_session_id`` with source ``_fork_readers`` protection."""
         self._ensure_open()
+        self._ensure_skill_watcher()
         eff_point_id, eff_new_sid, eff_meta_raw = parse_fork_options(
             options,
             point_id=point_id,
@@ -1305,7 +1333,7 @@ class AgentServer:
                 )
                 if cancel_event.is_set():
                     return
-                dest_journal, skill_snap = self._open_journal_and_skills_sync(
+                dest_journal = self._open_journal_sync(
                     dest_paths,
                     cancel_event=cancel_event,
                 )
@@ -1313,7 +1341,6 @@ class AgentServer:
                     return
                 result_box["journal"] = dest_journal
                 result_box["dest_lock"] = dest_lock
-                result_box["skill_snap"] = skill_snap
                 result_box["dest_dir_created"] = dest_dir_created
                 local_ok = True
             except JournalOpenCancelled:
@@ -1425,7 +1452,6 @@ class AgentServer:
 
             dest_journal = result_box.get("journal")
             dest_lock = result_box.get("dest_lock")
-            skill_snap = result_box.get("skill_snap")
             dest_dir_created = bool(result_box.get("dest_dir_created", False))
             if dest_journal is None:
                 raise ServiceError("cancelled", 499)
@@ -1435,7 +1461,6 @@ class AgentServer:
                 session = self._attach_opened_session(
                     paths=dest_paths,
                     journal=dest_journal,
-                    skill_snap=skill_snap,
                     acquired_lock=dest_lock,
                 )
                 attached = True
@@ -1483,6 +1508,7 @@ class AgentServer:
     async def delete_session(self, session_id: str) -> None:
         """Delete a quiescent session's journal, artifacts, and index files; reject active sessions with 409 session-busy."""
         self._ensure_open()
+        self._ensure_skill_watcher()
         paths = self._paths_for(session_id)
         del_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
@@ -1681,6 +1707,13 @@ class AgentServer:
 
         async def _do_close() -> None:
             try:
+                loader = self._skill_loader
+                self._skill_loader = None
+                if loader is not None:
+                    try:
+                        await loader.unbind_and_drain()
+                    except Exception:
+                        pass
                 async with self._state_cond:
                     while (
                         self._opening_sessions > 0
@@ -1720,7 +1753,8 @@ def create_agent_server(
     registered_tools: list[ToolDefinition] | tuple[ToolDefinition, ...] = (),
     mcp_sources: list[McpToolSource] | tuple[McpToolSource, ...] = (),
     tool_groups: dict[str, Any] | None = None,
-    skills: list[Any] | tuple[Any, ...] = (),
+    skills: Any = _UNSET,
+    skill_loader: SkillLoader | None = None,
     workspace_instructions: str | None = None,
     resolve_credential: Callable[[str], Any] | None = None,
     protocol: Any = None,
@@ -1728,7 +1762,7 @@ def create_agent_server(
     resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
     **_removed_or_unknown: Any,
 ) -> AgentServer:
-    """Validate storage, Profiles, Providers, Tools, ToolGroups, Skills, and optional MCP sources, acquire ownership lock, and return AgentServer."""
+    """Validate storage, Profiles, Providers, Tools, ToolGroups, Skills/SkillLoader, and optional MCP sources, acquire ownership lock, and return AgentServer."""
     if _removed_or_unknown:
         if "resolve_spawn_metadata" in _removed_or_unknown or "resolveSpawnMetadata" in _removed_or_unknown:
             raise ServiceError(
@@ -1738,6 +1772,17 @@ def create_agent_server(
             )
         unknown_key = next(iter(_removed_or_unknown))
         raise TypeError(f"create_agent_server() got an unexpected keyword argument {unknown_key!r}")
+
+    if skills is not _UNSET and skill_loader is not None:
+        raise ServiceError(
+            "invalid-server-config",
+            400,
+            {"reason": "skills-and-skill-loader-mutually-exclusive"},
+        )
+    if skill_loader is not None:
+        if not isinstance(skill_loader, SkillLoader):
+            raise ServiceError("invalid-server-config", 400, {"field": "skillLoader"})
+        skill_loader.ensure_bindable()
 
     if not isinstance(data_dir, (str, os.PathLike)):
         raise ServiceError("invalid-server-config", 400, {"field": "dataDir"})
@@ -1769,6 +1814,7 @@ def create_agent_server(
                 )
             startup_mcp_tools[mcp_tdef.name] = mcp_tdef
 
+    preflight_skills = skill_loader.snapshot() if skill_loader is not None else (() if skills is _UNSET else skills)
     initial_surface = build_surface_snapshot(
         generation=1,
         providers=providers,
@@ -1778,7 +1824,7 @@ def create_agent_server(
         registered_tools=registered_tools,
         existing_tool_groups=None,
         tool_groups_patch=tool_groups,
-        skills=skills,
+        skills=preflight_skills,
         workspace_instructions=workspace_instructions,
         allow_group_deletion=False,
     )
@@ -1793,6 +1839,7 @@ def create_agent_server(
         except OSError:
             raise ServiceError("storage-failed", 503) from None
 
+    bound_sink: _ServerSkillSurfaceSink | None = None
     try:
         sessions_root = sessions_root_of(dir_path, resolved_storage)
         detected_layout = detect_storage_layout_mismatch(sessions_root, resolved_storage)
@@ -1815,7 +1862,7 @@ def create_agent_server(
         eff_protocol = DefaultProtocol() if owns_proto else protocol
         eff_cred = resolve_credential if resolve_credential is not None else (lambda _ref: "dummy-credential")
 
-        return AgentServer(
+        server = AgentServer(
             data_dir=dir_path,
             storage=resolved_storage,
             lock=volume_lock,
@@ -1826,8 +1873,29 @@ def create_agent_server(
             owns_protocol=owns_proto,
             on_interaction=on_interaction,
             resolve_spawn=resolve_spawn,
+            skill_loader=skill_loader,
         )
-    except Exception:
+        if skill_loader is not None:
+            sink = _ServerSkillSurfaceSink(server)
+            bound_skills = skill_loader.bind(sink)
+            bound_sink = sink
+            server._surface = build_surface_snapshot(
+                generation=1,
+                providers=providers,
+                profiles=profiles,
+                default_profile_id=default_profile_id,
+                startup_mcp_tools=startup_mcp_tools,
+                registered_tools=registered_tools,
+                existing_tool_groups=None,
+                tool_groups_patch=tool_groups,
+                skills=bound_skills,
+                workspace_instructions=workspace_instructions,
+                allow_group_deletion=False,
+            )
+        return server
+    except BaseException:
+        if bound_sink is not None and skill_loader is not None:
+            skill_loader._rollback_bind(bound_sink)
         if volume_lock is not None:
             try:
                 volume_lock.close()

@@ -60,16 +60,10 @@ def build_step_payload(
         and any(e.get("kind") == "compact" for e in live_comp.get("entries") or ())
     )
     step_surface = compose_turn_surface(pinned_core, host.surface)
-    pinned_skill_snap = (
-        driver._pinned_skill_snapshot
-        if getattr(driver, "_pinned_skill_snapshot", None) is not None
-        else host.skill_snapshot
-    )
     step_assembled = assemble_conversation_tools(
         profile=profile,
         conv_record=live_conv,
         surface=step_surface,
-        skill_snapshot=pinned_skill_snap,
         memory_overrides=host._memory_overrides,
         session_overrides=load_session_overrides(host.records),
         journal=host.journal,
@@ -81,7 +75,8 @@ def build_step_payload(
     raw_msgs = load_active_window_messages(host.records, cid, live_comp)
     loaded_skills = load_active_skills(
         active_binding.get("loadedSkills") or [],
-        skill_snapshot=pinned_skill_snap,
+        profile=profile,
+        surface=pinned_core,
     )
     catalog_text = step_assembled["skill_disclosure"]["catalog_text"]
     sys_prompt = assemble_system_prompt(

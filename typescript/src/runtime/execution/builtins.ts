@@ -12,7 +12,7 @@ import {
 import { newRef } from '../../util/ids.js';
 import { isJsonObject, onlyKeys } from '../../util/json.js';
 import { now } from '../../util/time.js';
-import { onDemandSkillEntriesFor } from '../../surface/skills.js';
+import { onDemandSkillEntriesFor, resolveProfileAllowedSkillIds } from '../../surface/skills.js';
 import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
 import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
 import { hasActiveWakeableInbox, resolveSessionArtifactProducer } from '../collaboration/inbox.js';
@@ -605,8 +605,7 @@ export async function executeBuiltinTool(
   if (role === 'skill-search') {
     const { query, prefix, limit } = parseSearchSkillsArguments(rawParsed);
     const conv = ctx.host.getConversation(cid)!;
-    const snapshot = ctx.effectiveSkillSnapshot();
-    const { entries } = onDemandSkillEntriesFor(snapshot, profile.id, conv.activeBinding.loadedSkills);
+    const { entries } = onDemandSkillEntriesFor(profile, surface.skills, conv.activeBinding.loadedSkills);
     const { totalMatched, matches } = searchSkillCatalog(query, entries, { prefix, limit });
     const value = {
       query,
@@ -622,17 +621,11 @@ export async function executeBuiltinTool(
 
   if (role === 'skill-load') {
     const { id } = parseLoadSkillArguments(rawParsed);
-    const conv = ctx.host.getConversation(cid)!;
-    const snapshot = ctx.effectiveSkillSnapshot();
-    const profileEntry = snapshot.manifest.profiles[profile.id];
-    const allowedIds = new Set<string>([
-      ...(profileEntry?.allowedSkillIds ?? []),
-      ...conv.activeBinding.loadedSkills,
-    ]);
+    const allowedIds = new Set<string>(resolveProfileAllowedSkillIds(profile, surface.skills));
     const receipt = buildLoadSkillReceipt({
       id,
       allowedIds,
-      snapshot,
+      serverSkills: surface.skills,
       artifactsDir: ctx.host.artifactsDir,
       sessionId: ctx.host.sessionId,
       callRef: _entry.callRef,

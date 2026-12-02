@@ -7,8 +7,7 @@ import {
   chooseSkillDisclosure,
   formatSkillCatalogLine,
   onDemandSkillEntriesFor,
-  readSkillBody,
-  type LoadedSkillSnapshot,
+  resolveProfileAllowedSkillIds,
 } from '../../surface/skills.js';
 import { toolFingerprint, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
 import {
@@ -78,7 +77,6 @@ export type AssemblyInputs = {
   readonly hasActiveBackgroundTasks?: boolean;
   readonly hasInboxArtifacts?: boolean;
   readonly hasOwnPersistedArtifacts?: boolean;
-  readonly skillSnapshot: LoadedSkillSnapshot;
   readonly effort?: ReasoningEffort;
 };
 
@@ -96,7 +94,6 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     hasActiveBackgroundTasks = false,
     hasInboxArtifacts = false,
     hasOwnPersistedArtifacts = false,
-    skillSnapshot,
   } = inputs;
 
   const resolved = resolveConversationToolStates({
@@ -187,14 +184,16 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
   if (profile.knowledge?.staticText) {
     layer5Sections.push(`<workspace_knowledge>\n${profile.knowledge.staticText}\n</workspace_knowledge>`);
   }
+  const allowedSkillIds = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
   const pinnedSkillIds = conversation.activeBinding.loadedSkills;
   for (const skillId of pinnedSkillIds) {
-    if (Object.hasOwn(skillSnapshot.manifest.skills, skillId)) {
-      const body = readSkillBody(skillSnapshot, skillId);
-      layer5Sections.push(`<skill id="${skillId}">\n${body}\n</skill>`);
+    if (!allowedSkillIds.has(skillId)) continue;
+    const skill = surface.skills.get(skillId);
+    if (skill !== undefined) {
+      layer5Sections.push(`<skill id="${skillId}">\n${skill.body}\n</skill>`);
     }
   }
-  const onDemand = onDemandSkillEntriesFor(skillSnapshot, profile.id, pinnedSkillIds);
+  const onDemand = onDemandSkillEntriesFor(profile, surface.skills, pinnedSkillIds);
   const skillDisclosure = chooseSkillDisclosure(onDemand.entries, onDemand.disclosure, onDemand.catalogBudgetTokens);
   let hasLoadSkill = false;
   if (skillDisclosure.kind === 'inline-index' && skillDisclosure.entries.length > 0) {

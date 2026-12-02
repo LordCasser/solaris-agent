@@ -7,7 +7,7 @@
 本模块处于 [runtime/](../README.md) 顶层，向下协调 [tools/](../tools/README.md)、[taskboard.ts](../taskboard.ts)、[interaction.ts](../interaction.ts)、[scheduler/](../scheduler/README.md)、[context/](../context/README.md)、[sideband.ts](../sideband.ts)、[collaboration/](../collaboration/README.md) 以及 L0–L3（含 L2 [llm/attempt.ts](../../llm/attempt.ts)）；对外由 [session/session.ts](../../session/session.ts) 实例化 `ConversationTurnDriver` 与调用 `recoverSessionState`。
 
 - **严格单向内部偏序**：`{ quotas, compaction } -> types -> { boundary, sampling, builtins } -> { dispatch, settle } -> recovery -> turnDriver`，零内部环路。
-- **轮次核心与技能快照固定 + 实时动态工具**：轮次开启及 `resumeRecoveredPendingInteractions` 时同步固定 `pinnedCoreSurface` 与不可变 `pinnedSkillSnapshot` 贯穿全轮，每步 `BoundaryCommit` 与三点原子派发前重检读取最新动态 `toolGroups` 与三层覆盖。
+- **轮次核心表面固定 + 实时动态工具**：轮次开启及 `resumeRecoveredPendingInteractions` 时锁定不可变 `pinnedCoreSurface`（含内存 `HostSurfaceSnapshot.skills`）贯穿全轮，保护 Layer 3 技能正文与核心工具 KV Cache 稳定；每步 `BoundaryCommit` 与三点原子派发前重检读取最新动态 `toolGroups` 与三层覆盖。
 
 ## 文件说明
 
@@ -15,11 +15,11 @@
 |---|---|
 | [quotas.ts](quotas.ts) | 实现 Tier 1 单轮软预算跟踪器 `TurnQuotaTracker`（暂停不计时、回 `idle` 清零）与 Tier 3 会话累计 Token 水位判定，并重导出 L2 `createStreamIdleWatchdog` 与 `tools/watchdog.ts` 的 `createToolWatchdog` |
 | [compaction.ts](compaction.ts) | 实现单飞双水位 `CompactionCoordinator`（75% 后台异步单飞 + 95% 阻塞单飞复用、手动 `focus` 抢占与故障隔离，基于 [sideband.ts](../sideband.ts) 与 [compactionPlan.ts](../context/compactionPlan.ts)） |
-| [types.ts](types.ts) | 定义 `DirectiveControl`、`ReducedBehaviorSet`、`TurnDriverHost`、`DriverExecutionContext`（含 `pinnedSkillSnapshot`）、`PendingDirectiveItem`、批次条目类型与 `raceWithAbort` |
-| [boundary.ts](boundary.ts) | 实现 `BoundaryCommit` 漏斗：有效 surface 合成、三点重检原子谓词 `recheckDomainToolBeforeDispatch`、经 `loadActiveWindowMessages` 与 `BranchMetaView` 零全历史 `pread` 装配活跃窗口上下文/TaskBoard 通知与预算计算、持久化指令队列排空、`inbox`/迟到调度结果/`stagedBackfills` 合并与 `FrozenRequest` 构造 |
+| [types.ts](types.ts) | 定义 `DirectiveControl`、`ReducedBehaviorSet`、`TurnDriverHost`、`DriverExecutionContext`、`PendingDirectiveItem`、批次条目类型与 `raceWithAbort` |
+| [boundary.ts](boundary.ts) | 实现 `BoundaryCommit` 漏斗：有效 surface 合成（锁定 `pinnedCoreSurface` 的核心工具、配置与内存 `skills`）、三点重检原子谓词 `recheckDomainToolBeforeDispatch`、经 `loadActiveWindowMessages` 与 `BranchMetaView` 零全历史 `pread` 装配活跃窗口上下文/TaskBoard 通知与预算计算、持久化指令队列排空、`inbox`/迟到调度结果/`stagedBackfills` 合并与 `FrozenRequest` 构造 |
 | [sampling.ts](sampling.ts) | 基于 L2 [llm/attempt.ts](../../llm/attempt.ts) 实现 `Sampling` 相位编排（应用 `providerRequest` 与模态投影、处理中断/溢出压缩重试/错误收敛并落盘 accepted 响应） |
-| [builtins.ts](builtins.ts) | 实现全部内置系统工具的批次准入（持久化 `outcome.continuation`）与执行：`submit_turn_output`、`ask_user`、`task_board`、`background_task`、`search_tools`、`search_skills`、保 KV Cache `load_skill`、终态自封顶 `read_artifact`、`recall_context` 及五大 `conversation_*` 协作工具 |
+| [builtins.ts](builtins.ts) | 实现全部内置系统工具的批次准入（持久化 `outcome.continuation`）与执行：`submit_turn_output`、`ask_user`、`task_board`、`background_task`、`search_tools`、`search_skills`、保 KV Cache 严格交集 `load_skill`（仅允许 `pinnedSurface.skills ∩ effectiveAllowedSkillIds`，不与历史 `loadedSkills` 求并集）、终态自封顶 `read_artifact`、`recall_context` 及五大 `conversation_*` 协作工具 |
 | [dispatch.ts](dispatch.ts) | 实现领域工具批次准入（`BatchAdmit`，`nonAckRefs` 内置工具不写 `schedule.content` 防 `toolScheduling` 误判）、五车道并发调度、Point 1/2 派发前原子复核、`ApprovalGate` 并发槽位释放、前台转后台与 `PairReceipts` 原序回执落盘 |
 | [settle.ts](settle.ts) | 实现 `CompletionGate`（排空后台工具与活跃子对话、`strict` 契约、TaskBoard 防悬空守卫、`onBeforeSettle`/`settlePresets` 结算策略与 `Paused(host_pause)`）以及轮次取消/失败终态收口 |
-| [recovery.ts](recovery.ts) | 实现经 `BranchMetaView` 零历史 `pread`（洁净恢复）的两阶段显式 `Session.recover()` 收敛（已派发中断非幂等调用标记 `effectUncertain: true`）与兼容会话存活待决 HITL 续跑（`resumeDriverRecoveredPendingInteractions` 同步锁定 `pinnedSkillSnapshot` 并含 Point 3 复核） |
-| [turnDriver.ts](turnDriver.ts) | 精简 `ConversationTurnDriver` 编排器：持有单对话运行态与轮次级 `pinnedCoreSurface`/`pinnedSkillSnapshot`，串联 11 相位 ReActLoop |
+| [recovery.ts](recovery.ts) | 实现经 `BranchMetaView` 零历史 `pread`（洁净恢复）的两阶段显式 `Session.recover()` 收敛（已派发中断非幂等调用标记 `effectUncertain: true`）与兼容会话存活待决 HITL 续跑（`resumeDriverRecoveredPendingInteractions` 在 Point 3 复核后锁定 `pinnedCoreSurface`） |
+| [turnDriver.ts](turnDriver.ts) | 精简 `ConversationTurnDriver` 编排器：持有单对话运行态与轮次级 `pinnedCoreSurface`，串联 11 相位 ReActLoop |

@@ -10,6 +10,7 @@ use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, load_compaction_view,
     session_meta_change, session_overrides_change,
 };
+use crate::runtime::host::commit_with_timeline;
 use crate::runtime::tools::registry::{
     ConversationToolsSnapshot, compute_tools_changed_event, evaluate_conversation_tools,
     filter_session_tool_entries,
@@ -19,7 +20,31 @@ use crate::surface::{
     EffectiveSurface, OverrideScope, OverridesLayer, SessionOverridesPatch, SessionOverridesView,
     SessionToolEntry, ToolListFilter, check_not_reentrant, validate_overrides_patch,
 };
+use crate::util::canonical_json_bytes;
 use crate::util::time::now;
+
+/// Maximum compact UTF-8 JSON byte length of `session:meta.metadata` (16 KiB).
+const MAX_SESSION_METADATA_BYTES: usize = 16_384;
+
+/// Options for [`Session::update_metadata`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateMetadataOptions {
+    /// When `false` (default), preserves existing `session:meta.updatedAt` and short-circuits
+    /// no-op patches with zero journal writes. When `true`, advances `session:meta.updatedAt`
+    /// even when the metadata patch is empty or deletes only missing keys.
+    pub touch_updated_at: bool,
+}
+
+impl UpdateMetadataOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_touch_updated_at(mut self, touch_updated_at: bool) -> Self {
+        self.touch_updated_at = touch_updated_at;
+        self
+    }
+}
 
 impl Session {
     /// Read-only enumeration of mounted system tools and all 3-layer evaluated registered tools
@@ -53,7 +78,6 @@ impl Session {
                 &sess_ov,
                 &st.memory_overrides,
                 &st.journal,
-                &st.skill_snapshot,
                 has_comp,
                 has_bg,
             );
@@ -113,7 +137,6 @@ impl Session {
                         &before_sess_ov,
                         &before_mem_ov,
                         &st.journal,
-                        &st.skill_snapshot,
                         has_comp,
                         has_bg,
                     );
@@ -156,7 +179,6 @@ impl Session {
                         &after_sess_ov,
                         &after_mem_ov,
                         &st.journal,
-                        &st.skill_snapshot,
                         has_comp,
                         has_bg,
                     );
@@ -238,4 +260,99 @@ impl Session {
         })
     }
 
+    /// Top-level merge-patch update of mutable session metadata (`session:meta.metadata`).
+    ///
+    /// - Allowed during active turns and `implementationIncompatible` drifted sessions.
+    /// - Top-level `null` deletes a key; nested `null` values (e.g. `{"a": {"b": null}}`) are preserved.
+    /// - Empty resulting object omits `session:meta.metadata` and returns `Ok(None)`.
+    /// - Enforces `<= 16_384` compact UTF-8 JSON bytes (`400 invalid-input`).
+    /// - Zero-write no-op when canonically unchanged and `!options.touch_updated_at` (except
+    ///   normalizing legacy empty `{}` to omitted).
+    /// - Commits via standard timeline path (`emit_safe_point = false`, zero `WatchStream` events)
+    ///   and NEVER mutates any `conversation:<cid>.metadata`.
+    pub async fn update_metadata(
+        &self,
+        patch: Value,
+        options: UpdateMetadataOptions,
+    ) -> Result<Option<Value>> {
+        if self.core.is_closed_or_closing() {
+            return Err(Error::new("session-closed", 503));
+        }
+        let patch_obj = patch
+            .as_object()
+            .ok_or_else(|| Error::new("invalid-input", 400).with_details(json!({"field": "metadata"})))?;
+
+        self.with_state(|st| {
+            let mut meta = st
+                .journal
+                .working_set()
+                .get(SESSION_META_KEY)
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let existing_raw = meta.get("metadata");
+            let had_legacy_empty_obj = existing_raw
+                .and_then(Value::as_object)
+                .is_some_and(|o| o.is_empty());
+
+            let mut merged = existing_raw
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (k, v) in patch_obj {
+                if v.is_null() {
+                    merged.remove(k);
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+
+            let next_metadata: Option<Value> = if merged.is_empty() {
+                None
+            } else {
+                let candidate = Value::Object(merged);
+                if candidate.to_string().len() > MAX_SESSION_METADATA_BYTES {
+                    return Err(Error::new("invalid-input", 400).with_details(json!({
+                        "field": "metadata",
+                        "maxBytes": MAX_SESSION_METADATA_BYTES,
+                    })));
+                }
+                Some(candidate)
+            };
+
+            let existing_canon = existing_raw
+                .filter(|v| v.is_object())
+                .map(canonical_json_bytes);
+            let next_canon = next_metadata.as_ref().map(canonical_json_bytes);
+            let metadata_unchanged = !had_legacy_empty_obj && existing_canon == next_canon;
+
+            if metadata_unchanged && !options.touch_updated_at {
+                return Ok(next_metadata);
+            }
+
+            if let Some(obj) = meta.as_object_mut() {
+                match &next_metadata {
+                    Some(v) => {
+                        obj.insert("metadata".to_owned(), v.clone());
+                    }
+                    None => {
+                        obj.remove("metadata");
+                    }
+                }
+                if options.touch_updated_at {
+                    obj.insert("updatedAt".to_owned(), json!(now()));
+                }
+            }
+
+            commit_with_timeline(
+                &mut st.journal,
+                &[session_meta_change(meta)],
+                "session-meta",
+                false,
+                None,
+            )?;
+            Ok(next_metadata)
+        })
+    }
 }

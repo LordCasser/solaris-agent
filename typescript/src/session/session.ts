@@ -1,9 +1,14 @@
 /** Unified Session coordinator integrating Layers 1–5 (delegates subsystems to cohesive siblings). */
 import type { RetentionPolicy } from '../definitions/profile.js';
-import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, ProviderProtocol } from '../llm/types.js';
 import { projectActivityView, type ActivityView } from '../observation/activity.js';
+import {
+  readBranchArtifact,
+  validateReadArtifactInput,
+  type ArtifactSlice,
+  type ReadArtifactOptions,
+} from '../observation/artifacts.js';
 import { projectContextView, type ContextView } from '../observation/context.js';
 import {
   projectToolFact,
@@ -11,16 +16,19 @@ import {
   projectToolFactsByRefs,
   type ToolFactsByRefsOptions,
   type ToolFactsByRefsResult,
+  type ToolFactsQueryOptions,
   type ToolFactView,
 } from '../observation/facts.js';
-import { projectTurns, type TurnListEntry } from '../observation/inputs.js';
+import { projectTurns, type TurnListEntry, type TurnsQueryOptions } from '../observation/inputs.js';
 import { projectResponseView, type ResponseView } from '../observation/response.js';
 import { cumulativeSessionTokens, projectUsageView, type UsageQuery, type UsageView } from '../observation/usage.js';
 import {
+  projectBranches,
   projectMessagePage,
   projectMessagesPage,
   projectMessageSummaries,
   projectSessionView,
+  type BranchSummary,
   type ImplementationView,
   type MessagePage,
   type MessagesPage,
@@ -33,10 +41,12 @@ import {
 import { SessionWatchObserver, type WatchOptions, type WatchStream } from '../observation/watch.js';
 import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '../records/binding.js';
 import {
+  assertStrictMetadataPatch,
   CONVERSATION_PREFIX,
   loadConversationMessages,
   loadQueuedPendingDirectives,
   loadSessionOverrides,
+  MAX_CONVERSATION_METADATA_BYTES,
   SESSION_SCHEMA_VERSION,
   sessionMetaChange,
   type CompactionViewRecord,
@@ -47,7 +57,7 @@ import {
   type SessionOverridesPatch,
   type SessionOverridesView,
 } from '../records/conversation.js';
-import { OverlayRecords } from '../records/metaIndex.js';
+import { maxIsoTimestamp, OverlayRecords } from '../records/metaIndex.js';
 import { loadTaskBoard, type TaskBoardItemInput, type TaskBoardRecord } from '../records/taskBoard.js';
 import {
   checkedTimeline,
@@ -77,13 +87,9 @@ import {
   type ActiveBranchImplementationSeeds,
 } from '../surface/implementation.js';
 import {
-  captureSessionSkillSnapshot,
-  emptySkillSnapshot,
-  loadSkillSnapshot,
-  materializeProfileIntoSkillSnapshot,
   resolveProfileAllowedSkillIds,
-  snapshotFilePath,
-  type LoadedSkillSnapshot,
+  resolveProfileDefaultSkillIds,
+  validateExplicitSkillIds,
 } from '../surface/skills.js';
 import {
   CommitMutex,
@@ -96,7 +102,7 @@ import type {
   SessionToolView,
 } from '../surface/toolPool.js';
 import { newRef } from '../util/ids.js';
-import { clone, isJsonObject } from '../util/json.js';
+import { clone, isJsonObject, onlyKeys, sameJson } from '../util/json.js';
 import { now } from '../util/time.js';
 import { AttemptObservations, pendingAttemptChanges } from './attempts.js';
 import {
@@ -129,9 +135,12 @@ import {
 import {
   applySessionOverrides,
   buildOverridesView,
+  captureConversationSkillWatchStates,
   captureConversationToolWatchStates,
+  emitSkillsChangedDiff,
   emitToolsChangedDiff,
   listSessionTools,
+  type ConversationSkillWatchSnapshot,
   type ConversationToolWatchSnapshot,
   type MutableOverridesLayer,
   type OverridesContext,
@@ -148,7 +157,6 @@ import {
   collectPersistedProfileIdsAllBranches,
   collectReferencedModelsAllBranches,
   collectReferencedPresetsAllBranches,
-  collectReferencedSkillsAllBranches,
   computeSessionOpenWork,
   decorateTimeline,
   executeSessionRebind,
@@ -163,6 +171,7 @@ import {
 
 export type {
   ConversationHandle,
+  ConversationSkillWatchSnapshot,
   ConversationToolWatchSnapshot,
   RebindOptions,
   RecoveryReport,
@@ -197,6 +206,10 @@ export type SessionDirectiveOptions = DirectiveOptions & {
   readonly conversationId?: string;
 };
 
+export type UpdateMetadataOptions = {
+  readonly touchUpdatedAt?: boolean;
+};
+
 export type ConversationRegistryHandle = {
   list(filter?: ConversationListFilter): ConversationRecord[];
   get(conversationId: string): ConversationHandle | undefined;
@@ -221,7 +234,7 @@ export type SessionRuntimeDeps = {
   readonly resolveSpawn?: ResolveSpawn;
   readonly topologyPolicy?: TopologyPolicy;
   readonly artifactsDir?: string;
-  readonly skillsPath?: string;
+  readonly responseArtifactsDir?: string;
   readonly onClose?: () => void;
 };
 
@@ -239,13 +252,11 @@ export type SessionServerControl = {
     readonly instructionPresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
     readonly settlePresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
   };
-  referencedSkillsAllBranches(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly skillId: string }>;
   pendingSpawnProfileIds(): Set<string>;
-  skillsSnapshotPath(): string;
-  currentSkillSnapshot(): LoadedSkillSnapshot;
-  adoptSkillSnapshot(snapshot: LoadedSkillSnapshot): void;
   captureToolWatchStates(): Map<string, ConversationToolWatchSnapshot>;
   emitToolsChangedDiff(before: ReadonlyMap<string, ConversationToolWatchSnapshot>, generation: number): void;
+  captureSkillWatchStates(): Map<string, ConversationSkillWatchSnapshot>;
+  emitSkillsChangedDiff(before: ReadonlyMap<string, ConversationSkillWatchSnapshot>, generation: number): void;
   sessionSummary(): SessionSummary;
   suppressDerivedPublication(): void;
 };
@@ -265,6 +276,7 @@ export class Session {
   readonly sessionId: string;
   readonly journal: Journal;
   private readonly artifactsDir: string;
+  private readonly responseArtifactsDir: string;
   private readonly registry: ConversationRegistry;
   private readonly interactionChannel: InteractionChannelImpl;
   private readonly backgroundTasks: BackgroundTasks;
@@ -284,7 +296,6 @@ export class Session {
   private memoryOverrides: MutableOverridesLayer = { toolGroups: {}, tools: {} };
   private sessionOverrides: MutableOverridesLayer = { toolGroups: {}, tools: {} };
   private overridesRev = 0;
-  private skillSnapshot: LoadedSkillSnapshot;
   private branchRecords!: LazyBranchView;
   private currentAvailableHash: string;
   private closed = false;
@@ -294,8 +305,8 @@ export class Session {
     this.sessionId = deps.sessionId;
     this.journal = deps.journal;
     this.artifactsDir = deps.artifactsDir ?? artifactsDirOf(deps.journal.path);
+    this.responseArtifactsDir = deps.responseArtifactsDir ?? this.artifactsDir;
     this.currentAvailableHash = deps.availableHash;
-    this.skillSnapshot = emptySkillSnapshot(deps.dataDir);
     this.commitMutex = new CommitMutex(deps.serverToken);
 
     const surface = deps.getSurface();
@@ -329,16 +340,14 @@ export class Session {
       persistedProfileIdsAllBranches: () => collectPersistedProfileIdsAllBranches(this.journal, this.registry),
       referencedModelsAllBranches: () => collectReferencedModelsAllBranches(this.journal, this.branchRecords, this.registry),
       referencedPresetsAllBranches: () => collectReferencedPresetsAllBranches(this.journal, this.branchRecords, this.registry),
-      referencedSkillsAllBranches: () => collectReferencedSkillsAllBranches(this.journal, this.branchRecords, this.registry),
       pendingSpawnProfileIds: () => new Set(this.pendingSpawnProfiles.values()),
-      skillsSnapshotPath: () => snapshotFilePath(this.journal.path, this.deps.skillsPath),
-      currentSkillSnapshot: () => this.skillSnapshot,
-      adoptSkillSnapshot: snapshot => {
-        this.skillSnapshot = snapshot;
-      },
       captureToolWatchStates: () => captureConversationToolWatchStates(this.overridesContext()),
       emitToolsChangedDiff: (before, generation) => {
         emitToolsChangedDiff(this.overridesContext(), before, generation);
+      },
+      captureSkillWatchStates: () => captureConversationSkillWatchStates(this.overridesContext()),
+      emitSkillsChangedDiff: (before, generation) => {
+        emitSkillsChangedDiff(this.overridesContext(), before, generation);
       },
       sessionSummary: () => this.computeLiveSessionSummary(),
       suppressDerivedPublication: () => {
@@ -367,32 +376,14 @@ export class Session {
       throw new ServiceError('profile-not-found', 404, { profileId: options.profileId });
     }
     const allowedSet = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
-    let loadedSkills: string[];
-    if (options.skills !== undefined) {
-      if (!Array.isArray(options.skills)) {
-        throw new ServiceError('invalid-input', 400, { field: 'skills' });
-      }
-      const seen = new Set<string>();
-      loadedSkills = [];
-      for (const rawId of options.skills) {
-        if (typeof rawId !== 'string' || !isValidSkillId(rawId) || !allowedSet.has(rawId)) {
-          throw new ServiceError('skill-not-allowed', 400, { skillId: rawId, profileId: profile.id });
-        }
-        if (!seen.has(rawId)) {
-          seen.add(rawId);
-          loadedSkills.push(rawId);
-        }
-      }
-    } else {
-      const seen = new Set<string>();
-      loadedSkills = [];
-      for (const id of profile.knowledge?.defaultSkills ?? []) {
-        if (allowedSet.has(id) && !seen.has(id)) {
-          seen.add(id);
-          loadedSkills.push(id);
-        }
-      }
-    }
+    const loadedSkills = options.skills !== undefined
+      ? validateExplicitSkillIds({
+          skills: options.skills,
+          serverSkills: surface.skills,
+          allowedSet,
+          profileId: profile.id,
+        })
+      : resolveProfileDefaultSkillIds(profile, surface.skills);
 
     const branchId = newRef();
     const createdAt = now();
@@ -410,15 +401,6 @@ export class Session {
       workspaceInstructions: surface.workspaceInstructions,
       maxSessionTokens: options.maxSessionTokens,
       createdAt,
-    });
-
-    captureSessionSkillSnapshot({
-      dataDir: deps.dataDir,
-      journalPath: deps.journal.path,
-      skillsPath: deps.skillsPath,
-      rootProfileId: options.profileId,
-      profiles: surface.profiles,
-      serverSkills: surface.skills,
     });
 
     const initChanges: Change[] = [
@@ -461,12 +443,77 @@ export class Session {
     const currentBranch = timeline.current === null
       ? null
       : { branchId: timeline.current.branchId, head: timeline.current.head };
+    const summary = this.journal.computeSummary();
     return projectSessionView({
       meta: this.registry.meta,
       conversations: this.registry.all(),
       pendingInteractions: this.interactionChannel.pendingCount(),
       branch: currentBranch,
       implementation: this.implementationStatus(),
+      updatedAt: summary?.updatedAt,
+    });
+  }
+
+  /** Atomically merge-patch top-level `session:meta.metadata` (never mutates any `conversation:<cid>.metadata`).
+   *  Allowed during active turns & drifted sessions; commits via standard timeline path without emitting safe points or WatchStream events. */
+  async updateMetadata(
+    patch: Record<string, unknown>,
+    options?: UpdateMetadataOptions,
+  ): Promise<Record<string, unknown> | undefined> {
+    this.requireOpen();
+    assertStrictMetadataPatch(patch);
+    if (options !== undefined) {
+      if (!isJsonObject(options)) {
+        throw new ServiceError('invalid-input', 400, { field: 'options' });
+      }
+      onlyKeys(options, ['touchUpdatedAt'], 'invalid-input');
+      if (options.touchUpdatedAt !== undefined && typeof options.touchUpdatedAt !== 'boolean') {
+        throw new ServiceError('invalid-input', 400, { field: 'touchUpdatedAt' });
+      }
+    }
+    const touchUpdatedAt = options?.touchUpdatedAt === true;
+
+    return await this.commitMutex.run(async () => {
+      this.requireOpen();
+      const currentMeta = this.registry.meta;
+      const currentMetadata = currentMeta.metadata;
+      const merged: Record<string, unknown> = currentMetadata === undefined ? {} : clone(currentMetadata);
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null) {
+          delete merged[k];
+        } else {
+          merged[k] = clone(v);
+        }
+      }
+      const nextMetadata = Object.keys(merged).length === 0 ? undefined : merged;
+      if (nextMetadata !== undefined) {
+        const encodedBytes = Buffer.byteLength(JSON.stringify(nextMetadata), 'utf8');
+        if (encodedBytes > MAX_CONVERSATION_METADATA_BYTES) {
+          throw new ServiceError('invalid-input', 400, {
+            field: 'metadata',
+            maxBytes: MAX_CONVERSATION_METADATA_BYTES,
+          });
+        }
+      }
+
+      const isLegacyEmptyStored = currentMetadata !== undefined && Object.keys(currentMetadata).length === 0;
+      const metadataUnchanged = !isLegacyEmptyStored && (
+        (currentMetadata === undefined && nextMetadata === undefined)
+        || (currentMetadata !== undefined && nextMetadata !== undefined && sameJson(currentMetadata, nextMetadata))
+      );
+      if (metadataUnchanged && !touchUpdatedAt) {
+        return currentMetadata === undefined ? undefined : clone(currentMetadata);
+      }
+
+      const { metadata: _droppedMeta, ...restMeta } = currentMeta;
+      const nextMeta: SessionMetaRecord = {
+        ...restMeta,
+        ...(nextMetadata === undefined ? {} : { metadata: nextMetadata }),
+        ...(touchUpdatedAt ? { updatedAt: now() } : {}),
+      };
+      this.commitInternal([sessionMetaChange(nextMeta)], { safePoint: false, emitWatch: false });
+      this.registry.adoptMeta(nextMeta);
+      return nextMetadata === undefined ? undefined : clone(nextMetadata);
     });
   }
 
@@ -502,39 +549,15 @@ export class Session {
         throw new ServiceError('profile-not-found', 404, { profileId: options.profileId });
       }
 
-      let prospectiveAllowed: Set<string>;
-      let prospectiveDefaults: readonly string[];
-      if (Object.hasOwn(this.skillSnapshot.manifest.profiles, options.profileId)) {
-        const profSnap = this.skillSnapshot.manifest.profiles[options.profileId]!;
-        prospectiveAllowed = new Set(profSnap.allowedSkillIds);
-        prospectiveDefaults = profSnap.defaultSkills;
-      } else if (this.registry.all().some(c => c.profileKey === options.profileId)) {
-        prospectiveAllowed = new Set<string>();
-        prospectiveDefaults = [];
-      } else {
-        prospectiveAllowed = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
-        prospectiveDefaults = (profile.knowledge?.defaultSkills ?? []).filter(id => prospectiveAllowed.has(id));
-      }
-
-      let loadedSkills: string[];
-      if (options.skills !== undefined) {
-        if (!Array.isArray(options.skills)) {
-          throw new ServiceError('invalid-input', 400, { field: 'skills' });
-        }
-        const seen = new Set<string>();
-        loadedSkills = [];
-        for (const rawId of options.skills) {
-          if (typeof rawId !== 'string' || !isValidSkillId(rawId) || !prospectiveAllowed.has(rawId)) {
-            throw new ServiceError('skill-not-allowed', 400, { skillId: rawId, profileId: profile.id });
-          }
-          if (!seen.has(rawId)) {
-            seen.add(rawId);
-            loadedSkills.push(rawId);
-          }
-        }
-      } else {
-        loadedSkills = [...prospectiveDefaults];
-      }
+      const allowedSet = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
+      const loadedSkills = options.skills !== undefined
+        ? validateExplicitSkillIds({
+            skills: options.skills,
+            serverSkills: surface.skills,
+            allowedSet,
+            profileId: profile.id,
+          })
+        : resolveProfileDefaultSkillIds(profile, surface.skills);
 
       const branchId = this.currentBranchId();
       const targetParentId = options.parentId ?? this.registry.meta.rootConversationId;
@@ -548,7 +571,6 @@ export class Session {
         createdBy: { kind: 'host' },
         branchId,
       });
-      this.ensureProfileSkillSnapshot(options.profileId);
       this.commitInternal(prepared.changes);
       this.registry.adoptConversation(prepared.record);
       return prepared.record;
@@ -669,9 +691,29 @@ export class Session {
     });
   }
 
-  turns(conversationId?: string): TurnListEntry[] {
+  /** Complete topology enumeration of all active and frozen branches sorted by `(createdSeq ASC, branchId ASCII ASC)`.
+   *  Performs zero `journal.jsonl` body `pread`s on a warm index. */
+  branches(): BranchSummary[] {
     this.requireOpen();
-    return projectTurns(this.branchRecords, conversationId);
+    return projectBranches(this.journal.records);
+  }
+
+  turns(options?: string | TurnsQueryOptions): TurnListEntry[] {
+    this.requireOpen();
+    if (options === undefined) {
+      return projectTurns(this.branchRecords, undefined);
+    }
+    if (typeof options === 'string') {
+      return projectTurns(this.branchRecords, options);
+    }
+    if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    for (const key of Object.keys(options)) {
+      if (key !== 'conversationId' && key !== 'branchId') {
+        throw new ServiceError('invalid-arguments', 400, { field: key });
+      }
+    }
+    const { records } = this.resolveBranchForQuery(options.branchId);
+    return projectTurns(records, options.conversationId);
   }
 
   activity(conversationId?: string): ActivityView {
@@ -718,9 +760,43 @@ export class Session {
     return loadTaskBoard(this.branchRecords, cid);
   }
 
-  toolFacts(conversationId?: string): ToolFactView[] {
+  toolFacts(options?: string | ToolFactsQueryOptions): ToolFactView[] {
     this.requireOpen();
-    return projectToolFacts(this.branchRecords, this.artifactsDir, conversationId);
+    if (options === undefined) {
+      return projectToolFacts(this.branchRecords, this.artifactsDir, undefined, true);
+    }
+    if (typeof options === 'string') {
+      return projectToolFacts(this.branchRecords, this.artifactsDir, options, true);
+    }
+    if (!isJsonObject(options)) throw new ServiceError('invalid-arguments', 400);
+    for (const key of Object.keys(options)) {
+      if (key !== 'conversationId' && key !== 'branchId' && key !== 'includeValues') {
+        throw new ServiceError('invalid-arguments', 400, { field: key });
+      }
+    }
+    if (options.conversationId !== undefined && typeof options.conversationId !== 'string') {
+      throw new ServiceError('invalid-arguments', 400, { field: 'conversationId' });
+    }
+    if (options.includeValues !== undefined && typeof options.includeValues !== 'boolean') {
+      throw new ServiceError('invalid-arguments', 400, { field: 'includeValues' });
+    }
+    const { records } = this.resolveBranchForQuery(options.branchId);
+    return projectToolFacts(records, this.artifactsDir, options.conversationId, options.includeValues ?? true);
+  }
+
+  /** Controlled, branch-scoped, anti-symlink, full-file SHA-256 verified read-only artifact slicing. */
+  readArtifact(artifactRef: string, options?: ReadArtifactOptions): ArtifactSlice {
+    this.requireOpen();
+    const input = validateReadArtifactInput(artifactRef, options);
+    const { records, branchId } = this.resolveBranchForQuery(input.branchId);
+    return readBranchArtifact({
+      input,
+      branchRecords: records,
+      journalRecords: this.journal.records,
+      targetBranchId: branchId,
+      artifactsDir: this.artifactsDir,
+      responseArtifactsDir: this.responseArtifactsDir,
+    });
   }
 
   context(conversationId?: string): ContextView {
@@ -965,7 +1041,7 @@ export class Session {
         isOpen: true,
         schemaVersion: meta.schemaVersion,
         createdAt: meta.createdAt,
-        updatedAt: meta.createdAt,
+        updatedAt: maxIsoTimestamp(meta.createdAt, meta.updatedAt) ?? meta.createdAt,
         rootProfileId,
         foregroundConversationId: meta.foregroundConversationId,
         messageCount: fg?.messageCount ?? 0,
@@ -1008,29 +1084,6 @@ export class Session {
     };
     // Warm tiny active-branch binding control record once during open so `view()` / `updateSurface()` do 0 prefix preads.
     this.branchRecords.get(BINDING_KEY);
-    this.skillSnapshot = loadSkillSnapshot(this.deps.dataDir, this.journal.path, this.deps.skillsPath);
-  }
-
-  private ensureProfileSkillSnapshot(profileId: string): LoadedSkillSnapshot {
-    if (Object.hasOwn(this.skillSnapshot.manifest.profiles, profileId)) {
-      return this.skillSnapshot;
-    }
-    if (this.registry.all().some(c => c.profileKey === profileId)) {
-      return this.skillSnapshot;
-    }
-    const surface = this.deps.getSurface();
-    const profile = surface.profiles.get(profileId);
-    if (profile === undefined) {
-      return this.skillSnapshot;
-    }
-    this.skillSnapshot = materializeProfileIntoSkillSnapshot({
-      current: this.skillSnapshot,
-      journalPath: this.journal.path,
-      skillsPath: this.deps.skillsPath,
-      profile,
-      serverSkills: surface.skills,
-    });
-    return this.skillSnapshot;
   }
 
   private currentOverridesPair(): SessionOverridesPair {
@@ -1051,7 +1104,6 @@ export class Session {
       getSurface: () => this.deps.getSurface(),
       getBranchRecords: () => this.branchRecords,
       firstCommitSeq: id => this.journal.firstCommitSeq(id),
-      getSkillSnapshot: () => this.skillSnapshot,
       activeCompactionViewOf: cid => this.activeCompactionViewOf(cid),
       getOverridesPair: () => this.currentOverridesPair(),
       getOverridesRev: () => this.overridesRev,
@@ -1127,7 +1179,10 @@ export class Session {
     return allCompactionViewsOnBranch(this.branchRecords, cid);
   }
 
-  private commitInternal(changes: readonly Change[], options?: { readonly safePoint?: boolean }): number {
+  private commitInternal(
+    changes: readonly Change[],
+    options?: { readonly safePoint?: boolean; readonly emitWatch?: boolean },
+  ): number {
     if (this.closed) throw new ServiceError('session-closed', 503);
     let effectiveChanges: readonly Change[] = changes;
     let pendingNextAvailableHash: string | undefined;
@@ -1159,17 +1214,19 @@ export class Session {
     }
     this.branchRecords.addCommitSeq(seq);
     this.observations.settle(decorated.changes, this.branchRecords);
-    publishSessionWatchEvents(
-      {
-        watchers: this.watchers,
-        drivers: this.drivers,
-        lastPublishedConvState: this.lastPublishedConvState,
-        getBranchRecords: () => this.branchRecords,
-        activity: cid => this.activity(cid),
-      },
-      seq,
-      decorated.changes,
-    );
+    if (options?.emitWatch !== false) {
+      publishSessionWatchEvents(
+        {
+          watchers: this.watchers,
+          drivers: this.drivers,
+          lastPublishedConvState: this.lastPublishedConvState,
+          getBranchRecords: () => this.branchRecords,
+          activity: cid => this.activity(cid),
+        },
+        seq,
+        decorated.changes,
+      );
+    }
     return seq;
   }
 
@@ -1195,7 +1252,6 @@ export class Session {
       records: this.branchRecords,
       firstCommitSeq: id => this.journal.firstCommitSeq(id),
       getSurface: () => this.deps.getSurface(),
-      getSkillSnapshot: () => this.skillSnapshot,
       getOverrides: () => this.currentOverridesPair(),
       acquireToolLease: def => this.deps.retirementTracker.acquire(def),
       hasTreePeers: () => this.registry.hasTreePeers(conversationId),
@@ -1225,8 +1281,6 @@ export class Session {
             resolveSpawn: this.deps.resolveSpawn,
             requireOpen: () => this.requireOpen(),
             getSurface: () => this.deps.getSurface(),
-            getSkillSnapshot: () => this.skillSnapshot,
-            ensureProfileSkillSnapshot: pid => this.ensureProfileSkillSnapshot(pid),
             currentBranchId: () => this.currentBranchId(),
             currentSeq: () => this.journal.seq,
             commitInternal: changes => this.commitInternal(changes),
@@ -1338,7 +1392,6 @@ export class Session {
         isCompatible: () => this.implementationStatus()?.compatible ?? true,
         getBranchRecords: () => this.branchRecords,
         getSurface: () => this.deps.getSurface(),
-        getSkillSnapshot: () => this.skillSnapshot,
         ensureDriver: cid => this.ensureDriver(cid),
       },
       conversationId,

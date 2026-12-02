@@ -19,11 +19,9 @@ use super::lock::{VolumeLock, cleanup_lock_file};
 pub const DEFAULT_SESSIONS_DIR: &str = "sessions";
 /// Default main journal filename inside each session directory for [`StorageLayout::PerSessionDir`].
 pub const DEFAULT_JOURNAL_FILE: &str = "journal.jsonl";
-/// Volume-level hidden content-addressed skill blob store directory under `data_dir`.
-pub(crate) const SKILL_BLOBS_DIR: &str = ".skill-blobs";
 
-const RESERVED_PER_SESSION_NAMES: &[&str] = &["artifacts", "index", "skills.json"];
-const RESERVED_FLAT_LOCK_SUFFIXES: &[&str] = &[".jsonl", ".artifacts", ".index", ".skills.json"];
+const RESERVED_PER_SESSION_NAMES: &[&str] = &["artifacts", "index"];
+const RESERVED_FLAT_LOCK_SUFFIXES: &[&str] = &[".jsonl", ".artifacts", ".index"];
 const WINDOWS_ILLEGAL_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
 
 /// Exclusive ownership lock granularity for writable session storage.
@@ -123,7 +121,6 @@ pub(crate) struct SessionPaths {
     pub journal_path: PathBuf,
     pub artifacts_dir: PathBuf,
     pub index_dir: PathBuf,
-    pub skills_path: PathBuf,
     pub lock_dir: PathBuf,
     pub lock_file: String,
     pub lock_path: PathBuf,
@@ -246,33 +243,6 @@ pub(crate) fn validate_storage_options(opts: &StorageOptions) -> Result<()> {
     let lock_lower = opts.lock_file.to_ascii_lowercase();
     let journal_lower = opts.journal_file.to_ascii_lowercase();
 
-    // Reject `storage.sessions_dir` whose first segment equals `.skill-blobs` (case-insensitively).
-    if !opts.sessions_dir.is_empty() {
-        let first_seg_lower = opts
-            .sessions_dir
-            .split('/')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if first_seg_lower == SKILL_BLOBS_DIR {
-            return Err(invalid_config("storage.sessionsDir", Some("reserved-name")));
-        }
-    }
-
-    // Reject `storage.lock_file` colliding with `.skill-blobs` or its SQLite sidecars
-    // under BOTH `Volume` and `Session` lock scopes!
-    let collides_skill_blobs = lock_lower == SKILL_BLOBS_DIR
-        || matches!(
-            lock_lower.as_str(),
-            ".skill-blobs-journal" | ".skill-blobs-wal" | ".skill-blobs-shm"
-        )
-        || ["-journal", "-wal", "-shm"]
-            .iter()
-            .any(|suffix| format!("{lock_lower}{suffix}") == SKILL_BLOBS_DIR);
-    if collides_skill_blobs {
-        return Err(invalid_config("storage.lockFile", Some("reserved-name")));
-    }
-
     if !opts.journal_file.ends_with(".jsonl")
         || opts.journal_file.len() <= ".jsonl".len()
         || opts.journal_file.starts_with('.')
@@ -353,11 +323,6 @@ pub(crate) fn validate_storage_options(opts: &StorageOptions) -> Result<()> {
     Ok(())
 }
 
-/// Volume-level CAS directory `<data_dir>/.skill-blobs`.
-pub(crate) fn skill_blobs_dir_of(data_dir: &Path) -> PathBuf {
-    data_dir.join(SKILL_BLOBS_DIR)
-}
-
 /// Root directory where sessions are stored under `data_dir`.
 pub(crate) fn sessions_root_of(data_dir: &Path, storage: &StorageOptions) -> PathBuf {
     if storage.sessions_dir.is_empty() {
@@ -388,7 +353,6 @@ pub(crate) fn session_paths_of(
                 journal_path: session_dir.join(&storage.journal_file),
                 artifacts_dir,
                 index_dir: session_dir.join("index"),
-                skills_path: session_dir.join("skills.json"),
                 lock_dir: session_dir.clone(),
                 lock_file: storage.lock_file.clone(),
                 lock_path,
@@ -410,7 +374,6 @@ pub(crate) fn session_paths_of(
                 journal_path: root.join(format!("{session_id}.jsonl")),
                 artifacts_dir,
                 index_dir: root.join(format!("{session_id}.index")),
-                skills_path: root.join(format!("{session_id}.skills.json")),
                 lock_dir: root,
                 lock_file: flat_lock_file,
                 lock_path,
@@ -695,7 +658,7 @@ pub(crate) fn locked_cleanup_session_paths(
                 Err(_) => {
                     // Fallback (e.g. Windows lock preventing directory rename): delete data while locked.
                     let _ = fs::remove_file(&paths.journal_path);
-                    let _ = fs::remove_file(&paths.skills_path);
+                    let _ = fs::remove_file(sdir.join("skills.json"));
                     let _ = fs::remove_dir_all(&paths.artifacts_dir);
                     let _ = remove_index_directory_at(&paths.index_dir);
                     None
@@ -717,7 +680,7 @@ pub(crate) fn locked_cleanup_session_paths(
         // Rollback on a pre-existing session directory we did NOT create: remove only our data
         // and stage-rename our lock file while still holding the lock.
         let _ = fs::remove_file(&paths.journal_path);
-        let _ = fs::remove_file(&paths.skills_path);
+        let _ = fs::remove_file(sdir.join("skills.json"));
         let _ = fs::remove_dir_all(&paths.artifacts_dir);
         let _ = remove_index_directory_at(&paths.index_dir);
         if let Some(mut lk) = held_lock.take() {
@@ -735,9 +698,9 @@ pub(crate) fn locked_cleanup_session_paths(
         return;
     }
 
-    // Flat layout: remove ONLY `<sid>.jsonl`, `<sid>.skills.json`, `<sid>.artifacts`, `<sid>.index` (NEVER `sessions_root.join(sid)`!).
+    // Flat layout: remove ONLY `<sid>.jsonl`, legacy `<sid>.skills.json`, `<sid>.artifacts`, `<sid>.index` (NEVER `sessions_root.join(sid)`!).
     let _ = fs::remove_file(&paths.journal_path);
-    let _ = fs::remove_file(&paths.skills_path);
+    let _ = fs::remove_file(sessions_root.join(format!("{}.skills.json", paths.session_id)));
     let _ = fs::remove_dir_all(&paths.artifacts_dir);
     let _ = remove_index_directory_at(&paths.index_dir);
 

@@ -37,7 +37,6 @@ export type SessionPaths = {
   readonly artifactsDir: string;
   readonly responseArtifactsDir: string;
   readonly indexDir: string;
-  readonly skillsPath: string;
   readonly lockDir: string;
   readonly lockFile: string;
   readonly lockPath: string;
@@ -46,16 +45,9 @@ export type SessionPaths = {
 export const DEFAULT_LOCK_FILE = '.lock';
 export const DEFAULT_SESSIONS_DIR = 'sessions';
 export const DEFAULT_JOURNAL_FILE = 'journal.jsonl';
-export const SKILL_BLOBS_DIR = '.skill-blobs';
 
-const RESERVED_PER_SESSION_NAMES = new Set(['artifacts', 'index', 'skills.json']);
-const RESERVED_SKILL_BLOB_NAMES = new Set([
-  SKILL_BLOBS_DIR,
-  `${SKILL_BLOBS_DIR}-journal`,
-  `${SKILL_BLOBS_DIR}-wal`,
-  `${SKILL_BLOBS_DIR}-shm`,
-]);
-const RESERVED_FLAT_LOCK_SUFFIXES = ['.jsonl', '.artifacts', '.index', '.skills.json'] as const;
+const RESERVED_PER_SESSION_NAMES = new Set(['artifacts', 'index']);
+const RESERVED_FLAT_LOCK_SUFFIXES = ['.jsonl', '.artifacts', '.index'] as const;
 const WINDOWS_ILLEGAL_CHARS = /[<>:"|?*]/;
 const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const SESSION_ID_COLLISION_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
@@ -189,14 +181,6 @@ export function resolveStorageOptions(input?: StorageOptions): ResolvedStorageOp
     `${lockLower}-shm`,
   ]);
 
-  // Reject collisions with volume-level `.skill-blobs` CAS directory (and SQLite sidecars) under BOTH lockScopes.
-  if (sessionsDir.length > 0 && sessionsDir.split('/')[0]!.toLowerCase() === SKILL_BLOBS_DIR) {
-    throw invalidConfig('storage.sessionsDir', 'reserved-name');
-  }
-  if (RESERVED_SKILL_BLOB_NAMES.has(lockLower) || lockSidecarsLower.has(SKILL_BLOBS_DIR)) {
-    throw invalidConfig('storage.lockFile', 'reserved-name');
-  }
-
   // Reject lockFile / journalFile collisions case-insensitively (safe on APFS/NTFS as well as ext4).
   if (layout === 'per-session-dir') {
     if (RESERVED_PER_SESSION_NAMES.has(journalLower)) {
@@ -237,11 +221,6 @@ export function resolveStorageOptions(input?: StorageOptions): ResolvedStorageOp
   return { lockScope, lockFile, layout, sessionsDir, journalFile };
 }
 
-/** Root directory where volume-level shared CAS skill blobs are stored (`<dataDir>/.skill-blobs`). */
-export function skillBlobsDirOf(dataDir: string): string {
-  return join(dataDir, SKILL_BLOBS_DIR);
-}
-
 /** Root directory where sessions are stored under `dataDir`. */
 export function sessionsRootOf(dataDir: string, storage: ResolvedStorageOptions): string {
   return storage.sessionsDir.length === 0 ? dataDir : join(dataDir, ...storage.sessionsDir.split('/'));
@@ -265,7 +244,6 @@ export function sessionPathsOf(
       artifactsDir,
       responseArtifactsDir: artifactsDir,
       indexDir: join(sessionDir, 'index'),
-      skillsPath: join(sessionDir, 'skills.json'),
       lockDir: sessionDir,
       lockFile: storage.lockFile,
       lockPath: join(sessionDir, storage.lockFile),
@@ -283,7 +261,6 @@ export function sessionPathsOf(
     artifactsDir: join(root, sessionId, 'artifacts'),
     responseArtifactsDir: join(root, `${sessionId}.artifacts`),
     indexDir: join(root, `${sessionId}.index`),
-    skillsPath: join(root, `${sessionId}.skills.json`),
     lockDir: root,
     lockFile: flatLockFile,
     lockPath: join(root, flatLockFile),

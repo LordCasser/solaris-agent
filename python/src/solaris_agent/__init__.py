@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 from .definitions import (
     DEFAULT_MAX_SETTLE_BOUNCES,
@@ -45,7 +45,12 @@ from .session import ConversationHandle, ConversationRegistry, Session, SessionI
 from .storage.layout import StorageOptions
 from .surface import (
     HostSurfaceSnapshot,
+    SkillLoader,
+    SkillLoaderOptions,
+    SkillLoaderWatchOptions,
+    SkillSurfaceSink,
     ToolGroupState,
+    create_skill_loader,
     discover_skills,
     intersect_group_patterns,
     parse_skill_dir,
@@ -85,8 +90,12 @@ __all__ = [
     "SkillDirParseResult",
     "SkillDiscoveryDiagnostic",
     "SkillDiscoveryResult",
+    "SkillLoader",
+    "SkillLoaderOptions",
+    "SkillLoaderWatchOptions",
     "SkillMarkdownParseResult",
     "SkillResourceEntry",
+    "SkillSurfaceSink",
     "SpawnResolution",
     "StorageOptions",
     "SystemClock",
@@ -97,6 +106,7 @@ __all__ = [
     "__version__",
     "clock",
     "create_agent_server",
+    "create_skill_loader",
     "define_mcp_tools",
     "define_profile",
     "define_tool",

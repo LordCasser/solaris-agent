@@ -128,23 +128,29 @@ def match_any_skill_pattern(skill_id: str, patterns: Sequence[str]) -> bool:
 
 
 def is_valid_skill_prefix(prefix: Any) -> bool:
-    """Validate a read/search prefix filter (non-empty safe relative path prefix, no leading '/', '..', '\\', NUL)."""
+    """Validate a read/search prefix filter (non-empty safe ASCII relative prefix; no leading '/', '//', '..', '\\', '*', control chars)."""
     if not isinstance(prefix, str) or not prefix:
         return False
     if (
-        prefix.startswith("/")
+        not prefix.isascii()
+        or len(prefix.encode("utf-8")) > MAX_SKILL_ID_BYTES
+        or prefix.startswith("/")
+        or "//" in prefix
         or "\\" in prefix
+        or "*" in prefix
         or "\0" in prefix
         or _has_control_chars(prefix)
-        or len(prefix.encode("utf-8")) > MAX_SKILL_ID_BYTES
     ):
         return False
-    parts = prefix.split("/")
-    for seg in parts:
-        if seg in (".", ".."):
-            return False
-    if "//" in prefix:
+    trimmed = prefix[:-1] if prefix.endswith("/") else prefix
+    if not trimmed:
         return False
+    parts = trimmed.split("/")
+    if not (1 <= len(parts) <= MAX_SKILL_ID_SEGMENTS):
+        return False
+    for seg in parts:
+        if not seg or seg in (".", "..") or SKILL_SEGMENT.fullmatch(seg) is None:
+            return False
     return True
 
 
@@ -531,7 +537,7 @@ def skill_canonical_descriptor(
     sha256_hex: str,
     utf8_bytes: int,
 ) -> dict[str, Any]:
-    """Deterministic pure-data skill descriptor for ``HostSurfaceSnapshot.canonical_descriptor`` and ``skills.json``."""
+    """Deterministic pure-data skill descriptor for ``HostSurfaceSnapshot.canonical_descriptor`` and ``skills_changed``."""
     effective_name = skill.name if skill.name is not None else skill.id.rsplit("/", 1)[-1]
     out: dict[str, Any] = {
         "id": skill.id,

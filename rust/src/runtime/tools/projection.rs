@@ -9,7 +9,7 @@ use crate::definitions::{ContentPart, ToolDefinition};
 use crate::errors::Result;
 use crate::runtime::tools::evidence::{MODEL_OUTPUT_BYTES, address_display};
 use crate::runtime::tools::image_artifact::{store_validated_image, validate_image_part_json};
-use crate::surface::skills::SkillSnapshotEntry;
+use crate::surface::skills::NormalizedSkill;
 
 const MIN_SKILL_OVERFLOW_PREVIEW_BUDGET: usize = 512;
 
@@ -247,7 +247,7 @@ fn truncate_str_prefix_to_fit<F: Fn(&str) -> bool>(text: &str, fits: F) -> Strin
 /// `compatibility`, `description`, and (if still needed) `name` along valid UTF-8 char boundaries
 /// to preserve `>= MIN_SKILL_OVERFLOW_PREVIEW_BUDGET` bytes for `preview` wherever possible.
 pub(crate) fn format_skill_overflow_receipt(
-    entry: &SkillSnapshotEntry,
+    entry: &NormalizedSkill,
     body: &str,
     session_id: &str,
     call_ref: &str,
@@ -437,23 +437,24 @@ mod tests {
                 bytes: 100,
             })
             .collect();
-        let entry = SkillSnapshotEntry {
+        let mut body = String::new();
+        while body.len() < 48_000 {
+            body.push_str("Line \"quoted\" \\ 中文技能说明\n");
+        }
+        let entry = NormalizedSkill {
             id: "domain/huge".into(),
             name: "huge".into(),
             description: "A huge skill with many resources".into(),
             when_to_use: None,
+            body: body.clone(),
             sha256: "0".repeat(64),
-            bytes: 48_000,
+            bytes: body.len(),
             license: None,
             compatibility: Some("requires python3".into()),
             metadata: BTreeMap::new(),
             allowed_tools: Vec::new(),
             resources,
         };
-        let mut body = String::new();
-        while body.len() < 48_000 {
-            body.push_str("Line \"quoted\" \\ 中文技能说明\n");
-        }
 
         let (receipt_str, preview_val, cont) =
             format_skill_overflow_receipt(&entry, &body, "sess-1", "call-1", dir.path()).unwrap();
@@ -504,11 +505,12 @@ mod tests {
         while body.len() < 42_000 {
             body.push_str("🚀 Skill body line with \"quotes\" & 中文内容\n");
         }
-        let entry = SkillSnapshotEntry {
+        let entry = NormalizedSkill {
             id: "domain/extreme-meta".into(),
             name: "extreme-meta".into(),
             description: huge_desc,
             when_to_use: None,
+            body: body.clone(),
             sha256: "a".repeat(64),
             bytes: body.len(),
             license: None,

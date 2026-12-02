@@ -58,7 +58,7 @@ def parse_spawn_arguments(raw: Any) -> dict[str, Any]:
             if not isinstance(sid, str):
                 raise ServiceError("invalid-arguments", 400, {"field": "skills"})
             if not is_valid_skill_id(sid):
-                raise ServiceError("skill-not-allowed", 400, {"field": "skills", "skillId": sid})
+                raise ServiceError("invalid-arguments", 400, {"field": "skills", "skillId": sid})
             if sid not in seen:
                 seen.add(sid)
                 deduped.append(sid)

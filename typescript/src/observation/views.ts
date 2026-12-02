@@ -22,9 +22,11 @@ import {
 import {
   DEFAULT_SUMMARY_PREVIEW_CHARS,
   extractMessagePreviewAndBytes,
+  maxIsoTimestamp,
   MAX_SUMMARY_PREVIEW_CHARS,
   truncateCodePoints,
 } from '../records/metaIndex.js';
+import { checkedTimeline } from '../records/timeline.js';
 import { clone, isJsonObject } from '../util/json.js';
 
 const RETRYABLE_FAILURES: ReadonlySet<string> = new Set(['transport', 'rate-limit', 'incomplete-stream']);
@@ -79,12 +81,24 @@ export type SessionView = {
   readonly rootConversationId: string;
   readonly foregroundConversationId: string;
   readonly createdAt: string;
+  readonly updatedAt: string;
   readonly maxSessionTokens: number | null;
   readonly activeConversations: number;
   readonly pendingInteractions: number;
   readonly branch: { readonly branchId: string; readonly head: string } | null;
   readonly implementation?: ImplementationView;
   readonly metadata?: Record<string, unknown>;
+};
+
+export type BranchSummary = {
+  readonly branchId: string;
+  readonly head: string;
+  readonly baseHead: string;
+  readonly headSeq: number;
+  readonly baseSeq: number;
+  readonly createdSeq: number;
+  readonly frozen: boolean;
+  readonly isCurrent: boolean;
 };
 
 export type MessageView = {
@@ -229,14 +243,17 @@ export function projectSessionView(params: {
   readonly pendingInteractions: number;
   readonly branch: { readonly branchId: string; readonly head: string } | null;
   readonly implementation?: ImplementationView | null;
+  readonly updatedAt?: string;
 }): SessionView {
-  const { meta, conversations, pendingInteractions, branch, implementation } = params;
+  const { meta, conversations, pendingInteractions, branch, implementation, updatedAt } = params;
+  const derivedUpdatedAt = updatedAt ?? maxIsoTimestamp(meta.createdAt, meta.updatedAt) ?? meta.createdAt;
   return {
     sessionId: meta.sessionId,
     schemaVersion: meta.schemaVersion,
     rootConversationId: meta.rootConversationId,
     foregroundConversationId: meta.foregroundConversationId,
     createdAt: meta.createdAt,
+    updatedAt: derivedUpdatedAt,
     maxSessionTokens: meta.maxSessionTokens ?? null,
     activeConversations: conversations.filter(c => c.lifecycle === 'active').length,
     pendingInteractions,
@@ -244,6 +261,36 @@ export function projectSessionView(params: {
     ...(implementation ? { implementation } : {}),
     ...(meta.metadata === undefined ? {} : { metadata: clone(meta.metadata) }),
   };
+}
+
+/** Deterministic read-only topology enumeration of all active and frozen branches sorted by `(createdSeq ASC, branchId ASCII ASC)`.
+ *  Performs zero `journal.jsonl` body `pread`s on a warm index. */
+export function projectBranches(journalRecords: ReadonlyMap<string, unknown>): BranchSummary[] {
+  const timeline = checkedTimeline(journalRecords);
+  const currentBranchId = timeline.current?.branchId ?? null;
+  const out: BranchSummary[] = [];
+  for (const branch of timeline.branches.values()) {
+    const headNode = timeline.nodes.get(branch.head);
+    const baseNode = timeline.nodes.get(branch.baseHead);
+    if (headNode === undefined || baseNode === undefined) {
+      throw new ServiceError('corrupt-session', 503);
+    }
+    out.push({
+      branchId: branch.branchId,
+      head: branch.head,
+      baseHead: branch.baseHead,
+      headSeq: headNode.seq,
+      baseSeq: baseNode.seq,
+      createdSeq: branch.createdSeq,
+      frozen: branch.frozen === true,
+      isCurrent: currentBranchId !== null && branch.branchId === currentBranchId,
+    });
+  }
+  out.sort((a, b) => {
+    if (a.createdSeq !== b.createdSeq) return a.createdSeq - b.createdSeq;
+    return a.branchId < b.branchId ? -1 : a.branchId > b.branchId ? 1 : 0;
+  });
+  return out;
 }
 
 export function projectTurnView(turn: TurnRecord): TurnResultView {

@@ -1,20 +1,13 @@
 /** Atomic `AgentServer.updateSurface` orchestration and reader-writer surface gate. */
+import type { NormalizedSkill } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import {
   getSessionServerControl,
+  type ConversationSkillWatchSnapshot,
   type ConversationToolWatchSnapshot,
   type Session,
 } from '../session/session.js';
 import type { ActiveBranchImplementationSeeds } from '../surface/implementation.js';
-import {
-  buildSessionSkillManifest,
-  cleanupStagedSkillFiles,
-  collectReachableSkillProfiles,
-  commitStagedSkillSnapshot,
-  stageSkillSnapshotFile,
-  writeSkillBlob,
-  type SessionSkillManifestV2,
-} from '../surface/skills.js';
 import {
   assertNotReentrantForServer,
   buildHostSurfaceSnapshot,
@@ -35,7 +28,6 @@ const UPDATE_SURFACE_KEYS = [
   'toolGroups',
   'skills',
   'workspaceInstructions',
-  'refreshOpenSessionSkills',
 ] as const;
 
 function asciiCompare(a: string, b: string): number {
@@ -108,23 +100,29 @@ export class SurfaceReadWriteGate {
 }
 
 export type SurfaceUpdateContext = {
-  readonly dataDir: string;
   readonly serverToken: object;
   readonly updateMutex: CommitMutex;
   readonly surfaceGate: SurfaceReadWriteGate;
   readonly retirementTracker: ToolRetirementTracker;
   readonly openSessions: ReadonlyMap<string, Session>;
   readonly inFlightUpdates: Set<Promise<unknown>>;
+  readonly hasSkillLoader: boolean;
   assertOpen(): void;
   getCurrentSurface(): HostSurfaceSnapshot;
   setCurrentSurface(next: HostSurfaceSnapshot): void;
   availableHashForSurface(surface: HostSurfaceSnapshot, seeds: ActiveBranchImplementationSeeds): string;
 };
 
+export type ExecuteSurfaceUpdateInternalOptions = {
+  readonly internalSkillLoader?: boolean;
+  readonly internalSkillsMap?: ReadonlyMap<string, NormalizedSkill>;
+};
+
 /** Execute atomic `updateSurface(patch)` under `updateMutex -> surfaceGate(write) -> ascending session commitMutex` lock order. */
 export async function executeSurfaceUpdate(
   ctx: SurfaceUpdateContext,
   patch: UpdateSurfacePatch,
+  internalOpts?: ExecuteSurfaceUpdateInternalOptions,
 ): Promise<UpdateSurfaceResult> {
   ctx.assertOpen();
   assertNotReentrantForServer(ctx.serverToken);
@@ -132,8 +130,8 @@ export async function executeSurfaceUpdate(
     throw new ServiceError('invalid-server-config', 400);
   }
   onlyKeys(patch, UPDATE_SURFACE_KEYS, 'invalid-server-config');
-  if (patch.refreshOpenSessionSkills !== undefined && typeof patch.refreshOpenSessionSkills !== 'boolean') {
-    throw new ServiceError('invalid-server-config', 400, { field: 'refreshOpenSessionSkills' });
+  if (ctx.hasSkillLoader && patch.skills !== undefined && internalOpts?.internalSkillLoader !== true) {
+    throw new ServiceError('skill-loader-managed', 409);
   }
   if (
     patch.workspaceInstructions !== undefined
@@ -145,7 +143,7 @@ export async function executeSurfaceUpdate(
   if (patch.toolGroups !== undefined && !isJsonObject(patch.toolGroups)) {
     throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
   }
-  if (patch.skills !== undefined && !Array.isArray(patch.skills)) {
+  if (patch.skills !== undefined && internalOpts?.internalSkillsMap === undefined && !Array.isArray(patch.skills)) {
     throw new ServiceError('invalid-skill', 400, { field: 'skills' });
   }
 
@@ -191,6 +189,7 @@ export async function executeSurfaceUpdate(
           : patch.workspaceInstructions === null
             ? undefined
             : patch.workspaceInstructions;
+        const nextSkillsInput = internalOpts?.internalSkillsMap ?? patch.skills ?? prevSurface.skills;
 
         const candidate = buildHostSurfaceSnapshot({
           generation: prevSurface.generation,
@@ -201,7 +200,7 @@ export async function executeSurfaceUpdate(
           staticRegisteredTools: nextStaticRegisteredTools,
           existingToolGroups: prevSurface.toolGroups,
           ...(patch.toolGroups === undefined ? {} : { toolGroupPatch: patch.toolGroups }),
-          skills: patch.skills ?? prevSurface.skills,
+          skills: nextSkillsInput,
           workspaceInstructions: nextWorkspaceInstructions,
           replacedCoreTools: patch.registeredTools !== undefined,
         });
@@ -281,8 +280,7 @@ export async function executeSurfaceUpdate(
         }
 
         const diff = diffHostSurfaceSnapshots(prevSurface, candidate);
-        const wantSkillRefresh = patch.refreshOpenSessionSkills === true;
-        if (!diff.declarationsChanged && !diff.callbacksChanged && !wantSkillRefresh) {
+        if (!diff.declarationsChanged && !diff.callbacksChanged) {
           return {
             generation: prevSurface.generation,
             changed: false,
@@ -290,105 +288,16 @@ export async function executeSurfaceUpdate(
           };
         }
 
-        // Phase 1 skill refresh: build per-session v2 manifests, run all-branch `prev -> candidate` `409 skill-in-use`
-        // guard BEFORE any disk writes, then write volume CAS blobs & stage `.skills-<ref>.tmp` + `fsync`.
-        const stagedSkillFiles: Array<{
-          readonly sid: string;
-          readonly session: Session;
-          readonly ctrl: ReturnType<typeof getSessionServerControl>;
-          readonly manifest: SessionSkillManifestV2;
-          readonly tempPath: string;
-          readonly targetPath: string;
-        }> = [];
-        if (wantSkillRefresh) {
-          const refreshPlans: Array<{
-            readonly sid: string;
-            readonly session: Session;
-            readonly ctrl: ReturnType<typeof getSessionServerControl>;
-            readonly manifest: SessionSkillManifestV2;
-            readonly referencedSkills: ReturnType<typeof buildSessionSkillManifest>['referencedSkills'];
-          }> = [];
-
-          for (const { sid, session, ctrl } of lockedSessions) {
-            if (session.isClosed) continue;
-            const rootPid = ctrl.rootProfileId();
-            // Skip orphan sessions whose root profile was already missing in candidate surface.
-            if (!candidate.profiles.has(rootPid)) continue;
-
-            const seedSet = new Set<string>([rootPid]);
-            for (const pid of ctrl.persistedProfileIdsAllBranches()) {
-              if (candidate.profiles.has(pid)) seedSet.add(pid);
-            }
-            for (const pid of ctrl.pendingSpawnProfileIds()) {
-              if (candidate.profiles.has(pid)) seedSet.add(pid);
-            }
-            const reachable = collectReachableSkillProfiles(seedSet, candidate.profiles);
-            const built = buildSessionSkillManifest(reachable, candidate.skills);
-
-            // All-branch `prev -> candidate` delta check for pinned/queued skills (`409 skill-in-use`).
-            const prevSnap = ctrl.currentSkillSnapshot();
-            for (const ref of ctrl.referencedSkillsAllBranches()) {
-              const prevProf = prevSnap.manifest.profiles[ref.profileKey];
-              const wasValidInPrev = prevProf !== undefined
-                && prevProf.allowedSkillIds.includes(ref.skillId)
-                && Object.hasOwn(prevSnap.manifest.skills, ref.skillId);
-              const nextProf = built.manifest.profiles[ref.profileKey];
-              const isValidInNext = nextProf !== undefined
-                && nextProf.allowedSkillIds.includes(ref.skillId)
-                && Object.hasOwn(built.manifest.skills, ref.skillId);
-              if (wasValidInPrev && !isValidInNext) {
-                throw new ServiceError('skill-in-use', 409, {
-                  sessionId: sid,
-                  conversationId: ref.conversationId,
-                  profileId: ref.profileKey,
-                  skillId: ref.skillId,
-                });
-              }
-            }
-
-            refreshPlans.push({
-              sid,
-              session,
-              ctrl,
-              manifest: built.manifest,
-              referencedSkills: built.referencedSkills,
-            });
-          }
-
-          try {
-            const writtenBlobs = new Set<string>();
-            for (const plan of refreshPlans) {
-              for (const skill of plan.referencedSkills) {
-                if (!writtenBlobs.has(skill.sha256)) {
-                  writeSkillBlob(ctx.dataDir, skill.sha256, skill.body);
-                  writtenBlobs.add(skill.sha256);
-                }
-              }
-              const targetPath = plan.ctrl.skillsSnapshotPath();
-              const tempPath = stageSkillSnapshotFile(targetPath, plan.manifest);
-              stagedSkillFiles.push({
-                sid: plan.sid,
-                session: plan.session,
-                ctrl: plan.ctrl,
-                manifest: plan.manifest,
-                tempPath,
-                targetPath,
-              });
-            }
-          } catch (err) {
-            cleanupStagedSkillFiles(stagedSkillFiles.map(s => s.tempPath));
-            throw err;
-          }
-        }
-
-        // Capture compatibility & tool watch snapshots BEFORE swapping `currentSurface`.
+        // Capture compatibility, tool watch, and skill watch snapshots BEFORE swapping `currentSurface`.
         const wasCompatible = new Map<string, boolean>();
         const beforeWatch = new Map<string, Map<string, ConversationToolWatchSnapshot>>();
+        const beforeSkillWatch = new Map<string, Map<string, ConversationSkillWatchSnapshot>>();
         for (const { sid, session, ctrl } of lockedSessions) {
           if (session.isClosed) continue;
           wasCompatible.set(sid, ctrl.isCompatible());
           if (diff.declarationsChanged) {
             beforeWatch.set(sid, ctrl.captureToolWatchStates());
+            beforeSkillWatch.set(sid, ctrl.captureSkillWatchStates());
           }
         }
 
@@ -396,9 +305,7 @@ export async function executeSurfaceUpdate(
         const nextGeneration = diff.declarationsChanged
           ? prevSurface.generation + 1
           : prevSurface.generation;
-        if (diff.declarationsChanged || diff.callbacksChanged) {
-          ctx.setCurrentSurface({ ...candidate, generation: nextGeneration });
-        }
+        ctx.setCurrentSurface({ ...candidate, generation: nextGeneration });
         const activeSurface = ctx.getCurrentSurface();
         const retired = ctx.retirementTracker.waitForDrain(diff.retiredTools);
 
@@ -421,34 +328,17 @@ export async function executeSurfaceUpdate(
           }
         }
 
-        // Phase 2 skill refresh: atomic `rename` + adopt in-memory snapshot under held `commitMutex`.
-        const skillRefreshFailures: Record<string, string> = {};
-        if (wantSkillRefresh) {
-          for (const staged of stagedSkillFiles) {
-            if (staged.session.isClosed) {
-              cleanupStagedSkillFiles([staged.tempPath]);
-              continue;
-            }
-            try {
-              commitStagedSkillSnapshot(staged.tempPath, staged.targetPath);
-              staged.ctrl.adoptSkillSnapshot({
-                dataDir: ctx.dataDir,
-                manifest: staged.manifest,
-              });
-            } catch (err) {
-              cleanupStagedSkillFiles([staged.tempPath]);
-              skillRefreshFailures[staged.sid] = err instanceof Error ? err.message : 'skill-refresh-failed';
-            }
-          }
-        }
-
-        // Emit per-conversation transient `tools_changed` watch events ONLY on declaration changes.
+        // Emit per-conversation transient `tools_changed` & `skills_changed` watch events ONLY on declaration changes.
         if (diff.declarationsChanged) {
           for (const { sid, session, ctrl } of lockedSessions) {
             if (session.isClosed) continue;
-            const before = beforeWatch.get(sid);
-            if (before !== undefined) {
-              ctrl.emitToolsChangedDiff(before, nextGeneration);
+            const beforeTools = beforeWatch.get(sid);
+            if (beforeTools !== undefined) {
+              ctrl.emitToolsChangedDiff(beforeTools, nextGeneration);
+            }
+            const beforeSkills = beforeSkillWatch.get(sid);
+            if (beforeSkills !== undefined) {
+              ctrl.emitSkillsChangedDiff(beforeSkills, nextGeneration);
             }
           }
         }
@@ -457,9 +347,7 @@ export async function executeSurfaceUpdate(
           generation: nextGeneration,
           changed: diff.declarationsChanged,
           retired,
-          ...(wantSkillRefresh ? { skillsRefreshed: Object.keys(skillRefreshFailures).length === 0 } : {}),
           ...(Object.keys(bindingFailures).length === 0 ? {} : { bindingFailures }),
-          ...(Object.keys(skillRefreshFailures).length === 0 ? {} : { skillRefreshFailures }),
         };
       });
     } finally {

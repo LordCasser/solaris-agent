@@ -322,6 +322,15 @@ export class SecondaryMetaIndex {
     return out;
   }
 
+  /** ALL physical request versions across every committed seq (for branch-scoped accounting `resultBodyArtifactRef` checks). */
+  allPhysicalRequests(): IndexedRequestSlot[] {
+    const out: IndexedRequestSlot[] = [];
+    for (const slots of this.requestSlotsByRef.values()) {
+      for (const s of slots) out.push(s);
+    }
+    return out;
+  }
+
   /** Single visible request metadata on one branch. */
   requestByRef(requestRef: string, branchSeqs: ReadonlySet<number> | null): IndexedRequestSlot | undefined {
     const key = `${REQUEST_PREFIX}${requestRef}`;
@@ -393,6 +402,7 @@ export class LazyBranchView implements ReadonlyMap<string, unknown> {
       attempts: () => self.host.secondaryIndex.attempts(self.branchSeqs),
       allPhysicalAttempts: () => self.host.secondaryIndex.allPhysicalAttempts(),
       requests: cid => self.host.secondaryIndex.requests(self.branchSeqs, cid),
+      allPhysicalRequests: () => self.host.secondaryIndex.allPhysicalRequests(),
       requestByRef: ref => self.host.secondaryIndex.requestByRef(ref, self.branchSeqs),
       lifecycleByKind: (kind, cid) => self.host.secondaryIndex.lifecycleByKind(kind, self.branchSeqs, cid),
       firstCommitSeq: id => self.host.firstCommitSeq(id),

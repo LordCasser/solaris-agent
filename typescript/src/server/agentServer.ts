@@ -76,8 +76,18 @@ import {
   sessionImplementationDescriptor,
   type ActiveBranchImplementationSeeds,
 } from '../surface/implementation.js';
-import { removeSkillSnapshot } from '../surface/skills.js';
 import {
+  getSkillLoaderControl,
+  type SkillLoader,
+  type SkillLoaderControl,
+  type SkillLoaderOptions,
+  type SkillReloadEvent,
+  type SkillReloadResult,
+  type SkillSurfaceSink,
+  type SkillWatchOptions,
+} from '../surface/skillLoader.js';
+import {
+  assertNotReentrantForServer,
   buildHostSurfaceSnapshot,
   CommitMutex,
   listServerSkills,
@@ -110,7 +120,13 @@ export type {
   SessionSummary,
   SessionSummaryStatus,
   SkillDefinition,
+  SkillLoader,
+  SkillLoaderOptions,
+  SkillReloadEvent,
+  SkillReloadResult,
   SkillSummary,
+  SkillSurfaceSink,
+  SkillWatchOptions,
   SpawnResolution,
   SpawnResolveContext,
   StorageLayoutMode,
@@ -129,6 +145,7 @@ export type AgentServerOptions = {
   readonly registeredTools?: readonly ToolDefinition[];
   readonly toolGroups?: Readonly<Record<string, ToolGroupUpdate>>;
   readonly skills?: readonly SkillDefinition[];
+  readonly skillLoader?: SkillLoader;
   readonly mcpSources?: readonly McpToolSource[];
   readonly resolveCredential: ResolveCredential;
   readonly protocol?: ProviderProtocol;
@@ -231,14 +248,26 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   if (options.toolGroups !== undefined && !isJsonObject(options.toolGroups)) {
     throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
   }
+  if (options.skills !== undefined && options.skillLoader !== undefined) {
+    throw new ServiceError('invalid-server-config', 400, {
+      field: 'skillLoader',
+      reason: 'mutually-exclusive-with-skills',
+    });
+  }
   if (options.skills !== undefined && !Array.isArray(options.skills)) {
     throw new ServiceError('invalid-skill', 400, { field: 'skills' });
+  }
+  let skillLoaderCtrl: SkillLoaderControl | null = null;
+  if (options.skillLoader !== undefined) {
+    skillLoaderCtrl = getSkillLoaderControl(options.skillLoader);
+    skillLoaderCtrl.assertBindable();
   }
   const storage = resolveStorageOptions(options.storage);
   const mcpSources = [...(options.mcpSources ?? [])];
   const initialDefaultProfileId = options.defaultProfileId ?? options.profiles[0]!.id;
+  const previewSkills = options.skillLoader !== undefined ? options.skillLoader.snapshot() : options.skills;
 
-  // Validate config upfront BEFORE acquiring volume lock or creating directories.
+  // Validate config upfront BEFORE acquiring volume lock, creating directories, or binding `skillLoader`.
   let initialSurface: HostSurfaceSnapshot | null = null;
   if (mcpSources.length === 0) {
     initialSurface = buildHostSurfaceSnapshot({
@@ -249,7 +278,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       startupMcpTools: [],
       staticRegisteredTools: options.registeredTools ?? [],
       ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
-      ...(options.skills === undefined ? {} : { skills: options.skills }),
+      ...(previewSkills === undefined ? {} : { skills: previewSkills }),
       workspaceInstructions: options.workspaceInstructions,
     });
   } else {
@@ -266,7 +295,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       startupMcpTools: [],
       staticRegisteredTools: options.registeredTools ?? [],
       ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
-      ...(options.skills === undefined ? {} : { skills: options.skills }),
+      ...(previewSkills === undefined ? {} : { skills: previewSkills }),
       workspaceInstructions: options.workspaceInstructions,
     });
   }
@@ -306,12 +335,12 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
 
   // Connect optional MCP tool sources ONLY AFTER config, lock ownership, and layout checks succeed.
   const connectedMcp: McpToolSource[] = [];
+  let startupMcpTools: ToolDefinition[] = [];
   let currentSurface: HostSurfaceSnapshot;
   try {
     if (initialSurface !== null) {
       currentSurface = initialSurface;
     } else {
-      const startupMcpTools: ToolDefinition[] = [];
       for (const source of mcpSources) {
         const conn = await source.connect();
         connectedMcp.push(source);
@@ -325,7 +354,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         startupMcpTools,
         staticRegisteredTools: options.registeredTools ?? [],
         ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
-        ...(options.skills === undefined ? {} : { skills: options.skills }),
+        ...(previewSkills === undefined ? {} : { skills: previewSkills }),
         workspaceInstructions: options.workspaceInstructions,
       });
     }
@@ -382,6 +411,75 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   let serverClosed = false;
   let serverClosePromise: Promise<void> | null = null;
 
+  const assertOpen = (): void => {
+    if (serverClosed) throw new ServiceError('server-closed', 503);
+  };
+
+  const surfaceUpdateCtx = () => ({
+    serverToken,
+    updateMutex,
+    surfaceGate,
+    retirementTracker,
+    openSessions,
+    inFlightUpdates,
+    hasSkillLoader: skillLoaderCtrl !== null,
+    assertOpen,
+    getCurrentSurface: () => currentSurface,
+    setCurrentSurface: (next: HostSurfaceSnapshot) => {
+      currentSurface = next;
+    },
+    availableHashForSurface,
+  });
+
+  // Late atomic 1-to-1 binding AFTER all async startup checks (`volumeLock`, layout, mkdir, `mcpSources.connect()`) succeed.
+  // Synchronously captures live bind-time skills snapshot to build the final initial `HostSurfaceSnapshot` with ZERO TOCTOU!
+  let boundSkillSink: SkillSurfaceSink | null = null;
+  if (skillLoaderCtrl !== null) {
+    const sink: SkillSurfaceSink = {
+      assertNotReentrant() {
+        assertNotReentrantForServer(serverToken);
+      },
+      async applySkills(nextSkills) {
+        const skillsMap = new Map(nextSkills.map(s => [s.id, s]));
+        const res = await executeSurfaceUpdate(
+          surfaceUpdateCtx(),
+          { skills: [] },
+          { internalSkillLoader: true, internalSkillsMap: skillsMap },
+        );
+        return { changed: res.changed, generation: res.generation };
+      },
+    };
+    try {
+      const liveBoundSkills = skillLoaderCtrl.bind(sink);
+      boundSkillSink = sink;
+      const boundSkillsMap = new Map(liveBoundSkills.map(s => [s.id, s]));
+      currentSurface = buildHostSurfaceSnapshot({
+        generation: 1,
+        providers: options.providers,
+        profiles: options.profiles,
+        defaultProfileId: initialDefaultProfileId,
+        startupMcpTools,
+        staticRegisteredTools: options.registeredTools ?? [],
+        ...(options.toolGroups === undefined ? {} : { toolGroupPatch: options.toolGroups }),
+        skills: boundSkillsMap,
+        workspaceInstructions: options.workspaceInstructions,
+      });
+    } catch (error) {
+      if (boundSkillSink !== null) {
+        await skillLoaderCtrl.unbindAndDrain(boundSkillSink).catch(() => undefined);
+      }
+      for (const source of connectedMcp) {
+        await source.connection?.client.close().catch(() => undefined);
+      }
+      try {
+        volumeLock?.close();
+      } catch {
+        // Preserve bind failure.
+      }
+      throw error;
+    }
+  }
+
   const trackOpenIdentity = (sessionId: string, journalPath: string): void => {
     const ident = fileIdentityOf(journalPath);
     if (ident !== null) {
@@ -414,8 +512,15 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
 
   const pathsFor = (sessionId: string): SessionPaths => sessionPathsOf(options.dataDir, storage, sessionId);
 
-  const assertOpen = (): void => {
-    if (serverClosed) throw new ServiceError('server-closed', 503);
+  const removeLegacySkillsFile = (paths: SessionPaths): void => {
+    const legacyPath = paths.sessionDir !== null
+      ? join(paths.sessionDir, 'skills.json')
+      : join(sessionsRoot, `${paths.sessionId}.skills.json`);
+    try {
+      rmSync(legacyPath, { force: true });
+    } catch {
+      // Best-effort cleanup of pre-v0.11.0 legacy `skills.json` files.
+    }
   };
 
   const releaseSessionLock = (sessionId: string): void => {
@@ -481,7 +586,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           rmSync(paths.journalPath, { force: true });
           rmSync(paths.artifactsDir, { recursive: true, force: true });
           rmSync(paths.indexDir, { recursive: true, force: true });
-          removeSkillSnapshot(paths.journalPath, paths.skillsPath);
+          removeLegacySkillsFile(paths);
           if (lock !== null && process.platform !== 'win32') {
             releaseAndRemoveHeldFlatLock(lock, sessionsRoot, paths.lockPath);
             lockAlreadyClosed = true;
@@ -513,7 +618,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         rmSync(paths.journalPath, { force: true });
         rmSync(paths.artifactsDir, { recursive: true, force: true });
         rmSync(paths.indexDir, { recursive: true, force: true });
-        removeSkillSnapshot(paths.journalPath, paths.skillsPath);
+        removeLegacySkillsFile(paths);
       } finally {
         if (lock !== null) {
           try {
@@ -536,7 +641,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       }
       rmSync(paths.responseArtifactsDir, { recursive: true, force: true });
       rmSync(paths.indexDir, { recursive: true, force: true });
-      removeSkillSnapshot(paths.journalPath, paths.skillsPath);
+      removeLegacySkillsFile(paths);
     } finally {
       if (lock !== null) {
         releaseAndRemoveHeldFlatLock(lock, paths.lockDir, paths.lockPath);
@@ -650,7 +755,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         resolveSpawn: options.resolveSpawn,
         topologyPolicy: options.topologyPolicy,
         artifactsDir: paths.artifactsDir,
-        skillsPath: paths.skillsPath,
+        responseArtifactsDir: paths.responseArtifactsDir,
         onClose: () => {
           openSessions.delete(sessionId);
           untrackOpenIdentity(sessionId);
@@ -804,7 +909,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
               resolveSpawn: options.resolveSpawn,
               topologyPolicy: options.topologyPolicy,
               artifactsDir: paths.artifactsDir,
-              skillsPath: paths.skillsPath,
+              responseArtifactsDir: paths.responseArtifactsDir,
               onClose: () => {
                 openSessions.delete(sessionId);
                 untrackOpenIdentity(sessionId);
@@ -1372,30 +1477,17 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     },
 
     updateSurface(patch: UpdateSurfacePatch): Promise<UpdateSurfaceResult> {
-      return executeSurfaceUpdate(
-        {
-          dataDir: options.dataDir,
-          serverToken,
-          updateMutex,
-          surfaceGate,
-          retirementTracker,
-          openSessions,
-          inFlightUpdates,
-          assertOpen,
-          getCurrentSurface: () => currentSurface,
-          setCurrentSurface: next => {
-            currentSurface = next;
-          },
-          availableHashForSurface,
-        },
-        patch,
-      );
+      return executeSurfaceUpdate(surfaceUpdateCtx(), patch);
     },
 
     close(): Promise<void> {
       if (serverClosePromise !== null) return serverClosePromise;
       serverClosed = true;
       serverClosePromise = (async () => {
+        if (skillLoaderCtrl !== null && boundSkillSink !== null) {
+          await skillLoaderCtrl.unbindAndDrain(boundSkillSink).catch(() => undefined);
+          boundSkillSink = null;
+        }
         for (const pendingUpdate of [...inFlightUpdates]) {
           await pendingUpdate.catch(() => undefined);
         }

@@ -1109,9 +1109,9 @@ test('v0.6.0 forkSession: error guards, historical safe-point fork while source 
   assert.equal(s2.sessionId, 'S2');
   assert.equal(s2.view().sessionId, 'S2');
   assert.deepEqual(s2.view().metadata, { origin: 's2-fork', branchTag: 'experiment' });
+  // v0.11.0: forkSession({ metadata }) overrides ONLY session:meta.metadata and preserves conversation:<root>.metadata!
   assert.deepEqual(s2.conversations.foreground().record().metadata, {
-    origin: 's2-fork',
-    branchTag: 'experiment',
+    origin: 's1',
   });
   const s2InitialTurns = s2.turns();
   assert.equal(s2InitialTurns.length, 1, 'S2 must only contain Turn 1 up to P1');
@@ -1649,6 +1649,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
   const p1ArtifactFiles = readdirSync(join(rfDataDir, 'sessions', 'RF_P1', 'artifacts'));
   assert.equal(p1ArtifactFiles.length, 1, 'Fork at spTurn1 must only link/copy Turn 1 referenced artifact');
   assert.equal(rfForkP1.turns().length, 1);
+  assert.equal(rfForkP1.view().maxSessionTokens, null, 'Historical fork at spTurn1 precedes updateLimits');
 
   // Fork `RF_P3` from `spTurn3` (on B2 after rewind!) -> must have ONLY 2 artifacts (`BLOB_T1` + `BLOB_LIVE_B2`),
   // dead branch `deadBranchId` must NOT exist in `RF_P3`, and cold reopen must preserve `RF_P3` metadata!
@@ -1677,7 +1678,8 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
   const coldP3 = await rfReopened.openSession('RF_P3');
   assert.equal(coldP3.view().sessionId, 'RF_P3');
   assert.deepEqual(coldP3.view().metadata, { tag: 'fork-p3' });
-  assert.equal(coldP3.view().maxSessionTokens, null, 'Dead-branch session:meta update must not leak into forked session');
+  // v0.11.0: rewind(spTurn1) preserves live session-global maxSessionTokens in the forkNode atomic batch!
+  assert.equal(coldP3.view().maxSessionTokens, 999_999);
   assert.equal(coldP3.turns().length, 2);
   await rfReopened.close();
 });

@@ -13,6 +13,7 @@ All keys follow the cross-language orthogonal namespace:
 """
 
 import json
+import math
 import re
 from typing import Any
 
@@ -67,17 +68,49 @@ def post_event_key(cid: str, request_id: str) -> str:
     return f"{POST_EVENT_PREFIX}{cid}:{request_id}"
 
 
+def validate_json_persistable(value: Any, *, field: str = "metadata") -> None:
+    """Reject non-finite floats, lone UTF-16 surrogates, non-string dict keys, and non-JSON values."""
+    if value is None or isinstance(value, (bool, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ServiceError("invalid-input", 400, {"field": field})
+        return
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ServiceError("invalid-input", 400, {"field": field}) from None
+        return
+    if isinstance(value, list):
+        for item in value:
+            validate_json_persistable(item, field=field)
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ServiceError("invalid-input", 400, {"field": field})
+            try:
+                k.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ServiceError("invalid-input", 400, {"field": field}) from None
+            validate_json_persistable(v, field=field)
+        return
+    raise ServiceError("invalid-input", 400, {"field": field})
+
+
 def validate_conversation_metadata(metadata: Any) -> dict[str, Any] | None:
     """Validate optional conversation metadata object (<= 16 KiB UTF-8 JSON)."""
     if metadata is None:
         return None
     if not isinstance(metadata, dict):
         raise ServiceError("invalid-input", 400, {"field": "metadata"})
+    validate_json_persistable(metadata, field="metadata")
     try:
-        encoded = json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    except (TypeError, ValueError):
+        encoded = json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
         raise ServiceError("invalid-input", 400, {"field": "metadata"}) from None
-    if len(encoded.encode("utf-8")) > MAX_CONVERSATION_METADATA_BYTES:
+    if len(encoded) > MAX_CONVERSATION_METADATA_BYTES:
         raise ServiceError("invalid-input", 400, {"field": "metadata", "maxBytes": MAX_CONVERSATION_METADATA_BYTES})
     return clone(metadata)
 

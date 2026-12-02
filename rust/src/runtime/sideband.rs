@@ -350,7 +350,6 @@ pub(crate) async fn run_sideband(
             &sess_ov,
             &st.memory_overrides,
             &st.journal,
-            &st.skill_snapshot,
             has_compact_span(comp_view.as_ref()),
             has_bg,
         );
@@ -362,14 +361,14 @@ pub(crate) async fn run_sideband(
             .collect();
         let loaded_skills = load_active_skills(
             &loaded_skill_ids,
-            &st.skill_snapshot,
-            core.data_dir(),
-        )?;
+            Some(profile),
+            eff_surface.skills(),
+        );
         // Prefix parity for `Inherit`; `Disabled` sideband omits extra skill search catalog text.
         let catalog_text = if opts.tools_mode == SidebandToolsMode::Disabled {
             None
         } else {
-            evaluate_skill_disclosure(&profile.id, &loaded_skill_ids, &st.skill_snapshot)
+            evaluate_skill_disclosure(Some(profile), &loaded_skill_ids, eff_surface.skills())
                 .catalog_text
         };
         let system_prompt = assemble_system_prompt(

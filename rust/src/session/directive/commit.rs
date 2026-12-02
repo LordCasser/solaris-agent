@@ -57,12 +57,6 @@ impl Session {
                     .with_details(json!({"conversationId": cid}))
             })?;
             let eff_surface = self.effective_surface_for_directive_locked(&cid, &conv, control);
-            let eff_skills = self.effective_skill_snapshot_for_directive_locked(
-                &cid,
-                &conv,
-                control,
-                &st.skill_snapshot,
-            );
             let pk = conv["profileKey"].as_str().unwrap_or_default();
             let prof = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
                 Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
@@ -73,7 +67,6 @@ impl Session {
                 &conv,
                 &prof,
                 &eff_surface,
-                &eff_skills,
                 options.cancel_running_tools,
                 options.cascade_children,
                 reclaim,
@@ -241,12 +234,6 @@ impl Session {
                         .with_details(json!({"conversationId": cid}))
                 })?;
                 let eff_surface = self.effective_surface_for_directive_locked(cid, &conv, control);
-                let eff_skills = self.effective_skill_snapshot_for_directive_locked(
-                    cid,
-                    &conv,
-                    control,
-                    &st.skill_snapshot,
-                );
                 let pk = conv["profileKey"].as_str().unwrap_or_default();
                 let profile = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
                     Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
@@ -257,7 +244,6 @@ impl Session {
                     &conv,
                     &profile,
                     &eff_surface,
-                    &eff_skills,
                     cancel_running_tools,
                     cascade_children,
                     reclaim_queued_inputs,

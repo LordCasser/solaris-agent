@@ -20,6 +20,7 @@ import { parseMessageKey, parseTurnKey, SESSION_META_KEY } from '../records/conv
 import {
   attachBranchMetaView,
   computeBranchSummary,
+  extractPhysicalResultBodyRefs,
   extractRowMeta,
   REQUEST_PREFIX,
   type BranchMetaView,
@@ -369,6 +370,7 @@ export class Journal implements LazyBranchHost {
       attempts: () => self.secondaryIndex.attempts(null),
       allPhysicalAttempts: () => self.secondaryIndex.allPhysicalAttempts(),
       requests: cid => self.secondaryIndex.requests(null, cid),
+      allPhysicalRequests: () => self.secondaryIndex.allPhysicalRequests(),
       requestByRef: ref => self.secondaryIndex.requestByRef(ref, null),
       lifecycleByKind: (kind, cid) => self.secondaryIndex.lifecycleByKind(kind, null, cid),
       firstCommitSeq: id => self.firstCommitSeq(id),
@@ -629,12 +631,13 @@ export class Journal implements LazyBranchHost {
   private replayOneLine(lineText: string, lineOffset: number, rawLineWithLf: Buffer): boolean {
     const hadFast = this.fast !== null;
     const physicalRow = decodeRow(lineText, this.seq + 1);
+    const resultBodyRefs = extractPhysicalResultBodyRefs(physicalRow.changes);
     const logicalRow = this.hydrate(physicalRow);
     if (hadFast && this.fast === null) {
       // `hydrate()` hit `DigestDrift` and `fallbackToDense()` already replayed `[0 .. complete]`.
       return false;
     }
-    this.publishReplayed(logicalRow, lineOffset, rawLineWithLf);
+    this.publishReplayed(logicalRow, lineOffset, rawLineWithLf, resultBodyRefs);
     return true;
   }
 
@@ -683,6 +686,7 @@ export class Journal implements LazyBranchHost {
       this.truncateTail(size);
       return;
     }
+    const resultBodyRefs = extractPhysicalResultBodyRefs(parsed.changes);
     const logical = this.hydrate(parsed);
     const terminated = Buffer.concat([tail, Buffer.from('\n', 'utf8')]);
     try {
@@ -691,7 +695,7 @@ export class Journal implements LazyBranchHost {
     } catch {
       throw storageFailure();
     }
-    this.publishReplayed(logical, size, terminated);
+    this.publishReplayed(logical, size, terminated, resultBodyRefs);
     this.size = size + terminated.length;
   }
 
@@ -708,11 +712,16 @@ export class Journal implements LazyBranchHost {
     };
   }
 
-  private publishReplayed(row: JournalRow, offset: number, rawLineWithLf: Buffer): void {
+  private publishReplayed(
+    row: JournalRow,
+    offset: number,
+    rawLineWithLf: Buffer,
+    resultBodyRefs?: ReadonlyMap<string, string>,
+  ): void {
     const canonical = JSON.parse(JSON.stringify(row)) as JournalRow;
     for (const change of row.changes) this.records.set(change.id, change.value);
     this.remember(canonical.changes);
-    this.recordRowAndMeta(offset, rawLineWithLf, canonical.changes);
+    this.recordRowAndMeta(offset, rawLineWithLf, canonical.changes, resultBodyRefs);
   }
 
   private remember(changes: readonly Change[]): void {
@@ -755,11 +764,17 @@ export class Journal implements LazyBranchHost {
     });
   }
 
-  private recordRowAndMeta(offset: number, rawLineWithLf: Buffer, logicalChanges: readonly Change[]): void {
+  private recordRowAndMeta(
+    offset: number,
+    rawLineWithLf: Buffer,
+    logicalChanges: readonly Change[],
+    resultBodyRefs?: ReadonlyMap<string, string>,
+  ): void {
     const orderedIds: Array<readonly [string, string]> = logicalChanges.map(ch => [ch.id, valueDigestOf(ch.value)]);
     const meta: RowMeta | undefined = extractRowMeta(
       logicalChanges,
       ref => this.secondaryIndex.latestPhysicalRequestMeta(ref),
+      resultBodyRefs,
     );
     const indexRow: IndexRow = {
       seq: this.seq,
@@ -1027,7 +1042,7 @@ export class Journal implements LazyBranchHost {
     }
     for (const change of changes) this.records.set(change.id, change.value);
     this.remember(row.changes);
-    this.recordRowAndMeta(offset, line, row.changes);
+    this.recordRowAndMeta(offset, line, row.changes, extractPhysicalResultBodyRefs(physical.changes));
     this.advanceDerivedPublication(line.length, 1);
     return this.seq;
   }

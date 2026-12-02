@@ -28,7 +28,7 @@ pub(crate) use branch::{
     with_head,
 };
 pub(crate) use checked::checked_timeline;
-pub(crate) use index::{chain, visible};
+pub(crate) use index::{TimelineIndex, chain, visible};
 pub(crate) use node::{new_node, node_record};
 
 /// node 记录在日志里的变更 id 前缀。

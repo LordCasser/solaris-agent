@@ -30,8 +30,7 @@ use crate::runtime::tools::projection::format_skill_overflow_receipt;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::surface::skills::{
-    DEFAULT_SEARCH_SKILLS_LIMIT, LoadedSkillSnapshot, read_skill_blob_verified,
-    search_allowed_skills,
+    DEFAULT_SEARCH_SKILLS_LIMIT, effective_allowed_skill_ids, search_allowed_skills,
 };
 use crate::surface::{EffectiveSurface, HostSurfaceSnapshot};
 use crate::util::time::now;
@@ -328,7 +327,6 @@ impl ConversationTurnDriver {
         let drv_s = Arc::clone(self);
         let babort_s = ctx.batch_abort_rx.clone();
         let pinned_core_b = Arc::clone(&ctx.pinned_core);
-        let pinned_skill_b = Arc::clone(&ctx.pinned_skill_snapshot);
 
         let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
             Box::pin(async move {
@@ -360,7 +358,6 @@ impl ConversationTurnDriver {
                         &rp_s,
                         &prof_s,
                         &pinned_core_b,
-                        &pinned_skill_b,
                         &call_cancel,
                         &babort_s,
                     )
@@ -438,7 +435,6 @@ impl ConversationTurnDriver {
         raw_parsed: &Value,
         profile: &ProfileDefinition,
         pinned_core: &Arc<HostSurfaceSnapshot>,
-        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
         call_cancel: &watch::Receiver<bool>,
         batch_abort: &watch::Receiver<bool>,
     ) -> Result<(String, Value, Option<Value>)> {
@@ -520,7 +516,6 @@ impl ConversationTurnDriver {
                         &sess_ov,
                         &st.memory_overrides,
                         &st.journal,
-                        pinned_skill_snapshot,
                         has_comp,
                         has_bg,
                     );
@@ -591,9 +586,9 @@ impl ConversationTurnDriver {
                         .collect::<Vec<String>>())
                 })?;
                 let res = search_allowed_skills(
-                    &profile.id,
+                    Some(profile),
                     &loaded_ids,
-                    pinned_skill_snapshot,
+                    &pinned_core.skills,
                     query,
                     prefix,
                     limit,
@@ -615,8 +610,8 @@ impl ConversationTurnDriver {
                     .and_then(Value::as_str)
                     .filter(|s| is_valid_skill_id(s))
                     .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-                let allowed_set = pinned_skill_snapshot.allowed_skill_set_for(&profile.id);
-                let Some(entry) = pinned_skill_snapshot
+                let allowed_set = effective_allowed_skill_ids(profile, &pinned_core.skills);
+                let Some(entry) = pinned_core
                     .skills
                     .get(sid)
                     .filter(|_| allowed_set.contains(sid))
@@ -625,9 +620,9 @@ impl ConversationTurnDriver {
                         Error::new("skill-not-found", 404).with_details(json!({"skillId": sid}))
                     );
                 };
-                // KV-cache-safe: read verified CAS blob and return directly as `role: "tool"` tail receipt.
-                // NEVER mutate `activeBinding.loadedSkills` or Layer 3 system prompt!
-                let body = read_skill_blob_verified(self.core.data_dir(), &entry.sha256)?;
+                // KV-cache-safe: read from Turn-Start pinned in-memory catalog and return directly
+                // as `role: "tool"` tail receipt. NEVER mutate `activeBinding.loadedSkills`!
+                let body = &entry.body;
                 let mut receipt_obj = json!({
                     "id": entry.id,
                     "name": entry.name,
@@ -648,7 +643,7 @@ impl ConversationTurnDriver {
                 } else {
                     let (preview_str, preview_val, cont) = format_skill_overflow_receipt(
                         entry,
-                        &body,
+                        body,
                         self.core.session_id(),
                         call_ref,
                         self.core.artifacts_dir(),

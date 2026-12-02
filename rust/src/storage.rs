@@ -16,7 +16,7 @@ pub use journal::{Journal, JournalOpenOptions};
 pub(crate) use layout::{
     FileIdentity, FirstLineSummaryCheck, SessionPaths, detect_storage_layout_mismatch,
     file_identity, inspect_first_line_for_summary, is_valid_session_id, list_stored_session_ids,
-    locked_cleanup_session_paths, session_paths_of, sessions_root_of, skill_blobs_dir_of,
+    locked_cleanup_session_paths, session_paths_of, sessions_root_of,
     validate_storage_options, verify_readonly_meta_from_file, verify_readonly_meta_from_path,
 };
 pub use layout::{

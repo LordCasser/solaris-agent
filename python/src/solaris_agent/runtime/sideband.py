@@ -33,6 +33,7 @@ from ..records.conversation import (
     load_session_overrides,
 )
 from ..surface.skills import load_active_skills
+from ..surface.snapshot import compose_turn_surface
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
@@ -207,22 +208,29 @@ async def run_sideband(
             prompt_text = directive_prompt
 
         drv = getattr(host, "drivers", {}).get(conversation_id)
-        eff_skill_snap = (
-            drv._pinned_skill_snapshot
-            if (drv is not None and drv.is_running and getattr(drv, "_pinned_skill_snapshot", None) is not None)
-            else host.skill_snapshot
+        pinned_core = (
+            drv._pinned_core
+            if (drv is not None and drv.is_running and getattr(drv, "_pinned_core", None) is not None)
+            else None
         )
+        eff_surface = (
+            compose_turn_surface(pinned_core, host.surface)
+            if pinned_core is not None
+            else host.surface
+        )
+        eff_profile = eff_surface.profiles.get(conv["profileKey"]) or profile
         loaded_skills = load_active_skills(
             active_binding.get("loadedSkills") or [],
-            skill_snapshot=eff_skill_snap,
+            profile=eff_profile,
+            surface=eff_surface,
         )
 
         if tools_mode == "disabled":
             system_prompt = assemble_system_prompt(
-                profile=profile,
+                profile=eff_profile,
                 active_binding=active_binding,
                 active_tool_defs=[],
-                workspace_instructions=host.workspace_instructions,
+                workspace_instructions=eff_surface.workspace_instructions,
                 loaded_skills=loaded_skills,
                 skill_catalog_text=None,
             )
@@ -241,10 +249,9 @@ async def run_sideband(
             wire_tool_choice: str | None = None
         else:
             assembled = assemble_conversation_tools(
-                profile=profile,
+                profile=eff_profile,
                 conv_record=conv,
-                surface=host.surface,
-                skill_snapshot=eff_skill_snap,
+                surface=eff_surface,
                 memory_overrides=host._memory_overrides,
                 session_overrides=load_session_overrides(host.records),
                 journal=host.journal,
@@ -255,10 +262,10 @@ async def run_sideband(
             )
             catalog_text = assembled["skill_disclosure"]["catalog_text"]
             system_prompt = assemble_system_prompt(
-                profile=profile,
+                profile=eff_profile,
                 active_binding=active_binding,
                 active_tool_defs=assembled["tools"],
-                workspace_instructions=host.workspace_instructions,
+                workspace_instructions=eff_surface.workspace_instructions,
                 loaded_skills=loaded_skills,
                 skill_catalog_text=catalog_text,
                 has_delegation=assembled["flags"]["has_delegation"],

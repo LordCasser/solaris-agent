@@ -20,7 +20,7 @@ use crate::runtime::tools::builtin_catalog::{
 use crate::runtime::tools::evidence::conversation_has_artifact_access_sources;
 use crate::runtime::tools::submit_turn_output::build_submit_turn_output_tool;
 use crate::storage::Journal;
-use crate::surface::skills::{LoadedSkillSnapshot, evaluate_skill_disclosure};
+use crate::surface::skills::evaluate_skill_disclosure;
 use crate::surface::snapshot::EffectiveSurface;
 pub(crate) use crate::surface::tool_pool::{
     AnnouncedToolGroup, AnnouncedToolPool, AssembledTools, ConversationToolsSnapshot,
@@ -41,7 +41,6 @@ pub(crate) fn evaluate_conversation_tools(
     session_overrides: &OverridesLayer,
     memory_overrides: &OverridesLayer,
     journal: &Journal,
-    skill_snapshot: &LoadedSkillSnapshot,
     has_compaction_view: bool,
     has_active_bg_task: bool,
 ) -> AssembledTools {
@@ -360,7 +359,7 @@ pub(crate) fn evaluate_conversation_tools(
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    let skill_disc = evaluate_skill_disclosure(&profile.id, &loaded_skill_ids, skill_snapshot);
+    let skill_disc = evaluate_skill_disclosure(Some(profile), &loaded_skill_ids, surface.skills());
     let (has_inbox_artifacts, has_own_persisted_artifacts) =
         conversation_has_artifact_access_sources(journal, cid);
 

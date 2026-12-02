@@ -11,9 +11,7 @@ use crate::runtime::context::request::{
     append_layer7_notices, build_layer7_notices, build_wire_payload,
 };
 use crate::runtime::context::selection::{lookup_catalog_model, resolve_context_budget};
-use crate::surface::skills::{
-    LoadedSkillSnapshot, evaluate_skill_disclosure, load_active_skills,
-};
+use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::errors::{Error, Result};
@@ -28,11 +26,13 @@ use crate::surface::{EffectiveSurface, OverridesLayer};
 use crate::storage::Journal;
 
 pub(crate) fn project_session_view(
-    records: &BTreeMap<String, Value>,
+    journal: &Journal,
     implementation_info: Value,
     session_id: &str,
 ) -> Result<Value> {
+    let records = journal.working_set();
     let meta = records.get(SESSION_META_KEY).unwrap_or(&Value::Null);
+    let summary = journal.compute_summary();
     let tl = checked_timeline(records)?;
     let branch = tl
         .current
@@ -68,7 +68,7 @@ pub(crate) fn project_session_view(
     }
 
     let pending_interactions = load_interactions(records, None, Some("pending"));
-    Ok(json!({
+    let mut out = json!({
         "sessionId": session_id,
         "rootProfileId": meta["rootProfileId"],
         "foregroundConversationId": meta["foregroundConversationId"].as_str().unwrap_or("main"),
@@ -76,7 +76,12 @@ pub(crate) fn project_session_view(
         "conversations": convs,
         "pendingInteractionCount": pending_interactions.len(),
         "implementation": implementation_info,
-    }))
+        "updatedAt": summary.updated_at,
+    });
+    if let Some(m) = meta.get("metadata").filter(|v| v.is_object()) {
+        out["metadata"] = m.clone();
+    }
+    Ok(out)
 }
 
 pub(crate) fn project_conversation_activity(
@@ -188,9 +193,7 @@ pub(crate) fn project_context_budget(
     surface: &EffectiveSurface,
     session_overrides: &OverridesLayer,
     memory_overrides: &OverridesLayer,
-    skill_snapshot: &LoadedSkillSnapshot,
     has_active_bg_task: bool,
-    data_dir: &Path,
     artifacts_dir: &Path,
 ) -> Result<Value> {
     let (conv, comp) = {
@@ -241,7 +244,6 @@ pub(crate) fn project_context_budget(
         session_overrides,
         memory_overrides,
         journal,
-        skill_snapshot,
         has_compact,
         has_active_bg_task,
     );
@@ -252,8 +254,8 @@ pub(crate) fn project_context_budget(
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
-    let loaded_skills = load_active_skills(&loaded_ids, skill_snapshot, data_dir)?;
-    let skill_disc = evaluate_skill_disclosure(&profile.id, &loaded_ids, skill_snapshot);
+    let loaded_skills = load_active_skills(&loaded_ids, Some(profile), surface.skills());
+    let skill_disc = evaluate_skill_disclosure(Some(profile), &loaded_ids, surface.skills());
     let sys_prompt = assemble_system_prompt(
         profile,
         surface.workspace_instructions(),
@@ -332,9 +334,7 @@ pub(crate) fn project_conversation_context_full(
     surface: &EffectiveSurface,
     session_overrides: &OverridesLayer,
     memory_overrides: &OverridesLayer,
-    skill_snapshot: &LoadedSkillSnapshot,
     has_active_bg_task: bool,
-    data_dir: &Path,
     artifacts_dir: &Path,
 ) -> Result<Value> {
     let budget = project_context_budget(
@@ -343,9 +343,7 @@ pub(crate) fn project_conversation_context_full(
         surface,
         session_overrides,
         memory_overrides,
-        skill_snapshot,
         has_active_bg_task,
-        data_dir,
         artifacts_dir,
     )?;
     let commit_seq = journal.seq();

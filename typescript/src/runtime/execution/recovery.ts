@@ -485,7 +485,6 @@ export function resumeDriverRecoveredPendingInteractions(
   const turnId = conv.activeTurnId ?? firstCall.turnId;
   const requestId = firstCall.requestId;
   ctx.pinnedCoreSurface = null;
-  ctx.pinnedSkillSnapshot = ctx.host.getSkillSnapshot();
   ctx.activeTurnId = turnId;
   ctx.activeRequestId = requestId;
   ctx.turnAbort = new AbortController();
@@ -784,7 +783,6 @@ export function resumeDriverRecoveredPendingInteractions(
       return;
     }
     ctx.pinnedCoreSurface = ctx.host.getSurface();
-    ctx.pinnedSkillSnapshot ??= ctx.host.getSkillSnapshot();
     await ctx.driveTurn(turnId, requestId);
   })())
     .catch(() => undefined)

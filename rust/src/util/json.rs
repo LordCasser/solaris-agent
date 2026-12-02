@@ -55,6 +55,7 @@ pub(crate) fn canonical_json_bytes(value: &Value) -> Vec<u8> {
 }
 
 /// Serialize `value` as a compact canonical JSON string with all nested object keys sorted.
+#[cfg(test)]
 pub(crate) fn canonical_json_string(value: &Value) -> String {
     String::from_utf8(canonical_json_bytes(value)).unwrap_or_default()
 }

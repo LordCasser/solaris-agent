@@ -34,7 +34,6 @@ use crate::surface::implementation::{
     check_active_branch_referential_integrity, compute_session_implementation_hash,
     extract_active_branch_seeds,
 };
-use crate::surface::skills::LoadedSkillSnapshot;
 use crate::surface::{
     CommitReentrancyGuard, HostSurfaceSnapshot, InFlightToolTracker, OverridesLayer,
 };
@@ -125,8 +124,6 @@ pub(crate) struct SessionState {
     pub memory_overrides: OverridesLayer,
     /// Monotonically incremented on every `Session::set_overrides` call.
     pub overrides_rev: u64,
-    /// Frozen per-session skill snapshot (`skills.json`) updated only on create, open, or `refresh_open_session_skills`.
-    pub skill_snapshot: LoadedSkillSnapshot,
 }
 
 impl SessionState {
@@ -328,9 +325,7 @@ impl SessionState {
 /// Core session state & lock funnel owned by Layer 4 (`runtime/`) and wrapped by Layer 5 [`crate::session::Session`].
 pub(crate) struct SessionCore {
     session_id: String,
-    data_dir: PathBuf,
     artifacts_dir: PathBuf,
-    skills_path: PathBuf,
     surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     in_flight_tools: Arc<InFlightToolTracker>,
     resolve_credential_fn: CredentialResolverFn,
@@ -348,10 +343,7 @@ impl SessionCore {
     pub(crate) fn new(
         session_id: String,
         journal: Journal,
-        data_dir: PathBuf,
         artifacts_dir: PathBuf,
-        skills_path: PathBuf,
-        skill_snapshot: LoadedSkillSnapshot,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
@@ -363,9 +355,7 @@ impl SessionCore {
     ) -> Arc<Self> {
         Arc::new(Self {
             session_id,
-            data_dir,
             artifacts_dir,
-            skills_path,
             surface,
             in_flight_tools,
             resolve_credential_fn,
@@ -382,7 +372,6 @@ impl SessionCore {
                 pending_spawn_profiles: HashMap::new(),
                 memory_overrides: OverridesLayer::default(),
                 overrides_rev: 0,
-                skill_snapshot,
             }),
             resources_closed: AtomicBool::new(false),
             state_notify: Arc::new(Notify::new()),
@@ -407,16 +396,8 @@ impl SessionCore {
         self.resources_closed.load(Ordering::SeqCst) || self.state.lock().unwrap().closed
     }
 
-    pub(crate) fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
     pub(crate) fn artifacts_dir(&self) -> &Path {
         &self.artifacts_dir
-    }
-
-    pub(crate) fn skills_path(&self) -> &Path {
-        &self.skills_path
     }
 
     pub(crate) fn surface_snapshot(&self) -> Arc<HostSurfaceSnapshot> {

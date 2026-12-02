@@ -1,6 +1,6 @@
 {
   "name": "solaris-agent",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "Native cloud agent SDK for TypeScript",
   "license": "UNLICENSED",
   "type": "module",

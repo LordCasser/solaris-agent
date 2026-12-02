@@ -9,8 +9,12 @@ import {
   conversationChange,
   loadQueuedPendingDirectives,
   parseConversationRecord,
+  parseSessionMeta,
+  SESSION_META_KEY,
+  sessionMetaChange,
   type CompactionViewRecord,
   type PendingDirectiveRecord,
+  type SessionMetaRecord,
 } from '../records/conversation.js';
 import { OverlayRecords } from '../records/metaIndex.js';
 import {
@@ -47,7 +51,7 @@ import {
 } from '../surface/implementation.js';
 import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
 import { newRef } from '../util/ids.js';
-import { canonicalJson, isJsonObject } from '../util/json.js';
+import { canonicalJson, clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
 import type { ConversationRegistry } from './registry.js';
 
@@ -393,95 +397,6 @@ export function collectReferencedPresetsAllBranches(
   return { instructionPresets, settlePresets };
 }
 
-/** Collect every `(conversationId, profileKey, skillId)` pinned in `activeBinding.loadedSkills` across all branches & queued directives. */
-export function collectReferencedSkillsAllBranches(
-  journal: Journal,
-  branchRecords: ReadonlyMap<string, unknown>,
-  registry: ConversationRegistry,
-): Array<{ readonly conversationId: string; readonly profileKey: string; readonly skillId: string }> {
-  const seen = new Set<string>();
-  const out: Array<{ readonly conversationId: string; readonly profileKey: string; readonly skillId: string }> = [];
-  const add = (conversationId: string, profileKey: string, skillId: string): void => {
-    const k = `${conversationId}\0${profileKey}\0${skillId}`;
-    if (!seen.has(k)) {
-      seen.add(k);
-      out.push({ conversationId, profileKey, skillId });
-    }
-  };
-
-  const convRefs = journal.allPhysicalConversationRefs();
-  if (convRefs.length > 0) {
-    for (const slot of convRefs) {
-      if (slot.meta.profileKey === undefined || slot.meta.loadedSkills === undefined) continue;
-      for (const sid of slot.meta.loadedSkills) {
-        add(slot.meta.cid, slot.meta.profileKey, sid);
-      }
-    }
-  } else {
-    for (const key of journal.records.keys()) {
-      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
-      const cid = key.slice(CONVERSATION_PREFIX.length);
-      for (const ver of journal.versions(key)) {
-        if (!isJsonObject(ver.value)) continue;
-        const rec = parseConversationRecord(cid, ver.value);
-        for (const sid of rec.activeBinding.loadedSkills) {
-          add(cid, rec.profileKey, sid);
-        }
-      }
-    }
-  }
-
-  const scanQueued = (snap: ReadonlyMap<string, unknown>): void => {
-    const metaView = getBranchMetaView(snap);
-    if (metaView !== undefined) {
-      for (const slot of metaView.lifecycleByKind('pending-directive')) {
-        if (slot.meta.status !== 'queued') continue;
-        const raw = snap.get(slot.meta.id);
-        if (!isJsonObject(raw) || raw.status !== 'queued') continue;
-        const rec = raw as unknown as PendingDirectiveRecord;
-        const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
-        const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
-          ? convRaw.profileKey
-          : registry.peek(rec.conversationId)?.profileKey;
-        if (profileKey === undefined || rec.nextBinding === undefined) continue;
-        if (Array.isArray(rec.nextBinding.loadedSkills)) {
-          for (const sid of rec.nextBinding.loadedSkills) {
-            if (typeof sid === 'string') add(rec.conversationId, profileKey, sid);
-          }
-        }
-      }
-      return;
-    }
-    for (const key of snap.keys()) {
-      if (!key.includes(':pending-directive:')) continue;
-      const raw = snap.get(key);
-      if (!isJsonObject(raw) || raw.status !== 'queued') continue;
-      const rec = raw as unknown as PendingDirectiveRecord;
-      const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
-      const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
-        ? convRaw.profileKey
-        : registry.peek(rec.conversationId)?.profileKey;
-      if (profileKey === undefined || rec.nextBinding === undefined) continue;
-      if (Array.isArray(rec.nextBinding.loadedSkills)) {
-        for (const sid of rec.nextBinding.loadedSkills) {
-          if (typeof sid === 'string') add(rec.conversationId, profileKey, sid);
-        }
-      }
-    }
-  };
-
-  scanQueued(branchRecords);
-  const timeline = checkedTimeline(journal.records);
-  for (const branch of timeline.branches.values()) {
-    const range = visible(timeline, branch.branchId);
-    if (range === null) continue;
-    const snap = journal.branchView(range.seqs);
-    scanQueued(snap);
-  }
-
-  return out;
-}
-
 export type SessionTimelineContext = {
   readonly journal: Journal;
   readonly commitMutex: CommitMutex;
@@ -586,6 +501,27 @@ export async function executeSessionRewind(
       const cid = key.slice(CONVERSATION_PREFIX.length);
       const rec = parseConversationRecord(cid, cutRecords.get(key));
       changes.push(conversationChange({ ...rec, activeBranchId: newBranchId }));
+    }
+
+    // Preserve session-global mutable `session:meta.{metadata, updatedAt, maxSessionTokens}` in the `forkNode`
+    // atomic commit batch while restoring target safe point's `foregroundConversationId`.
+    const liveMeta = ctx.registry.meta;
+    const cutMetaRaw = cutRecords.get(SESSION_META_KEY);
+    if (cutMetaRaw !== undefined) {
+      const cutMeta = parseSessionMeta(cutMetaRaw);
+      const {
+        metadata: _cutMetaObj,
+        updatedAt: _cutUpdatedAt,
+        maxSessionTokens: _cutMaxTokens,
+        ...cutBase
+      } = cutMeta;
+      const preservedMeta: SessionMetaRecord = {
+        ...cutBase,
+        ...(liveMeta.metadata === undefined ? {} : { metadata: clone(liveMeta.metadata) }),
+        ...(liveMeta.updatedAt === undefined ? {} : { updatedAt: liveMeta.updatedAt }),
+        ...(liveMeta.maxSessionTokens === undefined ? {} : { maxSessionTokens: liveMeta.maxSessionTokens }),
+      };
+      changes.push(sessionMetaChange(preservedMeta));
     }
 
     // Reconcile `BINDING_KEY` and `currentAvailableHash` against the target branch's active-branch seeds.

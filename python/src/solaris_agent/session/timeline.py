@@ -206,11 +206,14 @@ def rewind_to_safe_point(
 
     next_seq = journal.seq + 1
     new_branch_id = new_ref()
+    fork_node_id = new_ref()
+    fork_node = timeline.new_node(fork_node_id, target_node, next_seq, kind="rewind")
     frozen_old = timeline.freeze(idx["branches"][current["branchId"]])
-    new_branch = timeline.new_branch(new_branch_id, target_node_id, target_node_id, next_seq)
-    new_cur = timeline.new_current(new_branch_id, target_node_id)
+    new_branch = timeline.new_branch(new_branch_id, fork_node_id, target_node_id, next_seq)
+    new_cur = timeline.new_current(new_branch_id, fork_node_id)
 
     changes: list[dict[str, Any]] = [
+        {"id": timeline.NODE_PREFIX + fork_node_id, "value": fork_node},
         {"id": timeline.BRANCH_PREFIX + current["branchId"], "value": frozen_old},
         {"id": timeline.BRANCH_PREFIX + new_branch_id, "value": new_branch},
         {"id": timeline.CURRENT_KEY, "value": new_cur},
@@ -222,10 +225,20 @@ def rewind_to_safe_point(
     if isinstance(snap_meta, dict):
         restored_meta = clone(snap_meta)
         live_meta = journal.records.get(SESSION_META_KEY)
-        if isinstance(live_meta, dict) and isinstance(live_meta.get("limitOverrides"), dict):
-            restored_meta["limitOverrides"] = clone(live_meta["limitOverrides"])
-        if journal.records.get(SESSION_META_KEY) != restored_meta:
-            changes.append({"id": SESSION_META_KEY, "value": restored_meta})
+        if isinstance(live_meta, dict):
+            if isinstance(live_meta.get("metadata"), dict) and live_meta["metadata"]:
+                restored_meta["metadata"] = clone(live_meta["metadata"])
+            else:
+                restored_meta.pop("metadata", None)
+            if isinstance(live_meta.get("updatedAt"), str) and live_meta["updatedAt"]:
+                restored_meta["updatedAt"] = live_meta["updatedAt"]
+            if isinstance(live_meta.get("limitOverrides"), dict):
+                restored_meta["limitOverrides"] = clone(live_meta["limitOverrides"])
+            else:
+                restored_meta.pop("limitOverrides", None)
+        # Always write session:meta inside the forkNode batch so branch-scoped reads and head forks
+        # on the new branch observe preserved live session globals + restored foregroundConversationId.
+        changes.append({"id": SESSION_META_KEY, "value": restored_meta})
         handled_keys.add(SESSION_META_KEY)
 
     for key, val in snap.items():
@@ -280,7 +293,7 @@ def rewind_to_safe_point(
                 "operationId": operation_id,
                 "pointId": point_id,
                 "branchId": new_branch_id,
-                "head": target_node_id,
+                "head": fork_node_id,
                 "createdAt": now(),
             },
         })
@@ -289,7 +302,7 @@ def rewind_to_safe_point(
     journal.append(changes)
     return {
         "branchId": new_branch_id,
-        "head": target_node_id,
+        "head": fork_node_id,
         "pointId": point_id,
     }
 
@@ -370,7 +383,10 @@ async def rewind_session(
         snap_root, snap_profiles, snap_models = extract_active_branch_seeds(snap)
         new_hash = session._compute_impl_hash(snap_root, snap_profiles, snap_models)
         cur_bind = session.journal.records.get(binding_rec.BINDING_KEY)
-        if isinstance(cur_bind, dict) and cur_bind.get("boundHash") == new_hash:
+        snap_bind = snap.get(binding_rec.BINDING_KEY)
+        cur_matches = isinstance(cur_bind, dict) and cur_bind.get("boundHash") == new_hash
+        snap_matches = isinstance(snap_bind, dict) and snap_bind.get("boundHash") == new_hash
+        if cur_matches and snap_matches:
             return None
         return {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(new_hash, now())}
 

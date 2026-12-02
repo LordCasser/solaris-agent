@@ -107,7 +107,6 @@ export type UpdateSurfacePatch = {
   readonly toolGroups?: Readonly<Record<string, ToolGroupUpdate | null>>;
   readonly skills?: readonly SkillDefinition[];
   readonly workspaceInstructions?: string | null;
-  readonly refreshOpenSessionSkills?: boolean;
 };
 
 /** Structured result returned by `server.updateSurface(patch)`. */
@@ -115,9 +114,7 @@ export type UpdateSurfaceResult = {
   readonly generation: number;
   readonly changed: boolean;
   readonly retired: Promise<void>;
-  readonly skillsRefreshed?: boolean;
   readonly bindingFailures?: Readonly<Record<string, string>>;
-  readonly skillRefreshFailures?: Readonly<Record<string, string>>;
 };
 
 /** Immutable versioned host surface snapshot owned by `AgentServer`. */
@@ -630,7 +627,7 @@ export function buildHostSurfaceSnapshot(params: {
   }
 
   // 7. Enforce Profile.tools, Profile.deferredTools, Profile.toolScheduling.serialTools reference ONLY coreTools,
-  //    AND enforce Profile.knowledge defaultSkills / exact allowedSkills exist in server `skills` (`400 skill-not-registered`).
+  //    AND syntax-only declarative validation on Profile.knowledge defaultSkills / allowedSkills.
   for (const profile of profileMap.values()) {
     for (const toolName of profile.tools) {
       if (!coreTools.has(toolName)) {
@@ -652,20 +649,20 @@ export function buildHostSurfaceSnapshot(params: {
       if ('skillsDirectory' in kRaw || 'onDemandSkills' in kRaw || 'discoverableSkills' in kRaw) {
         throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge' });
       }
+      if (profile.knowledge.defaultSkills !== undefined && !Array.isArray(profile.knowledge.defaultSkills)) {
+        throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge.defaultSkills' });
+      }
       for (const skillId of profile.knowledge.defaultSkills ?? []) {
         if (!isValidSkillId(skillId)) {
           throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge.defaultSkills', skillId });
         }
-        if (!skillsMap.has(skillId)) {
-          throw new ServiceError('skill-not-registered', 400, { profileId: profile.id, skillId });
-        }
+      }
+      if (profile.knowledge.allowedSkills !== undefined && !Array.isArray(profile.knowledge.allowedSkills)) {
+        throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge.allowedSkills' });
       }
       for (const pattern of profile.knowledge.allowedSkills ?? []) {
         if (!isValidSkillPattern(pattern)) {
           throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'knowledge.allowedSkills', pattern });
-        }
-        if (!pattern.includes('*') && !skillsMap.has(pattern)) {
-          throw new ServiceError('skill-not-registered', 400, { profileId: profile.id, skillId: pattern });
         }
       }
     }
@@ -825,7 +822,8 @@ function surfaceProviderCanonical(provider: Provider): Record<string, unknown> {
   };
 }
 
-function surfaceSkillCanonical(skill: NormalizedSkill): Record<string, unknown> {
+/** Canonical declaration descriptor for one normalized skill (used by `HostSurfaceSnapshot` diff and `skills_changed`). */
+export function surfaceSkillCanonical(skill: NormalizedSkill): Record<string, unknown> {
   return {
     id: skill.id,
     name: skill.name,

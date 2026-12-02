@@ -33,6 +33,7 @@ from ..records.summary import (
     REQUEST_PREFIX,
     compute_summary_from_parts,
     extract_batch_meta,
+    extract_physical_request_result_body_refs,
     is_timeline_key,
 )
 from . import journal_index, response
@@ -414,8 +415,15 @@ class Journal:
         except UnicodeDecodeError:
             raise _corrupt() from None
         row = _decode(text, self.seq + 1)
+        rb_refs = extract_physical_request_result_body_refs(row["changes"])
         changes = self._hydrate_changes(row["changes"], propagate_drift=propagate_drift)
-        self._publish(row["seq"], changes, line_offset=line_offset, raw_line=raw_line)
+        self._publish(
+            row["seq"],
+            changes,
+            line_offset=line_offset,
+            raw_line=raw_line,
+            request_result_body_refs=rb_refs,
+        )
 
     def _hydrate_changes(
         self,
@@ -442,12 +450,17 @@ class Journal:
         offset: int,
         raw_line: bytes,
         logical_changes: list[dict[str, Any]],
+        *,
+        request_result_body_refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         id_pairs = [
             [ch["id"], journal_index.value_digest_of(ch["value"])]
             for ch in logical_changes
         ]
-        meta = extract_batch_meta(logical_changes)
+        meta = extract_batch_meta(
+            logical_changes,
+            request_result_body_refs=request_result_body_refs,
+        )
         return {
             "seq": seq,
             "offset": offset,
@@ -464,6 +477,7 @@ class Journal:
         *,
         line_offset: int | None = None,
         raw_line: bytes | None = None,
+        request_result_body_refs: dict[str, str] | None = None,
     ) -> None:
         versions = _published_values(changes)
         logical_changes = [
@@ -474,7 +488,10 @@ class Journal:
             [ch["id"], journal_index.value_digest_of(ch["value"])]
             for ch in logical_changes
         ]
-        meta = extract_batch_meta(logical_changes)
+        meta = extract_batch_meta(
+            logical_changes,
+            request_result_body_refs=request_result_body_refs,
+        )
         self._secondary.apply_row(seq, id_pairs, meta)
         for change in changes:
             self.records[change["id"]] = change["value"]
@@ -539,6 +556,7 @@ class Journal:
         except (UnicodeDecodeError, ServiceError):
             self._truncate(size)
             return
+        rb_refs = extract_physical_request_result_body_refs(row["changes"])
         try:
             changes = self._hydrate_changes(row["changes"], propagate_drift=True)
         except _DigestDrift:
@@ -551,7 +569,13 @@ class Journal:
             os.fsync(self._handle.fileno())
         except OSError:
             raise ServiceError("storage-failed", 503) from None
-        self._publish(row["seq"], changes, line_offset=size, raw_line=terminated)
+        self._publish(
+            row["seq"],
+            changes,
+            line_offset=size,
+            raw_line=terminated,
+            request_result_body_refs=rb_refs,
+        )
         self._size = size + len(terminated)
 
     def _open_writer(self):
@@ -615,6 +639,7 @@ class Journal:
             self.path,
             artifacts_dir=self._response_artifacts_dir,
         )
+        rb_refs = extract_physical_request_result_body_refs(physical_changes)
         text = (
             json.dumps(
                 {"version": 1, "seq": seq, "changes": physical_changes},
@@ -644,7 +669,10 @@ class Journal:
             [ch["id"], journal_index.value_digest_of(ch["value"])]
             for ch in logical_changes
         ]
-        meta = extract_batch_meta(logical_changes)
+        meta = extract_batch_meta(
+            logical_changes,
+            request_result_body_refs=rb_refs,
+        )
         self._secondary.apply_row(seq, id_pairs, meta)
         self._remember_versions(seq, indexed_values)
         for change in changes:

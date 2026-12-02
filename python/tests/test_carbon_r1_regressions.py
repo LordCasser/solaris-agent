@@ -765,7 +765,7 @@ def test_p1_4_p1_5_p1_8_p1_11_directives_compaction_model_hash_and_usage(tmp_pat
             assert exc_c2.value.code == "invalid-directive"
             with pytest.raises(ServiceError) as exc_sk:
                 await sess.directive("followUp", [{"type": "skills", "skills": ["../escape"]}])
-            assert exc_sk.value.code == "skill-not-allowed"
+            assert exc_sk.value.code == "invalid-skill-id"
 
             await sess.when_idle(timeout_s=5.0)
             assert hb_calls == 3

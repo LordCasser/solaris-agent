@@ -49,6 +49,7 @@ export type CallMeta = {
   readonly continuationDigest?: string;
   readonly evidenceArtifactRef?: string;
   readonly argsArtifactRef?: string;
+  readonly preparedArtifactRef?: string;
   readonly receiptImageRefs?: readonly string[];
   readonly isOwnArtifact?: true;
   readonly isResultProducer?: true;
@@ -63,6 +64,7 @@ export type RequestMeta = {
   readonly model: string;
   readonly purpose: string;
   readonly hasResult: boolean;
+  readonly resultBodyArtifactRef?: string;
   readonly hasAnnouncedToolPool?: true;
   readonly createdAt?: string;
   readonly replaces?: string;
@@ -159,6 +161,7 @@ export interface BranchMetaView {
   attempts(): readonly IndexedAttemptSlot[];
   allPhysicalAttempts(): readonly IndexedAttemptSlot[];
   requests(cid?: string): readonly IndexedRequestSlot[];
+  allPhysicalRequests?(): readonly IndexedRequestSlot[];
   requestByRef(requestRef: string): IndexedRequestSlot | undefined;
   lifecycleByKind(kind: LifecycleMetaKind, cid?: string): readonly IndexedLifecycleSlot[];
   firstCommitSeq(id: string): number | undefined;

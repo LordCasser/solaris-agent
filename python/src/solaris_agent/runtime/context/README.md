@@ -5,7 +5,7 @@
 ## 文件说明
 
 - `__init__.py`：聚合导出四段工具装配、消息构建、历史工具折叠、单元切分、压缩计划、冻结请求、模型选择与调度投影辅助函数。
-- `tool_assembly.py`：全部运行时内置系统工具构造器（统一 `read_artifact({ artifactRef, offset?, limit? })`、`recall_context`、`search_tools`、`search_skills({ query, prefix?, limit? })`、`load_skill({ id })`、`conversation_spawn`［含可选 `skills`］、`conversation_observe`、`conversation_ask`、`conversation_send`、`conversation_cancel`）与四段固定顺序工具装配入口 `assemble_conversation_tools`（含两阶段技能渐进披露挂载与完整 `read_artifact` 同源挂载谓词）。
+- `tool_assembly.py`：全部运行时内置系统工具构造器（统一 `read_artifact({ artifactRef, offset?, limit? })`、`recall_context`、`search_tools`、`search_skills({ query, prefix?, limit? })`、`load_skill({ id })`、`conversation_spawn`［含可选 `skills`］、`conversation_observe`、`conversation_ask`、`conversation_send`、`conversation_cancel`）与四段固定顺序工具装配入口 `assemble_conversation_tools`（直接基于当前/锁定内存 `HostSurfaceSnapshot` 执行两阶段技能渐进披露挂载与完整 `read_artifact` 同源挂载谓词）。
 - `messages.py`：分层系统提示词装配（`assemble_system_prompt`，Layer 2 实时解析 `activeBinding["instructionPreset"]` / 自定义 `instructions` / `profile.instructions`，Layer 3 唯独渲染 `activeBinding["loadedSkills"]` 与两阶段 `<available_skills>` 摘要）、工具回执协议投影（`provider_tool_receipt_messages`）、持久化消息与 `CompactionView` 出站投影（`build_model_messages`，含纯文本模型图片降级）以及 `tools_mode="disabled"` 使用的历史工具调用/回执纯文本折叠（`fold_tool_history_to_text`）。
 - `units.py`：闭合上下文单元（`u_<N>` 原子单元 / `c_<N>` 摘要锚点双命名空间）划分、有效历史投影、物理范围解析与分支 `rewind` 视图裁切（`segment_raw_units`、`build_logical_units`、`trim_compaction_view_to_messages`、`project_effective_messages`、`resolve_unit_physical_range`）。
 - `compaction_plan.py`：`COMPACTION_PLAN_SCHEMA`、消息 Token 估值（`estimate_messages_tokens`）、压缩指令构造（`format_compaction_directive`）与选择性跨度校验物化（`validate_and_materialize_compaction_plan`）。

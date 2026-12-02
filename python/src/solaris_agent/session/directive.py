@@ -26,7 +26,7 @@ from ..runtime.collaboration.inbox import load_queued_inbox
 from ..runtime.context.selection import validate_model_for_profile
 from ..runtime.execution.boundary import apply_binding_behaviors
 from ..runtime.tools.records import call_change, error_content
-from ..surface.skills import LoadedSkillSnapshot
+from ..surface.skills import resolve_profile_allowed_skill_ids
 from ..surface.snapshot import HostSurfaceSnapshot, compose_turn_surface
 from ..surface.tool_pool import pool_boundary_tool_names
 from ..util.ids import new_ref
@@ -94,15 +94,6 @@ def canonical_directive_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _allowed_skill_ids_from_snapshot(
-    profile: Any,
-    skill_snapshot: LoadedSkillSnapshot | None,
-) -> set[str]:
-    if skill_snapshot is None:
-        return set()
-    return set(skill_snapshot.profile_allowed_skill_ids(profile.id)) & set(skill_snapshot.skills)
-
-
 def normalize_and_validate_directive(
     *,
     control: str,
@@ -111,7 +102,6 @@ def normalize_and_validate_directive(
     profile: Any,
     providers: dict[str, dict[str, Any]],
     surface: HostSurfaceSnapshot | None = None,
-    skill_snapshot: LoadedSkillSnapshot | None = None,
     options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate Control, BehaviorSet slot uniqueness, and pre-flight B_next feasibility (Layer 2)."""
@@ -132,7 +122,8 @@ def normalize_and_validate_directive(
     has_message = False
     has_image_input = False
     pool_boundary: set[str] | None = None
-    declared_skills = _allowed_skill_ids_from_snapshot(profile, skill_snapshot)
+    live_skills = surface.skills if surface is not None else {}
+    declared_skills = set(resolve_profile_allowed_skill_ids(profile, live_skills))
 
     for item in behaviors:
         if not isinstance(item, dict) or not isinstance(item.get("type"), str):
@@ -242,10 +233,14 @@ def normalize_and_validate_directive(
             normalized.append({"type": "allowAskUser", "allowAskUser": val})
         elif btype == "skills":
             skills = item.get("skills")
-            if not isinstance(skills, list) or any(not isinstance(s, str) for s in skills):
-                raise ServiceError("skill-not-allowed", 400, {"field": "skills"})
+            if not isinstance(skills, list):
+                raise ServiceError("invalid-input", 400, {"field": "skills"})
             for s in skills:
-                if not is_valid_skill_id(s) or s not in declared_skills:
+                if not is_valid_skill_id(s):
+                    raise ServiceError("invalid-skill-id", 400, {"field": "skills", "skillId": s})
+                if s not in live_skills:
+                    raise ServiceError("skill-not-registered", 400, {"field": "skills", "skillId": s})
+                if s not in declared_skills:
                     raise ServiceError("skill-not-allowed", 400, {"field": "skills", "skillId": s})
             normalized.append({"type": "skills", "skills": list(dict.fromkeys(skills))})
         elif btype == "timeout":
@@ -322,50 +317,6 @@ def effective_directive_surface(session: Any, cid: str, control: str) -> HostSur
         if drv is not None and drv.is_running and drv._pinned_core is not None:
             return compose_turn_surface(drv._pinned_core, session.surface)
     return session.surface
-
-
-def effective_directive_skill_snapshot(session: Any, cid: str, control: str) -> LoadedSkillSnapshot:
-    """Return ``pinned ∩ live`` skill snapshot for mid-turn steer/interrupt; live session snapshot otherwise."""
-    live = session.skill_snapshot
-    if control in ("steer", "interrupt"):
-        drv = session.drivers.get(cid)
-        pinned = getattr(drv, "_pinned_skill_snapshot", None) if drv is not None and drv.is_running else None
-        if pinned is not None:
-            if pinned is live:
-                return live
-            common_skills = {
-                sid: entry
-                for sid, entry in pinned.skills.items()
-                if sid in live.skills
-            }
-            common_profiles: dict[str, dict[str, Any]] = {}
-            for pid, p_entry in pinned.profiles.items():
-                l_entry = live.profiles.get(pid)
-                if not isinstance(p_entry, dict) or not isinstance(l_entry, dict):
-                    continue
-                live_allowed = set(l_entry.get("allowedSkillIds") or ())
-                intersected_allowed = [
-                    sid
-                    for sid in (p_entry.get("allowedSkillIds") or ())
-                    if sid in live_allowed and sid in common_skills
-                ]
-                live_defaults = set(l_entry.get("defaultSkills") or ())
-                intersected_defaults = [
-                    sid
-                    for sid in (p_entry.get("defaultSkills") or ())
-                    if sid in live_defaults and sid in common_skills
-                ]
-                common_profiles[pid] = {
-                    **p_entry,
-                    "defaultSkills": intersected_defaults,
-                    "allowedSkillIds": intersected_allowed,
-                }
-            return LoadedSkillSnapshot(
-                skills=common_skills,
-                profiles=common_profiles,
-                blobs_dir=live.blobs_dir or pinned.blobs_dir,
-            )
-    return live
 
 
 async def execute_directive_entry(
@@ -464,7 +415,6 @@ async def execute_directive_entry(
         if conv_snap is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
         dir_surf_snap = effective_directive_surface(session, cid, control)
-        dir_skill_snap = effective_directive_skill_snapshot(session, cid, control)
         prof_snap = dir_surf_snap.profiles.get(conv_snap["profileKey"]) or session.get_profile(conv_snap["profileKey"])
         check_parsed = normalize_and_validate_directive(
             control=control,
@@ -473,7 +423,6 @@ async def execute_directive_entry(
             profile=prof_snap,
             providers=dir_surf_snap.providers,
             surface=dir_surf_snap,
-            skill_snapshot=dir_skill_snap,
             options={"cancelRunningTools": cancel_running_tools, "cascadeChildren": cascade_children},
         )
         first_res = await asyncio.shield(existing_flight)
@@ -533,7 +482,6 @@ async def _execute_directive(
         if conv is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
         dir_surf = effective_directive_surface(session, cid, control)
-        dir_skill_snap = effective_directive_skill_snapshot(session, cid, control)
         profile = dir_surf.profiles.get(conv["profileKey"]) or session.get_profile(conv["profileKey"])
         parsed = normalize_and_validate_directive(
             control=control,
@@ -542,7 +490,6 @@ async def _execute_directive(
             profile=profile,
             providers=dir_surf.providers,
             surface=dir_surf,
-            skill_snapshot=dir_skill_snap,
             options={"cancelRunningTools": cancel_running_tools, "cascadeChildren": cascade_children},
         )
 

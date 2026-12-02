@@ -414,63 +414,29 @@ async fn v090_agentskills_parser_dir_and_multiroot_discovery() {
 }
 
 // ============================================================================
-// 2. Volume CAS `.skill-blobs/`, layout guards, corruption & `list_skills`
+// 2. Live in-memory skill catalog, syntax-only selectors, legacy `skills.json` ignore & `list_skills`
 // ============================================================================
 
 #[tokio::test]
-async fn v090_cas_skill_blobs_layout_guards_corruption_and_server_list_skills() {
+async fn v090_in_memory_skills_syntax_selectors_legacy_ignore_and_server_list_skills() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 2a. Storage layout `.skill-blobs` collision guards (both Volume & Session lock scopes!)
-    let p_plain = define_profile(ProfileOptions::new("main", "sys", "prov/fast")).unwrap();
-    for bad_sessions_dir in [".skill-blobs", ".SKILL-BLOBS", ".skill-blobs/nested"] {
-        let mut opts = AgentServerOptions::new(
-            dir.path().join("bad-sd"),
-            vec![p_plain.clone()],
-            vec![default_provider()],
-        );
-        opts.storage = StorageOptions::new().with_sessions_dir(bad_sessions_dir);
-        let err = create_agent_server(opts).err().unwrap();
-        assert_eq!(err.code, "invalid-server-config", "sessions_dir={bad_sessions_dir}");
-        assert_eq!(err.status, 400);
-    }
-    for scope in [StorageLockScope::Volume, StorageLockScope::Session] {
-        for bad_lock in [
-            ".skill-blobs",
-            ".SKILL-BLOBS",
-            ".skill-blobs-wal",
-            ".skill-blobs-journal",
-            ".skill-blobs-shm",
-        ] {
-            let mut opts = AgentServerOptions::new(
-                dir.path().join("bad-lock"),
-                vec![p_plain.clone()],
-                vec![default_provider()],
-            );
-            opts.storage = StorageOptions::new()
-                .with_lock_scope(scope)
-                .with_lock_file(bad_lock);
-            let err = create_agent_server(opts).err().unwrap();
-            assert_eq!(err.code, "invalid-server-config", "scope={scope:?} lock={bad_lock}");
-            assert_eq!(err.status, 400);
-        }
-    }
-
-    // 2b. `400 skill-not-registered` for unknown exact `default_skills` / `allowed_skills`,
-    //     while wildcard `allowed_skills` matching 0 skills is ALLOWED.
+    // 2a. `Profile.knowledge.default_skills` / `allowed_skills` are syntax-only (v0.11.0):
+    //     valid unregistered IDs and wildcards are allowed at startup; invalid syntax -> `400 invalid-skill-id`.
     {
-        let mut p_bad = ProfileOptions::new("main", "sys", "prov/fast");
+        let mut p_unreg = ProfileOptions::new("main", "sys", "prov/fast");
         let mut kn = KnowledgeOptions::new();
         kn.default_skills = vec!["unregistered".into()];
-        p_bad.knowledge = Some(kn);
+        p_unreg.knowledge = Some(kn);
         let opts = AgentServerOptions::new(
-            dir.path().join("unreg1"),
-            vec![define_profile(p_bad).unwrap()],
+            dir.path().join("unreg-ok"),
+            vec![define_profile(p_unreg).unwrap()],
             vec![default_provider()],
         );
-        let err = create_agent_server(opts).err().unwrap();
-        assert_eq!(err.code, "skill-not-registered");
-        assert_eq!(err.status, 400);
+        let srv = create_agent_server(opts).unwrap();
+        let s = srv.create_session(CreateSessionOptions::new("main")).await.unwrap();
+        s.close().await;
+        srv.close().await;
     }
     {
         let mut p_wild = ProfileOptions::new("main", "sys", "prov/fast");
@@ -483,17 +449,17 @@ async fn v090_cas_skill_blobs_layout_guards_corruption_and_server_list_skills() 
             vec![default_provider()],
         );
         let srv = create_agent_server(opts).unwrap();
-        // Zero skills matched -> `skills.json` omitted (0 bytes on disk)!
         let mut cs = CreateSessionOptions::new("main");
         cs.session_id = Some("zero-skills".into());
         let s = srv.create_session(cs).await.unwrap();
         assert!(!dir.path().join("wild-ok/sessions/zero-skills/skills.json").exists());
+        assert!(!dir.path().join("wild-ok/.skill-blobs").exists());
         s.close().await;
         srv.close().await;
     }
 
-    // 2c. Multi-session CAS dedup, `delete_session` preserves shared blob, `sessionsDir=""` + Session lock ignores `.skill-blobs`,
-    //     and corrupt `skills.json` / missing / tampered / symlink blob -> `503 corrupt-session`.
+    // 2b. Zero `.skill-blobs/` and zero `skills.json` created on disk; `list_skills` prefix validation;
+    //     legacy corrupt `skills.json` ignored on open and best-effort unlinked on `delete_session`.
     let cas_root = dir.path().join("cas-vol");
     let make_cas_srv = |body: &str| {
         let mut p = ProfileOptions::new("main", "sys", "prov/fast");
@@ -513,8 +479,13 @@ async fn v090_cas_skill_blobs_layout_guards_corruption_and_server_list_skills() 
         create_agent_server(opts).unwrap()
     };
 
-    let srv1 = make_cas_srv("SHARED CAS BODY V1");
-    let expected_sha = srv1.list_skills(Some("shared/")).unwrap()[0].sha256.clone();
+    let srv1 = make_cas_srv("SHARED BODY V1");
+    let listed = srv1.list_skills(Some("shared/")).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "shared/guide");
+    let bad_prefix = srv1.list_skills(Some("../bad")).unwrap_err();
+    assert_eq!(bad_prefix.code, "invalid-skill-id");
+    assert_eq!(bad_prefix.status, 400);
 
     let mut cs1 = CreateSessionOptions::new("main");
     cs1.session_id = Some("s1".into());
@@ -524,16 +495,10 @@ async fn v090_cas_skill_blobs_layout_guards_corruption_and_server_list_skills() 
     cs2.session_id = Some("s2".into());
     let s2 = srv1.create_session(cs2).await.unwrap();
 
-    // Exactly 1 deduplicated blob in `<dataDir>/.skill-blobs/`
-    let blobs_dir = cas_root.join(".skill-blobs");
-    let blob_files: Vec<String> = fs::read_dir(&blobs_dir)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(blob_files, vec![format!("{expected_sha}.md")]);
+    assert!(!cas_root.join(".skill-blobs").exists());
+    assert!(!cas_root.join("s1/skills.json").exists());
+    assert!(!cas_root.join("s2/skills.json").exists());
 
-    // `list_sessions` under `sessionsDir = ""` MUST NOT include `.skill-blobs`!
     let mut listed_ids = srv1.list_sessions().unwrap();
     listed_ids.sort();
     assert_eq!(listed_ids, vec!["s1", "s2"]);
@@ -544,68 +509,26 @@ async fn v090_cas_skill_blobs_layout_guards_corruption_and_server_list_skills() 
         .update_surface(UpdateSurfacePatch::new().with_skills(vec![SkillDefinition::new(
             "shared/guide",
             "Shared guide",
-            "SHARED CAS BODY V2",
+            "SHARED BODY V2",
         )]))
         .await
         .unwrap();
     assert!(upd.changed);
     assert_eq!(srv1.generation(), gen_before + 1);
 
-    // Delete `s1`: shared V1 blob MUST NOT be deleted so `s2` still works!
     s1.close().await;
+    // Plant a legacy leftover `skills.json` on `s1` and verify `delete_session` cleans it up cleanly.
+    fs::write(cas_root.join("s1/skills.json"), b"{legacy corrupt").unwrap();
     srv1.delete_session("s1").await.unwrap();
-    assert!(blobs_dir.join(format!("{expected_sha}.md")).is_file());
+    assert!(!cas_root.join("s1").exists());
     s2.close().await;
     srv1.close().await;
 
-    // Cold reopen `s2` with fresh server under `sessionsDir=""` -> succeeds cleanly!
-    let srv2 = make_cas_srv("SHARED CAS BODY V1");
+    // Cold reopen `s2` with a legacy corrupt `skills.json` present -> ignored cleanly!
+    fs::write(cas_root.join("s2/skills.json"), b"{not valid json").unwrap();
+    let srv2 = make_cas_srv("SHARED BODY V1");
     let s2_reopened = srv2.open_session("s2").await.unwrap();
     s2_reopened.close().await;
-
-    // Corrupt `skills.json` -> `503 corrupt-session`
-    let s2_skills_path = cas_root.join("s2/skills.json");
-    let orig_skills_bytes = fs::read(&s2_skills_path).unwrap();
-    fs::write(&s2_skills_path, b"{not valid json").unwrap();
-    let e_bad_json = srv2.open_session("s2").await.err().unwrap();
-    assert_eq!(e_bad_json.code, "corrupt-session");
-    assert_eq!(e_bad_json.status, 503);
-
-    // Non-v2 `skills.json` -> `503 corrupt-session`
-    fs::write(&s2_skills_path, r#"{"version":1,"skills":{},"profiles":{}}"#).unwrap();
-    let e_v1 = srv2.open_session("s2").await.err().unwrap();
-    assert_eq!(e_v1.code, "corrupt-session");
-    assert_eq!(e_v1.status, 503);
-    fs::write(&s2_skills_path, &orig_skills_bytes).unwrap();
-
-    // Tampered blob bytes (`sha256` mismatch) -> `503 corrupt-session`
-    let blob_path = blobs_dir.join(format!("{expected_sha}.md"));
-    let orig_blob = fs::read(&blob_path).unwrap();
-    fs::write(&blob_path, b"TAMPERED BYTES!!!!").unwrap();
-    let e_tamper = srv2.open_session("s2").await.err().unwrap();
-    assert_eq!(e_tamper.code, "corrupt-session");
-    assert_eq!(e_tamper.status, 503);
-
-    // Missing blob -> `503 corrupt-session`
-    fs::remove_file(&blob_path).unwrap();
-    let e_missing = srv2.open_session("s2").await.err().unwrap();
-    assert_eq!(e_missing.code, "corrupt-session");
-    assert_eq!(e_missing.status, 503);
-
-    // Symlink blob -> `503 corrupt-session`
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let decoy = dir.path().join("decoy.md");
-        fs::write(&decoy, &orig_blob).unwrap();
-        symlink(&decoy, &blob_path).unwrap();
-        let e_sym = srv2.open_session("s2").await.err().unwrap();
-        assert_eq!(e_sym.code, "corrupt-session");
-        assert_eq!(e_sym.status, 503);
-        fs::remove_file(&blob_path).unwrap();
-    }
-
-    fs::write(&blob_path, &orig_blob).unwrap();
     srv2.close().await;
 }
 
@@ -876,21 +799,17 @@ async fn v090_kv_cache_safe_load_skill_progressive_disclosure_and_turn_pinning()
         }
     }
 
-    // 3b. Turn-Start `pinned_skill_snapshot` isolation during mid-turn `update_surface(refresh_open_session_skills: true)`!
+    // 3b. Turn-Start `pinned_core` isolation during mid-turn `update_surface({ skills })`!
     captured_sys.lock().unwrap().clear();
     sess.submit("TURN_MID_PIN", None, None).await.unwrap();
     pin_entered.notified().await;
     let sk_med_v2 = SkillDefinition::new("med/skill", "Medium V2", "MED_BODY_V2_REFRESHED");
-    srv.update_surface(
-        UpdateSurfacePatch::new()
-            .with_skills(vec![
-                sk_pinned_v2,
-                sk_med_v2,
-                SkillDefinition::new("big/skill", "Big", "BIG_V2"),
-                SkillDefinition::new("secret/hidden", "Sec", "SEC"),
-            ])
-            .with_refresh_open_session_skills(true),
-    )
+    srv.update_surface(UpdateSurfacePatch::new().with_skills(vec![
+        sk_pinned_v2,
+        sk_med_v2,
+        SkillDefinition::new("big/skill", "Big", "BIG_V2"),
+        SkillDefinition::new("secret/hidden", "Sec", "SEC"),
+    ]))
     .await
     .unwrap();
     pin_release.notify_one();
@@ -1664,8 +1583,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
                             .with_profiles(vec![
                                 define_profile(p_r2).unwrap(),
                                 define_profile(p_w2).unwrap(),
-                            ])
-                            .with_refresh_open_session_skills(true),
+                            ]),
                     )
                     .await
                     .unwrap();
@@ -1854,7 +1772,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
     assert!(sess.conversations().get("c_cancel").unwrap().is_none());
 
     // 5g. Hot-add a brand-new profile `late_prof` & create conversation via `conversations.create`:
-    //     incremental materialization adds `late_prof` into `skills.json`!
+    //     uses live in-memory surface without writing `skills.json`!
     let mut p_late = ProfileOptions::new("late_prof", "Late prof", "prov/fast");
     let mut kn_late = KnowledgeOptions::new();
     kn_late.default_skills = vec!["hot_skill".into()];
@@ -1893,13 +1811,9 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
     late_co.parent_id = Some("main".into());
     late_co.conversation_id = Some("c_late".into());
     let _c_late = sess.conversations().create(late_co).await.unwrap();
-    let skills_json_after: Value = serde_json::from_str(
-        &fs::read_to_string(dir.path().join("sessions/s-spawn/skills.json")).unwrap(),
-    )
-    .unwrap();
     assert!(
-        skills_json_after["profiles"].get("late_prof").is_some(),
-        "conversations.create MUST incrementally materialize newly introduced profile into skills.json"
+        !dir.path().join("sessions/s-spawn/skills.json").exists(),
+        "v0.11.0 MUST NOT write per-session skills.json"
     );
 
     sess.close().await;
@@ -2308,7 +2222,7 @@ async fn v090_round1_review_regressions_steer_intersect_fork_rewind_and_post_eve
             .await
             .unwrap();
 
-        // Mid-turn `update_surface({ refresh_open_session_skills: true })` removes unpinned `s/removable`!
+        // Mid-turn `update_surface` removes `s/removable` from live catalog & profile!
         let mut p_main_v2 = p_main;
         p_main_v2.knowledge = Some(KnowledgeOptions {
             default_skills: vec!["s/keep".into()],
@@ -2319,40 +2233,48 @@ async fn v090_round1_review_regressions_steer_intersect_fork_rewind_and_post_eve
             .update_surface(
                 UpdateSurfacePatch::new()
                     .with_profiles(vec![define_profile(p_main_v2).unwrap()])
-                    .with_skills(vec![sk_keep])
-                    .with_refresh_open_session_skills(true),
+                    .with_skills(vec![sk_keep]),
             )
             .await
             .unwrap();
-        assert!(upd.skills_refreshed);
+        assert!(upd.changed);
 
-        // Mid-turn `steer` requesting removed `s/removable` MUST fail `400 skill-not-allowed`!
+        // v0.11.0: mid-turn `followUp` validates against live surface -> `400 skill-not-registered` for `s/removable`!
         let mut d_main = DirectiveOptions::new();
         d_main.conversation_id = Some("main".into());
-        let err_steer = sess
+        let err_fu = sess
             .directive(
-                "steer",
+                "followUp",
                 vec![json!({"type": "skills", "skills": ["s/keep", "s/removable"]})],
                 d_main.clone(),
             )
             .await
             .unwrap_err();
-        assert_eq!(err_steer.code, "skill-not-allowed");
-        assert_eq!(err_steer.status, 400);
+        assert_eq!(err_fu.code, "skill-not-registered");
+        assert_eq!(err_fu.status, 400);
 
-        // Mid-turn `interrupt` requesting removed `s/removable` MUST ALSO fail `400 skill-not-allowed`!
-        let err_int = sess
+        // Mid-turn `steer` & `interrupt` validate against Turn-Start `pinnedSurface`:
+        // an unregistered skill not in `pinnedSurface` fails `400 skill-not-registered`,
+        // while `s/removable` (still in Turn-Start `pinnedSurface`) succeeds cleanly!
+        let err_steer_unreg = sess
             .directive(
-                "interrupt",
-                vec![json!({"type": "skills", "skills": ["s/removable"]})],
+                "steer",
+                vec![json!({"type": "skills", "skills": ["s/ghost"]})],
                 d_main.clone(),
             )
             .await
             .unwrap_err();
-        assert_eq!(err_int.code, "skill-not-allowed");
-        assert_eq!(err_int.status, 400);
+        assert_eq!(err_steer_unreg.code, "skill-not-registered");
+        assert_eq!(err_steer_unreg.status, 400);
 
-        // Mid-turn `steer` requesting `s/keep` (present in pinned ∩ live) succeeds cleanly!
+        sess.directive(
+            "steer",
+            vec![json!({"type": "skills", "skills": ["s/keep", "s/removable"]})],
+            d_main.clone(),
+        )
+        .await
+        .unwrap();
+
         sess.directive(
             "steer",
             vec![json!({"type": "skills", "skills": ["s/keep"]})],

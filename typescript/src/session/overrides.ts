@@ -26,8 +26,12 @@ import {
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { BackgroundTasks } from '../runtime/scheduler/background.js';
 import type { Change } from '../storage/journal.js';
-import type { LoadedSkillSnapshot } from '../surface/skills.js';
-import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
+import { resolveProfileAllowedSkillIds } from '../surface/skills.js';
+import {
+  surfaceSkillCanonical,
+  type CommitMutex,
+  type HostSurfaceSnapshot,
+} from '../surface/snapshot.js';
 import {
   deriveAdmittedDeferredTools,
   resolveConversationToolStates,
@@ -35,7 +39,7 @@ import {
   type SessionOverridesPair,
   type SessionToolView,
 } from '../surface/toolPool.js';
-import { isJsonObject, onlyKeys } from '../util/json.js';
+import { canonicalJson, isJsonObject, onlyKeys } from '../util/json.js';
 import { now } from '../util/time.js';
 import type { ConversationRegistry } from './registry.js';
 
@@ -47,6 +51,9 @@ export type ConversationToolWatchSnapshot = {
   readonly poolGroups: ReadonlyMap<string, boolean>;
   readonly availableTools: ReadonlySet<string>;
 };
+
+/** Per-conversation canonical descriptor map (`skillId -> canonicalJson(surfaceSkillCanonical)`) for `skills_changed`. */
+export type ConversationSkillWatchSnapshot = ReadonlyMap<string, string>;
 
 export type MutableOverridesLayer = {
   toolGroups: Record<string, 'disabled' | 'enabled'>;
@@ -158,7 +165,6 @@ export type OverridesContext = {
   getSurface(): HostSurfaceSnapshot;
   getBranchRecords(): ReadonlyMap<string, unknown>;
   firstCommitSeq(id: string): number | undefined;
-  getSkillSnapshot(): LoadedSkillSnapshot;
   activeCompactionViewOf(cid: string): CompactionViewRecord | null;
   getOverridesPair(): SessionOverridesPair;
   getOverridesRev(): number;
@@ -187,7 +193,6 @@ export function listSessionTools(
   }
   const driver = ctx.drivers.get(cid);
   const branchRecords = ctx.getBranchRecords();
-  const skillSnapshot = ctx.getSkillSnapshot();
   const caps = driver !== undefined
     ? driver.assembleCapabilities(conv, surface)
     : assembleConversationCapabilities({
@@ -206,7 +211,6 @@ export function listSessionTools(
         hasActiveBackgroundTasks: ctx.backgroundTasks.hasActiveForConversation(cid),
         hasInboxArtifacts: hasConversationInboxArtifacts(branchRecords, cid),
         hasOwnPersistedArtifacts: hasConversationPersistedArtifacts(branchRecords, cid),
-        skillSnapshot,
         effort: conv.activeBinding.effort,
       });
   return listSessionToolsFromCapabilities(caps, filter);
@@ -319,6 +323,92 @@ export function emitToolsChangedDiff(
             enabledGroups,
             addedTools,
             removedTools,
+          });
+        } catch {
+          // Isolate observer errors.
+        }
+      }
+    }
+  }
+}
+
+/** Snapshot per-non-closed-conversation visible skill canonical descriptors for `skills_changed` diffing.
+ *  Covers all non-closed conversations (including `ephemeral`; excluding `closed`). */
+export function captureConversationSkillWatchStates(
+  ctx: OverridesContext,
+): Map<string, ConversationSkillWatchSnapshot> {
+  const surface = ctx.getSurface();
+  const out = new Map<string, ConversationSkillWatchSnapshot>();
+  for (const conv of ctx.registry.all()) {
+    if (conv.lifecycle === 'closed') continue;
+    const profile = surface.profiles.get(conv.profileKey);
+    const descriptors = new Map<string, string>();
+    if (profile !== undefined) {
+      const allowedIds = resolveProfileAllowedSkillIds(profile, surface.skills);
+      for (const id of allowedIds) {
+        const skill = surface.skills.get(id);
+        if (skill !== undefined) {
+          descriptors.set(id, canonicalJson(surfaceSkillCanonical(skill)));
+        }
+      }
+    }
+    out.set(conv.conversationId, descriptors);
+  }
+  return out;
+}
+
+/** Emit transient `skills_changed` watch events for every non-closed conversation whose effective visible
+ *  skill canonical descriptors changed (`addedSkills`, `removedSkills`, `updatedSkills` sorted ASCII). */
+export function emitSkillsChangedDiff(
+  ctx: OverridesContext,
+  before: ReadonlyMap<string, ConversationSkillWatchSnapshot>,
+  generation: number,
+): void {
+  if (ctx.watchers.size === 0) return;
+  const after = captureConversationSkillWatchStates(ctx);
+  const cids = new Set<string>([...before.keys(), ...after.keys()]);
+  const sortedCids = [...cids].sort(asciiCompare);
+
+  for (const cid of sortedCids) {
+    const prev = before.get(cid) ?? new Map<string, string>();
+    const curr = after.get(cid) ?? new Map<string, string>();
+
+    const addedSkills: string[] = [];
+    const removedSkills: string[] = [];
+    const updatedSkills: string[] = [];
+
+    for (const [id, currCanon] of curr) {
+      const prevCanon = prev.get(id);
+      if (prevCanon === undefined) {
+        addedSkills.push(id);
+      } else if (prevCanon !== currCanon) {
+        updatedSkills.push(id);
+      }
+    }
+    for (const id of prev.keys()) {
+      if (!curr.has(id)) {
+        removedSkills.push(id);
+      }
+    }
+
+    addedSkills.sort(asciiCompare);
+    removedSkills.sort(asciiCompare);
+    updatedSkills.sort(asciiCompare);
+
+    if (addedSkills.length === 0 && removedSkills.length === 0 && updatedSkills.length === 0) {
+      continue;
+    }
+
+    for (const watcher of [...ctx.watchers]) {
+      if (watcher.conversationId === undefined || watcher.conversationId === cid) {
+        try {
+          watcher.push({
+            type: 'skills_changed',
+            conversationId: cid,
+            generation,
+            addedSkills,
+            removedSkills,
+            updatedSkills,
           });
         } catch {
           // Isolate observer errors.

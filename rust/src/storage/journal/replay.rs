@@ -12,7 +12,9 @@ use crate::errors::{Error, Result};
 use crate::records::conversation::{
     SESSION_META_KEY, SESSION_SCHEMA_VERSION, parse_message_key, parse_turn_key,
 };
-use crate::records::summary::{ATTEMPT_PREFIX, REQUEST_PREFIX};
+use crate::records::summary::{
+    ATTEMPT_PREFIX, REQUEST_PREFIX, extract_physical_request_result_body_refs,
+};
 
 use super::Journal;
 use super::codec::{
@@ -424,9 +426,13 @@ impl Journal {
         let text = std::str::from_utf8(&line_with_lf[..line_with_lf.len() - 1])
             .map_err(|_| ReadRecordError::Fatal(corrupt_session()))?;
         let row_json = decode(text, self.seq + 1).map_err(ReadRecordError::Fatal)?;
+        let req_body_refs = row_json["changes"]
+            .as_array()
+            .map(|arr| extract_physical_request_result_body_refs(arr))
+            .unwrap_or_default();
         let batch = self.decode_logical_batch_once(&row_json)?;
         let index_row = self
-            .build_row_from_logical(self.seq + 1, offset, line_with_lf, &batch)
+            .build_row_from_logical(self.seq + 1, offset, line_with_lf, &batch, &req_body_refs)
             .map_err(ReadRecordError::Fatal)?;
         self.commit_row_in_memory(index_row, &batch);
         Ok(())
@@ -889,12 +895,21 @@ impl Journal {
             Ok(row) => row,
             Err(_) => return self.truncate_tail(complete_offset),
         };
+        let req_body_refs = row_json["changes"]
+            .as_array()
+            .map(|arr| extract_physical_request_result_body_refs(arr))
+            .unwrap_or_default();
         let batch = self.decode_logical_batch_with_fallback(&row_json)?;
         self.write_line(b"\n")?;
         let mut line = tail.to_vec();
         line.push(b'\n');
-        let index_row =
-            self.build_row_from_logical(self.seq + 1, complete_offset, &line, &batch)?;
+        let index_row = self.build_row_from_logical(
+            self.seq + 1,
+            complete_offset,
+            &line,
+            &batch,
+            &req_body_refs,
+        )?;
         self.commit_row_in_memory(index_row, &batch);
         self.size = complete_offset + line.len() as u64;
         Ok(())

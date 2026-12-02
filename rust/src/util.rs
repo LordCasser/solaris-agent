@@ -12,7 +12,7 @@ pub mod time;
 pub(crate) use ids::new_ref;
 
 #[allow(unused_imports)]
-pub(crate) use json::{canonical_json_bytes, canonical_json_string};
+pub(crate) use json::canonical_json_bytes;
 
 #[allow(unused_imports)]
 pub(crate) use time::{

@@ -50,10 +50,20 @@ export type {
   SessionDirectiveOptions,
   SessionPostEventOptions,
   SetOverridesOptions,
+  UpdateMetadataOptions,
 } from './session/session.js';
 export type { PostEventDelivery, PostEventOptions, PostEventResult } from './runtime/collaboration/inbox.js';
 
-// Agent Skills (agentskills.io parser, disk discovery & validators)
+// Agent Skills (agentskills.io parser, live in-memory SkillLoader, disk discovery & validators)
+export { createSkillLoader } from './surface/skillLoader.js';
+export type {
+  SkillLoader,
+  SkillLoaderOptions,
+  SkillReloadEvent,
+  SkillReloadResult,
+  SkillSurfaceSink,
+  SkillWatchOptions,
+} from './surface/skillLoader.js';
 export {
   discoverSkills,
   parseSkillDir,
@@ -302,14 +312,17 @@ export type {
   Layer7NoticeName,
 } from './runtime/context/request.js';
 export type { ActivityConversation, ActivityRequest, ActivityView, RequestStage } from './observation/activity.js';
+export { DEFAULT_READ_ARTIFACT_LIMIT, MAX_READ_ARTIFACT_LIMIT } from './observation/artifacts.js';
+export type { ArtifactKind, ArtifactSlice, ReadArtifactOptions } from './observation/artifacts.js';
 export type { ContextView } from './observation/context.js';
 export type {
   ToolFactsByRefsOptions,
   ToolFactsByRefsResult,
+  ToolFactsQueryOptions,
   ToolFactView,
 } from './observation/facts.js';
 export type { CallContinuation, ContinuationKind } from './runtime/tools/records.js';
-export type { TurnListEntry } from './observation/inputs.js';
+export type { TurnListEntry, TurnsQueryOptions } from './observation/inputs.js';
 export type { ResponseView } from './observation/response.js';
 export type { ToolEvent } from './observation/toolEvents.js';
 export type {
@@ -324,6 +337,7 @@ export type {
   UsageView,
 } from './observation/usage.js';
 export type {
+  BranchSummary,
   ConversationMessagesPageOptions,
   ConversationMessageSummariesOptions,
   ImplementationView,

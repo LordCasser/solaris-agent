@@ -348,7 +348,6 @@ pub(crate) fn rewrite_fork_journal(
     };
 
     let fork_branch_id = new_ref();
-    let root_conv_key = format!("{CONVERSATION_PREFIX}main");
 
     let mut node_depth = 0u64;
     let mut prev_node_id: Option<String> = None;
@@ -417,18 +416,19 @@ pub(crate) fn rewrite_fork_journal(
             if id == SESSION_META_KEY && val.is_object() {
                 val["sessionId"] = json!(new_sid);
                 if let Some(m) = metadata {
-                    val["metadata"] = m.clone();
+                    if m.as_object().is_some_and(|o| o.is_empty()) {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.remove("metadata");
+                        }
+                    } else {
+                        val["metadata"] = m.clone();
+                    }
                 }
                 out_changes.push(json!({"id": id, "value": val}));
                 continue;
             }
             if id.starts_with(CONVERSATION_PREFIX) && val.is_object() {
                 val["activeBranchId"] = json!(fork_branch_id);
-                if id == root_conv_key
-                    && let Some(m) = metadata
-                {
-                    val["metadata"] = m.clone();
-                }
                 out_changes.push(json!({"id": id, "value": val}));
                 continue;
             }
@@ -616,7 +616,7 @@ pub(crate) fn rewrite_fork_journal(
     })
 }
 
-/// Atomically copy/link required artifacts & optional `skills.json`, invoke `on_artifacts_copied`
+/// Atomically copy/link required artifacts, invoke `on_artifacts_copied`
 /// (allowing the caller to release any source lock immediately), and write + sync + rename the
 /// destination journal file.
 pub(crate) fn materialize_fork_files(
@@ -641,21 +641,6 @@ pub(crate) fn materialize_fork_files(
             &payload.required_artifact_files,
             &payload.referenced_digests,
         )?;
-        if source_paths.skills_path.is_file() {
-            let skill_bytes = fs::read(&source_paths.skills_path)?;
-            let tmp_skills = dest_journal_dir.join(format!(".fork-skills-{}.tmp", new_ref()));
-            let mut sf = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_skills)?;
-            sf.write_all(&skill_bytes)?;
-            sf.sync_all()?;
-            drop(sf);
-            if let Err(err) = fs::rename(&tmp_skills, &dest_paths.skills_path) {
-                let _ = fs::remove_file(&tmp_skills);
-                return Err(err);
-            }
-        }
         on_artifacts_copied();
         let mut f = OpenOptions::new()
             .write(true)

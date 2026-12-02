@@ -1,4 +1,4 @@
-"""Bounded per-subscriber WatchStream (14-event family), WatchHub, and durable commit watch projection."""
+"""Bounded per-subscriber WatchStream (15-event family), WatchHub, and durable commit watch projection."""
 
 import asyncio
 from collections import deque

@@ -16,7 +16,6 @@ import type {
   ReActPhase,
   SessionMetaRecord,
 } from '../../records/conversation.js';
-import type { LoadedSkillSnapshot } from '../../surface/skills.js';
 import type { HostSurfaceSnapshot, ModelBinding } from '../../surface/snapshot.js';
 import type { SessionOverridesPair } from '../../surface/toolPool.js';
 import type { ObserveItem } from '../collaboration/observe.js';
@@ -148,7 +147,6 @@ export type TurnDriverHost = {
   readonly records: ReadonlyMap<string, unknown>;
   readonly firstCommitSeq: (recordId: string) => number | undefined;
   readonly getSurface: () => HostSurfaceSnapshot;
-  readonly getSkillSnapshot: () => LoadedSkillSnapshot;
   readonly getOverrides: () => SessionOverridesPair;
   readonly acquireToolLease: (def: ToolDefinition) => () => void;
   readonly hasTreePeers: () => boolean;
@@ -207,7 +205,6 @@ export interface DriverExecutionContext {
   activeSuspendCount: number;
   lastCancelledInteractions: number;
   pinnedCoreSurface: HostSurfaceSnapshot | null;
-  pinnedSkillSnapshot: LoadedSkillSnapshot | null;
   acceptedContractOutput: { hasOutput: boolean; value: unknown };
   pendingReplyCandidate: ReplyCandidate | null;
   settleBounceCount: number;
@@ -215,7 +212,6 @@ export interface DriverExecutionContext {
   interruptedStreamRef: { requestRef: string; attempt: number } | null;
 
   effectiveTurnSurface(): HostSurfaceSnapshot;
-  effectiveSkillSnapshot(): LoadedSkillSnapshot;
   activeProfile(surface?: HostSurfaceSnapshot): ProfileDefinition;
   assembleCapabilities(conv?: ConversationRecord, surfaceOverride?: HostSurfaceSnapshot): AssembledCapabilities;
   compactionOptions(signal?: AbortSignal): CompactionRunOptions;

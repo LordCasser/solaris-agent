@@ -22,7 +22,7 @@ import {
   type ValidatedContentPart,
 } from '../runtime/tools/imageArtifact.js';
 import type { Change } from '../storage/journal.js';
-import type { LoadedSkillSnapshot } from '../surface/skills.js';
+import { resolveProfileAllowedSkillIds, validateExplicitSkillIds } from '../surface/skills.js';
 import type { CommitMutex, HostSurfaceSnapshot, ModelBinding } from '../surface/snapshot.js';
 import { conversationPoolBoundaryTools } from '../surface/toolPool.js';
 import { newRef } from '../util/ids.js';
@@ -220,8 +220,13 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
       }
       case 'skills': {
         onlyKeys(item, ['type', 'skills'], 'invalid-directive');
-        if (!Array.isArray(item.skills) || item.skills.some(s => typeof s !== 'string' || s === '')) {
-          throw new ServiceError('invalid-directive', 400, { slot });
+        if (!Array.isArray(item.skills)) {
+          throw new ServiceError('invalid-input', 400, { slot, field: 'skills' });
+        }
+        for (const s of item.skills) {
+          if (!isValidSkillId(s)) {
+            throw new ServiceError('invalid-skill-id', 400, { slot, skillId: s });
+          }
         }
         out.skills = [...new Set(item.skills as string[])];
         break;
@@ -446,12 +451,13 @@ export function preflightDirectiveBinding(params: {
   // 7. Skills validation (`activeBinding.loadedSkills` exact replacement; `[]` clears all pinned skills)
   let nextLoadedSkills: readonly string[] = current.loadedSkills;
   if (reduced.skills !== undefined) {
-    for (const skillId of reduced.skills) {
-      if (!isValidSkillId(skillId) || (availableSkillIds !== undefined && !availableSkillIds.has(skillId))) {
-        throw new ServiceError('skill-not-allowed', 400, { skillId, profileId: profile.id });
-      }
-    }
-    nextLoadedSkills = [...reduced.skills];
+    const allowedSet = availableSkillIds ?? new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
+    nextLoadedSkills = validateExplicitSkillIds({
+      skills: reduced.skills,
+      serverSkills: surface.skills,
+      allowedSet,
+      profileId: profile.id,
+    });
   }
 
   // 8. Turn duration timeout override
@@ -489,7 +495,6 @@ export type DirectiveExecutionContext = {
   isCompatible(): boolean;
   getBranchRecords(): ReadonlyMap<string, unknown>;
   getSurface(): HostSurfaceSnapshot;
-  getSkillSnapshot(): LoadedSkillSnapshot;
   ensureDriver(conversationId: string): ConversationTurnDriver;
 };
 
@@ -641,19 +646,13 @@ export async function executeSessionDirective(
 
       const existingDriver = ctx.drivers.get(conversationId);
       const isMidTurnOverride = (control === 'steer' || control === 'interrupt') && existingDriver?.isRunning === true;
-      const surface = (control === 'steer' || control === 'interrupt') && existingDriver !== undefined
+      const surface = isMidTurnOverride
         ? existingDriver.effectiveTurnSurface()
         : ctx.getSurface();
       const profile = surface.profiles.get(conv.profileKey);
       if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
 
-      const liveSkillSnapshot = ctx.getSkillSnapshot();
-      const liveAllowed = new Set(liveSkillSnapshot.manifest.profiles[profile.id]?.allowedSkillIds ?? []);
-      let availableSkills: ReadonlySet<string> = liveAllowed;
-      if (isMidTurnOverride) {
-        const pinnedAllowed = new Set(existingDriver.effectiveSkillSnapshot().manifest.profiles[profile.id]?.allowedSkillIds ?? []);
-        availableSkills = new Set([...liveAllowed].filter(id => pinnedAllowed.has(id)));
-      }
+      const availableSkills = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
       const checked = preflightDirectiveBinding({
         conversation: conv,
         profile,

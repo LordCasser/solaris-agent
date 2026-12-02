@@ -4,6 +4,7 @@ Strictly Layer 1: depends ONLY on stdlib, Layer 0 (errors/util), and sibling ``r
 """
 
 from collections.abc import Iterator, Mapping
+import re
 from typing import Any
 
 from .binding import BINDING_KEY
@@ -32,6 +33,46 @@ SESSION_PREFIX = "session:"
 VALID_MESSAGE_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool", "system"})
 READABLE_CALL_STATUSES: frozenset[str] = frozenset({"succeeded", "backgrounded"})
 TERMINAL_SIDEBAND_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _extract_artifact_ref_stub(value: Any) -> str | None:
+    """Return 64-hex digest ONLY for genuine offloaded ``{artifactRef, bytes}`` stubs (never inline user args)."""
+    if (
+        isinstance(value, dict)
+        and set(value) == {"artifactRef", "bytes"}
+        and isinstance(value.get("artifactRef"), str)
+        and _HEX64_RE.fullmatch(value["artifactRef"]) is not None
+        and type(value.get("bytes")) is int
+        and value["bytes"] >= 0
+    ):
+        return value["artifactRef"]
+    return None
+
+
+def _extract_external_image_ref(part: Any) -> str | None:
+    """Return externalized image ``artifactRef`` ONLY (NEVER inline ``<= 8 KiB`` image ``sha256``)."""
+    if not isinstance(part, dict) or "data" in part:
+        return None
+    ref = part.get("artifactRef")
+    if isinstance(ref, str) and _HEX64_RE.fullmatch(ref) is not None:
+        return ref
+    return None
+
+
+def extract_physical_request_result_body_refs(raw_changes: list[dict[str, Any]]) -> dict[str, str]:
+    """Capture ``request:<ref> -> resultBody.artifactRef`` BEFORE ``response.decode`` strips ``resultBody``."""
+    refs: dict[str, str] = {}
+    for ch in raw_changes:
+        if not isinstance(ch, dict):
+            continue
+        key = ch.get("id")
+        val = ch.get("value")
+        if isinstance(key, str) and key.startswith(REQUEST_PREFIX) and isinstance(val, dict):
+            rb_ref = _extract_artifact_ref_stub(val.get("resultBody"))
+            if rb_ref is not None:
+                refs[key[len(REQUEST_PREFIX):]] = rb_ref
+    return refs
 
 
 def is_timeline_key(key: str) -> bool:
@@ -164,13 +205,10 @@ def extract_message_text_and_preview(
     if isinstance(parts, list):
         seen: set[str] = set()
         for part in parts:
-            if not isinstance(part, dict):
-                continue
-            for field in ("artifactRef", "sha256"):
-                ref = part.get(field)
-                if isinstance(ref, str) and ref and ref not in seen:
-                    seen.add(ref)
-                    image_refs.append(ref)
+            ref = _extract_external_image_ref(part)
+            if ref is not None and ref not in seen:
+                seen.add(ref)
+                image_refs.append(ref)
 
     return content_bytes, preview, image_refs
 
@@ -312,21 +350,30 @@ def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[
         entry["evidenceArtifactRef"] = ev_art_ref
 
     raw_args = val.get("rawArguments")
-    if isinstance(raw_args, dict) and isinstance(raw_args.get("artifactRef"), str) and raw_args["artifactRef"]:
-        entry["argsArtifactRef"] = raw_args["artifactRef"]
+    arg_ref = _extract_artifact_ref_stub(raw_args)
+    if arg_ref is None and isinstance(raw_args, dict) and isinstance(raw_args.get("argumentsRef"), str):
+        if _HEX64_RE.fullmatch(raw_args["argumentsRef"]) is not None:
+            arg_ref = raw_args["argumentsRef"]
+    if arg_ref is not None:
+        entry["argsArtifactRef"] = arg_ref
+
+    prepared = val.get("prepared")
+    prep_ref = _extract_artifact_ref_stub(prepared)
+    if prep_ref is None and isinstance(prepared, dict) and isinstance(prepared.get("preparedRef"), str):
+        if _HEX64_RE.fullmatch(prepared["preparedRef"]) is not None:
+            prep_ref = prepared["preparedRef"]
+    if prep_ref is not None:
+        entry["preparedArtifactRef"] = prep_ref
 
     rparts = val.get("receiptParts")
     if isinstance(rparts, list):
         rrefs: list[str] = []
         seen_r: set[str] = set()
         for p in rparts:
-            if not isinstance(p, dict):
-                continue
-            for f in ("artifactRef", "sha256"):
-                ref = p.get(f)
-                if isinstance(ref, str) and ref and ref not in seen_r:
-                    seen_r.add(ref)
-                    rrefs.append(ref)
+            ref = _extract_external_image_ref(p)
+            if ref is not None and ref not in seen_r:
+                seen_r.add(ref)
+                rrefs.append(ref)
         if rrefs:
             entry["receiptImageRefs"] = rrefs
 
@@ -344,7 +391,12 @@ def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[
     return entry
 
 
-def extract_request_meta(key: str, val: dict[str, Any]) -> dict[str, Any]:
+def extract_request_meta(
+    key: str,
+    val: dict[str, Any],
+    *,
+    result_body_artifact_ref: str | None = None,
+) -> dict[str, Any]:
     """Extract logical secondary metadata for one ``request:<ref>`` record (omitting messages/result body)."""
     req_ref = key[len(REQUEST_PREFIX):]
     owner = val.get("owner") if isinstance(val.get("owner"), dict) else {}
@@ -359,11 +411,18 @@ def extract_request_meta(key: str, val: dict[str, Any]) -> dict[str, Any]:
         entry["turnId"] = owner["turnId"]
     if isinstance(val.get("announcedToolPool"), dict):
         entry["hasAnnouncedToolPool"] = True
+    rb_ref = result_body_artifact_ref or _extract_artifact_ref_stub(val.get("resultBody"))
+    if isinstance(rb_ref, str) and rb_ref:
+        entry["resultBodyArtifactRef"] = rb_ref
     return entry
 
 
-def extract_batch_meta(logical_changes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Extract per-commit-row secondary metadata strictly from post-hydration logical changes."""
+def extract_batch_meta(
+    logical_changes: list[dict[str, Any]],
+    *,
+    request_result_body_refs: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Extract per-commit-row secondary metadata from post-hydration logical changes + pre-hydration resultBody refs."""
     messages: list[dict[str, Any]] = []
     attempts: list[dict[str, Any]] = []
     calls: list[dict[str, Any]] = []
@@ -395,7 +454,9 @@ def extract_batch_meta(logical_changes: list[dict[str, Any]]) -> dict[str, Any]:
             continue
 
         if key.startswith(REQUEST_PREFIX):
-            requests.append(extract_request_meta(key, val))
+            rref = key[len(REQUEST_PREFIX):]
+            rb_ref = request_result_body_refs.get(rref) if request_result_body_refs else None
+            requests.append(extract_request_meta(key, val, result_body_artifact_ref=rb_ref))
             continue
 
         if key.startswith(INTERACTION_PREFIX):
@@ -613,6 +674,7 @@ __all__ = [
     "extract_call_meta",
     "extract_message_meta",
     "extract_message_text_and_preview",
+    "extract_physical_request_result_body_refs",
     "extract_request_meta",
     "extract_root_profile_id",
     "is_timeline_key",

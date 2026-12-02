@@ -5,9 +5,12 @@ from typing import Any, Sequence
 
 from ..errors import ServiceError
 from ..observation.indexed_reads import (
+    query_branches,
     query_message_summaries,
     query_messages_page,
+    query_read_artifact,
     query_tool_facts_by_refs,
+    query_turns,
 )
 from ..observation.usage import project_usage
 from ..observation.views import (
@@ -59,6 +62,21 @@ class SessionInspector:
         """Return current active-branch conversation summaries."""
         self._ensure_open()
         return self.view()["conversations"]
+
+    def branches(self) -> list[dict[str, Any]]:
+        """Return deterministic topology of all active and frozen branches (0 journal body pread)."""
+        self._ensure_open()
+        return query_branches(self._journal)
+
+    def turns(
+        self,
+        conversation_id: str | None = None,
+        *,
+        branch_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return committed turns of one conversation on the selected branch in physical admission order."""
+        self._ensure_open()
+        return query_turns(self._journal, conversation_id, branch_id=branch_id)
 
     def messages_page(
         self,
@@ -170,6 +188,29 @@ class SessionInspector:
         )
 
     toolValue = tool_value
+
+    def read_artifact(
+        self,
+        artifact_ref: str,
+        options: dict[str, Any] | None = None,
+        *,
+        branch_id: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Controlled, branch-scoped, SHA-256-verified bounded slice read of one session artifact."""
+        self._ensure_open()
+        return query_read_artifact(
+            self._journal,
+            self._artifacts_dir,
+            artifact_ref,
+            options,
+            branch_id=branch_id,
+            offset=offset,
+            limit=limit,
+        )
+
+    readArtifact = read_artifact
 
     def usage(
         self,

@@ -23,9 +23,9 @@ use crate::records::conversation::{
 use crate::records::summary::{
     ATTEMPT_PREFIX, AttemptMeta, CALL_PREFIX, CallMeta, INTERACTION_PREFIX, MessageMeta,
     REQUEST_PREFIX, REWIND_OP_PREFIX, REWIND_PREFIX, RequestMeta, RowMeta, TurnMeta,
-    max_iso_timestamp, should_keep_in_working_set,
+    extract_physical_request_result_body_refs, max_iso_timestamp, should_keep_in_working_set,
 };
-use crate::records::timeline::{BRANCH_PREFIX, CURRENT_KEY};
+use crate::records::timeline::{BRANCH_PREFIX, CURRENT_KEY, TimelineIndex};
 
 use super::journal_index::{
     self, GenerationWorkingSet, IndexRow, ManifestSummary, NULL_VALUE_DIGEST, open_readonly_shared,
@@ -64,6 +64,10 @@ pub(crate) struct SecondaryMetaIndex {
     pub latest_request_seq: HashMap<String, u64>,
     /// Global latest non-null `RequestMeta` keyed by `request:<ref>`.
     pub latest_requests: HashMap<String, RequestMeta>,
+    /// All historical `RequestMeta` keyed by `(request_key, seq)` for strict branch-scoped reads.
+    pub request_meta_by_seq: HashMap<(String, u64), RequestMeta>,
+    /// All `request:<ref>` keys ever observed in ascending order.
+    pub request_keys: BTreeSet<String>,
     /// All historical `MessageMeta` keyed by `(msg_key, seq)`.
     pub msg_meta_by_seq: HashMap<(String, u64), MessageMeta>,
     /// All message keys ever seen per conversation `cid -> (index -> msg_key)`.
@@ -78,6 +82,8 @@ pub(crate) struct SecondaryMetaIndex {
     pub latest_attempts: HashMap<String, AttemptMeta>,
     /// All historical `TurnMeta` keyed by `(turn_key, seq)`.
     pub turn_meta_by_seq: HashMap<(String, u64), TurnMeta>,
+    /// All turn keys ever seen per conversation `cid -> set<turn_key>`.
+    pub turn_keys_by_conv: HashMap<String, BTreeSet<String>>,
     /// Current active branch's live non-null turns `cid -> (turn_key -> (seq, TurnMeta))`.
     pub active_turns_by_conv: HashMap<String, HashMap<String, (u64, TurnMeta)>>,
     /// Monotonic watermark of `pending-directive` `sequence`.
@@ -169,12 +175,18 @@ impl SecondaryMetaIndex {
         for r in &row.meta.requests {
             let key = format!("{REQUEST_PREFIX}{}", r.request_ref);
             self.latest_request_seq.insert(key.clone(), seq);
-            self.latest_requests.insert(key, r.clone());
+            self.latest_requests.insert(key.clone(), r.clone());
+            self.request_keys.insert(key.clone());
+            self.request_meta_by_seq.insert((key, seq), r.clone());
         }
 
         for t in &row.meta.turns {
             let key = format!("conv:{}:turn:{}", t.cid, t.turn_id);
             self.turn_meta_by_seq.insert((key.clone(), seq), t.clone());
+            self.turn_keys_by_conv
+                .entry(t.cid.clone())
+                .or_default()
+                .insert(key.clone());
             self.active_turns_by_conv
                 .entry(t.cid.clone())
                 .or_default()
@@ -358,6 +370,7 @@ impl Journal {
     }
 
     /// First-insertion key order across `1..=seq`.
+    #[cfg(test)]
     pub fn order(&self) -> &[String] {
         &self.order
     }
@@ -703,6 +716,188 @@ impl Journal {
         Ok(out)
     }
 
+    /// Load all turns for `cid` visible on the target branch (`branch_seqs == None` -> active branch)
+    /// sorted by `(createdAt, turnId)`.
+    pub(crate) fn load_conversation_turns_in_branch(
+        &mut self,
+        cid: &str,
+        branch_seqs: Option<&BTreeSet<u64>>,
+    ) -> Result<Vec<Value>> {
+        let Some(seqs) = branch_seqs else {
+            return self.load_conversation_turns(cid);
+        };
+        let targets: Vec<(String, u64)> = {
+            let Some(keys) = self.secondary.turn_keys_by_conv.get(cid) else {
+                return Ok(Vec::new());
+            };
+            let mut items: Vec<(&str, &str, &str, u64)> = Vec::new();
+            for key in keys {
+                let Some(slots) = self.secondary.version_seqs.get(key) else {
+                    continue;
+                };
+                let Some(&(seq, _)) = slots.iter().rev().find(|(s, _)| seqs.contains(s)) else {
+                    continue;
+                };
+                if let Some(meta) = self.secondary.turn_meta_by_seq.get(&(key.clone(), seq)) {
+                    items.push((
+                        meta.created_at.as_deref().unwrap_or_default(),
+                        meta.turn_id.as_str(),
+                        key.as_str(),
+                        seq,
+                    ));
+                }
+            }
+            items.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            items
+                .into_iter()
+                .map(|(_, _, key, seq)| (key.to_owned(), seq))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(targets.len());
+        for (key, seq) in targets {
+            if let Some(v) = self.read_record_at_seq(&key, seq)?
+                && v.is_object()
+            {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve all branch-visible `call:*` entries `(key, seq, &CallMeta)` in physical `order`
+    /// (`branch_seqs == None` -> active branch).
+    pub(crate) fn resolve_branch_calls_meta(
+        &self,
+        branch_seqs: Option<&BTreeSet<u64>>,
+    ) -> Vec<(String, u64, &CallMeta)> {
+        let mut out = Vec::new();
+        for key in &self.order {
+            if !key.starts_with(CALL_PREFIX) {
+                continue;
+            }
+            match branch_seqs {
+                None => {
+                    if let Some((seq, meta)) = self.secondary.active_calls.get(key) {
+                        out.push((key.clone(), *seq, meta));
+                    }
+                }
+                Some(seqs) => {
+                    if let Some(slots) = self.secondary.version_seqs.get(key)
+                        && let Some(&(seq, _)) = slots.iter().rev().find(|(s, _)| seqs.contains(s))
+                        && let Some(meta) = self.secondary.call_meta_by_seq.get(&(key.clone(), seq))
+                    {
+                        out.push((key.clone(), seq, meta));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve all branch-visible `MessageMeta` entries across all conversations (zero `pread`).
+    pub(crate) fn resolve_all_branch_messages_meta(
+        &self,
+        branch_seqs: Option<&BTreeSet<u64>>,
+    ) -> Vec<&MessageMeta> {
+        let Some(seqs) = branch_seqs else {
+            return self
+                .secondary
+                .active_msgs_by_conv
+                .values()
+                .flat_map(|cmap| cmap.values().map(|slot| &slot.meta))
+                .collect();
+        };
+        let mut out = Vec::new();
+        for keys_by_idx in self.secondary.msg_keys_by_conv.values() {
+            for key in keys_by_idx.values() {
+                if let Some(slots) = self.secondary.version_seqs.get(key)
+                    && let Some(&(seq, _)) = slots.iter().rev().find(|(s, _)| seqs.contains(s))
+                    && let Some(meta) = self.secondary.msg_meta_by_seq.get(&(key.clone(), seq))
+                {
+                    out.push(meta);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve all branch-visible `RequestMeta` entries using the exact timeline-interval rule
+    /// (`design.md` §4.3) so both timeline-node requests and non-timeline accounting requests
+    /// (sideband / turn-tool-limit) stay strictly isolated per branch.
+    pub(crate) fn resolve_branch_requests_meta(
+        &self,
+        timeline: &TimelineIndex,
+        target_branch_id: Option<&str>,
+        vis_seqs: Option<&BTreeSet<u64>>,
+    ) -> Vec<&RequestMeta> {
+        let (Some(tbid), Some(seqs)) = (target_branch_id, vis_seqs) else {
+            return self.secondary.latest_requests.values().collect();
+        };
+        if timeline.branches.is_empty() {
+            return self.secondary.latest_requests.values().collect();
+        }
+
+        let node_seqs: HashSet<u64> = timeline.nodes.values().map(|n| n.seq).collect();
+        let mut branches_by_created: Vec<(&str, u64)> = timeline
+            .branches
+            .iter()
+            .map(|(bid, br)| (bid.as_str(), br.created_seq))
+            .collect();
+        branches_by_created.sort_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+
+        let write_branch = |s: u64| -> Option<&str> {
+            branches_by_created
+                .iter()
+                .rfind(|(_, cseq)| *cseq <= s)
+                .map(|(bid, _)| *bid)
+        };
+
+        let mut ancestor_cuts: HashMap<&str, u64> = HashMap::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(tbid);
+        let mut curr_bid = tbid;
+        while let Some(curr_b) = timeline.branches.get(curr_bid) {
+            let Some(base_node) = timeline.nodes.get(&curr_b.base_head) else {
+                break;
+            };
+            let base_seq = base_node.seq;
+            let Some(anc_bid) = write_branch(base_seq) else {
+                break;
+            };
+            if anc_bid == curr_bid || !visited.insert(anc_bid) {
+                break;
+            }
+            ancestor_cuts.insert(anc_bid, base_seq);
+            curr_bid = anc_bid;
+        }
+
+        let is_seq_visible = |s: u64| -> bool {
+            if node_seqs.contains(&s) {
+                seqs.contains(&s)
+            } else {
+                match write_branch(s) {
+                    Some(wb) if wb == tbid => true,
+                    Some(wb) => ancestor_cuts.get(wb).is_some_and(|&cut| s <= cut),
+                    None => false,
+                }
+            }
+        };
+
+        let mut out = Vec::new();
+        for req_key in &self.secondary.request_keys {
+            let Some(slots) = self.secondary.version_seqs.get(req_key) else {
+                continue;
+            };
+            let Some(&(seq, _)) = slots.iter().rev().find(|&&(s, _)| is_seq_visible(s)) else {
+                continue;
+            };
+            if let Some(meta) = self.secondary.request_meta_by_seq.get(&(req_key.clone(), seq)) {
+                out.push(meta);
+            }
+        }
+        out
+    }
+
     /// Return the latest active turn `(turn_key, seq, &TurnMeta)` for `cid` matching `pred` (0 `pread`).
     pub(crate) fn find_last_turn_meta(
         &self,
@@ -933,8 +1128,8 @@ impl Journal {
             .any(|(_, m)| m.conversation_id == cid && m.is_own_artifact)
     }
 
-    /// Zero-pread check for whether any active-branch message carries `artifact_ref` in `parts`
-    /// (`artifactRef` or `sha256`).
+    /// Zero-pread check for whether any active-branch message carries an externalized `artifactRef`
+    /// in `parts` (excludes inline `<= 8 KiB` images that carry only `sha256`).
     pub(crate) fn has_committed_message_image_ref(&self, artifact_ref: &str) -> bool {
         self.secondary.active_msgs_by_conv.values().any(|cmap| {
             cmap.values().any(|slot| {
@@ -1281,6 +1476,7 @@ impl Journal {
             &self.path,
             self.response_artifacts_dir_override.as_deref(),
         )?;
+        let req_body_refs = extract_physical_request_result_body_refs(&physical);
         let mut line = encode_line(self.seq + 1, &physical)?;
         line.push('\n');
         let handle = self.handle.as_mut().expect("checked append handle");
@@ -1301,7 +1497,13 @@ impl Journal {
             })
             .collect();
         let offset = self.size;
-        let row = self.build_row_from_logical(self.seq + 1, offset, line.as_bytes(), &batch)?;
+        let row = self.build_row_from_logical(
+            self.seq + 1,
+            offset,
+            line.as_bytes(),
+            &batch,
+            &req_body_refs,
+        )?;
         self.commit_row_in_memory(row, &batch);
         self.advance_publication(line.len() as u64);
         Ok(self.seq)
@@ -1313,12 +1515,13 @@ impl Journal {
         offset: u64,
         line_bytes: &[u8],
         batch: &[(String, Value)],
+        request_result_body_refs: &HashMap<String, String>,
     ) -> Result<IndexRow> {
         let mut ids = Vec::with_capacity(batch.len());
         for (id, val) in batch {
             ids.push((id.clone(), journal_index::value_digest(val)?));
         }
-        let meta = RowMeta::from_logical_batch(batch);
+        let meta = RowMeta::from_logical_batch(batch, request_result_body_refs);
         Ok(IndexRow {
             seq,
             offset,

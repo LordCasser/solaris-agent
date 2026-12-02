@@ -35,6 +35,7 @@ REQUIRED_ENTRIES = (
     "src/observation/indexed.rs",
     "src/server/readonly.rs",
     "src/session/inspector.rs",
+    "src/surface/skill_loader.rs",
     "src/surface/skill_parser.rs",
     "src/surface/snapshot.rs",
     "src/storage/layout.rs",
@@ -53,6 +54,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_8_0_dynamic_host_surface_and_tool_pool.rs",
     "tests/v0_9_0_agent_skills_and_spawn_resolution.rs",
     "tests/v0_10_0_lazy_open_and_indexed_reads.rs",
+    "tests/v0_11_0_live_skill_loader_metadata_and_trajectory_reads.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -101,21 +103,24 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServerOptions, CompletionPolicy, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
-    DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol,
-    DirectiveBehavior, DiscoverSkillsOptions, EffectiveOverrideScope, Error, ForkSessionOptions,
-    HumanInteractionOptions, InheritSkillsMode, InspectorSessionView, KnowledgeOptions,
-    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage, MessagesPageOptions,
-    MessagesPageQuery, MetadataOverride, ModelStream, OverrideScope, ParseSkillOptions,
-    PostEventOptions, ProbeOptions, ProfileOptions, Protocol, ResolveSpawnFn, SESSION_SCHEMA_VERSION, Session,
+    AgentServerOptions, ArtifactKind, ArtifactSlice, BranchSummary, CompletionPolicy,
+    CreateSessionOptions, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES,
+    DEFAULT_SESSIONS_DIR, DefaultProtocol, DirectiveBehavior, DiscoverSkillsOptions,
+    EffectiveOverrideScope, Error, ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode,
+    InspectorSessionView, KnowledgeOptions, MessageSummariesOptions, MessageSummary,
+    MessageSummaryPage, MessagesPage, MessagesPageOptions, MessagesPageQuery, MetadataOverride,
+    ModelStream, OverrideScope, ParseSkillOptions, PostEventOptions, ProbeOptions, ProfileOptions,
+    Protocol, ReadArtifactOptions, ResolveSpawnFn, SESSION_SCHEMA_VERSION, Session,
     SessionInspector, SessionOverridesPatch, SessionSummary, SessionSummaryStatus,
     SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode, SkillDefinition,
-    SkillDisclosureMode, SpawnResolution, SpawnResolveContext, StorageLayout, StorageLockScope,
-    StorageOptions, TaskBoardConfig, TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode,
-    ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolGroupUpdate, ToolListFilter, ToolOptions,
-    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
-    TurnSettleContext, UpdateSurfacePatch, create_agent_server, define_profile, define_tool,
-    discover_skills, parse_skill_dir, parse_skill_markdown,
+    SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn, SkillReloadEvent,
+    SkillReloadResult, SkillTransformFn, SkillWatchOptions, SpawnResolution, SpawnResolveContext,
+    StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig, TaskBoardVisibility,
+    ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions, ToolFactsByRefsResult,
+    ToolGroupUpdate, ToolListFilter, ToolOptions, ToolOverrideState, ToolOwner, ToolPoolConfig,
+    ToolPoolMode, ToolSchedulingOptions, ToolStatus, TurnSettleContext, UpdateMetadataOptions,
+    UpdateSurfacePatch, create_agent_server, define_profile, define_tool, discover_skills,
+    parse_skill_dir, parse_skill_markdown,
 };
 
 struct ScriptedProtocol {
@@ -562,6 +567,137 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     mt_insp.close();
     mt_reopened.close().await;
     mt_srv.close().await;
+
+    // v0.11.0 SkillLoader + Session::update_metadata (key-order canonical no-op) + complete trajectory reads
+    let v11_dir = tempfile::tempdir().unwrap();
+    let v11_skills = v11_dir.path().join("skills");
+    std::fs::create_dir_all(v11_skills.join("pkg/demo")).unwrap();
+    std::fs::write(
+        v11_skills.join("pkg/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo v1\n---\nDemo body.\n",
+    )
+    .unwrap();
+    let _xform_type_check: Option<SkillTransformFn> = None;
+    let _reload_cb_check: Option<SkillReloadCallbackFn> = None;
+    let v11_loader = SkillLoader::new(
+        SkillLoaderOptions::new([v11_skills.clone()])
+            .with_watch(SkillWatchOptions::default())
+            .with_on_reload(Arc::new(|_ev: SkillReloadEvent| {})),
+    )
+    .unwrap();
+    assert_eq!(v11_loader.skills(Some("pkg/")).unwrap().len(), 1);
+
+    let mut v11_prof_opts = ProfileOptions::new("main", "v11 consumer", "prov/fast");
+    let mut v11_kn = KnowledgeOptions::new();
+    v11_kn.default_skills = vec!["pkg/demo".into()];
+    v11_kn.allowed_skills = vec!["pkg/*".into()];
+    v11_prof_opts.knowledge = Some(v11_kn);
+    let v11_prof = define_profile(v11_prof_opts).unwrap();
+    let v11_proto = Arc::new(ScriptedProtocol {
+        script: vec![json!({
+            "type": "result",
+            "text": format!("BIG_REPLY_{}", "X".repeat(9_000)),
+            "stop": "stop",
+            "usage": {"input": 10, "output": 5},
+        })],
+        idx: AtomicUsize::new(0),
+    });
+    let mut v11_srv_opts = AgentServerOptions::new(
+        v11_dir.path().join("vol"),
+        vec![v11_prof],
+        vec![provider()],
+    )
+    .with_skill_loader(Arc::clone(&v11_loader));
+    v11_srv_opts.protocol = Some(Arc::clone(&v11_proto) as Arc<dyn Protocol>);
+    let v11_srv = create_agent_server(v11_srv_opts).unwrap();
+    assert_eq!(
+        v11_srv
+            .update_surface(UpdateSurfacePatch::new().with_skills(vec![]))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "skill-loader-managed"
+    );
+    let rel: SkillReloadResult = v11_loader.reload().await.unwrap();
+    assert!(!rel.changed);
+
+    let mut v11_cs = CreateSessionOptions::new("main");
+    v11_cs.session_id = Some("v11-s1".into());
+    let v11_sess = v11_srv.create_session(v11_cs).await.unwrap();
+    let updated_meta = v11_sess
+        .update_metadata(
+            json!({"title": "v11", "nested": {"k": null, "a": 1, "b": 2}}),
+            UpdateMetadataOptions::new().with_touch_updated_at(true),
+        )
+        .await
+        .unwrap();
+    assert!(updated_meta.is_some());
+    // Key-order-rearranged identical patch MUST be zero-write no-op even under `preserve_order`!
+    let mut m_reordered = serde_json::Map::new();
+    let mut n_reordered = serde_json::Map::new();
+    n_reordered.insert("b".into(), json!(2));
+    n_reordered.insert("a".into(), json!(1));
+    n_reordered.insert("k".into(), Value::Null);
+    m_reordered.insert("nested".into(), Value::Object(n_reordered));
+    m_reordered.insert("title".into(), json!("v11"));
+    let jpath_v11 = v11_dir.path().join("vol/sessions/v11-s1/journal.jsonl");
+    let sz_before = std::fs::metadata(&jpath_v11).unwrap().len();
+    let _ = v11_sess
+        .update_metadata(Value::Object(m_reordered), UpdateMetadataOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(&jpath_v11).unwrap().len(), sz_before);
+    assert_eq!(v11_sess.view().unwrap()["metadata"]["title"], json!("v11"));
+
+    v11_sess.submit("trigger externalized resultBody", None, None).await.unwrap();
+    v11_sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    let v11_branches: Vec<BranchSummary> = v11_sess.branches().unwrap();
+    assert_eq!(v11_branches.len(), 1);
+    assert_eq!(
+        v11_sess
+            .turns_in_branch(None, Some(&v11_branches[0].branch_id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        v11_sess
+            .tool_facts_in_branch(None, None, Some(&v11_branches[0].branch_id), None, 0)
+            .unwrap()
+            .is_empty()
+    );
+    // Find externalized request.resultBody artifactRef and read via BOTH Session & SessionInspector!
+    let art_dir = v11_dir.path().join("vol/sessions/v11-s1/artifacts");
+    let art_sha = std::fs::read_dir(&art_dir)
+        .unwrap()
+        .flatten()
+        .find_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".json").map(str::to_owned)
+        })
+        .unwrap();
+    let sl_sess: ArtifactSlice = v11_sess
+        .read_artifact(&art_sha, ReadArtifactOptions::new().with_limit(64))
+        .unwrap();
+    assert_eq!(sl_sess.kind, ArtifactKind::Json);
+    assert_eq!(sl_sess.bytes.len(), 64);
+    assert!(!sl_sess.done);
+
+    let v11_insp = v11_srv.inspect_session("v11-s1").await.unwrap();
+    assert_eq!(v11_insp.branches().unwrap().len(), 1);
+    assert_eq!(v11_insp.turns(None, None).unwrap().len(), 1);
+    assert!(v11_insp.tool_facts_in_branch(None, None, None, None, 0).unwrap().is_empty());
+    let sl_insp = v11_insp
+        .read_artifact(&art_sha, ReadArtifactOptions::new())
+        .unwrap();
+    assert_eq!(sl_insp.kind, ArtifactKind::Json);
+    assert!(sl_insp.done);
+    v11_insp.close();
+
+    v11_sess.close().await;
+    v11_srv.close().await;
+    v11_loader.close().await;
 
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }

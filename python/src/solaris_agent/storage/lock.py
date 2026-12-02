@@ -277,9 +277,10 @@ def atomic_cleanup_session_files(
         except FileNotFoundError:
             staging_dir = None
         except OSError:
+            legacy_skills_path = paths.session_dir / "skills.json"
             for action in (
                 lambda: paths.journal_path.unlink(missing_ok=True),
-                lambda: paths.skills_path.unlink(missing_ok=True),
+                lambda: legacy_skills_path.unlink(missing_ok=True),
                 lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
                 lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
             ):
@@ -327,10 +328,15 @@ def atomic_cleanup_session_files(
         return
 
     cleanup_error = None
+    legacy_skills_path = (
+        paths.session_dir / "skills.json"
+        if paths.session_dir is not None
+        else paths.journal_path.with_name(f"{paths.session_id}.skills.json")
+    )
     try:
         for action in (
             lambda: paths.journal_path.unlink(missing_ok=True),
-            lambda: paths.skills_path.unlink(missing_ok=True),
+            lambda: legacy_skills_path.unlink(missing_ok=True),
             lambda: shutil.rmtree(paths.artifacts_dir) if paths.artifacts_dir.exists() else None,
             lambda: shutil.rmtree(paths.index_dir) if paths.index_dir.exists() else None,
         ):

@@ -1,6 +1,6 @@
 # 03 · Layer 1：统一会话、对话树拓扑与三维配额
 
-> 对应共同合同：[conversation-runtime@0.5.0](../../openspec/specs/conversation-runtime/spec.md) · [session-configuration@0.6.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[conversation-runtime@0.6.0](../../openspec/specs/conversation-runtime/spec.md) · [session-configuration@0.7.0](../../openspec/specs/session-configuration/spec.md)
 
 Layer 1 是 Solaris Agent 的实体模型核心：以**统一 `Session` + 树形 `Conversation` 注册表 + 声明式 `Profile`** 彻底替代早期四通道（`generation` / `workflow` / `interactive` / `loop`）与内置 IAM。根对话 `'main'`、宿主直接创建的专职子对话与模型委派派生的子对话在内核中 **100% 同构**。
 
@@ -99,7 +99,8 @@ SDK 零内置 IAM，通过只读 `Conversation.metadata` 把业务隔离上下�
 - **三入口对称出生参数**：`createSession`、`conversations.create` 与 `conversation_spawn` 均支持注入初始固定技能 `skills`（写入 `activeBinding.loadedSkills` → Layer 3）与指令预设 `instructionPreset`（写入 `activeBinding.instructionPreset` → Layer 2 实时解析 `profile.instructionPresets`；`Directive({ type: 'instructions', preset: null })` 回归实时 `profile.instructions`）。
 - **统一子对话派生解析钩子 `resolveSpawn`（已彻底移除 `resolveSpawnMetadata`）**：
   - 宿主在 `createAgentServer({ resolveSpawn })` 注册可选异步钩子，接收只读 `SpawnResolveContext`（`sessionId`、`parentConversationId`、`parentProfileId`、`parentMetadata`、`parentPinnedSkills`、`parentInstructionPreset`、`childConversationId`、`profileId`、`requestedSkills`、`signal`），返回 `SpawnResolution | null | undefined`（支持 `{ metadata?, skills?, instructionPreset?, initialTasks? }`；`metadata: null` 显式清空，省略则继承父 `metadata`；非法返回报 `400 invalid-spawn-resolution`）。
-  - 当模型调用 `conversation_spawn` 时，内核严格沿用**两阶段短锁并发预留协议**：阶段一在提交锁内预占 `childConversationId` 与 `maxActiveChildren` 槽位 → 阶段二在锁外异步调用 `resolveSpawn` 并与调用/批次/会话取消信号竞态（`finally` 锁内原子释放预留）→ 阶段三重新持锁按实时 `HostSurfaceSnapshot` 与实时 `skills.json` 二次核验并按需增量物化技能清单，原子落盘后触发首轮输入。
+  - 当模型调用 `conversation_spawn` 时，内核严格沿用**两阶段短锁并发预留协议**：阶段一在提交锁内预占 `childConversationId` 与 `maxActiveChildren` 槽位 → 阶段二在锁外异步调用 `resolveSpawn` 并与调用/批次/会话取消信号竞态（`finally` 锁内原子释放预留）→ 阶段三重新持锁按实时不可变内存 `HostSurfaceSnapshot` 二次核验，原子落盘后触发首轮输入（零 `skills.json` 读写）。
+- **会话级可变 `Session.metadata`（`session.updateMetadata(patch, { touchUpdatedAt? })`，`v0.11.0`）**：与对话级不可变 `Conversation.metadata` 严格隔离；支持顶层键 Merge-Patch（显式 `null` 删键、保留嵌套 `null`、紧凑 UTF-8 `<= 16 KiB`、空变更零落盘短路、默认 `touchUpdatedAt: false`、不发 `WatchStream` 事件、允许在活跃轮次与漂移会话调用），绝不修改任何 `conversation:<cid>.metadata`。
 
 ```ts
 // TypeScript：为每个模型派生的子对话同时分配独立工作树、注入父对话领域技能与严格预设

@@ -17,10 +17,9 @@ use crate::runtime::tools::image_artifact::{
 use crate::runtime::tools::registry::conversation_pool_boundary_tools;
 use crate::definitions::ProfileDefinition;
 use crate::definitions::provider::REASONING_EFFORTS;
-use crate::definitions::skill::is_valid_skill_id;
 use crate::errors::{Error, Result};
 use crate::surface::EffectiveSurface;
-use crate::surface::skills::LoadedSkillSnapshot;
+use crate::surface::skills::{effective_allowed_skill_ids, validate_explicit_skill_ids};
 
 /// Strongly-typed helper enum for constructing Directive behaviors (e.g. `Tools(None)` -> `{"type":"tools","tools":null}`).
 #[derive(Clone, Debug, PartialEq)]
@@ -284,7 +283,6 @@ pub(crate) fn normalize_and_validate_directive(
     conv: &Value,
     profile: &ProfileDefinition,
     surface: &EffectiveSurface,
-    skill_snapshot: &LoadedSkillSnapshot,
     cancel_running_tools: bool,
     cascade_children: bool,
     reclaim_queued_inputs: bool,
@@ -314,7 +312,7 @@ pub(crate) fn normalize_and_validate_directive(
     let mut has_message = false;
     let mut has_image = false;
     let pool_boundary = conversation_pool_boundary_tools(conv, profile, surface);
-    let allowed_skills_in_snap = skill_snapshot.allowed_skill_set_for(&profile.id);
+    let allowed_skills = effective_allowed_skill_ids(profile, surface.skills());
 
     for item in behaviors {
         let obj = item
@@ -512,27 +510,22 @@ pub(crate) fn normalize_and_validate_directive(
                     .get("skills")
                     .and_then(Value::as_array)
                     .ok_or_else(|| {
-                        Error::new("invalid-directive", 400)
+                        Error::new("invalid-input", 400)
                             .with_details(json!({"field": "skills"}))
                     })?;
-                let mut seen_s = HashSet::new();
-                let mut dedup = Vec::new();
+                let mut raw_ids = Vec::with_capacity(arr.len());
                 for v in arr {
                     let s = v.as_str().ok_or_else(|| {
-                        Error::new("invalid-directive", 400)
-                            .with_details(json!({"field": "skills"}))
+                        Error::new("invalid-skill-id", 400)
+                            .with_details(json!({"skillId": v}))
                     })?;
-                    if !is_valid_skill_id(s)
-                        || !allowed_skills_in_snap.contains(s)
-                        || !skill_snapshot.skills.contains_key(s)
-                    {
-                        return Err(Error::new("skill-not-allowed", 400)
-                            .with_details(json!({"field": "skills", "skillId": s})));
-                    }
-                    if seen_s.insert(s.to_owned()) {
-                        dedup.push(json!(s));
-                    }
+                    raw_ids.push(s.to_owned());
                 }
+                let dedup: Vec<Value> =
+                    validate_explicit_skill_ids(&raw_ids, surface.skills(), &allowed_skills)?
+                        .into_iter()
+                        .map(Value::String)
+                        .collect();
                 normalized.push(json!({"type": "skills", "skills": dedup}));
             }
             "timeout" => {

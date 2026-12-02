@@ -91,7 +91,6 @@ impl ConversationTurnDriver {
         let babort_s = ctx.batch_abort_rx.clone();
         let tool_timeout_ms = ctx.limits.tool_execution_timeout_ms;
         let pinned_core_s = Arc::clone(&ctx.pinned_core);
-        let pinned_skill_s = Arc::clone(&ctx.pinned_skill_snapshot);
         let scheduling_enabled = ctx.scheduling_enabled;
 
         let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
@@ -131,7 +130,6 @@ impl ConversationTurnDriver {
                     let chk = drv_s.check_tool_dispatch_allowed_locked(
                         st,
                         &pinned_core_s,
-                        &pinned_skill_s,
                         &e_s.name,
                         e_s.tool_fingerprint.as_deref(),
                     );
@@ -460,7 +458,6 @@ impl ConversationTurnDriver {
                             let rid_app = rid_s.clone();
                             let babort_app = babort_s.clone();
                             let pinned_core_app = Arc::clone(&pinned_core_s);
-                            let pinned_skill_app = Arc::clone(&pinned_skill_s);
 
                             let run_approved = Box::new(move |app_cancel: watch::Receiver<bool>| {
                                 Box::pin(async move {
@@ -477,7 +474,6 @@ impl ConversationTurnDriver {
                                             &pprep_app,
                                             &prof_app,
                                             &pinned_core_app,
-                                            &pinned_skill_app,
                                             &tid_app,
                                             &rid_app,
                                             tool_timeout_ms,
@@ -555,7 +551,6 @@ impl ConversationTurnDriver {
                                 &pprep_s,
                                 &prof_s,
                                 &pinned_core_s,
-                                &pinned_skill_s,
                                 &tid_s,
                                 &rid_s,
                                 tool_timeout_ms,

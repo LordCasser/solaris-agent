@@ -216,7 +216,6 @@ def list_session_tools(
         profile=profile,
         conv_record=conv,
         surface=surf,
-        skill_snapshot=session.skill_snapshot,
         memory_overrides=mem_ov,
         session_overrides=sess_ov,
         journal=session.journal,

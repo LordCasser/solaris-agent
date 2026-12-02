@@ -7,9 +7,10 @@ dependencies, installs the wheel into a fresh virtual environment, and exercises
 Layers 1–5 + v0.6.0 SettleGate, TaskBoard, fork_session + v0.7.0 StorageOptions
 and session-scoped locking + v0.8.0 dynamic HostSurface, ToolPool, 3-layer
 overrides, list_tools, and sideband tools_mode + v0.9.0 Agent Skills discovery,
-volume CAS skills.json v2, resolve_spawn, load_skill, read_artifact, and Schema v6
-+ v0.10.0 lazy session open, indexed reads (messages_page, message_summaries,
-tool_facts_by_refs), list_session_summaries, and lock-free inspect_session
+resolve_spawn, load_skill, read_artifact, and Schema v6 + v0.10.0 lazy session open,
+indexed reads (messages_page, message_summaries, tool_facts_by_refs),
+list_session_summaries, and lock-free inspect_session + v0.11.0 unified in-memory
+SkillLoader, Session.update_metadata, branches, turns, tool_facts, and read_artifact
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -62,11 +63,13 @@ from solaris_agent import (
     SESSION_SCHEMA_VERSION,
     ServiceError,
     SessionInspector,
+    SkillLoader,
     SpawnResolution,
     StorageOptions,
     ToolGroupUpdate,
     __version__,
     create_agent_server,
+    create_skill_loader,
     define_profile,
     define_tool,
     discover_skills,
@@ -230,10 +233,10 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 / v0.9.0 / v0.10.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools, sideband tools_mode,
-        # Agent Skills discovery, volume CAS .skill-blobs, resolve_spawn, KV-safe load_skill, lazy index,
-        # indexed reads, list_session_summaries, and lock-free inspect_session
-        assert __version__ == "0.10.0"
+        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools,
+        # sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
+        # branches(), turns(branch_id=...), read_artifact(), lazy index v7, list_session_summaries, inspect_session
+        assert __version__ == "0.11.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -249,11 +252,23 @@ async def main():
         disc = discover_skills([skills_root])
         assert [s.id for s in disc.skills] == ["domain/demo"]
 
-        dyn_dir = Path(td) / "v090_surface"
+        loader = create_skill_loader(roots=[skills_root])
+        assert isinstance(loader, SkillLoader)
+        assert [s["id"] for s in loader.skills(prefix="domain/")] == ["domain/demo"]
+        assert loader.get("domain/demo") is not None
+
+        dyn_dir = Path(td) / "v0110_surface"
+        big_tool = define_tool(
+            name="big_echo",
+            description="Returns large JSON evidence",
+            parameters={"type": "object", "properties": {}},
+            execute=lambda _a, _c: {"blob": "X" * 20000},
+        )
         dyn_prof = define_profile(
             id="dyn",
             instructions="Dynamic consumer",
             models={"default": "prov/fast"},
+            tools=["big_echo"],
             tool_pool={"mode": "dynamic", "groups": ["mcp:*"], "dynamicDelivery": "eager"},
             knowledge={"allowedSkills": ["domain/*"]},
         )
@@ -268,9 +283,13 @@ async def main():
             data_dir=dyn_dir,
             profiles=[dyn_prof],
             providers=[PROV],
-            skills=disc.skills,
+            registered_tools=[big_tool],
+            skill_loader=loader,
             protocol=OfflineProto([
-                {"text": "", "stop": "tools", "toolCalls": [{"id": "ls1", "name": "load_skill", "arguments": json.dumps({"id": "domain/demo"})}]},
+                {"text": "", "stop": "tools", "toolCalls": [
+                    {"id": "ls1", "name": "load_skill", "arguments": json.dumps({"id": "domain/demo"})},
+                    {"id": "bg1", "name": "big_echo", "arguments": "{}"},
+                ]},
                 {"text": "loaded-ok", "stop": "stop"},
                 {"text": "probe-disabled-ok", "stop": "stop"},
             ]),
@@ -280,13 +299,20 @@ async def main():
             assert [s["id"] for s in listed_skills] == ["domain/demo"]
             assert "body" not in listed_skills[0] and "filePath" not in listed_skills[0]
 
-            sd = await srv_dyn.create_session(session_id="S_DYN", profile_id="dyn")
-            assert (dyn_dir / ".skill-blobs").is_dir()
+            sd = await srv_dyn.create_session(session_id="S_DYN", profile_id="dyn", metadata={"k": "v1"})
+            assert not (dyn_dir / ".skill-blobs").exists()
+            assert not (dyn_dir / "sessions" / "S_DYN" / "skills.json").exists()
             await sd.submit("load demo")
             await sd.when_idle(timeout_s=5.0)
             assert sd.turns("main")[-1]["output"] == "loaded-ok"
             # KV-cache safe: load_skill does NOT mutate activeBinding.loadedSkills
             assert sd.conversations.foreground().record()["activeBinding"]["loadedSkills"] == []
+
+            # v0.11.0 update_metadata + Session.view() + branches() + turns() + read_artifact()
+            updated_meta = await sd.update_metadata({"k": "v2", "nested": {"keep": None}}, touch_updated_at=True)
+            assert updated_meta == {"k": "v2", "nested": {"keep": None}}
+            assert sd.view()["metadata"] == updated_meta and isinstance(sd.view()["updatedAt"], str)
+            assert sd.conversations.foreground().record()["metadata"] == {"k": "v1"}
 
             upd = await srv_dyn.update_surface(
                 tool_groups={"mcp:github": ToolGroupUpdate(tools=[dyn_tool], delivery="eager")},
@@ -304,15 +330,23 @@ async def main():
             pr_dis = await sd.conversations.foreground().probe(prompt="status", tools_mode="disabled")
             assert pr_dis["text"] == "probe-disabled-ok"
 
-            # v0.10.0 indexed reads, list_session_summaries, and lock-free SessionInspector
+            # v0.10.0 / v0.11.0 indexed reads, branches, turns, read_artifact, list_session_summaries, SessionInspector
             page = sd.messages_page({"mode": "latest", "limit": 2})
             assert page["conversationId"] == "main" and len(page["items"]) == 2
             sums = sd.message_summaries(roles=["user", "assistant"], max_preview_chars=16)
             assert sums["totalMatching"] >= 2 and all(len(it["preview"]) <= 16 for it in sums["items"])
             tf_all = sd.tool_facts()
-            assert len(tf_all) == 1
+            assert len(tf_all) == 2
+            ev_ref = next(f["artifactRef"] for f in tf_all if f["name"] == "big_echo")
+            art_slice = sd.read_artifact(ev_ref, offset=0, limit=128)
+            assert art_slice["kind"] == "json" and len(art_slice["bytes"]) == 128 and art_slice["done"] is False
             batch_tf = sd.tool_facts_by_refs([tf_all[0]["callRef"], "missing-ref"])
             assert len(batch_tf["items"]) == 1 and batch_tf["missing"] == ["missing-ref"]
+
+            branches = sd.branches()
+            assert len(branches) == 1 and branches[0]["isCurrent"] is True and branches[0]["frozen"] is False
+            b_id = branches[0]["branchId"]
+            assert sd.turns(branch_id=b_id)[-1]["output"] == "loaded-ok"
 
             # Lock-free inspect_session while S_DYN is still open and locked!
             insp = await srv_dyn.inspect_session("S_DYN")
@@ -320,6 +354,10 @@ async def main():
             try:
                 iview = insp.view()
                 assert iview["sessionId"] == "S_DYN" and "implementation" not in iview
+                assert iview["metadata"] == updated_meta
+                assert insp.branches() == branches
+                assert insp.turns(branch_id=b_id) == sd.turns(branch_id=b_id)
+                assert insp.read_artifact(ev_ref, offset=0, limit=128) == art_slice
                 assert insp.messages_page(mode="latest", limit=2)["items"] == page["items"]
                 assert insp.message_summaries(roles=["user", "assistant"], max_preview_chars=16)["items"] == sums["items"]
                 assert insp.tool_facts_by_refs([tf_all[0]["callRef"]])["items"][0]["callRef"] == tf_all[0]["callRef"]
@@ -337,12 +375,15 @@ async def main():
 
             open_summaries = await srv_dyn.list_session_summaries()
             assert len(open_summaries) == 1 and open_summaries[0]["status"] == "ok" and open_summaries[0]["isOpen"] is True
+            assert open_summaries[0]["metadata"] == updated_meta
             await sd.close()
             assert (dyn_dir / "sessions" / "S_DYN" / "index" / "manifest.json").is_file()
             closed_summaries = await srv_dyn.list_session_summaries()
             assert len(closed_summaries) == 1 and closed_summaries[0]["status"] == "ok" and closed_summaries[0]["isOpen"] is False
+            assert closed_summaries[0]["metadata"] == updated_meta
         finally:
             await srv_dyn.close()
+            await loader.close()
 
 asyncio.run(main())
 print("CONSUMER_OK")

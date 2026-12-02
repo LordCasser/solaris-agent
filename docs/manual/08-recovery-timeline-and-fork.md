@@ -1,6 +1,6 @@
 # 08 · 崩溃恢复、时间线分支与跨会话安全点分叉
 
-> 对应共同合同：[session-service@0.10.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.4.0](../../openspec/specs/timeline-branches/spec.md)
+> 对应共同合同：[session-service@0.11.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.5.0](../../openspec/specs/timeline-branches/spec.md)
 
 本层规范 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检、进程 `SIGKILL` 强制终止后的确定性两阶段恢复、单会话内同文件多分支 `rewind` 时间线（含离线结构漂移守卫与 `BINDING_KEY` 原子对账），以及存储层原生跨会话安全点分叉 `forkSession`。
 
@@ -57,7 +57,7 @@
   - `expectedHead` 与当前分支头不符 → 拒绝 **`409 stale-branch`**；
   - 相同 `operationId` 与相同参数重提 → 幂等返回原 `RewindResult`（`replayed: true`），参数不同报 **`409 rewind-id-conflict`**；
   - `pointId` 不存在 → 报 **`404 rewind-point-not-found`**。
-- **分支继承语义**：`rewind` 在同一日志内派生一条以目标安全点为基点的新分支（切换 `timeline:current`），自动继承截至该安全点的可见历史、`CompactionView`、`TaskBoard` 与 `session:overrides`（`scope: 'session'`）状态；已提交的旧分支快照与已发出的固定 `messages()` 游标不受破坏。
+- **分支继承与三语言统一 `forkNode` 语义（`v0.11.0`）**：三语言 `rewind(pointId)` 统一在 `next_seq` 写入显式 `forkNode`（`parent = targetNodeId`、`kind = 'rewind'`、不发新安全点，使新分支恒满足 `head !== baseHead` 且 `headSeq === createdSeq > baseSeq`），在同批次内保留实时会话全局 `session:meta.{metadata, updatedAt, limitOverrides/maxSessionTokens}`、恢复目标安全点 `foregroundConversationId` 并原子对账 `binding`；自动继承截至该安全点的可见历史、`CompactionView`、`TaskBoard` 与 `session:overrides`（`scope: 'session'`）状态；已提交的旧分支快照与已发出的固定 `messages()` 游标不受破坏，可通过 `branches()` 枚举全部活跃与冻结分支拓扑。
 
 ---
 
@@ -75,7 +75,7 @@
 
 ### 3.2 重写、附件硬链接与防误报契约
 
-1. **废弃分支剥离与序号连续重排**：沿目标安全点所在可见分支祖先路径提取提交行（丢弃已回退的废弃分支），重排为从 `seq = 1` 连续递增的单一线性未冻结分支；原子重写 `session:meta.sessionId = newSessionId`、`interaction:*.sessionId = newSessionId` 及可选覆写 `metadata`，同时无损继承截至该安全点的 `session:overrides`（`scope: 'session'`；不拷贝原进程的 `scope: 'memory'` 覆盖）。
+1. **废弃分支剥离与序号连续重排**：沿目标安全点所在可见分支祖先路径提取提交行（丢弃已回退的废弃分支），重排为从 `seq = 1` 连续递增的单一线性未冻结分支；原子重写 `session:meta.sessionId = newSessionId`、`interaction:*.sessionId = newSessionId`，省略 `options.metadata` 时继承切点处已提交的 `session:meta.metadata`，传入 `options.metadata` 时仅覆盖新会话 `session:meta.metadata`（**不再覆写 `conversation:<root>.metadata`**，严格保护对话出生隔离上下文），同时无损继承截至该安全点的 `session:overrides`（`scope: 'session'`；不拷贝原进程的 `scope: 'memory'` 覆盖）。
 2. **精确 Schema 槽位必选附件核验与硬链接**：
    - 仅提取被分叉分支实际引用的 64 位 `<sha256>.json` / `<sha256>.bin` 不可变附件，优先同文件系统 `link` 硬链接（零空间拷贝），跨设备回退原子复制；无关或废弃分支的大附件不拷贝。
    - 必选附件完整性校验**仅检查存储自有 Schema 槽位**（绝不误扫业务 `metadata`、内联 `evidence.value`、终态内联 `prepared` 或普通消息文本中的伪造哈希）；若真实必选附件缺失或源会话中途被删，立即触发持锁原子回滚（零残留目录、零孤儿锁）并返回结构化 `503 storage-failed` / `404 session-not-found`。

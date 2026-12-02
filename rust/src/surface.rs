@@ -1,13 +1,19 @@
 //! Layer 3: Unified dynamic HostSurface — immutable versioned snapshots, ToolPool & 3-layer
-//! override algebra, independent `agentskills.io` parser/discovery, volume CAS skill store &
-//! `skills.json` v2 snapshots, and structural `implementationHash` v6.
+//! override algebra, independent `agentskills.io` parser/discovery, unified in-memory
+//! `SkillLoader`, and structural `implementationHash` v6.
 
 pub(crate) mod implementation;
+pub mod skill_loader;
 pub mod skill_parser;
 pub(crate) mod skills;
 pub(crate) mod snapshot;
 pub(crate) mod tool_pool;
 
+pub use skill_loader::{
+    MIN_SKILL_WATCH_POLL_INTERVAL_MS, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
+    SkillReloadEvent, SkillReloadResult, SkillTransformFn, SkillWatchOptions,
+};
+pub(crate) use skill_loader::{SkillSurfaceApplyResult, SkillSurfaceSink};
 pub use skill_parser::{discover_skills, parse_skill_dir, parse_skill_markdown};
 pub use snapshot::{ToolGroupUpdate, UpdateSurfacePatch, UpdateSurfaceResult};
 pub(crate) use snapshot::{

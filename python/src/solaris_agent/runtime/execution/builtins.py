@@ -11,7 +11,8 @@ from ...errors import ServiceError
 from ...records.conversation import load_session_overrides
 from ...surface.skills import (
     DEFAULT_SEARCH_SKILLS_LIMIT,
-    search_snapshot_skills,
+    resolve_profile_allowed_skill_ids,
+    search_surface_skills,
 )
 from ...surface.snapshot import HostSurfaceSnapshot, compose_turn_surface
 from ...surface.tool_pool import resolve_conversation_tool_states
@@ -814,15 +815,11 @@ async def execute_builtin_tool(
         limit_val = raw_parsed["limit"] if "limit" in raw_parsed else DEFAULT_SEARCH_SKILLS_LIMIT
         conv = host.get_conversation(cid)
         loaded_skills = list((conv or {}).get("activeBinding", {}).get("loadedSkills") or ())
-        skill_snap = (
-            driver._pinned_skill_snapshot
-            if getattr(driver, "_pinned_skill_snapshot", None) is not None
-            else host.skill_snapshot
-        )
-        res = search_snapshot_skills(
-            profile_id=profile.id,
+        eff_surface = pinned_core if pinned_core is not None else host.surface
+        res = search_surface_skills(
+            profile=profile,
             loaded_skill_ids=loaded_skills,
-            skill_snapshot=skill_snap,
+            surface=eff_surface,
             query=query_val,
             prefix=prefix_val,
             limit=limit_val,
@@ -840,27 +837,17 @@ async def execute_builtin_tool(
             raise ServiceError("invalid-arguments", 400, {"field": "id"})
         assert isinstance(sid, str)
 
-        skill_snap = (
-            driver._pinned_skill_snapshot
-            if getattr(driver, "_pinned_skill_snapshot", None) is not None
-            else host.skill_snapshot
-        )
-        allowed_ids = set(skill_snap.profile_allowed_skill_ids(profile.id)) if skill_snap is not None else set()
-        if skill_snap is None or sid not in allowed_ids or sid not in skill_snap.skills:
+        eff_surface = pinned_core if pinned_core is not None else host.surface
+        allowed_ids = set(resolve_profile_allowed_skill_ids(profile, eff_surface.skills))
+        if sid not in allowed_ids or sid not in eff_surface.skills:
             raise ServiceError("skill-not-found", 404, {"skillId": sid})
 
-        # Verify CAS blob & SHA-256 (missing/symlink/tampered -> 503 corrupt-session)
-        body = skill_snap.read_body(sid)
-        meta_entry = skill_snap.skills[sid]
-        skill_name = meta_entry.get("name") or sid.rsplit("/", 1)[-1]
-        skill_desc = meta_entry["description"]
-        compatibility = meta_entry.get("compatibility")
-        raw_res = meta_entry.get("resources")
-        res_paths = (
-            [r["path"] for r in raw_res if isinstance(r, dict) and isinstance(r.get("path"), str)]
-            if isinstance(raw_res, list)
-            else []
-        )
+        sdef = eff_surface.skills[sid]
+        body = sdef.body
+        skill_name = sdef.name if sdef.name is not None else sid.rsplit("/", 1)[-1]
+        skill_desc = sdef.description
+        compatibility = sdef.compatibility
+        res_paths = [r.path for r in sdef.resources] if sdef.resources else []
 
         # KV-Cache-Safe tail tool receipt: NEVER mutates activeBinding["loadedSkills"] or System Prompt Layer 3!
         receipt_obj: dict[str, Any] = {

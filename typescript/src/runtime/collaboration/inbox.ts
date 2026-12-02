@@ -342,7 +342,7 @@ function hasCommittedMessageImageRef(records: ReadonlyMap<string, unknown>, arti
     if (!isJsonObject(value) || !Array.isArray(value.parts)) continue;
     for (const part of value.parts) {
       if (!isJsonObject(part) || part.type !== 'image') continue;
-      if (part.artifactRef === artifactRef || part.sha256 === artifactRef) {
+      if (part.artifactRef === artifactRef) {
         return true;
       }
     }

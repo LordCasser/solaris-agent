@@ -8,11 +8,12 @@ use serde_json::Value;
 
 use crate::errors::{Error, Result};
 use crate::observation::indexed::{
-    InspectorSessionView, MessageSummariesOptions, MessageSummaryPage, MessagesPage,
-    MessagesPageOptions, ToolFactsByRefsOptions, ToolFactsByRefsResult,
-    project_conversations_summary, project_inspector_session_view, project_message_summaries,
-    project_messages_page, project_tool_facts_by_refs, project_tool_facts_from_journal,
-    project_tool_value_from_journal,
+    ArtifactSlice, BranchSummary, InspectorSessionView, MessageSummariesOptions,
+    MessageSummaryPage, MessagesPage, MessagesPageOptions, ReadArtifactOptions,
+    ToolFactsByRefsOptions, ToolFactsByRefsResult, project_branches, project_conversations_summary,
+    project_inspector_session_view, project_message_summaries, project_messages_page,
+    project_read_artifact, project_tool_facts_by_refs, project_tool_facts_from_journal,
+    project_tool_value_from_journal, project_turns_in_branch,
 };
 use crate::session::timeline::list_safe_points as project_safe_points;
 use crate::storage::Journal;
@@ -76,6 +77,22 @@ impl SessionInspector {
         self.with_inner(|inner| Ok(project_conversations_summary(&inner.journal)))
     }
 
+    /// Zero-pread timeline branch topology enumeration sorted by `(createdSeq ASC, branchId ASCII ASC)`.
+    pub fn branches(&self) -> Result<Vec<BranchSummary>> {
+        self.with_inner(|inner| project_branches(&inner.journal))
+    }
+
+    /// Branch-aware conversation turns projection (`404 branch-not-found` / `404 conversation-not-found`).
+    pub fn turns(
+        &self,
+        conversation_id: Option<&str>,
+        branch_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        self.with_inner(|inner| {
+            project_turns_in_branch(&mut inner.journal, conversation_id, branch_id)
+        })
+    }
+
     /// Indexed range pagination (`latest` / `before` / `after` / `around`) with compact UTF-8 JSON `max_bytes`.
     pub fn messages_page(&self, options: MessagesPageOptions) -> Result<MessagesPage> {
         self.with_inner(|inner| project_messages_page(&mut inner.journal, &options))
@@ -97,8 +114,38 @@ impl SessionInspector {
         limit: Option<usize>,
         cursor: usize,
     ) -> Result<Vec<Value>> {
+        self.tool_facts_in_branch(conversation_id, turn_id, None, limit, cursor)
+    }
+
+    /// Branch-aware paginated tool call metadata (`404 branch-not-found` on unknown `branch_id`).
+    pub fn tool_facts_in_branch(
+        &self,
+        conversation_id: Option<&str>,
+        turn_id: Option<&str>,
+        branch_id: Option<&str>,
+        limit: Option<usize>,
+        cursor: usize,
+    ) -> Result<Vec<Value>> {
         self.with_inner(|inner| {
-            project_tool_facts_from_journal(&mut inner.journal, conversation_id, turn_id, limit, cursor)
+            project_tool_facts_from_journal(
+                &mut inner.journal,
+                conversation_id,
+                turn_id,
+                branch_id,
+                limit,
+                cursor,
+            )
+        })
+    }
+
+    /// Branch-scoped, symlink-safe, full-file SHA-256-verified read-only artifact slicing.
+    pub fn read_artifact(
+        &self,
+        artifact_ref: &str,
+        options: ReadArtifactOptions,
+    ) -> Result<ArtifactSlice> {
+        self.with_inner(|inner| {
+            project_read_artifact(&inner.journal, &inner.artifacts_dir, artifact_ref, &options)
         })
     }
 

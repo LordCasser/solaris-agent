@@ -1169,49 +1169,35 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     assert!(sys_text.contains("WS_V3"));
     assert!(sys_text.contains("ALPHA V1 BODY"));
 
-    // Two-phase `refresh_open_session_skills`:
-    // Phase 1 failure: removing registered `alpha` while profile references it -> abort atomically with zero mutation!
+    // v0.11.0 live in-memory skills:
+    // Removing `alpha` while profile declares it in `default_skills` succeeds (syntax-only selectors!),
+    // never writes `.skill-blobs/` or `skills.json`, and never blocks reload!
     let gen_before = srv3.generation();
-    let err_sk = srv3
-        .update_surface(
-            UpdateSurfacePatch::new()
-                .with_skills(vec![])
-                .with_workspace_instructions(Some("WS_V4_ABORTED".into()))
-                .with_refresh_open_session_skills(true),
-        )
+    let upd_rm = srv3
+        .update_surface(UpdateSurfacePatch::new().with_skills(vec![]))
         .await
-        .err()
         .unwrap();
-    assert_eq!(err_sk.code, "skill-not-registered");
-    assert_eq!(srv3.generation(), gen_before);
+    assert!(upd_rm.changed);
+    assert_eq!(srv3.generation(), gen_before + 1);
     let live_dir = dir.path().join("sessions").join("s_live");
-    for entry in fs::read_dir(&live_dir).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().to_string();
-        assert!(!name.contains(".tmp"), "leftover staging file: {name}");
-    }
+    assert!(!live_dir.join("skills.json").exists());
+    assert!(!dir.path().join(".skill-blobs").exists());
 
-    // Update `alpha` body to V2 with `refresh_open_session_skills: true` -> `changed: true` & `skills_refreshed: true`!
+    // Update `alpha` body to V2 -> `changed: true`, live in-memory immediately visible on next turn!
     let upd_sk = srv3
-        .update_surface(
-            UpdateSurfacePatch::new()
-                .with_skills(vec![alpha_v2.clone()])
-                .with_refresh_open_session_skills(true),
-        )
+        .update_surface(UpdateSurfacePatch::new().with_skills(vec![alpha_v2.clone()]))
         .await
         .unwrap();
     assert!(upd_sk.changed, "updating skill body changes canonical surface descriptor");
-    assert!(upd_sk.skills_refreshed);
-    assert!(upd_sk.skill_refresh_failures.is_empty());
 
-    // Pure `refresh_open_session_skills: true` with identical skills keeps surface generation unchanged!
+    // Re-applying identical skills keeps surface generation unchanged!
     let upd_noop = srv3
-        .update_surface(UpdateSurfacePatch::new().with_refresh_open_session_skills(true))
+        .update_surface(UpdateSurfacePatch::new().with_skills(vec![alpha_v2.clone()]))
         .await
         .unwrap();
-    assert!(!upd_noop.changed, "skill-only refresh keeps surface generation unchanged");
-    assert!(upd_noop.skills_refreshed);
+    assert!(!upd_noop.changed, "identical skill update keeps surface generation unchanged");
 
-    // In-memory AND cold-reopened `s_live` MUST serve V2!
+    // In-memory `s_live` immediately serves V2 on next turn (zero disk skill persistence)!
     s_live.conversation("main").unwrap().submit("check v2", None).await.unwrap();
     s_live.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     let sys_v2 = proto3.requests.lock().unwrap().last().unwrap()["payload"]["messages"][0]["content"]
@@ -1222,7 +1208,7 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
 
     srv3.close().await;
 
-    // Cold reopen #4 even when server registers V1 -> `s_live` loads V2 strictly from `skills.json` + `.skill-blobs/`!
+    // Cold reopen #4 when server registers V1 -> `s_live` serves live host V1 directly from memory!
     let proto4 = MockProtocol::from_fn(|_| Ok(text_reply("ok4")));
     let mut opts4 = AgentServerOptions::new(
         dir.path(),
@@ -1235,45 +1221,33 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     let srv4 = create_agent_server(opts4).unwrap();
     let s_live4 = srv4.open_session("s_live").await.unwrap();
     assert_eq!(s_live4.implementation_info().unwrap()["compatible"], json!(true));
-    s_live4.conversation("main").unwrap().submit("cold v2", None).await.unwrap();
+    s_live4.conversation("main").unwrap().submit("cold v1", None).await.unwrap();
     s_live4.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     let sys_cold = proto4.requests.lock().unwrap().last().unwrap()["payload"]["messages"][0]["content"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(sys_cold.contains("ALPHA V2 BODY"));
+    assert!(sys_cold.contains("ALPHA V1 BODY"));
+    assert!(!live_dir.join("skills.json").exists());
+    assert!(!dir.path().join(".skill-blobs").exists());
 
-    // Shrinking profile skills while `s_live4` still references `alpha` (including historical branch) MUST fail with `409 skill-in-use`!
-    let err_in_use = srv4
+    // Shrinking profile skills while `s_live4` is open succeeds cleanly (v0.11.0 removed `409 skill-in-use`)!
+    let upd_shrink = srv4
         .update_surface(
-            UpdateSurfacePatch::new()
-                .with_profiles(vec![make_prof("main", vec![], true)])
-                .with_refresh_open_session_skills(true),
+            UpdateSurfacePatch::new().with_profiles(vec![make_prof("main", vec![], true)]),
         )
         .await
-        .err()
         .unwrap();
-    assert_eq!(err_in_use.code, "skill-in-use");
-    assert_eq!(err_in_use.status, 409);
+    assert!(upd_shrink.changed);
     s_live4.close().await;
 
-    // A session created with `skills: Some(vec![])` has `skills.json` materialized for `main` yet zero pinned refs:
-    // emptying skills with `refresh_open_session_skills: true` succeeds and overwrites stale `skills.json`!
+    // Session created with `skills: Some(vec![])` creates zero `skills.json` and zero `.skill-blobs/`.
     let mut cs_od = CreateSessionOptions::new("main");
     cs_od.session_id = Some("s_od".into());
     cs_od.skills = Some(vec![]);
     let s_od = srv4.create_session(cs_od).await.unwrap();
     let od_dir = dir.path().join("sessions").join("s_od");
-    assert!(od_dir.join("skills.json").is_file());
-    let upd_empty = srv4
-        .update_surface(
-            UpdateSurfacePatch::new()
-                .with_profiles(vec![make_prof("main", vec![], true)])
-                .with_refresh_open_session_skills(true),
-        )
-        .await
-        .unwrap();
-    assert!(upd_empty.skills_refreshed);
+    assert!(!od_dir.join("skills.json").exists());
     s_od.close().await;
     srv4.close().await;
 
@@ -1287,13 +1261,7 @@ async fn v080_two_phase_atomic_skill_refresh_and_cold_reopen_binding_advance() {
     opts5.protocol = Some(Arc::clone(&proto5) as Arc<dyn Protocol>);
     let srv5 = create_agent_server(opts5).unwrap();
     let s_od5 = srv5.open_session("s_od").await.unwrap();
-    let skills_json_val: Value =
-        serde_json::from_str(&fs::read_to_string(od_dir.join("skills.json")).unwrap()).unwrap();
-    assert_eq!(
-        skills_json_val["skills"].as_object().unwrap().len(),
-        0,
-        "stale skills.json MUST be overwritten with empty skills map"
-    );
+    assert!(!od_dir.join("skills.json").exists());
     s_od5.close().await;
     srv5.close().await;
 }
@@ -2369,58 +2337,21 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
         .expect("orphan read-only session MUST NOT block unrelated update_surface");
     assert!(upd_unrelated.changed);
 
-    // P1-6a: `refresh_open_session_skills: true` MUST preserve `s_orphan`'s historical `skills.json` + CAS blob
-    // while refreshing `s_live` to `ALPHA V2`!
-    let upd_sk = srv2
-        .update_surface(UpdateSurfacePatch::new().with_refresh_open_session_skills(true))
+    // v0.11.0: skills are strictly in-memory (no `skills.json`, no `.skill-blobs/`) and
+    // profile `default_skills` / `allowed_skills` are syntax-only selectors, so referencing an
+    // unregistered skill ID in an unused profile succeeds cleanly without blocking surface updates.
+    assert!(!dir.path().join("sessions/s_orphan/skills.json").exists());
+    assert!(!dir.path().join("sessions/s_live/skills.json").exists());
+    assert!(!dir.path().join(".skill-blobs").exists());
+
+    let upd_unused_sk = srv2
+        .update_surface(UpdateSurfacePatch::new().with_profiles(vec![
+            make_prof("main", vec!["alpha".into()]),
+            make_prof("unused_future", vec!["ghost_skill".into()]),
+        ]))
         .await
-        .expect("refresh_open_session_skills MUST skip orphan session instead of failing or wiping it");
-    assert!(upd_sk.skills_refreshed);
-    assert!(upd_sk.skill_refresh_failures.is_empty());
-
-    let orphan_skills: Value = serde_json::from_str(
-        &fs::read_to_string(dir.path().join("sessions/s_orphan/skills.json")).unwrap(),
-    )
-    .unwrap();
-    let orphan_sha = orphan_skills["skills"]["orphan_sk"]["sha256"]
-        .as_str()
-        .expect("orphan read-only session's historical skills.json MUST preserve orphan_sk");
-    let orphan_blob = fs::read_to_string(
-        dir.path()
-            .join(".skill-blobs")
-            .join(format!("{orphan_sha}.md")),
-    )
-    .unwrap();
-    assert_eq!(orphan_blob, "ORPHAN V1 BODY");
-
-    let live_skills: Value = serde_json::from_str(
-        &fs::read_to_string(dir.path().join("sessions/s_live/skills.json")).unwrap(),
-    )
-    .unwrap();
-    let live_sha = live_skills["skills"]["alpha"]["sha256"].as_str().unwrap();
-    let live_blob = fs::read_to_string(
-        dir.path()
-            .join(".skill-blobs")
-            .join(format!("{live_sha}.md")),
-    )
-    .unwrap();
-    assert_eq!(live_blob, "ALPHA V2");
-
-    // P1-6b: Unconditional Phase 1 validation across ALL profiles in `new_snap.profiles`,
-    // even when open sessions exist that don't reference the broken profile!
-    let err_unused_sk = srv2
-        .update_surface(
-            UpdateSurfacePatch::new()
-                .with_profiles(vec![
-                    make_prof("main", vec!["alpha".into()]),
-                    make_prof("unused_broken", vec!["ghost_skill".into()]),
-                ])
-                .with_refresh_open_session_skills(true),
-        )
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(err_unused_sk.code, "skill-not-registered");
+        .expect("syntax-only profile skill selectors MUST allow unregistered skill IDs");
+    assert!(upd_unused_sk.changed);
 
     // 3. P1-2: v4 journal with torn tail -> `409 session-schema-unsupported` AND zero disk mutation!
     let mut cs_v4 = CreateSessionOptions::new("main");

@@ -120,7 +120,7 @@ def _compact_utf8_len(obj: Any) -> int:
 
 
 def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equivalence(tmp_path: Path):
-    assert __version__ == "0.10.0"
+    assert __version__ == "0.11.0"
     assert SESSION_SCHEMA_VERSION == 6
 
     async def run() -> None:
@@ -192,7 +192,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
             # Verify v6 unified manifest schema (NO dead v1 channel!)
-            assert manifest["indexVersion"] == 6
+            assert manifest["indexVersion"] == 7
             assert manifest["verification"]["family"] == "journal-v6-meta"
             assert manifest["session"]["sessionId"] == "S100"
             assert manifest["session"]["schemaVersion"] == 6
@@ -368,7 +368,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
             assert rec_s.view() == snap_view
             await rec_s.close()
             rebuilt = json.loads((idx_dir / "manifest.json").read_text(encoding="utf-8"))
-            assert rebuilt["indexVersion"] == 6
+            assert rebuilt["indexVersion"] == 7
 
             # ------------------------------------------------------------------
             # Mid-file tamper (same file length!) -> on-demand pread raises 503 corrupt-session!
@@ -982,7 +982,7 @@ def test_v0_10_0_non_blocking_async_open_idempotency_cancellation_and_fork_prote
                 await s.close()
 
             # 1) Event-loop non-blocking + concurrent idempotent open_session(sid) + parallel different sessions
-            orig_open_sync = srv._open_journal_and_skills_sync
+            orig_open_sync = srv._open_journal_sync
             par_a_entered = threading.Event()
             par_b_entered = threading.Event()
             par_both_seen = threading.Event()
@@ -1008,7 +1008,7 @@ def test_v0_10_0_non_blocking_async_open_idempotency_cancellation_and_fork_prote
                     ticks += 1
                     await asyncio.sleep(0.01)
 
-            with mock.patch.object(srv, "_open_journal_and_skills_sync", side_effect=_slow_open):
+            with mock.patch.object(srv, "_open_journal_sync", side_effect=_slow_open):
                 stop_tick = asyncio.Event()
                 tick_task = asyncio.create_task(_ticker(stop_tick))
                 try:
@@ -1049,7 +1049,7 @@ def test_v0_10_0_non_blocking_async_open_idempotency_cancellation_and_fork_prote
                     time.sleep(0.05)
                 return orig_open_sync(paths, cancel_event=cancel_event)
 
-            with mock.patch.object(srv, "_open_journal_and_skills_sync", side_effect=_gated_cancel_open):
+            with mock.patch.object(srv, "_open_journal_sync", side_effect=_gated_cancel_open):
                 t_cancel = asyncio.create_task(srv.open_session("S_CANCEL"))
                 # Wait until worker thread actually holds VolumeLock!
                 while not worker_has_lock.is_set():
@@ -1541,7 +1541,7 @@ def test_v0_10_0_r1_p0_1_attach_phase_cancellation_zero_leak_open_and_fork(tmp_p
             await s0.close()
 
             # 1) open_session cancelled right at attach `async with self._state_cond:`
-            orig_open_sync = srv._open_journal_and_skills_sync
+            orig_open_sync = srv._open_journal_sync
             open_worker_returning = threading.Event()
             allow_open_worker_return = threading.Event()
 
@@ -1551,7 +1551,7 @@ def test_v0_10_0_r1_p0_1_attach_phase_cancellation_zero_leak_open_and_fork(tmp_p
                 allow_open_worker_return.wait(timeout=5.0)
                 return res
 
-            with mock.patch.object(srv, "_open_journal_and_skills_sync", side_effect=_wrapped_open_sync):
+            with mock.patch.object(srv, "_open_journal_sync", side_effect=_wrapped_open_sync):
                 open_task = asyncio.create_task(srv.open_session("S_P01"))
                 while not open_worker_returning.is_set():
                     await asyncio.sleep(0.005)
@@ -1586,7 +1586,7 @@ def test_v0_10_0_r1_p0_1_attach_phase_cancellation_zero_leak_open_and_fork(tmp_p
                     allow_fork_worker_return.wait(timeout=5.0)
                 return res
 
-            with mock.patch.object(srv, "_open_journal_and_skills_sync", side_effect=_wrapped_fork_open_sync):
+            with mock.patch.object(srv, "_open_journal_sync", side_effect=_wrapped_fork_open_sync):
                 fork_task = asyncio.create_task(srv.fork_session("S_P01", new_session_id="S_P01_FORK"))
                 while not fork_worker_returning.is_set():
                     await asyncio.sleep(0.005)
@@ -1898,7 +1898,7 @@ def test_v0_10_0_r1_p1_3_concurrent_open_and_head_fork_zero_spurious_409_or_503(
 
             # Direction A: open_session("SRC_A") starts first (holding _exclusive_ops["SRC_A"]),
             # concurrent head fork_session("SRC_A") waits and succeeds without spurious 409!
-            orig_open_sync = srv._open_journal_and_skills_sync
+            orig_open_sync = srv._open_journal_sync
             open_entered = threading.Event()
             release_open = threading.Event()
 
@@ -1908,7 +1908,7 @@ def test_v0_10_0_r1_p1_3_concurrent_open_and_head_fork_zero_spurious_409_or_503(
                     release_open.wait(timeout=5.0)
                 return orig_open_sync(paths, cancel_event=cancel_event)
 
-            with mock.patch.object(srv, "_open_journal_and_skills_sync", side_effect=_slow_open_a):
+            with mock.patch.object(srv, "_open_journal_sync", side_effect=_slow_open_a):
                 t_open_a = asyncio.create_task(srv.open_session("SRC_A"))
                 while not open_entered.is_set():
                     await asyncio.sleep(0.005)
@@ -2425,7 +2425,7 @@ def test_v0_10_0_r2_p1_2_worker_error_plus_concurrent_cancel_during_lock_close_z
                 raise ServiceError("corrupt-session", 503)
 
             with (
-                mock.patch.object(srv, "_open_journal_and_skills_sync", side_effect=_fail_after_lock),
+                mock.patch.object(srv, "_open_journal_sync", side_effect=_fail_after_lock),
                 mock.patch.object(VolumeLock, "close", _slow_lock_close),
             ):
                 t_open = asyncio.create_task(srv.open_session("S_ERR_CAN"))

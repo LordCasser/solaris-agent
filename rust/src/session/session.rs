@@ -15,10 +15,11 @@ use crate::definitions::{BoxFuture, ProfileDefinition, ResolveSpawnFn};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::observation::indexed::{
-    MessageSummariesOptions, MessageSummaryPage, MessagesPage, MessagesPageOptions,
-    ToolFactsByRefsOptions, ToolFactsByRefsResult, project_message_summaries,
-    project_messages_page, project_tool_facts_by_refs, project_tool_facts_from_journal,
-    project_tool_value_from_journal,
+    ArtifactSlice, BranchSummary, MessageSummariesOptions, MessageSummaryPage, MessagesPage,
+    MessagesPageOptions, ReadArtifactOptions, ToolFactsByRefsOptions, ToolFactsByRefsResult,
+    project_branches, project_message_summaries, project_messages_page, project_read_artifact,
+    project_tool_facts_by_refs, project_tool_facts_from_journal, project_tool_value_from_journal,
+    project_turns_in_branch,
 };
 use crate::observation::views::{
     project_context_budget, project_conversation_activity, project_conversation_context_full,
@@ -43,7 +44,6 @@ use crate::runtime::tools::records::{call_change, error_content};
 use crate::session::conversation::ConversationHandle;
 use crate::session::registry::ConversationRegistry;
 use crate::storage::Journal;
-use crate::surface::skills::LoadedSkillSnapshot;
 use crate::surface::{EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker};
 use crate::util::time::now;
 
@@ -82,10 +82,7 @@ impl Session {
     pub(crate) fn new(
         session_id: String,
         journal: Journal,
-        data_dir: std::path::PathBuf,
         artifacts_dir: std::path::PathBuf,
-        skills_path: std::path::PathBuf,
-        skill_snapshot: LoadedSkillSnapshot,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
@@ -113,10 +110,7 @@ impl Session {
         let core = SessionCore::new(
             session_id,
             journal,
-            data_dir,
             artifacts_dir,
-            skills_path,
-            skill_snapshot,
             surface,
             in_flight_tools,
             resolve_credential_fn,
@@ -163,16 +157,8 @@ impl Session {
         self.core.is_closing()
     }
 
-    pub(crate) fn data_dir(&self) -> &Path {
-        self.core.data_dir()
-    }
-
     pub(crate) fn artifacts_dir(&self) -> &Path {
         self.core.artifacts_dir()
-    }
-
-    pub(crate) fn skills_path(&self) -> &Path {
-        self.core.skills_path()
     }
 
     pub(crate) fn surface_snapshot(&self) -> Arc<HostSurfaceSnapshot> {
@@ -274,28 +260,6 @@ impl Session {
         EffectiveSurface::from_single(live)
     }
 
-    pub(super) fn effective_skill_snapshot_for_directive_locked(
-        &self,
-        cid: &str,
-        conv: &Value,
-        control: &str,
-        live_snapshot: &LoadedSkillSnapshot,
-    ) -> LoadedSkillSnapshot {
-        if matches!(control, "steer" | "interrupt") && conv["lifecycle"].as_str() == Some("active")
-        {
-            let pinned = self
-                .drivers
-                .lock()
-                .unwrap()
-                .get(cid)
-                .and_then(|d| d.active_pinned_skill_snapshot());
-            if let Some(snap) = pinned {
-                return snap.intersect(live_snapshot);
-            }
-        }
-        live_snapshot.clone()
-    }
-
     pub(crate) fn live_running_cids(&self) -> HashSet<String> {
         self.drivers
             .lock()
@@ -391,17 +355,26 @@ impl Session {
     pub fn view(&self) -> Result<Value> {
         self.with_state(|st| {
             let impl_info = self.implementation_info_locked(st);
-            project_session_view(st.journal.working_set(), impl_info, self.session_id())
+            project_session_view(&st.journal, impl_info, self.session_id())
         })
     }
 
+    /// Zero-pread timeline branch topology enumeration sorted by `(createdSeq ASC, branchId ASCII ASC)`.
+    pub fn branches(&self) -> Result<Vec<BranchSummary>> {
+        self.with_state(|st| project_branches(&st.journal))
+    }
+
     pub fn turns(&self, conversation_id: Option<&str>) -> Result<Vec<Value>> {
-        self.with_state(|st| {
-            let cid = conversation_id
-                .map(str::to_owned)
-                .unwrap_or_else(|| Self::foreground_id_locked(st));
-            st.journal.load_conversation_turns(&cid)
-        })
+        self.turns_in_branch(conversation_id, None)
+    }
+
+    /// Branch-aware conversation turns projection (`404 branch-not-found` / `404 conversation-not-found`).
+    pub fn turns_in_branch(
+        &self,
+        conversation_id: Option<&str>,
+        branch_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        self.with_state(|st| project_turns_in_branch(&mut st.journal, conversation_id, branch_id))
     }
 
     pub fn messages(&self, conversation_id: Option<&str>) -> Result<Vec<Value>> {
@@ -467,8 +440,38 @@ impl Session {
         limit: Option<usize>,
         cursor: usize,
     ) -> Result<Vec<Value>> {
+        self.tool_facts_in_branch(conversation_id, turn_id, None, limit, cursor)
+    }
+
+    /// Branch-aware paginated tool call metadata (`404 branch-not-found` on unknown `branch_id`).
+    pub fn tool_facts_in_branch(
+        &self,
+        conversation_id: Option<&str>,
+        turn_id: Option<&str>,
+        branch_id: Option<&str>,
+        limit: Option<usize>,
+        cursor: usize,
+    ) -> Result<Vec<Value>> {
         self.with_state(|st| {
-            project_tool_facts_from_journal(&mut st.journal, conversation_id, turn_id, limit, cursor)
+            project_tool_facts_from_journal(
+                &mut st.journal,
+                conversation_id,
+                turn_id,
+                branch_id,
+                limit,
+                cursor,
+            )
+        })
+    }
+
+    /// Branch-scoped, symlink-safe, full-file SHA-256-verified read-only artifact slicing.
+    pub fn read_artifact(
+        &self,
+        artifact_ref: &str,
+        options: ReadArtifactOptions,
+    ) -> Result<ArtifactSlice> {
+        self.with_state(|st| {
+            project_read_artifact(&st.journal, self.artifacts_dir(), artifact_ref, &options)
         })
     }
 
@@ -528,9 +531,7 @@ impl Session {
                 &surface,
                 &sess_ov,
                 &st.memory_overrides,
-                &st.skill_snapshot,
                 has_bg,
-                self.data_dir(),
                 self.artifacts_dir(),
             )
         })
@@ -550,9 +551,7 @@ impl Session {
                 &surface,
                 &sess_ov,
                 &st.memory_overrides,
-                &st.skill_snapshot,
                 has_bg,
-                self.data_dir(),
                 self.artifacts_dir(),
             )
         })

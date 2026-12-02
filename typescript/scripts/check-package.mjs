@@ -37,6 +37,7 @@ import {
   SESSION_SCHEMA_VERSION,
   ServiceError,
   createAgentServer,
+  createSkillLoader,
   defineProfile,
   defineTool,
   discoverSkills,
@@ -174,12 +175,19 @@ const protocol = {
   },
 };
 
+const skillLoader = createSkillLoader({
+  roots: [],
+  staticSkills: [{ id: 'ops/smoke', description: 'Smoke skill.', body: '# Smoke\\nSteps.' }],
+});
+assert.equal(skillLoader.get('ops/smoke')?.id, 'ops/smoke');
+assert.deepEqual(skillLoader.skills({ prefix: 'ops/' }).map(s => s.id), ['ops/smoke']);
+
 const server = await createAgentServer({
   dataDir,
   profiles: [mainProfile, workerProfile],
   providers,
   registeredTools: [riskyTool, safeTool],
-  skills: [{ id: 'ops/smoke', description: 'Smoke skill.', body: '# Smoke\\nSteps.' }],
+  skillLoader,
   resolveCredential: () => 'secret',
   resolveSpawn: ({ childConversationId }) => ({ metadata: { sandbox: childConversationId } }),
   protocol,
@@ -293,19 +301,38 @@ assert.equal(child.record().depth, 1);
 const forked = await server.forkSession(session.sessionId, { metadata: { forkedFromPkg: true } });
 assert.notEqual(forked.sessionId, session.sessionId);
 assert.equal(forked.taskBoard('main')?.summary.done, 1);
+// v0.11.0: updateMetadata + branches + turns/toolFacts with branchId + readArtifact
+const updatedMeta = await session.updateMetadata({ title: 'Pkg Smoke', nested: { keepNull: null } });
+assert.deepEqual(updatedMeta, { title: 'Pkg Smoke', nested: { keepNull: null } });
+assert.deepEqual(session.view().metadata, { title: 'Pkg Smoke', nested: { keepNull: null } });
+const branches = session.branches();
+assert.equal(branches.length, 2);
+assert.equal(branches[0].frozen, true);
+assert.equal(branches[1].isCurrent, true);
+assert.equal(session.turns({ branchId: branches[0].branchId }).length, 1);
+assert.ok(session.toolFacts({ branchId: branches[0].branchId, includeValues: false }).length >= 1);
+
 const inspector = await server.inspectSession(session.sessionId);
 const inspView = inspector.view();
 assert.equal(inspView.sessionId, session.sessionId);
 assert.equal(inspView.schemaVersion, 6);
+assert.deepEqual(inspView.metadata, { title: 'Pkg Smoke', nested: { keepNull: null } });
+assert.equal(inspector.branches().length, 2);
+assert.equal(inspector.turns({ branchId: branches[0].branchId }).length, 1);
 assert.ok(inspector.messagesPage({ mode: 'latest', limit: 2 }).items.length >= 1);
 assert.ok(inspector.messageSummaries({ limit: 5 }).items.length >= 1);
 assert.equal(inspector.toolFactsByRefs([toolSummaryRef]).items.length, 1);
 assert.notEqual(inspector.toolValue(toolSummaryRef), undefined);
+assert.throws(
+  () => inspector.readArtifact('0'.repeat(64)),
+  err => err instanceof ServiceError && err.code === 'artifact-not-found' && err.status === 404,
+);
 assert.equal(inspector.usage().snapshot.commitSeq, inspView.commitSeq);
 assert.ok(inspector.listSafePoints().items.length >= 1);
 inspector.close();
 assert.throws(() => inspector.view(), err => err instanceof ServiceError && err.code === 'session-closed' && err.status === 503);
 await server.close();
+await skillLoader.close();
 
 // v0.7.0: session-scoped multi-server lock + custom neutral lockFile & flat/empty sessionsDir
 const sessionScopeDir = dataDir + '-session-scope';
@@ -349,6 +376,7 @@ const CONSUMER_TS = `import {
   anthropicMessages,
   chatCompletions,
   createAgentServer,
+  createSkillLoader,
   defaultProtocol,
   defineProfile,
   defineTool,
@@ -360,6 +388,9 @@ const CONSUMER_TS = `import {
   parseSkillDir,
   parseSkillMarkdown,
   type AgentServer,
+  type ArtifactKind,
+  type ArtifactSlice,
+  type BranchSummary,
   type CompactionOutcome,
   type ConversationHandle,
   type ConversationMessagesPageOptions,
@@ -387,6 +418,7 @@ const CONSUMER_TS = `import {
   type PostEventOptions,
   type PostEventResult,
   type ProbeResult,
+  type ReadArtifactOptions,
   type ResolveSpawn,
   type ServerToolView,
   type SessionOverridesPatch,
@@ -399,7 +431,13 @@ const CONSUMER_TS = `import {
   type SidebandToolsMode,
   type SkillDefinition,
   type SkillInheritancePolicy,
+  type SkillLoader,
+  type SkillLoaderOptions,
+  type SkillReloadEvent,
+  type SkillReloadResult,
   type SkillSummary,
+  type SkillSurfaceSink,
+  type SkillWatchOptions,
   type SpawnResolution,
   type SpawnResolveContext,
   type StorageLayoutMode,
@@ -409,10 +447,13 @@ const CONSUMER_TS = `import {
   type ToolDelivery,
   type ToolFactsByRefsOptions,
   type ToolFactsByRefsResult,
+  type ToolFactsQueryOptions,
   type ToolGroupUpdate,
   type ToolOwner,
   type ToolPoolOptions,
   type TurnSettleContext,
+  type TurnsQueryOptions,
+  type UpdateMetadataOptions,
   type UpdateSurfacePatch,
   type UpdateSurfaceResult,
   type WatchEvent,
@@ -507,8 +548,19 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const handleTools: SessionToolView[] = handle.listTools(filter);
   const ovPatch: SessionOverridesPatch = { toolGroups: { 'mcp:gh': 'disabled' }, tools: { ping: 'inherit' } };
   const ovView: SessionOverridesView = await session.setOverrides(ovPatch, { scope: 'session' });
+  const loaderOpts: SkillLoaderOptions = {
+    roots: [],
+    staticSkills: [skillDef],
+    watch: { enabled: false, pollIntervalMs: 100, debounceMs: 50 } satisfies SkillWatchOptions,
+    onReload: (ev: SkillReloadEvent) => { void ev.generation; },
+  };
+  const loader: SkillLoader = createSkillLoader(loaderOpts);
+  const reloadRes: Promise<SkillReloadResult> = loader.reload();
+  let _sink: SkillSurfaceSink | undefined;
+  void reloadRes;
+  void _sink;
   const groupUp: ToolGroupUpdate = { tools: [tool], kind: 'mcp', delivery: 'deferred', enabled: true };
-  const upPatch: UpdateSurfacePatch = { toolGroups: { 'mcp:gh': groupUp }, refreshOpenSessionSkills: false };
+  const upPatch: UpdateSurfacePatch = { toolGroups: { 'mcp:gh': groupUp } };
   const upResult: UpdateSurfaceResult = await server.updateSurface(upPatch);
   const toolsMode: SidebandToolsMode = 'disabled';
   const deliv: ToolDelivery = 'deferred';
@@ -563,8 +615,23 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const iconvs: InspectorConversationSummary[] = inspector.conversations();
   const itfOpts: InspectorToolFactsOptions = { includeValues: false };
   const itvOpts: InspectorToolValueOptions = {};
+  const metaOpts: UpdateMetadataOptions = { touchUpdatedAt: true };
+  await opened.updateMetadata({ title: 'typed' }, metaOpts);
+  const sBranches: BranchSummary[] = opened.branches();
+  const iBranches: BranchSummary[] = inspector.branches();
+  const tOpts: TurnsQueryOptions = { branchId: sBranches[0]?.branchId };
+  const tfqOpts: ToolFactsQueryOptions = { branchId: sBranches[0]?.branchId, includeValues: false };
+  const raOpts: ReadArtifactOptions = { branchId: sBranches[0]?.branchId, offset: 0, limit: 1024 };
+  const slice: ArtifactSlice = inspector.readArtifact('0'.repeat(64), raOpts);
+  const aKind: ArtifactKind = slice.kind;
+  void opened.turns(tOpts);
+  void inspector.turns(tOpts);
+  void opened.toolFacts(tfqOpts);
+  void opened.readArtifact('0'.repeat(64), raOpts);
   void inspector.toolFacts(itfOpts);
   void inspector.toolValue('c1', itvOpts);
+  void iBranches;
+  void aKind;
   inspector.close();
   void SessionInspector;
   void mp;

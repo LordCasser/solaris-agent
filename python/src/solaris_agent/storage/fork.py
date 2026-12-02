@@ -738,8 +738,6 @@ def rewrite_fork_journal(
                 continue
             if key.startswith(CONVERSATION_PREFIX) and isinstance(val, dict):
                 c_val = {**clone(val), "activeBranchId": fork_branch_id}
-                if key == "conversation:main" and clean_metadata is not None:
-                    c_val["metadata"] = clone(clean_metadata)
                 new_changes.append({"id": key, "value": c_val})
                 continue
             if key.startswith("interaction:") and isinstance(val, dict):
@@ -917,7 +915,7 @@ def copy_fork_bundle_and_write_journal(
     tmp_path: Path,
     on_source_copied: Callable[[], None] | None = None,
 ) -> None:
-    """Copy referenced artifacts + frozen skills.json, release source lock hook, and fsync+replace journal."""
+    """Copy referenced artifacts, release source lock hook, and fsync+replace journal."""
     dest_journal_dir = dest_paths.journal_path.parent
     try:
         dest_journal_dir.mkdir(parents=True, exist_ok=True)
@@ -930,17 +928,6 @@ def copy_fork_bundle_and_write_journal(
         required_artifact_files | required_response_files,
         optional_artifact_digests,
     )
-
-    try:
-        src_has_skills = source_paths.skills_path.is_file()
-    except OSError:
-        raise ServiceError("storage-failed", 503) from None
-    if src_has_skills:
-        try:
-            dest_paths.skills_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_paths.skills_path, dest_paths.skills_path)
-        except OSError:
-            raise ServiceError("storage-failed", 503) from None
 
     if on_source_copied is not None:
         on_source_copied()

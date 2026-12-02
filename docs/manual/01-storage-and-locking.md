@@ -1,6 +1,6 @@
 # 01 · 物理存储、声明式布局与双粒度排他锁
 
-> 对应共同合同：[session-service@0.10.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md) · [2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads](../../openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/design.md)
+> 对应共同合同：[session-service@0.11.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md) · [2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads](../../openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/design.md) · [2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads](../../openspec/changes/archive/2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads/design.md)
 
 本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性以及启动期防护机制。
 
@@ -29,11 +29,10 @@
    - `sessionsDir` 非空时禁止绝对路径（首 `/`）、尾 `/`、连续 `//`、`\` 或 `:`。
    - **Windows 保留设备名**：对首段（首个 `.` 之前）执行 `.trimEnd()` 并大小写不敏感匹配 `CON`、`PRN`、`AUX`、`NUL`、`COM1..9`、`LPT1..9`（拦截如 `"CON .lock"`），统一返回 `details: { field, reason: 'reserved-device-name' }`。
 4. **保留名与 SQLite Sidecar 碰撞（大小写不敏感）**：
-   - **卷级 `.skill-blobs` 保护（两种锁粒度均强制校验）**：`sessionsDir` 首个路径段以及 `lockFile`（含 `-journal`/`-wal`/`-shm` sidecar）大小写不敏感均严禁为 `'.skill-blobs'`。
-   - `'per-session-dir'` + `lockScope: 'session'`：`lockFile` 及其 `-journal`/`-wal`/`-shm` sidecar 不得与 `artifacts`、`index`、`skills.json`、`.skill-blobs` 或 `journalFile` 碰撞（`reason: 'reserved-name'`）。
-   - `'flat'` + `lockScope: 'session'`：扁平锁后缀（以 `.` 开头为 `<lockFile>`，否则为 `.<lockFile>`）不得以 `.jsonl`、`.artifacts`、`.index`、`.skills.json` 结尾。
+   - `'per-session-dir'` + `lockScope: 'session'`：`lockFile` 及其 `-journal`/`-wal`/`-shm` sidecar 不得与 `artifacts`、`index` 或 `journalFile` 碰撞（`reason: 'reserved-name'`）。
+   - `'flat'` + `lockScope: 'session'`：扁平锁后缀（以 `.` 开头为 `<lockFile>`，否则为 `.<lockFile>`）不得以 `.jsonl`、`.artifacts`、`.index` 结尾。
    - `lockScope: 'volume'` + `sessionsDir !== ''`：`lockFile` 及其 `-journal`/`-wal`/`-shm` sidecar 不得等于 `sessionsDir` 的首个路径段（`reason: 'conflicts-with-sessionsDir'`）。
-   - `lockScope: 'volume'` + `sessionsDir === ''`：`lockFile` 不得匹配 `SESSION_ID_SHAPE`（`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`）、保留目录名（含 `.skill-blobs`）或扁平保留后缀（`reason: 'conflicts-with-sessions'`）；含 `@`/`+`/`#` 等非会话 ID 字符的安全锁名（如 `app@host.lock`）三语言一致放行。
+   - `lockScope: 'volume'` + `sessionsDir === ''`：`lockFile` 不得匹配 `SESSION_ID_SHAPE`（`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`）、保留目录名或扁平保留后缀（`reason: 'conflicts-with-sessions'`）；含 `@`/`+`/`#` 等非会话 ID 字符的安全锁名（如 `app@host.lock`）三语言一致放行。
 
 ---
 
@@ -41,26 +40,24 @@
 
 设 `sessionsRoot = sessionsDir === '' ? dataDir : join(dataDir, sessionsDir)`：
 
-### 2.1 `'per-session-dir'`（默认布局）
+### 2.1 `'per-session-dir'`（默认布局，100% 单会话自包含）
 
 ```text
 <dataDir>/
   <lockFile>                      # 仅 lockScope === 'volume'（默认 '.lock'）
-  .skill-blobs/                   # 卷级无锁内容寻址技能正文仓库（deleteSession 不删）：
-    <64-hex-sha256>.md            #   O_EXCL 临时文件 + fsync + 原子 rename；lstat 防符号链接
   <sessionsDir>/                  # sessionsDir === '' 时子目录直接位于 <dataDir>/
     <sessionId>/
       <journalFile>               # 默认 'journal.jsonl'（唯一事实权威源）
       artifacts/                  # 统一内容寻址不可变附件库：
         <64-hex-sha256>.json      #   > 8 KiB 工具证据、> 64 KiB 参数、> 8 KiB 模型大响应正文、> 32 KiB 技能溢出正文
         <64-hex-sha256>.bin       #   > 8 KiB 多模态图片二进制
-      index/                      # 可随时丢弃重建的派生读索引
+      index/                      # 可随时丢弃重建的派生读索引（TS v4 / Py & Rust v7）
         manifest.json             #   显式绑定 session.sessionId（绝不取 journal.jsonl basename）
         g/<sha256>.idx
-      skills.json                 # 可选轻量 v2 会话技能清单（仅元数据与 sha256 指针；零技能时不写文件）
       <lockFile>                  # 仅 lockScope === 'session'（默认 '.lock'）
 ```
 
+- **零跨会话共享技能目录、零每会话 `skills.json`（`v0.11.0`）**：技能统一由进程内内存 **`SkillLoader`** / `HostSurface.skills` 管理与监控热重载，单会话目录 100% 自包含，`deleteSession` 删会话目录即物理清空（零 GC；既有旧 v6 会话残留的 `skills.json` 打开时无害忽略、删除时尽力清理）。
 - **单一 `artifacts/` 无冲突保证**：工具证据/参数与模型大响应正文均为 `<sha256>.json` 且以纯内容寻址写入，同字节天然幂等去重；图片为 `<sha256>.bin`，三者零冲突。
 - **`listSessions()` 枚举规则**：扫描 `sessionsRoot` 下匹配 `SESSION_ID_SHAPE` 且包含常规文件 `<journalFile>` 的子目录，按字典序排序返回；自动忽略 `.delete-*`、`.tmp-*`、锁文件与空目录，且遍历时对单项并发消失 `ENOENT` 局部容错。
 
@@ -74,7 +71,6 @@
     <sessionId>.artifacts/        # 响应正文附件（Python/Rust 同时存所有附件）
     <sessionId>/artifacts/        # TypeScript 工具证据与图片附件
     <sessionId>.index/            # 派生读索引
-    <sessionId>.skills.json       # 可选技能快照
     <sessionId><lockSuffix>       # 仅 lockScope === 'session'（如 foo.lock 或 foo.app.lock）
 ```
 
@@ -140,7 +136,7 @@
 
 ### 4.4 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检与 `0.8 → 0.9` 升级
 
-- **`v0.9.0` 存储格式升级**：统一三语言 `activeBinding.loadedSkills` / `activeBinding.instructionPreset`（移除出生期静态拷贝 `profile.instructions`）、升级 `skills.json` 为卷级 CAS v2 清单并收敛结构化 `implementation_hash` Descriptor 至 v6，当前 `SESSION_SCHEMA_VERSION` 递增为 **`6`**。
+- **`v0.9.0`–`v0.11.0` 存储格式约定**：`SESSION_SCHEMA_VERSION = 6` 自 `v0.9.0` 起沿用至 `v0.11.0`（100% 兼容既有 `0.9.0`/`0.10.x` 会话卷；旧会话目录残留的 `skills.json` 打开时无害忽略、`deleteSession` 时尽力清理；`v0.11.0` 将派生 `index/` 版本递进至 TS `4` / Python `7` / Rust `7` 自动重建，新增 `CallMeta.preparedArtifactRef` 与按 `seq` 索引的预水合 `RequestMeta.resultBodyArtifactRef` 并排除内联 `<= 8 KiB` 图片 `sha256`）。
 - **零副作用首行预检**：`openSession`、`recover`、`forkSession` 与未打开会话 `deleteSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 6`（如 `v0.8.0` 的 `schemaVersion = 5`、`v0.7.0` 的 `4` 或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 6 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。
 - **升级规程**：`0.9.0` 不自动迁移 `0.8.0` 旧卷；升级前须先停机并归档/清理历史 `v5` 会话数据。
 
@@ -153,8 +149,8 @@
 3. **故障熔断**：任意 `write`/`fsync` 失败立即将当前 `Journal` 标记为 `faulted`，拒绝本次及全部后续写入（`503 storage-failed`），不沿旧内存继续推进。
 4. **损坏分级**：完整区域（最后一个 `\n` 之前）的中间坏行或 UTF-8 解码错误立即以 `503 corrupt-session` 拒绝且**绝不改写原文件**；仅对可写打开时末尾无换行符的残缺尾字节按规则补换行（若批次完整合法）或 `ftruncate + fsync` 截断修复。
 5. **只读模式（`readOnly: true`）与钉死只读快照**：跨进程安全点 `forkSession(pointId)`、未打开会话 `deleteSession` 静止检查、无锁 `inspectSession(sessionId)` 与 `listSessionSummaries()` 均使用单次钉死的只读文件句柄（Windows `share_mode(7)`）与 `snapshotLimitOffset`（截断至最后一个完整 `0x0a` 字节）：绝不创建目录、绝不修尾、绝不写入或覆盖 `index/`，并复用已验真的只读索引（代际轮换 `ENOENT` 时有界重试 1 次）。
-6. **O(working_set) 惰性前缀冷开与可重算 v6 派生索引（`v0.10.0`）**：
-   - `index/manifest.json`（含 `sessionId`、`schemaVersion: 6`、`initializationCommitDigest`、跨平台 `statSignals` 与 O(1) `summary`）与 `index/g/<sha256>.idx`（有序 `ids` + 四类逻辑二级元数据 `messages`/`attempts`/`calls`/`requests`，始终保留最近 **2** 代防止并发轮换读空）100% 为可丢弃重建的派生缓存；
+6. **O(working_set) 惰性前缀冷开与可重算派生索引（`v0.10.0` / `v0.11.0`）**：
+   - `index/manifest.json`（含 `sessionId`、`schemaVersion: 6`、`initializationCommitDigest`、跨平台 `statSignals` 与 O(1) `summary`）与 `index/g/<sha256>.idx`（TS `INDEX_VERSION = 4`、Python/Rust `INDEX_VERSION = 7`；含 有序 `ids` + 四类逻辑二级元数据 `messages`/`attempts`/`calls`［含 `preparedArtifactRef`］/`requests`［按 `seq` 索引并预水合捕获 `resultBodyArtifactRef`］，始终保留最近 **2** 代防止并发轮换读空）100% 为可丢弃重建的派生缓存；
    - 暖冷开仅物化活跃工作集与末尾未索引增量，历史消息/轮次/调用记录通过钉死复用只读句柄按需 `pread` 并做浅结果水合 `readRequestResult`（`<= 2` 行 + `<= 1` 产物，绝不级联加载 `request.messages`）；
    - 日志正文篡改（`lineDigest` 失配）立即报 `503 corrupt-session`；派生 `.idx` `valueDigest` 漂移或 `manifest.frontier.seq` 篡改则自动退回致密 `journal.jsonl` 重放（只读零写入，可写会话在 `close()` 原子覆写自愈，删除开放会话时自动跳过冗余 `publishDerived()`）。
 

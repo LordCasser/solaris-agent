@@ -112,13 +112,9 @@ export function extractMessagePreviewAndBytes(
     for (const part of raw.parts) {
       if (!isJsonObject(part) || part.type !== 'image') continue;
       hasImage = true;
-      if (typeof part.artifactRef === 'string' && part.artifactRef.length > 0 && !seenImageRefs.has(part.artifactRef)) {
+      if (typeof part.artifactRef === 'string' && SHA256_HEX.test(part.artifactRef) && !seenImageRefs.has(part.artifactRef)) {
         seenImageRefs.add(part.artifactRef);
         imageRefs.push(part.artifactRef);
-      }
-      if (typeof part.sha256 === 'string' && part.sha256.length > 0 && !seenImageRefs.has(part.sha256)) {
-        seenImageRefs.add(part.sha256);
-        imageRefs.push(part.sha256);
       }
     }
   }
@@ -164,7 +160,7 @@ function parseSidebandKey(key: string): { readonly conversationId: string; reado
   return { conversationId: rest.slice(0, colon), runId: rest.slice(colon + 1) };
 }
 
-function extractArgsArtifactRef(value: Record<string, unknown>): string | undefined {
+function extractRawArgsArtifactRef(value: Record<string, unknown>): string | undefined {
   if (typeof value.rawArguments === 'string' && value.rawArguments.startsWith('{"argumentsRef":"') && value.rawArguments.endsWith('}')) {
     try {
       const parsed = JSON.parse(value.rawArguments) as Record<string, unknown>;
@@ -175,16 +171,40 @@ function extractArgsArtifactRef(value: Record<string, unknown>): string | undefi
       // Ignore non-marker arguments text.
     }
   }
+  return undefined;
+}
+
+function extractPreparedArtifactRef(value: Record<string, unknown>): string | undefined {
   if (isJsonObject(value.prepared) && typeof value.prepared.preparedRef === 'string' && SHA256_HEX.test(value.prepared.preparedRef)) {
     return value.prepared.preparedRef;
   }
   return undefined;
 }
 
+/** Pre-hydration capture of external `request:<ref>.resultBody.artifactRef` from physical JSONL changes
+ *  before `decodeResponses` strips `resultBody`. */
+export function extractPhysicalResultBodyRefs(changes: readonly Change[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const ch of changes) {
+    if (!ch.id.startsWith(REQUEST_PREFIX) || !isJsonObject(ch.value)) continue;
+    const requestRef = ch.id.slice(REQUEST_PREFIX.length);
+    if (requestRef.length === 0) continue;
+    if (
+      isJsonObject(ch.value.resultBody)
+      && typeof ch.value.resultBody.artifactRef === 'string'
+      && SHA256_HEX.test(ch.value.resultBody.artifactRef)
+    ) {
+      out.set(requestRef, ch.value.resultBody.artifactRef);
+    }
+  }
+  return out;
+}
+
 /** Extract neutral `RowMeta` from a logical (post-response-hydration) batch of changes. */
 export function extractRowMeta(
   changes: readonly Change[],
   lookupRequest?: (requestRef: string) => RequestMeta | undefined,
+  resultBodyRefs?: ReadonlyMap<string, string>,
 ): RowMeta | undefined {
   const requests: RequestMeta[] = [];
   const sameBatchRequests = new Map<string, RequestMeta>();
@@ -200,6 +220,10 @@ export function extractRowMeta(
     const model = typeof ch.value.model === 'string' ? ch.value.model : '';
     const purpose = typeof ch.value.purpose === 'string' ? ch.value.purpose : '';
     const hasResult = ch.value.result !== undefined && ch.value.result !== null;
+    const rawBodyRef = resultBodyRefs?.get(requestRef)
+      ?? (isJsonObject(ch.value.resultBody) && typeof ch.value.resultBody.artifactRef === 'string' && SHA256_HEX.test(ch.value.resultBody.artifactRef)
+        ? ch.value.resultBody.artifactRef
+        : undefined);
     const meta: RequestMeta = {
       requestRef,
       conversationId,
@@ -207,6 +231,7 @@ export function extractRowMeta(
       model,
       purpose,
       hasResult,
+      ...(rawBodyRef === undefined ? {} : { resultBodyArtifactRef: rawBodyRef }),
       ...(isJsonObject(ch.value.announcedToolPool) ? { hasAnnouncedToolPool: true as const } : {}),
       ...(typeof ch.value.createdAt === 'string' ? { createdAt: ch.value.createdAt } : {}),
       ...(typeof ch.value.replaces === 'string' ? { replaces: ch.value.replaces } : {}),
@@ -390,20 +415,17 @@ export function extractRowMeta(
       const evidenceArtifactRef = isJsonObject(val.evidence) && typeof val.evidence.artifactRef === 'string'
         ? val.evidence.artifactRef
         : undefined;
-      const argsArtifactRef = extractArgsArtifactRef(val);
+      const argsArtifactRef = extractRawArgsArtifactRef(val);
+      const preparedArtifactRef = extractPreparedArtifactRef(val);
 
       const receiptImageRefs: string[] = [];
       if (Array.isArray(val.receiptParts)) {
         const seen = new Set<string>();
         for (const part of val.receiptParts) {
           if (!isJsonObject(part) || part.type !== 'image') continue;
-          if (typeof part.artifactRef === 'string' && part.artifactRef.length > 0 && !seen.has(part.artifactRef)) {
+          if (typeof part.artifactRef === 'string' && SHA256_HEX.test(part.artifactRef) && !seen.has(part.artifactRef)) {
             seen.add(part.artifactRef);
             receiptImageRefs.push(part.artifactRef);
-          }
-          if (typeof part.sha256 === 'string' && part.sha256.length > 0 && !seen.has(part.sha256)) {
-            seen.add(part.sha256);
-            receiptImageRefs.push(part.sha256);
           }
         }
       }
@@ -429,6 +451,7 @@ export function extractRowMeta(
         ...(continuationDigest === undefined ? {} : { continuationDigest }),
         ...(evidenceArtifactRef === undefined ? {} : { evidenceArtifactRef }),
         ...(argsArtifactRef === undefined ? {} : { argsArtifactRef }),
+        ...(preparedArtifactRef === undefined ? {} : { preparedArtifactRef }),
         ...(receiptImageRefs.length === 0 ? {} : { receiptImageRefs }),
         ...(isOwnArtifact ? { isOwnArtifact: true as const } : {}),
         ...(isResultProducer ? { isResultProducer: true as const } : {}),
@@ -651,6 +674,16 @@ export class OverlayRecords implements ReadonlyMap<string, unknown> {
           for (const r of added) out.push({ seq: nextSeq, meta: r });
           return out;
         },
+        ...(baseMeta.allPhysicalRequests === undefined
+          ? {}
+          : {
+              allPhysicalRequests(): readonly IndexedRequestSlot[] {
+                const baseAll = baseMeta.allPhysicalRequests!();
+                const added = overlayRow?.requests ?? [];
+                if (added.length === 0) return baseAll;
+                return [...baseAll, ...added.map(r => ({ seq: nextSeq, meta: r }))];
+              },
+            }),
         requestByRef(requestRef: string): IndexedRequestSlot | undefined {
           const key = `${REQUEST_PREFIX}${requestRef}`;
           if (overridden.has(key)) {
@@ -745,6 +778,7 @@ export function computeBranchSummary(params: {
     : rootConvId;
 
   let updatedAt: string | null = maxIsoTimestamp(null, rawMeta.createdAt);
+  updatedAt = maxIsoTimestamp(updatedAt, rawMeta.updatedAt);
   let rootProfileId = typeof rawMeta.rootProfileId === 'string' && rawMeta.rootProfileId.length > 0
     ? rawMeta.rootProfileId
     : '';

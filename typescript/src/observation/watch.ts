@@ -126,6 +126,14 @@ export type WatchEvent =
       readonly enabledGroups: readonly string[];
       readonly addedTools: readonly string[];
       readonly removedTools: readonly string[];
+    }
+  | {
+      readonly type: 'skills_changed';
+      readonly conversationId: string;
+      readonly generation: number;
+      readonly addedSkills: readonly string[];
+      readonly removedSkills: readonly string[];
+      readonly updatedSkills: readonly string[];
     };
 
 export type WatchOptions = {

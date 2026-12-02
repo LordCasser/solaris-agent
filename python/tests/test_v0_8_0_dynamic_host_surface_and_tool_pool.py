@@ -810,54 +810,32 @@ def test_two_phase_atomic_skill_refresh_and_offline_isolation(tmp_path: Path):
             await sess.submit("t1")
             await sess.when_idle()
             assert "Skill v1 body" in proto.requests[0]["payload"]["messages"][0]["content"]
+            # v0.11.0: zero .skill-blobs/ and zero skills.json written on disk!
+            assert not (tmp_path / "data" / ".skill-blobs").exists()
+            sess_dir = session_paths_of(tmp_path / "data", StorageOptions(), "sk-sess").session_dir
+            assert not (sess_dir / "skills.json").exists()
 
-            # Phase 1 abort: removing an in-use pinned skill with refresh_open_session_skills=True -> 409 skill-in-use!
-            p_empty = define_profile(id="main", instructions="M", models={"default": "prov/fast"})
-            with pytest.raises(ServiceError) as exc_in_use:
-                await srv.update_surface(
-                    profiles=[p_empty],
-                    workspace_instructions="Should abort",
-                    refresh_open_session_skills=True,
-                )
-            assert exc_in_use.value.code == "skill-in-use" and exc_in_use.value.status == 409
-            # Snapshot NOT swapped and no .tmp files left behind!
-            assert srv.workspace_instructions is None
-            sess_dir = session_paths_of(tmp_path / "data", StorageOptions(), "sk-sess").skills_path.parent
-            assert not any(f.name.startswith(".skills-") for f in sess_dir.iterdir())
-
-            # Update disk skill to v2 -> re-discover & atomic two-phase refresh succeeds!
+            # Update disk skill to v2 -> live update_surface(skills=...) takes effect on next turn immediately!
             (sk1_dir / "SKILL.md").write_text(
                 "---\nname: sk1\ndescription: Skill one\n---\nSkill v2 UPDATED",
                 encoding="utf-8",
             )
             disc_v2 = discover_skills([skills_dir])
-            res = await srv.update_surface(skills=disc_v2.skills, refresh_open_session_skills=True)
-            assert res["skillsRefreshed"] is True
+            res = await srv.update_surface(skills=disc_v2.skills)
+            assert res["changed"] is True
+            assert "skillsRefreshed" not in res
             await sess.submit("t2")
             await sess.when_idle()
             assert "Skill v2 UPDATED" in proto.requests[1]["payload"]["messages"][0]["content"]
 
-            # Delete original skill directory completely -> cold open & turn STILL read frozen skills.json + .skill-blobs/!
+            # Revoking skill from profile no longer raises 409 skill-in-use; Layer 3 smoothly omits it!
+            p_empty = define_profile(id="main", instructions="M", models={"default": "prov/fast"})
+            res_empty = await srv.update_surface(profiles=[p_empty])
+            assert res_empty["changed"] is True
+            await sess.submit("t3")
+            await sess.when_idle()
+            assert "Skill v2 UPDATED" not in proto.requests[2]["payload"]["messages"][0]["content"]
             await sess.close()
-            (sk1_dir / "SKILL.md").unlink()
-            sk1_dir.rmdir()
-            skills_dir.rmdir()
-
-            sess_reopened = await srv.open_session("sk-sess")
-            await sess_reopened.submit("t3")
-            await sess_reopened.when_idle()
-            assert "Skill v2 UPDATED" in proto.requests[2]["payload"]["messages"][0]["content"]
-            await sess_reopened.close()
-
-            # Refreshing to an EMPTY skill set on an open session with no pinned sk1 overwrites skills.json with empty v2!
-            sess_unpinned = await srv.create_session(profile_id="main", session_id="sk-sess-unpinned", skills=[])
-            res_empty = await srv.update_surface(profiles=[p_empty], refresh_open_session_skills=True)
-            assert res_empty["skillsRefreshed"] is True
-            sp_path = session_paths_of(tmp_path / "data", StorageOptions(), "sk-sess-unpinned").skills_path
-            parsed_sp = json.loads(sp_path.read_text(encoding="utf-8"))
-            assert parsed_sp["version"] == 2
-            assert parsed_sp["skills"] == {}
-            await sess_unpinned.close()
         finally:
             await srv.close()
 

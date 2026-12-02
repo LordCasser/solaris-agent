@@ -55,12 +55,17 @@ pub use crate::server::{
     create_agent_server,
 };
 pub use crate::session::{
-    ConversationHandle, ConversationRegistry, CreateConversationOptions, CredentialResolverFn,
+    ArtifactKind, ArtifactSlice, BranchSummary, ConversationHandle, ConversationRegistry,
+    CreateConversationOptions, CredentialResolverFn, DEFAULT_READ_ARTIFACT_BYTES,
     DirectiveBehavior, DirectiveOptions, InteractionCallbackFn, InteractionChannel,
-    InteractionSubscription, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
+    InteractionSubscription, MAX_READ_ARTIFACT_BYTES, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
-    MessagesPageOptions, MessagesPageQuery, PostEventOptions, ProbeOptions, Session,
-    ToolFactsByRefsOptions, ToolFactsByRefsResult, WatchStream,
+    MessagesPageOptions, MessagesPageQuery, PostEventOptions, ProbeOptions, ReadArtifactOptions,
+    Session, ToolFactsByRefsOptions, ToolFactsByRefsResult, UpdateMetadataOptions, WatchStream,
 };
-pub use crate::surface::{discover_skills, parse_skill_dir, parse_skill_markdown};
+pub use crate::surface::{
+    MIN_SKILL_WATCH_POLL_INTERVAL_MS, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
+    SkillReloadEvent, SkillReloadResult, SkillTransformFn, SkillWatchOptions, discover_skills,
+    parse_skill_dir, parse_skill_markdown,
+};
 pub use crate::util::time::{Clock, Timer, use_clock};

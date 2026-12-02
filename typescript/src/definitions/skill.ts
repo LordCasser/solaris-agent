@@ -249,25 +249,14 @@ export function isValidSkillResourcePath(value: unknown): value is string {
   return true;
 }
 
-/** Validate a `listSkills` / `search_skills` prefix filter (rejects leading `/`, `..`, `\`, `\0`, control chars). */
+/** Validate a `listSkills` / `search_skills` prefix filter against the exact `SKILL_ID` prefix grammar
+ *  (optional single trailing `/`, max 128 UTF-8 bytes overall, body must satisfy `isValidSkillId`). */
 export function isValidSkillPrefixFilter(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value, 'utf8') > MAX_SKILL_ID_BYTES) {
     return false;
   }
-  if (
-    value.startsWith('/')
-    || value.includes('//')
-    || value.includes('\\')
-    || value.includes('\0')
-    || hasControlChars(value)
-  ) {
-    return false;
-  }
-  const segments = value.split('/');
-  for (const segment of segments) {
-    if (segment === '.' || segment === '..') return false;
-  }
-  return true;
+  const body = value.endsWith('/') ? value.slice(0, -1) : value;
+  return isValidSkillId(body);
 }
 
 /** Validate, normalize, and strip host-only disk paths from one `SkillDefinition` (or `DiscoveredSkill`). */

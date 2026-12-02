@@ -1,11 +1,16 @@
 """Indexed O(log N + k) message paging, orthogonal batch toolFactsByRefs, and zero-body messageSummaries."""
 
 from bisect import bisect_left, bisect_right
+import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import stat as stat_mod
 from typing import Any, Sequence
 
 from ..errors import ServiceError
+from ..records import timeline as timeline_rec
 from ..records.conversation import SESSION_META_KEY, conversation_key, message_key
 from ..records.summary import (
     DEFAULT_PREVIEW_CHARS,
@@ -13,16 +18,19 @@ from ..records.summary import (
     VALID_MESSAGE_ROLES,
     truncate_preview,
 )
-from ..runtime.tools.evidence import load_evidence_value
+from ..runtime.tools.evidence import ARTIFACT_REF_RE, load_evidence_value
 from ..util.json_copy import clone
 
 _MAX_SAFE_INT = 9007199254740991
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_MESSAGES_PAGE_LIMIT = 50
 MAX_MESSAGES_PAGE_LIMIT = 500
 MAX_AROUND_SPAN = 500
 MAX_TOOL_REFS_BATCH = 256
 DEFAULT_SUMMARIES_LIMIT = 200
 MAX_SUMMARIES_LIMIT = 1000
+DEFAULT_HOST_ARTIFACT_LIMIT = 1_048_576
+MAX_HOST_ARTIFACT_LIMIT = 20_971_520
 
 
 def _is_safe_int(val: Any) -> bool:
@@ -580,4 +588,349 @@ def query_message_summaries(
         "totalMatching": total_matching,
         "items": items,
         "nextCursor": next_cursor,
+    }
+
+
+def query_branches(journal: Any) -> list[dict[str, Any]]:
+    """Return deterministic topology of all active and frozen branches (0 journal body pread)."""
+    tl = timeline_rec.checked_timeline(journal.records)
+    branches = tl.get("branches") or {}
+    nodes = tl.get("nodes") or {}
+    current = tl.get("current")
+    current_id = current["branchId"] if isinstance(current, dict) else None
+    items: list[dict[str, Any]] = []
+    for branch in branches.values():
+        head_node = nodes.get(branch["head"])
+        base_node = nodes.get(branch["baseHead"])
+        if head_node is None or base_node is None:
+            raise ServiceError("corrupt-session", 503)
+        items.append({
+            "branchId": branch["branchId"],
+            "head": branch["head"],
+            "baseHead": branch["baseHead"],
+            "headSeq": int(head_node["seq"]),
+            "baseSeq": int(base_node["seq"]),
+            "createdSeq": int(branch["createdSeq"]),
+            "frozen": bool(branch.get("frozen", False)),
+            "isCurrent": branch["branchId"] == current_id,
+        })
+    items.sort(key=lambda item: (item["createdSeq"], item["branchId"]))
+    return items
+
+
+def query_turns(
+    journal: Any,
+    conversation_id: str | None = None,
+    *,
+    branch_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return committed turns of one conversation on the selected branch in physical admission order."""
+    _resolved_branch_id, branch_seqs, cid = _resolve_target_branch_and_conversation(
+        journal,
+        branch_id=branch_id,
+        conversation_id=conversation_id,
+    )
+    sec = journal.secondary_meta
+    prefix = f"conv:{cid}:turn:"
+    turns: list[dict[str, Any]] = []
+    if branch_seqs is None:
+        active_map = sec.active_turns.get(cid)
+        if not active_map:
+            return []
+        for key in sec.key_order:
+            if not key.startswith(prefix):
+                continue
+            tid = key[len(prefix):]
+            entry = active_map.get(tid)
+            if entry is None:
+                continue
+            val = journal.read_record_at_seq(key, entry[0])
+            if isinstance(val, dict):
+                turns.append(val)
+        return turns
+
+    for key in sec.key_order:
+        if not key.startswith(prefix):
+            continue
+        seq = sec.latest_seq_in(key, branch_seqs)
+        if seq is None or not sec.is_non_null_at(key, seq):
+            continue
+        val = journal.read_record_at_seq(key, seq)
+        if isinstance(val, dict):
+            turns.append(val)
+    return turns
+
+
+def is_seq_visible_in_branch(
+    tl_idx: dict[str, Any],
+    target_branch_id: str | None,
+    visible_node_seqs: set[int] | None,
+    seq: int,
+) -> bool:
+    """Exact timeline-interval + lineage ``cutSeq`` visibility check for node and non-node commits."""
+    branches = tl_idx.get("branches") or {}
+    nodes = tl_idx.get("nodes") or {}
+    if not branches or target_branch_id is None or visible_node_seqs is None:
+        return True
+    target_branch = branches.get(target_branch_id)
+    if target_branch is None:
+        return False
+
+    all_node_seqs = {int(n["seq"]) for n in nodes.values()}
+    if seq in all_node_seqs:
+        return seq in visible_node_seqs
+
+    ordered_branches = sorted(
+        branches.values(),
+        key=lambda b: (int(b["createdSeq"]), str(b["branchId"])),
+    )
+
+    def _write_branch(s: int) -> dict[str, Any]:
+        chosen = ordered_branches[0]
+        for b in ordered_branches:
+            if int(b["createdSeq"]) <= s:
+                chosen = b
+            else:
+                break
+        return chosen
+
+    ancestor_cuts: dict[str, int] = {}
+    curr = target_branch
+    seen: set[str] = {curr["branchId"]}
+    while True:
+        base_node = nodes.get(curr["baseHead"])
+        if base_node is None:
+            break
+        base_seq = int(base_node["seq"])
+        anc = _write_branch(base_seq)
+        anc_id = anc["branchId"]
+        if anc_id == curr["branchId"] or anc_id in seen:
+            break
+        ancestor_cuts[anc_id] = base_seq
+        seen.add(anc_id)
+        curr = anc
+
+    wb = _write_branch(seq)
+    wb_id = wb["branchId"]
+    if wb_id == target_branch_id:
+        return True
+    cut = ancestor_cuts.get(wb_id)
+    return cut is not None and seq <= cut
+
+
+def _read_verified_artifact_file(path: Path, expected_sha: str) -> bytes:
+    """Confirm regular non-symlink file and verify full-file SHA-256 BEFORE any slicing."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise ServiceError("artifact-unavailable", 503, {"sha256": expected_sha}) from None
+    if stat_mod.S_ISLNK(st.st_mode) or not stat_mod.S_ISREG(st.st_mode):
+        raise ServiceError("artifact-unavailable", 503, {"sha256": expected_sha})
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        fst = os.fstat(fd)
+        if not stat_mod.S_ISREG(fst.st_mode):
+            raise ServiceError("artifact-unavailable", 503, {"sha256": expected_sha})
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw = b"".join(chunks)
+    except ServiceError:
+        raise
+    except OSError:
+        raise ServiceError("artifact-unavailable", 503, {"sha256": expected_sha}) from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise ServiceError(
+            "artifact-unavailable",
+            503,
+            {"sha256": expected_sha, "reason": "checksum-mismatch"},
+        )
+    return raw
+
+
+def query_read_artifact(
+    journal: Any,
+    artifacts_dir: Path,
+    artifact_ref: str,
+    options: dict[str, Any] | None = None,
+    *,
+    branch_id: str | None = None,
+    offset: int | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Controlled, branch-scoped, SHA-256-verified bounded slice read of one session artifact."""
+    if not isinstance(artifact_ref, str) or ARTIFACT_REF_RE.fullmatch(artifact_ref) is None:
+        raise _invalid_arg("artifactRef")
+
+    eff_branch_id = branch_id
+    eff_offset = offset
+    eff_limit = limit
+    if options is not None:
+        if not isinstance(options, dict):
+            raise _invalid_arg("options")
+        extra = set(options) - {"branchId", "branch_id", "offset", "limit"}
+        if extra:
+            raise _invalid_arg("options", {"unknownFields": sorted(extra)})
+        if "branchId" in options and "branch_id" in options:
+            raise _invalid_arg("branchId")
+        if eff_branch_id is None:
+            if "branchId" in options:
+                eff_branch_id = options["branchId"]
+            elif "branch_id" in options:
+                eff_branch_id = options["branch_id"]
+        if eff_offset is None and "offset" in options:
+            eff_offset = options["offset"]
+        if eff_limit is None and "limit" in options:
+            eff_limit = options["limit"]
+
+    if eff_branch_id is not None and (not isinstance(eff_branch_id, str) or not eff_branch_id):
+        raise _invalid_arg("branchId")
+    if eff_offset is None:
+        eff_offset = 0
+    if not _is_safe_int(eff_offset):
+        raise _invalid_arg("offset")
+    if eff_limit is None:
+        eff_limit = DEFAULT_HOST_ARTIFACT_LIMIT
+    if type(eff_limit) is not int or not 1 <= eff_limit <= MAX_HOST_ARTIFACT_LIMIT:
+        raise _invalid_arg("limit")
+
+    resolved_branch_id, branch_seqs, tl_idx = journal.resolve_branch_seqs(eff_branch_id)
+    if branch_seqs is not None:
+        visible_node_seqs: set[int] | None = branch_seqs
+    elif resolved_branch_id is not None:
+        vis = timeline_rec.visible(tl_idx, branch_id=resolved_branch_id)
+        visible_node_seqs = (
+            {int(tl_idx["nodes"][nid]["seq"]) for nid in vis["nodes"]}
+            if vis is not None
+            else None
+        )
+    else:
+        visible_node_seqs = None
+
+    sec = journal.secondary_meta
+    if branch_seqs is None:
+        visible_calls = [entry[1] for entry in sec.active_calls.values()]
+    else:
+        visible_calls = []
+        for key in sec.key_order:
+            if not key.startswith("call:"):
+                continue
+            cref = key[5:]
+            seq = sec.latest_seq_in(key, branch_seqs)
+            if seq is not None and sec.is_non_null_at(key, seq):
+                c_meta = sec.calls_meta_at.get((cref, seq))
+                if c_meta is not None:
+                    visible_calls.append(c_meta)
+
+    target_path: Path | None = None
+    expected_sha: str | None = None
+    kind: str | None = None
+
+    if artifact_ref.startswith("p1."):
+        for cm in visible_calls:
+            if cm.get("p1") == artifact_ref:
+                digest = cm.get("continuationDigest")
+                if isinstance(digest, str) and _HEX64_RE.fullmatch(digest) is not None:
+                    expected_sha = digest
+                    target_path = artifacts_dir / f"{digest}.json"
+                    kind = "text"
+                    break
+    else:
+        # Strict precedence:
+        # (a) CallMeta.{evidenceArtifactRef, argsArtifactRef, preparedArtifactRef} -> json
+        for cm in visible_calls:
+            if (
+                cm.get("evidenceArtifactRef") == artifact_ref
+                or cm.get("argsArtifactRef") == artifact_ref
+                or cm.get("preparedArtifactRef") == artifact_ref
+            ):
+                expected_sha = artifact_ref
+                target_path = artifacts_dir / f"{artifact_ref}.json"
+                kind = "json"
+                break
+
+        # (b) RequestMeta.resultBodyArtifactRef -> json (branch-isolated via timeline intervals)
+        if target_path is None:
+            for rref, req_seq in sec.request_refs_by_result_body.get(artifact_ref) or ():
+                if not sec.is_non_null_at(f"request:{rref}", req_seq):
+                    continue
+                if is_seq_visible_in_branch(tl_idx, resolved_branch_id, visible_node_seqs, req_seq):
+                    resp_dir = getattr(journal, "_response_artifacts_dir", None) or artifacts_dir
+                    expected_sha = artifact_ref
+                    target_path = Path(resp_dir) / f"{artifact_ref}.json"
+                    kind = "json"
+                    break
+
+        # (c) CallMeta.continuationDigest -> text
+        if target_path is None:
+            for cm in visible_calls:
+                if cm.get("continuationDigest") == artifact_ref:
+                    expected_sha = artifact_ref
+                    target_path = artifacts_dir / f"{artifact_ref}.json"
+                    kind = "text"
+                    break
+
+        # (d) Externalized MessageMeta.imageArtifactRefs / CallMeta.receiptImageRefs -> binary
+        if target_path is None:
+            matched_image = any(
+                artifact_ref in (cm.get("receiptImageRefs") or ())
+                for cm in visible_calls
+            )
+            if not matched_image:
+                if branch_seqs is None:
+                    for conv_map in sec.active_conv_messages.values():
+                        if any(
+                            artifact_ref in (m_meta.get("imageArtifactRefs") or ())
+                            for _mseq, m_meta in conv_map.values()
+                        ):
+                            matched_image = True
+                            break
+                else:
+                    for cid in sec.conv_msg_all_indices:
+                        metas = sec.get_conversation_message_metas(cid, branch_seqs)
+                        if any(
+                            artifact_ref in (m_meta.get("imageArtifactRefs") or ())
+                            for m_meta in metas
+                        ):
+                            matched_image = True
+                            break
+            if matched_image:
+                expected_sha = artifact_ref
+                target_path = artifacts_dir / f"{artifact_ref}.bin"
+                kind = "binary"
+
+    if target_path is None or expected_sha is None or kind is None:
+        raise ServiceError("artifact-not-found", 404, {"artifactRef": artifact_ref})
+
+    raw = _read_verified_artifact_file(target_path, expected_sha)
+    total_bytes = len(raw)
+    if eff_offset >= total_bytes:
+        sliced = b""
+        done = True
+    else:
+        end = min(total_bytes, eff_offset + eff_limit)
+        sliced = raw[eff_offset:end]
+        done = (eff_offset + len(sliced)) >= total_bytes
+
+    return {
+        "artifactRef": artifact_ref,
+        "sha256": expected_sha,
+        "kind": kind,
+        "bytes": sliced,
+        "offset": eff_offset,
+        "totalBytes": total_bytes,
+        "done": done,
     }

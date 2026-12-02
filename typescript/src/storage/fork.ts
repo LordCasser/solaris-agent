@@ -515,21 +515,11 @@ function buildForkPayloadFromSlice(params: {
   const visibleNodeSet = cutRange !== null && cutRange.nodes.length > 0 ? new Set(cutRange.nodes) : null;
   const rootNodeId = cutRange?.nodes[0];
 
-  let rootConversationId = ROOT_CONVERSATION_ID;
-  for (const ch of filteredRows[0]!.changes) {
-    if (ch.id === SESSION_META_KEY && isJsonObject(ch.value) && typeof ch.value.rootConversationId === 'string') {
-      rootConversationId = ch.value.rootConversationId;
-    }
-  }
-  const rootConvKey = `${CONVERSATION_PREFIX}${rootConversationId}`;
-
   let lastVisibleMetaNewSeq = 1;
-  let lastVisibleRootConvNewSeq = 1;
   for (let i = 0; i < filteredRows.length; i += 1) {
     const newSeq = i + 1;
     for (const ch of filteredRows[i]!.changes) {
       if (ch.id === SESSION_META_KEY) lastVisibleMetaNewSeq = newSeq;
-      if (ch.id === rootConvKey) lastVisibleRootConvNewSeq = newSeq;
     }
   }
 
@@ -585,9 +575,6 @@ function buildForkPayloadFromSlice(params: {
           value: {
             ...ch.value,
             activeBranchId: forkBranchId,
-            ...(ch.id === rootConvKey && cleanMetadata !== undefined && newSeq === lastVisibleRootConvNewSeq
-              ? { metadata: clone(cleanMetadata) }
-              : {}),
           },
         });
         continue;
@@ -857,7 +844,7 @@ async function existsAsync(p: string): Promise<boolean> {
   }
 }
 
-/** Non-blocking materialization of forked artifacts, skills snapshot, and destination journal file. */
+/** Non-blocking materialization of forked artifacts and destination journal file. */
 export async function writeForkedSessionFilesAsync(params: {
   readonly sourceSessionId: string;
   readonly sourcePaths: SessionPaths;
@@ -938,16 +925,6 @@ export async function writeForkedSessionFilesAsync(params: {
   } else {
     await copyReferencedArtifacts(sourcePaths.artifactsDir, destPaths.artifactsDir, required.mainFiles);
     await copyReferencedArtifacts(sourcePaths.responseArtifactsDir, destPaths.responseArtifactsDir, required.responseFiles);
-  }
-  if (await existsAsync(sourcePaths.skillsPath)) {
-    try {
-      await copyFile(sourcePaths.skillsPath, destPaths.skillsPath);
-    } catch {
-      if (!(await existsAsync(sourcePaths.journalPath))) {
-        throw new ServiceError('session-not-found', 404, { sessionId: sourceSessionId });
-      }
-      throw new ServiceError('storage-failed', 503);
-    }
   }
 
   const buf = Buffer.from(fullPayloadText, 'utf8');
@@ -1046,16 +1023,6 @@ export function writeForkedSessionFiles(params: {
   } else {
     copyReferencedArtifacts(sourcePaths.artifactsDir, destPaths.artifactsDir, required.mainFiles);
     copyReferencedArtifacts(sourcePaths.responseArtifactsDir, destPaths.responseArtifactsDir, required.responseFiles);
-  }
-  if (existsSync(sourcePaths.skillsPath)) {
-    try {
-      copyFileSync(sourcePaths.skillsPath, destPaths.skillsPath);
-    } catch {
-      if (!existsSync(sourcePaths.journalPath)) {
-        throw new ServiceError('session-not-found', 404, { sessionId: sourceSessionId });
-      }
-      throw new ServiceError('storage-failed', 503);
-    }
   }
 
   const buf = Buffer.from(fullPayloadText, 'utf8');

@@ -1,4 +1,4 @@
-//! 日志派生索引（v6 统一格式）：不可变生成文件 `g/<sha256>.idx` 加轻量 `manifest.json`。
+//! 日志派生索引（v7 统一格式）：不可变生成文件 `g/<sha256>.idx` 加轻量 `manifest.json`。
 //!
 //! JSONL 与 `artifacts/` 仍是唯一权威事实源。`index/` 为 100% 可丢弃重算衍生副产物：
 //! - `manifest.json` 含 `session`（`sessionId`、`schemaVersion: 6`、`initializationCommitDigest`）、
@@ -22,8 +22,8 @@ use crate::errors::{Error, Result};
 use crate::records::conversation::SESSION_SCHEMA_VERSION;
 use crate::records::summary::{RowMeta, is_always_working_set_key};
 
-pub(crate) const INDEX_VERSION: u64 = 6;
-pub(crate) const VALIDATION_FAMILY: &str = "journal-v6";
+pub(crate) const INDEX_VERSION: u64 = 7;
+pub(crate) const VALIDATION_FAMILY: &str = "journal-v7";
 pub(crate) const PUBLISH_PENDING_BYTES: u64 = 1024 * 1024;
 pub(crate) const PUBLISH_PENDING_BATCHES: u64 = 128;
 
@@ -432,10 +432,6 @@ pub(crate) fn expected_session_id(
             .unwrap_or_default()
             .to_owned(),
     }
-}
-
-pub(crate) fn canonical_json(value: &Value) -> Result<String> {
-    Ok(crate::util::canonical_json_string(value))
 }
 
 pub(crate) fn value_digest(value: &Value) -> Result<String> {

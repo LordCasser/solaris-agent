@@ -3,10 +3,13 @@
 //! `SecondaryMetaIndex` and shallow on-demand `pread` (Layer 5).
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
 use std::ops::Bound;
 use std::path::Path;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
@@ -15,9 +18,10 @@ use crate::records::conversation::{
 use crate::records::interaction::load_interactions;
 use crate::records::summary::{DEFAULT_PREVIEW_CHARS, MAX_PREVIEW_CHARS, truncate_unicode_scalars};
 use crate::records::timeline::{checked_timeline, visible};
-use crate::runtime::tools::evidence::load_evidence_value;
+use crate::runtime::tools::evidence::{is_valid_artifact_ref, load_evidence_value};
 use crate::storage::journal_index::ManifestSummary;
 use crate::storage::{Journal, MsgSlot};
+use crate::util::base64::encode as base64_encode;
 
 const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
 const MAX_MESSAGES_PAGE_LIMIT: usize = 500;
@@ -25,6 +29,8 @@ const MAX_TOOL_FACTS_BY_REFS: usize = 256;
 const MAX_SUMMARIES_LIMIT: usize = 1000;
 const DEFAULT_MESSAGES_PAGE_LIMIT: usize = 50;
 const DEFAULT_SUMMARIES_LIMIT: usize = 200;
+pub const DEFAULT_READ_ARTIFACT_BYTES: usize = 1_048_576;
+pub const MAX_READ_ARTIFACT_BYTES: usize = 20_971_520;
 
 // ==================== Public Strongly-Typed API Types ====================
 
@@ -488,6 +494,107 @@ impl SessionSummary {
     }
 }
 
+/// Branch topology summary returned by [`crate::Session::branches`] and [`crate::SessionInspector::branches`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchSummary {
+    pub branch_id: String,
+    pub head: String,
+    pub base_head: String,
+    pub head_seq: u64,
+    pub base_seq: u64,
+    pub created_seq: u64,
+    pub frozen: bool,
+    pub is_current: bool,
+}
+
+impl BranchSummary {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "branchId": self.branch_id,
+            "head": self.head,
+            "baseHead": self.base_head,
+            "headSeq": self.head_seq,
+            "baseSeq": self.base_seq,
+            "createdSeq": self.created_seq,
+            "frozen": self.frozen,
+            "isCurrent": self.is_current,
+        })
+    }
+}
+
+/// Options for [`crate::Session::read_artifact`] and [`crate::SessionInspector::read_artifact`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadArtifactOptions {
+    pub branch_id: Option<String>,
+    pub offset: u64,
+    pub limit: Option<usize>,
+}
+
+impl ReadArtifactOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_branch_id(mut self, branch_id: impl Into<String>) -> Self {
+        self.branch_id = Some(branch_id.into());
+        self
+    }
+
+    pub fn with_offset(mut self, offset: u64) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+}
+
+/// Semantic kind of a verified persisted artifact returned by [`ArtifactSlice`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactKind {
+    Json,
+    Text,
+    Binary,
+}
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Text => "text",
+            Self::Binary => "binary",
+        }
+    }
+}
+
+/// Verified byte slice returned by [`crate::Session::read_artifact`] and [`crate::SessionInspector::read_artifact`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactSlice {
+    pub artifact_ref: String,
+    pub sha256: String,
+    pub kind: ArtifactKind,
+    pub bytes: Vec<u8>,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub done: bool,
+}
+
+impl ArtifactSlice {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "artifactRef": self.artifact_ref,
+            "sha256": self.sha256,
+            "kind": self.kind.as_str(),
+            "bytesBase64": base64_encode(&self.bytes),
+            "offset": self.offset,
+            "totalBytes": self.total_bytes,
+            "done": self.done,
+        })
+    }
+}
+
 // ==================== Branch & Conversation Resolution ====================
 
 struct ResolvedBranch {
@@ -811,21 +918,20 @@ pub(crate) fn build_tool_fact(val: &Value) -> Value {
 }
 
 /// Indexed, lazy `tool_facts` filtering through `SecondaryMetaIndex` first and `pread`ing ONLY
-/// the sliced `[cursor..cursor+limit]` page.
+/// the sliced `[cursor..cursor+limit]` page on the active or specified `branch_id`.
 pub(crate) fn project_tool_facts_from_journal(
     journal: &mut Journal,
     conversation_id: Option<&str>,
     turn_id: Option<&str>,
+    branch_id: Option<&str>,
     limit: Option<usize>,
     cursor: usize,
 ) -> Result<Vec<Value>> {
+    let resolved = resolve_branch_view(journal, branch_id)?;
     let slice: Vec<(String, u64)> = {
-        let active_calls = &journal.secondary().active_calls;
-        let mut matched: Vec<(&str, u64)> = Vec::new();
-        for key in journal.order() {
-            let Some((seq, meta)) = active_calls.get(key) else {
-                continue;
-            };
+        let calls = journal.resolve_branch_calls_meta(resolved.branch_seqs.as_ref());
+        let mut matched: Vec<(String, u64)> = Vec::new();
+        for (key, seq, meta) in calls {
             if let Some(cid) = conversation_id
                 && meta.conversation_id != cid
             {
@@ -836,7 +942,7 @@ pub(crate) fn project_tool_facts_from_journal(
             {
                 continue;
             }
-            matched.push((key.as_str(), *seq));
+            matched.push((key, seq));
         }
         let tail = if cursor < matched.len() {
             &matched[cursor..]
@@ -847,7 +953,7 @@ pub(crate) fn project_tool_facts_from_journal(
             Some(lim) => &tail[..tail.len().min(lim)],
             None => tail,
         };
-        sliced.iter().map(|&(k, s)| (k.to_owned(), s)).collect()
+        sliced.to_vec()
     };
     let mut items = Vec::with_capacity(slice.len());
     for (key, seq) in slice {
@@ -858,6 +964,247 @@ pub(crate) fn project_tool_facts_from_journal(
         }
     }
     Ok(items)
+}
+
+/// Zero-pread timeline branch topology enumeration sorted by `(createdSeq ASC, branchId ASCII ASC)`.
+pub(crate) fn project_branches(journal: &Journal) -> Result<Vec<BranchSummary>> {
+    let tl = checked_timeline(journal.working_set())?;
+    let current_bid = tl.current.as_ref().map(|c| c.branch_id.as_str());
+    let mut out = Vec::with_capacity(tl.branches.len());
+    for (bid, br) in &tl.branches {
+        let head_seq = tl
+            .nodes
+            .get(&br.head)
+            .ok_or_else(|| Error::new("corrupt-session", 503))?
+            .seq;
+        let base_seq = tl
+            .nodes
+            .get(&br.base_head)
+            .ok_or_else(|| Error::new("corrupt-session", 503))?
+            .seq;
+        out.push(BranchSummary {
+            branch_id: bid.clone(),
+            head: br.head.clone(),
+            base_head: br.base_head.clone(),
+            head_seq,
+            base_seq,
+            created_seq: br.created_seq,
+            frozen: br.frozen,
+            is_current: current_bid == Some(bid.as_str()),
+        });
+    }
+    out.sort_by(|a, b| (a.created_seq, &a.branch_id).cmp(&(b.created_seq, &b.branch_id)));
+    Ok(out)
+}
+
+/// Branch-aware conversation turns projection:
+/// - Omitted `conversation_id` resolves target branch's `foregroundConversationId`;
+/// - Explicit unknown `conversation_id` returns `404 conversation-not-found`;
+/// - Unknown `branch_id` returns `404 branch-not-found`.
+pub(crate) fn project_turns_in_branch(
+    journal: &mut Journal,
+    conversation_id: Option<&str>,
+    branch_id: Option<&str>,
+) -> Result<Vec<Value>> {
+    let resolved = resolve_branch_view(journal, branch_id)?;
+    let cid = resolve_conversation_in_branch(
+        journal,
+        conversation_id,
+        resolved.branch_seqs.as_ref(),
+    )?;
+    journal.load_conversation_turns_in_branch(&cid, resolved.branch_seqs.as_ref())
+}
+
+/// Branch-scoped, symlink-safe, full-file SHA-256-verified read-only artifact slicing.
+///
+/// Strict precedence for `<64-hex>` refs:
+/// - (a) `CallMeta.{evidence, args, prepared}` -> `<ref>.json` (`Json`)
+/// - (b) branch-visible `RequestMeta.result_body_artifact_ref` -> `<ref>.json` (`Json`)
+/// - (c) `CallMeta.continuation_digest` -> `<ref>.json` (`Text`)
+/// - (d) `MessageMeta.image_artifact_refs` / `CallMeta.receipt_image_refs` -> `<ref>.bin` (`Binary`)
+///
+/// Always checks symlink safety and verifies full-file SHA-256 BEFORE applying `offset`/`limit` slicing.
+pub(crate) fn project_read_artifact(
+    journal: &Journal,
+    artifacts_dir: &Path,
+    artifact_ref: &str,
+    options: &ReadArtifactOptions,
+) -> Result<ArtifactSlice> {
+    if !is_valid_artifact_ref(artifact_ref) {
+        return Err(Error::new("invalid-arguments", 400)
+            .with_details(json!({"field": "artifactRef", "artifactRef": artifact_ref})));
+    }
+    if options.offset > MAX_SAFE_INTEGER {
+        return Err(Error::new("invalid-arguments", 400)
+            .with_details(json!({"field": "offset", "offset": options.offset})));
+    }
+    let limit = options.limit.unwrap_or(DEFAULT_READ_ARTIFACT_BYTES);
+    if !(1..=MAX_READ_ARTIFACT_BYTES).contains(&limit) {
+        return Err(Error::new("invalid-arguments", 400).with_details(json!({
+            "field": "limit",
+            "limit": limit,
+            "maxBytes": MAX_READ_ARTIFACT_BYTES,
+        })));
+    }
+
+    let tl = checked_timeline(journal.working_set())?;
+    let (target_branch_id, vis_seqs, is_active) =
+        if tl.current.is_none() && options.branch_id.is_none() {
+            (None, None, true)
+        } else {
+            let vis = visible(&tl, options.branch_id.as_deref(), None)?.ok_or_else(|| {
+                Error::new("branch-not-found", 404)
+                    .with_details(json!({"branchId": options.branch_id}))
+            })?;
+            let active = options.branch_id.is_none()
+                || tl
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| Some(c.branch_id.as_str()) == vis.branch_id.as_deref());
+            (vis.branch_id, vis.seqs, active)
+        };
+
+    let call_filter_seqs = if is_active { None } else { vis_seqs.as_ref() };
+    let branch_calls = journal.resolve_branch_calls_meta(call_filter_seqs);
+
+    let resolved_target: Option<(String, ArtifactKind, String)> = if artifact_ref.starts_with("p1.") {
+        branch_calls.iter().find_map(|(_, _, meta)| {
+            if meta.p1.as_deref() == Some(artifact_ref)
+                && let Some(ref digest) = meta.continuation_digest
+            {
+                Some((
+                    digest.clone(),
+                    ArtifactKind::Text,
+                    format!("{digest}.json"),
+                ))
+            } else {
+                None
+            }
+        })
+    } else {
+        // (a) CallMeta.{evidence, args, prepared} -> Json
+        let from_call_json = branch_calls.iter().any(|(_, _, meta)| {
+            meta.evidence_artifact_ref.as_deref() == Some(artifact_ref)
+                || meta.args_artifact_ref.as_deref() == Some(artifact_ref)
+                || meta.prepared_artifact_ref.as_deref() == Some(artifact_ref)
+        });
+        if from_call_json {
+            Some((
+                artifact_ref.to_owned(),
+                ArtifactKind::Json,
+                format!("{artifact_ref}.json"),
+            ))
+        } else {
+            // (b) Branch-visible RequestMeta.result_body_artifact_ref -> Json
+            let branch_requests = journal.resolve_branch_requests_meta(
+                &tl,
+                target_branch_id.as_deref(),
+                vis_seqs.as_ref(),
+            );
+            let from_request_body = branch_requests
+                .iter()
+                .any(|rm| rm.result_body_artifact_ref.as_deref() == Some(artifact_ref));
+            if from_request_body {
+                Some((
+                    artifact_ref.to_owned(),
+                    ArtifactKind::Json,
+                    format!("{artifact_ref}.json"),
+                ))
+            } else {
+                // (c) CallMeta.continuation_digest -> Text
+                let from_continuation = branch_calls
+                    .iter()
+                    .any(|(_, _, meta)| meta.continuation_digest.as_deref() == Some(artifact_ref));
+                if from_continuation {
+                    Some((
+                        artifact_ref.to_owned(),
+                        ArtifactKind::Text,
+                        format!("{artifact_ref}.json"),
+                    ))
+                } else {
+                    // (d) Committed MessageMeta.image_artifact_refs / CallMeta.receipt_image_refs -> Binary
+                    let from_receipt_img = branch_calls.iter().any(|(_, _, meta)| {
+                        meta.receipt_image_refs.iter().any(|r| r == artifact_ref)
+                    });
+                    let from_msg_img = if from_receipt_img {
+                        true
+                    } else {
+                        journal
+                            .resolve_all_branch_messages_meta(call_filter_seqs)
+                            .iter()
+                            .any(|mm| mm.image_artifact_refs.iter().any(|r| r == artifact_ref))
+                    };
+                    if from_msg_img {
+                        Some((
+                            artifact_ref.to_owned(),
+                            ArtifactKind::Binary,
+                            format!("{artifact_ref}.bin"),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    };
+
+    let Some((expected_sha256, kind, filename)) = resolved_target else {
+        return Err(Error::new("artifact-not-found", 404)
+            .with_details(json!({"artifactRef": artifact_ref})));
+    };
+
+    // Always verify non-symlink regular file + full-file SHA-256 BEFORE slicing (even when
+    // `offset >= total_bytes` or `total_bytes == 0`)!
+    let unavailable = || {
+        Error::new("artifact-unavailable", 503).with_details(json!({"artifactRef": artifact_ref}))
+    };
+    let dir_meta = fs::symlink_metadata(artifacts_dir).map_err(|_| unavailable())?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(unavailable());
+    }
+    let target = artifacts_dir.join(&filename);
+    let file_meta = fs::symlink_metadata(&target).map_err(|_| unavailable())?;
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return Err(unavailable());
+    }
+    let mut file = File::open(&target).map_err(|_| unavailable())?;
+    let opened_meta = file.metadata().map_err(|_| unavailable())?;
+    if !opened_meta.is_file() {
+        return Err(unavailable());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (file_meta.dev(), file_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(unavailable());
+        }
+    }
+    let mut raw = Vec::with_capacity(opened_meta.len() as usize);
+    file.read_to_end(&mut raw).map_err(|_| unavailable())?;
+    let actual_sha256 = format!("{:x}", Sha256::digest(&raw));
+    if actual_sha256 != expected_sha256 {
+        return Err(unavailable());
+    }
+
+    let total_bytes = raw.len() as u64;
+    let bytes = if options.offset >= total_bytes {
+        Vec::new()
+    } else {
+        let start = options.offset as usize;
+        let end = start.saturating_add(limit).min(raw.len());
+        raw[start..end].to_vec()
+    };
+    let done = options.offset.saturating_add(bytes.len() as u64) >= total_bytes;
+
+    Ok(ArtifactSlice {
+        artifact_ref: artifact_ref.to_owned(),
+        sha256: expected_sha256,
+        kind,
+        bytes,
+        offset: options.offset,
+        total_bytes,
+        done,
+    })
 }
 
 /// Branch-aware, O(1)-`pread` `tool_value` lookup (`503 artifact-unavailable` on missing/tampered/corrupt artifact).

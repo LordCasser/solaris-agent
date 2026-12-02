@@ -24,9 +24,7 @@ use crate::runtime::tools::arguments::{is_oversized_raw_arguments, persist_raw_a
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::records::call_change;
 use crate::runtime::tools::registry::{AnnouncedToolPool, evaluate_conversation_tools};
-use crate::surface::skills::{
-    LoadedSkillSnapshot, evaluate_skill_disclosure, load_active_skills,
-};
+use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
 use crate::surface::{EffectiveSurface, HostSurfaceSnapshot};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -57,7 +55,6 @@ impl ConversationTurnDriver {
         profile: &ProfileDefinition,
         scheduling_enabled: bool,
         pinned_core: &Arc<HostSurfaceSnapshot>,
-        pinned_skill_snapshot: &Arc<LoadedSkillSnapshot>,
     ) -> Result<StepSamplingOutcome> {
         let active_binding = conv["activeBinding"].clone();
         let limits = self
@@ -127,7 +124,6 @@ impl ConversationTurnDriver {
                     &sess_ov,
                     &st.memory_overrides,
                     &st.journal,
-                    pinned_skill_snapshot,
                     has_compact,
                     has_bg,
                 );
@@ -142,13 +138,13 @@ impl ConversationTurnDriver {
                     .collect();
                 let loaded_skills = load_active_skills(
                     &loaded_ids,
-                    pinned_skill_snapshot,
-                    self.core.data_dir(),
-                )?;
+                    Some(profile),
+                    &pinned_core.skills,
+                );
                 let skill_disc = evaluate_skill_disclosure(
-                    &profile.id,
+                    Some(profile),
                     &loaded_ids,
-                    pinned_skill_snapshot,
+                    &pinned_core.skills,
                 );
                 let sys_prompt = assemble_system_prompt(
                     &profile,

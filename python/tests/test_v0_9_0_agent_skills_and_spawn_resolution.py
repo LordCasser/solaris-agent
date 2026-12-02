@@ -40,7 +40,7 @@ from solaris_agent import (
 )
 from solaris_agent.runtime.tools.evidence import MODEL_OUTPUT_BYTES, encode_artifact_page
 from solaris_agent.runtime.tools.projection import build_skill_overflow_preview, projected_content
-from solaris_agent.storage.layout import session_paths_of, skill_blobs_dir_of
+from solaris_agent.storage.layout import session_paths_of
 
 
 DEFAULT_PROVIDER = {
@@ -305,26 +305,7 @@ def test_parse_skill_dir_and_discover_skills_security_and_bounds(tmp_path: Path)
 
 def test_host_surface_skills_cas_storage_guards_and_corrupt_session(tmp_path: Path):
     async def run():
-        # Storage layout guards against .skill-blobs collisions under BOTH volume and session lock scopes
-        for scope in ("volume", "session"):
-            for bad_storage in (
-                {"lockScope": scope, "sessionsDir": ".skill-blobs"},
-                {"lockScope": scope, "sessionsDir": ".SKILL-BLOBS/sub"},
-                {"lockScope": scope, "lockFile": ".skill-blobs"},
-                {"lockScope": scope, "lockFile": ".skill-blobs-wal"},
-                {"lockScope": scope, "lockFile": ".skill-blobs-shm"},
-                {"lockScope": scope, "lockFile": ".skill-blobs-journal"},
-            ):
-                with pytest.raises(ServiceError) as ei:
-                    create_agent_server(
-                        data_dir=tmp_path / "bad_layout",
-                        storage=bad_storage,
-                        profiles=[define_profile(id="p", instructions="I", models={"default": "prov/fast"})],
-                        providers=[DEFAULT_PROVIDER],
-                    )
-                assert ei.value.code == "invalid-server-config" and ei.value.status == 400
-
-        # Profile.knowledge rejects removed keys & invalid patterns & unregistered exact skills
+        # Profile.knowledge rejects removed keys & invalid patterns
         for bad_kw in (
             {"skillsDirectory": "/tmp/x"},
             {"onDemandSkills": ["a"]},
@@ -336,15 +317,20 @@ def test_host_surface_skills_cas_storage_guards_and_corrupt_session(tmp_path: Pa
                 define_profile(id="p", instructions="I", models={"default": "prov/fast"}, knowledge=bad_kw)
             assert ei_p.value.code == "invalid-profile" and ei_p.value.status == 400
 
+        # v0.11.0: Profile.knowledge.defaultSkills is a declarative selector (syntax-only at startup; missing skill allowed!)
         p_unreg = define_profile(
             id="p",
             instructions="I",
             models={"default": "prov/fast"},
             knowledge={"defaultSkills": ["missing/skill"]},
         )
-        with pytest.raises(ServiceError) as ei_unreg:
-            create_agent_server(data_dir=tmp_path / "u", profiles=[p_unreg], providers=[DEFAULT_PROVIDER])
-        assert ei_unreg.value.code == "skill-not-registered" and ei_unreg.value.status == 400
+        srv_decl = create_agent_server(data_dir=tmp_path / "u", profiles=[p_unreg], providers=[DEFAULT_PROVIDER])
+        try:
+            s_decl = await srv_decl.create_session(session_id="s-decl", profile_id="p")
+            assert s_decl.conversations.foreground().record()["activeBinding"]["loadedSkills"] == []
+            await s_decl.close()
+        finally:
+            await srv_decl.close()
 
         # DiscoveredSkill + plain SkillDefinition dict registration strips host paths; list_skills & body-edit changed=True
         src_root = tmp_path / "src_skills"
@@ -374,7 +360,7 @@ def test_host_surface_skills_cas_storage_guards_and_corrupt_session(tmp_path: Pa
             knowledge={"defaultSkills": ["domain/jvm"], "allowedSkills": ["domain/*"]},
         )
 
-        # Coexistence of lockScope='session' + sessionsDir='' + .skill-blobs/
+        # Coexistence of lockScope='session' + sessionsDir='' with zero .skill-blobs/ and zero skills.json!
         vol_dir = tmp_path / "vol"
         sess_storage = StorageOptions(lock_scope="session", sessions_dir="", layout="per-session-dir")
         srv = create_agent_server(
@@ -393,80 +379,41 @@ def test_host_surface_skills_cas_storage_guards_and_corrupt_session(tmp_path: Pa
                 assert "rootDir" not in item and "filePath" not in item and "skillDir" not in item
             assert [s["id"] for s in srv.list_skills(prefix="domain/")] == ["domain/jvm"]
 
-            # 0-skill session writes ZERO skills.json file
+            # Zero skills.json and zero .skill-blobs/ created anywhere!
             s_zero = await srv.create_session(session_id="s-zero", profile_id="zero")
             zero_paths = session_paths_of(vol_dir, sess_storage, "s-zero")
-            assert not zero_paths.skills_path.exists()
-            # Incremental materialization on conversations.create for previously unmaterialized profile `extra`
+            assert not (zero_paths.session_dir / "skills.json").exists()
             c_ex = await s_zero.conversations.create(profile_id="extra", parent_id="main", conversation_id="c_ex")
             assert c_ex.record()["activeBinding"]["loadedSkills"] == ["domain/jvm"]
-            assert zero_paths.skills_path.is_file()
-            manifest_zero = json.loads(zero_paths.skills_path.read_text(encoding="utf-8"))
-            assert manifest_zero["version"] == 2 and "extra" in manifest_zero["profiles"]
+            assert not (zero_paths.session_dir / "skills.json").exists()
             await s_zero.close()
 
-            # Two sessions share deduplicated blobs in <dataDir>/.skill-blobs/
             s1 = await srv.create_session(session_id="s-one", profile_id="main")
             s2 = await srv.create_session(session_id="s-two", profile_id="main")
-            blobs_dir = skill_blobs_dir_of(vol_dir)
-            assert blobs_dir.is_dir()
-            blob_files = sorted(p.name for p in blobs_dir.iterdir() if p.name.endswith(".md"))
-            assert len(blob_files) == 2
-            # list_sessions skips .skill-blobs
-            assert ".skill-blobs" not in srv.list_sessions()
+            assert not (vol_dir / ".skill-blobs").exists()
             assert sorted(srv.list_sessions()) == ["s-one", "s-two", "s-zero"]
 
-            # delete_session preserves .skill-blobs/
             await s2.close()
             await srv.delete_session("s-two")
-            assert sorted(p.name for p in blobs_dir.iterdir() if p.name.endswith(".md")) == blob_files
 
-            # Editing skill body triggers changed=True & generation increment; without refreshOpenSessionSkills, s1 stays frozen
+            # Editing skill body triggers changed=True & generation increment, immediately reflected in live surface!
             gen_before = srv.generation
             plain_v2 = {**plain_skill, "body": "JVM body v2 EDITED"}
             upd = await srv.update_surface(skills=[*disc.skills, plain_v2])
             assert upd["changed"] is True
             assert srv.generation == gen_before + 1
-            assert s1.skill_snapshot.read_body("domain/jvm") == "JVM body v1"
+            assert srv.surface.skills["domain/jvm"].body == "JVM body v2 EDITED"
             await s1.close()
 
-            # Corrupt skills.json (non-v2 or invalid JSON) -> 503 corrupt-session (NEVER silent empty)
+            # Legacy leftover corrupt skills.json in an existing v6 session dir is silently ignored on open
+            # and cleaned up best-effort on delete_session!
             s1_paths = session_paths_of(vol_dir, sess_storage, "s-one")
-            orig_manifest = s1_paths.skills_path.read_text(encoding="utf-8")
-            s1_paths.skills_path.write_text('{"version": 1, "bodies": {}}', encoding="utf-8")
-            with pytest.raises(ServiceError) as ei_v1:
-                await srv.open_session("s-one")
-            assert ei_v1.value.code == "corrupt-session" and ei_v1.value.status == 503
-
-            s1_paths.skills_path.write_text("{corrupt json", encoding="utf-8")
-            with pytest.raises(ServiceError) as ei_badjson:
-                await srv.open_session("s-one")
-            assert ei_badjson.value.code == "corrupt-session" and ei_badjson.value.status == 503
-
-            # Restore manifest, tamper CAS blob bytes -> read_body / Turn Start raises 503 corrupt-session!
-            s1_paths.skills_path.write_text(orig_manifest, encoding="utf-8")
-            base_sha = json.loads(orig_manifest)["skills"]["core/base"]["sha256"]
-            blob_path = blobs_dir / f"{base_sha}.md"
-            orig_blob = blob_path.read_bytes()
-            blob_path.write_bytes(b"TAMPERED BYTES")
+            (s1_paths.session_dir / "skills.json").write_text("{corrupt legacy json", encoding="utf-8")
             s1_open = await srv.open_session("s-one")
-            with pytest.raises(ServiceError) as ei_tamper:
-                s1_open.skill_snapshot.read_body("core/base")
-            assert ei_tamper.value.code == "corrupt-session" and ei_tamper.value.status == 503
-
-            # Symlinked blob in .skill-blobs/ -> write_skill_blob rejects with 503 storage-failed!
-            blob_path.unlink()
-            decoy = tmp_path / "decoy.md"
-            decoy.write_bytes(orig_blob)
-            os.symlink(decoy, blob_path)
-            with pytest.raises(ServiceError) as ei_sym_read:
-                s1_open.skill_snapshot.read_body("core/base")
-            assert ei_sym_read.value.code == "corrupt-session" and ei_sym_read.value.status == 503
+            assert s1_open.view()["sessionId"] == "s-one"
             await s1_open.close()
-
-            with pytest.raises(ServiceError) as ei_sym_write:
-                await srv.create_session(session_id="s-sym-fail", profile_id="main")
-            assert ei_sym_write.value.code == "storage-failed" and ei_sym_write.value.status == 503
+            await srv.delete_session("s-one")
+            assert not s1_paths.session_dir.exists()
         finally:
             await srv.close()
 
@@ -559,7 +506,6 @@ def test_resolve_spawn_inherit_skills_cancel_race_live_update_and_active_binding
                 )
                 await srv_box[0].update_surface(
                     profiles=[p_parent, p_ver_narrow],
-                    refresh_open_session_skills=True,
                 )
                 return None  # Top-level None -> inherit parent metadata & recompute live base_skills!
             return None
@@ -889,7 +835,7 @@ def test_turn_start_pinned_snapshot_kv_safe_load_skill_overflow_and_two_stage_di
             await sess.submit("MID_TURN_REFRESH")
             await asyncio.wait_for(wait_entered.wait(), timeout=2.0)
             skills_v2 = [{"id": "core/pinned", "description": "Pinned rule", "body": "PINNED_BODY_V2"}, *skills[1:]]
-            await srv.update_surface(skills=skills_v2, refresh_open_session_skills=True)
+            await srv.update_surface(skills=skills_v2)
             wait_release.set()
             await sess.when_idle(timeout_s=5.0)
             assert sess.turns("main")[-1]["output"] == "step2_sys_has_v1=True"
@@ -1452,9 +1398,9 @@ def test_read_artifact_mount_predicate_incremental_spawn_materialization_and_bud
             assert {"load_skill", "read_artifact"} <= seen_tools_by_user["LOAD_HUGE"]
             assert "secret_domain_tool" not in seen_tools_by_user["LOAD_HUGE"]
 
-            # Now remove all skills from profile via refresh_open_session_skills=True (none pinned -> allowed!)
+            # Now remove all skills from profile (live surface -> no 409!)
             p_no_skills = define_profile(id="only_skill", instructions="Only skill", models={"default": "prov/fast"}, tools=[])
-            await srv.update_surface(profiles=[p_no_skills, p_unlimited, p_search_only], refresh_open_session_skills=True)
+            await srv.update_surface(profiles=[p_no_skills, p_unlimited, p_search_only])
             await s_os.submit("AFTER_REMOVE")
             await s_os.when_idle()
             assert "load_skill" not in seen_tools_by_user["AFTER_REMOVE"]
@@ -1495,11 +1441,10 @@ def test_read_artifact_mount_predicate_incremental_spawn_materialization_and_bud
         )
         try:
             s_l = await srv_late.create_session(session_id="s-late", profile_id="root")
-            # Initially 0 skills -> NO skills.json!
             l_paths = session_paths_of(tmp_path / "late", StorageOptions(), "s-late")
-            assert not l_paths.skills_path.exists()
+            assert not (l_paths.session_dir / "skills.json").exists()
 
-            # Hot-add late_child + late_skill WITHOUT refresh_open_session_skills!
+            # Hot-add late_child + late_skill directly into live memory surface!
             p_root_with_late = define_profile(
                 id="root",
                 instructions="Root",
@@ -1510,10 +1455,10 @@ def test_read_artifact_mount_predicate_incremental_spawn_materialization_and_bud
             # Switch root to non-default prov/pro via Directive
             await s_l.directive("followUp", [{"type": "model", "model": "prov/pro"}, {"type": "message", "content": "SPAWN_LATE"}])
             await s_l.when_idle()
-            # conversation_spawn incrementally materialized late_child into skills.json!
+            # conversation_spawn binds late/sk purely from memory surface (zero skills.json!)
             assert s_l.conversations.get("c_late").record()["activeBinding"]["loadedSkills"] == ["late/sk"]
-            assert l_paths.skills_path.is_file()
-            assert s_l.skill_snapshot.read_body("late/sk") == "LATE SKILL BODY"
+            assert not (l_paths.session_dir / "skills.json").exists()
+            assert srv_late.surface.skills["late/sk"].body == "LATE SKILL BODY"
             await s_l.close()
         finally:
             await srv_late.close()
@@ -1901,28 +1846,23 @@ def test_r2_p1_1_mid_turn_steer_interrupt_skills_intersects_pinned_and_live(tmp_
             await asyncio.wait_for(entered.wait(), timeout=5.0)
 
             # Mid-turn refresh: live snapshot becomes {sk/a, sk/c}, while Turn 1 pinned snapshot stays {sk/a, sk/b}!
-            await srv.update_surface(skills=[skill_a, skill_c], refresh_open_session_skills=True)
+            await srv.update_surface(skills=[skill_a, skill_c])
 
-            # (1) steer/interrupt MUST reject removed skill `sk/b` (absent from live) with 400 skill-not-allowed
-            for ctrl in ("steer", "interrupt"):
-                with pytest.raises(ServiceError) as ei_b:
-                    await sess.directive(ctrl, [{"type": "skills", "skills": ["sk/b"]}])
-                assert ei_b.value.code == "skill-not-allowed" and ei_b.value.status == 400
-
-            # (2) steer/interrupt MUST reject newly added skill `sk/c` (absent from pinned) with 400 skill-not-allowed
+            # (1) steer/interrupt validates against Turn-Start pinned surface {sk/a, sk/b}:
+            #     rejects newly added `sk/c` (absent from pinned) with 400 skill-not-registered!
             for ctrl in ("steer", "interrupt"):
                 with pytest.raises(ServiceError) as ei_c:
                     await sess.directive(ctrl, [{"type": "skills", "skills": ["sk/c"]}])
-                assert ei_c.value.code == "skill-not-allowed" and ei_c.value.status == 400
+                assert ei_c.value.code == "skill-not-registered" and ei_c.value.status == 400
 
-            # (3) steer & interrupt MUST accept `sk/a` (present in pinned ∩ live)
+            # (2) steer & interrupt accept `sk/a` (present in pinned surface)
             await sess.directive("steer", [{"type": "skills", "skills": ["sk/a"]}])
             await sess.directive("interrupt", [{"type": "skills", "skills": ["sk/a"]}])
 
-            # (4) followUp validates against live snapshot: rejects `sk/b`, accepts `sk/c`
+            # (3) followUp validates against live snapshot {sk/a, sk/c}: rejects `sk/b` (400 skill-not-registered), accepts `sk/c`
             with pytest.raises(ServiceError) as ei_fu_b:
                 await sess.directive("followUp", [{"type": "skills", "skills": ["sk/b"]}])
-            assert ei_fu_b.value.code == "skill-not-allowed" and ei_fu_b.value.status == 400
+            assert ei_fu_b.value.code == "skill-not-registered" and ei_fu_b.value.status == 400
             await sess.directive(
                 "followUp",
                 [{"type": "skills", "skills": ["sk/c"]}, {"type": "message", "content": "turn2"}],

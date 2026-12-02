@@ -158,6 +158,7 @@ export async function openPinnedInspectorAsync(
         sessionId,
         journal,
         artifactsDir: paths.artifactsDir,
+        responseArtifactsDir: paths.responseArtifactsDir,
       });
     } catch (error) {
       try {
@@ -278,12 +279,13 @@ async function tryAdvanceSummaryOverTailAsync(params: {
           if (typeof val.rootProfileId === 'string' && val.rootProfileId.length > 0) {
             rootProfileId = val.rootProfileId;
           }
-          if (val.metadata === undefined) {
+          if (val.metadata === undefined || val.metadata === null) {
             metadata = undefined;
           } else if (isJsonObject(val.metadata)) {
             metadata = clone(val.metadata);
           }
           updatedAt = maxIsoTimestamp(updatedAt, val.createdAt) ?? updatedAt;
+          updatedAt = maxIsoTimestamp(updatedAt, val.updatedAt) ?? updatedAt;
           continue;
         }
 

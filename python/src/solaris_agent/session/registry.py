@@ -26,8 +26,8 @@ from ..records.task_board import build_initial_task_board, task_board_change
 from ..runtime.context.selection import validate_model_for_profile
 from ..runtime.execution.boundary import CallbackContext
 from ..surface.skills import (
-    materialize_profile_into_snapshot,
     resolve_profile_allowed_skill_ids,
+    resolve_profile_default_skill_ids,
 )
 from ..surface.tool_pool import derive_child_tool_pool
 from ..util.ids import new_ref
@@ -45,31 +45,12 @@ class _SpawnAbortSignal(asyncio.Event):
 
 
 def _profile_allowed_and_default_skills(
-    profile_id: str,
     profile: Any,
-    skill_snapshot: Any,
     surface: Any,
 ) -> tuple[set[str], list[str]]:
-    """Return ``(allowed_skill_ids, default_skill_ids)`` from snapshot if materialized, else live surface."""
-    if profile_id in skill_snapshot.profiles:
-        allowed = {
-            sid
-            for sid in skill_snapshot.profile_allowed_skill_ids(profile_id)
-            if sid in skill_snapshot.skills
-        }
-        defaults = [
-            sid
-            for sid in skill_snapshot.profile_default_skills(profile_id)
-            if sid in allowed
-        ]
-        return allowed, defaults
-    allowed_list = resolve_profile_allowed_skill_ids(profile, surface.skills)
-    allowed = set(allowed_list)
-    defaults = [
-        sid
-        for sid in ((getattr(profile, "knowledge", None) or {}).get("defaultSkills") or ())
-        if sid in allowed
-    ]
+    """Return ``(allowed_skill_ids, default_skill_ids)`` strictly from the live in-memory ``HostSurfaceSnapshot``."""
+    allowed = set(resolve_profile_allowed_skill_ids(profile, surface.skills))
+    defaults = resolve_profile_default_skill_ids(profile, surface.skills)
     return allowed, defaults
 
 
@@ -397,21 +378,21 @@ class ConversationRegistry:
             chosen_model = model if model is not None else profile.models["default"]
             validate_model_for_profile(profile, self._session.providers, chosen_model)
 
-            allowed_skills, default_skills = _profile_allowed_and_default_skills(
-                profile_id,
-                profile,
-                self._session.skill_snapshot,
-                self._session.surface,
-            )
+            surf = self._session.surface
+            allowed_skills, default_skills = _profile_allowed_and_default_skills(profile, surf)
             if skills is None:
                 loaded_skills = list(default_skills)
             else:
                 if not isinstance(skills, (list, tuple)):
-                    raise ServiceError("skill-not-allowed", 400, {"field": "skills"})
+                    raise ServiceError("invalid-input", 400, {"field": "skills"})
                 loaded_skills = []
                 seen_sk: set[str] = set()
                 for sid in skills:
-                    if not is_valid_skill_id(sid) or sid not in allowed_skills:
+                    if not is_valid_skill_id(sid):
+                        raise ServiceError("invalid-skill-id", 400, {"skillId": sid})
+                    if sid not in surf.skills:
+                        raise ServiceError("skill-not-registered", 400, {"skillId": sid})
+                    if sid not in allowed_skills:
                         raise ServiceError("skill-not-allowed", 400, {"skillId": sid, "profileId": profile_id})
                     if sid not in seen_sk:
                         seen_sk.add(sid)
@@ -429,16 +410,6 @@ class ConversationRegistry:
                 if profile.task_board is not None
                 else None
             )
-
-            # All validations passed — incrementally materialize profile skills if not yet in snapshot
-            if profile_id not in self._session.skill_snapshot.profiles:
-                self._session.skill_snapshot = materialize_profile_into_snapshot(
-                    existing=self._session.skill_snapshot,
-                    profile_id=profile_id,
-                    surface=self._session.surface,
-                    blobs_dir=self._session.blobs_dir,
-                    skills_path=self._session.skills_path,
-                )
 
             active_binding: dict[str, Any] = {
                 "model": chosen_model,
@@ -653,18 +624,16 @@ async def spawn_child_conversation(
         chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
         validate_model_for_profile(profile, session.providers, chosen_model)
 
+        surf = session.surface
         parent_binding = parent.get("activeBinding") or {}
         parent_pinned = [s for s in (parent_binding.get("loadedSkills") or ()) if isinstance(s, str)]
-        parent_allowed, _ = _profile_allowed_and_default_skills(
-            parent_profile_id, parent_profile, session.skill_snapshot, session.surface
-        )
-        parent_visible = set(parent_pinned) | parent_allowed
-        child_allowed, _ = _profile_allowed_and_default_skills(
-            profile_id, profile, session.skill_snapshot, session.surface
-        )
+        parent_visible, _ = _profile_allowed_and_default_skills(parent_profile, surf)
+        child_allowed, _ = _profile_allowed_and_default_skills(profile, surf)
         if requested_skills:
             permitted = parent_visible & child_allowed
             for sid in requested_skills:
+                if sid not in surf.skills:
+                    raise ServiceError("skill-not-registered", 400, {"skillId": sid})
                 if sid not in permitted:
                     raise ServiceError(
                         "skill-not-allowed",
@@ -835,22 +804,20 @@ async def spawn_child_conversation(
             chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
             validate_model_for_profile(profile, session.providers, chosen_model)
 
-            # Live Phase-2 skill snapshot & allowed-set re-validation
+            # Live Phase-2 skill catalog & allowed-set re-validation
+            surf = session.surface
             live_parent_binding = parent.get("activeBinding") or {}
             live_parent_pinned = [
                 s for s in (live_parent_binding.get("loadedSkills") or ()) if isinstance(s, str)
             ]
-            live_parent_allowed, _ = _profile_allowed_and_default_skills(
-                live_parent_pid, parent_profile, session.skill_snapshot, session.surface
-            )
-            live_parent_visible = set(live_parent_pinned) | live_parent_allowed
-            live_child_allowed, live_child_defaults = _profile_allowed_and_default_skills(
-                profile_id, profile, session.skill_snapshot, session.surface
-            )
+            live_parent_visible, _ = _profile_allowed_and_default_skills(parent_profile, surf)
+            live_child_allowed, live_child_defaults = _profile_allowed_and_default_skills(profile, surf)
 
             if requested_skills:
                 live_permitted = live_parent_visible & live_child_allowed
                 for sid in requested_skills:
+                    if sid not in surf.skills:
+                        raise ServiceError("skill-not-registered", 400, {"skillId": sid})
                     if sid not in live_permitted:
                         raise ServiceError(
                             "skill-not-allowed",
@@ -863,7 +830,11 @@ async def spawn_child_conversation(
                 final_skills: list[str] = []
                 seen_f: set[str] = set()
                 for sid in res_skills:
-                    if not is_valid_skill_id(sid) or sid not in live_child_allowed:
+                    if not is_valid_skill_id(sid):
+                        raise ServiceError("invalid-skill-id", 400, {"skillId": sid})
+                    if sid not in surf.skills:
+                        raise ServiceError("skill-not-registered", 400, {"skillId": sid})
+                    if sid not in live_child_allowed:
                         raise ServiceError(
                             "skill-not-allowed",
                             400,
@@ -875,7 +846,7 @@ async def spawn_child_conversation(
             else:
                 inherit_mode = parent_deleg.get("inheritSkills", "none")
                 inherited = (
-                    [sid for sid in live_parent_pinned if sid in live_child_allowed]
+                    [sid for sid in live_parent_pinned if sid in surf.skills and sid in live_child_allowed]
                     if inherit_mode == "intersect"
                     else []
                 )
@@ -910,16 +881,6 @@ async def spawn_child_conversation(
                 if profile.task_board is not None
                 else None
             )
-
-            # All validations passed — incrementally materialize child profile if missing from snapshot
-            if profile_id not in session.skill_snapshot.profiles:
-                session.skill_snapshot = materialize_profile_into_snapshot(
-                    existing=session.skill_snapshot,
-                    profile_id=profile_id,
-                    surface=session.surface,
-                    blobs_dir=session.blobs_dir,
-                    skills_path=session.skills_path,
-                )
 
             if parsed_res["inherit_metadata"]:
                 resolved_metadata = (

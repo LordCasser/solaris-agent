@@ -1374,9 +1374,16 @@ async fn fork_session_quiescence_p1_2_paused_historical_point_dead_branch_and_re
         .await
         .unwrap();
     assert_eq!(fork_t1.session_id(), "fork-at-t1");
+    let fork_t1_view = fork_t1.view().unwrap();
     assert_eq!(
-        fork_t1.view().unwrap()["conversations"][0]["metadata"],
-        json!({"env": "staging-fork"})
+        fork_t1_view["metadata"],
+        json!({"env": "staging-fork"}),
+        "v0.11.0: fork_session(metadata) overrides session:meta.metadata"
+    );
+    assert_eq!(
+        fork_t1_view["conversations"][0]["metadata"],
+        json!({"env": "prod"}),
+        "v0.11.0: fork_session(metadata) MUST NOT overwrite conversation:main.metadata"
     );
     assert_eq!(fork_t1.turns(None).unwrap().len(), 1);
     assert_eq!(fork_t1.task_board(None).unwrap().unwrap()["rev"], json!(1));

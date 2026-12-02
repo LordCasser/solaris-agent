@@ -92,6 +92,7 @@ export type SessionMetaRecord = {
   readonly maxSessionTokens?: number | null;
   readonly workspaceInstructions?: string;
   readonly createdAt: string;
+  readonly updatedAt?: string;
 };
 
 export type ActiveBinding = {
@@ -412,6 +413,7 @@ export function parseSessionMeta(value: unknown): SessionMetaRecord {
   if (typeof value.rootConversationId !== 'string' || value.rootConversationId === '') throw corrupt();
   if (typeof value.foregroundConversationId !== 'string' || value.foregroundConversationId === '') throw corrupt();
   if (typeof value.createdAt !== 'string' || value.createdAt === '') throw corrupt();
+  if (value.updatedAt !== undefined && (typeof value.updatedAt !== 'string' || value.updatedAt === '')) throw corrupt();
   if (value.metadata !== undefined && !isJsonObject(value.metadata)) throw corrupt();
   if (value.maxSessionTokens !== undefined && value.maxSessionTokens !== null
     && (typeof value.maxSessionTokens !== 'number' || !Number.isSafeInteger(value.maxSessionTokens) || value.maxSessionTokens < 1)) {
@@ -479,6 +481,65 @@ export function parseConversationToolPool(value: unknown, errorFn: () => Service
     };
   }
   throw errorFn();
+}
+
+function assertStrictJsonValue(value: unknown, stack: Set<object>): void {
+  if (value === null || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+    }
+    return;
+  }
+  if (typeof value === 'string') {
+    if (!canPersist(value)) {
+      throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+    }
+    return;
+  }
+  if (typeof value !== 'object') {
+    throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+  }
+  if (stack.has(value)) {
+    throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+  }
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        if (!(i in value)) {
+          throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+        }
+        assertStrictJsonValue(value[i], stack);
+      }
+      return;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+    }
+    for (const key of Object.keys(value)) {
+      if (!canPersist(key)) {
+        throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+      }
+      assertStrictJsonValue((value as Record<string, unknown>)[key], stack);
+    }
+  } finally {
+    stack.delete(value);
+  }
+}
+
+/** Strictly validate a `Session.updateMetadata(patch)` object (rejects non-plain objects, `undefined`, non-finite numbers,
+ *  unpaired surrogates, functions/symbols/bigints, and cycles; allows top-level and nested `null`). */
+export function assertStrictMetadataPatch(patch: unknown): asserts patch is Record<string, unknown> {
+  if (!isJsonObject(patch)) {
+    throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+  }
+  const proto = Object.getPrototypeOf(patch);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new ServiceError('invalid-input', 400, { field: 'metadata' });
+  }
+  assertStrictJsonValue(patch, new Set<object>());
 }
 
 export function validateConversationMetadata(metadata: unknown): Record<string, unknown> | undefined {
