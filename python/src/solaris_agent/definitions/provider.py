@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 from ..errors import ServiceError
@@ -14,6 +15,23 @@ _PROVIDER_TYPES = ("chat-completions", "openai-responses", "anthropic-messages")
 _INPUT_MODALITIES = ("text", "image")
 _THINKING_BUDGET_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 _MIN_THINKING_BUDGET = 1024
+_MODEL_TRANSPORT_OVERRIDE_KEYS = frozenset({
+    "type",
+    "auth",
+    "baseUrl",
+    "endpoint",
+    "outputLimitField",
+})
+_MODEL_KEYS = frozenset({
+    "id",
+    "wireModelId",
+    "contextTokens",
+    "maxOutputTokens",
+    "streamByteLimit",
+    "reasoningEfforts",
+    "inputModalities",
+    "thinkingBudgets",
+}) | _MODEL_TRANSPORT_OVERRIDE_KEYS
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _PRINTABLE_ASCII = re.compile(r"[ -~]+")
 _MANAGED_HEADERS = frozenset({
@@ -159,7 +177,171 @@ def model_supports_image(entry: dict) -> bool:
     return isinstance(mods, (list, tuple)) and "image" in mods
 
 
-def _models(models) -> None:
+def _allowed_output_limit_fields(provider_type: str) -> tuple[str, ...]:
+    if provider_type == "chat-completions":
+        return ("max_tokens", "max_completion_tokens")
+    if provider_type == "openai-responses":
+        return ("max_output_tokens",)
+    return ("max_tokens",)
+
+
+def _validate_output_limit_field(value: Any, provider_type: str) -> None:
+    if type(value) is not str or value not in _allowed_output_limit_fields(provider_type):
+        raise ServiceError("invalid-output-limit-field")
+
+
+def default_output_limit_field(provider_type: str) -> str:
+    """Return the wire default output-token limit field name for ``provider_type``."""
+    if provider_type == "openai-responses":
+        return "max_output_tokens"
+    if provider_type == "anthropic-messages":
+        return "max_tokens"
+    return "max_completion_tokens"
+
+
+_default_output_limit_field = default_output_limit_field
+
+
+def strip_model_transport_overrides(entry: Any) -> Any:
+    """Return a copy of a catalog model entry with the 5 transport override keys removed."""
+    if not isinstance(entry, dict):
+        return clone(entry)
+    return {
+        k: clone(v)
+        for k, v in entry.items()
+        if k not in _MODEL_TRANSPORT_OVERRIDE_KEYS
+    }
+
+
+def resolve_effective_provider(provider: Any, entry: Any) -> Any:
+    """Resolve effective transport configuration for ``(provider, entry)`` idempotently.
+
+    Preserves logical ``provider['id']``, strips the 5 transport override keys from
+    every model entry in ``eff['models']`` (guaranteeing ``validate_provider(eff)``
+    passes and custom ``Protocol`` decorator mutations survive delegation), resets
+    ``outputLimitField`` when ``entry['type']`` differs from provider default type,
+    replaces ``auth`` as a whole object, resolves ``baseUrl`` vs ``endpoint.url``
+    with per-subfield ``query``/``headers`` inheritance, and tolerates partial or
+    synthetic dict inputs safely.
+    """
+    if not isinstance(provider, dict):
+        return clone(provider)
+    ent = entry if isinstance(entry, dict) else {}
+
+    eff: dict[str, Any] = {}
+    if "id" in provider:
+        eff["id"] = clone(provider["id"])
+
+    raw_provider_type = provider.get("type")
+    provider_type = (
+        raw_provider_type
+        if isinstance(raw_provider_type, str) and raw_provider_type
+        else "chat-completions"
+    )
+    raw_entry_type = ent.get("type")
+    effective_type = (
+        raw_entry_type
+        if isinstance(raw_entry_type, str) and raw_entry_type
+        else provider_type
+    )
+    eff["type"] = effective_type
+
+    if (
+        "outputLimitField" in ent
+        and isinstance(ent["outputLimitField"], str)
+        and ent["outputLimitField"]
+    ):
+        eff["outputLimitField"] = ent["outputLimitField"]
+    elif (
+        effective_type == provider_type
+        and "outputLimitField" in provider
+        and isinstance(provider["outputLimitField"], str)
+        and provider["outputLimitField"]
+    ):
+        eff["outputLimitField"] = provider["outputLimitField"]
+
+    if "auth" in ent and ent["auth"] is not None:
+        eff["auth"] = clone(ent["auth"])
+    elif "auth" in provider and provider["auth"] is not None:
+        eff["auth"] = clone(provider["auth"])
+
+    prov_ep = provider.get("endpoint") if isinstance(provider.get("endpoint"), dict) else {}
+    ent_ep = ent.get("endpoint") if isinstance(ent.get("endpoint"), dict) else {}
+
+    has_eff_query = False
+    eff_query: Any = None
+    if "query" in ent_ep and ent_ep["query"] is not None:
+        has_eff_query = True
+        eff_query = clone(ent_ep["query"])
+    elif "query" in prov_ep and prov_ep["query"] is not None:
+        has_eff_query = True
+        eff_query = clone(prov_ep["query"])
+
+    has_eff_headers = False
+    eff_headers: Any = None
+    if "headers" in ent_ep and ent_ep["headers"] is not None:
+        has_eff_headers = True
+        eff_headers = clone(ent_ep["headers"])
+    elif "headers" in prov_ep and prov_ep["headers"] is not None:
+        has_eff_headers = True
+        eff_headers = clone(prov_ep["headers"])
+
+    if "baseUrl" in ent and ent["baseUrl"] is not None:
+        eff["baseUrl"] = ent["baseUrl"]
+        eff_ep: dict[str, Any] = {}
+        if has_eff_query:
+            eff_ep["query"] = eff_query
+        if has_eff_headers:
+            eff_ep["headers"] = eff_headers
+        if eff_ep:
+            eff["endpoint"] = eff_ep
+    elif "url" in ent_ep and ent_ep["url"] is not None:
+        eff_ep = {"url": ent_ep["url"]}
+        if has_eff_query:
+            eff_ep["query"] = eff_query
+        if has_eff_headers:
+            eff_ep["headers"] = eff_headers
+        eff["endpoint"] = eff_ep
+    elif "baseUrl" in provider and provider["baseUrl"] is not None:
+        eff["baseUrl"] = provider["baseUrl"]
+        eff_ep = {}
+        if has_eff_query:
+            eff_ep["query"] = eff_query
+        if has_eff_headers:
+            eff_ep["headers"] = eff_headers
+        if eff_ep:
+            eff["endpoint"] = eff_ep
+    elif "url" in prov_ep and prov_ep["url"] is not None:
+        eff_ep = {"url": prov_ep["url"]}
+        if has_eff_query:
+            eff_ep["query"] = eff_query
+        if has_eff_headers:
+            eff_ep["headers"] = eff_headers
+        eff["endpoint"] = eff_ep
+    else:
+        eff_ep = {}
+        if has_eff_query:
+            eff_ep["query"] = eff_query
+        if has_eff_headers:
+            eff_ep["headers"] = eff_headers
+        if eff_ep:
+            eff["endpoint"] = eff_ep
+
+    if isinstance(provider.get("models"), list):
+        eff["models"] = [
+            strip_model_transport_overrides(m) for m in provider["models"]
+        ]
+
+    return eff
+
+
+def _models(
+    models: Any,
+    *,
+    provider_type: str,
+    provider_auth: dict[str, Any],
+    provider_headers: dict[str, Any],
+) -> None:
     if not isinstance(models, list) or not models:
         raise ServiceError("invalid-models")
     ids = [model.get("id") if isinstance(model, dict) else None for model in models]
@@ -168,20 +350,9 @@ def _models(models) -> None:
     if len(set(ids)) != len(ids):
         raise ServiceError("invalid-models")
     for model in models:
-        _keys(
-            model,
-            {
-                "id",
-                "wireModelId",
-                "contextTokens",
-                "maxOutputTokens",
-                "streamByteLimit",
-                "reasoningEfforts",
-                "inputModalities",
-                "thinkingBudgets",
-            },
-            "invalid-model",
-        )
+        # Step 1: allowlisted 13 camelCase model keys.
+        _keys(model, _MODEL_KEYS, "invalid-model")
+        # Step 2: existing 8 capability/identity fields.
         if "wireModelId" in model and (not isinstance(model["wireModelId"], str) or not model["wireModelId"]):
             raise ServiceError("invalid-model")
         _positive(model.get("contextTokens"), "invalid-model")
@@ -224,13 +395,63 @@ def _models(models) -> None:
                 ):
                     raise ServiceError("invalid-model")
 
+        # Step 3: model.type (explicit None rejected with 400 unsupported-provider).
+        if "type" in model:
+            mtype = model["type"]
+            if type(mtype) is not str or mtype not in _PROVIDER_TYPES:
+                raise ServiceError("unsupported-provider")
+            effective_type = mtype
+        else:
+            effective_type = provider_type
 
-def _default_output_limit_field(provider_type: str) -> str:
-    if provider_type == "openai-responses":
-        return "max_output_tokens"
-    if provider_type == "anthropic-messages":
-        return "max_tokens"
-    return "max_completion_tokens"
+        # Step 4: model.auth (explicit None rejected with 400 invalid-auth).
+        if "auth" in model:
+            _auth_header(model["auth"])
+            effective_auth = model["auth"]
+        else:
+            effective_auth = provider_auth
+
+        # Step 5: model.endpoint shape (explicit None rejected; empty {} is valid).
+        model_endpoint: dict[str, Any] = {}
+        if "endpoint" in model:
+            raw_ep = model["endpoint"]
+            if not isinstance(raw_ep, dict) or any(
+                type(key) is not str or key not in {"url", "query", "headers"}
+                for key in raw_ep
+            ):
+                raise ServiceError("invalid-endpoint")
+            model_endpoint = raw_ep
+
+        # Step 6: model.baseUrl vs model.endpoint.url mutual exclusion & URL syntax.
+        has_base_url = "baseUrl" in model
+        has_ep_url = "url" in model_endpoint
+        if has_base_url and has_ep_url:
+            raise ServiceError("invalid-provider-url")
+        if has_base_url:
+            _http_url(model["baseUrl"])
+        if has_ep_url:
+            _http_url(model_endpoint["url"])
+
+        # Step 7: model.endpoint.query & model.endpoint.headers (strictly ONLY the 14
+        # managed headers + 'x-api-key' + intra-object case-insensitive uniqueness;
+        # auth.header conflict is deferred strictly to Step 9 on effective pairs).
+        if "query" in model_endpoint:
+            _endpoint_query(model_endpoint["query"])
+        if "headers" in model_endpoint:
+            _endpoint_headers(model_endpoint["headers"], None)
+
+        # Step 8: model.outputLimitField validated against effective_type.
+        if "outputLimitField" in model:
+            _validate_output_limit_field(model["outputLimitField"], effective_type)
+
+        # Step 9: cross-level effective auth.header vs effective endpoint.headers check.
+        effective_headers = (
+            model_endpoint["headers"] if "headers" in model_endpoint else provider_headers
+        )
+        if effective_auth.get("scheme") == "x-api-key" and "header" in effective_auth:
+            eff_auth_header = effective_auth["header"].lower()
+            if any(k.lower() == eff_auth_header for k in effective_headers):
+                raise ServiceError("invalid-endpoint")
 
 
 def validate_provider(provider: dict) -> dict:
@@ -259,36 +480,35 @@ def validate_provider(provider: dict) -> dict:
     _endpoint_query(endpoint.get("query", {}))
     _endpoint_headers(endpoint.get("headers", {}), auth_header)
     if "outputLimitField" in provider:
-        olf = provider["outputLimitField"]
-        if ptype == "chat-completions":
-            allowed_olf: tuple[str, ...] = ("max_tokens", "max_completion_tokens")
-        elif ptype == "openai-responses":
-            allowed_olf = ("max_output_tokens",)
-        else:
-            allowed_olf = ("max_tokens",)
-        if type(olf) is not str or olf not in allowed_olf:
-            raise ServiceError("invalid-output-limit-field")
-    _models(provider.get("models"))
+        _validate_output_limit_field(provider["outputLimitField"], ptype)
+    _models(
+        provider.get("models"),
+        provider_type=ptype,
+        provider_auth=provider["auth"],
+        provider_headers=endpoint.get("headers", {}),
+    )
     return clone(provider)
 
 
 def model_binding_hash(model: str, provider: dict, entry: dict) -> str:
     """Fingerprint the full catalog key and its resolved provider and entry."""
-    endpoint = provider.get("endpoint", {})
+    eff = resolve_effective_provider(provider, entry)
+    endpoint = eff.get("endpoint", {})
     address = (
         {"url": endpoint["url"]} if "url" in endpoint
-        else {"baseUrl": provider["baseUrl"]}
+        else {"baseUrl": eff["baseUrl"]}
     )
-    auth = provider["auth"]
+    auth = eff["auth"]
     scheme = auth["scheme"]
     auth_header = (
         "authorization" if scheme == "bearer"
         else auth.get("header", "x-api-key").lower()
     )
-    ptype = provider.get("type", "chat-completions")
+    ptype = eff.get("type", "chat-completions")
+    excluded = _MODEL_TRANSPORT_OVERRIDE_KEYS | {"inputModalities", "thinkingBudgets"}
     entry_desc = {
         "wireModelId": entry["id"],
-        **{k: v for k, v in entry.items() if k not in ("inputModalities", "thinkingBudgets")},
+        **{k: v for k, v in entry.items() if k not in excluded},
     }
     if "inputModalities" in entry and set(entry["inputModalities"]) != {"text"}:
         entry_desc["inputModalities"] = sorted(entry["inputModalities"])
@@ -304,8 +524,8 @@ def model_binding_hash(model: str, provider: dict, entry: dict) -> str:
             for name, value in endpoint.get("headers", {}).items()
         },
         "type": ptype,
-        "outputLimitField": provider.get(
-            "outputLimitField", _default_output_limit_field(ptype)
+        "outputLimitField": eff.get(
+            "outputLimitField", default_output_limit_field(ptype)
         ),
         "auth": {
             "scheme": scheme,

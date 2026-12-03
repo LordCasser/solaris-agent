@@ -2,6 +2,28 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 0.14.0 — 单逻辑 Provider 多协议模型级可选接入覆写（`model-catalog@0.6.0`）（2026-12-03）
+
+- **ADDED · 单逻辑 Provider 多协议模型级可选接入覆写与幂等 `resolveEffectiveProvider`（`model-catalog@0.6.0`）**：
+  - 在保持 Provider 顶层 `auth` 与 `baseUrl` XOR `endpoint.url` 作为默认接入配置 **100% 后向兼容**的前提下，`provider.models[]` 由 8 键扩展至 13 个严格 camelCase 键，新增 5 项可选传输覆写键：**`type?`**、**`auth?`**、**`baseUrl?`**、**`endpoint?: { url?, query?, headers? }`** 与 **`outputLimitField?`**，使多协议聚合网关/路由器（如同一逻辑 `router` 下同时提供 `openai-responses`、`anthropic-messages` 与 `chat-completions` 模型）可直接使用规范 `<providerId>/<modelId>` 完成调度与 `conversation_spawn({ model })` 选模，无需再按协议拆分为多个合成 Provider ID；
+  - **严格校验与按层合并语义（三语言完全齐平）**：
+    - 三语言严格拒绝任意模型键传入显式 `null`/`None`（不静默降级为“继承”），并按固定 9 步顺序返回精确 `400` 错误码（TypeScript `validateModels` 单次读取全部字段返回无 `undefined` 键的新纯对象副本，免疫 TOCTOU getter）；
+    - **跨协议 `outputLimitField` 自动重置**：显式传入 `entry.outputLimitField` 时按有效 `type` 校验（不兼容报 `400 invalid-output-limit-field`）；省略且有效 `type` 与 Provider 默认 `type` 一致时继承 `provider.outputLimitField`；省略且 `entry.type` 切换至另一协议时自动重置省略（交由有效协议默认字段），严禁跨协议泄漏 `max_completion_tokens`；
+    - **地址与网关子字段合并**：`entry.baseUrl` 与 `entry.endpoint.url` 同条目内互斥（同时声明报 `400 invalid-provider-url`）；声明任一地址键时替换有效地址并保留继承的 `endpoint.query`/`endpoint.headers`；允许空对象 `entry.endpoint: {}`（全量继承顶层）以及显式空 `headers: {}` / `query: {}`（清空对应继承集合）；未声明的子字段按子字段继承；
+    - **跨层保留头与 `auth.header` 冲突检查**：第 7 步在单条目 `entry.endpoint.headers` 上仅校验 14 项内置保留头 + `x-api-key` + 同对象大小写重名（不再拿 `provider.auth.header` 误杀同时覆写了 `entry.auth` 的合法模型）；第 9 步统一在解析后的 `(effectiveAuth, effectiveHeaders)` 上执行跨层 `auth.header` 冲突校验（`400 invalid-provider-header`），精准捕获“继承自定义 `provider.auth.header` + 模型覆写同名头”及“覆写 `entry.auth.header` + 继承同名 `provider.endpoint.headers`”；
+  - **幂等解析与自定义 `Protocol` 装饰器改写保真**：
+    - TypeScript 根导出 `resolveEffectiveProvider`、`ProviderAuth`、`ProviderEndpoint`，Python 根导出 `resolve_effective_provider`，Rust 提供 `pub(crate) fn resolve_effective_provider` 与 `strip_model_transport_overrides`；
+    - `resolveEffectiveProvider(provider, entry)` 始终保留逻辑 `provider.id` 不变，并从返回副本的 `models[]` 中剥离上述 5 项接入覆写键（保留全部 8 项能力/身份键），同时 `llm/attempt` 向协议层传递剥离覆写键的 `entry`——既确保 `validateProvider(eff)` 恒合法、调用 100% 幂等，又保证自定义 `Protocol` 装饰器对 `req.provider`（如动态改写 `baseUrl`/`headers`）的运行时变更在委托给 `DefaultProtocol` 时绝不被二次覆写；
+  - **`modelBindingHash` 按位零漂移、`updateSurface` 头名大小写归一与全五类采样贯通**：
+    - `modelBindingHash` 在 `descriptor.entry` 中剔除 5 项传输覆写键并经 `resolveEffectiveProvider` 填写顶层有效接入字段：既有单协议 Provider 的 `model_binding_hash` 与 `v0.13.0` **逐字节完全一致（既有 v6 会话零 `409`）**，继承默认与显式内联等价，修改模型 B 的覆写完全隔离已绑定模型 A 的会话；
+    - 三语言 `surface/snapshot` 统一归一化顶层与模型级 `endpoint.headers` 键名及 `auth.header` 大小写，仅大小写重注册一致返回 `updateSurface.changed === false`；
+    - 贯通 `turn`、`sideband`、`probe`、`compaction`、`recall` 全五类采样入口：先物化有效 Provider 再按有效 `credentialRef` 调用 `resolveCredential`；`DefaultProtocol` 在分发前先经唯一 `wireModelId` 解析条目再读取有效 `type`（同 Provider 共享 `wireModelId` 的跨协议模型经 `AgentServer` 无歧义派发，直调 `DefaultProtocol` 无条目提示时安全报 `400 invalid-model`）；同逻辑 Provider 内经 `steer` 跨协议切换（如 `openai-responses` → `anthropic-messages`）继续严格按 `<providerId>/<modelId>` 剥离异源推理元数据并自动降级尾部无签名 `thinking`。 [v0.14.0 归档](openspec/changes/archive/2026-12-03-v0-14-0-multi-protocol-provider-model-overrides/proposal.md)
+- **从 `0.13.0` 升级至 `0.14.0` 须知**：
+  - **100% 兼容既有 `0.9.0`–`0.13.0` v6 会话卷与既有 Provider 声明**：`SESSION_SCHEMA_VERSION = 6`、三语言派生 `INDEX_VERSION`（TS `4` / Python `7` / Rust `7`）、其余 11 项共同 Schema 与既有单协议 `model_binding_hash` 均保持不变，零新增第三方依赖，无需任何迁移代码；
+  - 若业务此前因单 Provider 仅支持单一协议而被迫将多协议聚合网关拆分为 `gateway--responses` / `gateway--anthropic` 等合成 Provider ID，新会话现在可直接合并为单一逻辑 Provider ID 并在 `models[]` 中按需覆写 `type`/`baseUrl`/`endpoint`/`auth`/`outputLimitField`。
+- **版本与验证证据**：
+  - 整体与三语言包统一升至 `0.14.0`；仅升版 `model-catalog@0.6.0`，其余 11 项共同 Schema 维持原版。根规格与三语言实现均经独立 `software-architect` 对抗审查**一次性全部达到 `APPROVED (0 P0 / 0 P1 / 0 P2)`**（TS `423/423` + `test:package` 253 entries；Python `286 passed + 249 subtests` + `-W error` 0 warnings + `check-package.py` 131 entries；Rust `331/331` `--all-features` / `329/329` default / 0 warnings / 0 `unsafe` in `llm/` + `check-package.py` `default + preserve_order` 192 entries）。
+
 ## 0.13.0 — 可重试模型错误步内退避重试（`modelRetry` + 第 17 类 `attempt_retry`）、结构化 `details.transport`（默认零 `stderr`）与 `DefaultProtocol` 原生可选代理配置（2026-12-03）
 
 - **ADDED · `Profile.limits.modelRetry` 与可重试模型错误步内受控退避重试（`conversation-runtime@0.7.0`、`async-execution-engine@0.5.0`）**：

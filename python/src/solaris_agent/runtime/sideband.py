@@ -20,7 +20,11 @@ import json
 from typing import Any, Callable
 
 from ..definitions.profile import resolve_model_retry
-from ..definitions.provider import model_supports_image
+from ..definitions.provider import (
+    model_supports_image,
+    resolve_effective_provider,
+    strip_model_transport_overrides,
+)
 from ..errors import ModelError, ServiceError
 from ..llm.attempt import (
     build_attempt_retry_event,
@@ -319,6 +323,8 @@ async def run_sideband(
             response_format=response_format,
         )
         eff_limits = host.effective_limits(eff_profile) if hasattr(host, "effective_limits") else eff_profile.limits
+        eff_provider = resolve_effective_provider(provider, entry)
+        stripped_entry = strip_model_transport_overrides(entry)
         return {
             "conv": clone(conv),
             "closed_msgs": clone(closed_msgs),
@@ -326,8 +332,8 @@ async def run_sideband(
             "branch_id": cur_branch,
             "active_branch_id": conv.get("activeBranchId"),
             "profile": eff_profile,
-            "provider": provider,
-            "entry": entry,
+            "provider": eff_provider,
+            "entry": stripped_entry,
             "model_key": chosen_model,
             "budget": budget,
             "payload": payload,

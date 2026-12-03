@@ -59,6 +59,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_11_1_openai_responses_reasoning_and_synthetic.rs",
     "tests/v0_12_0_observation_watch_and_followup.rs",
     "tests/v0_13_0_model_retry_and_transport_diagnostics.rs",
+    "tests/v0_14_0_multi_protocol_provider_overrides.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -782,6 +783,118 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     v11_sess.close().await;
     v11_srv.close().await;
     v11_loader.close().await;
+
+    // v0.14.0 multi-protocol provider per-model overrides smoke check (`model-catalog@0.6.0`)
+    struct CaptureProto {
+        captured: Arc<Mutex<Vec<Value>>>,
+    }
+    #[async_trait]
+    impl Protocol for CaptureProto {
+        async fn stream(&self, request: Value) -> Result<ModelStream, Error> {
+            self.captured.lock().unwrap().push(request);
+            let ev = json!({"type": "result", "text": "v14-ok", "stop": "stop", "usage": {"input": 4, "output": 2}});
+            Ok(Box::pin(futures_util::stream::once(async move { Ok(ev) })))
+        }
+    }
+    let v14_dir = tempfile::tempdir().unwrap();
+    let v14_captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let v14_creds = Arc::new(Mutex::new(Vec::<String>::new()));
+    let v14_creds_cb = Arc::clone(&v14_creds);
+    let v14_router = json!({
+        "id": "router",
+        "type": "chat-completions",
+        "baseUrl": "https://gw.example.invalid/v1",
+        "outputLimitField": "max_completion_tokens",
+        "auth": {"scheme": "bearer", "credentialRef": "cred-base"},
+        "models": [
+            {"id": "chat-base", "contextTokens": 32_000, "maxOutputTokens": 4_000},
+            {
+                "id": "gpt-resp",
+                "wireModelId": "gpt-5",
+                "contextTokens": 64_000,
+                "maxOutputTokens": 4_000,
+                "type": "openai-responses",
+                "baseUrl": "https://resp.example.invalid/v1",
+                "auth": {"scheme": "bearer", "credentialRef": "cred-openai"},
+            },
+            {
+                "id": "claude-msg",
+                "wireModelId": "claude-opus",
+                "contextTokens": 64_000,
+                "maxOutputTokens": 4_000,
+                "type": "anthropic-messages",
+                "auth": {"scheme": "x-api-key", "header": "X-Anthropic-Key", "credentialRef": "cred-anth"},
+                "endpoint": {
+                    "url": "https://anth.example.invalid/v1/messages",
+                    "headers": {"X-Tenant": "acme"},
+                },
+            },
+        ],
+    });
+    let mut v14_prof = ProfileOptions::new("main", "v14 multi-protocol check", "router/claude-msg");
+    v14_prof.models.allowed = Some(vec![
+        "router/chat-base".into(),
+        "router/gpt-resp".into(),
+        "router/claude-msg".into(),
+    ]);
+    let mut v14_opts = AgentServerOptions::new(
+        v14_dir.path(),
+        vec![define_profile(v14_prof).unwrap()],
+        vec![v14_router.clone()],
+    );
+    v14_opts.protocol = Some(Arc::new(CaptureProto {
+        captured: Arc::clone(&v14_captured),
+    }) as Arc<dyn Protocol>);
+    v14_opts.resolve_credential = Some(Arc::new(move |cred_ref: String| {
+        let log = Arc::clone(&v14_creds_cb);
+        Box::pin(async move {
+            log.lock().unwrap().push(cred_ref.clone());
+            Ok(format!("secret-for-{cred_ref}"))
+        })
+    }));
+    let v14_srv = create_agent_server(v14_opts).unwrap();
+    let v14_sess = v14_srv
+        .create_session(CreateSessionOptions::new("main"))
+        .await
+        .unwrap();
+    v14_sess.submit("hello v14", None, None).await.unwrap();
+    v14_sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    let _ = v14_sess
+        .conversations()
+        .foreground()
+        .unwrap()
+        .probe("check resp", Some("router/gpt-resp".to_owned()), None, None)
+        .await
+        .unwrap();
+    {
+        let reqs = v14_captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["provider"]["id"], json!("router"));
+        assert_eq!(reqs[0]["provider"]["type"], json!("anthropic-messages"));
+        assert!(reqs[0]["provider"].get("outputLimitField").is_none());
+        assert_eq!(reqs[0]["provider"]["endpoint"]["url"], json!("https://anth.example.invalid/v1/messages"));
+        assert_eq!(reqs[0]["secret"], json!("secret-for-cred-anth"));
+        assert_eq!(reqs[1]["provider"]["id"], json!("router"));
+        assert_eq!(reqs[1]["provider"]["type"], json!("openai-responses"));
+        assert!(reqs[1]["provider"].get("outputLimitField").is_none());
+        assert_eq!(reqs[1]["provider"]["baseUrl"], json!("https://resp.example.invalid/v1"));
+        assert_eq!(reqs[1]["secret"], json!("secret-for-cred-openai"));
+    }
+    assert_eq!(
+        *v14_creds.lock().unwrap(),
+        vec!["cred-anth".to_owned(), "cred-openai".to_owned()]
+    );
+    // Case-only re-registration of model.endpoint.headers / model.auth.header MUST return changed == false.
+    let mut v14_router_case = v14_router;
+    v14_router_case["models"][2]["auth"]["header"] = json!("x-anthropic-key");
+    v14_router_case["models"][2]["endpoint"]["headers"] = json!({"x-tenant": "acme"});
+    let v14_upd = v14_srv
+        .update_surface(UpdateSurfacePatch::new().with_providers(vec![v14_router_case]))
+        .await
+        .unwrap();
+    assert!(!v14_upd.changed);
+    v14_sess.close().await;
+    v14_srv.close().await;
 
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }

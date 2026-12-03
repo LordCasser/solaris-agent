@@ -11,7 +11,12 @@ import type {
   UsageField,
   ContentBlock,
 } from './types.js';
-import type { Provider, ProviderModel } from '../definitions/provider.js';
+import {
+  resolveEffectiveProvider,
+  stripModelTransportOverrides,
+  type Provider,
+  type ProviderModel,
+} from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelErrorDetails, UpstreamDiagnostic } from '../errors/modelError.js';
@@ -610,6 +615,7 @@ export const FRAME_LIMIT = MIB;
     Zero matches leave the output-cap fallback. Two matches are not ordered:
     the call is `invalid-model` before any byte ceiling or HTTP request. */
 export function uniqueWireEntry(provider: Provider, wire: string): ProviderModel | undefined {
+  if (!Array.isArray(provider.models)) return undefined;
   let matched: ProviderModel | undefined;
   for (const entry of provider.models) {
     if ((entry.wireModelId ?? entry.id) !== wire) continue;
@@ -692,10 +698,11 @@ export async function* streamChatCompletions(
   entry?: ProviderModel,
   proxyConfig?: NormalizedProxyConfig,
 ): AsyncGenerator<ModelEvent> {
-    const { provider, payload, secret } = request;
+    const { payload, secret } = request;
     // Resolve before `fetch`. An ambiguous wire, and an SDK entry that was not
     // selected, must not open a connection under another item's ceiling.
-    const selected = arguments.length >= 3 ? entry : uniqueWireEntry(provider, payload.model);
+    const selected = arguments.length >= 3 ? entry : uniqueWireEntry(request.provider, payload.model);
+    const provider = selected !== undefined ? resolveEffectiveProvider(request.provider, selected) : request.provider;
     const {semantic: semanticLimit, transport: transportLimit}=ceilings(selected, payload);
     // Duration of every diagnostic is measured from this call.
     const started = Date.now();
@@ -885,6 +892,9 @@ export const chatCompletions: ProviderProtocol = {
   stream(request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
     // No frozen catalog id. A shared wire name fails here, before the body is sent.
     const entry = uniqueWireEntry(request.provider, request.payload.model);
-    return streamChatCompletions(request, signal, entry);
+    const effectiveProvider = entry !== undefined ? resolveEffectiveProvider(request.provider, entry) : request.provider;
+    const effectiveRequest = effectiveProvider === request.provider ? request : { ...request, provider: effectiveProvider };
+    const capabilityEntry = entry !== undefined ? stripModelTransportOverrides(entry) : undefined;
+    return streamChatCompletions(effectiveRequest, signal, capabilityEntry);
   },
 };

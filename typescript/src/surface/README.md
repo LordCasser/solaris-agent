@@ -17,7 +17,7 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [snapshot.ts](snapshot.ts) | 定义 `HostSurfaceSnapshot`、`ModelBinding`、`ToolGroupUpdate`、`ToolGroupSnapshot`、`UpdateSurfacePatch`、`UpdateSurfaceResult`、`CommitMutex`、`ToolRetirementTracker`，提供模型目录构建、`toolFingerprint`、`surfaceSkillCanonical`、含纯语法 `Profile.knowledge` 与内存 `skills` 的快照构建校验、`listServerSkills` 与双层差异比较 |
+| [snapshot.ts](snapshot.ts) | 定义 `HostSurfaceSnapshot`、`ModelBinding`、`ToolGroupUpdate`、`ToolGroupSnapshot`、`UpdateSurfacePatch`、`UpdateSurfaceResult`、`CommitMutex`、`ToolRetirementTracker`，提供模型目录构建（`buildModelCatalog` 存入 `resolveEffectiveProvider` 有效配置与剥离传输覆写的能力条目）、`toolFingerprint`、`surfaceProviderCanonical`（归一化顶层及模型级 `endpoint.headers`/`auth.header` 大小写）、`surfaceSkillCanonical`、含纯语法 `Profile.knowledge` 与内存 `skills` 的快照构建校验、`listServerSkills` 与双层差异比较 |
 | [skillLoader.ts](skillLoader.ts) | 实现 L3 实时内存 `createSkillLoader`（`SkillLoader`/`SkillLoaderOptions`/`SkillWatchOptions`/`SkillReloadResult`/`SkillReloadEvent`/`SkillSurfaceSink`）：多根发现+`transform`+`staticSkills` 合并、单飞合并 `reload()`、零依赖去抖 `lstat` 资源指纹轮询、无锁 `onReload` 与 1-to-1 延迟绑定/解绑排空 |
 | [skillParser.ts](skillParser.ts) | 零依赖 `agentskills.io` 解析与发现：`parseSkillMarkdown`、`parseSkillDir`、`discoverSkills` 与 `splitAllowedTools` |
 | [toolPool.ts](toolPool.ts) | 定义 `ListToolsFilter`、`ServerToolView`、`SessionToolView`、`SessionToolStatus`、`OverrideScope`、`SessionOverridesPair`，实现服务器工具枚举、中性 `ToolPool` 边界计算、Journal 序延迟工具准入与三层 6 态解析 |

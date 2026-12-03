@@ -1,5 +1,9 @@
 /** Built-in stateless OpenAI Responses API (`POST /responses`, `store: false`) streaming adapter. */
-import type { ProviderModel } from '../definitions/provider.js';
+import {
+  resolveEffectiveProvider,
+  stripModelTransportOverrides,
+  type ProviderModel,
+} from '../definitions/provider.js';
 import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
 import { postSseRequest } from './httpTransport.js';
@@ -407,8 +411,9 @@ export async function* streamOpenaiResponses(
   entry?: ProviderModel,
   proxyConfig?: NormalizedProxyConfig,
 ): AsyncGenerator<ModelEvent> {
-  const { provider, payload, secret } = request;
-  const selected = arguments.length >= 3 ? entry : uniqueWireEntry(provider, payload.model);
+  const { payload, secret } = request;
+  const selected = arguments.length >= 3 ? entry : uniqueWireEntry(request.provider, payload.model);
+  const provider = selected !== undefined ? resolveEffectiveProvider(request.provider, selected) : request.provider;
   const activeModelKey = `${provider.id}/${selected?.id ?? payload.model}`;
   const { semantic: semanticLimit, transport: transportLimit } = ceilings(selected, payload);
   const started = Date.now();
@@ -1071,6 +1076,9 @@ export async function* streamOpenaiResponses(
 export const openaiResponses: ProviderProtocol = {
   stream(request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
     const entry = uniqueWireEntry(request.provider, request.payload.model);
-    return streamOpenaiResponses(request, signal, entry);
+    const effectiveProvider = entry !== undefined ? resolveEffectiveProvider(request.provider, entry) : request.provider;
+    const effectiveRequest = effectiveProvider === request.provider ? request : { ...request, provider: effectiveProvider };
+    const capabilityEntry = entry !== undefined ? stripModelTransportOverrides(entry) : undefined;
+    return streamOpenaiResponses(effectiveRequest, signal, capabilityEntry);
   },
 };

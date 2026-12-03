@@ -20,6 +20,8 @@ use super::transport_diagnostics::{
     TransportExtra, clamp_bytes, clamp_elapsed_ms, emit_transport_diagnostic, parse_retry_after_ms,
 };
 #[cfg(test)]
+use crate::definitions::provider::{resolve_effective_provider, strip_model_transport_overrides};
+#[cfg(test)]
 use crate::llm::Protocol;
 use crate::{
     definitions::provider::safe_integer,
@@ -1132,10 +1134,21 @@ fn direct_entry(request: &Value) -> Result<Option<Value>> {
 #[cfg(test)]
 #[async_trait]
 impl Protocol for ChatCompletions {
-    async fn stream(&self, request: Value) -> Result<ModelStream> {
+    async fn stream(&self, mut request: Value) -> Result<ModelStream> {
         // 旧直调只接受唯一 wire 名。SDK 派发不走这里,也不按 wire 名取第一条。
         let matched = direct_entry(&request)?;
-        open_stream(request, matched.as_ref(), &TransportClient::DirectLazy).await
+        let stripped = if let Some(ref entry) = matched {
+            if let Some(raw_provider) = request.get("provider") {
+                let eff = resolve_effective_provider(raw_provider, entry);
+                if let Some(obj) = request.as_object_mut() {
+                    obj.insert("provider".into(), eff);
+                }
+            }
+            Some(strip_model_transport_overrides(entry))
+        } else {
+            None
+        };
+        open_stream(request, stripped.as_ref(), &TransportClient::DirectLazy).await
     }
 }
 

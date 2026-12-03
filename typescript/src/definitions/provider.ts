@@ -1,7 +1,7 @@
-/** Provider declaration validation and "provider/model" catalog identity. */
+/** Provider declaration validation, per-model effective resolution, and "provider/model" catalog identity. */
 import { createHash } from 'node:crypto';
 import { ServiceError } from '../errors/serviceError.js';
-import { canonicalJson, clone, isJsonObject, onlyKeys } from '../util/json.js';
+import { canonicalJson, isJsonObject, onlyKeys } from '../util/json.js';
 import { isReasoningEffort, type ReasoningEffort } from './configOptions.js';
 
 export type AuthScheme = 'bearer' | 'x-api-key';
@@ -13,6 +13,27 @@ export type OutputLimitField = 'max_tokens' | 'max_completion_tokens' | 'max_out
 export type InputModality = 'text' | 'image';
 
 export type ThinkingEffortKey = Exclude<ReasoningEffort, 'none'>;
+
+export type ProviderAuth = {
+  scheme: AuthScheme;
+  credentialRef: string;
+  header?: string;
+};
+
+type EndpointOptions = {
+  query?: Record<string, string>;
+  headers?: Record<string, string>;
+};
+
+export type ProviderEndpoint = {
+  url?: string;
+  query?: Record<string, string>;
+  headers?: Record<string, string>;
+};
+
+type ProviderModelAddress =
+  | { baseUrl?: string; endpoint?: EndpointOptions & { url?: never } }
+  | { baseUrl?: never; endpoint?: ProviderEndpoint };
 
 export type ProviderModel = {
   id: string;
@@ -27,17 +48,18 @@ export type ProviderModel = {
   inputModalities?: readonly InputModality[];
   /** Explicit per-effort token budgets (>= 1024) for thinking-capable models. */
   thinkingBudgets?: Partial<Record<ThinkingEffortKey, number>>;
-};
-
-type EndpointOptions = {
-  query?: Record<string, string>;
-  headers?: Record<string, string>;
-};
+  /** Optional protocol override for this model (inherits `provider.type ?? 'chat-completions'` when omitted). */
+  type?: ProviderType;
+  /** Optional auth override for this model (replaces `provider.auth` wholesale when declared). */
+  auth?: ProviderAuth;
+  /** Optional output limit field override (validated against effective `type`; resets on protocol change when omitted). */
+  outputLimitField?: OutputLimitField;
+} & ProviderModelAddress;
 
 export type Provider = {
   id: string;
   type?: ProviderType;
-  auth: { scheme: AuthScheme; credentialRef: string; header?: string };
+  auth: ProviderAuth;
   models: ProviderModel[];
   outputLimitField?: OutputLimitField;
 } & (
@@ -57,6 +79,11 @@ const MODEL_KEYS = [
   'reasoningEfforts',
   'inputModalities',
   'thinkingBudgets',
+  'type',
+  'auth',
+  'baseUrl',
+  'endpoint',
+  'outputLimitField',
 ];
 const THINKING_BUDGET_KEYS: readonly ThinkingEffortKey[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const INPUT_MODALITIES: readonly InputModality[] = ['text', 'image'];
@@ -65,6 +92,126 @@ const RESERVED_HEADERS = new Set([
   'authorization', 'content-type', 'accept', 'host', 'content-length', 'transfer-encoding',
   'connection', 'proxy-connection', 'proxy-authorization', 'keep-alive', 'te', 'trailer', 'upgrade', 'expect',
 ]);
+
+/** Default wire output limit field name for a protocol type. */
+export function defaultOutputLimitField(type: ProviderType): OutputLimitField {
+  return type === 'openai-responses'
+    ? 'max_output_tokens'
+    : type === 'anthropic-messages'
+      ? 'max_tokens'
+      : 'max_completion_tokens';
+}
+
+/** Return a copy of `entry` containing only its 8 capability/identity keys (transport overrides stripped). */
+export function stripModelTransportOverrides(entry: ProviderModel): ProviderModel {
+  if (!isJsonObject(entry)) return entry;
+  return {
+    id: entry.id,
+    ...(entry.wireModelId === undefined ? {} : { wireModelId: entry.wireModelId }),
+    contextTokens: entry.contextTokens,
+    maxOutputTokens: entry.maxOutputTokens,
+    ...(entry.streamByteLimit === undefined ? {} : { streamByteLimit: entry.streamByteLimit }),
+    ...(entry.reasoningEfforts === undefined ? {} : { reasoningEfforts: [...entry.reasoningEfforts] }),
+    ...(entry.inputModalities === undefined ? {} : { inputModalities: [...entry.inputModalities] }),
+    ...(entry.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...entry.thinkingBudgets } }),
+  };
+}
+
+/** Materialize the effective transport configuration for `entry` within logical `provider`.
+ *  Preserves `provider.id`, strips the 5 transport override keys from `models[]` on the returned copy
+ *  (ensuring `validateProvider(eff)` always passes, idempotency holds, and custom `Protocol` decorator
+ *  mutations survive delegation to `defaultProtocol`), and emits zero `undefined`-valued own keys. */
+export function resolveEffectiveProvider(provider: Provider, entry: ProviderModel): Provider {
+  const providerType: ProviderType = provider.type ?? 'chat-completions';
+  const entryType = isJsonObject(entry) ? entry.type : undefined;
+  const effectiveType: ProviderType = entryType ?? providerType;
+
+  const entryOutputLimitField = isJsonObject(entry) ? entry.outputLimitField : undefined;
+  const effectiveOutputLimitField: OutputLimitField | undefined =
+    entryOutputLimitField !== undefined
+      ? entryOutputLimitField
+      : effectiveType === providerType
+        ? provider.outputLimitField
+        : undefined;
+
+  const rawAuth = (isJsonObject(entry) ? entry.auth : undefined) ?? provider.auth;
+  const effectiveAuth: ProviderAuth = isJsonObject(rawAuth)
+    ? {
+        scheme: (rawAuth as ProviderAuth).scheme,
+        credentialRef: (rawAuth as ProviderAuth).credentialRef,
+        ...((rawAuth as ProviderAuth).header === undefined ? {} : { header: (rawAuth as ProviderAuth).header }),
+      }
+    : rawAuth;
+
+  const providerEndpoint = isJsonObject(provider.endpoint) ? provider.endpoint : undefined;
+  const entryEndpoint = isJsonObject(entry) && isJsonObject(entry.endpoint) ? entry.endpoint : undefined;
+
+  const rawQuery = entryEndpoint?.query !== undefined ? entryEndpoint.query : providerEndpoint?.query;
+  const effectiveQuery = isJsonObject(rawQuery) ? { ...(rawQuery as Record<string, string>) } : undefined;
+  const rawHeaders = entryEndpoint?.headers !== undefined ? entryEndpoint.headers : providerEndpoint?.headers;
+  const effectiveHeaders = isJsonObject(rawHeaders) ? { ...(rawHeaders as Record<string, string>) } : undefined;
+
+  const strippedModels: ProviderModel[] = Array.isArray(provider.models)
+    ? provider.models.map(stripModelTransportOverrides)
+    : [];
+
+  const common = {
+    id: provider.id,
+    type: effectiveType,
+    auth: effectiveAuth,
+    models: strippedModels,
+    ...(effectiveOutputLimitField === undefined ? {} : { outputLimitField: effectiveOutputLimitField }),
+  };
+
+  const entryBaseUrl = isJsonObject(entry) ? entry.baseUrl : undefined;
+  if (entryBaseUrl !== undefined) {
+    const endpoint = effectiveQuery !== undefined || effectiveHeaders !== undefined
+      ? {
+          ...(effectiveQuery === undefined ? {} : { query: effectiveQuery }),
+          ...(effectiveHeaders === undefined ? {} : { headers: effectiveHeaders }),
+        }
+      : undefined;
+    return {
+      ...common,
+      baseUrl: entryBaseUrl,
+      ...(endpoint === undefined ? {} : { endpoint }),
+    };
+  }
+
+  if (entryEndpoint?.url !== undefined) {
+    return {
+      ...common,
+      endpoint: {
+        url: entryEndpoint.url as string,
+        ...(effectiveQuery === undefined ? {} : { query: effectiveQuery }),
+        ...(effectiveHeaders === undefined ? {} : { headers: effectiveHeaders }),
+      },
+    };
+  }
+
+  if (provider.baseUrl !== undefined) {
+    const endpoint = effectiveQuery !== undefined || effectiveHeaders !== undefined
+      ? {
+          ...(effectiveQuery === undefined ? {} : { query: effectiveQuery }),
+          ...(effectiveHeaders === undefined ? {} : { headers: effectiveHeaders }),
+        }
+      : undefined;
+    return {
+      ...common,
+      baseUrl: provider.baseUrl,
+      ...(endpoint === undefined ? {} : { endpoint }),
+    };
+  }
+
+  return {
+    ...common,
+    endpoint: {
+      ...(providerEndpoint?.url === undefined ? {} : { url: providerEndpoint.url as string }),
+      ...(effectiveQuery === undefined ? {} : { query: effectiveQuery }),
+      ...(effectiveHeaders === undefined ? {} : { headers: effectiveHeaders }),
+    } as EndpointOptions & { url: string },
+  };
+}
 
 /** Split a "provider/model" key into its two non-empty parts. */
 export function splitModel(model: unknown): [string, string] {
@@ -79,14 +226,11 @@ export function splitModel(model: unknown): [string, string] {
 
 /** Fingerprint a selected, validated catalog binding for a frozen request. */
 export function modelBindingHash(model: string, provider: Provider, entry: ProviderModel): string {
-  const { auth, baseUrl, endpoint } = provider;
+  const eff = resolveEffectiveProvider(provider, entry);
+  const { auth, baseUrl, endpoint } = eff;
   const { id, wireModelId, contextTokens, maxOutputTokens, streamByteLimit, reasoningEfforts, inputModalities, thinkingBudgets } = entry;
-  const effectiveType: ProviderType = provider.type ?? 'chat-completions';
-  const defaultOutputLimitField: OutputLimitField = effectiveType === 'openai-responses'
-    ? 'max_output_tokens'
-    : effectiveType === 'anthropic-messages'
-      ? 'max_tokens'
-      : 'max_completion_tokens';
+  const effectiveType: ProviderType = eff.type ?? 'chat-completions';
+  const defaultField = defaultOutputLimitField(effectiveType);
   const authHeader = auth.scheme === 'bearer' ? 'authorization' : (auth.header ?? 'x-api-key').toLowerCase();
   const headers = Object.fromEntries(
     Object.entries(endpoint?.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]),
@@ -113,11 +257,11 @@ export function modelBindingHash(model: string, provider: Provider, entry: Provi
       ...(hasNonDefaultModalities ? { inputModalities: [...inputModalities!] } : {}),
       ...(hasThinkingBudgets ? { thinkingBudgets: normalizedBudgets } : {}),
     },
-    address: baseUrl === undefined ? { url: provider.endpoint.url } : { baseUrl },
+    address: baseUrl === undefined ? { url: eff.endpoint.url } : { baseUrl },
     query: endpoint?.query ?? {},
     headers,
     type: effectiveType,
-    outputLimitField: provider.outputLimitField ?? defaultOutputLimitField,
+    outputLimitField: eff.outputLimitField ?? defaultField,
     auth: { scheme: auth.scheme, header: authHeader, credentialRef: auth.credentialRef },
   };
   return createHash('sha256').update(canonicalJson(descriptor), 'utf8').digest('hex');
@@ -248,38 +392,101 @@ function validateHeaders(value: unknown, authHeader: string | undefined): Endpoi
   return headers as Record<string, string>;
 }
 
-function validateModel(model: unknown): void {
-  if (!isJsonObject(model)) throw new ServiceError('invalid-model');
+function validateProviderType(type: unknown): ProviderType | undefined {
+  if (type === undefined) return undefined;
+  if (type !== 'chat-completions' && type !== 'openai-responses' && type !== 'anthropic-messages') {
+    throw new ServiceError('unsupported-provider');
+  }
+  return type;
+}
+
+function validateOutputLimitField(effectiveType: ProviderType, value: unknown): OutputLimitField | undefined {
+  if (value === undefined) return undefined;
+  if (effectiveType === 'chat-completions') {
+    if (value !== 'max_tokens' && value !== 'max_completion_tokens') {
+      throw new ServiceError('invalid-output-limit-field');
+    }
+    return value;
+  }
+  if (effectiveType === 'openai-responses') {
+    if (value !== 'max_output_tokens') {
+      throw new ServiceError('invalid-output-limit-field');
+    }
+    return value;
+  }
+  if (value !== 'max_tokens') {
+    throw new ServiceError('invalid-output-limit-field');
+  }
+  return value;
+}
+
+function validateModel(
+  model: Record<string, unknown>,
+  id: string,
+  providerType: ProviderType,
+  providerAuth: ProviderAuth,
+  providerHeaders: Record<string, string> | undefined,
+): ProviderModel {
+  // 1. Unknown keys -> 400 invalid-model
   onlyKeys(model, MODEL_KEYS, 'invalid-model');
-  if (model.wireModelId !== undefined && (typeof model.wireModelId !== 'string' || !model.wireModelId)) throw new ServiceError('invalid-model');
-  positive(model.contextTokens, 'invalid-model');
-  positive(model.maxOutputTokens, 'invalid-model');
-  streamLimit(model.streamByteLimit);
-  if (model.reasoningEfforts !== undefined) {
-    const efforts = model.reasoningEfforts;
-    if (!Array.isArray(efforts) || efforts.length === 0 || new Set(efforts).size !== efforts.length || efforts.some(item => !isReasoningEffort(item))) {
-      throw new ServiceError('invalid-model');
-    }
+
+  // 2. Existing 8 capability/identity fields (each read ONCE into validated local values)
+  const wireModelId = model.wireModelId;
+  if (wireModelId !== undefined && (typeof wireModelId !== 'string' || !wireModelId)) {
+    throw new ServiceError('invalid-model');
   }
-  if (model.inputModalities !== undefined) {
-    const modalities = model.inputModalities;
-    if (
-      !Array.isArray(modalities)
-      || modalities.length === 0
-      || new Set(modalities).size !== modalities.length
-      || modalities.some(item => typeof item !== 'string' || !(INPUT_MODALITIES as readonly string[]).includes(item))
-      || !modalities.includes('text')
-    ) {
-      throw new ServiceError('invalid-model');
+  const contextTokens = model.contextTokens;
+  positive(contextTokens, 'invalid-model');
+  const maxOutputTokens = model.maxOutputTokens;
+  positive(maxOutputTokens, 'invalid-model');
+  const streamByteLimit = model.streamByteLimit;
+  streamLimit(streamByteLimit);
+
+  const rawEfforts = model.reasoningEfforts;
+  let reasoningEfforts: ReasoningEffort[] | undefined;
+  if (rawEfforts !== undefined) {
+    if (!Array.isArray(rawEfforts)) throw new ServiceError('invalid-model');
+    const len = rawEfforts.length;
+    if (len === 0) throw new ServiceError('invalid-model');
+    const copied: ReasoningEffort[] = [];
+    for (let i = 0; i < len; i += 1) {
+      const item = rawEfforts[i];
+      if (!isReasoningEffort(item)) throw new ServiceError('invalid-model');
+      copied.push(item);
     }
+    if (new Set(copied).size !== copied.length) throw new ServiceError('invalid-model');
+    reasoningEfforts = copied;
   }
-  if (model.thinkingBudgets !== undefined) {
-    const budgets = model.thinkingBudgets;
-    if (!isJsonObject(budgets) || ![Object.prototype, null].includes(Object.getPrototypeOf(budgets))) {
+
+  const rawModalities = model.inputModalities;
+  let inputModalities: InputModality[] | undefined;
+  if (rawModalities !== undefined) {
+    if (!Array.isArray(rawModalities)) throw new ServiceError('invalid-model');
+    const len = rawModalities.length;
+    if (len === 0) throw new ServiceError('invalid-model');
+    const copied: InputModality[] = [];
+    for (let i = 0; i < len; i += 1) {
+      const item = rawModalities[i];
+      if (typeof item !== 'string' || !(INPUT_MODALITIES as readonly string[]).includes(item)) {
+        throw new ServiceError('invalid-model');
+      }
+      copied.push(item as InputModality);
+    }
+    if (new Set(copied).size !== copied.length || !copied.includes('text')) {
       throw new ServiceError('invalid-model');
     }
-    for (const key of Reflect.ownKeys(budgets)) {
-      const desc = Object.getOwnPropertyDescriptor(budgets, key);
+    inputModalities = copied;
+  }
+
+  const rawBudgets = model.thinkingBudgets;
+  let thinkingBudgets: Partial<Record<ThinkingEffortKey, number>> | undefined;
+  if (rawBudgets !== undefined) {
+    if (!isJsonObject(rawBudgets) || ![Object.prototype, null].includes(Object.getPrototypeOf(rawBudgets))) {
+      throw new ServiceError('invalid-model');
+    }
+    const copied: Partial<Record<ThinkingEffortKey, number>> = {};
+    for (const key of Reflect.ownKeys(rawBudgets)) {
+      const desc = Object.getOwnPropertyDescriptor(rawBudgets, key);
       if (typeof key !== 'string' || !desc?.enumerable || !('value' in desc)) {
         throw new ServiceError('invalid-model');
       }
@@ -290,37 +497,133 @@ function validateModel(model: unknown): void {
       if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 1024) {
         throw new ServiceError('invalid-model');
       }
+      copied[key as ThinkingEffortKey] = val;
+    }
+    thinkingBudgets = copied;
+  }
+
+  // 3. model.type -> 400 unsupported-provider
+  const modelType = validateProviderType(model.type);
+  const effectiveType: ProviderType = modelType ?? providerType;
+
+  // 4. model.auth -> 400 invalid-auth
+  const rawAuth = model.auth;
+  const modelAuth = rawAuth === undefined ? undefined : validateAuth(rawAuth);
+
+  // 5. model.endpoint shape (empty `{}` is valid!) -> 400 invalid-endpoint
+  const rawEndpoint = model.endpoint;
+  const endpointObj = rawEndpoint === undefined ? undefined : readEndpointObject(rawEndpoint);
+  if (endpointObj !== undefined) onlyKeys(endpointObj, ENDPOINT_KEYS, 'invalid-endpoint');
+
+  // 6. model.baseUrl / model.endpoint.url -> 400 invalid-provider-url
+  const rawBaseUrl = model.baseUrl;
+  const rawEndpointUrl = endpointObj?.url;
+  if (rawBaseUrl !== undefined && rawEndpointUrl !== undefined) {
+    throw new ServiceError('invalid-provider-url');
+  }
+  const validatedBaseUrl = rawBaseUrl === undefined ? undefined : httpUrl(rawBaseUrl);
+  const validatedEndpointUrl = rawEndpointUrl === undefined ? undefined : httpUrl(rawEndpointUrl);
+
+  // 7. model.endpoint.query & model.endpoint.headers (managed headers + 'x-api-key' + intra-object uniqueness ONLY!) -> 400 invalid-endpoint
+  const validatedQuery = endpointObj === undefined ? undefined : validateQuery(endpointObj.query);
+  const validatedHeaders = endpointObj === undefined ? undefined : validateHeaders(endpointObj.headers, undefined);
+
+  // 8. model.outputLimitField validated against effectiveType -> 400 invalid-output-limit-field
+  const validatedOutputLimitField = validateOutputLimitField(effectiveType, model.outputLimitField);
+
+  // 9. Cross-level effective auth.header vs effective endpoint.headers conflict check -> 400 invalid-endpoint
+  const effectiveAuth = modelAuth ?? providerAuth;
+  const effectiveHeaders = validatedHeaders !== undefined ? validatedHeaders : providerHeaders;
+  if (
+    effectiveAuth.scheme === 'x-api-key'
+    && effectiveAuth.header !== undefined
+    && effectiveHeaders !== undefined
+  ) {
+    const authHeaderLower = effectiveAuth.header.toLowerCase();
+    for (const key of Object.keys(effectiveHeaders)) {
+      if (key.toLowerCase() === authHeaderLower) {
+        throw new ServiceError('invalid-endpoint');
+      }
     }
   }
+
+  const validatedEndpoint: ProviderEndpoint | undefined = endpointObj === undefined
+    ? undefined
+    : {
+        ...(validatedEndpointUrl === undefined ? {} : { url: validatedEndpointUrl }),
+        ...(validatedQuery === undefined ? {} : { query: validatedQuery }),
+        ...(validatedHeaders === undefined ? {} : { headers: validatedHeaders }),
+      };
+
+  const baseCopy = {
+    id,
+    ...(wireModelId === undefined ? {} : { wireModelId }),
+    contextTokens: contextTokens as number,
+    maxOutputTokens: maxOutputTokens as number,
+    ...(streamByteLimit === undefined ? {} : { streamByteLimit: streamByteLimit as number }),
+    ...(reasoningEfforts === undefined ? {} : { reasoningEfforts }),
+    ...(inputModalities === undefined ? {} : { inputModalities }),
+    ...(thinkingBudgets === undefined ? {} : { thinkingBudgets }),
+    ...(modelType === undefined ? {} : { type: modelType }),
+    ...(modelAuth === undefined ? {} : { auth: modelAuth }),
+    ...(validatedOutputLimitField === undefined ? {} : { outputLimitField: validatedOutputLimitField }),
+  };
+
+  return validatedBaseUrl !== undefined
+    ? {
+        ...baseCopy,
+        baseUrl: validatedBaseUrl,
+        ...(validatedEndpoint === undefined ? {} : { endpoint: validatedEndpoint as EndpointOptions & { url?: never } }),
+      }
+    : {
+        ...baseCopy,
+        ...(validatedEndpoint === undefined ? {} : { endpoint: validatedEndpoint }),
+      };
 }
 
-function validateModels(models: unknown): asserts models is ProviderModel[] {
-  if (!Array.isArray(models) || models.length === 0) throw new ServiceError('invalid-models');
+function validateModels(
+  models: unknown,
+  providerType: ProviderType,
+  providerAuth: ProviderAuth,
+  providerHeaders: Record<string, string> | undefined,
+): ProviderModel[] {
+  if (!Array.isArray(models)) throw new ServiceError('invalid-models');
+  const len = models.length;
+  if (len === 0) throw new ServiceError('invalid-models');
+  const rawEntries: Record<string, unknown>[] = [];
   const ids: string[] = [];
-  for (const model of models) {
-    const id = isJsonObject(model) ? model.id : undefined;
+  for (let i = 0; i < len; i += 1) {
+    const model = models[i];
+    if (!isJsonObject(model)) throw new ServiceError('invalid-models');
+    const id = model.id;
     if (typeof id !== 'string' || !id) throw new ServiceError('invalid-models');
+    rawEntries.push(model);
     ids.push(id);
   }
   if (new Set(ids).size !== ids.length) throw new ServiceError('invalid-models');
-  for (const model of models) validateModel(model);
+  const sanitized: ProviderModel[] = [];
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    sanitized.push(validateModel(rawEntries[i]!, ids[i]!, providerType, providerAuth, providerHeaders));
+  }
+  return sanitized;
 }
 
-/** Validate one provider declaration and return an independent copy. */
+/** Validate one provider declaration and return an independent plain copy. */
 export function validateProvider(provider: unknown): Provider {
   if (!isJsonObject(provider)) throw new ServiceError('invalid-provider');
   onlyKeys(provider, PROVIDER_KEYS, 'invalid-provider');
-  const { id, type, baseUrl, endpoint: endpointDeclaration, models, outputLimitField } = provider;
+  const {
+    id,
+    type,
+    baseUrl,
+    endpoint: endpointDeclaration,
+    auth: authDeclaration,
+    models,
+    outputLimitField,
+  } = provider;
   if (typeof id !== 'string' || !id || id.includes('/')) throw new ServiceError('invalid-provider-id');
-  if (
-    type !== undefined
-    && type !== 'chat-completions'
-    && type !== 'openai-responses'
-    && type !== 'anthropic-messages'
-  ) {
-    throw new ServiceError('unsupported-provider');
-  }
-  const effectiveType: ProviderType = type ?? 'chat-completions';
+  const validatedType = validateProviderType(type);
+  const effectiveType: ProviderType = validatedType ?? 'chat-completions';
 
   const endpoint = endpointDeclaration === undefined ? undefined : readEndpointObject(endpointDeclaration);
   if (endpoint !== undefined) onlyKeys(endpoint, ENDPOINT_KEYS, 'invalid-endpoint');
@@ -328,31 +631,40 @@ export function validateProvider(provider: unknown): Provider {
   if ((baseUrl === undefined) === (exactUrl === undefined)) throw new ServiceError('invalid-provider-url');
   const url = httpUrl(baseUrl === undefined ? exactUrl : baseUrl);
 
-  const auth = validateAuth(provider.auth);
-  const options = endpoint && {
-    query: validateQuery(endpoint.query),
-    headers: validateHeaders(endpoint.headers, auth.header),
-  };
-  if (outputLimitField !== undefined) {
-    if (effectiveType === 'chat-completions') {
-      if (outputLimitField !== 'max_tokens' && outputLimitField !== 'max_completion_tokens') {
-        throw new ServiceError('invalid-output-limit-field');
-      }
-    } else if (effectiveType === 'openai-responses') {
-      if (outputLimitField !== 'max_output_tokens') {
-        throw new ServiceError('invalid-output-limit-field');
-      }
-    } else if (effectiveType === 'anthropic-messages') {
-      if (outputLimitField !== 'max_tokens') {
-        throw new ServiceError('invalid-output-limit-field');
-      }
-    }
-  }
-  const typedOutputLimitField = outputLimitField as OutputLimitField | undefined;
-  validateModels(models);
+  const auth = validateAuth(authDeclaration);
+  const validatedQuery = endpoint === undefined ? undefined : validateQuery(endpoint.query);
+  const validatedHeaders = endpoint === undefined ? undefined : validateHeaders(endpoint.headers, auth.header);
+  const typedOutputLimitField = validateOutputLimitField(effectiveType, outputLimitField);
+  const validatedModels = validateModels(models, effectiveType, auth, validatedHeaders);
 
-  const common = { id, type, auth, models, outputLimitField: typedOutputLimitField } as const;
-  return exactUrl === undefined
-    ? clone({ ...common, baseUrl: url, endpoint: options })
-    : clone({ ...common, endpoint: { url, ...options } });
+  const common = {
+    id,
+    ...(validatedType === undefined ? {} : { type: validatedType }),
+    auth,
+    models: validatedModels,
+    ...(typedOutputLimitField === undefined ? {} : { outputLimitField: typedOutputLimitField }),
+  };
+
+  if (exactUrl === undefined) {
+    const validatedEndpoint: (EndpointOptions & { url?: never }) | undefined = endpoint === undefined
+      ? undefined
+      : {
+          ...(validatedQuery === undefined ? {} : { query: validatedQuery }),
+          ...(validatedHeaders === undefined ? {} : { headers: validatedHeaders }),
+        };
+    return {
+      ...common,
+      baseUrl: url,
+      ...(validatedEndpoint === undefined ? {} : { endpoint: validatedEndpoint }),
+    };
+  }
+
+  return {
+    ...common,
+    endpoint: {
+      url,
+      ...(validatedQuery === undefined ? {} : { query: validatedQuery }),
+      ...(validatedHeaders === undefined ? {} : { headers: validatedHeaders }),
+    },
+  };
 }

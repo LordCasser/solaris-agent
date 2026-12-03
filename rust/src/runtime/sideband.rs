@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::definitions::provider::{resolve_effective_provider, strip_model_transport_overrides};
 use crate::definitions::{
     BoxFuture, ProfileDefinition, ResolvedModelRetry, SidebandToolsMode, resolve_model_retry,
 };
@@ -295,7 +296,11 @@ pub(crate) async fn run_sideband(
                         .with_details(json!({"effort": eff, "model": chosen_model})));
                 }
             }
-            (p.clone(), e.clone(), rm)
+            (
+                resolve_effective_provider(p, e),
+                strip_model_transport_overrides(e),
+                rm,
+            )
         } else {
             let (p, e, rm) = validate_model_for_profile(
                 profile,
@@ -310,7 +315,11 @@ pub(crate) async fn run_sideband(
             } else {
                 rm
             };
-            (p.clone(), e.clone(), final_rm)
+            (
+                resolve_effective_provider(p, e),
+                strip_model_transport_overrides(e),
+                final_rm,
+            )
         };
 
         let budget = resolve_context_budget(profile, &entry, resolved_max_out);

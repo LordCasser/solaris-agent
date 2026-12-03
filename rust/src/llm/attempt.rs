@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
 use crate::definitions::ResolvedModelRetry;
+use crate::definitions::provider::{resolve_effective_provider, strip_model_transport_overrides};
 use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::{
     DAY_MS, clamp_elapsed_ms, is_retryable_model_code, public_diagnostics,
@@ -175,16 +176,18 @@ pub(crate) async fn run_model_attempt(
     on_event: Option<&(dyn Fn(&Value) + Send + Sync)>,
 ) -> Result<AttemptOutcome> {
     let attempt_started = Instant::now();
+    let effective_provider = resolve_effective_provider(provider, model_entry);
+    let stripped_entry = strip_model_transport_overrides(model_entry);
     let req = json!({
-        "provider": provider,
+        "provider": effective_provider,
         "payload": payload,
         "secret": secret,
     });
     // P2-7: Bound connect/header stream open by stream_idle_timeout_ms too!
     let open_fut = async {
         match protocol {
-            Some(p) => p.stream_with_entry(req, model_entry).await,
-            None => llm::stream_selected(req, model_entry).await,
+            Some(p) => p.stream_with_entry(req, &stripped_entry).await,
+            None => llm::stream_selected(req, &stripped_entry).await,
         }
     };
     let mut stream = if let Some(ms) = stream_idle_timeout_ms {

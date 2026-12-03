@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.13.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.14.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-03 单逻辑 Provider 多协议模型级可选接入覆写（v0.14.0 三语言齐平归档）
+
+[v0-14-0-multi-protocol-provider-model-overrides](../openspec/changes/archive/2026-12-03-v0-14-0-multi-protocol-provider-model-overrides/tasks.md) 在正式编码前经独立 `software-architect` 对抗规格审查一次性获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地 `model-catalog@0.6.0` 单逻辑 Provider 多协议模型级可选接入覆写：`provider.models[]` 扩展 5 项可选 camelCase 传输覆写键（`type?`、`auth?`、`baseUrl?`、`endpoint?: { url?, query?, headers? }`、`outputLimitField?`，严格拒收显式 `null`/`None` 并按统一 9 步顺序返回精确 `400` 错误码，TS `validateModels` 单次读取免疫 TOCTOU）、幂等解析原语 `resolveEffectiveProvider`（保持逻辑 `provider.id` 不变，从返回副本 `models[]` 剥离 5 项覆写键保障 `validateProvider(eff)` 恒合法与自定义 `Protocol` 装饰器运行时改写保真，跨协议自动重置 `outputLimitField` 避免 `max_completion_tokens` 泄露，`baseUrl`/`endpoint.url` 跨层互换保留继承的 `query`/`headers`，允许 `endpoint: {}` 继承与 `headers: {}`/`query: {}` 显式清空，第 7 步仅检查 14 保留头 + `x-api-key` + 同对象重名、第 9 步对有效 `(effectiveAuth, effectiveHeaders)` 统一校验跨层 `auth.header` 冲突）、`modelBindingHash` 基于有效配置计算保持单协议按位零漂移（既有 v6 会话零 `409`、继承/内联等价、模型 B 修改隔离模型 A）、三语言 `surface/snapshot` 统一归一化顶层与模型级 `endpoint.headers`/`auth.header` 大小写（仅大小写重注册返 `changed: false`），以及 `turn`/`sideband`/`probe`/`compaction`/`recall` 全五类采样入口按有效 `credentialRef` 解析密钥、真实本地多协议路由器联调、轮内 `steer` 跨协议切换（含异源推理剥离与 Anthropic 无签名降级）、`conversation_spawn` 规范 `<providerId>/<modelId>` 路由与同 Provider 共享 `wireModelId` 无歧义派发。三语言实现均经独立架构师审查**首轮一次性达到 `APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**423/423 通过**（含 `v0-14-0-multi-protocol-provider-overrides.test.ts` 5 组校验/哈希/表面/真实多协议路由器/装饰器保真与共享 `wireModelId` 对抗套件） | `npm run test:package`：**PASS**（`0.14.0`, 253 entries, 8 prompts，含多协议 Provider 与 `resolveEffectiveProvider` 源码外消费校验） | 首轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，118 文件 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**286 passed, 249 subtests passed**（核心 `dependencies = []`；`-W error` 下 `test_v0_14_0_multi_protocol_provider_overrides.py` 6 组 0 warnings） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.14.0-py3-none-any.whl`, 131 entries, 8 prompts；`uv lock --check` 通过） | 首轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，112 模块 0 向上/0 SCC） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**331 passed, 0 failed（0 warnings）**；`--all-targets`：**329 passed, 0 failed（0 warnings）**（`rust/src/llm/` `0` `unsafe`，`0` 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.14.0.crate`, 192 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 首轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 向上/0 SCC） |
 
 ## 2026-12-03 可重试模型退避重试（`modelRetry` + `attempt_retry`）、结构化无散文 `details.transport`（默认零 `stderr`）与 `DefaultProtocol` 原生可选代理（v0.13.0 三语言齐平归档）
 

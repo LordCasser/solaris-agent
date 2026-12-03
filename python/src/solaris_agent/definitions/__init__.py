@@ -32,7 +32,14 @@ from .profile import (
     read_model_retry,
     resolve_model_retry,
 )
-from .provider import model_binding_hash, split_model, validate_provider
+from .provider import (
+    default_output_limit_field,
+    model_binding_hash,
+    resolve_effective_provider,
+    split_model,
+    strip_model_transport_overrides,
+    validate_provider,
+)
 from .skill import (
     DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
     INHERIT_METADATA,
@@ -142,6 +149,7 @@ __all__ = [
     "classify_skill_resource_kind",
     "convert_face",
     "default_model_retry",
+    "default_output_limit_field",
     "define_mcp_tools",
     "define_profile",
     "define_tool",
@@ -159,10 +167,12 @@ __all__ = [
     "read_deferred_names",
     "read_limits",
     "read_model_retry",
+    "resolve_effective_provider",
     "resolve_model_retry",
     "skill_canonical_descriptor",
     "skill_summary",
     "split_model",
+    "strip_model_transport_overrides",
     "tool_descriptor",
     "tool_fingerprint",
     "validate_provider",

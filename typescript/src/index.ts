@@ -188,12 +188,19 @@ export type {
 
 export { defineMcpTools, McpToolSource } from './runtime/tools/mcpTool.js';
 
-export { validateProvider, modelBindingHash, splitModel } from './definitions/provider.js';
+export {
+  validateProvider,
+  modelBindingHash,
+  splitModel,
+  resolveEffectiveProvider,
+} from './definitions/provider.js';
 export type {
   AuthScheme,
   InputModality,
   OutputLimitField,
   Provider,
+  ProviderAuth,
+  ProviderEndpoint,
   ProviderModel,
   ProviderType,
   ThinkingEffortKey,

@@ -5,7 +5,11 @@ from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 from ..definitions.profile import ProfileDefinition, read_limits, resolve_model_retry
-from ..definitions.provider import split_model, validate_provider
+from ..definitions.provider import (
+    default_output_limit_field,
+    split_model,
+    validate_provider,
+)
 from ..definitions.skill import (
     SkillDefinition,
     is_valid_skill_id,
@@ -228,6 +232,60 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
     }
 
 
+def _canonical_auth(auth: dict[str, Any]) -> dict[str, Any]:
+    scheme = auth["scheme"]
+    header = (
+        "authorization"
+        if scheme == "bearer"
+        else auth.get("header", "x-api-key").lower()
+    )
+    return {
+        "scheme": scheme,
+        "header": header,
+        "credentialRef": auth["credentialRef"],
+    }
+
+
+def _canonical_endpoint(endpoint: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if "url" in endpoint:
+        out["url"] = endpoint["url"]
+    if "query" in endpoint:
+        out["query"] = dict(endpoint["query"])
+    if "headers" in endpoint:
+        out["headers"] = {k.lower(): v for k, v in endpoint["headers"].items()}
+    return out
+
+
+def _provider_canonical_descriptor(provider: dict[str, Any]) -> dict[str, Any]:
+    ptype = provider.get("type", "chat-completions")
+    out: dict[str, Any] = {
+        "id": provider["id"],
+        "type": ptype,
+        "outputLimitField": provider.get(
+            "outputLimitField", default_output_limit_field(ptype)
+        ),
+        "auth": _canonical_auth(provider["auth"]),
+    }
+    if "baseUrl" in provider:
+        out["baseUrl"] = provider["baseUrl"]
+    if "endpoint" in provider:
+        out["endpoint"] = _canonical_endpoint(provider["endpoint"])
+    models_out: list[dict[str, Any]] = []
+    for entry in provider["models"]:
+        m_out: dict[str, Any] = {}
+        for k, v in entry.items():
+            if k == "auth":
+                m_out["auth"] = _canonical_auth(v)
+            elif k == "endpoint":
+                m_out["endpoint"] = _canonical_endpoint(v)
+            else:
+                m_out[k] = clone(v)
+        models_out.append(m_out)
+    out["models"] = models_out
+    return out
+
+
 def _build_canonical_descriptor(
     *,
     default_profile_id: str,
@@ -242,7 +300,10 @@ def _build_canonical_descriptor(
     return {
         "defaultProfileId": default_profile_id,
         "workspaceInstructions": workspace_instructions,
-        "providers": {pid: clone(providers[pid]) for pid in sorted(providers)},
+        "providers": {
+            pid: _provider_canonical_descriptor(providers[pid])
+            for pid in sorted(providers)
+        },
         "profiles": {pid: _profile_canonical_descriptor(profiles[pid]) for pid in sorted(profiles)},
         "coreTools": {name: tool_descriptor(core_tools[name]) for name in sorted(core_tools)},
         "toolGroups": {

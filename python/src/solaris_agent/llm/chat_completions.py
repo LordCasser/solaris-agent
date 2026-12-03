@@ -19,6 +19,10 @@ from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
+from ..definitions.provider import (
+    resolve_effective_provider,
+    strip_model_transport_overrides,
+)
 from ..errors import ModelError, ServiceError
 from ..records.media import estimate_image_tokens, image_ref_prefix
 from .proxy import ProxyConfig, apply_proxy_request_options, normalize_proxy_config
@@ -680,6 +684,9 @@ class ChatCompletions:
         # including None, is the SDK's choice and is not replaced by a wire search.
         if entry is _UNBOUND:
             entry = _unique_wire_entry(provider, payload.get("model"))
+        if isinstance(provider, dict) and isinstance(entry, dict):
+            provider = resolve_effective_provider(provider, entry)
+            entry = strip_model_transport_overrides(entry)
         endpoint = provider.get("endpoint", {})
         if "url" in endpoint:
             url = endpoint["url"]

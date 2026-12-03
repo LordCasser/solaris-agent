@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::definitions::provider::{resolve_effective_provider, strip_model_transport_overrides};
 use crate::definitions::{ProfileDefinition, ToolDefinition, resolve_model_retry};
 use crate::errors::{Error, Result};
 use crate::llm::attempt::{
@@ -128,7 +129,9 @@ impl ConversationTurnDriver {
                 effort.as_deref(),
                 max_out_opt,
             )?;
-            (p.clone(), e.clone(), rm)
+            let eff_provider = resolve_effective_provider(p, e);
+            let stripped_entry = strip_model_transport_overrides(e);
+            (eff_provider, stripped_entry, rm)
         };
         let budget = resolve_context_budget(&profile, &model_entry, resolved_max_out);
 

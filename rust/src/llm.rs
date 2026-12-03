@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use futures_util::Stream;
 use serde_json::Value;
 
+use crate::definitions::provider::{resolve_effective_provider, strip_model_transport_overrides};
 use crate::errors::{Error, Result};
 use proxy::TransportClient;
 
@@ -163,25 +164,41 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
     stream_selected_with_transport(request, entry, &TransportClient::DirectLazy).await
 }
 
-/// 按 `provider.type` 与显式 [`TransportClient`] 将已选定目录项的冻结请求路由至内置 wire 适配器。
+/// 按有效 `provider.type` 与显式 [`TransportClient`] 将已选定目录项的冻结请求路由至内置 wire 适配器。
 pub(crate) async fn stream_selected_with_transport(
-    request: Value,
+    mut request: Value,
     entry: &Value,
     transport: &TransportClient,
 ) -> Result<ModelStream> {
+    let stripped_owned;
+    let effective_entry = if entry.is_object() {
+        if let Some(raw_provider) = request.get("provider") {
+            let eff = resolve_effective_provider(raw_provider, entry);
+            if let Some(obj) = request.as_object_mut() {
+                obj.insert("provider".into(), eff);
+            }
+        }
+        stripped_owned = strip_model_transport_overrides(entry);
+        &stripped_owned
+    } else {
+        entry
+    };
     let kind = request
         .pointer("/provider/type")
         .and_then(Value::as_str)
         .unwrap_or("chat-completions");
     match kind {
         "chat-completions" => {
-            chat_completions::stream_selected_with_transport(request, entry, transport).await
+            chat_completions::stream_selected_with_transport(request, effective_entry, transport)
+                .await
         }
         "openai-responses" => {
-            openai_responses::stream_selected_with_transport(request, entry, transport).await
+            openai_responses::stream_selected_with_transport(request, effective_entry, transport)
+                .await
         }
         "anthropic-messages" => {
-            anthropic_messages::stream_selected_with_transport(request, entry, transport).await
+            anthropic_messages::stream_selected_with_transport(request, effective_entry, transport)
+                .await
         }
         _ => Err(Error::new("unsupported-provider", 400)),
     }

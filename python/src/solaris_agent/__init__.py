@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 from .definitions import (
     DEFAULT_MAX_SETTLE_BOUNCES,
@@ -34,6 +34,7 @@ from .definitions import (
     is_valid_skill_id,
     is_valid_skill_pattern,
     match_skill_pattern,
+    resolve_effective_provider,
 )
 from .errors import ModelError, ServiceError
 from .llm.default_protocol import DefaultProtocol
@@ -119,5 +120,6 @@ __all__ = [
     "match_skill_pattern",
     "parse_skill_dir",
     "parse_skill_markdown",
+    "resolve_effective_provider",
     "use_clock",
 ]

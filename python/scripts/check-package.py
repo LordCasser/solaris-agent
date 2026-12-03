@@ -15,7 +15,8 @@ v0.12.0 binding-only followUp drain, tool callId/arguments/schedule inspection,
 zero-disk-I/O artifact_source, and 16th WatchStream usage event + v0.13.0
 Profile.limits.modelRetry in-step backoff retry, 17th WatchStream attempt_retry
 event, aligned delta fields, bounded prose-free Error.details, and read-time
-retryable projection
+retryable projection + v0.14.0 multi-protocol provider per-model overrides and
+resolve_effective_provider
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -81,7 +82,10 @@ from solaris_agent import (
     discover_skills,
     intersect_group_patterns,
     parse_skill_markdown,
+    resolve_effective_provider,
 )
+from solaris_agent.definitions import resolve_effective_provider as def_resolve_effective_provider
+assert resolve_effective_provider is def_resolve_effective_provider
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "default"
 PACKAGE_FILE = Path(solaris_agent.__file__).resolve()
@@ -240,11 +244,11 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 / v0.12.0 / v0.13.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
+        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 / v0.12.0 / v0.13.0 / v0.14.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
         # list_tools, sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
         # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
-        # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session
-        assert __version__ == "0.13.0"
+        # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session, multi-protocol provider overrides
+        assert __version__ == "0.14.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -527,6 +531,78 @@ async def main():
             raise SystemExit("expected 400 invalid-proxy for bare str no_proxy")
         except ServiceError as exc:
             assert exc.code == "invalid-proxy" and exc.status == 400
+
+        # v0.14.0 out-of-tree check: multi-protocol provider per-model overrides + resolve_effective_provider
+        router_prov = {
+            "id": "router",
+            "type": "chat-completions",
+            "outputLimitField": "max_completion_tokens",
+            "baseUrl": "https://chat.example.invalid/v1",
+            "endpoint": {"headers": {"X-Shared": "base"}},
+            "auth": {"scheme": "bearer", "credentialRef": "cred-chat"},
+            "models": [
+                {"id": "chat-base", "contextTokens": 32000, "maxOutputTokens": 4000},
+                {
+                    "id": "claude-msg",
+                    "type": "anthropic-messages",
+                    "auth": {"scheme": "x-api-key", "credentialRef": "cred-anth"},
+                    "endpoint": {"url": "https://anth.example.invalid/v1/messages", "headers": {"x-anth": "1"}},
+                    "contextTokens": 200000,
+                    "maxOutputTokens": 8192,
+                },
+            ],
+        }
+        eff_claude = resolve_effective_provider(router_prov, router_prov["models"][1])
+        assert eff_claude["id"] == "router"
+        assert eff_claude["type"] == "anthropic-messages"
+        assert "outputLimitField" not in eff_claude
+        assert "baseUrl" not in eff_claude
+        assert eff_claude["endpoint"]["url"] == "https://anth.example.invalid/v1/messages"
+        assert eff_claude["auth"] == {"scheme": "x-api-key", "credentialRef": "cred-anth"}
+        assert all("type" not in m and "auth" not in m and "endpoint" not in m for m in eff_claude["models"])
+        assert resolve_effective_provider(eff_claude, router_prov["models"][1]) == eff_claude
+
+        seen_router_calls = []
+
+        class RouterCaptureProto:
+            async def stream(self, req):
+                seen_router_calls.append((req["provider"]["type"], req["provider"]["auth"]["credentialRef"], req["secret"]))
+                yield {
+                    "type": "result",
+                    "text": f"via-{req['provider']['type']}",
+                    "blocks": [{"type": "text", "text": f"via-{req['provider']['type']}"}],
+                    "stop": "stop",
+                    "usage": {"input": 5, "output": 3},
+                    "finalFields": ["input", "output"],
+                }
+
+        mp_dir = Path(td) / "v0140_router"
+        p_mp = define_profile(
+            id="mp",
+            instructions="Multi-protocol consumer",
+            models={"default": "router/claude-msg", "allowed": ["router/claude-msg", "router/chat-base"]},
+        )
+        srv_mp = create_agent_server(
+            data_dir=mp_dir,
+            profiles=[p_mp],
+            providers=[router_prov],
+            protocol=RouterCaptureProto(),
+            resolve_credential=lambda ref: f"secret-for-{ref}",
+        )
+        try:
+            sm = await srv_mp.create_session(session_id="S_MP", profile_id="mp")
+            await sm.submit("hello router")
+            await sm.when_idle(timeout_s=5.0)
+            assert sm.turns("main")[-1]["output"] == "via-anthropic-messages"
+            assert seen_router_calls == [("anthropic-messages", "cred-anth", "secret-for-cred-anth")]
+            # Case-only header re-registration -> changed == False
+            case_prov = json.loads(json.dumps(router_prov))
+            case_prov["models"][1]["endpoint"]["headers"] = {"X-Anth": "1"}
+            upd_case = await srv_mp.update_surface(providers=[case_prov])
+            assert upd_case["changed"] is False
+            await sm.close()
+        finally:
+            await srv_mp.close()
 
 asyncio.run(main())
 print("CONSUMER_OK")

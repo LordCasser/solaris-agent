@@ -1,6 +1,11 @@
 /** Single-attempt model execution, streaming preview observation, idle watchdog, and AttemptRecord builders (L2). */
 import type { ReasoningEffort } from '../definitions/configOptions.js';
-import type { Provider, ProviderModel } from '../definitions/provider.js';
+import {
+  resolveEffectiveProvider,
+  stripModelTransportOverrides,
+  type Provider,
+  type ProviderModel,
+} from '../definitions/provider.js';
 import {
   ModelError,
   TRANSPORT_SOURCES,
@@ -434,6 +439,21 @@ function reported(result: ModelResult, observed: Observation): ModelResult {
   };
 }
 
+function trySelectedEntry(provider: Provider, modelKey: string): ProviderModel | undefined {
+  if (!Array.isArray(provider.models)) return undefined;
+  const slash = modelKey.indexOf('/');
+  if (slash <= 0 || slash === modelKey.length - 1) return undefined;
+  if (modelKey.slice(0, slash) !== provider.id) return undefined;
+  const modelId = modelKey.slice(slash + 1);
+  let matched: ProviderModel | undefined;
+  for (const entry of provider.models) {
+    if (entry.id !== modelId) continue;
+    if (matched !== undefined) return undefined;
+    matched = entry;
+  }
+  return matched;
+}
+
 function selectedEntry(provider: Provider, modelKey: string): ProviderModel {
   const slash = modelKey.indexOf('/');
   if (slash <= 0 || slash === modelKey.length - 1) throw new ServiceError('invalid-model', 400);
@@ -472,16 +492,30 @@ async function consume(
     ...(request.toolChoice === undefined ? {} : { toolChoice: request.toolChoice }),
     ...(request.responseFormat === undefined ? {} : { responseFormat: request.responseFormat }),
   };
-  const sent = { provider, payload, secret, ...(confirm === undefined ? {} : { onTransportConfirmed: confirm }) };
   const defaultProxy = defaultProtocolProxyOf(protocol);
+  const isBuiltinProtocol = defaultProxy !== undefined
+    || protocol === chatCompletions
+    || protocol === openaiResponses
+    || protocol === anthropicMessages;
+  const rawEntry = isBuiltinProtocol
+    ? selectedEntry(provider, request.model)
+    : trySelectedEntry(provider, request.model);
+  const effectiveProvider = rawEntry !== undefined ? resolveEffectiveProvider(provider, rawEntry) : provider;
+  const capabilityEntry = rawEntry !== undefined ? stripModelTransportOverrides(rawEntry) : undefined;
+  const sent = {
+    provider: effectiveProvider,
+    payload,
+    secret,
+    ...(confirm === undefined ? {} : { onTransportConfirmed: confirm }),
+  };
   const events = defaultProxy !== undefined
-    ? streamDefaultProtocol(sent, signal, selectedEntry(provider, request.model), defaultProxy)
+    ? streamDefaultProtocol(sent, signal, capabilityEntry, defaultProxy)
     : protocol === chatCompletions
-      ? streamChatCompletions(sent, signal, selectedEntry(provider, request.model))
+      ? streamChatCompletions(sent, signal, capabilityEntry)
       : protocol === openaiResponses
-        ? streamOpenaiResponses(sent, signal, selectedEntry(provider, request.model))
+        ? streamOpenaiResponses(sent, signal, capabilityEntry)
         : protocol === anthropicMessages
-          ? streamAnthropicMessages(sent, signal, selectedEntry(provider, request.model))
+          ? streamAnthropicMessages(sent, signal, capabilityEntry)
           : protocol.stream(sent, signal);
   let result: ModelResult | null = null;
   for await (const event of events) {

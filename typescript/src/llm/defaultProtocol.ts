@@ -1,5 +1,9 @@
-/** Unified default protocol router dispatching by `request.provider.type ?? 'chat-completions'` with optional proxy support. */
-import type { ProviderModel } from '../definitions/provider.js';
+/** Unified default protocol router resolving per-model overrides and dispatching by effective protocol type with optional proxy support. */
+import {
+  resolveEffectiveProvider,
+  stripModelTransportOverrides,
+  type ProviderModel,
+} from '../definitions/provider.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { streamAnthropicMessages } from './anthropicMessages.js';
 import { streamOpenaiResponses } from './openaiResponses.js';
@@ -25,15 +29,22 @@ export function streamDefaultProtocol(
   entry: ProviderModel | undefined,
   proxyConfig?: NormalizedProxyConfig,
 ): AsyncGenerator<ModelEvent> {
-  const protocolType = request.provider.type ?? 'chat-completions';
+  const effectiveProvider = entry !== undefined
+    ? resolveEffectiveProvider(request.provider, entry)
+    : request.provider;
+  const capabilityEntry = entry !== undefined ? stripModelTransportOverrides(entry) : undefined;
+  const effectiveRequest: ModelRequest = effectiveProvider === request.provider
+    ? request
+    : { ...request, provider: effectiveProvider };
+  const protocolType = effectiveProvider.type ?? 'chat-completions';
   if (protocolType === 'chat-completions') {
-    return streamChatCompletions(request, signal, entry, proxyConfig);
+    return streamChatCompletions(effectiveRequest, signal, capabilityEntry, proxyConfig);
   }
   if (protocolType === 'openai-responses') {
-    return streamOpenaiResponses(request, signal, entry, proxyConfig);
+    return streamOpenaiResponses(effectiveRequest, signal, capabilityEntry, proxyConfig);
   }
   if (protocolType === 'anthropic-messages') {
-    return streamAnthropicMessages(request, signal, entry, proxyConfig);
+    return streamAnthropicMessages(effectiveRequest, signal, capabilityEntry, proxyConfig);
   }
   throw new ServiceError('unsupported-provider', 400, { type: protocolType });
 }
@@ -43,7 +54,11 @@ export function createDefaultProtocol(options?: DefaultProtocolOptions): Provide
   const proxyConfig = normalizeDefaultProtocolOptions(options);
   const protocol: ProviderProtocol = Object.freeze({
     stream(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
-      const protocolType = request.provider.type ?? 'chat-completions';
+      const entry = uniqueWireEntry(request.provider, request.payload.model);
+      const effectiveProvider = entry !== undefined
+        ? resolveEffectiveProvider(request.provider, entry)
+        : request.provider;
+      const protocolType = effectiveProvider.type ?? 'chat-completions';
       if (
         protocolType !== 'chat-completions'
         && protocolType !== 'openai-responses'
@@ -51,8 +66,11 @@ export function createDefaultProtocol(options?: DefaultProtocolOptions): Provide
       ) {
         throw new ServiceError('unsupported-provider', 400, { type: protocolType });
       }
-      const entry = uniqueWireEntry(request.provider, request.payload.model);
-      return streamDefaultProtocol(request, signal, entry, proxyConfig);
+      const capabilityEntry = entry !== undefined ? stripModelTransportOverrides(entry) : undefined;
+      const effectiveRequest: ModelRequest = effectiveProvider === request.provider
+        ? request
+        : { ...request, provider: effectiveProvider };
+      return streamDefaultProtocol(effectiveRequest, signal, capabilityEntry, proxyConfig);
     },
   });
   DEFAULT_PROTOCOL_PROXIES.set(protocol, proxyConfig);

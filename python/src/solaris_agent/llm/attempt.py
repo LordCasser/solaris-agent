@@ -5,6 +5,10 @@ import random
 import time
 from typing import Any, Callable
 
+from ..definitions.provider import (
+    resolve_effective_provider,
+    strip_model_transport_overrides,
+)
 from ..errors import ModelError
 from .transport_diagnostics import (
     incomplete_stream_details,
@@ -114,7 +118,7 @@ async def run_model_attempt(
     *,
     protocol: Any,
     provider: dict[str, Any],
-    model_entry: dict[str, Any],
+    model_entry: dict[str, Any] | None,
     payload: dict[str, Any],
     secret: str,
     stream_idle_timeout_ms: int | None = None,
@@ -122,9 +126,19 @@ async def run_model_attempt(
 ) -> dict[str, Any]:
     """Stream one model attempt to completion, enforcing streamIdleTimeoutMs and stop=='tools' invariants."""
     started = time.monotonic()
-    req = {"provider": provider, "payload": payload, "secret": secret}
+    eff_provider = (
+        resolve_effective_provider(provider, model_entry)
+        if isinstance(model_entry, dict)
+        else provider
+    )
+    stripped_entry = (
+        strip_model_transport_overrides(model_entry)
+        if isinstance(model_entry, dict)
+        else model_entry
+    )
+    req = {"provider": eff_provider, "payload": payload, "secret": secret}
     if hasattr(protocol, "_stream"):
-        stream = protocol._stream(req, model_entry)
+        stream = protocol._stream(req, stripped_entry)
     else:
         stream = protocol.stream(req)
 

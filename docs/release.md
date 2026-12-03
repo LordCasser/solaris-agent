@@ -4,7 +4,8 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.13.0`）**　补齐长跑模型容错、结构化无散文传输诊断与企业内网代理能力：`Profile.limits.modelRetry`（默认开启 `maxAttempts: 4` / 等幅抖动退避，覆盖 `turn`/`sideband`/`probe`/`compaction`/`recall` 封闭 4 码可重试集、`cancel > interrupt > turnDurationMs > stream-idle-timeout` 抢占优先级、0ms 睡眠抢占、凭据轮换与多尝试部分 `usage` 保真，排除 `implementationHash` v6 零 `409`）、零依赖 HTTP `Retry-After` 解析、按码白名单 `publicDiagnostics` 落盘无散文 `details.transport`/`incomplete-stream`/`stream-idle-timeout`/`rate-limit`/2xx `invalid-stream` 与**默认零 `stderr`**（清零 Rust `llm/` 全部 `unsafe`）、**17 事件 `WatchStream`**（新增 **`attempt_retry`**、对齐三语言 `delta` 与 `turn_failed.details`、三语言 15 码读时 `modelRetryable` 投影），以及 **`DefaultProtocol` 原生可选代理配置**（默认直连 `none`/`no_proxy`，支持 `none`/`env`/`custom` 与统一 `noProxy` 匹配、凭据脱敏防泄露；Rust `DefaultProtocol` 升级为 `DefaultProtocol::new()`/`from_env_proxy()`/`with_proxy(ProxyConfig)` 并复用内部 `Client`），沿用 `SESSION_SCHEMA_VERSION = 6` 与当前派生 `INDEX_VERSION`、零新增第三方依赖、升版 4 项共同 Schema。[变更与升级说明](../CHANGELOG.md)
+- **当前本地发布基线（`0.14.0`）**　升级 **`model-catalog@0.6.0`** 落地**单逻辑 Provider 多协议模型级可选接入覆写**：保持 Provider 顶层 `auth` 与 `baseUrl` XOR `endpoint.url` 默认配置 100% 兼容，在 `provider.models[]` 新增 5 项可选 camelCase 覆写键（`type?`、`auth?`、`baseUrl?`、`endpoint?: { url?, query?, headers? }`、`outputLimitField?`，三语言严格拒收显式 `null`/`None`），引入幂等 `resolveEffectiveProvider`（保持逻辑 `provider.id` 不变、剥离副本 `models[]` 中 5 项覆写键保障 `validateProvider(eff)` 与自定义 `Protocol` 装饰器改写保真、跨协议自动重置 `outputLimitField`、`baseUrl`/`endpoint.url` 跨层互换保留继承网关选项、第 9 步统一跨层 `auth.header` 冲突检查），保持单协议 `model_binding_hash` 按位零漂移、统一 `surface/snapshot` 头名大小写规范归一并贯通 `turn`/`sideband`/`probe`/`compaction`/`recall` 全五类采样有效 `credentialRef` 与协议路由，沿用 `SESSION_SCHEMA_VERSION = 6` 与既有派生 `INDEX_VERSION`、零新增第三方依赖、仅升版 1 项共同 Schema。[变更与升级说明](../CHANGELOG.md)
+- **历史基线（`0.13.0`）**　补齐长跑模型容错、结构化无散文传输诊断与企业内网代理能力：`Profile.limits.modelRetry`（默认开启 `maxAttempts: 4` / 等幅抖动退避，覆盖 `turn`/`sideband`/`probe`/`compaction`/`recall` 封闭 4 码可重试集、`cancel > interrupt > turnDurationMs > stream-idle-timeout` 抢占优先级、0ms 睡眠抢占、凭据轮换与多尝试部分 `usage` 保真，排除 `implementationHash` v6 零 `409`）、零依赖 HTTP `Retry-After` 解析、按码白名单 `publicDiagnostics` 落盘无散文 `details.transport`/`incomplete-stream`/`stream-idle-timeout`/`rate-limit`/2xx `invalid-stream` 与**默认零 `stderr`**（清零 Rust `llm/` 全部 `unsafe`）、**17 事件 `WatchStream`**（新增 **`attempt_retry`**、对齐三语言 `delta` 与 `turn_failed.details`、三语言 15 码读时 `modelRetryable` 投影），以及 **`DefaultProtocol` 原生可选代理配置**（默认直连 `none`/`no_proxy`，支持 `none`/`env`/`custom` 与统一 `noProxy` 匹配、凭据脱敏防泄露）（tag `v0.13.0`，沿用 `SESSION_SCHEMA_VERSION = 6`）。
 - **历史基线（`0.12.0`）**　16 事件 `WatchStream`（新增步级实时 `usage`、增强 `tool` 含 `callId`/`<= 4096 B` 内联 `rawArguments`/`schedule`）、`ToolFact` 可选 `includeArguments`、零盘读 `artifactSource` 与 `ArtifactSlice.source`、三语言 binding-only `followUp` 零幽灵轮次收口与 Rust 全部 46 个公开 `async fn` 编译期 `Send` 守卫（tag `v0.12.0`，沿用 `SESSION_SCHEMA_VERSION = 6`）。
 - **历史基线（`0.11.1`）**　补丁修复发布（tag `v0.11.1`）：`openai-responses` 无损 `reasoning_text` 思考通道回放（`reasoningFormat`/`reasoningSummary`）、Layer 7 与全部 6 类 `synthetic: true` 合成工具对线层 `role: "user"` 投影及 D1–D8/D10 三语言协议齐平，共同 Schema 与 `SESSION_SCHEMA_VERSION = 6` 不变。
 - **历史基线（`0.11.0`）**　统一内存 **`SkillLoader`**（多根加载、`staticSkills`、`transform`、只读枚举、零依赖防抖目录与附属资源监控、合并单飞 `reload()`、1-to-1 后置原子绑定与 `409 skill-loader-managed`，彻底删除 `.skill-blobs/`、`skills.json`、`refreshOpenSessionSkills` 与 `409 skill-in-use`，新增第 15 类 `WatchStream` 事件 `skills_changed`）、**`Session.updateMetadata`** 原子合并更新（与 `Conversation.metadata` 严格隔离，三语言对齐 `Session.view()` / `rewind()` `forkNode` / `forkSession`）、完整只读轨迹闭环（**`branches()`**、`SessionInspector.turns()`、`turns`/`toolFacts` 全分支 `branchId`、受控验签分片读取 **`readArtifact()`** 与强制递增派生 `INDEX_VERSION`）（tag `v0.11.0`，沿用 `SESSION_SCHEMA_VERSION = 6`）。
@@ -80,6 +81,22 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.14.0 本地发布基线（2026-12-03）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.14.0`（沿用 `SESSION_SCHEMA_VERSION = 6` 与既有派生 `INDEX_VERSION`［TS `4` / Python `7` / Rust `7`］，既有单协议 `model_binding_hash` 按位零漂移，核心零新增第三方依赖） |
+| 升版的 1 项共同 schema | `model-catalog@0.6.0` |
+| 维持原版的 11 项共同 schema | `conversation-runtime@0.7.0`、`async-execution-engine@0.5.0`、`sideband-and-collaboration@0.2.0`、`context-compaction@0.2.0`、`human-interaction@0.1.0`、`session-service@0.13.0`、`session-configuration@0.7.0`、`tool-conversations@0.11.0`、`timeline-branches@0.5.0`、`usage-statistics@0.3.0`、`conversation-delegation@0.8.0` |
+| 规格与代码独立审查 | 根规格与三语言实现均经独立 `software-architect` 对抗审查**首轮一次性全部达到 `APPROVED (0 P0 / 0 P1 / 0 P2)`**（覆盖显式 `null` 全键拒收、TS TOCTOU 防护、跨协议 `outputLimitField` 重置、第 7/9 步跨层 `auth.header` 冲突检查、`validateProvider(eff)` 与装饰器运行时改写保真、单协议锚定 `model_binding_hash` 按位零漂移、`updateSurface` 头名大小写规范归一、全五类采样有效 `credentialRef` 路由、真实多协议路由器与同 Provider 共享 `wireModelId` 派发）；三语言 6 层 DAG 均保持 `0` 向上依赖、`0` SCC，Rust `llm/` 零 `unsafe` |
+| 交付状态 | 附注 tag `v0.14.0`（归档 [2026-12-03-v0-14-0-multi-protocol-provider-model-overrides](../openspec/changes/archive/2026-12-03-v0-14-0-multi-protocol-provider-model-overrides/proposal.md)）；私有 registry 上传待执行 |
+
+| 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
+|---|---|---|
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：**423 / 423 通过**（118 文件 0 向上/0 SCC；含实测多协议路由器、`steer` 跨协议切换、`conversation_spawn`、装饰器保真与共享 `wireModelId` 校验） | `npm run test:package`：PASS（`0.14.0`, 253 entries, 8 prompts） |
+| Python | `.venv/bin/python -m pytest -q tests`：**286 passed, 249 subtests passed**（`-W error` 下 v0.14.0 6 项 0 warnings；112 模块 0 向上/0 SCC，`dependencies = []`） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.14.0-py3-none-any.whl`, 131 entries, 8 prompts；`uv lock --check` 通过） |
+| Rust | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**331 passed, 0 failed（0 warnings）**；`--all-targets`：**329 passed, 0 failed（0 warnings）**（`rust/src/llm/` `0` `unsafe`，`0` 新增 crate，0 向上/0 SCC） | `python3 scripts/check-package.py`：OK（`solaris-agent-0.14.0.crate`, 192 entries, 8 prompts，**`default + preserve_order` 双模式源码外消费通过**；已清理 `rust/target`） |
 
 ### v0.13.0 本地发布基线（2026-12-03）
 

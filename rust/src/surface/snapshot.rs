@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::definitions::provider::{lookup_catalog_model, validate_provider};
+use crate::definitions::provider::{
+    default_output_limit_field, lookup_catalog_model, validate_provider,
+};
 use crate::definitions::skill::{
     SkillDefinition, SkillSummary, is_valid_skill_id, is_valid_skill_pattern,
 };
@@ -834,8 +836,104 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
     })
 }
 
+fn canonical_auth_descriptor(auth: &Value) -> Value {
+    let scheme = auth["scheme"].as_str().unwrap_or("bearer");
+    let header = if scheme == "bearer" {
+        "authorization".to_owned()
+    } else {
+        auth.get("header")
+            .and_then(Value::as_str)
+            .unwrap_or("x-api-key")
+            .to_ascii_lowercase()
+    };
+    json!({
+        "scheme": scheme,
+        "header": header,
+        "credentialRef": auth.get("credentialRef").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn canonical_endpoint_descriptor(endpoint: &Value) -> Value {
+    let Some(obj) = endpoint.as_object() else {
+        return endpoint.clone();
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(url) = obj.get("url") {
+        out.insert("url".into(), url.clone());
+    }
+    if let Some(query) = obj.get("query") {
+        out.insert("query".into(), query.clone());
+    }
+    if let Some(headers) = obj.get("headers") {
+        if let Some(hmap) = headers.as_object() {
+            let mut lowered = serde_json::Map::new();
+            for (k, v) in hmap {
+                lowered.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            out.insert("headers".into(), Value::Object(lowered));
+        } else {
+            out.insert("headers".into(), headers.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn canonical_provider_descriptor(provider: &Value) -> Value {
+    let Some(obj) = provider.as_object() else {
+        return provider.clone();
+    };
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("chat-completions");
+    let output_limit_field = obj
+        .get("outputLimitField")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| default_output_limit_field(kind));
+
+    let mut out = serde_json::Map::new();
+    if let Some(id) = obj.get("id") {
+        out.insert("id".into(), id.clone());
+    }
+    out.insert("type".into(), json!(kind));
+    out.insert("outputLimitField".into(), json!(output_limit_field));
+    if let Some(base_url) = obj.get("baseUrl") {
+        out.insert("baseUrl".into(), base_url.clone());
+    }
+    if let Some(endpoint) = obj.get("endpoint") {
+        out.insert("endpoint".into(), canonical_endpoint_descriptor(endpoint));
+    }
+    if let Some(auth) = obj.get("auth") {
+        out.insert("auth".into(), canonical_auth_descriptor(auth));
+    }
+    if let Some(models) = obj.get("models").and_then(Value::as_array) {
+        let canon_models: Vec<Value> = models
+            .iter()
+            .map(|entry| {
+                let Some(mobj) = entry.as_object() else {
+                    return entry.clone();
+                };
+                let mut mout = mobj.clone();
+                if let Some(ep) = mobj.get("endpoint") {
+                    mout.insert("endpoint".into(), canonical_endpoint_descriptor(ep));
+                }
+                if let Some(auth) = mobj.get("auth") {
+                    mout.insert("auth".into(), canonical_auth_descriptor(auth));
+                }
+                Value::Object(mout)
+            })
+            .collect();
+        out.insert("models".into(), Value::Array(canon_models));
+    }
+    Value::Object(out)
+}
+
 /// Pure declarative canonical descriptor of a [`HostSurfaceSnapshot`] (ignores handler Arc pointers).
 pub(crate) fn canonical_surface_descriptor(snap: &HostSurfaceSnapshot) -> Value {
+    let mut providers_obj = serde_json::Map::new();
+    for (id, prov) in &snap.providers {
+        providers_obj.insert(id.clone(), canonical_provider_descriptor(prov));
+    }
     let mut profiles_obj = serde_json::Map::new();
     for (id, prof) in &snap.profiles {
         profiles_obj.insert(id.clone(), profile_descriptor(prof));
@@ -865,7 +963,7 @@ pub(crate) fn canonical_surface_descriptor(snap: &HostSurfaceSnapshot) -> Value 
         skills_obj.insert(id.clone(), ns.to_descriptor_json());
     }
     let mut canonical = json!({
-        "providers": snap.providers,
+        "providers": providers_obj,
         "profiles": profiles_obj,
         "defaultProfileId": snap.default_profile_id,
         "workspaceInstructions": snap.workspace_instructions,

@@ -37,7 +37,7 @@ const RESERVED_HEADERS: &[&str] = &[
     "upgrade",
     "expect",
 ];
-const MODEL_KEYS: [&str; 8] = [
+const MODEL_KEYS: [&str; 13] = [
     "id",
     "wireModelId",
     "contextTokens",
@@ -46,6 +46,18 @@ const MODEL_KEYS: [&str; 8] = [
     "reasoningEfforts",
     "inputModalities",
     "thinkingBudgets",
+    "type",
+    "auth",
+    "baseUrl",
+    "endpoint",
+    "outputLimitField",
+];
+pub(crate) const MODEL_TRANSPORT_OVERRIDE_KEYS: [&str; 5] = [
+    "type",
+    "auth",
+    "baseUrl",
+    "endpoint",
+    "outputLimitField",
 ];
 pub(crate) const PROVIDER_TYPES: [&str; 3] = [
     "chat-completions",
@@ -72,17 +84,168 @@ pub(crate) fn split_model(model: &str) -> Result<(&str, &str)> {
     }
 }
 
+/// Protocol-specific default `outputLimitField` wire name.
+pub(crate) fn default_output_limit_field(kind: &str) -> &'static str {
+    match kind {
+        "openai-responses" => "max_output_tokens",
+        "anthropic-messages" => "max_tokens",
+        _ => "max_completion_tokens",
+    }
+}
+
+fn is_valid_output_limit_field(kind: &str, field: &str) -> bool {
+    match kind {
+        "chat-completions" => CHAT_LIMIT_FIELDS.contains(&field),
+        "openai-responses" => field == "max_output_tokens",
+        "anthropic-messages" => field == "max_tokens",
+        _ => false,
+    }
+}
+
+/// Strip the 5 model-level transport override keys, keeping all capability/identity keys verbatim.
+pub(crate) fn strip_model_transport_overrides(entry: &Value) -> Value {
+    let Some(obj) = entry.as_object() else {
+        return entry.clone();
+    };
+    let mut out = Map::new();
+    for (k, v) in obj {
+        if !MODEL_TRANSPORT_OVERRIDE_KEYS.contains(&k.as_str()) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Deterministically and idempotently resolve the effective provider configuration for `entry`.
+///
+/// Defensive on partial/synthetic inputs (never panics on `Value::Null` or non-object subfields).
+/// Preserves logical `provider.id`, strips the 5 transport override keys from every entry in
+/// `eff["models"]`, resets `outputLimitField` when `entry.type` differs from `provider.type`,
+/// replaces `auth` whole-object, and resolves `baseUrl`/`endpoint.{url,query,headers}`.
+pub(crate) fn resolve_effective_provider(provider: &Value, entry: &Value) -> Value {
+    let mut out = Map::new();
+
+    if let Some(id) = provider.get("id").filter(|v| !v.is_null()) {
+        out.insert("id".into(), id.clone());
+    }
+
+    let provider_type = provider
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("chat-completions");
+    let effective_type = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or(provider_type);
+    out.insert("type".into(), Value::String(effective_type.to_owned()));
+
+    if let Some(entry_lf) = entry.get("outputLimitField").and_then(Value::as_str) {
+        out.insert("outputLimitField".into(), Value::String(entry_lf.to_owned()));
+    } else if effective_type == provider_type
+        && let Some(prov_lf) = provider.get("outputLimitField").and_then(Value::as_str)
+    {
+        out.insert("outputLimitField".into(), Value::String(prov_lf.to_owned()));
+    }
+
+    if let Some(auth) = entry
+        .get("auth")
+        .filter(|v| v.is_object())
+        .or_else(|| provider.get("auth").filter(|v| v.is_object()))
+    {
+        out.insert("auth".into(), auth.clone());
+    }
+
+    let prov_ep = provider.get("endpoint").and_then(Value::as_object);
+    let entry_ep = entry.get("endpoint").and_then(Value::as_object);
+
+    let effective_query = entry_ep
+        .and_then(|e| e.get("query"))
+        .filter(|v| v.is_object())
+        .or_else(|| prov_ep.and_then(|e| e.get("query")).filter(|v| v.is_object()))
+        .cloned();
+    let effective_headers = entry_ep
+        .and_then(|e| e.get("headers"))
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            prov_ep
+                .and_then(|e| e.get("headers"))
+                .filter(|v| v.is_object())
+        })
+        .cloned();
+
+    let entry_base_url = entry.get("baseUrl").and_then(Value::as_str);
+    let entry_ep_url = entry_ep.and_then(|e| e.get("url")).and_then(Value::as_str);
+    let prov_base_url = provider.get("baseUrl").and_then(Value::as_str);
+    let prov_ep_url = prov_ep.and_then(|e| e.get("url")).and_then(Value::as_str);
+
+    if let Some(base_url) = entry_base_url {
+        out.insert("baseUrl".into(), Value::String(base_url.to_owned()));
+        let mut ep = Map::new();
+        if let Some(q) = effective_query {
+            ep.insert("query".into(), q);
+        }
+        if let Some(h) = effective_headers {
+            ep.insert("headers".into(), h);
+        }
+        if !ep.is_empty() {
+            out.insert("endpoint".into(), Value::Object(ep));
+        }
+    } else if let Some(ep_url) = entry_ep_url {
+        let mut ep = Map::new();
+        ep.insert("url".into(), Value::String(ep_url.to_owned()));
+        if let Some(q) = effective_query {
+            ep.insert("query".into(), q);
+        }
+        if let Some(h) = effective_headers {
+            ep.insert("headers".into(), h);
+        }
+        out.insert("endpoint".into(), Value::Object(ep));
+    } else if let Some(ep_url) = prov_ep_url {
+        let mut ep = Map::new();
+        ep.insert("url".into(), Value::String(ep_url.to_owned()));
+        if let Some(q) = effective_query {
+            ep.insert("query".into(), q);
+        }
+        if let Some(h) = effective_headers {
+            ep.insert("headers".into(), h);
+        }
+        out.insert("endpoint".into(), Value::Object(ep));
+    } else {
+        if let Some(base_url) = prov_base_url {
+            out.insert("baseUrl".into(), Value::String(base_url.to_owned()));
+        }
+        let mut ep = Map::new();
+        if let Some(q) = effective_query {
+            ep.insert("query".into(), q);
+        }
+        if let Some(h) = effective_headers {
+            ep.insert("headers".into(), h);
+        }
+        if !ep.is_empty() {
+            out.insert("endpoint".into(), Value::Object(ep));
+        }
+    }
+
+    if let Some(models) = provider.get("models").and_then(Value::as_array) {
+        let stripped: Vec<Value> = models.iter().map(strip_model_transport_overrides).collect();
+        out.insert("models".into(), Value::Array(stripped));
+    }
+
+    Value::Object(out)
+}
+
 /// 从已解析的完整 key、目录项和接入配置计算冻结请求的绑定指纹。
 pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -> String {
-    let mut selected_entry = entry.clone();
+    let eff = resolve_effective_provider(provider, entry);
+    let mut selected_entry = strip_model_transport_overrides(entry);
     if let (Some(fields), Some(id)) = (selected_entry.as_object_mut(), entry["id"].as_str()) {
         fields.entry("wireModelId").or_insert_with(|| json!(id));
     }
 
-    let endpoint = &provider["endpoint"];
+    let endpoint = &eff["endpoint"];
     let address = match endpoint["url"].as_str() {
         Some(url) => json!({"url": url}),
-        None => json!({"baseUrl": provider["baseUrl"].as_str()}),
+        None => json!({"baseUrl": eff["baseUrl"].as_str()}),
     };
     let empty_query = Map::new();
     let query = endpoint["query"].as_object().unwrap_or(&empty_query);
@@ -92,7 +255,7 @@ pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -
         .flatten()
         .map(|(name, value)| (name.to_ascii_lowercase(), value))
         .collect();
-    let auth = &provider["auth"];
+    let auth = &eff["auth"];
     let scheme = auth["scheme"].as_str().unwrap_or("bearer");
     let header = if scheme == "bearer" {
         "authorization".to_owned()
@@ -103,12 +266,8 @@ pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -
             .to_ascii_lowercase()
     };
 
-    let kind = provider["type"].as_str().unwrap_or("chat-completions");
-    let default_limit_field = match kind {
-        "openai-responses" => "max_output_tokens",
-        "anthropic-messages" => "max_tokens",
-        _ => "max_completion_tokens",
-    };
+    let kind = eff["type"].as_str().unwrap_or("chat-completions");
+    let default_limit_field = default_output_limit_field(kind);
     let descriptor = json!({
         "model": model,
         "entry": selected_entry,
@@ -116,7 +275,7 @@ pub(crate) fn model_binding_hash(model: &str, provider: &Value, entry: &Value) -
         "query": query,
         "headers": headers,
         "type": kind,
-        "outputLimitField": provider["outputLimitField"].as_str().unwrap_or(default_limit_field),
+        "outputLimitField": eff["outputLimitField"].as_str().unwrap_or(default_limit_field),
         "auth": {"scheme": scheme, "header": header, "credentialRef": auth["credentialRef"].as_str()},
     });
     format!(
@@ -156,17 +315,11 @@ pub(crate) fn validate_provider(provider: &Value) -> Result<Value> {
         let lf = raw_limit_field
             .as_str()
             .ok_or_else(|| Error::new("invalid-output-limit-field", 400))?;
-        let valid_lf = match kind {
-            "chat-completions" => CHAT_LIMIT_FIELDS.contains(&lf),
-            "openai-responses" => lf == "max_output_tokens",
-            "anthropic-messages" => lf == "max_tokens",
-            _ => false,
-        };
-        if !valid_lf {
+        if !is_valid_output_limit_field(kind, lf) {
             return Err(Error::new("invalid-output-limit-field", 400));
         }
     }
-    validate_models(&provider["models"])?;
+    validate_models(&provider["models"], kind, auth_header.as_ref(), endpoint)?;
     Ok(provider.clone())
 }
 
@@ -230,7 +383,12 @@ fn valid_header_value(value: &str) -> bool {
         && value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
 }
 
-fn validate_models(models: &Value) -> Result<()> {
+fn validate_models(
+    models: &Value,
+    provider_kind: &str,
+    provider_auth_header: Option<&HeaderName>,
+    provider_endpoint: Option<&Value>,
+) -> Result<()> {
     let entries = models.as_array().filter(|list| !list.is_empty());
     let entries = entries.ok_or_else(|| Error::new("invalid-models", 400))?;
     let mut seen = Vec::new();
@@ -301,6 +459,76 @@ fn validate_models(models: &Value) -> Result<()> {
                 if config_integer(v).is_none_or(|n| n < 1024) {
                     return Err(Error::new("invalid-model", 400));
                 }
+            }
+        }
+
+        // Step 3: optional per-model protocol type override (explicit null rejected).
+        let effective_kind = if let Some(raw_type) = entry.get("type") {
+            let kind = raw_type
+                .as_str()
+                .ok_or_else(|| Error::new("unsupported-provider", 400))?;
+            if !PROVIDER_TYPES.contains(&kind) {
+                return Err(Error::new("unsupported-provider", 400));
+            }
+            kind
+        } else {
+            provider_kind
+        };
+
+        // Step 4: optional per-model whole-object auth override (explicit null rejected).
+        let entry_auth_header = if let Some(raw_auth) = entry.get("auth") {
+            Some(validate_auth(raw_auth)?)
+        } else {
+            None
+        };
+        let effective_auth_header: Option<&HeaderName> = match &entry_auth_header {
+            Some(overridden) => overridden.as_ref(),
+            None => provider_auth_header,
+        };
+
+        // Step 5: optional per-model endpoint shape (explicit null rejected; empty `{}` allowed).
+        let entry_endpoint = entry.get("endpoint");
+        if let Some(ep) = entry_endpoint {
+            only_keys(ep, &ENDPOINT_KEYS, "invalid-endpoint")?;
+        }
+
+        // Step 6: optional per-model baseUrl / endpoint.url (mutually exclusive; explicit null rejected).
+        let entry_base_url = entry.get("baseUrl");
+        let entry_ep_url = entry_endpoint.and_then(|ep| ep.get("url"));
+        match (entry_base_url, entry_ep_url) {
+            (Some(_), Some(_)) => return Err(invalid_url()),
+            (Some(url), None) | (None, Some(url)) => http_url(url)?,
+            (None, None) => {}
+        }
+
+        // Step 7: per-model endpoint.query / endpoint.headers syntax & managed headers ONLY
+        // (do NOT pass provider.auth.header here; cross-level auth header conflict runs in step 9).
+        if let Some(ep) = entry_endpoint {
+            validate_endpoint_options(ep, None)?;
+        }
+
+        // Step 8: optional per-model outputLimitField validated against effective_kind (explicit null rejected).
+        if let Some(raw_limit_field) = entry.get("outputLimitField") {
+            let lf = raw_limit_field
+                .as_str()
+                .ok_or_else(|| Error::new("invalid-output-limit-field", 400))?;
+            if !is_valid_output_limit_field(effective_kind, lf) {
+                return Err(Error::new("invalid-output-limit-field", 400));
+            }
+        }
+
+        // Step 9: cross-level conflict check on resolved (effective_auth, effective_headers).
+        if let Some(auth_hdr) = effective_auth_header {
+            let effective_headers = entry_endpoint
+                .and_then(|ep| ep.get("headers"))
+                .or_else(|| provider_endpoint.and_then(|ep| ep.get("headers")))
+                .and_then(Value::as_object);
+            if let Some(headers) = effective_headers
+                && headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(auth_hdr.as_str()))
+            {
+                return Err(Error::new("invalid-endpoint", 400));
             }
         }
     }
@@ -467,7 +695,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        SAFE_INTEGER, config_integer, model_binding_hash, safe_integer, validate_provider,
+        SAFE_INTEGER, config_integer, model_binding_hash, resolve_effective_provider, safe_integer,
+        strip_model_transport_overrides, validate_provider,
     };
 
     #[test]
@@ -686,5 +915,289 @@ mod tests {
         assert_eq!(safe_integer(&exponent), Some(1));
         assert_eq!(safe_integer(&serde_json::json!(1.5)), None);
         assert_eq!(safe_integer(&serde_json::json!(SAFE_INTEGER + 1)), None);
+    }
+
+    #[test]
+    fn resolve_effective_provider_validates_strips_and_is_idempotent() {
+        let multi = json!({
+            "id": "router",
+            "type": "chat-completions",
+            "baseUrl": "https://gw.example.test/v1",
+            "outputLimitField": "max_completion_tokens",
+            "endpoint": {
+                "query": {"env": "prod"},
+                "headers": {"X-Shared": "base", "X-GW-Key": "base-tag"},
+            },
+            "auth": {"scheme": "bearer", "credentialRef": "cred-base"},
+            "models": [
+                {
+                    "id": "chat-base",
+                    "contextTokens": 32768,
+                    "maxOutputTokens": 4096,
+                },
+                {
+                    "id": "gpt-resp",
+                    "wireModelId": "gpt-5",
+                    "contextTokens": 128000,
+                    "maxOutputTokens": 8192,
+                    "type": "openai-responses",
+                    "baseUrl": "https://resp.example.test/v1",
+                    "auth": {"scheme": "bearer", "credentialRef": "cred-openai"},
+                    "endpoint": {"headers": {"X-Resp": "1"}},
+                },
+                {
+                    "id": "claude-msg",
+                    "wireModelId": "claude-opus",
+                    "contextTokens": 200000,
+                    "maxOutputTokens": 8192,
+                    "thinkingBudgets": {"high": 4096},
+                    "type": "anthropic-messages",
+                    "auth": {"scheme": "x-api-key", "header": "X-GW-Key", "credentialRef": "cred-anth"},
+                    "endpoint": {
+                        "url": "https://anth.example.test/v1/messages",
+                        "headers": {},
+                        "query": {},
+                    },
+                },
+            ],
+        });
+        let validated = validate_provider(&multi).unwrap();
+        let models = validated["models"].as_array().unwrap();
+        for entry in models {
+            let eff = resolve_effective_provider(&validated, entry);
+            // Every resolved effective provider MUST pass validate_provider (sibling overrides stripped).
+            assert!(validate_provider(&eff).is_ok(), "eff={eff}");
+            // Logical provider id stays unchanged.
+            assert_eq!(eff["id"], json!("router"));
+            // Idempotency against both raw and stripped entries.
+            assert_eq!(resolve_effective_provider(&eff, entry), eff);
+            let stripped = strip_model_transport_overrides(entry);
+            assert_eq!(resolve_effective_provider(&eff, &stripped), eff);
+            // Every model entry inside eff.models has zero transport override keys.
+            for m in eff["models"].as_array().unwrap() {
+                for key in ["type", "auth", "baseUrl", "endpoint", "outputLimitField"] {
+                    assert!(m.get(key).is_none(), "leaked {key} on {m}");
+                }
+            }
+        }
+
+        // Cross-protocol type override resets incompatible provider outputLimitField.
+        let eff_resp = resolve_effective_provider(&validated, &models[1]);
+        assert_eq!(eff_resp["type"], json!("openai-responses"));
+        assert!(eff_resp.get("outputLimitField").is_none());
+        assert_eq!(eff_resp["baseUrl"], json!("https://resp.example.test/v1"));
+        assert_eq!(eff_resp["endpoint"]["query"], json!({"env": "prod"}));
+        assert_eq!(eff_resp["endpoint"]["headers"], json!({"X-Resp": "1"}));
+
+        let eff_anth = resolve_effective_provider(&validated, &models[2]);
+        assert_eq!(eff_anth["type"], json!("anthropic-messages"));
+        assert!(eff_anth.get("outputLimitField").is_none());
+        assert!(eff_anth.get("baseUrl").is_none());
+        assert_eq!(
+            eff_anth["endpoint"]["url"],
+            json!("https://anth.example.test/v1/messages")
+        );
+        assert_eq!(eff_anth["endpoint"]["headers"], json!({}));
+        assert_eq!(eff_anth["endpoint"]["query"], json!({}));
+        assert_eq!(eff_anth["models"][2]["thinkingBudgets"]["high"], json!(4096));
+
+        // Inherited vs identical inline overrides produce identical model_binding_hash.
+        let inline_resp_prov = json!({
+            "id": "router",
+            "type": "openai-responses",
+            "baseUrl": "https://resp.example.test/v1",
+            "endpoint": {"query": {"env": "prod"}, "headers": {"x-resp": "1"}},
+            "auth": {"scheme": "bearer", "credentialRef": "cred-openai"},
+            "models": [{
+                "id": "gpt-resp",
+                "wireModelId": "gpt-5",
+                "contextTokens": 128000,
+                "maxOutputTokens": 8192,
+            }],
+        });
+        assert_eq!(
+            model_binding_hash("router/gpt-resp", &validated, &models[1]),
+            model_binding_hash("router/gpt-resp", &inline_resp_prov, &inline_resp_prov["models"][0])
+        );
+    }
+
+    #[test]
+    fn model_overrides_validation_order_nulls_and_cross_level_rules() {
+        // Explicit null rejections on every override key and endpoint subfield.
+        assert_eq!(rejected("type", "null"), "unsupported-provider");
+        assert_eq!(rejected("auth", "null"), "invalid-auth");
+        assert_eq!(rejected("baseUrl", "null"), "invalid-provider-url");
+        assert_eq!(rejected("endpoint", "null"), "invalid-endpoint");
+        assert_eq!(rejected("outputLimitField", "null"), "invalid-output-limit-field");
+        assert_eq!(rejected("endpoint", r#"{"url": null}"#), "invalid-provider-url");
+        assert_eq!(rejected("endpoint", r#"{"query": null}"#), "invalid-endpoint");
+        assert_eq!(rejected("endpoint", r#"{"headers": null}"#), "invalid-endpoint");
+
+        // Empty endpoint `{}` is valid and inherits provider defaults.
+        let ok_empty = validate_provider(&provider("endpoint", json!({}))).unwrap();
+        let eff = resolve_effective_provider(&ok_empty, &ok_empty["models"][0]);
+        assert_eq!(eff["baseUrl"], json!("https://example.test/v1"));
+        assert!(eff.get("endpoint").is_none());
+
+        // Single-level simultaneous baseUrl + endpoint.url rejected.
+        let mut both_urls = provider("baseUrl", json!("https://a.test/v1"));
+        both_urls["models"][0]["endpoint"] = json!({"url": "https://b.test/v1/chat"});
+        assert_eq!(
+            validate_provider(&both_urls).unwrap_err().code,
+            "invalid-provider-url"
+        );
+
+        // Cross-level auth.header conflict rejected; overriding auth to bearer accepts provider.auth.header in headers.
+        let conflict_inherit_headers = json!({
+            "id": "prov",
+            "baseUrl": "https://example.test/v1",
+            "endpoint": {"headers": {"x-gw-auth": "v"}},
+            "auth": {"scheme": "bearer", "credentialRef": "k"},
+            "models": [{
+                "id": "m",
+                "contextTokens": 8192,
+                "maxOutputTokens": 512,
+                "auth": {"scheme": "x-api-key", "header": "X-GW-Auth", "credentialRef": "k2"},
+            }],
+        });
+        assert_eq!(
+            validate_provider(&conflict_inherit_headers).unwrap_err().code,
+            "invalid-endpoint"
+        );
+
+        let override_to_bearer_ok = json!({
+            "id": "prov",
+            "baseUrl": "https://example.test/v1",
+            "auth": {"scheme": "x-api-key", "header": "X-GW-Key", "credentialRef": "k1"},
+            "models": [{
+                "id": "m",
+                "contextTokens": 8192,
+                "maxOutputTokens": 512,
+                "auth": {"scheme": "bearer", "credentialRef": "k2"},
+                "endpoint": {"headers": {"X-GW-Key": "tag"}},
+            }],
+        });
+        assert!(validate_provider(&override_to_bearer_ok).is_ok());
+
+        // Entry baseUrl clears inherited provider.endpoint.url while preserving inherited query/headers.
+        let base_replaces_url = json!({
+            "id": "prov",
+            "endpoint": {
+                "url": "https://old.test/v1/chat/completions",
+                "query": {"v": "1"},
+                "headers": {"X-Org": "acme"},
+            },
+            "auth": {"scheme": "bearer", "credentialRef": "k"},
+            "models": [{
+                "id": "m",
+                "contextTokens": 8192,
+                "maxOutputTokens": 512,
+                "baseUrl": "https://new.test/v1",
+            }],
+        });
+        let v = validate_provider(&base_replaces_url).unwrap();
+        let eff = resolve_effective_provider(&v, &v["models"][0]);
+        assert_eq!(eff["baseUrl"], json!("https://new.test/v1"));
+        assert!(eff["endpoint"].get("url").is_none());
+        assert_eq!(eff["endpoint"]["query"], json!({"v": "1"}));
+        assert_eq!(eff["endpoint"]["headers"], json!({"X-Org": "acme"}));
+        assert!(validate_provider(&eff).is_ok());
+
+        // Reverse cross-protocol outputLimitField reset (openai-responses -> chat-completions)
+        // and implicit provider type inheritance + explicit chat-completions override.
+        let resp_to_chat = validate_provider(&json!({
+            "id": "prov",
+            "type": "openai-responses",
+            "outputLimitField": "max_output_tokens",
+            "baseUrl": "https://example.test/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "k"},
+            "models": [{
+                "id": "m",
+                "contextTokens": 8192,
+                "maxOutputTokens": 512,
+                "type": "chat-completions",
+            }],
+        }))
+        .unwrap();
+        let eff_rc = resolve_effective_provider(&resp_to_chat, &resp_to_chat["models"][0]);
+        assert_eq!(eff_rc["type"], json!("chat-completions"));
+        assert!(eff_rc.get("outputLimitField").is_none());
+        assert!(validate_provider(&eff_rc).is_ok());
+
+        let implicit_same_type = validate_provider(&json!({
+            "id": "prov",
+            "outputLimitField": "max_tokens",
+            "baseUrl": "https://example.test/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "k"},
+            "models": [
+                {
+                    "id": "inherit-lf",
+                    "contextTokens": 8192,
+                    "maxOutputTokens": 512,
+                    "type": "chat-completions",
+                },
+                {
+                    "id": "override-lf",
+                    "contextTokens": 8192,
+                    "maxOutputTokens": 512,
+                    "outputLimitField": "max_completion_tokens",
+                },
+            ],
+        }))
+        .unwrap();
+        let eff_inh = resolve_effective_provider(&implicit_same_type, &implicit_same_type["models"][0]);
+        assert_eq!(eff_inh["outputLimitField"], json!("max_tokens"));
+        let eff_ovr = resolve_effective_provider(&implicit_same_type, &implicit_same_type["models"][1]);
+        assert_eq!(eff_ovr["outputLimitField"], json!("max_completion_tokens"));
+
+        // Exact validation order between steps 1, 3, 4, 5, 6, 7, 8, 9.
+        let bad_order = |patch: Value| {
+            let mut p = json!({
+                "id": "prov",
+                "baseUrl": "https://example.test/v1",
+                "endpoint": {"headers": {"x-gw-auth": "v"}},
+                "auth": {"scheme": "bearer", "credentialRef": "k"},
+                "models": [{
+                    "id": "m",
+                    "contextTokens": 8192,
+                    "maxOutputTokens": 512,
+                }],
+            });
+            for (k, v) in patch.as_object().unwrap() {
+                p["models"][0][k] = v.clone();
+            }
+            validate_provider(&p).unwrap_err().code
+        };
+        assert_eq!(
+            bad_order(json!({"unknown": 1, "type": "bad"})),
+            "invalid-model"
+        );
+        assert_eq!(
+            bad_order(json!({"type": "bad", "auth": null})),
+            "unsupported-provider"
+        );
+        assert_eq!(
+            bad_order(json!({"auth": null, "endpoint": {"bad": 1}})),
+            "invalid-auth"
+        );
+        assert_eq!(
+            bad_order(json!({"endpoint": {"bad": 1}, "baseUrl": "ftp://bad"})),
+            "invalid-endpoint"
+        );
+        assert_eq!(
+            bad_order(json!({"baseUrl": "ftp://bad", "endpoint": {"headers": {"Authorization": "x"}}})),
+            "invalid-provider-url"
+        );
+        assert_eq!(
+            bad_order(json!({"endpoint": {"headers": {"Authorization": "x"}}, "outputLimitField": "bad"})),
+            "invalid-endpoint"
+        );
+        assert_eq!(
+            bad_order(json!({
+                "auth": {"scheme": "x-api-key", "header": "X-GW-Auth", "credentialRef": "k2"},
+                "outputLimitField": "bad",
+            })),
+            "invalid-output-limit-field"
+        );
     }
 }

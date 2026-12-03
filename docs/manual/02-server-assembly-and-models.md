@@ -1,6 +1,6 @@
 # 02 · 服务装配、动态 Host Surface 与三协议模型目录
 
-> 对应共同合同：[model-catalog@0.4.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.10.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.7.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[model-catalog@0.6.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.11.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.7.0](../../openspec/specs/session-configuration/spec.md)
 
 本层规范 `AgentServer` 的启动装配流水线、不可变版本化 `HostSurfaceSnapshot` 与单一原子热更新入口 `updateSurface(patch)`、统一工具分类体系、三套内置模型线协议、多模态图片管线，以及实现兼容性指纹（`implementationHash`）与显式重绑定（`rebind`）。
 
@@ -58,6 +58,7 @@
 | `models[].reasoningEfforts` | 可选支持档位白名单（子集自 `none \| minimal \| low \| medium \| high \| xhigh \| max`）；省略表示允许全部标准档位 |
 | `models[].inputModalities` | 可选 `('text' \| 'image')[]`（必须含 `'text'`），默认 `['text']` |
 | `models[].thinkingBudgets` | 可选按推理档位（`minimal..max`）显式声明思考 token 预算（每项 `>= 1024`） |
+| `models[].type` / `auth` / `baseUrl` / `endpoint` / `outputLimitField` | **`v0.14.0` 模型级可选接入覆写（严格 camelCase，三语言严禁显式 `null`/`None`）**：允许单一逻辑 Provider（如多协议聚合网关/路由器）在保留顶层默认 `auth` 与 `baseUrl` XOR `endpoint.url` 的前提下，按模型覆写协议类型、认证配置、目标地址/网关 `query`/`headers`（同条目 `baseUrl` 与 `endpoint.url` 互斥，换地址保留继承的 `query`/`headers`，`endpoint: {}` 全量继承，`headers: {}`/`query: {}` 显式清空）及 `outputLimitField`（跨协议省略时自动重置，不继承不兼容字段；跨层 `auth.header` 冲突统一在有效配置上校验报 `400 invalid-provider-header`）。运行时经幂等 `resolveEffectiveProvider(provider, entry)` 保留逻辑 `provider.id` 并剥离返回副本 `models[]` 中的 5 项覆写键（确保 `validateProvider(eff)` 恒通过且自定义 `Protocol` 装饰器对 `req.provider` 的运行时改写委托给 `DefaultProtocol` 时绝不被覆盖），贯通 `turn`/`sideband`/`probe`/`compaction`/`recall` 凭据解析与出站派发，同时保持既有单协议 Provider 的 `modelBindingHash` 按位零漂移（零 `409`） |
 
 ### 2.2 三内置协议精确行为对照
 

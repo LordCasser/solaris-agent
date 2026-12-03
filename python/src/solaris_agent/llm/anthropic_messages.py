@@ -10,6 +10,10 @@ import time
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
+from ..definitions.provider import (
+    resolve_effective_provider,
+    strip_model_transport_overrides,
+)
 from ..definitions.tool import LAYER7_NOTICE_NAMES
 from ..errors import ModelError
 from .chat_completions import (
@@ -489,6 +493,9 @@ class AnthropicMessages:
         provider, payload, secret = request["provider"], request["payload"], request["secret"]
         if entry is _UNBOUND:
             entry = _unique_wire_entry(provider, payload.get("model"))
+        if isinstance(provider, dict) and isinstance(entry, dict):
+            provider = resolve_effective_provider(provider, entry)
+            entry = strip_model_transport_overrides(entry)
 
         endpoint = provider.get("endpoint", {})
         if "url" in endpoint:

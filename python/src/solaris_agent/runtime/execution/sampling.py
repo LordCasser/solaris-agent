@@ -5,7 +5,11 @@ import json
 from typing import Any, Callable
 
 from ...definitions.profile import resolve_model_retry
-from ...definitions.provider import model_supports_image
+from ...definitions.provider import (
+    model_supports_image,
+    resolve_effective_provider,
+    strip_model_transport_overrides,
+)
 from ...errors import ModelError, ServiceError
 from ...llm.attempt import (
     build_attempt_retry_event,
@@ -309,7 +313,9 @@ async def execute_sampling_step(
     max_model_calls = limits.get("maxTurnModelCalls")
 
     req_ref = new_ref()
-    cred_ref = provider["auth"]["credentialRef"]
+    eff_provider = resolve_effective_provider(provider, model_entry)
+    stripped_entry = strip_model_transport_overrides(model_entry)
+    cred_ref = eff_provider["auth"]["credentialRef"]
     frozen_tool_fingerprints = dict(assembled["tool_fingerprints"])
     frozen_announced_pool = clone(assembled["announced_tool_pool"])
 
@@ -366,7 +372,7 @@ async def execute_sampling_step(
                         "requestId": request_id,
                     },
                     model_key=model_key,
-                    provider_id=provider["id"],
+                    provider_id=eff_provider["id"],
                     payload=payload,
                     budget=budget,
                     created_at=_started,
@@ -454,8 +460,8 @@ async def execute_sampling_step(
 
         attempt_coro = run_model_attempt(
             protocol=host.protocol,
-            provider=provider,
-            model_entry=model_entry,
+            provider=eff_provider,
+            model_entry=stripped_entry,
             payload=payload,
             secret=secret,
             stream_idle_timeout_ms=limits.get("streamIdleTimeoutMs"),

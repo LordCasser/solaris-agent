@@ -8,8 +8,13 @@ import {
   type ProfileDefinition,
 } from '../definitions/profile.js';
 import {
+  defaultOutputLimitField,
+  resolveEffectiveProvider,
+  stripModelTransportOverrides,
   validateProvider,
   type Provider,
+  type ProviderAuth,
+  type ProviderEndpoint,
   type ProviderModel,
 } from '../definitions/provider.js';
 import {
@@ -44,12 +49,17 @@ export type ModelBinding = {
   readonly entry: ProviderModel;
 };
 
-/** Resolve every provider/model pair into a flat catalog map keyed by `"provider/model"`. */
+/** Resolve every provider/model pair into a flat catalog map keyed by `"provider/model"` with effective transport resolved. */
 export function buildModelCatalog(providers: readonly Provider[]): Map<string, ModelBinding> {
   const map = new Map<string, ModelBinding>();
   for (const provider of providers) {
     for (const entry of provider.models) {
-      map.set(`${provider.id}/${entry.id}`, { model: `${provider.id}/${entry.id}`, provider, entry });
+      const model = `${provider.id}/${entry.id}`;
+      map.set(model, {
+        model,
+        provider: resolveEffectiveProvider(provider, entry),
+        entry: stripModelTransportOverrides(entry),
+      });
     }
   }
   return map;
@@ -801,40 +811,61 @@ function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unk
   };
 }
 
+function canonicalEndpoint(endpoint: ProviderEndpoint | undefined): Record<string, unknown> | undefined {
+  if (endpoint === undefined) return undefined;
+  return {
+    ...(endpoint.url === undefined ? {} : { url: endpoint.url }),
+    ...(endpoint.query === undefined ? {} : { query: endpoint.query }),
+    ...(endpoint.headers === undefined
+      ? {}
+      : {
+          headers: Object.fromEntries(
+            Object.entries(endpoint.headers)
+              .map(([k, v]) => [k.toLowerCase(), v])
+              .sort(([a], [b]) => asciiCompare(a, b)),
+          ),
+        }),
+  };
+}
+
+function canonicalAuth(auth: ProviderAuth): Record<string, unknown> {
+  return {
+    scheme: auth.scheme,
+    header: (auth.scheme === 'bearer' ? 'authorization' : (auth.header ?? 'x-api-key')).toLowerCase(),
+    credentialRef: auth.credentialRef,
+  };
+}
+
+function surfaceProviderModelCanonical(model: ProviderModel): Record<string, unknown> {
+  const normalizedEndpoint = canonicalEndpoint(model.endpoint);
+  return {
+    id: model.id,
+    ...(model.wireModelId === undefined ? {} : { wireModelId: model.wireModelId }),
+    contextTokens: model.contextTokens,
+    maxOutputTokens: model.maxOutputTokens,
+    ...(model.streamByteLimit === undefined ? {} : { streamByteLimit: model.streamByteLimit }),
+    ...(model.reasoningEfforts === undefined ? {} : { reasoningEfforts: model.reasoningEfforts }),
+    ...(model.inputModalities === undefined ? {} : { inputModalities: model.inputModalities }),
+    ...(model.thinkingBudgets === undefined ? {} : { thinkingBudgets: model.thinkingBudgets }),
+    ...(model.type === undefined ? {} : { type: model.type }),
+    ...(model.baseUrl === undefined ? {} : { baseUrl: model.baseUrl }),
+    ...(normalizedEndpoint === undefined ? {} : { endpoint: normalizedEndpoint }),
+    ...(model.outputLimitField === undefined ? {} : { outputLimitField: model.outputLimitField }),
+    ...(model.auth === undefined ? {} : { auth: canonicalAuth(model.auth) }),
+  };
+}
+
 function surfaceProviderCanonical(provider: Provider): Record<string, unknown> {
   const effectiveType = provider.type ?? 'chat-completions';
-  const defaultOutputLimitField = effectiveType === 'openai-responses'
-    ? 'max_output_tokens'
-    : effectiveType === 'anthropic-messages'
-      ? 'max_tokens'
-      : 'max_completion_tokens';
-  const normalizedEndpoint = provider.endpoint === undefined
-    ? undefined
-    : {
-        ...(provider.endpoint.url === undefined ? {} : { url: provider.endpoint.url }),
-        ...(provider.endpoint.query === undefined ? {} : { query: provider.endpoint.query }),
-        ...(provider.endpoint.headers === undefined
-          ? {}
-          : {
-              headers: Object.fromEntries(
-                Object.entries(provider.endpoint.headers)
-                  .map(([k, v]) => [k.toLowerCase(), v])
-                  .sort(([a], [b]) => asciiCompare(a, b)),
-              ),
-            }),
-      };
+  const normalizedEndpoint = canonicalEndpoint(provider.endpoint);
   return {
     id: provider.id,
     type: effectiveType,
-    models: provider.models,
+    models: provider.models.map(surfaceProviderModelCanonical),
     ...(provider.baseUrl === undefined ? {} : { baseUrl: provider.baseUrl }),
     ...(normalizedEndpoint === undefined ? {} : { endpoint: normalizedEndpoint }),
-    outputLimitField: provider.outputLimitField ?? defaultOutputLimitField,
-    auth: {
-      scheme: provider.auth.scheme,
-      header: provider.auth.header?.toLowerCase() ?? (provider.auth.scheme === 'bearer' ? 'authorization' : 'x-api-key'),
-      credentialRef: provider.auth.credentialRef,
-    },
+    outputLimitField: provider.outputLimitField ?? defaultOutputLimitField(effectiveType),
+    auth: canonicalAuth(provider.auth),
   };
 }
 

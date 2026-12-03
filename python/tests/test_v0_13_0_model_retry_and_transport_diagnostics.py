@@ -137,12 +137,12 @@ async def _start_raw_http_server(
 
 
 def test_v0_13_0_version_invariants_and_model_retry_schema(tmp_path: Path) -> None:
-    assert __version__ == "0.13.0"
+    assert __version__ == "0.14.0"
     assert SESSION_SCHEMA_VERSION == 6
     assert INDEX_VERSION == 7
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.13.0"' in pyproject
+    assert 'version = "0.14.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Valid camelCase & snake_case normalization

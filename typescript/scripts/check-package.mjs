@@ -49,6 +49,8 @@ import {
   discoverSkills,
   intersectGroupPatterns,
   parseSkillMarkdown,
+  resolveEffectiveProvider,
+  validateProvider,
 } from 'solaris-agent';
 
 assert.equal(SESSION_SCHEMA_VERSION, 6);
@@ -70,6 +72,34 @@ assert.throws(
   () => createDefaultProtocol({ proxy: 'socks5://127.0.0.1:1080' }),
   err => err instanceof ServiceError && err.code === 'invalid-proxy' && err.status === 400,
 );
+
+// v0.14.0: multi-protocol provider per-model overrides & resolveEffectiveProvider smoke check
+const multiProtoProvider = validateProvider({
+  id: 'router',
+  type: 'chat-completions',
+  baseUrl: 'https://router.invalid/v1',
+  auth: { scheme: 'bearer', credentialRef: 'cred-chat' },
+  outputLimitField: 'max_completion_tokens',
+  models: [
+    { id: 'chat-base', contextTokens: 32768, maxOutputTokens: 2048 },
+    {
+      id: 'claude-msg',
+      type: 'anthropic-messages',
+      auth: { scheme: 'x-api-key', credentialRef: 'cred-anthropic' },
+      endpoint: { url: 'https://router.invalid/anthropic/v1/messages', headers: { 'X-Route': 'anth' } },
+      contextTokens: 200000,
+      maxOutputTokens: 4096,
+    },
+  ],
+});
+const effClaude = resolveEffectiveProvider(multiProtoProvider, multiProtoProvider.models[1]);
+assert.equal(effClaude.id, 'router');
+assert.equal(effClaude.type, 'anthropic-messages');
+assert.equal(effClaude.auth.scheme, 'x-api-key');
+assert.equal(effClaude.auth.credentialRef, 'cred-anthropic');
+assert.equal(effClaude.endpoint?.url, 'https://router.invalid/anthropic/v1/messages');
+assert.equal(effClaude.outputLimitField, undefined);
+assert.doesNotThrow(() => validateProvider(effClaude));
 
 const installed = new URL('./node_modules/solaris-agent/', import.meta.url).href;
 assert.ok(import.meta.resolve('solaris-agent').startsWith(installed), 'must resolve from installed tarball');
@@ -454,6 +484,8 @@ const CONSUMER_TS = `import {
   openaiResponses,
   parseSkillDir,
   parseSkillMarkdown,
+  resolveEffectiveProvider,
+  validateProvider,
   type AgentServer,
   type ArtifactKind,
   type ArtifactSlice,
@@ -493,6 +525,10 @@ const CONSUMER_TS = `import {
   type PostEventOptions,
   type PostEventResult,
   type ProbeResult,
+  type Provider,
+  type ProviderAuth,
+  type ProviderEndpoint,
+  type ProviderModel,
   type ProxyConfig,
   type ReadArtifactOptions,
   type RequestPurpose,
@@ -733,6 +769,25 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const proxyCfg: ProxyConfig = customProxy;
   const protoOpts: DefaultProtocolOptions = { proxy: proxyCfg };
   const proxiedProto = createDefaultProtocol(protoOpts);
+  const anthAuth: ProviderAuth = { scheme: 'x-api-key', credentialRef: 'cred-anth' };
+  const anthEndpoint: ProviderEndpoint = { url: 'https://router.invalid/v1/messages', headers: { 'x-route': 'anth' } };
+  const multiModel: ProviderModel = {
+    id: 'claude-msg',
+    type: 'anthropic-messages',
+    auth: anthAuth,
+    endpoint: anthEndpoint,
+    contextTokens: 200000,
+    maxOutputTokens: 4096,
+  };
+  const multiProv: Provider = validateProvider({
+    id: 'router',
+    type: 'chat-completions',
+    baseUrl: 'https://router.invalid/v1',
+    auth: { scheme: 'bearer', credentialRef: 'cred-chat' },
+    models: [multiModel],
+  });
+  const resolvedProv: Provider = resolveEffectiveProvider(multiProv, multiProv.models[0]!);
+  void resolvedProv;
   void MAX_MODEL_RETRY_ATTEMPTS;
   void MAX_MODEL_RETRY_INITIAL_DELAY_MS;
   void MAX_MODEL_RETRY_MAX_DELAY_MS;
