@@ -107,7 +107,9 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
             && let Some(tname) = tcs[0]["name"].as_str()
             && LAYER7_NOTICE_NAMES.contains(&tname)
             && tail["role"].as_str() == Some("tool")
-            && tail["callId"] == tcs[0]["id"]
+            && tcs[0]["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && tail["callId"].as_str() == Some(id))
         {
             source_msgs = &source_msgs[..source_msgs.len() - 2];
             if let Some(txt) = tail
@@ -242,10 +244,12 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                                 }
                                 input_items.push(Value::Object(item));
                             }
-                        } else if let Some(e) = enc {
+                        } else if let Some(e) = enc
+                            && (!final_text.is_empty() || has_tool_calls)
+                        {
                             // Stateless official OpenAI Responses (`store: false`) replays
-                            // summary reasoning ONLY when `encrypted_content` is present,
-                            // and never emits `content`.
+                            // summary reasoning ONLY when `encrypted_content` is present AND a
+                            // following `message` or `function_call` item exists (never orphaned).
                             let mut item = Map::new();
                             item.insert("type".into(), json!("reasoning"));
                             if let Some(r) = rid {
@@ -2399,5 +2403,34 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn official_encrypted_reasoning_without_following_item_is_omitted() {
+        let payload = json!({
+            "model": "gpt-5",
+            "maxOutputTokens": 2048,
+            "messages": [
+                {"role": "user", "content": "Think hard"},
+                {
+                    "role": "assistant",
+                    "model": "oai/gpt-5",
+                    "content": "",
+                    "blocks": [
+                        {
+                            "type": "reasoning",
+                            "text": "truncated thought",
+                            "encryptedContent": "enc_orphan",
+                            "reasoningId": "rs_orphan",
+                        }
+                    ],
+                },
+                {"role": "user", "content": "Try again"},
+            ],
+        });
+        let body = wire_body(&payload, Some("oai/gpt-5"));
+        let items = body["input"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "orphaned encrypted reasoning item must be omitted");
+        assert!(!body["input"].to_string().contains("enc_orphan"));
     }
 }

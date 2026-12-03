@@ -1186,8 +1186,7 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
 
     let compaction_plan_json = json!({
         "spans": [
-            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Short summary", "preservedRefs": []},
-            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_3"}
+            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_5", "summary": "Short summary", "preservedRefs": []}
         ]
     })
     .to_string()
@@ -1195,12 +1194,12 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
     .replace('"', "\\\"");
 
     // Sequence of SSE responses:
-    // 0: `post_event` wake on idle (no user msg -> messages[0] fallback + synthetic assistant -> thinking MUST be omitted!)
+    // 0: `post_event` wake on idle (`conversation_inbox_delivery` projected onto `user` -> thinking stays enabled!)
     // 1: Turn 2 real user prompt `effort: "max"` (`maxOutputTokens = 40000` -> `thinking.budget_tokens == 32768`!) -> calls `slow_switch_tool`
     // 2: Mid-turn `steer` switched model to `anth/sonnet` (strips SIG_OPUS_STEP1 -> trailing unsigned assistant -> thinking MUST be omitted!)
-    // 3: `compact()` sideband
-    // 4: `post_event` wake right after compaction (`compacted_context_anchor` + synthetic inbox -> thinking MUST be omitted!)
-    // 5: Final real user prompt on `anth/sonnet` -> `thinking` MUST automatically resume!
+    // 3: `compact()` sideband (compacts u_1..u_5 -> commits `compacted_context_anchor`)
+    // 4: `post_event` wake right after compaction (`compacted_context_anchor` + synthetic inbox projected onto `user` -> thinking stays enabled!)
+    // 5: Final real user prompt on `anth/sonnet` -> `thinking` stays enabled!
     let (base_url, captured) = spawn_sse_server(vec![
         anth_text_sse("Ack event 1"),
         anth_signed_tool_sse,
@@ -1314,8 +1313,11 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
     let _ = (&mut sub_fut).await;
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
 
-    // Scenario B: Compact history, then wake via `post_event` (trailing `compacted_context_anchor` + synthetic inbox)!
-    sess.compact(Some("main"), None).await.unwrap();
+    // Scenario B: Compact history, then wake via `post_event` (`compacted_context_anchor` + synthetic inbox)!
+    assert!(
+        sess.compact(Some("main"), None).await.unwrap().is_some(),
+        "compaction plan covering u_1..u_5 must commit a compaction view"
+    );
     sess.post_event(PostEventOptions::new("schedule", "Post-compact tick"))
         .await
         .unwrap();
@@ -1328,11 +1330,16 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
     let reqs = captured.lock().unwrap();
     assert_eq!(reqs.len(), 6);
 
-    // Req 0 (`post_event` wake): `messages[0].role == "user"` guaranteed AND `thinking` omitted!
+    // Req 0 (`post_event` wake): synthetic `conversation_inbox_delivery` projects onto `user`,
+    // eliminating undeclared `tool_use` and `[Conversation context]` shim while keeping `thinking` enabled!
     assert_eq!(reqs[0].body["messages"][0]["role"], json!("user"));
-    assert!(
-        reqs[0].body.get("thinking").is_none(),
-        "post_event synthetic assistant wake MUST omit thinking to prevent Anthropic 400"
+    let req0_str = reqs[0].body["messages"].to_string();
+    assert!(!req0_str.contains("\"tool_use\""));
+    assert!(!req0_str.contains("[Conversation context]"));
+    assert!(req0_str.contains("<runtime_event name=\\\"conversation_inbox_delivery\\\">"));
+    assert_eq!(
+        reqs[0].body["thinking"],
+        json!({"type": "enabled", "budget_tokens": 32768})
     );
 
     // Req 1 (real user turn, effort="max", max_tokens=40000): `thinking.budget_tokens == 32768`!
@@ -1347,13 +1354,20 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
         "mid-turn cross-model switch with unsigned assistant tool_use MUST omit thinking"
     );
 
-    // Req 4 (post-compaction + post_event wake): `thinking` MUST be omitted!
-    assert!(
-        reqs[4].body.get("thinking").is_none(),
-        "post-compaction anchor + synthetic event without trailing real user turn MUST omit thinking"
+    // Req 4 (post-compaction + post_event wake): `compacted_context_anchor` + `conversation_inbox_delivery`
+    // project onto `user` with ZERO undeclared `tool_use`, ZERO `[Conversation context]` shim, and `thinking` enabled!
+    let req4_str = reqs[4].body["messages"].to_string();
+    assert!(!req4_str.contains("\"tool_use\""));
+    assert!(!req4_str.contains("compacted_context_anchor"));
+    assert!(!req4_str.contains("[Conversation context]"));
+    assert!(req4_str.contains("Short summary"));
+    assert!(req4_str.contains("<runtime_event name=\\\"conversation_inbox_delivery\\\">"));
+    assert_eq!(
+        reqs[4].body["thinking"],
+        json!({"type": "enabled", "budget_tokens": 8192})
     );
 
-    // Req 5 (fresh real user turn): `thinking` automatically resumes (`high` = 8192)!
+    // Req 5 (fresh real user turn): `thinking` stays enabled (`high` = 8192)!
     assert_eq!(
         reqs[5].body["thinking"],
         json!({"type": "enabled", "budget_tokens": 8192})

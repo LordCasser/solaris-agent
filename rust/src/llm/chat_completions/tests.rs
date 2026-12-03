@@ -1076,3 +1076,233 @@ mod pure_decoder {
         }
     }
 }
+
+#[test]
+fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_merging() {
+    // 1. Post-compaction payload where tool messages omit `"name"` (matching
+    //    `provider_tool_receipt_messages_for_model`), with kept real tool turn,
+    //    mid-history multimodal `tool_scheduling_results`, and trailing Layer 7 notices.
+    let payload = json!({
+        "model": "deepseek-reasoner",
+        "maxOutputTokens": 2048,
+        "tools": [
+            {"name": "read_file", "description": "Read file", "parameters": {"type": "object"}}
+        ],
+        "messages": [
+            {"role": "system", "content": "Sys"},
+            {
+                "role": "assistant",
+                "synthetic": true,
+                "content": "",
+                "blocks": [],
+                "toolCalls": [{"id": "cmp_c_1", "name": "compacted_context_anchor", "arguments": "{\"summaryId\":\"c_1\"}"}],
+            },
+            {
+                "role": "tool",
+                "synthetic": true,
+                "callId": "cmp_c_1",
+                "content": "{\"summary\":\"earlier facts\"}",
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "blocks": [{"type": "reasoning", "text": "check file"}],
+                "toolCalls": [{"id": "real_1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}],
+            },
+            {
+                "role": "tool",
+                "callId": "real_1",
+                "content": "fn main() {}",
+            },
+            {
+                "role": "assistant",
+                "synthetic": true,
+                "content": "",
+                "blocks": [],
+                "toolCalls": [{"id": "syn_in", "name": "conversation_inbox_delivery", "arguments": {"source": "ci"}}],
+            },
+            {
+                "role": "tool",
+                "synthetic": true,
+                "callId": "syn_in",
+                "content": "{\"status\":\"green\"}",
+            },
+            {
+                "role": "assistant",
+                "synthetic": true,
+                "content": "",
+                "blocks": [],
+                "toolCalls": [{"id": "sched_1", "name": "tool_scheduling_results", "arguments": "{}"}],
+            },
+            {
+                "role": "tool",
+                "synthetic": true,
+                "callId": "sched_1",
+                "content": "{\"settled\":[{\"name\":\"snap\"}]}",
+                "parts": [
+                    {"type": "text", "text": "{\"settled\":[{\"name\":\"snap\"}]}"},
+                    {"type": "image", "mediaType": "image/png", "data": "iVBORw0KGgo="},
+                ],
+            },
+            {
+                "role": "assistant",
+                "synthetic": true,
+                "content": "",
+                "blocks": [],
+                "toolCalls": [{"id": "syn_tb", "name": "task_board_notice", "arguments": "{\"reason\":\"compacted\"}"}],
+            },
+            {
+                "role": "tool",
+                "synthetic": true,
+                "callId": "syn_tb",
+                "content": "<task_board>\n[in_progress] #1 Ship\n</task_board>",
+            },
+            {
+                "role": "assistant",
+                "synthetic": true,
+                "content": "",
+                "blocks": [],
+                "toolCalls": [{"id": "syn_tc", "name": "tool_changes_notice", "arguments": "{}"}],
+            },
+            {
+                "role": "tool",
+                "synthetic": true,
+                "callId": "syn_tc",
+                "content": "<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>",
+            },
+        ]
+    });
+
+    let wire = wire_input(&payload);
+    let msgs = wire["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+    assert_eq!(roles, vec!["system", "user", "assistant", "tool", "user"]);
+
+    let serialized = wire["messages"].to_string();
+    assert!(!serialized.contains("compacted_context_anchor"));
+    assert!(!serialized.contains("\"task_board_notice\""));
+    assert!(!serialized.contains("\"tool_changes_notice\""));
+    assert!(!serialized.contains("\"reasoning_content\":\"\""));
+
+    // Compaction anchor starts right after system as a plain user string.
+    assert_eq!(msgs[1]["content"], json!("{\"summary\":\"earlier facts\"}"));
+    // Real tool exchange stays verbatim.
+    assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], json!("read_file"));
+    assert_eq!(msgs[2]["reasoning_content"], json!("check file"));
+    assert_eq!(msgs[3]["tool_call_id"], json!("real_1"));
+
+    // Tail user merges inbox event + multimodal scheduling event + Layer 7 notices cleanly.
+    let tail_blocks = msgs[4]["content"].as_array().unwrap();
+    assert_eq!(tail_blocks.len(), 5);
+    assert_eq!(
+        tail_blocks[0],
+        json!({
+            "type": "text",
+            "text": "<runtime_event name=\"conversation_inbox_delivery\">\n<arguments>{\"source\":\"ci\"}</arguments>\n<result>{\"status\":\"green\"}</result>\n</runtime_event>"
+        })
+    );
+    assert_eq!(
+        tail_blocks[1],
+        json!({
+            "type": "text",
+            "text": "<runtime_event name=\"tool_scheduling_results\">{\"settled\":[{\"name\":\"snap\"}]}</runtime_event>"
+        })
+    );
+    assert_eq!(
+        tail_blocks[2],
+        json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}})
+    );
+    assert_eq!(
+        tail_blocks[3],
+        json!({"type": "text", "text": "<task_board>\n[in_progress] #1 Ship\n</task_board>"})
+    );
+    assert_eq!(
+        tail_blocks[4],
+        json!({"type": "text", "text": "<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>"})
+    );
+
+    // 2. Interleaved `[text, image, text]` real user message preserves exact part order when
+    //    preceded by `compacted_context_anchor`, and broken image parts never emit `content: []`.
+    let interleaved = json!({
+        "messages": [
+            {"role": "system", "content": "Sys"},
+            {
+                "role": "assistant",
+                "synthetic": true,
+                "toolCalls": [{"id": "cmp_c_2", "name": "compacted_context_anchor", "arguments": "{}"}],
+            },
+            {
+                "role": "tool",
+                "synthetic": true,
+                "callId": "cmp_c_2",
+                "content": "Compacted prefix",
+            },
+            {
+                "role": "user",
+                "content": "ignored fallback",
+                "parts": [
+                    {"type": "text", "text": "Before image"},
+                    {"type": "image", "mediaType": "image/png", "data": "AAAA"},
+                    {"type": "text", "text": "After image"},
+                ],
+            },
+        ]
+    });
+    let w2 = wire_input(&interleaved);
+    let m2 = w2["messages"].as_array().unwrap();
+    assert_eq!(m2.len(), 2);
+    assert_eq!(
+        m2[1]["content"],
+        json!([
+            {"type": "text", "text": "Compacted prefix"},
+            {"type": "text", "text": "Before image"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "After image"},
+        ])
+    );
+
+    // Broken image part (missing mediaType / empty data) must never emit empty `content: []`.
+    let broken_img = json!({
+        "messages": [
+            {
+                "role": "user",
+                "content": "",
+                "parts": [
+                    {"type": "image", "data": "AAAA"},
+                    {"type": "image", "mediaType": "image/png", "data": ""},
+                ],
+            }
+        ]
+    });
+    let w3 = wire_input(&broken_img);
+    assert_eq!(w3["messages"][0], json!({"role": "user", "content": ""}));
+    assert!(estimate_input_tokens(&broken_img) < 50);
+
+    // Synthetic assistant with non-empty text merges onto preceding plain assistant cleanly.
+    let syn_text = json!({
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "First"},
+            {
+                "role": "assistant",
+                "synthetic": true,
+                "content": "Second",
+                "toolCalls": [{"id": "syn_x", "name": "conversation_inbox_delivery", "arguments": "{}"}],
+            },
+            {
+                "role": "tool",
+                "synthetic": true,
+                "callId": "syn_x",
+                "content": "Done",
+            },
+        ]
+    });
+    let w4 = wire_input(&syn_text);
+    let m4 = w4["messages"].as_array().unwrap();
+    assert_eq!(m4.len(), 3);
+    assert_eq!(m4[1], json!({"role": "assistant", "content": "First\n\nSecond"}));
+    assert_eq!(
+        m4[2],
+        json!({"role": "user", "content": "<runtime_event name=\"conversation_inbox_delivery\">Done</runtime_event>"})
+    );
+}

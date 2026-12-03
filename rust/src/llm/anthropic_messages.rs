@@ -6,7 +6,8 @@
 //! `redacted_thinking` blocks while safely stripping unsigned cross-model reasoning history,
 //! and normalizes total-semantics 5-field `Usage` (`input = input_tokens + cache_read + cache_creation`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -90,9 +91,10 @@ fn anthropic_content_parts(content: &str, parts: Option<&Vec<Value>>) -> Vec<Val
                     }
                 }
                 Some("image") => {
-                    if let (Some(mime), Some(data)) =
-                        (p["mediaType"].as_str(), p["data"].as_str())
-                    {
+                    if let (Some(mime), Some(data)) = (
+                        p["mediaType"].as_str().filter(|s| !s.is_empty()),
+                        p["data"].as_str().filter(|s| !s.is_empty()),
+                    ) {
                         blocks.push(json!({
                             "type": "image",
                             "source": {
@@ -115,6 +117,7 @@ fn anthropic_content_parts(content: &str, parts: Option<&Vec<Value>>) -> Vec<Val
 
 fn push_user_blocks(
     messages: &mut Vec<Value>,
+    emitted_asst_signed: &mut Vec<bool>,
     tool_results: Vec<Value>,
     other_blocks: Vec<Value>,
 ) {
@@ -143,6 +146,67 @@ fn push_user_blocks(
         "role": "user",
         "content": content,
     }));
+    emitted_asst_signed.push(true);
+}
+
+fn push_assistant_blocks(
+    messages: &mut Vec<Value>,
+    emitted_asst_signed: &mut Vec<bool>,
+    ablocks: Vec<Value>,
+    this_asst_signed: bool,
+) {
+    if ablocks.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant")
+        && let Some(arr) = last["content"].as_array_mut()
+    {
+        // Never place `thinking` / `redacted_thinking` after existing `text` / `tool_use` blocks
+        // when merging consecutive assistant messages, and mark the merged message unsigned if
+        // either incoming blocks were unsigned or incoming thinking blocks had to be stripped.
+        let mut stripped_thinking = false;
+        let mut filtered = Vec::with_capacity(ablocks.len());
+        for b in ablocks {
+            if matches!(
+                b["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            ) {
+                stripped_thinking = true;
+            } else {
+                filtered.push(b);
+            }
+        }
+        arr.extend(filtered);
+        if (!this_asst_signed || stripped_thinking)
+            && let Some(slot) = emitted_asst_signed.last_mut()
+        {
+            *slot = false;
+        }
+        return;
+    }
+    messages.push(json!({
+        "role": "assistant",
+        "content": ablocks,
+    }));
+    emitted_asst_signed.push(this_asst_signed);
+}
+
+fn extract_assistant_text<'a>(msg: &'a Value, fallback: &'a str) -> Cow<'a, str> {
+    let mut text_collected = String::new();
+    if let Some(blocks) = msg.get("blocks").and_then(Value::as_array) {
+        for b in blocks {
+            if b["type"].as_str() == Some("text")
+                && let Some(t) = b["text"].as_str()
+            {
+                text_collected.push_str(t);
+            }
+        }
+    }
+    if !text_collected.is_empty() {
+        Cow::Owned(text_collected)
+    } else {
+        Cow::Borrowed(fallback)
+    }
 }
 
 pub(crate) fn wire_body(
@@ -152,6 +216,8 @@ pub(crate) fn wire_body(
 ) -> Value {
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
+    let mut emitted_asst_signed: Vec<bool> = Vec::new();
+    let mut synthetic_calls: HashMap<String, (String, String)> = HashMap::new();
 
     // Strip ALL trailing transient Layer 7 synthetic notice pairs (`task_board_notice`,
     // `tool_changes_notice`) in a `while` loop BEFORE building durable `messages`, placing
@@ -172,7 +238,9 @@ pub(crate) fn wire_body(
             && let Some(tname) = tcs[0]["name"].as_str()
             && LAYER7_NOTICE_NAMES.contains(&tname)
             && tail["role"].as_str() == Some("tool")
-            && tail["callId"] == tcs[0]["id"]
+            && tcs[0]["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && tail["callId"].as_str() == Some(id))
         {
             source_msgs = &source_msgs[..source_msgs.len() - 2];
             if let Some(txt) = tail
@@ -204,12 +272,73 @@ pub(crate) fn wire_body(
                 if ublocks.is_empty() {
                     ublocks.push(json!({"type": "text", "text": " "}));
                 }
-                push_user_blocks(&mut messages, Vec::new(), ublocks);
+                push_user_blocks(&mut messages, &mut emitted_asst_signed, Vec::new(), ublocks);
             }
             "tool" => {
+                let call_id = msg.get("callId").and_then(Value::as_str).unwrap_or_default();
+                let is_synthetic_tool = msg.get("synthetic").and_then(Value::as_bool) == Some(true)
+                    || (!call_id.is_empty() && synthetic_calls.contains_key(call_id));
+                if is_synthetic_tool {
+                    let (recorded_name, recorded_args) = synthetic_calls
+                        .get(call_id)
+                        .map(|(n, a)| (n.as_str(), a.as_str()))
+                        .unwrap_or(("", ""));
+                    let tool_name = if !recorded_name.is_empty() {
+                        recorded_name
+                    } else {
+                        msg.get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("runtime_event")
+                    };
+                    let mut ublocks = if tool_name == "compacted_context_anchor" {
+                        anthropic_content_parts(content_str, parts)
+                    } else {
+                        let trimmed_args = recorded_args.trim();
+                        let event_text = if !trimmed_args.is_empty() && trimmed_args != "{}" {
+                            format!(
+                                "<runtime_event name=\"{tool_name}\">\n<arguments>{trimmed_args}</arguments>\n<result>{content_str}</result>\n</runtime_event>"
+                            )
+                        } else {
+                            format!(
+                                "<runtime_event name=\"{tool_name}\">{content_str}</runtime_event>"
+                            )
+                        };
+                        let mut blocks = vec![json!({"type": "text", "text": event_text})];
+                        if let Some(arr) = parts {
+                            for p in arr {
+                                if p["type"].as_str() == Some("image")
+                                    && let (Some(mime), Some(data)) = (
+                                        p["mediaType"].as_str().filter(|s| !s.is_empty()),
+                                        p["data"].as_str().filter(|s| !s.is_empty()),
+                                    )
+                                {
+                                    blocks.push(json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": mime,
+                                            "data": data,
+                                        }
+                                    }));
+                                }
+                            }
+                        }
+                        blocks
+                    };
+                    if ublocks.is_empty() {
+                        ublocks.push(json!({"type": "text", "text": " "}));
+                    }
+                    push_user_blocks(&mut messages, &mut emitted_asst_signed, Vec::new(), ublocks);
+                    continue;
+                }
+
                 let has_img = parts.is_some_and(|arr| {
-                    arr.iter()
-                        .any(|p| p["type"].as_str() == Some("image") && p["data"].is_string())
+                    arr.iter().any(|p| {
+                        p["type"].as_str() == Some("image")
+                            && p["mediaType"].as_str().is_some_and(|s| !s.is_empty())
+                            && p["data"].as_str().is_some_and(|s| !s.is_empty())
+                    })
                 });
                 let tr_content = if has_img {
                     Value::Array(anthropic_content_parts(content_str, parts))
@@ -224,9 +353,48 @@ pub(crate) fn wire_body(
                 if msg.get("isError").and_then(Value::as_bool) == Some(true) {
                     tr["is_error"] = json!(true);
                 }
-                push_user_blocks(&mut messages, vec![tr], Vec::new());
+                push_user_blocks(&mut messages, &mut emitted_asst_signed, vec![tr], Vec::new());
             }
             "assistant" => {
+                let is_synthetic = msg.get("synthetic").and_then(Value::as_bool) == Some(true);
+                let tcs = msg.get("toolCalls").and_then(Value::as_array);
+                let has_tool_calls = tcs.is_some_and(|calls| !calls.is_empty());
+                if is_synthetic && has_tool_calls {
+                    // Project synthetic runtime tool pairs onto `user` messages rather than
+                    // emitting undeclared `tool_use` blocks or breaking Extended Thinking.
+                    if let Some(calls) = tcs {
+                        for tc in calls {
+                            if let Some(cid) = tc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let name = tc
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let args = match tc.get("arguments") {
+                                    Some(Value::String(s)) => s.clone(),
+                                    Some(v) if !v.is_null() => v.to_string(),
+                                    _ => String::new(),
+                                };
+                                synthetic_calls.insert(cid.to_owned(), (name, args));
+                            }
+                        }
+                    }
+                    let final_text = extract_assistant_text(msg, content_str);
+                    if !final_text.is_empty() {
+                        push_assistant_blocks(
+                            &mut messages,
+                            &mut emitted_asst_signed,
+                            vec![json!({"type": "text", "text": final_text})],
+                            false,
+                        );
+                    }
+                    continue;
+                }
+
                 let mut ablocks: Vec<Value> = Vec::new();
                 let mut saw_text_block = false;
                 let same_origin_model = crate::llm::is_same_origin_model(msg, active_model_key);
@@ -275,7 +443,7 @@ pub(crate) fn wire_body(
                 if !saw_text_block && !content_str.is_empty() {
                     ablocks.push(json!({"type": "text", "text": content_str}));
                 }
-                if let Some(calls) = msg.get("toolCalls").and_then(Value::as_array) {
+                if let Some(calls) = tcs {
                     for tc in calls {
                         let parsed_input = parse_tool_use_input(tc.get("arguments"));
                         ablocks.push(json!({
@@ -289,16 +457,17 @@ pub(crate) fn wire_body(
                 if ablocks.is_empty() {
                     ablocks.push(json!({"type": "text", "text": " "}));
                 }
-                if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant")
-                    && let Some(arr) = last["content"].as_array_mut()
-                {
-                    arr.extend(ablocks);
-                } else {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": ablocks,
-                    }));
-                }
+                let this_asst_signed = same_origin_model
+                    && ablocks
+                        .first()
+                        .and_then(|b| b["type"].as_str())
+                        .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"));
+                push_assistant_blocks(
+                    &mut messages,
+                    &mut emitted_asst_signed,
+                    ablocks,
+                    this_asst_signed,
+                );
             }
             _ => {}
         }
@@ -313,7 +482,9 @@ pub(crate) fn wire_body(
                 "content": [{"type": "text", "text": "[Conversation context]"}],
             }),
         );
+        emitted_asst_signed.insert(0, true);
     }
+    debug_assert_eq!(messages.len(), emitted_asst_signed.len());
 
     // Breakpoint 3 (rolling history prefix): scan backwards in second-to-last message for last cacheable block!
     if messages.len() >= 2 {
@@ -398,54 +569,27 @@ pub(crate) fn wire_body(
     }
 
     // P0-2①: Anthropic rejects `thinking: enabled` with HTTP 400 whenever ANY `assistant` message
-    // after the last real `user` turn (non-`tool_result`) fails to begin with a valid signed
-    // `thinking` or `redacted_thinking` block (e.g. `post_event`/`conversation_send` synthetic step,
-    // `compaction` anchor, or cross-model signature strip). Automatically omit `thinking` for this request!
-    let last_real_user_idx = messages.iter().rposition(|m| {
+    // after the last pure `user` turn (containing ZERO `tool_result` blocks) fails to begin with a
+    // valid same-origin signed `thinking` or `redacted_thinking` block. Evaluate ONCE over durable
+    // messages BEFORE folding trailing Layer 7 notices!
+    let last_pure_user_idx = messages.iter().rposition(|m| {
         m["role"].as_str() == Some("user")
-            && m["content"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() != Some("tool_result")))
+            && m["content"].as_array().is_some_and(|arr| {
+                !arr.is_empty() && arr.iter().all(|b| b["type"].as_str() != Some("tool_result"))
+            })
     });
-    let tail_start = last_real_user_idx.map_or(0, |i| i + 1);
-    let wire_tail_all_signed = messages[tail_start..].iter().all(|m| {
-        if m["role"].as_str() != Some("assistant") {
+    let tail_start = last_pure_user_idx.map_or(0, |i| i + 1);
+    let can_enable_thinking = (tail_start..messages.len()).all(|i| {
+        if messages[i]["role"].as_str() != Some("assistant") {
             return true;
         }
-        m["content"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|b| b["type"].as_str())
-            .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"))
+        emitted_asst_signed[i]
+            && messages[i]["content"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|b| b["type"].as_str())
+                .is_some_and(|t| matches!(t, "thinking" | "redacted_thinking"))
     });
-    let raw_tail_all_signed = {
-        let last_u = source_msgs
-            .iter()
-            .rposition(|m| m["role"].as_str() == Some("user"));
-        let start = last_u.map_or(0, |i| i + 1);
-        source_msgs[start..].iter().all(|m| {
-            if m["role"].as_str() != Some("assistant") {
-                return true;
-            }
-            if !crate::llm::is_same_origin_model(m, active_model_key) {
-                return false;
-            }
-            m.get("blocks")
-                .and_then(Value::as_array)
-                .is_some_and(|bs| {
-                    bs.iter().any(|b| {
-                        b["type"].as_str() == Some("reasoning")
-                            && (b.get("signature")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| !s.is_empty())
-                                || b.get("redactedData")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| !s.is_empty()))
-                    })
-                })
-        })
-    };
-    let can_enable_thinking = wire_tail_all_signed && raw_tail_all_signed;
 
     // Fold all transient Layer 7 notices back in original order onto the tail `user` wire message
     // AFTER Breakpoint 3 & Extended Thinking evaluation!
@@ -454,7 +598,12 @@ pub(crate) fn wire_body(
             .into_iter()
             .map(|notice| json!({"type": "text", "text": notice}))
             .collect();
-        push_user_blocks(&mut messages, Vec::new(), notice_blocks);
+        push_user_blocks(
+            &mut messages,
+            &mut emitted_asst_signed,
+            Vec::new(),
+            notice_blocks,
+        );
     }
 
     // Effort -> thinking.budget_tokens mapping
@@ -1556,5 +1705,198 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn post_compaction_synthetic_projection_preserves_thinking_and_guards_tool_result_boundary() {
+        let entry = json!({
+            "id": "claude-sonnet-4-5",
+            "contextWindow": 200_000,
+            "maxOutputTokens": 64_000,
+            "reasoningEfforts": ["low", "medium", "high"],
+        });
+
+        // 1. Compaction anchor (tool message omits `"name"`, matching `provider_tool_receipt_messages_for_model`)
+        //    + signed real tool turn + trailing `task_board_notice`:
+        //    - zero undeclared `tool_use`
+        //    - zero `[Conversation context]` shim
+        //    - Breakpoint 3 stays on `messages[1]` (second-to-last durable message)
+        //    - `thinking` stays enabled!
+        let compacted_with_signed_turn = json!({
+            "model": "claude-sonnet-4-5",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 16_000,
+            "tools": [{"name": "ping", "description": "Ping", "parameters": {"type": "object"}}],
+            "messages": [
+                {"role": "system", "content": "Sys"},
+                {
+                    "role": "assistant",
+                    "synthetic": true,
+                    "content": "",
+                    "blocks": [],
+                    "toolCalls": [{"id": "cmp_c_1", "name": "compacted_context_anchor", "arguments": "{\"summaryId\":\"c_1\"}"}],
+                },
+                {
+                    "role": "tool",
+                    "synthetic": true,
+                    "callId": "cmp_c_1",
+                    "content": "{\"summary\":\"earlier facts\"}",
+                },
+                {
+                    "role": "assistant",
+                    "model": "anth/claude-sonnet-4-5",
+                    "content": "",
+                    "blocks": [{"type": "reasoning", "text": "plan", "signature": "sig_ok"}],
+                    "toolCalls": [{"id": "tu_1", "name": "ping", "arguments": "{}"}],
+                },
+                {
+                    "role": "tool",
+                    "callId": "tu_1",
+                    "content": "{\"ok\":true}",
+                },
+                {
+                    "role": "assistant",
+                    "synthetic": true,
+                    "toolCalls": [{"id": "syn_tb", "name": "task_board_notice", "arguments": {"reason": "compacted"}}],
+                },
+                {
+                    "role": "tool",
+                    "synthetic": true,
+                    "callId": "syn_tb",
+                    "content": "<task_board>\n[in_progress] #1 Ship\n</task_board>",
+                },
+            ],
+        });
+        let b1 = wire_body(&compacted_with_signed_turn, &entry, Some("anth/claude-sonnet-4-5"));
+        assert_eq!(b1["thinking"]["type"], json!("enabled"));
+        let m1 = b1["messages"].as_array().unwrap();
+        assert_eq!(m1.len(), 3);
+        assert_eq!(m1[0]["role"], json!("user"));
+        assert_eq!(m1[0]["content"][0]["text"], json!("{\"summary\":\"earlier facts\"}"));
+        assert!(!b1["messages"].to_string().contains("compacted_context_anchor"));
+        assert!(!b1["messages"].to_string().contains("[Conversation context]"));
+        assert_eq!(m1[1]["content"][1]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(m1[2]["content"][0]["type"], json!("tool_result"));
+        assert_eq!(
+            m1[2]["content"][1]["text"],
+            json!("<task_board>\n[in_progress] #1 Ship\n</task_board>")
+        );
+
+        // 2. Single durable compacted anchor (zero kept assistant/tool turns -> `messages.len() == 1`):
+        //    no Breakpoint 3, no `[Conversation context]`, `thinking` enabled.
+        let compact_only = json!({
+            "model": "claude-sonnet-4-5",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 16_000,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "synthetic": true,
+                    "toolCalls": [{"id": "cmp_c_2", "name": "compacted_context_anchor", "arguments": "{}"}],
+                },
+                {
+                    "role": "tool",
+                    "synthetic": true,
+                    "callId": "cmp_c_2",
+                    "content": "{\"summary\":\"only summary\"}",
+                },
+            ],
+        });
+        let b2 = wire_body(&compact_only, &entry, Some("anth/claude-sonnet-4-5"));
+        assert_eq!(b2["thinking"]["type"], json!("enabled"));
+        assert_eq!(b2["messages"].as_array().unwrap().len(), 1);
+        assert!(b2["messages"][0]["content"][0].get("cache_control").is_none());
+
+        // 3. Unsigned real `assistant(tool_use)` + real `tool_result` + mid-history synthetic event
+        //    merged onto the SAME `user` message MUST NOT reset thinking requirement!
+        let unsigned_tool_then_synthetic = json!({
+            "model": "claude-sonnet-4-5",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 16_000,
+            "messages": [
+                {"role": "user", "content": "Run ping"},
+                {
+                    "role": "assistant",
+                    "model": "anth/claude-opus-4-1",
+                    "content": "",
+                    "blocks": [{"type": "reasoning", "text": "foreign", "signature": "sig_foreign"}],
+                    "toolCalls": [{"id": "tu_f", "name": "ping", "arguments": "{}"}],
+                },
+                {
+                    "role": "tool",
+                    "callId": "tu_f",
+                    "content": "{\"ok\":true}",
+                },
+                {
+                    "role": "assistant",
+                    "synthetic": true,
+                    "toolCalls": [{"id": "syn_in", "name": "conversation_inbox_delivery", "arguments": "{\"from\":\"parent\"}"}],
+                },
+                {
+                    "role": "tool",
+                    "synthetic": true,
+                    "callId": "syn_in",
+                    "content": "update",
+                },
+            ],
+        });
+        let b3 = wire_body(&unsigned_tool_then_synthetic, &entry, Some("anth/claude-sonnet-4-5"));
+        assert!(
+            b3.get("thinking").is_none(),
+            "merged synthetic text inside a tool_result user message must not falsely enable thinking"
+        );
+        let m3 = b3["messages"].as_array().unwrap();
+        assert_eq!(m3.len(), 3);
+        assert_eq!(m3[2]["content"][0]["type"], json!("tool_result"));
+        assert_eq!(
+            m3[2]["content"][1]["text"],
+            json!("<runtime_event name=\"conversation_inbox_delivery\">\n<arguments>{\"from\":\"parent\"}</arguments>\n<result>update</result>\n</runtime_event>")
+        );
+
+        // 4. Consecutive assistants merging (including synthetic assistant with non-empty text, or
+        //    two signed assistants) never emit adjacent assistant roles or mid-message `thinking` blocks,
+        //    and safely disable `thinking`.
+        let merged_assts = json!({
+            "model": "claude-sonnet-4-5",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 16_000,
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {
+                    "role": "assistant",
+                    "model": "anth/claude-sonnet-4-5",
+                    "content": "A",
+                    "blocks": [
+                        {"type": "reasoning", "text": "t1", "signature": "sig_1"},
+                        {"type": "text", "text": "A"},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "model": "anth/claude-sonnet-4-5",
+                    "content": "B",
+                    "blocks": [
+                        {"type": "reasoning", "text": "t2", "signature": "sig_2"},
+                        {"type": "text", "text": "B"},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "synthetic": true,
+                    "content": "SynText",
+                    "toolCalls": [{"id": "syn_m", "name": "conversation_consulted", "arguments": "{}"}],
+                },
+            ],
+        });
+        let b4 = wire_body(&merged_assts, &entry, Some("anth/claude-sonnet-4-5"));
+        assert!(b4.get("thinking").is_none());
+        let m4 = b4["messages"].as_array().unwrap();
+        assert_eq!(m4.len(), 2);
+        let c4 = m4[1]["content"].as_array().unwrap();
+        assert_eq!(c4[0]["type"], json!("thinking"));
+        assert!(c4[1..].iter().all(|b| b["type"] != "thinking"));
+        assert_eq!(c4[1]["text"], json!("A"));
+        assert_eq!(c4[2]["text"], json!("B"));
+        assert_eq!(c4[3]["text"], json!("SynText"));
     }
 }
