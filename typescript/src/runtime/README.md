@@ -1,13 +1,13 @@
 # `runtime/` — 五层统一执行内核（L4）
 
-`runtime/` 是 `solaris-agent` TypeScript SDK 的核心执行引擎层（L4）。遵循惯用 TypeScript/ESM 模块粒度，将三块高内聚领域直接收口为顶层单文件模块（`taskboard.ts`、`interaction.ts`、`sideband.ts`），其余多文件子域划分为六个无环子目录。
+`runtime/` 是 `solaris-agent` TypeScript SDK 的核心执行引擎层（L4）。遵循惯用 TypeScript/ESM 模块粒度，将四块高内聚领域直接收口为顶层单文件模块（`taskboard.ts`、`interaction.ts`、`modelRetry.ts`、`sideband.ts`），其余多文件子域划分为六个无环子目录。
 
 ## 架构位置与职责边界
 
 本模块位于 **L4**：向下仅依赖 L0–L3（[errors/](../errors/README.md)、[util/](../util/README.md)、[definitions/](../definitions/README.md)、[records/](../records/README.md)、[storage/](../storage/README.md)、[llm/](../llm/README.md)、[surface/](../surface/README.md)），不反向依赖 L5（[observation/](../observation/README.md)、[session/](../session/README.md)、[server/](../server/README.md)）。
 
 内部遵守严格无环偏序（0 子模块环、0 文件环）：
-`prompts/` · `tools/` → `{ taskboard.ts, interaction.ts, scheduler/ }` → `context/` → `sideband.ts` → `collaboration/` → `execution/`。
+`prompts/` · `tools/` → `{ taskboard.ts, interaction.ts, scheduler/ }` → `context/` → `modelRetry.ts` → `sideband.ts` → `collaboration/` → `execution/`。
 
 ## 顶层内聚模块说明
 
@@ -15,7 +15,8 @@
 |---|---|
 | [taskboard.ts](taskboard.ts) | Layer 5 对话级任务黑板内置工具 `TASK_BOARD_TOOL`、拓扑可见性判定（`canReadConversationTaskBoard`）、支持 `MessageMeta` 零正文读取的 Layer 7 `<task_board>` 增量提醒投影（`computeTaskBoardNotice`）与结算洁净守卫（`checkTaskBoardCleanOnSettle`），零同级 `runtime/*` 依赖 |
 | [interaction.ts](interaction.ts) | Layer 5 持久化非破坏性 HITL 通道（`InteractionChannelImpl` 仅水化待决交互并按需惰性读取已结单交互、托管 `expiresAt` 定时器与规范 JSON 幂等比对）、零槽位 `ASK_USER_TOOL` 参数解析/超时回执及释放并发槽位的 `evaluateToolApproval` 审批门控 |
-| [sideband.ts](sideband.ts) | Layer 3 非侵入三阶段 `runConversationSideband`（支持 `toolsMode: 'inherit' | 'disabled'` 与 L2 `llm/attempt.ts` 调用，并将 `kind: 'probe'` 归入独立 `RequestPurpose: 'probe'`）、单次有效封口 `SidebandCommit` 与只读 `runConversationProbe` |
+| [modelRetry.ts](modelRetry.ts) | 跨主轮/旁路/压缩/召回共享的步内有界指数退避重试原语：定义 `AttemptRetryWatchEvent`、`isRetryableModelError`、`computeRetryDelayMs`（等抖动与 `Retry-After` 上界钳位）、基于可注入时钟且 0ms 响应取消/中断/超时的 `sleepRetryBackoff` 以及脱敏 `buildAttemptRetryEvent` |
+| [sideband.ts](sideband.ts) | Layer 3 非侵入三阶段 `runConversationSideband`（支持 `toolsMode: 'inherit' | 'disabled'`、步内 `modelRetry` 多尝试退避重试与退避休眠取消安全守卫、L2 `llm/attempt.ts` 调用并将 `kind: 'probe'` 归入独立 `RequestPurpose: 'probe'`）、单次有效封口 `SidebandCommit` 与只读 `runConversationProbe` |
 
 ## 子目录导航
 

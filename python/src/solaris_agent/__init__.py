@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 from .definitions import (
     DEFAULT_MAX_SETTLE_BOUNCES,
@@ -37,6 +37,7 @@ from .definitions import (
 )
 from .errors import ModelError, ServiceError
 from .llm.default_protocol import DefaultProtocol
+from .llm.proxy import ProxyConfig
 from .observation import WatchStream
 from .records.conversation import SESSION_SCHEMA_VERSION
 from .runtime.interaction import InteractionChannel
@@ -80,6 +81,7 @@ __all__ = [
     "ModelError",
     "ParsedSkill",
     "ProfileDefinition",
+    "ProxyConfig",
     "RESERVED_TOOL_NAMES",
     "SESSION_SCHEMA_VERSION",
     "SKILL_INLINE_RECEIPT_BYTES",

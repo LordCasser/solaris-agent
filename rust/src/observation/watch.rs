@@ -275,6 +275,9 @@ pub(crate) fn derive_commit_watch_events(
                         });
                         if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
                             ev["error"] = err.clone();
+                            if let Some(details) = err.get("details").filter(|v| v.is_object()) {
+                                ev["details"] = details.clone();
+                            }
                         }
                         terminal_turn_events.push(ev);
                     }

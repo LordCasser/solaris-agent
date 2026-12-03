@@ -2,14 +2,20 @@
 //! (`BlockingCompact` & background compaction), model attempt streaming, and Commit 1 persistence.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::definitions::{ProfileDefinition, ToolDefinition};
+use crate::definitions::{ProfileDefinition, ToolDefinition, resolve_model_retry};
 use crate::errors::{Error, Result};
+use crate::llm::attempt::{
+    PartialUsage, build_attempt_retry_event, compute_retry_delay_ms, is_retryable_model_error,
+    run_model_attempt,
+};
 use crate::llm::chat_completions::estimate_input_tokens;
+use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::conversation::{conversation_change, load_compaction_view, message_change};
 use crate::runtime::context::messages::{assemble_system_prompt, build_model_messages_for_model};
@@ -19,7 +25,7 @@ use crate::runtime::context::request::{
 };
 use crate::runtime::context::schedule_projection::build_scheduling_delivery_messages;
 use crate::runtime::context::selection::{resolve_context_budget, validate_model_for_profile};
-use crate::llm::attempt::run_model_attempt;
+use crate::runtime::execution::quotas::resolve_turn_duration_ms;
 use crate::runtime::tools::arguments::{is_oversized_raw_arguments, persist_raw_arguments};
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::records::call_change;
@@ -30,6 +36,42 @@ use crate::util::ids::new_ref;
 use crate::util::time::now;
 
 use super::turn_driver::{BatchEntry, ConversationTurnDriver, wait_true};
+
+#[derive(Default)]
+struct DeltaTracker {
+    sequence: u64,
+    last_kind: Option<String>,
+    block_index: Option<u64>,
+}
+
+impl DeltaTracker {
+    fn next_delta(&mut self, kind: &str, explicit_block_index: Option<u64>) -> (u64, u64) {
+        let block_idx = match explicit_block_index {
+            Some(idx) => {
+                self.last_kind = Some(kind.to_owned());
+                self.block_index = Some(idx);
+                idx
+            }
+            None => {
+                if self.last_kind.as_deref() == Some(kind)
+                    && let Some(cur) = self.block_index
+                {
+                    cur
+                } else {
+                    let next = match self.block_index {
+                        None => 0,
+                        Some(cur) => cur + 1,
+                    };
+                    self.last_kind = Some(kind.to_owned());
+                    self.block_index = Some(next);
+                    next
+                }
+            }
+        };
+        self.sequence += 1;
+        (block_idx, self.sequence)
+    }
+}
 
 pub(super) enum StepSamplingOutcome {
     Cancelled,
@@ -282,7 +324,7 @@ impl ConversationTurnDriver {
             layer7_notices,
         } = step_built;
 
-        // ==================== PHASE 3: Sampling ====================
+        // ==================== PHASE 3: Sampling (with bounded in-step retry loop) ====================
         if *self.cancel_rx.borrow() {
             return Ok(StepSamplingOutcome::Cancelled);
         }
@@ -291,226 +333,560 @@ impl ConversationTurnDriver {
         }
         self.set_phase("Sampling");
         self.quota_tracker.inc_steps();
-        self.quota_tracker.inc_model_calls();
 
+        let retry_policy = resolve_model_retry(limits.model_retry.as_ref());
         let req_ref = new_ref();
-        let started_at = now();
         let cred_ref = provider["auth"]["credentialRef"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        // P1-2: Race resolve_credential with cancel/interrupt so interrupt aborts immediately!
-        let secret = {
-            let mut c_rx = self.cancel_rx.clone();
-            let mut i_rx = self.interrupt_rx.clone();
-            let fut = self.core.resolve_credential(&cred_ref);
-            tokio::select! {
-                biased;
-                _ = wait_true(&mut c_rx) => return Ok(StepSamplingOutcome::Cancelled),
-                _ = wait_true(&mut i_rx) => return Ok(StepSamplingOutcome::RetryLoop),
-                res = fut => res?,
-            }
+
+        let get_turn_duration_ms = || -> Option<u64> {
+            self.core
+                .with_state(|st| {
+                    let eff = st.effective_limits(profile);
+                    Ok(st
+                        .get_conversation(&self.cid)
+                        .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
+                        .unwrap_or(eff.turn_duration_ms))
+                })
+                .ok()
+                .flatten()
         };
-        if *self.cancel_rx.borrow() {
-            return Ok(StepSamplingOutcome::Cancelled);
-        }
-        if *self.interrupt_rx.borrow() {
-            return Ok(StepSamplingOutcome::RetryLoop);
-        }
 
-        self.core.with_state(|st| -> Result<()> {
-            let mut req_rec = build_request_record(
-                &req_ref,
-                "turn",
-                json!({
-                    "conversationId": self.cid,
-                    "turnId": turn_id,
-                    "requestId": request_id,
-                }),
-                &model_key,
-                provider["id"].as_str().unwrap_or_default(),
-                &payload,
-                &budget,
-                &started_at,
-            );
-            req_rec["announcedToolPool"] = announced_tool_pool.to_json();
-            req_rec["toolFingerprints"] = json!(tool_fingerprints);
-            if !layer7_notices.is_empty() {
-                req_rec["layer7Notices"] = Value::Array(
-                    layer7_notices
-                        .iter()
-                        .map(Layer7Notice::to_record_json)
-                        .collect(),
-                );
+        let mut attempt_number: u64 = 1;
+        let (outcome, succeeded_attempt_number, succeeded_started_at) = loop {
+            if *self.cancel_rx.borrow() {
+                return Ok(StepSamplingOutcome::Cancelled);
             }
-            let att_rec = json!({
-                "requestRef": req_ref,
-                "number": 1,
-                "status": "pending",
-                "conversationId": self.cid,
-                "turnId": turn_id,
-                "purpose": "turn",
-                "model": model_key,
-                "createdAt": started_at,
-            });
-            st.commit_accounting_changes(&[request_change(req_rec), attempt_change(att_rec)])?;
-            Ok(())
-        })?;
+            if *self.interrupt_rx.borrow() {
+                return Ok(StepSamplingOutcome::RetryLoop);
+            }
+            if self
+                .quota_tracker
+                .remaining_duration(get_turn_duration_ms())
+                .is_some_and(|d| d.is_zero())
+            {
+                return Err(Error::new("turn-duration-exceeded", 408));
+            }
 
-        let sess_delta = Arc::clone(&self.core);
-        let cid_delta = self.cid.clone();
-        let tid_delta = turn_id.to_owned();
-        let req_ref_delta = req_ref.clone();
-        let proto_opt = self.core.protocol().cloned();
-        let prov_clone = provider.clone();
-        let entry_clone = model_entry.clone();
-        let payload_clone = payload.clone();
-        let secret_clone = secret.clone();
-        let idle_ms = limits.stream_idle_timeout_ms;
-
-        let model_task = tokio::spawn(async move {
-            let delta_seq = AtomicUsize::new(0);
-            let on_delta = move |ev: &Value| {
-                if ev["type"].as_str() == Some("delta") {
-                    let seq = delta_seq.fetch_add(1, Ordering::Relaxed);
-                    sess_delta.emit_watch(json!({
-                        "type": "delta",
-                        "conversationId": cid_delta,
-                        "turnId": tid_delta,
-                        "requestRef": req_ref_delta,
-                        "attempt": 1,
-                        "sequence": seq,
-                        "kind": ev.get("kind"),
-                        "text": ev["text"].as_str().unwrap_or(""),
-                    }));
+            // Re-resolve credentials before EVERY attempt (supports secret rotation mid-retry).
+            // Race with cancel/interrupt/turnDurationMs so preemption is immediate.
+            let secret = {
+                let mut c_rx = self.cancel_rx.clone();
+                let mut i_rx = self.interrupt_rx.clone();
+                let rem_opt = self.quota_tracker.remaining_duration(get_turn_duration_ms());
+                let fut = self.core.resolve_credential(&cred_ref);
+                tokio::select! {
+                    biased;
+                    _ = wait_true(&mut c_rx) => return Ok(StepSamplingOutcome::Cancelled),
+                    _ = wait_true(&mut i_rx) => return Ok(StepSamplingOutcome::RetryLoop),
+                    _ = async {
+                        match rem_opt {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => return Err(Error::new("turn-duration-exceeded", 408)),
+                    res = fut => res?,
                 }
             };
-            run_model_attempt(
-                proto_opt.as_ref(),
-                &prov_clone,
-                &entry_clone,
-                &payload_clone,
-                &secret_clone,
-                idle_ms,
-                Some(&on_delta),
-            )
-            .await
-        });
-        let abort_handle = model_task.abort_handle();
-        {
-            let mut g = self.state.lock().unwrap();
-            if *self.interrupt_rx.borrow() || !g.interrupt_queue.is_empty() || *self.cancel_rx.borrow() {
-                abort_handle.abort();
-            } else {
-                g.active_model_abort = Some(abort_handle.clone());
+            if *self.cancel_rx.borrow() {
+                return Ok(StepSamplingOutcome::Cancelled);
             }
-        }
-
-        let sess_dur = Arc::clone(&self.core);
-        let cid_dur = self.cid.clone();
-        let prof_dur = profile.clone();
-        let raced = self
-            .quota_tracker
-            .race_with_turn_duration(
-                model_task,
-                move || {
-                    sess_dur
-                        .with_state(|st| {
-                            let eff = st.effective_limits(&prof_dur);
-                            Ok(st
-                                .get_conversation(&cid_dur)
-                                .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
-                                .or(eff.turn_duration_ms))
-                        })
-                        .ok()
-                        .flatten()
-                },
-                &self.cancel_rx,
-                Some(&self.interrupt_rx),
-            )
-            .await;
-        self.state.lock().unwrap().active_model_abort = None;
-        if raced.is_err() {
-            abort_handle.abort();
-        }
-
-        let outcome = match raced {
-            Ok(Ok(Ok(o))) => o,
-            Ok(Ok(Err(model_err))) => {
-                self.record_attempt_terminal(
-                    &req_ref,
-                    turn_id,
-                    &model_key,
-                    &started_at,
-                    "failed",
-                    &model_err.code,
-                    None,
-                    None,
-                );
-                return Err(model_err);
+            if *self.interrupt_rx.borrow() {
+                return Ok(StepSamplingOutcome::RetryLoop);
             }
-            Ok(Err(_join_err)) => {
-                // Task was aborted by interrupt or cancel!
-                let status = if *self.interrupt_rx.borrow() && !*self.cancel_rx.borrow() {
-                    "interrupted"
+            if self
+                .quota_tracker
+                .remaining_duration(get_turn_duration_ms())
+                .is_some_and(|d| d.is_zero())
+            {
+                return Err(Error::new("turn-duration-exceeded", 408));
+            }
+
+            let live_limits = self
+                .core
+                .with_state(|st| Ok(st.effective_limits(profile)))
+                .unwrap_or_else(|_| limits.clone());
+            // Increment `maxTurnModelCalls` immediately before committing `attempt:<ref>:<k>`.
+            self.quota_tracker.inc_model_calls();
+
+            let started_at = now();
+            self.core.with_state(|st| -> Result<()> {
+                let att_rec = json!({
+                    "requestRef": req_ref,
+                    "number": attempt_number,
+                    "status": "pending",
+                    "conversationId": self.cid,
+                    "turnId": turn_id,
+                    "purpose": "turn",
+                    "model": model_key,
+                    "createdAt": started_at,
+                });
+                if attempt_number == 1 {
+                    let mut req_rec = build_request_record(
+                        &req_ref,
+                        "turn",
+                        json!({
+                            "conversationId": self.cid,
+                            "turnId": turn_id,
+                            "requestId": request_id,
+                        }),
+                        &model_key,
+                        provider["id"].as_str().unwrap_or_default(),
+                        &payload,
+                        &budget,
+                        &started_at,
+                    );
+                    req_rec["announcedToolPool"] = announced_tool_pool.to_json();
+                    req_rec["toolFingerprints"] = json!(tool_fingerprints);
+                    if !layer7_notices.is_empty() {
+                        req_rec["layer7Notices"] = Value::Array(
+                            layer7_notices
+                                .iter()
+                                .map(Layer7Notice::to_record_json)
+                                .collect(),
+                        );
+                    }
+                    st.commit_accounting_changes(&[
+                        request_change(req_rec),
+                        attempt_change(att_rec),
+                    ])?;
                 } else {
-                    "cancelled"
+                    st.commit_accounting_changes(&[attempt_change(att_rec)])?;
+                }
+                Ok(())
+            })?;
+
+            let partial_usage = Arc::new(Mutex::new(PartialUsage::default()));
+            let partial_usage_cb = Arc::clone(&partial_usage);
+            let had_delta_flag = Arc::new(AtomicBool::new(false));
+            let had_delta_cb = Arc::clone(&had_delta_flag);
+            let sess_delta = Arc::clone(&self.core);
+            let cid_delta = self.cid.clone();
+            let tid_delta = turn_id.to_owned();
+            let req_ref_delta = req_ref.clone();
+            let proto_opt = self.core.protocol().cloned();
+            let prov_clone = provider.clone();
+            let entry_clone = model_entry.clone();
+            let payload_clone = payload.clone();
+            let secret_clone = secret.clone();
+            let idle_ms = live_limits.stream_idle_timeout_ms;
+
+            let model_task = tokio::spawn(async move {
+                let delta_tracker = Mutex::new(DeltaTracker::default());
+                let on_event = move |ev: &Value| {
+                    match ev["type"].as_str() {
+                        Some("usage") => {
+                            partial_usage_cb
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_event(ev);
+                        }
+                        Some("delta") => {
+                            let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                            if text.is_empty() {
+                                return;
+                            }
+                            let kind = match ev.get("kind").and_then(Value::as_str) {
+                                Some("reasoning") => "reasoning",
+                                _ => "text",
+                            };
+                            let explicit_idx = ev.get("blockIndex").and_then(Value::as_u64);
+                            let (block_idx, seq) = delta_tracker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .next_delta(kind, explicit_idx);
+                            had_delta_cb.store(true, Ordering::SeqCst);
+                            sess_delta.emit_watch(json!({
+                                "type": "delta",
+                                "conversationId": cid_delta,
+                                "turnId": tid_delta,
+                                "requestRef": req_ref_delta,
+                                "attempt": attempt_number,
+                                "kind": kind,
+                                "blockIndex": block_idx,
+                                "text": text,
+                                "sequence": seq,
+                            }));
+                        }
+                        _ => {}
+                    }
                 };
-                self.record_attempt_terminal(
-                    &req_ref,
-                    turn_id,
-                    &model_key,
-                    &started_at,
-                    status,
-                    status,
-                    None,
-                    None,
-                );
-                if *self.cancel_rx.borrow() {
-                    return Ok(StepSamplingOutcome::Cancelled);
+                run_model_attempt(
+                    proto_opt.as_ref(),
+                    &prov_clone,
+                    &entry_clone,
+                    &payload_clone,
+                    &secret_clone,
+                    idle_ms,
+                    Some(&on_event),
+                )
+                .await
+            });
+            let abort_handle = model_task.abort_handle();
+            {
+                let mut g = self.state.lock().unwrap();
+                if *self.interrupt_rx.borrow()
+                    || !g.interrupt_queue.is_empty()
+                    || *self.cancel_rx.borrow()
+                {
+                    abort_handle.abort();
+                } else {
+                    g.active_model_abort = Some(abort_handle.clone());
                 }
-                if *self.interrupt_rx.borrow() {
-                    return Ok(StepSamplingOutcome::RetryLoop);
-                }
-                return Err(Error::new("cancelled", 499));
             }
-            Err(quota_or_cancel_err) => {
-                let is_int = quota_or_cancel_err.code == "interrupted" && !*self.cancel_rx.borrow();
-                self.record_attempt_terminal(
-                    &req_ref,
-                    turn_id,
-                    &model_key,
-                    &started_at,
-                    if is_int { "interrupted" } else { "cancelled" },
-                    &quota_or_cancel_err.code,
-                    None,
-                    None,
-                );
-                if *self.cancel_rx.borrow() {
-                    return Ok(StepSamplingOutcome::Cancelled);
+
+            let sess_dur = Arc::clone(&self.core);
+            let cid_dur = self.cid.clone();
+            let prof_dur = profile.clone();
+            let raced = self
+                .quota_tracker
+                .race_with_turn_duration(
+                    model_task,
+                    move || {
+                        sess_dur
+                            .with_state(|st| {
+                                let eff = st.effective_limits(&prof_dur);
+                                Ok(st
+                                    .get_conversation(&cid_dur)
+                                    .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
+                                    .unwrap_or(eff.turn_duration_ms))
+                            })
+                            .ok()
+                            .flatten()
+                    },
+                    &self.cancel_rx,
+                    Some(&self.interrupt_rx),
+                )
+                .await;
+            self.state.lock().unwrap().active_model_abort = None;
+            if raced.is_err() {
+                abort_handle.abort();
+            }
+
+            match raced {
+                Ok(Ok(Ok(o))) => {
+                    // Enforce strict preemption precedence `cancel > interrupt > turnDurationMs`
+                    // while ALWAYS preserving confirmed usage/finalFields on the attempt record.
+                    if *self.cancel_rx.borrow() {
+                        self.record_attempt_terminal(
+                            &req_ref,
+                            attempt_number,
+                            turn_id,
+                            &model_key,
+                            &started_at,
+                            "cancelled",
+                            "cancelled",
+                            None,
+                            Some(&o.usage),
+                            Some(&o.final_fields),
+                        );
+                        return Ok(StepSamplingOutcome::Cancelled);
+                    }
+                    if *self.interrupt_rx.borrow() {
+                        self.record_attempt_terminal(
+                            &req_ref,
+                            attempt_number,
+                            turn_id,
+                            &model_key,
+                            &started_at,
+                            "interrupted",
+                            "interrupted",
+                            None,
+                            Some(&o.usage),
+                            Some(&o.final_fields),
+                        );
+                        return Ok(StepSamplingOutcome::RetryLoop);
+                    }
+                    if self
+                        .quota_tracker
+                        .remaining_duration(get_turn_duration_ms())
+                        .is_some_and(|d| d.is_zero())
+                    {
+                        self.record_attempt_terminal(
+                            &req_ref,
+                            attempt_number,
+                            turn_id,
+                            &model_key,
+                            &started_at,
+                            "failed",
+                            "turn-duration-exceeded",
+                            None,
+                            Some(&o.usage),
+                            Some(&o.final_fields),
+                        );
+                        return Err(Error::new("turn-duration-exceeded", 408));
+                    }
+                    break (o, attempt_number, started_at);
                 }
-                if is_int {
-                    return Ok(StepSamplingOutcome::RetryLoop);
+                Ok(Ok(Err(model_err))) => {
+                    let (p_usage, p_ff) = partial_usage
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .snapshot();
+                    // Preemption precedence BEFORE retry classification:
+                    // `cancel > interrupt > turnDurationMs > stream-idle-timeout`.
+                    if *self.cancel_rx.borrow() {
+                        self.record_attempt_terminal(
+                            &req_ref,
+                            attempt_number,
+                            turn_id,
+                            &model_key,
+                            &started_at,
+                            "cancelled",
+                            "cancelled",
+                            None,
+                            p_usage.as_ref(),
+                            Some(&p_ff),
+                        );
+                        return Ok(StepSamplingOutcome::Cancelled);
+                    }
+                    if *self.interrupt_rx.borrow() {
+                        self.record_attempt_terminal(
+                            &req_ref,
+                            attempt_number,
+                            turn_id,
+                            &model_key,
+                            &started_at,
+                            "interrupted",
+                            "interrupted",
+                            None,
+                            p_usage.as_ref(),
+                            Some(&p_ff),
+                        );
+                        return Ok(StepSamplingOutcome::RetryLoop);
+                    }
+                    if self
+                        .quota_tracker
+                        .remaining_duration(get_turn_duration_ms())
+                        .is_some_and(|d| d.is_zero())
+                    {
+                        self.record_attempt_terminal(
+                            &req_ref,
+                            attempt_number,
+                            turn_id,
+                            &model_key,
+                            &started_at,
+                            "failed",
+                            "turn-duration-exceeded",
+                            None,
+                            p_usage.as_ref(),
+                            Some(&p_ff),
+                        );
+                        return Err(Error::new("turn-duration-exceeded", 408));
+                    }
+
+                    let sanitized_details = if model_err.is_model_error {
+                        public_diagnostics(&model_err.code, model_err.details.as_ref())
+                    } else {
+                        model_err.details.clone()
+                    };
+                    let commit_seq = self.record_attempt_terminal(
+                        &req_ref,
+                        attempt_number,
+                        turn_id,
+                        &model_key,
+                        &started_at,
+                        "failed",
+                        &model_err.code,
+                        sanitized_details.as_ref(),
+                        p_usage.as_ref(),
+                        Some(&p_ff),
+                    );
+
+                    // Closed retry eligibility check.
+                    let had_delta = had_delta_flag.load(Ordering::SeqCst);
+                    let cur_limits = self
+                        .core
+                        .with_state(|st| Ok(st.effective_limits(profile)))
+                        .unwrap_or_else(|_| limits.clone());
+                    let has_model_budget = cur_limits
+                        .max_turn_model_calls
+                        .is_none_or(|max_mc| self.quota_tracker.model_calls() < max_mc);
+                    let can_retry = is_retryable_model_error(&model_err)
+                        && attempt_number < u64::from(retry_policy.max_attempts)
+                        && (!had_delta || retry_policy.retry_on_mid_stream)
+                        && !*self.cancel_rx.borrow()
+                        && !*self.interrupt_rx.borrow()
+                        && has_model_budget;
+                    if !can_retry {
+                        return Err(model_err);
+                    }
+
+                    let delay_ms = compute_retry_delay_ms(
+                        &retry_policy,
+                        attempt_number,
+                        model_err.retry_after_ms,
+                    );
+                    if let Some(rem_dur) = self
+                        .quota_tracker
+                        .remaining_duration(get_turn_duration_ms())
+                    {
+                        if rem_dur.is_zero() {
+                            return Err(Error::new("turn-duration-exceeded", 408));
+                        }
+                        if rem_dur <= Duration::from_millis(delay_ms) {
+                            return Err(model_err);
+                        }
+                    }
+
+                    // Emit 17th Watch event `attempt_retry` strictly AFTER failed attempt commits
+                    // (so partial `usage` emits BEFORE `attempt_retry`) and ONLY while open.
+                    if let Some(cseq) = commit_seq {
+                        self.core.emit_watch_if_open(build_attempt_retry_event(
+                            cseq,
+                            &self.cid,
+                            Some(turn_id),
+                            &req_ref,
+                            "turn",
+                            &model_key,
+                            attempt_number,
+                            retry_policy.max_attempts,
+                            delay_ms,
+                            &model_err.code,
+                            had_delta,
+                            model_err.details.as_ref(),
+                        ));
+                    }
+
+                    // Backoff sleep with 0ms preemption by cancel / interrupt / turnDurationMs.
+                    if delay_ms > 0 {
+                        let deadline_sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+                        tokio::pin!(deadline_sleep);
+                        let mut c_rx = self.cancel_rx.clone();
+                        let mut i_rx = self.interrupt_rx.clone();
+                        loop {
+                            let rem_now = self
+                                .quota_tracker
+                                .remaining_duration(get_turn_duration_ms());
+                            if rem_now.is_some_and(|d| d.is_zero()) {
+                                return Err(Error::new("turn-duration-exceeded", 408));
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = wait_true(&mut c_rx) => return Ok(StepSamplingOutcome::Cancelled),
+                                _ = wait_true(&mut i_rx) => return Ok(StepSamplingOutcome::RetryLoop),
+                                _ = &mut deadline_sleep => break,
+                                _ = async {
+                                    match rem_now {
+                                        Some(d) => tokio::time::sleep(d).await,
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => {
+                                    if self
+                                        .quota_tracker
+                                        .remaining_duration(get_turn_duration_ms())
+                                        .is_some_and(|d| d.is_zero())
+                                    {
+                                        return Err(Error::new("turn-duration-exceeded", 408));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Post-sleep re-checks BEFORE consuming another `maxTurnModelCalls` slot or
+                    // writing `attempt:<ref>:(k+1)`.
+                    if *self.cancel_rx.borrow() {
+                        return Ok(StepSamplingOutcome::Cancelled);
+                    }
+                    if *self.interrupt_rx.borrow() {
+                        return Ok(StepSamplingOutcome::RetryLoop);
+                    }
+                    if self
+                        .quota_tracker
+                        .remaining_duration(get_turn_duration_ms())
+                        .is_some_and(|d| d.is_zero())
+                    {
+                        return Err(Error::new("turn-duration-exceeded", 408));
+                    }
+                    let post_limits = self
+                        .core
+                        .with_state(|st| Ok(st.effective_limits(profile)))
+                        .unwrap_or_else(|_| limits.clone());
+                    if post_limits
+                        .max_turn_model_calls
+                        .is_some_and(|max_mc| self.quota_tracker.model_calls() >= max_mc)
+                    {
+                        return Err(model_err);
+                    }
+
+                    attempt_number += 1;
                 }
-                return Err(quota_or_cancel_err);
+                Ok(Err(_join_err)) => {
+                    let (p_usage, p_ff) = partial_usage
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .snapshot();
+                    let status = if *self.interrupt_rx.borrow() && !*self.cancel_rx.borrow() {
+                        "interrupted"
+                    } else {
+                        "cancelled"
+                    };
+                    self.record_attempt_terminal(
+                        &req_ref,
+                        attempt_number,
+                        turn_id,
+                        &model_key,
+                        &started_at,
+                        status,
+                        status,
+                        None,
+                        p_usage.as_ref(),
+                        Some(&p_ff),
+                    );
+                    if *self.cancel_rx.borrow() {
+                        return Ok(StepSamplingOutcome::Cancelled);
+                    }
+                    if *self.interrupt_rx.borrow() {
+                        return Ok(StepSamplingOutcome::RetryLoop);
+                    }
+                    return Err(Error::new("cancelled", 499));
+                }
+                Err(quota_or_cancel_err) => {
+                    let (p_usage, p_ff) = partial_usage
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .snapshot();
+                    let is_cancel = *self.cancel_rx.borrow()
+                        || quota_or_cancel_err.code == "cancelled";
+                    let is_int =
+                        !is_cancel && quota_or_cancel_err.code == "interrupted";
+                    let status = if is_cancel {
+                        "cancelled"
+                    } else if is_int {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    };
+                    let err_code = if is_cancel {
+                        "cancelled"
+                    } else {
+                        &quota_or_cancel_err.code
+                    };
+                    self.record_attempt_terminal(
+                        &req_ref,
+                        attempt_number,
+                        turn_id,
+                        &model_key,
+                        &started_at,
+                        status,
+                        err_code,
+                        quota_or_cancel_err.details.as_ref(),
+                        p_usage.as_ref(),
+                        Some(&p_ff),
+                    );
+                    if is_cancel {
+                        return Ok(StepSamplingOutcome::Cancelled);
+                    }
+                    if is_int {
+                        return Ok(StepSamplingOutcome::RetryLoop);
+                    }
+                    return Err(quota_or_cancel_err);
+                }
             }
         };
-
-        // If an interrupt landed right as sampling completed, discard unadopted response,
-        // while STILL persisting confirmed token usage on the attempt record (P1-11)!
-        if *self.interrupt_rx.borrow() && !*self.cancel_rx.borrow() {
-            self.record_attempt_terminal(
-                &req_ref,
-                turn_id,
-                &model_key,
-                &started_at,
-                "interrupted",
-                "interrupted",
-                Some(&outcome.usage),
-                Some(&outcome.final_fields),
-            );
-            return Ok(StepSamplingOutcome::RetryLoop);
-        }
 
         // Prepare tool batch entries (P0-6: NEVER embed > 1 MiB raw arguments into JSONL!)
         let mut batch_entries: Vec<BatchEntry> = Vec::with_capacity(outcome.tool_calls.len());
@@ -560,7 +936,7 @@ impl ConversationTurnDriver {
                     });
                     let mut att_rec = json!({
                         "requestRef": req_ref,
-                        "number": 1,
+                        "number": succeeded_attempt_number,
                         "status": "succeeded",
                         "responseRef": req_ref,
                         "conversationId": self.cid,
@@ -571,7 +947,7 @@ impl ConversationTurnDriver {
                         "blocks": outcome.blocks,
                         "stop": outcome.stop,
                         "usage": outcome.usage,
-                        "createdAt": started_at,
+                        "createdAt": succeeded_started_at,
                         "finishedAt": stamp,
                     });
                     if !outcome.final_fields.is_empty() {
@@ -644,7 +1020,7 @@ impl ConversationTurnDriver {
 
             let mut att_rec = json!({
                 "requestRef": req_ref,
-                "number": 1,
+                "number": succeeded_attempt_number,
                 "status": "succeeded",
                 "responseRef": req_ref,
                 "conversationId": self.cid,
@@ -655,7 +1031,7 @@ impl ConversationTurnDriver {
                 "blocks": outcome.blocks,
                 "stop": outcome.stop,
                 "usage": outcome.usage,
-                "createdAt": started_at,
+                "createdAt": succeeded_started_at,
                 "finishedAt": stamp,
             });
             if !outcome.final_fields.is_empty() {

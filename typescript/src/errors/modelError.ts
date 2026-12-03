@@ -1,8 +1,44 @@
+/** Closed 7-value attribution enum for `transport` model failures. */
+export const TRANSPORT_SOURCES = [
+  'send-exception',
+  'http-response-5xx',
+  'sse-error-token',
+  'sse-embedded-status',
+  'non-sse-error-token',
+  'non-sse-embedded-status',
+  'stream-read-exception',
+] as const;
+
+export type TransportSource = (typeof TRANSPORT_SOURCES)[number];
+
+/** Bounded prose-free attribution payload attached to `ModelError('transport').details.transport`. */
+export type TransportDiagnostic = {
+  source: TransportSource;
+  /** Milliseconds since this `stream()` began (`0..=86_400_000`). */
+  elapsedMs: number;
+  /** Raw bytes the protocol had already counted (`0..=67_108_864`). Absent when it had no counter. */
+  bytes?: number;
+  /** Integer 500–599. Only the HTTP 5xx and embedded-status sources carry it. */
+  status?: number;
+};
+
+/** Closed set of model error codes eligible for automatic in-step retry (`Profile.limits.modelRetry`). */
+export const RETRYABLE_MODEL_CODE_LIST = [
+  'transport',
+  'rate-limit',
+  'incomplete-stream',
+  'stream-idle-timeout',
+] as const;
+
+export type RetryableModelCode = (typeof RETRYABLE_MODEL_CODE_LIST)[number];
+
+export const RETRYABLE_MODEL_CODES: ReadonlySet<string> = new Set(RETRYABLE_MODEL_CODE_LIST);
+
 /** What a frame no bucket placed still reports about the upstream failure. */
 export type UpstreamDiagnostic = {
   /** `error.type`, only when it already looks like a code and not like prose. */
   type?: string;
-  /** `error.message` cut to 512 UTF-8 bytes on a character boundary. */
+  /** `error.message` cut to 512 UTF-8 bytes on a character boundary (never persisted to public diagnostics). */
   message?: string;
   /** Present only when the bound actually cut the message. */
   truncated?: true;
@@ -10,7 +46,16 @@ export type UpstreamDiagnostic = {
 
 /** Wire-derived diagnostic of the failure `code` already names; it never
     carries the response body and never changes the classification. */
-export type ModelErrorDetails = { upstream?: UpstreamDiagnostic };
+export type ModelErrorDetails = {
+  upstream?: UpstreamDiagnostic;
+  transport?: TransportDiagnostic;
+  elapsedMs?: number;
+  bytes?: number;
+  limit?: number;
+  status?: number;
+  retryAfterMs?: number;
+  code?: string;
+};
 
 /** Model protocol failure classification; retry policy belongs to runtime/execution. */
 export class ModelError extends Error {

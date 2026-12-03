@@ -217,7 +217,7 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
     srv_opts.resolve_credential = Some(Arc::new(|_| Box::pin(async { Ok("sk-test".into()) })));
     srv_opts.protocol = Some(Arc::new(TracingProtocol {
         seen_models: Arc::clone(&seen_models),
-        inner: DefaultProtocol,
+        inner: DefaultProtocol::new(),
     }));
 
     let srv = create_agent_server(srv_opts).unwrap();
@@ -1101,7 +1101,7 @@ async fn task_board_lifecycle_visibility_rewind_p2_2_and_p0_1_anthropic_thinking
     );
     sa_opts.registered_tools = vec![ping_tool];
     sa_opts.resolve_credential = Some(Arc::new(|_| Box::pin(async { Ok("sk-anth".into()) })));
-    sa_opts.protocol = Some(Arc::new(DefaultProtocol));
+    sa_opts.protocol = Some(Arc::new(DefaultProtocol::new()));
     let srv_anth = create_agent_server(sa_opts).unwrap();
 
     let mut cs_anth = CreateSessionOptions::new("anth");

@@ -10,13 +10,15 @@ use async_stream::try_stream;
 #[cfg(test)]
 use async_trait::async_trait;
 use reqwest::{
-    Client, Url,
-    header::{ACCEPT, CONTENT_TYPE},
-    redirect::Policy,
+    Url,
+    header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER},
 };
 use serde_json::{Map, Value, json};
 
-use super::transport_diagnostics::{TransportExtra, emit_transport_diagnostic};
+use super::proxy::{TransportClient, resolve_env_proxy_for_url};
+use super::transport_diagnostics::{
+    TransportExtra, clamp_bytes, clamp_elapsed_ms, emit_transport_diagnostic, parse_retry_after_ms,
+};
 #[cfg(test)]
 use crate::llm::Protocol;
 use crate::{
@@ -39,29 +41,45 @@ pub(super) const STREAM_CHUNK: usize = 8192;
 #[derive(Default)]
 pub struct ChatCompletions;
 
-fn protocol_client() -> Result<Client> {
-    // 归因描述到上游的这一跳。环境代理会把连接拒绝改写成自己的 5xx。
-    Client::builder()
-        .redirect(Policy::none())
-        .no_proxy()
-        .build()
-        .map_err(|_| model_error("transport", true))
-}
-
 pub(super) fn model_error(code: &str, retryable: bool) -> Error {
     Error::model(code, retryable)
 }
 
-/// 一条 transport 归并。只交来源和数字;错误文本、异常种类和 URL 没有参数位。
-pub(super) fn note_transport(source: &str, started: Instant, bytes: Option<u64>, status: Option<u16>) {
-    emit_transport_diagnostic(
+/// Build a retryable `transport` error with bounded prose-free `details.transport`.
+pub(super) fn transport_error(
+    source: &str,
+    started: Instant,
+    bytes: Option<u64>,
+    status: Option<u16>,
+) -> Error {
+    let mut err = model_error("transport", true);
+    if let Some(details) = emit_transport_diagnostic(
         source,
         started,
         TransportExtra {
             bytes: bytes.and_then(|value| i64::try_from(value).ok()),
             status: status.map(i64::from),
         },
-    );
+    ) {
+        err = err.with_details(details);
+    }
+    err
+}
+
+/// Build a retryable `incomplete-stream` error with bounded `{elapsedMs, bytes?}`.
+pub(super) fn incomplete_stream_error(started: Instant, bytes: Option<u64>) -> Error {
+    let mut details = Map::new();
+    details.insert("elapsedMs".into(), json!(clamp_elapsed_ms(started)));
+    if let Some(b) = bytes {
+        details.insert("bytes".into(), json!(clamp_bytes(b)));
+    }
+    model_error("incomplete-stream", true).with_details(Value::Object(details))
+}
+
+fn is_sse_content_type(raw: &str) -> bool {
+    raw.split(';')
+        .next()
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 fn declared_int(value: &Value) -> Option<u64> {
@@ -494,7 +512,7 @@ fn token_class(error: &Map<String, Value>) -> Option<(&'static str, bool)> {
 fn error_object(status: u16, error: &Map<String, Value>, started: Instant, bytes: u64) -> Error {
     if let Some((code, retryable)) = token_class(error) {
         if code == "transport" {
-            note_transport("non-sse-error-token", started, Some(bytes), None);
+            return transport_error("non-sse-error-token", started, Some(bytes), None);
         }
         return model_error(code, retryable);
     }
@@ -503,7 +521,7 @@ fn error_object(status: u16, error: &Map<String, Value>, started: Instant, bytes
     {
         let failure = response_error(embedded, None);
         if failure.code == "transport" {
-            note_transport(
+            return transport_error(
                 "non-sse-embedded-status",
                 started,
                 Some(bytes),
@@ -532,7 +550,7 @@ pub(super) fn stream_error(value: &Value, started: Instant, bytes: u64) -> Error
             {
                 let failure = response_error(status, None);
                 if failure.code == "transport" {
-                    note_transport("sse-embedded-status", started, Some(bytes), Some(status));
+                    return transport_error("sse-embedded-status", started, Some(bytes), Some(status));
                 }
                 return failure;
             }
@@ -540,7 +558,7 @@ pub(super) fn stream_error(value: &Value, started: Instant, bytes: u64) -> Error
         }
     };
     if code == "transport" {
-        note_transport("sse-error-token", started, Some(bytes), None);
+        return transport_error("sse-error-token", started, Some(bytes), None);
     }
     let classified = model_error(code, retryable);
     if code != "model-error" {
@@ -747,10 +765,6 @@ pub(super) fn request_url_with_suffix(provider: &Value, default_suffix: &str) ->
     Ok(url)
 }
 
-fn request_url(provider: &Value) -> Result<Url> {
-    request_url_with_suffix(provider, "chat/completions")
-}
-
 /// Shared SSE POST transport opener used by `chat_completions`, `openai_responses`, and `anthropic_messages`.
 pub(super) async fn open_sse_response(
     provider: &Value,
@@ -758,13 +772,20 @@ pub(super) async fn open_sse_response(
     default_headers: &[(&str, &str)],
     secret: &str,
     body: Value,
+    transport: &TransportClient,
 ) -> Result<(reqwest::Response, Instant)> {
     let url = request_url_with_suffix(provider, default_suffix)?;
     let started = Instant::now();
-    let client = protocol_client().map_err(|error| {
-        note_transport("send-exception", started, None, None);
-        error
-    })?;
+    // In `ProxyConfig::Env` mode, pre-validate any selected env proxy for this target URL
+    // BEFORE sending so malformed or unsupported-scheme (e.g. `socks5://`) values fail closed
+    // with retryable `transport` / `send-exception` (zero env value / credential leak).
+    if transport.is_env_mode() {
+        resolve_env_proxy_for_url(&url)
+            .map_err(|_| transport_error("send-exception", started, None, None))?;
+    }
+    let client = transport
+        .client()
+        .map_err(|_| transport_error("send-exception", started, None, None))?;
     let mut builder = client
         .post(url)
         .header(CONTENT_TYPE, "application/json")
@@ -803,27 +824,63 @@ pub(super) async fn open_sse_response(
             .unwrap_or("x-api-key");
         builder.header(name, secret)
     };
-    let response = builder.send().await.map_err(|_| {
-        note_transport("send-exception", started, None, None);
-        model_error("transport", true)
-    })?;
+    let response = builder
+        .send()
+        .await
+        .map_err(|_| transport_error("send-exception", started, None, None))?;
     let status = response.status().as_u16();
     if !response.status().is_success() {
+        // Direct HTTP forward proxy 407 maps to non-retryable `invalid-request` with zero details/body leak.
+        if status == 407 {
+            return Err(model_error("invalid-request", false));
+        }
+        // Parse Retry-After BEFORE consuming response body (only on real HTTP 429 / 503).
+        let retry_after_ms = if status == 429 || status == 503 {
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| parse_retry_after_ms(raw, crate::util::time::now_ms()))
+        } else {
+            None
+        };
         let mut error_body = response.bytes_stream();
-        let code = futures_util::StreamExt::next(&mut error_body)
-            .await
-            .and_then(|chunk| chunk.ok())
-            .filter(|b| b.len() <= 8192)
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| {
+        let mut body_buf = Vec::new();
+        while body_buf.len() <= 8192 {
+            let Some(chunk) = futures_util::StreamExt::next(&mut error_body).await else {
+                break;
+            };
+            let Ok(chunk) = chunk else { break };
+            let room = 8193 - body_buf.len();
+            body_buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        let code = if body_buf.len() <= 8192 {
+            serde_json::from_slice::<Value>(&body_buf).ok().and_then(|v| {
                 v.pointer("/error/code")
-                    .or_else(|| v.pointer("/error/type"))
                     .and_then(Value::as_str)
+                    .or_else(|| v.pointer("/error/type").and_then(Value::as_str))
                     .map(str::to_owned)
-            });
-        let failure = response_error(status, code.as_deref());
+            })
+        } else {
+            None
+        };
+        let mut failure = response_error(status, code.as_deref());
+        // Only real HTTP 5xx (NOT overridden to context-overflow) gets `http-response-5xx` & 503 Retry-After.
         if failure.code == "transport" {
-            note_transport("http-response-5xx", started, None, Some(status));
+            failure = transport_error("http-response-5xx", started, None, Some(status));
+            if status == 503
+                && let Some(ms) = retry_after_ms
+            {
+                failure.retry_after_ms = ms;
+            }
+        } else if failure.code == "rate-limit" {
+            let mut details = Map::new();
+            details.insert("status".into(), json!(429));
+            if let Some(ms) = retry_after_ms {
+                failure.retry_after_ms = ms;
+                details.insert("retryAfterMs".into(), json!(ms));
+            }
+            failure = failure.with_details(Value::Object(details));
         }
         return Err(failure);
     }
@@ -831,7 +888,7 @@ pub(super) async fn open_sse_response(
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("text/event-stream"))
+        .is_some_and(is_sse_content_type)
     {
         let mut body_stream = response.bytes_stream();
         let mut sample = Vec::with_capacity(NON_SSE_LIMIT + 1);
@@ -857,11 +914,19 @@ pub(super) async fn open_sse_response(
 
 /// 内置 Chat 的发送入口。`entry` 是调用方已选定的目录项,上限只读这一项。
 /// wire 体的 `model` 仍是 `payload.model`,不改写。
-pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
-    open_stream(request, Some(entry)).await
+pub(crate) async fn stream_selected_with_transport(
+    request: Value,
+    entry: &Value,
+    transport: &TransportClient,
+) -> Result<ModelStream> {
+    open_stream(request, Some(entry), transport).await
 }
 
-async fn open_stream(request: Value, entry: Option<&Value>) -> Result<ModelStream> {
+async fn open_stream(
+    request: Value,
+    entry: Option<&Value>,
+    transport: &TransportClient,
+) -> Result<ModelStream> {
     let provider = request
         .get("provider")
         .ok_or_else(|| Error::new("invalid-request", 400))?;
@@ -872,13 +937,6 @@ async fn open_stream(request: Value, entry: Option<&Value>) -> Result<ModelStrea
         .get("secret")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::new("invalid-request", 400))?;
-    let url = request_url(provider)?;
-    // 归因从这次发送起算。更早的声明错误不是 transport,不记。
-    let started = Instant::now();
-    let client = protocol_client().map_err(|error| {
-        note_transport("send-exception", started, None, None);
-        error
-    })?;
     let mut body = Map::new();
     body.insert(
         "model".into(),
@@ -900,86 +958,15 @@ async fn open_stream(request: Value, entry: Option<&Value>) -> Result<ModelStrea
             .cloned()
             .unwrap_or(Value::Null),
     );
-    let mut builder = client
-        .post(url)
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT, "text/event-stream")
-        .json(&Value::Object(body));
-    // 静态 header 与协议、认证字段的冲突在 Provider 装配时校验。
-    if let Some(headers) = provider
-        .pointer("/endpoint/headers")
-        .and_then(Value::as_object)
-    {
-        for (name, value) in headers {
-            if let Some(value) = value.as_str() {
-                builder = builder.header(name.as_str(), value);
-            }
-        }
-    }
-    let auth = &provider["auth"];
-    let scheme = auth
-        .get("scheme")
-        .and_then(Value::as_str)
-        .unwrap_or("bearer");
-    builder = if scheme == "bearer" {
-        builder.bearer_auth(secret)
-    } else {
-        let name = auth
-            .get("header")
-            .and_then(Value::as_str)
-            .unwrap_or("x-api-key");
-        builder.header(name, secret)
-    };
-    let response = builder.send().await.map_err(|_| {
-        note_transport("send-exception", started, None, None);
-        model_error("transport", true)
-    })?;
-    let status = response.status().as_u16();
-    if !response.status().is_success() {
-        let mut error_body = response.bytes_stream();
-        let code = futures_util::StreamExt::next(&mut error_body)
-            .await
-            .and_then(|chunk| chunk.ok())
-            .filter(|b| b.len() <= 8192)
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| {
-                v.pointer("/error/code")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-        let failure = response_error(status, code.as_deref());
-        // 只有真实 HTTP 5xx。被错误体先收成 context-overflow 的 5xx 不是 transport。
-        if failure.code == "transport" {
-            note_transport("http-response-5xx", started, None, Some(status));
-        }
-        return Err(failure);
-    }
-    if !response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("text/event-stream"))
-    {
-        let mut body = response.bytes_stream();
-        let mut sample = Vec::with_capacity(NON_SSE_LIMIT + 1);
-        while sample.len() <= NON_SSE_LIMIT {
-            let Some(chunk) = futures_util::StreamExt::next(&mut body).await else {
-                break;
-            };
-            // 读失败时按已读到的字节分类:这是诊断取样,不是数据通路。
-            let Ok(chunk) = chunk else { break };
-            let room = NON_SSE_LIMIT + 1 - sample.len();
-            sample.extend_from_slice(&chunk[..chunk.len().min(room)]);
-        }
-        let truncated = sample.len() > NON_SSE_LIMIT;
-        return Err(non_sse_error(
-            status,
-            &sample,
-            truncated,
-            started,
-            sample.len() as u64,
-        ));
-    }
+    let (response, started) = open_sse_response(
+        provider,
+        "chat/completions",
+        &[],
+        secret,
+        Value::Object(body),
+        transport,
+    )
+    .await?;
     let mut bytes = response.bytes_stream();
     let (semantic_limit, stream_limit) = stream_limits(entry, payload);
     let stream = try_stream! {
@@ -997,8 +984,7 @@ async fn open_stream(request: Value, entry: Option<&Value>) -> Result<ModelStrea
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(_) => {
-                    note_transport("stream-read-exception", started, Some(total), None);
-                    Err(model_error("transport", true))?
+                    Err(transport_error("stream-read-exception", started, Some(total), None))?
                 }
             };
             let mut offset = 0;
@@ -1030,7 +1016,7 @@ async fn open_stream(request: Value, entry: Option<&Value>) -> Result<ModelStrea
                     Ok(lines) => lines,
                     Err(error) => {
                         if error.code == "transport" {
-                            note_transport("stream-read-exception", started, Some(total), None);
+                            Err(transport_error("stream-read-exception", started, Some(total), None))?
                         }
                         Err(error)?
                     }
@@ -1101,11 +1087,12 @@ async fn open_stream(request: Value, entry: Option<&Value>) -> Result<ModelStrea
         let trailing = match std::str::from_utf8(&buffer) {
             Ok(trailing) => trailing,
             Err(_) => {
-                note_transport("stream-read-exception", started, Some(total), None);
-                Err(model_error("transport", true))?
+                Err(transport_error("stream-read-exception", started, Some(total), None))?
             }
         };
-        if !done || finish.is_none() || !trailing.trim().is_empty() { Err(model_error("incomplete-stream", true))?; }
+        if !done || finish.is_none() || !trailing.trim().is_empty() {
+            Err(incomplete_stream_error(started, Some(total)))?;
+        }
         if saw_legacy && finish != Some("length") { Err(model_error("invalid-stream", false))?; }
         let mut complete_calls = Vec::new();
         if finish != Some("length") {
@@ -1148,7 +1135,7 @@ impl Protocol for ChatCompletions {
     async fn stream(&self, request: Value) -> Result<ModelStream> {
         // 旧直调只接受唯一 wire 名。SDK 派发不走这里,也不按 wire 名取第一条。
         let matched = direct_entry(&request)?;
-        open_stream(request, matched.as_ref()).await
+        open_stream(request, matched.as_ref(), &TransportClient::DirectLazy).await
     }
 }
 
@@ -1168,6 +1155,62 @@ fn append_block(blocks: &mut Vec<Value>, kind: &str, text: &str) -> usize {
     }
 }
 
+
+#[cfg(test)]
+pub(crate) fn test_token_classes() -> &'static [(&'static [&'static str], &'static str, bool)] {
+    &TOKEN_CLASSES
+}
+
+#[cfg(test)]
+pub(crate) fn test_response_error(status: u16, code: Option<&str>) -> Error {
+    response_error(status, code)
+}
+
+#[cfg(test)]
+pub(crate) fn test_error_object(
+    status: u16,
+    error: &Map<String, Value>,
+    started: Instant,
+    bytes: u64,
+) -> Error {
+    error_object(status, error, started, bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn test_stream_error(value: &Value, started: Instant, bytes: u64) -> Error {
+    stream_error(value, started, bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn test_non_sse_error(
+    status: u16,
+    sample: &[u8],
+    truncated: bool,
+    started: Instant,
+    bytes: u64,
+) -> Error {
+    non_sse_error(status, sample, truncated, started, bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn test_transport_error(
+    source: &str,
+    started: Instant,
+    bytes: Option<u64>,
+    status: Option<u16>,
+) -> Error {
+    transport_error(source, started, bytes, status)
+}
+
+#[cfg(test)]
+pub(crate) fn test_incomplete_stream_error(started: Instant, bytes: Option<u64>) -> Error {
+    incomplete_stream_error(started, bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn test_add_semantic(total: u64, value: &str, limit: u64) -> Result<u64> {
+    add_semantic(total, value, limit)
+}
 
 #[cfg(test)]
 mod tests;

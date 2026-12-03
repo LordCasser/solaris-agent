@@ -1,5 +1,5 @@
 /** Built-in system tool lane admission and execution (`submit_turn_output`, `ask_user`, collaboration, discovery, recall, task_board, background_task). */
-import { DEFAULT_ASK_TIMEOUT_MS, type ProfileDefinition } from '../../definitions/profile.js';
+import { DEFAULT_ASK_TIMEOUT_MS, resolveModelRetryPolicy, type ProfileDefinition } from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -45,6 +45,12 @@ import {
   askUserTimeoutReceipt,
   parseAskUserArguments,
 } from '../interaction.js';
+import {
+  buildAttemptRetryEvent,
+  computeRetryDelayMs,
+  isRetryableModelError,
+  sleepRetryBackoff,
+} from '../modelRetry.js';
 import { runBackgroundWait } from '../scheduler/backgroundControl.js';
 import { parseBackgroundArguments } from '../scheduler/backgroundSpec.js';
 import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
@@ -732,54 +738,102 @@ export async function executeBuiltinTool(
           budget,
           createdAt: now(),
         };
-        const pending = pendingAttempt();
-        await ctx.host.runWithCommitLock(async () => {
-          ctx.host.commitChanges([
-            { id: `request:${reqRef}`, value: synthReq },
-            { id: `attempt:${reqRef}:1`, value: pending },
-          ]);
-        });
-        let attemptSettled = false;
-        try {
-          const secret = await ctx.host.resolveSecret(binding.provider);
-          const res = await runAttempt(ctx.host.protocol, binding.provider, synthReq, secret, {
-            signal,
-            outbound: providerRequest,
-          });
-          await ctx.host.runWithCommitLock(async () => {
-            ctx.host.commitChanges([
-              { id: `attempt:${reqRef}:1`, value: succeededAttempt(res, pending.startedAt) },
-            ]);
-          });
-          attemptSettled = true;
-          recallRequestRef = reqRef;
-          const allowedRefs = new Set(baseFormatted.result.evidence.map(e => e.ref));
-          const validated = validateSynthesisResult(res, allowedRefs);
-          if (validated !== null) {
-            synthesisStatus = validated.status;
-            answer = validated.answer;
-            citations = [...validated.citations];
-          } else {
-            synthesisStatus = 'unavailable';
-          }
-        } catch (err) {
-          if (!attemptSettled) {
-            const code = err instanceof AttemptAborted
-              ? (err.reason === 'deadline' ? 'deadline' : 'cancelled')
-              : err instanceof ModelError || err instanceof ServiceError
-                ? err.code
-                : 'model-failed';
-            try {
-              await ctx.host.runWithCommitLock(async () => {
+        const retryPolicy = resolveModelRetryPolicy(profile.limits.modelRetry ?? ctx.host.modelRetry);
+        const streamIdleTimeoutMs = profile.limits.streamIdleTimeoutMs;
+        let attemptNumber = 1;
+        while (true) {
+          const pending = pendingAttempt(attemptNumber);
+          let inFlightPending = false;
+          try {
+            await ctx.host.runWithCommitLock(async () => {
+              if (attemptNumber === 1) {
                 ctx.host.commitChanges([
-                  { id: `attempt:${reqRef}:1`, value: failedAttempt(code, pending.startedAt, err) },
+                  { id: `request:${reqRef}`, value: synthReq },
+                  { id: `attempt:${reqRef}:1`, value: pending },
                 ]);
-              });
-            } catch {
-              // Best-effort failed attempt persistence when session is closing.
+              } else {
+                ctx.host.commitChanges([
+                  { id: `attempt:${reqRef}:${attemptNumber}`, value: pending },
+                ]);
+              }
+            });
+            inFlightPending = true;
+            const secret = await ctx.host.resolveSecret(binding.provider);
+            const res = await runAttempt(ctx.host.protocol, binding.provider, synthReq, secret, {
+              signal,
+              streamIdleTimeoutMs,
+              outbound: providerRequest,
+            });
+            await ctx.host.runWithCommitLock(async () => {
+              ctx.host.commitChanges([
+                { id: `attempt:${reqRef}:${attemptNumber}`, value: succeededAttempt(res, pending.startedAt, attemptNumber) },
+              ]);
+            });
+            inFlightPending = false;
+            recallRequestRef = reqRef;
+            const allowedRefs = new Set(baseFormatted.result.evidence.map(e => e.ref));
+            const validated = validateSynthesisResult(res, allowedRefs);
+            if (validated !== null) {
+              synthesisStatus = validated.status;
+              answer = validated.answer;
+              citations = [...validated.citations];
+            } else {
+              synthesisStatus = 'unavailable';
             }
+            break;
+          } catch (err) {
+            let failedCommitSeq = 0;
+            if (inFlightPending) {
+              const code = err instanceof AttemptAborted
+                ? (err.reason === 'deadline' ? 'deadline' : 'cancelled')
+                : err instanceof ModelError || err instanceof ServiceError
+                  ? err.code
+                  : 'model-failed';
+              try {
+                await ctx.host.runWithCommitLock(async () => {
+                  failedCommitSeq = ctx.host.commitChanges([
+                    {
+                      id: `attempt:${reqRef}:${attemptNumber}`,
+                      value: failedAttempt(code, pending.startedAt, err, attemptNumber),
+                    },
+                  ]);
+                });
+              } catch {
+                // Best-effort failed attempt persistence when session is closing.
+                synthesisStatus = 'unavailable';
+                break;
+              }
+              inFlightPending = false;
+            }
+            if (isRetryableModelError(err) && attemptNumber < retryPolicy.maxAttempts && !signal.aborted) {
+              const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, err.retryAfterMs);
+              ctx.host.onAttemptRetry?.(
+                buildAttemptRetryEvent({
+                  commitSeq: failedCommitSeq,
+                  conversationId: cid,
+                  // `turnId` MUST be omitted for `purpose === 'recall'` even though `synthReq.owner.turnId` is set.
+                  requestRef: reqRef,
+                  purpose: 'recall',
+                  model: binding.model,
+                  failedAttempt: attemptNumber,
+                  maxAttempts: retryPolicy.maxAttempts,
+                  delayMs,
+                  code: err.code,
+                  hadDelta: false,
+                  rawDetails: err.details,
+                }),
+              );
+              const sleepOutcome = await sleepRetryBackoff(delayMs, [signal]);
+              if (sleepOutcome === 'aborted' || signal.aborted) {
+                synthesisStatus = 'unavailable';
+                break;
+              }
+              attemptNumber += 1;
+              continue;
+            }
+            synthesisStatus = 'unavailable';
+            break;
           }
-          synthesisStatus = 'unavailable';
         }
       }
     }

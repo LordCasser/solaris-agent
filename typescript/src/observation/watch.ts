@@ -2,12 +2,16 @@
 import type { ActivityView } from './activity.js';
 import type { ToolEvent } from './toolEvents.js';
 import { ServiceError } from '../errors/serviceError.js';
+import type { RetryableModelCode } from '../errors/modelError.js';
 import type { ContentBlock, Usage, UsageField } from '../llm/types.js';
 import type { ConversationLifecycle, PauseReason, ReActPhase } from '../records/conversation.js';
 import type { InteractionRecord } from '../records/interaction.js';
 import type { TaskBoardItem, TaskBoardSummary } from '../records/taskBoard.js';
 import type { RequestPurpose } from '../runtime/context/request.js';
+import type { AttemptRetryWatchEvent } from '../runtime/modelRetry.js';
 import { clone } from '../util/json.js';
+
+export type { AttemptRetryWatchEvent, RetryableModelCode };
 
 export type WatchCompactionTrigger = 'background' | 'blocking' | 'manual';
 
@@ -90,6 +94,7 @@ export type WatchEvent =
     }
   | ToolEvent
   | UsageWatchEvent
+  | AttemptRetryWatchEvent
   | {
       readonly type: 'tool_progress';
       readonly conversationId: string;

@@ -29,7 +29,7 @@
 
 | `code` | `status` | 触发场景 |
 |---|---|---|
-| `invalid-directive` / `conflicting-behaviors` / `invalid-override` | `400` | 非法指令控制词、同条指令重复槽，或 `session.setOverrides` 载荷/键名/保留名非法 |
+| `invalid-directive` / `conflicting-behaviors` / `invalid-override` / `invalid-limits` / `invalid-proxy` | `400` | 非法指令控制词、同条指令重复槽、`session.setOverrides` / `session.updateLimits`（含未知/非标量键或双别名）非法，或 `DefaultProtocol` 自定义代理 URL/`noProxy` 配置非法 |
 | `modality-not-supported` / `invalid-image` | `400` | 向纯文本模型发图，或图片魔数/尺寸/`> 20 MiB` 非法 |
 | `model-not-allowed` / `effort-not-allowed` / `tool-not-registered` | `400` | 越出 `Profile` 模型/档位白名单，或 `Profile.tools`/`deferredTools`/`serialTools` 引用未注册/非核心组工具 |
 | `reserved-tool-name` / `invalid-tool` / `invalid-profile` | `400` | 注册占用 20 个保留工具名、`toolGroups` 组内 `kind` 混杂、非法 `toolPool.groups` 通配符或非法声明（如使用已移除的 `resolveSpawnMetadata`/`skillsDirectory`） |
@@ -48,13 +48,13 @@
 
 ---
 
-## 2. `ModelError` 公开重试分类表（确定性派生）
+## 2. `ModelError` 公开重试分类表（三语言统一 15 码读时派生）
 
-`retryable` 仅表示“以同一冻结请求再发一次是否可能得到不同结果”，**绝不代表 SDK 已自动重试或远端副作用可重做**；非模型失败不写 `retryable`：
+`retryable` 仅表示“以同一冻结请求再发一次是否可能得到不同结果”，并作为 `Profile.limits.modelRetry` 步内退避重试的封闭资格依据（绝不表示远端工具副作用可重做；不落盘，仅在公开 `turns()` 读时按单表派生，非模型失败不写 `retryable`）：
 
 | `retryable` | `ModelError.code` 完整清单 |
 |---|---|
-| **`true`（可重试）** | `transport`、`rate-limit`、`incomplete-stream` |
+| **`true`（可重试）** | `transport`、`rate-limit`、`incomplete-stream`、`stream-idle-timeout` |
 | **`false`（不可重试）** | `context-overflow`、`context-budget`、`model-auth`、`invalid-request`、`invalid-stream`、`invalid-usage`、`unsupported-finish-reason`、`protocol-closed`、`model-error`、`model-output-too-large`、`model-stream-too-large` |
 
 ---
@@ -69,7 +69,7 @@
 | 统一内存技能加载与监控 | `createSkillLoader(opts)` / `discoverSkills` / `server.listSkills` | `SkillLoader` / `create_skill_loader` / `discover_skills` / `server.list_skills` | `SkillLoader::new(opts)` / `discover_skills` / `server.list_skills` |
 | 热更新与工具枚举 | `server.updateSurface(patch)` / `server.listTools(filter)` | `server.update_surface(...)` / `server.list_tools(...)` | `server.update_surface(patch)` / `server.list_tools(filter)` |
 | 会话元数据与覆盖栈 | `session.updateMetadata(patch, opts)` / `session.setOverrides(patch)` / `session.listTools(filter)` | `session.update_metadata(patch, ...)` / `session.set_overrides(...)` / `session.list_tools(...)` | `session.update_metadata(patch, opts)` / `session.set_overrides(patch)` / `session.list_tools(filter)` |
-| 协议装饰基元 | `defaultProtocol` | `DefaultProtocol` | `DefaultProtocol` |
+| 协议与可选代理基元 | `defaultProtocol` / `createDefaultProtocol({ proxy })` | `DefaultProtocol(proxy=...)` / `ProxyConfig` | `DefaultProtocol::new()` / `from_env_proxy()` / `with_proxy(ProxyConfig)` / `CustomProxyConfig` |
 | 会话管理与无锁只读 | `createSession` / `openSession` / `forkSession` / `deleteSession` / `listSessions` / `listSessionSummaries` / `inspectSession` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` / `list_session_summaries` / `inspect_session` | `create_session` / `open_session` / `fork_session` / `delete_session` / `list_sessions` / `list_session_summaries` / `inspect_session` |
 | 只读轨迹与产物闭环 | `branches` / `turns` / `messagesPage` / `messageSummaries` / `toolFacts` / `toolFactsByRefs` / `readArtifact` | `branches` / `turns` / `messages_page` / `message_summaries` / `tool_facts` / `tool_facts_by_refs` / `read_artifact` | `branches` / `turns_in_branch` / `messages_page` / `message_summaries` / `tool_facts_in_branch` / `tool_facts_by_refs` / `read_artifact` |
 | 指令控制 | `conv.directive` / `followUp` / `steer` / `interrupt` / `cancel` | `conv.directive` / `follow_up` / `steer` / `interrupt` / `cancel` | `conv.directive` / `submit` / `submit_parts` / `steer` / `interrupt` / `cancel` |

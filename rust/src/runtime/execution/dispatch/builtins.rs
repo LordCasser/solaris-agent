@@ -498,7 +498,9 @@ impl ConversationTurnDriver {
             }
             "recall" => {
                 let parsed = parse_recall_arguments(raw_parsed)?;
-                let res = run_recall_context(&self.core, &self.cid, &parsed).await?;
+                let res =
+                    run_recall_context(&self.core, &self.cid, &parsed, Some(call_cancel.clone()))
+                        .await?;
                 Ok((res.to_string(), json!({"value": res}), None))
             }
             "search-tools" => {

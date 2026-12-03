@@ -204,7 +204,15 @@ mod non_sse {
             let error = classify(body.to_string().as_bytes());
             assert_eq!(error.code, code, "{body}");
             assert_eq!(error.retryable, retryable, "{body}");
-            assert_eq!(error.details, None, "{body}");
+            if code == "transport" {
+                let td = &error.details.as_ref().expect("transport details")["transport"];
+                assert_eq!(td["source"], "non-sse-error-token", "{body}");
+                assert!(td.get("status").is_none(), "{body}");
+                assert!(td.get("bytes").and_then(Value::as_u64).is_some(), "{body}");
+                assert!(td.get("elapsedMs").and_then(Value::as_u64).is_some(), "{body}");
+            } else {
+                assert_eq!(error.details, None, "{body}");
+            }
         }
     }
 
@@ -416,7 +424,13 @@ mod stream_error_frame {
             let classified = classify(error.clone());
             assert_eq!(classified.code, code, "{error}");
             assert_eq!(classified.retryable, retryable, "{error}");
-            assert_eq!(classified.details, None, "{error}");
+            if code == "transport" {
+                let td = &classified.details.as_ref().expect("transport details")["transport"];
+                assert_eq!(td["source"], "sse-error-token", "{error}");
+                assert!(td.get("status").is_none(), "{error}");
+            } else {
+                assert_eq!(classified.details, None, "{error}");
+            }
         }
     }
 
@@ -434,7 +448,16 @@ mod stream_error_frame {
             let classified = classify(error.clone());
             assert_eq!(classified.code, code, "{error}");
             assert_eq!(classified.retryable, retryable, "{error}");
-            assert_eq!(classified.details, None, "{error}");
+            if code == "transport" {
+                let td = &classified.details.as_ref().expect("transport details")["transport"];
+                assert_eq!(td["source"], "sse-embedded-status", "{error}");
+                assert!(
+                    matches!(td.get("status").and_then(Value::as_u64), Some(503 | 529)),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(classified.details, None, "{error}");
+            }
         }
         // 表外状态仍是不可重试的 model-error,不是非 SSE 的 invalid-request。
         for status in [json!(400), json!(418), json!(200), json!("200")] {

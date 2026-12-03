@@ -17,17 +17,22 @@ from .chat_completions import (
     _UNBOUND,
     _add_semantic,
     _fold_usage,
-    _from_error_object,
     _invalid_stream,
+    _is_sse_content_type,
+    _non_2xx_error,
     _non_sse_error,
     _read_non_sse_body,
-    _response_error,
     _stream_error,
     _stream_limits,
     _unique_wire_entry,
     _usage_tally,
 )
-from .transport_diagnostics import emit_transport_diagnostic
+from .proxy import ProxyConfig, apply_proxy_request_options, normalize_proxy_config
+from .transport_diagnostics import (
+    incomplete_stream_details,
+    parse_retry_after_ms,
+    transport_error,
+)
 
 _AIOHTTP_DETAILS = {
     "capability": "openai-responses",
@@ -359,9 +364,23 @@ def _wire_input(
 class OpenAIResponses:
     """Stateless OpenAI ``/responses`` SSE streaming adapter."""
 
-    def __init__(self) -> None:
+    def __init__(self, proxy: Any = None) -> None:
+        self._proxy: ProxyConfig = normalize_proxy_config(proxy)
         self._session = None
         self._closing = None
+
+    @property
+    def proxy_config(self) -> ProxyConfig:
+        return self._proxy
+
+    def __repr__(self) -> str:
+        return f"OpenAIResponses(proxy={self._proxy!r})"
+
+    async def __aenter__(self) -> "OpenAIResponses":
+        return self
+
+    async def __aexit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        await self.close()
 
     async def close(self) -> None:
         if self._closing is None:
@@ -434,20 +453,27 @@ class OpenAIResponses:
         phase = "send"
         stream_bytes: int | None = None
         try:
+            post_kwargs: dict[str, Any] = {
+                "data": encoded_body.encode("utf-8"),
+                "headers": headers,
+                "allow_redirects": False,
+            }
+            apply_proxy_request_options(self._proxy, url, headers, post_kwargs)
             if self._session is None:
                 self._session = aiohttp.ClientSession(
                     connector=aiohttp.TCPConnector(limit=0),
                     timeout=aiohttp.ClientTimeout(total=None),
                     cookie_jar=aiohttp.DummyCookieJar(),
+                    trust_env=False,
                 )
-            async with self._session.post(
-                url,
-                data=encoded_body.encode("utf-8"),
-                headers=headers,
-                allow_redirects=False,
-            ) as response:
+            async with self._session.post(url, **post_kwargs) as response:
                 phase = "response"
                 if response.status < 200 or response.status >= 300:
+                    parsed_retry_after = (
+                        parse_retry_after_ms(response.headers.get("retry-after"))
+                        if response.status in (429, 503)
+                        else None
+                    )
                     err_obj = None
                     code = None
                     try:
@@ -460,15 +486,15 @@ class OpenAIResponses:
                                     code = err_obj.get("code") or err_obj.get("type")
                     except Exception:
                         pass
-                    if isinstance(err_obj, dict):
-                        failure = _from_error_object(response.status, err_obj, started, 0)
-                    else:
-                        failure = _response_error(response.status, code if isinstance(code, str) else None)
-                    if failure.code == "transport":
-                        emit_transport_diagnostic("http-response-5xx", started, {"status": response.status})
-                    raise failure
+                    raise _non_2xx_error(
+                        response.status,
+                        err_obj if isinstance(err_obj, dict) else None,
+                        code if isinstance(code, str) else None,
+                        started,
+                        parsed_retry_after,
+                    )
 
-                if "text/event-stream" not in response.headers.get("content-type", ""):
+                if not _is_sse_content_type(response.headers.get("content-type", "")):
                     sample, truncated, nbytes = await _read_non_sse_body(response.content)
                     raise _non_sse_error(response.status, sample, truncated, started, nbytes)
 
@@ -580,8 +606,7 @@ class OpenAIResponses:
                     try:
                         decoded = decoder.decode(chunk, final=False)
                     except UnicodeDecodeError:
-                        emit_transport_diagnostic("stream-read-exception", started, {"bytes": total})
-                        raise ModelError("transport", True) from None
+                        raise transport_error("stream-read-exception", started, {"bytes": total}) from None
                     buffer += decoded
                     buffer_bytes += len(decoded.encode("utf-8"))
 
@@ -999,14 +1024,17 @@ class OpenAIResponses:
                 try:
                     tail = decoder.decode(b"", final=True)
                 except UnicodeDecodeError:
-                    emit_transport_diagnostic("stream-read-exception", started, {"bytes": total})
-                    raise ModelError("transport", True) from None
+                    raise transport_error("stream-read-exception", started, {"bytes": total}) from None
                 buffer += tail
                 buffer_bytes += len(tail.encode("utf-8"))
                 if buffer_bytes > _FRAME_LIMIT:
                     raise ModelError("model-stream-too-large")
                 if not terminal_seen or finish is None or buffer.strip():
-                    raise ModelError("incomplete-stream", True)
+                    raise ModelError(
+                        "incomplete-stream",
+                        True,
+                        details=incomplete_stream_details(started, total),
+                    )
 
                 if payload.get("toolChoice") == "none" and calls:
                     raise _invalid_stream()
@@ -1068,8 +1096,6 @@ class OpenAIResponses:
             raise
         except Exception:
             if phase == "send":
-                emit_transport_diagnostic("send-exception", started)
-            else:
-                extra = None if stream_bytes is None else {"bytes": stream_bytes}
-                emit_transport_diagnostic("stream-read-exception", started, extra)
-            raise ModelError("transport", True) from None
+                raise transport_error("send-exception", started) from None
+            extra = None if stream_bytes is None else {"bytes": stream_bytes}
+            raise transport_error("stream-read-exception", started, extra) from None

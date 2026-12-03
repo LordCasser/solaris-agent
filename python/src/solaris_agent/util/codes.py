@@ -58,6 +58,7 @@ ERROR_STATUS: dict[str, int] = {
     "invalid-provider": 400,
     "invalid-provider-id": 400,
     "invalid-provider-url": 400,
+    "invalid-proxy": 400,
     "invalid-reparent": 400,
     "invalid-request-id": 400,
     "invalid-resolution": 400,

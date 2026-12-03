@@ -8,11 +8,14 @@ pub(crate) mod anthropic_messages;
 pub(crate) mod attempt;
 pub(crate) mod chat_completions;
 pub(crate) mod openai_responses;
+pub(crate) mod proxy;
 pub(crate) mod transport_diagnostics;
 
 #[cfg(test)]
 pub use chat_completions::ChatCompletions;
+pub use proxy::{CustomProxyConfig, ProxyConfig};
 
+use std::fmt;
 use std::pin::Pin;
 
 use async_trait::async_trait;
@@ -20,6 +23,7 @@ use futures_util::Stream;
 use serde_json::Value;
 
 use crate::errors::{Error, Result};
+use proxy::TransportClient;
 
 /// 协议事件流:delta/usage/result 事件,失败以 [`crate::errors::Error`] 结束。
 pub type ModelStream = Pin<Box<dyn Stream<Item = Result<Value>> + Send>>;
@@ -28,15 +32,76 @@ pub type ModelStream = Pin<Box<dyn Stream<Item = Result<Value>> + Send>>;
 #[async_trait]
 pub trait Protocol: Send + Sync {
     async fn stream(&self, request: Value) -> Result<ModelStream>;
+
+    /// Dispatch a frozen request together with the already-selected catalog model entry.
+    ///
+    /// Custom [`Protocol`] decorators do not need to implement this method: the default
+    /// implementation delegates to [`Protocol::stream`]. [`DefaultProtocol`] overrides this
+    /// method to pass the selected catalog entry (and its configured transport client)
+    /// directly to the wire adapters, disambiguating entries that share a `wireModelId`.
+    async fn stream_with_entry(&self, request: Value, _entry: &Value) -> Result<ModelStream> {
+        self.stream(request).await
+    }
 }
 
-/// Built-in multi-provider wire protocol (`chat-completions`, `openai-responses`, `anthropic-messages`).
+/// Built-in multi-provider wire protocol (`chat-completions`, `openai-responses`, `anthropic-messages`)
+/// with optional HTTP(S) proxy support (`ProxyConfig::None`, `ProxyConfig::Env`, `ProxyConfig::Custom`).
 ///
-/// Host consumers may wrap [`DefaultProtocol`] inside a custom [`Protocol`] decorator (for tracing,
-/// payload recording, rate-limiting, or custom routing) and delegate live wire transport via
-/// `DefaultProtocol.stream(request).await`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DefaultProtocol;
+/// Host consumers may construct [`DefaultProtocol::new()`] (direct, ignoring env/OS proxies),
+/// [`DefaultProtocol::from_env_proxy()`], or [`DefaultProtocol::with_proxy(...)`], or wrap it inside
+/// a custom [`Protocol`] decorator and delegate live wire transport via `inner.stream(request).await`
+/// or `inner.stream_with_entry(request, entry).await`.
+#[derive(Clone)]
+pub struct DefaultProtocol {
+    proxy: ProxyConfig,
+    transport: TransportClient,
+}
+
+impl DefaultProtocol {
+    /// Construct a direct [`DefaultProtocol`] (`ProxyConfig::None`), ignoring proxy environment
+    /// variables and OS system proxies. Infallible; shares a lazy pooled direct HTTP client.
+    pub fn new() -> Self {
+        Self {
+            proxy: ProxyConfig::None,
+            transport: TransportClient::DirectLazy,
+        }
+    }
+
+    /// Construct a [`DefaultProtocol`] that resolves standard proxy environment variables
+    /// (`http_proxy`/`HTTP_PROXY`, `https_proxy`/`HTTPS_PROXY`, `all_proxy`/`ALL_PROXY`,
+    /// `no_proxy`/`NO_PROXY`) per request with fail-closed validation (no OS system proxy fallback).
+    pub fn from_env_proxy() -> Result<Self> {
+        Self::with_proxy(ProxyConfig::Env)
+    }
+
+    /// Construct a [`DefaultProtocol`] with explicit [`ProxyConfig`].
+    ///
+    /// Validates `ProxyConfig::Custom` eagerly (`400 invalid-proxy`) and builds a reusable pooled
+    /// HTTP client.
+    pub fn with_proxy(proxy: ProxyConfig) -> Result<Self> {
+        let transport = TransportClient::from_proxy_config(&proxy)?;
+        Ok(Self { proxy, transport })
+    }
+
+    /// Inspect the configured [`ProxyConfig`] for this protocol instance.
+    pub fn proxy_config(&self) -> &ProxyConfig {
+        &self.proxy
+    }
+}
+
+impl Default for DefaultProtocol {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for DefaultProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DefaultProtocol")
+            .field("proxy", &self.proxy)
+            .finish()
+    }
+}
 
 #[async_trait]
 impl Protocol for DefaultProtocol {
@@ -44,7 +109,11 @@ impl Protocol for DefaultProtocol {
         let entry = chat_completions::unique_wire_model(&request["provider"], &request["payload"])?
             .cloned()
             .unwrap_or(Value::Null);
-        stream_selected(request, &entry).await
+        stream_selected_with_transport(request, &entry, &self.transport).await
+    }
+
+    async fn stream_with_entry(&self, request: Value, entry: &Value) -> Result<ModelStream> {
+        stream_selected_with_transport(request, entry, &self.transport).await
     }
 }
 
@@ -89,16 +158,31 @@ pub(crate) fn is_same_origin_model(msg: &Value, active_model_key: Option<&str>) 
     active_model_key.is_none_or(|target| origin == target)
 }
 
-/// 按 `provider.type` 将已选定目录项的冻结请求路由至内置 wire 适配器。
+/// 按 `provider.type` 将已选定目录项的冻结请求路由至内置 wire 适配器（使用共享直连池）。
 pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
+    stream_selected_with_transport(request, entry, &TransportClient::DirectLazy).await
+}
+
+/// 按 `provider.type` 与显式 [`TransportClient`] 将已选定目录项的冻结请求路由至内置 wire 适配器。
+pub(crate) async fn stream_selected_with_transport(
+    request: Value,
+    entry: &Value,
+    transport: &TransportClient,
+) -> Result<ModelStream> {
     let kind = request
         .pointer("/provider/type")
         .and_then(Value::as_str)
         .unwrap_or("chat-completions");
     match kind {
-        "chat-completions" => chat_completions::stream_selected(request, entry).await,
-        "openai-responses" => openai_responses::stream_selected(request, entry).await,
-        "anthropic-messages" => anthropic_messages::stream_selected(request, entry).await,
+        "chat-completions" => {
+            chat_completions::stream_selected_with_transport(request, entry, transport).await
+        }
+        "openai-responses" => {
+            openai_responses::stream_selected_with_transport(request, entry, transport).await
+        }
+        "anthropic-messages" => {
+            anthropic_messages::stream_selected_with_transport(request, entry, transport).await
+        }
         _ => Err(Error::new("unsupported-provider", 400)),
     }
 }

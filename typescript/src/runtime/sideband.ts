@@ -1,6 +1,10 @@
 /** Cohesive Layer 3 non-intrusive sideband engine: `SidebandCommit`, `runConversationSideband`, and read-only `probe`. */
 import type { ReasoningEffort } from '../definitions/configOptions.js';
-import type { SidebandToolsMode } from '../definitions/profile.js';
+import {
+  resolveModelRetryPolicy,
+  type ModelRetryOptions,
+  type SidebandToolsMode,
+} from '../definitions/profile.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
@@ -11,7 +15,7 @@ import {
   runAttempt,
   succeededAttempt,
 } from '../llm/attempt.js';
-import type { ModelMessage, ModelTool, ProviderProtocol, Usage } from '../llm/types.js';
+import type { ModelMessage, ModelResult, ModelTool, ProviderProtocol, Usage } from '../llm/types.js';
 import type { Change } from '../records/change.js';
 import {
   compactionViewChange,
@@ -34,6 +38,13 @@ import { now } from '../util/time.js';
 import { foldToolHistoryToPlainText } from './context/messages.js';
 import { computeContextBudget, providerRequest, type FrozenRequest, type RequestPurpose } from './context/request.js';
 import type { ContextUnit } from './context/units.js';
+import {
+  buildAttemptRetryEvent,
+  computeRetryDelayMs,
+  isRetryableModelError,
+  sleepRetryBackoff,
+  type AttemptRetryWatchEvent,
+} from './modelRetry.js';
 import { resolveModelMessagesModalities } from './tools/imageArtifact.js';
 import { argumentViolation, type Schema } from './tools/schema.js';
 
@@ -248,6 +259,7 @@ export type SidebandPort = {
   readonly sessionSignal: AbortSignal;
   readonly artifactsDir?: string;
   readonly streamIdleTimeoutMs?: number;
+  readonly modelRetry?: ModelRetryOptions;
   readonly headroomTokens?: number;
   captureSnapshot(): SidebandSnapshot;
   resolveModel(
@@ -264,6 +276,7 @@ export type SidebandPort = {
   commitChanges(changes: readonly Change[]): number;
   onSidebandStart(runId: string): void;
   onSidebandEnd(runId: string): void;
+  onAttemptRetry?(event: AttemptRetryWatchEvent): void;
   onCommitted?(updatedConversation: ConversationRecord | null, committedView: CompactionViewRecord | null): void;
 };
 
@@ -417,55 +430,131 @@ export async function runConversationSideband<TOutput = string>(
       createdAt: startedAt,
     };
 
-    const pending = pendingAttempt();
-    await port.runWithCommitLock(async () => {
-      port.commitChanges([
-        sidebandChange(runningRun),
-        { id: `request:${requestRef}`, value: requestRecord },
-        { id: `attempt:${requestRef}:1`, value: pending },
-      ]);
-    });
-
-    const secret = await port.resolveSecret(modelChoice.provider);
+    const retryPolicy = resolveModelRetryPolicy(port.modelRetry);
     const supportsImage = (modelChoice.entry.inputModalities ?? ['text']).includes('image');
-    let result;
-    try {
-      result = await runAttempt(port.protocol, modelChoice.provider, requestRecord, secret, {
-        signal,
-        streamIdleTimeoutMs: port.streamIdleTimeoutMs,
-        outbound: req => {
-          const visible = providerRequest(req);
-          return {
-            ...visible,
-            messages: resolveModelMessagesModalities(visible.messages, supportsImage, port.artifactsDir),
-          };
-        },
-      });
-    } catch (error) {
-      const code = error instanceof AttemptAborted
-        ? (error.reason === 'deadline' ? 'deadline' : 'cancelled')
-        : error instanceof ModelError || error instanceof ServiceError
-          ? error.code
-          : 'model-failed';
-      const failedRun: SidebandRunRecord = {
-        ...runningRun,
-        status: code === 'cancelled' ? 'cancelled' : 'failed',
-        finishedAt: now(),
-      };
-      try {
-        await port.runWithCommitLock(async () => {
+    let attemptNumber = 1;
+    let lastPendingStartedAt = '';
+    let result!: ModelResult;
+
+    while (true) {
+      const pending = pendingAttempt(attemptNumber);
+      lastPendingStartedAt = pending.startedAt;
+      let inFlightPending = false;
+      await port.runWithCommitLock(async () => {
+        if (attemptNumber === 1) {
           port.commitChanges([
-            sidebandChange(failedRun),
-            { id: `attempt:${requestRef}:1`, value: failedAttempt(code, pending.startedAt, error) },
+            sidebandChange(runningRun),
+            { id: `request:${requestRef}`, value: requestRecord },
+            { id: `attempt:${requestRef}:1`, value: pending },
+          ]);
+        } else {
+          port.commitChanges([
+            { id: `attempt:${requestRef}:${attemptNumber}`, value: pending },
+          ]);
+        }
+      });
+      inFlightPending = true;
+
+      try {
+        const secret = await port.resolveSecret(modelChoice.provider);
+        result = await runAttempt(port.protocol, modelChoice.provider, requestRecord, secret, {
+          signal,
+          streamIdleTimeoutMs: port.streamIdleTimeoutMs,
+          outbound: req => {
+            const visible = providerRequest(req);
+            return {
+              ...visible,
+              messages: resolveModelMessagesModalities(visible.messages, supportsImage, port.artifactsDir),
+            };
+          },
+        });
+        inFlightPending = false;
+        break;
+      } catch (error) {
+        const code = error instanceof AttemptAborted
+          ? (error.reason === 'deadline' ? 'deadline' : 'cancelled')
+          : error instanceof ModelError || error instanceof ServiceError
+            ? error.code
+            : 'model-failed';
+
+        const canRetry = isRetryableModelError(error)
+          && attemptNumber < retryPolicy.maxAttempts
+          && !signal.aborted;
+
+        if (!canRetry) {
+          const failedRun: SidebandRunRecord = {
+            ...runningRun,
+            status: code === 'cancelled' ? 'cancelled' : 'failed',
+            finishedAt: now(),
+          };
+          try {
+            await port.runWithCommitLock(async () => {
+              const terminalChanges: Change[] = [sidebandChange(failedRun)];
+              if (inFlightPending) {
+                terminalChanges.push({
+                  id: `attempt:${requestRef}:${attemptNumber}`,
+                  value: failedAttempt(code, pending.startedAt, error, attemptNumber),
+                });
+              }
+              port.commitChanges(terminalChanges);
+            });
+          } catch {
+            // Best effort attempt persistence if session is closing.
+          }
+          inFlightPending = false;
+          if (error instanceof AttemptAborted) {
+            throw new ServiceError(error.reason === 'deadline' ? 'deadline' : 'cancelled');
+          }
+          throw error;
+        }
+
+        const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, error.retryAfterMs);
+        let failedCommitSeq = 0;
+        await port.runWithCommitLock(async () => {
+          failedCommitSeq = port.commitChanges([
+            {
+              id: `attempt:${requestRef}:${attemptNumber}`,
+              value: failedAttempt(error.code, pending.startedAt, error, attemptNumber),
+            },
           ]);
         });
-      } catch {
-        // Best effort attempt persistence if session is closing.
+        // Attempt `:k` is now settled; cancellation during backoff sleep MUST NOT overwrite `:k` or write phantom `:(k+1)`.
+        inFlightPending = false;
+
+        port.onAttemptRetry?.(
+          buildAttemptRetryEvent({
+            commitSeq: failedCommitSeq,
+            conversationId: snapshot.conversationId,
+            requestRef,
+            purpose,
+            model: modelChoice.model,
+            failedAttempt: attemptNumber,
+            maxAttempts: retryPolicy.maxAttempts,
+            delayMs,
+            code: error.code,
+            hadDelta: false,
+            rawDetails: error.details,
+          }),
+        );
+
+        const sleepOutcome = await sleepRetryBackoff(delayMs, [signal]);
+        if (sleepOutcome === 'aborted' || signal.aborted) {
+          const cancelledRun: SidebandRunRecord = {
+            ...runningRun,
+            status: 'cancelled',
+            finishedAt: now(),
+          };
+          try {
+            await port.runWithCommitLock(async () => {
+              port.commitChanges([sidebandChange(cancelledRun)]);
+            });
+          } catch {
+            // Best effort when session is closing.
+          }
+          throw new ServiceError('cancelled');
+        }
+        attemptNumber += 1;
       }
-      if (error instanceof AttemptAborted) {
-        throw new ServiceError(error.reason === 'deadline' ? 'deadline' : 'cancelled');
-      }
-      throw error;
     }
 
     const completedRequest: FrozenRequest = {
@@ -476,7 +565,7 @@ export async function runConversationSideband<TOutput = string>(
         stop: result.stop,
       },
     };
-    const succeeded = succeededAttempt(result, pending.startedAt);
+    const succeeded = succeededAttempt(result, lastPendingStartedAt, attemptNumber);
 
     let parsedOutput: TOutput;
     try {
@@ -490,7 +579,7 @@ export async function runConversationSideband<TOutput = string>(
         port.commitChanges([
           sidebandChange({ ...runningRun, status: 'failed', finishedAt: now() }),
           { id: `request:${requestRef}`, value: completedRequest },
-          { id: `attempt:${requestRef}:1`, value: succeeded },
+          { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
         ]);
       });
       throw error;
@@ -521,7 +610,7 @@ export async function runConversationSideband<TOutput = string>(
       const baseChanges: Change[] = [
         sidebandChange({ ...runningRun, status: 'completed', finishedAt: now() }),
         { id: `request:${requestRef}`, value: completedRequest },
-        { id: `attempt:${requestRef}:1`, value: succeeded },
+        { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
       ];
       if (staged !== null && staged.changes.length > 0) {
         commitSeq = port.commitChanges([...baseChanges, ...staged.changes]);

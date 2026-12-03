@@ -1288,6 +1288,7 @@ def test_tool_changes_notice_truncation_escaping_and_double_layer7_anthropic_thi
             models={"default": "anth/claude", "defaultEffort": "low"},
             task_board={"maxItems": 10, "staleStepsReminder": 1, "requireCleanOnSettle": False},
             tool_pool={"mode": "dynamic", "groups": ["mcp:*"], "dynamicDelivery": "deferred"},
+            limits={"modelRetry": {"maxAttempts": 1}},
         )
         legacy_tools = [_make_tool(f"leg_{i}", kind="mcp") for i in range(3)]
         gh_20_tools = [_make_tool(f"gh_tool_{i:02d}", kind="mcp", description=f"VERY_LONG_DESC_{i}") for i in range(20)]

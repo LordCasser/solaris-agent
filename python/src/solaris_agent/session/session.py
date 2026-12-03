@@ -201,8 +201,8 @@ class Session:
         val = self.journal.records.get(conversation_key(cid))
         return val if isinstance(val, dict) else None
 
-    def effective_limits(self, profile: Any) -> dict[str, int]:
-        out = dict(profile.limits)
+    def effective_limits(self, profile: Any) -> dict[str, Any]:
+        out: dict[str, Any] = dict(profile.limits)
         out.update(self._limit_overrides)
         meta = self.journal.records.get(SESSION_META_KEY)
         if isinstance(meta, dict) and isinstance(meta.get("limitOverrides"), dict):
@@ -866,8 +866,8 @@ class Session:
 
     updateMetadata = update_metadata
 
-    async def update_limits(self, limits: dict[str, int]) -> dict[str, int]:
-        """Update session-level quota watermarks (e.g. raising ``maxSessionTokens`` before ``resume()``)."""
+    async def update_limits(self, limits: dict[str, Any]) -> dict[str, int]:
+        """Update session-level scalar quota watermarks (rejects unknown/non-scalar keys such as ``modelRetry``)."""
         self._ensure_open()
         if not isinstance(limits, dict):
             raise ServiceError("invalid-limits", 400)
@@ -881,11 +881,17 @@ class Session:
             "streamIdleTimeoutMs": ("streamIdleTimeoutMs", "stream_idle_timeout_ms"),
             "toolExecutionTimeoutMs": ("toolExecutionTimeoutMs", "tool_execution_timeout_ms"),
         }
+        allowed = {alias for aliases in key_map.values() for alias in aliases}
+        extra = set(limits) - allowed
+        if extra:
+            raise ServiceError("invalid-limits", 400, {"unknownFields": sorted(extra)})
         parsed: dict[str, int] = {}
         for canonical, (camel, snake) in key_map.items():
+            if camel in limits and snake in limits:
+                raise ServiceError("invalid-limits", 400, {"field": canonical})
             if camel in limits or snake in limits:
-                val = limits.get(camel, limits.get(snake))
-                if type(val) is not int or val < 1:
+                val = limits[camel] if camel in limits else limits[snake]
+                if type(val) is not int or val < 1 or val > 9007199254740991:
                     raise ServiceError("invalid-limits", 400, {"field": canonical})
                 parsed[canonical] = val
 

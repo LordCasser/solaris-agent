@@ -13,8 +13,8 @@ use async_stream::try_stream;
 use serde_json::{Map, Value, json};
 
 use super::chat_completions::{
-    FRAME_LIMIT, STREAM_CHUNK, add_semantic, model_error, note_transport, open_sse_response,
-    parse_event_frame, stream_error, stream_limits,
+    FRAME_LIMIT, STREAM_CHUNK, add_semantic, incomplete_stream_error, model_error,
+    open_sse_response, parse_event_frame, stream_error, stream_limits, transport_error,
 };
 use crate::{
     definitions::{LAYER7_NOTICE_NAMES, provider::safe_integer},
@@ -716,7 +716,11 @@ fn finalize_reasoning_block(acc: &mut ReasoningAccum, blocks: &mut Vec<Value>) {
     blocks[bidx] = Value::Object(b);
 }
 
-pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
+pub(crate) async fn stream_selected_with_transport(
+    request: Value,
+    entry: &Value,
+    transport: &super::proxy::TransportClient,
+) -> Result<ModelStream> {
     let provider = request
         .get("provider")
         .ok_or_else(|| Error::new("invalid-request", 400))?;
@@ -730,7 +734,8 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
     let disallow_tools = payload.get("toolChoice").and_then(Value::as_str) == Some("none");
     let active_key = crate::llm::active_model_key(provider, entry, payload);
     let body = wire_body(payload, active_key.as_deref());
-    let (response, started) = open_sse_response(provider, "responses", &[], secret, body).await?;
+    let (response, started) =
+        open_sse_response(provider, "responses", &[], secret, body, transport).await?;
     let mut bytes = response.bytes_stream();
     let (semantic_limit, stream_limit) = stream_limits(Some(entry), payload);
 
@@ -750,8 +755,7 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(_) => {
-                    note_transport("stream-read-exception", started, Some(total), None);
-                    Err(model_error("transport", true))?
+                    Err(transport_error("stream-read-exception", started, Some(total), None))?
                 }
             };
             let mut offset = 0;
@@ -778,7 +782,15 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
                         break;
                     };
                     let frame: Vec<u8> = buffer.drain(..idx + width).take(idx).collect();
-                    let (sse_event, data_lines) = parse_event_frame(&frame)?;
+                    let (sse_event, data_lines) = match parse_event_frame(&frame) {
+                        Ok(parsed) => parsed,
+                        Err(error) => {
+                            if error.code == "transport" {
+                                Err(transport_error("stream-read-exception", started, Some(total), None))?
+                            }
+                            Err(error)?
+                        }
+                    };
                     if data_lines.is_empty() {
                         continue;
                     }
@@ -1270,8 +1282,11 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
             }
         }
 
+        if std::str::from_utf8(&buffer).is_err() {
+            Err(transport_error("stream-read-exception", started, Some(total), None))?;
+        }
         if !completed {
-            Err(model_error("incomplete-stream", true))?;
+            Err(incomplete_stream_error(started, Some(total)))?;
         }
     };
 

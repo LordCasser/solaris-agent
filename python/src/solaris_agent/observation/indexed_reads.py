@@ -10,6 +10,7 @@ import stat as stat_mod
 from typing import Any, Sequence
 
 from ..errors import ServiceError
+from ..llm.transport_diagnostics import public_diagnostics
 from ..records import timeline as timeline_rec
 from ..records.conversation import SESSION_META_KEY, conversation_key, message_key
 from ..records.summary import (
@@ -32,6 +33,60 @@ DEFAULT_SUMMARIES_LIMIT = 200
 MAX_SUMMARIES_LIMIT = 1000
 DEFAULT_HOST_ARTIFACT_LIMIT = 1_048_576
 MAX_HOST_ARTIFACT_LIMIT = 20_971_520
+
+# Single-source 15-code read-time retryability classification for model protocol failures.
+# Never persisted to journal.jsonl; projected at read-time onto failed turns().
+MODEL_RETRYABLE_MAP: dict[str, bool] = {
+    "transport": True,
+    "rate-limit": True,
+    "incomplete-stream": True,
+    "stream-idle-timeout": True,
+    "context-overflow": False,
+    "context-budget": False,
+    "model-auth": False,
+    "invalid-request": False,
+    "invalid-stream": False,
+    "invalid-usage": False,
+    "unsupported-finish-reason": False,
+    "protocol-closed": False,
+    "model-error": False,
+    "model-output-too-large": False,
+    "model-stream-too-large": False,
+}
+
+
+def model_retryable(code: Any) -> bool | None:
+    """Return read-time retryability for the 15 model failure codes, or ``None`` for non-model codes."""
+    if not isinstance(code, str):
+        return None
+    return MODEL_RETRYABLE_MAP.get(code)
+
+
+def project_turn_view(val: dict[str, Any]) -> dict[str, Any]:
+    """Project read-time ``retryable`` and top-level ``details`` onto failed turn views."""
+    out = clone(val)
+    if out.get("status") == "failed":
+        err = out.get("error")
+        code = out.get("code") or (err.get("code") if isinstance(err, dict) else None)
+        retryable = model_retryable(code)
+        if retryable is not None:
+            out["retryable"] = retryable
+        else:
+            out.pop("retryable", None)
+        if isinstance(err, dict):
+            raw_details = err.get("details")
+            if isinstance(raw_details, dict) and raw_details:
+                if retryable is not None:
+                    sanitized = public_diagnostics(code, raw_details)
+                    if sanitized is not None:
+                        out["details"] = sanitized
+                    else:
+                        out.pop("details", None)
+                else:
+                    out["details"] = clone(raw_details)
+            else:
+                out.pop("details", None)
+    return out
 
 
 def _is_safe_int(val: Any) -> bool:
@@ -813,7 +868,7 @@ def query_turns(
                 continue
             val = journal.read_record_at_seq(key, entry[0])
             if isinstance(val, dict):
-                turns.append(val)
+                turns.append(project_turn_view(val))
         return turns
 
     for key in sec.key_order:
@@ -824,7 +879,7 @@ def query_turns(
             continue
         val = journal.read_record_at_seq(key, seq)
         if isinstance(val, dict):
-            turns.append(val)
+            turns.append(project_turn_view(val))
     return turns
 
 

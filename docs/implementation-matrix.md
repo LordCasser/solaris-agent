@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.12.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.13.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-03 可重试模型退避重试（`modelRetry` + `attempt_retry`）、结构化无散文 `details.transport`（默认零 `stderr`）与 `DefaultProtocol` 原生可选代理（v0.13.0 三语言齐平归档）
+
+[v0-13-0-model-retry-and-transport-diagnostics](../openspec/changes/archive/2026-12-03-v0-13-0-model-retry-and-transport-diagnostics/tasks.md) 在正式编码前经独立 `software-architect` 多轮对抗规格审查（Pillars 1–4 清除 5 P0 / 7 P1 / 5 P2，Pillar 5 清除 3 P0 / 4 P1 / 3 P2，均获 `APPROVED: 0 P0 / 0 P1 / 0 P2`），随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地 `Profile.limits.modelRetry`（默认 4 次尝试/等幅抖动退避、规范描述符归一化、排除 `implementationHash` v6 零 `409`、`updateLimits` 严拒未知/非标量键）、全五用途（`turn`/`sideband`/`probe`/`compaction`/`recall`）封闭 4 码步内退避重试（多尝试递增编号、部分 `usage` 保真、凭据轮换、`cancel > interrupt > turnDurationMs > stream-idle-timeout` 抢占优先级、0ms 睡眠抢占、Python `recovery.py` 孤儿 `pending` attempt 与 `turn-duration-exceeded` 修复、Rust `SidebandCancelGuard` 睡眠期解除武装与 `timeout(null)` 全链路收口）、零依赖 HTTP `Retry-After`（整数秒饱和 + 严格 RFC 7231 IMF-fixdate）、按码白名单 `publicDiagnostics` 净化无散文 `details.transport`/`incomplete-stream`/`stream-idle-timeout`/`rate-limit`/2xx `invalid-stream` 与**默认零 `stderr`**（清零 Rust `llm/` 全部 `unsafe`）、17 事件 `WatchStream`（新增 `attempt_retry`、对齐 `delta` 与 `turn_failed.details`、三语言 15 码读时 `modelRetryable` 投影与协议表一致测试），以及 **`DefaultProtocol` 原生可选代理配置**（默认直连 `none`/`no_proxy`，支持 `none`/`env`［请求期解析 + fail-closed］/`custom` 与三语言统一 `noProxy` 匹配器、UTF-8 Basic 认证脱敏、HTTPS `CONNECT` 零上游头泄露与零新增第三方依赖），沿用 `SESSION_SCHEMA_VERSION = 6` 与既有派生 `INDEX_VERSION` 不变。三语言实现各经独立架构师深度对抗审查及跨语言横向排雷全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**418/418 通过**（含 `v0-13-0-model-retry-and-transport-diagnostics.test.ts` 16 项对抗测试：真实子进程零 `stderr`、真实 HTTP 转发 / HTTPS `CONNECT` / TLS-in-TLS / IPv6 与独立 IP/DNS 证书验证） | `npm run test:package`：**PASS**（`0.13.0`, 253 entries, 8 prompts） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，118 文件 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**280 passed, 249 subtests passed**（核心 `dependencies = []`；`-W error` 下 `test_v0_13_0_model_retry_and_transport_diagnostics.py` 22 项 0 warnings） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.13.0-py3-none-any.whl`, 131 entries, 8 prompts；`uv lock --check` 通过） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，112 模块 0 向上/0 SCC） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**323 passed, 0 failed（0 warnings）**；`--all-targets`：**321 passed, 0 failed（0 warnings）**（`rust/src/llm/` `0` `unsafe`，`0` 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.13.0.crate`, 191 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 3 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 向上/0 SCC） |
 
 ## 2026-12-03 观测面与 WatchHub 补全、binding-only `followUp` 语义收口与 Rust `Send` 加固（v0.12.0 三语言齐平归档）
 

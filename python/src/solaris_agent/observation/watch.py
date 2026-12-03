@@ -1,4 +1,4 @@
-"""Bounded per-subscriber WatchStream (16-event family), WatchHub, and durable commit watch projection."""
+"""Bounded per-subscriber WatchStream (17-event family), WatchHub, and durable commit watch projection."""
 
 import asyncio
 from collections import deque
@@ -6,6 +6,7 @@ import json
 from typing import Any, Callable
 
 from ..errors import ServiceError
+from ..llm.transport_diagnostics import public_diagnostics
 from ..records.conversation import CONVERSATION_PREFIX, parse_turn_key
 from ..records.task_board import parse_task_board_key
 from ..util.json_copy import clone
@@ -13,6 +14,7 @@ from .indexed_reads import (
     extract_call_arguments_meta,
     extract_call_id,
     extract_schedule_view,
+    model_retryable,
 )
 
 MAX_WATCH_QUEUE_ITEMS = 128
@@ -370,16 +372,27 @@ def emit_commit_watch_events(
                         **({"outputKind": val["outputKind"]} if "outputKind" in val else {}),
                     })
                 elif new_st == "failed":
-                    code = val.get("code") or (val.get("error") or {}).get("code") or "internal-error"
-                    terminal_turn_events.append({
+                    err_val = val.get("error")
+                    code = val.get("code") or (err_val.get("code") if isinstance(err_val, dict) else None) or "internal-error"
+                    tf_ev: dict[str, Any] = {
                         "type": "turn_failed",
                         "commitSeq": seq,
                         "conversationId": cid,
                         "turnId": tid,
                         "requestId": rid,
                         "code": code,
-                        **({"error": clone(val["error"])} if "error" in val else {}),
-                    })
+                    }
+                    if isinstance(err_val, dict):
+                        tf_ev["error"] = clone(err_val)
+                        raw_details = err_val.get("details")
+                        if isinstance(raw_details, dict) and raw_details:
+                            if model_retryable(code) is not None:
+                                sanitized = public_diagnostics(code, raw_details)
+                                if sanitized is not None:
+                                    tf_ev["details"] = sanitized
+                            else:
+                                tf_ev["details"] = clone(raw_details)
+                    terminal_turn_events.append(tf_ev)
                 elif new_st == "cancelled":
                     terminal_turn_events.append({
                         "type": "turn_cancelled",

@@ -1,6 +1,6 @@
 # 07 · Layer 5：HITL 交互通道、TaskBoard、会话覆盖、有界 Watch 与只读表面
 
-> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.12.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.11.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
+> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.13.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.11.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.3.0](../../openspec/specs/usage-statistics/spec.md)
 
 Layer 5 是内核面向外部世界（人类审批、前端 UI、运行时工具开关、状态大盘与计费审计）的完整出站与控制界面，严格遵循**非破坏性持久读取、三层覆盖隔离、有界背压保护与零副作用纯投影**四项原则。
 
@@ -125,24 +125,25 @@ await session.setOverrides({
 
 ---
 
-## 4. 16 事件统一有界观察流：`session.watch()`
+## 4. 17 事件统一有界观察流：`session.watch()`
 
 `session.watch({ conversationId?, signal? })` 向宿主提供统一实时事件流，既可观察整会话也可精确过滤单个子对话：
 
-### 4.1 16 类标准事件全表
+### 4.1 17 类标准事件全表
 
 | 事件 `type` | 持久化性质 | 核心字段与用途 |
 |---|---|---|
 | `snapshot` | 首帧必发 | 建立订阅立即推送当前 `commitSeq` 完整 `ActivityView`（含每个对话的 `activeHeadline` 与 `taskBoard` 摘要） |
 | `activity` | 边界快照 | 活动摘要变更推送（TS 附发） |
-| `delta` | 瞬态预览 | 模型流式增量（`kind: 'text' \| 'reasoning'`、`blockIndex`、`text`、`sequence`），不落盘 |
+| `delta` | 瞬态预览 | 模型流式增量（三语言统一携带 `conversationId`、`turnId`、`requestRef`、`attempt`、`kind: 'text' \| 'reasoning'`、`blockIndex`、`text` 与每尝试 1-based `sequence`），不落盘 |
 | `turn_started` | 持久边界 | 轮次启动（`commitSeq`、`conversationId`、`turnId`、`requestId`、`branchId`） |
 | `turn_completed` | 持久边界 | 轮次完成（含 `output` 与 `outputKind: 'reply' \| 'contract'`） |
-| `turn_failed` | 持久边界 | 轮次失败（`code`、`details`） |
+| `turn_failed` | 持久边界 | 轮次失败（`code`、顶层经白名单净化的可选 `details`，Python/Rust 同时保留 `error.details`） |
 | `turn_cancelled` | 持久边界 | 轮次取消 |
 | `conversation_state` | 持久边界 | `lifecycle` 与 11 相位 `phase` 跃迁，含 `pauseReason`、`pauseNote`、`activeTurnId` |
 | `tool` | 持久边界 | 工具调用状态摘要（`requestId`、`callRef`、`callId?`、`name`、`status`［5 态：`running`/`succeeded`/`failed`/`not-executed`/`backgrounded`］、`dispatchStarted`、`interactionId?`、`errorCode?`、`error?`、`effectUncertain?`、`argumentsBytes?`、`argumentsOversized?`、**`rawArguments?`（仅内联非标记且 `<= 4,096` UTF-8 字节）** 与 Async ReAct **`schedule?: { batchRef, ack?: 'running' \| 'queued', delivered?: boolean }`**；**绝不内联大体积参数或结果原文**） |
-| **`usage`** | **持久边界（含会计提交）** | **第 16 类事件**：任意 `attempt`（`turn \| sideband \| probe \| compaction \| recall`）首次进入终态（`succeeded \| failed \| cancelled \| interrupted`）且携带合法 5 维非负安全整数计量时派生 `{ commitSeq, conversationId, turnId?, requestRef, attempt, purpose, model, status, usage, finalFields? }`，在同批终态 `turn_*` 之前交付 |
+| **`usage`** | **持久边界（含会计提交）** | **第 16 类事件**：任意 `attempt`（`turn \| sideband \| probe \| compaction \| recall`）首次进入终态（`succeeded \| failed \| cancelled \| interrupted`）且携带合法 5 维非负安全整数计量时派生 `{ commitSeq, conversationId, turnId?, requestRef, attempt, purpose, model, status, usage, finalFields? }`，在同批终态 `turn_*` 与随后的 `attempt_retry` 之前交付 |
+| **`attempt_retry`** | **瞬态重试通知** | **第 17 类事件**：失败 `attempt:<requestRef>:k` 持久提交返回 `commitSeq` 且会话未关闭后、退避睡眠前推送 `{ commitSeq, conversationId, turnId?, requestRef, purpose, model, failedAttempt, nextAttempt, maxAttempts, delayMs, code, hadDelta, details? }`（`hadDelta === true` 通知宿主清空旧尝试流式草稿；非 `turn` 用途省略 `turnId` 且 `hadDelta === false`） |
 | `tool_progress` | 瞬态进度 | 领域工具调用 `ctx.reportProgress(summary)` 触发（`summary` 512 码点截断，零日志落盘；后台已交接任务终结前继续沿原 `callRef` 推送） |
 | `interaction` | 持久边界 | HITL 交互单创建/结算/超时/取消（完整 `InteractionRecord`） |
 | `task_board` | 持久边界 | 黑板修订变更（`rev`、`activeHeadline`、`summary`、`items`） |

@@ -3,6 +3,8 @@ import type { ReasoningEffort } from '../definitions/configOptions.js';
 import type { ProviderModel } from '../definitions/provider.js';
 import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
+import { postSseRequest } from './httpTransport.js';
+import type { NormalizedProxyConfig } from './proxy.js';
 import {
   boundedBody,
   ceilings,
@@ -10,9 +12,10 @@ import {
   eventStreamType,
   foldUsage,
   FRAME_LIMIT,
+  httpResponseError,
+  incompleteStreamError,
   isRecord,
   nonSseError,
-  responseError,
   streamError,
   uniqueWireEntry,
   type UsageTally,
@@ -428,6 +431,7 @@ export async function* streamAnthropicMessages(
   request: ModelRequest,
   signal: AbortSignal,
   entry?: ProviderModel,
+  proxyConfig?: NormalizedProxyConfig,
 ): AsyncGenerator<ModelEvent> {
   const { provider, payload, secret } = request;
   const selected = arguments.length >= 3 ? entry : uniqueWireEntry(provider, payload.model);
@@ -447,10 +451,8 @@ export async function* streamAnthropicMessages(
 
   let response: Response;
   try {
-    response = await fetch(url, {
-      method: 'POST',
+    response = await postSseRequest(url, {
       signal,
-      redirect: 'manual',
       headers: [
         ...configuredHeaders,
         ...(hasAnthropicVersion ? [] : [['anthropic-version', DEFAULT_ANTHROPIC_VERSION] as [string, string]]),
@@ -461,14 +463,17 @@ export async function* streamAnthropicMessages(
           : [provider.auth.header ?? 'x-api-key', secret],
       ],
       body: JSON.stringify(wireAnthropicMessagesInput(payload, selected, activeModelKey)),
-    });
+    }, proxyConfig);
   } catch {
     signal.throwIfAborted();
-    emitTransportDiagnostic('send-exception', started);
-    throw new ModelError('transport', true);
+    const diag = emitTransportDiagnostic('send-exception', started);
+    throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
   }
 
   if (!response.ok) {
+    const rawRetryAfter = response.status === 429 || response.status === 503
+      ? response.headers.get('retry-after')
+      : null;
     let code: string | undefined;
     try {
       const reader = response.body?.getReader();
@@ -487,14 +492,19 @@ export async function* streamAnthropicMessages(
         }
       }
     } catch { /* HTTP status determines safe error classification. */ }
-    const failure = responseError(response.status, code);
-    if (failure.code === 'transport') emitTransportDiagnostic('http-response-5xx', started, { status: response.status });
-    throw failure;
+    throw httpResponseError(response.status, code, started, rawRetryAfter);
   }
 
   if (!eventStreamType(response.headers.get('content-type'))) {
-    const { sample, truncated, bytes } = await boundedBody(response);
-    throw nonSseError(response.status, sample, truncated, started, bytes);
+    let bodySample: { sample: Buffer; truncated: boolean; bytes: number };
+    try {
+      bodySample = await boundedBody(response);
+    } catch {
+      signal.throwIfAborted();
+      const diag = emitTransportDiagnostic('stream-read-exception', started);
+      throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+    }
+    throw nonSseError(response.status, bodySample.sample, bodySample.truncated, started, bodySample.bytes);
   }
   if (!response.body) throw new ModelError('invalid-stream');
 
@@ -780,7 +790,7 @@ export async function* streamAnthropicMessages(
     }
 
     if (!messageStopped || !finish || buffer.trim()) {
-      throw new ModelError('incomplete-stream', true);
+      throw incompleteStreamError(started, total);
     }
 
     const sortedCalls: ModelToolCall[] = finish === 'length'
@@ -806,8 +816,8 @@ export async function* streamAnthropicMessages(
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof ModelError) throw error;
-    emitTransportDiagnostic('stream-read-exception', started, { bytes: total });
-    throw new ModelError('transport', true);
+    const diag = emitTransportDiagnostic('stream-read-exception', started, { bytes: total });
+    throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

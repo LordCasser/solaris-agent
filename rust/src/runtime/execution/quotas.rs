@@ -11,6 +11,20 @@ use tokio::sync::{Notify, watch};
 use crate::definitions::ProfileLimits;
 use crate::errors::{Error, Result};
 
+/// Resolve effective `turnDurationMs`: if `activeBinding` explicitly sets `"turnDurationMs"`
+/// (including `null` via `timeout(null)`), honor it; otherwise fall back to `limits.turn_duration_ms`.
+pub(crate) fn resolve_turn_duration_ms(
+    active_binding: &Value,
+    limits: &ProfileLimits,
+) -> Option<u64> {
+    if let Some(obj) = active_binding.as_object()
+        && let Some(val) = obj.get("turnDurationMs")
+    {
+        return val.as_u64();
+    }
+    limits.turn_duration_ms
+}
+
 struct QuotaInner {
     steps: u64,
     model_calls: u64,
@@ -84,6 +98,10 @@ impl TurnQuotaTracker {
         self.inner.lock().unwrap().steps
     }
 
+    pub(crate) fn model_calls(&self) -> u64 {
+        self.inner.lock().unwrap().model_calls
+    }
+
     pub(crate) fn enter_hitl_wait(&self) -> HitlWaitGuard {
         let mut g = self.inner.lock().unwrap();
         if g.hitl_wait_depth == 0
@@ -142,9 +160,7 @@ impl TurnQuotaTracker {
         {
             return Err(Error::new("turn-model-limit", 429));
         }
-        let turn_dur = active_binding["turnDurationMs"]
-            .as_u64()
-            .or(limits.turn_duration_ms);
+        let turn_dur = resolve_turn_duration_ms(active_binding, limits);
         if let Some(rem) = self.remaining_duration(turn_dur)
             && rem.is_zero()
         {

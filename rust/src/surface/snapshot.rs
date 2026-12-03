@@ -14,8 +14,8 @@ use crate::definitions::skill::{
 };
 use crate::definitions::{
     ApprovalPolicy, BoxFuture, CompletionPolicy, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
-    ProfileDefinition, RESERVED_TOOL_NAMES, ToolDefinition, ToolDelivery,
-    valid_tool_group, valid_tool_group_pattern, valid_tool_kind,
+    ProfileDefinition, RESERVED_TOOL_NAMES, ToolDefinition, ToolDelivery, resolve_model_retry,
+    valid_tool_group, valid_tool_group_pattern, valid_tool_kind, validate_model_retry,
 };
 use crate::errors::{Error, Result};
 use crate::surface::skills::{
@@ -639,6 +639,7 @@ pub(crate) fn build_surface_snapshot(
                 }
             }
         }
+        validate_model_retry(prof.limits.model_retry.as_ref(), Some(&prof.id))?;
     }
 
     Ok(HostSurfaceSnapshot {
@@ -828,6 +829,7 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
             "streamIdleTimeoutMs": profile.limits.stream_idle_timeout_ms,
             "toolExecutionTimeoutMs": profile.limits.tool_execution_timeout_ms,
             "maxSessionTokens": profile.limits.max_session_tokens,
+            "modelRetry": resolve_model_retry(profile.limits.model_retry.as_ref()).to_canonical_json(),
         },
     })
 }

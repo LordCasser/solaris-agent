@@ -1,4 +1,5 @@
-/** TurnDriver Sampling phase orchestration over L2 `llm/attempt` primitives. */
+/** TurnDriver Sampling phase orchestration over L2 `llm/attempt` primitives with bounded in-step model retries. */
+import { resolveModelRetryPolicy } from '../../definitions/profile.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import {
@@ -15,6 +16,12 @@ import type { ModelBinding } from '../../surface/snapshot.js';
 import { deadlineAfter, epochMs, now } from '../../util/time.js';
 import { providerRequest, type FrozenRequest } from '../context/request.js';
 import type { AssembledCapabilities } from '../context/selection.js';
+import {
+  buildAttemptRetryEvent,
+  computeRetryDelayMs,
+  isRetryableModelError,
+  sleepRetryBackoff,
+} from '../modelRetry.js';
 import { buildScheduleDeliveredChanges, type SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import { resolveModelMessagesModalities } from '../tools/imageArtifact.js';
 import type { DriverExecutionContext } from './types.js';
@@ -30,7 +37,7 @@ export type SamplingOutcome =
       readonly overflowRetried: false;
     };
 
-/** Execute the Sampling phase for one turn step: commit request+pending, stream attempt, handle interrupts/overflow/errors, and commit accepted response. */
+/** Execute the Sampling phase for one turn step: commit request+pending, stream attempt with bounded retries on retryable model errors, handle interrupts/overflow/errors, and commit accepted response. */
 export async function executeSamplingPhase(
   ctx: DriverExecutionContext,
   params: {
@@ -53,15 +60,14 @@ export async function executeSamplingPhase(
 
   ctx.phaseValue = 'Sampling';
   const samplingProfile = ctx.activeProfile();
+  const retryPolicy = resolveModelRetryPolicy(samplingProfile.limits.modelRetry ?? ctx.host.modelRetry);
   ctx.quotaTracker.recordStep(samplingProfile.limits);
   ctx.quotaTracker.checkAndRecordModelCall(samplingProfile.limits);
 
   const releaseAnswer = schedulingEnabled ? await schedulingTurn.acquireAnswer(signal) : () => undefined;
-  let sampleResult: ModelResult;
-  const attemptNumber = 1;
-  const pending = pendingAttempt();
-  const observation = new AttemptObservation();
-  ctx.host.onObservation?.(prepared.request.requestRef, attemptNumber, observation, turnId);
+  let sampleResult!: ModelResult;
+  let attemptNumber = 1;
+  let finalPendingStartedAt = '';
 
   const streamController = new AbortController();
   ctx.streamAbort = streamController;
@@ -70,20 +76,24 @@ export async function executeSamplingPhase(
   };
   signal.addEventListener('abort', onTurnAbort, { once: true });
 
-  const commitInterruptCancelledAttempt = async (): Promise<void> => {
+  const commitInterruptCancelledAttempt = async (
+    attNum: number,
+    startedAt: string,
+    obs: AttemptObservation,
+  ): Promise<void> => {
     await ctx.host.runWithCommitLock(async () => {
-      const observed = observation.snapshot();
+      const observed = obs.snapshot();
       ctx.host.commitChanges([
         {
-          id: `directive-interrupt:${prepared.request.requestRef}:${attemptNumber}`,
-          value: { requestRef: prepared.request.requestRef, attempt: attemptNumber, createdAt: now() },
+          id: `directive-interrupt:${prepared.request.requestRef}:${attNum}`,
+          value: { requestRef: prepared.request.requestRef, attempt: attNum, createdAt: now() },
         },
         {
-          id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
+          id: `attempt:${prepared.request.requestRef}:${attNum}`,
           value: {
-            number: attemptNumber,
+            number: attNum,
             status: 'cancelled',
-            startedAt: pending.startedAt,
+            startedAt,
             finishedAt: now(),
             ...(Object.keys(observed.usage).length === 0 ? {} : { usage: observed.usage }),
             ...(observed.finalFields.size === 0 ? {} : { finalFields: [...observed.finalFields] }),
@@ -94,101 +104,240 @@ export async function executeSamplingPhase(
   };
 
   try {
-    await ctx.host.runWithCommitLock(async () => {
-      ctx.host.commitChanges([
-        { id: `request:${prepared.request.requestRef}`, value: prepared.request },
-        { id: `attempt:${prepared.request.requestRef}:${attemptNumber}`, value: pending },
-      ]);
-    });
+    while (true) {
+      const pending = pendingAttempt(attemptNumber);
+      finalPendingStartedAt = pending.startedAt;
+      const observation = new AttemptObservation();
+      ctx.host.onObservation?.(prepared.request.requestRef, attemptNumber, observation, turnId);
 
-    const secret = await ctx.host.resolveSecret(prepared.binding.provider);
-    const remainingTurnMs = ctx.quotaTracker.remainingTurnDurationMs(conv.activeBinding.turnDurationMs);
-    const turnDeadlineAt = remainingTurnMs !== undefined ? deadlineAfter(remainingTurnMs) : undefined;
-    const supportsImage = (prepared.binding.entry.inputModalities ?? ['text']).includes('image');
-    const t0 = epochMs(now());
-    sampleResult = await runAttempt(
-      ctx.host.protocol,
-      prepared.binding.provider,
-      prepared.request,
-      secret,
-      {
-        signal: streamController.signal,
-        ...(turnDeadlineAt === undefined ? {} : { deadlineAt: turnDeadlineAt }),
-        streamIdleTimeoutMs: samplingProfile.limits.streamIdleTimeoutMs,
-        outbound: req => {
-          const visible = providerRequest(req);
-          return {
-            ...visible,
-            messages: resolveModelMessagesModalities(visible.messages, supportsImage, ctx.host.artifactsDir),
-          };
-        },
-      },
-      observation,
-    );
-    schedulingTurn.recordModelLatency(Math.max(0, epochMs(now()) - t0));
-    overflowRetried = false;
-  } catch (error) {
-    const wasInterrupt = ctx.pendingInterrupt !== null && !signal.aborted && ctx.pendingCancel === null;
-    if (wasInterrupt) {
-      ctx.interruptedStreamRef = { requestRef: prepared.request.requestRef, attempt: attemptNumber };
-      await commitInterruptCancelledAttempt();
-      return { kind: 'retry-boundary', overflowRetried };
-    }
-
-    if (error instanceof ModelError && error.code === 'context-overflow' && !overflowRetried) {
-      overflowRetried = true;
       await ctx.host.runWithCommitLock(async () => {
-        ctx.host.commitChanges([
-          { id: `attempt:${prepared.request.requestRef}:${attemptNumber}`, value: failedAttempt(error.code, pending.startedAt, error) },
-        ]);
+        if (attemptNumber === 1) {
+          ctx.host.commitChanges([
+            { id: `request:${prepared.request.requestRef}`, value: prepared.request },
+            { id: `attempt:${prepared.request.requestRef}:1`, value: pending },
+          ]);
+        } else {
+          ctx.host.commitChanges([
+            { id: `attempt:${prepared.request.requestRef}:${attemptNumber}`, value: pending },
+          ]);
+        }
       });
-      ctx.phaseValue = 'BlockingCompact';
-      const compactPort = ctx.host.createSidebandPort(cid);
-      const outcome = await ctx.compaction.runBlocking(
-        compactPort,
-        () => true,
-        ctx.compactionOptions(signal),
-      );
-      if (outcome.compacted) {
-        return { kind: 'retry-boundary', overflowRetried };
+
+      try {
+        const secret = await ctx.host.resolveSecret(prepared.binding.provider);
+        const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
+          ?? conv.activeBinding.turnDurationMs;
+        const remainingTurnMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+        const turnDeadlineAt = remainingTurnMs !== undefined ? deadlineAfter(remainingTurnMs) : undefined;
+        const supportsImage = (prepared.binding.entry.inputModalities ?? ['text']).includes('image');
+        const t0 = epochMs(now());
+        sampleResult = await runAttempt(
+          ctx.host.protocol,
+          prepared.binding.provider,
+          prepared.request,
+          secret,
+          {
+            signal: streamController.signal,
+            ...(turnDeadlineAt === undefined ? {} : { deadlineAt: turnDeadlineAt }),
+            streamIdleTimeoutMs: samplingProfile.limits.streamIdleTimeoutMs,
+            outbound: req => {
+              const visible = providerRequest(req);
+              return {
+                ...visible,
+                messages: resolveModelMessagesModalities(visible.messages, supportsImage, ctx.host.artifactsDir),
+              };
+            },
+          },
+          observation,
+        );
+        schedulingTurn.recordModelLatency(Math.max(0, epochMs(now()) - t0));
+        overflowRetried = false;
+
+        // If cancel or interrupt landed right as the stream finished, discard this response.
+        if (signal.aborted || ctx.pendingCancel !== null) {
+          await ctx.host.runWithCommitLock(async () => {
+            ctx.host.commitChanges([
+              {
+                id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
+                value: failedAttempt('cancelled', pending.startedAt, undefined, attemptNumber),
+              },
+            ]);
+          });
+          return { kind: 'cancelled' };
+        }
+        if (ctx.pendingInterrupt !== null) {
+          await commitInterruptCancelledAttempt(attemptNumber, pending.startedAt, observation);
+          return { kind: 'retry-boundary', overflowRetried };
+        }
+        break;
+      } catch (error) {
+        // Capture `hadDelta` BEFORE committing failed `:k` (commit settles & discards `observation.lastDelta`).
+        const hadDelta = observation.lastDelta !== null;
+
+        // Strict preemption precedence: external cancel > interrupt > turnDurationMs > retryable model error.
+        if (signal.aborted || ctx.pendingCancel !== null) {
+          await ctx.host.runWithCommitLock(async () => {
+            ctx.host.commitChanges([
+              {
+                id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
+                value: failedAttempt('cancelled', pending.startedAt, error, attemptNumber),
+              },
+            ]);
+          });
+          return { kind: 'cancelled' };
+        }
+
+        if (ctx.pendingInterrupt !== null) {
+          ctx.interruptedStreamRef = { requestRef: prepared.request.requestRef, attempt: attemptNumber };
+          await commitInterruptCancelledAttempt(attemptNumber, pending.startedAt, observation);
+          return { kind: 'retry-boundary', overflowRetried };
+        }
+
+        if (error instanceof AttemptAborted && error.reason === 'deadline') {
+          await ctx.host.runWithCommitLock(async () => {
+            ctx.host.commitChanges([
+              {
+                id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
+                value: failedAttempt('turn-duration-exceeded', pending.startedAt, error, attemptNumber),
+              },
+            ]);
+          });
+          const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
+            ?? conv.activeBinding.turnDurationMs;
+          throw new ServiceError(
+            'turn-duration-exceeded',
+            408,
+            turnDurationLimit === undefined
+              ? undefined
+              : { limit: turnDurationLimit, actual: ctx.quotaTracker.elapsedComputeMs() },
+          );
+        }
+
+        if (error instanceof ModelError && error.code === 'context-overflow' && !overflowRetried) {
+          overflowRetried = true;
+          await ctx.host.runWithCommitLock(async () => {
+            ctx.host.commitChanges([
+              {
+                id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
+                value: failedAttempt(error.code, pending.startedAt, error, attemptNumber),
+              },
+            ]);
+          });
+          ctx.phaseValue = 'BlockingCompact';
+          const compactPort = ctx.host.createSidebandPort(cid);
+          const outcome = await ctx.compaction.runBlocking(
+            compactPort,
+            () => true,
+            ctx.compactionOptions(signal),
+          );
+          if (outcome.compacted) {
+            return { kind: 'retry-boundary', overflowRetried };
+          }
+          if (signal.aborted || ctx.pendingCancel !== null) {
+            return { kind: 'cancelled' };
+          }
+          if (ctx.pendingInterrupt !== null) {
+            return { kind: 'retry-boundary', overflowRetried };
+          }
+          throw error;
+        }
+
+        const code = error instanceof ModelError || error instanceof ServiceError ? error.code : 'model-failed';
+        let failedCommitSeq = 0;
+        await ctx.host.runWithCommitLock(async () => {
+          failedCommitSeq = ctx.host.commitChanges([
+            {
+              id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
+              value: failedAttempt(code, pending.startedAt, error, attemptNumber),
+            },
+          ]);
+        });
+
+        // Closed-set automatic retry check.
+        if (!isRetryableModelError(error)) {
+          throw error;
+        }
+        if (attemptNumber >= retryPolicy.maxAttempts) {
+          throw error;
+        }
+        if (hadDelta && !retryPolicy.retryOnMidStream) {
+          throw error;
+        }
+        if (signal.aborted || ctx.pendingCancel !== null) {
+          return { kind: 'cancelled' };
+        }
+        if (ctx.pendingInterrupt !== null) {
+          return { kind: 'retry-boundary', overflowRetried };
+        }
+        // If `maxTurnModelCalls` is exhausted, stop retrying and surface the real model error (do NOT mask as `turn-model-limit`).
+        if (!ctx.quotaTracker.hasModelCallBudget(samplingProfile.limits)) {
+          throw error;
+        }
+
+        const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, error.retryAfterMs);
+        const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
+          ?? conv.activeBinding.turnDurationMs;
+        const remainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+        if (remainingMs !== undefined) {
+          if (remainingMs <= 0) {
+            throw new ServiceError('turn-duration-exceeded', 408, {
+              limit: turnDurationLimit,
+              actual: ctx.quotaTracker.elapsedComputeMs(),
+            });
+          }
+          if (remainingMs <= delayMs) {
+            throw error;
+          }
+        }
+
+        ctx.host.onAttemptRetry?.(
+          buildAttemptRetryEvent({
+            commitSeq: failedCommitSeq,
+            conversationId: cid,
+            turnId,
+            requestRef: prepared.request.requestRef,
+            purpose: 'turn',
+            model: prepared.request.model,
+            failedAttempt: attemptNumber,
+            maxAttempts: retryPolicy.maxAttempts,
+            delayMs,
+            code: error.code,
+            hadDelta,
+            rawDetails: error.details,
+          }),
+        );
+
+        const sleepOutcome = await sleepRetryBackoff(delayMs, [streamController.signal, signal], remainingMs);
+
+        // Post-sleep strict preemption precedence (zero phantom attempt `:(k+1)` and zero leaked `modelCalls`).
+        if (signal.aborted || ctx.pendingCancel !== null) {
+          return { kind: 'cancelled' };
+        }
+        if (ctx.pendingInterrupt !== null) {
+          return { kind: 'retry-boundary', overflowRetried };
+        }
+        const postRemainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+        if (sleepOutcome === 'deadline' || (postRemainingMs !== undefined && postRemainingMs <= 0)) {
+          throw new ServiceError(
+            'turn-duration-exceeded',
+            408,
+            turnDurationLimit === undefined
+              ? undefined
+              : { limit: turnDurationLimit, actual: ctx.quotaTracker.elapsedComputeMs() },
+          );
+        }
+        if (sleepOutcome === 'aborted' || streamController.signal.aborted) {
+          return { kind: 'cancelled' };
+        }
+
+        ctx.quotaTracker.checkAndRecordModelCall(samplingProfile.limits);
+        attemptNumber += 1;
       }
     }
-
-    if (error instanceof AttemptAborted && error.reason === 'deadline') {
-      await ctx.host.runWithCommitLock(async () => {
-        ctx.host.commitChanges([
-          { id: `attempt:${prepared.request.requestRef}:${attemptNumber}`, value: failedAttempt('turn-duration-exceeded', pending.startedAt, error) },
-        ]);
-      });
-      throw new ServiceError('turn-duration-exceeded', 408);
-    }
-
-    if (signal.aborted || ctx.pendingCancel !== null) {
-      await ctx.host.runWithCommitLock(async () => {
-        ctx.host.commitChanges([
-          { id: `attempt:${prepared.request.requestRef}:${attemptNumber}`, value: failedAttempt('cancelled', pending.startedAt, error) },
-        ]);
-      });
-      return { kind: 'cancelled' };
-    }
-
-    const code = error instanceof ModelError || error instanceof ServiceError ? error.code : 'model-failed';
-    await ctx.host.runWithCommitLock(async () => {
-      ctx.host.commitChanges([
-        { id: `attempt:${prepared.request.requestRef}:${attemptNumber}`, value: failedAttempt(code, pending.startedAt, error) },
-      ]);
-    });
-    throw error;
   } finally {
     signal.removeEventListener('abort', onTurnAbort);
     if (ctx.streamAbort === streamController) ctx.streamAbort = null;
     releaseAnswer();
-  }
-
-  // If an interrupt landed right as the stream finished, discard this response and re-enter BoundaryCommit.
-  if (ctx.pendingInterrupt !== null && !signal.aborted && ctx.pendingCancel === null) {
-    await commitInterruptCancelledAttempt();
-    return { kind: 'retry-boundary', overflowRetried };
   }
 
   const completedBlocks: ContentBlock[] = sampleResult.blocks
@@ -202,7 +351,7 @@ export async function executeSamplingPhase(
     },
   };
   const succeeded = {
-    ...succeededAttempt(sampleResult, pending.startedAt),
+    ...succeededAttempt(sampleResult, finalPendingStartedAt, attemptNumber),
     responseRef: completedRequest.requestRef,
     ...(schedulingEnabled ? { schedulingAccepted: true as const } : {}),
   };

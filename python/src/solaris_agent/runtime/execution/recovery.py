@@ -6,6 +6,7 @@ import json
 from typing import Any, Callable
 
 from ...errors import ServiceError
+from ...records.attempt import attempt_change
 from ...records.conversation import (
     CONVERSATION_PREFIX,
     conversation_change,
@@ -231,6 +232,59 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 }
             updated_calls[val["callRef"]] = upd_call
             changes.append(call_change(upd_call))
+
+        # Settle any orphaned pending attempt:* records (any number >= 1) on non-live conversations.
+        if sec is not None:
+            for att_key, att_meta in list(sec.attempts_latest.items()):
+                if att_meta.get("status") != "pending":
+                    continue
+                if att_meta.get("conversationId") in live_running_cids:
+                    continue
+                att_seq = sec.latest_non_null_seq.get(att_key)
+                if att_seq is None:
+                    att_seq = sec.latest_seq.get(att_key)
+                full_att = (
+                    host.journal.read_record_at_seq(att_key, att_seq)
+                    if att_seq is not None and hasattr(host.journal, "read_record_at_seq")
+                    else None
+                )
+                if not isinstance(full_att, dict):
+                    full_att = host.journal.records.get(att_key)
+                if (
+                    isinstance(full_att, dict)
+                    and full_att.get("status") == "pending"
+                    and full_att.get("conversationId") not in live_running_cids
+                    and isinstance(full_att.get("requestRef"), str)
+                    and type(full_att.get("number")) is int
+                ):
+                    changes.append(
+                        attempt_change({
+                            **full_att,
+                            "status": "interrupted",
+                            "error": {"code": "interrupted-by-crash"},
+                            "finishedAt": stamp,
+                        })
+                    )
+        else:
+            for att_key in list(host.journal.records):
+                if not att_key.startswith("attempt:"):
+                    continue
+                full_att = host.journal.records.get(att_key)
+                if (
+                    isinstance(full_att, dict)
+                    and full_att.get("status") == "pending"
+                    and full_att.get("conversationId") not in live_running_cids
+                    and isinstance(full_att.get("requestRef"), str)
+                    and type(full_att.get("number")) is int
+                ):
+                    changes.append(
+                        attempt_change({
+                            **full_att,
+                            "status": "interrupted",
+                            "error": {"code": "interrupted-by-crash"},
+                            "finishedAt": stamp,
+                        })
+                    )
 
         recovered_convs: list[str] = []
         compatible = host.implementation_info()["compatible"]

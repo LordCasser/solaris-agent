@@ -1289,6 +1289,7 @@ test('v0.8.0 P0-7: <tool_changes> format/truncation/502-retry/offline-restart, A
     tools: ['core_a', 'slow_core'],
     toolPool: { mode: 'dynamic', groups: ['mcp:*'] },
     completion: { mode: 'open' },
+    limits: { modelRetry: { maxAttempts: 1 } },
   });
 
   const server = await createAgentServer({

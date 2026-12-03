@@ -590,7 +590,7 @@ test('P1-4 & P1-5: Paused(quota_paused) preserves Tier 1 counters on resume, tur
     id: 'idle-test',
     instructions: 'Idle',
     models: { default: 'prov/fast' },
-    limits: { streamIdleTimeoutMs: 80 },
+    limits: { streamIdleTimeoutMs: 80, modelRetry: { maxAttempts: 1 } },
   });
   const server3 = await createAgentServer({
     dataDir: tempDataDir(t, 'solaris-p1-4c-'),
@@ -605,6 +605,12 @@ test('P1-4 & P1-5: Paused(quota_paused) preserves Tier 1 counters on resume, tur
   await sIdle.whenIdle();
   const tIdle = sIdle.turns('main').at(-1);
   assert.equal(tIdle?.status, 'failed');
+  if (tIdle?.status === 'failed') {
+    assert.equal(tIdle.code, 'stream-idle-timeout');
+    assert.equal(tIdle.retryable, true);
+    assert.equal((tIdle.details as Record<string, unknown> | undefined)?.limit, 80);
+    assert.equal(typeof (tIdle.details as Record<string, unknown> | undefined)?.elapsedMs, 'number');
+  }
   await sIdle.close();
 });
 

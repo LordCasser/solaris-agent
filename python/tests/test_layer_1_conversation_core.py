@@ -492,7 +492,12 @@ def test_p1_4_and_p1_5_quotas_paused_resume_turn_duration_idle_timeout_and_usage
                 await asyncio.sleep(5.0)
                 yield {"type": "result", "text": "never", "stop": "stop"}
 
-        p_idle = define_profile(id="idle", instructions="I", models={"default": "prov/fast"}, limits={"streamIdleTimeoutMs": 60})
+        p_idle = define_profile(
+            id="idle",
+            instructions="I",
+            models={"default": "prov/fast"},
+            limits={"streamIdleTimeoutMs": 60, "modelRetry": {"maxAttempts": 1}},
+        )
         srv3 = create_agent_server(data_dir=tmp_path / "q3", profiles=[p_idle], providers=[DEFAULT_PROVIDER], protocol=StalledProto())
         try:
             s3 = await srv3.create_session(profile_id="idle")

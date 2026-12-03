@@ -17,19 +17,22 @@ pub use crate::definitions::{
     CompactionOptions, CompletionPolicy, ContentPart, ContextOptions, DEFAULT_APPROVAL_TIMEOUT_MS,
     DEFAULT_ASK_TIMEOUT_MS, DEFAULT_BACKGROUND_TRIGGER_RATIO, DEFAULT_BLOCKING_LIMIT_RATIO,
     DEFAULT_CATALOG_BUDGET_TOKENS, DEFAULT_DISCOVER_MAX_DEPTH, DEFAULT_DISCOVER_MAX_DIRECTORIES,
-    DEFAULT_MAX_RESOURCES_PER_SKILL, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SKILL_IGNORE_DIRS,
+    DEFAULT_MAX_RESOURCES_PER_SKILL, DEFAULT_MAX_SETTLE_BOUNCES,
+    DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS, DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+    DEFAULT_MODEL_RETRY_MAX_DELAY_MS, DEFAULT_MODEL_RETRY_ON_MID_STREAM, DEFAULT_SKILL_IGNORE_DIRS,
     DEFAULT_TASK_BOARD_MAX_ITEMS, DEFAULT_TASK_BOARD_STALE_STEPS, DEFAULT_TASK_BOARD_VISIBILITY,
     DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
     DEFAULT_TOOL_MAX_LIFETIME_MS, DelegationOptions, DiscoverSkillsOptions, DiscoveredSkill,
     DynamicApprovalFn, HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions,
-    LAYER7_NOTICE_NAMES, MAX_SKILL_BODY_BYTES, MAX_SKILL_ID_BYTES, MAX_SKILL_ID_SEGMENTS,
-    MAX_SKILL_SEGMENT_BYTES, McpToolSource, MetadataOverride, OutputValidateFn, ParseSkillOptions,
-    ParsedSkill, ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions,
-    RESERVED_TOOL_NAMES, ResolveSpawnFn, RetentionPolicy, SettleCandidate, SettleDecision,
-    SettlePolicyFn, SettleProbeFn, SettleProbeOptions, SettleProbeResult, SidebandToolsMode,
-    SkillDefinition, SkillDiagnosticSeverity, SkillDirParseResult, SkillDisclosureMode,
-    SkillDiscoveryDiagnostic, SkillDiscoveryResult, SkillDuplicatePolicy, SkillIdStrategy,
-    SkillMarkdownParseResult, SkillResourceEntry, SkillResourceKind, SkillSummary,
+    LAYER7_NOTICE_NAMES, MAX_MODEL_RETRY_INITIAL_DELAY_MS, MAX_MODEL_RETRY_MAX_ATTEMPTS,
+    MAX_MODEL_RETRY_MAX_DELAY_MS, MAX_SKILL_BODY_BYTES, MAX_SKILL_ID_BYTES, MAX_SKILL_ID_SEGMENTS,
+    MAX_SKILL_SEGMENT_BYTES, McpToolSource, MetadataOverride, ModelRetryOptions, OutputValidateFn,
+    ParseSkillOptions, ParsedSkill, ProfileDefinition, ProfileLimits, ProfileModelsOptions,
+    ProfileOptions, RESERVED_TOOL_NAMES, ResolveSpawnFn, RetentionPolicy, SettleCandidate,
+    SettleDecision, SettlePolicyFn, SettleProbeFn, SettleProbeOptions, SettleProbeResult,
+    SidebandToolsMode, SkillDefinition, SkillDiagnosticSeverity, SkillDirParseResult,
+    SkillDisclosureMode, SkillDiscoveryDiagnostic, SkillDiscoveryResult, SkillDuplicatePolicy,
+    SkillIdStrategy, SkillMarkdownParseResult, SkillResourceEntry, SkillResourceKind, SkillSummary,
     SkillValidationMode, SpawnResolution, SpawnResolveContext, TaskBoardConfig,
     TaskBoardVisibility, ToolBackground, ToolContext, ToolDefinition, ToolDelivery,
     ToolDiscoveryMode, ToolExecuteFn, ToolOptions, ToolOwner, ToolParseFn, ToolPoolConfig,
@@ -39,7 +42,7 @@ pub use crate::definitions::{
     match_skill_pattern,
 };
 pub use crate::errors::{Error, Result};
-pub use crate::llm::{DefaultProtocol, ModelStream, Protocol};
+pub use crate::llm::{CustomProxyConfig, DefaultProtocol, ModelStream, Protocol, ProxyConfig};
 pub use crate::records::conversation::{ConversationToolPool, SESSION_SCHEMA_VERSION};
 pub use crate::runtime::execution::compaction::CompactOptions;
 pub use crate::runtime::sideband::{SidebandCommit, SidebandCompleteFn, SidebandOptions};

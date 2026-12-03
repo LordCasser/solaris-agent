@@ -21,7 +21,13 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 from ..errors import ModelError, ServiceError
 from ..records.media import estimate_image_tokens, image_ref_prefix
-from .transport_diagnostics import emit_transport_diagnostic
+from .proxy import ProxyConfig, apply_proxy_request_options, normalize_proxy_config
+from .transport_diagnostics import (
+    SAFE_DIAGNOSTIC_TOKEN_RE,
+    incomplete_stream_details,
+    parse_retry_after_ms,
+    transport_error,
+)
 
 # Persisted as-is by ``public_diagnostics``. The wording is fixed so a
 # missing import cannot carry provider text or session material.
@@ -194,8 +200,15 @@ def _fold_usage(previous: dict, block: dict, confirming: bool) -> tuple[dict, li
     return {"usage": values, "final": final}, final_fields
 
 
+_CONTEXT_OVERFLOW_CODES = frozenset((
+    "context_length_exceeded",
+    "context_overflow",
+    "model_context_window_exceeded",
+))
+
+
 def _response_error(status: int, code: str | None = None) -> ModelError:
-    if code in ("context_length_exceeded", "context_overflow", "model_context_window_exceeded"):
+    if code in _CONTEXT_OVERFLOW_CODES:
         return ModelError("context-overflow")
     if status in (401, 403):
         return ModelError("model-auth")
@@ -204,6 +217,44 @@ def _response_error(status: int, code: str | None = None) -> ModelError:
     if status >= 500:
         return ModelError("transport", True)
     return ModelError("invalid-request")
+
+
+def _non_2xx_error(
+    status: int,
+    err_obj: dict[str, Any] | None,
+    code: str | None,
+    started: float,
+    parsed_retry_after: int | None,
+) -> ModelError:
+    """Classify a real non-2xx HTTP response once with bounded diagnostics and ``Retry-After``."""
+    # Direct forward proxy 407 is always non-retryable invalid-request with zero details.
+    if status == 407:
+        return ModelError("invalid-request")
+    candidates: list[Any] = [code]
+    if isinstance(err_obj, dict):
+        candidates.extend((err_obj.get("code"), err_obj.get("type")))
+    for cand in candidates:
+        if isinstance(cand, str) and cand in _CONTEXT_OVERFLOW_CODES:
+            # Context-overflow override MUST attach neither retryAfterMs nor details.transport.
+            return ModelError("context-overflow")
+    if status in (401, 403):
+        return ModelError("model-auth")
+    if status == 429:
+        details: dict[str, Any] = {"status": 429}
+        ra = 0
+        if parsed_retry_after is not None:
+            ra = parsed_retry_after
+            details["retryAfterMs"] = parsed_retry_after
+        return ModelError("rate-limit", True, ra, details=details)
+    if status >= 500:
+        ra = parsed_retry_after if (status == 503 and parsed_retry_after is not None) else 0
+        return transport_error("http-response-5xx", started, {"status": status}, retry_after_ms=ra)
+    return ModelError("invalid-request")
+
+
+def _is_sse_content_type(raw_header: str) -> bool:
+    """Check strict Content-Type MIME essence (before optional ';params') is ``text/event-stream``."""
+    return raw_header.split(";", 1)[0].strip().lower() == "text/event-stream"
 
 
 # A 2xx non-SSE body is classified from at most this many bytes. One extra
@@ -265,7 +316,7 @@ _TOKEN_CLASSES = (
     (frozenset(("api_error",)), "model-error", False),
 )
 # A retained diagnostic code, never a message or body fragment.
-_CODE_TOKEN = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_CODE_TOKEN = SAFE_DIAGNOSTIC_TOKEN_RE
 
 
 def _status_number(value: Any) -> int | None:
@@ -308,14 +359,17 @@ def _from_error_object(status: int, error: dict, started: float, nbytes: int) ->
     placed = _token_class(error)
     if placed is not None:
         if placed[0] == "transport":
-            emit_transport_diagnostic("non-sse-error-token", started, {"bytes": nbytes})
+            return transport_error("non-sse-error-token", started, {"bytes": nbytes})
+        if placed[0] == "model-error":
+            return ModelError("model-error", False, details=_upstream_details(error))
         return ModelError(*placed)
     embedded = _embedded_status(error)
     if embedded is not None:
         failure = _response_error(embedded, None)
         if failure.code == "transport":
-            emit_transport_diagnostic(
-                "non-sse-embedded-status", started, {"bytes": nbytes, "status": embedded})
+            return transport_error(
+                "non-sse-embedded-status", started, {"bytes": nbytes, "status": embedded}
+            )
         return failure
     return _response_error(status, None)
 
@@ -346,9 +400,8 @@ def _stream_error(value: Any, started: float, nbytes: int) -> ModelError:
     place, not the non-SSE shape failure `invalid-request`, and it is not
     retried. What no bucket placed keeps its `error.type` token in
     `details.upstream` so the host can still tell a known cause from an unknown
-    one; a placed frame adds nothing. A transport-bucket hit records
-    ``sse-error-token`` and still adds no details. An embedded 5xx is
-    ``sse-embedded-status``, not the HTTP response status.
+    one. A transport-bucket hit records ``sse-error-token`` in
+    ``details.transport``; an embedded 5xx records ``sse-embedded-status``.
     """
     if not isinstance(value, dict):
         return ModelError("model-error")
@@ -358,14 +411,15 @@ def _stream_error(value: Any, started: float, nbytes: int) -> ModelError:
         if embedded is not None:
             failure = _response_error(embedded, None)
             if failure.code == "transport":
-                emit_transport_diagnostic(
-                    "sse-embedded-status", started, {"bytes": nbytes, "status": embedded})
+                return transport_error(
+                    "sse-embedded-status", started, {"bytes": nbytes, "status": embedded}
+                )
             return failure
         return ModelError("model-error", details=_upstream_details(value))
     code, retryable = placed
-    details = _upstream_details(value) if code == "model-error" else None
     if code == "transport":
-        emit_transport_diagnostic("sse-error-token", started, {"bytes": nbytes})
+        return transport_error("sse-error-token", started, {"bytes": nbytes})
+    details = _upstream_details(value) if code == "model-error" else None
     return ModelError(code, retryable, details=details)
 
 
@@ -575,9 +629,23 @@ def _complete_tool_calls(calls: dict[int, dict[str, str]]) -> list[dict[str, str
 
 
 class ChatCompletions:
-    def __init__(self):
+    def __init__(self, proxy: Any = None):
+        self._proxy: ProxyConfig = normalize_proxy_config(proxy)
         self._session = None
         self._closing = None
+
+    @property
+    def proxy_config(self) -> ProxyConfig:
+        return self._proxy
+
+    def __repr__(self) -> str:
+        return f"ChatCompletions(proxy={self._proxy!r})"
+
+    async def __aenter__(self) -> "ChatCompletions":
+        return self
+
+    async def __aexit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        await self.close()
 
     async def close(self):
         if self._closing is None:
@@ -635,33 +703,53 @@ class ChatCompletions:
         except (TypeError, ValueError):
             raise ModelError("invalid-request") from None
 
-        # Duration of every diagnostic is from this send, including the stderr default.
+        # Duration of every diagnostic is measured from this send.
         started = time.monotonic()
         # ``send`` until a response is entered; a later non-ModelError is a read.
         phase = "send"
         stream_bytes: int | None = None
         try:
+            post_kwargs: dict[str, Any] = {
+                "data": encoded_body.encode("utf-8"),
+                "headers": headers,
+                "allow_redirects": False,
+            }
+            apply_proxy_request_options(self._proxy, url, headers, post_kwargs)
             if self._session is None:
                 self._session = aiohttp.ClientSession(
                     connector=aiohttp.TCPConnector(limit=0),
-                    timeout=aiohttp.ClientTimeout(total=None), cookie_jar=aiohttp.DummyCookieJar())
-            async with self._session.post(url, data=encoded_body.encode("utf-8"), headers=headers, allow_redirects=False) as response:
+                    timeout=aiohttp.ClientTimeout(total=None),
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                    trust_env=False,
+                )
+            async with self._session.post(url, **post_kwargs) as response:
                 phase = "response"
                 if response.status < 200 or response.status >= 300:
+                    parsed_retry_after = (
+                        parse_retry_after_ms(response.headers.get("retry-after"))
+                        if response.status in (429, 503)
+                        else None
+                    )
+                    err_obj = None
                     code = None
                     try:
                         sample = await response.content.read(8193)
                         if len(sample) <= 8192:
-                            code = json.loads(sample.decode("utf-8")).get("error", {}).get("code")
+                            parsed_err = json.loads(sample.decode("utf-8"))
+                            if isinstance(parsed_err, dict):
+                                err_obj = parsed_err.get("error")
+                                if isinstance(err_obj, dict):
+                                    code = err_obj.get("code") or err_obj.get("type")
                     except Exception:
                         pass
-                    failure = _response_error(response.status, code if isinstance(code, str) else None)
-                    # Only a real HTTP 5xx. A 5xx sampled down to context-overflow is not transport.
-                    if failure.code == "transport":
-                        emit_transport_diagnostic(
-                            "http-response-5xx", started, {"status": response.status})
-                    raise failure
-                if "text/event-stream" not in response.headers.get("content-type", ""):
+                    raise _non_2xx_error(
+                        response.status,
+                        err_obj if isinstance(err_obj, dict) else None,
+                        code if isinstance(code, str) else None,
+                        started,
+                        parsed_retry_after,
+                    )
+                if not _is_sse_content_type(response.headers.get("content-type", "")):
                     sample, truncated, nbytes = await _read_non_sse_body(response.content)
                     raise _non_sse_error(response.status, sample, truncated, started, nbytes)
 
@@ -692,9 +780,9 @@ class ChatCompletions:
                     try:
                         decoded = decoder.decode(chunk, final=False)
                     except UnicodeDecodeError:
-                        emit_transport_diagnostic(
-                            "stream-read-exception", started, {"bytes": total})
-                        raise ModelError("transport", True) from None
+                        raise transport_error(
+                            "stream-read-exception", started, {"bytes": total}
+                        ) from None
                     buffer += decoded
                     buffer_bytes += len(decoded.encode("utf-8"))
                     while True:
@@ -789,16 +877,20 @@ class ChatCompletions:
                 try:
                     tail = decoder.decode(b"", final=True)
                 except UnicodeDecodeError:
-                    emit_transport_diagnostic(
-                        "stream-read-exception", started, {"bytes": total})
-                    raise ModelError("transport", True) from None
+                    raise transport_error(
+                        "stream-read-exception", started, {"bytes": total}
+                    ) from None
                 buffer += tail
                 buffer_bytes += len(tail.encode("utf-8"))
                 if buffer_bytes > _FRAME_LIMIT:
                     raise ModelError("model-stream-too-large")
                 # The upstream parser only dispatches complete frames; any tail is incomplete.
                 if not done or not finish or buffer.strip():
-                    raise ModelError("incomplete-stream", True)
+                    raise ModelError(
+                        "incomplete-stream",
+                        True,
+                        details=incomplete_stream_details(started, total),
+                    )
                 if saw_legacy_function_call and finish != "length":
                     raise _invalid_stream()
                 completed = [] if finish == "length" else _complete_tool_calls(calls)
@@ -821,8 +913,6 @@ class ChatCompletions:
             raise
         except Exception:
             if phase == "send":
-                emit_transport_diagnostic("send-exception", started)
-            else:
-                extra = None if stream_bytes is None else {"bytes": stream_bytes}
-                emit_transport_diagnostic("stream-read-exception", started, extra)
-            raise ModelError("transport", True) from None
+                raise transport_error("send-exception", started) from None
+            extra = None if stream_bytes is None else {"bytes": stream_bytes}
+            raise transport_error("stream-read-exception", started, extra) from None

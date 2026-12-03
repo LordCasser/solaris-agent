@@ -8,6 +8,7 @@ import {
 } from '../../definitions/profile.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
+import { publicDiagnostics } from '../../llm/attempt.js';
 import {
   conversationChange,
   messageChange,
@@ -527,9 +528,15 @@ export async function finalizeFailedTurn(
 ): Promise<void> {
   const cid = ctx.host.conversationId;
   const code = error instanceof ServiceError || error instanceof ModelError ? error.code : 'internal-error';
-  const details = error instanceof ServiceError && error.details !== undefined
-    ? clone(error.details as Record<string, unknown>)
-    : undefined;
+  let details: Record<string, unknown> | undefined;
+  if (error instanceof ModelError) {
+    const diag = publicDiagnostics(error.code, error.details);
+    if (diag !== undefined) {
+      details = clone(diag as Record<string, unknown>);
+    }
+  } else if (error instanceof ServiceError && error.details !== undefined) {
+    details = clone(error.details as Record<string, unknown>);
+  }
   await ctx.host.runWithCommitLock(async () => {
     const conv = ctx.host.getConversation(cid);
     if (conv === undefined) return;

@@ -32,6 +32,7 @@ use crate::runtime::tools::submit_turn_output::{SUBMIT_TURN_OUTPUT_NAME, evaluat
 use crate::surface::{EffectiveSurface, HostSurfaceSnapshot};
 use crate::util::time::now;
 
+use super::quotas::resolve_turn_duration_ms;
 use super::turn_driver::{
     BatchEntry, CallDoneGuard, ConversationTurnDriver, DispatchCheckResult, TerminalReceipt,
     await_all_done,
@@ -643,8 +644,8 @@ impl ConversationTurnDriver {
                     let eff = st.effective_limits(&prof_rem);
                     Ok(st
                         .get_conversation(&cid_rem)
-                        .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
-                        .or(eff.turn_duration_ms))
+                        .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
+                        .unwrap_or(eff.turn_duration_ms))
                 })
                 .ok()
                 .flatten();
@@ -687,8 +688,8 @@ impl ConversationTurnDriver {
                                 let eff = st.effective_limits(&prof_d2);
                                 Ok(st
                                     .get_conversation(&cid_d2)
-                                    .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
-                                    .or(eff.turn_duration_ms))
+                                    .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
+                                    .unwrap_or(eff.turn_duration_ms))
                             })
                             .ok()
                             .flatten()

@@ -10,6 +10,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::definitions::{BoxFuture, SettleCandidate, ToolDefinition};
 use crate::errors::{Error, Result};
+use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::attempt_change;
 use crate::records::conversation::{
     conversation_change, message_change, turn_change, turn_key,
@@ -612,7 +613,18 @@ impl ConversationTurnDriver {
         {
             // P0-3: Drain/cancel all live scheduled tool tasks BEFORE fail_turn settles & pairs disk state!
             sched_turn.close().await;
-            self.fail_turn(&turn_id, &request_id, &err.code, &err.to_string());
+            let turn_details = if err.is_model_error {
+                public_diagnostics(&err.code, err.details.as_ref())
+            } else {
+                err.details.clone()
+            };
+            self.fail_turn(
+                &turn_id,
+                &request_id,
+                &err.code,
+                &err.to_string(),
+                turn_details.as_ref(),
+            );
         }
     }
 
@@ -787,40 +799,47 @@ impl ConversationTurnDriver {
     pub(in crate::runtime::execution) fn record_attempt_terminal(
         &self,
         req_ref: &str,
+        attempt_number: u64,
         turn_id: &str,
         model_key: &str,
         started_at: &str,
         status: &str,
         code: &str,
+        error_details: Option<&Value>,
         usage: Option<&Value>,
         final_fields: Option<&[String]>,
-    ) {
-        let _ = self.core.with_state(|st| -> Result<()> {
-            let mut rec = json!({
-                "requestRef": req_ref,
-                "number": 1,
-                "status": status,
-                "conversationId": self.cid,
-                "turnId": turn_id,
-                "purpose": "turn",
-                "model": model_key,
-                "error": {"code": code},
-                "createdAt": started_at,
-                "finishedAt": now(),
-            });
-            if let Some(u) = usage
-                && u.as_object().is_some_and(|m| !m.is_empty())
-            {
-                rec["usage"] = u.clone();
-            }
-            if let Some(ff) = final_fields
-                && !ff.is_empty()
-            {
-                rec["finalFields"] = json!(ff);
-            }
-            st.commit_accounting_changes(&[attempt_change(rec)])?;
-            Ok(())
-        });
+    ) -> Option<u64> {
+        self.core
+            .with_state(|st| -> Result<u64> {
+                let mut err_obj = json!({"code": code});
+                if let Some(d) = error_details {
+                    err_obj["details"] = d.clone();
+                }
+                let mut rec = json!({
+                    "requestRef": req_ref,
+                    "number": attempt_number,
+                    "status": status,
+                    "conversationId": self.cid,
+                    "turnId": turn_id,
+                    "purpose": "turn",
+                    "model": model_key,
+                    "error": err_obj,
+                    "createdAt": started_at,
+                    "finishedAt": now(),
+                });
+                if let Some(u) = usage
+                    && u.as_object().is_some_and(|m| !m.is_empty())
+                {
+                    rec["usage"] = u.clone();
+                }
+                if let Some(ff) = final_fields
+                    && !ff.is_empty()
+                {
+                    rec["finalFields"] = json!(ff);
+                }
+                st.commit_accounting_changes(&[attempt_change(rec)])
+            })
+            .ok()
     }
 
     pub(in crate::runtime::execution) fn complete_turn(
@@ -882,7 +901,14 @@ impl ConversationTurnDriver {
         Ok(())
     }
 
-    pub(in crate::runtime::execution) fn fail_turn(&self, turn_id: &str, request_id: &str, code: &str, message: &str) {
+    pub(in crate::runtime::execution) fn fail_turn(
+        &self,
+        turn_id: &str,
+        request_id: &str,
+        code: &str,
+        message: &str,
+        details: Option<&Value>,
+    ) {
         self.set_phase("Idle");
         let mut cancelled_interactions: Vec<Value> = Vec::new();
         let _ = self.core.with_state(|st| -> Result<()> {
@@ -1012,7 +1038,11 @@ impl ConversationTurnDriver {
             });
             turn_rec["status"] = json!("failed");
             turn_rec["code"] = json!(code);
-            turn_rec["error"] = json!({"code": code, "message": message});
+            let mut turn_err = json!({"code": code, "message": message});
+            if let Some(d) = details {
+                turn_err["details"] = d.clone();
+            }
+            turn_rec["error"] = turn_err;
             turn_rec["finishedAt"] = json!(stamp);
 
             let mut upd_conv = conv;

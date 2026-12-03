@@ -1,11 +1,101 @@
-"""Single model attempt execution with streamIdleTimeoutMs watchdog and strict finish validation."""
+"""Single model attempt execution with streamIdleTimeoutMs watchdog, finish validation, and retry helpers."""
 
 import asyncio
+import random
+import time
 from typing import Any, Callable
 
 from ..errors import ModelError
+from .transport_diagnostics import (
+    incomplete_stream_details,
+    public_diagnostics,
+    stream_idle_timeout_details,
+)
 
 _USAGE_FIELD_SET = frozenset({"input", "output", "cacheRead", "cacheWrite", "reasoning"})
+
+# Strictly closed retryable model failure codes (cross-language contract).
+RETRYABLE_MODEL_CODES: frozenset[str] = frozenset({
+    "transport",
+    "rate-limit",
+    "incomplete-stream",
+    "stream-idle-timeout",
+})
+
+
+def is_retryable_model_error(exc: BaseException) -> bool:
+    """True iff ``exc`` is a ``ModelError`` with ``retryable is True`` and closed-set ``code``."""
+    return (
+        isinstance(exc, ModelError)
+        and exc.retryable is True
+        and exc.code in RETRYABLE_MODEL_CODES
+    )
+
+
+def compute_retry_delay_ms(
+    policy: dict[str, Any],
+    failed_attempt: int,
+    retry_after_ms: int = 0,
+    *,
+    rng: Callable[[], float] | None = None,
+) -> int:
+    """Compute bounded equal-jitter exponential backoff honoring ``Retry-After``.
+
+    Formula after failed attempt ``k`` (``k >= 1``):
+    - ``exp_base = min(maxDelayMs, initialDelayMs * 2^(k - 1))``
+    - ``jittered = 0 if exp_base == 0 else int(exp_base * (0.5 + 0.5 * random()))``
+    - ``delay_ms = min(maxDelayMs, max(jittered, retry_after_ms))``
+    """
+    initial_delay_ms = int(policy["initialDelayMs"])
+    max_delay_ms = int(policy["maxDelayMs"])
+    shift = max(0, min(failed_attempt - 1, 30))
+    exp_base = min(max_delay_ms, initial_delay_ms * (1 << shift))
+    if exp_base <= 0:
+        jittered = 0
+    else:
+        r = random.random() if rng is None else rng()
+        jittered = int(exp_base * (0.5 + 0.5 * r))
+    ra = retry_after_ms if (type(retry_after_ms) is int and retry_after_ms > 0) else 0
+    return min(max_delay_ms, max(jittered, ra))
+
+
+def build_attempt_retry_event(
+    *,
+    commit_seq: int,
+    conversation_id: str,
+    turn_id: str | None,
+    request_ref: str,
+    purpose: str,
+    model: str,
+    failed_attempt: int,
+    next_attempt: int,
+    max_attempts: int,
+    delay_ms: int,
+    code: str,
+    had_delta: bool,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct the 17th WatchStream event ``attempt_retry`` with strict field hygiene."""
+    sanitized = public_diagnostics(code, details)
+    ev: dict[str, Any] = {
+        "type": "attempt_retry",
+        "commitSeq": commit_seq,
+        "conversationId": conversation_id,
+        "requestRef": request_ref,
+        "purpose": purpose,
+        "model": model,
+        "failedAttempt": failed_attempt,
+        "nextAttempt": next_attempt,
+        "maxAttempts": max_attempts,
+        "delayMs": delay_ms,
+        "code": code,
+        "hadDelta": bool(had_delta) if purpose == "turn" else False,
+    }
+    if purpose == "turn" and isinstance(turn_id, str) and turn_id:
+        ev["turnId"] = turn_id
+    if sanitized is not None:
+        ev["details"] = sanitized
+    return ev
 
 
 def _normalize_final_fields(raw: Any) -> list[str]:
@@ -31,6 +121,7 @@ async def run_model_attempt(
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Stream one model attempt to completion, enforcing streamIdleTimeoutMs and stop=='tools' invariants."""
+    started = time.monotonic()
     req = {"provider": provider, "payload": payload, "secret": secret}
     if hasattr(protocol, "_stream"):
         stream = protocol._stream(req, model_entry)
@@ -47,13 +138,22 @@ async def run_model_attempt(
         while True:
             try:
                 if idle_seconds is not None:
-                    event = await asyncio.wait_for(aiter.__anext__(), timeout=idle_seconds)
+                    cm = asyncio.timeout(idle_seconds)
+                    try:
+                        async with cm:
+                            event = await aiter.__anext__()
+                    except TimeoutError:
+                        if cm.expired():
+                            raise ModelError(
+                                "stream-idle-timeout",
+                                retryable=True,
+                                details=stream_idle_timeout_details(stream_idle_timeout_ms, started),
+                            ) from None
+                        raise
                 else:
                     event = await aiter.__anext__()
             except StopAsyncIteration:
                 break
-            except TimeoutError:
-                raise ModelError("stream-idle-timeout", retryable=True) from None
 
             if not isinstance(event, dict):
                 raise ModelError("invalid-stream")
@@ -81,7 +181,11 @@ async def run_model_attempt(
                 pass
 
     if result_event is None:
-        raise ModelError("incomplete-stream", retryable=True)
+        raise ModelError(
+            "incomplete-stream",
+            retryable=True,
+            details=incomplete_stream_details(started),
+        )
 
     stop = result_event.get("stop")
     if stop not in ("stop", "tools", "length"):

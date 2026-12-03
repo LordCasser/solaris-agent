@@ -76,6 +76,7 @@ pub(crate) async fn run_recall_context(
     session: &Arc<SessionCore>,
     conversation_id: &str,
     args: &Value,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Value> {
     let start_uid = args["startUnitId"].as_str().unwrap_or_default().to_owned();
     let end_uid = args["endUnitId"].as_str().unwrap_or_default().to_owned();
@@ -152,6 +153,7 @@ pub(crate) async fn run_recall_context(
     );
     let mut opts = SidebandOptions::new(directive);
     opts.purpose = "recall".to_owned();
+    opts.cancel = cancel;
     let res = run_sideband(session, conversation_id, opts)
         .await?
         .unwrap_or_else(|| json!({}));

@@ -32,6 +32,7 @@ import { effectiveMaxOutputTokens, type ContextBudgetSnapshot } from '../runtime
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import { raceWithAbort } from '../runtime/execution/types.js';
+import type { AttemptRetryWatchEvent } from '../runtime/modelRetry.js';
 import {
   runConversationProbe,
   type ProbeOptions,
@@ -295,6 +296,7 @@ export type SidebandPortContext = {
   currentBranchId(): string;
   activeCompactionViewOf(conversationId: string): CompactionViewRecord | null;
   commitInternal(changes: readonly Change[]): number;
+  onAttemptRetry?(event: AttemptRetryWatchEvent): void;
 };
 
 /** Wire a conversation-scoped `SidebandPort` for `sideband()`, `probe()`, and `conversation_ask`. */
@@ -314,6 +316,7 @@ export function createSidebandPort(
     sessionSignal: ctx.sessionSignal,
     artifactsDir: ctx.artifactsDir,
     streamIdleTimeoutMs: initialProfile.limits.streamIdleTimeoutMs,
+    modelRetry: initialProfile.limits.modelRetry,
     headroomTokens: initialProfile.context?.headroomTokens,
     captureSnapshot: () => ctx.ensureDriver(conversationId).captureSidebandSnapshot(),
     resolveModel: (overrideModel, overrideMaxOut, overrideEffort, kind) => {
@@ -377,6 +380,7 @@ export function createSidebandPort(
     onSidebandEnd: runId => {
       ctx.inFlightSidebands.delete(runId);
     },
+    ...(ctx.onAttemptRetry === undefined ? {} : { onAttemptRetry: ev => ctx.onAttemptRetry?.(ev) }),
     onCommitted: updatedConv => {
       if (updatedConv !== null) {
         ctx.registry.adoptConversation(updatedConv);

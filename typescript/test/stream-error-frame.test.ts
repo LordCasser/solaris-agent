@@ -160,7 +160,15 @@ test('a known bucket keeps its code and retryability', async t => {
     const error = await frameFailure(t, { error: { type: token, message: 'nope' } });
     assert.equal(error.code, code, token);
     assert.equal(error.retryable, retryable, token);
-    assert.equal(error.details, undefined, token);
+    if (code === 'transport') {
+      assert.equal(error.details?.transport?.source, 'sse-error-token', token);
+      assert.equal(typeof error.details?.transport?.elapsedMs, 'number', token);
+      assert.ok((error.details?.transport?.bytes ?? 0) > 0, token);
+      assert.equal(error.details?.transport?.status, undefined, token);
+      assert.equal(JSON.stringify(error.details).includes('nope'), false, token);
+    } else {
+      assert.equal(error.details, undefined, token);
+    }
   }
 });
 
@@ -175,7 +183,14 @@ test('a status carried in error.code follows the non-2xx table', async t => {
     const error = await frameFailure(t, { error: { code: status } });
     assert.equal(error.code, code, String(status));
     assert.equal(error.retryable, retryable, String(status));
-    assert.equal(error.details, undefined, String(status));
+    if (code === 'transport') {
+      assert.equal(error.details?.transport?.source, 'sse-embedded-status', String(status));
+      assert.equal(error.details?.transport?.status, Number(status), String(status));
+      assert.equal(typeof error.details?.transport?.elapsedMs, 'number', String(status));
+      assert.ok((error.details?.transport?.bytes ?? 0) > 0, String(status));
+    } else {
+      assert.equal(error.details, undefined, String(status));
+    }
   }
   // A status the table does not place is unclassified, not a request error.
   for (const status of [400, 418, 200]) {
@@ -269,11 +284,12 @@ test('an error frame fails the whole frame and keeps earlier usage', async t => 
   assert.equal(error.code, 'model-error');
   assert.equal(error.details?.upstream?.type, 'api_error');
 
-  // The attempt keeps what the stream already reported, and the frame's own
-  // delta never becomes a block or a body.
+  // The attempt keeps what the stream already reported, preserves safe `upstream.type`
+  // while stripping prose `upstream.message`, and the frame's own delta never becomes a block.
   const record = await attemptFailure(baseUrl);
   assert.equal(record.status, 'failed');
-  assert.deepEqual(record.error, { code: 'model-error' });
+  assert.deepEqual(record.error, { code: 'model-error', details: { upstream: { type: 'api_error' } } });
+  assert.equal(JSON.stringify(record.error).includes('budget spent'), false);
   assert.deepEqual('usage' in record ? record.usage : undefined, { input: 9, output: 4 });
   const keys = Object.keys(record);
   assert.ok(!keys.includes('text'), keys.join(','));

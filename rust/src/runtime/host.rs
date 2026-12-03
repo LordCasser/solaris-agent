@@ -466,6 +466,15 @@ impl SessionCore {
         self.event_sink.emit(event);
     }
 
+    /// Emit a watch event ONLY while the session is open (matching `commit_accounting_changes`'s
+    /// closed-session guard and preserving `SessionState -> WatchHub.inner` lock order).
+    pub(crate) fn emit_watch_if_open(&self, event: Value) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.closed && !self.resources_closed.load(Ordering::SeqCst) {
+            st.event_sink.emit(event);
+        }
+    }
+
     pub(crate) fn get_profile(&self, profile_id: &str) -> Result<ProfileDefinition> {
         let snap = self.surface_snapshot();
         snap.profiles.get(profile_id).cloned().ok_or_else(|| {

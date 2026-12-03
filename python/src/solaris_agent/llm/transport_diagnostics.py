@@ -1,21 +1,27 @@
-"""In-process attribution for a ``transport`` failure.
+"""Prose-free bounded model error diagnostics, HTTP ``Retry-After`` parsing, and test sink.
 
-The protocol collapses several causes onto one code. Each cause writes one
-bounded line so a host can tell them apart after the fact. Nothing here is
-an attempt record, a journal line, or part of ``ModelError``: the public code
-and ``retryable`` stay exactly what the classifier already decided.
+Protocol adapters attach bounded, prose-free attribution directly onto
+``ModelError.details`` (e.g., ``details.transport`` with the closed 7-value
+``source`` enum plus clamped integers). By default, ``emit_transport_diagnostic``
+invokes a no-op sink and NEVER writes raw bytes to ``sys.stderr`` or POSIX
+``fd 2``. ``install_transport_diagnostics`` installs a test observer sink;
+passing ``None`` restores the no-op default.
 
-The default writer prints that line to stderr. ``install_transport_diagnostics``
-replaces it for a test; ``None`` restores stderr. Neither the installer nor
-the event type is exported from the package root. A writer that throws is
-swallowed so a diagnostic cannot replace the failure being raised.
+``public_diagnostics(code, details)`` enforces the strict per-code allowlist
+before persisting ``attempt.error.details`` / ``turn.error.details`` or
+emitting ``WatchStream`` ``attempt_retry`` / ``turn_failed`` events.
 """
 
+from collections.abc import Callable
+from datetime import datetime, timezone
 import json
 import math
-import sys
+import re
 import time
-from collections.abc import Callable
+from typing import Any
+
+from ..errors import ModelError
+from ..util.time import clock
 
 TRANSPORT_SOURCES = (
     "send-exception",
@@ -38,19 +44,47 @@ _DAY_MS = 86_400_000
 # The protocol's own transport ceiling. A runaway counter cannot inflate the event.
 _MAX_COUNTED_BYTES = 64 * 1024 * 1024
 _MAX_LINE_BYTES = 256
+MAX_RETRY_AFTER_MS = 300_000
 
 _SOURCES = frozenset(TRANSPORT_SOURCES)
+SAFE_DIAGNOSTIC_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$", re.ASCII)
+
+_DELTA_SECONDS_RE = re.compile(r"^[0-9]+$", re.ASCII)
+_IMF_FIXDATE_RE = re.compile(
+    r"^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), "
+    r"([0-9]{2}) "
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+    r"([0-9]{4}) "
+    r"([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT$",
+    re.ASCII,
+)
+_IMF_MONTHS: dict[str, int] = {
+    "Jan": 1,
+    "Feb": 2,
+    "Mar": 3,
+    "Apr": 4,
+    "May": 5,
+    "Jun": 6,
+    "Jul": 7,
+    "Aug": 8,
+    "Sep": 9,
+    "Oct": 10,
+    "Nov": 11,
+    "Dec": 12,
+}
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
-def _elapsed_ms(started: float) -> int:
+def elapsed_ms(started: float) -> int:
+    """Return clamped non-negative milliseconds elapsed since monotonic ``started``."""
     delta = (time.monotonic() - started) * 1000
     if not math.isfinite(delta) or delta <= 0:
         return 0
     return min(math.trunc(delta), _DAY_MS)
 
 
-def _counted_bytes(value: object) -> int | None:
-    # ``bool`` is an ``int``; a flag is not a byte count.
+def counted_bytes(value: object) -> int | None:
+    """Return clamped non-negative byte count, rejecting bool and non-int values."""
     if type(value) is not int or value < 0:
         return None
     return min(value, _MAX_COUNTED_BYTES)
@@ -64,16 +98,16 @@ def _counted_status(source: str, value: object) -> int | None:
     return value
 
 
-def _bound(source: str, started: float, extra: dict | None) -> dict | None:
-    """One event is only the closed source plus numbers.
+def _bound(source: str, started: float, extra: dict | None) -> dict[str, Any] | None:
+    """One event is only the closed source plus bounded numbers.
 
     No body, name, URL, or token can be copied from ``extra``.
     """
     if source not in _SOURCES:
         return None
-    event: dict = {"source": source, "elapsedMs": _elapsed_ms(started)}
+    event: dict[str, Any] = {"source": source, "elapsedMs": elapsed_ms(started)}
     raw = extra or {}
-    nbytes = _counted_bytes(raw.get("bytes")) if "bytes" in raw else None
+    nbytes = counted_bytes(raw.get("bytes")) if "bytes" in raw else None
     status = _counted_status(source, raw.get("status")) if "status" in raw else None
     if nbytes is not None:
         event["bytes"] = nbytes
@@ -82,41 +116,214 @@ def _bound(source: str, started: float, extra: dict | None) -> dict | None:
     return event
 
 
-def _write_stderr(event: dict) -> None:
-    try:
-        sys.stderr.write(json.dumps(event, separators=(",", ":")) + "\n")
-        sys.stderr.flush()
-    except BaseException:
-        # Losing a diagnostic must not change the failure being raised.
-        return
+def _noop_sink(_event: dict[str, Any]) -> None:
+    return
 
 
-_sink: Callable[[dict], None] = _write_stderr
+_sink: Callable[[dict[str, Any]], None] = _noop_sink
 
 
-def install_transport_diagnostics(next: Callable[[dict], None] | None) -> None:
-    """Replace the stderr line, or pass ``None`` to restore it.
+def install_transport_diagnostics(next: Callable[[dict[str, Any]], None] | None) -> None:
+    """Install a test diagnostic sink, or pass ``None`` to restore the silent no-op default.
 
     Not a package-root export.
     """
     global _sink
-    _sink = _write_stderr if next is None else next
+    _sink = _noop_sink if next is None else next
 
 
-def emit_transport_diagnostic(source: str, started: float, extra: dict | None = None) -> None:
-    """Notify the current sink. ``source`` must already be one of the seven labels."""
+def emit_transport_diagnostic(
+    source: str,
+    started: float,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build a bounded transport diagnostic, notify any installed sink, and return a copy."""
     event = _bound(source, started, extra)
     if event is None:
-        return
+        return None
     try:
         encoded = json.dumps(event, separators=(",", ":"))
     except (TypeError, ValueError):
-        return
+        return None
     if len(encoded.encode("utf-8")) > _MAX_LINE_BYTES or "\n" in encoded or "\r" in encoded:
-        return
+        return None
     current = _sink
+    if current is not _noop_sink:
+        try:
+            current(dict(event))
+        except BaseException:
+            # A diagnostic sink must not change the failure the protocol is raising.
+            pass
+    return dict(event)
+
+
+def transport_error(
+    source: str,
+    started: float,
+    extra: dict[str, Any] | None = None,
+    *,
+    retry_after_ms: int = 0,
+) -> ModelError:
+    """Build a retryable ``ModelError('transport')`` carrying bounded ``details.transport``."""
+    diag = emit_transport_diagnostic(source, started, extra)
+    details = {"transport": diag} if diag is not None else None
+    return ModelError("transport", True, retry_after_ms, details=details)
+
+
+def incomplete_stream_details(started: float, nbytes: int | None = None) -> dict[str, int]:
+    """Build bounded prose-free details for ``incomplete-stream``."""
+    details: dict[str, int] = {"elapsedMs": elapsed_ms(started)}
+    if nbytes is not None:
+        cb = counted_bytes(nbytes)
+        if cb is not None:
+            details["bytes"] = cb
+    return details
+
+
+def stream_idle_timeout_details(limit_ms: int | None, started: float) -> dict[str, int]:
+    """Build bounded prose-free details ``{ limit, elapsedMs }`` for ``stream-idle-timeout``."""
+    raw_limit = limit_ms if (type(limit_ms) is int and limit_ms >= 1) else 1
+    return {
+        "limit": min(raw_limit, _DAY_MS),
+        "elapsedMs": elapsed_ms(started),
+    }
+
+
+def parse_retry_after_ms(raw: str | None, *, now_ms: int | None = None) -> int | None:
+    """Parse HTTP ``Retry-After`` header (delta-seconds or strict RFC 7231 IMF-fixdate).
+
+    Returns:
+    - ``None`` when absent or invalid (caller sets ``retry_after_ms = 0`` and omits
+      ``details.retryAfterMs``).
+    - ``int`` in ``0..=300_000`` when valid (including explicit ``0`` or a valid past
+      IMF-fixdate).
+    """
+    if raw is None or not isinstance(raw, str):
+        return None
+    s = raw.strip(" \t")
+    if not s:
+        return None
+
+    if _DELTA_SECONDS_RE.fullmatch(s) is not None:
+        stripped = s.lstrip("0")
+        if not stripped:
+            return 0
+        # MAX_RETRY_AFTER_MS // 1000 == 300; saturate huge integers without int_max_str_digits error.
+        if len(stripped) > 6:
+            return MAX_RETRY_AFTER_MS
+        return min(MAX_RETRY_AFTER_MS, int(stripped) * 1000)
+
+    m = _IMF_FIXDATE_RE.fullmatch(s)
+    if m is None:
+        return None
+    _dow, dd_s, mon_s, yyyy_s, hh_s, mm_s, ss_s = m.groups()
     try:
-        current(event)
-    except BaseException:
-        # A diagnostic must not change the failure the protocol is raising.
-        return
+        dt = datetime(
+            int(yyyy_s),
+            _IMF_MONTHS[mon_s],
+            int(dd_s),
+            int(hh_s),
+            int(mm_s),
+            int(ss_s),
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
+
+    delta_td = dt - _EPOCH
+    parsed_ms = (delta_td.days * 86_400 + delta_td.seconds) * 1000
+    if now_ms is not None:
+        ref_now_ms = now_ms
+    else:
+        now_td = clock().now().astimezone(timezone.utc) - _EPOCH
+        ref_now_ms = (now_td.days * 86_400 + now_td.seconds) * 1000 + (now_td.microseconds // 1000)
+    diff = parsed_ms - ref_now_ms
+    if diff <= 0:
+        return 0
+    return min(MAX_RETRY_AFTER_MS, diff)
+
+
+def _int_in_range(value: Any, lo: int, hi: int) -> int | None:
+    if type(value) is int and lo <= value <= hi:
+        return value
+    return None
+
+
+def public_diagnostics(code: str, details: Any) -> dict[str, Any] | None:
+    """Strict code-keyed prose-free allowlist for persisted and public model error details.
+
+    Strips all unknown keys, mismatched-code fields, and upstream prose (including
+    ``upstream.message``).
+    """
+    if not isinstance(code, str) or not isinstance(details, dict):
+        return None
+
+    if code == "transport":
+        raw_t = details.get("transport")
+        if not isinstance(raw_t, dict):
+            return None
+        source = raw_t.get("source")
+        if not isinstance(source, str) or source not in _SOURCES:
+            return None
+        el = _int_in_range(raw_t.get("elapsedMs"), 0, _DAY_MS)
+        if el is None:
+            return None
+        out_t: dict[str, Any] = {"source": source, "elapsedMs": el}
+        if "bytes" in raw_t:
+            nb = _int_in_range(raw_t["bytes"], 0, _MAX_COUNTED_BYTES)
+            if nb is not None:
+                out_t["bytes"] = nb
+        if "status" in raw_t and source in _STATUS_SOURCES:
+            st = _int_in_range(raw_t["status"], 500, 599)
+            if st is not None:
+                out_t["status"] = st
+        return {"transport": out_t}
+
+    if code == "incomplete-stream":
+        el = _int_in_range(details.get("elapsedMs"), 0, _DAY_MS)
+        if el is None:
+            return None
+        out: dict[str, Any] = {"elapsedMs": el}
+        if "bytes" in details:
+            nb = _int_in_range(details["bytes"], 0, _MAX_COUNTED_BYTES)
+            if nb is not None:
+                out["bytes"] = nb
+        return out
+
+    if code == "stream-idle-timeout":
+        lim = _int_in_range(details.get("limit"), 1, _DAY_MS)
+        el = _int_in_range(details.get("elapsedMs"), 0, _DAY_MS)
+        if lim is None or el is None:
+            return None
+        return {"limit": lim, "elapsedMs": el}
+
+    if code == "rate-limit":
+        out_rl: dict[str, Any] = {}
+        st_rl = _int_in_range(details.get("status"), 429, 429)
+        if st_rl is not None:
+            out_rl["status"] = st_rl
+        if "retryAfterMs" in details:
+            ra = _int_in_range(details["retryAfterMs"], 0, MAX_RETRY_AFTER_MS)
+            if ra is not None:
+                out_rl["retryAfterMs"] = ra
+        return out_rl if out_rl else None
+
+    if code == "model-error":
+        up = details.get("upstream")
+        if isinstance(up, dict):
+            utype = up.get("type")
+            if isinstance(utype, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(utype) is not None:
+                return {"upstream": {"type": utype}}
+        return None
+
+    if code == "invalid-stream":
+        st_is = _int_in_range(details.get("status"), 200, 299)
+        if st_is is None:
+            return None
+        out_is: dict[str, Any] = {"status": st_is}
+        dcode = details.get("code")
+        if isinstance(dcode, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(dcode) is not None:
+            out_is["code"] = dcode
+        return out_is
+
+    return None

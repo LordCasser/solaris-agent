@@ -27,6 +27,7 @@ use crate::runtime::sideband::{SidebandOptions, run_sideband};
 use crate::runtime::tools::submit_turn_output::SUBMIT_TURN_OUTPUT_NAME;
 use crate::util::time::now;
 
+use super::quotas::resolve_turn_duration_ms;
 use super::turn_driver::{ConversationTurnDriver, GateOutcome, SuspendPhaseGuard, wait_true};
 
 impl ConversationTurnDriver {
@@ -123,8 +124,8 @@ impl ConversationTurnDriver {
                     let eff = st.effective_limits(&prof_rem);
                     Ok(st
                         .get_conversation(&cid_rem)
-                        .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
-                        .or(eff.turn_duration_ms))
+                        .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
+                        .unwrap_or(eff.turn_duration_ms))
                 })
                 .ok()
                 .flatten();
@@ -204,8 +205,8 @@ impl ConversationTurnDriver {
                     let eff = st.effective_limits(profile);
                     let dur = st
                         .get_conversation(&self.cid)
-                        .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
-                        .or(eff.turn_duration_ms);
+                        .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
+                        .unwrap_or(eff.turn_duration_ms);
                     Ok((wakeable, active_child, dur))
                 })?;
 
@@ -401,8 +402,8 @@ impl ConversationTurnDriver {
                 let eff = st.effective_limits(profile);
                 let dur = conv
                     .as_ref()
-                    .and_then(|c| c["activeBinding"]["turnDurationMs"].as_u64())
-                    .or(eff.turn_duration_ms);
+                    .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
+                    .unwrap_or(eff.turn_duration_ms);
                 let tb = load_task_board(st.journal.working_set(), &self.cid);
                 Ok((conv, dur, tb))
             })?;

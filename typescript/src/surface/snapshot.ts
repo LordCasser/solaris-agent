@@ -2,6 +2,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import {
+  resolveModelRetryPolicy,
+  validateModelRetry,
   validateProfileToolPool,
   type ProfileDefinition,
 } from '../definitions/profile.js';
@@ -441,6 +443,14 @@ export function buildHostSurfaceSnapshot(params: {
     if (profile.toolPool !== undefined) {
       validateProfileToolPool(profile.toolPool);
     }
+    if (profile.limits !== undefined) {
+      if (!isJsonObject(profile.limits)) {
+        throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'limits' });
+      }
+      if (profile.limits.modelRetry !== undefined) {
+        validateModelRetry(profile.limits.modelRetry);
+      }
+    }
     if (!modelCatalog.has(profile.models.default)) {
       throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: profile.models.default });
     }
@@ -731,6 +741,12 @@ function surfaceToolCanonical(tool: ToolDefinition): Record<string, unknown> {
 }
 
 function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unknown> {
+  const canonicalLimits: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(profile.limits ?? {})) {
+    if (k === 'modelRetry' || v === undefined) continue;
+    canonicalLimits[k] = v;
+  }
+  canonicalLimits.modelRetry = resolveModelRetryPolicy(profile.limits?.modelRetry);
   return {
     id: profile.id,
     instructions: profile.instructions,
@@ -781,7 +797,7 @@ function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unk
         }),
     ...(profile.knowledge === undefined ? {} : { knowledge: profile.knowledge }),
     ...(profile.context === undefined ? {} : { context: profile.context }),
-    limits: profile.limits,
+    limits: canonicalLimits,
   };
 }
 

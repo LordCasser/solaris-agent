@@ -10,16 +10,20 @@ pub use mcp_tool::{McpToolSource, define_mcp_tools};
 pub use profile::{
     BackgroundOptions, CompactionOptions, CompletionPolicy, ContextOptions, CredentialResolverFn,
     DEFAULT_APPROVAL_TIMEOUT_MS, DEFAULT_ASK_TIMEOUT_MS, DEFAULT_BACKGROUND_TRIGGER_RATIO,
-    DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_TASK_BOARD_MAX_ITEMS,
+    DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+    DEFAULT_MODEL_RETRY_MAX_ATTEMPTS, DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+    DEFAULT_MODEL_RETRY_ON_MID_STREAM, DEFAULT_TASK_BOARD_MAX_ITEMS,
     DEFAULT_TASK_BOARD_STALE_STEPS, DEFAULT_TASK_BOARD_VISIBILITY, DelegationOptions,
-    HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions, MetadataOverride,
-    OutputValidateFn, ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions,
-    ResolveSpawnFn, RetentionPolicy, SettleCandidate, SettleDecision, SettlePolicyFn,
-    SettleProbeFn, SettleProbeOptions, SettleProbeResult, SidebandToolsMode, SpawnResolution,
-    SpawnResolveContext, TaskBoardConfig, TaskBoardVisibility, ToolDiscoveryMode, ToolPoolConfig,
-    ToolPoolMode, ToolSchedulingOptions, TurnSettleContext, TurnValidationContext,
+    HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions, MAX_MODEL_RETRY_INITIAL_DELAY_MS,
+    MAX_MODEL_RETRY_MAX_ATTEMPTS, MAX_MODEL_RETRY_MAX_DELAY_MS, MetadataOverride,
+    ModelRetryOptions, OutputValidateFn, ProfileDefinition, ProfileLimits, ProfileModelsOptions,
+    ProfileOptions, ResolveSpawnFn, RetentionPolicy, SettleCandidate, SettleDecision,
+    SettlePolicyFn, SettleProbeFn, SettleProbeOptions, SettleProbeResult, SidebandToolsMode,
+    SpawnResolution, SpawnResolveContext, TaskBoardConfig, TaskBoardVisibility, ToolDiscoveryMode,
+    ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, TurnSettleContext, TurnValidationContext,
     ValidationVerdict, define_profile,
 };
+pub(crate) use profile::{ResolvedModelRetry, resolve_model_retry, validate_model_retry};
 pub use skill::{
     DEFAULT_CATALOG_BUDGET_TOKENS, DEFAULT_DISCOVER_MAX_DEPTH, DEFAULT_DISCOVER_MAX_DIRECTORIES,
     DEFAULT_MAX_RESOURCES_PER_SKILL, DEFAULT_SKILL_IGNORE_DIRS, DiscoverSkillsOptions,

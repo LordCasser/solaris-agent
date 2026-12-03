@@ -151,7 +151,7 @@ async def drain_scheduled_tools_for_gate(
     return gate
 
 
-async def drain_active_children_for_gate(driver: Any, *, limits: dict[str, int]) -> str:
+async def drain_active_children_for_gate(driver: Any, *, limits: dict[str, Any]) -> str:
     """Suspend zero-slot while direct ``active`` child conversations finish."""
     host = driver.host
     cid = driver.cid
@@ -651,7 +651,14 @@ async def complete_turn(
     driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
 
 
-async def fail_turn(driver: Any, turn_id: str, request_id: str, code: str, message: str) -> None:
+async def fail_turn(
+    driver: Any,
+    turn_id: str,
+    request_id: str,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> None:
     host = driver.host
     cid = driver.cid
 
@@ -662,6 +669,9 @@ async def fail_turn(driver: Any, turn_id: str, request_id: str, code: str, messa
         stamp = now()
         raw_turn = host.records.get(turn_key(cid, turn_id))
         existing_turn = raw_turn if isinstance(raw_turn, dict) else None
+        err_obj: dict[str, Any] = {"code": code, "message": message}
+        if isinstance(details, dict) and details:
+            err_obj["details"] = clone(details)
         turn_rec: dict[str, Any] = {
             **(existing_turn or {
                 "turnId": turn_id,
@@ -671,7 +681,7 @@ async def fail_turn(driver: Any, turn_id: str, request_id: str, code: str, messa
             }),
             "status": "failed",
             "code": code,
-            "error": {"code": code, "message": message},
+            "error": err_obj,
             "finishedAt": stamp,
         }
         upd_conv = clone(conv)

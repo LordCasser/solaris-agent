@@ -239,12 +239,34 @@ export type WatchdogOptions = {
   readonly toolExecutionTimeoutMs?: number;
 };
 
+/** Bounded in-step automatic retry policy for retryable model protocol failures. */
+export type ModelRetryOptions = {
+  /** Total attempts per frozen model request (1 disables automatic retries). Default: 4. Range: 1..=10. */
+  readonly maxAttempts?: number;
+  /** Base backoff delay before the first retry in ms (0 allows instant deterministic tests). Default: 500. Range: 0..=60_000. */
+  readonly initialDelayMs?: number;
+  /** Maximum backoff delay cap in ms (effective maxDelayMs must be >= effective initialDelayMs). Default: 30_000. Range: 0..=300_000. */
+  readonly maxDelayMs?: number;
+  /** Whether to retry after >= 1 preview delta was emitted on the failed attempt. Default: true. */
+  readonly retryOnMidStream?: boolean;
+};
+
+/** Fully resolved canonical 4-field model retry policy. */
+export type NormalizedModelRetryPolicy = {
+  readonly maxAttempts: number;
+  readonly initialDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly retryOnMidStream: boolean;
+};
+
 /** Tier 3: optional cumulative session token watermark (parks in Paused(quota_paused), never destroys session). */
 export type SessionLimitOptions = {
   readonly maxSessionTokens?: number;
 };
 
-export type ProfileLimits = TurnQuotaOptions & WatchdogOptions & SessionLimitOptions;
+export type ProfileLimits = TurnQuotaOptions & WatchdogOptions & SessionLimitOptions & {
+  readonly modelRetry?: ModelRetryOptions;
+};
 
 /** Model catalog bindings for a Profile. */
 export type ProfileModelsOptions = {
@@ -303,6 +325,13 @@ export const DEFAULT_MAX_SETTLE_BOUNCES = 5;
 export const DEFAULT_TASK_BOARD_VISIBILITY: TaskBoardVisibility = 'tree';
 export const DEFAULT_TASK_BOARD_STALE_STEPS = 4;
 export const DEFAULT_TASK_BOARD_MAX_ITEMS = 24;
+export const DEFAULT_MODEL_RETRY_MAX_ATTEMPTS = 4;
+export const DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS = 500;
+export const DEFAULT_MODEL_RETRY_MAX_DELAY_MS = 30_000;
+export const DEFAULT_MODEL_RETRY_ON_MID_STREAM = true;
+export const MAX_MODEL_RETRY_ATTEMPTS = 10;
+export const MAX_MODEL_RETRY_INITIAL_DELAY_MS = 60_000;
+export const MAX_MODEL_RETRY_MAX_DELAY_MS = 300_000;
 
 const PROFILE_KEYS = [
   'id',
@@ -711,6 +740,84 @@ function readContext(value: unknown): ContextOptions | undefined {
   });
 }
 
+/** Validate optional `Profile.limits.modelRetry` options against bounds and effective delay ordering (`400 invalid-profile`). */
+export function validateModelRetry(value: unknown): ModelRetryOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidProfile({ field: 'limits.modelRetry' });
+  onlyKeys(value, ['maxAttempts', 'initialDelayMs', 'maxDelayMs', 'retryOnMidStream'], 'invalid-profile');
+
+  let maxAttempts: number | undefined;
+  if (value.maxAttempts !== undefined) {
+    if (
+      typeof value.maxAttempts !== 'number'
+      || !Number.isSafeInteger(value.maxAttempts)
+      || value.maxAttempts < 1
+      || value.maxAttempts > MAX_MODEL_RETRY_ATTEMPTS
+    ) {
+      throw invalidProfile({ field: 'limits.modelRetry.maxAttempts' });
+    }
+    maxAttempts = value.maxAttempts;
+  }
+
+  let initialDelayMs: number | undefined;
+  if (value.initialDelayMs !== undefined) {
+    if (
+      typeof value.initialDelayMs !== 'number'
+      || !Number.isSafeInteger(value.initialDelayMs)
+      || value.initialDelayMs < 0
+      || value.initialDelayMs > MAX_MODEL_RETRY_INITIAL_DELAY_MS
+    ) {
+      throw invalidProfile({ field: 'limits.modelRetry.initialDelayMs' });
+    }
+    initialDelayMs = value.initialDelayMs;
+  }
+
+  let maxDelayMs: number | undefined;
+  if (value.maxDelayMs !== undefined) {
+    if (
+      typeof value.maxDelayMs !== 'number'
+      || !Number.isSafeInteger(value.maxDelayMs)
+      || value.maxDelayMs < 0
+      || value.maxDelayMs > MAX_MODEL_RETRY_MAX_DELAY_MS
+    ) {
+      throw invalidProfile({ field: 'limits.modelRetry.maxDelayMs' });
+    }
+    maxDelayMs = value.maxDelayMs;
+  }
+
+  let retryOnMidStream: boolean | undefined;
+  if (value.retryOnMidStream !== undefined) {
+    if (typeof value.retryOnMidStream !== 'boolean') {
+      throw invalidProfile({ field: 'limits.modelRetry.retryOnMidStream' });
+    }
+    retryOnMidStream = value.retryOnMidStream;
+  }
+
+  // Enforce effective delay ordering even when `maxAttempts === 1`.
+  const effectiveInitial = initialDelayMs ?? DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS;
+  const effectiveMax = maxDelayMs ?? DEFAULT_MODEL_RETRY_MAX_DELAY_MS;
+  if (effectiveMax < effectiveInitial) {
+    throw invalidProfile({ field: 'limits.modelRetry', reason: 'max-delay-below-initial' });
+  }
+
+  return clone({
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
+    ...(initialDelayMs === undefined ? {} : { initialDelayMs }),
+    ...(maxDelayMs === undefined ? {} : { maxDelayMs }),
+    ...(retryOnMidStream === undefined ? {} : { retryOnMidStream }),
+  });
+}
+
+/** Resolve optional `ModelRetryOptions` into its canonical 4-field policy object. */
+export function resolveModelRetryPolicy(options?: ModelRetryOptions): NormalizedModelRetryPolicy {
+  return {
+    maxAttempts: options?.maxAttempts ?? DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+    initialDelayMs: options?.initialDelayMs ?? DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+    maxDelayMs: options?.maxDelayMs ?? DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+    retryOnMidStream: options?.retryOnMidStream ?? DEFAULT_MODEL_RETRY_ON_MID_STREAM,
+  };
+}
+
 function readLimits(value: unknown): ProfileLimits {
   if (value === undefined) return {};
   if (!isJsonObject(value)) throw invalidProfile({ field: 'limits' });
@@ -725,6 +832,7 @@ function readLimits(value: unknown): ProfileLimits {
       'streamIdleTimeoutMs',
       'toolExecutionTimeoutMs',
       'maxSessionTokens',
+      'modelRetry',
     ],
     'invalid-profile',
   );
@@ -736,6 +844,7 @@ function readLimits(value: unknown): ProfileLimits {
   const streamIdleTimeoutMs = optionalPositiveInt(value.streamIdleTimeoutMs, 'invalid-profile');
   const toolExecutionTimeoutMs = optionalPositiveInt(value.toolExecutionTimeoutMs, 'invalid-profile');
   const maxSessionTokens = optionalPositiveInt(value.maxSessionTokens, 'invalid-profile');
+  const modelRetry = validateModelRetry(value.modelRetry);
   return clone({
     ...(maxTurnSteps === undefined ? {} : { maxTurnSteps }),
     ...(maxTurnModelCalls === undefined ? {} : { maxTurnModelCalls }),
@@ -745,6 +854,7 @@ function readLimits(value: unknown): ProfileLimits {
     ...(streamIdleTimeoutMs === undefined ? {} : { streamIdleTimeoutMs }),
     ...(toolExecutionTimeoutMs === undefined ? {} : { toolExecutionTimeoutMs }),
     ...(maxSessionTokens === undefined ? {} : { maxSessionTokens }),
+    ...(modelRetry === undefined ? {} : { modelRetry }),
   });
 }
 

@@ -24,6 +24,7 @@ pub struct Error {
     pub retryable: bool,
     pub retry_after_ms: u64,
     pub details: Option<Value>,
+    pub is_model_error: bool,
 }
 
 impl Error {
@@ -34,6 +35,7 @@ impl Error {
             retryable: false,
             retry_after_ms: 0,
             details: None,
+            is_model_error: false,
         }
     }
 
@@ -46,12 +48,19 @@ impl Error {
             retryable,
             retry_after_ms: 0,
             details: None,
+            is_model_error: true,
         }
     }
 
     /// 附上结构化定位详情;它和 code 一样属于可观察错误合同。
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
+        self
+    }
+
+    /// 附上模型协议解析出的有界退避提示毫秒数（`<= 300_000 ms`）。
+    pub fn with_retry_after_ms(mut self, retry_after_ms: u64) -> Self {
+        self.retry_after_ms = retry_after_ms;
         self
     }
 }

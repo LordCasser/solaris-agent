@@ -131,6 +131,7 @@ import {
   type DirectiveResult,
 } from './directive.js';
 import {
+  emitAttemptRetryWatchEvent,
   emitCompactionWatchEvent,
   emitDeltaWatchEvent,
   emitToolProgressWatchEvent,
@@ -884,9 +885,16 @@ export class Session {
 
   async updateLimits(limits: { readonly maxSessionTokens: number | null }): Promise<SessionView> {
     this.requireOpen();
-    if (limits.maxSessionTokens !== null
-      && (typeof limits.maxSessionTokens !== 'number' || !Number.isSafeInteger(limits.maxSessionTokens) || limits.maxSessionTokens < 1)) {
-      throw new ServiceError('invalid-input', 400, { field: 'maxSessionTokens' });
+    if (!isJsonObject(limits)) {
+      throw new ServiceError('invalid-limits', 400);
+    }
+    onlyKeys(limits, ['maxSessionTokens'], 'invalid-limits');
+    if (
+      !Object.hasOwn(limits, 'maxSessionTokens')
+      || (limits.maxSessionTokens !== null
+        && (typeof limits.maxSessionTokens !== 'number' || !Number.isSafeInteger(limits.maxSessionTokens) || limits.maxSessionTokens < 1))
+    ) {
+      throw new ServiceError('invalid-limits', 400, { field: 'maxSessionTokens' });
     }
     await this.commitMutex.run(async () => {
       this.requireOpen();
@@ -1379,6 +1387,9 @@ export class Session {
           emitDeltaWatchEvent(this.watchers, conversationId, turnId, obs.lastDelta);
         });
       },
+      onAttemptRetry: ev => {
+        if (!this.closed) emitAttemptRetryWatchEvent(this.watchers, ev);
+      },
       onToolProgress: (turnId, callRef, name, summary) => {
         emitToolProgressWatchEvent(this.watchers, conversationId, turnId, callRef, name, summary);
       },
@@ -1513,6 +1524,9 @@ export class Session {
         currentBranchId: () => this.currentBranchId(),
         activeCompactionViewOf: cid => this.activeCompactionViewOf(cid),
         commitInternal: changes => this.commitInternal(changes),
+        onAttemptRetry: ev => {
+          if (!this.closed) emitAttemptRetryWatchEvent(this.watchers, ev);
+        },
       },
       conversationId,
     );

@@ -12,8 +12,8 @@ use async_stream::try_stream;
 use serde_json::{Map, Value, json};
 
 use super::chat_completions::{
-    FRAME_LIMIT, STREAM_CHUNK, add_semantic, model_error, note_transport, open_sse_response,
-    parse_event_frame, stream_error, stream_limits,
+    FRAME_LIMIT, STREAM_CHUNK, add_semantic, incomplete_stream_error, model_error,
+    open_sse_response, parse_event_frame, stream_error, stream_limits, transport_error,
 };
 use crate::{
     definitions::LAYER7_NOTICE_NAMES,
@@ -527,7 +527,11 @@ enum OpenBlock {
     },
 }
 
-pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<ModelStream> {
+pub(crate) async fn stream_selected_with_transport(
+    request: Value,
+    entry: &Value,
+    transport: &super::proxy::TransportClient,
+) -> Result<ModelStream> {
     let provider = request
         .get("provider")
         .ok_or_else(|| Error::new("invalid-request", 400))?;
@@ -547,6 +551,7 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
         &[("anthropic-version", "2023-06-01")],
         secret,
         body,
+        transport,
     )
     .await?;
     let mut bytes = response.bytes_stream();
@@ -568,8 +573,7 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(_) => {
-                    note_transport("stream-read-exception", started, Some(total), None);
-                    Err(model_error("transport", true))?
+                    Err(transport_error("stream-read-exception", started, Some(total), None))?
                 }
             };
             let mut offset = 0;
@@ -596,7 +600,15 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
                         break;
                     };
                     let frame: Vec<u8> = buffer.drain(..idx + width).take(idx).collect();
-                    let (sse_event, data_lines) = parse_event_frame(&frame)?;
+                    let (sse_event, data_lines) = match parse_event_frame(&frame) {
+                        Ok(parsed) => parsed,
+                        Err(error) => {
+                            if error.code == "transport" {
+                                Err(transport_error("stream-read-exception", started, Some(total), None))?
+                            }
+                            Err(error)?
+                        }
+                    };
                     if data_lines.is_empty() {
                         continue;
                     }
@@ -852,8 +864,11 @@ pub(crate) async fn stream_selected(request: Value, entry: &Value) -> Result<Mod
             }
         }
 
+        if std::str::from_utf8(&buffer).is_err() {
+            Err(transport_error("stream-read-exception", started, Some(total), None))?;
+        }
         if !stopped {
-            Err(model_error("incomplete-stream", true))?;
+            Err(incomplete_stream_error(started, Some(total)))?;
         }
     };
 

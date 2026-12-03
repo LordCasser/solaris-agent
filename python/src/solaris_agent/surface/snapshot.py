@@ -4,7 +4,7 @@ import contextvars
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
-from ..definitions.profile import ProfileDefinition
+from ..definitions.profile import ProfileDefinition, read_limits, resolve_model_retry
 from ..definitions.provider import split_model, validate_provider
 from ..definitions.skill import (
     SkillDefinition,
@@ -204,6 +204,9 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
             pol = prof.human_interaction["approvalPolicy"]
             hitl["approvalPolicy"] = pol if isinstance(pol, str) else "dynamic"
 
+    canonical_limits = dict(read_limits(prof.limits))
+    canonical_limits["modelRetry"] = resolve_model_retry(canonical_limits)
+
     return {
         "id": prof.id,
         "instructions": prof.instructions,
@@ -220,7 +223,7 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
         "humanInteraction": hitl,
         "knowledge": prof.knowledge,
         "context": prof.context,
-        "limits": prof.limits,
+        "limits": canonical_limits,
         "taskBoard": prof.task_board,
     }
 
@@ -390,6 +393,9 @@ def build_surface_snapshot(
             raise ServiceError("invalid-profile", 400)
         if prof.id in profile_map:
             raise ServiceError("invalid-profile", 400, {"duplicate": prof.id})
+        validated_limits = read_limits(prof.limits)
+        if validated_limits != prof.limits:
+            prof = replace(prof, limits=validated_limits)
         profile_map[prof.id] = prof
 
     eff_default_profile_id = default_profile_id if default_profile_id is not None else profiles[0].id

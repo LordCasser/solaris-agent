@@ -19,9 +19,16 @@ import inspect
 import json
 from typing import Any, Callable
 
+from ..definitions.profile import resolve_model_retry
 from ..definitions.provider import model_supports_image
-from ..errors import ServiceError
-from ..llm.attempt import run_model_attempt
+from ..errors import ModelError, ServiceError
+from ..llm.attempt import (
+    build_attempt_retry_event,
+    compute_retry_delay_ms,
+    is_retryable_model_error,
+    run_model_attempt,
+)
+from ..llm.transport_diagnostics import public_diagnostics
 from ..records.attempt import attempt_change, request_change
 from ..records.closure import closed_boundary_index
 from ..records.conversation import (
@@ -311,14 +318,14 @@ async def run_sideband(
             tool_choice=wire_tool_choice,
             response_format=response_format,
         )
-        eff_limits = host.effective_limits(profile) if hasattr(host, "effective_limits") else profile.limits
+        eff_limits = host.effective_limits(eff_profile) if hasattr(host, "effective_limits") else eff_profile.limits
         return {
             "conv": clone(conv),
             "closed_msgs": clone(closed_msgs),
             "comp_view": clone(comp_view) if comp_view is not None else None,
             "branch_id": cur_branch,
             "active_branch_id": conv.get("activeBranchId"),
-            "profile": profile,
+            "profile": eff_profile,
             "provider": provider,
             "entry": entry,
             "model_key": chosen_model,
@@ -328,6 +335,7 @@ async def run_sideband(
             "closed_end": closed_end,
             "target_closed": conv["lifecycle"] == "closed",
             "stream_idle_timeout_ms": eff_limits.get("streamIdleTimeoutMs"),
+            "model_retry": resolve_model_retry(eff_limits),
         }
 
     snap = await host.run_with_commit_lock(_capture)
@@ -336,101 +344,201 @@ async def run_sideband(
 
     req_ref = new_ref()
     cred_ref = snap["provider"]["auth"]["credentialRef"]
-    secret = await host.resolve_credential_value(cred_ref)
-    started_at = now()
+    retry_policy = snap["model_retry"]
+    max_attempts = int(retry_policy["maxAttempts"])
+    attempt_number = 1
+    started_at = ""
+    outcome: dict[str, Any] | None = None
 
-    def _record_pending() -> None:
-        req_rec = build_request_record(
-            request_ref=req_ref,
-            purpose=purpose,
-            owner={"conversationId": conversation_id, "snapshotSeq": snap["snapshot_seq"]},
-            model_key=snap["model_key"],
-            provider_id=snap["provider"]["id"],
-            payload=snap["payload"],
-            budget=snap["budget"],
-            created_at=started_at,
-        )
-        att_rec = {
-            "requestRef": req_ref,
-            "number": 1,
-            "status": "pending",
-            "conversationId": conversation_id,
-            "purpose": purpose,
-            "model": snap["model_key"],
-            "createdAt": started_at,
-        }
-        host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
+    while True:
+        secret = await host.resolve_credential_value(cred_ref)
+        started_at = now()
+        in_flight_pending = False
 
-    await host.run_with_commit_lock(_record_pending)
-
-    stream_usage: dict[str, Any] = {}
-    stream_final_fields: list[str] = []
-
-    def _on_sb_event(ev: dict[str, Any]) -> None:
-        if ev.get("type") == "usage":
-            if isinstance(ev.get("usage"), dict):
-                stream_usage.update(ev["usage"])
-            if isinstance(ev.get("finalFields"), list):
-                for f in ev["finalFields"]:
-                    if isinstance(f, str) and f not in stream_final_fields:
-                        stream_final_fields.append(f)
-
-    try:
-        outcome = await run_model_attempt(
-            protocol=host.protocol,
-            provider=snap["provider"],
-            model_entry=snap["entry"],
-            payload=snap["payload"],
-            secret=secret,
-            stream_idle_timeout_ms=snap["stream_idle_timeout_ms"],
-            on_event=_on_sb_event,
-        )
-    except asyncio.CancelledError:
-        def _record_cancel() -> None:
-            rec: dict[str, Any] = {
+        def _record_pending(
+            _num: int = attempt_number,
+            _started: str = started_at,
+        ) -> None:
+            nonlocal in_flight_pending
+            att_rec = {
                 "requestRef": req_ref,
-                "number": 1,
-                "status": "cancelled",
+                "number": _num,
+                "status": "pending",
                 "conversationId": conversation_id,
                 "purpose": purpose,
                 "model": snap["model_key"],
-                "error": {"code": "cancelled"},
-                "createdAt": started_at,
-                "finishedAt": now(),
+                "createdAt": _started,
             }
-            if stream_usage:
-                rec["usage"] = dict(stream_usage)
-            if stream_final_fields:
-                rec["finalFields"] = list(stream_final_fields)
-            host.commit_accounting_changes([attempt_change(rec)])
+            if _num == 1:
+                req_rec = build_request_record(
+                    request_ref=req_ref,
+                    purpose=purpose,
+                    owner={"conversationId": conversation_id, "snapshotSeq": snap["snapshot_seq"]},
+                    model_key=snap["model_key"],
+                    provider_id=snap["provider"]["id"],
+                    payload=snap["payload"],
+                    budget=snap["budget"],
+                    created_at=_started,
+                )
+                host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
+            else:
+                host.commit_accounting_changes([attempt_change(att_rec)])
+            in_flight_pending = True
 
+        stream_usage: dict[str, Any] = {}
+        stream_final_fields: list[str] = []
+
+        def _on_sb_event(ev: dict[str, Any]) -> None:
+            if ev.get("type") == "usage":
+                if isinstance(ev.get("usage"), dict):
+                    stream_usage.update(ev["usage"])
+                if isinstance(ev.get("finalFields"), list):
+                    for f in ev["finalFields"]:
+                        if isinstance(f, str) and f not in stream_final_fields:
+                            stream_final_fields.append(f)
+
+        retry_delay_ms: int | None = None
         try:
-            await host.run_with_commit_lock(_record_cancel)
-        except Exception:
-            pass
-        raise
-    except Exception as exc:
-        def _record_fail() -> None:
-            rec: dict[str, Any] = {
-                "requestRef": req_ref,
-                "number": 1,
-                "status": "failed",
-                "conversationId": conversation_id,
-                "purpose": purpose,
-                "model": snap["model_key"],
-                "error": {"code": getattr(exc, "code", "model-error")},
-                "createdAt": started_at,
-                "finishedAt": now(),
-            }
-            if stream_usage:
-                rec["usage"] = dict(stream_usage)
-            if stream_final_fields:
-                rec["finalFields"] = list(stream_final_fields)
-            host.commit_accounting_changes([attempt_change(rec)])
+            await host.run_with_commit_lock(_record_pending)
+            outcome = await run_model_attempt(
+                protocol=host.protocol,
+                provider=snap["provider"],
+                model_entry=snap["entry"],
+                payload=snap["payload"],
+                secret=secret,
+                stream_idle_timeout_ms=snap["stream_idle_timeout_ms"],
+                on_event=_on_sb_event,
+            )
+            in_flight_pending = False
+        except asyncio.CancelledError:
+            if in_flight_pending:
+                in_flight_pending = False
 
-        await host.run_with_commit_lock(_record_fail)
-        raise
+                def _record_cancel(
+                    _num: int = attempt_number,
+                    _started: str = started_at,
+                ) -> None:
+                    rec: dict[str, Any] = {
+                        "requestRef": req_ref,
+                        "number": _num,
+                        "status": "cancelled",
+                        "conversationId": conversation_id,
+                        "purpose": purpose,
+                        "model": snap["model_key"],
+                        "error": {"code": "cancelled"},
+                        "createdAt": _started,
+                        "finishedAt": now(),
+                    }
+                    if stream_usage:
+                        rec["usage"] = dict(stream_usage)
+                    if stream_final_fields:
+                        rec["finalFields"] = list(stream_final_fields)
+                    host.commit_accounting_changes([attempt_change(rec)])
 
+                try:
+                    await host.run_with_commit_lock(_record_cancel)
+                except Exception:
+                    pass
+            raise
+        except ModelError as exc:
+            in_flight_pending = False
+            sanitized_details = public_diagnostics(exc.code, exc.details)
+
+            def _record_model_fail(
+                _num: int = attempt_number,
+                _started: str = started_at,
+                _code: str = exc.code,
+                _det: dict[str, Any] | None = sanitized_details,
+            ) -> int:
+                err_obj: dict[str, Any] = {"code": _code}
+                if isinstance(_det, dict) and _det:
+                    err_obj["details"] = clone(_det)
+                rec: dict[str, Any] = {
+                    "requestRef": req_ref,
+                    "number": _num,
+                    "status": "failed",
+                    "conversationId": conversation_id,
+                    "purpose": purpose,
+                    "model": snap["model_key"],
+                    "error": err_obj,
+                    "createdAt": _started,
+                    "finishedAt": now(),
+                }
+                if stream_usage:
+                    rec["usage"] = dict(stream_usage)
+                if stream_final_fields:
+                    rec["finalFields"] = list(stream_final_fields)
+                return int(host.commit_accounting_changes([attempt_change(rec)]))
+
+            commit_seq = int(await host.run_with_commit_lock(_record_model_fail))
+
+            if (
+                is_retryable_model_error(exc)
+                and attempt_number < max_attempts
+                and not getattr(host, "_closed", False)
+            ):
+                retry_delay_ms = compute_retry_delay_ms(
+                    retry_policy, attempt_number, exc.retry_after_ms
+                )
+                if not getattr(host, "_closed", False):
+                    host.emit_watch(
+                        build_attempt_retry_event(
+                            commit_seq=commit_seq,
+                            conversation_id=conversation_id,
+                            turn_id=None,
+                            request_ref=req_ref,
+                            purpose=purpose,
+                            model=snap["model_key"],
+                            failed_attempt=attempt_number,
+                            next_attempt=attempt_number + 1,
+                            max_attempts=max_attempts,
+                            delay_ms=retry_delay_ms,
+                            code=exc.code,
+                            had_delta=False,
+                            details=sanitized_details,
+                        )
+                    )
+            else:
+                raise
+        except Exception as exc:
+            if in_flight_pending:
+                in_flight_pending = False
+
+                def _record_fail(
+                    _num: int = attempt_number,
+                    _started: str = started_at,
+                    _exc: Exception = exc,
+                ) -> None:
+                    rec: dict[str, Any] = {
+                        "requestRef": req_ref,
+                        "number": _num,
+                        "status": "failed",
+                        "conversationId": conversation_id,
+                        "purpose": purpose,
+                        "model": snap["model_key"],
+                        "error": {"code": getattr(_exc, "code", "model-error")},
+                        "createdAt": _started,
+                        "finishedAt": now(),
+                    }
+                    if stream_usage:
+                        rec["usage"] = dict(stream_usage)
+                    if stream_final_fields:
+                        rec["finalFields"] = list(stream_final_fields)
+                    host.commit_accounting_changes([attempt_change(rec)])
+
+                await host.run_with_commit_lock(_record_fail)
+            raise
+
+        if retry_delay_ms is not None:
+            # Outside run_model_attempt guard (in_flight_pending is False): cancellation
+            # during backoff sleep never overwrites committed :k or writes phantom :(k+1).
+            if retry_delay_ms > 0:
+                await asyncio.sleep(retry_delay_ms / 1000.0)
+            attempt_number += 1
+            continue
+        break
+
+    assert outcome is not None
     finished_at = now()
 
     def _record_success() -> None:
@@ -445,7 +553,7 @@ async def run_sideband(
             request_change(req_val),
             attempt_change({
                 "requestRef": req_ref,
-                "number": 1,
+                "number": attempt_number,
                 "status": "succeeded",
                 "responseRef": req_ref,
                 "conversationId": conversation_id,

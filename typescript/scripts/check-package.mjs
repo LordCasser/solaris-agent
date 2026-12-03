@@ -33,11 +33,16 @@ const REQUIRED_PROMPT_ASSETS = [
 const CONSUMER_ESM = `import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
+  DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   LAYER7_NOTICE_NAMES,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
+  ModelError,
+  RETRYABLE_MODEL_CODES,
   SESSION_SCHEMA_VERSION,
   ServiceError,
+  TRANSPORT_SOURCES,
   createAgentServer,
+  createDefaultProtocol,
   createSkillLoader,
   defineProfile,
   defineTool,
@@ -47,12 +52,24 @@ import {
 } from 'solaris-agent';
 
 assert.equal(SESSION_SCHEMA_VERSION, 6);
+assert.equal(DEFAULT_MODEL_RETRY_MAX_ATTEMPTS, 4);
+assert.equal(RETRYABLE_MODEL_CODES.has('stream-idle-timeout'), true);
+assert.equal(TRANSPORT_SOURCES.includes('send-exception'), true);
 assert.equal(MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES, 4096);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
 assert.deepEqual(intersectGroupPatterns(['mcp:*'], ['mcp:gh*']), ['mcp:gh*']);
 const parsedSkill = parseSkillMarkdown('---\\nname: smoke\\ndescription: Smoke test skill.\\n---\\n# Smoke\\nBody.');
 assert.equal(parsedSkill.skill?.name, 'smoke');
 assert.equal(typeof discoverSkills, 'function');
+
+// v0.13.0: createDefaultProtocol proxy constructors & fail-fast 400 invalid-proxy
+assert.equal(typeof createDefaultProtocol().stream, 'function');
+assert.equal(typeof createDefaultProtocol({ proxy: 'env' }).stream, 'function');
+assert.equal(typeof createDefaultProtocol({ proxy: { url: 'http://127.0.0.1:8080', noProxy: ['localhost', '127.0.0.0/8', '::1'] } }).stream, 'function');
+assert.throws(
+  () => createDefaultProtocol({ proxy: 'socks5://127.0.0.1:1080' }),
+  err => err instanceof ServiceError && err.code === 'invalid-proxy' && err.status === 400,
+);
 
 const installed = new URL('./node_modules/solaris-agent/', import.meta.url).href;
 assert.ok(import.meta.resolve('solaris-agent').startsWith(installed), 'must resolve from installed tarball');
@@ -111,6 +128,7 @@ const mainProfile = defineProfile({
   delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
   toolScheduling: { maxConcurrentTools: 1 },
   humanInteraction: { allowAskUser: true, askTimeoutMs: 5000, approvalTimeoutMs: 5000 },
+  limits: { modelRetry: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0 } },
 });
 
 const workerProfile = defineProfile({
@@ -122,6 +140,7 @@ const workerProfile = defineProfile({
 
 let phase = 0;
 let sidebandSeen = false;
+let injectedRetryOnce = false;
 const protocol = {
   async *stream(request) {
     if (request.payload.responseFormat?.name === 'compaction') {
@@ -141,6 +160,10 @@ const protocol = {
       yield { type: 'usage', usage: { input: 12, output: 4 }, finalFields: ['input', 'output'] };
       yield { type: 'result', text: JSON.stringify({ ok: true }), stop: 'stop' };
       return;
+    }
+    if (!injectedRetryOnce) {
+      injectedRetryOnce = true;
+      throw new ModelError('transport', true, 0, { transport: { source: 'send-exception', elapsedMs: 5 } });
     }
     phase += 1;
     if (phase === 1) {
@@ -272,6 +295,7 @@ const probedDisabled = await main.probe({
 assert.deepEqual(probedDisabled.output, { ok: true });
 await watchStream.return();
 await watchPump;
+assert.ok(watchEvents.some(e => e.type === 'attempt_retry' && e.code === 'transport' && e.failedAttempt === 1 && e.nextAttempt === 2 && e.details?.transport?.source === 'send-exception'));
 assert.ok(watchEvents.some(e => e.type === 'usage' && e.purpose === 'turn' && e.usage.input === 50));
 assert.ok(watchEvents.some(e => e.type === 'usage' && e.purpose === 'probe' && e.usage.input === 12));
 assert.ok(watchEvents.some(e => e.type === 'tool' && e.callId === 'c1' && e.rawArguments === '{"env":"staging"}'));
@@ -400,15 +424,25 @@ console.log('CONSUMER_ESM_OK');
 `;
 
 const CONSUMER_TS = `import {
+  DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+  DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+  DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+  DEFAULT_MODEL_RETRY_ON_MID_STREAM,
   LAYER7_NOTICE_NAMES,
+  MAX_MODEL_RETRY_ATTEMPTS,
+  MAX_MODEL_RETRY_INITIAL_DELAY_MS,
+  MAX_MODEL_RETRY_MAX_DELAY_MS,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
   ModelError,
+  RETRYABLE_MODEL_CODES,
   SESSION_SCHEMA_VERSION,
   ServiceError,
   SessionInspector,
+  TRANSPORT_SOURCES,
   anthropicMessages,
   chatCompletions,
   createAgentServer,
+  createDefaultProtocol,
   createSkillLoader,
   defaultProtocol,
   defineProfile,
@@ -425,12 +459,15 @@ const CONSUMER_TS = `import {
   type ArtifactSlice,
   type ArtifactSource,
   type ArtifactSourceOptions,
+  type AttemptRetryWatchEvent,
   type BranchSummary,
   type CompactionOutcome,
   type ConversationHandle,
   type ConversationMessagesPageOptions,
   type ConversationMessageSummariesOptions,
   type ConversationToolPool,
+  type CustomProxyConfig,
+  type DefaultProtocolOptions,
   type DirectiveBehavior,
   type DiscoveredSkill,
   type ForkSessionOptions,
@@ -448,14 +485,19 @@ const CONSUMER_TS = `import {
   type MessageSummariesOptions,
   type MessageSummary,
   type MessageSummaryPage,
+  type ModelErrorDetails,
+  type ModelRetryOptions,
+  type NormalizedModelRetryPolicy,
   type OpenSessionOptions,
   type OverrideScope,
   type PostEventOptions,
   type PostEventResult,
   type ProbeResult,
+  type ProxyConfig,
   type ReadArtifactOptions,
   type RequestPurpose,
   type ResolveSpawn,
+  type RetryableModelCode,
   type ServerToolView,
   type SessionOverridesPatch,
   type SessionOverridesView,
@@ -488,11 +530,14 @@ const CONSUMER_TS = `import {
   type ToolOwner,
   type ToolPoolOptions,
   type ToolScheduleView,
+  type TransportDiagnostic,
+  type TransportSource,
   type TurnSettleContext,
   type TurnsQueryOptions,
   type UpdateMetadataOptions,
   type UpdateSurfacePatch,
   type UpdateSurfaceResult,
+  type UpstreamDiagnostic,
   type UsageWatchEvent,
   type WatchEvent,
   type WatchUsageAttemptStatus,
@@ -671,6 +716,34 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const purposeVal: RequestPurpose = 'probe';
   const usageStatus: WatchUsageAttemptStatus = 'succeeded';
   let _usageEv: UsageWatchEvent | undefined;
+  let _retryEv: AttemptRetryWatchEvent | undefined;
+  const retryOpts: ModelRetryOptions = {
+    maxAttempts: DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+    initialDelayMs: DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+    maxDelayMs: DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+    retryOnMidStream: DEFAULT_MODEL_RETRY_ON_MID_STREAM,
+  };
+  let _normRetry: NormalizedModelRetryPolicy | undefined;
+  const retryCode: RetryableModelCode = 'stream-idle-timeout';
+  const transSrc: TransportSource = 'send-exception';
+  const transDiag: TransportDiagnostic = { source: transSrc, elapsedMs: 10 };
+  const upDiag: UpstreamDiagnostic = { type: 'api_error' };
+  const errDetails: ModelErrorDetails = { transport: transDiag, upstream: upDiag };
+  const customProxy: CustomProxyConfig = { url: 'http://127.0.0.1:8080', noProxy: ['localhost'] };
+  const proxyCfg: ProxyConfig = customProxy;
+  const protoOpts: DefaultProtocolOptions = { proxy: proxyCfg };
+  const proxiedProto = createDefaultProtocol(protoOpts);
+  void MAX_MODEL_RETRY_ATTEMPTS;
+  void MAX_MODEL_RETRY_INITIAL_DELAY_MS;
+  void MAX_MODEL_RETRY_MAX_DELAY_MS;
+  void RETRYABLE_MODEL_CODES;
+  void TRANSPORT_SOURCES;
+  void _retryEv;
+  void retryOpts;
+  void _normRetry;
+  void retryCode;
+  void errDetails;
+  void proxiedProto;
   void MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES;
   void sSrc;
   void iSrc;

@@ -23,6 +23,13 @@ pub const DEFAULT_MAX_SETTLE_BOUNCES: usize = 5;
 pub const DEFAULT_TASK_BOARD_VISIBILITY: TaskBoardVisibility = TaskBoardVisibility::Tree;
 pub const DEFAULT_TASK_BOARD_STALE_STEPS: usize = 4;
 pub const DEFAULT_TASK_BOARD_MAX_ITEMS: usize = 24;
+pub const DEFAULT_MODEL_RETRY_MAX_ATTEMPTS: u32 = 4;
+pub const MAX_MODEL_RETRY_MAX_ATTEMPTS: u32 = 10;
+pub const DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS: u64 = 500;
+pub const MAX_MODEL_RETRY_INITIAL_DELAY_MS: u64 = 60_000;
+pub const DEFAULT_MODEL_RETRY_MAX_DELAY_MS: u64 = 30_000;
+pub const MAX_MODEL_RETRY_MAX_DELAY_MS: u64 = 300_000;
+pub const DEFAULT_MODEL_RETRY_ON_MID_STREAM: bool = true;
 
 pub(crate) fn valid_profile_id(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -641,7 +648,156 @@ pub struct ContextOptions {
     pub recall_synthesis: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default)]
+/// Bounded in-step retry policy for retryable model protocol errors (`Profile.limits.modelRetry`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelRetryOptions {
+    /// Total attempts per frozen model request (`1` disables automatic retries). Default: `4`. Range: `1..=10`.
+    pub max_attempts: Option<u32>,
+    /// Base backoff delay before the first retry in ms (`0` allows deterministic zero-delay tests). Default: `500`. Range: `0..=60_000`.
+    pub initial_delay_ms: Option<u64>,
+    /// Maximum backoff delay cap in ms (effective `max_delay_ms >= effective initial_delay_ms`). Default: `30_000`. Range: `0..=300_000`.
+    pub max_delay_ms: Option<u64>,
+    /// Whether to retry after `>= 1` non-empty preview delta was emitted on the failed attempt. Default: `true`.
+    pub retry_on_mid_stream: Option<bool>,
+}
+
+impl ModelRetryOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Convenience preset disabling automatic in-step retries (`max_attempts = Some(1)`).
+    pub fn disabled() -> Self {
+        Self {
+            max_attempts: Some(1),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = Some(max_attempts);
+        self
+    }
+
+    pub fn with_initial_delay_ms(mut self, initial_delay_ms: u64) -> Self {
+        self.initial_delay_ms = Some(initial_delay_ms);
+        self
+    }
+
+    pub fn with_max_delay_ms(mut self, max_delay_ms: u64) -> Self {
+        self.max_delay_ms = Some(max_delay_ms);
+        self
+    }
+
+    pub fn with_retry_on_mid_stream(mut self, retry_on_mid_stream: bool) -> Self {
+        self.retry_on_mid_stream = Some(retry_on_mid_stream);
+        self
+    }
+
+    pub fn effective_max_attempts(&self) -> u32 {
+        self.max_attempts.unwrap_or(DEFAULT_MODEL_RETRY_MAX_ATTEMPTS)
+    }
+
+    pub fn effective_initial_delay_ms(&self) -> u64 {
+        self.initial_delay_ms
+            .unwrap_or(DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS)
+    }
+
+    pub fn effective_max_delay_ms(&self) -> u64 {
+        self.max_delay_ms.unwrap_or(DEFAULT_MODEL_RETRY_MAX_DELAY_MS)
+    }
+
+    pub fn effective_retry_on_mid_stream(&self) -> bool {
+        self.retry_on_mid_stream
+            .unwrap_or(DEFAULT_MODEL_RETRY_ON_MID_STREAM)
+    }
+
+    /// Canonical 4-field camelCase JSON representation (identical for omitted, all-`None`, and explicit defaults).
+    pub fn to_canonical_json(&self) -> Value {
+        json!({
+            "maxAttempts": self.effective_max_attempts(),
+            "initialDelayMs": self.effective_initial_delay_ms(),
+            "maxDelayMs": self.effective_max_delay_ms(),
+            "retryOnMidStream": self.effective_retry_on_mid_stream(),
+        })
+    }
+}
+
+/// Fully resolved effective `modelRetry` policy values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedModelRetry {
+    pub max_attempts: u32,
+    pub initial_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub retry_on_mid_stream: bool,
+}
+
+impl ResolvedModelRetry {
+    pub(crate) fn to_canonical_json(&self) -> Value {
+        json!({
+            "maxAttempts": self.max_attempts,
+            "initialDelayMs": self.initial_delay_ms,
+            "maxDelayMs": self.max_delay_ms,
+            "retryOnMidStream": self.retry_on_mid_stream,
+        })
+    }
+}
+
+pub(crate) fn resolve_model_retry(opts: Option<&ModelRetryOptions>) -> ResolvedModelRetry {
+    match opts {
+        Some(mr) => ResolvedModelRetry {
+            max_attempts: mr.effective_max_attempts(),
+            initial_delay_ms: mr.effective_initial_delay_ms(),
+            max_delay_ms: mr.effective_max_delay_ms(),
+            retry_on_mid_stream: mr.effective_retry_on_mid_stream(),
+        },
+        None => ResolvedModelRetry {
+            max_attempts: DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+            initial_delay_ms: DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+            max_delay_ms: DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+            retry_on_mid_stream: DEFAULT_MODEL_RETRY_ON_MID_STREAM,
+        },
+    }
+}
+
+pub(crate) fn validate_model_retry(
+    opts: Option<&ModelRetryOptions>,
+    profile_id: Option<&str>,
+) -> Result<()> {
+    let Some(mr) = opts else {
+        return Ok(());
+    };
+    let make_err = |field: &str| {
+        let mut details = serde_json::Map::new();
+        if let Some(pid) = profile_id {
+            details.insert("profile".to_owned(), json!(pid));
+        }
+        details.insert("field".to_owned(), json!(field));
+        Error::new("invalid-profile", 400).with_details(Value::Object(details))
+    };
+    if let Some(max_attempts) = mr.max_attempts
+        && !(1..=MAX_MODEL_RETRY_MAX_ATTEMPTS).contains(&max_attempts)
+    {
+        return Err(make_err("limits.modelRetry.maxAttempts"));
+    }
+    if let Some(initial_delay_ms) = mr.initial_delay_ms
+        && initial_delay_ms > MAX_MODEL_RETRY_INITIAL_DELAY_MS
+    {
+        return Err(make_err("limits.modelRetry.initialDelayMs"));
+    }
+    if let Some(max_delay_ms) = mr.max_delay_ms
+        && max_delay_ms > MAX_MODEL_RETRY_MAX_DELAY_MS
+    {
+        return Err(make_err("limits.modelRetry.maxDelayMs"));
+    }
+    let resolved = resolve_model_retry(Some(mr));
+    if resolved.max_delay_ms < resolved.initial_delay_ms {
+        return Err(make_err("limits.modelRetry.maxDelayMs"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileLimits {
     pub max_turn_steps: Option<u64>,
     pub max_turn_model_calls: Option<u64>,
@@ -651,6 +807,7 @@ pub struct ProfileLimits {
     pub stream_idle_timeout_ms: Option<u64>,
     pub tool_execution_timeout_ms: Option<u64>,
     pub max_session_tokens: Option<u64>,
+    pub model_retry: Option<ModelRetryOptions>,
 }
 
 #[derive(Clone)]
@@ -931,6 +1088,8 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
     } else {
         None
     };
+
+    validate_model_retry(opts.limits.model_retry.as_ref(), None)?;
 
     Ok(ProfileDefinition {
         id: opts.id,

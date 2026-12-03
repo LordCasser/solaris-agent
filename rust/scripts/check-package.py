@@ -29,6 +29,7 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
+    "src/llm/proxy.rs",
     "src/util/json.rs",
     "src/definitions/skill.rs",
     "src/records/summary.rs",
@@ -57,6 +58,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_11_0_live_skill_loader_metadata_and_trajectory_reads.rs",
     "tests/v0_11_1_openai_responses_reasoning_and_synthetic.rs",
     "tests/v0_12_0_observation_watch_and_followup.rs",
+    "tests/v0_13_0_model_retry_and_transport_diagnostics.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -106,13 +108,14 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind,
-    BranchSummary, CompletionPolicy, CreateSessionOptions, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
-    DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol, DirectiveBehavior,
-    DirectiveOptions, DiscoverSkillsOptions, EffectiveOverrideScope, Error, ForkSessionOptions,
-    HumanInteractionOptions, InheritSkillsMode, InspectorSessionView, KnowledgeOptions,
-    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage, MessagesPageOptions,
-    MessagesPageQuery, MetadataOverride, ModelStream, OverrideScope, ParseSkillOptions,
-    PostEventOptions, ProbeOptions, ProfileOptions, Protocol, ReadArtifactOptions, ResolveSpawnFn,
+    BranchSummary, CompletionPolicy, CreateSessionOptions, CustomProxyConfig, DEFAULT_JOURNAL_FILE,
+    DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol,
+    DirectiveBehavior, DirectiveOptions, DiscoverSkillsOptions, EffectiveOverrideScope, Error,
+    ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, InspectorSessionView,
+    KnowledgeOptions, MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
+    MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelRetryOptions, ModelStream,
+    OverrideScope, ParseSkillOptions, PostEventOptions, ProbeOptions, ProfileOptions, Protocol,
+    ProxyConfig, ReadArtifactOptions, ResolveSpawnFn,
     SESSION_SCHEMA_VERSION, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
     SessionSummaryStatus, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
     SkillDefinition, SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
@@ -202,7 +205,24 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
             }
         })
     }));
-    let _default_proto = DefaultProtocol;
+    let _default_proto = DefaultProtocol::new();
+    let _env_proto = DefaultProtocol::from_env_proxy().unwrap();
+    assert_eq!(_env_proto.proxy_config(), &ProxyConfig::env());
+    let _custom_proto = DefaultProtocol::with_proxy(ProxyConfig::custom(
+        CustomProxyConfig::new()
+            .with_url("http://127.0.0.1:8080")
+            .with_no_proxy(["localhost", "127.0.0.0/8"]),
+    ))
+    .unwrap();
+    let bad_proxy_err = DefaultProtocol::with_proxy(ProxyConfig::url("socks5://127.0.0.1:1080"))
+        .unwrap_err();
+    assert_eq!(bad_proxy_err.code, "invalid-proxy");
+    assert_eq!(bad_proxy_err.status, 400);
+    let _retry_opts = ModelRetryOptions::new()
+        .with_max_attempts(2)
+        .with_initial_delay_ms(100)
+        .with_max_delay_ms(500)
+        .with_retry_on_mid_stream(false);
     let _spawn_hook: ResolveSpawnFn = Arc::new(|_ctx: SpawnResolveContext| {
         Box::pin(async {
             let mut r = SpawnResolution::new();

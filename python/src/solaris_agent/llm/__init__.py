@@ -1,16 +1,41 @@
-"""Built-in streaming model wire protocols, model attempt runner, and default protocol router."""
+"""Built-in streaming model wire protocols, model attempt runner, proxy config, diagnostics, and default router."""
 
 from .anthropic_messages import AnthropicMessages
-from .attempt import run_model_attempt
+from .attempt import (
+    RETRYABLE_MODEL_CODES,
+    build_attempt_retry_event,
+    compute_retry_delay_ms,
+    is_retryable_model_error,
+    run_model_attempt,
+)
 from .chat_completions import ChatCompletions, estimate_input_tokens
 from .default_protocol import DefaultProtocol
 from .openai_responses import OpenAIResponses
+from .proxy import ProxyConfig, ProxyMode, normalize_proxy_config, resolve_proxy_for_url
+from .transport_diagnostics import (
+    MAX_RETRY_AFTER_MS,
+    TRANSPORT_SOURCES,
+    parse_retry_after_ms,
+    public_diagnostics,
+)
 
 __all__ = [
     "AnthropicMessages",
     "ChatCompletions",
     "DefaultProtocol",
+    "MAX_RETRY_AFTER_MS",
     "OpenAIResponses",
+    "ProxyConfig",
+    "ProxyMode",
+    "RETRYABLE_MODEL_CODES",
+    "TRANSPORT_SOURCES",
+    "build_attempt_retry_event",
+    "compute_retry_delay_ms",
     "estimate_input_tokens",
+    "is_retryable_model_error",
+    "normalize_proxy_config",
+    "parse_retry_after_ms",
+    "public_diagnostics",
+    "resolve_proxy_for_url",
     "run_model_attempt",
 ]

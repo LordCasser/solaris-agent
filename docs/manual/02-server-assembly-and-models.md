@@ -77,16 +77,20 @@
 
 - **语义输出上限**：`clamp(min(maxOutputTokens, contextTokens) × 4, 1 MiB, 8 MiB)`，按解码后的正文 + 推理 + 工具参数 UTF-8 字节累计，超限报不可重试 `ModelError('model-output-too-large')`。
 - **传输流上限**：`min(max(4 MiB, 语义上限 × 8), 64 MiB)`（或由 `streamByteLimit` 覆写），单 SSE 帧独立受 `1 MiB` 保护，超限报不可重试 `ModelError('model-stream-too-large')`。
-- **`DefaultProtocol` 装饰器**：三语言均从包根导出 `defaultProtocol` / `DefaultProtocol`，宿主可用薄层装饰器包装自定义审计、指标或网关参数覆写，无需重写协议编解码：
+- **`DefaultProtocol` 装饰器与原生可选代理配置（默认直连 `no_proxy`）**：三语言均从包根导出 `defaultProtocol` / `createDefaultProtocol` / `DefaultProtocol` 及 `ProxyConfig`（零新增第三方依赖），缺省始终保持直连（`none` / `no_proxy`），按需支持 `env`（每次请求按小写优先解析 `http_proxy`/`HTTP_PROXY`/`https_proxy`/`HTTPS_PROXY`/`all_proxy`/`ALL_PROXY`/`no_proxy`/`NO_PROXY`，非法或不受支持协议如 `socks5://` 请求期 fail-closed 返回 `transport`/`send-exception`，Python 保持 `trust_env=False` 避免 `.netrc` 注入）与 `custom`（互斥 `url` 或分协议 `http`/`https` + 统一 `noProxy` 匹配器支持 `*`/域名后缀/IP/CIDR/`:port`，仅 `http://`/`https://`，构造期非法报 `400 invalid-proxy`，UTF-8 Basic 认证在 `Debug`/`repr` 脱敏防泄露，严禁自动跟随 3xx 且 HTTPS `CONNECT` 握手零上游头泄露）。宿主可继续用薄层装饰器包装自定义审计、指标或网关参数覆写，无需重写协议编解码：
 
 ```ts
-// TypeScript：使用 defaultProtocol 包装自定义协议观察/改写
-import { defaultProtocol, type ProviderProtocol } from 'solaris-agent';
+// TypeScript：使用 defaultProtocol 或 createDefaultProtocol({ proxy }) 包装自定义协议观察/代理路由
+import { createDefaultProtocol, defaultProtocol, type ProviderProtocol } from 'solaris-agent';
+
+const baseProtocol = createDefaultProtocol({
+  proxy: { url: 'http://proxy.corp:8080', noProxy: ['localhost', '127.0.0.1', '.internal.corp'] },
+});
 
 const auditedProtocol: ProviderProtocol = {
   async *stream(request, signal) {
     const start = Date.now();
-    for await (const event of defaultProtocol.stream(request, signal)) {
+    for await (const event of baseProtocol.stream(request, signal)) {
       if (event.type === 'result') {
         metrics.record(request.provider.id, request.payload.model, Date.now() - start, event.usage);
       }
@@ -95,6 +99,8 @@ const auditedProtocol: ProviderProtocol = {
   },
 };
 ```
+
+- **零依赖 HTTP `Retry-After`、无散文 `Error.details` 与默认零 `stderr`**：三内置协议在真实 HTTP `429`/`503` 读取响应体前解析 `Retry-After`（整数秒饱和钳位 + 严格 RFC 7231 IMF-fixdate，上限 `300_000 ms`），将封闭 7 枚举无散文 `details.transport` / `incomplete-stream` / `stream-idle-timeout` / `rate-limit` / 2xx 非 SSE `invalid-stream` 经按码白名单 `publicDiagnostics` 落盘至 `attempt.error.details` 与 `turn.error.details` 并透出 `turn_failed`/`attempt_retry`，默认向进程 `stderr`/`fd 2` 写入 `0` 字节（Rust `llm/` 零 `unsafe`）。
 
 ---
 

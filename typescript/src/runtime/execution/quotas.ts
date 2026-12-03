@@ -166,6 +166,12 @@ export class TurnQuotaTracker {
     }
   }
 
+  /** Whether another foreground model call fits within `maxTurnModelCalls` without mutating counters. */
+  hasModelCallBudget(limits: ProfileLimits): boolean {
+    if (limits.maxTurnModelCalls === undefined) return true;
+    return this.modelCalls < limits.maxTurnModelCalls;
+  }
+
   /** Check and record one foreground model call (sideband/compaction calls bypass this). */
   checkAndRecordModelCall(limits: ProfileLimits): void {
     if (limits.maxTurnModelCalls !== undefined && this.modelCalls >= limits.maxTurnModelCalls) {

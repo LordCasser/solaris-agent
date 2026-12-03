@@ -227,8 +227,22 @@ impl Session {
             ("streamIdleTimeoutMs", "stream_idle_timeout_ms"),
             ("toolExecutionTimeoutMs", "tool_execution_timeout_ms"),
         ];
+        // Reject unknown / non-scalar keys (including `modelRetry` / `model_retry`).
+        for key in obj.keys() {
+            let known = key_map
+                .iter()
+                .any(|(camel, snake)| key == camel || key == snake);
+            if !known {
+                return Err(Error::new("invalid-limits", 400).with_details(json!({"field": key})));
+            }
+        }
         let mut parsed: BTreeMap<String, u64> = BTreeMap::new();
         for (camel, snake) in key_map {
+            let has_camel = obj.contains_key(camel);
+            let has_snake = obj.contains_key(snake);
+            if has_camel && has_snake {
+                return Err(Error::new("invalid-limits", 400).with_details(json!({"field": camel})));
+            }
             if let Some(val) = obj.get(camel).or_else(|| obj.get(snake)) {
                 let n = val.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
                     Error::new("invalid-limits", 400).with_details(json!({"field": camel}))

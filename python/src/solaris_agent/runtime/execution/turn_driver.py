@@ -405,7 +405,9 @@ class ConversationTurnDriver:
                     layer7_notices=layer7_notices,
                     limits=limits,
                     scheduling_enabled=scheduling_enabled,
-                    fail_turn_fn=lambda tid, rid, code, msg: fail_turn(self, tid, rid, code, msg),
+                    fail_turn_fn=lambda tid, rid, code, msg, det=None: fail_turn(
+                        self, tid, rid, code, msg, details=det
+                    ),
                 )
                 if step_res["action"] == "return":
                     return
@@ -444,7 +446,14 @@ class ConversationTurnDriver:
 
         except ServiceError as exc:
             if not self._cancel_event.is_set():
-                await fail_turn(self, turn_id, request_id, exc.code, str(exc))
+                await fail_turn(
+                    self,
+                    turn_id,
+                    request_id,
+                    exc.code,
+                    str(exc),
+                    details=exc.details,
+                )
         except asyncio.CancelledError:
             return
         except Exception as exc:

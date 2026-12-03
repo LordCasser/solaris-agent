@@ -15,8 +15,11 @@ import type { Provider, ProviderModel } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ModelErrorDetails, UpstreamDiagnostic } from '../errors/modelError.js';
+import { epochMs, now } from '../util/time.js';
+import { postSseRequest } from './httpTransport.js';
+import type { NormalizedProxyConfig } from './proxy.js';
 import { usage, usageFields } from './usage.js';
-import { emitTransportDiagnostic } from './transportDiagnostics.js';
+import { clampCountedBytes, clampElapsedMs, emitTransportDiagnostic } from './transportDiagnostics.js';
 
 function normalized(raw: Record<string, any>): Usage {
   if(!raw||typeof raw!=='object'||Array.isArray(raw))throw new ModelError('invalid-usage');
@@ -47,12 +50,142 @@ export function foldUsage(previous: UsageTally, block: Usage, confirming: boolea
   return { tally: { usage: values, final }, finalFields };
 }
 
+export const MAX_RETRY_AFTER_MS = 300_000;
+
+const IMF_WEEKDAYS: ReadonlySet<string> = new Set(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']);
+const IMF_MONTHS: Readonly<Record<string, number>> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+};
+
+function trimAsciiOws(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value.charCodeAt(start) === 0x20 || value.charCodeAt(start) === 0x09)) start += 1;
+  while (end > start && (value.charCodeAt(end - 1) === 0x20 || value.charCodeAt(end - 1) === 0x09)) end -= 1;
+  return value.slice(start, end);
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, monthIndex: number): number {
+  switch (monthIndex) {
+    case 1: return isLeapYear(year) ? 29 : 28;
+    case 3:
+    case 5:
+    case 8:
+    case 10: return 30;
+    default: return 31;
+  }
+}
+
+/** Parse the first HTTP `Retry-After` value (delta-seconds or strict RFC 7231 IMF-fixdate, GMT-only).
+ *  Returns clamped milliseconds in `0..=300_000` when valid (including `0` and valid past dates),
+ *  or `undefined` when absent or malformed. */
+export function parseRetryAfterMs(header: string | null | undefined, nowMs = epochMs(now())): number | undefined {
+  if (typeof header !== 'string') return undefined;
+  const trimmed = trimAsciiOws(header);
+  if (trimmed.length === 0) return undefined;
+
+  // 1. Delta-seconds (first header value if JS `Headers.get` comma-joined duplicates).
+  const deltaMatch = /^([0-9]+)(?:[ \t]*,|$)/.exec(trimmed);
+  if (deltaMatch !== null) {
+    const digits = deltaMatch[1]!;
+    let secs = 0;
+    for (let i = 0; i < digits.length; i += 1) {
+      secs = secs * 10 + (digits.charCodeAt(i) - 48);
+      if (secs >= 300) return MAX_RETRY_AFTER_MS;
+    }
+    return Math.min(MAX_RETRY_AFTER_MS, secs * 1000);
+  }
+
+  // 2. Strict RFC 7231 IMF-fixdate: `Day, DD Mon YYYY HH:MM:SS GMT` (first value if comma-joined).
+  const dateMatch = /^([A-Z][a-z]{2}), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) ([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT(?:[ \t]*,|$)/.exec(trimmed);
+  if (dateMatch === null) return undefined;
+  const weekday = dateMatch[1]!;
+  const day = Number(dateMatch[2]!);
+  const monthName = dateMatch[3]!;
+  const year = Number(dateMatch[4]!);
+  const hour = Number(dateMatch[5]!);
+  const minute = Number(dateMatch[6]!);
+  const second = Number(dateMatch[7]!);
+
+  if (!IMF_WEEKDAYS.has(weekday)) return undefined;
+  const monthIndex = IMF_MONTHS[monthName];
+  if (monthIndex === undefined) return undefined;
+  if (day < 1 || day > daysInMonth(year, monthIndex)) return undefined;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+
+  const dt = new Date(0);
+  dt.setUTCFullYear(year, monthIndex, day);
+  dt.setUTCHours(hour, minute, second, 0);
+  const parsedMs = dt.getTime();
+  if (!Number.isFinite(parsedMs)) return undefined;
+  const diff = parsedMs - nowMs;
+  if (diff <= 0) return 0;
+  return Math.min(MAX_RETRY_AFTER_MS, Math.trunc(diff));
+}
+
 export function responseError(status: number, code: string | undefined) {
   if (code === 'context_length_exceeded' || code === 'context_overflow') return new ModelError('context-overflow');
   if (status === 401 || status === 403) return new ModelError('model-auth');
   if (status === 429) return new ModelError('rate-limit',true);
   if (status >= 500) return new ModelError('transport',true);
   return new ModelError('invalid-request');
+}
+
+/** Classify a real non-2xx HTTP response with `Retry-After` (429/503) and bounded prose-free diagnostics. */
+export function httpResponseError(
+  status: number,
+  code: string | undefined,
+  started: number,
+  rawRetryAfter: string | null,
+): ModelError {
+  if (code === 'context_length_exceeded' || code === 'context_overflow') {
+    return new ModelError('context-overflow', false, 0);
+  }
+  if (status === 401 || status === 403) {
+    return new ModelError('model-auth', false, 0);
+  }
+  if (status === 429) {
+    const retryAfterMs = parseRetryAfterMs(rawRetryAfter);
+    const details: ModelErrorDetails = retryAfterMs !== undefined
+      ? { status: 429, retryAfterMs }
+      : { status: 429 };
+    return new ModelError('rate-limit', true, retryAfterMs ?? 0, details);
+  }
+  if (status >= 500) {
+    const retryAfterMs = status === 503 ? parseRetryAfterMs(rawRetryAfter) : undefined;
+    const diag = emitTransportDiagnostic('http-response-5xx', started, { status });
+    return new ModelError(
+      'transport',
+      true,
+      retryAfterMs ?? 0,
+      diag !== undefined ? { transport: diag } : undefined,
+    );
+  }
+  return new ModelError('invalid-request', false, 0);
+}
+
+/** Build a retryable `incomplete-stream` `ModelError` with bounded `{ elapsedMs, bytes? }`. */
+export function incompleteStreamError(started: number, bytes?: number): ModelError {
+  const counted = clampCountedBytes(bytes);
+  return new ModelError('incomplete-stream', true, 0, {
+    elapsedMs: clampElapsedMs(started),
+    ...(counted === undefined ? {} : { bytes: counted }),
+  });
 }
 
 /** A 2xx body that is not SSE is classified from at most this many bytes. */
@@ -112,13 +245,19 @@ function embeddedStatus(error: Record<string, unknown>): number | undefined {
 function fromErrorObject(status: number, error: Record<string, unknown>, started: number, bytes: number): ModelError {
   const placed = tokenClass(error);
   if (placed) {
-    if (placed.code==='transport') emitTransportDiagnostic('non-sse-error-token', started, { bytes });
+    if (placed.code === 'transport') {
+      const diag = emitTransportDiagnostic('non-sse-error-token', started, { bytes });
+      return new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+    }
     return new ModelError(placed.code, placed.retryable);
   }
   const embedded = embeddedStatus(error);
-  if (embedded!==undefined) {
+  if (embedded !== undefined) {
     const failure = responseError(embedded, undefined);
-    if (failure.code==='transport') emitTransportDiagnostic('non-sse-embedded-status', started, { bytes, status: embedded });
+    if (failure.code === 'transport') {
+      const diag = emitTransportDiagnostic('non-sse-embedded-status', started, { bytes, status: embedded });
+      return new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+    }
     return failure;
   }
   return responseError(status, undefined);
@@ -179,16 +318,22 @@ export function streamError(value: unknown, started: number, bytes: number): Mod
   const placed = tokenClass(value);
   if (!placed) {
     const embedded = embeddedStatus(value);
-    if (embedded!==undefined) {
+    if (embedded !== undefined) {
       const failure = responseError(embedded, undefined);
-      if (failure.code==='transport') emitTransportDiagnostic('sse-embedded-status', started, { bytes, status: embedded });
+      if (failure.code === 'transport') {
+        const diag = emitTransportDiagnostic('sse-embedded-status', started, { bytes, status: embedded });
+        return new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+      }
       return failure;
     }
-    return new ModelError('model-error',false,0,upstreamDiagnostic(value));
+    return new ModelError('model-error', false, 0, upstreamDiagnostic(value));
   }
-  const details = placed.code==='model-error' ? upstreamDiagnostic(value) : undefined;
-  if (placed.code==='transport') emitTransportDiagnostic('sse-error-token', started, { bytes });
-  return new ModelError(placed.code,placed.retryable,0,details);
+  if (placed.code === 'transport') {
+    const diag = emitTransportDiagnostic('sse-error-token', started, { bytes });
+    return new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+  }
+  const details = placed.code === 'model-error' ? upstreamDiagnostic(value) : undefined;
+  return new ModelError(placed.code, placed.retryable, 0, details);
 }
 
 /** Decode the bounded sample as UTF-8. A cut on the bound may split the last
@@ -248,14 +393,29 @@ export function eventStreamType(header: string | null): boolean {
   return essence === 'text/event-stream';
 }
 
+function nonSseDiagnosticCode(parsed: Record<string, unknown> | undefined): string | undefined {
+  if (parsed === undefined) return undefined;
+  const candidates: unknown[] = [];
+  if (typeof parsed.error === 'string') candidates.push(parsed.error);
+  candidates.push(parsed.code);
+  for (const item of candidates) {
+    if (typeof item === 'string' && TOKEN_SHAPE.test(item)) return item;
+  }
+  return undefined;
+}
+
 /** Classify a 2xx body that is not `text/event-stream` from its bounded error
-    object. Any other shape stays `invalid-stream`; neither the body nor its
-    `message` is copied onto the error. */
+    object. Any other shape stays `invalid-stream` with bounded `{ status, code? }`;
+    neither the body nor its `message` is copied onto the error. */
 export function nonSseError(status: number, sample: Buffer, truncated: boolean, started: number, bytes: number): ModelError {
-  const parsed = firstJsonObject(boundedText(sample,truncated));
+  const parsed = firstJsonObject(boundedText(sample, truncated));
   const error = parsed?.error;
-  if (isRecord(error)) return fromErrorObject(status,error,started,bytes);
-  return new ModelError('invalid-stream');
+  if (isRecord(error)) return fromErrorObject(status, error, started, bytes);
+  const diagCode = nonSseDiagnosticCode(parsed);
+  const details: ModelErrorDetails | undefined = status >= 200 && status <= 299
+    ? { status, ...(diagCode === undefined ? {} : { code: diagCode }) }
+    : undefined;
+  return new ModelError('invalid-stream', false, 0, details);
 }
 
 /** Read no more than the bounded sample of a 2xx body that is not an event
@@ -526,13 +686,18 @@ function completeToolCalls(calls: Map<number, PartialToolCall>): ModelToolCall[]
     before the request is sent. `payload.model` stays the wire name and is what
     the request body sends. One call performs exactly one HTTP request; retry
     accounting belongs to core. */
-export async function* streamChatCompletions(request: ModelRequest, signal: AbortSignal, entry?: ProviderModel): AsyncGenerator<ModelEvent> {
+export async function* streamChatCompletions(
+  request: ModelRequest,
+  signal: AbortSignal,
+  entry?: ProviderModel,
+  proxyConfig?: NormalizedProxyConfig,
+): AsyncGenerator<ModelEvent> {
     const { provider, payload, secret } = request;
     // Resolve before `fetch`. An ambiguous wire, and an SDK entry that was not
     // selected, must not open a connection under another item's ceiling.
     const selected = arguments.length >= 3 ? entry : uniqueWireEntry(provider, payload.model);
     const {semantic: semanticLimit, transport: transportLimit}=ceilings(selected, payload);
-    // Duration of every diagnostic is from this call, including the stderr default.
+    // Duration of every diagnostic is measured from this call.
     const started = Date.now();
     // Assembly validates the address choice, query, and ownership of the configured headers.
     const url = provider.baseUrl === undefined
@@ -546,33 +711,57 @@ export async function* streamChatCompletions(request: ModelRequest, signal: Abor
       // `manual` keeps a 3xx as a response, so the status table below classifies it as a
       // configuration error (invalid-request); `error` would hide the status behind a
       // transport failure and `follow` would send the request somewhere else.
-      response = await fetch(url, { method:'POST',signal,redirect:'manual', headers: [
-        ...Object.entries(provider.endpoint?.headers ?? {}),
-        ['content-type', 'application/json'],
-        ['accept', 'text/event-stream'],
-        provider.auth.scheme === 'bearer'
-          ? ['authorization', `Bearer ${secret}`]
-          : [provider.auth.header ?? 'x-api-key', secret],
-      ], body:JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[provider.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}) });
-    } catch { signal.throwIfAborted(); emitTransportDiagnostic('send-exception', started); throw new ModelError('transport',true); }
+      response = await postSseRequest(url, {
+        signal,
+        headers: [
+          ...Object.entries(provider.endpoint?.headers ?? {}),
+          ['content-type', 'application/json'],
+          ['accept', 'text/event-stream'],
+          provider.auth.scheme === 'bearer'
+            ? ['authorization', `Bearer ${secret}`]
+            : [provider.auth.header ?? 'x-api-key', secret],
+        ],
+        body: JSON.stringify({model:payload.model,...wireInput(payload),stream:true,stream_options:{include_usage:true},[provider.outputLimitField ?? 'max_completion_tokens']:payload.maxOutputTokens}),
+      }, proxyConfig);
+    } catch {
+      signal.throwIfAborted();
+      const diag = emitTransportDiagnostic('send-exception', started);
+      throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+    }
     if (!response.ok) {
+      const rawRetryAfter = response.status === 429 || response.status === 503
+        ? response.headers.get('retry-after')
+        : null;
       let code: string|undefined;
       // Never persist or expose the provider's error body, which may echo secrets or inputs.
       try {
         const reader=response.body?.getReader();
         if(reader) {
           const first=await reader.read(); await reader.cancel();
-          if(first.value && first.value.byteLength<=8192) code=JSON.parse(new TextDecoder().decode(first.value))?.error?.code;
+          if(first.value && first.value.byteLength<=8192) {
+            const parsed: unknown = JSON.parse(new TextDecoder().decode(first.value));
+            if (isRecord(parsed) && isRecord(parsed.error)) {
+              code = typeof parsed.error.code === 'string'
+                ? parsed.error.code
+                : typeof parsed.error.type === 'string'
+                  ? parsed.error.type
+                  : undefined;
+            }
+          }
         }
       } catch { /* Status still determines the safe error. */ }
-      const failure = responseError(response.status,code);
-      // Only a real HTTP 5xx. A 5xx sampled down to context-overflow is not transport.
-      if (failure.code==='transport') emitTransportDiagnostic('http-response-5xx', started, { status: response.status });
-      throw failure;
+      throw httpResponseError(response.status, code, started, rawRetryAfter);
     }
     if (!eventStreamType(response.headers.get('content-type'))) {
-      const { sample, truncated, bytes } = await boundedBody(response);
-      throw nonSseError(response.status,sample,truncated,started,bytes);
+      let bodySample: { sample: Buffer; truncated: boolean; bytes: number };
+      try {
+        bodySample = await boundedBody(response);
+      } catch {
+        signal.throwIfAborted();
+        const diag = emitTransportDiagnostic('stream-read-exception', started);
+        throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+      }
+      throw nonSseError(response.status, bodySample.sample, bodySample.truncated, started, bodySample.bytes);
     }
     if (!response.body) throw new ModelError('invalid-stream');
     // Headers plus a body are the evidence. Notify before the first read, so a
@@ -669,7 +858,7 @@ export async function* streamChatCompletions(request: ModelRequest, signal: Abor
         // An unfinished residual is one frame that never completed.
         if(bufferBytes>FRAME_LIMIT)throw new ModelError('model-stream-too-large');
       }
-      if(!done || !finish || buffer.trim())throw new ModelError('incomplete-stream',true);
+      if(!done || !finish || buffer.trim())throw incompleteStreamError(started, total);
       if(sawLegacyFunctionCall&&finish!=='length')throw new ModelError('invalid-stream');
       const completedCalls = finish === 'length' ? [] : completeToolCalls(toolCalls);
       // Named tool streams may end a complete call list with `stop`. That is
@@ -682,7 +871,12 @@ export async function* streamChatCompletions(request: ModelRequest, signal: Abor
         ...(completedCalls.length ? { toolCalls: completedCalls } : {}),
         ...(finalUsage?{usage:finalUsage,finalFields}:{}),
       };
-    } catch(error) { signal.throwIfAborted(); if(error instanceof ModelError)throw error; emitTransportDiagnostic('stream-read-exception', started, { bytes: total }); throw new ModelError('transport',true); }
+    } catch(error) {
+      signal.throwIfAborted();
+      if(error instanceof ModelError)throw error;
+      const diag = emitTransportDiagnostic('stream-read-exception', started, { bytes: total });
+      throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+    }
     finally { await reader.cancel().catch(()=>{}); reader.releaseLock(); }
 }
 

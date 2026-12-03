@@ -1297,6 +1297,7 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
         tools: ['echo'],
         context: { recall: { synthesis: true } },
         delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2 },
+        limits: { modelRetry: { maxAttempts: 1 } },
       }),
       defineProfile({
         id: 'worker',

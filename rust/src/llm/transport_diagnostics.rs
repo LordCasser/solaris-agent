@@ -1,19 +1,18 @@
-//! `transport` 失败的进程内归因。
+//! Structured prose-free model error diagnostics, closed retryable code set,
+//! strict HTTP `Retry-After` parsing, and optional test-only diagnostic sink (Layer 2).
 //!
-//! 协议把多条原因收成同一个 `transport`。每条实际归并写一行有界 JSON,
-//! 让宿主事后能分开它们。这不是 attempt、Journal,也不是 [`crate::errors::Error`]
-//! 的字段:公开码和 `retryable` 仍是分类器原来的决定。
-//!
-//! 默认写 stderr(文件描述符 2,绕过测试框架的捕获)。[`install_transport_diagnostics`]
-//! 替换这一进程级写入,`None` 恢复 stderr。crate 根不导出这个 seam。写入失败
-//! 和 sink 的 panic 被吞掉,不改变正在抛出的失败。
+//! Zero `unsafe` code. Default diagnostic sink is a pure no-op — NEVER writes raw
+//! bytes to `stderr` or POSIX `fd 2`. Structured bounded diagnostics are attached directly
+//! onto [`crate::errors::Error::details`] and sanitized through [`public_diagnostics`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-/// 封闭七类。只有 `http-response-5xx` 是传输层真实 HTTP 5xx。
-const SOURCES: [&str; 7] = [
+use serde_json::{Map, Value, json};
+
+/// Closed 7-value transport failure attribution enum.
+pub(crate) const TRANSPORT_SOURCES: [&str; 7] = [
     "send-exception",
     "http-response-5xx",
     "sse-error-token",
@@ -23,19 +22,32 @@ const SOURCES: [&str; 7] = [
     "stream-read-exception",
 ];
 
-/// `status` 只属于真实 HTTP 5xx 和两类内嵌数值状态。
+/// Only real HTTP 5xx and embedded 5xx numeric codes may carry `status`.
 const STATUS_SOURCES: [&str; 3] = [
     "http-response-5xx",
     "sse-embedded-status",
     "non-sse-embedded-status",
 ];
 
-const DAY_MS: u64 = 86_400_000;
-/// 协议自己的传输上限。跑飞的计数不能把事件撑大。
-const MAX_COUNTED_BYTES: u64 = 64 * 1024 * 1024;
+/// Closed 4-code retryable model failure set (shared with runtime retry eligibility & observation).
+pub(crate) const RETRYABLE_MODEL_CODES: [&str; 4] = [
+    "transport",
+    "rate-limit",
+    "incomplete-stream",
+    "stream-idle-timeout",
+];
+
+pub(crate) const DAY_MS: u64 = 86_400_000;
+pub(crate) const MAX_COUNTED_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_RETRY_AFTER_MS: u64 = 300_000;
 const MAX_LINE_BYTES: usize = 256;
 
-/// 交给 sink 的事件。JSON 键是 `source` / `elapsedMs` / `bytes` / `status`。
+/// Returns `true` iff `code` belongs to the closed retryable model failure set.
+pub(crate) fn is_retryable_model_code(code: &str) -> bool {
+    RETRYABLE_MODEL_CODES.contains(&code)
+}
+
+/// Bounded transport diagnostic record (`source`, `elapsedMs`, optional `bytes`, optional `status`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TransportDiagnostic {
     pub source: &'static str,
@@ -44,7 +56,22 @@ pub(crate) struct TransportDiagnostic {
     pub status: Option<u16>,
 }
 
-/// 调用方只能交这两个数。负值、越界和错误来源上的 `status` 在这里丢掉。
+impl TransportDiagnostic {
+    pub(crate) fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("source".to_owned(), json!(self.source));
+        obj.insert("elapsedMs".to_owned(), json!(self.elapsed_ms));
+        if let Some(bytes) = self.bytes {
+            obj.insert("bytes".to_owned(), json!(bytes));
+        }
+        if let Some(status) = self.status {
+            obj.insert("status".to_owned(), json!(status));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Numeric-only extra inputs for transport attribution (never accepts strings/prose/URLs).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TransportExtra {
     pub bytes: Option<i64>,
@@ -62,22 +89,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// 替换 stderr 那一行,或用 `None` 恢复。不从 crate 根导出。
+/// Install a process-wide test sink, or pass `None` to restore the default no-op sink.
 #[cfg(test)]
 pub(crate) fn install_transport_diagnostics(next: Option<TransportDiagnosticSink>) {
     let mut guard = GLOBAL.lock().unwrap_or_else(|poison| poison.into_inner());
     *guard = next;
 }
 
-/// 实际交给 sink 的条数。被拒绝的来源不计。
+/// Number of bounded transport diagnostics constructed in this process (rejected sources excluded).
 #[cfg(test)]
 pub(crate) fn transport_diagnostics_built() -> u64 {
     BUILT.load(Ordering::Relaxed)
 }
 
 fn thread_override() -> Option<TransportDiagnosticSink> {
-    // 集成测试链接的是非 cfg(test) 构建,这条覆盖只在 crate 内测试里存在,
-    // 用来避开并行用例抢同一个进程级 sink。生产路径永远是 None。
     #[cfg(test)]
     {
         LOCAL.with(|slot| slot.borrow().clone())
@@ -88,16 +113,20 @@ fn thread_override() -> Option<TransportDiagnosticSink> {
     }
 }
 
-fn capped_elapsed(delta_ms: u128) -> u64 {
+pub(crate) fn capped_elapsed(delta_ms: u128) -> u64 {
     u64::try_from(delta_ms).unwrap_or(u64::MAX).min(DAY_MS)
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(crate) fn clamp_elapsed_ms(started: Instant) -> u64 {
     capped_elapsed(
         Instant::now()
             .saturating_duration_since(started)
             .as_millis(),
     )
+}
+
+pub(crate) fn clamp_bytes(value: u64) -> u64 {
+    value.min(MAX_COUNTED_BYTES)
 }
 
 fn counted_bytes(value: Option<i64>) -> Option<u64> {
@@ -122,12 +151,16 @@ fn counted_status(source: &str, value: Option<i64>) -> Option<u16> {
         .filter(|status| (500..=599).contains(status))
 }
 
-/// 一条事件只有封闭来源和数字。`extra` 里的其它内容没有入口。
-fn bound(source: &str, started: Instant, extra: TransportExtra) -> Option<TransportDiagnostic> {
-    let source = SOURCES.into_iter().find(|label| *label == source)?;
+/// Build a bounded `TransportDiagnostic` from closed `source` and numeric `extra`.
+pub(crate) fn bound(
+    source: &str,
+    started: Instant,
+    extra: TransportExtra,
+) -> Option<TransportDiagnostic> {
+    let source = TRANSPORT_SOURCES.into_iter().find(|label| *label == source)?;
     Some(TransportDiagnostic {
         source,
-        elapsed_ms: elapsed_ms(started),
+        elapsed_ms: clamp_elapsed_ms(started),
         bytes: counted_bytes(extra.bytes),
         status: counted_status(source, extra.status),
     })
@@ -151,39 +184,11 @@ fn encode(event: &TransportDiagnostic) -> Option<String> {
     Some(line)
 }
 
-fn write_fd(fd: i32, mut data: &[u8]) {
-    while !data.is_empty() {
-        let written = unsafe { write(fd, data.as_ptr().cast(), data.len()) };
-        if written < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-        if written == 0 {
-            return;
-        }
-        data = &data[written as usize..];
-    }
-}
-
-unsafe extern "C" {
-    unsafe fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
-}
-
-fn write_stderr_line(line: &str) {
-    let mut bytes = Vec::with_capacity(line.len() + 1);
-    bytes.extend_from_slice(line.as_bytes());
-    bytes.push(b'\n');
-    write_fd(2, &bytes);
-}
-
 fn invoke(sink: TransportDiagnosticSink, event: &TransportDiagnostic) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(event)));
 }
 
-fn deliver(event: &TransportDiagnostic, line: &str) {
+fn deliver(event: &TransportDiagnostic) {
     if let Some(sink) = thread_override() {
         invoke(sink, event);
         return;
@@ -194,21 +199,250 @@ fn deliver(event: &TransportDiagnostic, line: &str) {
         .clone();
     if let Some(sink) = global {
         invoke(sink, event);
-        return;
     }
-    write_stderr_line(line);
+    // Default sink is a pure no-op: NEVER writes raw bytes to stderr / fd 2.
 }
 
-/// 通知当前 sink。`source` 必须已经是七个标签之一;其它字符串整条丢弃。
-pub(crate) fn emit_transport_diagnostic(source: &str, started: Instant, extra: TransportExtra) {
-    let Some(event) = bound(source, started, extra) else {
-        return;
-    };
-    let Some(line) = encode(&event) else {
-        return;
-    };
+/// Build, notify any explicitly installed test sink (no-op by default), and return
+/// `Some({"transport": ...})` for attachment onto `Error::details`.
+pub(crate) fn emit_transport_diagnostic(
+    source: &str,
+    started: Instant,
+    extra: TransportExtra,
+) -> Option<Value> {
+    let event = bound(source, started, extra)?;
+    let _line = encode(&event)?;
     BUILT.fetch_add(1, Ordering::Relaxed);
-    deliver(&event, &line);
+    deliver(&event);
+    Some(json!({"transport": event.to_json()}))
+}
+
+// ==================== Strict HTTP Retry-After Parser (Zero-Dep) ====================
+
+fn parse_two_digits(b: &[u8]) -> Option<u32> {
+    if b.len() != 2 || !b[0].is_ascii_digit() || !b[1].is_ascii_digit() {
+        return None;
+    }
+    Some(u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0'))
+}
+
+fn parse_four_digits(b: &[u8]) -> Option<i64> {
+    if b.len() != 4 || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut val = 0i64;
+    for &ch in b {
+        val = val * 10 + i64::from(ch - b'0');
+    }
+    Some(val)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's exact civil-date to Unix days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parse strict RFC 7231 IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`) into UTC epoch ms.
+fn parse_imf_fixdate_epoch_ms(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 29 {
+        return None;
+    }
+    let day_name = std::str::from_utf8(&b[0..3]).ok()?;
+    if !matches!(day_name, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun") {
+        return None;
+    }
+    if &b[3..5] != b", " || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' {
+        return None;
+    }
+    if b[19] != b':' || b[22] != b':' || &b[25..29] != b" GMT" {
+        return None;
+    }
+    let day = parse_two_digits(&b[5..7])?;
+    let month_name = std::str::from_utf8(&b[8..11]).ok()?;
+    let month: u32 = match month_name {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year = parse_four_digits(&b[12..16])?;
+    let hour = parse_two_digits(&b[17..19])?;
+    let minute = parse_two_digits(&b[20..22])?;
+    let second = parse_two_digits(&b[23..25])?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    secs.checked_mul(1000)
+}
+
+/// Parse an HTTP `Retry-After` header value into bounded milliseconds `0..=300_000`.
+///
+/// Supports:
+/// - Non-negative ASCII delta-seconds (`^\d+$`), saturating huge integers to `300_000 ms`.
+/// - Strict RFC 7231 IMF-fixdate (`Day, DD Mon YYYY HH:MM:SS GMT`, strict leap-year calendar,
+///   GMT-only; valid past timestamps return `Some(0)`).
+/// Returns `None` when empty or invalid.
+pub(crate) fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<u64> {
+    let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let mut secs: u64 = 0;
+        for b in trimmed.bytes() {
+            secs = secs.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+            if secs >= MAX_RETRY_AFTER_MS / 1000 {
+                return Some(MAX_RETRY_AFTER_MS);
+            }
+        }
+        return Some(secs.saturating_mul(1000).min(MAX_RETRY_AFTER_MS));
+    }
+    let target_ms = parse_imf_fixdate_epoch_ms(trimmed)?;
+    let diff = target_ms.saturating_sub(now_ms);
+    if diff <= 0 {
+        Some(0)
+    } else {
+        Some((diff as u64).min(MAX_RETRY_AFTER_MS))
+    }
+}
+
+// ==================== Code-Keyed Prose-Free Sanitizer ====================
+
+/// Safe ASCII token shape: `^[A-Za-z0-9._:/-]{1,64}$`.
+fn is_safe_ascii_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+fn bounded_u64(val: Option<&Value>, min: u64, max: u64) -> Option<u64> {
+    val.and_then(Value::as_u64)
+        .filter(|n| *n >= min && *n <= max)
+}
+
+/// Strict per-`code` allowlisted sanitizer for persisted/watch model error diagnostics.
+///
+/// Strips unknown keys, mismatched-code keys, prose (including `upstream.message`), URLs,
+/// credentials, and out-of-range numbers.
+pub(crate) fn public_diagnostics(code: &str, details: Option<&Value>) -> Option<Value> {
+    let obj = details?.as_object()?;
+    match code {
+        "transport" => {
+            let t = obj.get("transport")?.as_object()?;
+            let source = t
+                .get("source")
+                .and_then(Value::as_str)
+                .filter(|s| TRANSPORT_SOURCES.contains(s))?;
+            let elapsed_ms = bounded_u64(t.get("elapsedMs"), 0, DAY_MS)?;
+            let mut out = Map::new();
+            out.insert("source".to_owned(), json!(source));
+            out.insert("elapsedMs".to_owned(), json!(elapsed_ms));
+            if let Some(bytes) = bounded_u64(t.get("bytes"), 0, MAX_COUNTED_BYTES) {
+                out.insert("bytes".to_owned(), json!(bytes));
+            }
+            if STATUS_SOURCES.contains(&source)
+                && let Some(status) = bounded_u64(t.get("status"), 500, 599)
+            {
+                out.insert("status".to_owned(), json!(status));
+            }
+            Some(json!({"transport": Value::Object(out)}))
+        }
+        "incomplete-stream" => {
+            let elapsed_ms = bounded_u64(obj.get("elapsedMs"), 0, DAY_MS)?;
+            let mut out = Map::new();
+            out.insert("elapsedMs".to_owned(), json!(elapsed_ms));
+            if let Some(bytes) = bounded_u64(obj.get("bytes"), 0, MAX_COUNTED_BYTES) {
+                out.insert("bytes".to_owned(), json!(bytes));
+            }
+            Some(Value::Object(out))
+        }
+        "stream-idle-timeout" => {
+            let limit = bounded_u64(obj.get("limit"), 1, DAY_MS)?;
+            let elapsed_ms = bounded_u64(obj.get("elapsedMs"), 0, DAY_MS)?;
+            Some(json!({"limit": limit, "elapsedMs": elapsed_ms}))
+        }
+        "rate-limit" => {
+            let mut out = Map::new();
+            if obj.get("status").and_then(Value::as_u64) == Some(429) {
+                out.insert("status".to_owned(), json!(429));
+            }
+            if let Some(ra) = bounded_u64(obj.get("retryAfterMs"), 0, MAX_RETRY_AFTER_MS) {
+                out.insert("retryAfterMs".to_owned(), json!(ra));
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
+        }
+        "model-error" => {
+            let upstream = obj.get("upstream")?.as_object()?;
+            let ty = upstream
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_ascii_token(s))?;
+            Some(json!({"upstream": {"type": ty}}))
+        }
+        "invalid-stream" => {
+            let status = bounded_u64(obj.get("status"), 200, 299)?;
+            let mut out = Map::new();
+            out.insert("status".to_owned(), json!(status));
+            if let Some(c) = obj
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_ascii_token(s))
+            {
+                out.insert("code".to_owned(), json!(c));
+            }
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -249,16 +483,22 @@ impl Drop for CapturedDiagnostics {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read, Write};
+    use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use futures_util::StreamExt;
+    use serde_json::{Value, json};
+
     use super::{
-        CapturedDiagnostics, DAY_MS, LOCAL, MAX_COUNTED_BYTES, MAX_LINE_BYTES, SOURCES,
-        TransportExtra, capped_elapsed, emit_transport_diagnostic, encode,
-        install_transport_diagnostics, transport_diagnostics_built, write_fd,
+        CapturedDiagnostics, DAY_MS, LOCAL, MAX_COUNTED_BYTES, MAX_LINE_BYTES, MAX_RETRY_AFTER_MS,
+        TRANSPORT_SOURCES, TransportExtra, capped_elapsed, emit_transport_diagnostic, encode,
+        install_transport_diagnostics, parse_retry_after_ms, public_diagnostics,
+        transport_diagnostics_built,
     };
+    use crate::errors::Error;
+    use crate::llm::{ChatCompletions, Protocol};
 
     const LEAK: &str = "provider-key-fragment-not-real";
     const BODY: &str = "LEAK-upstream-body";
@@ -271,53 +511,71 @@ mod tests {
 
         let capture = CapturedDiagnostics::install();
         let before = transport_diagnostics_built();
-        emit_transport_diagnostic(
-            &format!("read-exception:{LEAK}"),
-            Instant::now(),
-            TransportExtra {
-                bytes: Some(3),
-                status: Some(503),
-            },
+        assert_eq!(
+            emit_transport_diagnostic(
+                &format!("read-exception:{LEAK}"),
+                Instant::now(),
+                TransportExtra {
+                    bytes: Some(3),
+                    status: Some(503),
+                },
+            ),
+            None
         );
-        emit_transport_diagnostic(
-            "not-a-source",
-            Instant::now(),
-            TransportExtra {
-                bytes: Some(3),
-                status: Some(503),
-            },
+        assert_eq!(
+            emit_transport_diagnostic(
+                "not-a-source",
+                Instant::now(),
+                TransportExtra {
+                    bytes: Some(3),
+                    status: Some(503),
+                },
+            ),
+            None
         );
-        emit_transport_diagnostic(
-            "send-exception",
-            Instant::now(),
-            TransportExtra {
-                bytes: Some(-4),
-                status: Some(503),
-            },
+        assert!(
+            emit_transport_diagnostic(
+                "send-exception",
+                Instant::now(),
+                TransportExtra {
+                    bytes: Some(-4),
+                    status: Some(503),
+                },
+            )
+            .is_some()
         );
-        emit_transport_diagnostic(
-            "non-sse-embedded-status",
-            Instant::now(),
-            TransportExtra {
-                bytes: Some(i64::MAX),
-                status: Some(599),
-            },
+        assert!(
+            emit_transport_diagnostic(
+                "non-sse-embedded-status",
+                Instant::now(),
+                TransportExtra {
+                    bytes: Some(i64::MAX),
+                    status: Some(599),
+                },
+            )
+            .is_some()
         );
-        emit_transport_diagnostic(
-            "http-response-5xx",
-            Instant::now(),
-            TransportExtra {
-                bytes: Some(8),
-                status: Some(499),
-            },
+        assert!(
+            emit_transport_diagnostic(
+                "http-response-5xx",
+                Instant::now(),
+                TransportExtra {
+                    bytes: Some(8),
+                    status: Some(499),
+                },
+            )
+            .is_some()
         );
-        emit_transport_diagnostic(
-            "http-response-5xx",
-            Instant::now(),
-            TransportExtra {
-                bytes: Some(8),
-                status: Some(600),
-            },
+        assert!(
+            emit_transport_diagnostic(
+                "http-response-5xx",
+                Instant::now(),
+                TransportExtra {
+                    bytes: Some(8),
+                    status: Some(600),
+                },
+            )
+            .is_some()
         );
         let events = capture.events();
         assert!(transport_diagnostics_built() >= before + 4);
@@ -335,158 +593,218 @@ mod tests {
             assert!(line.len() <= MAX_LINE_BYTES, "{line}");
             assert!(!line.contains(LEAK), "{line}");
             assert!(!line.contains('\n'));
-            assert!(SOURCES.contains(&event.source));
+            assert!(TRANSPORT_SOURCES.contains(&event.source));
         }
     }
 
     #[test]
-    fn a_failing_write_does_not_escape() {
-        write_fd(-1, b"{\"source\":\"send-exception\",\"elapsedMs\":0}\n");
-        let mut sink = Boom;
-        assert!(write!(sink, "line").is_err());
-    }
-
-    struct Boom;
-
-    impl Write for Boom {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other(format!("stderr {LEAK}")))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn install_replaces_stderr_and_null_restores_it() {
-        let nonce_quiet = 42_424_242_i64;
-        let nonce_loud = 52_525_252_i64;
+    fn install_captures_events_and_none_restores_noop_default() {
+        let nonce_captured = 42_424_242_i64;
+        let nonce_noop = 52_525_252_i64;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
-        let capture = StderrPipe::install();
         install_transport_diagnostics(Some(Arc::new(move |event| {
             recorded
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
                 .push(event.clone());
         })));
-        emit_transport_diagnostic(
+        let d1 = emit_transport_diagnostic(
             "send-exception",
             Instant::now(),
             TransportExtra {
-                bytes: Some(nonce_quiet),
+                bytes: Some(nonce_captured),
                 status: None,
             },
         );
+        assert!(d1.is_some());
         install_transport_diagnostics(None);
-        let quiet = capture.drain();
-        assert!(
-            !quiet.contains(&nonce_quiet.to_string()),
-            "replaced sink still wrote stderr: {quiet}"
-        );
-        let recorded = seen.lock().unwrap_or_else(|poison| poison.into_inner());
-        assert!(
-            recorded
-                .iter()
-                .any(|event| event.bytes == Some(nonce_quiet as u64)
+
+        let count_after_install = {
+            let recorded = seen.lock().unwrap_or_else(|poison| poison.into_inner());
+            assert!(
+                recorded.iter().any(|event| event.bytes == Some(nonce_captured as u64)
                     && event.source == "send-exception"
                     && event.status.is_none()),
-            "{recorded:?}"
-        );
-        drop(recorded);
+                "{recorded:?}"
+            );
+            recorded.len()
+        };
 
-        emit_transport_diagnostic(
+        // With `None` restored, emitting still returns structured `details` while the sink is a pure no-op.
+        let d2 = emit_transport_diagnostic(
             "http-response-5xx",
             Instant::now(),
             TransportExtra {
-                bytes: Some(nonce_loud),
+                bytes: Some(nonce_noop),
                 status: Some(503),
             },
+        )
+        .expect("structured details returned");
+        assert_eq!(d2["transport"]["source"], "http-response-5xx");
+        assert_eq!(d2["transport"]["status"], 503);
+        assert_eq!(d2["transport"]["bytes"], nonce_noop);
+        let recorded = seen.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert_eq!(recorded.len(), count_after_install);
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds_and_strict_imf_fixdate() {
+        let base_now_ms = 1_700_000_000_000_i64; // Tue, 14 Nov 2023 22:13:20 GMT
+
+        // Delta-seconds + ASCII OWS + saturation
+        assert_eq!(parse_retry_after_ms("0", base_now_ms), Some(0));
+        assert_eq!(parse_retry_after_ms("  \t2\t ", base_now_ms), Some(2_000));
+        assert_eq!(parse_retry_after_ms("300", base_now_ms), Some(MAX_RETRY_AFTER_MS));
+        assert_eq!(parse_retry_after_ms("301", base_now_ms), Some(MAX_RETRY_AFTER_MS));
+        assert_eq!(
+            parse_retry_after_ms("999999999999999999999999999999", base_now_ms),
+            Some(MAX_RETRY_AFTER_MS)
         );
-        let loud = capture.drain();
-        assert!(loud.contains(&nonce_loud.to_string()), "{loud}");
-        assert!(loud.contains("\"source\":\"http-response-5xx\""));
-        assert!(loud.contains("\"status\":503"));
-        assert!(!loud.contains(LEAK));
-    }
+        assert_eq!(parse_retry_after_ms("", base_now_ms), None);
+        assert_eq!(parse_retry_after_ms("   ", base_now_ms), None);
+        assert_eq!(parse_retry_after_ms("-5", base_now_ms), None);
+        assert_eq!(parse_retry_after_ms("1.5", base_now_ms), None);
+        assert_eq!(parse_retry_after_ms("5s", base_now_ms), None);
 
-    /// 只在本测试里把 fd 2 拐进管道。窗口很短,其它用例的诊断行即使被拐走也不作断言。
-    struct StderrPipe {
-        saved: i32,
-        read: i32,
-    }
+        // Strict IMF-fixdate: +10s future, past -> Some(0), far future -> clamped 300_000
+        assert_eq!(
+            parse_retry_after_ms("Tue, 14 Nov 2023 22:13:30 GMT", base_now_ms),
+            Some(10_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms(" \tTue, 14 Nov 2023 22:13:10 GMT\t ", base_now_ms),
+            Some(0)
+        );
+        assert_eq!(
+            parse_retry_after_ms("Tue, 14 Nov 2023 22:30:00 GMT", base_now_ms),
+            Some(MAX_RETRY_AFTER_MS)
+        );
 
-    impl StderrPipe {
-        fn install() -> Self {
-            let mut fds = [0_i32; 2];
-            assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
-            let saved = unsafe { dup(2) };
-            assert!(saved >= 0);
-            assert_eq!(unsafe { dup2(fds[1], 2) }, 2);
-            unsafe { close(fds[1]) };
-            Self {
-                saved,
-                read: fds[0],
-            }
-        }
+        // Leap year validation: 2024-02-29 valid, 2025-02-29 invalid, Feb 31 invalid
+        let leap_now_ms = 1_709_164_790_000_i64; // Thu, 28 Feb 2024 23:59:50 GMT
+        assert_eq!(
+            parse_retry_after_ms("Thu, 29 Feb 2024 00:00:00 GMT", leap_now_ms),
+            Some(10_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms("Sat, 29 Feb 2025 00:00:00 GMT", base_now_ms),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_ms("Mon, 31 Feb 2024 00:00:00 GMT", base_now_ms),
+            None
+        );
 
-        fn drain(&self) -> String {
-            let mut out = Vec::new();
-            let mut buf = [0_u8; 1024];
-            loop {
-                let mut pollfd = PollFd {
-                    fd: self.read,
-                    events: 1,
-                    revents: 0,
-                };
-                let ready = unsafe { poll(&mut pollfd, 1, 0) };
-                if ready <= 0 || pollfd.revents & 1 == 0 {
-                    break;
-                }
-                let count = unsafe { read(self.read, buf.as_mut_ptr().cast(), buf.len()) };
-                if count <= 0 {
-                    break;
-                }
-                out.extend_from_slice(&buf[..count as usize]);
-            }
-            String::from_utf8_lossy(&out).into_owned()
-        }
-    }
-
-    impl Drop for StderrPipe {
-        fn drop(&mut self) {
-            unsafe {
-                dup2(self.saved, 2);
-                close(self.saved);
-                close(self.read);
-            }
-            install_transport_diagnostics(None);
+        // Strict grammar rejections: non-GMT, RFC 850, asctime, invalid time, wrong case
+        for bad in [
+            "Tue, 14 Nov 2023 22:13:30 UTC",
+            "Tue, 14 Nov 2023 22:13:30 +0000",
+            "tue, 14 Nov 2023 22:13:30 GMT",
+            "Tue, 14 nov 2023 22:13:30 GMT",
+            "Tuesday, 14-Nov-23 22:13:30 GMT",
+            "Tue Nov 14 22:13:30 2023",
+            "Tue, 14 Nov 2023 24:00:00 GMT",
+            "Tue, 14 Nov 2023 22:60:00 GMT",
+            "Tue, 14 Nov 2023 22:13:60 GMT",
+            "Tue, 00 Nov 2023 22:13:30 GMT",
+        ] {
+            assert_eq!(parse_retry_after_ms(bad, base_now_ms), None, "bad={bad}");
         }
     }
 
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
+    #[test]
+    fn public_diagnostics_enforces_strict_per_code_allowlist() {
+        // transport: strips extra keys and disallows status on non-status source
+        assert_eq!(
+            public_diagnostics(
+                "transport",
+                Some(&json!({
+                    "transport": {
+                        "source": "send-exception",
+                        "elapsedMs": 42,
+                        "bytes": 100,
+                        "status": 503,
+                        "secret": LEAK,
+                    },
+                    "extra": BODY
+                }))
+            ),
+            Some(json!({"transport": {"source": "send-exception", "elapsedMs": 42, "bytes": 100}}))
+        );
+        assert_eq!(
+            public_diagnostics(
+                "transport",
+                Some(&json!({
+                    "transport": {"source": "http-response-5xx", "elapsedMs": 5, "status": 503}
+                }))
+            ),
+            Some(json!({"transport": {"source": "http-response-5xx", "elapsedMs": 5, "status": 503}}))
+        );
+        assert_eq!(
+            public_diagnostics("transport", Some(&json!({"limit": 100, "elapsedMs": 5}))),
+            None
+        );
+
+        // incomplete-stream
+        assert_eq!(
+            public_diagnostics("incomplete-stream", Some(&json!({"elapsedMs": 12, "bytes": 9, "raw": LEAK}))),
+            Some(json!({"elapsedMs": 12, "bytes": 9}))
+        );
+        assert_eq!(
+            public_diagnostics("incomplete-stream", Some(&json!({"elapsedMs": 12}))),
+            Some(json!({"elapsedMs": 12}))
+        );
+
+        // stream-idle-timeout
+        assert_eq!(
+            public_diagnostics("stream-idle-timeout", Some(&json!({"limit": 500, "elapsedMs": 505, "x": 1}))),
+            Some(json!({"limit": 500, "elapsedMs": 505}))
+        );
+        assert_eq!(
+            public_diagnostics("stream-idle-timeout", Some(&json!({"limit": 0, "elapsedMs": 5}))),
+            None
+        );
+
+        // rate-limit
+        assert_eq!(
+            public_diagnostics("rate-limit", Some(&json!({"status": 429, "retryAfterMs": 0, "msg": BODY}))),
+            Some(json!({"status": 429, "retryAfterMs": 0}))
+        );
+        assert_eq!(
+            public_diagnostics("rate-limit", Some(&json!({"status": 500}))),
+            None
+        );
+
+        // model-error: extracts ONLY upstream.type, discards upstream.message!
+        assert_eq!(
+            public_diagnostics(
+                "model-error",
+                Some(&json!({"upstream": {"type": "vendor/api_error", "message": format!("{BODY} {LEAK}")}, "extra": 1}))
+            ),
+            Some(json!({"upstream": {"type": "vendor/api_error"}}))
+        );
+        assert_eq!(
+            public_diagnostics("model-error", Some(&json!({"upstream": {"type": "has space"}}))),
+            None
+        );
+
+        // invalid-stream
+        assert_eq!(
+            public_diagnostics("invalid-stream", Some(&json!({"status": 200, "code": "bad_json", "body": BODY}))),
+            Some(json!({"status": 200, "code": "bad_json"}))
+        );
+        assert_eq!(
+            public_diagnostics("invalid-stream", Some(&json!({"status": 500}))),
+            None
+        );
+
+        // non-allowlisted model code
+        assert_eq!(
+            public_diagnostics("model-auth", Some(&json!({"status": 401}))),
+            None
+        );
     }
-
-    unsafe extern "C" {
-        unsafe fn pipe(fds: *mut i32) -> i32;
-        unsafe fn dup(fd: i32) -> i32;
-        unsafe fn dup2(old: i32, new: i32) -> i32;
-        unsafe fn close(fd: i32) -> i32;
-        unsafe fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
-        unsafe fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
-    }
-
-    use futures_util::StreamExt;
-    use serde_json::{Value, json};
-
-    use crate::errors::Error;
-    use crate::llm::ChatCompletions;
-    use crate::llm::Protocol;
 
     fn assert_clean(event: &super::TransportDiagnostic, extra: &[&str]) {
         let line = encode(event).expect("line");
@@ -516,6 +834,7 @@ mod tests {
     struct Reply {
         status: u16,
         content_type: &'static str,
+        extra_headers: Vec<(&'static str, &'static str)>,
         body: Vec<u8>,
         reset_after: bool,
     }
@@ -557,11 +876,15 @@ mod tests {
             } else {
                 reply.body.len()
             };
-            let header = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
+            let mut header = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n",
                 status = reply.status,
                 content_type = reply.content_type,
             );
+            for (k, v) in &reply.extra_headers {
+                header.push_str(&format!("{k}: {v}\r\n"));
+            }
+            header.push_str("Connection: close\r\n\r\n");
             if socket.write_all(header.as_bytes()).is_err()
                 || socket.write_all(&reply.body).is_err()
             {
@@ -615,7 +938,6 @@ mod tests {
     }
 
     async fn pull(request: Value) -> Result<Error, String> {
-        // 发送、HTTP 状态和非 SSE 正文在 `stream()` 返回前失败;SSE 在流里失败。
         let mut stream = match ChatCompletions.stream(request).await {
             Err(error) => return Ok(error),
             Ok(stream) => stream,
@@ -643,45 +965,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn send_exception_keeps_no_secret() {
+    async fn send_exception_attaches_bounded_details_and_keeps_no_secret() {
         let capture = CapturedDiagnostics::install();
         let error = pull(request(&closed_port())).await.expect("refused");
         assert_eq!(error.code, "transport");
         assert!(error.retryable);
-        assert_eq!(error.details, None);
+        let td = error.details.as_ref().expect("transport details")["transport"]
+            .as_object()
+            .expect("transport object");
+        assert_eq!(td.get("source").and_then(Value::as_str), Some("send-exception"));
+        assert!(td.get("elapsedMs").and_then(Value::as_u64).is_some());
+        assert!(!td.contains_key("bytes"));
+        assert!(!td.contains_key("status"));
         assert!(!format!("{error:?}").contains(LEAK));
         let events = capture.events();
         assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(
-            events[0].source, "send-exception",
-            "status={:?}",
-            events[0].status
-        );
+        assert_eq!(events[0].source, "send-exception");
         assert_eq!(events[0].bytes, None);
         assert_eq!(events[0].status, None);
         assert_clean(&events[0], &[]);
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn http_503_is_the_only_real_transport_status() {
+    async fn http_503_attaches_transport_details_and_parses_retry_after() {
         let body = json!({"error": {"code": "server_error", "message": format!("{BODY} {LEAK}")}})
             .to_string()
             .into_bytes();
         let (error, events) = exchange(Reply {
             status: 503,
             content_type: "application/json",
+            extra_headers: vec![("Retry-After", "3")],
             body,
             reset_after: false,
         })
         .await;
-        assert_eq!(
-            (
-                error.code.as_str(),
-                error.retryable,
-                error.details.is_none()
-            ),
-            ("transport", true, true)
-        );
+        assert_eq!(error.code, "transport");
+        assert!(error.retryable);
+        assert_eq!(error.retry_after_ms, 3_000);
+        let td = error.details.as_ref().expect("transport details")["transport"]
+            .as_object()
+            .expect("transport object");
+        assert_eq!(td.get("source").and_then(Value::as_str), Some("http-response-5xx"));
+        assert_eq!(td.get("status").and_then(Value::as_u64), Some(503));
+        assert!(!td.contains_key("bytes"));
+        assert!(!format!("{error:?}").contains(LEAK));
+        assert!(!format!("{error:?}").contains(BODY));
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "http-response-5xx");
         assert_eq!(events[0].status, Some(503));
@@ -690,19 +1018,22 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn context_overflow_on_a_5xx_is_not_transport() {
-        let body = json!({"error": {"code": "context_length_exceeded", "message": format!("{BODY} {LEAK}")}})
+    async fn context_overflow_on_a_5xx_is_not_transport_and_drops_retry_after() {
+        let body = json!({"error": {"type": "context_length_exceeded", "message": format!("{BODY} {LEAK}")}})
             .to_string()
             .into_bytes();
         let (error, events) = exchange(Reply {
-            status: 500,
+            status: 503,
             content_type: "application/json",
+            extra_headers: vec![("Retry-After", "5")],
             body,
             reset_after: false,
         })
         .await;
         assert_eq!(error.code, "context-overflow");
         assert!(!error.retryable);
+        assert_eq!(error.retry_after_ms, 0);
+        assert_eq!(error.details, None);
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -715,13 +1046,17 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: frame.clone().into_bytes(),
             reset_after: false,
         })
         .await;
         assert_eq!(error.code, "transport");
         assert!(error.retryable);
-        assert_eq!(error.details, None);
+        let td = &error.details.as_ref().unwrap()["transport"];
+        assert_eq!(td["source"], "sse-error-token");
+        assert_eq!(td["bytes"], frame.len() as u64);
+        assert!(td.get("status").is_none());
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "sse-error-token");
         assert_eq!(events[0].status, None);
@@ -735,11 +1070,15 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: frame.clone().into_bytes(),
             reset_after: false,
         })
         .await;
-        assert_eq!(error.details, None);
+        let td = &error.details.as_ref().unwrap()["transport"];
+        assert_eq!(td["source"], "sse-embedded-status");
+        assert_eq!(td["status"], 503);
+        assert_eq!(td["bytes"], frame.len() as u64);
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "sse-embedded-status");
         assert_eq!(events[0].status, Some(503));
@@ -753,11 +1092,13 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: frame.into_bytes(),
             reset_after: false,
         })
         .await;
         assert_eq!(error.code, "transport");
+        assert_eq!(error.details.as_ref().unwrap()["transport"]["source"], "sse-error-token");
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "sse-error-token");
         assert_eq!(events[0].status, None);
@@ -770,13 +1111,17 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "application/json",
+            extra_headers: vec![],
             body: body.clone().into_bytes(),
             reset_after: false,
         })
         .await;
         assert_eq!(error.code, "transport");
         assert!(error.retryable);
-        assert_eq!(error.details, None);
+        let td = &error.details.as_ref().unwrap()["transport"];
+        assert_eq!(td["source"], "non-sse-error-token");
+        assert_eq!(td["bytes"], body.len() as u64);
+        assert!(td.get("status").is_none());
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "non-sse-error-token");
         assert_eq!(events[0].status, None);
@@ -787,11 +1132,15 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "application/json",
+            extra_headers: vec![],
             body: body.clone().into_bytes(),
             reset_after: false,
         })
         .await;
-        assert_eq!(error.details, None);
+        let td = &error.details.as_ref().unwrap()["transport"];
+        assert_eq!(td["source"], "non-sse-embedded-status");
+        assert_eq!(td["status"], 503);
+        assert_eq!(td["bytes"], body.len() as u64);
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "non-sse-embedded-status");
         assert_eq!(events[0].status, Some(503));
@@ -807,12 +1156,21 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: frame.clone(),
             reset_after: false,
         })
         .await;
         assert_eq!(error.code, "transport");
         assert!(error.retryable);
+        assert_eq!(
+            error.details.as_ref().unwrap()["transport"]["source"],
+            "stream-read-exception"
+        );
+        assert_eq!(
+            error.details.as_ref().unwrap()["transport"]["bytes"],
+            frame.len() as u64
+        );
         assert!(!format!("{error:?}").contains(LEAK));
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "stream-read-exception");
@@ -824,26 +1182,35 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: tail.clone(),
             reset_after: false,
         })
         .await;
         assert_eq!(error.code, "transport");
+        assert_eq!(
+            error.details.as_ref().unwrap()["transport"]["source"],
+            "stream-read-exception"
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "stream-read-exception");
         assert_eq!(events[0].bytes, Some(tail.len() as u64));
 
-        let partial = b"data: {\"secret\":\"".to_vec();
-        let mut partial = partial;
+        let mut partial = b"data: {\"secret\":\"".to_vec();
         partial.extend_from_slice(LEAK.as_bytes());
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: partial,
             reset_after: true,
         })
         .await;
         assert_eq!(error.code, "transport");
+        assert_eq!(
+            error.details.as_ref().unwrap()["transport"]["source"],
+            "stream-read-exception"
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "stream-read-exception");
         assert_eq!(events[0].status, None);
@@ -859,12 +1226,14 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: rate.into_bytes(),
             reset_after: false,
         })
         .await;
         assert_eq!(error.code, "rate-limit");
         assert!(error.retryable);
+        assert_eq!(error.details, None);
         assert!(events.is_empty(), "{events:?}");
 
         let missed = format!(
@@ -874,6 +1243,7 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "text/event-stream",
+            extra_headers: vec![],
             body: missed.into_bytes(),
             reset_after: false,
         })
@@ -891,6 +1261,7 @@ mod tests {
         let (error, events) = exchange(Reply {
             status: 200,
             content_type: "application/json",
+            extra_headers: vec![],
             body: api.into_bytes(),
             reset_after: false,
         })
@@ -911,7 +1282,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_panicking_sink_does_not_replace_the_model_failure() {
-        // 与进程级 install 走同一个 `invoke`:panic 被吞掉,终态仍是原来的 transport。
         LOCAL.with(|slot| {
             *slot.borrow_mut() = Some(Arc::new(|_| panic!("sink {LEAK} http://127.0.0.1")));
         });
@@ -925,7 +1295,10 @@ mod tests {
         let error = pull(request(&closed_port())).await.expect("refused");
         assert_eq!(error.code, "transport");
         assert!(error.retryable);
-        assert_eq!(error.details, None);
+        assert_eq!(
+            error.details.as_ref().unwrap()["transport"]["source"],
+            "send-exception"
+        );
         assert_eq!(error.to_string(), "transport");
         assert!(!format!("{error:?}").contains(LEAK));
     }

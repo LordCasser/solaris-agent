@@ -1,4 +1,5 @@
 /** Pure synchronous read-only projections of Session, Conversation, Turn, Message, indexed `messagesPage`, `messageSummaries`, and `SessionInspector` views (zero IAM). */
+import { RETRYABLE_MODEL_CODES } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { PublicDiagnostics } from '../llm/attempt.js';
 import type { ContentBlock, StoredMessagePart } from '../llm/types.js';
@@ -29,12 +30,13 @@ import {
 import { checkedTimeline } from '../records/timeline.js';
 import { clone, isJsonObject } from '../util/json.js';
 
-const RETRYABLE_FAILURES: ReadonlySet<string> = new Set(['transport', 'rate-limit', 'incomplete-stream']);
+export const RETRYABLE_FAILURES: ReadonlySet<string> = RETRYABLE_MODEL_CODES;
 
-const MODEL_FAILURES: ReadonlySet<string> = new Set([
-  'transport', 'rate-limit', 'incomplete-stream', 'model-error', 'model-auth',
-  'invalid-request', 'invalid-stream', 'invalid-usage', 'context-overflow',
-  'context-budget', 'model-output-too-large', 'model-stream-too-large',
+export const MODEL_FAILURES: ReadonlySet<string> = new Set([
+  'transport', 'rate-limit', 'incomplete-stream', 'stream-idle-timeout',
+  'model-error', 'model-auth', 'invalid-request', 'invalid-stream',
+  'invalid-usage', 'context-overflow', 'context-budget',
+  'model-output-too-large', 'model-stream-too-large',
   'unsupported-finish-reason', 'protocol-closed',
 ]);
 

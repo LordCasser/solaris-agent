@@ -12,7 +12,10 @@ indexed reads (messages_page, message_summaries, tool_facts_by_refs),
 list_session_summaries, and lock-free inspect_session + v0.11.0 unified in-memory
 SkillLoader, Session.update_metadata, branches, turns, tool_facts, and read_artifact +
 v0.12.0 binding-only followUp drain, tool callId/arguments/schedule inspection,
-zero-disk-I/O artifact_source, and 16th WatchStream usage event
+zero-disk-I/O artifact_source, and 16th WatchStream usage event + v0.13.0
+Profile.limits.modelRetry in-step backoff retry, 17th WatchStream attempt_retry
+event, aligned delta fields, bounded prose-free Error.details, and read-time
+retryable projection
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -62,6 +65,7 @@ import solaris_agent
 from solaris_agent import (
     DefaultProtocol,
     ModelError,
+    ProxyConfig,
     SESSION_SCHEMA_VERSION,
     ServiceError,
     SessionInspector,
@@ -236,11 +240,11 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 / v0.12.0 Dynamic HostSurface, ToolPool, 3-layer overrides, list_tools,
-        # sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
-        # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage WatchEvent,
-        # lazy index v7, list_session_summaries, inspect_session
-        assert __version__ == "0.12.0"
+        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 / v0.12.0 / v0.13.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
+        # list_tools, sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
+        # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
+        # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session
+        assert __version__ == "0.13.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -414,6 +418,115 @@ async def main():
         finally:
             await srv_dyn.close()
             await loader.close()
+
+        # v0.13.0 out-of-tree check: modelRetry in-step recovery, attempt_retry, aligned delta,
+        # read-time retryable + details on failed turns(), and update_limits rejecting modelRetry
+        class RetryProto:
+            def __init__(self):
+                self._n = 0
+
+            async def stream(self, _req):
+                self._n += 1
+                if self._n == 1:
+                    yield {"type": "delta", "kind": "text", "text": "partial"}
+                    yield {"type": "usage", "usage": {"input": 12}, "finalFields": ["input"]}
+                    raise ModelError(
+                        "transport",
+                        retryable=True,
+                        details={"transport": {"source": "stream-read-exception", "elapsedMs": 15, "bytes": 128}},
+                    )
+                if self._n == 2:
+                    yield {"type": "delta", "kind": "text", "text": "recovered"}
+                    yield {
+                        "type": "result",
+                        "text": "recovered",
+                        "blocks": [{"type": "text", "text": "recovered"}],
+                        "stop": "stop",
+                        "usage": {"input": 20, "output": 8},
+                        "finalFields": ["input", "output"],
+                    }
+                    return
+                raise ModelError(
+                    "transport",
+                    retryable=True,
+                    details={"transport": {"source": "http-response-5xx", "elapsedMs": 7, "status": 503}},
+                )
+
+        retry_dir = Path(td) / "v0130_retry"
+        p_retry = define_profile(
+            id="ret",
+            instructions="Retry consumer",
+            models={"default": "prov/fast"},
+            limits={"modelRetry": {"maxAttempts": 2, "initialDelayMs": 0, "maxDelayMs": 0, "retryOnMidStream": True}},
+        )
+        srv_ret = create_agent_server(
+            data_dir=retry_dir,
+            profiles=[p_retry],
+            providers=[PROV],
+            protocol=RetryProto(),
+        )
+        try:
+            sr = await srv_ret.create_session(session_id="S_RET", profile_id="ret")
+            try:
+                await sr.update_limits({"modelRetry": {"maxAttempts": 1}})
+                raise SystemExit("expected 400 invalid-limits for modelRetry")
+            except ServiceError as exc:
+                assert exc.code == "invalid-limits" and exc.status == 400
+            ws = sr.watch()
+            await ws.__anext__()
+            await sr.submit("recover please")
+            await sr.when_idle(timeout_s=5.0)
+            assert sr.turns("main")[-1]["status"] == "completed"
+            assert sr.turns("main")[-1]["output"] == "recovered"
+            assert sr.usage()["totals"]["attempts"] == 2
+            assert sr.usage()["totals"]["tokens"]["input"] == 32
+            evs = []
+            while ws._queue:
+                evs.append(await ws.__anext__())
+            d_evs = [e for e in evs if e.get("type") == "delta"]
+            ar_evs = [e for e in evs if e.get("type") == "attempt_retry"]
+            assert len(d_evs) == 2 and d_evs[0]["attempt"] == 1 and d_evs[0]["sequence"] == 1 and d_evs[0]["blockIndex"] == 0
+            assert d_evs[1]["attempt"] == 2 and d_evs[1]["sequence"] == 1 and d_evs[1]["requestRef"] == d_evs[0]["requestRef"]
+            assert len(ar_evs) == 1 and ar_evs[0]["hadDelta"] is True and ar_evs[0]["failedAttempt"] == 1 and ar_evs[0]["nextAttempt"] == 2
+            assert ar_evs[0]["details"] == {"transport": {"source": "stream-read-exception", "elapsedMs": 15, "bytes": 128}}
+
+            # Exhaust retries -> failed turn exposes read-time retryable=True + sanitized details
+            await sr.submit("fail all attempts")
+            await sr.when_idle(timeout_s=5.0)
+            ft = sr.turns("main")[-1]
+            assert ft["status"] == "failed" and ft["code"] == "transport"
+            assert ft["retryable"] is True
+            assert ft["details"] == {"transport": {"source": "http-response-5xx", "elapsedMs": 7, "status": 503}}
+            assert ft["error"]["details"] == ft["details"]
+            evs2 = []
+            while ws._queue:
+                evs2.append(await ws.__anext__())
+            await ws.aclose()
+            tf_ev = next(e for e in evs2 if e.get("type") == "turn_failed")
+            assert tf_ev["details"] == ft["details"]
+            await sr.close()
+        finally:
+            await srv_ret.close()
+
+        # v0.13.0 Pillar 5 out-of-tree check: ProxyConfig & DefaultProtocol(proxy=...) + credential redaction
+        assert ProxyConfig.none().mode == "none"
+        assert ProxyConfig.env().mode == "env"
+        pc_auth = ProxyConfig.from_url("http://alice:super-secret@proxy.corp:8080", no_proxy=["localhost", "127.0.0.0/8"])
+        assert pc_auth.mode == "custom" and pc_auth.no_proxy == ("localhost", "127.0.0.0/8")
+        assert "super-secret" not in repr(pc_auth) and "alice" not in repr(pc_auth) and "***@" in repr(pc_auth)
+        async with DefaultProtocol(proxy=pc_auth) as proxied_proto:
+            assert proxied_proto.proxy_config == pc_auth
+            assert "super-secret" not in repr(proxied_proto)
+        try:
+            DefaultProtocol(proxy="socks5://127.0.0.1:1080")
+            raise SystemExit("expected 400 invalid-proxy for socks5")
+        except ServiceError as exc:
+            assert exc.code == "invalid-proxy" and exc.status == 400
+        try:
+            ProxyConfig.from_url("http://proxy.corp:8080", no_proxy="localhost")  # bare str rejected
+            raise SystemExit("expected 400 invalid-proxy for bare str no_proxy")
+        except ServiceError as exc:
+            assert exc.code == "invalid-proxy" and exc.status == 400
 
 asyncio.run(main())
 print("CONSUMER_OK")

@@ -264,7 +264,16 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
                 error = await self._error(status, "application/json", body)
                 self.assertEqual(error.code, code)
                 self.assertIs(error.retryable, retryable)
-                self.assertIsNone(getattr(error, "details", None))
+                if code == "rate-limit":
+                    self.assertEqual(error.details, {"status": 429})
+                elif code == "transport":
+                    self.assertIsInstance(error.details, dict)
+                    td = error.details["transport"]
+                    self.assertEqual(td["source"], "http-response-5xx")
+                    self.assertEqual(td["status"], status)
+                    self.assertIsInstance(td["elapsedMs"], int)
+                else:
+                    self.assertIsNone(getattr(error, "details", None))
 
         # The non-2xx sample stays 8KiB: a context code past that window is ignored.
         hidden = b" " * 8193 + json.dumps(

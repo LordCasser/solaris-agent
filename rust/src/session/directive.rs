@@ -532,16 +532,23 @@ pub(crate) fn normalize_and_validate_directive(
                 normalized.push(json!({"type": "skills", "skills": dedup}));
             }
             "timeout" => {
-                let dur = obj
+                let Some(raw) = obj
                     .get("turnDurationMs")
                     .or_else(|| obj.get("turn_duration_ms"))
-                    .and_then(Value::as_u64)
-                    .filter(|n| *n >= 1)
-                    .ok_or_else(|| {
+                else {
+                    return Err(Error::new("invalid-limits", 400)
+                        .with_details(json!({"field": "turnDurationMs"})));
+                };
+                if raw.is_null() {
+                    // Explicit `timeout(null)` clears `activeBinding.turnDurationMs` (does not fall back to profile limits).
+                    normalized.push(json!({"type": "timeout", "turnDurationMs": Value::Null}));
+                } else {
+                    let dur = raw.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
                         Error::new("invalid-limits", 400)
                             .with_details(json!({"field": "turnDurationMs"}))
                     })?;
-                normalized.push(json!({"type": "timeout", "turnDurationMs": dur}));
+                    normalized.push(json!({"type": "timeout", "turnDurationMs": dur}));
+                }
             }
             "allowAskUser" => {
                 let flag = obj

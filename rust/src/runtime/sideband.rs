@@ -13,14 +13,21 @@
 //!    `branchId`, `activeBranchId`, `lifecycle != "closed"`, `generation`, `snapshotSeq`, and bounds.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::definitions::{BoxFuture, ProfileDefinition, SidebandToolsMode};
+use crate::definitions::{
+    BoxFuture, ProfileDefinition, ResolvedModelRetry, SidebandToolsMode, resolve_model_retry,
+};
 use crate::errors::{Error, Result};
-use crate::llm::attempt::run_model_attempt;
+use crate::llm::attempt::{
+    PartialUsage, build_attempt_retry_event, compute_retry_delay_ms, is_retryable_model_error,
+    run_model_attempt,
+};
+use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::conversation::{
     compaction_change, conversation_change, load_compaction_view,
@@ -212,6 +219,7 @@ struct SidebandSnapshot {
     branch_id: String,
     active_branch_id: String,
     stream_idle_timeout_ms: Option<u64>,
+    model_retry: ResolvedModelRetry,
 }
 
 pub(crate) async fn run_sideband(
@@ -463,6 +471,7 @@ pub(crate) async fn run_sideband(
             branch_id,
             active_branch_id,
             stream_idle_timeout_ms: eff_limits.stream_idle_timeout_ms,
+            model_retry: resolve_model_retry(eff_limits.model_retry.as_ref()),
         }))
     })?;
 
@@ -470,144 +479,314 @@ pub(crate) async fn run_sideband(
         return Ok(None);
     };
 
-    if let Some(ref crx) = opts.cancel
-        && *crx.borrow()
-    {
+    let mut cancel_rx = opts.cancel;
+    if cancel_rx.as_ref().is_some_and(|crx| *crx.borrow()) {
         return Err(Error::new("cancelled", 499));
     }
 
-    // 2. Execute model call OUTSIDE commit lock!
+    async fn wait_cancel(crx: &mut tokio::sync::watch::Receiver<bool>) {
+        while !*crx.borrow_and_update() {
+            if crx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    // 2. Execute model call OUTSIDE commit lock (with bounded in-step retry loop)!
     let req_ref = new_ref();
     let cred_ref = snap.provider["auth"]["credentialRef"]
         .as_str()
-        .unwrap_or_default();
-    let secret = core.resolve_credential(cred_ref).await?;
-    if let Some(ref crx) = opts.cancel
-        && *crx.borrow()
-    {
-        return Err(Error::new("cancelled", 499));
-    }
-    let started_at = now();
+        .unwrap_or_default()
+        .to_owned();
 
-    core.with_state(|st| -> Result<()> {
-        let req_rec = build_request_record(
-            &req_ref,
-            &purpose,
-            json!({"conversationId": conversation_id, "snapshotSeq": snap.snapshot_seq}),
-            &snap.model_key,
-            snap.provider["id"].as_str().unwrap_or_default(),
-            &snap.payload,
-            &snap.budget,
-            &started_at,
-        );
-        let att_rec = json!({
-            "requestRef": req_ref,
-            "number": 1,
-            "status": "pending",
-            "conversationId": conversation_id,
-            "purpose": purpose,
-            "model": snap.model_key,
-            "createdAt": started_at,
-        });
-        st.commit_accounting_changes(&[request_change(req_rec), attempt_change(att_rec)])?;
-        Ok(())
-    })?;
-
-    // R2-P2-1: RAII drop guard commits cancelled attempt if the task is aborted mid-flight!
+    // RAII drop guard: armed ONLY while `attempt:<ref>:<k>` is live `pending`.
+    // Disarmed BEFORE committing terminal `:k` and kept disarmed throughout backoff sleep
+    // so future Drop during sleep NEVER corrupts `:k` or writes phantom `:(k+1)`.
     struct SidebandCancelGuard {
         core: Arc<SessionCore>,
         req_ref: String,
         cid: String,
         purpose: String,
         model_key: String,
-        started_at: String,
-        settled: bool,
+        attempt_number: AtomicU64,
+        armed: AtomicBool,
+        started_at: Mutex<String>,
+        partial_usage: Mutex<Arc<Mutex<PartialUsage>>>,
     }
     impl Drop for SidebandCancelGuard {
         fn drop(&mut self) {
-            if !self.settled {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let attempt_num = self.attempt_number.load(Ordering::SeqCst);
+                let started = self
+                    .started_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let (p_usage, p_ff) = self
+                    .partial_usage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot();
                 let _ = self.core.with_state_for_shutdown(|st| {
-                    st.commit_accounting_changes(&[attempt_change(json!({
+                    let mut rec = json!({
                         "requestRef": self.req_ref,
-                        "number": 1,
+                        "number": attempt_num,
                         "status": "cancelled",
                         "conversationId": self.cid,
                         "purpose": self.purpose,
                         "model": self.model_key,
                         "error": {"code": "cancelled"},
-                        "createdAt": self.started_at,
+                        "createdAt": started,
                         "finishedAt": now(),
-                    }))])
+                    });
+                    if let Some(ref u) = p_usage {
+                        rec["usage"] = u.clone();
+                    }
+                    if !p_ff.is_empty() {
+                        rec["finalFields"] = json!(p_ff);
+                    }
+                    st.commit_accounting_changes(&[attempt_change(rec)])
                 });
             }
         }
     }
-    let mut cancel_guard = SidebandCancelGuard {
+    let cancel_guard = SidebandCancelGuard {
         core: Arc::clone(core),
         req_ref: req_ref.clone(),
         cid: conversation_id.to_owned(),
         purpose: purpose.clone(),
         model_key: snap.model_key.clone(),
-        started_at: started_at.clone(),
-        settled: false,
+        attempt_number: AtomicU64::new(1),
+        armed: AtomicBool::new(false),
+        started_at: Mutex::new(String::new()),
+        partial_usage: Mutex::new(Arc::new(Mutex::new(PartialUsage::default()))),
     };
 
-    let attempt_fut = run_model_attempt(
-        core.protocol(),
-        &snap.provider,
-        &snap.entry,
-        &snap.payload,
-        &secret,
-        snap.stream_idle_timeout_ms,
-        None,
-    );
-    let outcome_res = if let Some(mut crx) = opts.cancel {
-        if *crx.borrow() {
-            Err(Error::new("cancelled", 499))
-        } else {
-            tokio::select! {
-                res = attempt_fut => res,
-                _ = async {
-                    while !*crx.borrow_and_update() {
-                        if crx.changed().await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                } => Err(Error::new("cancelled", 499)),
-            }
+    let mut attempt_number: u64 = 1;
+    let (outcome, succeeded_attempt_number, succeeded_started_at) = loop {
+        if cancel_rx.as_ref().is_some_and(|crx| *crx.borrow()) {
+            return Err(Error::new("cancelled", 499));
         }
-    } else {
-        attempt_fut.await
-    };
 
-    let outcome = match outcome_res {
-        Ok(o) => o,
-        Err(err) => {
-            cancel_guard.settled = true;
-            let status = if err.code == "cancelled" {
-                "cancelled"
-            } else {
-                "failed"
-            };
-            let _ = core.with_state_for_shutdown(|st| {
-                st.commit_accounting_changes(&[attempt_change(json!({
-                    "requestRef": req_ref,
-                    "number": 1,
-                    "status": status,
-                    "conversationId": conversation_id,
-                    "purpose": purpose,
-                    "model": snap.model_key,
-                    "error": {"code": err.code},
-                    "createdAt": started_at,
-                    "finishedAt": now(),
-                }))])
+        // Re-resolve credentials before EVERY attempt (supports key rotation mid-retry).
+        let secret = if let Some(ref mut crx) = cancel_rx {
+            let fut = core.resolve_credential(&cred_ref);
+            tokio::select! {
+                biased;
+                _ = wait_cancel(crx) => return Err(Error::new("cancelled", 499)),
+                res = fut => res?,
+            }
+        } else {
+            core.resolve_credential(&cred_ref).await?
+        };
+        if cancel_rx.as_ref().is_some_and(|crx| *crx.borrow()) {
+            return Err(Error::new("cancelled", 499));
+        }
+
+        let started_at = now();
+        let partial_usage = Arc::new(Mutex::new(PartialUsage::default()));
+        cancel_guard
+            .attempt_number
+            .store(attempt_number, Ordering::SeqCst);
+        *cancel_guard
+            .started_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = started_at.clone();
+        *cancel_guard
+            .partial_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::clone(&partial_usage);
+
+        // Commit `request:<ref>` + `attempt:<ref>:1` on attempt 1;
+        // ONLY `attempt:<ref>:<k>` on attempt >= 2 (never rewrite `request:<ref>`).
+        core.with_state(|st| -> Result<()> {
+            let att_rec = json!({
+                "requestRef": req_ref,
+                "number": attempt_number,
+                "status": "pending",
+                "conversationId": conversation_id,
+                "purpose": purpose,
+                "model": snap.model_key,
+                "createdAt": started_at,
             });
-            return Err(err);
+            if attempt_number == 1 {
+                let req_rec = build_request_record(
+                    &req_ref,
+                    &purpose,
+                    json!({"conversationId": conversation_id, "snapshotSeq": snap.snapshot_seq}),
+                    &snap.model_key,
+                    snap.provider["id"].as_str().unwrap_or_default(),
+                    &snap.payload,
+                    &snap.budget,
+                    &started_at,
+                );
+                st.commit_accounting_changes(&[request_change(req_rec), attempt_change(att_rec)])?;
+            } else {
+                st.commit_accounting_changes(&[attempt_change(att_rec)])?;
+            }
+            Ok(())
+        })?;
+        // Arm immediately (zero `.await` between commit and arm).
+        cancel_guard.armed.store(true, Ordering::SeqCst);
+
+        let partial_usage_cb = Arc::clone(&partial_usage);
+        let on_sb_event = move |ev: &Value| {
+            partial_usage_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_event(ev);
+        };
+        let attempt_fut = run_model_attempt(
+            core.protocol(),
+            &snap.provider,
+            &snap.entry,
+            &snap.payload,
+            &secret,
+            snap.stream_idle_timeout_ms,
+            Some(&on_sb_event),
+        );
+        let outcome_res = if let Some(ref mut crx) = cancel_rx {
+            if *crx.borrow() {
+                Err(Error::new("cancelled", 499))
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel(crx) => Err(Error::new("cancelled", 499)),
+                    res = attempt_fut => res,
+                }
+            }
+        } else {
+            attempt_fut.await
+        };
+
+        match outcome_res {
+            Ok(o) => {
+                // Disarm BEFORE committing terminal succeeded attempt!
+                cancel_guard.armed.store(false, Ordering::SeqCst);
+                if cancel_rx.as_ref().is_some_and(|crx| *crx.borrow()) {
+                    let _ = core.with_state_for_shutdown(|st| {
+                        let mut rec = json!({
+                            "requestRef": req_ref,
+                            "number": attempt_number,
+                            "status": "cancelled",
+                            "conversationId": conversation_id,
+                            "purpose": purpose,
+                            "model": snap.model_key,
+                            "error": {"code": "cancelled"},
+                            "createdAt": started_at,
+                            "finishedAt": now(),
+                        });
+                        if o.usage.as_object().is_some_and(|m| !m.is_empty()) {
+                            rec["usage"] = o.usage.clone();
+                        }
+                        if !o.final_fields.is_empty() {
+                            rec["finalFields"] = json!(o.final_fields);
+                        }
+                        st.commit_accounting_changes(&[attempt_change(rec)])
+                    });
+                    return Err(Error::new("cancelled", 499));
+                }
+                break (o, attempt_number, started_at);
+            }
+            Err(err) => {
+                // Disarm BEFORE committing terminal failed/cancelled attempt!
+                cancel_guard.armed.store(false, Ordering::SeqCst);
+                let (p_usage, p_ff) = partial_usage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot();
+                let is_cancelled =
+                    err.code == "cancelled" || cancel_rx.as_ref().is_some_and(|crx| *crx.borrow());
+                let status = if is_cancelled { "cancelled" } else { "failed" };
+                let err_code = if is_cancelled { "cancelled" } else { &err.code };
+                let sanitized_details = if !is_cancelled && err.is_model_error {
+                    public_diagnostics(&err.code, err.details.as_ref())
+                } else {
+                    None
+                };
+                let commit_seq = core
+                    .with_state_for_shutdown(|st| {
+                        let mut err_obj = json!({"code": err_code});
+                        if let Some(ref d) = sanitized_details {
+                            err_obj["details"] = d.clone();
+                        }
+                        let mut rec = json!({
+                            "requestRef": req_ref,
+                            "number": attempt_number,
+                            "status": status,
+                            "conversationId": conversation_id,
+                            "purpose": purpose,
+                            "model": snap.model_key,
+                            "error": err_obj,
+                            "createdAt": started_at,
+                            "finishedAt": now(),
+                        });
+                        if let Some(ref u) = p_usage {
+                            rec["usage"] = u.clone();
+                        }
+                        if !p_ff.is_empty() {
+                            rec["finalFields"] = json!(p_ff);
+                        }
+                        st.commit_accounting_changes(&[attempt_change(rec)])
+                    })
+                    .ok();
+
+                if is_cancelled {
+                    return Err(Error::new("cancelled", 499));
+                }
+                let can_retry = is_retryable_model_error(&err)
+                    && attempt_number < u64::from(snap.model_retry.max_attempts)
+                    && cancel_rx.as_ref().is_none_or(|crx| !*crx.borrow());
+                if !can_retry {
+                    return Err(err);
+                }
+
+                let delay_ms =
+                    compute_retry_delay_ms(&snap.model_retry, attempt_number, err.retry_after_ms);
+                // Emit `attempt_retry` strictly AFTER failed attempt commits (so partial `usage`
+                // emits BEFORE `attempt_retry`) and ONLY while open; omit `turnId`, `hadDelta = false`.
+                if let Some(cseq) = commit_seq {
+                    core.emit_watch_if_open(build_attempt_retry_event(
+                        cseq,
+                        conversation_id,
+                        None,
+                        &req_ref,
+                        &purpose,
+                        &snap.model_key,
+                        attempt_number,
+                        snap.model_retry.max_attempts,
+                        delay_ms,
+                        &err.code,
+                        false,
+                        err.details.as_ref(),
+                    ));
+                }
+
+                // Backoff sleep (cancel_guard remains DISARMED throughout!).
+                if delay_ms > 0 {
+                    let sleep_fut = tokio::time::sleep(Duration::from_millis(delay_ms));
+                    if let Some(ref mut crx) = cancel_rx {
+                        tokio::select! {
+                            biased;
+                            _ = wait_cancel(crx) => return Err(Error::new("cancelled", 499)),
+                            _ = sleep_fut => {}
+                        }
+                    } else {
+                        sleep_fut.await;
+                    }
+                }
+                if cancel_rx.as_ref().is_some_and(|crx| *crx.borrow()) {
+                    return Err(Error::new("cancelled", 499));
+                }
+
+                attempt_number += 1;
+            }
         }
     };
 
     let finished_at = now();
-    cancel_guard.settled = true;
 
     // P1-11 / R2-P1-1: Persist succeeded request/attempt usage via accounting append BEFORE output_schema validation!
     core.with_state(|st| -> Result<()> {
@@ -622,7 +801,7 @@ pub(crate) async fn run_sideband(
         });
         let mut att_rec = json!({
             "requestRef": req_ref,
-            "number": 1,
+            "number": succeeded_attempt_number,
             "status": "succeeded",
             "responseRef": req_ref,
             "conversationId": conversation_id,
@@ -632,7 +811,7 @@ pub(crate) async fn run_sideband(
             "blocks": outcome.blocks,
             "stop": outcome.stop,
             "usage": outcome.usage,
-            "createdAt": started_at,
+            "createdAt": succeeded_started_at,
             "finishedAt": finished_at,
         });
         if !outcome.final_fields.is_empty() {

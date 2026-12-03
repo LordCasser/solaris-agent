@@ -1,6 +1,6 @@
 /** Shared execution driver types, ports, phase context interface, and abort-racing utility. */
 import type { ReasoningEffort } from '../../definitions/configOptions.js';
-import type { ProfileDefinition } from '../../definitions/profile.js';
+import type { ModelRetryOptions, ProfileDefinition } from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import type { AttemptObservation } from '../../llm/attempt.js';
 import type {
@@ -25,6 +25,7 @@ import type { AssembledCapabilities } from '../context/selection.js';
 import type { InteractionChannelImpl } from '../interaction.js';
 import type { BackgroundTasks } from '../scheduler/background.js';
 import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
+import type { AttemptRetryWatchEvent } from '../modelRetry.js';
 import type { SidebandOutcome, SidebandPort, SidebandSpec } from '../sideband.js';
 import type { CallRecord } from '../tools/records.js';
 import type {
@@ -176,8 +177,10 @@ export type TurnDriverHost = {
   readonly cancelSubtree: (targetId: string) => Promise<{ cancelledIds: readonly string[]; cancelledInteractions: number }>;
   readonly resolveObserveTargets: (callerId: string, requested?: readonly string[]) => string[];
   readonly snapshotObserveItem: (callerId: string, cid: string) => ObserveItem | undefined;
+  readonly modelRetry?: ModelRetryOptions;
   readonly createSidebandPort: (cid: string) => SidebandPort;
   readonly onObservation?: (requestRef: string, attempt: number, observation: AttemptObservation, turnId: string) => void;
+  readonly onAttemptRetry?: (event: AttemptRetryWatchEvent) => void;
   readonly onToolProgress?: (turnId: string, callRef: string, name: string, summary: string) => void;
   readonly onCompactionEvent?: (event: CompactionLifecycleEvent) => void;
   readonly onStateChanged?: () => void;

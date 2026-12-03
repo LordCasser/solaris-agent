@@ -6,6 +6,7 @@ import type { ActivityView } from '../observation/activity.js';
 import type { DeltaBody } from '../observation/observation.js';
 import { extractToolEvents } from '../observation/toolEvents.js';
 import type {
+  AttemptRetryWatchEvent,
   SessionWatchObserver,
   UsageWatchEvent,
   WatchEvent,
@@ -673,6 +674,21 @@ export function emitToolProgressWatchEvent(
           name,
           summary,
         });
+      } catch { /* isolate observer */ }
+    }
+  }
+}
+
+/** Fan out transient `attempt_retry` notifications to matching session watchers. */
+export function emitAttemptRetryWatchEvent(
+  watchers: ReadonlySet<SessionWatchObserver>,
+  event: AttemptRetryWatchEvent,
+): void {
+  if (watchers.size === 0) return;
+  for (const watcher of [...watchers]) {
+    if (watcher.conversationId === undefined || watcher.conversationId === event.conversationId) {
+      try {
+        watcher.push(event);
       } catch { /* isolate observer */ }
     }
   }

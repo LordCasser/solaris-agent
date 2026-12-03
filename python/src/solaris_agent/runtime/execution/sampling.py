@@ -1,18 +1,25 @@
-"""FrozenRequest assembly, compaction watermarks, model attempt streaming, and Commit 1 persistence."""
+"""FrozenRequest assembly, compaction watermarks, retryable model attempt streaming, and Commit 1 persistence."""
 
 import asyncio
 import json
 from typing import Any, Callable
 
+from ...definitions.profile import resolve_model_retry
 from ...definitions.provider import model_supports_image
 from ...errors import ModelError, ServiceError
+from ...llm.attempt import (
+    build_attempt_retry_event,
+    compute_retry_delay_ms,
+    is_retryable_model_error,
+    run_model_attempt,
+)
 from ...llm.chat_completions import estimate_input_tokens
+from ...llm.transport_diagnostics import public_diagnostics
 from ...records.attempt import attempt_change, request_change
 from ...records.conversation import (
     conversation_change,
     load_active_window_messages,
     load_compaction_view,
-    load_conversation_messages,
     load_session_overrides,
     message_change,
 )
@@ -29,11 +36,10 @@ from ..context.request import (
     collect_layer7_notices,
 )
 from ..context.schedule_projection import build_scheduling_delivery_messages
+from ..context.tool_assembly import assemble_conversation_tools
 from ..tools.arguments import is_oversized_raw_arguments, persist_raw_arguments
 from ..tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
 from ..tools.records import call_change
-from ...llm.attempt import run_model_attempt
-from ..context.tool_assembly import assemble_conversation_tools
 
 
 def build_step_payload(
@@ -192,29 +198,86 @@ async def record_attempt_terminal(
     started_at: str,
     status: str,
     code: str,
+    *,
+    attempt_number: int = 1,
     usage: dict[str, Any] | None = None,
     final_fields: list[str] | None = None,
-) -> None:
-    def _write() -> None:
+    details: dict[str, Any] | None = None,
+) -> int:
+    """Persist terminal ``attempt:<req_ref>:<attempt_number>`` and return its commitSeq."""
+    def _write() -> int:
+        err_obj: dict[str, Any] = {"code": code}
+        if isinstance(details, dict) and details:
+            err_obj["details"] = clone(details)
         rec: dict[str, Any] = {
             "requestRef": req_ref,
-            "number": 1,
+            "number": attempt_number,
             "status": status,
             "conversationId": driver.cid,
             "turnId": turn_id,
             "purpose": "turn",
             "model": model_key,
-            "error": {"code": code},
+            "error": err_obj,
             "createdAt": started_at,
             "finishedAt": now(),
         }
         if isinstance(usage, dict) and usage:
-            rec["usage"] = usage
+            rec["usage"] = dict(usage)
         if isinstance(final_fields, list) and final_fields:
             rec["finalFields"] = list(final_fields)
-        driver.host.commit_accounting_changes([attempt_change(rec)])
+        return int(driver.host.commit_accounting_changes([attempt_change(rec)]))
 
-    await driver.host.run_with_commit_lock(_write)
+    return int(await driver.host.run_with_commit_lock(_write))
+
+
+async def _sleep_backoff_for_turn(
+    driver: Any,
+    delay_ms: int,
+    get_turn_duration_ms: Callable[[], int | None],
+) -> str:
+    """Sleep ``delay_ms`` racing 0ms against cancel, interrupt, and remaining ``turnDurationMs``.
+
+    Returns one of ``'ok' | 'cancelled' | 'interrupted' | 'timeout'`` honoring strict
+    preemption precedence ``cancel > interrupt > turnDurationMs``.
+    """
+    if driver._cancel_event.is_set():
+        return "cancelled"
+    if driver._interrupt_event.is_set():
+        return "interrupted"
+    rem_s = driver.quota_tracker.remaining_duration_s(get_turn_duration_ms())
+    if rem_s is not None and rem_s <= 0:
+        return "timeout"
+    if delay_ms <= 0:
+        return "ok"
+
+    sleep_task: asyncio.Task[Any] = asyncio.create_task(asyncio.sleep(delay_ms / 1000.0))
+    cancel_task: asyncio.Task[Any] = asyncio.create_task(driver._cancel_event.wait())
+    interrupt_task: asyncio.Task[Any] = asyncio.create_task(driver._interrupt_event.wait())
+    deadline_task: asyncio.Task[Any] | None = (
+        asyncio.create_task(asyncio.sleep(rem_s)) if rem_s is not None else None
+    )
+    tasks: set[asyncio.Task[Any]] = {sleep_task, cancel_task, interrupt_task}
+    if deadline_task is not None:
+        tasks.add(deadline_task)
+
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    if driver._cancel_event.is_set():
+        return "cancelled"
+    if driver._interrupt_event.is_set():
+        return "interrupted"
+    post_rem_s = driver.quota_tracker.remaining_duration_s(get_turn_duration_ms())
+    if post_rem_s is not None and post_rem_s <= 0:
+        return "timeout"
+    if deadline_task is not None and deadline_task.done() and not deadline_task.cancelled():
+        return "timeout"
+    return "ok"
 
 
 async def execute_sampling_step(
@@ -229,131 +292,392 @@ async def execute_sampling_step(
     budget: dict[str, int],
     assembled: dict[str, Any],
     layer7_notices: list[dict[str, Any]],
-    limits: dict[str, int],
+    limits: dict[str, Any],
     scheduling_enabled: bool,
-    fail_turn_fn: Callable[[str, str, str, str], Any],
+    fail_turn_fn: Callable[..., Any],
 ) -> dict[str, Any]:
-    """Phase 3: persist pending request/attempt, stream model attempt, check tool budget, and Commit 1."""
+    """Phase 3: persist pending request/attempt(s), stream with bounded retry loop, check tool budget, and Commit 1."""
     host = driver.host
     cid = driver.cid
 
     driver.phase = "Sampling"
     driver.quota_tracker.steps += 1
-    driver.quota_tracker.model_calls += 1
+
+    retry_policy = resolve_model_retry(limits)
+    max_attempts = int(retry_policy["maxAttempts"])
+    retry_on_mid_stream = bool(retry_policy["retryOnMidStream"])
+    max_model_calls = limits.get("maxTurnModelCalls")
 
     req_ref = new_ref()
-    started_at = now()
     cred_ref = provider["auth"]["credentialRef"]
-    secret = await host.resolve_credential_value(cred_ref)
     frozen_tool_fingerprints = dict(assembled["tool_fingerprints"])
     frozen_announced_pool = clone(assembled["announced_tool_pool"])
 
-    def _commit_req_pending() -> None:
-        req_rec = build_request_record(
-            request_ref=req_ref,
-            purpose="turn",
-            owner={
-                "conversationId": cid,
-                "turnId": turn_id,
-                "requestId": request_id,
-            },
-            model_key=model_key,
-            provider_id=provider["id"],
-            payload=payload,
-            budget=budget,
-            created_at=started_at,
-            layer7_notices=layer7_notices,
-            announced_tool_pool=frozen_announced_pool,
-            tool_fingerprints=frozen_tool_fingerprints,
+    def _get_turn_duration_ms() -> int | None:
+        live = host.get_conversation(cid)
+        if live is None:
+            return None
+        eff_lim = (
+            host.effective_limits(host.get_profile(live["profileKey"]))
+            if hasattr(host, "effective_limits") and hasattr(host, "get_profile")
+            else limits
         )
-        att_rec = {
-            "requestRef": req_ref,
-            "number": 1,
-            "status": "pending",
-            "conversationId": cid,
-            "turnId": turn_id,
-            "purpose": "turn",
-            "model": model_key,
-            "createdAt": started_at,
-        }
-        host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
+        return live["activeBinding"].get("turnDurationMs", eff_lim.get("turnDurationMs"))
 
-    await host.run_with_commit_lock(_commit_req_pending)
+    attempt_number = 1
+    started_at = ""
+    outcome: dict[str, Any] | None = None
 
-    stream_usage: dict[str, Any] = {}
-    stream_final_fields: list[str] = []
-
-    def _on_delta(ev: dict[str, Any]) -> None:
-        etype = ev.get("type")
-        if etype == "delta":
-            host.emit_watch({
-                "type": "delta",
-                "conversationId": cid,
-                "turnId": turn_id,
-                "kind": ev.get("kind"),
-                "text": ev.get("text", ""),
-            })
-        elif etype == "usage":
-            if isinstance(ev.get("usage"), dict):
-                stream_usage.update(ev["usage"])
-            if isinstance(ev.get("finalFields"), list):
-                for f in ev["finalFields"]:
-                    if isinstance(f, str) and f not in stream_final_fields:
-                        stream_final_fields.append(f)
-
-    attempt_coro = run_model_attempt(
-        protocol=host.protocol,
-        provider=provider,
-        model_entry=model_entry,
-        payload=payload,
-        secret=secret,
-        stream_idle_timeout_ms=limits.get("streamIdleTimeoutMs"),
-        on_event=_on_delta,
-    )
-    driver._active_model_task = asyncio.create_task(attempt_coro)
-    try:
-        outcome = await driver.quota_tracker.race_with_turn_duration(
-            driver._active_model_task,
-            lambda: host.get_conversation(cid)["activeBinding"].get(
-                "turnDurationMs", limits.get("turnDurationMs")
-            ) if host.get_conversation(cid) else None,
-            driver._cancel_event,
-        )
-    except asyncio.CancelledError:
-        await record_attempt_terminal(
-            driver,
-            req_ref,
-            turn_id,
-            model_key,
-            started_at,
-            "cancelled",
-            "cancelled",
-            usage=stream_usage or None,
-            final_fields=stream_final_fields or None,
-        )
+    while True:
+        secret = await host.resolve_credential_value(cred_ref)
         if driver._cancel_event.is_set():
             return {"action": "return"}
         if driver._interrupt_event.is_set():
             return {"action": "continue"}
-        raise
-    except ModelError as exc:
-        await record_attempt_terminal(
-            driver,
-            req_ref,
-            turn_id,
-            model_key,
-            started_at,
-            "failed",
-            exc.code,
-            usage=stream_usage or None,
-            final_fields=stream_final_fields or None,
-        )
-        await fail_turn_fn(turn_id, request_id, exc.code, str(exc))
-        return {"action": "return"}
-    finally:
-        driver._active_model_task = None
+        pre_rem_s = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
+        if pre_rem_s is not None and pre_rem_s <= 0:
+            raise ServiceError("turn-duration-exceeded", 408)
 
-    if driver._interrupt_event.is_set() and not driver._cancel_event.is_set():
+        # Charge maxTurnModelCalls right before committing attempt:<ref>:<attempt_number>.
+        driver.quota_tracker.model_calls += 1
+        started_at = now()
+
+        def _commit_req_pending(
+            _num: int = attempt_number,
+            _started: str = started_at,
+        ) -> None:
+            att_rec = {
+                "requestRef": req_ref,
+                "number": _num,
+                "status": "pending",
+                "conversationId": cid,
+                "turnId": turn_id,
+                "purpose": "turn",
+                "model": model_key,
+                "createdAt": _started,
+            }
+            if _num == 1:
+                req_rec = build_request_record(
+                    request_ref=req_ref,
+                    purpose="turn",
+                    owner={
+                        "conversationId": cid,
+                        "turnId": turn_id,
+                        "requestId": request_id,
+                    },
+                    model_key=model_key,
+                    provider_id=provider["id"],
+                    payload=payload,
+                    budget=budget,
+                    created_at=_started,
+                    layer7_notices=layer7_notices,
+                    announced_tool_pool=frozen_announced_pool,
+                    tool_fingerprints=frozen_tool_fingerprints,
+                )
+                host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
+            else:
+                host.commit_accounting_changes([attempt_change(att_rec)])
+
+        await host.run_with_commit_lock(_commit_req_pending)
+        if driver._cancel_event.is_set():
+            await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "cancelled",
+                "cancelled",
+                attempt_number=attempt_number,
+            )
+            return {"action": "return"}
+        if driver._interrupt_event.is_set():
+            await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "cancelled",
+                "cancelled",
+                attempt_number=attempt_number,
+            )
+            return {"action": "continue"}
+
+        stream_usage: dict[str, Any] = {}
+        stream_final_fields: list[str] = []
+        had_delta = False
+        delta_seq = 0
+        last_delta_kind: str | None = None
+        fallback_block_index = -1
+
+        def _on_delta(ev: dict[str, Any], _num: int = attempt_number) -> None:
+            nonlocal had_delta, delta_seq, last_delta_kind, fallback_block_index
+            etype = ev.get("type")
+            if etype == "delta":
+                text = ev.get("text")
+                if not isinstance(text, str) or text == "":
+                    return
+                kind = ev.get("kind")
+                if kind not in ("text", "reasoning"):
+                    kind = "text"
+                raw_bidx = ev.get("blockIndex")
+                if type(raw_bidx) is int and raw_bidx >= 0:
+                    bidx = raw_bidx
+                    last_delta_kind = kind
+                    fallback_block_index = bidx
+                else:
+                    if last_delta_kind != kind or fallback_block_index < 0:
+                        fallback_block_index += 1
+                        last_delta_kind = kind
+                    bidx = fallback_block_index
+                had_delta = True
+                delta_seq += 1
+                host.emit_watch({
+                    "type": "delta",
+                    "conversationId": cid,
+                    "turnId": turn_id,
+                    "requestRef": req_ref,
+                    "attempt": _num,
+                    "kind": kind,
+                    "blockIndex": bidx,
+                    "text": text,
+                    "sequence": delta_seq,
+                })
+            elif etype == "usage":
+                if isinstance(ev.get("usage"), dict):
+                    stream_usage.update(ev["usage"])
+                if isinstance(ev.get("finalFields"), list):
+                    for f in ev["finalFields"]:
+                        if isinstance(f, str) and f not in stream_final_fields:
+                            stream_final_fields.append(f)
+
+        attempt_coro = run_model_attempt(
+            protocol=host.protocol,
+            provider=provider,
+            model_entry=model_entry,
+            payload=payload,
+            secret=secret,
+            stream_idle_timeout_ms=limits.get("streamIdleTimeoutMs"),
+            on_event=_on_delta,
+        )
+        driver._active_model_task = asyncio.create_task(attempt_coro)
+        try:
+            outcome = await driver.quota_tracker.race_with_turn_duration(
+                driver._active_model_task,
+                _get_turn_duration_ms,
+                driver._cancel_event,
+            )
+        except asyncio.CancelledError:
+            await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "cancelled",
+                "cancelled",
+                attempt_number=attempt_number,
+                usage=stream_usage or None,
+                final_fields=stream_final_fields or None,
+            )
+            if driver._cancel_event.is_set():
+                return {"action": "return"}
+            if driver._interrupt_event.is_set():
+                return {"action": "continue"}
+            raise
+        except ServiceError as exc:
+            if driver._cancel_event.is_set():
+                await record_attempt_terminal(
+                    driver,
+                    req_ref,
+                    turn_id,
+                    model_key,
+                    started_at,
+                    "cancelled",
+                    "cancelled",
+                    attempt_number=attempt_number,
+                    usage=stream_usage or None,
+                    final_fields=stream_final_fields or None,
+                )
+                return {"action": "return"}
+            if driver._interrupt_event.is_set():
+                await record_attempt_terminal(
+                    driver,
+                    req_ref,
+                    turn_id,
+                    model_key,
+                    started_at,
+                    "cancelled",
+                    "cancelled",
+                    attempt_number=attempt_number,
+                    usage=stream_usage or None,
+                    final_fields=stream_final_fields or None,
+                )
+                return {"action": "continue"}
+            await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "failed",
+                exc.code,
+                attempt_number=attempt_number,
+                usage=stream_usage or None,
+                final_fields=stream_final_fields or None,
+            )
+            raise
+        except ModelError as exc:
+            # Strict terminal preemption precedence: cancel > interrupt > turnDurationMs > stream-idle-timeout
+            if driver._cancel_event.is_set():
+                await record_attempt_terminal(
+                    driver,
+                    req_ref,
+                    turn_id,
+                    model_key,
+                    started_at,
+                    "cancelled",
+                    "cancelled",
+                    attempt_number=attempt_number,
+                    usage=stream_usage or None,
+                    final_fields=stream_final_fields or None,
+                )
+                return {"action": "return"}
+            if driver._interrupt_event.is_set():
+                await record_attempt_terminal(
+                    driver,
+                    req_ref,
+                    turn_id,
+                    model_key,
+                    started_at,
+                    "cancelled",
+                    "cancelled",
+                    attempt_number=attempt_number,
+                    usage=stream_usage or None,
+                    final_fields=stream_final_fields or None,
+                )
+                return {"action": "continue"}
+            rem_after_err = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
+            if exc.code == "stream-idle-timeout" and rem_after_err is not None and rem_after_err <= 0:
+                await record_attempt_terminal(
+                    driver,
+                    req_ref,
+                    turn_id,
+                    model_key,
+                    started_at,
+                    "failed",
+                    "turn-duration-exceeded",
+                    attempt_number=attempt_number,
+                    usage=stream_usage or None,
+                    final_fields=stream_final_fields or None,
+                )
+                raise ServiceError("turn-duration-exceeded", 408) from None
+
+            sanitized_details = public_diagnostics(exc.code, exc.details)
+            commit_seq = await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "failed",
+                exc.code,
+                attempt_number=attempt_number,
+                usage=stream_usage or None,
+                final_fields=stream_final_fields or None,
+                details=sanitized_details,
+            )
+            if driver._cancel_event.is_set():
+                return {"action": "return"}
+            if driver._interrupt_event.is_set():
+                return {"action": "continue"}
+
+            can_retry = (
+                is_retryable_model_error(exc)
+                and attempt_number < max_attempts
+                and ((not had_delta) or retry_on_mid_stream)
+                and not driver._cancel_event.is_set()
+                and not driver._interrupt_event.is_set()
+                and (max_model_calls is None or driver.quota_tracker.model_calls < max_model_calls)
+            )
+            if can_retry:
+                delay_ms = compute_retry_delay_ms(retry_policy, attempt_number, exc.retry_after_ms)
+                rem_s = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
+                if rem_s is not None:
+                    rem_ms = rem_s * 1000.0
+                    if rem_ms <= 0:
+                        raise ServiceError("turn-duration-exceeded", 408) from None
+                    if rem_ms <= delay_ms:
+                        await fail_turn_fn(turn_id, request_id, exc.code, str(exc), sanitized_details)
+                        return {"action": "return"}
+
+                if not getattr(host, "_closed", False):
+                    host.emit_watch(
+                        build_attempt_retry_event(
+                            commit_seq=commit_seq,
+                            conversation_id=cid,
+                            turn_id=turn_id,
+                            request_ref=req_ref,
+                            purpose="turn",
+                            model=model_key,
+                            failed_attempt=attempt_number,
+                            next_attempt=attempt_number + 1,
+                            max_attempts=max_attempts,
+                            delay_ms=delay_ms,
+                            code=exc.code,
+                            had_delta=had_delta,
+                            details=sanitized_details,
+                        )
+                    )
+                sleep_status = await _sleep_backoff_for_turn(driver, delay_ms, _get_turn_duration_ms)
+                if sleep_status == "cancelled":
+                    return {"action": "return"}
+                if sleep_status == "interrupted":
+                    return {"action": "continue"}
+                if sleep_status == "timeout":
+                    raise ServiceError("turn-duration-exceeded", 408) from None
+                attempt_number += 1
+                continue
+
+            await fail_turn_fn(turn_id, request_id, exc.code, str(exc), sanitized_details)
+            return {"action": "return"}
+        except Exception:
+            await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "failed",
+                "internal-error",
+                attempt_number=attempt_number,
+                usage=stream_usage or None,
+                final_fields=stream_final_fields or None,
+            )
+            raise
+        finally:
+            driver._active_model_task = None
+
+        break
+
+    assert outcome is not None
+    if driver._cancel_event.is_set():
+        await record_attempt_terminal(
+            driver,
+            req_ref,
+            turn_id,
+            model_key,
+            started_at,
+            "cancelled",
+            "cancelled",
+            attempt_number=attempt_number,
+            usage=outcome.get("usage"),
+            final_fields=outcome.get("finalFields"),
+        )
+        return {"action": "return"}
+
+    if driver._interrupt_event.is_set():
         await record_attempt_terminal(
             driver,
             req_ref,
@@ -362,6 +686,7 @@ async def execute_sampling_step(
             started_at,
             "interrupted",
             "interrupted",
+            attempt_number=attempt_number,
             usage=outcome.get("usage"),
             final_fields=outcome.get("finalFields"),
         )
@@ -404,7 +729,7 @@ async def execute_sampling_step(
                     request_change(req_val),
                     attempt_change({
                         "requestRef": req_ref,
-                        "number": 1,
+                        "number": attempt_number,
                         "status": "succeeded",
                         "responseRef": req_ref,
                         "conversationId": cid,
@@ -474,7 +799,7 @@ async def execute_sampling_step(
             request_change(req_val),
             attempt_change({
                 "requestRef": req_ref,
-                "number": 1,
+                "number": attempt_number,
                 "status": "succeeded",
                 "responseRef": req_ref,
                 "conversationId": cid,

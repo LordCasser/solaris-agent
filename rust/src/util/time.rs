@@ -112,6 +112,11 @@ pub(crate) fn now() -> String {
     iso_at(current().now_ms())
 }
 
+/// 返回当前时钟的 UTC epoch 毫秒。
+pub(crate) fn now_ms() -> i64 {
+    current().now_ms()
+}
+
 /// 一个持久时刻的 epoch 毫秒;无法解析时没有值。
 pub(crate) fn epoch_ms(instant: &str) -> Option<i64> {
     Some(parse(instant)?.timestamp_millis())

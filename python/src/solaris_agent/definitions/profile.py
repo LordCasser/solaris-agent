@@ -36,6 +36,13 @@ DEFAULT_MAX_SETTLE_BOUNCES = 5
 DEFAULT_TASK_BOARD_VISIBILITY = "tree"
 DEFAULT_TASK_BOARD_STALE_STEPS = 4
 DEFAULT_TASK_BOARD_MAX_ITEMS = 24
+DEFAULT_MODEL_RETRY_MAX_ATTEMPTS = 4
+MAX_MODEL_RETRY_MAX_ATTEMPTS = 10
+DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS = 500
+MAX_MODEL_RETRY_INITIAL_DELAY_MS = 60_000
+DEFAULT_MODEL_RETRY_MAX_DELAY_MS = 30_000
+MAX_MODEL_RETRY_MAX_DELAY_MS = 300_000
+DEFAULT_MODEL_RETRY_ON_MID_STREAM = True
 
 
 def _invalid_profile(details: dict[str, Any] | None = None) -> ServiceError:
@@ -651,7 +658,100 @@ def _read_context(value: Any) -> dict[str, Any] | None:
     return out
 
 
-def _read_limits(value: Any) -> dict[str, int]:
+def default_model_retry() -> dict[str, Any]:
+    """Return a fresh copy of the canonical 4-field default ``modelRetry`` policy."""
+    return {
+        "maxAttempts": DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+        "initialDelayMs": DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+        "maxDelayMs": DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+        "retryOnMidStream": DEFAULT_MODEL_RETRY_ON_MID_STREAM,
+    }
+
+
+def read_model_retry(value: Any) -> dict[str, Any]:
+    """Validate and normalize ``Profile.limits.modelRetry`` to its canonical 4-field camelCase dict."""
+    if value is None:
+        return default_model_retry()
+    if not is_json_object(value):
+        raise _invalid_profile({"field": "limits.modelRetry"})
+    only_keys(
+        value,
+        {
+            "maxAttempts",
+            "max_attempts",
+            "initialDelayMs",
+            "initial_delay_ms",
+            "maxDelayMs",
+            "max_delay_ms",
+            "retryOnMidStream",
+            "retry_on_mid_stream",
+        },
+        "invalid-profile",
+    )
+    for camel, snake in (
+        ("maxAttempts", "max_attempts"),
+        ("initialDelayMs", "initial_delay_ms"),
+        ("maxDelayMs", "max_delay_ms"),
+        ("retryOnMidStream", "retry_on_mid_stream"),
+    ):
+        if camel in value and snake in value:
+            raise _invalid_profile({"field": f"limits.modelRetry.{camel}"})
+
+    raw_max_att = value.get("maxAttempts", value.get("max_attempts"))
+    if raw_max_att is None:
+        eff_max_att = DEFAULT_MODEL_RETRY_MAX_ATTEMPTS
+    elif type(raw_max_att) is int and 1 <= raw_max_att <= MAX_MODEL_RETRY_MAX_ATTEMPTS:
+        eff_max_att = raw_max_att
+    else:
+        raise _invalid_profile({"field": "limits.modelRetry.maxAttempts"})
+
+    raw_init = value.get("initialDelayMs", value.get("initial_delay_ms"))
+    if raw_init is None:
+        eff_init = DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS
+    elif type(raw_init) is int and 0 <= raw_init <= MAX_MODEL_RETRY_INITIAL_DELAY_MS:
+        eff_init = raw_init
+    else:
+        raise _invalid_profile({"field": "limits.modelRetry.initialDelayMs"})
+
+    raw_max_delay = value.get("maxDelayMs", value.get("max_delay_ms"))
+    if raw_max_delay is None:
+        eff_max_delay = DEFAULT_MODEL_RETRY_MAX_DELAY_MS
+    elif type(raw_max_delay) is int and 0 <= raw_max_delay <= MAX_MODEL_RETRY_MAX_DELAY_MS:
+        eff_max_delay = raw_max_delay
+    else:
+        raise _invalid_profile({"field": "limits.modelRetry.maxDelayMs"})
+
+    raw_mid = value.get("retryOnMidStream", value.get("retry_on_mid_stream"))
+    if raw_mid is None:
+        eff_mid = DEFAULT_MODEL_RETRY_ON_MID_STREAM
+    elif type(raw_mid) is bool:
+        eff_mid = raw_mid
+    else:
+        raise _invalid_profile({"field": "limits.modelRetry.retryOnMidStream"})
+
+    # Effective delay ordering is enforced even when maxAttempts == 1.
+    if eff_max_delay < eff_init:
+        raise _invalid_profile({"field": "limits.modelRetry", "reason": "delay-order"})
+
+    return {
+        "maxAttempts": eff_max_att,
+        "initialDelayMs": eff_init,
+        "maxDelayMs": eff_max_delay,
+        "retryOnMidStream": eff_mid,
+    }
+
+
+def resolve_model_retry(limits: dict[str, Any] | None) -> dict[str, Any]:
+    """Resolve effective canonical 4-field ``modelRetry`` policy from a ``limits`` mapping."""
+    if not isinstance(limits, dict):
+        return default_model_retry()
+    if "modelRetry" in limits and "model_retry" in limits:
+        raise _invalid_profile({"field": "limits.modelRetry"})
+    raw = limits["modelRetry"] if "modelRetry" in limits else limits.get("model_retry")
+    return read_model_retry(raw)
+
+
+def read_limits(value: Any) -> dict[str, Any]:
     if value is None:
         return {}
     if not is_json_object(value):
@@ -666,9 +766,9 @@ def _read_limits(value: Any) -> dict[str, int]:
         "toolExecutionTimeoutMs": ("toolExecutionTimeoutMs", "tool_execution_timeout_ms"),
         "maxSessionTokens": ("maxSessionTokens", "max_session_tokens"),
     }
-    allowed = {alias for aliases in key_map.values() for alias in aliases}
+    allowed = {alias for aliases in key_map.values() for alias in aliases} | {"modelRetry", "model_retry"}
     only_keys(value, allowed, "invalid-profile")
-    out: dict[str, int] = {}
+    out: dict[str, Any] = {}
     for canonical, (camel, snake) in key_map.items():
         if camel in value and snake in value:
             raise _invalid_profile({"field": f"limits.{canonical}"})
@@ -676,7 +776,16 @@ def _read_limits(value: Any) -> dict[str, int]:
         parsed = optional_positive_int(raw, "invalid-profile")
         if parsed is not None:
             out[canonical] = parsed
+    if "modelRetry" in value and "model_retry" in value:
+        raise _invalid_profile({"field": "limits.modelRetry"})
+    if "modelRetry" in value or "model_retry" in value:
+        raw_mr = value["modelRetry"] if "modelRetry" in value else value["model_retry"]
+        if raw_mr is not None:
+            out["modelRetry"] = read_model_retry(raw_mr)
     return out
+
+
+_read_limits = read_limits
 
 
 @dataclass(frozen=True)
@@ -689,7 +798,7 @@ class ProfileDefinition:
     tools: tuple[str, ...]
     completion: dict[str, Any]
     retention: str
-    limits: dict[str, int]
+    limits: dict[str, Any]
     instruction_presets: dict[str, str] | None = None
     deferred_tools: tuple[str, ...] | None = None
     delegation: dict[str, Any] | None = None
@@ -727,7 +836,7 @@ def define_profile(
     human_interaction: dict[str, Any] | None = None,
     knowledge: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
-    limits: dict[str, int] | None = None,
+    limits: dict[str, Any] | None = None,
     task_board: bool | dict[str, Any] | None = None,
 ) -> ProfileDefinition:
     """Validate and construct a frozen declarative ProfileDefinition."""

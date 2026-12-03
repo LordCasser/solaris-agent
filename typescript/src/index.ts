@@ -108,9 +108,16 @@ export {
   DEFAULT_BACKGROUND_TRIGGER_RATIO,
   DEFAULT_BLOCKING_LIMIT_RATIO,
   DEFAULT_MAX_SETTLE_BOUNCES,
+  DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
+  DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+  DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
+  DEFAULT_MODEL_RETRY_ON_MID_STREAM,
   DEFAULT_TASK_BOARD_MAX_ITEMS,
   DEFAULT_TASK_BOARD_STALE_STEPS,
   DEFAULT_TASK_BOARD_VISIBILITY,
+  MAX_MODEL_RETRY_ATTEMPTS,
+  MAX_MODEL_RETRY_INITIAL_DELAY_MS,
+  MAX_MODEL_RETRY_MAX_DELAY_MS,
 } from './definitions/profile.js';
 export type {
   BackgroundOptions,
@@ -122,6 +129,8 @@ export type {
   DelegationOptions,
   HumanInteractionOptions,
   KnowledgeOptions,
+  ModelRetryOptions,
+  NormalizedModelRetryPolicy,
   NormalizedTaskBoardConfig,
   ProfileDefinition,
   ProfileInput,
@@ -195,13 +204,21 @@ export type { ReasoningEffort } from './definitions/configOptions.js';
 
 // Errors
 export { ServiceError } from './errors/serviceError.js';
-export { ModelError } from './errors/modelError.js';
+export { ModelError, RETRYABLE_MODEL_CODES, TRANSPORT_SOURCES } from './errors/modelError.js';
+export type {
+  ModelErrorDetails,
+  RetryableModelCode,
+  TransportDiagnostic,
+  TransportSource,
+  UpstreamDiagnostic,
+} from './errors/modelError.js';
 
 // Protocol & LLM types
 export { chatCompletions, estimateInputTokens } from './llm/protocol.js';
 export { openaiResponses } from './llm/openaiResponses.js';
 export { anthropicMessages } from './llm/anthropicMessages.js';
-export { defaultProtocol } from './llm/defaultProtocol.js';
+export { createDefaultProtocol, defaultProtocol } from './llm/defaultProtocol.js';
+export type { CustomProxyConfig, DefaultProtocolOptions, ProxyConfig } from './llm/proxy.js';
 export type {
   ContentBlock,
   ImageMediaType,
@@ -362,6 +379,7 @@ export type {
   TurnResultView,
 } from './observation/views.js';
 export type {
+  AttemptRetryWatchEvent,
   UsageWatchEvent,
   WatchCompactionStatus,
   WatchCompactionTrigger,

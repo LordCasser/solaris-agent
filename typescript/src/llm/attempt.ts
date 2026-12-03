@@ -1,14 +1,24 @@
 /** Single-attempt model execution, streaming preview observation, idle watchdog, and AttemptRecord builders (L2). */
 import type { ReasoningEffort } from '../definitions/configOptions.js';
 import type { Provider, ProviderModel } from '../definitions/provider.js';
-import { ModelError } from '../errors/modelError.js';
+import {
+  ModelError,
+  TRANSPORT_SOURCES,
+  type TransportDiagnostic,
+  type TransportSource,
+} from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject } from '../util/json.js';
-import { callLater, expired, millisecondsUntil, now, type Timer } from '../util/time.js';
+import { callLater, epochMs, expired, millisecondsUntil, now, type Timer } from '../util/time.js';
 import { anthropicMessages, streamAnthropicMessages } from './anthropicMessages.js';
-import { defaultProtocol, streamDefaultProtocol } from './defaultProtocol.js';
+import { defaultProtocolProxyOf, streamDefaultProtocol } from './defaultProtocol.js';
 import { openaiResponses, streamOpenaiResponses } from './openaiResponses.js';
-import { chatCompletions, streamChatCompletions } from './protocol.js';
+import { chatCompletions, MAX_RETRY_AFTER_MS, streamChatCompletions } from './protocol.js';
+import {
+  clampElapsedMs,
+  MAX_DIAGNOSTIC_BYTES,
+  MAX_DIAGNOSTIC_ELAPSED_MS,
+} from './transportDiagnostics.js';
 import type {
   ContentBlock,
   ModelEvent,
@@ -182,6 +192,7 @@ export type ObservationPort = {
 
 export type StreamIdleWatchdog = {
   readonly signal: AbortSignal;
+  readonly abortReason: unknown;
   touch(): void;
   timedOut(): boolean;
   dispose(): void;
@@ -190,6 +201,12 @@ export type StreamIdleWatchdog = {
 /** Tier 2 watchdog: aborts a streaming model attempt if no valid chunk arrives within `streamIdleTimeoutMs`. */
 export function createStreamIdleWatchdog(timeoutMs: number | undefined, parentSignal: AbortSignal): StreamIdleWatchdog {
   const controller = new AbortController();
+  const timeoutReason = new ModelError(
+    'stream-idle-timeout',
+    true,
+    0,
+    timeoutMs !== undefined ? { limit: timeoutMs } : undefined,
+  );
   let timedOutFlag = false;
   let timer: Timer | undefined;
   let disposed = false;
@@ -210,7 +227,7 @@ export function createStreamIdleWatchdog(timeoutMs: number | undefined, parentSi
     timer = callLater(timeoutMs, () => {
       if (disposed || controller.signal.aborted) return;
       timedOutFlag = true;
-      controller.abort(new ServiceError('stream-idle-timeout', 408, { limit: timeoutMs }));
+      controller.abort(timeoutReason);
     });
   };
 
@@ -218,6 +235,7 @@ export function createStreamIdleWatchdog(timeoutMs: number | undefined, parentSi
 
   return {
     signal: controller.signal,
+    abortReason: timeoutReason,
     touch: () => arm(),
     timedOut: () => timedOutFlag,
     dispose: () => {
@@ -247,9 +265,21 @@ export function isAdoptableSchedulingReply(result: { readonly stop: unknown; rea
   return true;
 }
 
-const UPSTREAM_TOKEN = /^[0-9A-Za-z_.:-]{1,64}$/;
+const SAFE_ASCII_TOKEN = /^[A-Za-z0-9._:/-]{1,64}$/;
+const TRANSPORT_SOURCE_SET: ReadonlySet<string> = new Set(TRANSPORT_SOURCES);
+const TRANSPORT_STATUS_SOURCES: ReadonlySet<TransportSource> = new Set([
+  'http-response-5xx',
+  'sse-embedded-status',
+  'non-sse-embedded-status',
+]);
 
-export type PublicDiagnostics = { upstream: { type: string } };
+export type PublicDiagnostics =
+  | { readonly transport: TransportDiagnostic }
+  | { readonly upstream: { readonly type: string } }
+  | { readonly elapsedMs: number; readonly bytes?: number }
+  | { readonly limit: number; readonly elapsedMs: number }
+  | { readonly status?: 429; readonly retryAfterMs?: number }
+  | { readonly status: number; readonly code?: string };
 
 export type PendingAttempt = { number: number; status: 'pending'; startedAt: string };
 
@@ -346,8 +376,9 @@ function confirmTransport<TRequest extends AttemptRequest>(
 }
 
 function abortReason<TRequest extends AttemptRequest>(bounds: AttemptBounds<TRequest>): 'deadline' | 'cancelled' | null {
-  if (expired(bounds.deadlineAt)) return 'deadline';
+  // Strict preemption precedence: external cancel / interrupt (`bounds.signal`) > `turnDurationMs` (`deadlineAt`).
   if (bounds.signal.aborted) return 'cancelled';
+  if (expired(bounds.deadlineAt)) return 'deadline';
   return null;
 }
 
@@ -362,23 +393,28 @@ function schedulingFailure<TRequest extends AttemptRequest>(
 function stopReason<TRequest extends AttemptRequest>(
   controller: AbortController,
   bounds: AttemptBounds<TRequest>,
+  idleAbortReason?: unknown,
 ): 'deadline' | 'cancelled' | null {
+  if (bounds.signal.aborted) return 'cancelled';
+  if (expired(bounds.deadlineAt)) return 'deadline';
   if (controller.signal.aborted) {
+    if (idleAbortReason !== undefined && controller.signal.reason === idleAbortReason) {
+      return null;
+    }
     if (schedulingFailure(bounds, controller.signal.reason) !== undefined) {
-      if (expired(bounds.deadlineAt)) return 'deadline';
-      if (bounds.signal.aborted) return 'cancelled';
       return null;
     }
     return controller.signal.reason === 'deadline' ? 'deadline' : 'cancelled';
   }
-  return abortReason(bounds);
+  return null;
 }
 
 function boundTerminal<TRequest extends AttemptRequest>(
   controller: AbortController,
   bounds: AttemptBounds<TRequest>,
+  idleAbortReason?: unknown,
 ): AttemptAborted | ServiceError | null {
-  const reason = stopReason(controller, bounds);
+  const reason = stopReason(controller, bounds, idleAbortReason);
   if (reason !== null) return new AttemptAborted(reason);
   const scheduled = schedulingFailure(bounds, controller.signal.reason);
   if (controller.signal.aborted && scheduled !== undefined) return scheduled;
@@ -437,8 +473,9 @@ async function consume(
     ...(request.responseFormat === undefined ? {} : { responseFormat: request.responseFormat }),
   };
   const sent = { provider, payload, secret, ...(confirm === undefined ? {} : { onTransportConfirmed: confirm }) };
-  const events = protocol === defaultProtocol
-    ? streamDefaultProtocol(sent, signal, selectedEntry(provider, request.model))
+  const defaultProxy = defaultProtocolProxyOf(protocol);
+  const events = defaultProxy !== undefined
+    ? streamDefaultProtocol(sent, signal, selectedEntry(provider, request.model), defaultProxy)
     : protocol === chatCompletions
       ? streamChatCompletions(sent, signal, selectedEntry(provider, request.model))
       : protocol === openaiResponses
@@ -563,6 +600,13 @@ export async function runAttempt<TRequest extends AttemptRequest = AttemptReques
   };
   idleWatchdog.signal.addEventListener('abort', onIdleAbort, { once: true });
   const timer = armDeadline(controller, bounds.deadlineAt);
+  const attemptStartedMs = epochMs(now());
+  const attemptElapsedMs = (): number => clampElapsedMs(attemptStartedMs, epochMs(now()));
+  const makeIdleTimeoutError = (): ModelError =>
+    new ModelError('stream-idle-timeout', true, 0, {
+      limit: bounds.streamIdleTimeoutMs!,
+      elapsedMs: attemptElapsedMs(),
+    });
   let started = false;
   try {
     const sent = bounds.outbound === undefined ? request : bounds.outbound(request);
@@ -581,19 +625,33 @@ export async function runAttempt<TRequest extends AttemptRequest = AttemptReques
     observed.trackStream(pending);
     pending.catch(() => undefined);
     const outcome = await Promise.race([pending, aborted(controller)]);
+    // Strict preemption precedence: external cancel / interrupt > turnDurationMs (deadlineAt) > stream-idle-timeout.
+    const bound = boundTerminal(controller, bounds, idleWatchdog.abortReason);
+    if (bound !== null) throw remember(bound, observed.snapshot());
     if (idleWatchdog.timedOut()) {
-      throw remember(new ServiceError('stream-idle-timeout', 408, { limit: bounds.streamIdleTimeoutMs }), observed.snapshot());
+      throw remember(makeIdleTimeoutError(), observed.snapshot());
     }
-    const bound = boundTerminal(controller, bounds);
-    if (outcome === 'aborted' || bound !== null) throw remember(bound ?? new AttemptAborted('cancelled'), observed.snapshot());
+    if (outcome === 'aborted') throw remember(new AttemptAborted('cancelled'), observed.snapshot());
+    if (outcome === null) {
+      throw remember(
+        new ModelError('incomplete-stream', true, 0, { elapsedMs: attemptElapsedMs() }),
+        observed.snapshot(),
+      );
+    }
     return remember(validated(outcome), observed.snapshot());
   } catch (error) {
+    const bound = boundTerminal(controller, bounds, idleWatchdog.abortReason);
+    if (bound !== null) throw remember(bound, observed.snapshot());
     if (idleWatchdog.timedOut()) {
-      throw remember(new ServiceError('stream-idle-timeout', 408, { limit: bounds.streamIdleTimeoutMs }), observed.snapshot());
+      const idleErr = error instanceof ModelError
+        && error.code === 'stream-idle-timeout'
+        && error !== idleWatchdog.abortReason
+        && typeof error.details?.elapsedMs === 'number'
+        ? error
+        : makeIdleTimeoutError();
+      throw remember(idleErr, observed.snapshot());
     }
     if (error instanceof AttemptAborted) throw error;
-    const bound = boundTerminal(controller, bounds);
-    if (bound !== null) throw remember(bound, observed.snapshot());
     throw remember(error, observed.snapshot());
   } finally {
     idleWatchdog.signal.removeEventListener('abort', onIdleAbort);
@@ -605,14 +663,14 @@ export async function runAttempt<TRequest extends AttemptRequest = AttemptReques
   }
 }
 
-export function pendingAttempt(): PendingAttempt {
-  return { number: 1, status: 'pending', startedAt: now() };
+export function pendingAttempt(number = 1): PendingAttempt {
+  return { number, status: 'pending', startedAt: now() };
 }
 
-export function succeededAttempt(result: ModelResult, startedAt?: string): AttemptRecord {
+export function succeededAttempt(result: ModelResult, startedAt?: string, number = 1): AttemptRecord {
   const complete = validated(result);
   return {
-    number: 1,
+    number,
     status: 'succeeded',
     ...(startedAt === undefined ? {} : { startedAt }),
     text: complete.text,
@@ -624,17 +682,86 @@ export function succeededAttempt(result: ModelResult, startedAt?: string): Attem
   };
 }
 
-export function publicDiagnostics(details: unknown): PublicDiagnostics | undefined {
+function safeIntInRange(value: unknown, min: number, max: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    return undefined;
+  }
+  return value;
+}
+
+/** Code-keyed prose-free allowlist sanitizer for persisted `attempt.error.details`, `turn.error.details` (model errors),
+ *  and Watch `attempt_retry.details` / `turn_failed.details`. Strips all prose, unknown keys, and mismatched-code fields. */
+export function publicDiagnostics(code: string, details: unknown): PublicDiagnostics | undefined {
   if (!isJsonObject(details)) return undefined;
-  const keys = Object.keys(details);
-  if (keys.length !== 1 || keys[0] !== 'upstream') return undefined;
-  const upstream = details.upstream;
-  if (!isJsonObject(upstream)) return undefined;
-  const fields = Object.keys(upstream);
-  if (fields.length !== 1 || fields[0] !== 'type') return undefined;
-  const type = upstream.type;
-  if (typeof type !== 'string' || !UPSTREAM_TOKEN.test(type)) return undefined;
-  return { upstream: { type } };
+
+  if (code === 'transport') {
+    const raw = details.transport;
+    if (!isJsonObject(raw)) return undefined;
+    if (typeof raw.source !== 'string' || !TRANSPORT_SOURCE_SET.has(raw.source)) return undefined;
+    const source = raw.source as TransportSource;
+    const elapsedMs = safeIntInRange(raw.elapsedMs, 0, MAX_DIAGNOSTIC_ELAPSED_MS);
+    if (elapsedMs === undefined) return undefined;
+    const bytes = safeIntInRange(raw.bytes, 0, MAX_DIAGNOSTIC_BYTES);
+    const status = TRANSPORT_STATUS_SOURCES.has(source)
+      ? safeIntInRange(raw.status, 500, 599)
+      : undefined;
+    const transport: TransportDiagnostic = {
+      source,
+      elapsedMs,
+      ...(bytes === undefined ? {} : { bytes }),
+      ...(status === undefined ? {} : { status }),
+    };
+    return { transport };
+  }
+
+  if (code === 'incomplete-stream') {
+    const elapsedMs = safeIntInRange(details.elapsedMs, 0, MAX_DIAGNOSTIC_ELAPSED_MS);
+    if (elapsedMs === undefined) return undefined;
+    const bytes = safeIntInRange(details.bytes, 0, MAX_DIAGNOSTIC_BYTES);
+    return {
+      elapsedMs,
+      ...(bytes === undefined ? {} : { bytes }),
+    };
+  }
+
+  if (code === 'stream-idle-timeout') {
+    const limit = safeIntInRange(details.limit, 1, MAX_DIAGNOSTIC_ELAPSED_MS);
+    const elapsedMs = safeIntInRange(details.elapsedMs, 0, MAX_DIAGNOSTIC_ELAPSED_MS);
+    if (limit === undefined || elapsedMs === undefined) return undefined;
+    return { limit, elapsedMs };
+  }
+
+  if (code === 'rate-limit') {
+    const status = details.status === 429 ? (429 as const) : undefined;
+    const retryAfterMs = safeIntInRange(details.retryAfterMs, 0, MAX_RETRY_AFTER_MS);
+    if (status === undefined && retryAfterMs === undefined) return undefined;
+    return {
+      ...(status === undefined ? {} : { status }),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    };
+  }
+
+  if (code === 'model-error') {
+    const upstream = details.upstream;
+    if (!isJsonObject(upstream)) return undefined;
+    const type = upstream.type;
+    if (typeof type !== 'string' || !SAFE_ASCII_TOKEN.test(type)) return undefined;
+    return { upstream: { type } };
+  }
+
+  if (code === 'invalid-stream') {
+    const status = safeIntInRange(details.status, 200, 299);
+    if (status === undefined) return undefined;
+    const diagCode = typeof details.code === 'string' && SAFE_ASCII_TOKEN.test(details.code)
+      ? details.code
+      : undefined;
+    return {
+      status,
+      ...(diagCode === undefined ? {} : { code: diagCode }),
+    };
+  }
+
+  return undefined;
 }
 
 function declaredDetails(cause: unknown): unknown {
@@ -642,10 +769,10 @@ function declaredDetails(cause: unknown): unknown {
   return (cause as { details?: unknown }).details;
 }
 
-export function failedAttempt(code: string, startedAt?: string, cause?: unknown): AttemptRecord {
-  const diagnostics = publicDiagnostics(declaredDetails(cause));
+export function failedAttempt(code: string, startedAt?: string, cause?: unknown, number = 1): AttemptRecord {
+  const diagnostics = publicDiagnostics(code, declaredDetails(cause));
   return {
-    number: 1,
+    number,
     status: 'failed',
     ...(startedAt === undefined ? {} : { startedAt }),
     error: { code, ...(diagnostics === undefined ? {} : { details: diagnostics }) },
