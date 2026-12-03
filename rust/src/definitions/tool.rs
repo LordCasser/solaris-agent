@@ -127,6 +127,7 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "conversation_ask",
     "conversation_send",
     "conversation_cancel",
+    "conversation_close",
     "background_task",
     "ask_user",
     "task_board",

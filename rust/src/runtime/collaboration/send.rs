@@ -92,9 +92,26 @@ pub(crate) fn prepare_conversation_send_locked(
             Error::new("conversation-not-found", 404).with_details(json!({"conversationId": target_id}))
         })?;
     if target["lifecycle"].as_str() == Some("closed") {
-        return Err(
-            Error::new("target-closed", 409).with_details(json!({"conversationId": target_id}))
-        );
+        let retention = target["retention"].as_str().unwrap_or("persistent");
+        let hint = if retention == "ephemeral" {
+            format!(
+                "Conversation '{target_id}' used ephemeral retention and permanently auto-closed when its turn ended. Do not retry conversation_send; use conversation_ask for read-only questions against its closed context, or conversation_spawn (with retention=\"persistent\" if follow-up turns are needed) for new work."
+            )
+        } else {
+            format!(
+                "Conversation '{target_id}' is permanently closed and cannot receive inbox messages. Do not retry conversation_send; use conversation_ask for read-only questions against its closed context, or conversation_spawn a new conversation for new work."
+            )
+        };
+        let mut details = json!({
+            "conversationId": target_id,
+            "retention": retention,
+            "canAsk": true,
+            "hint": hint,
+        });
+        if let Some(ca) = target.get("closedAt").filter(|v| v.is_string()) {
+            details["closedAt"] = ca.clone();
+        }
+        return Err(Error::new("target-closed", 409).with_details(details));
     }
 
     let artifact_refs: Option<Vec<String>> = args

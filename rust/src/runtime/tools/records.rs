@@ -64,6 +64,37 @@ pub(crate) fn error_content(code: &str, message: Option<&str>) -> String {
     json!({"error": {"code": safe_code}}).to_string()
 }
 
+/// Build a bounded structured error receipt (`{"error": {"code", "message"?, "details"?}}`)
+/// and its matching `CallRecord.error` JSON object, strictly enforcing
+/// `serialized_inner_json_bytes <= ERROR_CONTENT_MAX_BYTES`.
+///
+/// Omits `"details"` when `None` or `Value::Null`, and drops `"details"` (falling back to
+/// `error_content(code, message)`) whenever including it would exceed `ERROR_CONTENT_MAX_BYTES`.
+pub(crate) fn bounded_error_receipt_and_record(
+    code: &str,
+    message: Option<&str>,
+    details: Option<&Value>,
+) -> (String, Value) {
+    let non_null_details = details.filter(|v| !v.is_null());
+    if let Some(d) = non_null_details {
+        let mut err = json!({"code": code});
+        if let Some(m) = message {
+            err["message"] = json!(m);
+        }
+        err["details"] = d.clone();
+        let full = json!({"error": err}).to_string();
+        if serialized_inner_json_bytes(&full) <= ERROR_CONTENT_MAX_BYTES {
+            return (full, err);
+        }
+    }
+    let receipt = error_content(code, message);
+    let record = serde_json::from_str::<Value>(&receipt)
+        .ok()
+        .and_then(|v| v.get("error").cloned())
+        .unwrap_or_else(|| json!({"code": code}));
+    (receipt, record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +115,48 @@ mod tests {
         let parsed: Value = serde_json::from_str(&bounded).unwrap();
         assert_eq!(parsed["error"]["code"], json!("tool-error"));
         assert!(parsed["error"]["message"].as_str().unwrap().ends_with("..."));
+    }
+
+    #[test]
+    fn bounded_error_receipt_and_record_preserves_small_details_and_drops_oversized() {
+        let details = json!({
+            "conversationId": "child-1",
+            "retention": "ephemeral",
+            "canAsk": true,
+            "hint": "Use conversation_ask instead."
+        });
+        let (receipt, record) = bounded_error_receipt_and_record(
+            "target-closed",
+            Some("Use conversation_ask instead."),
+            Some(&details),
+        );
+        assert!(serialized_inner_json_bytes(&receipt) <= ERROR_CONTENT_MAX_BYTES);
+        let parsed: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(parsed["error"], record);
+        assert_eq!(record["code"], json!("target-closed"));
+        assert_eq!(record["details"]["canAsk"], json!(true));
+
+        // Null details are omitted.
+        let (null_receipt, null_record) =
+            bounded_error_receipt_and_record("err", Some("msg"), Some(&Value::Null));
+        assert!(null_record.get("details").is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(&null_receipt).unwrap()["error"],
+            null_record
+        );
+
+        // Oversized details (including escape-heavy strings) are dropped and message is bounded.
+        let huge_details = json!({"blob": "\x00\"\\".repeat(3_000)});
+        let (bounded_receipt, bounded_record) = bounded_error_receipt_and_record(
+            "resolve-failed",
+            Some(&"x".repeat(12_000)),
+            Some(&huge_details),
+        );
+        assert!(serialized_inner_json_bytes(&bounded_receipt) <= ERROR_CONTENT_MAX_BYTES);
+        assert!(
+            serialized_inner_json_bytes(&bounded_record.to_string()) <= ERROR_CONTENT_MAX_BYTES
+        );
+        assert!(bounded_record.get("details").is_none());
+        assert!(bounded_record["message"].as_str().unwrap().ends_with("..."));
     }
 }

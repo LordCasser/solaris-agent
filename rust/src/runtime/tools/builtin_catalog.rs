@@ -133,7 +133,7 @@ pub(crate) fn build_load_skill_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_spawn",
-        "Spawn a supervised child conversation under an allowed profile.",
+        "Spawn a supervised child conversation under an allowed profile. Check `retention`: \"persistent\" stays idle for follow-up `conversation_send` turns until explicitly retired with `conversation_close`; \"ephemeral\" permanently auto-closes when its turn finishes.",
         json!({
             "type": "object",
             "required": ["profileId"],
@@ -164,7 +164,7 @@ pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_observe_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_observe",
-        "Inspect target conversations immediately (wait=false) or suspend zero-slot waiting for settlement/messages (wait=true).",
+        "Inspect target conversations immediately (wait=false, returning lifecycle, retention, acceptsSend, and optional closedAt) or suspend zero-slot waiting for settlement/messages (wait=true).",
         json!({
             "type": "object",
             "properties": {
@@ -181,7 +181,7 @@ pub(crate) fn build_conversation_observe_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_ask_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_ask",
-        "Ask a read-only question against another conversation's closed context via sideband without interrupting it.",
+        "Ask a read-only question against another conversation's closed context via sideband without interrupting it (also works on permanently closed conversations).",
         json!({
             "type": "object",
             "required": ["targetId", "question"],
@@ -200,7 +200,7 @@ pub(crate) fn build_conversation_ask_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_send_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_send",
-        "Deliver a durable message to another conversation's inbox and optionally auto-wake idle persistent targets.",
+        "Deliver a durable message to a non-closed conversation's inbox and optionally auto-wake idle persistent targets (paused targets queue durably without auto-waking; closed targets reject with target-closed—use conversation_ask for read-only questions or conversation_spawn for new work).",
         json!({
             "type": "object",
             "required": ["targetId", "content"],
@@ -220,10 +220,25 @@ pub(crate) fn build_conversation_send_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_cancel_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_cancel",
-        "Cancel a strict descendant conversation and its subtree.",
+        "Cancel a strict descendant conversation's active turn and subtree without closing persistent targets (use conversation_close to permanently retire persistent children and free active child slots).",
         json!({
             "type": "object",
             "required": ["targetId"],
+            "properties": {"targetId": {"type": "string", "minLength": 1}}
+        }),
+        "conversation",
+        false,
+    )
+}
+
+pub(crate) fn build_conversation_close_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_close",
+        "Permanently close a strict descendant conversation and its non-closed descendant subtree (aborting any live turn/compaction and releasing its slot in maxActiveChildren).",
+        json!({
+            "type": "object",
+            "required": ["targetId"],
+            "additionalProperties": false,
             "properties": {"targetId": {"type": "string", "minLength": 1}}
         }),
         "conversation",

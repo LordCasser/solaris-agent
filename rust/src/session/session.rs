@@ -1050,6 +1050,11 @@ impl ExecutionHost for Session {
         })
     }
 
+    fn close_conversation(&self, cid: String) -> BoxFuture<Result<Value>> {
+        let sess = self.arc_self();
+        Box::pin(async move { sess.close_conversation_for_tool(&cid).await })
+    }
+
     fn resolve_observe_targets(&self, caller_id: &str, requested: Option<&[String]>) -> Vec<String> {
         Session::resolve_observe_targets(self, caller_id, requested)
     }

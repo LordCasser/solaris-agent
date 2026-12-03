@@ -46,6 +46,7 @@ pub(crate) async fn run_conversation_ask(
     core: &Arc<SessionCore>,
     caller_id: &str,
     args: &Value,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Value> {
     let target_id = args["targetId"].as_str().unwrap_or_default().to_owned();
     if target_id == caller_id {
@@ -94,6 +95,7 @@ pub(crate) async fn run_conversation_ask(
     opts.model = args.get("model").and_then(Value::as_str).map(str::to_owned);
     opts.effort = args.get("effort").and_then(Value::as_str).map(str::to_owned);
     opts.on_complete = Some(on_complete);
+    opts.cancel = cancel;
 
     let res = run_sideband(core, &target_id, opts)
         .await?

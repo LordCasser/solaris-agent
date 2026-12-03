@@ -1,5 +1,6 @@
 //! Cross-conversation collaboration tool admission (`conversation_observe`, `conversation_spawn`,
-//! `conversation_send`, `conversation_cancel`, `conversation_ask`) with `DependencyWaitGraph` checks.
+//! `conversation_send`, `conversation_cancel`, `conversation_close`, `conversation_ask`) with
+//! `DependencyWaitGraph` checks.
 
 use std::sync::{Arc, Mutex};
 
@@ -8,9 +9,10 @@ use tokio::sync::watch;
 
 use crate::definitions::BoxFuture;
 use crate::errors::{Error, Result};
+use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::collaboration::ask::{parse_ask_arguments, run_conversation_ask};
-use crate::runtime::collaboration::cancel::parse_cancel_arguments;
+use crate::runtime::collaboration::cancel::{parse_cancel_arguments, parse_close_arguments};
 use crate::runtime::collaboration::observe::{
     parse_observe_arguments, run_conversation_observe,
 };
@@ -19,12 +21,32 @@ use crate::runtime::collaboration::send::{
 };
 use crate::runtime::collaboration::spawn::parse_spawn_arguments;
 use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
-use crate::runtime::tools::records::error_content;
+use crate::runtime::tools::records::{bounded_error_receipt_and_record, error_content};
 
 use super::BatchDispatchCtx;
 use crate::runtime::execution::turn_driver::{
     BatchEntry, CallDoneGuard, ConversationTurnDriver,
 };
+
+fn collaboration_error_receipt_and_record(err: &Error) -> (String, Value) {
+    let safe_details = if err.is_model_error {
+        public_diagnostics(&err.code, err.details.as_ref())
+    } else {
+        err.details.clone()
+    };
+    let msg = safe_details
+        .as_ref()
+        .and_then(|d| {
+            d.get("hint")
+                .or_else(|| d.get("message"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| err.to_string());
+    bounded_error_receipt_and_record(&err.code, Some(&msg), safe_details.as_ref())
+}
 
 impl ConversationTurnDriver {
     pub(super) fn admit_collaboration_call(
@@ -95,18 +117,21 @@ impl ConversationTurnDriver {
                                 None,
                                 Some(true),
                             ),
-                            Err(err) => cct_s(
-                                &e_s,
-                                "failed",
-                                error_content(&err.code, Some(&err.to_string())),
-                                true,
-                                Some(&oa_s),
-                                None,
-                                None,
-                                Some(json!({"code": err.code})),
-                                None,
-                                Some(true),
-                            ),
+                            Err(err) => {
+                                let (rc, err_rec) = collaboration_error_receipt_and_record(&err);
+                                cct_s(
+                                    &e_s,
+                                    "failed",
+                                    rc,
+                                    true,
+                                    Some(&oa_s),
+                                    None,
+                                    None,
+                                    Some(err_rec),
+                                    None,
+                                    Some(true),
+                                );
+                            }
                         }
                     }) as BoxFuture<()>
                 });
@@ -239,18 +264,21 @@ impl ConversationTurnDriver {
                             None,
                             Some(true),
                         ),
-                        Err(err) => cct_s(
-                            &e_s,
-                            "failed",
-                            error_content(&err.code, Some(&err.to_string())),
-                            true,
-                            Some(&oa_s),
-                            None,
-                            None,
-                            Some(json!({"code": err.code})),
-                            None,
-                            Some(true),
-                        ),
+                        Err(err) => {
+                            let (rc, err_rec) = collaboration_error_receipt_and_record(&err);
+                            cct_s(
+                                &e_s,
+                                "failed",
+                                rc,
+                                true,
+                                Some(&oa_s),
+                                None,
+                                None,
+                                Some(err_rec),
+                                None,
+                                Some(true),
+                            );
+                        }
                     }
                 }) as BoxFuture<()>
             });
@@ -441,10 +469,48 @@ impl ConversationTurnDriver {
                         }
                         Err(e) => Err(e),
                     },
-                    _ => {
+                    "conversation_close" => match parse_close_arguments(&rp_s) {
+                        Ok(pa) => {
+                            let tid = pa["targetId"].as_str().unwrap_or_default().to_owned();
+                            let (exists, is_desc) = drv_s
+                                .core
+                                .with_state(|st| {
+                                    Ok((
+                                        st.get_conversation(&tid).is_some(),
+                                        crate::records::conversation::is_descendant_in_records(
+                                            st.journal.working_set(),
+                                            &drv_s.cid,
+                                            &tid,
+                                        ),
+                                    ))
+                                })
+                                .unwrap_or((false, false));
+                            if !exists {
+                                Err(Error::new("conversation-not-found", 404)
+                                    .with_details(json!({"conversationId": tid})))
+                            } else if !is_desc {
+                                Err(Error::new("not-descendant", 403).with_details(
+                                    json!({"callerId": drv_s.cid, "targetId": tid}),
+                                ))
+                            } else {
+                                drv_s.host.close_conversation(tid).await
+                            }
+                        }
+                        Err(e) => Err(e),
+                    },
+                    "conversation_ask" => {
                         let pa = pask_s.unwrap_or(Value::Null);
-                        run_conversation_ask(&drv_s.core, &drv_s.cid, &pa).await
+                        run_conversation_ask(
+                            &drv_s.core,
+                            &drv_s.cid,
+                            &pa,
+                            Some(call_cancel.clone()),
+                        )
+                        .await
                     }
+                    other => Err(Error::new("unknown-tool", 400).with_details(json!({
+                        "tool": other,
+                    }))),
                 };
                 match res {
                     Ok(v) => cct_s(
@@ -459,18 +525,21 @@ impl ConversationTurnDriver {
                         None,
                         Some(true),
                     ),
-                    Err(err) => cct_s(
-                        &e_s,
-                        "failed",
-                        error_content(&err.code, Some(&err.to_string())),
-                        true,
-                        Some(&rp_s),
-                        None,
-                        None,
-                        Some(json!({"code": err.code})),
-                        None,
-                        Some(true),
-                    ),
+                    Err(err) => {
+                        let (rc, err_rec) = collaboration_error_receipt_and_record(&err);
+                        cct_s(
+                            &e_s,
+                            "failed",
+                            rc,
+                            true,
+                            Some(&rp_s),
+                            None,
+                            None,
+                            Some(err_rec),
+                            None,
+                            Some(true),
+                        );
+                    }
                 }
             }) as BoxFuture<()>
         });

@@ -62,6 +62,7 @@ pub(crate) trait ExecutionHost: Send + Sync {
         cascade_children: bool,
         request_id: Option<String>,
     ) -> BoxFuture<Result<Value>>;
+    fn close_conversation(&self, cid: String) -> BoxFuture<Result<Value>>;
     fn resolve_observe_targets(&self, caller_id: &str, requested: Option<&[String]>)
         -> Vec<String>;
     fn snapshot_observe_item(&self, caller_id: &str, cid: &str) -> Option<Value>;

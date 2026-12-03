@@ -260,6 +260,7 @@ impl ConversationRegistry {
                     return Err(Error::new("max-active-children", 409).with_details(json!({
                         "parentId": parent_id,
                         "limit": deleg.max_active_children,
+                        "hint": "Call conversation_close(targetId) on finished persistent children to free active child slots.",
                     })));
                 }
             }
@@ -625,43 +626,14 @@ impl ConversationRegistry {
         Ok(updated)
     }
 
-    /// Close a conversation (cancelling live turns & compaction first, releasing its slot in parent's maxActiveChildren).
+    /// Permanently close a conversation and its non-closed descendant subtree (aborting live turns,
+    /// compactions, and background tasks, settling pending state, and releasing active child slots).
     pub async fn close(&self, conversation_id: &str) -> Result<Value> {
-        if self.session.is_driver_running(conversation_id) {
-            self.session
-                .cancel_conversation(conversation_id, true, None)
-                .await?;
-        } else {
-            // P2-8: Cancel any in-flight compaction even if turn driver is idle!
-            self.session
-                .compactor()
-                .cancel_conversation(conversation_id)
-                .await;
-        }
-
-        let updated = self.session.with_state(|st| -> Result<Value> {
-            let conv = st.get_conversation(conversation_id).ok_or_else(|| {
-                Error::new("conversation-not-found", 404)
-                    .with_details(json!({"conversationId": conversation_id}))
-            })?;
-            if conv["lifecycle"].as_str() == Some("closed") {
-                return Ok(conv);
-            }
-            let stamp = now();
-            let mut upd = conv;
-            upd["lifecycle"] = json!("closed");
-            if let Some(obj) = upd.as_object_mut() {
-                obj.remove("pauseReason");
-                obj.remove("pauseNote");
-            }
-            upd["closedAt"] = json!(stamp);
-            upd["updatedAt"] = json!(stamp);
-            st.commit_changes(&[conversation_change(upd.clone())])?;
-            Ok(upd)
-        })?;
-
-        self.session.notify_state_change();
-        Ok(updated)
+        Ok(self
+            .session
+            .close_subtree_internal(conversation_id)
+            .await?
+            .record)
     }
 }
 
@@ -1151,6 +1123,7 @@ impl Session {
             "profileId": rec["profileKey"],
             "retention": rec["retention"],
             "lifecycle": rec["lifecycle"],
+            "acceptsSend": rec["lifecycle"].as_str() != Some("closed"),
             "depth": rec["depth"],
             "remainingDepth": rec["remainingDepth"],
         });
@@ -1199,8 +1172,12 @@ impl Session {
                 "profileKey": conv["profileKey"],
                 "retention": conv["retention"],
                 "lifecycle": conv["lifecycle"],
+                "acceptsSend": conv["lifecycle"].as_str() != Some("closed"),
                 "messageCount": conv["messageCount"],
             });
+            if let Some(ca) = conv.get("closedAt").filter(|v| v.is_string()) {
+                out["closedAt"] = ca.clone();
+            }
             if let Some(pr) = conv.get("pauseReason").filter(|v| !v.is_null()) {
                 out["pauseReason"] = pr.clone();
             }

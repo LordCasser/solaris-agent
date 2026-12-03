@@ -1,19 +1,22 @@
-//! Conversation turn control: `resume`, `cancel_conversation`, and post-turn follow-up drain.
+//! Conversation turn control: `resume`, `cancel_conversation`, convergent subtree `close`,
+//! and post-turn follow-up drain.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
-    conversation_change, directive_change, load_conversation_turns, load_pending_directives,
-    message_change, pending_directive_change, turn_change,
+    SESSION_META_KEY, conversation_change, directive_change, load_conversation_turns,
+    load_pending_directives, message_change, pending_directive_change, session_meta_change,
+    turn_change,
 };
 use crate::runtime::collaboration::inbox::{
     has_always_wake_inbox, has_pending_ask_user, load_queued_inbox,
 };
 use crate::runtime::execution::turn_driver::apply_binding_behaviors;
+use crate::runtime::host::SessionState;
 use crate::runtime::interaction::InteractionChannel;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::session::Session;
@@ -21,6 +24,18 @@ use crate::session::directive::canonical_directive_fingerprint;
 use crate::session::registry::children_of_in_records;
 use crate::util::ids::new_ref;
 use crate::util::time::now;
+
+pub(crate) struct CloseSubtreeOutcome {
+    pub record: Value,
+    pub closed_subtree_count: usize,
+    pub already_closed: bool,
+}
+
+struct StopSettleSummary {
+    updated_conv: Value,
+    settled_any_work: bool,
+    has_preserved_follow_up: bool,
+}
 
 impl Session {
     pub async fn resume(self: &Arc<Self>, conversation_id: Option<&str>) -> Result<Value> {
@@ -174,169 +189,22 @@ impl Session {
                 let Some(conv) = st.get_conversation(tid) else {
                     continue;
                 };
-                let (h_ch, h_recs) =
-                    InteractionChannel::build_cancel_changes_for_conversation_locked(
-                        &records_snap,
-                        tid,
-                    );
-                changes.extend(h_ch);
-                cancelled_hitl.extend(h_recs);
-
-                let mut has_preserved_follow_up = false;
-                for mut pd in load_pending_directives(&records_snap, Some(tid), true) {
-                    if reclaim_queued_inputs || pd["control"].as_str() != Some("followUp") {
-                        pd["status"] = json!("cancelled");
-                        pd["cancelledAt"] = json!(stamp);
-                        changes.push(pending_directive_change(pd));
-                    } else {
-                        has_preserved_follow_up = true;
-                    }
-                }
-
-                let mut active_turn_id: Option<String> = None;
-                let mut active_req_id: Option<String> = None;
-                for mut t in load_conversation_turns(&records_snap, tid) {
-                    if t["status"].as_str() == Some("running") {
-                        active_turn_id = t["turnId"].as_str().map(str::to_owned);
-                        active_req_id = t["requestId"].as_str().map(str::to_owned);
-                        t["status"] = json!("cancelled");
-                        t["finishedAt"] = json!(stamp);
-                        changes.push(turn_change(t));
-                    }
-                }
-
-                // R2-P1-1: Track freshly finalized running calls so paired tool receipts below
-                // preserve "result-unknown" for dispatched non-idempotent tools!
-                let mut updated_calls: HashMap<String, Value> = HashMap::new();
-                for (key, val) in &records_snap {
-                    if key.starts_with("call:")
-                        && val.is_object()
-                        && val["conversationId"].as_str() == Some(tid.as_str())
-                        && val["status"].as_str() == Some("running")
-                    {
-                        let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
-                        let tname = val["name"].as_str().unwrap_or_default();
-                        let replay_safe = self
-                            .surface_snapshot()
-                            .all_tools
-                            .get(tname)
-                            .is_some_and(|t| t.replay == "safe");
-                        let uncertain = dispatched && !replay_safe;
-                        let code = if uncertain { "result-unknown" } else { "cancelled" };
-                        let msg = if uncertain {
-                            "Non-idempotent tool call was cancelled after dispatch started; external side effect is uncertain."
-                        } else {
-                            "Conversation was cancelled."
-                        };
-                        let rc = error_content(code, Some(msg));
-                        let mut upd_call = val.clone();
-                        upd_call["status"] = json!(if dispatched { "failed" } else { "not-executed" });
-                        upd_call["error"] = json!({"code": code, "effectUncertain": uncertain});
-                        if uncertain {
-                            upd_call["effectUncertain"] = json!(true);
-                        }
-                        upd_call["receiptContent"] = json!(rc);
-                        upd_call["receiptIsError"] = json!(true);
-                        upd_call["finishedAt"] = json!(stamp);
-                        if let Some(cr) = upd_call["callRef"].as_str() {
-                            updated_calls.insert(cr.to_owned(), upd_call.clone());
-                        }
-                        changes.push(call_change(upd_call));
-                    }
-                }
-
-                let mut upd = conv;
-                let mut cursor = upd["messageCount"].as_u64().unwrap_or(0);
-                let unpaired = st.journal.unpaired_assistant_msg_indices(tid);
-                if !unpaired.is_empty() {
-                    let mut paired_refs: HashSet<String> = st
-                        .journal
-                        .active_conversation_messages_meta(tid)
-                        .map(|slots| {
-                            slots
-                                .values()
-                                .filter(|s| s.meta.role == "tool")
-                                .filter_map(|s| s.meta.call_ref.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for (idx, seq) in unpaired {
-                        let Some(m) = st.journal.read_message_at_seq(tid, idx, seq)? else {
-                            continue;
-                        };
-                        if m["role"].as_str() == Some("assistant")
-                            && let Some(tcs) = m["toolCalls"].as_array()
-                        {
-                            for tc in tcs {
-                                let Some(cref) = tc["callRef"].as_str() else {
-                                    continue;
-                                };
-                                if !paired_refs.insert(cref.to_owned()) {
-                                    continue;
-                                }
-                                let call_obj = if let Some(u) = updated_calls.get(cref) {
-                                    Some(u.clone())
-                                } else {
-                                    st.journal
-                                        .get_record(&format!("call:{cref}"))?
-                                        .filter(|v| v.is_object())
-                                };
-                                let (rc, is_err) = match call_obj.as_ref() {
-                                    Some(co)
-                                        if co["status"].as_str() != Some("running")
-                                            && co["receiptContent"].is_string() =>
-                                    {
-                                        (
-                                            co["receiptContent"]
-                                                .as_str()
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            co["receiptIsError"].as_bool().unwrap_or(false),
-                                        )
-                                    }
-                                    _ => (
-                                        error_content("cancelled", Some("Conversation was cancelled.")),
-                                        true,
-                                    ),
-                                };
-                                changes.push(message_change(
-                                    tid,
-                                    json!({
-                                        "index": cursor,
-                                        "role": "tool",
-                                        "content": rc,
-                                        "callRef": cref,
-                                        "callId": tc["id"],
-                                        "name": tc["name"],
-                                        "isError": is_err,
-                                        "turnId": m["turnId"].as_str().or(active_turn_id.as_deref()).unwrap_or("cancelled"),
-                                        "requestId": m["requestId"].as_str().or(active_req_id.as_deref()).unwrap_or("cancelled"),
-                                        "createdAt": stamp,
-                                    }),
-                                ));
-                                cursor += 1;
-                            }
-                        }
-                    }
-                }
-                upd["messageCount"] = json!(cursor);
-                if let Some(obj) = upd.as_object_mut() {
-                    obj.remove("pauseReason");
-                    obj.remove("pauseNote");
-                }
-                if upd["lifecycle"].as_str() != Some("closed") {
-                    if upd["retention"].as_str() == Some("ephemeral") {
-                        upd["lifecycle"] = json!("closed");
-                        upd["closedAt"] = json!(stamp);
-                    } else {
-                        upd["lifecycle"] = json!("idle");
-                    }
-                }
-                if has_preserved_follow_up && upd["lifecycle"].as_str() == Some("idle") {
+                let summary = self.settle_conversation_for_stop_locked(
+                    st,
+                    &records_snap,
+                    tid,
+                    conv,
+                    reclaim_queued_inputs,
+                    false,
+                    &stamp,
+                    &mut changes,
+                    &mut cancelled_hitl,
+                )?;
+                if summary.has_preserved_follow_up
+                    && summary.updated_conv["lifecycle"].as_str() == Some("idle")
+                {
                     drain_targets.push(tid.clone());
                 }
-                upd["updatedAt"] = json!(stamp);
-                changes.push(conversation_change(upd));
             }
 
             if let Some(rid) = request_id {
@@ -381,6 +249,382 @@ impl Session {
             self.schedule_post_turn_drain(&tid);
         }
         Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_conversation_for_stop_locked(
+        &self,
+        st: &mut SessionState,
+        records_snap: &BTreeMap<String, Value>,
+        tid: &str,
+        conv: Value,
+        reclaim_queued_inputs: bool,
+        close_permanently: bool,
+        stamp: &str,
+        changes: &mut Vec<Value>,
+        cancelled_hitl: &mut Vec<Value>,
+    ) -> Result<StopSettleSummary> {
+        let mut settled_any_work = false;
+        let (h_ch, h_recs) =
+            InteractionChannel::build_cancel_changes_for_conversation_locked(records_snap, tid);
+        if !h_ch.is_empty() {
+            settled_any_work = true;
+        }
+        changes.extend(h_ch);
+        cancelled_hitl.extend(h_recs);
+
+        let mut has_preserved_follow_up = false;
+        for mut pd in load_pending_directives(records_snap, Some(tid), true) {
+            if reclaim_queued_inputs || pd["control"].as_str() != Some("followUp") {
+                pd["status"] = json!("cancelled");
+                pd["cancelledAt"] = json!(stamp);
+                changes.push(pending_directive_change(pd));
+                settled_any_work = true;
+            } else {
+                has_preserved_follow_up = true;
+            }
+        }
+
+        let mut active_turn_id: Option<String> = None;
+        let mut active_req_id: Option<String> = None;
+        for mut t in load_conversation_turns(records_snap, tid) {
+            if t["status"].as_str() == Some("running") {
+                active_turn_id = t["turnId"].as_str().map(str::to_owned);
+                active_req_id = t["requestId"].as_str().map(str::to_owned);
+                t["status"] = json!("cancelled");
+                t["finishedAt"] = json!(stamp);
+                changes.push(turn_change(t));
+                settled_any_work = true;
+            }
+        }
+
+        // R2-P1-1: Track freshly finalized running calls so paired tool receipts below
+        // preserve "result-unknown" for dispatched non-idempotent tools!
+        let mut updated_calls: HashMap<String, Value> = HashMap::new();
+        for (key, val) in records_snap {
+            if key.starts_with("call:")
+                && val.is_object()
+                && val["conversationId"].as_str() == Some(tid)
+                && val["status"].as_str() == Some("running")
+            {
+                let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
+                let tname = val["name"].as_str().unwrap_or_default();
+                let replay_safe = self
+                    .surface_snapshot()
+                    .all_tools
+                    .get(tname)
+                    .is_some_and(|t| t.replay == "safe");
+                let uncertain = dispatched && !replay_safe;
+                let code = if uncertain { "result-unknown" } else { "cancelled" };
+                let msg = if uncertain {
+                    if close_permanently {
+                        "Non-idempotent tool call was cancelled because the conversation was closed after dispatch started; external side effect is uncertain."
+                    } else {
+                        "Non-idempotent tool call was cancelled after dispatch started; external side effect is uncertain."
+                    }
+                } else if close_permanently {
+                    "Conversation was closed."
+                } else {
+                    "Conversation was cancelled."
+                };
+                let rc = error_content(code, Some(msg));
+                let mut upd_call = val.clone();
+                upd_call["status"] = json!(if dispatched { "failed" } else { "not-executed" });
+                upd_call["error"] = json!({"code": code, "effectUncertain": uncertain});
+                if uncertain {
+                    upd_call["effectUncertain"] = json!(true);
+                }
+                upd_call["receiptContent"] = json!(rc);
+                upd_call["receiptIsError"] = json!(true);
+                upd_call["finishedAt"] = json!(stamp);
+                if let Some(cr) = upd_call["callRef"].as_str() {
+                    updated_calls.insert(cr.to_owned(), upd_call.clone());
+                }
+                changes.push(call_change(upd_call));
+                settled_any_work = true;
+            }
+        }
+
+        let mut upd = conv;
+        let mut cursor = upd["messageCount"].as_u64().unwrap_or(0);
+        let unpaired = st.journal.unpaired_assistant_msg_indices(tid);
+        if !unpaired.is_empty() {
+            let mut paired_refs: HashSet<String> = st
+                .journal
+                .active_conversation_messages_meta(tid)
+                .map(|slots| {
+                    slots
+                        .values()
+                        .filter(|s| s.meta.role == "tool")
+                        .filter_map(|s| s.meta.call_ref.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (idx, seq) in unpaired {
+                let Some(m) = st.journal.read_message_at_seq(tid, idx, seq)? else {
+                    continue;
+                };
+                if m["role"].as_str() == Some("assistant")
+                    && let Some(tcs) = m["toolCalls"].as_array()
+                {
+                    for tc in tcs {
+                        let Some(cref) = tc["callRef"].as_str() else {
+                            continue;
+                        };
+                        if !paired_refs.insert(cref.to_owned()) {
+                            continue;
+                        }
+                        let call_obj = if let Some(u) = updated_calls.get(cref) {
+                            Some(u.clone())
+                        } else {
+                            st.journal
+                                .get_record(&format!("call:{cref}"))?
+                                .filter(|v| v.is_object())
+                        };
+                        let (rc, is_err) = match call_obj.as_ref() {
+                            Some(co)
+                                if co["status"].as_str() != Some("running")
+                                    && co["receiptContent"].is_string() =>
+                            {
+                                (
+                                    co["receiptContent"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    co["receiptIsError"].as_bool().unwrap_or(false),
+                                )
+                            }
+                            _ => (
+                                error_content(
+                                    "cancelled",
+                                    Some(if close_permanently {
+                                        "Conversation was closed."
+                                    } else {
+                                        "Conversation was cancelled."
+                                    }),
+                                ),
+                                true,
+                            ),
+                        };
+                        changes.push(message_change(
+                            tid,
+                            json!({
+                                "index": cursor,
+                                "role": "tool",
+                                "content": rc,
+                                "callRef": cref,
+                                "callId": tc["id"],
+                                "name": tc["name"],
+                                "isError": is_err,
+                                "turnId": m["turnId"].as_str().or(active_turn_id.as_deref()).unwrap_or("cancelled"),
+                                "requestId": m["requestId"].as_str().or(active_req_id.as_deref()).unwrap_or("cancelled"),
+                                "createdAt": stamp,
+                            }),
+                        ));
+                        cursor += 1;
+                        settled_any_work = true;
+                    }
+                }
+            }
+        }
+        upd["messageCount"] = json!(cursor);
+        if let Some(obj) = upd.as_object_mut() {
+            obj.remove("pauseReason");
+            obj.remove("pauseNote");
+        }
+        if upd["lifecycle"].as_str() != Some("closed") {
+            if close_permanently || upd["retention"].as_str() == Some("ephemeral") {
+                upd["lifecycle"] = json!("closed");
+                upd["closedAt"] = json!(stamp);
+            } else {
+                upd["lifecycle"] = json!("idle");
+            }
+        }
+        upd["updatedAt"] = json!(stamp);
+        changes.push(conversation_change(upd.clone()));
+        Ok(StopSettleSummary {
+            updated_conv: upd,
+            settled_any_work,
+            has_preserved_follow_up,
+        })
+    }
+
+    /// Convergent abort-then-atomic-commit subtree closure:
+    /// 1. Under `with_state`, collect all non-closed nodes in `cid`'s subtree (traversing through
+    ///    all children so no live descendant can escape).
+    /// 2. If any node has a live driver or in-flight compaction, abort outside `with_state` and
+    ///    loop so concurrent re-activations or mid-cancel `spawn_child` grandchildren are caught.
+    /// 3. Once zero live drivers and zero live compactions hold under `with_state`, atomically
+    ///    settle pending HITL/directives/turns/calls/unpaired tool calls, close every node in the
+    ///    subtree, and reset `foregroundConversationId` back to `"main"` if closed.
+    /// 4. Outside `with_state`, finalize HITL waiters, stop all background tasks (including
+    ///    detached tasks) across closed nodes, and notify state listeners.
+    pub(crate) async fn close_subtree_internal(
+        self: &Arc<Self>,
+        cid: &str,
+    ) -> Result<CloseSubtreeOutcome> {
+        const MAX_CONVERGE_ROUNDS: usize = 32;
+        let mut settled_hitl: Vec<Value> = Vec::new();
+        let mut closed_ids: Vec<String> = Vec::new();
+        let mut outcome: Option<CloseSubtreeOutcome> = None;
+
+        for _ in 0..MAX_CONVERGE_ROUNDS {
+            let mut to_abort_drivers: Vec<String> = Vec::new();
+            let mut to_cancel_compactions: Vec<String> = Vec::new();
+
+            let attempt = self.with_state(|st| -> Result<Option<CloseSubtreeOutcome>> {
+                let root = st.get_conversation(cid).ok_or_else(|| {
+                    Error::new("conversation-not-found", 404)
+                        .with_details(json!({"conversationId": cid}))
+                })?;
+
+                let ws = st.journal.working_set();
+                let mut target_ids: Vec<String> = Vec::new();
+                let mut q = VecDeque::from([cid.to_owned()]);
+                let mut seen = HashSet::from([cid.to_owned()]);
+                if root["lifecycle"].as_str() != Some("closed") {
+                    target_ids.push(cid.to_owned());
+                }
+                while let Some(cur) = q.pop_front() {
+                    for child in children_of_in_records(ws, &cur, true) {
+                        if let Some(chid) = child["conversationId"].as_str()
+                            && seen.insert(chid.to_owned())
+                        {
+                            if child["lifecycle"].as_str() != Some("closed") {
+                                target_ids.push(chid.to_owned());
+                            }
+                            q.push_back(chid.to_owned());
+                        }
+                    }
+                }
+
+                if target_ids.is_empty() {
+                    return Ok(Some(CloseSubtreeOutcome {
+                        record: root,
+                        closed_subtree_count: 0,
+                        already_closed: true,
+                    }));
+                }
+
+                for tid in &target_ids {
+                    if self.is_driver_running(tid) {
+                        to_abort_drivers.push(tid.clone());
+                    }
+                    if self.compactor.is_running(tid) {
+                        to_cancel_compactions.push(tid.clone());
+                    }
+                }
+                if !to_abort_drivers.is_empty() || !to_cancel_compactions.is_empty() {
+                    return Ok(None);
+                }
+
+                let stamp = now();
+                let mut changes: Vec<Value> = Vec::new();
+                let records_snap = st.journal.working_set().clone();
+                let mut settled_any_work = false;
+                let mut updated_root: Option<Value> = None;
+
+                for tid in &target_ids {
+                    let Some(conv) = st.get_conversation(tid) else {
+                        continue;
+                    };
+                    let summary = self.settle_conversation_for_stop_locked(
+                        st,
+                        &records_snap,
+                        tid,
+                        conv,
+                        true,
+                        true,
+                        &stamp,
+                        &mut changes,
+                        &mut settled_hitl,
+                    )?;
+                    if summary.settled_any_work {
+                        settled_any_work = true;
+                    }
+                    if tid == cid {
+                        updated_root = Some(summary.updated_conv);
+                    }
+                }
+
+                let target_set: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+                if let Some(meta_val) = st.journal.working_set().get(SESSION_META_KEY)
+                    && let Some(fg) = meta_val["foregroundConversationId"].as_str()
+                    && target_set.contains(fg)
+                    && !target_set.contains("main")
+                {
+                    let mut next_meta = meta_val.clone();
+                    next_meta["foregroundConversationId"] = json!("main");
+                    next_meta["updatedAt"] = json!(stamp);
+                    changes.push(session_meta_change(next_meta));
+                }
+
+                if settled_any_work {
+                    st.commit_with_timeline_point(&changes, "conversation-turn")?;
+                } else {
+                    st.commit_changes(&changes)?;
+                }
+
+                closed_ids = target_ids;
+                let closed_subtree_count = closed_ids.len();
+                let record = updated_root.unwrap_or(root);
+                Ok(Some(CloseSubtreeOutcome {
+                    record,
+                    closed_subtree_count,
+                    already_closed: false,
+                }))
+            })?;
+
+            if let Some(res) = attempt {
+                outcome = Some(res);
+                break;
+            }
+
+            for tid in to_abort_drivers {
+                let drv = self.drivers.lock().unwrap().get(&tid).cloned();
+                if let Some(d) = drv
+                    && d.is_running()
+                {
+                    d.abort_for_cancel().await;
+                }
+            }
+            for tid in to_cancel_compactions {
+                self.compactor.cancel_conversation(&tid).await;
+            }
+        }
+
+        let res = outcome.ok_or_else(|| {
+            Error::new("close-convergence-exceeded", 409)
+                .with_details(json!({"conversationId": cid}))
+        })?;
+
+        if !settled_hitl.is_empty() {
+            self.interactions.finalize_settled_records(&settled_hitl);
+        }
+        for tid in &closed_ids {
+            self.background_tasks().stop_conversation(tid).await;
+        }
+        if !res.already_closed {
+            self.notify_state_change();
+        }
+        Ok(res)
+    }
+
+    pub(crate) async fn close_conversation_for_tool(
+        self: &Arc<Self>,
+        cid: &str,
+    ) -> Result<Value> {
+        let outcome = self.close_subtree_internal(cid).await?;
+        let mut out = json!({
+            "conversationId": cid,
+            "lifecycle": "closed",
+            "closedSubtreeCount": outcome.closed_subtree_count,
+            "alreadyClosed": outcome.already_closed,
+        });
+        if let Some(ca) = outcome.record.get("closedAt").filter(|v| v.is_string()) {
+            out["closedAt"] = ca.clone();
+        }
+        Ok(out)
     }
 
     // ==================== Post-Turn Follow-Up Drain ====================

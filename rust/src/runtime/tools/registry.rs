@@ -12,10 +12,10 @@ use crate::definitions::{
 use crate::records::conversation::ConversationToolPool;
 use crate::runtime::tools::builtin_catalog::{
     build_ask_user_tool, build_background_task_tool, build_conversation_ask_tool,
-    build_conversation_cancel_tool, build_conversation_observe_tool, build_conversation_send_tool,
-    build_conversation_spawn_tool, build_load_skill_tool, build_read_artifact_tool,
-    build_recall_context_tool, build_search_skills_tool, build_search_tools_tool,
-    build_task_board_tool,
+    build_conversation_cancel_tool, build_conversation_close_tool, build_conversation_observe_tool,
+    build_conversation_send_tool, build_conversation_spawn_tool, build_load_skill_tool,
+    build_read_artifact_tool, build_recall_context_tool, build_search_skills_tool,
+    build_search_tools_tool, build_task_board_tool,
 };
 use crate::runtime::tools::evidence::conversation_has_artifact_access_sources;
 use crate::runtime::tools::submit_turn_output::build_submit_turn_output_tool;
@@ -394,6 +394,7 @@ pub(crate) fn evaluate_conversation_tools(
     if can_spawn {
         seg2_builtins.push(build_conversation_spawn_tool());
         seg2_builtins.push(build_conversation_cancel_tool());
+        seg2_builtins.push(build_conversation_close_tool());
     }
     if can_comm {
         seg2_builtins.push(build_conversation_observe_tool());
