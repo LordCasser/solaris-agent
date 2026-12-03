@@ -3,7 +3,7 @@
 //! 服务错误与模型协议失败在本 crate 共用一个类型:服务侧错误由调用方
 //! 声明的 code/status 决定,协议失败用 [`Error::model`] 标出是否可重试。
 //! `details` 只携带定位字段(如卷锁的 `{"constraint":"storage-owner"}`、
-//! 工具失败的约束对象、2xx 非 SSE 的 `invalid-stream` 上的 `{status, code?}`、
+//! 工具失败的约束对象、`invalid-stream` 上的互斥 `{status, code?}`（2xx 非 SSE）或 `{reason}`（SSE/L2 校验失败封闭 16 枚举）、
 //! 流内 `error` 帧落到 `model-error` 时的 `{"upstream":{"type":<token>}}`),
 //! 不承载参数或结果正文,也不承载上游散文:唯一进入 details 的上游字段是那个
 //! 受控 ASCII token(上游 `message`/错误正文/原始帧都不复制)。

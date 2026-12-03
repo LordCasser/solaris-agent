@@ -13,8 +13,10 @@ from .default_protocol import DefaultProtocol
 from .openai_responses import OpenAIResponses
 from .proxy import ProxyConfig, ProxyMode, normalize_proxy_config, resolve_proxy_for_url
 from .transport_diagnostics import (
+    INVALID_STREAM_REASONS,
     MAX_RETRY_AFTER_MS,
     TRANSPORT_SOURCES,
+    invalid_stream_error,
     parse_retry_after_ms,
     public_diagnostics,
 )
@@ -23,6 +25,7 @@ __all__ = [
     "AnthropicMessages",
     "ChatCompletions",
     "DefaultProtocol",
+    "INVALID_STREAM_REASONS",
     "MAX_RETRY_AFTER_MS",
     "OpenAIResponses",
     "ProxyConfig",
@@ -32,6 +35,7 @@ __all__ = [
     "build_attempt_retry_event",
     "compute_retry_delay_ms",
     "estimate_input_tokens",
+    "invalid_stream_error",
     "is_retryable_model_error",
     "normalize_proxy_config",
     "parse_retry_after_ms",

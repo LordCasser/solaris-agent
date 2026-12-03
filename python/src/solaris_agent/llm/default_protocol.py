@@ -9,9 +9,10 @@ from ..definitions.provider import (
 )
 from ..errors import ServiceError
 from .anthropic_messages import AnthropicMessages
-from .chat_completions import _UNBOUND, ChatCompletions, _unique_wire_entry
+from .chat_completions import ChatCompletions
 from .openai_responses import OpenAIResponses
 from .proxy import ProxyConfig, normalize_proxy_config
+from .wire import _UNBOUND, _unique_wire_entry
 
 
 class DefaultProtocol:

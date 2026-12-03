@@ -44,6 +44,30 @@ export type UpstreamDiagnostic = {
   truncated?: true;
 };
 
+/** Closed 16-value prose-free attribution enum for `invalid-stream` model failures (v0.16.0). */
+export const INVALID_STREAM_REASONS = [
+  'malformed-json',
+  'non-object-frame',
+  'invalid-choices',
+  'invalid-delta',
+  'invalid-tool-call',
+  'conflicting-tool-identity',
+  'incomplete-tool-call',
+  'duplicate-tool-id',
+  'tool-call-limit',
+  'disallowed-tool-call',
+  'legacy-function-call',
+  'invalid-content-block',
+  'unexpected-post-terminal-output',
+  'empty-tool-stop',
+  'invalid-result-shape',
+  'missing-response-body',
+] as const;
+
+export type InvalidStreamReason = (typeof INVALID_STREAM_REASONS)[number];
+
+export const INVALID_STREAM_REASON_SET: ReadonlySet<string> = new Set(INVALID_STREAM_REASONS);
+
 /** Wire-derived diagnostic of the failure `code` already names; it never
     carries the response body and never changes the classification. */
 export type ModelErrorDetails = {
@@ -55,6 +79,7 @@ export type ModelErrorDetails = {
   status?: number;
   retryAfterMs?: number;
   code?: string;
+  reason?: InvalidStreamReason;
 };
 
 /** Model protocol failure classification; retry policy belongs to runtime/execution. */

@@ -9,7 +9,10 @@ pub(crate) mod attempt;
 pub(crate) mod chat_completions;
 pub(crate) mod openai_responses;
 pub(crate) mod proxy;
+pub(crate) mod sse;
 pub(crate) mod transport_diagnostics;
+pub(crate) mod usage;
+pub(crate) mod wire;
 
 #[cfg(test)]
 pub use chat_completions::ChatCompletions;
@@ -107,7 +110,7 @@ impl fmt::Debug for DefaultProtocol {
 #[async_trait]
 impl Protocol for DefaultProtocol {
     async fn stream(&self, request: Value) -> Result<ModelStream> {
-        let entry = chat_completions::unique_wire_model(&request["provider"], &request["payload"])?
+        let entry = wire::unique_wire_model(&request["provider"], &request["payload"])?
             .cloned()
             .unwrap_or(Value::Null);
         stream_selected_with_transport(request, &entry, &self.transport).await

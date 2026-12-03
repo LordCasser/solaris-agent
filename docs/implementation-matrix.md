@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.15.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.16.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-03 解耦式 L2 流式线协议架构、中转兼容 SSE 解码与封闭枚举 `invalid-stream` 诊断（v0.16.0 三语言齐平归档）
+
+[v0-16-0-decoupled-tolerant-sse-streaming-and-diagnostics](../openspec/changes/archive/2026-12-03-v0-16-0-decoupled-tolerant-sse-streaming-and-diagnostics/tasks.md) 在正式编码前经独立 `software-architect` 2 轮对抗规格审查清零全部 `8 P0 / 6 P1 / 2 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地：（1）清洁解耦 L2 `llm/` 架构：抽出 100% 纯增量 HTML SSE §9.2.6 解析器 `sse`（零时钟/零 sink/零 HTTP/零 JSON，跨分片字节 0 UTF-8 BOM、完整 `\r\n`/`\n`/`\r`、UTF-8 字节级 `1 MiB` 帧上限、独立保活注释复位、裸 `data` 与 EOF 整行冲刷/半行截断精准区分）、宽容统一五维用量归一化 `usage`（可空子字段、`x_groq.usage`、缓存别名、`thinking_tokens`、安全整数上界）与共享线层 `wire`（HTTP `407` 快速拒绝、HTTP `429`/`503`/`529` `Retry-After`、Cloudflare `errors[0]`/`error[0]`/扁平 `type: "error"` 错误信封、幂等工具身份合并 `mergeToolIdentity`、8 KiB 子分片与 EOF 延迟 `result` 统一驱动），三协议彻底消除横向依赖并拆分为请求编码 + 纯同步流式状态机解码器 + 薄异步包装；（2）严格坚守纯 BYOK、零 Gemini 特例、无非流式 2xx JSON 回退边界，在三协议全面放行第三方中转网关合法兼容形态并修复全部三语言漂移与崩溃缺陷（Chat 可空增量/重复身份幂等/省略 `index`/`choice.message`/数组 `delta.content`/`delta.reasoning`/无 `[DONE]` 闭合/`toolChoice: "none"`；Responses 独立 `itemId`/`callId`、双层文本去重与 `matchedToolSlots` 防重复 `function_call` 折叠、延迟 `"\n\n"` 摘要分隔、非空 `arguments.delta` 切换、`.done`/`content_part.added` 回退、`status: "failed"`；Anthropic `data: [DONE]`/`ping`、未知 `content_block.type` 登记忽略、`tool_use` 专属 64 上限、非空 `input_json_delta` 切换、保留 `model_context_window_exceeded -> context-overflow` 与 `message_stop` 升序冲刷未闭合块）；（3）新增无散文封闭 16 枚举 `INVALID_STREAM_REASONS`，扩展 `publicDiagnostics('invalid-stream', details)` 互斥白名单（`{ status: 200..=299, code? }` vs `{ reason }`）并补齐三语言 L2 `attempt` 与 TS `turnDriver.ts` 全路径。三语言实现均经独立架构师 2–3 轮对抗审查及跨语言横向排雷达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**437/437 通过**（含 `v0-16-0-tolerant-sse-streaming-and-diagnostics.test.ts` S1–S7 全套纯解码器、真实 HTTP/SSE、`Session.turns()` 持久 `details.reason` 与 `sse.ts` 零导入/零横向耦合校验） | `npm run test:package`：**PASS**（`0.16.0`, 257 entries, 8 prompts，含 `INVALID_STREAM_REASONS`/`InvalidStreamReason` ESM + 严格 TS 源码外校验） | 3 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，清零 3 P2 + 跨语言 1 P1，0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**318 passed, 249 subtests passed**（核心 `dependencies = []`；`-W error` 下 `test_v0_16_0_tolerant_sse_streaming_and_diagnostics.py` 22 项 0 warnings） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.16.0-py3-none-any.whl`, 134 entries, 8 prompts；`uv lock --check` 通过） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，清零 5 P1 / 5 P2，0 向上/0 SCC） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**366 passed（218 unit + 148 integration）, 0 failed（0 warnings）**；`--all-targets`：**364 passed（216 unit + 148 integration）, 0 failed（0 warnings）**（`rust/src/llm/` `0` `unsafe`，`sse.rs` 纯 `std`，`0` 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.16.0.crate`, 197 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，清零 4 P1 / 3 P2，0 向上/0 SCC） |
 
 ## 2026-12-03 历史工具参数完整保真、Anthropic 非破坏回放加固与 10% 上下文自适应输出兜底（v0.15.0 三语言齐平归档）
 

@@ -110,11 +110,13 @@ async function attempt(baseUrl: string): Promise<{ error: ModelError; record: At
 
 function assertInvalid(seen: { error: ModelError; events: ModelEvent[] }, call: { error?: ModelError; record: AttemptRecord }): void {
   assert.equal(seen.error.code, 'invalid-stream');
+  assert.equal(seen.error.message, 'invalid-stream');
   assert.equal(seen.error.retryable, false);
+  assert.deepEqual(seen.error.details, { reason: 'invalid-delta' });
   assert.deepEqual(seen.events, []);
   assert.equal(call.error?.code, 'invalid-stream');
   assert.equal(call.record.status, 'failed');
-  assert.deepEqual(call.record.error, { code: 'invalid-stream' });
+  assert.deepEqual(call.record.error, { code: 'invalid-stream', details: { reason: 'invalid-delta' } });
 }
 
 test('a string delta with a stop finish fails the attempt instead of completing', async t => {

@@ -1,4 +1,7 @@
-/** Built-in stateless OpenAI Responses API (`POST /responses`, `store: false`) streaming adapter. */
+/** Built-in stateless OpenAI Responses API (`POST /responses`, `store: false`) streaming adapter.
+ *
+ *  Zero imports from `protocol.ts`; cleanly separated into request encoding (`wireOpenaiResponsesInput`),
+ *  pure synchronous decoder (`ResponsesStreamDecoder`), and thin streaming wrapper (`streamOpenaiResponses`). */
 import {
   resolveEffectiveProvider,
   stripModelTransportOverrides,
@@ -6,24 +9,9 @@ import {
 } from '../definitions/provider.js';
 import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
-import { postSseRequest } from './httpTransport.js';
 import type { NormalizedProxyConfig } from './proxy.js';
-import {
-  boundedBody,
-  ceilings,
-  countSemantic,
-  eventStreamType,
-  foldUsage,
-  FRAME_LIMIT,
-  httpResponseError,
-  incompleteStreamError,
-  isRecord,
-  nonSseError,
-  streamError,
-  uniqueWireEntry,
-  type UsageTally,
-} from './protocol.js';
-import { emitTransportDiagnostic } from './transportDiagnostics.js';
+import type { SseEvent } from './sse.js';
+import { invalidStreamError } from './transportDiagnostics.js';
 import type {
   ContentBlock,
   ModelEvent,
@@ -34,10 +22,32 @@ import type {
   ModelResult,
   ModelToolCall,
   ProviderProtocol,
-  Usage,
-  UsageField,
 } from './types.js';
-import { usage } from './usage.js';
+import {
+  emptyUsageTally,
+  foldUsage,
+  hasUsageFields,
+  normalizeResponsesUsage,
+  type UsageTally,
+} from './usage.js';
+import {
+  ceilings,
+  countSemantic,
+  DecoderIncompleteStreamError,
+  DecoderResponseFailedError,
+  DecoderStreamError,
+  detectStreamErrorFrame,
+  extractErrorObject,
+  isRecord,
+  MAX_TOOL_CALLS,
+  mergeToolIdentity,
+  openSseResponse,
+  parseJsonObjectFrame,
+  runSseStream,
+  safeNonNegInt,
+  type StreamDecoder,
+  uniqueWireEntry,
+} from './wire.js';
 
 type PartialResponsesCall = {
   outputIndex: number;
@@ -55,6 +65,7 @@ type ActiveReasoningItem = {
   contentText: string;
   sawSummaryDelta: boolean;
   sawContentDelta: boolean;
+  pendingSummarySeparator: boolean;
   reasoningId?: string;
   encryptedContent?: string;
 };
@@ -374,157 +385,57 @@ export function wireOpenaiResponsesInput(
   };
 }
 
-function normalizeResponsesUsage(raw: unknown): Usage {
-  if (!isRecord(raw)) throw new ModelError('invalid-usage');
-  const inputDetails = isRecord(raw.input_tokens_details) ? raw.input_tokens_details : undefined;
-  const outputDetails = isRecord(raw.output_tokens_details) ? raw.output_tokens_details : undefined;
-  return usage({
-    ...(raw.input_tokens !== undefined ? { input: raw.input_tokens as number } : {}),
-    ...(raw.output_tokens !== undefined ? { output: raw.output_tokens as number } : {}),
-    ...(inputDetails?.cached_tokens !== undefined ? { cacheRead: inputDetails.cached_tokens as number } : {}),
-    ...(inputDetails?.cache_write_tokens !== undefined ? { cacheWrite: inputDetails.cache_write_tokens as number } : {}),
-    ...(outputDetails?.reasoning_tokens !== undefined ? { reasoning: outputDetails.reasoning_tokens as number } : {}),
-  });
+function optionalToolStringField(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw invalidStreamError('invalid-tool-call');
+  return value;
 }
 
-function finalizeToolCalls(calls: Map<number, PartialResponsesCall>): ModelToolCall[] {
-  const ordered = [...calls.values()].sort((a, b) => a.outputIndex - b.outputIndex);
-  const ids = new Set<string>();
-  const out: ModelToolCall[] = [];
-  for (const entry of ordered) {
-    const id = entry.callId || entry.itemId;
-    if (!id || !entry.name || ids.has(id)) throw new ModelError('invalid-stream');
-    ids.add(id);
-    out.push({
-      id,
-      name: entry.name,
-      arguments: entry.arguments === '' ? '{}' : entry.arguments,
-    });
-  }
-  return out;
-}
+export type ResponsesStreamDecoderOptions = {
+  readonly semanticLimit: number;
+  readonly toolChoice?: 'auto' | 'none';
+};
 
-/** Decode one OpenAI Responses SSE stream under the selected catalog entry's dual byte ceilings. */
-export async function* streamOpenaiResponses(
-  request: ModelRequest,
-  signal: AbortSignal,
-  entry?: ProviderModel,
-  proxyConfig?: NormalizedProxyConfig,
-): AsyncGenerator<ModelEvent> {
-  const { payload, secret } = request;
-  const selected = arguments.length >= 3 ? entry : uniqueWireEntry(request.provider, payload.model);
-  const provider = selected !== undefined ? resolveEffectiveProvider(request.provider, selected) : request.provider;
-  const activeModelKey = `${provider.id}/${selected?.id ?? payload.model}`;
-  const { semantic: semanticLimit, transport: transportLimit } = ceilings(selected, payload);
-  const started = Date.now();
+/** Pure synchronous OpenAI Responses SSE state-machine decoder.
+ *  Defers unique final `result` emission until EOF `finish()`. */
+export class ResponsesStreamDecoder implements StreamDecoder {
+  private readonly semanticLimit: number;
+  private readonly toolChoice?: 'auto' | 'none';
+  private semantic = 0;
+  private text = '';
+  private readonly blocks: ContentBlock[] = [];
+  private readonly reasoningByIndex = new Map<number, ActiveReasoningItem>();
+  private readonly capturedContentParts = new Set<string>();
+  private readonly messageTextCaptured = new Set<number>();
+  private sawUnindexedTextDelta = false;
+  private readonly toolCallsByIndex = new Map<number, PartialResponsesCall>();
+  private readonly indexByItemId = new Map<string, number>();
+  private nextOutputIndex = 0;
 
-  const url = provider.baseUrl === undefined
-    ? new URL(provider.endpoint.url)
-    : new URL('responses', provider.baseUrl.replace(/\/?$/, '/'));
-  for (const [name, value] of Object.entries(provider.endpoint?.query ?? {})) {
-    url.searchParams.append(name, value);
+  private tally: UsageTally = emptyUsageTally();
+  private completed = false;
+  private pendingResult: Extract<ModelEvent, { type: 'result' }> | undefined = undefined;
+
+  constructor(options: ResponsesStreamDecoderOptions) {
+    this.semanticLimit = options.semanticLimit;
+    this.toolChoice = options.toolChoice;
   }
 
-  let response: Response;
-  try {
-    response = await postSseRequest(url, {
-      signal,
-      headers: [
-        ...Object.entries(provider.endpoint?.headers ?? {}),
-        ['content-type', 'application/json'],
-        ['accept', 'text/event-stream'],
-        provider.auth.scheme === 'bearer'
-          ? ['authorization', `Bearer ${secret}`]
-          : [provider.auth.header ?? 'x-api-key', secret],
-      ],
-      body: JSON.stringify(wireOpenaiResponsesInput(payload, activeModelKey)),
-    }, proxyConfig);
-  } catch {
-    signal.throwIfAborted();
-    const diag = emitTransportDiagnostic('send-exception', started);
-    throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
-  }
-
-  if (!response.ok) {
-    const rawRetryAfter = response.status === 429 || response.status === 503
-      ? response.headers.get('retry-after')
-      : null;
-    let code: string | undefined;
-    try {
-      const reader = response.body?.getReader();
-      if (reader) {
-        const first = await reader.read();
-        await reader.cancel();
-        if (first.value && first.value.byteLength <= 8192) {
-          const parsed: unknown = JSON.parse(new TextDecoder().decode(first.value));
-          if (isRecord(parsed) && isRecord(parsed.error)) {
-            code = typeof parsed.error.code === 'string'
-              ? parsed.error.code
-              : typeof parsed.error.type === 'string'
-                ? parsed.error.type
-                : undefined;
-          }
-        }
-      }
-    } catch { /* HTTP status determines safe error classification. */ }
-    throw httpResponseError(response.status, code, started, rawRetryAfter);
-  }
-
-  if (!eventStreamType(response.headers.get('content-type'))) {
-    let bodySample: { sample: Buffer; truncated: boolean; bytes: number };
-    try {
-      bodySample = await boundedBody(response);
-    } catch {
-      signal.throwIfAborted();
-      const diag = emitTransportDiagnostic('stream-read-exception', started);
-      throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
+  private claimOutputIndex(idx: number): number {
+    if (idx < Number.MAX_SAFE_INTEGER && idx + 1 > this.nextOutputIndex) {
+      this.nextOutputIndex = idx + 1;
     }
-    throw nonSseError(response.status, bodySample.sample, bodySample.truncated, started, bodySample.bytes);
-  }
-  if (!response.body) throw new ModelError('invalid-stream');
-
-  try {
-    signal.throwIfAborted();
-    request.onTransportConfirmed?.();
-  } catch (error) {
-    await response.body.cancel().catch(() => undefined);
-    throw error;
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let buffer = '';
-  let bufferBytes = 0;
-  let total = 0;
-  let semantic = 0;
-  let text = '';
-  const blocks: ContentBlock[] = [];
-  const reasoningByIndex = new Map<number, ActiveReasoningItem>();
-  const messageTextCaptured = new Set<number>();
-  let sawUnindexedTextDelta = false;
-  const toolCallsByIndex = new Map<number, PartialResponsesCall>();
-  const indexByItemId = new Map<string, number>();
-  let nextOutputIndex = 0;
-
-  let finish: ModelResult['stop'] | undefined;
-  let completed = false;
-  let tally: UsageTally = { usage: {}, final: new Set() };
-  let finalUsage: Usage | undefined;
-  let finalFields: UsageField[] = [];
-
-  const claimOutputIndex = (idx: number): number => {
-    if (idx + 1 > nextOutputIndex) nextOutputIndex = idx + 1;
     return idx;
-  };
+  }
 
-  const appendText = (value: string): void => {
+  private appendText(value: string): void {
     if (!value) return;
-    const last = blocks.at(-1);
+    const last = this.blocks.at(-1);
     if (last?.type === 'text') last.text += value;
-    else blocks.push({ type: 'text', text: value });
-  };
+    else this.blocks.push({ type: 'text', text: value });
+  }
 
-  const syncReasoningBlock = (active: ActiveReasoningItem): void => {
+  private syncReasoningBlock(active: ActiveReasoningItem): void {
     if (active.contentText.length > 0) {
       active.block.text = active.contentText;
       active.block.reasoningFormat = 'content';
@@ -548,14 +459,14 @@ export async function* streamOpenaiResponses(
     } else {
       delete active.block.encryptedContent;
     }
-  };
+  }
 
-  const getOrCreateReasoning = (
+  private getOrCreateReasoning(
     outputIndex: number,
     itemId?: string,
     encryptedContent?: string,
-  ): ActiveReasoningItem => {
-    let active = reasoningByIndex.get(outputIndex);
+  ): ActiveReasoningItem {
+    let active = this.reasoningByIndex.get(outputIndex);
     if (active === undefined) {
       const block: Extract<ContentBlock, { type: 'reasoning' }> = {
         type: 'reasoning',
@@ -568,509 +479,686 @@ export async function* streamOpenaiResponses(
         contentText: '',
         sawSummaryDelta: false,
         sawContentDelta: false,
+        pendingSummarySeparator: false,
         ...(itemId ? { reasoningId: itemId } : {}),
         ...(encryptedContent ? { encryptedContent } : {}),
       };
-      syncReasoningBlock(active);
-      reasoningByIndex.set(outputIndex, active);
+      this.syncReasoningBlock(active);
+      this.reasoningByIndex.set(outputIndex, active);
     } else {
       if (itemId && !active.reasoningId) active.reasoningId = itemId;
       if (encryptedContent) active.encryptedContent = encryptedContent;
-      syncReasoningBlock(active);
+      this.syncReasoningBlock(active);
     }
     return active;
-  };
+  }
 
-  const attachReasoningIfNeeded = (active: ActiveReasoningItem): void => {
+  private attachReasoningIfNeeded(active: ActiveReasoningItem): void {
     if (!active.attached) {
-      blocks.push(active.block);
+      this.blocks.push(active.block);
       active.attached = true;
     }
-  };
+  }
 
-  const applyReasoningItem = (
+  private applyReasoningItem(
     outIdx: number,
     item: Record<string, unknown>,
     itemId: string | undefined,
-  ): string[] => {
+  ): string[] {
     const enc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
       ? item.encrypted_content
       : undefined;
     const summaryFallback = extractReasoningParts(item.summary, 'summary_text');
     const contentFallback = extractReasoningParts(item.content, 'reasoning_text');
-    const existing = reasoningByIndex.get(outIdx);
+    const existing = this.reasoningByIndex.get(outIdx);
     if (existing === undefined && enc === undefined && summaryFallback === '' && contentFallback === '') {
       return [];
     }
-    const active = getOrCreateReasoning(outIdx, itemId, enc);
+    const active = this.getOrCreateReasoning(outIdx, itemId, enc);
     const emittedDeltas: string[] = [];
     if (active.summaryText.length === 0 && summaryFallback.length > 0) {
-      semantic = countSemantic(semantic, summaryFallback, semanticLimit);
+      this.semantic = countSemantic(this.semantic, summaryFallback, this.semanticLimit);
       active.summaryText = summaryFallback;
+      active.pendingSummarySeparator = false;
       emittedDeltas.push(summaryFallback);
     }
     if (active.contentText.length === 0 && contentFallback.length > 0) {
-      semantic = countSemantic(semantic, contentFallback, semanticLimit);
+      this.semantic = countSemantic(this.semantic, contentFallback, this.semanticLimit);
       active.contentText = contentFallback;
       emittedDeltas.push(contentFallback);
     }
-    syncReasoningBlock(active);
+    this.syncReasoningBlock(active);
     if (active.block.text.length > 0 || active.summaryText.length > 0 || active.encryptedContent !== undefined) {
-      attachReasoningIfNeeded(active);
+      this.attachReasoningIfNeeded(active);
     }
     return emittedDeltas;
-  };
+  }
 
-  const resolveOutputIndex = (raw: Record<string, unknown>, fallbackItemId?: string): number => {
+  private resolveOutputIndex(raw: Record<string, unknown>, fallbackItemId?: string): number {
     const rawItemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
     const fbItemId = fallbackItemId !== undefined && fallbackItemId !== '' ? fallbackItemId : undefined;
-    if (typeof raw.output_index === 'number' && Number.isInteger(raw.output_index) && raw.output_index >= 0) {
-      const idx = claimOutputIndex(raw.output_index);
-      if (rawItemId !== undefined) indexByItemId.set(rawItemId, idx);
-      if (fbItemId !== undefined) indexByItemId.set(fbItemId, idx);
+    const explicitOut = safeNonNegInt(raw.output_index);
+    if (explicitOut !== undefined) {
+      const idx = this.claimOutputIndex(explicitOut);
+      if (rawItemId !== undefined) this.indexByItemId.set(rawItemId, idx);
+      if (fbItemId !== undefined) this.indexByItemId.set(fbItemId, idx);
       return idx;
     }
-    if (rawItemId !== undefined && indexByItemId.has(rawItemId)) {
-      return indexByItemId.get(rawItemId)!;
+    if (rawItemId !== undefined && this.indexByItemId.has(rawItemId)) {
+      return this.indexByItemId.get(rawItemId)!;
     }
-    if (fbItemId !== undefined && indexByItemId.has(fbItemId)) {
-      return indexByItemId.get(fbItemId)!;
+    if (fbItemId !== undefined && this.indexByItemId.has(fbItemId)) {
+      return this.indexByItemId.get(fbItemId)!;
     }
     const idKey = rawItemId ?? fbItemId;
     if (idKey !== undefined) {
-      const allocated = nextOutputIndex++;
-      indexByItemId.set(idKey, allocated);
+      const allocated = this.nextOutputIndex++;
+      this.indexByItemId.set(idKey, allocated);
       if (fbItemId !== undefined && fbItemId !== idKey) {
-        indexByItemId.set(fbItemId, allocated);
+        this.indexByItemId.set(fbItemId, allocated);
       }
       return allocated;
     }
-    return claimOutputIndex(0);
-  };
+    return this.claimOutputIndex(0);
+  }
 
-  try {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) {
-        const tail = decoder.decode();
-        buffer += tail;
-        bufferBytes += Buffer.byteLength(tail, 'utf8');
-        if (bufferBytes > FRAME_LIMIT) throw new ModelError('model-stream-too-large');
-        break;
+  private resolveContentIndex(raw: Record<string, unknown>): number {
+    return safeNonNegInt(raw.content_index) ?? 0;
+  }
+
+  private captureText(
+    raw: Record<string, unknown>,
+    value: string,
+    deduplicateByPart: boolean,
+  ): boolean {
+    if (value.length === 0) return false;
+    const hasExplicitIndex = safeNonNegInt(raw.output_index) !== undefined
+      || (typeof raw.item_id === 'string' && raw.item_id !== '' && this.indexByItemId.has(raw.item_id));
+    const outIdx = this.resolveOutputIndex(raw);
+    const contentIdx = this.resolveContentIndex(raw);
+    const key = `${outIdx}:${contentIdx}`;
+    if (deduplicateByPart && this.capturedContentParts.has(key)) {
+      return false;
+    }
+    if (!hasExplicitIndex) {
+      this.sawUnindexedTextDelta = true;
+    }
+    this.capturedContentParts.add(key);
+    this.messageTextCaptured.add(outIdx);
+    this.semantic = countSemantic(this.semantic, value, this.semanticLimit);
+    this.text += value;
+    this.appendText(value);
+    return true;
+  }
+
+  private finalizeToolCalls(): ModelToolCall[] {
+    const ordered = [...this.toolCallsByIndex.values()].sort((a, b) => a.outputIndex - b.outputIndex);
+    const ids = new Set<string>();
+    const out: ModelToolCall[] = [];
+    for (const entry of ordered) {
+      const id = entry.callId || entry.itemId;
+      if (!id || !entry.name) throw invalidStreamError('incomplete-tool-call');
+      if (ids.has(id)) throw invalidStreamError('duplicate-tool-id');
+      ids.add(id);
+      out.push({
+        id,
+        name: entry.name,
+        arguments: entry.arguments.trim() === '' ? '{}' : entry.arguments,
+      });
+    }
+    return out;
+  }
+
+  *push(sse: SseEvent): Generator<ModelEvent, void, void> {
+    const trimmed = sse.data.trim();
+    if (trimmed === '' || trimmed === '[DONE]') return;
+    if (this.completed) throw invalidStreamError('unexpected-post-terminal-output');
+
+    const raw = parseJsonObjectFrame(sse.data);
+    const sseEv = sse.event?.trim();
+    const eventType = typeof raw.type === 'string' && raw.type !== '' ? raw.type : sseEv;
+
+    if (eventType === 'response.failed') {
+      const respObj = isRecord(raw.response) ? raw.response : undefined;
+      if (respObj !== undefined && respObj.usage !== undefined && respObj.usage !== null) {
+        const block = normalizeResponsesUsage(respObj.usage);
+        if (hasUsageFields(block)) {
+          const folded = foldUsage(this.tally, block, false);
+          this.tally = folded.tally;
+          yield { type: 'usage', usage: { ...this.tally.usage }, finalFields: folded.finalFields };
+        }
       }
-      total += chunk.value.byteLength;
-      if (total > transportLimit) throw new ModelError('model-stream-too-large');
-      const decoded = decoder.decode(chunk.value, { stream: true });
-      buffer += decoded;
-      bufferBytes += Buffer.byteLength(decoded, 'utf8');
+      const extracted = (respObj !== undefined ? extractErrorObject(respObj, false) : undefined)
+        ?? extractErrorObject(raw, false);
+      throw new DecoderResponseFailedError(extracted);
+    }
 
-      let match: RegExpExecArray | null;
-      while ((match = /\r?\n\r?\n/.exec(buffer))) {
-        const frame = buffer.slice(0, match.index);
-        const separator = match[0];
-        buffer = buffer.slice(match.index + separator.length);
-        const frameBytes = Buffer.byteLength(frame, 'utf8');
-        bufferBytes -= frameBytes + Buffer.byteLength(separator, 'utf8');
-        if (frameBytes > FRAME_LIMIT) throw new ModelError('model-stream-too-large');
+    const errFrame = detectStreamErrorFrame(raw, eventType === 'error');
+    if (errFrame !== undefined) throw new DecoderStreamError(errFrame);
 
-        let sseEvent: string | undefined;
-        const dataLines: string[] = [];
-        for (const line of frame.split(/\r?\n/)) {
-          if (line.startsWith('event:')) {
-            sseEvent = line.slice(6).trim();
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).replace(/^ /, ''));
+    if (eventType === 'response.output_item.added') {
+      const item = raw.item;
+      if (!isRecord(item)) return;
+      if (item.type === 'function_call') {
+        const itemId = optionalToolStringField(item.id) ?? '';
+        const callId = optionalToolStringField(item.call_id) ?? '';
+        const name = optionalToolStringField(item.name) ?? '';
+        const initialArgs = optionalToolStringField(item.arguments) ?? '';
+        const outIdx = this.resolveOutputIndex(raw, itemId || undefined);
+        if (itemId) this.indexByItemId.set(itemId, outIdx);
+        if (!this.toolCallsByIndex.has(outIdx) && this.toolCallsByIndex.size >= MAX_TOOL_CALLS) {
+          throw invalidStreamError('tool-call-limit');
+        }
+        const existing = this.toolCallsByIndex.get(outIdx) ?? {
+          outputIndex: outIdx,
+          itemId: '',
+          callId: '',
+          name: '',
+          arguments: '',
+          sawDelta: false,
+        };
+        existing.itemId = mergeToolIdentity(existing.itemId, itemId);
+        existing.callId = mergeToolIdentity(existing.callId, callId);
+        existing.name = mergeToolIdentity(existing.name, name);
+        if (!existing.sawDelta && existing.arguments === '' && initialArgs.length > 0) {
+          this.semantic = countSemantic(this.semantic, initialArgs, this.semanticLimit);
+          existing.arguments = initialArgs;
+        }
+        this.toolCallsByIndex.set(outIdx, existing);
+      } else if (item.type === 'reasoning') {
+        const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
+        const outIdx = this.resolveOutputIndex(raw, itemId);
+        if (itemId) this.indexByItemId.set(itemId, outIdx);
+        const enc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
+          ? item.encrypted_content
+          : undefined;
+        const active = this.getOrCreateReasoning(outIdx, itemId, enc);
+        if (enc !== undefined) this.attachReasoningIfNeeded(active);
+      } else {
+        const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
+        const outIdx = this.resolveOutputIndex(raw, itemId);
+        if (itemId) this.indexByItemId.set(itemId, outIdx);
+      }
+      return;
+    }
+
+    if (eventType === 'response.output_text.delta') {
+      if (raw.delta === undefined || raw.delta === null) return;
+      if (typeof raw.delta !== 'string') throw invalidStreamError('invalid-delta');
+      if (this.captureText(raw, raw.delta, false)) {
+        yield { type: 'delta', kind: 'text', text: raw.delta };
+      }
+      return;
+    }
+
+    if (eventType === 'response.content_part.added') {
+      const part = raw.part;
+      if (
+        isRecord(part)
+        && part.type === 'output_text'
+        && typeof part.text === 'string'
+        && this.captureText(raw, part.text, true)
+      ) {
+        yield { type: 'delta', kind: 'text', text: part.text };
+      }
+      return;
+    }
+
+    if (eventType === 'response.output_text.done' || eventType === 'response.content_part.done') {
+      const doneText = eventType === 'response.output_text.done'
+        ? (typeof raw.text === 'string' ? raw.text : undefined)
+        : (isRecord(raw.part) && raw.part.type === 'output_text' && typeof raw.part.text === 'string'
+          ? raw.part.text
+          : undefined);
+      if (doneText !== undefined && this.captureText(raw, doneText, true)) {
+        yield { type: 'delta', kind: 'text', text: doneText };
+      }
+      return;
+    }
+
+    if (eventType === 'response.reasoning_summary_part.added') {
+      const outIdx = this.resolveOutputIndex(raw);
+      const active = this.reasoningByIndex.get(outIdx);
+      if (active !== undefined && active.summaryText.length > 0) {
+        active.pendingSummarySeparator = true;
+        active.sawSummaryDelta = false;
+      }
+      return;
+    }
+
+    if (eventType === 'response.reasoning_summary_text.delta') {
+      if (raw.delta === undefined || raw.delta === null) return;
+      if (typeof raw.delta !== 'string') throw invalidStreamError('invalid-delta');
+      if (raw.delta.length === 0) return;
+      const outIdx = this.resolveOutputIndex(raw);
+      const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+      const active = this.getOrCreateReasoning(outIdx, itemId);
+      const chunkText = active.pendingSummarySeparator ? `\n\n${raw.delta}` : raw.delta;
+      active.pendingSummarySeparator = false;
+      this.semantic = countSemantic(this.semantic, chunkText, this.semanticLimit);
+      active.sawSummaryDelta = true;
+      active.summaryText += chunkText;
+      this.syncReasoningBlock(active);
+      this.attachReasoningIfNeeded(active);
+      yield { type: 'delta', kind: 'reasoning', text: chunkText };
+      return;
+    }
+
+    if (eventType === 'response.reasoning_text.delta') {
+      if (raw.delta === undefined || raw.delta === null) return;
+      if (typeof raw.delta !== 'string') throw invalidStreamError('invalid-delta');
+      if (raw.delta.length === 0) return;
+      const outIdx = this.resolveOutputIndex(raw);
+      const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+      const active = this.getOrCreateReasoning(outIdx, itemId);
+      this.semantic = countSemantic(this.semantic, raw.delta, this.semanticLimit);
+      active.sawContentDelta = true;
+      active.contentText += raw.delta;
+      this.syncReasoningBlock(active);
+      this.attachReasoningIfNeeded(active);
+      yield { type: 'delta', kind: 'reasoning', text: raw.delta };
+      return;
+    }
+
+    if (eventType === 'response.reasoning_summary_text.done') {
+      if (typeof raw.text === 'string' && raw.text.length > 0) {
+        const outIdx = this.resolveOutputIndex(raw);
+        const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+        const active = this.getOrCreateReasoning(outIdx, itemId);
+        if (!active.sawSummaryDelta || active.summaryText.length === 0) {
+          const chunkText = active.pendingSummarySeparator ? `\n\n${raw.text}` : raw.text;
+          active.pendingSummarySeparator = false;
+          this.semantic = countSemantic(this.semantic, chunkText, this.semanticLimit);
+          active.sawSummaryDelta = true;
+          active.summaryText += chunkText;
+          this.syncReasoningBlock(active);
+          this.attachReasoningIfNeeded(active);
+          yield { type: 'delta', kind: 'reasoning', text: chunkText };
+        }
+      }
+      return;
+    }
+
+    if (eventType === 'response.reasoning_text.done') {
+      if (typeof raw.text === 'string' && raw.text.length > 0) {
+        const outIdx = this.resolveOutputIndex(raw);
+        const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
+        const active = this.getOrCreateReasoning(outIdx, itemId);
+        if (!active.sawContentDelta || active.contentText.length === 0) {
+          this.semantic = countSemantic(this.semantic, raw.text, this.semanticLimit);
+          active.sawContentDelta = true;
+          active.contentText += raw.text;
+          this.syncReasoningBlock(active);
+          this.attachReasoningIfNeeded(active);
+          yield { type: 'delta', kind: 'reasoning', text: raw.text };
+        }
+      }
+      return;
+    }
+
+    if (eventType === 'response.function_call_arguments.delta') {
+      if (raw.delta === undefined || raw.delta === null) return;
+      if (typeof raw.delta !== 'string') throw invalidStreamError('invalid-tool-call');
+      const outIdx = this.resolveOutputIndex(raw);
+      if (!this.toolCallsByIndex.has(outIdx) && this.toolCallsByIndex.size >= MAX_TOOL_CALLS) {
+        throw invalidStreamError('tool-call-limit');
+      }
+      const entryCall = this.toolCallsByIndex.get(outIdx) ?? {
+        outputIndex: outIdx,
+        itemId: '',
+        callId: '',
+        name: '',
+        arguments: '',
+        sawDelta: false,
+      };
+      if (typeof raw.item_id === 'string' && raw.item_id !== '') {
+        entryCall.itemId = mergeToolIdentity(entryCall.itemId, raw.item_id);
+      }
+      if (raw.delta.length > 0) {
+        this.semantic = countSemantic(this.semantic, raw.delta, this.semanticLimit);
+        if (!entryCall.sawDelta) {
+          entryCall.sawDelta = true;
+          entryCall.arguments = raw.delta;
+        } else {
+          entryCall.arguments += raw.delta;
+        }
+      }
+      this.toolCallsByIndex.set(outIdx, entryCall);
+      return;
+    }
+
+    if (eventType === 'response.function_call_arguments.done') {
+      const doneArgs = optionalToolStringField(raw.arguments);
+      if (doneArgs === undefined) return;
+      const outIdx = this.resolveOutputIndex(raw);
+      if (!this.toolCallsByIndex.has(outIdx) && this.toolCallsByIndex.size >= MAX_TOOL_CALLS) {
+        throw invalidStreamError('tool-call-limit');
+      }
+      const entryCall = this.toolCallsByIndex.get(outIdx) ?? {
+        outputIndex: outIdx,
+        itemId: '',
+        callId: '',
+        name: '',
+        arguments: '',
+        sawDelta: false,
+      };
+      if (typeof raw.item_id === 'string' && raw.item_id !== '') {
+        entryCall.itemId = mergeToolIdentity(entryCall.itemId, raw.item_id);
+      }
+      const name = optionalToolStringField(raw.name);
+      if (name !== undefined && name !== '') {
+        entryCall.name = mergeToolIdentity(entryCall.name, name);
+      }
+      if (!entryCall.sawDelta && entryCall.arguments === '' && doneArgs.length > 0) {
+        this.semantic = countSemantic(this.semantic, doneArgs, this.semanticLimit);
+        entryCall.arguments = doneArgs;
+      }
+      this.toolCallsByIndex.set(outIdx, entryCall);
+      return;
+    }
+
+    if (eventType === 'response.output_item.done') {
+      const item = raw.item;
+      if (!isRecord(item)) return;
+      if (item.type === 'function_call') {
+        const itemId = optionalToolStringField(item.id) ?? '';
+        const callId = optionalToolStringField(item.call_id) ?? '';
+        const name = optionalToolStringField(item.name) ?? '';
+        const args = optionalToolStringField(item.arguments) ?? '';
+        const outIdx = this.resolveOutputIndex(raw, itemId || undefined);
+        if (itemId) this.indexByItemId.set(itemId, outIdx);
+        if (!this.toolCallsByIndex.has(outIdx) && this.toolCallsByIndex.size >= MAX_TOOL_CALLS) {
+          throw invalidStreamError('tool-call-limit');
+        }
+        const existing = this.toolCallsByIndex.get(outIdx) ?? {
+          outputIndex: outIdx,
+          itemId: '',
+          callId: '',
+          name: '',
+          arguments: '',
+          sawDelta: false,
+        };
+        existing.itemId = mergeToolIdentity(existing.itemId, itemId);
+        existing.callId = mergeToolIdentity(existing.callId, callId);
+        existing.name = mergeToolIdentity(existing.name, name);
+        if (!existing.sawDelta && existing.arguments === '' && args.length > 0) {
+          this.semantic = countSemantic(this.semantic, args, this.semanticLimit);
+          existing.arguments = args;
+        }
+        this.toolCallsByIndex.set(outIdx, existing);
+        return;
+      }
+
+      const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
+      const outIdx = this.resolveOutputIndex(raw, itemId);
+      if (itemId) this.indexByItemId.set(itemId, outIdx);
+
+      if (item.type === 'reasoning') {
+        const deltas = this.applyReasoningItem(outIdx, item, itemId);
+        for (const d of deltas) {
+          yield { type: 'delta', kind: 'reasoning', text: d };
+        }
+      } else if (
+        item.type === 'message'
+        && !this.messageTextCaptured.has(outIdx)
+        && !this.sawUnindexedTextDelta
+        && Array.isArray(item.content)
+      ) {
+        let extractedAny = false;
+        for (const [partIdx, part] of item.content.entries()) {
+          if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) {
+            extractedAny = true;
+            this.capturedContentParts.add(`${outIdx}:${partIdx}`);
+            this.semantic = countSemantic(this.semantic, part.text, this.semanticLimit);
+            this.text += part.text;
+            this.appendText(part.text);
+            yield { type: 'delta', kind: 'text', text: part.text };
           }
         }
-        if (dataLines.length === 0) continue;
-        const encoded = dataLines.join('\n');
-        if (encoded === '[DONE]') continue;
-        if (completed) throw new ModelError('invalid-stream');
+        if (extractedAny) this.messageTextCaptured.add(outIdx);
+      }
+      return;
+    }
 
-        let raw: unknown;
-        try {
-          raw = JSON.parse(encoded);
-        } catch {
-          throw new ModelError('invalid-stream');
+    if (eventType === 'response.completed' || eventType === 'response.incomplete') {
+      const respObj = isRecord(raw.response) ? raw.response : raw;
+      if (respObj.usage !== undefined && respObj.usage !== null) {
+        const block = normalizeResponsesUsage(respObj.usage);
+        if (hasUsageFields(block)) {
+          const folded = foldUsage(this.tally, block, true);
+          this.tally = folded.tally;
+          yield { type: 'usage', usage: { ...this.tally.usage }, finalFields: folded.finalFields };
         }
-        if (!isRecord(raw)) throw new ModelError('invalid-stream');
-        const eventType = typeof raw.type === 'string' ? raw.type : sseEvent;
+      }
 
-        if (eventType === 'error' || raw.error !== undefined) {
-          throw streamError(raw.error ?? raw, started, total);
-        }
-        if (eventType === 'response.failed') {
-          const respObj = isRecord(raw.response) ? raw.response : undefined;
-          throw streamError(respObj?.error ?? raw, started, total);
-        }
+      const status = typeof respObj.status === 'string'
+        ? respObj.status
+        : eventType === 'response.incomplete'
+          ? 'incomplete'
+          : 'completed';
+      if (status === 'failed') {
+        const extracted = extractErrorObject(respObj, false) ?? extractErrorObject(raw, false);
+        throw new DecoderResponseFailedError(extracted);
+      }
 
-        if (eventType === 'response.output_item.added') {
-          const item = raw.item;
+      // Fallback extraction from `response.output` when items were not already streamed.
+      if (Array.isArray(respObj.output)) {
+        const matchedToolSlots = new Set<number>();
+        for (const [idx, item] of respObj.output.entries()) {
           if (!isRecord(item)) continue;
-          const itemId = typeof item.id === 'string' ? item.id : '';
-          const outIdx = resolveOutputIndex(raw, itemId || undefined);
-          if (itemId) indexByItemId.set(itemId, outIdx);
-
-          if (item.type === 'function_call') {
-            if (!toolCallsByIndex.has(outIdx) && toolCallsByIndex.size >= 64) {
-              throw new ModelError('invalid-stream');
-            }
-            const initialArgs = typeof item.arguments === 'string' ? item.arguments : '';
-            if (initialArgs) semantic = countSemantic(semantic, initialArgs, semanticLimit);
-            toolCallsByIndex.set(outIdx, {
-              outputIndex: outIdx,
-              itemId,
-              callId: typeof item.call_id === 'string' ? item.call_id : '',
-              name: typeof item.name === 'string' ? item.name : '',
-              arguments: initialArgs,
-              sawDelta: false,
-            });
-          } else if (item.type === 'reasoning') {
-            const enc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
-              ? item.encrypted_content
-              : undefined;
-            const active = getOrCreateReasoning(outIdx, itemId || undefined, enc);
-            if (enc !== undefined) attachReasoningIfNeeded(active);
-          }
-          continue;
-        }
-
-        if (eventType === 'response.output_text.delta') {
-          if (typeof raw.delta !== 'string') throw new ModelError('invalid-stream');
-          const hasExplicitIndex = (typeof raw.output_index === 'number' && Number.isInteger(raw.output_index) && raw.output_index >= 0)
-            || (typeof raw.item_id === 'string' && indexByItemId.has(raw.item_id));
-          if (!hasExplicitIndex) sawUnindexedTextDelta = true;
-          const outIdx = resolveOutputIndex(raw);
-          messageTextCaptured.add(outIdx);
-          semantic = countSemantic(semantic, raw.delta, semanticLimit);
-          text += raw.delta;
-          appendText(raw.delta);
-          if (raw.delta.length > 0) {
-            yield { type: 'delta', kind: 'text', text: raw.delta };
-          }
-          continue;
-        }
-
-        if (eventType === 'response.reasoning_summary_text.delta') {
-          if (typeof raw.delta !== 'string') throw new ModelError('invalid-stream');
-          const outIdx = resolveOutputIndex(raw);
-          const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
-          semantic = countSemantic(semantic, raw.delta, semanticLimit);
-          const active = getOrCreateReasoning(outIdx, itemId);
-          if (raw.delta.length > 0) {
-            active.sawSummaryDelta = true;
-            active.summaryText += raw.delta;
-            syncReasoningBlock(active);
-            attachReasoningIfNeeded(active);
-            yield { type: 'delta', kind: 'reasoning', text: raw.delta };
-          }
-          continue;
-        }
-
-        if (eventType === 'response.reasoning_text.delta') {
-          if (typeof raw.delta !== 'string') throw new ModelError('invalid-stream');
-          const outIdx = resolveOutputIndex(raw);
-          const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
-          semantic = countSemantic(semantic, raw.delta, semanticLimit);
-          const active = getOrCreateReasoning(outIdx, itemId);
-          if (raw.delta.length > 0) {
-            active.sawContentDelta = true;
-            active.contentText += raw.delta;
-            syncReasoningBlock(active);
-            attachReasoningIfNeeded(active);
-            yield { type: 'delta', kind: 'reasoning', text: raw.delta };
-          }
-          continue;
-        }
-
-        if (eventType === 'response.reasoning_summary_text.done') {
-          if (typeof raw.text === 'string' && raw.text.length > 0) {
-            const outIdx = resolveOutputIndex(raw);
-            const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
-            const active = getOrCreateReasoning(outIdx, itemId);
-            if (!active.sawSummaryDelta || active.summaryText.length === 0) {
-              semantic = countSemantic(semantic, raw.text, semanticLimit);
-              active.summaryText += raw.text;
-              syncReasoningBlock(active);
-              attachReasoningIfNeeded(active);
-              yield { type: 'delta', kind: 'reasoning', text: raw.text };
-            }
-          }
-          continue;
-        }
-
-        if (eventType === 'response.reasoning_text.done') {
-          if (typeof raw.text === 'string' && raw.text.length > 0) {
-            const outIdx = resolveOutputIndex(raw);
-            const itemId = typeof raw.item_id === 'string' && raw.item_id !== '' ? raw.item_id : undefined;
-            const active = getOrCreateReasoning(outIdx, itemId);
-            if (!active.sawContentDelta || active.contentText.length === 0) {
-              semantic = countSemantic(semantic, raw.text, semanticLimit);
-              active.contentText += raw.text;
-              syncReasoningBlock(active);
-              attachReasoningIfNeeded(active);
-              yield { type: 'delta', kind: 'reasoning', text: raw.text };
-            }
-          }
-          continue;
-        }
-
-        if (eventType === 'response.function_call_arguments.delta') {
-          if (typeof raw.delta !== 'string') throw new ModelError('invalid-stream');
-          const outIdx = resolveOutputIndex(raw);
-          if (!toolCallsByIndex.has(outIdx) && toolCallsByIndex.size >= 64) {
-            throw new ModelError('invalid-stream');
-          }
-          semantic = countSemantic(semantic, raw.delta, semanticLimit);
-          const entryCall = toolCallsByIndex.get(outIdx) ?? {
-            outputIndex: outIdx,
-            itemId: typeof raw.item_id === 'string' ? raw.item_id : '',
-            callId: '',
-            name: '',
-            arguments: '',
-            sawDelta: false,
-          };
-          if (!entryCall.sawDelta) {
-            entryCall.arguments = raw.delta;
-            entryCall.sawDelta = true;
-          } else {
-            entryCall.arguments += raw.delta;
-          }
-          toolCallsByIndex.set(outIdx, entryCall);
-          continue;
-        }
-
-        if (eventType === 'response.output_item.done') {
-          const item = raw.item;
-          if (!isRecord(item)) continue;
-          const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
-          const outIdx = resolveOutputIndex(raw, itemId);
-          if (itemId) indexByItemId.set(itemId, outIdx);
-
           if (item.type === 'reasoning') {
-            const deltas = applyReasoningItem(outIdx, item, itemId);
+            const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
+            let outIdx: number;
+            if (itemId !== undefined && this.indexByItemId.has(itemId)) {
+              outIdx = this.indexByItemId.get(itemId)!;
+            } else {
+              const existingAtIdx = this.reasoningByIndex.get(idx);
+              const itemSummaryText = extractReasoningParts(item.summary, 'summary_text');
+              const itemContentText = extractReasoningParts(item.content, 'reasoning_text');
+              const itemEnc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
+                ? item.encrypted_content
+                : undefined;
+              const collidesWithOtherSlot = this.toolCallsByIndex.has(idx) || this.messageTextCaptured.has(idx);
+              const collidesWithOtherReasoning = existingAtIdx !== undefined && (
+                existingAtIdx.reasoningId !== undefined
+                || (existingAtIdx.contentText.length > 0 && itemContentText !== '' && existingAtIdx.contentText !== itemContentText)
+                || (existingAtIdx.summaryText.length > 0 && itemSummaryText !== '' && existingAtIdx.summaryText !== itemSummaryText)
+                || (existingAtIdx.encryptedContent !== undefined && itemEnc !== undefined && existingAtIdx.encryptedContent !== itemEnc)
+              );
+              outIdx = (collidesWithOtherSlot || collidesWithOtherReasoning)
+                ? this.nextOutputIndex++
+                : this.claimOutputIndex(idx);
+              if (itemId !== undefined) this.indexByItemId.set(itemId, outIdx);
+            }
+            const deltas = this.applyReasoningItem(outIdx, item, itemId);
             for (const d of deltas) {
               yield { type: 'delta', kind: 'reasoning', text: d };
             }
+          } else if (item.type === 'message') {
+            const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
+            const outIdx = itemId !== undefined && this.indexByItemId.has(itemId)
+              ? this.indexByItemId.get(itemId)!
+              : this.claimOutputIndex(idx);
+            if (!this.messageTextCaptured.has(outIdx) && !this.sawUnindexedTextDelta && Array.isArray(item.content)) {
+              let extractedAny = false;
+              for (const [partIdx, part] of item.content.entries()) {
+                if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) {
+                  extractedAny = true;
+                  this.capturedContentParts.add(`${outIdx}:${partIdx}`);
+                  this.semantic = countSemantic(this.semantic, part.text, this.semanticLimit);
+                  this.text += part.text;
+                  this.appendText(part.text);
+                  yield { type: 'delta', kind: 'text', text: part.text };
+                }
+              }
+              if (extractedAny) {
+                this.messageTextCaptured.add(outIdx);
+                if (itemId !== undefined) this.indexByItemId.set(itemId, outIdx);
+              }
+            }
           } else if (item.type === 'function_call') {
-            if (!toolCallsByIndex.has(outIdx) && toolCallsByIndex.size >= 64) {
-              throw new ModelError('invalid-stream');
-            }
-            const existing = toolCallsByIndex.get(outIdx) ?? {
-              outputIndex: outIdx,
-              itemId: itemId ?? '',
-              callId: '',
-              name: '',
-              arguments: '',
-              sawDelta: false,
-            };
-            if (typeof item.call_id === 'string' && item.call_id !== '') existing.callId = item.call_id;
-            if (itemId && !existing.itemId) existing.itemId = itemId;
-            if (typeof item.name === 'string' && item.name !== '') existing.name = item.name;
-            if (!existing.sawDelta && typeof item.arguments === 'string' && existing.arguments === '') {
-              semantic = countSemantic(semantic, item.arguments, semanticLimit);
-              existing.arguments = item.arguments;
-            }
-            toolCallsByIndex.set(outIdx, existing);
-          } else if (
-            item.type === 'message'
-            && !messageTextCaptured.has(outIdx)
-            && !(sawUnindexedTextDelta && text.length > 0)
-            && Array.isArray(item.content)
-          ) {
-            let extractedAny = false;
-            for (const part of item.content) {
-              if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) {
-                extractedAny = true;
-                semantic = countSemantic(semantic, part.text, semanticLimit);
-                text += part.text;
-                appendText(part.text);
-                yield { type: 'delta', kind: 'text', text: part.text };
+            const itemIdStr = optionalToolStringField(item.id) ?? '';
+            const itemId = itemIdStr !== '' ? itemIdStr : undefined;
+            const itemCallId = optionalToolStringField(item.call_id) ?? '';
+            const itemName = optionalToolStringField(item.name) ?? '';
+            const itemArgs = optionalToolStringField(item.arguments) ?? '';
+
+            let existing: PartialResponsesCall | undefined;
+            if (itemId !== undefined && this.indexByItemId.has(itemId)) {
+              const mappedIdx = this.indexByItemId.get(itemId)!;
+              if (!matchedToolSlots.has(mappedIdx)) {
+                existing = this.toolCallsByIndex.get(mappedIdx);
               }
             }
-            if (extractedAny) messageTextCaptured.add(outIdx);
-          }
-          continue;
-        }
-
-        if (eventType === 'response.completed' || eventType === 'response.incomplete') {
-          const respObj = isRecord(raw.response) ? raw.response : raw;
-          if (respObj.usage !== undefined && respObj.usage !== null) {
-            const block = normalizeResponsesUsage(respObj.usage);
-            const folded = foldUsage(tally, block, true);
-            tally = folded.tally;
-            finalUsage = tally.usage;
-            finalFields = folded.finalFields;
-            yield { type: 'usage', usage: finalUsage, finalFields };
-          }
-
-          const status = typeof respObj.status === 'string'
-            ? respObj.status
-            : eventType === 'response.incomplete'
-              ? 'incomplete'
-              : 'completed';
-          if (status === 'failed') {
-            throw streamError(respObj.error ?? respObj, started, total);
-          }
-
-          // Fallback extraction from `response.output` when items were not already streamed.
-          if (Array.isArray(respObj.output)) {
-            for (const [idx, item] of respObj.output.entries()) {
-              if (!isRecord(item)) continue;
-              const itemId = typeof item.id === 'string' && item.id !== '' ? item.id : undefined;
-              if (item.type === 'reasoning') {
-                let outIdx: number;
-                if (itemId !== undefined && indexByItemId.has(itemId)) {
-                  outIdx = indexByItemId.get(itemId)!;
-                } else {
-                  const existingAtIdx = reasoningByIndex.get(idx);
-                  const itemSummaryText = extractReasoningParts(item.summary, 'summary_text');
-                  const itemContentText = extractReasoningParts(item.content, 'reasoning_text');
-                  const itemEnc = typeof item.encrypted_content === 'string' && item.encrypted_content !== ''
-                    ? item.encrypted_content
-                    : undefined;
-                  const collidesWithOtherSlot = toolCallsByIndex.has(idx) || messageTextCaptured.has(idx);
-                  const collidesWithOtherReasoning = existingAtIdx !== undefined && (
-                    existingAtIdx.reasoningId !== undefined
-                    || (existingAtIdx.contentText.length > 0 && itemContentText !== '' && existingAtIdx.contentText !== itemContentText)
-                    || (existingAtIdx.summaryText.length > 0 && itemSummaryText !== '' && existingAtIdx.summaryText !== itemSummaryText)
-                    || (existingAtIdx.encryptedContent !== undefined && itemEnc !== undefined && existingAtIdx.encryptedContent !== itemEnc)
-                  );
-                  outIdx = (collidesWithOtherSlot || collidesWithOtherReasoning)
-                    ? nextOutputIndex++
-                    : claimOutputIndex(idx);
-                  if (itemId !== undefined) indexByItemId.set(itemId, outIdx);
-                }
-                const deltas = applyReasoningItem(outIdx, item, itemId);
-                for (const d of deltas) {
-                  yield { type: 'delta', kind: 'reasoning', text: d };
-                }
-              } else if (item.type === 'message') {
-                const outIdx = itemId !== undefined && indexByItemId.has(itemId)
-                  ? indexByItemId.get(itemId)!
-                  : claimOutputIndex(idx);
-                if (!messageTextCaptured.has(outIdx) && !(sawUnindexedTextDelta && text.length > 0) && Array.isArray(item.content)) {
-                  let extractedAny = false;
-                  for (const part of item.content) {
-                    if (isRecord(part) && part.type === 'output_text' && typeof part.text === 'string' && part.text.length > 0) {
-                      extractedAny = true;
-                      semantic = countSemantic(semantic, part.text, semanticLimit);
-                      text += part.text;
-                      appendText(part.text);
-                      yield { type: 'delta', kind: 'text', text: part.text };
-                    }
-                  }
-                  if (extractedAny) {
-                    messageTextCaptured.add(outIdx);
-                    if (itemId !== undefined) indexByItemId.set(itemId, outIdx);
-                  }
-                }
-              } else if (item.type === 'function_call') {
-                const itemCallId = typeof item.call_id === 'string' && item.call_id !== '' ? item.call_id : '';
-                let existing: PartialResponsesCall | undefined;
-                if (itemId !== undefined && indexByItemId.has(itemId)) {
-                  existing = toolCallsByIndex.get(indexByItemId.get(itemId)!);
-                }
-                if (existing === undefined && (itemCallId !== '' || itemId !== undefined)) {
-                  for (const candidate of toolCallsByIndex.values()) {
-                    if (
-                      (itemCallId !== '' && candidate.callId === itemCallId)
-                      || (itemId !== undefined && candidate.itemId === itemId)
-                    ) {
-                      existing = candidate;
-                      break;
-                    }
-                  }
-                }
-                if (existing === undefined) {
-                  const atIdx = toolCallsByIndex.get(idx);
-                  if (
-                    atIdx !== undefined
-                    && (itemCallId === '' || atIdx.callId === '' || atIdx.callId === itemCallId)
-                    && (itemId === undefined || atIdx.itemId === '' || atIdx.itemId === itemId)
-                  ) {
-                    existing = atIdx;
-                  }
-                }
-                if (existing === undefined) {
-                  if (toolCallsByIndex.size >= 64) {
-                    throw new ModelError('invalid-stream');
-                  }
-                  const slotIdx = (toolCallsByIndex.has(idx) || reasoningByIndex.has(idx) || messageTextCaptured.has(idx))
-                    ? nextOutputIndex++
-                    : claimOutputIndex(idx);
-                  if (itemId !== undefined) indexByItemId.set(itemId, slotIdx);
-                  const args = typeof item.arguments === 'string' ? item.arguments : '';
-                  if (args.length > 0) semantic = countSemantic(semantic, args, semanticLimit);
-                  toolCallsByIndex.set(slotIdx, {
-                    outputIndex: slotIdx,
-                    itemId: itemId ?? '',
-                    callId: itemCallId,
-                    name: typeof item.name === 'string' ? item.name : '',
-                    arguments: args,
-                    sawDelta: false,
-                  });
-                } else {
-                  if (itemCallId !== '' && existing.callId === '') existing.callId = itemCallId;
-                  if (itemId !== undefined && existing.itemId === '') existing.itemId = itemId;
-                  if (itemId !== undefined && !indexByItemId.has(itemId)) indexByItemId.set(itemId, existing.outputIndex);
-                  if (typeof item.name === 'string' && item.name !== '' && existing.name === '') {
-                    existing.name = item.name;
-                  }
-                  if (!existing.sawDelta && typeof item.arguments === 'string' && existing.arguments === '' && item.arguments.length > 0) {
-                    semantic = countSemantic(semantic, item.arguments, semanticLimit);
-                    existing.arguments = item.arguments;
-                  }
+            if (existing === undefined && (itemCallId !== '' || itemId !== undefined)) {
+              for (const candidate of this.toolCallsByIndex.values()) {
+                if (matchedToolSlots.has(candidate.outputIndex)) continue;
+                if (
+                  (itemCallId !== '' && candidate.callId === itemCallId)
+                  || (itemId !== undefined && candidate.itemId === itemId)
+                ) {
+                  existing = candidate;
+                  break;
                 }
               }
             }
-          }
-
-          if (status === 'incomplete' || eventType === 'response.incomplete') {
-            const details = isRecord(respObj.incomplete_details) ? respObj.incomplete_details : undefined;
-            if (details?.reason === 'max_output_tokens') {
-              finish = 'length';
+            if (existing === undefined && !matchedToolSlots.has(idx)) {
+              const atIdx = this.toolCallsByIndex.get(idx);
+              if (
+                atIdx !== undefined
+                && (itemCallId === '' || atIdx.callId === '' || atIdx.callId === itemCallId)
+                && (itemId === undefined || atIdx.itemId === '' || atIdx.itemId === itemId)
+              ) {
+                existing = atIdx;
+              }
+            }
+            if (existing === undefined) {
+              if (this.toolCallsByIndex.size >= MAX_TOOL_CALLS) {
+                throw invalidStreamError('tool-call-limit');
+              }
+              const slotIdx = (this.toolCallsByIndex.has(idx) || this.reasoningByIndex.has(idx) || this.messageTextCaptured.has(idx))
+                ? this.nextOutputIndex++
+                : this.claimOutputIndex(idx);
+              if (itemId !== undefined && !this.indexByItemId.has(itemId)) {
+                this.indexByItemId.set(itemId, slotIdx);
+              }
+              if (itemArgs.length > 0) this.semantic = countSemantic(this.semantic, itemArgs, this.semanticLimit);
+              this.toolCallsByIndex.set(slotIdx, {
+                outputIndex: slotIdx,
+                itemId: itemId ?? '',
+                callId: itemCallId,
+                name: itemName,
+                arguments: itemArgs,
+                sawDelta: false,
+              });
+              matchedToolSlots.add(slotIdx);
             } else {
-              throw new ModelError('unsupported-finish-reason');
+              existing.itemId = mergeToolIdentity(existing.itemId, itemId);
+              existing.callId = mergeToolIdentity(existing.callId, itemCallId);
+              existing.name = mergeToolIdentity(existing.name, itemName);
+              if (itemId !== undefined && !this.indexByItemId.has(itemId)) {
+                this.indexByItemId.set(itemId, existing.outputIndex);
+              }
+              if (!existing.sawDelta && existing.arguments === '' && itemArgs.length > 0) {
+                this.semantic = countSemantic(this.semantic, itemArgs, this.semanticLimit);
+                existing.arguments = itemArgs;
+              }
+              matchedToolSlots.add(existing.outputIndex);
             }
-          } else {
-            finish = toolCallsByIndex.size > 0 ? 'tools' : 'stop';
           }
-          completed = true;
         }
       }
-      if (bufferBytes > FRAME_LIMIT) throw new ModelError('model-stream-too-large');
-    }
 
-    if (!completed || !finish || buffer.trim()) {
-      throw incompleteStreamError(started, total);
-    }
-    for (const active of reasoningByIndex.values()) {
-      syncReasoningBlock(active);
-    }
-    if (payload.toolChoice === 'none' && toolCallsByIndex.size > 0) {
-      throw new ModelError('invalid-stream');
-    }
-    const completedCalls = finish === 'length' ? [] : finalizeToolCalls(toolCallsByIndex);
-    if (finish === 'stop' && completedCalls.length > 0) finish = 'tools';
+      let finish: ModelResult['stop'];
+      if (status === 'incomplete' || eventType === 'response.incomplete') {
+        const details = isRecord(respObj.incomplete_details) ? respObj.incomplete_details : undefined;
+        const reason = details?.reason;
+        if (reason === undefined || reason === null || reason === '' || reason === 'max_output_tokens') {
+          finish = 'length';
+        } else {
+          throw new ModelError('unsupported-finish-reason', false, 0);
+        }
+      } else {
+        finish = this.toolCallsByIndex.size > 0 ? 'tools' : 'stop';
+      }
 
-    yield {
-      type: 'result',
-      text,
-      ...(blocks.length > 0 ? { blocks } : {}),
-      stop: finish,
-      ...(completedCalls.length > 0 ? { toolCalls: completedCalls } : {}),
-      ...(finalUsage ? { usage: finalUsage, finalFields } : {}),
-    };
-  } catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof ModelError) throw error;
-    const diag = emitTransportDiagnostic('stream-read-exception', started, { bytes: total });
-    throw new ModelError('transport', true, 0, diag !== undefined ? { transport: diag } : undefined);
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+      for (const active of this.reasoningByIndex.values()) {
+        this.syncReasoningBlock(active);
+      }
+
+      // Check `toolChoice === 'none'` BEFORE `length` truncation discard
+      if (this.toolChoice === 'none' && this.toolCallsByIndex.size > 0) {
+        throw invalidStreamError('disallowed-tool-call');
+      }
+
+      const completedCalls = finish === 'length' ? [] : this.finalizeToolCalls();
+      if (finish === 'stop' && completedCalls.length > 0) finish = 'tools';
+      if (finish === 'tools' && completedCalls.length === 0) {
+        throw invalidStreamError('empty-tool-stop');
+      }
+
+      const hasUsage = hasUsageFields(this.tally.usage);
+      this.pendingResult = {
+        type: 'result',
+        text: this.text,
+        ...(this.blocks.length > 0 ? { blocks: this.blocks } : {}),
+        stop: finish,
+        ...(completedCalls.length > 0 ? { toolCalls: completedCalls } : {}),
+        ...(hasUsage ? { usage: { ...this.tally.usage }, finalFields: [...this.tally.final] } : {}),
+      };
+      this.completed = true;
+    }
   }
+
+  finish(): Extract<ModelEvent, { type: 'result' }> {
+    if (!this.completed || this.pendingResult === undefined) {
+      throw new DecoderIncompleteStreamError();
+    }
+    return this.pendingResult;
+  }
+}
+
+/** Decode one OpenAI Responses SSE stream under the selected catalog entry's dual byte ceilings. */
+export async function* streamOpenaiResponses(
+  request: ModelRequest,
+  signal: AbortSignal,
+  entry?: ProviderModel,
+  proxyConfig?: NormalizedProxyConfig,
+): AsyncGenerator<ModelEvent> {
+  const { payload, secret } = request;
+  const selected = arguments.length >= 3 ? entry : uniqueWireEntry(request.provider, payload.model);
+  const provider = selected !== undefined ? resolveEffectiveProvider(request.provider, selected) : request.provider;
+  const activeModelKey = `${provider.id}/${selected?.id ?? payload.model}`;
+  const { semantic: semanticLimit, transport: transportLimit } = ceilings(selected, payload);
+
+  const url = provider.baseUrl === undefined
+    ? new URL(provider.endpoint.url)
+    : new URL('responses', provider.baseUrl.replace(/\/?$/, '/'));
+  for (const [name, value] of Object.entries(provider.endpoint?.query ?? {})) {
+    url.searchParams.append(name, value);
+  }
+
+  const { response, started } = await openSseResponse({
+    url,
+    signal,
+    proxyConfig,
+    onTransportConfirmed: request.onTransportConfirmed,
+    headers: [
+      ...Object.entries(provider.endpoint?.headers ?? {}),
+      ['content-type', 'application/json'],
+      ['accept', 'text/event-stream'],
+      provider.auth.scheme === 'bearer'
+        ? ['authorization', `Bearer ${secret}`]
+        : [provider.auth.header ?? 'x-api-key', secret],
+    ],
+    body: JSON.stringify(wireOpenaiResponsesInput(payload, activeModelKey)),
+  });
+
+  const decoder = new ResponsesStreamDecoder({
+    semanticLimit,
+    toolChoice: payload.toolChoice,
+  });
+  yield* runSseStream(response, transportLimit, decoder, signal, started);
 }
 
 export const openaiResponses: ProviderProtocol = {

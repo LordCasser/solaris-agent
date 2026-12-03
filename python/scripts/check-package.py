@@ -262,7 +262,7 @@ async def main():
         # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
         # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity & context-aware output limits
-        assert __version__ == "0.15.0"
+        assert __version__ == "0.16.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 

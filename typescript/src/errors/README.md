@@ -10,7 +10,7 @@
 - **模型协议错误分离**：`ModelError` 由 [llm/](../llm/README.md) 在模型调用失败时抛出，携带归一化错误码 `code`、是否可重试标志 `retryable`、可选退避提示 `retryAfterMs` 及受限上游诊断 `details`；由 [runtime/execution/](../runtime/execution/README.md) 根据重试策略和轮次状态决定继续重试或收敛为业务失败。
 - **零敏感数据外泄**：`details` 仅允许包含调用方有权获知的结构化定位字段（如 `constraint`、`limit`、`actual`、`conversationId`、`profileId`、`skillId`、`toolName` 或经严格过滤的上游错误 `type` token），原始异常可挂载在标准 `Error.cause` 上供宿主内部日志诊断，绝不将工具参数正文、模型密钥或本地路径拼入公开 `details`。
 
-## 核心错误码分类（v0.13.0）
+## 核心错误码分类（v0.16.0）
 
 | 领域 | 代表性 `code` | 默认 `status` | 触发场景 |
 |---|---|---|---|
@@ -21,11 +21,11 @@
 | 对话、指令与工具/技能策略 | `conversation-not-found`、`conversation-closed`、`target-closed`、`invalid-directive`、`conflicting-behaviors`、`model-not-allowed`、`modality-not-supported`、`invalid-effort`、`effort-not-supported`、`max-output-tokens-exceeded`、`tool-outside-pool`、`tool-not-allowed`、`skill-not-allowed`、`skill-not-found`、`invalid-spawn-resolution`、`profile-not-allowed`、`max-depth-exceeded`、`reparent-disabled`、`reparent-cycle`、`not-descendant`、`deadlock-detected` | `400` / `403` / `404` / `409` | 对话不存在或已关闭；指令槽位冲突或非法；模型/模态/思考强度/技能/工具超出当前对话边界；`resolveSpawn` 返回非法；子对话委派、重挂或同步观测触发环路/深度/权限限制 |
 | 工具执行、审批、证据与后台任务 | `invalid-arguments`、`invalid-tool-result`、`artifact-not-found`、`artifact-unavailable`、`background-task-not-found`、`result-unknown`、`interaction-not-found`、`interaction-already-settled`、`cancelled`、`deadline` | `400` / `404` / `409` / `503` | 工具参数或返回值非法；证据附件不存在或校验损坏；后台任务不可见或结果未知；HITL 交互项不存在或已以不同载荷终结；轮次取消或超时 |
 | 存储、观测与内部故障 | `corrupt-session`、`storage-failed`、`invalid-change`、`invalid-json`、`record-too-large`、`call-not-found`、`response-not-found`、`usage-overflow`、`slow-observer`、`internal-error` | `400` / `404` / `413` / `503` | JSONL/附件损坏或摘要失配；磁盘写入/`fsync`/锁故障；单批记录超过 1 MiB；观测流消费过慢触发背压断开 |
-| 模型协议错误（`ModelError`） | 可重试 4 码（`transport`、`rate-limit`、`incomplete-stream`、`stream-idle-timeout`）；不可重试 11 码（`context-overflow`、`context-budget`、`model-auth`、`invalid-request`、`invalid-stream`、`invalid-usage`、`unsupported-finish-reason`、`protocol-closed`、`model-error`、`model-output-too-large`、`model-stream-too-large`） | —（`retryable` 标志） | 上游协议或 L2 尝试层的传输异常、HTTP 429/5xx、流空闲超时、截断/空流、认证、上下文溢出、畸形流帧或超出语义/流字节上限，携带无散文有界 `details`（`transport`/`upstream`/`status`/`retryAfterMs`/`elapsedMs`/`bytes`/`limit`/`code`） |
+| 模型协议错误（`ModelError`） | 可重试 4 码（`transport`、`rate-limit`、`incomplete-stream`、`stream-idle-timeout`）；不可重试 11 码（`context-overflow`、`context-budget`、`model-auth`、`invalid-request`、`invalid-stream`、`invalid-usage`、`unsupported-finish-reason`、`protocol-closed`、`model-error`、`model-output-too-large`、`model-stream-too-large`） | —（`retryable` 标志） | 上游协议或 L2 尝试层的传输异常、HTTP 429/5xx、流空闲超时、截断/空流、认证、上下文溢出、畸形流帧或超出语义/流字节上限，携带无散文有界 `details`（`transport`/`upstream`/`status`/`retryAfterMs`/`elapsedMs`/`bytes`/`limit`/`code`/`reason`，其中 `invalid-stream` 的 SSE/L2 校验原因严格取自封闭 16 枚举 `INVALID_STREAM_REASONS`） |
 
 ## 文件说明
 
 | 文件 | 功能说明 |
 |---|---|
 | [serviceError.ts](serviceError.ts) | 定义并导出 `ServiceError` 类（继承自 `Error`，包含 `code`、`status` 与可选 `details`） |
-| [modelError.ts](modelError.ts) | 定义并导出 `ModelError` 类、`RETRYABLE_MODEL_CODES`、`TRANSPORT_SOURCES` 及 `ModelErrorDetails`/`RetryableModelCode`/`TransportSource`/`TransportDiagnostic`/`UpstreamDiagnostic` 类型（携带 `code`、`retryable`、`retryAfterMs` 与无散文有界诊断 `details`） |
+| [modelError.ts](modelError.ts) | 定义并导出 `ModelError` 类、`RETRYABLE_MODEL_CODES`、`TRANSPORT_SOURCES`、封闭 16 枚举 `INVALID_STREAM_REASONS` / `INVALID_STREAM_REASON_SET` 及 `ModelErrorDetails`/`InvalidStreamReason`/`RetryableModelCode`/`TransportSource`/`TransportDiagnostic`/`UpstreamDiagnostic` 类型（携带 `code`、`retryable`、`retryAfterMs` 与无散文有界诊断 `details`） |

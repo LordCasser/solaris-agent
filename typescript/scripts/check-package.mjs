@@ -38,6 +38,7 @@ import {
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
   ERROR_CONTENT_MAX_BYTES,
+  INVALID_STREAM_REASONS,
   LAYER7_NOTICE_NAMES,
   MAX_TOOL_OUTPUT_BYTES,
   MAX_TOOL_OUTPUT_CONTEXT_RATIO,
@@ -69,6 +70,8 @@ assert.equal(SESSION_SCHEMA_VERSION, 6);
 assert.equal(DEFAULT_MODEL_RETRY_MAX_ATTEMPTS, 4);
 assert.equal(RETRYABLE_MODEL_CODES.has('stream-idle-timeout'), true);
 assert.equal(TRANSPORT_SOURCES.includes('send-exception'), true);
+assert.equal(INVALID_STREAM_REASONS.length, 16);
+assert.equal(INVALID_STREAM_REASONS.includes('invalid-delta'), true);
 assert.equal(MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES, 4096);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
 // v0.15.0: context-aware tool output limit constants & IEEE-754 resolvers
@@ -488,6 +491,7 @@ const CONSUMER_TS = `import {
   DEFAULT_MODEL_RETRY_ON_MID_STREAM,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
   ERROR_CONTENT_MAX_BYTES,
+  INVALID_STREAM_REASONS,
   LAYER7_NOTICE_NAMES,
   MAX_MODEL_RETRY_ATTEMPTS,
   MAX_MODEL_RETRY_INITIAL_DELAY_MS,
@@ -547,6 +551,7 @@ const CONSUMER_TS = `import {
   type InspectorToolFactsOptions,
   type InspectorToolValueOptions,
   type InteractionChannel,
+  type InvalidStreamReason,
   type ListSkillsFilter,
   type ListToolsFilter,
   type MessageRole,
@@ -802,7 +807,8 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const transSrc: TransportSource = 'send-exception';
   const transDiag: TransportDiagnostic = { source: transSrc, elapsedMs: 10 };
   const upDiag: UpstreamDiagnostic = { type: 'api_error' };
-  const errDetails: ModelErrorDetails = { transport: transDiag, upstream: upDiag };
+  const invalidReason: InvalidStreamReason = 'invalid-delta';
+  const errDetails: ModelErrorDetails = { transport: transDiag, upstream: upDiag, reason: invalidReason };
   const customProxy: CustomProxyConfig = { url: 'http://127.0.0.1:8080', noProxy: ['localhost'] };
   const proxyCfg: ProxyConfig = customProxy;
   const protoOpts: DefaultProtocolOptions = { proxy: proxyCfg };
@@ -846,6 +852,7 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void MAX_MODEL_RETRY_MAX_DELAY_MS;
   void RETRYABLE_MODEL_CODES;
   void TRANSPORT_SOURCES;
+  void INVALID_STREAM_REASONS;
   void _retryEv;
   void retryOpts;
   void _normRetry;

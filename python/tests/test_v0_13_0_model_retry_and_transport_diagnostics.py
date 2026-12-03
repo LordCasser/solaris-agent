@@ -137,12 +137,12 @@ async def _start_raw_http_server(
 
 
 def test_v0_13_0_version_invariants_and_model_retry_schema(tmp_path: Path) -> None:
-    assert __version__ == "0.15.0"
+    assert __version__ == "0.16.0"
     assert SESSION_SCHEMA_VERSION == 6
     assert INDEX_VERSION == 7
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.15.0"' in pyproject
+    assert 'version = "0.16.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Valid camelCase & snake_case normalization
@@ -478,13 +478,21 @@ def test_public_diagnostics_strict_per_code_allowlist() -> None:
     assert public_diagnostics("model-error", {"upstream": {"type": "has space", "message": "x"}}) is None
     assert public_diagnostics("model-error", {"upstream": {"message": "only message"}}) is None
 
-    # 6. invalid-stream
+    # 6. invalid-stream (disjoint: 2xx non-SSE {status, code?} OR closed-16-enum {reason})
     assert public_diagnostics("invalid-stream", {"status": 200, "code": "rate_limit_exceeded", "body": "x"}) == {
         "status": 200,
         "code": "rate_limit_exceeded",
     }
     assert public_diagnostics("invalid-stream", {"status": 200, "code": "bad prose code"}) == {"status": 200}
     assert public_diagnostics("invalid-stream", {"status": 500}) is None
+    assert public_diagnostics("invalid-stream", {"reason": "invalid-delta", "body": "sk-LEAK"}) == {
+        "reason": "invalid-delta",
+    }
+    assert public_diagnostics("invalid-stream", {"reason": "arbitrary prose secret"}) is None
+    assert public_diagnostics("invalid-stream", {"status": 200, "reason": "invalid-delta"}) == {"status": 200}
+    assert public_diagnostics("invalid-stream", {"status": 500, "reason": "invalid-delta"}) == {
+        "reason": "invalid-delta",
+    }
 
     # 7. Cross-code mismatch & other codes stripped
     assert public_diagnostics("model-auth", {"transport": {"source": "send-exception", "elapsedMs": 1}}) is None

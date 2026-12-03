@@ -639,6 +639,7 @@ fn config_integer(value: &Value) -> Option<u64> {
 /// 把 JSON 数值读成安全非负整数,供 usage 回包使用。
 ///
 /// 小数部分为 0 的有限浮点与整数等价。声明期限额见 [`config_integer`]。
+#[cfg(test)]
 pub(crate) fn safe_integer(value: &Value) -> Option<u64> {
     value
         .as_u64()

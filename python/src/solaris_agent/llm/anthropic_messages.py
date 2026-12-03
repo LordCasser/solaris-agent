@@ -1,12 +1,15 @@
-"""Anthropic Messages streaming protocol adapter with 4-breakpoint prompt caching."""
+"""Anthropic Messages streaming protocol adapter with 4-breakpoint prompt caching.
+
+Cleanly separated into:
+1. Outbound wire request encoding (``_wire_input``, ``_parse_tool_use_input``)
+2. Pure synchronous SSE protocol decoder (``AnthropicStreamDecoder``)
+3. Thin async HTTP/SSE adapter (``AnthropicMessages``) delegating transport and
+   framing solely to ``.wire`` + ``.sse`` + ``.usage``.
+"""
 
 import asyncio
-import codecs
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 import json
-import math
-import re
-import time
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -21,26 +24,24 @@ from ..util.json_copy import (
     parse_strict_finite_json,
     utf8_codepoint_prefix,
 )
-from .chat_completions import (
-    _FRAME_LIMIT,
+from .proxy import ProxyConfig, normalize_proxy_config
+from .sse import SseEvent
+from .transport_diagnostics import invalid_stream_error
+from .usage import AnthropicUsageAccumulator, UsageTally
+from .wire import (
+    MAX_TOOL_CALLS,
+    STREAM_CHUNK,
+    DecoderIncompleteStream,
+    DecoderStreamError,
     _UNBOUND,
     _add_semantic,
-    _fold_usage,
-    _invalid_stream,
-    _is_sse_content_type,
-    _non_2xx_error,
-    _non_sse_error,
-    _read_non_sse_body,
-    _stream_error,
     _stream_limits,
     _unique_wire_entry,
-    _usage_tally,
-)
-from .proxy import ProxyConfig, apply_proxy_request_options, normalize_proxy_config
-from .transport_diagnostics import (
-    incomplete_stream_details,
-    parse_retry_after_ms,
-    transport_error,
+    has_sse_error_frame,
+    open_sse_response,
+    parse_json_object_frame,
+    run_sse_stream,
+    safe_non_negative_int,
 )
 
 _AIOHTTP_DETAILS = {
@@ -56,51 +57,8 @@ _DEFAULT_THINKING_BUDGETS: dict[str, int] = {
     "xhigh": 16384,
     "max": 32768,
 }
-_MAX_SAFE_INT = 9007199254740991
 _CACHEABLE_BLOCK_TYPES = frozenset({"text", "image", "tool_use", "tool_result"})
-
-
-def _check_usage_int(number: Any) -> int:
-    if (
-        isinstance(number, bool)
-        or not isinstance(number, (int, float))
-        or number < 0
-        or number > _MAX_SAFE_INT
-        or not math.isfinite(number)
-        or number != math.floor(number)
-    ):
-        raise ModelError("invalid-usage")
-    return int(number)
-
-
-def _update_anthropic_usage_state(state: dict[str, int | None], raw: dict[str, Any]) -> dict[str, int]:
-    if "input_tokens" in raw:
-        state["input_tokens"] = _check_usage_int(raw["input_tokens"])
-    if "cache_read_input_tokens" in raw and raw["cache_read_input_tokens"] is not None:
-        state["cache_read"] = _check_usage_int(raw["cache_read_input_tokens"])
-    if "cache_creation_input_tokens" in raw and raw["cache_creation_input_tokens"] is not None:
-        state["cache_write"] = _check_usage_int(raw["cache_creation_input_tokens"])
-    if "output_tokens" in raw:
-        state["output_tokens"] = _check_usage_int(raw["output_tokens"])
-
-    out: dict[str, int] = {}
-    if (
-        state["input_tokens"] is not None
-        or state["cache_read"] is not None
-        or state["cache_write"] is not None
-    ):
-        out["input"] = (
-            (state["input_tokens"] or 0)
-            + (state["cache_read"] or 0)
-            + (state["cache_write"] or 0)
-        )
-    if state["cache_read"] is not None:
-        out["cacheRead"] = state["cache_read"]
-    if state["cache_write"] is not None:
-        out["cacheWrite"] = state["cache_write"]
-    if state["output_tokens"] is not None:
-        out["output"] = state["output_tokens"]
-    return out
+_ANTHROPIC_RAW_FALLBACK_BYTES = 8_192
 
 
 def _encode_user_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
@@ -156,20 +114,21 @@ def _encode_tool_result_block(message: dict[str, Any]) -> dict[str, Any]:
     return block
 
 
-_ANTHROPIC_RAW_FALLBACK_BYTES = 8_192
-
-
 def _parse_tool_use_input(raw_args: Any) -> dict[str, Any]:
     if isinstance(raw_args, dict):
         if all_finite_json(raw_args):
             try:
-                encoded = json.dumps(raw_args, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                encoded = json.dumps(
+                    raw_args, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                )
                 encoded.encode("utf-8")
                 return dict(raw_args)
             except (TypeError, ValueError, UnicodeEncodeError):
                 pass
         try:
-            raw_repr = json.dumps(raw_args, ensure_ascii=False, allow_nan=True, separators=(",", ":"))
+            raw_repr = json.dumps(
+                raw_args, ensure_ascii=False, allow_nan=True, separators=(",", ":")
+            )
         except (TypeError, ValueError):
             raw_repr = str(raw_args)
         return {"_raw": utf8_codepoint_prefix(raw_repr, _ANTHROPIC_RAW_FALLBACK_BYTES)}
@@ -186,7 +145,10 @@ def _parse_tool_use_input(raw_args: Any) -> dict[str, Any]:
     return {}
 
 
-def _last_cacheable_block(content: list[dict[str, Any]], max_index: int | None = None) -> dict[str, Any] | None:
+def _last_cacheable_block(
+    content: list[dict[str, Any]],
+    max_index: int | None = None,
+) -> dict[str, Any] | None:
     end = len(content) - 1 if max_index is None else min(len(content) - 1, max_index)
     for idx in range(end, -1, -1):
         b = content[idx]
@@ -260,10 +222,6 @@ def _wire_input(
 
     # 3. Conversation messages (coalescing contiguous tool_results into user start & skipping unsigned reasoning)
     raw_non_sys = [m for m in payload["messages"] if m["role"] != "system"]
-    # [P0-1] & v0.8.0: Strip ALL consecutive trailing Layer 7 synthetic notice pairs (in LAYER7_NOTICE_NAMES)
-    # BEFORE building `anth_messages` so:
-    # (1) unsigned synthetic `assistant` never disables Extended Thinking, and
-    # (2) Breakpoint #3 stays anchored on the durable message prefix!
     trailing_notices_rev: list[str] = []
     non_sys = list(raw_non_sys)
     if not is_sideband:
@@ -288,7 +246,6 @@ def _wire_input(
     trailing_notices = list(reversed(trailing_notices_rev))
 
     anth_messages: list[dict[str, Any]] = []
-    # Track where the closed history ends when sideband appends a trailing ephemeral user prompt
     sideband_closed_anchor: tuple[int, int] | None = None
     has_unsigned_assistant_since_last_real_user = False
 
@@ -305,7 +262,6 @@ def _wire_input(
             ):
                 anth_messages[-1]["content"].append(tr_block)
             elif anth_messages and anth_messages[-1]["role"] == "user":
-                # Anthropic requires tool_result blocks BEFORE any text/image blocks in a user message
                 insert_at = 0
                 while (
                     insert_at < len(anth_messages[-1]["content"])
@@ -355,7 +311,6 @@ def _wire_input(
                                 "thinking": b.get("text", ""),
                                 "signature": sig,
                             })
-                    # Unsigned or cross-model historical reasoning blocks are safely omitted!
                 elif btype == "text" and b.get("text"):
                     emitted_text = True
                     a_blocks.append({"type": "text", "text": b["text"]})
@@ -382,7 +337,7 @@ def _wire_input(
             else:
                 anth_messages.append({"role": "assistant", "content": a_blocks})
 
-    # P0-2(1): Guarantee outbound messages[0].role == "user"
+    # Guarantee outbound messages[0].role == "user"
     if not anth_messages or anth_messages[0]["role"] != "user":
         anth_messages.insert(
             0,
@@ -414,8 +369,6 @@ def _wire_input(
 
     result["messages"] = anth_messages
 
-    # P0-2(3) & P1-3(4): Extended Thinking clamping + auto-downgrade when any trailing assistant after
-    # last_real_user_idx lacks a leading signed `thinking` / `redacted_thinking` block!
     last_real_user_idx = -1
     for m_idx, m in enumerate(anth_messages):
         if m.get("role") == "user" and any(
@@ -459,6 +412,411 @@ def _wire_input(
     return result
 
 
+class AnthropicStreamDecoder:
+    """Pure synchronous Anthropic Messages SSE protocol state machine.
+
+    Defers final ``result`` emission until EOF ``finish()`` so post-terminal
+    non-ping frames or truncated tails never leak a premature ``result``.
+    """
+
+    def __init__(
+        self,
+        *,
+        semantic_limit: int,
+        tool_choice: str | None = None,
+    ) -> None:
+        self._semantic = 0
+        self._semantic_limit = semantic_limit
+        self._tool_choice = tool_choice
+        self._text = ""
+        self._blocks: list[dict[str, Any]] = []
+        self._slots: dict[int, dict[str, Any]] = {}
+        self._calls: dict[int, dict[str, Any]] = {}
+        self._tool_use_count = 0
+        self._usage_acc = AnthropicUsageAccumulator()
+        self._tally = UsageTally()
+        self._finish: str | None = None
+        self._stopped = False
+        self._pending_result: dict[str, Any] | None = None
+
+    def _close_slot(self, idx: int) -> None:
+        slot = self._slots.get(idx)
+        if slot is None or slot["closed"]:
+            return
+        slot["closed"] = True
+        if slot["kind"] == "tool_use":
+            call = self._calls[idx]
+            if not call["saw_delta"]:
+                init_json = call["initial_input_json"]
+                call["arguments"] = init_json if init_json else "{}"
+            elif not call["arguments"].strip():
+                call["arguments"] = "{}"
+
+    def _finalize_result(self) -> dict[str, Any]:
+        # Check toolChoice == "none" BEFORE length truncation clearing.
+        if self._tool_choice == "none" and self._calls:
+            raise invalid_stream_error("disallowed-tool-call")
+
+        stop = (
+            self._finish
+            if self._finish is not None
+            else ("tools" if self._calls else "stop")
+        )
+        completed_calls: list[dict[str, str]] = []
+        if stop != "length":
+            seen_ids: set[str] = set()
+            for idx in sorted(self._calls):
+                c = self._calls[idx]
+                cid, cname, cargs = c["id"], c["name"], c["arguments"]
+                if not cid or not cname:
+                    raise invalid_stream_error("incomplete-tool-call")
+                if cid in seen_ids:
+                    raise invalid_stream_error("duplicate-tool-id")
+                seen_ids.add(cid)
+                completed_calls.append({
+                    "id": cid,
+                    "name": cname,
+                    "arguments": cargs if cargs.strip() else "{}",
+                })
+            if stop == "stop" and completed_calls:
+                stop = "tools"
+            if stop == "tools" and not completed_calls:
+                raise invalid_stream_error("empty-tool-stop")
+
+        clean_blocks = [
+            b for b in self._blocks if b["type"] != "text" or b["text"]
+        ]
+        result_ev: dict[str, Any] = {
+            "type": "result",
+            "text": self._text,
+            "blocks": clean_blocks,
+            "stop": stop,
+        }
+        if completed_calls:
+            result_ev["toolCalls"] = completed_calls
+        if self._tally.has_usage:
+            result_ev["usage"] = dict(self._tally.usage)
+            result_ev["finalFields"] = self._tally.final_fields_list()
+        return result_ev
+
+    def push(self, event: SseEvent) -> Iterator[dict[str, Any]]:
+        trimmed = event.data.strip()
+        if not trimmed or trimmed == "[DONE]":
+            return
+
+        raw = parse_json_object_frame(event.data)
+        raw_type = raw.get("type")
+        trimmed_raw_type = raw_type.strip() if isinstance(raw_type, str) else ""
+        if trimmed_raw_type:
+            ev_type: str | None = trimmed_raw_type
+        elif isinstance(event.event, str):
+            ev_type = event.event.strip() or None
+        else:
+            ev_type = None
+
+        # Ignore `ping` both before and after `message_stop`.
+        if ev_type == "ping":
+            return
+
+        if self._stopped:
+            raise invalid_stream_error("unexpected-post-terminal-output")
+
+        err_hit = has_sse_error_frame(raw)
+        if err_hit is not None:
+            raise DecoderStreamError(err_hit[0], is_flat_envelope=err_hit[1])
+        if ev_type == "error":
+            raise DecoderStreamError(raw, is_flat_envelope=(raw.get("type") == "error"))
+
+        if ev_type == "message_start":
+            msg_obj = raw.get("message")
+            if msg_obj is None:
+                return
+            if not isinstance(msg_obj, dict):
+                raise invalid_stream_error("invalid-content-block")
+            if msg_obj.get("usage") is not None:
+                snap = self._usage_acc.update(msg_obj.get("usage"))
+                if snap:
+                    self._tally.fold(snap, False)
+                    yield {
+                        "type": "usage",
+                        "usage": dict(self._tally.usage),
+                        "finalFields": [],
+                    }
+            return
+
+        if ev_type == "content_block_start":
+            idx = safe_non_negative_int(raw.get("index"))
+            cb = raw.get("content_block")
+            if idx is None or not isinstance(cb, dict) or idx in self._slots:
+                raise invalid_stream_error("invalid-content-block")
+            cb_type = cb.get("type")
+
+            if cb_type == "text":
+                raw_t = cb.get("text")
+                if raw_t is not None and not isinstance(raw_t, str):
+                    raise invalid_stream_error("invalid-content-block")
+                init_t = raw_t or ""
+                if init_t:
+                    self._semantic = _add_semantic(
+                        self._semantic, init_t, self._semantic_limit
+                    )
+                    self._text += init_t
+                    bpos = len(self._blocks)
+                    self._blocks.append({"type": "text", "text": init_t})
+                    self._slots[idx] = {"kind": "text", "closed": False, "block_pos": bpos}
+                    yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": init_t}
+                else:
+                    self._slots[idx] = {"kind": "text", "closed": False, "block_pos": None}
+            elif cb_type == "thinking":
+                raw_th = cb.get("thinking")
+                if raw_th is not None and not isinstance(raw_th, str):
+                    raise invalid_stream_error("invalid-content-block")
+                raw_sig = cb.get("signature")
+                if raw_sig is not None and not isinstance(raw_sig, str):
+                    raise invalid_stream_error("invalid-content-block")
+                init_th = raw_th or ""
+                init_sig = raw_sig or ""
+                if init_th:
+                    self._semantic = _add_semantic(
+                        self._semantic, init_th, self._semantic_limit
+                    )
+                if init_sig:
+                    self._semantic = _add_semantic(
+                        self._semantic, init_sig, self._semantic_limit
+                    )
+                blk: dict[str, Any] = {"type": "reasoning", "text": init_th}
+                if init_sig:
+                    blk["signature"] = init_sig
+                bpos = len(self._blocks)
+                self._blocks.append(blk)
+                self._slots[idx] = {"kind": "thinking", "closed": False, "block_pos": bpos}
+                if init_th:
+                    yield {
+                        "type": "delta",
+                        "kind": "reasoning",
+                        "blockIndex": bpos,
+                        "text": init_th,
+                    }
+            elif cb_type == "redacted_thinking":
+                raw_data = cb.get("data")
+                if raw_data is not None and not isinstance(raw_data, str):
+                    raise invalid_stream_error("invalid-content-block")
+                if raw_data:
+                    self._semantic = _add_semantic(
+                        self._semantic, raw_data, self._semantic_limit
+                    )
+                    bpos = len(self._blocks)
+                    self._blocks.append(
+                        {"type": "reasoning", "text": "", "redactedData": raw_data}
+                    )
+                    self._slots[idx] = {
+                        "kind": "redacted_thinking",
+                        "closed": False,
+                        "block_pos": bpos,
+                    }
+                else:
+                    self._slots[idx] = {
+                        "kind": "redacted_thinking",
+                        "closed": False,
+                        "block_pos": None,
+                    }
+            elif cb_type == "tool_use":
+                # 64-call cap applies ONLY to tool_use blocks (not total content blocks).
+                if self._tool_use_count >= MAX_TOOL_CALLS:
+                    raise invalid_stream_error("tool-call-limit")
+                raw_id = cb.get("id")
+                raw_name = cb.get("name")
+                raw_input = cb.get("input")
+                if raw_id is not None and not isinstance(raw_id, str):
+                    raise invalid_stream_error("invalid-tool-call")
+                if raw_name is not None and not isinstance(raw_name, str):
+                    raise invalid_stream_error("invalid-tool-call")
+                if raw_input is not None and not isinstance(raw_input, dict):
+                    raise invalid_stream_error("invalid-tool-call")
+                if isinstance(raw_input, dict) and raw_input:
+                    try:
+                        init_json = json.dumps(
+                            raw_input,
+                            ensure_ascii=False,
+                            allow_nan=False,
+                            separators=(",", ":"),
+                        )
+                    except (TypeError, ValueError, RecursionError):
+                        raise invalid_stream_error("invalid-tool-call") from None
+                    self._semantic = _add_semantic(
+                        self._semantic, init_json, self._semantic_limit
+                    )
+                else:
+                    init_json = ""
+                self._tool_use_count += 1
+                self._calls[idx] = {
+                    "id": raw_id or "",
+                    "name": raw_name or "",
+                    "arguments": "",
+                    "saw_delta": False,
+                    "initial_input_json": init_json,
+                }
+                self._slots[idx] = {"kind": "tool_use", "closed": False, "block_pos": None}
+            else:
+                # Register unknown content_block.type as Ignored so its deltas are safely skipped.
+                self._slots[idx] = {"kind": "ignored", "closed": False, "block_pos": None}
+            return
+
+        if ev_type == "content_block_delta":
+            idx = safe_non_negative_int(raw.get("index"))
+            if idx is None:
+                raise invalid_stream_error("invalid-content-block")
+            slot = self._slots.get(idx)
+            if slot is None or slot["closed"]:
+                raise invalid_stream_error("invalid-content-block")
+            if slot["kind"] == "ignored":
+                return
+            delta = raw.get("delta")
+            if delta is None:
+                return
+            if not isinstance(delta, dict):
+                raise invalid_stream_error("invalid-content-block")
+            dtype = delta.get("type")
+
+            if dtype == "text_delta":
+                if slot["kind"] != "text":
+                    raise invalid_stream_error("invalid-content-block")
+                t_chunk = delta.get("text")
+                if t_chunk is None:
+                    return
+                if not isinstance(t_chunk, str):
+                    raise invalid_stream_error("invalid-content-block")
+                if t_chunk:
+                    self._semantic = _add_semantic(
+                        self._semantic, t_chunk, self._semantic_limit
+                    )
+                    self._text += t_chunk
+                    bpos = slot["block_pos"]
+                    if bpos is None:
+                        bpos = len(self._blocks)
+                        self._blocks.append({"type": "text", "text": t_chunk})
+                        slot["block_pos"] = bpos
+                    else:
+                        self._blocks[bpos]["text"] += t_chunk
+                    yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": t_chunk}
+            elif dtype == "thinking_delta":
+                if slot["kind"] != "thinking":
+                    raise invalid_stream_error("invalid-content-block")
+                th_chunk = delta.get("thinking")
+                if th_chunk is None:
+                    return
+                if not isinstance(th_chunk, str):
+                    raise invalid_stream_error("invalid-content-block")
+                if th_chunk:
+                    self._semantic = _add_semantic(
+                        self._semantic, th_chunk, self._semantic_limit
+                    )
+                    bpos = slot["block_pos"]
+                    self._blocks[bpos]["text"] += th_chunk
+                    yield {
+                        "type": "delta",
+                        "kind": "reasoning",
+                        "blockIndex": bpos,
+                        "text": th_chunk,
+                    }
+            elif dtype == "signature_delta":
+                if slot["kind"] != "thinking":
+                    raise invalid_stream_error("invalid-content-block")
+                sig_chunk = delta.get("signature")
+                if sig_chunk is None:
+                    return
+                if not isinstance(sig_chunk, str):
+                    raise invalid_stream_error("invalid-content-block")
+                if sig_chunk:
+                    self._semantic = _add_semantic(
+                        self._semantic, sig_chunk, self._semantic_limit
+                    )
+                    bpos = slot["block_pos"]
+                    self._blocks[bpos]["signature"] = (
+                        self._blocks[bpos].get("signature", "") + sig_chunk
+                    )
+            elif dtype == "input_json_delta":
+                if slot["kind"] != "tool_use":
+                    raise invalid_stream_error("invalid-tool-call")
+                pjson = delta.get("partial_json")
+                if pjson is None:
+                    return
+                if not isinstance(pjson, str):
+                    raise invalid_stream_error("invalid-tool-call")
+                # Only non-empty partial_json flips saw_delta (empty "" preserves initial input).
+                if pjson:
+                    self._semantic = _add_semantic(
+                        self._semantic, pjson, self._semantic_limit
+                    )
+                    call = self._calls[idx]
+                    call["saw_delta"] = True
+                    call["arguments"] += pjson
+            # Unknown delta.type (e.g. citations_delta) is safely ignored.
+            return
+
+        if ev_type == "content_block_stop":
+            idx = safe_non_negative_int(raw.get("index"))
+            if idx is not None and idx in self._slots:
+                self._close_slot(idx)
+            return
+
+        if ev_type == "message_delta":
+            # Extract usage BEFORE delta stop_reason handling.
+            if raw.get("usage") is not None:
+                snap = self._usage_acc.update(raw.get("usage"))
+                if snap:
+                    self._tally.fold(snap, False)
+                    yield {
+                        "type": "usage",
+                        "usage": dict(self._tally.usage),
+                        "finalFields": [],
+                    }
+            delta = raw.get("delta")
+            if delta is None:
+                return
+            if not isinstance(delta, dict):
+                raise invalid_stream_error("invalid-delta")
+            stop_reason = delta.get("stop_reason")
+            if stop_reason is None or stop_reason == "":
+                return
+            if not isinstance(stop_reason, str):
+                raise ModelError("unsupported-finish-reason")
+            if stop_reason == "model_context_window_exceeded":
+                raise ModelError("context-overflow")
+            if stop_reason == "refusal":
+                raise ModelError("model-error", False, details={"upstream": {"type": "refusal"}})
+            if stop_reason in ("end_turn", "stop_sequence", "pause_turn", "stop"):
+                self._finish = "stop"
+            elif stop_reason in ("tool_use", "tool_calls"):
+                self._finish = "tools"
+            elif stop_reason in ("max_tokens", "length"):
+                self._finish = "length"
+            else:
+                raise ModelError("unsupported-finish-reason")
+            return
+
+        if ev_type == "message_stop":
+            # Flush all unclosed content blocks in ascending index order.
+            for idx in sorted(self._slots):
+                self._close_slot(idx)
+            snap = self._usage_acc.snapshot()
+            if snap:
+                confirmed = self._tally.fold(snap, True)
+                yield {
+                    "type": "usage",
+                    "usage": dict(self._tally.usage),
+                    "finalFields": confirmed,
+                }
+            self._pending_result = self._finalize_result()
+            self._stopped = True
+            return
+
+    def finish(self) -> dict[str, Any]:
+        if not self._stopped or self._pending_result is None:
+            raise DecoderIncompleteStream()
+        return self._pending_result
+
+
 class AnthropicMessages:
     """Anthropic ``/messages`` SSE streaming adapter."""
 
@@ -497,14 +855,6 @@ class AnthropicMessages:
         request: dict[str, Any],
         entry: Any = _UNBOUND,
     ) -> AsyncIterator[dict[str, Any]]:
-        try:
-            import aiohttp
-        except ImportError:
-            raise ModelError(
-                "unsupported-capability",
-                details=dict(_AIOHTTP_DETAILS),
-            ) from None
-
         if self._closing is not None:
             raise ModelError("protocol-closed")
 
@@ -555,360 +905,33 @@ class AnthropicMessages:
             "stream": True,
         }
         try:
-            encoded_body = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            encoded_body = json.dumps(
+                body, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
         except (TypeError, ValueError):
             raise ModelError("invalid-request") from None
 
-        started = time.monotonic()
-        phase = "send"
-        stream_bytes: int | None = None
-        try:
-            post_kwargs: dict[str, Any] = {
-                "data": encoded_body.encode("utf-8"),
-                "headers": headers,
-                "allow_redirects": False,
-            }
-            apply_proxy_request_options(self._proxy, url, headers, post_kwargs)
-            if self._session is None:
-                self._session = aiohttp.ClientSession(
-                    connector=aiohttp.TCPConnector(limit=0),
-                    timeout=aiohttp.ClientTimeout(total=None),
-                    cookie_jar=aiohttp.DummyCookieJar(),
-                    trust_env=False,
-                )
-            async with self._session.post(url, **post_kwargs) as response:
-                phase = "response"
-                if response.status < 200 or response.status >= 300:
-                    parsed_retry_after = (
-                        parse_retry_after_ms(response.headers.get("retry-after"))
-                        if response.status in (429, 503)
-                        else None
-                    )
-                    err_obj = None
-                    code = None
-                    try:
-                        sample = await response.content.read(8193)
-                        if len(sample) <= 8192:
-                            parsed_err = json.loads(sample.decode("utf-8"))
-                            if isinstance(parsed_err, dict):
-                                err_obj = parsed_err.get("error")
-                                if isinstance(err_obj, dict):
-                                    code = err_obj.get("code") or err_obj.get("type")
-                    except Exception:
-                        pass
-                    raise _non_2xx_error(
-                        response.status,
-                        err_obj if isinstance(err_obj, dict) else None,
-                        code if isinstance(code, str) else None,
-                        started,
-                        parsed_retry_after,
-                    )
+        semantic_limit, stream_limit = _stream_limits(provider, payload, entry)
+        decoder = AnthropicStreamDecoder(
+            semantic_limit=semantic_limit,
+            tool_choice=payload.get("toolChoice"),
+        )
+        async with open_sse_response(
+            owner=self,
+            proxy=self._proxy,
+            url=url,
+            headers=headers,
+            encoded_body=encoded_body,
+            aiohttp_details=_AIOHTTP_DETAILS,
+        ) as (response, started, stream_bytes_box):
+            def _track_bytes(n: int) -> None:
+                stream_bytes_box[0] = n
 
-                if not _is_sse_content_type(response.headers.get("content-type", "")):
-                    sample, truncated, nbytes = await _read_non_sse_body(response.content)
-                    raise _non_sse_error(response.status, sample, truncated, started, nbytes)
-
-                decoder = codecs.getincrementaldecoder("utf-8")("strict")
-                buffer = ""
-                buffer_bytes = 0
-                total = 0
-                stream_bytes = 0
-                semantic = 0
-                semantic_limit, stream_limit = _stream_limits(provider, payload, entry)
-
-                text = ""
-                blocks: list[dict[str, Any]] = []
-                # content_block index -> block position in `blocks`
-                block_map: dict[int, int] = {}
-                # content_block index -> tool_use accumulator
-                calls: dict[int, dict[str, Any]] = {}
-
-                usage_state: dict[str, int | None] = {
-                    "input_tokens": None,
-                    "cache_read": None,
-                    "cache_write": None,
-                    "output_tokens": None,
-                }
-                tally = _usage_tally()
-                final_usage: dict[str, int] | None = None
-                final_fields: list[str] = []
-                finish: str | None = None
-                message_stopped = False
-
-                async for chunk in response.content.iter_chunked(8192):
-                    total += len(chunk)
-                    stream_bytes = total
-                    if total > stream_limit:
-                        raise ModelError("model-stream-too-large")
-                    try:
-                        decoded = decoder.decode(chunk, final=False)
-                    except UnicodeDecodeError:
-                        raise transport_error("stream-read-exception", started, {"bytes": total}) from None
-                    buffer += decoded
-                    buffer_bytes += len(decoded.encode("utf-8"))
-
-                    while True:
-                        match = re.search(r"\r?\n\r?\n", buffer)
-                        if match is None:
-                            if buffer_bytes > _FRAME_LIMIT:
-                                raise ModelError("model-stream-too-large")
-                            break
-                        frame = buffer[: match.start()]
-                        separator = buffer[match.start() : match.end()]
-                        buffer = buffer[match.end() :]
-                        frame_bytes = len(frame.encode("utf-8"))
-                        buffer_bytes -= frame_bytes + len(separator.encode("utf-8"))
-                        if frame_bytes > _FRAME_LIMIT:
-                            raise ModelError("model-stream-too-large")
-
-                        event_header: str | None = None
-                        data_lines: list[str] = []
-                        for line in re.split(r"\r?\n", frame):
-                            if line.startswith("event:"):
-                                event_header = line[6:].strip()
-                            elif line.startswith("data:"):
-                                data_lines.append(line[5:].removeprefix(" "))
-                        if not data_lines:
-                            continue
-                        encoded = "\n".join(data_lines)
-                        if encoded == "[DONE]":
-                            continue
-                        if message_stopped:
-                            raise _invalid_stream()
-                        try:
-                            raw = json.loads(encoded)
-                        except (json.JSONDecodeError, ValueError):
-                            raise _invalid_stream() from None
-                        if not isinstance(raw, dict):
-                            raise _invalid_stream()
-
-                        ev_type = raw.get("type") if isinstance(raw.get("type"), str) else event_header
-                        if ev_type == "ping":
-                            continue
-
-                        if ev_type == "error" or ("error" in raw and raw["error"] not in (None, False, 0, "")):
-                            raise _stream_error(raw.get("error") or raw, started, total)
-
-                        if ev_type == "message_start":
-                            msg_obj = raw.get("message")
-                            if not isinstance(msg_obj, dict):
-                                raise _invalid_stream()
-                            if msg_obj.get("usage") is not None:
-                                if not isinstance(msg_obj["usage"], dict):
-                                    raise ModelError("invalid-usage")
-                                snap = _update_anthropic_usage_state(usage_state, msg_obj["usage"])
-                                if snap:
-                                    tally, _ = _fold_usage(tally, snap, False)
-                                    final_usage = snap
-                                    yield {"type": "usage", "usage": snap, "finalFields": []}
-                            continue
-
-                        if ev_type == "content_block_start":
-                            idx = raw.get("index")
-                            cb = raw.get("content_block")
-                            if type(idx) is not int or idx < 0 or idx >= 64 or not isinstance(cb, dict):
-                                raise _invalid_stream()
-                            cb_type = cb.get("type")
-                            if cb_type == "text":
-                                init_t = cb.get("text", "")
-                                if not isinstance(init_t, str):
-                                    raise _invalid_stream()
-                                bpos = len(blocks)
-                                blocks.append({"type": "text", "text": init_t})
-                                block_map[idx] = bpos
-                                if init_t:
-                                    semantic = _add_semantic(semantic, init_t, semantic_limit)
-                                    text += init_t
-                                    yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": init_t}
-                            elif cb_type == "thinking":
-                                init_th = cb.get("thinking", "")
-                                if not isinstance(init_th, str):
-                                    raise _invalid_stream()
-                                blk: dict[str, Any] = {"type": "reasoning", "text": init_th}
-                                if isinstance(cb.get("signature"), str) and cb["signature"]:
-                                    blk["signature"] = cb["signature"]
-                                bpos = len(blocks)
-                                blocks.append(blk)
-                                block_map[idx] = bpos
-                                if init_th:
-                                    semantic = _add_semantic(semantic, init_th, semantic_limit)
-                                    yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": init_th}
-                            elif cb_type == "redacted_thinking":
-                                rdata = cb.get("data", "")
-                                if not isinstance(rdata, str):
-                                    raise _invalid_stream()
-                                if rdata:
-                                    blk = {"type": "reasoning", "text": "", "redactedData": rdata}
-                                    bpos = len(blocks)
-                                    blocks.append(blk)
-                                    block_map[idx] = bpos
-                            elif cb_type == "tool_use":
-                                if len(calls) >= 64 and idx not in calls:
-                                    raise _invalid_stream()
-                                tid = cb.get("id", "")
-                                tname = cb.get("name", "")
-                                if not isinstance(tid, str) or not isinstance(tname, str):
-                                    raise _invalid_stream()
-                                calls[idx] = {
-                                    "id": tid,
-                                    "name": tname,
-                                    "arguments": "",
-                                    "saw_delta": False,
-                                    "initial_input": cb.get("input"),
-                                }
-                            continue
-
-                        if ev_type == "content_block_delta":
-                            idx = raw.get("index")
-                            delta = raw.get("delta")
-                            if type(idx) is not int or not isinstance(delta, dict):
-                                raise _invalid_stream()
-                            dtype = delta.get("type")
-                            if dtype == "text_delta":
-                                t_chunk = delta.get("text")
-                                if not isinstance(t_chunk, str):
-                                    raise _invalid_stream()
-                                semantic = _add_semantic(semantic, t_chunk, semantic_limit)
-                                text += t_chunk
-                                if idx in block_map:
-                                    bpos = block_map[idx]
-                                    blocks[bpos]["text"] += t_chunk
-                                else:
-                                    bpos = len(blocks)
-                                    blocks.append({"type": "text", "text": t_chunk})
-                                    block_map[idx] = bpos
-                                if t_chunk:
-                                    yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": t_chunk}
-                            elif dtype == "thinking_delta":
-                                th_chunk = delta.get("thinking")
-                                if not isinstance(th_chunk, str):
-                                    raise _invalid_stream()
-                                semantic = _add_semantic(semantic, th_chunk, semantic_limit)
-                                if idx in block_map:
-                                    bpos = block_map[idx]
-                                    blocks[bpos]["text"] += th_chunk
-                                else:
-                                    bpos = len(blocks)
-                                    blocks.append({"type": "reasoning", "text": th_chunk})
-                                    block_map[idx] = bpos
-                                if th_chunk:
-                                    yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": th_chunk}
-                            elif dtype == "signature_delta":
-                                sig_chunk = delta.get("signature")
-                                if not isinstance(sig_chunk, str) or idx not in block_map:
-                                    raise _invalid_stream()
-                                if sig_chunk:
-                                    bpos = block_map[idx]
-                                    blocks[bpos]["signature"] = blocks[bpos].get("signature", "") + sig_chunk
-                            elif dtype == "input_json_delta":
-                                pjson = delta.get("partial_json")
-                                if not isinstance(pjson, str) or idx not in calls:
-                                    raise _invalid_stream()
-                                semantic = _add_semantic(semantic, pjson, semantic_limit)
-                                calls[idx]["arguments"] += pjson
-                                calls[idx]["saw_delta"] = True
-                            continue
-
-                        if ev_type == "content_block_stop":
-                            idx = raw.get("index")
-                            if type(idx) is int and idx in calls:
-                                slot = calls[idx]
-                                if not slot["saw_delta"]:
-                                    init_inp = slot.get("initial_input")
-                                    if isinstance(init_inp, dict) and init_inp:
-                                        s = json.dumps(init_inp, ensure_ascii=False, separators=(",", ":"))
-                                        semantic = _add_semantic(semantic, s, semantic_limit)
-                                        slot["arguments"] = s
-                                    else:
-                                        slot["arguments"] = "{}"
-                                elif not slot["arguments"].strip():
-                                    slot["arguments"] = "{}"
-                            continue
-
-                        if ev_type == "message_delta":
-                            delta = raw.get("delta")
-                            if not isinstance(delta, dict):
-                                raise _invalid_stream()
-                            stop_reason = delta.get("stop_reason")
-                            if stop_reason is not None:
-                                if stop_reason == "model_context_window_exceeded":
-                                    raise ModelError("context-overflow")
-                                if stop_reason in ("end_turn", "stop_sequence"):
-                                    finish = "stop"
-                                elif stop_reason == "tool_use":
-                                    finish = "tools"
-                                elif stop_reason == "max_tokens":
-                                    finish = "length"
-                                else:
-                                    raise ModelError("unsupported-finish-reason")
-                            if raw.get("usage") is not None:
-                                if not isinstance(raw["usage"], dict):
-                                    raise ModelError("invalid-usage")
-                                snap = _update_anthropic_usage_state(usage_state, raw["usage"])
-                                if snap:
-                                    tally, _ = _fold_usage(tally, snap, False)
-                                    final_usage = snap
-                                    yield {"type": "usage", "usage": snap, "finalFields": []}
-                            continue
-
-                        if ev_type == "message_stop":
-                            snap = _update_anthropic_usage_state(usage_state, {})
-                            if snap:
-                                tally, confirmed = _fold_usage(tally, snap, True)
-                                final_usage = snap
-                                final_fields = confirmed
-                                yield {"type": "usage", "usage": final_usage, "finalFields": confirmed}
-                            message_stopped = True
-                            continue
-
-                try:
-                    tail = decoder.decode(b"", final=True)
-                except UnicodeDecodeError:
-                    raise transport_error("stream-read-exception", started, {"bytes": total}) from None
-                buffer += tail
-                buffer_bytes += len(tail.encode("utf-8"))
-                if buffer_bytes > _FRAME_LIMIT:
-                    raise ModelError("model-stream-too-large")
-                if not message_stopped or finish is None or buffer.strip():
-                    raise ModelError(
-                        "incomplete-stream",
-                        True,
-                        details=incomplete_stream_details(started, total),
-                    )
-
-                completed_calls: list[dict[str, str]] = []
-                if finish != "length":
-                    seen_ids: set[str] = set()
-                    for idx in sorted(calls):
-                        c = calls[idx]
-                        cid, cname, cargs = c["id"], c["name"], c["arguments"] or "{}"
-                        if not cid or not cname or cid in seen_ids:
-                            raise _invalid_stream()
-                        seen_ids.add(cid)
-                        completed_calls.append({"id": cid, "name": cname, "arguments": cargs})
-                    if payload.get("toolChoice") == "none" and completed_calls:
-                        raise _invalid_stream()
-                    if finish == "stop" and completed_calls:
-                        finish = "tools"
-
-                result_ev: dict[str, Any] = {
-                    "type": "result",
-                    "text": text,
-                    "blocks": blocks,
-                    "stop": finish,
-                }
-                if completed_calls:
-                    result_ev["toolCalls"] = completed_calls
-                if final_usage is not None:
-                    result_ev["usage"] = final_usage
-                    result_ev["finalFields"] = final_fields
-                yield result_ev
-        except asyncio.CancelledError:
-            raise
-        except ModelError:
-            raise
-        except Exception:
-            if phase == "send":
-                raise transport_error("send-exception", started) from None
-            extra = None if stream_bytes is None else {"bytes": stream_bytes}
-            raise transport_error("stream-read-exception", started, extra) from None
+            async for event in run_sse_stream(
+                response.content.iter_chunked(STREAM_CHUNK),
+                decoder,
+                stream_limit=stream_limit,
+                started=started,
+                on_bytes=_track_bytes,
+            ):
+                yield event

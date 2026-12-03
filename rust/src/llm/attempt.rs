@@ -14,7 +14,7 @@ use crate::definitions::ResolvedModelRetry;
 use crate::definitions::provider::{resolve_effective_provider, strip_model_transport_overrides};
 use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::{
-    DAY_MS, clamp_elapsed_ms, is_retryable_model_code, public_diagnostics,
+    DAY_MS, clamp_elapsed_ms, invalid_stream_error, is_retryable_model_code, public_diagnostics,
 };
 use crate::llm::{self, Protocol};
 
@@ -155,6 +155,47 @@ pub(crate) fn test_stream_idle_timeout_error(limit_ms: u64, started: Instant) ->
     stream_idle_timeout_error(limit_ms, started)
 }
 
+fn validate_result_block(block: &Value) -> Result<()> {
+    let Some(obj) = block.as_object() else {
+        return Err(invalid_stream_error("invalid-content-block"));
+    };
+    if !obj.get("text").is_some_and(Value::is_string) {
+        return Err(invalid_stream_error("invalid-content-block"));
+    }
+    match obj.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if obj.keys().any(|k| !matches!(k.as_str(), "type" | "text")) {
+                return Err(invalid_stream_error("invalid-content-block"));
+            }
+            Ok(())
+        }
+        Some("reasoning") => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "type" | "text" => {}
+                    "signature"
+                    | "redactedData"
+                    | "encryptedContent"
+                    | "reasoningId"
+                    | "reasoningSummary" => {
+                        if !v.as_str().is_some_and(|s| !s.is_empty()) {
+                            return Err(invalid_stream_error("invalid-content-block"));
+                        }
+                    }
+                    "reasoningFormat" => {
+                        if !matches!(v.as_str(), Some("content" | "summary")) {
+                            return Err(invalid_stream_error("invalid-content-block"));
+                        }
+                    }
+                    _ => return Err(invalid_stream_error("invalid-content-block")),
+                }
+            }
+            Ok(())
+        }
+        _ => Err(invalid_stream_error("invalid-content-block")),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AttemptOutcome {
     pub text: String,
@@ -217,7 +258,19 @@ pub(crate) async fn run_model_attempt(
         };
         let event = item?;
         if !event.is_object() {
-            return Err(Error::model("invalid-stream", false));
+            return Err(invalid_stream_error("invalid-result-shape"));
+        }
+        if event["type"] == "delta" {
+            if let Some(t) = event.get("text").filter(|v| !v.is_null())
+                && !t.is_string()
+            {
+                return Err(invalid_stream_error("invalid-result-shape"));
+            }
+            if let Some(k) = event.get("kind").filter(|v| !v.is_null())
+                && !matches!(k.as_str(), Some("text" | "reasoning"))
+            {
+                return Err(invalid_stream_error("invalid-result-shape"));
+            }
         }
         if event["type"] == "usage" {
             if let Some(u) = event["usage"].as_object() {
@@ -243,31 +296,37 @@ pub(crate) async fn run_model_attempt(
     let stop = res["stop"]
         .as_str()
         .filter(|s| matches!(*s, "stop" | "tools" | "length"))
-        .ok_or_else(|| Error::model("invalid-stream", false))?
+        .ok_or_else(|| invalid_stream_error("invalid-result-shape"))?
         .to_owned();
-    let tool_calls = res
-        .get("toolCalls")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let tool_calls = match res.get("toolCalls") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => return Err(invalid_stream_error("invalid-result-shape")),
+    };
     // P0-4: stop == "tools" MUST carry at least one declared tool call!
     if stop == "tools" && tool_calls.is_empty() {
-        return Err(Error::model("invalid-stream", false));
+        return Err(invalid_stream_error("empty-tool-stop"));
     }
     let text = res
         .get("text")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::model("invalid-stream", false))?
+        .ok_or_else(|| invalid_stream_error("invalid-result-shape"))?
         .to_owned();
     let blocks = match res.get("blocks") {
-        Some(b) if b.is_array() => b.clone(),
-        _ => {
+        None | Some(Value::Null) => {
             if text.is_empty() {
                 json!([])
             } else {
                 json!([{"type": "text", "text": text}])
             }
         }
+        Some(Value::Array(arr)) => {
+            for block in arr {
+                validate_result_block(block)?;
+            }
+            Value::Array(arr.clone())
+        }
+        Some(_) => return Err(invalid_stream_error("invalid-content-block")),
     };
     if let Some(u) = res.get("usage").and_then(Value::as_object) {
         for (k, v) in u {

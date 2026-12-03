@@ -861,7 +861,218 @@ mod protocol_limits {
         }
         let attempt = attempt.expect("terminal attempt");
         assert_eq!(attempt["status"], "failed");
-        assert_eq!(attempt["error"], json!({"code": "invalid-stream"}));
+        assert_eq!(
+            attempt["error"],
+            json!({"code": "invalid-stream", "details": {"reason": "invalid-delta"}})
+        );
         server.close().await;
+    }
+}
+
+#[cfg(test)]
+mod pure_decoder {
+    use serde_json::{Value, json};
+
+    use super::super::ChatStreamDecoder;
+    use crate::llm::sse::SseEvent;
+    use crate::llm::wire::{DecoderError, SseStreamDecoder};
+
+    fn ev(data: Value) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: data.to_string(),
+        }
+    }
+
+    fn run_frames(
+        disallow_tools: bool,
+        frames: Vec<SseEvent>,
+    ) -> Result<Vec<Value>, DecoderError> {
+        let mut dec = ChatStreamDecoder::new(1024 * 1024, disallow_tools);
+        let mut all = Vec::new();
+        for f in frames {
+            dec.push(f, &mut all)?;
+        }
+        dec.finish(&mut all)?;
+        Ok(all)
+    }
+
+    #[test]
+    fn relay_quirks_null_fields_float_index_omitted_index_array_content_and_eof_without_done() {
+        let events = run_frames(
+            false,
+            vec![
+                // Blank data heartbeat skipped
+                SseEvent { event: None, data: "   ".to_owned() },
+                // reasoning_content present + object reasoning ignored (no false positive!)
+                // choice.index != 0 ignored; error: null ignored; tool_calls: null & function_call: null ignored
+                ev(json!({
+                    "error": null,
+                    "choices": [
+                        {"index": 1, "delta": {"content": "ignored-choice"}},
+                        {
+                            "index": 0.0,
+                            "delta": {
+                                "reasoning_content": "plan ",
+                                "reasoning": {"structured": true},
+                                "content": [
+                                    {"type": "thinking", "thinking": [{"text": "step2"}]},
+                                    {"type": "text", "text": "hello "},
+                                    {"type": "unknown_block", "foo": 1}
+                                ],
+                                "tool_calls": null,
+                                "function_call": null
+                            },
+                            "finish_reason": ""
+                        }
+                    ]
+                })),
+                // reasoning_content empty falls back to delta.reasoning; choice.message fallback on null delta
+                ev(json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": null,
+                        "message": {
+                            "reasoning_content": "",
+                            "reasoning": " step3",
+                            "content": "world",
+                            "tool_calls": [
+                                {"index": 0.0, "id": "call_1", "type": "", "function": {"name": "search", "arguments": "{\"q\":"}},
+                                {"index": 0, "id": "call_1", "type": null, "function": {"name": "search", "arguments": "\"hi\"}"}},
+                                // Omitted index: brand-new id allocates slot 1
+                                {"id": "call_2", "type": "function", "function": {"name": "ping", "arguments": null}},
+                                // Omitted index: no id/name reuses last_slot (1)
+                                {"function": {"arguments": "   "}}
+                            ]
+                        },
+                        "finish_reason": "tool_use"
+                    }]
+                })),
+                // Post-finish no-op frame with matching finish alias + omitted choices x_groq usage
+                ev(json!({
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "", "tool_calls": []},
+                        "finish_reason": "tool_calls"
+                    }]
+                })),
+                ev(json!({
+                    "choices": null,
+                    "usage": null,
+                    "x_groq": {"usage": {"prompt_tokens": 100, "completion_tokens": 20, "prompt_cache_hit_tokens": 30}}
+                })),
+            ],
+        )
+        .expect("should succeed without [DONE]");
+
+        let res = events.last().unwrap();
+        assert_eq!(res["type"], "result");
+        assert_eq!(res["stop"], "tools");
+        assert_eq!(res["text"], "hello world");
+        assert_eq!(
+            res["toolCalls"],
+            json!([
+                {"id": "call_1", "name": "search", "arguments": "{\"q\":\"hi\"}"},
+                {"id": "call_2", "name": "ping", "arguments": "{}"}
+            ])
+        );
+        assert_eq!(
+            res["usage"],
+            json!({"input": 100, "output": 20, "cacheRead": 30})
+        );
+        assert_eq!(res["finalFields"], json!(["input", "output", "cacheRead"]));
+    }
+
+    #[test]
+    fn strict_rejections_emit_closed_reasons_and_validate_choices_before_usage() {
+        // choices validated BEFORE usage so invalid choices leaks ZERO usage events!
+        let mut dec = ChatStreamDecoder::new(1024 * 1024, false);
+        let mut out = Vec::new();
+        let err = dec
+            .push(
+                ev(json!({"choices": [null], "usage": {"prompt_tokens": 50}})),
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(out.is_empty(), "must not emit usage on invalid choices");
+        match err {
+            DecoderError::Invalid(e) => {
+                assert_eq!(e.code, "invalid-stream");
+                assert_eq!(e.details, Some(json!({"reason": "invalid-choices"})));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Conflicting tool identity -> conflicting-tool-identity
+        let err = run_frames(
+            false,
+            vec![ev(json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [
+                        {"index": 0, "id": "call_1", "function": {"name": "a"}},
+                        {"index": 0, "id": "call_2", "function": {"name": "a"}}
+                    ]},
+                    "finish_reason": "tool_calls"
+                }]
+            }))],
+        )
+        .unwrap_err();
+        match err {
+            DecoderError::Invalid(e) => {
+                assert_eq!(e.details, Some(json!({"reason": "conflicting-tool-identity"})));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // toolChoice: "none" rejects BEFORE length clears tool calls!
+        let err = run_frames(
+            true,
+            vec![ev(json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "a", "arguments": "{"}}]},
+                    "finish_reason": "length"
+                }]
+            }))],
+        )
+        .unwrap_err();
+        match err {
+            DecoderError::Invalid(e) => {
+                assert_eq!(e.details, Some(json!({"reason": "disallowed-tool-call"})));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // refusal -> model-error with {upstream: {type: "refusal"}}
+        let err = run_frames(
+            false,
+            vec![ev(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "refusal"}]}))],
+        )
+        .unwrap_err();
+        match err {
+            DecoderError::Invalid(e) => {
+                assert_eq!(e.code, "model-error");
+                assert_eq!(e.details, Some(json!({"upstream": {"type": "refusal"}})));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 65 tool calls -> tool-call-limit
+        let mut calls = Vec::new();
+        for i in 0..65 {
+            calls.push(json!({"index": i, "id": format!("c{i}"), "function": {"name": "f", "arguments": "{}"}}));
+        }
+        let err = run_frames(
+            false,
+            vec![ev(json!({"choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]}))],
+        )
+        .unwrap_err();
+        match err {
+            DecoderError::Invalid(e) => {
+                assert_eq!(e.details, Some(json!({"reason": "tool-call-limit"})));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

@@ -1,6 +1,6 @@
 # session-service Specification
 
-共同 Schema：`session-service@0.13.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`session-service@0.14.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 ## Purpose
 为调用方提供具有稳定身份、可持久接纳和可重新查询的服务入口，使业务处理独立于原网络连接，并在取消、配置热更新及进程重启时保持明确的结果和恢复边界。
@@ -140,7 +140,7 @@ SDK 抛出的所有服务错误 SHALL 携带稳定的机器可读 `code`、清�
 
 模型协议失败 SHALL 在三语言公开失败轮次投影面（`turns()`）统一附带读时派生的 `retryable` 布尔（Python/Rust 同时按读时投影在顶层同步暴露 `details` 并保留 `error` 对象兼容），含义为「以同一冻结请求再发一次是否可能得到不同结果」，并作为 `Profile.limits.modelRetry` 受控步内退避重试的封闭资格集合依据。它 SHALL NOT 表示终态可原地恢复或远端工具副作用可重做。`retryable` SHALL NOT 进入持久记录：它随公开投影按 `code` 由三语言一致的单一 15 码派生函数生成，因此词表调整不会让历史记录与当前分类产生两套结论。派生表 SHALL 覆盖该语言协议层会产出的全部模型码，并由枚举测试与协议层自身的 `(code, retryable)` 映射比对，禁止出现「协议可重试、公开面不写该键」的静默缺口。
 
-持久化的 `attempt.error.details`、`turn.error.details`（针对模型错误；非模型 `ServiceError` 维持其既有结构化 `details`）以及 `WatchStream` 的 `attempt_retry.details` / `turn_failed` 详情 MUST 经按错误码索引的受控白名单过滤器 `publicDiagnostics(code, details)` 净化，仅允许无散文定位结构进入持久日志与公开事件：`transport`（封闭 7 枚举 `source` + 有界 `elapsedMs`/`bytes?`/`status?`）、`model-error`（仅提取安全 ASCII token `upstream.type`，严禁包含 `upstream.message`）、`incomplete-stream`（`elapsedMs`/`bytes?`）、`stream-idle-timeout`（`limit`/`elapsedMs`）、`rate-limit`（`status?`/`retryAfterMs?`）与 2xx 非 SSE `invalid-stream`（`status`/`code?`），并剥离一切未知键与跨错误码混入键。
+持久化的 `attempt.error.details`、`turn.error.details`（针对模型错误；非模型 `ServiceError` 维持其既有结构化 `details`）以及 `WatchStream` 的 `attempt_retry.details` / `turn_failed` 详情 MUST 经按错误码索引的受控白名单过滤器 `publicDiagnostics(code, details)` 净化，仅允许无散文定位结构进入持久日志与公开事件：`transport`（封闭 7 枚举 `source` + 有界 `elapsedMs`/`bytes?`/`status?`）、`model-error`（仅提取安全 ASCII token `upstream.type`，严禁包含 `upstream.message`）、`incomplete-stream`（`elapsedMs`/`bytes?`）、`stream-idle-timeout`（`limit`/`elapsedMs`）、`rate-limit`（`status?`/`retryAfterMs?`）与 `invalid-stream`（互斥双形态：2xx 非 SSE 失败的 `status`[`200..=299`]/`code?`，或 SSE/L2 校验失败的封闭 16 枚举 `reason`），并剥离一切未知键、非法 `reason` 与跨错误码混入键。
 
 #### Scenario: 可重试与不可重试的边界
 - **WHEN** 读取一次模型失败的公开错误
@@ -154,6 +154,10 @@ SDK 抛出的所有服务错误 SHALL 携带稳定的机器可读 `code`、清�
 #### Scenario: transport 与 stream-idle-timeout 失败经白名单持久化至 attempt 与 turn 详情且不污染 stderr
 - **WHEN** 模型采样遭遇中途 `stream-read-exception`（耗尽重试后整轮失败），期间上游错误体包含任意散文与密钥片段
 - **THEN** `attempt.error.details`、`turn.error.details`、`turns()` 投影与 `turn_failed` 均携带 `{ transport: { source: 'stream-read-exception', elapsedMs, bytes } }`（且 `turns()` 读时派生 `retryable: true` 而日志中不落盘 `retryable`），不含任何上游散文或密钥，且默认向 `stderr` 写入 `0` 字节
+
+#### Scenario: invalid-stream 失败经封闭 16 枚举白名单持久化至 attempt 与 turn 详情且严禁与 status 混出
+- **WHEN** 模型采样因上游非法 `delta` 遭遇 `invalid-stream`，且调用 `publicDiagnostics('invalid-stream', ...)` 传入合法 `reason`、非法任意散文 `reason` 或同时混入 `status: 200` 与 `reason`
+- **THEN** 持久记录、`turns()` 与 `turn_failed` 仅保留 `{ reason: 'invalid-delta' }`（`turns()` 读时派生 `retryable: false`）；非法散文 `reason` 被剥离为无详情；同时存在 `status: 200` 与 `reason` 时互斥保留 `{ status: 200 }` 而不混出 `reason`
 
 ### Requirement: 工具错误详情沿原调用保存
 

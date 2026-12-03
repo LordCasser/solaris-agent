@@ -1,12 +1,15 @@
-"""Stateless OpenAI Responses streaming protocol adapter (``store: false``)."""
+"""Stateless OpenAI Responses streaming protocol adapter (``store: false``).
+
+Cleanly separated into:
+1. Outbound wire request encoding (``_wire_input``)
+2. Pure synchronous SSE protocol decoder (``ResponsesStreamDecoder``)
+3. Thin async HTTP/SSE adapter (``OpenAIResponses``) delegating transport and
+   framing solely to ``.wire`` + ``.sse`` + ``.usage``.
+"""
 
 import asyncio
-import codecs
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 import json
-import math
-import re
-import time
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -16,64 +19,32 @@ from ..definitions.provider import (
 )
 from ..definitions.tool import LAYER7_NOTICE_NAMES
 from ..errors import ModelError
-from .chat_completions import (
-    _FRAME_LIMIT,
+from .proxy import ProxyConfig, normalize_proxy_config
+from .sse import SseEvent
+from .transport_diagnostics import invalid_stream_error
+from .usage import UsageTally, normalize_responses_usage
+from .wire import (
+    MAX_TOOL_CALLS,
+    STREAM_CHUNK,
+    DecoderIncompleteStream,
+    DecoderStreamError,
     _UNBOUND,
     _add_semantic,
-    _fold_usage,
-    _invalid_stream,
-    _is_sse_content_type,
-    _non_2xx_error,
-    _non_sse_error,
-    _read_non_sse_body,
-    _stream_error,
     _stream_limits,
     _unique_wire_entry,
-    _usage_tally,
-)
-from .proxy import ProxyConfig, apply_proxy_request_options, normalize_proxy_config
-from .transport_diagnostics import (
-    incomplete_stream_details,
-    parse_retry_after_ms,
-    transport_error,
+    extract_error_object,
+    has_sse_error_frame,
+    merge_tool_identity,
+    open_sse_response,
+    parse_json_object_frame,
+    run_sse_stream,
+    safe_non_negative_int,
 )
 
 _AIOHTTP_DETAILS = {
     "capability": "openai-responses",
     "install": 'pip install "solaris-agent[aiohttp]"',
 }
-_MAX_SAFE_INT = 9007199254740991
-
-
-def _check_usage_int(number: Any) -> int:
-    if (
-        isinstance(number, bool)
-        or not isinstance(number, (int, float))
-        or number < 0
-        or number > _MAX_SAFE_INT
-        or not math.isfinite(number)
-        or number != math.floor(number)
-    ):
-        raise ModelError("invalid-usage")
-    return int(number)
-
-
-def _responses_usage(raw: dict[str, Any]) -> dict[str, int]:
-    value: dict[str, int] = {}
-    if "input_tokens" in raw:
-        value["input"] = _check_usage_int(raw["input_tokens"])
-    if "output_tokens" in raw:
-        value["output"] = _check_usage_int(raw["output_tokens"])
-    in_details = raw.get("input_tokens_details")
-    out_details = raw.get("output_tokens_details")
-    if isinstance(in_details, dict):
-        if "cached_tokens" in in_details:
-            value["cacheRead"] = _check_usage_int(in_details["cached_tokens"])
-        if "cache_write_tokens" in in_details:
-            value["cacheWrite"] = _check_usage_int(in_details["cache_write_tokens"])
-    if isinstance(out_details, dict) and "reasoning_tokens" in out_details:
-        value["reasoning"] = _check_usage_int(out_details["reasoning_tokens"])
-    return value
 
 
 def _encode_user_parts(message: dict[str, Any]) -> list[dict[str, Any]]:
@@ -365,6 +336,766 @@ def _wire_input(
     return result
 
 
+class ResponsesStreamDecoder:
+    """Pure synchronous OpenAI Responses SSE protocol state machine.
+
+    Defers final ``result`` emission until EOF ``finish()`` so post-terminal
+    garbage frames or mid-line truncation never leak a premature ``result``.
+    """
+
+    def __init__(
+        self,
+        *,
+        semantic_limit: int,
+        tool_choice: str | None = None,
+    ) -> None:
+        self._semantic = 0
+        self._semantic_limit = semantic_limit
+        self._tool_choice = tool_choice
+        self._text = ""
+        self._blocks: list[dict[str, Any]] = []
+        self._reasoning_by_out: dict[int, dict[str, Any]] = {}
+        self._captured_content_parts: set[tuple[int, int]] = set()
+        self._message_text_captured: set[int] = set()
+        self._saw_unindexed_text_delta = False
+        self._calls: dict[int, dict[str, Any]] = {}
+        self._next_out_index = 0
+        self._item_id_to_out: dict[str, int] = {}
+        self._out_idx_to_item_id: dict[int, str] = {}
+        self._tally = UsageTally()
+        self._completed = False
+        self._pending_result: dict[str, Any] | None = None
+
+    def _claim_out_index(self, idx: int) -> int:
+        if idx + 1 > self._next_out_index:
+            self._next_out_index = idx + 1
+        return idx
+
+    def _alloc_out_index(self) -> int:
+        slot = self._next_out_index
+        self._next_out_index += 1
+        return slot
+
+    def _bind_item_id(self, iid: Any, out_idx: int) -> None:
+        if isinstance(iid, str) and iid:
+            if iid not in self._item_id_to_out and len(self._item_id_to_out) >= 512:
+                raise invalid_stream_error("invalid-content-block")
+            self._item_id_to_out[iid] = out_idx
+            self._out_idx_to_item_id[out_idx] = iid
+
+    def _resolve_out_index(self, raw_ev: dict[str, Any], item_id: str | None = None) -> int:
+        oidx = safe_non_negative_int(raw_ev.get("output_index"))
+        ev_iid = raw_ev.get("item_id")
+        if oidx is not None:
+            self._claim_out_index(oidx)
+            self._bind_item_id(ev_iid, oidx)
+            self._bind_item_id(item_id, oidx)
+            return oidx
+        if isinstance(ev_iid, str) and ev_iid in self._item_id_to_out:
+            return self._item_id_to_out[ev_iid]
+        if isinstance(item_id, str) and item_id in self._item_id_to_out:
+            return self._item_id_to_out[item_id]
+        id_key = (ev_iid if isinstance(ev_iid, str) and ev_iid else None) or item_id
+        if id_key is not None:
+            slot = self._alloc_out_index()
+            self._bind_item_id(ev_iid, slot)
+            self._bind_item_id(item_id, slot)
+            return slot
+        return self._claim_out_index(0)
+
+    def _has_explicit_out(self, raw_ev: dict[str, Any]) -> bool:
+        return (
+            safe_non_negative_int(raw_ev.get("output_index")) is not None
+            or (isinstance(raw_ev.get("item_id"), str) and bool(raw_ev.get("item_id")))
+        )
+
+    def _content_index(self, raw_ev: dict[str, Any]) -> int:
+        cidx = safe_non_negative_int(raw_ev.get("content_index"))
+        return 0 if cidx is None else cidx
+
+    def _summary_index(self, raw_ev: dict[str, Any]) -> int:
+        sidx = safe_non_negative_int(raw_ev.get("summary_index"))
+        return 0 if sidx is None else sidx
+
+    def _get_reasoning_state(self, out_idx: int) -> dict[str, Any]:
+        state = self._reasoning_by_out.get(out_idx)
+        if state is None:
+            if len(self._reasoning_by_out) >= 128:
+                raise invalid_stream_error("invalid-content-block")
+            state = {
+                "summary_text": "",
+                "content_text": "",
+                "saw_summary_parts": set(),
+                "saw_content_delta": False,
+                "pending_summary_separator": False,
+                "reasoning_id": "",
+                "encrypted_content": "",
+                "block_idx": None,
+            }
+            self._reasoning_by_out[out_idx] = state
+        return state
+
+    def _ensure_reasoning_block(self, out_idx: int) -> int:
+        state = self._get_reasoning_state(out_idx)
+        if state["block_idx"] is not None:
+            return state["block_idx"]
+        pos = len(self._blocks)
+        self._blocks.append({"type": "reasoning", "text": ""})
+        state["block_idx"] = pos
+        return pos
+
+    def _append_reasoning_summary(
+        self,
+        out_idx: int,
+        chunk: str,
+        summary_idx: int | None = None,
+    ) -> dict[str, Any]:
+        state = self._get_reasoning_state(out_idx)
+        prefix = "\n\n" if state["pending_summary_separator"] else ""
+        state["pending_summary_separator"] = False
+        combined = prefix + chunk
+        self._semantic = _add_semantic(self._semantic, combined, self._semantic_limit)
+        state["summary_text"] += combined
+        if summary_idx is not None:
+            state["saw_summary_parts"].add(summary_idx)
+        bpos = self._ensure_reasoning_block(out_idx)
+        return {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": combined}
+
+    def _emit_text(
+        self,
+        chunk: str,
+        out_idx: int,
+        content_idx: int | None,
+        has_explicit_out: bool,
+    ) -> dict[str, Any]:
+        self._semantic = _add_semantic(self._semantic, chunk, self._semantic_limit)
+        self._text += chunk
+        self._message_text_captured.add(out_idx)
+        if content_idx is not None:
+            self._captured_content_parts.add((out_idx, content_idx))
+        if not has_explicit_out:
+            self._saw_unindexed_text_delta = True
+        if self._blocks and self._blocks[-1]["type"] == "text":
+            bpos = len(self._blocks) - 1
+            self._blocks[bpos]["text"] += chunk
+        else:
+            bpos = len(self._blocks)
+            self._blocks.append({"type": "text", "text": chunk})
+        return {"type": "delta", "kind": "text", "blockIndex": bpos, "text": chunk}
+
+    def _ensure_call_slot(self, out_idx: int) -> dict[str, Any]:
+        slot = self._calls.get(out_idx)
+        if slot is None:
+            if len(self._calls) >= MAX_TOOL_CALLS:
+                raise invalid_stream_error("tool-call-limit")
+            slot = {
+                "item_id": "",
+                "call_id": "",
+                "name": "",
+                "arguments": "",
+                "saw_delta": False,
+            }
+            self._calls[out_idx] = slot
+        return slot
+
+    def _merge_function_call_item(self, out_idx: int, item: dict[str, Any]) -> None:
+        raw_item_id = item.get("id")
+        raw_call_id = item.get("call_id")
+        raw_name = item.get("name")
+        raw_args = item.get("arguments")
+        if raw_item_id is not None and not isinstance(raw_item_id, str):
+            raise invalid_stream_error("invalid-tool-call")
+        if raw_call_id is not None and not isinstance(raw_call_id, str):
+            raise invalid_stream_error("invalid-tool-call")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise invalid_stream_error("invalid-tool-call")
+        if raw_args is not None and not isinstance(raw_args, str):
+            raise invalid_stream_error("invalid-tool-call")
+
+        slot = self._ensure_call_slot(out_idx)
+        slot["item_id"] = merge_tool_identity(slot["item_id"], raw_item_id)
+        slot["call_id"] = merge_tool_identity(slot["call_id"], raw_call_id)
+        slot["name"] = merge_tool_identity(slot["name"], raw_name)
+        if raw_args and not slot["saw_delta"] and slot["arguments"] == "":
+            self._semantic = _add_semantic(self._semantic, raw_args, self._semantic_limit)
+            slot["arguments"] = raw_args
+
+    def _emit_response_failed(
+        self,
+        resp_obj: dict[str, Any],
+        raw: dict[str, Any],
+    ) -> None:
+        extracted = extract_error_object(resp_obj, False) or extract_error_object(raw, False)
+        if extracted is not None:
+            raise DecoderStreamError(extracted[0], is_flat_envelope=extracted[1])
+        raise DecoderStreamError(
+            None,
+            is_flat_envelope=False,
+            upstream_fallback="response_failed",
+        )
+
+    def _finalize_result(self, finish: str) -> dict[str, Any]:
+        # Check toolChoice == "none" BEFORE length truncation clearing.
+        if self._tool_choice == "none" and self._calls:
+            raise invalid_stream_error("disallowed-tool-call")
+
+        completed_calls: list[dict[str, str]] = []
+        stop = finish
+        if stop != "length":
+            seen_ids: set[str] = set()
+            for idx in sorted(self._calls):
+                c = self._calls[idx]
+                cid = c["call_id"] or c["item_id"]
+                cname = c["name"]
+                cargs = c["arguments"]
+                if not cid or not cname:
+                    raise invalid_stream_error("incomplete-tool-call")
+                if cid in seen_ids:
+                    raise invalid_stream_error("duplicate-tool-id")
+                seen_ids.add(cid)
+                completed_calls.append({
+                    "id": cid,
+                    "name": cname,
+                    "arguments": cargs if cargs.strip() else "{}",
+                })
+            if completed_calls:
+                stop = "tools"
+            elif stop == "tools":
+                raise invalid_stream_error("empty-tool-stop")
+
+        for state in self._reasoning_by_out.values():
+            bpos = state["block_idx"]
+            if bpos is None:
+                continue
+            rblock: dict[str, Any] = {"type": "reasoning"}
+            if state["content_text"]:
+                rblock["text"] = state["content_text"]
+                rblock["reasoningFormat"] = "content"
+                if state["summary_text"]:
+                    rblock["reasoningSummary"] = state["summary_text"]
+            else:
+                rblock["text"] = state["summary_text"]
+            if state["encrypted_content"]:
+                rblock["encryptedContent"] = state["encrypted_content"]
+            if state["reasoning_id"]:
+                rblock["reasoningId"] = state["reasoning_id"]
+            self._blocks[bpos] = rblock
+
+        clean_blocks = [
+            b
+            for b in self._blocks
+            if b["type"] != "reasoning"
+            or b["text"]
+            or b.get("encryptedContent")
+            or b.get("reasoningSummary")
+        ]
+        result_ev: dict[str, Any] = {
+            "type": "result",
+            "text": self._text,
+            "blocks": clean_blocks,
+            "stop": stop,
+        }
+        if completed_calls:
+            result_ev["toolCalls"] = completed_calls
+        if self._tally.has_usage:
+            result_ev["usage"] = dict(self._tally.usage)
+            result_ev["finalFields"] = self._tally.final_fields_list()
+        return result_ev
+
+    def push(self, event: SseEvent) -> Iterator[dict[str, Any]]:
+        trimmed = event.data.strip()
+        if not trimmed or trimmed == "[DONE]":
+            return
+        if self._completed:
+            raise invalid_stream_error("unexpected-post-terminal-output")
+
+        raw = parse_json_object_frame(event.data)
+        raw_type = raw.get("type")
+        trimmed_raw_type = raw_type.strip() if isinstance(raw_type, str) else ""
+        if trimmed_raw_type:
+            ev_type: str | None = trimmed_raw_type
+        elif isinstance(event.event, str):
+            ev_type = event.event.strip() or None
+        else:
+            ev_type = None
+
+        if ev_type == "response.failed":
+            resp_obj = raw.get("response") if isinstance(raw.get("response"), dict) else {}
+            if resp_obj.get("usage") is not None:
+                u_block = normalize_responses_usage(resp_obj.get("usage"))
+                if u_block:
+                    confirmed = self._tally.fold(u_block, False)
+                    yield {
+                        "type": "usage",
+                        "usage": dict(self._tally.usage),
+                        "finalFields": confirmed,
+                    }
+            self._emit_response_failed(resp_obj, raw)
+
+        err_hit = has_sse_error_frame(raw)
+        if err_hit is not None:
+            raise DecoderStreamError(err_hit[0], is_flat_envelope=err_hit[1])
+        if ev_type == "error":
+            raise DecoderStreamError(raw, is_flat_envelope=(raw.get("type") == "error"))
+
+        if ev_type == "response.output_item.added":
+            item = raw.get("item")
+            if item is None:
+                return
+            if not isinstance(item, dict):
+                raise invalid_stream_error("invalid-content-block")
+            iid = item.get("id")
+            item_id_arg = iid if isinstance(iid, str) and iid else None
+            out_idx = self._resolve_out_index(raw, item_id=item_id_arg)
+            self._bind_item_id(item_id_arg, out_idx)
+            itype = item.get("type")
+            if itype == "function_call":
+                self._merge_function_call_item(out_idx, item)
+            elif itype == "reasoning":
+                state = self._get_reasoning_state(out_idx)
+                if item_id_arg is not None:
+                    state["reasoning_id"] = item_id_arg
+                enc = item.get("encrypted_content")
+                if isinstance(enc, str) and enc:
+                    state["encrypted_content"] = enc
+                    self._ensure_reasoning_block(out_idx)
+            return
+
+        if ev_type == "response.output_text.delta":
+            delta_str = raw.get("delta")
+            if delta_str is None:
+                return
+            if not isinstance(delta_str, str):
+                raise invalid_stream_error("invalid-delta")
+            if not delta_str:
+                return
+            out_idx = self._resolve_out_index(raw)
+            content_idx = self._content_index(raw)
+            yield self._emit_text(delta_str, out_idx, content_idx, self._has_explicit_out(raw))
+            return
+
+        if ev_type == "response.content_part.added":
+            part = raw.get("part")
+            if isinstance(part, dict) and part.get("type") == "output_text":
+                tval = part.get("text")
+                if isinstance(tval, str) and tval:
+                    out_idx = self._resolve_out_index(raw)
+                    content_idx = self._content_index(raw)
+                    if (out_idx, content_idx) not in self._captured_content_parts:
+                        yield self._emit_text(
+                            tval, out_idx, content_idx, self._has_explicit_out(raw)
+                        )
+            return
+
+        if ev_type == "response.output_text.done":
+            tval = raw.get("text")
+            if isinstance(tval, str) and tval:
+                out_idx = self._resolve_out_index(raw)
+                content_idx = self._content_index(raw)
+                if (out_idx, content_idx) not in self._captured_content_parts:
+                    yield self._emit_text(
+                        tval, out_idx, content_idx, self._has_explicit_out(raw)
+                    )
+            return
+
+        if ev_type == "response.content_part.done":
+            part = raw.get("part")
+            if isinstance(part, dict) and part.get("type") == "output_text":
+                tval = part.get("text")
+                if isinstance(tval, str) and tval:
+                    out_idx = self._resolve_out_index(raw)
+                    content_idx = self._content_index(raw)
+                    if (out_idx, content_idx) not in self._captured_content_parts:
+                        yield self._emit_text(
+                            tval, out_idx, content_idx, self._has_explicit_out(raw)
+                        )
+            return
+
+        if ev_type == "response.reasoning_summary_part.added":
+            out_idx = self._resolve_out_index(raw)
+            state = self._get_reasoning_state(out_idx)
+            iid = raw.get("item_id")
+            if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                state["reasoning_id"] = iid
+            if state["summary_text"]:
+                state["pending_summary_separator"] = True
+            return
+
+        if ev_type == "response.reasoning_summary_text.delta":
+            delta_str = raw.get("delta")
+            if delta_str is None:
+                return
+            if not isinstance(delta_str, str):
+                raise invalid_stream_error("invalid-delta")
+            if not delta_str:
+                return
+            out_idx = self._resolve_out_index(raw)
+            state = self._get_reasoning_state(out_idx)
+            iid = raw.get("item_id")
+            if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                state["reasoning_id"] = iid
+            yield self._append_reasoning_summary(out_idx, delta_str, self._summary_index(raw))
+            return
+
+        if ev_type == "response.reasoning_text.delta":
+            delta_str = raw.get("delta")
+            if delta_str is None:
+                return
+            if not isinstance(delta_str, str):
+                raise invalid_stream_error("invalid-delta")
+            if not delta_str:
+                return
+            out_idx = self._resolve_out_index(raw)
+            state = self._get_reasoning_state(out_idx)
+            iid = raw.get("item_id")
+            if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                state["reasoning_id"] = iid
+            self._semantic = _add_semantic(self._semantic, delta_str, self._semantic_limit)
+            state["content_text"] += delta_str
+            state["saw_content_delta"] = True
+            bpos = self._ensure_reasoning_block(out_idx)
+            yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": delta_str}
+            return
+
+        if ev_type == "response.reasoning_summary_text.done":
+            out_idx = self._resolve_out_index(raw)
+            done_text = raw.get("text")
+            if isinstance(done_text, str) and done_text:
+                state = self._get_reasoning_state(out_idx)
+                iid = raw.get("item_id")
+                if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                    state["reasoning_id"] = iid
+                sidx = self._summary_index(raw)
+                if sidx not in state["saw_summary_parts"]:
+                    yield self._append_reasoning_summary(out_idx, done_text, sidx)
+            return
+
+        if ev_type == "response.reasoning_text.done":
+            out_idx = self._resolve_out_index(raw)
+            done_text = raw.get("text")
+            if isinstance(done_text, str) and done_text:
+                state = self._get_reasoning_state(out_idx)
+                iid = raw.get("item_id")
+                if not state["reasoning_id"] and isinstance(iid, str) and iid:
+                    state["reasoning_id"] = iid
+                if not state["saw_content_delta"]:
+                    self._semantic = _add_semantic(self._semantic, done_text, self._semantic_limit)
+                    state["content_text"] += done_text
+                    state["saw_content_delta"] = True
+                    bpos = self._ensure_reasoning_block(out_idx)
+                    yield {
+                        "type": "delta",
+                        "kind": "reasoning",
+                        "blockIndex": bpos,
+                        "text": done_text,
+                    }
+            return
+
+        if ev_type == "response.function_call_arguments.delta":
+            delta_str = raw.get("delta")
+            if delta_str is None:
+                return
+            if not isinstance(delta_str, str):
+                raise invalid_stream_error("invalid-tool-call")
+            if not delta_str:
+                return
+            out_idx = self._resolve_out_index(raw)
+            slot = self._ensure_call_slot(out_idx)
+            ev_iid = raw.get("item_id")
+            if isinstance(ev_iid, str) and ev_iid:
+                slot["item_id"] = merge_tool_identity(slot["item_id"], ev_iid)
+            if not slot["saw_delta"]:
+                slot["saw_delta"] = True
+                slot["arguments"] = ""
+            self._semantic = _add_semantic(self._semantic, delta_str, self._semantic_limit)
+            slot["arguments"] += delta_str
+            return
+
+        if ev_type == "response.function_call_arguments.done":
+            raw_args = raw.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, str):
+                raise invalid_stream_error("invalid-tool-call")
+            raw_name = raw.get("name")
+            if raw_name is not None and not isinstance(raw_name, str):
+                raise invalid_stream_error("invalid-tool-call")
+            out_idx = self._resolve_out_index(raw)
+            slot = self._ensure_call_slot(out_idx)
+            ev_iid = raw.get("item_id")
+            if isinstance(ev_iid, str) and ev_iid:
+                slot["item_id"] = merge_tool_identity(slot["item_id"], ev_iid)
+            if raw_name:
+                slot["name"] = merge_tool_identity(slot["name"], raw_name)
+            if raw_args and not slot["saw_delta"] and slot["arguments"] == "":
+                self._semantic = _add_semantic(self._semantic, raw_args, self._semantic_limit)
+                slot["arguments"] = raw_args
+            return
+
+        if ev_type == "response.output_item.done":
+            item = raw.get("item")
+            if item is None:
+                return
+            if not isinstance(item, dict):
+                raise invalid_stream_error("invalid-content-block")
+            iid = item.get("id")
+            item_id_arg = iid if isinstance(iid, str) and iid else None
+            out_idx = self._resolve_out_index(raw, item_id=item_id_arg)
+            self._bind_item_id(item_id_arg, out_idx)
+            itype = item.get("type")
+            if itype == "reasoning":
+                enc = item.get("encrypted_content")
+                has_enc = isinstance(enc, str) and bool(enc)
+                summary_fallback = _extract_reasoning_parts(item.get("summary"), "summary_text")
+                content_fallback = _extract_reasoning_parts(item.get("content"), "reasoning_text")
+                if (
+                    out_idx in self._reasoning_by_out
+                    or has_enc
+                    or summary_fallback
+                    or content_fallback
+                    or item_id_arg is not None
+                ):
+                    state = self._get_reasoning_state(out_idx)
+                    if item_id_arg is not None:
+                        state["reasoning_id"] = item_id_arg
+                    if has_enc:
+                        state["encrypted_content"] = enc
+                        self._ensure_reasoning_block(out_idx)
+                    if (
+                        not state["saw_summary_parts"]
+                        and not state["summary_text"]
+                        and summary_fallback
+                    ):
+                        yield self._append_reasoning_summary(out_idx, summary_fallback)
+                    if (
+                        not state["saw_content_delta"]
+                        and not state["content_text"]
+                        and content_fallback
+                    ):
+                        self._semantic = _add_semantic(
+                            self._semantic, content_fallback, self._semantic_limit
+                        )
+                        state["content_text"] = content_fallback
+                        bpos = self._ensure_reasoning_block(out_idx)
+                        yield {
+                            "type": "delta",
+                            "kind": "reasoning",
+                            "blockIndex": bpos,
+                            "text": content_fallback,
+                        }
+            elif itype == "function_call":
+                self._merge_function_call_item(out_idx, item)
+            elif itype == "message":
+                if out_idx not in self._message_text_captured and not self._saw_unindexed_text_delta:
+                    raw_content = item.get("content")
+                    if isinstance(raw_content, list):
+                        for c_i, cpart in enumerate(raw_content):
+                            if isinstance(cpart, dict) and cpart.get("type") == "output_text":
+                                tval = cpart.get("text", "")
+                                if isinstance(tval, str) and tval:
+                                    yield self._emit_text(tval, out_idx, c_i, True)
+            return
+
+        if ev_type in ("response.completed", "response.incomplete"):
+            raw_resp = raw.get("response")
+            resp_obj = raw_resp if isinstance(raw_resp, dict) else raw
+            is_failed = resp_obj.get("status") == "failed"
+
+            # 1) Extract optional usage FIRST (before status == "failed" or output fallback).
+            if resp_obj.get("usage") is not None:
+                u_block = normalize_responses_usage(resp_obj.get("usage"))
+                if u_block:
+                    confirmed = self._tally.fold(u_block, not is_failed)
+                    yield {
+                        "type": "usage",
+                        "usage": dict(self._tally.usage),
+                        "finalFields": confirmed,
+                    }
+
+            # 2) Treat `status == "failed"` inside `response.completed` identically to `response.failed`.
+            if is_failed:
+                self._emit_response_failed(resp_obj, raw)
+
+            # 3) Check incomplete_details before output reconciliation.
+            is_incomplete = (
+                ev_type == "response.incomplete"
+                or resp_obj.get("status") == "incomplete"
+            )
+            if is_incomplete:
+                inc = resp_obj.get("incomplete_details")
+                inc_reason = inc.get("reason") if isinstance(inc, dict) else None
+                if inc_reason not in (None, "", "max_output_tokens"):
+                    raise ModelError("unsupported-finish-reason")
+
+            # 4) Reconcile any output items present only in terminal `response.output`.
+            out_items = resp_obj.get("output")
+            if isinstance(out_items, list):
+                unmatched_pre_calls = set(self._calls)
+                pre_item_id_to_out = dict(self._item_id_to_out)
+                for idx, item in enumerate(out_items):
+                    if not isinstance(item, dict):
+                        continue
+                    itype = item.get("type")
+                    if itype == "reasoning":
+                        iid = item.get("id")
+                        iid_str = iid if isinstance(iid, str) and iid else None
+                        if iid_str is not None and iid_str in self._item_id_to_out:
+                            r_out_idx = self._item_id_to_out[iid_str]
+                        else:
+                            collides = (
+                                idx in self._calls
+                                or idx in self._message_text_captured
+                                or (
+                                    idx in self._out_idx_to_item_id
+                                    and self._out_idx_to_item_id[idx] != iid_str
+                                )
+                                or (
+                                    idx in self._reasoning_by_out
+                                    and self._reasoning_by_out[idx]["reasoning_id"]
+                                    not in ("", iid_str or "")
+                                )
+                            )
+                            r_out_idx = (
+                                self._alloc_out_index()
+                                if collides
+                                else self._claim_out_index(idx)
+                            )
+                        enc = item.get("encrypted_content")
+                        has_enc = isinstance(enc, str) and bool(enc)
+                        summary_fallback = _extract_reasoning_parts(
+                            item.get("summary"), "summary_text"
+                        )
+                        content_fallback = _extract_reasoning_parts(
+                            item.get("content"), "reasoning_text"
+                        )
+                        if (
+                            r_out_idx in self._reasoning_by_out
+                            or has_enc
+                            or summary_fallback
+                            or content_fallback
+                        ):
+                            state = self._get_reasoning_state(r_out_idx)
+                            if iid_str is not None:
+                                state["reasoning_id"] = iid_str
+                                self._bind_item_id(iid_str, r_out_idx)
+                            if has_enc:
+                                state["encrypted_content"] = enc
+                                self._ensure_reasoning_block(r_out_idx)
+                            if (
+                                not state["saw_summary_parts"]
+                                and not state["summary_text"]
+                                and summary_fallback
+                            ):
+                                yield self._append_reasoning_summary(
+                                    r_out_idx, summary_fallback
+                                )
+                            if (
+                                not state["saw_content_delta"]
+                                and not state["content_text"]
+                                and content_fallback
+                            ):
+                                self._semantic = _add_semantic(
+                                    self._semantic, content_fallback, self._semantic_limit
+                                )
+                                state["content_text"] = content_fallback
+                                bpos = self._ensure_reasoning_block(r_out_idx)
+                                yield {
+                                    "type": "delta",
+                                    "kind": "reasoning",
+                                    "blockIndex": bpos,
+                                    "text": content_fallback,
+                                }
+                    elif itype == "function_call":
+                        iid = item.get("id")
+                        iid_str = iid if isinstance(iid, str) and iid else None
+                        raw_call_id = item.get("call_id")
+                        call_id_str = (
+                            raw_call_id
+                            if isinstance(raw_call_id, str) and raw_call_id
+                            else None
+                        )
+                        fc_out_idx: int | None = None
+                        if iid_str is not None:
+                            cand = pre_item_id_to_out.get(iid_str)
+                            if cand is not None and cand in unmatched_pre_calls:
+                                fc_out_idx = cand
+                        if fc_out_idx is None and call_id_str is not None:
+                            for existing_idx in sorted(unmatched_pre_calls):
+                                ex = self._calls[existing_idx]
+                                if ex["call_id"] == call_id_str or (
+                                    not ex["call_id"] and ex["item_id"] == call_id_str
+                                ):
+                                    fc_out_idx = existing_idx
+                                    break
+                        if (
+                            fc_out_idx is None
+                            and idx in unmatched_pre_calls
+                            and self._calls[idx]["call_id"] in ("", call_id_str or "")
+                            and self._calls[idx]["item_id"] in ("", iid_str or "")
+                        ):
+                            fc_out_idx = idx
+                        if fc_out_idx is not None:
+                            unmatched_pre_calls.discard(fc_out_idx)
+                        else:
+                            collides = (
+                                idx in self._calls
+                                or idx in self._reasoning_by_out
+                                or idx in self._message_text_captured
+                                or (
+                                    idx in self._out_idx_to_item_id
+                                    and self._out_idx_to_item_id[idx] != iid_str
+                                )
+                            )
+                            fc_out_idx = (
+                                self._alloc_out_index()
+                                if collides
+                                else self._claim_out_index(idx)
+                            )
+                        self._bind_item_id(iid_str, fc_out_idx)
+                        self._merge_function_call_item(fc_out_idx, item)
+                    elif itype == "message":
+                        iid = item.get("id")
+                        iid_str = iid if isinstance(iid, str) and iid else None
+                        if iid_str is not None and iid_str in self._item_id_to_out:
+                            m_out_idx = self._item_id_to_out[iid_str]
+                        else:
+                            collides = (
+                                idx in self._calls
+                                or idx in self._reasoning_by_out
+                                or (
+                                    idx in self._out_idx_to_item_id
+                                    and self._out_idx_to_item_id[idx] != iid_str
+                                )
+                            )
+                            m_out_idx = (
+                                self._alloc_out_index()
+                                if collides
+                                else self._claim_out_index(idx)
+                            )
+                        self._bind_item_id(iid_str, m_out_idx)
+                        if (
+                            m_out_idx not in self._message_text_captured
+                            and not self._saw_unindexed_text_delta
+                        ):
+                            raw_content = item.get("content")
+                            if isinstance(raw_content, list):
+                                for c_i, cpart in enumerate(raw_content):
+                                    if (
+                                        isinstance(cpart, dict)
+                                        and cpart.get("type") == "output_text"
+                                    ):
+                                        tval = cpart.get("text", "")
+                                        if isinstance(tval, str) and tval:
+                                            yield self._emit_text(tval, m_out_idx, c_i, True)
+
+            finish = "length" if is_incomplete else ("tools" if self._calls else "stop")
+            self._pending_result = self._finalize_result(finish)
+            self._completed = True
+
+    def finish(self) -> dict[str, Any]:
+        if not self._completed or self._pending_result is None:
+            raise DecoderIncompleteStream()
+        return self._pending_result
+
+
 class OpenAIResponses:
     """Stateless OpenAI ``/responses`` SSE streaming adapter."""
 
@@ -403,14 +1134,6 @@ class OpenAIResponses:
         request: dict[str, Any],
         entry: Any = _UNBOUND,
     ) -> AsyncIterator[dict[str, Any]]:
-        try:
-            import aiohttp
-        except ImportError:
-            raise ModelError(
-                "unsupported-capability",
-                details=dict(_AIOHTTP_DETAILS),
-            ) from None
-
         if self._closing is not None:
             raise ModelError("protocol-closed")
 
@@ -452,657 +1175,33 @@ class OpenAIResponses:
             limit_field: payload["maxOutputTokens"],
         }
         try:
-            encoded_body = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            encoded_body = json.dumps(
+                body, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
         except (TypeError, ValueError):
             raise ModelError("invalid-request") from None
 
-        started = time.monotonic()
-        phase = "send"
-        stream_bytes: int | None = None
-        try:
-            post_kwargs: dict[str, Any] = {
-                "data": encoded_body.encode("utf-8"),
-                "headers": headers,
-                "allow_redirects": False,
-            }
-            apply_proxy_request_options(self._proxy, url, headers, post_kwargs)
-            if self._session is None:
-                self._session = aiohttp.ClientSession(
-                    connector=aiohttp.TCPConnector(limit=0),
-                    timeout=aiohttp.ClientTimeout(total=None),
-                    cookie_jar=aiohttp.DummyCookieJar(),
-                    trust_env=False,
-                )
-            async with self._session.post(url, **post_kwargs) as response:
-                phase = "response"
-                if response.status < 200 or response.status >= 300:
-                    parsed_retry_after = (
-                        parse_retry_after_ms(response.headers.get("retry-after"))
-                        if response.status in (429, 503)
-                        else None
-                    )
-                    err_obj = None
-                    code = None
-                    try:
-                        sample = await response.content.read(8193)
-                        if len(sample) <= 8192:
-                            parsed_err = json.loads(sample.decode("utf-8"))
-                            if isinstance(parsed_err, dict):
-                                err_obj = parsed_err.get("error")
-                                if isinstance(err_obj, dict):
-                                    code = err_obj.get("code") or err_obj.get("type")
-                    except Exception:
-                        pass
-                    raise _non_2xx_error(
-                        response.status,
-                        err_obj if isinstance(err_obj, dict) else None,
-                        code if isinstance(code, str) else None,
-                        started,
-                        parsed_retry_after,
-                    )
+        semantic_limit, stream_limit = _stream_limits(provider, payload, entry)
+        decoder = ResponsesStreamDecoder(
+            semantic_limit=semantic_limit,
+            tool_choice=payload.get("toolChoice"),
+        )
+        async with open_sse_response(
+            owner=self,
+            proxy=self._proxy,
+            url=url,
+            headers=headers,
+            encoded_body=encoded_body,
+            aiohttp_details=_AIOHTTP_DETAILS,
+        ) as (response, started, stream_bytes_box):
+            def _track_bytes(n: int) -> None:
+                stream_bytes_box[0] = n
 
-                if not _is_sse_content_type(response.headers.get("content-type", "")):
-                    sample, truncated, nbytes = await _read_non_sse_body(response.content)
-                    raise _non_sse_error(response.status, sample, truncated, started, nbytes)
-
-                decoder = codecs.getincrementaldecoder("utf-8")("strict")
-                buffer = ""
-                buffer_bytes = 0
-                total = 0
-                stream_bytes = 0
-                semantic = 0
-                semantic_limit, stream_limit = _stream_limits(provider, payload, entry)
-
-                text = ""
-                blocks: list[dict[str, Any]] = []
-                # output_index -> per-item reasoning accumulator
-                reasoning_by_out: dict[int, dict[str, Any]] = {}
-                message_text_streamed: set[int] = set()
-                saw_unindexed_text_delta = False
-                # output_index -> tool call dict
-                calls: dict[int, dict[str, Any]] = {}
-                next_out_index = 0
-                item_id_to_out: dict[str, int] = {}
-                out_idx_to_item_id: dict[int, str] = {}
-
-                finish: str | None = None
-                terminal_seen = False
-                final_usage: dict[str, int] | None = None
-                final_fields: list[str] = []
-                tally = _usage_tally()
-
-                def _claim_out_index(idx: int) -> int:
-                    nonlocal next_out_index
-                    if idx + 1 > next_out_index:
-                        next_out_index = idx + 1
-                    return idx
-
-                def _alloc_out_index() -> int:
-                    nonlocal next_out_index
-                    slot = next_out_index
-                    next_out_index += 1
-                    return slot
-
-                def _bind_item_id(iid: Any, out_idx: int) -> None:
-                    if isinstance(iid, str) and iid:
-                        if iid not in item_id_to_out and len(item_id_to_out) >= 512:
-                            raise _invalid_stream()
-                        item_id_to_out[iid] = out_idx
-                        out_idx_to_item_id[out_idx] = iid
-
-                def _resolve_out_index(raw_ev: dict[str, Any], item_id: str | None = None) -> int:
-                    oidx = raw_ev.get("output_index")
-                    ev_iid = raw_ev.get("item_id")
-                    if type(oidx) is int and oidx >= 0:
-                        _claim_out_index(oidx)
-                        _bind_item_id(ev_iid, oidx)
-                        _bind_item_id(item_id, oidx)
-                        return oidx
-                    if isinstance(ev_iid, str) and ev_iid in item_id_to_out:
-                        return item_id_to_out[ev_iid]
-                    if isinstance(item_id, str) and item_id in item_id_to_out:
-                        return item_id_to_out[item_id]
-                    id_key = (ev_iid if isinstance(ev_iid, str) and ev_iid else None) or item_id
-                    if id_key is not None:
-                        slot = _alloc_out_index()
-                        _bind_item_id(ev_iid, slot)
-                        _bind_item_id(item_id, slot)
-                        return slot
-                    return _claim_out_index(0)
-
-                def _get_reasoning_state(out_idx: int) -> dict[str, Any]:
-                    state = reasoning_by_out.get(out_idx)
-                    if state is None:
-                        if len(reasoning_by_out) >= 128:
-                            raise _invalid_stream()
-                        state = {
-                            "summary_text": "",
-                            "content_text": "",
-                            "saw_summary_delta": False,
-                            "saw_content_delta": False,
-                            "reasoning_id": "",
-                            "encrypted_content": "",
-                            "block_idx": None,
-                        }
-                        reasoning_by_out[out_idx] = state
-                    return state
-
-                def _ensure_reasoning_block(out_idx: int) -> int:
-                    state = _get_reasoning_state(out_idx)
-                    if state["block_idx"] is not None:
-                        return state["block_idx"]
-                    pos = len(blocks)
-                    blocks.append({"type": "reasoning", "text": ""})
-                    state["block_idx"] = pos
-                    return pos
-
-                def _ensure_call_slot(out_idx: int) -> dict[str, Any]:
-                    slot = calls.get(out_idx)
-                    if slot is None:
-                        if len(calls) >= 64:
-                            raise _invalid_stream()
-                        slot = {"id": "", "name": "", "arguments": "", "saw_delta": False}
-                        calls[out_idx] = slot
-                    return slot
-
-                async for chunk in response.content.iter_chunked(8192):
-                    total += len(chunk)
-                    stream_bytes = total
-                    if total > stream_limit:
-                        raise ModelError("model-stream-too-large")
-                    try:
-                        decoded = decoder.decode(chunk, final=False)
-                    except UnicodeDecodeError:
-                        raise transport_error("stream-read-exception", started, {"bytes": total}) from None
-                    buffer += decoded
-                    buffer_bytes += len(decoded.encode("utf-8"))
-
-                    while True:
-                        match = re.search(r"\r?\n\r?\n", buffer)
-                        if match is None:
-                            if buffer_bytes > _FRAME_LIMIT:
-                                raise ModelError("model-stream-too-large")
-                            break
-                        frame = buffer[: match.start()]
-                        separator = buffer[match.start() : match.end()]
-                        buffer = buffer[match.end() :]
-                        frame_bytes = len(frame.encode("utf-8"))
-                        buffer_bytes -= frame_bytes + len(separator.encode("utf-8"))
-                        if frame_bytes > _FRAME_LIMIT:
-                            raise ModelError("model-stream-too-large")
-
-                        event_header: str | None = None
-                        data_lines: list[str] = []
-                        for line in re.split(r"\r?\n", frame):
-                            if line.startswith("event:"):
-                                event_header = line[6:].strip()
-                            elif line.startswith("data:"):
-                                data_lines.append(line[5:].removeprefix(" "))
-                        if not data_lines:
-                            continue
-                        encoded = "\n".join(data_lines)
-                        if encoded == "[DONE]":
-                            continue
-                        if terminal_seen:
-                            raise _invalid_stream()
-                        try:
-                            raw = json.loads(encoded)
-                        except (json.JSONDecodeError, ValueError):
-                            raise _invalid_stream() from None
-                        if not isinstance(raw, dict):
-                            raise _invalid_stream()
-
-                        ev_type = raw.get("type") if isinstance(raw.get("type"), str) else event_header
-                        if ev_type == "error" or (
-                            "error" in raw and raw["error"] not in (None, False, 0, "") and ev_type != "response.failed"
-                        ):
-                            raise _stream_error(raw.get("error") or raw, started, total)
-
-                        if ev_type == "response.failed":
-                            resp_obj = raw.get("response") if isinstance(raw.get("response"), dict) else {}
-                            err_val = resp_obj.get("error") or raw.get("error") or {}
-                            raise _stream_error(err_val, started, total)
-
-                        if ev_type == "response.output_item.added":
-                            item = raw.get("item")
-                            if not isinstance(item, dict):
-                                raise _invalid_stream()
-                            iid = item.get("id")
-                            item_id_arg = iid if isinstance(iid, str) and iid else None
-                            out_idx = _resolve_out_index(raw, item_id=item_id_arg)
-                            _bind_item_id(item_id_arg, out_idx)
-                            itype = item.get("type")
-                            if itype == "function_call":
-                                if out_idx not in calls and len(calls) >= 64:
-                                    raise _invalid_stream()
-                                calls[out_idx] = {
-                                    "id": str(item.get("call_id") or item.get("id") or ""),
-                                    "name": str(item.get("name") or ""),
-                                    "arguments": str(item.get("arguments") or ""),
-                                    "saw_delta": False,
-                                }
-                            elif itype == "reasoning":
-                                state = _get_reasoning_state(out_idx)
-                                if item_id_arg is not None:
-                                    state["reasoning_id"] = item_id_arg
-                                enc = item.get("encrypted_content")
-                                if isinstance(enc, str) and enc:
-                                    state["encrypted_content"] = enc
-                                    _ensure_reasoning_block(out_idx)
-                            continue
-
-                        if ev_type == "response.output_text.delta":
-                            delta_str = raw.get("delta")
-                            if not isinstance(delta_str, str):
-                                raise _invalid_stream()
-                            oidx_raw = raw.get("output_index")
-                            ev_iid = raw.get("item_id")
-                            has_explicit_out = (
-                                (type(oidx_raw) is int and oidx_raw >= 0)
-                                or (isinstance(ev_iid, str) and bool(ev_iid))
-                            )
-                            out_idx = _resolve_out_index(raw)
-                            semantic = _add_semantic(semantic, delta_str, semantic_limit)
-                            text += delta_str
-                            if delta_str:
-                                message_text_streamed.add(out_idx)
-                                if not has_explicit_out:
-                                    saw_unindexed_text_delta = True
-                                if blocks and blocks[-1]["type"] == "text":
-                                    bpos = len(blocks) - 1
-                                    blocks[bpos]["text"] += delta_str
-                                else:
-                                    bpos = len(blocks)
-                                    blocks.append({"type": "text", "text": delta_str})
-                                yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": delta_str}
-                            continue
-
-                        if ev_type == "response.reasoning_summary_text.delta":
-                            delta_str = raw.get("delta")
-                            if not isinstance(delta_str, str):
-                                raise _invalid_stream()
-                            out_idx = _resolve_out_index(raw)
-                            state = _get_reasoning_state(out_idx)
-                            iid = raw.get("item_id")
-                            if not state["reasoning_id"] and isinstance(iid, str) and iid:
-                                state["reasoning_id"] = iid
-                            semantic = _add_semantic(semantic, delta_str, semantic_limit)
-                            if delta_str:
-                                state["summary_text"] += delta_str
-                                state["saw_summary_delta"] = True
-                                bpos = _ensure_reasoning_block(out_idx)
-                                yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": delta_str}
-                            continue
-
-                        if ev_type == "response.reasoning_text.delta":
-                            delta_str = raw.get("delta")
-                            if not isinstance(delta_str, str):
-                                raise _invalid_stream()
-                            out_idx = _resolve_out_index(raw)
-                            state = _get_reasoning_state(out_idx)
-                            iid = raw.get("item_id")
-                            if not state["reasoning_id"] and isinstance(iid, str) and iid:
-                                state["reasoning_id"] = iid
-                            semantic = _add_semantic(semantic, delta_str, semantic_limit)
-                            if delta_str:
-                                state["content_text"] += delta_str
-                                state["saw_content_delta"] = True
-                                bpos = _ensure_reasoning_block(out_idx)
-                                yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": delta_str}
-                            continue
-
-                        if ev_type == "response.reasoning_summary_text.done":
-                            out_idx = _resolve_out_index(raw)
-                            done_text = raw.get("text")
-                            if isinstance(done_text, str) and done_text:
-                                state = _get_reasoning_state(out_idx)
-                                iid = raw.get("item_id")
-                                if not state["reasoning_id"] and isinstance(iid, str) and iid:
-                                    state["reasoning_id"] = iid
-                                if not state["saw_summary_delta"]:
-                                    semantic = _add_semantic(semantic, done_text, semantic_limit)
-                                    state["summary_text"] += done_text
-                                    bpos = _ensure_reasoning_block(out_idx)
-                                    yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": done_text}
-                            continue
-
-                        if ev_type == "response.reasoning_text.done":
-                            out_idx = _resolve_out_index(raw)
-                            done_text = raw.get("text")
-                            if isinstance(done_text, str) and done_text:
-                                state = _get_reasoning_state(out_idx)
-                                iid = raw.get("item_id")
-                                if not state["reasoning_id"] and isinstance(iid, str) and iid:
-                                    state["reasoning_id"] = iid
-                                if not state["saw_content_delta"]:
-                                    semantic = _add_semantic(semantic, done_text, semantic_limit)
-                                    state["content_text"] += done_text
-                                    bpos = _ensure_reasoning_block(out_idx)
-                                    yield {"type": "delta", "kind": "reasoning", "blockIndex": bpos, "text": done_text}
-                            continue
-
-                        if ev_type == "response.function_call_arguments.delta":
-                            delta_str = raw.get("delta")
-                            if not isinstance(delta_str, str):
-                                raise _invalid_stream()
-                            out_idx = _resolve_out_index(raw)
-                            semantic = _add_semantic(semantic, delta_str, semantic_limit)
-                            slot = _ensure_call_slot(out_idx)
-                            slot["arguments"] += delta_str
-                            slot["saw_delta"] = True
-                            continue
-
-                        if ev_type == "response.output_item.done":
-                            item = raw.get("item")
-                            if not isinstance(item, dict):
-                                raise _invalid_stream()
-                            iid = item.get("id")
-                            item_id_arg = iid if isinstance(iid, str) and iid else None
-                            out_idx = _resolve_out_index(raw, item_id=item_id_arg)
-                            _bind_item_id(item_id_arg, out_idx)
-                            itype = item.get("type")
-                            if itype == "reasoning":
-                                enc = item.get("encrypted_content")
-                                has_enc = isinstance(enc, str) and bool(enc)
-                                summary_fallback = _extract_reasoning_parts(item.get("summary"), "summary_text")
-                                content_fallback = _extract_reasoning_parts(item.get("content"), "reasoning_text")
-                                if (
-                                    out_idx in reasoning_by_out
-                                    or has_enc
-                                    or summary_fallback
-                                    or content_fallback
-                                    or item_id_arg is not None
-                                ):
-                                    state = _get_reasoning_state(out_idx)
-                                    if item_id_arg is not None:
-                                        state["reasoning_id"] = item_id_arg
-                                    if has_enc:
-                                        state["encrypted_content"] = enc
-                                        _ensure_reasoning_block(out_idx)
-                                    if not state["saw_summary_delta"] and not state["summary_text"] and summary_fallback:
-                                        semantic = _add_semantic(semantic, summary_fallback, semantic_limit)
-                                        state["summary_text"] = summary_fallback
-                                        bpos = _ensure_reasoning_block(out_idx)
-                                        yield {
-                                            "type": "delta",
-                                            "kind": "reasoning",
-                                            "blockIndex": bpos,
-                                            "text": summary_fallback,
-                                        }
-                                    if not state["saw_content_delta"] and not state["content_text"] and content_fallback:
-                                        semantic = _add_semantic(semantic, content_fallback, semantic_limit)
-                                        state["content_text"] = content_fallback
-                                        bpos = _ensure_reasoning_block(out_idx)
-                                        yield {
-                                            "type": "delta",
-                                            "kind": "reasoning",
-                                            "blockIndex": bpos,
-                                            "text": content_fallback,
-                                        }
-                            elif itype == "function_call":
-                                slot = _ensure_call_slot(out_idx)
-                                if isinstance(item.get("call_id"), str) and item["call_id"]:
-                                    slot["id"] = item["call_id"]
-                                elif not slot["id"] and isinstance(item.get("id"), str):
-                                    slot["id"] = item["id"]
-                                if isinstance(item.get("name"), str) and item["name"]:
-                                    slot["name"] = item["name"]
-                                if not slot["saw_delta"] and isinstance(item.get("arguments"), str):
-                                    semantic = _add_semantic(semantic, item["arguments"], semantic_limit)
-                                    slot["arguments"] = item["arguments"]
-                            elif itype == "message":
-                                if out_idx not in message_text_streamed and not saw_unindexed_text_delta:
-                                    for cpart in item.get("content") or ():
-                                        if isinstance(cpart, dict) and cpart.get("type") == "output_text":
-                                            tval = cpart.get("text", "")
-                                            if isinstance(tval, str) and tval:
-                                                message_text_streamed.add(out_idx)
-                                                semantic = _add_semantic(semantic, tval, semantic_limit)
-                                                text += tval
-                                                if blocks and blocks[-1]["type"] == "text":
-                                                    bpos = len(blocks) - 1
-                                                    blocks[bpos]["text"] += tval
-                                                else:
-                                                    bpos = len(blocks)
-                                                    blocks.append({"type": "text", "text": tval})
-                                                yield {"type": "delta", "kind": "text", "blockIndex": bpos, "text": tval}
-                            continue
-
-                        if ev_type in ("response.completed", "response.incomplete"):
-                            resp_obj = raw.get("response")
-                            if not isinstance(resp_obj, dict):
-                                raise _invalid_stream()
-                            # Reconcile any output items present only in final response.output
-                            out_items = resp_obj.get("output")
-                            if isinstance(out_items, list):
-                                pre_terminal_call_indices = set(calls)
-                                for idx, item in enumerate(out_items):
-                                    if not isinstance(item, dict):
-                                        continue
-                                    itype = item.get("type")
-                                    if itype == "reasoning":
-                                        iid = item.get("id")
-                                        iid_str = iid if isinstance(iid, str) and iid else None
-                                        if iid_str is not None and iid_str in item_id_to_out:
-                                            r_out_idx = item_id_to_out[iid_str]
-                                        else:
-                                            collides = (
-                                                idx in calls
-                                                or idx in message_text_streamed
-                                                or (idx in out_idx_to_item_id and out_idx_to_item_id[idx] != iid_str)
-                                                or (
-                                                    idx in reasoning_by_out
-                                                    and reasoning_by_out[idx]["reasoning_id"] not in ("", iid_str or "")
-                                                )
-                                            )
-                                            r_out_idx = _alloc_out_index() if collides else _claim_out_index(idx)
-                                        enc = item.get("encrypted_content")
-                                        has_enc = isinstance(enc, str) and bool(enc)
-                                        summary_fallback = _extract_reasoning_parts(item.get("summary"), "summary_text")
-                                        content_fallback = _extract_reasoning_parts(item.get("content"), "reasoning_text")
-                                        if (
-                                            r_out_idx in reasoning_by_out
-                                            or has_enc
-                                            or summary_fallback
-                                            or content_fallback
-                                        ):
-                                            state = _get_reasoning_state(r_out_idx)
-                                            if iid_str is not None:
-                                                state["reasoning_id"] = iid_str
-                                                _bind_item_id(iid_str, r_out_idx)
-                                            if has_enc:
-                                                state["encrypted_content"] = enc
-                                                _ensure_reasoning_block(r_out_idx)
-                                            if not state["saw_summary_delta"] and not state["summary_text"] and summary_fallback:
-                                                semantic = _add_semantic(semantic, summary_fallback, semantic_limit)
-                                                state["summary_text"] = summary_fallback
-                                                bpos = _ensure_reasoning_block(r_out_idx)
-                                                yield {
-                                                    "type": "delta",
-                                                    "kind": "reasoning",
-                                                    "blockIndex": bpos,
-                                                    "text": summary_fallback,
-                                                }
-                                            if not state["saw_content_delta"] and not state["content_text"] and content_fallback:
-                                                semantic = _add_semantic(semantic, content_fallback, semantic_limit)
-                                                state["content_text"] = content_fallback
-                                                bpos = _ensure_reasoning_block(r_out_idx)
-                                                yield {
-                                                    "type": "delta",
-                                                    "kind": "reasoning",
-                                                    "blockIndex": bpos,
-                                                    "text": content_fallback,
-                                                }
-                                    elif itype == "function_call":
-                                        iid = item.get("id")
-                                        iid_str = iid if isinstance(iid, str) and iid else None
-                                        raw_call_id = item.get("call_id")
-                                        effective_cid = (
-                                            raw_call_id
-                                            if isinstance(raw_call_id, str) and raw_call_id
-                                            else (iid_str or "")
-                                        )
-                                        fc_out_idx: int | None = None
-                                        if iid_str is not None and iid_str in item_id_to_out:
-                                            fc_out_idx = item_id_to_out[iid_str]
-                                        elif effective_cid:
-                                            for existing_idx in pre_terminal_call_indices:
-                                                if calls[existing_idx]["id"] == effective_cid:
-                                                    fc_out_idx = existing_idx
-                                                    break
-                                        if fc_out_idx is None:
-                                            collides = (
-                                                idx in reasoning_by_out
-                                                or idx in message_text_streamed
-                                                or (idx in out_idx_to_item_id and out_idx_to_item_id[idx] != iid_str)
-                                                or (idx in calls and calls[idx]["id"] not in ("", effective_cid))
-                                            )
-                                            fc_out_idx = _alloc_out_index() if collides else _claim_out_index(idx)
-                                        slot = _ensure_call_slot(fc_out_idx)
-                                        _bind_item_id(iid_str, fc_out_idx)
-                                        if isinstance(raw_call_id, str) and raw_call_id:
-                                            slot["id"] = raw_call_id
-                                        elif not slot["id"] and iid_str is not None:
-                                            slot["id"] = iid_str
-                                        if isinstance(item.get("name"), str) and item["name"]:
-                                            slot["name"] = item["name"]
-                                        if (
-                                            not slot["saw_delta"]
-                                            and not slot["arguments"]
-                                            and isinstance(item.get("arguments"), str)
-                                        ):
-                                            args_s = item["arguments"]
-                                            if args_s:
-                                                semantic = _add_semantic(semantic, args_s, semantic_limit)
-                                                slot["arguments"] = args_s
-                                    elif itype == "message":
-                                        iid = item.get("id")
-                                        iid_str = iid if isinstance(iid, str) and iid else None
-                                        if iid_str is not None and iid_str in item_id_to_out:
-                                            m_out_idx = item_id_to_out[iid_str]
-                                        else:
-                                            collides = (
-                                                idx in calls
-                                                or idx in reasoning_by_out
-                                                or (idx in out_idx_to_item_id and out_idx_to_item_id[idx] != iid_str)
-                                            )
-                                            m_out_idx = _alloc_out_index() if collides else _claim_out_index(idx)
-                                        _bind_item_id(iid_str, m_out_idx)
-                                        if m_out_idx not in message_text_streamed and not saw_unindexed_text_delta:
-                                            for cpart in item.get("content") or ():
-                                                if isinstance(cpart, dict) and cpart.get("type") == "output_text":
-                                                    tval = cpart.get("text", "")
-                                                    if isinstance(tval, str) and tval:
-                                                        message_text_streamed.add(m_out_idx)
-                                                        semantic = _add_semantic(semantic, tval, semantic_limit)
-                                                        text += tval
-                                                        if blocks and blocks[-1]["type"] == "text":
-                                                            bpos = len(blocks) - 1
-                                                            blocks[bpos]["text"] += tval
-                                                        else:
-                                                            bpos = len(blocks)
-                                                            blocks.append({"type": "text", "text": tval})
-                                                        yield {
-                                                            "type": "delta",
-                                                            "kind": "text",
-                                                            "blockIndex": bpos,
-                                                            "text": tval,
-                                                        }
-
-                            if resp_obj.get("usage") is not None:
-                                if not isinstance(resp_obj["usage"], dict):
-                                    raise ModelError("invalid-usage")
-                                u_block = _responses_usage(resp_obj["usage"])
-                                tally, confirmed = _fold_usage(tally, u_block, True)
-                                final_usage = tally["usage"]
-                                final_fields = confirmed
-                                yield {"type": "usage", "usage": final_usage, "finalFields": confirmed}
-
-                            if ev_type == "response.incomplete" or resp_obj.get("status") == "incomplete":
-                                inc = resp_obj.get("incomplete_details")
-                                inc_reason = inc.get("reason") if isinstance(inc, dict) else None
-                                if inc_reason not in ("max_output_tokens", None):
-                                    raise ModelError("unsupported-finish-reason")
-                                finish = "length"
-                            else:
-                                finish = "tools" if calls else "stop"
-                            terminal_seen = True
-
-                try:
-                    tail = decoder.decode(b"", final=True)
-                except UnicodeDecodeError:
-                    raise transport_error("stream-read-exception", started, {"bytes": total}) from None
-                buffer += tail
-                buffer_bytes += len(tail.encode("utf-8"))
-                if buffer_bytes > _FRAME_LIMIT:
-                    raise ModelError("model-stream-too-large")
-                if not terminal_seen or finish is None or buffer.strip():
-                    raise ModelError(
-                        "incomplete-stream",
-                        True,
-                        details=incomplete_stream_details(started, total),
-                    )
-
-                if payload.get("toolChoice") == "none" and calls:
-                    raise _invalid_stream()
-
-                completed_calls: list[dict[str, str]] = []
-                if finish != "length":
-                    seen_ids: set[str] = set()
-                    for idx in sorted(calls):
-                        c = calls[idx]
-                        cid, cname, cargs = c["id"], c["name"], c["arguments"]
-                        if not cid or not cname or cid in seen_ids:
-                            raise _invalid_stream()
-                        seen_ids.add(cid)
-                        completed_calls.append({"id": cid, "name": cname, "arguments": cargs or "{}"})
-                    if completed_calls:
-                        finish = "tools"
-
-                for state in reasoning_by_out.values():
-                    bpos = state["block_idx"]
-                    if bpos is None:
-                        continue
-                    rblock: dict[str, Any] = {"type": "reasoning"}
-                    if state["content_text"]:
-                        rblock["text"] = state["content_text"]
-                        rblock["reasoningFormat"] = "content"
-                        if state["summary_text"]:
-                            rblock["reasoningSummary"] = state["summary_text"]
-                    else:
-                        rblock["text"] = state["summary_text"]
-                    if state["encrypted_content"]:
-                        rblock["encryptedContent"] = state["encrypted_content"]
-                    if state["reasoning_id"]:
-                        rblock["reasoningId"] = state["reasoning_id"]
-                    blocks[bpos] = rblock
-
-                # Drop empty reasoning blocks that carry no text, encryptedContent, or reasoningSummary
-                clean_blocks = [
-                    b for b in blocks
-                    if b["type"] != "reasoning"
-                    or b["text"]
-                    or b.get("encryptedContent")
-                    or b.get("reasoningSummary")
-                ]
-                result_ev: dict[str, Any] = {
-                    "type": "result",
-                    "text": text,
-                    "blocks": clean_blocks,
-                    "stop": finish,
-                }
-                if completed_calls:
-                    result_ev["toolCalls"] = completed_calls
-                if final_usage is not None:
-                    result_ev["usage"] = final_usage
-                    result_ev["finalFields"] = final_fields
-                yield result_ev
-        except asyncio.CancelledError:
-            raise
-        except ModelError:
-            raise
-        except Exception:
-            if phase == "send":
-                raise transport_error("send-exception", started) from None
-            extra = None if stream_bytes is None else {"bytes": stream_bytes}
-            raise transport_error("stream-read-exception", started, extra) from None
+            async for event in run_sse_stream(
+                response.content.iter_chunked(STREAM_CHUNK),
+                decoder,
+                stream_limit=stream_limit,
+                started=started,
+                on_bytes=_track_bytes,
+            ):
+                yield event

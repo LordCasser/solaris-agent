@@ -6,23 +6,20 @@ import {
   type Provider,
   type ProviderModel,
 } from '../definitions/provider.js';
-import {
-  ModelError,
-  TRANSPORT_SOURCES,
-  type TransportDiagnostic,
-  type TransportSource,
-} from '../errors/modelError.js';
+import { ModelError } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject } from '../util/json.js';
 import { callLater, epochMs, expired, millisecondsUntil, now, type Timer } from '../util/time.js';
 import { anthropicMessages, streamAnthropicMessages } from './anthropicMessages.js';
 import { defaultProtocolProxyOf, streamDefaultProtocol } from './defaultProtocol.js';
 import { openaiResponses, streamOpenaiResponses } from './openaiResponses.js';
-import { chatCompletions, MAX_RETRY_AFTER_MS, streamChatCompletions } from './protocol.js';
+import { chatCompletions, streamChatCompletions } from './protocol.js';
 import {
   clampElapsedMs,
-  MAX_DIAGNOSTIC_BYTES,
-  MAX_DIAGNOSTIC_ELAPSED_MS,
+  invalidStreamError,
+  publicDiagnostics,
+  streamIdleTimeoutDetails,
+  type PublicDiagnostics,
 } from './transportDiagnostics.js';
 import type {
   ContentBlock,
@@ -35,6 +32,8 @@ import type {
   Usage,
   UsageField,
 } from './types.js';
+
+export { publicDiagnostics, type PublicDiagnostics };
 
 export type Observation = { usage: Usage; finalFields: Set<UsageField> };
 export type ObservationReport = { usage?: Usage; finalFields?: readonly UsageField[] };
@@ -151,7 +150,7 @@ export class AttemptObservation {
     const kind = event.kind;
     const text = event.text;
     if (typeof kind !== 'string' || !DELTA_KINDS.has(kind) || typeof text !== 'string' || text === '') {
-      throw new ModelError('invalid-stream');
+      throw invalidStreamError('invalid-result-shape');
     }
     const blocks = this.blocks ?? [];
     const index = event.blockIndex;
@@ -159,7 +158,7 @@ export class AttemptObservation {
     if (index === undefined || index === null) {
       at = blocks.length > 0 && blocks[blocks.length - 1].type === kind ? blocks.length - 1 : blocks.length;
     } else if (typeof index !== 'number' || !Number.isInteger(index)) {
-      throw new ModelError('invalid-stream');
+      throw invalidStreamError('invalid-content-block');
     } else {
       at = index;
     }
@@ -168,7 +167,7 @@ export class AttemptObservation {
     } else if (at === blocks.length - 1 && blocks[at].type === kind) {
       blocks[at] = { type: kind, text: blocks[at].text + text };
     } else {
-      throw new ModelError('invalid-stream');
+      throw invalidStreamError('invalid-content-block');
     }
     this.blocks = blocks;
     this.sequence += 1;
@@ -269,22 +268,6 @@ export function isAdoptableSchedulingReply(result: { readonly stop: unknown; rea
   }
   return true;
 }
-
-const SAFE_ASCII_TOKEN = /^[A-Za-z0-9._:/-]{1,64}$/;
-const TRANSPORT_SOURCE_SET: ReadonlySet<string> = new Set(TRANSPORT_SOURCES);
-const TRANSPORT_STATUS_SOURCES: ReadonlySet<TransportSource> = new Set([
-  'http-response-5xx',
-  'sse-embedded-status',
-  'non-sse-embedded-status',
-]);
-
-export type PublicDiagnostics =
-  | { readonly transport: TransportDiagnostic }
-  | { readonly upstream: { readonly type: string } }
-  | { readonly elapsedMs: number; readonly bytes?: number }
-  | { readonly limit: number; readonly elapsedMs: number }
-  | { readonly status?: 429; readonly retryAfterMs?: number }
-  | { readonly status: number; readonly code?: string };
 
 export type PendingAttempt = { number: number; status: 'pending'; startedAt: string };
 
@@ -520,6 +503,9 @@ async function consume(
   let result: ModelResult | null = null;
   for await (const event of events) {
     onChunk?.();
+    if (!isJsonObject(event) || typeof (event as { type?: unknown }).type !== 'string') {
+      throw invalidStreamError('invalid-result-shape');
+    }
     if (confirm !== undefined && providerResponse(event)) confirm();
     if (event.type === 'usage' || (event.type === 'result' && !observed.discarded)) observed.observe(event);
     else if (event.type === 'delta') observed.observeDelta(event);
@@ -547,7 +533,7 @@ const REASONING_OPTIONAL_KEYS: readonly string[] = [
 
 function responseBlocks(text: string, value: unknown): ContentBlock[] {
   if (value === undefined) return text === '' ? [] : [{ type: 'text', text }];
-  if (!Array.isArray(value)) throw new ModelError('invalid-stream');
+  if (!Array.isArray(value)) throw invalidStreamError('invalid-content-block');
   const entries: unknown[] = value;
   const blocks: ContentBlock[] = [];
   const plain: string[] = [];
@@ -562,11 +548,11 @@ function responseBlocks(text: string, value: unknown): ContentBlock[] {
       || !('text' in entry)
       || typeof entry.text !== 'string'
     ) {
-      throw new ModelError('invalid-stream');
+      throw invalidStreamError('invalid-content-block');
     }
     const ownKeys = Reflect.ownKeys(entry);
     if (entry.type === 'text') {
-      if (ownKeys.length !== 2) throw new ModelError('invalid-stream');
+      if (ownKeys.length !== 2) throw invalidStreamError('invalid-content-block');
       blocks.push({ type: 'text', text: entry.text });
       plain.push(entry.text);
     } else if (entry.type === 'reasoning') {
@@ -578,29 +564,32 @@ function responseBlocks(text: string, value: unknown): ContentBlock[] {
       for (const key of ownKeys) {
         if (key === 'type' || key === 'text') continue;
         if (typeof key !== 'string' || !REASONING_OPTIONAL_KEYS.includes(key)) {
-          throw new ModelError('invalid-stream');
+          throw invalidStreamError('invalid-content-block');
         }
         const fieldVal = rec[key];
         if (typeof fieldVal !== 'string' || fieldVal === '') {
-          throw new ModelError('invalid-stream');
+          throw invalidStreamError('invalid-content-block');
         }
         if (key === 'reasoningFormat' && fieldVal !== 'content' && fieldVal !== 'summary') {
-          throw new ModelError('invalid-stream');
+          throw invalidStreamError('invalid-content-block');
         }
         (copied as Record<string, unknown>)[key] = fieldVal;
       }
       blocks.push(copied);
     } else {
-      throw new ModelError('invalid-stream');
+      throw invalidStreamError('invalid-content-block');
     }
   }
-  if (plain.join('') !== text) throw new ModelError('invalid-stream');
+  if (plain.join('') !== text) throw invalidStreamError('invalid-content-block');
   return blocks;
 }
 
 function validated(result: ModelResult | null): ModelResult & { blocks: ContentBlock[] } {
-  if (result === null || typeof result.text !== 'string') throw new ModelError('invalid-stream');
-  if (!STOPS.includes(result.stop)) throw new ModelError('invalid-stream');
+  if (result === null || typeof result.text !== 'string') throw invalidStreamError('invalid-result-shape');
+  if (!STOPS.includes(result.stop)) throw invalidStreamError('invalid-result-shape');
+  if (result.stop === 'tools' && (!Array.isArray(result.toolCalls) || result.toolCalls.length === 0)) {
+    throw invalidStreamError('empty-tool-stop');
+  }
   return { ...result, blocks: responseBlocks(result.text, result.blocks) };
 }
 
@@ -637,15 +626,17 @@ export async function runAttempt<TRequest extends AttemptRequest = AttemptReques
   const attemptStartedMs = epochMs(now());
   const attemptElapsedMs = (): number => clampElapsedMs(attemptStartedMs, epochMs(now()));
   const makeIdleTimeoutError = (): ModelError =>
-    new ModelError('stream-idle-timeout', true, 0, {
-      limit: bounds.streamIdleTimeoutMs!,
-      elapsedMs: attemptElapsedMs(),
-    });
+    new ModelError(
+      'stream-idle-timeout',
+      true,
+      0,
+      streamIdleTimeoutDetails(bounds.streamIdleTimeoutMs!, attemptStartedMs, epochMs(now())),
+    );
   let started = false;
   try {
     const sent = bounds.outbound === undefined ? request : bounds.outbound(request);
     started = observed.start(controller);
-    if (!started) throw new ModelError('invalid-stream');
+    if (!started) throw invalidStreamError('invalid-result-shape');
     const pending = consume(
       protocol,
       provider,
@@ -714,88 +705,6 @@ export function succeededAttempt(result: ModelResult, startedAt?: string, number
     ...(result.usage === undefined ? {} : { usage: result.usage }),
     ...(result.finalFields === undefined || result.finalFields.length === 0 ? {} : { finalFields: result.finalFields }),
   };
-}
-
-function safeIntInRange(value: unknown, min: number, max: number): number | undefined {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
-    return undefined;
-  }
-  return value;
-}
-
-/** Code-keyed prose-free allowlist sanitizer for persisted `attempt.error.details`, `turn.error.details` (model errors),
- *  and Watch `attempt_retry.details` / `turn_failed.details`. Strips all prose, unknown keys, and mismatched-code fields. */
-export function publicDiagnostics(code: string, details: unknown): PublicDiagnostics | undefined {
-  if (!isJsonObject(details)) return undefined;
-
-  if (code === 'transport') {
-    const raw = details.transport;
-    if (!isJsonObject(raw)) return undefined;
-    if (typeof raw.source !== 'string' || !TRANSPORT_SOURCE_SET.has(raw.source)) return undefined;
-    const source = raw.source as TransportSource;
-    const elapsedMs = safeIntInRange(raw.elapsedMs, 0, MAX_DIAGNOSTIC_ELAPSED_MS);
-    if (elapsedMs === undefined) return undefined;
-    const bytes = safeIntInRange(raw.bytes, 0, MAX_DIAGNOSTIC_BYTES);
-    const status = TRANSPORT_STATUS_SOURCES.has(source)
-      ? safeIntInRange(raw.status, 500, 599)
-      : undefined;
-    const transport: TransportDiagnostic = {
-      source,
-      elapsedMs,
-      ...(bytes === undefined ? {} : { bytes }),
-      ...(status === undefined ? {} : { status }),
-    };
-    return { transport };
-  }
-
-  if (code === 'incomplete-stream') {
-    const elapsedMs = safeIntInRange(details.elapsedMs, 0, MAX_DIAGNOSTIC_ELAPSED_MS);
-    if (elapsedMs === undefined) return undefined;
-    const bytes = safeIntInRange(details.bytes, 0, MAX_DIAGNOSTIC_BYTES);
-    return {
-      elapsedMs,
-      ...(bytes === undefined ? {} : { bytes }),
-    };
-  }
-
-  if (code === 'stream-idle-timeout') {
-    const limit = safeIntInRange(details.limit, 1, MAX_DIAGNOSTIC_ELAPSED_MS);
-    const elapsedMs = safeIntInRange(details.elapsedMs, 0, MAX_DIAGNOSTIC_ELAPSED_MS);
-    if (limit === undefined || elapsedMs === undefined) return undefined;
-    return { limit, elapsedMs };
-  }
-
-  if (code === 'rate-limit') {
-    const status = details.status === 429 ? (429 as const) : undefined;
-    const retryAfterMs = safeIntInRange(details.retryAfterMs, 0, MAX_RETRY_AFTER_MS);
-    if (status === undefined && retryAfterMs === undefined) return undefined;
-    return {
-      ...(status === undefined ? {} : { status }),
-      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
-    };
-  }
-
-  if (code === 'model-error') {
-    const upstream = details.upstream;
-    if (!isJsonObject(upstream)) return undefined;
-    const type = upstream.type;
-    if (typeof type !== 'string' || !SAFE_ASCII_TOKEN.test(type)) return undefined;
-    return { upstream: { type } };
-  }
-
-  if (code === 'invalid-stream') {
-    const status = safeIntInRange(details.status, 200, 299);
-    if (status === undefined) return undefined;
-    const diagCode = typeof details.code === 'string' && SAFE_ASCII_TOKEN.test(details.code)
-      ? details.code
-      : undefined;
-    return {
-      status,
-      ...(diagCode === undefined ? {} : { code: diagCode }),
-    };
-  }
-
-  return undefined;
 }
 
 function declaredDetails(cause: unknown): unknown {

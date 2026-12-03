@@ -12,11 +12,45 @@ from ..definitions.provider import (
 from ..errors import ModelError
 from .transport_diagnostics import (
     incomplete_stream_details,
+    invalid_stream_error,
     public_diagnostics,
     stream_idle_timeout_details,
 )
 
 _USAGE_FIELD_SET = frozenset({"input", "output", "cacheRead", "cacheWrite", "reasoning"})
+_REASONING_OPTIONAL_KEYS = (
+    "signature",
+    "redactedData",
+    "encryptedContent",
+    "reasoningId",
+    "reasoningFormat",
+    "reasoningSummary",
+)
+_REASONING_FORMATS = frozenset({"content", "summary"})
+
+
+def _validate_content_blocks(blocks: list[Any]) -> None:
+    """Validate result content blocks match the L2 text/reasoning schema."""
+    for block in blocks:
+        if not isinstance(block, dict):
+            raise invalid_stream_error("invalid-content-block")
+        btype = block.get("type")
+        if btype == "text":
+            if not isinstance(block.get("text"), str):
+                raise invalid_stream_error("invalid-content-block")
+        elif btype == "reasoning":
+            if not isinstance(block.get("text"), str):
+                raise invalid_stream_error("invalid-content-block")
+            for key in _REASONING_OPTIONAL_KEYS:
+                if key in block and (not isinstance(block[key], str) or not block[key]):
+                    raise invalid_stream_error("invalid-content-block")
+            if (
+                "reasoningFormat" in block
+                and block["reasoningFormat"] not in _REASONING_FORMATS
+            ):
+                raise invalid_stream_error("invalid-content-block")
+        else:
+            raise invalid_stream_error("invalid-content-block")
 
 # Strictly closed retryable model failure codes (cross-language contract).
 RETRYABLE_MODEL_CODES: frozenset[str] = frozenset({
@@ -170,8 +204,13 @@ async def run_model_attempt(
                 break
 
             if not isinstance(event, dict):
-                raise ModelError("invalid-stream")
+                raise invalid_stream_error("invalid-result-shape")
             etype = event.get("type")
+            if etype == "delta":
+                if "text" in event and not isinstance(event["text"], str):
+                    raise invalid_stream_error("invalid-result-shape")
+                if "kind" in event and event["kind"] not in ("text", "reasoning"):
+                    raise invalid_stream_error("invalid-result-shape")
             if etype == "usage":
                 if isinstance(event.get("usage"), dict):
                     last_usage = {**last_usage, **event["usage"]}
@@ -203,19 +242,26 @@ async def run_model_attempt(
 
     stop = result_event.get("stop")
     if stop not in ("stop", "tools", "length"):
-        raise ModelError("invalid-stream")
+        raise invalid_stream_error("invalid-result-shape")
 
-    tool_calls = list(result_event.get("toolCalls") or [])
+    raw_tool_calls = result_event.get("toolCalls")
+    if raw_tool_calls is not None and not isinstance(raw_tool_calls, list):
+        raise invalid_stream_error("invalid-result-shape")
+    tool_calls = list(raw_tool_calls or [])
     # P0-4: stop == 'tools' MUST carry at least one declared tool call.
     if stop == "tools" and len(tool_calls) == 0:
-        raise ModelError("invalid-stream")
+        raise invalid_stream_error("empty-tool-stop")
 
     text = result_event.get("text", "")
     if not isinstance(text, str):
-        raise ModelError("invalid-stream")
+        raise invalid_stream_error("invalid-result-shape")
     blocks = result_event.get("blocks")
     if blocks is None:
         blocks = [{"type": "text", "text": text}] if text else []
+    elif not isinstance(blocks, list):
+        raise invalid_stream_error("invalid-content-block")
+    else:
+        _validate_content_blocks(blocks)
     usage = result_event.get("usage")
     merged_usage = {**last_usage, **(usage if isinstance(usage, dict) else {})}
     res_final_fields = _normalize_final_fields(result_event.get("finalFields"))

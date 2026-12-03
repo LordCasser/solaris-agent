@@ -1,12 +1,29 @@
-# `llm/` — 模型流式协议适配、可选代理传输、诊断与单次尝试看门狗（L2）
+# `llm/` — 模型流式协议适配、解耦式 SSE/线层、代理传输、诊断与单次尝试看门狗（L2）
 
 本目录位于 L2 协议层（父模块 [../llm.rs](../llm.rs)，`pub mod llm`），向下仅依赖 L0 `errors` / `util` 与 L1 `definitions`，绝不反向依赖 `surface/`、`runtime/`、`session/` 或 `server/`；**全目录零 `unsafe` 代码、零新增外部依赖**。
 
-## 职责边界
+## 内部无环拓扑与职责边界
 
-- **可注入 `Protocol` trait 与可选代理 `DefaultProtocol`**：接收 `{provider, payload, secret}`（及通过默认实现的 `Protocol::stream_with_entry` 接收已选定目录项以消解共享 `wireModelId` 歧义）并产出 `ModelStream`（`delta`/`usage`/`result` 事件流）；`DefaultProtocol` 为 `Clone + Send + Sync` 结构，默认 `DefaultProtocol::new()` / `Default::default()` 走共享懒加载直连池（`ProxyConfig::None`，忽略环境与系统代理），并支持 `DefaultProtocol::from_env_proxy()`（逐请求 env 代理，非法/不支持协议如 `socks5://` fail-closed）与 `DefaultProtocol::with_proxy(ProxyConfig)`（`400 invalid-proxy` 急校验与凭证脱敏 `Debug`）。
-- **单次流式尝试、零重试与零持久化**：`attempt.rs` 负责单次流的连接/读取 `streamIdleTimeoutMs` 看门狗、有界诊断附着与重试辅助原语（`PartialUsage`、`compute_retry_delay_ms`、`build_attempt_retry_event`），不读会话历史、不写 `Journal`；重试循环与多 attempt 持久化归 L4 [../runtime/execution/](../runtime/execution/README.md) 与 [../runtime/sideband.rs](../runtime/sideband.rs)。
-- **有界无散文错误诊断与零默认 `stderr` 输出**：`transport_diagnostics.rs` 默认 sink 为纯 no-op（绝不向 `stderr` / `fd 2` 输出），将有界 `details.transport` 直接附着至 `Error.details`，并提供零依赖 HTTP `Retry-After` 解析（增量秒饱和 + 严格 RFC 7231 IMF-fixdate）与按错误码分发的 `public_diagnostics(code, details)` 白名单清洗器。
+```text
+  transport_diagnostics    sse (纯字节分帧)    usage (五维用量)    proxy (HTTP/S 代理)
+           │                      │                   │                   │
+           └──────────────────────┴─────────┬─────────┴───────────────────┘
+                                            ▼
+                                           wire (HTTP SSE、错误信封、SSE 驱动、工具合并)
+                                            │
+                       ┌────────────────────┼────────────────────┐
+                       ▼                    ▼                    ▼
+                chat_completions     openai_responses     anthropic_messages  (彼此零横向依赖)
+                       └────────────────────┼────────────────────┘
+                                            ▼
+                                         ../llm.rs (DefaultProtocol & 路由)
+                                            ▼
+                                         attempt.rs (单次尝试看门狗与结果校验)
+```
+
+- **可注入 `Protocol` trait 与可选代理 `DefaultProtocol`**：接收 `{provider, payload, secret}`（及通过默认实现的 `Protocol::stream_with_entry` 接收已选定目录项以消解共享 `wireModelId` 歧义）并产出 `ModelStream`（`delta`/`usage`/`result` 事件流）；`DefaultProtocol` 为 `Clone + Send + Sync` 结构，默认 `DefaultProtocol::new()` / `Default::default()` 走共享懒加载直连池（`ProxyConfig::None`，忽略环境与系统代理），并支持 `DefaultProtocol::from_env_proxy()` 与 `DefaultProtocol::with_proxy(ProxyConfig)`。
+- **纯增量 SSE 分帧与统一线层**：`sse.rs` 100% 纯增量实现 HTML SSE §9.2.6（零时钟、零 sink、零 JSON/HTTP 感知）；`usage.rs` 提供统一宽容安全非负整数计数与三协议五维用量归一化；`wire.rs` 统一管理 `open_sse_response`（含 HTTP `407` 快速拦截、HTTP `429`/`503`/`529` `Retry-After`、严格 `;` 前 `text/event-stream` 与 64 KiB 2xx 非 SSE 诊断上限）、统一错误信封提取（不含 Gemini 数组体与 Google gRPC 词表）、`merge_tool_identity` 与通用 `run_sse_stream` 驱动，彻底解除三协议横向依赖。
+- **单次流式尝试与无散文有界诊断**：`transport_diagnostics.rs` 定义封闭 16 枚举 `INVALID_STREAM_REASONS`、`invalid_stream_error`、纯 no-op 默认 sink、零依赖 `parse_retry_after_ms` 及按错误码分发的 `public_diagnostics(code, details)`（互斥支持 `invalid-stream` 的 `{status, code?}` 与 `{reason}`）；`attempt.rs` 负责单次流的 `streamIdleTimeoutMs` 看门狗、结果校验（附 `empty-tool-stop`/`invalid-result-shape`）与重试辅助原语。
 - **静态 Token 估算唯一入口**：`estimate_input_tokens` 与 `estimate_image_part_tokens` 供请求冻结、压缩水位和观测视图共享。
 
 ## 子目录说明
@@ -17,10 +34,13 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [../llm.rs](../llm.rs) | 父模块声明，公开 `Protocol` trait（含默认实现的 `stream_with_entry`）、`DefaultProtocol`（`new`/`default`/`from_env_proxy`/`with_proxy`/`proxy_config` 及凭证脱敏 `Debug`）、`ProxyConfig`、`CustomProxyConfig`、`ModelStream`、内部 `stream_selected` / `stream_selected_with_transport`（先经 `resolve_effective_provider` 物化有效 Provider 与剥离覆写键的条目，再按有效 `/provider/type` 路由）及 L2 同来源模型校验助手（`active_model_key`/`is_same_origin_model`） |
-| [proxy.rs](proxy.rs) | 可选 HTTP(S) 代理配置 `ProxyConfig` / `CustomProxyConfig`（凭证脱敏 `Debug`）、严格代理 URL 与 `no_proxy` 校验（`400 invalid-proxy`）、跨语言统一 `no_proxy` 匹配器（`*` 含 IP 字面量、大小写无关主机/IP、`[::1]` 与裸 `::1`、`:port`、域后缀、IPv4/IPv6 CIDR）、逐请求 env 代理 fail-closed 解析及基于 `reqwest::Proxy::custom` 的连接池 `TransportClient` |
-| [attempt.rs](attempt.rs) | 单次模型流尝试 `run_model_attempt` 与 `AttemptOutcome`：在调用内置 `DefaultProtocol` 或自定义 `Protocol` 装饰器前物化有效 Provider（含剥离覆写键的 `models[]`）与能力条目，实施连接与帧间 `streamIdleTimeoutMs` 看门狗（附 `{limit, elapsedMs}`）与空流 `incomplete-stream`（附 `{elapsedMs}`）、聚合五维 `usage` 与 `final_fields`，并提供 `PartialUsage`、`is_retryable_model_error`、零依赖均分抖动退避 `compute_retry_delay_ms` 与 `build_attempt_retry_event` |
-| [chat_completions.rs](chat_completions.rs) | 共享 `open_sse_response`（`env` 代理预检、HTTP `407` 零详情 `invalid-request`、HTTP 429/503 `Retry-After`、严格 `;` 前 `text/event-stream` 媒体类型、有界 `details.transport`）与 OpenAI 兼容 Chat Completions 流式适配器（含 `#[cfg(test)] ChatCompletions::stream` 有效 Provider 物化、多模态用户消息、SSE 分片组装、双字节上限、五维用量归一、错误分类）与静态 Token 估算（`DEFAULT_VISION_FALLBACK_TOKENS = 1_600`） |
-| [openai_responses.rs](openai_responses.rs) | 无状态 OpenAI Responses（`store: false`）流式适配器：复用共享 `open_sse_response` 与 `TransportClient`，含 UTF-8 非法帧 `stream-read-exception` 归因、双轨 `reasoning_text`/`summary_text` 无损往返、L2 同来源隔离与 Layer 7 / `synthetic: true` 线级投影 |
-| [anthropic_messages.rs](anthropic_messages.rs) | Anthropic Messages 流式适配器（零 `unsafe`）：复用共享 `open_sse_response` 与 `TransportClient`，含 UTF-8 非法帧 `stream-read-exception` 归因、`tool_use.input` 健壮解码（空/空白 `-> {}`、对象原样、非对象合法 JSON `-> {"_value": ...}`、非法或历史截断 JSON `-> {"_raw": utf8_prefix(8192)}` 绝不静默 `{}`）、`while` 循环剥离末尾 `LAYER7_NOTICE_NAMES` 折叠回末尾 `user` 消息与 L2 同来源模型 `thinking`/`redacted_thinking` 隔离 |
-| [transport_diagnostics.rs](transport_diagnostics.rs) | 零 `unsafe` 传输归因与诊断白名单模块：纯 no-op 默认 sink（测试可显式安装捕获 sink）、4 码可重试模型错误表 `RETRYABLE_MODEL_CODES`、零依赖 `parse_retry_after_ms`（delta-seconds + 严格 RFC 7231 IMF-fixdate）及按 `code` 严格清洗的 `public_diagnostics(code, details)` |
+| [../llm.rs](../llm.rs) | 父模块声明，注册 `sse`/`usage`/`wire` 与三协议子模块，公开 `Protocol` trait、`DefaultProtocol`、`ProxyConfig`、`CustomProxyConfig`、`ModelStream`，经 `wire::unique_wire_model` 与 `stream_selected_with_transport` 路由至三内置协议，并提供 L2 同来源模型校验助手（`active_model_key`/`is_same_origin_model`） |
+| [transport_diagnostics.rs](transport_diagnostics.rs) | 零 `unsafe` 传输归因与诊断白名单模块：封闭 16 枚举 `INVALID_STREAM_REASONS` 与 `invalid_stream_error`、纯 no-op 默认 sink、4 码可重试模型错误表 `RETRYABLE_MODEL_CODES`、零依赖 `parse_retry_after_ms` 及互斥清洗 `invalid-stream`（`{status, code?}` vs `{reason}`）的 `public_diagnostics(code, details)` |
+| [sse.rs](sse.rs) | 100% 纯增量 HTML SSE §9.2.6 解析器（零 `unsafe`、零时钟/sink/JSON/HTTP 依赖）：支持跨分片字节 0 UTF-8 BOM 剥离（绝不剥离流中 `\u{FEFF}`）、无 `unsafe` 严格增量 UTF-8 解码、总流与单帧 `1 MiB` 双字节上限（含帧内 EOL 且独立注释行不耗尽帧预算）、完整 `\r\n`/`\n`/`\r` 跨分片状态机、裸 `data` 行与 EOF 整行冲刷/半行截断精准区分 |
+| [usage.rs](usage.rs) | 宽容统一五维用量归一化：`optional_safe_count`（`as_u64()` 先行早返回防 `2^53+1` 舍入、接受 `null` 与 `12.0` 整值浮点）、`UsageTally`、`normalize_chat_usage`（含 `x_groq.usage` 与 DeepSeek/Anthropic 缓存别名）、`normalize_responses_usage`（保留 `cacheWrite` 与可空子字段）及 `AnthropicUsageAccumulator`（存在性单调、`output_tokens_details.thinking_tokens` 归入 `reasoning`、拒绝总输入溢出 `> 2^53 - 1`） |
+| [proxy.rs](proxy.rs) | 可选 HTTP(S) 代理配置 `ProxyConfig` / `CustomProxyConfig`（凭证脱敏 `Debug`）、严格代理 URL 与 `no_proxy` 校验（`400 invalid-proxy`）、跨语言统一 `no_proxy` 匹配器、逐请求 env 代理 fail-closed 解析及基于 `reqwest::Proxy::custom` 的连接池 `TransportClient` |
+| [wire.rs](wire.rs) | 共享线层：`STREAM_CHUNK`/`MAX_TOOL_CALLS`/`TOKEN_CLASSES`（含 `model_context_window_exceeded`）、`unique_wire_model`、`stream_limits`、`add_semantic`、`open_sse_response`（HTTP `407` 快速拦截、HTTP `429`/`503`/`529` `Retry-After`、严格 `;` 前 `text/event-stream`、64 KiB 2xx 非 SSE）、统一错误信封提取 `extract_error_object`（支持 `error: {}`/`error: [{}]`/`errors: [{}]`/扁平 `type: "error"`，分离 `token_class` 与 `upstream.type` 读序，不含 Gemini 数组体与 gRPC 词表）、`parse_json_object_frame`、`merge_tool_identity`、`SseStreamDecoder`/`DecoderError` 及将 `result` 延迟至 EOF 的通用 `run_sse_stream` 驱动 |
+| [chat_completions.rs](chat_completions.rs) | OpenAI 兼容 Chat Completions 适配器（请求编码与静态 Token 估算 + 纯同步 `ChatStreamDecoder` + 薄异步包装）：兼容可空字段、`type: ""`、浮点/缺省 `index` 确定性槽位、`choice.message` 回退、数组 `delta.content`、`delta.reasoning` 仅回退检查、推理先于正文、`finish_reason` 别名与 `"refusal"`、无 `[DONE]` 整行 EOF、`choices` 先于 `usage` 校验及 `toolChoice == "none"` / 64 上限 / 幂等工具身份合并 |
+| [openai_responses.rs](openai_responses.rs) | 无状态 OpenAI Responses（`store: false`）适配器（零 `chat_completions` 依赖；请求编码 + 纯同步 `ResponsesStreamDecoder` + 薄异步包装）：独立追踪 `item_id`/`call_id`、两级 `(output_index, content_index)` 与 `output_index` 文本去重、`reasoning_summary_part.added` 延迟 `"\n\n"` 分隔、非空 `arguments.delta` 切换、`response.completed` `status == "failed"` 与稀疏 `response.failed`、`incomplete` 缺省 `incomplete_details`、64 上限、终态后重复输出拦截、双轨推理往返及 Layer 7 / `synthetic: true` 线级投影 |
+| [anthropic_messages.rs](anthropic_messages.rs) | Anthropic Messages 适配器（生产代码零 `chat_completions` 依赖；请求编码 + 纯同步 `AnthropicStreamDecoder` + 薄异步包装）：跳过 `data: [DONE]`/`ping`、忽略 `"error": null` 与未知 `content_block.type`/`delta.type`、未启动/已闭合块增量报 `invalid-content-block`、仅计 `tool_use` 的 64 上限、非空 `input_json_delta` 切换、空 `redacted_thinking.data` 守卫、`message_stop` 升序冲刷未闭合块与空文本清理、`model_context_window_exceeded`/`refusal`/`length` 终态清工具与重复 ID 校验、`tool_use.input` 非破坏解码与 4 断点缓存控制 |
+| [attempt.rs](attempt.rs) | 单次模型流尝试 `run_model_attempt` 与 `AttemptOutcome`：物化有效 Provider 与能力条目，实施连接与帧间 `streamIdleTimeoutMs` 看门狗（`{limit, elapsedMs}`）、空流 `incomplete-stream`（`{elapsedMs}`）与带封闭 `reason`（`empty-tool-stop`/`invalid-result-shape`）的 `invalid-stream` 校验，聚合五维 `usage` 与 `final_fields`，并提供 `PartialUsage`、`is_retryable_model_error`、`compute_retry_delay_ms` 与 `build_attempt_retry_event` |

@@ -66,6 +66,7 @@ import {
   resolveProxyForRequest,
 } from '../src/llm/proxy.js';
 import {
+  INVALID_STREAM_REASON_SET,
   installTransportDiagnostics,
   type TransportDiagnostic,
 } from '../src/llm/transportDiagnostics.js';
@@ -655,13 +656,26 @@ test('v0.13.0 P3: code-keyed publicDiagnostics allowlist strips prose, unknown k
     undefined,
   );
 
-  // invalid-stream
+  // invalid-stream (disjoint 2xx non-SSE `{ status, code? }` vs closed 16-enum `{ reason }`)
   assert.deepEqual(
     publicDiagnostics('invalid-stream', { status: 200, code: 'BAD_PAYLOAD', rawBody: 'LEAK' }),
     { status: 200, code: 'BAD_PAYLOAD' },
   );
   assert.deepEqual(publicDiagnostics('invalid-stream', { status: 201, code: 'prose with space' }), { status: 201 });
   assert.equal(publicDiagnostics('invalid-stream', { status: 500 }), undefined);
+  assert.deepEqual(
+    publicDiagnostics('invalid-stream', { reason: 'invalid-delta', rawBody: 'LEAK', code: 'IGNORED' }),
+    { reason: 'invalid-delta' },
+  );
+  assert.equal(
+    publicDiagnostics('invalid-stream', { reason: 'some arbitrary prose reason' }),
+    undefined,
+  );
+  // Disjointness: when both `status: 200` and `reason` are supplied, keep `{ status }` only and never mix `reason`!
+  assert.deepEqual(
+    publicDiagnostics('invalid-stream', { status: 200, reason: 'invalid-delta', code: 'GATEWAY' }),
+    { status: 200, code: 'GATEWAY' },
+  );
 
   // cross-code mismatch & non-allowlisted codes -> undefined
   assert.equal(
@@ -1783,12 +1797,14 @@ test('v0.13.0 P7: recover() settles orphaned pending attempt:2 without touching 
     assert.equal(modelRetryable(err.code), err.retryable, `${label}: table parity mismatch for ${err.code}`);
   }
 
-  // Static source scan across ALL `src/llm/*.ts` `new ModelError('<literal>', ...)` sites!
+  // Static source scan across ALL `src/llm/*.ts` `new ModelError('<literal>', ...)` and `invalidStreamError('<literal>')` sites!
   const llmSrcDir = fileURLToPath(new URL('../../src/llm/', import.meta.url));
   const llmFiles = readdirSync(llmSrcDir).filter(f => f.endsWith('.ts'));
   assert.ok(llmFiles.length >= 6);
   let staticSitesChecked = 0;
+  let invalidStreamReasonSitesChecked = 0;
   const siteRe = /new\s+ModelError\(\s*'([^']+)'(?:\s*,\s*(true|false))?/g;
+  const invalidReasonRe = /invalidStreamError\(\s*'([^']+)'\s*\)/g;
   for (const file of llmFiles) {
     const src = readFileSync(join(llmSrcDir, file), 'utf8');
     for (const match of src.matchAll(siteRe)) {
@@ -1798,8 +1814,21 @@ test('v0.13.0 P7: recover() settles orphaned pending attempt:2 without touching 
       assert.equal(MODEL_FAILURES.has(code), true, `${file}: static ModelError('${code}') missing from MODEL_FAILURES`);
       assert.equal(modelRetryable(code), retryable, `${file}: static ModelError('${code}', ${retryable}) disagrees with modelRetryable`);
     }
+    for (const match of src.matchAll(invalidReasonRe)) {
+      invalidStreamReasonSitesChecked += 1;
+      const reason = match[1]!;
+      assert.equal(
+        INVALID_STREAM_REASON_SET.has(reason),
+        true,
+        `${file}: invalidStreamError('${reason}') not in closed INVALID_STREAM_REASONS`,
+      );
+    }
   }
   assert.ok(staticSitesChecked >= 20, `expected >= 20 static ModelError sites in src/llm, found ${staticSitesChecked}`);
+  assert.ok(
+    invalidStreamReasonSitesChecked >= 20,
+    `expected >= 20 invalidStreamError('<reason>') sites in src/llm, found ${invalidStreamReasonSitesChecked}`,
+  );
 
   // Verify attempt number parameterization on builders
   assert.equal(pendingAttempt(3).number, 3);

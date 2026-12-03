@@ -223,8 +223,9 @@ export type { ReasoningEffort } from './definitions/configOptions.js';
 
 // Errors
 export { ServiceError } from './errors/serviceError.js';
-export { ModelError, RETRYABLE_MODEL_CODES, TRANSPORT_SOURCES } from './errors/modelError.js';
+export { INVALID_STREAM_REASONS, ModelError, RETRYABLE_MODEL_CODES, TRANSPORT_SOURCES } from './errors/modelError.js';
 export type {
+  InvalidStreamReason,
   ModelErrorDetails,
   RetryableModelCode,
   TransportDiagnostic,

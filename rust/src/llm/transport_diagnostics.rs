@@ -11,6 +11,44 @@ use std::time::Instant;
 
 use serde_json::{Map, Value, json};
 
+use crate::errors::Error;
+
+/// Closed 16-value prose-free `invalid-stream` diagnostic reason allowlist (Layer 2).
+pub const INVALID_STREAM_REASONS: &[&str] = &[
+    "malformed-json",
+    "non-object-frame",
+    "invalid-choices",
+    "invalid-delta",
+    "invalid-tool-call",
+    "conflicting-tool-identity",
+    "incomplete-tool-call",
+    "duplicate-tool-id",
+    "tool-call-limit",
+    "disallowed-tool-call",
+    "legacy-function-call",
+    "invalid-content-block",
+    "unexpected-post-terminal-output",
+    "empty-tool-stop",
+    "invalid-result-shape",
+    "missing-response-body",
+];
+
+/// Build a non-retryable `invalid-stream` model error carrying a closed prose-free `reason`.
+///
+/// Strictly preserves `err.code == "invalid-stream"` (and `err.to_string() == "invalid-stream"`).
+pub(crate) fn invalid_stream_error(reason: &str) -> Error {
+    debug_assert!(
+        INVALID_STREAM_REASONS.contains(&reason),
+        "unknown invalid-stream reason: {reason}"
+    );
+    let err = Error::model("invalid-stream", false);
+    if INVALID_STREAM_REASONS.contains(&reason) {
+        err.with_details(json!({ "reason": reason }))
+    } else {
+        err
+    }
+}
+
 /// Closed 7-value transport failure attribution enum.
 pub(crate) const TRANSPORT_SOURCES: [&str; 7] = [
     "send-exception",
@@ -429,17 +467,26 @@ pub(crate) fn public_diagnostics(code: &str, details: Option<&Value>) -> Option<
             Some(json!({"upstream": {"type": ty}}))
         }
         "invalid-stream" => {
-            let status = bounded_u64(obj.get("status"), 200, 299)?;
-            let mut out = Map::new();
-            out.insert("status".to_owned(), json!(status));
-            if let Some(c) = obj
-                .get("code")
+            if let Some(status) = bounded_u64(obj.get("status"), 200, 299) {
+                let mut out = Map::new();
+                out.insert("status".to_owned(), json!(status));
+                if let Some(c) = obj
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_safe_ascii_token(s))
+                {
+                    out.insert("code".to_owned(), json!(c));
+                }
+                Some(Value::Object(out))
+            } else if let Some(reason) = obj
+                .get("reason")
                 .and_then(Value::as_str)
-                .filter(|s| is_safe_ascii_token(s))
+                .filter(|s| INVALID_STREAM_REASONS.contains(s))
             {
-                out.insert("code".to_owned(), json!(c));
+                Some(json!({"reason": reason}))
+            } else {
+                None
             }
-            Some(Value::Object(out))
         }
         _ => None,
     }
@@ -492,10 +539,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CapturedDiagnostics, DAY_MS, LOCAL, MAX_COUNTED_BYTES, MAX_LINE_BYTES, MAX_RETRY_AFTER_MS,
-        TRANSPORT_SOURCES, TransportExtra, capped_elapsed, emit_transport_diagnostic, encode,
-        install_transport_diagnostics, parse_retry_after_ms, public_diagnostics,
-        transport_diagnostics_built,
+        CapturedDiagnostics, DAY_MS, INVALID_STREAM_REASONS, LOCAL, MAX_COUNTED_BYTES,
+        MAX_LINE_BYTES, MAX_RETRY_AFTER_MS, TRANSPORT_SOURCES, TransportExtra, capped_elapsed,
+        emit_transport_diagnostic, encode, install_transport_diagnostics, invalid_stream_error,
+        parse_retry_after_ms, public_diagnostics, transport_diagnostics_built,
     };
     use crate::errors::Error;
     use crate::llm::{ChatCompletions, Protocol};
@@ -789,10 +836,51 @@ mod tests {
             None
         );
 
-        // invalid-stream
+        // invalid-stream: disjoint {status, code?} vs {reason} branches
         assert_eq!(
-            public_diagnostics("invalid-stream", Some(&json!({"status": 200, "code": "bad_json", "body": BODY}))),
+            public_diagnostics(
+                "invalid-stream",
+                Some(&json!({"status": 200, "code": "bad_json", "body": BODY}))
+            ),
             Some(json!({"status": 200, "code": "bad_json"}))
+        );
+        assert_eq!(
+            public_diagnostics(
+                "invalid-stream",
+                Some(&json!({"status": 200, "reason": "invalid-delta", "body": BODY}))
+            ),
+            Some(json!({"status": 200}))
+        );
+        assert_eq!(
+            public_diagnostics(
+                "invalid-stream",
+                Some(&json!({"status": 200, "code": "bad_json", "reason": "invalid-delta"}))
+            ),
+            Some(json!({"status": 200, "code": "bad_json"}))
+        );
+        assert_eq!(INVALID_STREAM_REASONS.len(), 16);
+        for &reason in INVALID_STREAM_REASONS {
+            assert_eq!(
+                public_diagnostics(
+                    "invalid-stream",
+                    Some(&json!({"reason": reason, "code": "bad_json", "body": BODY}))
+                ),
+                Some(json!({"reason": reason})),
+                "reason={reason}"
+            );
+            let err = invalid_stream_error(reason);
+            assert_eq!(err.code, "invalid-stream");
+            assert_eq!(err.to_string(), "invalid-stream");
+            assert!(!err.retryable);
+            assert!(err.is_model_error);
+            assert_eq!(err.details, Some(json!({"reason": reason})));
+        }
+        assert_eq!(
+            public_diagnostics(
+                "invalid-stream",
+                Some(&json!({"reason": format!("free prose {LEAK}")}))
+            ),
+            None
         );
         assert_eq!(
             public_diagnostics("invalid-stream", Some(&json!({"status": 500}))),

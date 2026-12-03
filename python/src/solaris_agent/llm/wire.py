@@ -1,0 +1,851 @@
+"""Shared L2 HTTP/SSE wire layer: transport opening, error envelopes, JSON framing, and SSE driver.
+
+All three built-in protocol adapters (``chat_completions``, ``openai_responses``,
+``anthropic_messages``) depend exclusively on this shared layer (plus ``sse`` and
+``usage``) rather than cross-importing one another.
+"""
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
+import json
+import math
+import re
+import time
+from typing import Any, Protocol
+
+from ..errors import ModelError, ServiceError
+from .proxy import ProxyConfig, apply_proxy_request_options
+from .sse import (
+    FRAME_LIMIT,
+    SseEvent,
+    SseFrameTooLargeError,
+    SseInvalidUtf8Error,
+    SseParser,
+    SseStreamTooLargeError,
+)
+from .transport_diagnostics import (
+    incomplete_stream_details,
+    invalid_stream_error,
+    parse_retry_after_ms,
+    transport_error,
+)
+
+STREAM_CHUNK: int = 8192
+MAX_TOOL_CALLS: int = 64
+MAX_SAFE_INT: int = 9_007_199_254_740_991  # 2**53 - 1
+
+_MIB: int = 1024 * 1024
+_SEMANTIC_FLOOR: int = _MIB
+_SEMANTIC_CAP: int = 8 * _MIB
+_TRANSPORT_FLOOR: int = 4 * _MIB
+_TRANSPORT_CAP: int = 64 * _MIB
+
+# A 2xx non-SSE body is classified from at most 64 KiB (+1 probe byte for truncation).
+_NON_SSE_LIMIT: int = 64 * 1024
+# A non-2xx HTTP error body is inspected within an 8 KiB window (+1 probe byte).
+_NON_2XX_LIMIT: int = 8192
+
+# Wire diagnostic token shape (no '/' allowed; matches cross-language TOKEN_SHAPE).
+TOKEN_SHAPE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$", re.ASCII)
+
+# Direct ``stream`` has no catalog identity. ``_UNBOUND`` asks for the unique wire
+# entry; an explicit entry, including ``None``, is never replaced by a wire search.
+_UNBOUND = object()
+
+_CONTEXT_OVERFLOW_CODES = frozenset((
+    "context_length_exceeded",
+    "context_overflow",
+    "model_context_window_exceeded",
+))
+
+# Wire error token buckets (BYOK-only; zero Google gRPC status tokens).
+# Order mirrors `_response_error`: context-overflow, 401/403, 429/concurrency, >=500, api_error.
+_TOKEN_CLASSES = (
+    (_CONTEXT_OVERFLOW_CODES, "context-overflow", False),
+    (
+        frozenset((
+            "authentication_error",
+            "permission_error",
+            "invalid_api_key",
+            "invalid_authentication",
+            "permission_denied",
+            "access_denied",
+        )),
+        "model-auth",
+        False,
+    ),
+    (
+        frozenset((
+            "rate_limit_exceeded",
+            "rate_limit_error",
+            "rate_limit",
+            "too_many_requests",
+            "insufficient_quota",
+            "concurrency_limit",
+            "concurrency_limit_exceeded",
+            "concurrency_exceeded",
+            "too_many_concurrent_requests",
+            "concurrent_requests",
+            "request_concurrency_exceeded",
+        )),
+        "rate-limit",
+        True,
+    ),
+    (
+        frozenset((
+            "server_error",
+            "internal_error",
+            "internal_server_error",
+            "bad_gateway",
+            "service_unavailable",
+            "gateway_timeout",
+            "upstream_error",
+            "overloaded",
+            "overloaded_error",
+            "engine_overloaded",
+        )),
+        "transport",
+        True,
+    ),
+    # Ambiguous upstream `api_error` stays non-retryable `model-error` with upstream.type.
+    (frozenset(("api_error",)), "model-error", False),
+)
+
+
+class DecoderIncompleteStream(Exception):
+    """Pure decoder signal that EOF (or premature ``[DONE]``) occurred before a terminal state."""
+
+
+class DecoderStreamError(Exception):
+    """Pure decoder signal carrying an upstream SSE error payload for wire classification."""
+
+    def __init__(
+        self,
+        value: Any,
+        *,
+        is_flat_envelope: bool = False,
+        upstream_fallback: str | None = None,
+    ) -> None:
+        super().__init__("decoder-stream-error")
+        self.value = value
+        self.is_flat_envelope = is_flat_envelope
+        self.upstream_fallback = upstream_fallback
+
+
+class StreamDecoder(Protocol):
+    """Pure synchronous protocol state-machine decoder contract."""
+
+    def push(self, event: SseEvent) -> Iterator[dict[str, Any]]:
+        """Consume one SSE event and yield any incremental ``delta`` / ``usage`` events."""
+
+    def finish(self) -> dict[str, Any]:
+        """Validate terminal state at EOF and return the single final ``result`` event."""
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float: {token}")
+    return val
+
+
+def parse_json_object_frame(raw_text: str) -> dict[str, Any]:
+    """Parse strict finite RFC 8259 JSON and require a top-level JSON object."""
+    try:
+        parsed = json.loads(
+            raw_text,
+            parse_constant=_reject_non_finite,
+            parse_float=_parse_finite_float,
+        )
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        raise invalid_stream_error("malformed-json") from None
+    if not isinstance(parsed, dict):
+        raise invalid_stream_error("non-object-frame")
+    return parsed
+
+
+def safe_non_negative_int(value: Any) -> int | None:
+    """Parse a finite non-negative safe integer (accepting whole floats like ``0.0``, rejecting ``bool``)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= MAX_SAFE_INT else None
+    if isinstance(value, float):
+        if (
+            math.isfinite(value)
+            and 0 <= value <= MAX_SAFE_INT
+            and value == math.floor(value)
+        ):
+            return int(value)
+    return None
+
+
+def merge_tool_identity(existing: str, incoming: Any) -> str:
+    """Idempotently merge a tool identity field (``id``/``itemId``/``callId``/``name``).
+
+    - Absent, ``None``, or empty ``incoming`` keeps ``existing``.
+    - Empty ``existing`` adopts ``incoming``.
+    - Equal ``existing == incoming`` is an idempotent no-op (never concatenates).
+    - Conflicting non-empty values raise ``invalid_stream_error("conflicting-tool-identity")``.
+    """
+    if incoming is None or incoming == "":
+        return existing
+    if not isinstance(incoming, str):
+        raise invalid_stream_error("invalid-tool-call")
+    if not existing:
+        return incoming
+    if existing == incoming:
+        return existing
+    raise invalid_stream_error("conflicting-tool-identity")
+
+
+def _declared_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _wire_name(model: dict[str, Any]) -> str | None:
+    """The name this entry sends, or its id when no wire name is declared."""
+    name = model.get("wireModelId")
+    if isinstance(name, str) and name:
+        return name
+    name = model.get("id")
+    if isinstance(name, str) and name:
+        return name
+    return None
+
+
+def _unique_wire_entry(provider: dict[str, Any], wire: Any) -> dict[str, Any] | None:
+    """The only catalog entry that sends ``wire``; multiple matches raise ``invalid-model``."""
+    if not isinstance(provider, dict) or not isinstance(wire, str):
+        return None
+    models = provider.get("models")
+    if not isinstance(models, list):
+        return None
+    found = None
+    for model in models:
+        if not isinstance(model, dict) or _wire_name(model) != wire:
+            continue
+        if found is not None:
+            raise ServiceError("invalid-model")
+        found = model
+    return found
+
+
+def _stream_limits(
+    provider: dict[str, Any],
+    payload: dict[str, Any],
+    entry: Any = _UNBOUND,
+) -> tuple[int, int]:
+    """Return ``(semantic_limit, transport_limit)`` bytes for one streaming request."""
+    if entry is _UNBOUND:
+        model = _unique_wire_entry(provider, payload.get("model")) or {}
+    elif isinstance(entry, dict):
+        model = entry
+    else:
+        model = {}
+    max_output = model.get("maxOutputTokens")
+    if not _declared_int(max_output):
+        max_output = payload.get("maxOutputTokens")
+    context = model.get("contextTokens")
+    if _declared_int(max_output) and _declared_int(context):
+        tokens = min(max_output, context)
+    elif _declared_int(max_output):
+        tokens = max_output
+    elif _declared_int(context):
+        tokens = context
+    else:
+        tokens = 0
+    semantic = min(_SEMANTIC_CAP, max(_SEMANTIC_FLOOR, tokens * 4))
+    override = model.get("streamByteLimit")
+    if _declared_int(override):
+        transport = override
+    else:
+        transport = min(_TRANSPORT_CAP, max(_TRANSPORT_FLOOR, semantic * 8))
+    return semantic, transport
+
+
+def _add_semantic(total: int, value: str, limit: int) -> int:
+    """Count UTF-8 bytes of semantic content entering the response, or raise ``model-output-too-large``."""
+    total += len(value.encode("utf-8"))
+    if total > limit:
+        raise ModelError("model-output-too-large")
+    return total
+
+
+def _incomplete_stream_error(started: float, nbytes: int | None = None) -> ModelError:
+    return ModelError(
+        "incomplete-stream",
+        True,
+        details=incomplete_stream_details(started, nbytes),
+    )
+
+
+def _is_sse_content_type(raw_header: str) -> bool:
+    """Strict Content-Type MIME essence check (before optional ``;params``) for ``text/event-stream``."""
+    return raw_header.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def extract_error_object(
+    body: Any,
+    allow_flat_fallback: bool,
+) -> tuple[dict[str, Any], bool] | None:
+    """Extract an error payload object from a parsed JSON object (zero Gemini array-body support).
+
+    Returns ``(error_obj, is_flat_envelope)`` or ``None``:
+    1. ``body.error`` is a JSON object -> ``(body.error, False)``
+    2. ``body.error`` is a non-empty list whose first item is a JSON object -> ``(body.error[0], False)``
+    3. ``body.errors`` is a non-empty list whose first item is a JSON object (Cloudflare/aggregator) -> ``(body.errors[0], False)``
+    4. ``body.type == "error"`` -> ``(body, True)``
+    5. Only when ``allow_flat_fallback`` is ``True`` (non-2xx HTTP) -> ``(body, False)``
+    """
+    if not isinstance(body, dict):
+        return None
+    err = body.get("error")
+    if isinstance(err, dict):
+        return err, False
+    if isinstance(err, list) and err and isinstance(err[0], dict):
+        return err[0], False
+    errs = body.get("errors")
+    if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+        return errs[0], False
+    if body.get("type") == "error":
+        return body, True
+    if allow_flat_fallback:
+        return body, False
+    return None
+
+
+def has_sse_error_frame(raw: dict[str, Any]) -> tuple[Any, bool] | None:
+    """Detect whether an SSE JSON object frame represents an upstream error.
+
+    - Matches ``extract_error_object(raw, allow_flat_fallback=False)`` first.
+    - Otherwise, if ``raw["error"]`` is present and non-falsy (excluding ``None``,
+      ``False``, ``0``, ``0.0``, ``""`` — while preserving ``'text'``, ``[]``,
+      ``42``, ``True``), returns ``(raw["error"], False)``.
+    - ``raw["error"]`` in ``(None, False, 0, "")`` and ``raw["errors"]`` in ``(None, [])``
+      return ``None`` so normal decoding continues.
+    """
+    extracted = extract_error_object(raw, allow_flat_fallback=False)
+    if extracted is not None:
+        return extracted
+    if "error" in raw:
+        val = raw["error"]
+        is_falsy_scalar = (
+            val is None
+            or val is False
+            or val == ""
+            or (isinstance(val, (int, float)) and not isinstance(val, bool) and val == 0)
+        )
+        if not is_falsy_scalar:
+            return val, False
+    return None
+
+
+def _status_number(value: Any) -> int | None:
+    """An HTTP status carried in ``error.code``, rejecting bools and non-ASCII/oversized strings."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and 100 <= value <= 599:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        stripped = value.lstrip("0")
+        if len(stripped) == 3:
+            number = int(stripped)
+            if 100 <= number <= 599:
+                return number
+    return None
+
+
+def _token_class(
+    error: dict[str, Any],
+    *,
+    is_flat_envelope: bool = False,
+) -> tuple[str, bool] | None:
+    """Classify ``[code, error_type, type]`` against ``_TOKEN_CLASSES``.
+
+    When ``is_flat_envelope`` is ``True``, the outer literal ``type == "error"``
+    marker is skipped so it can never mask a concrete ``code`` / ``error_type``.
+    """
+    raw_type = error.get("type")
+    values = (
+        error.get("code"),
+        error.get("error_type"),
+        None if (is_flat_envelope and raw_type == "error") else raw_type,
+    )
+    for tokens, code, retryable in _TOKEN_CLASSES:
+        for value in values:
+            if isinstance(value, str) and value in tokens:
+                return code, retryable
+    return None
+
+
+def _embedded_status(error: dict[str, Any]) -> int | None:
+    embedded = _status_number(error.get("code"))
+    if embedded in (401, 403, 429) or (embedded is not None and embedded >= 500):
+        return embedded
+    return None
+
+
+def _upstream_details(
+    error: dict[str, Any],
+    *,
+    is_flat_envelope: bool = False,
+) -> dict[str, Any] | None:
+    """Extract a prose-free ``TOKEN_SHAPE`` ``details.upstream.type`` token.
+
+    Field precedence is strictly separated from ``_token_class``:
+    - ``not is_flat_envelope``: ``type`` -> ``error_type`` (never copies ``code``).
+    - ``is_flat_envelope`` (``{"type":"error", ...}``): skips outer ``"error"``,
+      checks ``error_type`` -> non-all-digit string ``code``.
+    """
+    if not is_flat_envelope:
+        for token in (error.get("type"), error.get("error_type")):
+            if isinstance(token, str) and TOKEN_SHAPE.fullmatch(token) is not None:
+                return {"upstream": {"type": token}}
+        return None
+
+    et = error.get("error_type")
+    if isinstance(et, str) and TOKEN_SHAPE.fullmatch(et) is not None:
+        return {"upstream": {"type": et}}
+    code = error.get("code")
+    if (
+        isinstance(code, str)
+        and not (code.isascii() and code.isdigit())
+        and TOKEN_SHAPE.fullmatch(code) is not None
+    ):
+        return {"upstream": {"type": code}}
+    return None
+
+
+def _response_error(status: int, code: str | None = None) -> ModelError:
+    if status == 407:
+        return ModelError("invalid-request")
+    if code in _CONTEXT_OVERFLOW_CODES:
+        return ModelError("context-overflow")
+    if status in (401, 403):
+        return ModelError("model-auth")
+    if status == 429:
+        return ModelError("rate-limit", True)
+    if status >= 500:
+        return ModelError("transport", True)
+    return ModelError("invalid-request")
+
+
+def _non_2xx_error(
+    status: int,
+    err_obj: dict[str, Any] | None,
+    code: str | None,
+    started: float,
+    parsed_retry_after: int | None,
+    *,
+    is_flat_envelope: bool = False,
+) -> ModelError:
+    """Classify a real non-2xx HTTP response once with bounded diagnostics and ``Retry-After``."""
+    # Forward proxy 407 is always non-retryable invalid-request with zero details.
+    if status == 407:
+        return ModelError("invalid-request")
+    candidates: list[Any] = [code]
+    if isinstance(err_obj, dict):
+        raw_type = err_obj.get("type")
+        candidates.extend((
+            err_obj.get("code"),
+            err_obj.get("error_type"),
+            None if (is_flat_envelope and raw_type == "error") else raw_type,
+        ))
+    for cand in candidates:
+        if isinstance(cand, str) and cand in _CONTEXT_OVERFLOW_CODES:
+            # Context-overflow override MUST attach neither retryAfterMs nor details.transport.
+            return ModelError("context-overflow")
+    if status in (401, 403):
+        return ModelError("model-auth")
+    if status == 429:
+        details: dict[str, Any] = {"status": 429}
+        ra = 0
+        if parsed_retry_after is not None:
+            ra = parsed_retry_after
+            details["retryAfterMs"] = parsed_retry_after
+        return ModelError("rate-limit", True, ra, details=details)
+    if status >= 500:
+        ra = (
+            parsed_retry_after
+            if (status in (503, 529) and parsed_retry_after is not None)
+            else 0
+        )
+        return transport_error(
+            "http-response-5xx",
+            started,
+            {"status": status},
+            retry_after_ms=ra,
+        )
+    return ModelError("invalid-request")
+
+
+def _from_error_object(
+    status: int,
+    error: dict[str, Any],
+    started: float,
+    nbytes: int,
+    *,
+    is_flat_envelope: bool = False,
+) -> ModelError:
+    """Map a parsed error object from a 2xx non-SSE response with the wire token table."""
+    placed = _token_class(error, is_flat_envelope=is_flat_envelope)
+    if placed is not None:
+        if placed[0] == "transport":
+            return transport_error("non-sse-error-token", started, {"bytes": nbytes})
+        if placed[0] == "model-error":
+            return ModelError(
+                "model-error",
+                False,
+                details=_upstream_details(error, is_flat_envelope=is_flat_envelope),
+            )
+        return ModelError(*placed)
+    embedded = _embedded_status(error)
+    if embedded is not None:
+        failure = _response_error(embedded, None)
+        if failure.code == "transport":
+            return transport_error(
+                "non-sse-embedded-status",
+                started,
+                {"bytes": nbytes, "status": embedded},
+            )
+        return failure
+    return _response_error(status, None)
+
+
+def _stream_error(
+    value: Any,
+    started: float,
+    nbytes: int,
+    *,
+    is_flat_envelope: bool = False,
+) -> ModelError:
+    """Classify one SSE stream frame's error value."""
+    if not isinstance(value, dict):
+        return ModelError("model-error")
+    placed = _token_class(value, is_flat_envelope=is_flat_envelope)
+    if placed is None:
+        embedded = _embedded_status(value)
+        if embedded is not None:
+            failure = _response_error(embedded, None)
+            if failure.code == "transport":
+                return transport_error(
+                    "sse-embedded-status",
+                    started,
+                    {"bytes": nbytes, "status": embedded},
+                )
+            return failure
+        return ModelError(
+            "model-error",
+            details=_upstream_details(value, is_flat_envelope=is_flat_envelope),
+        )
+    code, retryable = placed
+    if code == "transport":
+        return transport_error("sse-error-token", started, {"bytes": nbytes})
+    details = (
+        _upstream_details(value, is_flat_envelope=is_flat_envelope)
+        if code == "model-error"
+        else None
+    )
+    return ModelError(code, retryable, details=details)
+
+
+def _bounded_text(sample: bytes, truncated: bool) -> str | None:
+    data = sample[:_NON_SSE_LIMIT]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if not truncated or exc.start < len(data) - 3:
+            return None
+        try:
+            return data[: exc.start].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+
+
+def _diagnostic_code(parsed: Any) -> str | None:
+    if not isinstance(parsed, dict):
+        return None
+    candidates: list[Any] = []
+    error = parsed.get("error")
+    if isinstance(error, str):
+        candidates.append(error)
+    candidates.append(parsed.get("code"))
+    for item in candidates:
+        if isinstance(item, str) and TOKEN_SHAPE.fullmatch(item) is not None:
+            return item
+    return None
+
+
+def _invalid_stream_seen(status: int, parsed: Any) -> ModelError:
+    details: dict[str, Any] = {"status": status}
+    code = _diagnostic_code(parsed)
+    if code is not None:
+        details["code"] = code
+    return ModelError("invalid-stream", details=details)
+
+
+def _non_sse_error(
+    status: int,
+    sample: bytes,
+    truncated: bool,
+    started: float,
+    nbytes: int,
+) -> ModelError:
+    """Classify a 2xx body that is not ``text/event-stream`` (byte-0 ``{`` + 64 KiB cap)."""
+    parsed: Any = None
+    if sample[:1] == b"{":
+        text = _bounded_text(sample, truncated)
+        if text is not None:
+            try:
+                parsed, _end = json.JSONDecoder(
+                    parse_constant=_reject_non_finite,
+                    parse_float=_parse_finite_float,
+                ).raw_decode(text)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                parsed = None
+    extracted = extract_error_object(parsed, allow_flat_fallback=False)
+    if extracted is not None:
+        err_obj, is_flat = extracted
+        return _from_error_object(
+            status,
+            err_obj,
+            started,
+            nbytes,
+            is_flat_envelope=is_flat,
+        )
+    return _invalid_stream_seen(status, parsed)
+
+
+async def _read_bounded_body(stream: Any, limit: int) -> tuple[bytes, bool, int]:
+    """Accumulate reads up to ``limit + 1`` bytes across TCP packet boundaries."""
+    sample = bytearray()
+    while len(sample) <= limit:
+        chunk = await stream.read(limit + 1 - len(sample))
+        if not chunk:
+            break
+        sample += chunk
+    nbytes = len(sample)
+    truncated = nbytes > limit
+    del sample[limit:]
+    return bytes(sample), truncated, nbytes
+
+
+async def _read_non_sse_body(stream: Any) -> tuple[bytes, bool, int]:
+    return await _read_bounded_body(stream, _NON_SSE_LIMIT)
+
+
+@asynccontextmanager
+async def open_sse_response(
+    *,
+    owner: Any,
+    proxy: ProxyConfig,
+    url: str,
+    headers: dict[str, str],
+    encoded_body: bytes,
+    aiohttp_details: dict[str, str],
+) -> AsyncIterator[tuple[Any, float, list[int | None]]]:
+    """Open an HTTP POST SSE response via ``aiohttp`` with uniform error classification.
+
+    Handles lazy ``aiohttp`` import, ``trust_env=False``, ``allow_redirects=False``,
+    proxy option injection, fast-return HTTP 407, ``Retry-After`` on 429/503/529,
+    bounded 8 KiB non-2xx error body parsing, strict SSE Content-Type enforcement
+    with 64 KiB 2xx non-SSE diagnostics, and single-attribution ``send-exception``
+    / ``stream-read-exception`` wrapping.
+    """
+    try:
+        import aiohttp
+    except ImportError:
+        raise ModelError(
+            "unsupported-capability",
+            details=dict(aiohttp_details),
+        ) from None
+
+    started = time.monotonic()
+    phase = "send"
+    stream_bytes_box: list[int | None] = [None]
+    try:
+        post_kwargs: dict[str, Any] = {
+            "data": encoded_body,
+            "headers": headers,
+            "allow_redirects": False,
+        }
+        apply_proxy_request_options(proxy, url, headers, post_kwargs)
+        if owner._session is None:
+            owner._session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=0),
+                timeout=aiohttp.ClientTimeout(total=None),
+                cookie_jar=aiohttp.DummyCookieJar(),
+                trust_env=False,
+            )
+        async with owner._session.post(url, **post_kwargs) as response:
+            phase = "response"
+            if response.status < 200 or response.status >= 300:
+                if response.status == 407:
+                    raise ModelError("invalid-request")
+                parsed_retry_after = (
+                    parse_retry_after_ms(response.headers.get("retry-after"))
+                    if response.status in (429, 503, 529)
+                    else None
+                )
+                err_obj: dict[str, Any] | None = None
+                code: str | None = None
+                is_flat = False
+                try:
+                    if response.content is not None:
+                        sample, truncated, _n = await _read_bounded_body(
+                            response.content, _NON_2XX_LIMIT
+                        )
+                        if not truncated:
+                            parsed_err = json.loads(
+                                sample.decode("utf-8"),
+                                parse_constant=_reject_non_finite,
+                                parse_float=_parse_finite_float,
+                            )
+                            extracted = extract_error_object(
+                                parsed_err, allow_flat_fallback=True
+                            )
+                            if extracted is not None:
+                                err_obj, is_flat = extracted
+                                raw_type = err_obj.get("type")
+                                raw_code = (
+                                    err_obj.get("code")
+                                    or err_obj.get("error_type")
+                                    or (
+                                        None
+                                        if (is_flat and raw_type == "error")
+                                        else raw_type
+                                    )
+                                )
+                                if isinstance(raw_code, str):
+                                    code = raw_code
+                except Exception:
+                    pass
+                raise _non_2xx_error(
+                    response.status,
+                    err_obj,
+                    code,
+                    started,
+                    parsed_retry_after,
+                    is_flat_envelope=is_flat,
+                )
+
+            if not _is_sse_content_type(response.headers.get("content-type", "")):
+                if response.content is None:
+                    raise invalid_stream_error("missing-response-body")
+                sample, truncated, nbytes = await _read_non_sse_body(response.content)
+                raise _non_sse_error(
+                    response.status, sample, truncated, started, nbytes
+                )
+
+            if response.content is None:
+                raise invalid_stream_error("missing-response-body")
+
+            stream_bytes_box[0] = 0
+            yield response, started, stream_bytes_box
+    except asyncio.CancelledError:
+        raise
+    except ModelError:
+        raise
+    except Exception:
+        if phase == "send":
+            raise transport_error("send-exception", started) from None
+        sb = stream_bytes_box[0]
+        extra = None if sb is None else {"bytes": sb}
+        raise transport_error("stream-read-exception", started, extra) from None
+
+
+def _translate_stream_error(
+    err: DecoderStreamError,
+    started: float,
+    total_bytes: int,
+) -> ModelError:
+    if err.value is None and err.upstream_fallback is not None:
+        return ModelError(
+            "model-error",
+            False,
+            details={"upstream": {"type": err.upstream_fallback}},
+        )
+    return _stream_error(
+        err.value,
+        started,
+        total_bytes,
+        is_flat_envelope=err.is_flat_envelope,
+    )
+
+
+async def run_sse_stream(
+    byte_chunks: AsyncIterator[bytes],
+    decoder: StreamDecoder,
+    *,
+    stream_limit: int,
+    started: float,
+    frame_limit: int = FRAME_LIMIT,
+    on_bytes: Callable[[int], None] | None = None,
+) -> AsyncIterator[dict[str, Any]]:
+    """Drive ``SseParser`` + a pure ``StreamDecoder`` over bounded 8 KiB sub-chunks until EOF."""
+    parser = SseParser(stream_limit=stream_limit, frame_limit=frame_limit)
+
+    def _emit_events(sse_events: list[SseEvent]) -> Iterator[dict[str, Any]]:
+        for sse_ev in sse_events:
+            try:
+                for out_ev in decoder.push(sse_ev):
+                    yield out_ev
+            except DecoderIncompleteStream:
+                raise _incomplete_stream_error(started, parser.total_bytes) from None
+            except DecoderStreamError as err:
+                raise _translate_stream_error(err, started, parser.total_bytes) from None
+
+    async for raw_chunk in byte_chunks:
+        if not raw_chunk:
+            continue
+        # Feed bounded STREAM_CHUNK sub-chunks so leading valid events (e.g. usage)
+        # are consumed before trailing out-of-bounds bytes trigger limit errors.
+        mv = memoryview(raw_chunk)
+        for offset in range(0, len(mv), STREAM_CHUNK):
+            piece = bytes(mv[offset : offset + STREAM_CHUNK])
+            try:
+                events = parser.push(piece)
+            except (SseStreamTooLargeError, SseFrameTooLargeError):
+                if on_bytes is not None:
+                    on_bytes(parser.total_bytes)
+                raise ModelError("model-stream-too-large") from None
+            except SseInvalidUtf8Error:
+                if on_bytes is not None:
+                    on_bytes(parser.total_bytes)
+                raise transport_error(
+                    "stream-read-exception", started, {"bytes": parser.total_bytes}
+                ) from None
+            if on_bytes is not None:
+                on_bytes(parser.total_bytes)
+            for out_ev in _emit_events(events):
+                yield out_ev
+
+    try:
+        finished = parser.finish()
+    except (SseStreamTooLargeError, SseFrameTooLargeError):
+        raise ModelError("model-stream-too-large") from None
+    except SseInvalidUtf8Error:
+        raise transport_error(
+            "stream-read-exception", started, {"bytes": parser.total_bytes}
+        ) from None
+
+    if finished.truncated_tail:
+        raise _incomplete_stream_error(started, parser.total_bytes)
+
+    if finished.trailing_event is not None:
+        for out_ev in _emit_events([finished.trailing_event]):
+            yield out_ev
+
+    try:
+        result = decoder.finish()
+    except DecoderIncompleteStream:
+        raise _incomplete_stream_error(started, parser.total_bytes) from None
+    except DecoderStreamError as err:
+        raise _translate_stream_error(err, started, parser.total_bytes) from None
+    yield result

@@ -33,6 +33,26 @@ TRANSPORT_SOURCES = (
     "stream-read-exception",
 )
 
+# Strictly closed 16-value prose-free attribution enum for SSE/L2 ``invalid-stream`` failures.
+INVALID_STREAM_REASONS: frozenset[str] = frozenset({
+    "malformed-json",
+    "non-object-frame",
+    "invalid-choices",
+    "invalid-delta",
+    "invalid-tool-call",
+    "conflicting-tool-identity",
+    "incomplete-tool-call",
+    "duplicate-tool-id",
+    "tool-call-limit",
+    "disallowed-tool-call",
+    "legacy-function-call",
+    "invalid-content-block",
+    "unexpected-post-terminal-output",
+    "empty-tool-stop",
+    "invalid-result-shape",
+    "missing-response-body",
+})
+
 # ``status`` is a real HTTP 5xx or a number embedded in an error object.
 _STATUS_SOURCES = frozenset({
     "http-response-5xx",
@@ -155,6 +175,13 @@ def emit_transport_diagnostic(
             # A diagnostic sink must not change the failure the protocol is raising.
             pass
     return dict(event)
+
+
+def invalid_stream_error(reason: str) -> ModelError:
+    """Build a non-retryable ``ModelError('invalid-stream')`` carrying closed-enum ``details.reason``."""
+    if not isinstance(reason, str) or reason not in INVALID_STREAM_REASONS:
+        raise ValueError(f"invalid-stream reason must belong to INVALID_STREAM_REASONS: {reason!r}")
+    return ModelError("invalid-stream", False, 0, details={"reason": reason})
 
 
 def transport_error(
@@ -317,13 +344,19 @@ def public_diagnostics(code: str, details: Any) -> dict[str, Any] | None:
         return None
 
     if code == "invalid-stream":
+        # Disjoint union:
+        # 1) 2xx non-SSE failure: { status: 200..=299, code? } (strips reason & all other keys)
+        # 2) SSE / L2 validation failure: { reason } from closed 16-enum INVALID_STREAM_REASONS
         st_is = _int_in_range(details.get("status"), 200, 299)
-        if st_is is None:
-            return None
-        out_is: dict[str, Any] = {"status": st_is}
-        dcode = details.get("code")
-        if isinstance(dcode, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(dcode) is not None:
-            out_is["code"] = dcode
-        return out_is
+        if st_is is not None:
+            out_is: dict[str, Any] = {"status": st_is}
+            dcode = details.get("code")
+            if isinstance(dcode, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(dcode) is not None:
+                out_is["code"] = dcode
+            return out_is
+        reason = details.get("reason")
+        if isinstance(reason, str) and reason in INVALID_STREAM_REASONS:
+            return {"reason": reason}
+        return None
 
     return None

@@ -6,18 +6,21 @@
 //! `redacted_thinking` blocks while safely stripping unsigned cross-model reasoning history,
 //! and normalizes total-semantics 5-field `Usage` (`input = input_tokens + cache_read + cache_creation`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use async_stream::try_stream;
 use serde_json::{Map, Value, json};
 
-use super::chat_completions::{
-    FRAME_LIMIT, STREAM_CHUNK, add_semantic, incomplete_stream_error, model_error,
-    open_sse_response, parse_event_frame, stream_error, stream_limits, transport_error,
+use super::proxy::TransportClient;
+use super::sse::SseEvent;
+use super::transport_diagnostics::invalid_stream_error;
+use super::usage::AnthropicUsageAccumulator;
+use super::wire::{
+    DecoderError, MAX_TOOL_CALLS, SseStreamDecoder, add_semantic, detect_sse_error_frame,
+    model_error, open_sse_response, parse_json_object_frame, run_sse_stream, safe_non_negative_u64,
+    stream_limits,
 };
 use crate::{
     definitions::LAYER7_NOTICE_NAMES,
-    definitions::provider::safe_integer,
     errors::{Error, Result},
     llm::ModelStream,
 };
@@ -486,85 +489,628 @@ pub(crate) fn wire_body(
     Value::Object(body)
 }
 
-#[derive(Default)]
-struct AnthUsageState {
-    raw_input: Option<u64>,
-    output: Option<u64>,
-    cache_read: Option<u64>,
-    cache_write: Option<u64>,
+// ==================== Pure Synchronous AnthropicStreamDecoder ====================
+
+struct CompletedToolCall {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
-impl AnthUsageState {
-    fn ingest(&mut self, raw: &Value) -> Result<()> {
-        let Some(obj) = raw.as_object() else {
-            return Err(model_error("invalid-usage", false));
-        };
-        if let Some(v) = obj.get("input_tokens").filter(|v| !v.is_null()) {
-            self.raw_input = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
-        }
-        if let Some(v) = obj.get("output_tokens").filter(|v| !v.is_null()) {
-            self.output = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
-        }
-        if let Some(v) = obj.get("cache_read_input_tokens").filter(|v| !v.is_null()) {
-            self.cache_read = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
-        }
-        if let Some(v) = obj.get("cache_creation_input_tokens").filter(|v| !v.is_null()) {
-            self.cache_write = Some(safe_integer(v).ok_or_else(|| model_error("invalid-usage", false))?);
-        }
-        Ok(())
-    }
-
-    fn to_normalized(&self) -> (Value, Vec<Value>) {
-        let mut u = Map::new();
-        let mut fields = Vec::new();
-        if self.raw_input.is_some() || self.cache_read.is_some() || self.cache_write.is_some() {
-            let total_in = self
-                .raw_input
-                .unwrap_or(0)
-                .saturating_add(self.cache_read.unwrap_or(0))
-                .saturating_add(self.cache_write.unwrap_or(0));
-            u.insert("input".into(), json!(total_in));
-            fields.push(json!("input"));
-        }
-        if let Some(out) = self.output {
-            u.insert("output".into(), json!(out));
-            fields.push(json!("output"));
-        }
-        if let Some(cr) = self.cache_read {
-            u.insert("cacheRead".into(), json!(cr));
-            fields.push(json!("cacheRead"));
-        }
-        if let Some(cw) = self.cache_write {
-            u.insert("cacheWrite".into(), json!(cw));
-            fields.push(json!("cacheWrite"));
-        }
-        (Value::Object(u), fields)
-    }
-}
-
-enum OpenBlock {
+enum BlockSlot {
     Text {
-        block_pos: usize,
+        block_pos: Option<usize>,
     },
     Thinking {
-        block_pos: usize,
+        block_pos: Option<usize>,
         signature: String,
     },
     RedactedThinking {
-        _block_pos: usize,
+        _block_pos: Option<usize>,
     },
     ToolUse {
         id: String,
         name: String,
         partial_json: String,
-        initial_input: Option<Value>,
+        initial_input: Option<String>,
+        saw_non_empty_json_delta: bool,
     },
+    Ignored,
+    Closed,
 }
+
+fn optional_str_with_reason<'a>(
+    val: Option<&'a Value>,
+    reason: &'static str,
+) -> std::result::Result<Option<&'a str>, DecoderError> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(DecoderError::Invalid(invalid_stream_error(reason))),
+    }
+}
+
+/// Pure synchronous Anthropic Messages SSE state machine (zero clocks, zero sinks, zero I/O).
+pub(crate) struct AnthropicStreamDecoder {
+    semantic_limit: u64,
+    disallow_tools: bool,
+    semantic: u64,
+    text: String,
+    blocks: Vec<Value>,
+    slots: BTreeMap<u64, BlockSlot>,
+    tool_use_count: usize,
+    completed_tool_calls: BTreeMap<u64, CompletedToolCall>,
+    usage_state: AnthropicUsageAccumulator,
+    stop_reason: Option<&'static str>,
+    stopped: bool,
+    pending_result: Option<Value>,
+}
+
+impl AnthropicStreamDecoder {
+    pub(crate) fn new(semantic_limit: u64, disallow_tools: bool) -> Self {
+        Self {
+            semantic_limit,
+            disallow_tools,
+            semantic: 0,
+            text: String::new(),
+            blocks: Vec::new(),
+            slots: BTreeMap::new(),
+            tool_use_count: 0,
+            completed_tool_calls: BTreeMap::new(),
+            usage_state: AnthropicUsageAccumulator::default(),
+            stop_reason: None,
+            stopped: false,
+            pending_result: None,
+        }
+    }
+
+    fn close_block(&mut self, cidx: u64, slot: BlockSlot) {
+        match slot {
+            BlockSlot::Thinking {
+                block_pos,
+                signature,
+            } => {
+                if !signature.is_empty() {
+                    let pos = match block_pos {
+                        Some(p) => p,
+                        None => {
+                            let p = self.blocks.len();
+                            self.blocks.push(json!({"type": "reasoning", "text": ""}));
+                            p
+                        }
+                    };
+                    self.blocks[pos]["signature"] = json!(signature);
+                }
+            }
+            BlockSlot::ToolUse {
+                id,
+                name,
+                partial_json,
+                initial_input,
+                saw_non_empty_json_delta,
+            } => {
+                let arguments = if saw_non_empty_json_delta {
+                    partial_json
+                } else if let Some(init) = initial_input {
+                    init
+                } else {
+                    String::new()
+                };
+                self.completed_tool_calls
+                    .insert(cidx, CompletedToolCall { id, name, arguments });
+            }
+            BlockSlot::Text { .. }
+            | BlockSlot::RedactedThinking { .. }
+            | BlockSlot::Ignored
+            | BlockSlot::Closed => {}
+        }
+    }
+}
+
+impl SseStreamDecoder for AnthropicStreamDecoder {
+    fn push(
+        &mut self,
+        event: SseEvent,
+        out: &mut Vec<Value>,
+    ) -> std::result::Result<(), DecoderError> {
+        let trimmed = event.data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+
+        let raw_map = parse_json_object_frame(&event.data)?;
+        let ev = Value::Object(raw_map);
+        let ev_type = ev
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| event.event.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+
+        if ev_type == "ping" {
+            return Ok(());
+        }
+        if self.stopped {
+            return Err(DecoderError::Invalid(invalid_stream_error(
+                "unexpected-post-terminal-output",
+            )));
+        }
+        if ev_type == "error" || detect_sse_error_frame(&ev) {
+            return Err(DecoderError::StreamError(ev));
+        }
+
+        match ev_type {
+            "message_start" => match ev.get("message") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(msg)) => {
+                    if let Some(u_raw) = msg.get("usage").filter(|v| !v.is_null())
+                        && self.usage_state.ingest(u_raw)?
+                    {
+                        let (u, _) = self.usage_state.to_normalized()?;
+                        out.push(json!({"type": "usage", "usage": u, "finalFields": []}));
+                    }
+                }
+                Some(_) => {
+                    return Err(DecoderError::Invalid(invalid_stream_error(
+                        "invalid-content-block",
+                    )));
+                }
+            },
+            "content_block_start" => {
+                let cidx = ev
+                    .get("index")
+                    .and_then(safe_non_negative_u64)
+                    .ok_or_else(|| {
+                        DecoderError::Invalid(invalid_stream_error("invalid-content-block"))
+                    })?;
+                let cb = ev
+                    .get("content_block")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        DecoderError::Invalid(invalid_stream_error("invalid-content-block"))
+                    })?;
+                match cb.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        let init =
+                            optional_str_with_reason(cb.get("text"), "invalid-content-block")?
+                                .unwrap_or_default();
+                        let block_pos = if !init.is_empty() {
+                            self.semantic = add_semantic(self.semantic, init, self.semantic_limit)?;
+                            self.text.push_str(init);
+                            let pos = self.blocks.len();
+                            self.blocks.push(json!({"type": "text", "text": init}));
+                            out.push(json!({
+                                "type": "delta",
+                                "kind": "text",
+                                "text": init,
+                                "blockIndex": pos,
+                            }));
+                            Some(pos)
+                        } else {
+                            None
+                        };
+                        self.slots.insert(cidx, BlockSlot::Text { block_pos });
+                    }
+                    Some("thinking") => {
+                        let init =
+                            optional_str_with_reason(cb.get("thinking"), "invalid-content-block")?
+                                .unwrap_or_default();
+                        let sig =
+                            optional_str_with_reason(cb.get("signature"), "invalid-content-block")?
+                                .unwrap_or_default();
+                        if !sig.is_empty() {
+                            self.semantic = add_semantic(self.semantic, sig, self.semantic_limit)?;
+                        }
+                        let block_pos = if !init.is_empty() {
+                            self.semantic = add_semantic(self.semantic, init, self.semantic_limit)?;
+                            let pos = self.blocks.len();
+                            self.blocks.push(json!({"type": "reasoning", "text": init}));
+                            out.push(json!({
+                                "type": "delta",
+                                "kind": "reasoning",
+                                "text": init,
+                                "blockIndex": pos,
+                            }));
+                            Some(pos)
+                        } else {
+                            None
+                        };
+                        self.slots.insert(
+                            cidx,
+                            BlockSlot::Thinking {
+                                block_pos,
+                                signature: sig.to_owned(),
+                            },
+                        );
+                    }
+                    Some("redacted_thinking") => {
+                        let rdata =
+                            optional_str_with_reason(cb.get("data"), "invalid-content-block")?
+                                .unwrap_or_default();
+                        // Never emit an empty `redactedData` block (L2 attempt rejects empty string).
+                        let block_pos = if !rdata.is_empty() {
+                            self.semantic =
+                                add_semantic(self.semantic, rdata, self.semantic_limit)?;
+                            let pos = self.blocks.len();
+                            self.blocks.push(json!({
+                                "type": "reasoning",
+                                "text": "",
+                                "redactedData": rdata,
+                            }));
+                            Some(pos)
+                        } else {
+                            None
+                        };
+                        self.slots.insert(
+                            cidx,
+                            BlockSlot::RedactedThinking {
+                                _block_pos: block_pos,
+                            },
+                        );
+                    }
+                    Some("tool_use") => {
+                        if self.tool_use_count >= MAX_TOOL_CALLS {
+                            return Err(DecoderError::Invalid(invalid_stream_error(
+                                "tool-call-limit",
+                            )));
+                        }
+                        let id = optional_str_with_reason(cb.get("id"), "invalid-tool-call")?
+                            .unwrap_or_default()
+                            .to_owned();
+                        let name = optional_str_with_reason(cb.get("name"), "invalid-tool-call")?
+                            .unwrap_or_default()
+                            .to_owned();
+                        let initial_input = match cb.get("input") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Object(m)) => {
+                                if m.is_empty() {
+                                    None
+                                } else {
+                                    let serialized = Value::Object(m.clone()).to_string();
+                                    self.semantic = add_semantic(
+                                        self.semantic,
+                                        &serialized,
+                                        self.semantic_limit,
+                                    )?;
+                                    Some(serialized)
+                                }
+                            }
+                            Some(_) => {
+                                return Err(DecoderError::Invalid(invalid_stream_error(
+                                    "invalid-tool-call",
+                                )));
+                            }
+                        };
+                        self.tool_use_count += 1;
+                        self.slots.insert(
+                            cidx,
+                            BlockSlot::ToolUse {
+                                id,
+                                name,
+                                partial_json: String::new(),
+                                initial_input,
+                                saw_non_empty_json_delta: false,
+                            },
+                        );
+                    }
+                    Some(_) => {
+                        // Unknown content block type (e.g. `server_tool_use`, `web_search_tool_result`).
+                        self.slots.insert(cidx, BlockSlot::Ignored);
+                    }
+                    None => {
+                        return Err(DecoderError::Invalid(invalid_stream_error(
+                            "invalid-content-block",
+                        )));
+                    }
+                }
+            }
+            "content_block_delta" => {
+                let cidx = ev
+                    .get("index")
+                    .and_then(safe_non_negative_u64)
+                    .ok_or_else(|| {
+                        DecoderError::Invalid(invalid_stream_error("invalid-content-block"))
+                    })?;
+                match self.slots.get(&cidx) {
+                    Some(BlockSlot::Ignored) => return Ok(()),
+                    None | Some(BlockSlot::Closed) => {
+                        return Err(DecoderError::Invalid(invalid_stream_error(
+                            "invalid-content-block",
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                let delta = match ev.get("delta") {
+                    None | Some(Value::Null) => return Ok(()),
+                    Some(Value::Object(d)) => d,
+                    Some(_) => {
+                        return Err(DecoderError::Invalid(invalid_stream_error(
+                            "invalid-content-block",
+                        )));
+                    }
+                };
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        let chunk_txt =
+                            optional_str_with_reason(delta.get("text"), "invalid-content-block")?;
+                        let Some(BlockSlot::Text { block_pos }) = self.slots.get_mut(&cidx) else {
+                            return Err(DecoderError::Invalid(invalid_stream_error(
+                                "invalid-content-block",
+                            )));
+                        };
+                        if let Some(txt) = chunk_txt.filter(|s| !s.is_empty()) {
+                            self.semantic = add_semantic(self.semantic, txt, self.semantic_limit)?;
+                            self.text.push_str(txt);
+                            let pos = match *block_pos {
+                                Some(p) => {
+                                    let prev = self.blocks[p]["text"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                    self.blocks[p]["text"] = json!(format!("{prev}{txt}"));
+                                    p
+                                }
+                                None => {
+                                    let p = self.blocks.len();
+                                    self.blocks.push(json!({"type": "text", "text": txt}));
+                                    *block_pos = Some(p);
+                                    p
+                                }
+                            };
+                            out.push(json!({
+                                "type": "delta",
+                                "kind": "text",
+                                "text": txt,
+                                "blockIndex": pos,
+                            }));
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        let chunk_th = optional_str_with_reason(
+                            delta.get("thinking"),
+                            "invalid-content-block",
+                        )?;
+                        let Some(BlockSlot::Thinking { block_pos, .. }) =
+                            self.slots.get_mut(&cidx)
+                        else {
+                            return Err(DecoderError::Invalid(invalid_stream_error(
+                                "invalid-content-block",
+                            )));
+                        };
+                        if let Some(th) = chunk_th.filter(|s| !s.is_empty()) {
+                            self.semantic = add_semantic(self.semantic, th, self.semantic_limit)?;
+                            let pos = match *block_pos {
+                                Some(p) => {
+                                    let prev = self.blocks[p]["text"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                    self.blocks[p]["text"] = json!(format!("{prev}{th}"));
+                                    p
+                                }
+                                None => {
+                                    let p = self.blocks.len();
+                                    self.blocks.push(json!({"type": "reasoning", "text": th}));
+                                    *block_pos = Some(p);
+                                    p
+                                }
+                            };
+                            out.push(json!({
+                                "type": "delta",
+                                "kind": "reasoning",
+                                "text": th,
+                                "blockIndex": pos,
+                            }));
+                        }
+                    }
+                    Some("signature_delta") => {
+                        let sig_part = optional_str_with_reason(
+                            delta.get("signature"),
+                            "invalid-content-block",
+                        )?;
+                        let Some(BlockSlot::Thinking { signature, .. }) =
+                            self.slots.get_mut(&cidx)
+                        else {
+                            return Err(DecoderError::Invalid(invalid_stream_error(
+                                "invalid-content-block",
+                            )));
+                        };
+                        if let Some(sig) = sig_part.filter(|s| !s.is_empty()) {
+                            self.semantic = add_semantic(self.semantic, sig, self.semantic_limit)?;
+                            signature.push_str(sig);
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        let part = optional_str_with_reason(
+                            delta.get("partial_json"),
+                            "invalid-tool-call",
+                        )?;
+                        let Some(BlockSlot::ToolUse {
+                            partial_json,
+                            saw_non_empty_json_delta,
+                            ..
+                        }) = self.slots.get_mut(&cidx)
+                        else {
+                            return Err(DecoderError::Invalid(invalid_stream_error(
+                                "invalid-content-block",
+                            )));
+                        };
+                        // ONLY non-empty `partial_json` switches into incremental buffer
+                        // (empty `""` preserves `content_block_start.tool_use.input`).
+                        if let Some(p) = part.filter(|s| !s.is_empty()) {
+                            self.semantic = add_semantic(self.semantic, p, self.semantic_limit)?;
+                            *saw_non_empty_json_delta = true;
+                            partial_json.push_str(p);
+                        }
+                    }
+                    _ => {
+                        // Unknown delta types (e.g. `citations_delta`) are safely ignored.
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let Some(cidx) = ev.get("index").and_then(safe_non_negative_u64)
+                    && let Some(slot) = self.slots.get_mut(&cidx)
+                    && !matches!(slot, BlockSlot::Closed)
+                {
+                    let prev = std::mem::replace(slot, BlockSlot::Closed);
+                    self.close_block(cidx, prev);
+                }
+            }
+            "message_delta" => {
+                if let Some(u_raw) = ev.get("usage").filter(|v| !v.is_null())
+                    && self.usage_state.ingest(u_raw)?
+                {
+                    let (u, _) = self.usage_state.to_normalized()?;
+                    out.push(json!({"type": "usage", "usage": u, "finalFields": []}));
+                }
+                match ev.get("delta") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(delta)) => match delta.get("stop_reason") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(s)) if s.is_empty() => {}
+                        Some(Value::String(sr)) => {
+                            self.stop_reason = Some(match sr.as_str() {
+                                "end_turn" | "stop_sequence" | "pause_turn" | "stop" => "stop",
+                                "tool_use" | "tool_calls" => "tools",
+                                "max_tokens" | "length" => "length",
+                                "model_context_window_exceeded" => {
+                                    return Err(DecoderError::Invalid(model_error(
+                                        "context-overflow",
+                                        false,
+                                    )));
+                                }
+                                "refusal" => {
+                                    return Err(DecoderError::Invalid(
+                                        model_error("model-error", false)
+                                            .with_details(json!({"upstream": {"type": "refusal"}})),
+                                    ));
+                                }
+                                _ => {
+                                    return Err(DecoderError::Invalid(model_error(
+                                        "unsupported-finish-reason",
+                                        false,
+                                    )));
+                                }
+                            });
+                        }
+                        Some(_) => {
+                            return Err(DecoderError::Invalid(model_error(
+                                "unsupported-finish-reason",
+                                false,
+                            )));
+                        }
+                    },
+                    Some(_) => {
+                        return Err(DecoderError::Invalid(invalid_stream_error("invalid-delta")));
+                    }
+                }
+            }
+            "message_stop" => {
+                // Flush ALL remaining unclosed blocks in ascending `cidx` order.
+                let open_keys: Vec<u64> = self.slots.keys().copied().collect();
+                for cidx in open_keys {
+                    if let Some(slot) = self.slots.get_mut(&cidx)
+                        && !matches!(slot, BlockSlot::Closed)
+                    {
+                        let prev = std::mem::replace(slot, BlockSlot::Closed);
+                        self.close_block(cidx, prev);
+                    }
+                }
+
+                // Check `toolChoice == "none"` BEFORE `stop == "length"` clears tool calls.
+                if self.disallow_tools && !self.completed_tool_calls.is_empty() {
+                    return Err(DecoderError::Invalid(invalid_stream_error(
+                        "disallowed-tool-call",
+                    )));
+                }
+
+                let (u, final_fields) = self.usage_state.to_normalized()?;
+                if !final_fields.is_empty() {
+                    out.push(json!({
+                        "type": "usage",
+                        "usage": u.clone(),
+                        "finalFields": final_fields.clone(),
+                    }));
+                }
+
+                let mut stop = self.stop_reason.unwrap_or(
+                    if !self.completed_tool_calls.is_empty() {
+                        "tools"
+                    } else {
+                        "stop"
+                    },
+                );
+                let mut tool_calls = Vec::new();
+                if stop != "length" {
+                    let mut seen_ids = HashSet::with_capacity(self.completed_tool_calls.len());
+                    for tc in self.completed_tool_calls.values() {
+                        if tc.id.is_empty() || tc.name.is_empty() {
+                            return Err(DecoderError::Invalid(invalid_stream_error(
+                                "incomplete-tool-call",
+                            )));
+                        }
+                        if !seen_ids.insert(tc.id.as_str()) {
+                            return Err(DecoderError::Invalid(invalid_stream_error(
+                                "duplicate-tool-id",
+                            )));
+                        }
+                        let args = if tc.arguments.trim().is_empty() {
+                            "{}"
+                        } else {
+                            tc.arguments.as_str()
+                        };
+                        tool_calls.push(json!({
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": args,
+                        }));
+                    }
+                    if stop == "stop" && !tool_calls.is_empty() {
+                        stop = "tools";
+                    }
+                    if stop == "tools" && tool_calls.is_empty() {
+                        return Err(DecoderError::Invalid(invalid_stream_error(
+                            "empty-tool-stop",
+                        )));
+                    }
+                }
+
+                let mut res_ev = json!({
+                    "type": "result",
+                    "text": self.text,
+                    "blocks": self.blocks,
+                    "stop": stop,
+                    "usage": u,
+                    "finalFields": final_fields,
+                });
+                if !tool_calls.is_empty() {
+                    res_ev["toolCalls"] = Value::Array(tool_calls);
+                }
+                self.pending_result = Some(res_ev);
+                self.stopped = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut Vec<Value>) -> std::result::Result<(), DecoderError> {
+        let Some(res) = self.pending_result.take() else {
+            return Err(DecoderError::IncompleteStream);
+        };
+        out.push(res);
+        Ok(())
+    }
+}
+
+// ==================== Thin Async Transport Wrapper ====================
 
 pub(crate) async fn stream_selected_with_transport(
     request: Value,
     entry: &Value,
-    transport: &super::proxy::TransportClient,
+    transport: &TransportClient,
 ) -> Result<ModelStream> {
     let provider = request
         .get("provider")
@@ -588,325 +1134,9 @@ pub(crate) async fn stream_selected_with_transport(
         transport,
     )
     .await?;
-    let mut bytes = response.bytes_stream();
     let (semantic_limit, stream_limit) = stream_limits(Some(entry), payload);
-
-    let stream = try_stream! {
-        let mut buffer = Vec::<u8>::new();
-        let mut total = 0u64;
-        let mut semantic = 0u64;
-        let mut text = String::new();
-        let mut blocks = Vec::<Value>::new();
-        let mut open_blocks = BTreeMap::<u64, OpenBlock>::new();
-        let mut tool_calls = Vec::<Value>::new();
-        let mut usage_state = AnthUsageState::default();
-        let mut stop_reason: Option<&'static str> = None;
-        let mut stopped = false;
-
-        while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
-            let chunk = match chunk {
-                Ok(c) => c,
-                Err(_) => {
-                    Err(transport_error("stream-read-exception", started, Some(total), None))?
-                }
-            };
-            let mut offset = 0;
-            while offset < chunk.len() {
-                let end = (offset + STREAM_CHUNK).min(chunk.len());
-                total = total.saturating_add((end - offset) as u64);
-                if total > stream_limit {
-                    Err(model_error("model-stream-too-large", false))?;
-                }
-                buffer.extend_from_slice(&chunk[offset..end]);
-                offset = end;
-
-                loop {
-                    let delim = (0..buffer.len()).find_map(|i| {
-                        if buffer[i..].starts_with(b"\r\n\r\n") { Some((i, 4)) }
-                        else if buffer[i..].starts_with(b"\n\r\n") { Some((i, 3)) }
-                        else if buffer[i..].starts_with(b"\n\n") { Some((i, 2)) }
-                        else { None }
-                    });
-                    let Some((idx, width)) = delim else {
-                        if buffer.len() as u64 > FRAME_LIMIT {
-                            Err(model_error("model-stream-too-large", false))?;
-                        }
-                        break;
-                    };
-                    let frame: Vec<u8> = buffer.drain(..idx + width).take(idx).collect();
-                    let (sse_event, data_lines) = match parse_event_frame(&frame) {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            if error.code == "transport" {
-                                Err(transport_error("stream-read-exception", started, Some(total), None))?
-                            }
-                            Err(error)?
-                        }
-                    };
-                    if data_lines.is_empty() {
-                        continue;
-                    }
-                    let joined = data_lines.join("\n");
-                    let ev: Value = serde_json::from_str(&joined)
-                        .map_err(|_| model_error("invalid-stream", false))?;
-                    let ev_type = ev
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .or(sse_event.as_deref())
-                        .unwrap_or_default();
-
-                    match ev_type {
-                        "ping" => {}
-                        "error" => {
-                            let err_obj = ev.get("error").unwrap_or(&ev);
-                            Err(stream_error(err_obj, started, total))?;
-                        }
-                        "message_start" => {
-                            if let Some(u_raw) = ev.pointer("/message/usage").filter(|v| !v.is_null()) {
-                                usage_state.ingest(u_raw)?;
-                                let (u, _) = usage_state.to_normalized();
-                                yield json!({"type": "usage", "usage": u, "finalFields": []});
-                            }
-                        }
-                        "content_block_start" => {
-                            let cidx = ev["index"]
-                                .as_u64()
-                                .ok_or_else(|| model_error("invalid-stream", false))?;
-                            let cb = ev
-                                .get("content_block")
-                                .and_then(Value::as_object)
-                                .ok_or_else(|| model_error("invalid-stream", false))?;
-                            match cb.get("type").and_then(Value::as_str) {
-                                Some("text") => {
-                                    let init = cb.get("text").and_then(Value::as_str).unwrap_or_default();
-                                    let pos = blocks.len();
-                                    blocks.push(json!({"type": "text", "text": init}));
-                                    open_blocks.insert(cidx, OpenBlock::Text { block_pos: pos });
-                                    if !init.is_empty() {
-                                        semantic = add_semantic(semantic, init, semantic_limit)?;
-                                        text.push_str(init);
-                                        yield json!({"type": "delta", "kind": "text", "text": init, "blockIndex": pos});
-                                    }
-                                }
-                                Some("thinking") => {
-                                    let init = cb.get("thinking").and_then(Value::as_str).unwrap_or_default();
-                                    let sig = cb.get("signature").and_then(Value::as_str).unwrap_or_default().to_owned();
-                                    let pos = blocks.len();
-                                    blocks.push(json!({"type": "reasoning", "text": init}));
-                                    open_blocks.insert(cidx, OpenBlock::Thinking { block_pos: pos, signature: sig });
-                                    if !init.is_empty() {
-                                        semantic = add_semantic(semantic, init, semantic_limit)?;
-                                        yield json!({"type": "delta", "kind": "reasoning", "text": init, "blockIndex": pos});
-                                    }
-                                }
-                                Some("redacted_thinking") => {
-                                    let rdata = cb
-                                        .get("data")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default();
-                                    let pos = blocks.len();
-                                    let mut b = json!({
-                                        "type": "reasoning",
-                                        "text": "",
-                                    });
-                                    if !rdata.is_empty() {
-                                        b["redactedData"] = json!(rdata);
-                                    }
-                                    blocks.push(b);
-                                    open_blocks.insert(cidx, OpenBlock::RedactedThinking { _block_pos: pos });
-                                }
-                                Some("tool_use") => {
-                                    let id = cb
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                        .ok_or_else(|| model_error("invalid-stream", false))?
-                                        .to_owned();
-                                    let name = cb
-                                        .get("name")
-                                        .and_then(Value::as_str)
-                                        .filter(|s| !s.is_empty())
-                                        .ok_or_else(|| model_error("invalid-stream", false))?
-                                        .to_owned();
-                                    let init_in = cb
-                                        .get("input")
-                                        .filter(|v| v.is_object() && !v.as_object().unwrap().is_empty())
-                                        .cloned();
-                                    open_blocks.insert(
-                                        cidx,
-                                        OpenBlock::ToolUse {
-                                            id,
-                                            name,
-                                            partial_json: String::new(),
-                                            initial_input: init_in,
-                                        },
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                        "content_block_delta" => {
-                            let cidx = ev["index"]
-                                .as_u64()
-                                .ok_or_else(|| model_error("invalid-stream", false))?;
-                            let delta = ev
-                                .get("delta")
-                                .and_then(Value::as_object)
-                                .ok_or_else(|| model_error("invalid-stream", false))?;
-                            match delta.get("type").and_then(Value::as_str) {
-                                Some("text_delta") => {
-                                    let chunk_txt = delta
-                                        .get("text")
-                                        .and_then(Value::as_str)
-                                        .ok_or_else(|| model_error("invalid-stream", false))?;
-                                    if !chunk_txt.is_empty() {
-                                        semantic = add_semantic(semantic, chunk_txt, semantic_limit)?;
-                                        text.push_str(chunk_txt);
-                                        if let Some(OpenBlock::Text { block_pos }) = open_blocks.get(&cidx) {
-                                            let prev = blocks[*block_pos]["text"].as_str().unwrap_or_default().to_owned();
-                                            blocks[*block_pos]["text"] = json!(format!("{prev}{chunk_txt}"));
-                                            yield json!({"type": "delta", "kind": "text", "text": chunk_txt, "blockIndex": *block_pos});
-                                        }
-                                    }
-                                }
-                                Some("thinking_delta") => {
-                                    let chunk_th = delta
-                                        .get("thinking")
-                                        .and_then(Value::as_str)
-                                        .ok_or_else(|| model_error("invalid-stream", false))?;
-                                    if !chunk_th.is_empty() {
-                                        semantic = add_semantic(semantic, chunk_th, semantic_limit)?;
-                                        if let Some(OpenBlock::Thinking { block_pos, .. }) = open_blocks.get(&cidx) {
-                                            let prev = blocks[*block_pos]["text"].as_str().unwrap_or_default().to_owned();
-                                            blocks[*block_pos]["text"] = json!(format!("{prev}{chunk_th}"));
-                                            yield json!({"type": "delta", "kind": "reasoning", "text": chunk_th, "blockIndex": *block_pos});
-                                        }
-                                    }
-                                }
-                                Some("signature_delta") => {
-                                    if let Some(sig_part) = delta.get("signature").and_then(Value::as_str)
-                                        && let Some(OpenBlock::Thinking { signature, .. }) = open_blocks.get_mut(&cidx)
-                                    {
-                                        signature.push_str(sig_part);
-                                    }
-                                }
-                                Some("input_json_delta") => {
-                                    let part = delta
-                                        .get("partial_json")
-                                        .and_then(Value::as_str)
-                                        .ok_or_else(|| model_error("invalid-stream", false))?;
-                                    semantic = add_semantic(semantic, part, semantic_limit)?;
-                                    if let Some(OpenBlock::ToolUse { partial_json, .. }) = open_blocks.get_mut(&cidx) {
-                                        partial_json.push_str(part);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        "content_block_stop" => {
-                            if let Some(cidx) = ev.get("index").and_then(Value::as_u64)
-                                && let Some(closed_b) = open_blocks.remove(&cidx)
-                            {
-                                match closed_b {
-                                    OpenBlock::Thinking { block_pos, signature } => {
-                                        if !signature.is_empty() {
-                                            blocks[block_pos]["signature"] = json!(signature);
-                                        }
-                                    }
-                                    OpenBlock::ToolUse {
-                                        id,
-                                        name,
-                                        partial_json,
-                                        initial_input,
-                                    } => {
-                                        let arguments = if !partial_json.is_empty() {
-                                            partial_json
-                                        } else if let Some(init) = initial_input {
-                                            init.to_string()
-                                        } else {
-                                            "{}".to_owned()
-                                        };
-                                        tool_calls.push(json!({
-                                            "id": id,
-                                            "name": name,
-                                            "arguments": arguments,
-                                        }));
-                                    }
-                                    OpenBlock::Text { .. } | OpenBlock::RedactedThinking { .. } => {}
-                                }
-                            }
-                        }
-                        "message_delta" => {
-                            if let Some(u_raw) = ev.get("usage").filter(|v| !v.is_null()) {
-                                usage_state.ingest(u_raw)?;
-                                let (u, _) = usage_state.to_normalized();
-                                yield json!({"type": "usage", "usage": u, "finalFields": []});
-                            }
-                            if let Some(sr) = ev.pointer("/delta/stop_reason").and_then(Value::as_str) {
-                                stop_reason = Some(match sr {
-                                    "end_turn" | "stop_sequence" => "stop",
-                                    "tool_use" => "tools",
-                                    "max_tokens" => "length",
-                                    "model_context_window_exceeded" => {
-                                        Err(model_error("context-overflow", false))?
-                                    }
-                                    "refusal" => {
-                                        Err(model_error("model-error", false)
-                                            .with_details(json!({"upstream": {"type": "refusal"}})))?
-                                    }
-                                    _ => Err(model_error("unsupported-finish-reason", false))?,
-                                });
-                            }
-                        }
-                        "message_stop" => {
-                            if disallow_tools && !tool_calls.is_empty() {
-                                Err(model_error("invalid-stream", false))?;
-                            }
-                            let (u, final_fields) = usage_state.to_normalized();
-                            if !final_fields.is_empty() {
-                                yield json!({
-                                    "type": "usage",
-                                    "usage": u.clone(),
-                                    "finalFields": final_fields.clone(),
-                                });
-                            }
-                            let mut stop = stop_reason.unwrap_or(if !tool_calls.is_empty() {
-                                "tools"
-                            } else {
-                                "stop"
-                            });
-                            if stop == "stop" && !tool_calls.is_empty() {
-                                stop = "tools";
-                            }
-                            let mut res_ev = json!({
-                                "type": "result",
-                                "text": text.clone(),
-                                "blocks": blocks.clone(),
-                                "stop": stop,
-                                "usage": u,
-                                "finalFields": final_fields,
-                            });
-                            if !tool_calls.is_empty() {
-                                res_ev["toolCalls"] = Value::Array(tool_calls.clone());
-                            }
-                            stopped = true;
-                            yield res_ev;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        if std::str::from_utf8(&buffer).is_err() {
-            Err(transport_error("stream-read-exception", started, Some(total), None))?;
-        }
-        if !stopped {
-            Err(incomplete_stream_error(started, Some(total)))?;
-        }
-    };
-
-    Ok(Box::pin(stream))
+    let decoder = AnthropicStreamDecoder::new(semantic_limit, disallow_tools);
+    Ok(run_sse_stream(response, started, stream_limit, decoder))
 }
 
 #[cfg(test)]
@@ -1117,6 +1347,214 @@ mod tests {
             let serialized = body["messages"].to_string();
             assert!(!serialized.contains("\"thinking\""));
             assert!(!serialized.contains("sig_"));
+        }
+    }
+
+    #[test]
+    fn anthropic_pure_decoder_handles_unknown_blocks_unclosed_flush_caps_and_strict_guards() {
+        let mut dec = AnthropicStreamDecoder::new(1024 * 1024, false);
+        let mut out = Vec::new();
+        let frames = [
+            json!({"type": "message_start", "error": null, "message": {"usage": {"input_tokens": 50, "cache_read_input_tokens": 100}}}),
+            // Unknown block at index 0 -> Ignored (and its deltas ignored!)
+            json!({"type": "content_block_start", "index": 0.0, "content_block": {"type": "server_tool_use", "id": "srv_1", "name": "web_search"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"q\":\"x\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            // Empty text block at index 1 -> cleaned up (never pollutes result.blocks)
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            // Empty redacted_thinking at index 2 -> never emits empty redactedData
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "redacted_thinking", "data": ""}}),
+            // Thinking block at index 3 left UNCLOSED until message_stop -> signature flushed!
+            json!({"type": "content_block_start", "index": 3, "content_block": {"type": "thinking", "thinking": "deep "}}),
+            json!({"type": "content_block_delta", "index": 3, "delta": {"type": "thinking_delta", "thinking": "thought"}}),
+            json!({"type": "content_block_delta", "index": 3, "delta": {"type": "signature_delta", "signature": "sig_unclosed"}}),
+            // Tool use at index 4 left UNCLOSED with initial input + empty partial_json "" preserving input!
+            json!({"type": "content_block_start", "index": 4, "content_block": {"type": "tool_use", "id": "tu_1", "name": "read", "input": {"path": "a.rs"}}}),
+            json!({"type": "content_block_delta", "index": 4, "delta": {"type": "input_json_delta", "partial_json": ""}}),
+            // Tool use at index 5 closed early -> ascending index order puts tu_1 (4) before tu_2 (5)!
+            json!({"type": "content_block_start", "index": 5, "content_block": {"type": "tool_use", "id": "tu_2", "name": "ping", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 5, "delta": {"type": "citations_delta", "x": 1}}),
+            json!({"type": "content_block_stop", "index": 5}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 12, "output_tokens_details": {"thinking_tokens": 7}}}),
+            json!({"type": "message_stop"}),
+        ];
+        for f in frames {
+            dec.push(SseEvent { event: None, data: f.to_string() }, &mut out)
+                .unwrap();
+        }
+        // Post-message_stop ping & [DONE] are skipped cleanly!
+        dec.push(
+            SseEvent { event: None, data: json!({"type": "ping"}).to_string() },
+            &mut out,
+        )
+        .unwrap();
+        dec.push(SseEvent { event: None, data: "[DONE]".to_owned() }, &mut out)
+            .unwrap();
+        assert!(out.iter().all(|e| e["type"] != "result"));
+        dec.finish(&mut out).unwrap();
+
+        let res = out.last().unwrap();
+        assert_eq!(res["type"], "result");
+        // Promoted from stop -> tools because toolCalls non-empty!
+        assert_eq!(res["stop"], "tools");
+        assert_eq!(
+            res["blocks"],
+            json!([{"type": "reasoning", "text": "deep thought", "signature": "sig_unclosed"}])
+        );
+        assert_eq!(
+            res["toolCalls"],
+            json!([
+                {"id": "tu_1", "name": "read", "arguments": "{\"path\":\"a.rs\"}"},
+                {"id": "tu_2", "name": "ping", "arguments": "{}"}
+            ])
+        );
+        assert_eq!(
+            res["usage"],
+            json!({"input": 150, "output": 12, "cacheRead": 100, "reasoning": 7})
+        );
+
+        // 70 non-tool blocks + 1 tool_use succeeds (cap applies ONLY to tool_use)!
+        let mut dec_many = AnthropicStreamDecoder::new(1024 * 1024, false);
+        let mut out_many = Vec::new();
+        for i in 0..70 {
+            dec_many
+                .push(
+                    SseEvent {
+                        event: None,
+                        data: json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}).to_string(),
+                    },
+                    &mut out_many,
+                )
+                .unwrap();
+        }
+        dec_many
+            .push(
+                SseEvent {
+                    event: None,
+                    data: json!({"type": "content_block_start", "index": 70, "content_block": {"type": "tool_use", "id": "ok_1", "name": "f", "input": {}}}).to_string(),
+                },
+                &mut out_many,
+            )
+            .unwrap();
+        dec_many
+            .push(
+                SseEvent { event: None, data: json!({"type": "message_stop"}).to_string() },
+                &mut out_many,
+            )
+            .unwrap();
+        dec_many.finish(&mut out_many).unwrap();
+        assert_eq!(out_many.last().unwrap()["toolCalls"][0]["id"], "ok_1");
+
+        // Delta on unstarted or closed slot -> invalid-content-block
+        let mut dec_bad = AnthropicStreamDecoder::new(1024 * 1024, false);
+        let mut out_bad = Vec::new();
+        let err = dec_bad
+            .push(
+                SseEvent {
+                    event: None,
+                    data: json!({"type": "content_block_delta", "index": 9, "delta": {"type": "text_delta", "text": "x"}}).to_string(),
+                },
+                &mut out_bad,
+            )
+            .unwrap_err();
+        match err {
+            DecoderError::Invalid(e) => {
+                assert_eq!(e.details, Some(json!({"reason": "invalid-content-block"})));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // stop == "length" clears unclosed toolCalls; duplicate tool_use ID rejected on non-length!
+        let mut dec_len = AnthropicStreamDecoder::new(1024 * 1024, false);
+        let mut out_len = Vec::new();
+        for f in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "f", "input": {}}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}),
+            json!({"type": "message_stop"}),
+        ] {
+            dec_len
+                .push(SseEvent { event: None, data: f.to_string() }, &mut out_len)
+                .unwrap();
+        }
+        dec_len.finish(&mut out_len).unwrap();
+        assert_eq!(out_len.last().unwrap()["stop"], "length");
+        assert!(out_len.last().unwrap().get("toolCalls").is_none());
+
+        // Duplicate tool_use ID -> duplicate-tool-id
+        let mut dec_dup = AnthropicStreamDecoder::new(1024 * 1024, false);
+        let mut out_dup = Vec::new();
+        for f in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "dup", "name": "a", "input": {}}}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "dup", "name": "b", "input": {}}}),
+        ] {
+            dec_dup
+                .push(SseEvent { event: None, data: f.to_string() }, &mut out_dup)
+                .unwrap();
+        }
+        let err = dec_dup
+            .push(
+                SseEvent { event: None, data: json!({"type": "message_stop"}).to_string() },
+                &mut out_dup,
+            )
+            .unwrap_err();
+        match err {
+            DecoderError::Invalid(e) => {
+                assert_eq!(e.details, Some(json!({"reason": "duplicate-tool-id"})));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // P2-2: Empty delta strings targeted at mismatched block slot variants MUST still fail
+        // with `invalid-content-block` (never silently skipped!).
+        let mismatched = [
+            (
+                json!({"type": "tool_use", "id": "t1", "name": "f", "input": {}}),
+                json!({"type": "text_delta", "text": ""}),
+            ),
+            (
+                json!({"type": "text", "text": ""}),
+                json!({"type": "thinking_delta", "thinking": ""}),
+            ),
+            (
+                json!({"type": "text", "text": ""}),
+                json!({"type": "signature_delta", "signature": ""}),
+            ),
+            (
+                json!({"type": "text", "text": ""}),
+                json!({"type": "input_json_delta", "partial_json": ""}),
+            ),
+        ];
+        for (start_block, delta_obj) in mismatched {
+            let mut d = AnthropicStreamDecoder::new(1024 * 1024, false);
+            let mut o = Vec::new();
+            d.push(
+                SseEvent {
+                    event: None,
+                    data: json!({"type": "content_block_start", "index": 0, "content_block": start_block}).to_string(),
+                },
+                &mut o,
+            )
+            .unwrap();
+            let err = d
+                .push(
+                    SseEvent {
+                        event: None,
+                        data: json!({"type": "content_block_delta", "index": 0, "delta": delta_obj}).to_string(),
+                    },
+                    &mut o,
+                )
+                .unwrap_err();
+            match err {
+                DecoderError::Invalid(e) => {
+                    assert_eq!(
+                        e.details,
+                        Some(json!({"reason": "invalid-content-block"})),
+                        "start={start_block}, delta={delta_obj}"
+                    );
+                }
+                other => panic!("unexpected {other:?}"),
+            }
         }
     }
 }

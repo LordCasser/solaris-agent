@@ -7,7 +7,8 @@ import {
 import { ServiceError } from '../errors/serviceError.js';
 import { streamAnthropicMessages } from './anthropicMessages.js';
 import { streamOpenaiResponses } from './openaiResponses.js';
-import { streamChatCompletions, uniqueWireEntry } from './protocol.js';
+import { streamChatCompletions } from './protocol.js';
+import { uniqueWireEntry } from './wire.js';
 import {
   normalizeDefaultProtocolOptions,
   type DefaultProtocolOptions,

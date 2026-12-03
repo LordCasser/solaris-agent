@@ -123,7 +123,7 @@ async def _wait_for(predicate, *, timeout: float = 4.0, interval: float = 0.02) 
 
 def test_v0_11_0_skill_loader_standalone_merge_errors_reads_and_coalescing(tmp_path: Path):
     async def run():
-        assert __version__ == "0.15.0"
+        assert __version__ == "0.16.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert INDEX_VERSION == 7
 

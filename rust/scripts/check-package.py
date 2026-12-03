@@ -30,6 +30,9 @@ REQUIRED_ENTRIES = (
     "LICENSE",
     "src/lib.rs",
     "src/llm/proxy.rs",
+    "src/llm/sse.rs",
+    "src/llm/usage.rs",
+    "src/llm/wire.rs",
     "src/util/json.rs",
     "src/definitions/skill.rs",
     "src/records/summary.rs",
@@ -61,6 +64,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_13_0_model_retry_and_transport_diagnostics.rs",
     "tests/v0_14_0_multi_protocol_provider_overrides.rs",
     "tests/v0_15_0_tool_args_and_context_output_limits.rs",
+    "tests/v0_16_0_tolerant_sse_streaming_and_diagnostics.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",

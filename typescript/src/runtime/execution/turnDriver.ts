@@ -1,7 +1,7 @@
 /** Unified 11-phase ReActLoop & 5-lane ToolScheduler orchestrator for one Conversation (Layers 1–5). */
 import type { ProfileDefinition } from '../../definitions/profile.js';
-import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
+import { invalidStreamError } from '../../llm/transportDiagnostics.js';
 import type { ContentBlock } from '../../llm/types.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
@@ -1292,7 +1292,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
         // ==================== BRANCH: Tool Calls vs CompletionGate ====================
         if (sampleResult.stop === 'tools') {
           if (!sampleResult.toolCalls || sampleResult.toolCalls.length === 0) {
-            throw new ModelError('invalid-stream', false);
+            throw invalidStreamError('empty-tool-stop');
           }
           await executeToolBatch(this, {
             turnId,

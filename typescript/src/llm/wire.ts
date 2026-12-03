@@ -1,0 +1,667 @@
+/** Shared L2 wire layer: HTTP SSE opener, non-2xx / 2xx non-SSE / stream error envelope classification,
+ *  dual byte ceilings, strict JSON frame parsing, idempotent tool identity merging, and generic SSE stream driver. */
+import type { Provider, ProviderModel } from '../definitions/provider.js';
+import {
+  ModelError,
+  type ModelErrorDetails,
+  type UpstreamDiagnostic,
+} from '../errors/modelError.js';
+import { ServiceError } from '../errors/serviceError.js';
+import { isJsonObject, parseStrictFiniteJson } from '../util/json.js';
+import { postSseRequest } from './httpTransport.js';
+import type { NormalizedProxyConfig } from './proxy.js';
+import { FRAME_LIMIT, SseError, SseParser, type SseEvent } from './sse.js';
+import {
+  incompleteStreamDetails,
+  invalidStreamError,
+  parseRetryAfterMs,
+  transportError,
+} from './transportDiagnostics.js';
+import type { ModelEvent, ModelPayload } from './types.js';
+
+export { FRAME_LIMIT };
+
+/** Sub-chunk size fed incrementally into `SseParser` so early events precede trailing overflows. */
+export const STREAM_CHUNK = 8192;
+/** Maximum distinct tool calls accepted in a single model response across all protocols. */
+export const MAX_TOOL_CALLS = 64;
+/** A 2xx body that is not SSE is classified from at most this many bytes. */
+export const NON_SSE_LIMIT = 64 * 1024;
+/** Non-2xx error bodies are sampled up to this many bytes to inspect safe error codes. */
+const NON_OK_ERROR_BODY_LIMIT = 8192;
+
+const MIB = 1024 * 1024;
+/** Semantic output is sized from the declaration and stays within 1–8 MiB. */
+const SEMANTIC_FLOOR = MIB;
+const SEMANTIC_CAP = 8 * MIB;
+/** The transport carries framing overhead and stays within 4–64 MiB. */
+const TRANSPORT_FLOOR = 4 * MIB;
+const TRANSPORT_CAP = 64 * MIB;
+
+/** Wire error tokens, consulted in `responseError` priority order (`context-overflow` -> `model-auth` ->
+ *  `rate-limit` -> `transport` -> `model-error`). Shared across non-2xx, 2xx non-SSE, and SSE error frames. */
+export const TOKEN_CLASSES: readonly (readonly [readonly string[], string, boolean])[] = [
+  [['context_length_exceeded', 'context_overflow', 'model_context_window_exceeded'], 'context-overflow', false],
+  [['authentication_error', 'permission_error', 'invalid_api_key', 'invalid_authentication', 'permission_denied', 'access_denied'], 'model-auth', false],
+  [['rate_limit_exceeded', 'rate_limit_error', 'rate_limit', 'too_many_requests', 'insufficient_quota',
+    'concurrency_limit', 'concurrency_limit_exceeded', 'concurrency_exceeded', 'too_many_concurrent_requests', 'concurrent_requests', 'request_concurrency_exceeded'], 'rate-limit', true],
+  [['server_error', 'internal_error', 'internal_server_error', 'bad_gateway', 'service_unavailable', 'gateway_timeout', 'upstream_error', 'overloaded', 'overloaded_error', 'engine_overloaded'], 'transport', true],
+  // Upstream uses `api_error` for a transient server fault and for a deterministic
+  // content failure alike, so it stays out of the retryable transport bucket.
+  [['api_error'], 'model-error', false],
+];
+
+/** A retained diagnostic token: a code shape, never prose, at most 64 chars (excludes `/`). */
+const TOKEN_SHAPE = /^[A-Za-z0-9_.:-]{1,64}$/;
+/** Bound retained upstream `error.message` to 512 UTF-8 bytes so prompts cannot leak in memory. */
+const UPSTREAM_MESSAGE_BYTES = 512;
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return isJsonObject(value);
+}
+
+/** Accept finite non-negative safe integers (`0..=Number.MAX_SAFE_INTEGER`, incl. integer-valued `0.0`). */
+export function safeNonNegInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined;
+  return value === 0 ? 0 : value;
+}
+
+/** The one catalog entry that sends `wire`, when a direct call has no frozen id.
+ *  Zero matches leave the output-cap fallback; two matches fail fast as `400 invalid-model`. */
+export function uniqueWireEntry(provider: Provider, wire: string): ProviderModel | undefined {
+  if (!Array.isArray(provider.models)) return undefined;
+  let matched: ProviderModel | undefined;
+  for (const entry of provider.models) {
+    if ((entry.wireModelId ?? entry.id) !== wire) continue;
+    if (matched !== undefined) throw new ServiceError('invalid-model', 400);
+    matched = entry;
+  }
+  return matched;
+}
+
+export function ceilings(model: ProviderModel | undefined, payload: ModelPayload): { semantic: number; transport: number } {
+  const tokens = model === undefined ? payload.maxOutputTokens : Math.min(model.maxOutputTokens, model.contextTokens);
+  const semantic = Math.min(SEMANTIC_CAP, Math.max(SEMANTIC_FLOOR, tokens * 4));
+  const transport = model?.streamByteLimit ?? Math.min(TRANSPORT_CAP, Math.max(TRANSPORT_FLOOR, semantic * 8));
+  return { semantic, transport };
+}
+
+export const streamLimits = ceilings;
+
+/** Count one decoded text fragment against the semantic ceiling, or refuse it. */
+export function countSemantic(total: number, value: string, limit: number): number {
+  const next = total + Buffer.byteLength(value, 'utf8');
+  if (next > limit) throw new ModelError('model-output-too-large');
+  return next;
+}
+
+/** Idempotently merge a tool call identity field (`id`, `itemId`, `callId`, or `name`):
+ *  empty/null incoming is ignored; empty existing adopts incoming; equal values no-op;
+ *  conflicting non-empty values reject with `invalid-stream` (`conflicting-tool-identity`). */
+export function mergeToolIdentity(existing: string, incoming: string | null | undefined): string {
+  if (incoming === undefined || incoming === null || incoming === '') return existing;
+  if (existing === '') return incoming;
+  if (existing === incoming) return existing;
+  throw invalidStreamError('conflicting-tool-identity');
+}
+
+/** Parse one SSE `data` payload as a strict finite RFC 8259 JSON object. */
+export function parseJsonObjectFrame(data: string): Record<string, unknown> {
+  const parsed = parseStrictFiniteJson(data);
+  if (!parsed.ok) throw invalidStreamError('malformed-json');
+  if (!isRecord(parsed.value)) throw invalidStreamError('non-object-frame');
+  return parsed.value;
+}
+
+export type ExtractedErrorObject = {
+  readonly obj: Record<string, unknown>;
+  readonly isFlatEnvelope: boolean;
+};
+
+/** Extract the structured error object from a JSON object envelope:
+ *  1. `body.error` object -> `{ obj: body.error, isFlatEnvelope: false }`
+ *  2. `body.error` non-empty array with object `[0]` -> `{ obj: body.error[0], isFlatEnvelope: false }`
+ *  3. `body.errors` non-empty array with object `[0]` (Cloudflare/aggregator) -> `{ obj: body.errors[0], isFlatEnvelope: false }`
+ *  4. `body.type === 'error'` -> `{ obj: body, isFlatEnvelope: true }`
+ *  5. Only when `allowFlatFallback` (non-2xx HTTP status): `{ obj: body, isFlatEnvelope: false }`
+ *  Top-level arrays (e.g. Gemini `[{"error":...}]`) are intentionally NOT matched. */
+export function extractErrorObject(body: unknown, allowFlatFallback: boolean): ExtractedErrorObject | undefined {
+  if (!isRecord(body)) return undefined;
+  if (isRecord(body.error)) return { obj: body.error, isFlatEnvelope: false };
+  if (Array.isArray(body.error) && body.error.length > 0 && isRecord(body.error[0])) {
+    return { obj: body.error[0], isFlatEnvelope: false };
+  }
+  if (Array.isArray(body.errors) && body.errors.length > 0 && isRecord(body.errors[0])) {
+    return { obj: body.errors[0], isFlatEnvelope: false };
+  }
+  if (body.type === 'error') return { obj: body, isFlatEnvelope: true };
+  if (allowFlatFallback) return { obj: body, isFlatEnvelope: false };
+  return undefined;
+}
+
+/** Detect an SSE in-stream error frame.
+ *  - Explicit structured error envelopes match `extractErrorObject(raw, false)`.
+ *  - Truthy non-null non-object `raw.error` (e.g. `'text'`, `[]`, `42`, `true`) maps to `'bare'` (`model-error` zero details).
+ *  - `raw.error` being `null`/`false`/`0`/`""` or `raw.errors` being `null`/`[]` is ignored unless `forceErrorEvent`. */
+export function detectStreamErrorFrame(
+  raw: Record<string, unknown>,
+  forceErrorEvent = false,
+): ExtractedErrorObject | 'bare' | undefined {
+  const extracted = extractErrorObject(raw, false);
+  if (extracted !== undefined) return extracted;
+  if (Boolean(raw.error)) return 'bare';
+  if (forceErrorEvent) return { obj: raw, isFlatEnvelope: raw.type === 'error' };
+  return undefined;
+}
+
+/** An HTTP status carried in `error.code`, not a boolean or a free-form string. */
+function statusNumber(value: unknown): number | undefined {
+  const number = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^[0-9]+$/.test(value)
+      ? Number(value)
+      : undefined;
+  if (number === undefined || !Number.isInteger(number) || number < 100 || number > 599) return undefined;
+  return number;
+}
+
+/** Bucket classification reading `[code, error_type, type]` in `TOKEN_CLASSES` priority order,
+ *  skipping literal envelope shell `type === 'error'` when `isFlatEnvelope` is true. */
+function tokenClass(
+  error: Record<string, unknown>,
+  isFlatEnvelope = false,
+): { code: string; retryable: boolean } | undefined {
+  const typeCandidate = isFlatEnvelope && error.type === 'error' ? undefined : error.type;
+  const values = [error.code, error.error_type, typeCandidate];
+  for (const [tokens, code, retryable] of TOKEN_CLASSES) {
+    for (const value of values) {
+      if (typeof value === 'string' && tokens.includes(value)) return { code, retryable };
+    }
+  }
+  return undefined;
+}
+
+/** A failing status carried in `error.code`: 401/403/429/>=500, else `undefined`. */
+function embeddedStatus(error: Record<string, unknown>): number | undefined {
+  const embedded = statusNumber(error.code);
+  if (embedded === 401 || embedded === 403 || embedded === 429) return embedded;
+  return embedded !== undefined && embedded >= 500 ? embedded : undefined;
+}
+
+function utf8Prefix(text: string, limit: number): { message: string; truncated: boolean } {
+  const data = Buffer.from(text, 'utf8');
+  if (data.length <= limit) return { message: data.toString('utf8'), truncated: false };
+  let end = limit;
+  while (end > 0 && (data[end]! & 0xc0) === 0x80) end -= 1;
+  return { message: data.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+/** Extract bounded `details.upstream` for an unplaced error object:
+ *  - `!isFlatEnvelope`: `type` -> `error_type` (never numeric/status `code`).
+ *  - `isFlatEnvelope`: skips shell `"error"`, checks `error_type` -> non-pure-numeric string `code`. */
+function upstreamDiagnostic(
+  error: Record<string, unknown>,
+  isFlatEnvelope = false,
+): ModelErrorDetails | undefined {
+  const upstream: UpstreamDiagnostic = {};
+  if (!isFlatEnvelope) {
+    if (typeof error.type === 'string' && TOKEN_SHAPE.test(error.type)) {
+      upstream.type = error.type;
+    } else if (typeof error.error_type === 'string' && TOKEN_SHAPE.test(error.error_type)) {
+      upstream.type = error.error_type;
+    }
+  } else {
+    if (typeof error.error_type === 'string' && TOKEN_SHAPE.test(error.error_type)) {
+      upstream.type = error.error_type;
+    } else if (
+      typeof error.code === 'string'
+      && !/^[0-9]+$/.test(error.code)
+      && TOKEN_SHAPE.test(error.code)
+    ) {
+      upstream.type = error.code;
+    }
+  }
+  if (typeof error.message === 'string' && error.message) {
+    const { message, truncated } = utf8Prefix(error.message, UPSTREAM_MESSAGE_BYTES);
+    upstream.message = message;
+    if (truncated) upstream.truncated = true;
+  }
+  return Object.keys(upstream).length > 0 ? { upstream } : undefined;
+}
+
+function isContextOverflowCode(code: string | undefined): boolean {
+  return (
+    code === 'context_length_exceeded'
+    || code === 'context_overflow'
+    || code === 'model_context_window_exceeded'
+  );
+}
+
+export function responseError(status: number, code: string | undefined): ModelError {
+  if (status === 407) return new ModelError('invalid-request', false, 0);
+  if (isContextOverflowCode(code)) return new ModelError('context-overflow', false, 0);
+  if (status === 401 || status === 403) return new ModelError('model-auth', false, 0);
+  if (status === 429) return new ModelError('rate-limit', true, 0);
+  if (status >= 500) return new ModelError('transport', true, 0);
+  return new ModelError('invalid-request', false, 0);
+}
+
+/** Classify a real non-2xx HTTP response with `Retry-After` (429/503/529) and bounded prose-free diagnostics. */
+export function httpResponseError(
+  status: number,
+  code: string | undefined,
+  started: number,
+  rawRetryAfter: string | null,
+): ModelError {
+  if (status === 407) return new ModelError('invalid-request', false, 0);
+  if (isContextOverflowCode(code)) {
+    return new ModelError('context-overflow', false, 0);
+  }
+  if (status === 401 || status === 403) {
+    return new ModelError('model-auth', false, 0);
+  }
+  if (status === 429) {
+    const retryAfterMs = parseRetryAfterMs(rawRetryAfter);
+    const details: ModelErrorDetails = retryAfterMs !== undefined
+      ? { status: 429, retryAfterMs }
+      : { status: 429 };
+    return new ModelError('rate-limit', true, retryAfterMs ?? 0, details);
+  }
+  if (status >= 500) {
+    const retryAfterMs = status === 503 || status === 529 ? parseRetryAfterMs(rawRetryAfter) : undefined;
+    return transportError('http-response-5xx', started, { status }, retryAfterMs ?? 0);
+  }
+  return new ModelError('invalid-request', false, 0);
+}
+
+/** Build a retryable `incomplete-stream` `ModelError` with bounded `{ elapsedMs, bytes? }`. */
+export function incompleteStreamError(started: number, bytes?: number): ModelError {
+  return new ModelError('incomplete-stream', true, 0, incompleteStreamDetails(started, bytes));
+}
+
+function fromErrorObject(
+  status: number,
+  error: Record<string, unknown>,
+  isFlatEnvelope: boolean,
+  started: number,
+  bytes: number,
+): ModelError {
+  const placed = tokenClass(error, isFlatEnvelope);
+  if (placed) {
+    if (placed.code === 'transport') {
+      return transportError('non-sse-error-token', started, { bytes });
+    }
+    return new ModelError(placed.code, placed.retryable, 0);
+  }
+  const embedded = embeddedStatus(error);
+  if (embedded !== undefined) {
+    const failure = responseError(embedded, undefined);
+    if (failure.code === 'transport') {
+      return transportError('non-sse-embedded-status', started, { bytes, status: embedded });
+    }
+    return failure;
+  }
+  return responseError(status, undefined);
+}
+
+/** Classify one stream error object (or bare non-object truthy `error` value). */
+export function streamError(
+  value: unknown,
+  started: number,
+  bytes: number,
+  isFlatEnvelope = false,
+): ModelError {
+  if (!isRecord(value)) return new ModelError('model-error', false, 0);
+  const placed = tokenClass(value, isFlatEnvelope);
+  if (!placed) {
+    const embedded = embeddedStatus(value);
+    if (embedded !== undefined) {
+      const failure = responseError(embedded, undefined);
+      if (failure.code === 'transport') {
+        return transportError('sse-embedded-status', started, { bytes, status: embedded });
+      }
+      return failure;
+    }
+    return new ModelError('model-error', false, 0, upstreamDiagnostic(value, isFlatEnvelope));
+  }
+  if (placed.code === 'transport') {
+    return transportError('sse-error-token', started, { bytes });
+  }
+  const details = placed.code === 'model-error' ? upstreamDiagnostic(value, isFlatEnvelope) : undefined;
+  return new ModelError(placed.code, placed.retryable, 0, details);
+}
+
+function boundedText(sample: Buffer, truncated: boolean): string | undefined {
+  const decode = (bytes: Buffer) => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  try { return decode(sample); }
+  catch {
+    if (!truncated) return undefined;
+    for (const drop of [1, 2, 3]) {
+      if (sample.length <= drop) return undefined;
+      try { return decode(sample.subarray(0, sample.length - drop)); } catch { /* A cut may be deeper than one character. */ }
+    }
+    return undefined;
+  }
+}
+
+/** The first complete JSON object at byte 0 with no leading whitespace (bytes after it ignored). */
+function firstJsonObject(text: string | undefined): Record<string, unknown> | undefined {
+  if (text === undefined || text[0] !== '{') return undefined;
+  let depth = 0;
+  let inString = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (char === '\\') index += 1;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === '{' || char === '[') depth += 1;
+    else if (char === '}' || char === ']') {
+      depth -= 1;
+      if (depth !== 0) continue;
+      try {
+        const value: unknown = JSON.parse(text.slice(0, index + 1));
+        return isRecord(value) ? value : undefined;
+      } catch { return undefined; }
+    }
+  }
+  return undefined;
+}
+
+/** Strict `Content-Type` essence check before first `;` parameter. */
+export function eventStreamType(header: string | null): boolean {
+  if (header === null) return false;
+  const split = header.indexOf(';');
+  const essence = (split === -1 ? header : header.slice(0, split)).trim().toLowerCase();
+  return essence === 'text/event-stream';
+}
+
+function nonSseDiagnosticCode(parsed: Record<string, unknown> | undefined): string | undefined {
+  if (parsed === undefined) return undefined;
+  const candidates: unknown[] = [];
+  if (typeof parsed.error === 'string') candidates.push(parsed.error);
+  candidates.push(parsed.code);
+  for (const item of candidates) {
+    if (typeof item === 'string' && TOKEN_SHAPE.test(item)) return item;
+  }
+  return undefined;
+}
+
+/** Classify a 2xx body that is not `text/event-stream` from its bounded error envelope (strict byte-0 `{`,
+ *  64 KiB cap, no flat fallback, no non-streaming JSON fallback). */
+export function nonSseError(
+  status: number,
+  sample: Buffer,
+  truncated: boolean,
+  started: number,
+  bytes: number,
+): ModelError {
+  const parsed = firstJsonObject(boundedText(sample, truncated));
+  const extracted = extractErrorObject(parsed, false);
+  if (extracted !== undefined) {
+    return fromErrorObject(status, extracted.obj, extracted.isFlatEnvelope, started, bytes);
+  }
+  const diagCode = nonSseDiagnosticCode(parsed);
+  const details: ModelErrorDetails | undefined = status >= 200 && status <= 299
+    ? { status, ...(diagCode === undefined ? {} : { code: diagCode }) }
+    : undefined;
+  return new ModelError('invalid-stream', false, 0, details);
+}
+
+/** Read at most `NON_SSE_LIMIT` (64 KiB) of a 2xx non-SSE body, checking one extra byte for truncation. */
+export async function boundedBody(
+  response: Response,
+): Promise<{ sample: Buffer; truncated: boolean; bytes: number }> {
+  const reader = response.body?.getReader();
+  if (!reader) return { sample: Buffer.alloc(0), truncated: false, bytes: 0 };
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (total <= NON_SSE_LIMIT) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      chunks.push(Buffer.from(chunk.value.subarray(0, NON_SSE_LIMIT + 1 - total)));
+      total += chunk.value.byteLength;
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  const body = Buffer.concat(chunks);
+  return { sample: body.subarray(0, NON_SSE_LIMIT), truncated: body.length > NON_SSE_LIMIT, bytes: total };
+}
+
+/** Read up to `limit` bytes of a non-2xx error body in a loop (tolerates multi-chunk TCP splits).
+ *  Returns `undefined` when empty or exceeding `limit`. */
+async function readBoundedNonOkBody(response: Response, limit: number): Promise<Buffer | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (total <= limit) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      total += chunk.value.byteLength;
+      if (total > limit) return undefined;
+      chunks.push(Buffer.from(chunk.value));
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return total > 0 ? Buffer.concat(chunks) : undefined;
+}
+
+function extractNonOkErrorCode(obj: Record<string, unknown>, isFlatEnvelope: boolean): string | undefined {
+  const placed = tokenClass(obj, isFlatEnvelope);
+  if (placed?.code === 'context-overflow') return 'context_overflow';
+  const typeCandidate = isFlatEnvelope && obj.type === 'error' ? undefined : obj.type;
+  for (const candidate of [obj.code, obj.error_type, typeCandidate]) {
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+  }
+  return undefined;
+}
+
+export type OpenSseRequestOptions = {
+  readonly url: URL;
+  readonly headers: ReadonlyArray<readonly [string, string]>;
+  readonly body: string;
+  readonly signal: AbortSignal;
+  readonly proxyConfig?: NormalizedProxyConfig;
+  readonly onTransportConfirmed?: () => void;
+};
+
+/** Send one streaming HTTP POST and fail closed on send error, non-2xx (with `407` fast-return and
+ *  `429`/`503`/`529` `Retry-After`), 2xx non-SSE, or missing body before confirming transport. */
+export async function openSseResponse(
+  options: OpenSseRequestOptions,
+): Promise<{ readonly response: Response; readonly started: number }> {
+  const started = Date.now();
+  let response: Response;
+  try {
+    response = await postSseRequest(options.url, {
+      signal: options.signal,
+      headers: [...options.headers],
+      body: options.body,
+    }, options.proxyConfig);
+  } catch {
+    options.signal.throwIfAborted();
+    throw transportError('send-exception', started);
+  }
+
+  if (!response.ok) {
+    if (response.status === 407) {
+      await response.body?.cancel().catch(() => undefined);
+      throw httpResponseError(407, undefined, started, null);
+    }
+    const rawRetryAfter = response.status === 429 || response.status === 503 || response.status === 529
+      ? response.headers.get('retry-after')
+      : null;
+    let code: string | undefined;
+    // Never persist or expose the provider's error body, which may echo secrets or inputs.
+    try {
+      const sample = await readBoundedNonOkBody(response, NON_OK_ERROR_BODY_LIMIT);
+      if (sample !== undefined) {
+        const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: false }).decode(sample));
+        const extracted = extractErrorObject(parsed, true);
+        if (extracted !== undefined) {
+          code = extractNonOkErrorCode(extracted.obj, extracted.isFlatEnvelope);
+        }
+      }
+    } catch { /* HTTP status determines safe error classification. */ }
+    throw httpResponseError(response.status, code, started, rawRetryAfter);
+  }
+
+  if (!eventStreamType(response.headers.get('content-type'))) {
+    let bodySample: { sample: Buffer; truncated: boolean; bytes: number };
+    try {
+      bodySample = await boundedBody(response);
+    } catch {
+      options.signal.throwIfAborted();
+      throw transportError('stream-read-exception', started);
+    }
+    throw nonSseError(response.status, bodySample.sample, bodySample.truncated, started, bodySample.bytes);
+  }
+
+  if (!response.body) {
+    throw invalidStreamError('missing-response-body');
+  }
+
+  try {
+    options.signal.throwIfAborted();
+    options.onTransportConfirmed?.();
+  } catch (error) {
+    await response.body.cancel().catch(() => undefined);
+    throw error;
+  }
+
+  return { response, started };
+}
+
+/** Pure decoder error signaling premature termination / missing terminal state (translated with `{ elapsedMs, bytes }` by `runSseStream`). */
+export class DecoderIncompleteStreamError extends Error {
+  constructor() {
+    super('incomplete-stream');
+    this.name = 'DecoderIncompleteStreamError';
+  }
+}
+
+/** Pure decoder error carrying an in-stream error envelope (translated with `{ started, bytes }` by `runSseStream`). */
+export class DecoderStreamError extends Error {
+  constructor(readonly error: ExtractedErrorObject | 'bare') {
+    super('stream-error');
+    this.name = 'DecoderStreamError';
+  }
+}
+
+/** Pure decoder error for OpenAI Responses `response.failed` / `status: 'failed'` (falls back to `response_failed`). */
+export class DecoderResponseFailedError extends Error {
+  constructor(readonly error?: ExtractedErrorObject) {
+    super('response-failed');
+    this.name = 'DecoderResponseFailedError';
+  }
+}
+
+/** Pure synchronous protocol state-machine decoder contract.
+ *  Decoders NEVER emit `{ type: 'result' }` from `push()`; the unique final `result` is emitted exclusively by `finish()`. */
+export interface StreamDecoder {
+  push(sse: SseEvent): Generator<ModelEvent, void, void>;
+  finish(): Extract<ModelEvent, { type: 'result' }>;
+}
+
+function translateSseError(err: SseError, started: number, bytes: number): ModelError {
+  if (err.kind === 'invalid-utf8') {
+    return transportError('stream-read-exception', started, { bytes });
+  }
+  return new ModelError('model-stream-too-large', false, 0);
+}
+
+function translateDecoderStreamError(err: DecoderStreamError, started: number, bytes: number): ModelError {
+  if (err.error === 'bare') {
+    return new ModelError('model-error', false, 0);
+  }
+  return streamError(err.error.obj, started, bytes, err.error.isFlatEnvelope);
+}
+
+function translateDecoderResponseFailedError(err: DecoderResponseFailedError, started: number, bytes: number): ModelError {
+  if (err.error !== undefined) {
+    return streamError(err.error.obj, started, bytes, err.error.isFlatEnvelope);
+  }
+  return new ModelError('model-error', false, 0, { upstream: { type: 'response_failed' } });
+}
+
+/** Drive a confirmed SSE HTTP `Response` through bounded `STREAM_CHUNK` sub-chunks into `SseParser`
+ *  and the pure protocol `StreamDecoder`, translating pure errors with `{ elapsedMs, bytes }` and
+ *  deferring final `result` emission until EOF `decoder.finish()`. */
+export async function* runSseStream(
+  response: Response,
+  streamLimit: number,
+  decoder: StreamDecoder,
+  signal: AbortSignal,
+  started: number,
+): AsyncGenerator<ModelEvent> {
+  const reader = response.body!.getReader();
+  const parser = new SseParser(streamLimit, FRAME_LIMIT);
+
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const buf = chunk.value;
+      for (let offset = 0; offset < buf.byteLength; offset += STREAM_CHUNK) {
+        const subChunk = offset === 0 && buf.byteLength <= STREAM_CHUNK
+          ? buf
+          : buf.subarray(offset, Math.min(offset + STREAM_CHUNK, buf.byteLength));
+        let sseEvents: SseEvent[];
+        try {
+          sseEvents = parser.push(subChunk);
+        } catch (err) {
+          if (err instanceof SseError) throw translateSseError(err, started, parser.bytes);
+          throw err;
+        }
+        for (const sse of sseEvents) {
+          for (const event of decoder.push(sse)) {
+            yield event;
+          }
+        }
+      }
+    }
+
+    let finished;
+    try {
+      finished = parser.finish();
+    } catch (err) {
+      if (err instanceof SseError) throw translateSseError(err, started, parser.bytes);
+      throw err;
+    }
+
+    if (finished.truncatedTail) {
+      throw incompleteStreamError(started, parser.bytes);
+    }
+    if (finished.trailingEvent !== undefined) {
+      for (const event of decoder.push(finished.trailingEvent)) {
+        yield event;
+      }
+    }
+    yield decoder.finish();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof DecoderIncompleteStreamError) {
+      throw incompleteStreamError(started, parser.bytes);
+    }
+    if (error instanceof DecoderStreamError) {
+      throw translateDecoderStreamError(error, started, parser.bytes);
+    }
+    if (error instanceof DecoderResponseFailedError) {
+      throw translateDecoderResponseFailedError(error, started, parser.bytes);
+    }
+    if (error instanceof ModelError) throw error;
+    throw transportError('stream-read-exception', started, { bytes: parser.bytes });
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
