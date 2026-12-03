@@ -457,7 +457,9 @@ export function extractRowMeta(
 
       const isOwnArtifact = cont !== null || evidenceArtifactRef !== undefined;
       const isResultProducer = status === 'succeeded'
-        || (status === 'backgrounded' && isJsonObject(val.schedule) && typeof val.schedule.content === 'string' && val.evidence != null);
+        || (status === 'backgrounded'
+          && (typeof val.receiptContent === 'string' || (isJsonObject(val.schedule) && typeof val.schedule.content === 'string'))
+          && val.evidence != null);
       const hasSchedule = val.schedule !== undefined;
       const scheduleTerminalOrder = isJsonObject(val.schedule) && typeof val.schedule.terminalOrder === 'number'
         ? val.schedule.terminalOrder

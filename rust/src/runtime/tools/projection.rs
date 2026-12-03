@@ -1,17 +1,16 @@
-//! Bounded tool output projection (`MODEL_OUTPUT_BYTES = 8192`) via unified `address_display`
-//! (`p1.<sha256>`) for domain tools (`to_model` / `to_model_parts`) and `load_skill` (> 32 KiB) overflow.
+//! Dynamic context-percentage-aware bounded tool output projection via unified `address_display`
+//! (`p1.<sha256>`) for domain tools (`to_model` / `to_model_parts`) and `load_skill` overflow.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::definitions::{ContentPart, ToolDefinition};
+use crate::definitions::{ContentPart, MIN_BATCH_PER_CALL_OUTPUT_BYTES, ToolDefinition};
 use crate::errors::Result;
-use crate::runtime::tools::evidence::{MODEL_OUTPUT_BYTES, address_display};
+use crate::runtime::tools::arguments::serialized_inner_json_bytes;
+use crate::runtime::tools::evidence::address_display;
 use crate::runtime::tools::image_artifact::{store_validated_image, validate_image_part_json};
 use crate::surface::skills::NormalizedSkill;
-
-const MIN_SKILL_OVERFLOW_PREVIEW_BUDGET: usize = 512;
 
 pub(crate) struct ProjectedOutput {
     pub content: String,
@@ -36,10 +35,11 @@ fn build_tool_truncation_envelope(
     p1: &str,
     total_bytes: usize,
     preview: &str,
+    hint_limit: usize,
 ) -> Value {
     let next_offset = preview.len();
     let hint = format!(
-        "Call read_artifact({{\"artifactRef\":\"{p1}\",\"offset\":{next_offset},\"limit\":{MODEL_OUTPUT_BYTES}}}) to read the rest."
+        "Call read_artifact({{\"artifactRef\":\"{p1}\",\"offset\":{next_offset},\"limit\":{hint_limit}}}) to read the rest."
     );
     json!({
         "artifactRef": p1,
@@ -57,29 +57,35 @@ fn bound_display_text(
     call_ref: &str,
     kind: &str,
     artifacts_dir: &Path,
+    text_limit: usize,
+    hint_limit: usize,
 ) -> Result<(String, Option<Value>)> {
-    if rendered.len() <= MODEL_OUTPUT_BYTES {
+    let text_limit = text_limit.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES);
+    let hint_limit = hint_limit.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES);
+    if serialized_inner_json_bytes(&rendered) <= text_limit {
         return Ok((rendered, None));
     }
     let cont = address_display(rendered.as_bytes(), session_id, call_ref, kind, artifacts_dir)?;
     let p1 = cont["p1"].as_str().unwrap_or_default();
     let total_bytes = rendered.len();
 
-    let boundaries = char_boundaries_up_to(&rendered, MODEL_OUTPUT_BYTES);
+    let boundaries = char_boundaries_up_to(&rendered, text_limit);
     let mut lo = 0usize;
     let mut hi = boundaries.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let end = boundaries[mid];
-        let env = build_tool_truncation_envelope(p1, total_bytes, &rendered[..end]);
-        if env.to_string().len() <= MODEL_OUTPUT_BYTES {
+        let env = build_tool_truncation_envelope(p1, total_bytes, &rendered[..end], hint_limit);
+        if serialized_inner_json_bytes(&env.to_string()) <= text_limit {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
     let best_end = if lo > 0 { boundaries[lo - 1] } else { 0 };
-    let envelope = build_tool_truncation_envelope(p1, total_bytes, &rendered[..best_end]).to_string();
+    let envelope =
+        build_tool_truncation_envelope(p1, total_bytes, &rendered[..best_end], hint_limit)
+            .to_string();
     Ok((envelope, Some(cont)))
 }
 
@@ -89,7 +95,9 @@ pub(crate) fn projected_content(
     session_id: &str,
     call_ref: &str,
     artifacts_dir: &Path,
+    effective_limit: usize,
 ) -> Result<ProjectedOutput> {
+    let effective_limit = effective_limit.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES);
     if let Some(ref to_parts) = tool_def.to_model_parts {
         let declared_parts = to_parts(raw_value);
         let mut raw_parts_out: Vec<Value> = Vec::with_capacity(declared_parts.len());
@@ -123,20 +131,35 @@ pub(crate) fn projected_content(
         }
 
         let joined = text_segments.join("\n");
-        if joined.len() <= MODEL_OUTPUT_BYTES {
+        let has_parts = !raw_parts_out.is_empty();
+        // When persisting both `content` and `parts`, halve text budget so combined serialized
+        // text storage across `content + parts` stays within `effective_limit`.
+        let text_limit = if has_parts {
+            (effective_limit / 2).max(MIN_BATCH_PER_CALL_OUTPUT_BYTES)
+        } else {
+            effective_limit
+        };
+        if serialized_inner_json_bytes(&joined) <= text_limit {
             return Ok(ProjectedOutput {
                 content: joined,
                 continuation: None,
-                parts: if raw_parts_out.is_empty() {
-                    None
-                } else {
+                parts: if has_parts {
                     Some(raw_parts_out)
+                } else {
+                    None
                 },
             });
         }
 
-        let (bounded_text, continuation) =
-            bound_display_text(joined, session_id, call_ref, "projection", artifacts_dir)?;
+        let (bounded_text, continuation) = bound_display_text(
+            joined,
+            session_id,
+            call_ref,
+            "projection",
+            artifacts_dir,
+            text_limit,
+            effective_limit,
+        )?;
 
         // Preserve ALL image parts alongside the single bounded UTF-8 text preview part.
         let mut bounded_parts: Vec<Value> = Vec::with_capacity(image_parts.len() + 1);
@@ -167,8 +190,15 @@ pub(crate) fn projected_content(
     } else {
         (raw_value.to_string(), "evidence")
     };
-    let (content, continuation) =
-        bound_display_text(rendered, session_id, call_ref, kind, artifacts_dir)?;
+    let (content, continuation) = bound_display_text(
+        rendered,
+        session_id,
+        call_ref,
+        kind,
+        artifacts_dir,
+        effective_limit,
+        effective_limit,
+    )?;
     Ok(ProjectedOutput {
         content,
         continuation,
@@ -187,10 +217,11 @@ fn build_skill_overflow_envelope(
     p1: &str,
     total_bytes: usize,
     preview: &str,
+    effective_limit: usize,
 ) -> Value {
     let next_offset = preview.len();
     let hint = format!(
-        "Call read_artifact({{\"artifactRef\":\"{p1}\",\"offset\":{next_offset},\"limit\":{MODEL_OUTPUT_BYTES}}}) to read the rest of this skill."
+        "Call read_artifact({{\"artifactRef\":\"{p1}\",\"offset\":{next_offset},\"limit\":{effective_limit}}}) to read the rest of this skill."
     );
     let mut obj = json!({
         "id": id,
@@ -238,21 +269,23 @@ fn truncate_str_prefix_to_fit<F: Fn(&str) -> bool>(text: &str, fits: F) -> Strin
     text[..best].to_owned()
 }
 
-/// Format an overflow receipt (`<= 8192` UTF-8 JSON bytes) when a `load_skill` receipt exceeds
-/// `SKILL_INLINE_RECEIPT_BYTES` (32 KiB). Persists raw un-re-JSON-encoded `body` UTF-8 bytes
-/// via `address_display` and returns `(receipt_json_string, preview_value, continuation)`.
+/// Format an overflow receipt (`serialized_inner_json_bytes <= effective_limit`) when a
+/// `load_skill` receipt exceeds `skill_inline_limit`. Persists raw un-re-JSON-encoded `body`
+/// UTF-8 bytes via `address_display` and returns `(receipt_json_string, preview_value, continuation)`.
 ///
-/// Unconditionally guarantees serialized UTF-8 JSON `<= MODEL_OUTPUT_BYTES` (8192):
+/// Unconditionally guarantees `serialized_inner_json_bytes(receipt) <= effective_limit`:
 /// shrinks `resources` first (setting `resourcesTruncated: true`), then deterministically truncates
 /// `compatibility`, `description`, and (if still needed) `name` along valid UTF-8 char boundaries
-/// to preserve `>= MIN_SKILL_OVERFLOW_PREVIEW_BUDGET` bytes for `preview` wherever possible.
+/// to preserve `>= min(512, effective_limit / 4)` bytes for `preview` wherever possible.
 pub(crate) fn format_skill_overflow_receipt(
     entry: &NormalizedSkill,
     body: &str,
     session_id: &str,
     call_ref: &str,
     artifacts_dir: &Path,
+    effective_limit: usize,
 ) -> Result<(String, Value, Value)> {
+    let effective_limit = effective_limit.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES);
     let cont = address_display(body.as_bytes(), session_id, call_ref, "projection", artifacts_dir)?;
     let p1 = cont["p1"].as_str().unwrap_or_default();
     let total_bytes = body.len();
@@ -264,7 +297,8 @@ pub(crate) fn format_skill_overflow_receipt(
     let mut description = entry.description.clone();
     let mut compatibility = entry.compatibility.clone();
 
-    let desired_base_limit = MODEL_OUTPUT_BYTES.saturating_sub(MIN_SKILL_OVERFLOW_PREVIEW_BUDGET);
+    let min_preview_budget = 512usize.min(effective_limit / 4);
+    let desired_base_limit = effective_limit.saturating_sub(min_preview_budget);
 
     let env_base_len = |nm: &str,
                         desc: &str,
@@ -272,7 +306,7 @@ pub(crate) fn format_skill_overflow_receipt(
                         res: &[String],
                         res_trunc: bool|
      -> usize {
-        build_skill_overflow_envelope(
+        let encoded = build_skill_overflow_envelope(
             &entry.id,
             nm,
             desc,
@@ -282,9 +316,10 @@ pub(crate) fn format_skill_overflow_receipt(
             p1,
             total_bytes,
             "",
+            effective_limit,
         )
-        .to_string()
-        .len()
+        .to_string();
+        serialized_inner_json_bytes(&encoded)
     };
 
     // Stage 1: Shrink `resources` (setting `resourcesTruncated: true`).
@@ -380,7 +415,7 @@ pub(crate) fn format_skill_overflow_receipt(
         });
     }
 
-    let boundaries = char_boundaries_up_to(body, MODEL_OUTPUT_BYTES);
+    let boundaries = char_boundaries_up_to(body, effective_limit);
     let mut lo = 0usize;
     let mut hi = boundaries.len();
     while lo < hi {
@@ -396,8 +431,9 @@ pub(crate) fn format_skill_overflow_receipt(
             p1,
             total_bytes,
             &body[..end],
+            effective_limit,
         );
-        if env.to_string().len() <= MODEL_OUTPUT_BYTES {
+        if serialized_inner_json_bytes(&env.to_string()) <= effective_limit {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -414,9 +450,10 @@ pub(crate) fn format_skill_overflow_receipt(
         p1,
         total_bytes,
         &body[..best_end],
+        effective_limit,
     );
     let receipt_str = preview_val.to_string();
-    debug_assert!(receipt_str.len() <= MODEL_OUTPUT_BYTES);
+    debug_assert!(serialized_inner_json_bytes(&receipt_str) <= effective_limit);
     Ok((receipt_str, preview_val, cont))
 }
 
@@ -430,6 +467,7 @@ mod tests {
     #[test]
     fn skill_overflow_receipt_truncates_huge_resources_and_reconstructs_exact_body() {
         let dir = tempfile::tempdir().unwrap();
+        let cap = 8_192usize;
         let resources: Vec<SkillResourceEntry> = (0..128)
             .map(|i| SkillResourceEntry {
                 path: format!("references/very-long-resource-name-number-{i:03}-documentation.md"),
@@ -457,8 +495,9 @@ mod tests {
         };
 
         let (receipt_str, preview_val, cont) =
-            format_skill_overflow_receipt(&entry, &body, "sess-1", "call-1", dir.path()).unwrap();
-        assert!(receipt_str.len() <= MODEL_OUTPUT_BYTES);
+            format_skill_overflow_receipt(&entry, &body, "sess-1", "call-1", dir.path(), cap)
+                .unwrap();
+        assert!(serialized_inner_json_bytes(&receipt_str) <= cap);
         assert_eq!(preview_val["truncated"], json!(true));
         assert_eq!(preview_val["resourcesTruncated"], json!(true));
         assert!(preview_val["preview"].as_str().unwrap().len() >= 100);
@@ -474,8 +513,8 @@ mod tests {
         let mut full = preview_val["preview"].as_str().unwrap().to_owned();
         let mut off = next_off;
         loop {
-            let page = encode_artifact_page(&stored_raw, p1, off, 8192, MODEL_OUTPUT_BYTES);
-            assert!(page.to_string().len() <= MODEL_OUTPUT_BYTES);
+            let page = encode_artifact_page(&stored_raw, p1, off, cap, cap);
+            assert!(serialized_inner_json_bytes(&page.to_string()) <= cap);
             full.push_str(page["text"].as_str().unwrap());
             off = page["nextOffset"].as_u64().unwrap() as usize;
             if page["done"].as_bool().unwrap() {
@@ -488,6 +527,7 @@ mod tests {
     #[test]
     fn p1_2_skill_overflow_receipt_unconditionally_bounds_multibyte_escaped_metadata_and_resources() {
         let dir = tempfile::tempdir().unwrap();
+        let cap = 8_192usize;
         let resources: Vec<SkillResourceEntry> = (0..128)
             .map(|i| SkillResourceEntry {
                 path: format!("references/deep-doc-asset-entry-{i:03}-specification.md"),
@@ -521,19 +561,19 @@ mod tests {
         };
 
         let (receipt_str, preview_val, cont) =
-            format_skill_overflow_receipt(&entry, &body, "sess-p1-2", "call-p1-2", dir.path())
+            format_skill_overflow_receipt(&entry, &body, "sess-p1-2", "call-p1-2", dir.path(), cap)
                 .unwrap();
         assert!(
-            receipt_str.len() <= MODEL_OUTPUT_BYTES,
-            "overflow receipt MUST stay <= {MODEL_OUTPUT_BYTES} UTF-8 JSON bytes, got {}",
-            receipt_str.len()
+            serialized_inner_json_bytes(&receipt_str) <= cap,
+            "overflow receipt MUST stay <= {cap} serialized JSON bytes, got {}",
+            serialized_inner_json_bytes(&receipt_str)
         );
         assert_eq!(preview_val["truncated"], json!(true));
         assert_eq!(preview_val["resourcesTruncated"], json!(true));
         let preview = preview_val["preview"].as_str().unwrap();
         assert!(
             preview.len() >= 256,
-            "preview budget (>= {MIN_SKILL_OVERFLOW_PREVIEW_BUDGET} JSON bytes) must be preserved after shrinking metadata/resources, got {} raw bytes",
+            "preview budget must be preserved after shrinking metadata/resources, got {} raw bytes",
             preview.len()
         );
         assert_eq!(preview_val["nextOffset"].as_u64().unwrap() as usize, preview.len());
@@ -545,8 +585,8 @@ mod tests {
         let mut full = preview.to_owned();
         let mut off = preview.len();
         loop {
-            let page = encode_artifact_page(&stored_raw, p1, off, 8192, MODEL_OUTPUT_BYTES);
-            assert!(page.to_string().len() <= MODEL_OUTPUT_BYTES);
+            let page = encode_artifact_page(&stored_raw, p1, off, cap, cap);
+            assert!(serialized_inner_json_bytes(&page.to_string()) <= cap);
             full.push_str(page["text"].as_str().unwrap());
             off = page["nextOffset"].as_u64().unwrap() as usize;
             if page["done"].as_bool().unwrap() {
@@ -555,7 +595,7 @@ mod tests {
         }
         assert_eq!(full, body);
 
-        // Also verify extreme oversized `name` (> 9 KiB) still stays strictly <= MODEL_OUTPUT_BYTES.
+        // Also verify extreme oversized `name` (> 9 KiB) still stays strictly <= cap.
         let mut entry_big_name = entry;
         entry_big_name.name = "🔥".repeat(2500);
         let (receipt2, val2, _) = format_skill_overflow_receipt(
@@ -564,9 +604,10 @@ mod tests {
             "sess-p1-2",
             "call-p1-2-b",
             dir.path(),
+            cap,
         )
         .unwrap();
-        assert!(receipt2.len() <= MODEL_OUTPUT_BYTES);
+        assert!(serialized_inner_json_bytes(&receipt2) <= cap);
         assert!(val2["preview"].as_str().unwrap().len() >= 256);
     }
 }

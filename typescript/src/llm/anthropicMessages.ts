@@ -7,6 +7,7 @@ import {
 } from '../definitions/provider.js';
 import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
+import { hasOnlyFiniteNumbers, parseStrictFiniteJson, utf8CodepointPrefix } from '../util/json.js';
 import { postSseRequest } from './httpTransport.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import {
@@ -42,6 +43,35 @@ import { usage } from './usage.js';
 
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 const EPHEMERAL_CACHE = { type: 'ephemeral' } as const;
+export const ANTHROPIC_RAW_FALLBACK_BYTES = 8_192;
+
+/** Defensively decode historical `toolCalls[].arguments` into an Anthropic `tool_use.input` JSON object.
+ *  Empty/whitespace -> `{}`; valid finite JSON object -> parsed object; valid finite non-object JSON ->
+ *  `{"_value": parsed}`; malformed/legacy-truncated/non-finite JSON -> `{"_raw": utf8CodepointPrefix(raw, 8192)}`. */
+export function parseToolUseInput(rawArgs: unknown): Record<string, unknown> {
+  if (isRecord(rawArgs)) {
+    if (hasOnlyFiniteNumbers(rawArgs)) {
+      return { ...rawArgs };
+    }
+    let text: string;
+    try {
+      text = JSON.stringify(rawArgs);
+    } catch {
+      text = String(rawArgs);
+    }
+    return { _raw: utf8CodepointPrefix(text, ANTHROPIC_RAW_FALLBACK_BYTES) };
+  }
+  if (typeof rawArgs === 'string') {
+    if (rawArgs.trim().length === 0) return {};
+    const parsed = parseStrictFiniteJson(rawArgs);
+    if (parsed.ok) {
+      if (isRecord(parsed.value)) return parsed.value;
+      return { _value: parsed.value };
+    }
+    return { _raw: utf8CodepointPrefix(rawArgs, ANTHROPIC_RAW_FALLBACK_BYTES) };
+  }
+  return {};
+}
 
 const DEFAULT_THINKING_BUDGETS: Record<Exclude<ReasoningEffort, 'none'>, number> = {
   minimal: 1024,
@@ -174,16 +204,11 @@ function encodeAssistantBlocks(
   }
 
   for (const call of message.toolCalls ?? []) {
-    let parsedInput: Record<string, unknown> = {};
-    try {
-      const candidate: unknown = JSON.parse(call.arguments);
-      if (isRecord(candidate)) parsedInput = candidate;
-    } catch { /* fallback to empty object if historical raw arguments were malformed */ }
     out.push({
       type: 'tool_use',
       id: call.id,
       name: call.name,
-      input: parsedInput,
+      input: parseToolUseInput(call.arguments),
     });
   }
 

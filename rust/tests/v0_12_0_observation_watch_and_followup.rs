@@ -1521,7 +1521,7 @@ async fn v0120_pillar_c_artifact_source_all_kinds_zero_disk_io_and_tie_breaking(
             })
         }),
     );
-    prep_ev_opts.to_model = Some(Arc::new(|_| "L".repeat(20_000)));
+    prep_ev_opts.to_model = Some(Arc::new(|_| "L".repeat(60_000)));
     let prep_ev_tool = define_tool(prep_ev_opts).unwrap();
 
     let mut img_opts = ToolOptions::new(

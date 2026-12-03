@@ -2,8 +2,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import {
+  DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+  MAX_TOOL_OUTPUT_BYTES,
   resolveModelRetryPolicy,
   validateModelRetry,
+  validateProfileContext,
   validateProfileToolPool,
   type ProfileDefinition,
 } from '../definitions/profile.js';
@@ -461,6 +464,9 @@ export function buildHostSurfaceSnapshot(params: {
         validateModelRetry(profile.limits.modelRetry);
       }
     }
+    if (profile.context !== undefined) {
+      validateProfileContext(profile.context);
+    }
     if (!modelCatalog.has(profile.models.default)) {
       throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: profile.models.default });
     }
@@ -757,6 +763,16 @@ function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unk
     canonicalLimits[k] = v;
   }
   canonicalLimits.modelRetry = resolveModelRetryPolicy(profile.limits?.modelRetry);
+  const canonicalContext: Record<string, unknown> = {
+    toolOutputContextRatio: profile.context?.toolOutputContextRatio ?? DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    maxToolOutputBytes: profile.context?.maxToolOutputBytes ?? MAX_TOOL_OUTPUT_BYTES,
+  };
+  if (profile.context !== undefined) {
+    for (const [k, v] of Object.entries(profile.context)) {
+      if (k === 'toolOutputContextRatio' || k === 'maxToolOutputBytes' || v === undefined) continue;
+      canonicalContext[k] = v;
+    }
+  }
   return {
     id: profile.id,
     instructions: profile.instructions,
@@ -806,7 +822,7 @@ function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unk
           },
         }),
     ...(profile.knowledge === undefined ? {} : { knowledge: profile.knowledge }),
-    ...(profile.context === undefined ? {} : { context: profile.context }),
+    context: canonicalContext,
     limits: canonicalLimits,
   };
 }

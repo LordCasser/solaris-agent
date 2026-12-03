@@ -1,6 +1,6 @@
 # 02 · 服务装配、动态 Host Surface 与三协议模型目录
 
-> 对应共同合同：[model-catalog@0.6.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.11.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.7.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[model-catalog@0.7.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.12.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.7.0](../../openspec/specs/session-configuration/spec.md)
 
 本层规范 `AgentServer` 的启动装配流水线、不可变版本化 `HostSurfaceSnapshot` 与单一原子热更新入口 `updateSurface(patch)`、统一工具分类体系、三套内置模型线协议、多模态图片管线，以及实现兼容性指纹（`implementationHash`）与显式重绑定（`rebind`）。
 
@@ -154,7 +154,7 @@ const auditedProtocol: ProviderProtocol = {
 | `usagePrompt` | 否 | 工具激活时自动注入 Layer 4b 系统提示词的专项操作手册（延迟工具仅在被 `search_tools` 准入后注入） |
 | `parse(raw)` | 否 | 参数结构化与归一化回调；准备后序列化值上限 `1 MiB`（超限报 `tool-arguments-too-large` 且零外部执行）；大于 `64 KiB` 自动卸载为附件引用，冷恢复不重调 `parse` |
 | `execute(args, ctx)` | 是 | 业务执行逻辑（同步或异步）；`ctx` 携带 `sessionId`、`conversationId`、`parentConversationId`、`depth`、`profileKey`、`turnId`、`callId`、`callRef`、`signal`、只读 `conversationMetadata`、`heartbeat()`、`reportProgress(summary)`（512 字符截断实时推送至 `WatchStream` `tool_progress`，零日志落盘）、`expiresAt` 与服务工具 `ready(val)` |
-| `toModel(evidence)` / `toModelParts(evidence)` | 否 | 自定义模型可见投影（文本上限 8 KiB 有界截断；`toModelParts` 可返回图文混合块） |
+| `toModel(evidence)` / `toModelParts(evidence)` | 否 | 自定义模型可见投影（默认按当前模型 `contextTokens` 的 `10%` 动态计算有界截断上限，未传入兜底 `64 KiB`、单调用硬上限 `256 KiB`、并行批次共享 `<= 384 KiB`，超限自动转存 `p1.` 供 `read_artifact` 按需分页；`toModelParts` 可返回图文混合块且双份持久化时自动减半文本预算） |
 | `idempotent` / `replay` | 否 | 默认 `idempotent: false`（`replay: 'unsafe'`）；设为 `true` 时，进程崩溃已落盘 `dispatchStarted` 但缺回执的调用在 `recover()` 时允许自动重派，否则严格收敛为 `result-unknown` 防止重复扣款/写副作用 |
 | `approvalPolicy` | 否 | `'never' \| 'always' \| (args, ctx) => boolean \| { status: 'allow' \| 'deny' \| 'require_approval', summary?, reason?, metadata? }`；优先级 **`Tool > Profile.humanInteraction.approvalPolicy > 'never'`** |
 | `background` | 否 | `{ foregroundTimeoutMs?: 100..60_000 (默认 15_000), maxLifetimeMs?: 1_000..7_200_000 (默认 1_800_000), allowDetach?: boolean, kind?: 'service' }`；必须满足 `foregroundTimeoutMs < maxLifetimeMs` |

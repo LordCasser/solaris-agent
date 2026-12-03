@@ -123,7 +123,7 @@ async def _wait_for(predicate, *, timeout: float = 4.0, interval: float = 0.02) 
 
 def test_v0_11_0_skill_loader_standalone_merge_errors_reads_and_coalescing(tmp_path: Path):
     async def run():
-        assert __version__ == "0.14.0"
+        assert __version__ == "0.15.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert INDEX_VERSION == 7
 
@@ -1026,7 +1026,7 @@ def test_v0_11_0_update_metadata_view_rewind_fork_and_summaries(tmp_path: Path):
 def test_v0_11_0_branches_turns_tool_facts_read_artifact_and_index_v7(tmp_path: Path):
     async def run():
         big_evidence_payload = {"kind": "big-ev", "data": "E" * 20_000}
-        big_display_text = "DISPLAY_LINE_" + ("D" * 10_000)
+        big_display_text = "DISPLAY_LINE_" + ("D" * 30_000)
         big_args_str = "A" * 70_000  # > 64 KiB -> offloads BOTH rawArguments & prepared!
         big_resp_a1 = "RESP_A1_" + ("R" * 10_000)
         big_resp_sb_pre = "SB_PRE_" + ("P" * 10_000)

@@ -4,7 +4,14 @@ import contextvars
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
-from ..definitions.profile import ProfileDefinition, read_limits, resolve_model_retry
+from ..definitions.profile import (
+    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    MAX_TOOL_OUTPUT_BYTES,
+    ProfileDefinition,
+    read_context,
+    read_limits,
+    resolve_model_retry,
+)
 from ..definitions.provider import (
     default_output_limit_field,
     split_model,
@@ -211,6 +218,10 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
     canonical_limits = dict(read_limits(prof.limits))
     canonical_limits["modelRetry"] = resolve_model_retry(canonical_limits)
 
+    canonical_context: dict[str, Any] = dict(read_context(prof.context) or {})
+    canonical_context.setdefault("toolOutputContextRatio", DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO)
+    canonical_context.setdefault("maxToolOutputBytes", MAX_TOOL_OUTPUT_BYTES)
+
     return {
         "id": prof.id,
         "instructions": prof.instructions,
@@ -226,7 +237,7 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
         "background": prof.background,
         "humanInteraction": hitl,
         "knowledge": prof.knowledge,
-        "context": prof.context,
+        "context": canonical_context,
         "limits": canonical_limits,
         "taskBoard": prof.task_board,
     }
@@ -455,8 +466,9 @@ def build_surface_snapshot(
         if prof.id in profile_map:
             raise ServiceError("invalid-profile", 400, {"duplicate": prof.id})
         validated_limits = read_limits(prof.limits)
-        if validated_limits != prof.limits:
-            prof = replace(prof, limits=validated_limits)
+        validated_context = read_context(prof.context)
+        if validated_limits != prof.limits or validated_context != prof.context:
+            prof = replace(prof, limits=validated_limits, context=validated_context)
         profile_map[prof.id] = prof
 
     eff_default_profile_id = default_profile_id if default_profile_id is not None else profiles[0].id

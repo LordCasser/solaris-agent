@@ -35,6 +35,7 @@ impl ConversationTurnDriver {
         turn_id: &str,
         request_id: &str,
         tool_timeout_ms: Option<u64>,
+        effective_limit: usize,
         call_cancel: &watch::Receiver<bool>,
         batch_abort: &watch::Receiver<bool>,
         commit_call_terminal: &F,
@@ -298,6 +299,7 @@ impl ConversationTurnDriver {
                                 self.core.session_id(),
                                 &entry.call_ref,
                                 self.core.artifacts_dir(),
+                                effective_limit,
                             ) {
                                 Ok(proj) => commit_call_terminal(
                                     entry,
@@ -372,6 +374,7 @@ impl ConversationTurnDriver {
                                 self.core.session_id(),
                                 &entry.call_ref,
                                 self.core.artifacts_dir(),
+                                effective_limit,
                             ) {
                                 Ok(proj) => commit_call_terminal(
                                     entry,
@@ -507,6 +510,7 @@ impl ConversationTurnDriver {
                         self.core.session_id(),
                         &entry.call_ref,
                         self.core.artifacts_dir(),
+                        effective_limit,
                     ) {
                         Ok(proj) => commit_call_terminal(
                             entry,

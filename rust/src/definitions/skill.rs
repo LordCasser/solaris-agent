@@ -12,6 +12,8 @@ pub const MAX_SKILL_ID_SEGMENTS: usize = 8;
 pub const MAX_SKILL_SEGMENT_BYTES: usize = 64;
 /// Maximum UTF-8 byte length of a single registered skill Markdown body (2 MiB).
 pub const MAX_SKILL_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Minimum inline receipt threshold for built-in `load_skill({ id })` (`32 KiB`).
+pub const SKILL_INLINE_RECEIPT_BYTES: usize = 32_768;
 /// Default token budget for inline `<available_skills>` disclosure (`None` = unlimited).
 pub const DEFAULT_CATALOG_BUDGET_TOKENS: usize = 2048;
 /// Default maximum bundled resource files enumerated per skill directory.

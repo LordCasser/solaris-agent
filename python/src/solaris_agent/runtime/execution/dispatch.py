@@ -4,10 +4,12 @@ import asyncio
 import json
 from typing import Any, Callable
 
+from ...definitions.profile import resolve_tool_output_limit
 from ...records.conversation import conversation_change, message_change
 from ...surface.snapshot import HostSurfaceSnapshot
-from ...util.json_copy import clone
+from ...util.json_copy import clone, sanitize_utf8
 from ...util.time import now
+from ..context.selection import resolve_conversation_context_tokens
 from ..interaction import ASK_USER_TOOL_NAME
 from ..scheduler.turn_scheduler import ScheduledCall
 from ..tools.arguments import reference_prepared
@@ -20,6 +22,22 @@ from .builtins import (
     schedule_submit_output_call,
 )
 from .domain_dispatch import schedule_domain_tool_call
+
+PAIR_RECEIPTS_ROW_CAP_BYTES = 768 * 1024
+ACK_CHUNK_CAP_BYTES = 512 * 1024
+
+
+def _serialized_row_bytes(batch_changes: list[dict[str, Any]]) -> int:
+    return (
+        len(
+            json.dumps(
+                {"version": 1, "seq": 0, "changes": batch_changes},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        + 1
+    )
 
 
 class BatchContext:
@@ -37,6 +55,7 @@ class BatchContext:
         pinned_core: HostSurfaceSnapshot | None,
         scheduling_turn: Any,
         batch_abort: asyncio.Event,
+        batch_size: int = 1,
     ) -> None:
         self.driver = driver
         self.turn_id = turn_id
@@ -47,6 +66,15 @@ class BatchContext:
         self.pinned_core = pinned_core
         self.scheduling_turn = scheduling_turn
         self.batch_abort = batch_abort
+        self.batch_size = max(1, batch_size)
+        providers = pinned_core.providers if pinned_core is not None else driver.host.providers
+        conv = driver.host.get_conversation(driver.cid)
+        self.context_tokens = resolve_conversation_context_tokens(providers, profile, conv)
+        self.effective_output_limit = resolve_tool_output_limit(
+            self.context_tokens,
+            getattr(profile, "context", None),
+            self.batch_size,
+        )
         self.batch_terminal: dict[str, dict[str, Any]] = {}
         self.non_ack_refs: set[str] = set()
         self.all_call_futures: list[asyncio.Future[None]] = []
@@ -107,7 +135,7 @@ class BatchContext:
             next_rec["argumentsOversized"] = True
             arg_bytes = existing_dict.get("argumentsBytes")
             if type(arg_bytes) is not int and isinstance(entry.get("rawArguments"), str):
-                arg_bytes = len(entry["rawArguments"].encode("utf-8"))
+                arg_bytes = len(sanitize_utf8(entry["rawArguments"]).encode("utf-8"))
             if type(arg_bytes) is int and arg_bytes >= 0:
                 next_rec["argumentsBytes"] = arg_bytes
         if evidence is not None:
@@ -122,14 +150,11 @@ class BatchContext:
         if eff_inter is not None:
             next_rec["interactionId"] = eff_inter
         if self.scheduling_enabled:
-            is_system_builtin = entry.get("def") is not None and getattr(entry["def"], "system", None) is not None
             prev_sched = dict(
                 existing_dict.get("schedule") or {"batchRef": self.response_ref, "callId": entry["callId"]}
             )
-            if not is_system_builtin:
-                prev_sched["content"] = content
-                if parts:
-                    prev_sched["parts"] = parts
+            prev_sched.pop("content", None)
+            prev_sched.pop("parts", None)
             if order is not None:
                 prev_sched["terminalOrder"] = order
             next_rec["schedule"] = prev_sched
@@ -242,13 +267,14 @@ async def commit_batch_receipts(
         conv = host.get_conversation(cid)
         if conv is None:
             return
-        changes: list[dict[str, Any]] = []
+        ack_call_changes: list[dict[str, Any]] = []
+        receipt_changes: list[dict[str, Any]] = []
         cursor = conv["messageCount"]
         stamp = now()
         for entry in batch_entries:
             term = batch_terminal.get(entry["callRef"])
             if term is not None:
-                changes.append(
+                receipt_changes.append(
                     message_change(
                         cid,
                         {
@@ -273,9 +299,11 @@ async def commit_batch_receipts(
             ack_content = json.dumps({"status": ack}, separators=(",", ":"))
             if scheduling_enabled and isinstance(raw_call, dict) and isinstance(raw_call.get("schedule"), dict):
                 updated_call = clone(raw_call)
+                updated_call["schedule"].pop("content", None)
+                updated_call["schedule"].pop("parts", None)
                 updated_call["schedule"]["ack"] = ack
-                changes.append(call_change(updated_call))
-            changes.append(
+                ack_call_changes.append(call_change(updated_call))
+            receipt_changes.append(
                 message_change(
                     cid,
                     {
@@ -296,8 +324,30 @@ async def commit_batch_receipts(
         upd = clone(conv)
         upd["messageCount"] = cursor
         upd["updatedAt"] = stamp
-        changes.append(conversation_change(upd))
-        host.commit_changes(changes)
+        receipt_changes.append(conversation_change(upd))
+
+        combined = [*ack_call_changes, *receipt_changes]
+        if not ack_call_changes or _serialized_row_bytes(combined) <= PAIR_RECEIPTS_ROW_CAP_BYTES:
+            host.commit_changes(combined)
+            return
+
+        # Large parallel batch with heavy sibling ACK CallRecords: commit ACK updates in <= 512 KiB chunks
+        # inside the same commit_lock immediately prior to pairing receipts so no row exceeds 1 MiB.
+        chunk: list[dict[str, Any]] = []
+        chunk_bytes = 64
+        for ack_ch in ack_call_changes:
+            item_bytes = (
+                len(json.dumps(ack_ch, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+            )
+            if chunk and chunk_bytes + item_bytes > ACK_CHUNK_CAP_BYTES:
+                host.commit_changes(chunk)
+                chunk = []
+                chunk_bytes = 64
+            chunk.append(ack_ch)
+            chunk_bytes += item_bytes
+        if chunk:
+            host.commit_changes(chunk)
+        host.commit_changes(receipt_changes)
 
     await host.run_with_commit_lock(_write)
 
@@ -330,6 +380,7 @@ async def execute_tool_batch(
         pinned_core=pinned_core,
         scheduling_turn=scheduling_turn,
         batch_abort=batch_abort,
+        batch_size=len(batch_entries),
     )
     serial_set = set((profile.tool_scheduling or {}).get("serialTools") or [])
 

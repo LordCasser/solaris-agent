@@ -13,6 +13,7 @@ use crate::runtime::interaction::{
     approval_denied_receipt, approval_timeout_receipt, ask_user_fail_timeout_receipt,
     ask_user_timeout_receipt,
 };
+use crate::runtime::context::selection::resolve_conversation_tool_output_limit;
 use crate::runtime::execution::quotas::ToolWatchdog;
 use crate::runtime::scheduler::scheduling_turn::SchedulingTurn;
 use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
@@ -37,25 +38,32 @@ impl ConversationTurnDriver {
         sched_turn: &Arc<SchedulingTurn>,
         pinned_core: &Arc<HostSurfaceSnapshot>,
     ) -> Result<()> {
-        let profile = self.core.with_state(|st| -> Result<Option<ProfileDefinition>> {
+        let (profile, conv_snap) = self.core.with_state(|st| -> Result<Option<(ProfileDefinition, Value)>> {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(None);
             };
             let pk = conv["profileKey"].as_str().unwrap_or_default();
-            Ok(Some(
-                pinned_core
-                    .profiles
-                    .get(pk)
-                    .cloned()
-                    .ok_or_else(|| Error::new("profile-not-found", 404).with_details(json!({"profileId": pk})))?,
-            ))
-        })?;
+            let prof = pinned_core
+                .profiles
+                .get(pk)
+                .cloned()
+                .ok_or_else(|| Error::new("profile-not-found", 404).with_details(json!({"profileId": pk})))?;
+            Ok(Some((prof, conv)))
+        })?
+        .map_or((None, None), |(p, c)| (Some(p), Some(c)));
         let Some(profile) = profile else {
             return Ok(());
         };
         let limits = self
             .core
             .with_state(|st| Ok(st.effective_limits(&profile)))?;
+        let batch_size = pending_calls.len().max(1);
+        let effective_limit = resolve_conversation_tool_output_limit(
+            &pinned_core.providers,
+            &profile,
+            conv_snap.as_ref(),
+            batch_size,
+        );
         let serial_set: HashSet<String> = profile
             .tool_scheduling
             .as_ref()
@@ -415,13 +423,14 @@ impl ConversationTurnDriver {
                             Ok(val) => {
                                 match store_evidence(&val, drv_run.core.artifacts_dir()) {
                                     Ok(ev) => {
-                                        // P0-1: Pass raw `&val` and preserve `proj.continuation`!
+                                        // P0-1: Pass raw `&val`, dynamic `effective_limit`, and preserve `proj.continuation`!
                                         match projected_content(
                                             &tdef_run,
                                             &val,
                                             drv_run.core.session_id(),
                                             call_run["callRef"].as_str().unwrap_or_default(),
                                             drv_run.core.artifacts_dir(),
+                                            effective_limit,
                                         ) {
                                             Ok(proj) => drv_run.commit_recovered_call_terminal_full(
                                                 &call_run,

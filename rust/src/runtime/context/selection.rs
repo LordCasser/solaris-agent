@@ -4,10 +4,30 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::definitions::ProfileDefinition;
+use crate::definitions::{ProfileDefinition, resolve_tool_output_limit};
 pub(crate) use crate::definitions::provider::lookup_catalog_model;
 use crate::definitions::provider::REASONING_EFFORTS;
 use crate::errors::{Error, Result};
+
+/// Resolve the dynamic per-call tool output limit for a conversation from its active model's
+/// `contextTokens`, `profile.context`, and the current tool batch size.
+pub(crate) fn resolve_conversation_tool_output_limit(
+    providers: &BTreeMap<String, Value>,
+    profile: &ProfileDefinition,
+    conv: Option<&Value>,
+    batch_size: usize,
+) -> usize {
+    let model_key = conv
+        .and_then(|c| c.pointer("/activeBinding/model").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.models.default.as_str());
+    let context_tokens = lookup_catalog_model(providers, model_key)
+        .ok()
+        .and_then(|(_, entry)| entry.get("contextTokens").and_then(Value::as_u64))
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0);
+    resolve_tool_output_limit(context_tokens, profile.context.as_ref(), batch_size)
+}
 
 pub(crate) fn validate_model_for_profile<'a>(
     profile: &ProfileDefinition,

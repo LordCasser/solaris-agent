@@ -19,13 +19,13 @@ L5  observation/  session/  server/     只读视图与有界 WatchStream、asyn
 
 ## 文件说明
 
-- `__init__.py`：包根唯一公开导出面（含 `__version__ = "0.14.0"`、`resolve_effective_provider`、`DefaultProtocol`、`ProxyConfig`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 内部实现）。
+- `__init__.py`：包根唯一公开导出面（含 `__version__ = "0.15.0"`、`resolve_effective_provider`、`resolve_single_tool_output_limit`、`resolve_tool_output_limit`、全部 10 项工具输出上限常量、`DefaultProtocol`、`ProxyConfig`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 内部实现）。
 - `errors.py`（L0）：结构化异常契约 `ServiceError`（自动经 `util/codes.py` 映射 HTTP-neutral `status`）与 `ModelError`（由 `llm/` 抛出、`runtime/execution/sampling.py` 与 `runtime/sideband.py` 决定步内退避重试或收敛）。
 
 ## 子模块
 
-- [util/](util/README.md)（L0）：零状态横切基础工具（错误码表含 `branch-not-found`、`loader-closed`、`skill-loader-managed`、`invalid-proxy`，UUID、JSON 深拷贝、可注入 UTC 时钟）。
-- [definitions/](definitions/README.md)（L1）：冻结配置数据类（`ProfileDefinition` 含 `limits.modelRetry` 校验与规范化、`ToolDefinition`、`ToolGroupUpdate`、`McpToolSource`、Agent Skills 类型与 `SpawnResolution`）、三协议 Provider 校验与按需延迟加载 `mcp` 的 stdio 客户端（`mcp_client.py`）。
+- [util/](util/README.md)（L0）：零状态横切基础工具（错误码表含 `branch-not-found`、`loader-closed`、`skill-loader-managed`、`invalid-proxy`，UUID、JSON 深拷贝与跨层共享的严格有限 RFC 8259 JSON / UTF-8 序列化辅助，可注入 UTC 时钟）。
+- [definitions/](definitions/README.md)（L1）：冻结配置数据类（`ProfileDefinition` 含 `limits.modelRetry` 与 `context.{toolOutputContextRatio,maxToolOutputBytes}` 校验、规范化及上下文感知输出上限解析、`ToolDefinition`、`ToolGroupUpdate`、`McpToolSource`、Agent Skills 类型与 `SpawnResolution`）、三协议 Provider 校验与按需延迟加载 `mcp` 的 stdio 客户端（`mcp_client.py`）。
 - [records/](records/README.md)（L1）：Schema v6 正交键空间记录构造与校验、Unicode 标量摘要/二级元数据提取（含 `preparedArtifactRef` 与预水合 `resultBodyArtifactRef`、无内联图片污染）与零拷贝 `OverlayRecords`/`MutableOverlay`（`summary.py`）、`TaskBoard` 记录、受检多模态图片内容寻址 `.bin` 落盘、合成工具对、HITL 记录、时间线索引（含 `rewind` `forkNode`）与闭合边界（`point_ready`）。
 - [storage/](storage/README.md)（L2）：声明式 100% 自包含 `StorageOptions` 布局（零 `.skill-blobs/` 与 `skills.json`）、跨平台 `VolumeLock`（POSIX `fcntl.flock` + `CLOEXEC` + `(st_dev, st_ino)` 核对 / Windows `msvcrt.locking`）与持锁原子清理（保留对遗留 `skills.json` 尽力清理）、支持 O(working_set) 惰性前缀冷开与浅水合的 fsync JSONL `Journal`、内存统一二级元数据索引 `SecondaryMetaIndex`（`journal_meta.py`，含按 `seq` 索引的请求元数据）、v7 衍生读索引（`INDEX_VERSION = 7`）、大响应正文浅/全量编解码与原生存储级 `fork_session`。
 - [llm/](llm/README.md)（L2）：按需延迟导入 `aiohttp` 的三协议流式适配器（`ChatCompletions`、`OpenAIResponses`、`AnthropicMessages`，恒设 `trust_env=False`）、可选零依赖 HTTP/HTTPS 代理配置与路由（`proxy.py`）、无散文有界诊断与 HTTP `Retry-After` 解析（`transport_diagnostics.py`，默认静默零 `stderr`）、单次模型尝试驱动与重试辅助（`attempt.py`）及 `DefaultProtocol(proxy=None)` 路由。

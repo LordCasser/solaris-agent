@@ -15,8 +15,15 @@ import {
   writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES } from '../../definitions/profile.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import { clone, persistableReplacer } from '../../util/json.js';
+import {
+  alignUtf8Down,
+  clone,
+  nextUtf8CodepointEnd,
+  persistableReplacer,
+  serializedInnerJsonBytes,
+} from '../../util/json.js';
 import type { CallContinuation, CallEvidence, ContinuationKind } from './records.js';
 
 /** Evidence at or below this serialized size stays inline in the call record. */
@@ -28,8 +35,8 @@ export const ARTIFACT_REF = /^[0-9a-f]{64}$/;
 /** The producer-scoped continuation locator shape: `p1.` plus 64 lowercase hex digits. */
 export const CONTINUATION_REF = /^p1\.[0-9a-f]{64}$/;
 
-/** One bounded read never returns more than this many bytes. */
-export const MAX_READ_BYTES = 8192;
+/** Standalone fallback max page byte budget when model `contextTokens` is unavailable (`64 KiB`). */
+export const MAX_READ_BYTES = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES;
 
 /** One bounded artifact page handed back to the model. */
 export type ArtifactPage = { artifactRef: string; text: string; nextOffset: number; totalBytes: number; done: boolean };
@@ -258,10 +265,17 @@ export function continuationBytes(artifactsDir: string, continuation: CallContin
 
 /** Read and encode one final bounded `read_artifact` page for either owned bare or `p1.` references.
  *  Ownership is verified by the caller prior to entry; missing or tampered backing files fail with `503 artifact-unavailable`. */
-export function readArtifactPage(artifactsDir: string, artifactRef: string, offset: number, limit: number, continuation?: CallContinuation): EncodedArtifactPage {
+export function readArtifactPage(
+  artifactsDir: string,
+  artifactRef: string,
+  offset: number,
+  limit: number,
+  continuation?: CallContinuation,
+  maxJsonBytes = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+): EncodedArtifactPage {
   if (!Number.isSafeInteger(offset) || offset < 0) throw invalidArguments();
   if (!Number.isSafeInteger(limit) || limit < 1) throw invalidArguments();
-  const effectiveLimit = Math.min(MAX_READ_BYTES, limit);
+  const effectiveLimit = Math.min(maxJsonBytes, limit);
   let data: Buffer;
   if (continuation === undefined) {
     try {
@@ -272,63 +286,74 @@ export function readArtifactPage(artifactsDir: string, artifactRef: string, offs
   } else {
     data = continuationBytes(artifactsDir, continuation);
   }
-  return encodeArtifactPage(data, artifactRef, offset, effectiveLimit);
+  return encodeArtifactPage(data, artifactRef, offset, effectiveLimit, maxJsonBytes);
 }
 
 /** Build one complete, bounded JSON page from raw UTF-8 bytes.
 
-    The slice satisfies both `effectiveLimit` (clamped to `1..8192`) and
-    `maxJsonBytes` (final JSON tool-receipt UTF-8 byte ceiling, `8192`). Starts
+    The slice satisfies both `effectiveLimit` (clamped to `1..maxJsonBytes`) and
+    `maxJsonBytes` (final JSON tool-receipt `serializedInnerJsonBytes` ceiling). Starts
     align forward to a complete code point; ends align backward to a complete
     code point. Starting at EOF returns an empty final page; when `start < totalBytes`
     and `limit` (e.g. `1..3`) is smaller than the first code point width, `maxEnd`
     advances to include that single complete UTF-8 code point so paging never stalls. */
-export function encodeArtifactPage(data: Buffer, artifactRef: string, offset: number, limit: number, maxJsonBytes = MAX_READ_BYTES): EncodedArtifactPage {
+export function encodeArtifactPage(
+  data: Buffer,
+  artifactRef: string,
+  offset: number,
+  limit: number,
+  maxJsonBytes = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+): EncodedArtifactPage {
   if (!Number.isSafeInteger(offset) || offset < 0) throw invalidArguments();
   if (!Number.isSafeInteger(limit) || limit < 1) throw invalidArguments();
-  const effectiveLimit = Math.min(MAX_READ_BYTES, limit);
+  const effectiveLimit = Math.min(maxJsonBytes, limit);
   const start = alignStart(data, offset);
   if (start === data.length) {
     const empty = buildPage(data, artifactRef, start, start);
-    if (empty.bytes > maxJsonBytes) throw invalidArguments();
+    if (empty.serializedBytes > maxJsonBytes) throw invalidArguments();
     return { page: empty.page, content: empty.content };
   }
   let maxEnd = alignEnd(data, start, effectiveLimit);
   if (maxEnd === start) {
     // Advance past one complete UTF-8 code point (1..4 bytes) to guarantee forward progress.
-    maxEnd = start + 1;
-    while (maxEnd < data.length && (data[maxEnd]! & 0xc0) === 0x80) {
-      maxEnd += 1;
-    }
+    maxEnd = nextUtf8CodepointEnd(data, start);
   }
   const full = buildPage(data, artifactRef, start, maxEnd);
-  if (full.bytes <= maxJsonBytes) return { page: full.page, content: full.content };
-  const boundaries: number[] = [];
-  for (let pos = start + 1; pos < maxEnd; pos += 1) {
-    if ((data[pos]! & 0xc0) !== 0x80) boundaries.push(pos);
-  }
-  let lo = 0;
-  let hi = boundaries.length - 1;
-  let best: { page: ArtifactPage; content: string; bytes: number } | null = null;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const candidate = buildPage(data, artifactRef, start, boundaries[mid]!);
-    if (candidate.bytes <= maxJsonBytes) {
+  if (full.serializedBytes <= maxJsonBytes) return { page: full.page, content: full.content };
+
+  const firstEnd = nextUtf8CodepointEnd(data, start);
+  if (firstEnd >= maxEnd) throw invalidArguments();
+  const first = buildPage(data, artifactRef, start, firstEnd);
+  if (first.serializedBytes > maxJsonBytes) throw invalidArguments();
+
+  let lo = firstEnd;
+  let hi = alignUtf8Down(data, maxEnd - 1);
+  let best = first;
+  while (lo < hi) {
+    const midRaw = Math.floor((lo + hi + 1) / 2);
+    let mid = alignUtf8Down(data, midRaw);
+    if (mid <= lo) mid = nextUtf8CodepointEnd(data, lo);
+    const candidate = buildPage(data, artifactRef, start, mid);
+    if (candidate.serializedBytes <= maxJsonBytes) {
       best = candidate;
-      lo = mid + 1;
+      lo = mid;
     } else {
-      hi = mid - 1;
+      hi = alignUtf8Down(data, mid - 1);
     }
   }
-  if (best === null) throw invalidArguments();
   return { page: best.page, content: best.content };
 }
 
-function buildPage(data: Buffer, artifactRef: string, start: number, end: number): { page: ArtifactPage; content: string; bytes: number } {
+function buildPage(
+  data: Buffer,
+  artifactRef: string,
+  start: number,
+  end: number,
+): { page: ArtifactPage; content: string; serializedBytes: number } {
   const text = UTF8_DECODER.decode(data.subarray(start, end));
   const page: ArtifactPage = { artifactRef, text, nextOffset: end, totalBytes: data.length, done: end >= data.length };
   const content = JSON.stringify(page);
-  return { page, content, bytes: Buffer.byteLength(content, 'utf8') };
+  return { page, content, serializedBytes: serializedInnerJsonBytes(content) };
 }
 
 /** Align a requested offset forward to the next whole character.

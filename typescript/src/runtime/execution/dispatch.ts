@@ -1,5 +1,5 @@
 /** Tool batch execution: BatchAdmit, 5-lane scheduling, Point 1 & 2 atomic pre-dispatch re-checks, ApprovalGate slot release, and PairReceipts. */
-import { DEFAULT_APPROVAL_TIMEOUT_MS } from '../../definitions/profile.js';
+import { DEFAULT_APPROVAL_TIMEOUT_MS, resolveToolOutputLimit } from '../../definitions/profile.js';
 import {
   DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
   DEFAULT_TOOL_MAX_LIFETIME_MS,
@@ -30,10 +30,12 @@ import {
 import { nextScheduleTerminalOrder, type SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import type { ScheduledCall } from '../scheduler/turnScheduler.js';
 import {
+  inspectRawArguments,
   oversizedPrepared,
   oversizedRaw,
   referenceArguments,
   referencePrepared,
+  selectMessageToolArguments,
 } from '../tools/arguments.js';
 import { storeEvidence } from '../tools/evidence.js';
 import { errorContent, projectedToolReceipt } from '../tools/projection.js';
@@ -90,7 +92,12 @@ export async function executeToolBatch(
     signal,
   } = params;
   const cid = ctx.host.conversationId;
-  const batchProfile = ctx.activeProfile();
+  const batchSurface = ctx.effectiveTurnSurface();
+  const batchProfile = ctx.activeProfile(batchSurface);
+  const initialConv = ctx.host.getConversation(cid);
+  const activeModelKey = initialConv?.activeBinding.model ?? batchProfile.models.default;
+  const activeContextTokens = batchSurface.modelCatalog.get(activeModelKey)?.entry.contextTokens;
+  const effectiveOutputLimit = resolveToolOutputLimit(activeContextTokens, batchProfile.context, toolCalls.length);
 
   ctx.phaseValue = 'BatchAdmit';
   const batchAbort = new AbortController();
@@ -117,33 +124,12 @@ export async function executeToolBatch(
       };
     });
 
-    const storedCalls: StoredToolCallEntry[] = batchEntries.map(e => ({
-      callRef: e.callRef,
-      id: e.callId,
-      name: e.name,
-      arguments: e.persistedRawArguments,
-    }));
-
     await ctx.host.runWithCommitLock(async () => {
       const conv = ctx.host.getConversation(cid)!;
-      const assistantMsg: StoredMessage = {
-        index: conv.messageCount,
-        role: 'assistant',
-        content: assistantText,
-        model: assistantModel,
-        blocks: assistantBlocks,
-        responseRef,
-        toolCalls: storedCalls,
-        turnId,
-        requestId,
-        createdAt: now(),
-      };
-      const changes: Change[] = [
-        messageChange(cid, assistantMsg),
-        conversationChange({ ...conv, messageCount: conv.messageCount + 1 }),
-      ];
-      for (const entry of batchEntries) {
-        const record: CallRecord = {
+      const stamp = now();
+      const nextConv: ConversationRecord = { ...conv, messageCount: conv.messageCount + 1 };
+      const callChanges: Change[] = batchEntries.map(entry =>
+        callChange({
           callRef: entry.callRef,
           callId: entry.callId,
           conversationId: cid,
@@ -158,11 +144,74 @@ export async function executeToolBatch(
           ...(schedulingEnabled
             ? { schedule: { batchRef: responseRef, callId: entry.callId } }
             : {}),
-        };
-        changes.push(callChange(record));
-      }
+        }),
+      );
+      const shellCalls: StoredToolCallEntry[] = batchEntries.map(e => ({
+        callRef: e.callRef,
+        id: e.callId,
+        name: e.name,
+        arguments: '',
+      }));
+      // Measure actual physical Commit 1 / BatchAdmit row overhead (assistant `content`/`blocks` are stripped by `encodeResponses`).
+      const physicalShellMsg = {
+        index: conv.messageCount,
+        role: 'assistant' as const,
+        model: assistantModel,
+        responseRef,
+        toolCalls: shellCalls,
+        turnId,
+        requestId,
+        createdAt: stamp,
+      };
+      const fixedCommitOverhead =
+        Buffer.byteLength(
+          JSON.stringify({
+            version: 1,
+            seq: ctx.host.currentSeq() + 1,
+            changes: [
+              { id: `conv:${cid}:msg:${conv.messageCount}`, value: physicalShellMsg },
+              conversationChange(nextConv),
+              ...callChanges,
+            ],
+          }),
+          'utf8',
+        ) + 1;
+      const selectedArgs = selectMessageToolArguments(
+        batchEntries.map(e => {
+          const inspected = inspectRawArguments(e.persistedRawArguments);
+          return {
+            rawArguments: e.rawArguments,
+            isOversized: e.isOversized,
+            ...(inspected.kind === 'offloaded' ? { artifactRef: inspected.argumentsArtifactRef } : {}),
+          };
+        }),
+        fixedCommitOverhead,
+      );
+      const storedCalls: StoredToolCallEntry[] = batchEntries.map((e, idx) => ({
+        callRef: e.callRef,
+        id: e.callId,
+        name: e.name,
+        arguments: selectedArgs[idx]!,
+      }));
+      const assistantMsg: StoredMessage = {
+        index: conv.messageCount,
+        role: 'assistant',
+        content: assistantText,
+        model: assistantModel,
+        blocks: assistantBlocks,
+        responseRef,
+        toolCalls: storedCalls,
+        turnId,
+        requestId,
+        createdAt: stamp,
+      };
+      const changes: Change[] = [
+        messageChange(cid, assistantMsg),
+        conversationChange(nextConv),
+        ...callChanges,
+      ];
       ctx.host.commitChanges(changes);
-      ctx.host.adoptConversation({ ...conv, messageCount: conv.messageCount + 1 });
+      ctx.host.adoptConversation(nextConv);
     });
 
     const batchTerminal = new Map<string, BatchTerminalEntry>();
@@ -204,22 +253,12 @@ export async function executeToolBatch(
           ...(update.parts === undefined ? {} : { receiptParts: update.parts }),
           receiptIsError: update.isError,
           ...(schedulingEnabled
-            ? nonAckRefs.has(entry.callRef)
-              ? {
-                  // Control / built-in non-ACK calls (including `load_skill` up to 32 KiB) pair synchronously
-                  // in PairReceipts and NEVER write `schedule.content` (which is strictly capped at 8 KiB).
-                  schedule: {
-                    ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
-                    ...(order === undefined ? {} : { terminalOrder: order }),
-                  },
-                }
-              : {
-                  schedule: {
-                    ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
-                    content: update.content,
-                    ...(order === undefined ? {} : { terminalOrder: order }),
-                  },
-                }
+            ? {
+                schedule: {
+                  ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
+                  ...(order === undefined ? {} : { terminalOrder: order }),
+                },
+              }
             : {}),
         };
         ctx.host.commitChanges([callChange(nextRecord)]);
@@ -297,6 +336,7 @@ export async function executeToolBatch(
       requestId,
       responseRef,
       batchProfile,
+      batchSize: batchEntries.length,
       capabilities,
       schedulingTurn,
       schedulingEnabled,
@@ -436,7 +476,6 @@ export async function executeToolBatch(
                 ? {
                     schedule: {
                       ...(existing?.schedule ?? { batchRef: responseRef, callId: entry.callId }),
-                      content,
                       ...(order === undefined ? {} : { terminalOrder: order }),
                     },
                   }
@@ -555,7 +594,7 @@ export async function executeToolBatch(
               const projected = projectedToolReceipt(execDef, evidence, fg.outcome.value, ctx.host.artifactsDir, {
                 callRef: entry.callRef,
                 sessionId: () => ctx.host.sessionId,
-              });
+              }, effectiveOutputLimit);
               await commitCallTerminal(entry, {
                 status: 'succeeded',
                 content: projected.content,
@@ -586,7 +625,7 @@ export async function executeToolBatch(
             const projected = projectedToolReceipt(execDef, evidence, fg.value, ctx.host.artifactsDir, {
               callRef: entry.callRef,
               sessionId: () => ctx.host.sessionId,
-            });
+            }, effectiveOutputLimit);
             await commitCallTerminal(entry, {
               status: schedulingEnabled ? 'backgrounded' : 'succeeded',
               content: projected.content,
@@ -643,7 +682,7 @@ export async function executeToolBatch(
           const projected = projectedToolReceipt(execDef, evidence, rawValue, ctx.host.artifactsDir, {
             callRef: entry.callRef,
             sessionId: () => ctx.host.sessionId,
-          });
+          }, effectiveOutputLimit);
           await commitCallTerminal(entry, {
             status: 'succeeded',
             content: projected.content,
@@ -998,7 +1037,10 @@ export async function executeToolBatch(
   }
 }
 
-/** Commit all paired `role: 'tool'` receipts in exact original declaration order in ONE atomic batch. */
+const PAIR_RECEIPTS_ROW_CAP_BYTES = 768 * 1024;
+const PAIR_RECEIPTS_ACK_CHUNK_BYTES = 512 * 1024;
+
+/** Commit all paired `role: 'tool'` receipts in exact original declaration order (chunking sibling ACK updates if > 768 KiB). */
 export async function commitBatchReceipts(
   ctx: DriverExecutionContext,
   cid: string,
@@ -1010,14 +1052,15 @@ export async function commitBatchReceipts(
 ): Promise<void> {
   await ctx.host.runWithCommitLock(async () => {
     const conv = ctx.host.getConversation(cid)!;
-    const changes: Change[] = [];
+    const ackCallChanges: Change[] = [];
+    const messageChanges: Change[] = [];
     let cursor = conv.messageCount;
     const stamp = now();
 
     for (const entry of batchEntries) {
       const terminal = batchTerminal.get(entry.callRef);
       if (terminal !== undefined) {
-        changes.push(
+        messageChanges.push(
           messageChange(cid, {
             index: cursor,
             role: 'tool',
@@ -1040,14 +1083,14 @@ export async function commitBatchReceipts(
       const ack: 'running' | 'queued' = callRec?.dispatchStarted === true ? 'running' : 'queued';
       const content = JSON.stringify({ status: ack });
       if (schedulingEnabled && callRec?.schedule !== undefined) {
-        changes.push(
+        ackCallChanges.push(
           callChange({
             ...callRec,
             schedule: { ...callRec.schedule, ack },
           }),
         );
       }
-      changes.push(
+      messageChanges.push(
         messageChange(cid, {
           index: cursor,
           role: 'tool',
@@ -1065,8 +1108,34 @@ export async function commitBatchReceipts(
     }
 
     const updatedConv: ConversationRecord = { ...conv, messageCount: cursor };
-    changes.push(conversationChange(updatedConv));
-    ctx.host.commitChanges(changes);
+    const finalChanges: Change[] = [...messageChanges, conversationChange(updatedConv)];
+    const combined: Change[] = [...ackCallChanges, ...finalChanges];
+    const combinedBytes =
+      Buffer.byteLength(
+        JSON.stringify({ version: 1, seq: ctx.host.currentSeq() + 1, changes: combined }),
+        'utf8',
+      ) + 1;
+
+    if (ackCallChanges.length === 0 || combinedBytes <= PAIR_RECEIPTS_ROW_CAP_BYTES) {
+      ctx.host.commitChanges(combined);
+    } else {
+      let chunk: Change[] = [];
+      let chunkBytes = 64;
+      for (const ackChange of ackCallChanges) {
+        const itemBytes = Buffer.byteLength(JSON.stringify(ackChange), 'utf8') + 1;
+        if (chunk.length > 0 && chunkBytes + itemBytes > PAIR_RECEIPTS_ACK_CHUNK_BYTES) {
+          ctx.host.commitChanges(chunk);
+          chunk = [];
+          chunkBytes = 64;
+        }
+        chunk.push(ackChange);
+        chunkBytes += itemBytes;
+      }
+      if (chunk.length > 0) {
+        ctx.host.commitChanges(chunk);
+      }
+      ctx.host.commitChanges(finalChanges);
+    }
     ctx.host.adoptConversation(updatedConv);
   });
 }

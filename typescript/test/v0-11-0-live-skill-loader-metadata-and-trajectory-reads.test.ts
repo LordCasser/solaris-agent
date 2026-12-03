@@ -1075,7 +1075,7 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
         };
       },
       toModelParts: () => [
-        { type: 'text', text: 'Receipt with big image and projection text: ' + 'P'.repeat(9_000) },
+        { type: 'text', text: 'Receipt with big image and projection text: ' + 'P'.repeat(45_000) },
         { type: 'image', mediaType: 'image/png', data: receiptImgBytes.toString('base64') },
       ],
       execute: (_args, _ctx) => bigEvidencePayload,

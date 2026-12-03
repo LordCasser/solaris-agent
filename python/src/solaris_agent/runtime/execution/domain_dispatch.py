@@ -284,6 +284,7 @@ def schedule_domain_tool_call(
                     session_id=host.session_id,
                     call_ref=_e["callRef"],
                     artifacts_dir=host.artifacts_dir,
+                    max_output_bytes=batch_ctx.effective_output_limit,
                 )
                 await batch_ctx.commit_call_terminal(
                     _e,
@@ -317,6 +318,7 @@ def schedule_domain_tool_call(
                     session_id=host.session_id,
                     call_ref=_e["callRef"],
                     artifacts_dir=host.artifacts_dir,
+                    max_output_bytes=batch_ctx.effective_output_limit,
                 )
                 await batch_ctx.commit_call_terminal(
                     _e,
@@ -411,6 +413,7 @@ def schedule_domain_tool_call(
                 session_id=host.session_id,
                 call_ref=_e["callRef"],
                 artifacts_dir=host.artifacts_dir,
+                max_output_bytes=batch_ctx.effective_output_limit,
             )
             await batch_ctx.commit_call_terminal(
                 _e,

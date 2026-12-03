@@ -30,6 +30,7 @@ async fn layer_4_selective_compaction_recall_context_and_rewind_inheritance() {
             tools_mode: None,
         }),
         recall_synthesis: Some(false),
+        ..Default::default()
     });
 
     let comp_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));

@@ -1932,6 +1932,7 @@ test('v0.5.0 Round 2 P0-4, P0-5, & P1-2: postEvent artifactRefs (400/404/read_ar
     instructions: 'MAIN_COORD',
     models: { default: 'prov/vision-m' },
     tools: ['produce_big_evidence', 'huge_mm_tool', 'slow_child_work'],
+    context: { maxToolOutputBytes: 8_192 },
     delegation: { allowedProfiles: ['slow-p', 'reader-p'], maxDepth: 2, maxActiveChildren: 3 },
   });
   const slowProfile = defineProfile({

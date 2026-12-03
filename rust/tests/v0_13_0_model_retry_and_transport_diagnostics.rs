@@ -2201,6 +2201,7 @@ async fn v0130_pillar4_non_model_service_error_details_preserved() {
         headroom_tokens: Some(50),
         compaction: Some(CompactionOptions::default()),
         recall_synthesis: None,
+        ..Default::default()
     });
     let mut opts2 = AgentServerOptions::new(
         dir.path().join("pre_overflow"),
@@ -2303,6 +2304,7 @@ async fn v0130_pillar2_recall_context_sideband_retry() {
         headroom_tokens: Some(1024),
         compaction: Some(CompactionOptions::default()),
         recall_synthesis: Some(true),
+        ..Default::default()
     });
     let mut opts = AgentServerOptions::new(
         dir.path(),

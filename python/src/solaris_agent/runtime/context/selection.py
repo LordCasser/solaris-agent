@@ -82,3 +82,29 @@ def resolve_context_budget(
         "softTriggerTokens": max(1, int(available * bg_ratio)),
         "blockingTriggerTokens": max(1, int(available * blk_ratio)),
     }
+
+
+def resolve_conversation_context_tokens(
+    providers: dict[str, dict[str, Any]] | None,
+    profile: Any,
+    conv: dict[str, Any] | None,
+) -> int | None:
+    """Look up ``contextTokens`` for the conversation's active model binding (or ``None`` if unavailable)."""
+    if not isinstance(providers, dict):
+        return None
+    active_binding = conv.get("activeBinding") if isinstance(conv, dict) else None
+    model_key = (
+        active_binding.get("model")
+        if isinstance(active_binding, dict) and isinstance(active_binding.get("model"), str)
+        else None
+    )
+    if not model_key and profile is not None and isinstance(getattr(profile, "models", None), dict):
+        model_key = profile.models.get("default")
+    if not isinstance(model_key, str) or not model_key:
+        return None
+    try:
+        _prov, entry = lookup_catalog_model(providers, model_key)
+    except ServiceError:
+        return None
+    ct = entry.get("contextTokens")
+    return ct if type(ct) is int and ct > 0 else None

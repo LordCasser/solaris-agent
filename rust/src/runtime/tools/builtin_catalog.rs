@@ -41,7 +41,7 @@ fn builtin_stub(
 pub(crate) fn build_read_artifact_tool() -> ToolDefinition {
     builtin_stub(
         "read_artifact",
-        "Read a UTF-8 byte slice from a previously persisted tool or skill output artifact.",
+        "Read a UTF-8 byte slice from a previously persisted tool or skill output artifact. Default and maximum page size scales dynamically with the active model's context window (clamping oversized limit requests safely).",
         json!({
             "type": "object",
             "required": ["artifactRef"],
@@ -49,7 +49,11 @@ pub(crate) fn build_read_artifact_tool() -> ToolDefinition {
             "properties": {
                 "artifactRef": {"type": "string", "minLength": 1},
                 "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum UTF-8 bytes to read; defaults to and clamps at the active model's dynamic tool output limit."
+                },
             }
         }),
         "read-artifact",

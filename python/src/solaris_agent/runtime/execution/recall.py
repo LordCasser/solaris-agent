@@ -1,12 +1,20 @@
 """Physical-order ``recall_context`` execution supporting multi-gen u_*/c_* IDs and 0-call verbatim recall."""
 
 import json
+from pathlib import Path
 from typing import Any
 
+from ...definitions.profile import (
+    DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+)
 from ...errors import ServiceError
 from ...records.conversation import load_compaction_view, load_conversation_messages
+from ...util.json_copy import serialized_inner_json_bytes
 from ..context.units import resolve_unit_physical_range
 from ..sideband import run_sideband
+from ..tools.evidence import address_display, store_evidence
+from ..tools.projection import binary_search_utf8_prefix
 
 INLINE_RECALL_MAX_CHARS = 12_000
 
@@ -122,3 +130,59 @@ async def run_recall_context(
         "synthesized": True,
         "requestRef": res["requestRef"],
     }
+
+
+def format_recall_receipt(
+    res: dict[str, Any],
+    *,
+    artifacts_dir: Path | None,
+    session_id: str,
+    call_ref: str,
+    effective_output_limit: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    """Persist recall evidence via ``store_evidence`` and bound model receipt to ``effective_output_limit``."""
+    eff_limit = max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, effective_output_limit)
+    encoded = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
+    ev = store_evidence(res, artifacts_dir) if artifacts_dir is not None else {"value": res}
+    if serialized_inner_json_bytes(encoded) <= eff_limit:
+        return encoded, ev, None
+
+    continuation, raw_bytes = address_display(
+        encoded,
+        artifacts_dir,
+        session_id=session_id,
+        call_ref=call_ref,
+        kind="projection",
+    )
+    p1 = continuation["p1"]
+    total_bytes = len(raw_bytes)
+    mode = res.get("mode", "verbatim")
+    start_uid = res.get("startUnitId", "")
+    end_uid = res.get("endUnitId", "")
+    start_idx = res.get("startMsgIndex", 0)
+    end_idx = res.get("endMsgIndex", 0)
+
+    def _build_preview(preview_text: str, next_offset: int) -> dict[str, Any]:
+        return {
+            "mode": mode,
+            "startUnitId": start_uid,
+            "endUnitId": end_uid,
+            "startMsgIndex": start_idx,
+            "endMsgIndex": end_idx,
+            "truncated": True,
+            "artifactRef": p1,
+            "totalBytes": total_bytes,
+            "nextOffset": next_offset,
+            "preview": preview_text,
+            "hint": (
+                f'Call read_artifact({{"artifactRef":"{p1}","offset":{next_offset},'
+                f'"limit":{eff_limit}}}) to read the rest.'
+            ),
+        }
+
+    _obj, preview_encoded = binary_search_utf8_prefix(
+        raw_bytes,
+        _build_preview,
+        max_json_bytes=eff_limit,
+    )
+    return preview_encoded, ev, continuation

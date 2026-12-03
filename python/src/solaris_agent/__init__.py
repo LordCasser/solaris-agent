@@ -1,8 +1,10 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 from .definitions import (
+    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+    DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
     DEFAULT_MAX_SETTLE_BOUNCES,
     DEFAULT_SKILL_CATALOG_BUDGET_TOKENS,
     DEFAULT_TASK_BOARD_MAX_ITEMS,
@@ -10,14 +12,22 @@ from .definitions import (
     DEFAULT_TASK_BOARD_VISIBILITY,
     DEFAULT_TOOL_GROUP,
     DEFAULT_TOOL_KIND,
+    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    ERROR_CONTENT_MAX_BYTES,
     INHERIT_METADATA,
     LAYER7_NOTICE_NAMES,
     MAX_SKILL_BODY_BYTES,
+    MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_OUTPUT_CONTEXT_RATIO,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+    MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+    MIN_TOOL_OUTPUT_BYTES,
     McpToolSource,
     ParsedSkill,
     ProfileDefinition,
     RESERVED_TOOL_NAMES,
     SKILL_INLINE_RECEIPT_BYTES,
+    TOOL_OUTPUT_BYTES_PER_TOKEN,
     DiscoveredSkill,
     SkillDefinition,
     SkillDirParseResult,
@@ -35,6 +45,8 @@ from .definitions import (
     is_valid_skill_pattern,
     match_skill_pattern,
     resolve_effective_provider,
+    resolve_single_tool_output_limit,
+    resolve_tool_output_limit,
 )
 from .errors import ModelError, ServiceError
 from .llm.default_protocol import DefaultProtocol
@@ -62,8 +74,10 @@ from .util.time import SystemClock, clock, use_clock
 
 __all__ = [
     "AgentServer",
+    "BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES",
     "ConversationHandle",
     "ConversationRegistry",
+    "DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES",
     "DEFAULT_MAX_SETTLE_BOUNCES",
     "DEFAULT_SKILL_CATALOG_BUDGET_TOKENS",
     "DEFAULT_TASK_BOARD_MAX_ITEMS",
@@ -71,13 +85,20 @@ __all__ = [
     "DEFAULT_TASK_BOARD_VISIBILITY",
     "DEFAULT_TOOL_GROUP",
     "DEFAULT_TOOL_KIND",
+    "DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO",
     "DefaultProtocol",
     "DiscoveredSkill",
+    "ERROR_CONTENT_MAX_BYTES",
     "HostSurfaceSnapshot",
     "INHERIT_METADATA",
     "InteractionChannel",
     "LAYER7_NOTICE_NAMES",
     "MAX_SKILL_BODY_BYTES",
+    "MAX_TOOL_OUTPUT_BYTES",
+    "MAX_TOOL_OUTPUT_CONTEXT_RATIO",
+    "MIN_BATCH_PER_CALL_OUTPUT_BYTES",
+    "MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES",
+    "MIN_TOOL_OUTPUT_BYTES",
     "McpToolSource",
     "ModelError",
     "ParsedSkill",
@@ -102,6 +123,7 @@ __all__ = [
     "SpawnResolution",
     "StorageOptions",
     "SystemClock",
+    "TOOL_OUTPUT_BYTES_PER_TOKEN",
     "ToolDefinition",
     "ToolGroupState",
     "ToolGroupUpdate",
@@ -121,5 +143,7 @@ __all__ = [
     "parse_skill_dir",
     "parse_skill_markdown",
     "resolve_effective_provider",
+    "resolve_single_tool_output_limit",
+    "resolve_tool_output_limit",
     "use_clock",
 ]

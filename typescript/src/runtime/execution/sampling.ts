@@ -360,11 +360,56 @@ export async function executeSamplingPhase(
     const deliveredChanges = schedulingEnabled
       ? buildScheduleDeliveredChanges(ctx.host.records, turnId, completedRequest, sampleResult.stop)
       : [];
-    ctx.host.commitChanges([
+    const primaryChanges = [
       { id: `request:${completedRequest.requestRef}`, value: completedRequest },
       { id: `attempt:${completedRequest.requestRef}:${attemptNumber}`, value: succeeded },
-      ...deliveredChanges,
-    ]);
+    ];
+    if (deliveredChanges.length === 0) {
+      ctx.host.commitChanges(primaryChanges);
+      return;
+    }
+    const SAMPLING_ROW_CAP_BYTES = 768 * 1024;
+    const DELIVERED_CHUNK_CAP_BYTES = 512 * 1024;
+    const {
+      messages: _m,
+      tools: _t,
+      scheduling: _s,
+      schedulingHistory: _sh,
+      result: _r,
+      ...inlineReq
+    } = completedRequest;
+    const rawReqBytes = Buffer.byteLength(JSON.stringify(completedRequest), 'utf8');
+    const estPhysicalReqBytes = rawReqBytes > 65_536
+      ? Math.min(rawReqBytes, Buffer.byteLength(JSON.stringify(inlineReq), 'utf8') + 8 * 1024)
+      : rawReqBytes;
+    const inlineAtt = Object.fromEntries(
+      Object.entries(succeeded).filter(([k]) => k !== 'text' && k !== 'blocks'),
+    );
+    let primaryUsed = estPhysicalReqBytes + Buffer.byteLength(JSON.stringify(inlineAtt), 'utf8') + 256;
+    const fitDelivered = [];
+    let idx = 0;
+    while (idx < deliveredChanges.length) {
+      const ch = deliveredChanges[idx]!;
+      const itemBytes = Buffer.byteLength(JSON.stringify(ch), 'utf8') + 1;
+      if (primaryUsed + itemBytes > SAMPLING_ROW_CAP_BYTES) break;
+      fitDelivered.push(ch);
+      primaryUsed += itemBytes;
+      idx += 1;
+    }
+    ctx.host.commitChanges([...primaryChanges, ...fitDelivered]);
+    while (idx < deliveredChanges.length) {
+      const chunk = [];
+      let chunkBytes = 64;
+      while (idx < deliveredChanges.length) {
+        const ch = deliveredChanges[idx]!;
+        const itemBytes = Buffer.byteLength(JSON.stringify(ch), 'utf8') + 1;
+        if (chunk.length > 0 && chunkBytes + itemBytes > DELIVERED_CHUNK_CAP_BYTES) break;
+        chunk.push(ch);
+        chunkBytes += itemBytes;
+        idx += 1;
+      }
+      ctx.host.commitChanges(chunk);
+    }
   });
   schedulingTurn.accepted(completedRequest.requestRef, completedRequest);
 

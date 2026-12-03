@@ -448,6 +448,7 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
             tools_mode: None,
         }),
         recall_synthesis: Some(true),
+        ..Default::default()
     });
 
     let cred_log = Arc::new(Mutex::new(Vec::<String>::new()));

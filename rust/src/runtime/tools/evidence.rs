@@ -1,5 +1,6 @@
 //! Content-addressed tool evidence persistence, unified `address_display` (`p1.<sha256>`),
-//! binary-search `encode_artifact_page` (<= 8192 UTF-8 JSON bytes), and strictly scoped `read_artifact`.
+//! binary-search `encode_artifact_page` (bounded by `serialized_inner_json_bytes <= max_json_bytes`),
+//! and strictly scoped dynamic-limit `read_artifact`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -9,16 +10,14 @@ use std::path::Path;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::definitions::{DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, MIN_BATCH_PER_CALL_OUTPUT_BYTES};
 use crate::errors::{Error, Result};
 use crate::records::summary::CallMeta;
+use crate::runtime::tools::arguments::serialized_inner_json_bytes;
 use crate::storage::Journal;
 use crate::util::ids::new_ref;
 
 const INLINE_EVIDENCE_BYTES: usize = 16 * 1024;
-pub(crate) const MODEL_OUTPUT_BYTES: usize = 8_192;
-pub(crate) const SKILL_INLINE_RECEIPT_BYTES: usize = 32_768;
-pub(crate) const DEFAULT_READ_ARTIFACT_LIMIT: usize = 8_192;
-pub(crate) const MAX_READ_ARTIFACT_LIMIT: usize = 8_192;
 
 fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -289,9 +288,10 @@ fn build_page_json(
 }
 
 /// Binary-search self-capping page encoder guaranteeing the COMPLETE serialized JSON page
-/// `{ artifactRef, text, nextOffset, totalBytes, done }` is strictly `<= max_json_bytes` UTF-8 bytes
-/// (including all JSON escape expansion for `"`, `\`, `\n`, `\u00xx`), aligns UTF-8 code points,
-/// and advances at least 1 complete code point whenever `start < data.len()`.
+/// `{ artifactRef, text, nextOffset, totalBytes, done }` satisfies
+/// `serialized_inner_json_bytes(encoded) <= max_json_bytes` (including all double-escaping inside
+/// the outer JSONL string for `"`, `\`, `\n`, `\u00xx`), aligns UTF-8 code points, and advances
+/// at least 1 complete code point whenever `start < data.len()`.
 pub(crate) fn encode_artifact_page(
     data: &[u8],
     artifact_ref: &str,
@@ -315,13 +315,13 @@ pub(crate) fn encode_artifact_page(
 
     // Fast path: full window fits inside `max_json_bytes` (also handles `done: true` 1-byte drop at EOF).
     let full_page = build_page_json(artifact_ref, &data[start..max_end], max_end, total);
-    if full_page.to_string().len() <= max_json_bytes {
+    if serialized_inner_json_bytes(&full_page.to_string()) <= max_json_bytes {
         return full_page;
     }
 
     // Collect valid UTF-8 code-point boundaries in `[start..=max_end]`.
     // Because `full_page` exceeded `max_json_bytes`, any smaller boundary has `done == false`
-    // (strictly monotonic serialized JSON length with respect to boundary index!).
+    // (strictly monotonic `serialized_inner_json_bytes` length with respect to boundary index!).
     let mut boundaries: Vec<usize> = Vec::new();
     let mut cur = start;
     while cur < max_end {
@@ -336,14 +336,14 @@ pub(crate) fn encode_artifact_page(
         return full_page;
     }
 
-    // Binary search for the largest boundary index whose serialized JSON <= `max_json_bytes`.
+    // Binary search for the largest boundary index whose `serialized_inner_json_bytes` <= `max_json_bytes`.
     let mut lo = 0usize;
     let mut hi = boundaries.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let end = boundaries[mid];
         let cand = build_page_json(artifact_ref, &data[start..end], end, total);
-        if cand.to_string().len() <= max_json_bytes {
+        if serialized_inner_json_bytes(&cand.to_string()) <= max_json_bytes {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -363,14 +363,15 @@ pub(crate) fn encode_artifact_page(
 /// - Invalid format / `offset > totalBytes` -> `400 invalid-arguments`
 /// - Missing or unauthorized ref -> `404 artifact-not-found`
 /// - Missing or corrupted backing file -> `503 artifact-unavailable`
-/// - `limit > 8192` is clamped safely to `8192`.
+/// - `limit` defaults to and clamps safely at `max_limit` (default `DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES = 65_536`).
 pub(crate) fn read_artifact_slice(
     journal: &Journal,
     artifacts_dir: &Path,
     caller_cid: &str,
     artifact_ref: &str,
     offset: usize,
-    limit: usize,
+    limit: Option<usize>,
+    max_limit: Option<usize>,
 ) -> Result<Value> {
     if !is_valid_artifact_ref(artifact_ref) {
         return Err(Error::new("invalid-arguments", 400)
@@ -388,13 +389,17 @@ pub(crate) fn read_artifact_slice(
             "totalBytes": bytes.len(),
         })));
     }
-    let effective_limit = limit.clamp(1, MAX_READ_ARTIFACT_LIMIT);
+    let cap = max_limit
+        .unwrap_or(DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES)
+        .max(MIN_BATCH_PER_CALL_OUTPUT_BYTES);
+    let requested = limit.unwrap_or(cap);
+    let effective_limit = requested.clamp(1, cap);
     Ok(encode_artifact_page(
         &bytes,
         artifact_ref,
         offset,
         effective_limit,
-        MODEL_OUTPUT_BYTES,
+        cap,
     ))
 }
 
@@ -403,7 +408,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_artifact_page_respects_8192_json_cap_under_heavy_escapes_and_cjk() {
+    fn encode_artifact_page_respects_serialized_json_cap_under_heavy_escapes_and_cjk() {
         // Mix of quotes, backslashes, newlines, NUL control chars, and 3-byte Chinese chars.
         let pattern = "\"\\\n\x00中文测试";
         let mut buf = String::new();
@@ -412,18 +417,18 @@ mod tests {
         }
         let raw = buf.as_bytes();
         let p1 = producer_ref("sess-1", "call-1", "projection");
+        let cap = 8_192usize;
 
         let mut offset = 0usize;
         let mut reconstructed = String::new();
         let mut pages = 0usize;
         loop {
-            let page = encode_artifact_page(raw, &p1, offset, 8192, MODEL_OUTPUT_BYTES);
+            let page = encode_artifact_page(raw, &p1, offset, cap, cap);
             let serialized = page.to_string();
+            let ser_inner = serialized_inner_json_bytes(&serialized);
             assert!(
-                serialized.len() <= MODEL_OUTPUT_BYTES,
-                "page {pages} serialized to {} > {}",
-                serialized.len(),
-                MODEL_OUTPUT_BYTES
+                ser_inner <= cap,
+                "page {pages} serialized_inner_json_bytes={ser_inner} > {cap}"
             );
             let text = page["text"].as_str().unwrap();
             let next_off = page["nextOffset"].as_u64().unwrap() as usize;
@@ -441,7 +446,7 @@ mod tests {
         assert_eq!(reconstructed, buf);
 
         // EOF read at offset == totalBytes
-        let eof = encode_artifact_page(raw, &p1, raw.len(), 8192, MODEL_OUTPUT_BYTES);
+        let eof = encode_artifact_page(raw, &p1, raw.len(), cap, cap);
         assert_eq!(eof["text"], json!(""));
         assert_eq!(eof["nextOffset"], json!(raw.len()));
         assert_eq!(eof["done"], json!(true));
@@ -452,15 +457,16 @@ mod tests {
         let s = "中文A";
         let raw = s.as_bytes();
         let p1 = producer_ref("s", "c", "projection");
+        let cap = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES;
 
         // At offset 0 ('中' is 3 bytes), limit=1 must still advance full 3-byte char!
-        let p = encode_artifact_page(raw, &p1, 0, 1, MODEL_OUTPUT_BYTES);
+        let p = encode_artifact_page(raw, &p1, 0, 1, cap);
         assert_eq!(p["text"], json!("中"));
         assert_eq!(p["nextOffset"], json!(3));
         assert_eq!(p["done"], json!(false));
 
         // Offset inside '中' (byte 1) aligns forward to '文' (byte 3).
-        let p2 = encode_artifact_page(raw, &p1, 1, 2, MODEL_OUTPUT_BYTES);
+        let p2 = encode_artifact_page(raw, &p1, 1, 2, cap);
         assert_eq!(p2["text"], json!("文"));
         assert_eq!(p2["nextOffset"], json!(6));
         assert_eq!(p2["done"], json!(false));

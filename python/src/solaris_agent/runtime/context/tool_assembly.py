@@ -15,7 +15,11 @@ from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME, build_submit_tur
 def build_read_artifact_tool() -> ToolDefinition:
     return ToolDefinition(
         name="read_artifact",
-        description="Read a UTF-8 byte-aligned page (<= 8192 UTF-8 JSON bytes) from a persisted artifact referenced by p1.<sha256> or <sha256>.",
+        description=(
+            "Read a UTF-8 byte-aligned page from a persisted artifact referenced by p1.<sha256> or <sha256>. "
+            "The default and maximum page size scales dynamically with the active model's context window "
+            "(explicit limit values above the active page limit are safely clamped)."
+        ),
         parameters={
             "type": "object",
             "additionalProperties": False,

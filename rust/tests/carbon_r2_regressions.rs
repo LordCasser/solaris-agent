@@ -630,6 +630,7 @@ async fn r2_p1_5_blocking_compaction_second_pass_never_joins_stale_completed_ent
             prompt: None,
             tools_mode: None,
         }),
+        ..Default::default()
     });
 
     let compact_calls = Arc::new(AtomicUsize::new(0));

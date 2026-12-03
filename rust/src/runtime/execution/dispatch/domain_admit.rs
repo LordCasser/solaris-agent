@@ -91,6 +91,7 @@ impl ConversationTurnDriver {
         let rref_s = ctx.response_ref.clone();
         let babort_s = ctx.batch_abort_rx.clone();
         let tool_timeout_ms = ctx.limits.tool_execution_timeout_ms;
+        let effective_limit = ctx.effective_limit;
         let pinned_core_s = Arc::clone(&ctx.pinned_core);
         let scheduling_enabled = ctx.scheduling_enabled;
 
@@ -497,6 +498,7 @@ impl ConversationTurnDriver {
                                             &tid_app,
                                             &rid_app,
                                             tool_timeout_ms,
+                                            effective_limit,
                                             &app_cancel,
                                             &babort_app,
                                             cct_parts_app.as_ref(),
@@ -574,6 +576,7 @@ impl ConversationTurnDriver {
                                 &tid_s,
                                 &rid_s,
                                 tool_timeout_ms,
+                                effective_limit,
                                 &call_cancel,
                                 &babort_s,
                                 cct_parts_s.as_ref(),

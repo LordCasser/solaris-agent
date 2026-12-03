@@ -15,7 +15,7 @@ export const READ_ARTIFACT_TOOL: ToolDefinition = {
     'Read one bounded UTF-8 byte slice of a saved tool result or oversized skill body by artifactRef. '
     + 'When a receipt shows "[truncated model text; source=...]" or "read_artifact({...})", '
     + 'call this tool with those arguments and continue with nextOffset until done is true. '
-    + 'Parameters: {artifactRef, offset?, limit?} (offset defaults to 0; limit defaults to 8192 and clamps to 8192).',
+    + 'Parameters: {artifactRef, offset?, limit?} (offset defaults to 0; limit defaults to and clamps to the active model\'s dynamic context-aware output limit).',
   parameters: {
     type: 'object',
     properties: {

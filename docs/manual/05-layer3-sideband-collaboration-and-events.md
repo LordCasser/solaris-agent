@@ -88,7 +88,7 @@ Solaris Agent 强制执行一条铁律：**`role: 'user'` 专属于真实外部�
 | **`conversation_cancel`** | `ImmediateControl` | 仅允许取消调用方的**直接后代**对话（越权取消兄弟/祖先/自身立即返回 `403 not-descendant`） |
 
 ### 同树附件显式交接（`p1.`）
-当上游对话 `A` 产出超过 `8 KiB` 的大工具附件（引用形如 `p1.<sha256>`，由 `sha256("p1\0" + sessionId + "\0" + callRef + "\0" + kind)` 生成），并通过 `conversation_send` 或 `postEvent` 的 `artifactRefs` 将该引用显式交接给同树对话 `B` 后（投递记录持久绑定最初真实原生产者的 `callRef`），`B` 可直接调用统一终态自限页内置工具 `read_artifact({ artifactRef, offset?, limit? })` 按 UTF-8 码点边界分页续读原附件，每页完整 JSON 严格 `<= 8192` UTF-8 字节且永不二次截断，无需将几百 KiB 原始文本复制进提示词。
+当上游对话 `A` 产出超过其当前模型动态输出上限（默认 `contextTokens` 的 `10%`，缺省兜底 `64 KiB`、硬上限 `256 KiB`）的大工具附件（引用形如 `p1.<sha256>`，由 `sha256("p1\0" + sessionId + "\0" + callRef + "\0" + kind)` 生成），并通过 `conversation_send` 或 `postEvent` 的 `artifactRefs` 将该引用显式交接给同树对话 `B` 后（投递记录持久绑定最初真实原生产者的 `callRef`），`B` 可直接调用统一终态自限页内置工具 `read_artifact({ artifactRef, offset?, limit? })` 按 UTF-8 码点边界分页续读原附件，每页完整 JSON 严格受接收方当前模型的动态 `effectiveLimit`（按内部序列化字节）约束且永不二次截断，无需将几百 KiB 原始文本复制进提示词。
 
 ---
 

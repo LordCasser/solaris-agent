@@ -656,7 +656,7 @@ test('v0.10.0 T4: toolFactsByRefs max-256, dedup, scoping, 0 artifact I/O by def
     name: 'big_op',
     description: 'Large result.',
     parameters: { type: 'object', properties: {} },
-    execute: () => ({ data: 'Z'.repeat(12_000) }),
+    execute: () => ({ data: 'Z'.repeat(20_000) }),
   });
   const smallTool = defineTool({
     name: 'small_op',
@@ -771,7 +771,7 @@ test('v0.10.0 T4: toolFactsByRefs max-256, dedup, scoping, 0 artifact I/O by def
   // Restore clean artifact -> includeValues: true succeeds and returns exact payload
   writeFileSync(artPath, origBytes);
   const withVal = session.toolFactsByRefs([cBig.callRef], { includeValues: true });
-  assert.deepEqual(withVal.items[0]!.value, { data: 'Z'.repeat(12_000) });
+  assert.deepEqual(withVal.items[0]!.value, { data: 'Z'.repeat(20_000) });
 
   // Verify frozen branchA parity with and without index/
   await session.close();

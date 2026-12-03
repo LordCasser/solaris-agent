@@ -4,7 +4,12 @@ import asyncio
 import json
 from typing import Any, Callable
 
-from ...definitions.profile import DEFAULT_ASK_TIMEOUT_MS
+from ...definitions.profile import (
+    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+    DEFAULT_ASK_TIMEOUT_MS,
+    DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+)
 from ...definitions.skill import SKILL_INLINE_RECEIPT_BYTES, is_valid_skill_id
 from ...definitions.tool import DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND
 from ...errors import ServiceError
@@ -16,14 +21,14 @@ from ...surface.skills import (
 )
 from ...surface.snapshot import HostSurfaceSnapshot, compose_turn_surface
 from ...surface.tool_pool import resolve_conversation_tool_states
-from ...util.json_copy import clone
+from ...util.json_copy import clone, serialized_inner_json_bytes
 from ..collaboration.ask import parse_ask_arguments, run_conversation_ask
 from ..collaboration.cancel import parse_cancel_arguments, run_conversation_cancel
 from ..collaboration.inbox import load_queued_inbox
 from ..collaboration.observe import parse_observe_arguments, run_conversation_observe
 from ..collaboration.send import parse_send_arguments, run_conversation_send_locked
 from ..collaboration.spawn import parse_spawn_arguments, run_conversation_spawn
-from .recall import parse_recall_arguments, run_recall_context
+from .recall import format_recall_receipt, parse_recall_arguments, run_recall_context
 from ..context.schedule_projection import collect_undelivered_late_settled
 from ..interaction import (
     ask_user_fail_timeout_receipt,
@@ -35,7 +40,6 @@ from ..scheduler.turn_scheduler import ScheduledCall
 from ..taskboard import execute_task_board_tool
 from ..tools.arguments import reference_prepared
 from ..tools.evidence import (
-    DEFAULT_READ_ARTIFACT_LIMIT,
     address_display,
     read_artifact_page,
     store_evidence,
@@ -663,6 +667,8 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
                 batch_ctx.profile,
                 call_ref=_e["callRef"],
                 pinned_core=batch_ctx.pinned_core,
+                effective_output_limit=batch_ctx.effective_output_limit,
+                batch_size=batch_ctx.batch_size,
             )
             await batch_ctx.commit_call_terminal(
                 _e,
@@ -724,6 +730,8 @@ async def execute_builtin_tool(
     *,
     call_ref: str = "",
     pinned_core: HostSurfaceSnapshot | None = None,
+    effective_output_limit: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    batch_size: int = 1,
 ) -> tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     host = driver.host
     cid = driver.cid
@@ -738,11 +746,14 @@ async def execute_builtin_tool(
         if not isinstance(artifact_ref, str) or not artifact_ref:
             raise ServiceError("invalid-arguments", 400, {"field": "artifactRef"})
         offset = raw_parsed["offset"] if "offset" in raw_parsed else 0
-        limit = raw_parsed["limit"] if "limit" in raw_parsed else DEFAULT_READ_ARTIFACT_LIMIT
         if type(offset) is not int or offset < 0:
             raise ServiceError("invalid-arguments", 400, {"field": "offset"})
-        if type(limit) is not int or limit < 1:
-            raise ServiceError("invalid-arguments", 400, {"field": "limit"})
+        if "limit" in raw_parsed:
+            limit: int | None = raw_parsed["limit"]
+            if type(limit) is not int or limit < 1:
+                raise ServiceError("invalid-arguments", 400, {"field": "limit"})
+        else:
+            limit = None
         page, encoded = read_artifact_page(
             records=host.records,
             artifacts_dir=host.artifacts_dir,
@@ -750,14 +761,23 @@ async def execute_builtin_tool(
             artifact_ref=artifact_ref,
             offset=offset,
             limit=limit,
+            max_limit=effective_output_limit,
         )
-        # Terminal self-capping bypass: inline <= 8192 UTF-8 JSON bytes, NEVER re-truncated, NO continuation!
+        # Terminal self-capping bypass: inline <= effective_output_limit serialized JSON bytes,
+        # NEVER re-truncated, NO secondary artifact file, NO continuation!
         return encoded, {"value": page}, None, None
 
     if system_role == "recall":
         parsed = parse_recall_arguments(raw_parsed)
         res = await run_recall_context(parsed, host=host, conversation_id=cid)
-        return json.dumps(res, ensure_ascii=False, separators=(",", ":")), {"value": res}, None, None
+        receipt, ev, cont = format_recall_receipt(
+            res,
+            artifacts_dir=host.artifacts_dir,
+            session_id=host.session_id,
+            call_ref=call_ref,
+            effective_output_limit=effective_output_limit,
+        )
+        return receipt, ev, None, cont
 
     if system_role == "search-tools":
         if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("query"), str):
@@ -861,12 +881,19 @@ async def execute_builtin_tool(
             receipt_obj["resources"] = res_paths
         receipt_obj["content"] = body
 
+        skill_inline_limit = min(
+            max(SKILL_INLINE_RECEIPT_BYTES, effective_output_limit),
+            max(
+                MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+                BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES // max(1, batch_size),
+            ),
+        )
         encoded = json.dumps(receipt_obj, ensure_ascii=False, separators=(",", ":"))
-        if len(encoded.encode("utf-8")) <= SKILL_INLINE_RECEIPT_BYTES:
+        if serialized_inner_json_bytes(encoded) <= skill_inline_limit:
             ev = store_evidence(receipt_obj, host.artifacts_dir)
             return encoded, ev, None, None
 
-        # Overflow (> 32 KiB): persist raw UTF-8 body via address_display as p1. artifact + <= 8192 B preview JSON!
+        # Overflow (> skill_inline_limit): persist raw UTF-8 body via address_display as p1. artifact + <= effective_output_limit preview JSON!
         continuation, body_bytes = address_display(
             body,
             host.artifacts_dir,
@@ -882,6 +909,7 @@ async def execute_builtin_tool(
             resources=res_paths or None,
             body_bytes=body_bytes,
             artifact_ref=continuation["p1"],
+            max_json_bytes=effective_output_limit,
         )
         return preview_encoded, {"value": preview_obj}, None, continuation
 

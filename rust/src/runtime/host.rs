@@ -28,7 +28,7 @@ use crate::records::timeline::{
     with_head,
 };
 use crate::runtime::scheduler::background::BackgroundTaskManager;
-use crate::runtime::tools::records::error_content;
+use crate::runtime::tools::records::{call_change, error_content};
 use crate::storage::Journal;
 use crate::surface::implementation::{
     check_active_branch_referential_integrity, compute_session_implementation_hash,
@@ -271,7 +271,8 @@ impl SessionState {
                     .collect()
             })
             .unwrap_or_default();
-        let mut changes = Vec::new();
+        let mut delivered_call_changes = Vec::new();
+        let mut msg_changes = Vec::new();
         let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);
         let stamp = now();
         for (idx, seq) in unpaired {
@@ -316,6 +317,26 @@ impl SessionState {
                         ),
                     };
                     paired_refs.insert(cref.to_owned());
+                    // Crash-recovery double-delivery guard: if this paired call already had
+                    // `schedule.ack`, mark `schedule.delivered = true` so resumed turns never
+                    // re-deliver it as a synthetic late scheduling result.
+                    if let Some(co) = call_obj.as_ref()
+                        && co
+                            .get("schedule")
+                            .and_then(Value::as_object)
+                            .is_some_and(|s| {
+                                matches!(
+                                    s.get("ack").and_then(Value::as_str),
+                                    Some("running" | "queued")
+                                ) && s.get("delivered").and_then(Value::as_bool) != Some(true)
+                            })
+                    {
+                        let mut upd_call = co.clone();
+                        if let Some(sched) = upd_call["schedule"].as_object_mut() {
+                            sched.insert("delivered".to_owned(), json!(true));
+                        }
+                        delivered_call_changes.push(call_change(upd_call));
+                    }
                     let mut mrec = json!({
                         "index": cursor,
                         "role": "tool",
@@ -334,17 +355,48 @@ impl SessionState {
                     {
                         mrec["parts"] = rp.clone();
                     }
-                    changes.push(message_change(cid, mrec));
+                    msg_changes.push(message_change(cid, mrec));
                     cursor += 1;
                 }
             }
         }
-        if !changes.is_empty() {
+        if !msg_changes.is_empty() {
             let mut upd = conv;
             upd["messageCount"] = json!(cursor);
             upd["updatedAt"] = json!(stamp);
-            changes.push(conversation_change(upd));
-            self.commit_changes(&changes)?;
+            msg_changes.push(conversation_change(upd));
+
+            const PAIR_ROW_CAP: usize = 768 * 1024;
+            const CALL_CHUNK_CAP: usize = 512 * 1024;
+            let call_bytes: usize = delivered_call_changes
+                .iter()
+                .map(|c| c.to_string().len() + 1)
+                .sum();
+            let msg_bytes: usize = msg_changes.iter().map(|c| c.to_string().len() + 1).sum();
+            if delivered_call_changes.is_empty() || call_bytes + msg_bytes <= PAIR_ROW_CAP {
+                let mut changes =
+                    Vec::with_capacity(delivered_call_changes.len() + msg_changes.len());
+                changes.extend(delivered_call_changes);
+                changes.extend(msg_changes);
+                self.commit_changes(&changes)?;
+            } else {
+                let mut chunk: Vec<Value> = Vec::new();
+                let mut chunk_bytes = 0usize;
+                for ch in delivered_call_changes {
+                    let sz = ch.to_string().len() + 1;
+                    if !chunk.is_empty() && chunk_bytes + sz > CALL_CHUNK_CAP {
+                        self.commit_changes(&chunk)?;
+                        chunk.clear();
+                        chunk_bytes = 0;
+                    }
+                    chunk_bytes += sz;
+                    chunk.push(ch);
+                }
+                if !chunk.is_empty() {
+                    self.commit_changes(&chunk)?;
+                }
+                self.commit_changes(&msg_changes)?;
+            }
         }
         Ok(())
     }

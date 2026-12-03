@@ -30,6 +30,16 @@ pub const MAX_MODEL_RETRY_INITIAL_DELAY_MS: u64 = 60_000;
 pub const DEFAULT_MODEL_RETRY_MAX_DELAY_MS: u64 = 30_000;
 pub const MAX_MODEL_RETRY_MAX_DELAY_MS: u64 = 300_000;
 pub const DEFAULT_MODEL_RETRY_ON_MID_STREAM: bool = true;
+pub const TOOL_OUTPUT_BYTES_PER_TOKEN: usize = 4;
+pub const DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO: f64 = 0.10;
+pub const MAX_TOOL_OUTPUT_CONTEXT_RATIO: f64 = 0.50;
+pub const MIN_TOOL_OUTPUT_BYTES: usize = 8_192;
+pub const MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES: usize = 4_096;
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 262_144;
+pub const DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES: usize = 65_536;
+pub const BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES: usize = 393_216;
+pub const MIN_BATCH_PER_CALL_OUTPUT_BYTES: usize = 1_024;
+pub const ERROR_CONTENT_MAX_BYTES: usize = 8_192;
 
 pub(crate) fn valid_profile_id(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -646,6 +656,148 @@ pub struct ContextOptions {
     pub headroom_tokens: Option<u64>,
     pub compaction: Option<CompactionOptions>,
     pub recall_synthesis: Option<bool>,
+    /// Fraction of the active model's `contextTokens` allocated to a single tool output receipt.
+    /// Default: `0.10` (`10%`). Valid range: finite `(0.0, 0.50]`.
+    pub tool_output_context_ratio: Option<f64>,
+    /// Hard upper ceiling in bytes for a single tool output receipt.
+    /// Default: `262_144` (`256 KiB`). Valid range: `4_096..=262_144`.
+    pub max_tool_output_bytes: Option<usize>,
+}
+
+impl ContextOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_tool_output_context_ratio(mut self, ratio: f64) -> Self {
+        self.tool_output_context_ratio = Some(ratio);
+        self
+    }
+
+    pub fn with_max_tool_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_tool_output_bytes = Some(max_bytes);
+        self
+    }
+
+    pub fn effective_tool_output_context_ratio(&self) -> f64 {
+        self.tool_output_context_ratio
+            .unwrap_or(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO)
+    }
+
+    pub fn effective_max_tool_output_bytes(&self) -> usize {
+        self.max_tool_output_bytes.unwrap_or(MAX_TOOL_OUTPUT_BYTES)
+    }
+}
+
+pub(crate) fn validate_context_options(
+    opts: Option<&ContextOptions>,
+    profile_id: Option<&str>,
+) -> Result<()> {
+    let Some(ctx) = opts else {
+        return Ok(());
+    };
+    let make_err = |field: &str| {
+        let mut details = serde_json::Map::new();
+        if let Some(pid) = profile_id {
+            details.insert("profile".to_owned(), json!(pid));
+        }
+        details.insert("field".to_owned(), json!(field));
+        Error::new("invalid-profile", 400).with_details(Value::Object(details))
+    };
+    if let Some(ratio) = ctx.tool_output_context_ratio
+        && (!ratio.is_finite() || ratio <= 0.0 || ratio > MAX_TOOL_OUTPUT_CONTEXT_RATIO)
+    {
+        return Err(make_err("context.toolOutputContextRatio"));
+    }
+    if let Some(max_bytes) = ctx.max_tool_output_bytes
+        && !(MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES..=MAX_TOOL_OUTPUT_BYTES).contains(&max_bytes)
+    {
+        return Err(make_err("context.maxToolOutputBytes"));
+    }
+    Ok(())
+}
+
+/// Resolve the dynamic single-call inline tool output byte limit from the active model's
+/// `contextTokens` and optional [`ContextOptions`] using deterministic IEEE-754 `f64` arithmetic.
+pub fn resolve_single_tool_output_limit(
+    context_tokens: Option<usize>,
+    profile_context: Option<&ContextOptions>,
+) -> usize {
+    let ratio = profile_context
+        .and_then(|c| c.tool_output_context_ratio)
+        .filter(|r| r.is_finite() && *r > 0.0 && *r <= MAX_TOOL_OUTPUT_CONTEXT_RATIO)
+        .unwrap_or(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO);
+    let ceiling = profile_context
+        .and_then(|c| c.max_tool_output_bytes)
+        .filter(|m| (MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES..=MAX_TOOL_OUTPUT_BYTES).contains(m))
+        .unwrap_or(MAX_TOOL_OUTPUT_BYTES);
+    if let Some(tokens) = context_tokens
+        && tokens > 0
+    {
+        let window_bytes = tokens.saturating_mul(TOOL_OUTPUT_BYTES_PER_TOKEN);
+        let floor_bytes = MIN_BATCH_PER_CALL_OUTPUT_BYTES
+            .max(MIN_TOOL_OUTPUT_BYTES.min(ceiling).min(window_bytes));
+        let raw_f = ((tokens as f64) * ratio * (TOOL_OUTPUT_BYTES_PER_TOKEN as f64)).floor();
+        let raw = if raw_f.is_finite() && raw_f >= 0.0 {
+            if raw_f >= (usize::MAX as f64) {
+                usize::MAX
+            } else {
+                raw_f as usize
+            }
+        } else {
+            0
+        };
+        return ceiling.min(floor_bytes.max(raw));
+    }
+    ceiling.min(DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES)
+}
+
+/// Resolve the dynamic per-call inline tool output byte limit for a tool batch of `batch_size`
+/// parallel calls using deterministic IEEE-754 `f64` arithmetic.
+pub fn resolve_tool_output_limit(
+    context_tokens: Option<usize>,
+    profile_context: Option<&ContextOptions>,
+    batch_size: usize,
+) -> usize {
+    let single_limit = resolve_single_tool_output_limit(context_tokens, profile_context);
+    if batch_size <= 1 {
+        return single_limit;
+    }
+    let ratio = profile_context
+        .and_then(|c| c.tool_output_context_ratio)
+        .filter(|r| r.is_finite() && *r > 0.0 && *r <= MAX_TOOL_OUTPUT_CONTEXT_RATIO)
+        .unwrap_or(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO);
+    let ceiling = profile_context
+        .and_then(|c| c.max_tool_output_bytes)
+        .filter(|m| (MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES..=MAX_TOOL_OUTPUT_BYTES).contains(m))
+        .unwrap_or(MAX_TOOL_OUTPUT_BYTES);
+    let batch_cap = if let Some(tokens) = context_tokens
+        && tokens > 0
+    {
+        let window_bytes = tokens.saturating_mul(TOOL_OUTPUT_BYTES_PER_TOKEN);
+        let batch_floor = MIN_BATCH_PER_CALL_OUTPUT_BYTES.max(
+            16_384usize
+                .min(ceiling.saturating_mul(batch_size))
+                .min(window_bytes),
+        );
+        let batch_ratio = (ratio * 2.0_f64).min(0.30_f64);
+        let raw_batch_f =
+            ((tokens as f64) * batch_ratio * (TOOL_OUTPUT_BYTES_PER_TOKEN as f64)).floor();
+        let raw_batch = if raw_batch_f.is_finite() && raw_batch_f >= 0.0 {
+            if raw_batch_f >= (usize::MAX as f64) {
+                usize::MAX
+            } else {
+                raw_batch_f as usize
+            }
+        } else {
+            0
+        };
+        BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES.min(batch_floor.max(raw_batch))
+    } else {
+        BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES
+    };
+    let per_call_share = MIN_BATCH_PER_CALL_OUTPUT_BYTES.max(batch_cap / batch_size);
+    single_limit.min(per_call_share)
 }
 
 /// Bounded in-step retry policy for retryable model protocol errors (`Profile.limits.modelRetry`).
@@ -1089,6 +1241,7 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
         None
     };
 
+    validate_context_options(opts.context.as_ref(), None)?;
     validate_model_retry(opts.limits.model_retry.as_ref(), None)?;
 
     Ok(ProfileDefinition {

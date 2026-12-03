@@ -970,7 +970,10 @@ test('v0.12.0 Pillar C: zero-disk-I/O artifactSource & ArtifactSlice.source acro
 
   const hugeResponseText = 'R'.repeat(12_000); // >8KiB -> response_body external artifact!
   let step = 0;
-  const protocol = new MockProtocol(() => {
+  const protocol = new MockProtocol(req => {
+    if (req.payload.toolChoice === 'none') {
+      return { text: '{"decisions":[]}', stop: 'stop' };
+    }
     step += 1;
     if (step === 1) {
       return {
@@ -1025,9 +1028,18 @@ test('v0.12.0 Pillar C: zero-disk-I/O artifactSource & ArtifactSlice.source acro
   assert.ok(cBig.argumentsArtifactRef);
   assert.ok(cBig.preparedArtifactRef);
 
-  // Locate response_body artifactRef from artifacts directory (the response body file is different from call refs).
-  const respArtifacts = (await import('node:fs')).readdirSync(join(dataDir, 'sessions', 'c-sess', 'artifacts'))
+  // Locate turn response_body artifactRef from artifacts directory (`{"blocks":[...]}` containing hugeResponseText — ignoring any offloaded `requestBody` or compaction `resultBody` files).
+  const fsMod = await import('node:fs');
+  const artifactsDirPath = join(dataDir, 'sessions', 'c-sess', 'artifacts');
+  const respArtifacts = fsMod.readdirSync(artifactsDirPath)
     .filter(f => f.endsWith('.json'))
+    .filter(f => {
+      const raw = fsMod.readFileSync(join(artifactsDirPath, f), 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        && Object.keys(parsed).length === 1 && 'blocks' in parsed
+        && raw.includes('RRRRRRRR');
+    })
     .map(f => f.slice(0, -5))
     .filter(h =>
       h !== cEv1.artifactRef

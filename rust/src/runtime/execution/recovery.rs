@@ -26,6 +26,38 @@ use crate::util::time::{expired, now};
 
 use super::turn_driver::{ExecutionHost, RecoveredPendingCall};
 
+/// Crash-recovery double-delivery guard: whenever recovery synchronously pairs an unpaired
+/// `call:<ref>` whose `schedule.ack` was already persisted, mark `schedule.delivered = true`
+/// on that settled record (updating any in-batch change in place to avoid duplicate IDs).
+fn mark_ack_call_delivered_in_changes(changes: &mut Vec<Value>, call_obj: Option<&Value>) {
+    let Some(co) = call_obj else {
+        return;
+    };
+    let needs_mark = co
+        .get("schedule")
+        .and_then(Value::as_object)
+        .is_some_and(|s| {
+            matches!(s.get("ack").and_then(Value::as_str), Some("running" | "queued"))
+                && s.get("delivered").and_then(Value::as_bool) != Some(true)
+        });
+    if !needs_mark {
+        return;
+    }
+    let Some(cref) = co["callRef"].as_str().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let key = format!("call:{cref}");
+    let mut upd = co.clone();
+    if let Some(sched) = upd["schedule"].as_object_mut() {
+        sched.insert("delivered".to_owned(), json!(true));
+    }
+    if let Some(existing_ch) = changes.iter_mut().find(|ch| ch["id"].as_str() == Some(&key)) {
+        existing_ch["value"] = upd;
+    } else {
+        changes.push(call_change(upd));
+    }
+}
+
 /// Explicit deterministic recovery after cold open / SIGKILL (P0-C, P0-11, P0-12, P1-10).
 pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Value> {
     let core = host.core();
@@ -318,6 +350,7 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                                     true,
                                 ),
                             };
+                            mark_ack_call_delivered_in_changes(&mut changes, c_obj.as_ref());
                             changes.push(message_change(
                                 &cid,
                                 json!({
@@ -407,6 +440,7 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                                 .as_ref()
                                 .and_then(|t| t["requestId"].as_str())
                                 .unwrap_or("recovered");
+                            mark_ack_call_delivered_in_changes(&mut changes, c_obj.as_ref());
                             changes.push(message_change(
                                 &cid,
                                 json!({

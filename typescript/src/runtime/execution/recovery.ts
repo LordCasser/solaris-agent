@@ -1,5 +1,6 @@
 /** Two-phase explicit crash recovery convergence (`Session.recover`) and surviving pending HITL resumption. */
 import { isDeepStrictEqual } from 'node:util';
+import { resolveToolOutputLimit } from '../../definitions/profile.js';
 import type { ToolContext, ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { StoredMessagePart } from '../../llm/types.js';
@@ -71,6 +72,13 @@ export type SessionRecoveryContext = {
   readonly resumeConversationPendingInteractions: (cid: string, items: readonly RecoveredPendingInteraction[]) => void;
   readonly drainIdleConversation?: (cid: string) => void;
 };
+
+function markScheduleDeliveredIfAcked(call: CallRecord): Pick<CallRecord, 'schedule'> | Record<string, never> {
+  if (call.schedule !== undefined && call.schedule.ack !== undefined && call.schedule.delivered !== true) {
+    return { schedule: { ...call.schedule, delivered: true } };
+  }
+  return {};
+}
 
 /** Phase 1+2 explicit `Session.recover()` convergence (caller MUST hold `commitMutex`):
  *  - Settles offline-expired pending HITL interactions & re-arms unexpired timers
@@ -260,6 +268,13 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
 
   const settleRunningCall = (call: CallRecord, callId: string): void => {
     const cid = call.conversationId;
+    // Only mark `schedule.delivered = true` when `appendRecoveredReceipt` will actually
+    // emit a synchronous `role: 'tool'` receipt for this call. Pass 4b calls that were
+    // already paired with an interim `{"status":"running"}` ACK in an earlier step MUST
+    // keep `schedule.delivered` unset so a resumed turn (kept alive by a sibling pending
+    // HITL interaction) delivers their `interrupted-unknown`/`recovered-interrupted` error
+    // via `tool_scheduling_results`.
+    const willSynchronouslyPair = convUpdates.has(cid) && !pairedByConv.get(cid)?.has(call.callRef);
     if (call.interactionId !== undefined) {
       const inter = lookupInteraction(call.interactionId);
       if (inter !== undefined && inter.status === 'pending') {
@@ -285,6 +300,7 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
         changes.push(
           callChange({
             ...call,
+            ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
             status: isError ? 'failed' : 'succeeded',
             receiptContent,
             receiptIsError: isError,
@@ -316,6 +332,7 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
         changes.push(
           callChange({
             ...call,
+            ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
             status: isError ? 'failed' : 'succeeded',
             receiptContent,
             receiptIsError: isError,
@@ -340,6 +357,7 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     changes.push(
       callChange({
         ...call,
+        ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
         status,
         ...(code === 'interrupted-unknown' ? { effectUncertain: true } : {}),
         receiptContent: receipt,
@@ -365,6 +383,9 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       const call = parseCall(decl.callRef, raw);
       if (call.status !== 'running') {
         const reconstructed = reconstructTerminalReceipt(call);
+        if (call.schedule?.ack !== undefined && call.schedule.delivered !== true) {
+          changes.push(callChange({ ...call, schedule: { ...call.schedule, delivered: true } }));
+        }
         appendRecoveredReceipt(
           cid,
           decl.callRef,
@@ -571,6 +592,7 @@ export function resumeDriverRecoveredPendingInteractions(
               const stamp = now();
               const updatedCall: CallRecord = {
                 ...call,
+                ...markScheduleDeliveredIfAcked(call),
                 status,
                 receiptContent: content,
                 ...(extra?.parts === undefined ? {} : { receiptParts: extra.parts }),
@@ -682,6 +704,7 @@ export function resumeDriverRecoveredPendingInteractions(
                 const content = errorContent(checked.code, checked.message);
                 const updatedCall: CallRecord = {
                   ...call,
+                  ...markScheduleDeliveredIfAcked(call),
                   status: 'not-executed',
                   receiptContent: content,
                   receiptIsError: true,
@@ -748,10 +771,18 @@ export function resumeDriverRecoveredPendingInteractions(
               });
               const rawValue = await Promise.race([execPromise, abortedPromise]);
               const evidence = storeEvidence(rawValue, ctx.host.artifactsDir);
+              const recoverySurface = ctx.effectiveTurnSurface();
+              const recoveryProfile = ctx.activeProfile(recoverySurface);
+              const recoveryContextTokens = recoverySurface.modelCatalog.get(liveConv.activeBinding.model)?.entry.contextTokens;
+              const effectiveOutputLimit = resolveToolOutputLimit(
+                recoveryContextTokens,
+                recoveryProfile.context,
+                items.length,
+              );
               const projected = projectedToolReceipt(liveDef, evidence, rawValue, ctx.host.artifactsDir, {
                 callRef: call.callRef,
                 sessionId: () => ctx.host.sessionId,
-              });
+              }, effectiveOutputLimit);
               await commitSettled('succeeded', projected.content, false, {
                 evidence,
                 continuation: projected.continuation,

@@ -10,6 +10,9 @@ import type { ShallowRequestResponse } from '../records/metaIndex.js';
 import { isJsonObject } from '../util/json.js';
 
 const INLINE_BODY_BYTES = 8192;
+/** Encoded `request:<ref>` physical rows larger than 64 KiB offload `{ messages, tools?, scheduling?, schedulingHistory? }` to `responseArtifactsDir`. */
+export const INLINE_REQUEST_PAYLOAD_BYTES = 65_536;
+const REQUEST_BODY_KEY_SET: ReadonlySet<string> = new Set(['messages', 'tools', 'scheduling', 'schedulingHistory']);
 const REASONING_EXTRA_KEYS: ReadonlySet<string> = new Set([
   'signature',
   'redactedData',
@@ -243,6 +246,36 @@ function readBody(path: string, descriptor: unknown, responseArtifactsDir?: stri
   return decoded.blocks;
 }
 
+/** Read and validate an offloaded `request:<ref>.requestBody` payload (`{ messages, tools?, scheduling?, schedulingHistory? }`). */
+export function readRequestBody(
+  path: string,
+  descriptor: unknown,
+  responseArtifactsDir?: string,
+): Record<string, unknown> {
+  if (
+    !exact(descriptor, ['artifactRef', 'bytes'])
+    || typeof descriptor.artifactRef !== 'string'
+    || !/^[0-9a-f]{64}$/.test(descriptor.artifactRef)
+    || !Number.isSafeInteger(descriptor.bytes)
+    || (descriptor.bytes as number) < 0
+  ) {
+    throw corrupt();
+  }
+  let decoded: unknown;
+  try {
+    const body = readFileSync(bodyPath(path, descriptor.artifactRef, responseArtifactsDir));
+    if (body.length !== descriptor.bytes || digestOf(body) !== descriptor.artifactRef) throw corrupt();
+    decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+  } catch {
+    throw corrupt();
+  }
+  if (!isJsonObject(decoded)) throw corrupt();
+  const keys = Object.keys(decoded);
+  if (keys.length === 0 || keys.some(k => !REQUEST_BODY_KEY_SET.has(k))) throw corrupt();
+  if (!Array.isArray(decoded.messages)) throw corrupt();
+  return decoded;
+}
+
 function withOverlay(
   base: ReadonlyMap<string, unknown>,
   extra: ReadonlyMap<string, unknown>,
@@ -375,7 +408,7 @@ export function encodeResponses(
   for (const { id, value } of changes) {
     if (!isJsonObject(value)) continue;
     if (id.startsWith('request:')) {
-      if ('resultBody' in value) throw corrupt();
+      if ('resultBody' in value || 'requestBody' in value) throw corrupt();
       if (value.result !== undefined && value.result !== null) {
         requestRef(id, value);
         resultOf(value.result);
@@ -414,6 +447,24 @@ export function encodeResponses(
           ...encoded,
           messages: value.messages.map(message => (isResponseMessage(message) && typeof message.index === 'number' ? withoutMessageBody(message) : message)),
         };
+        if (Buffer.byteLength(JSON.stringify(encoded), 'utf8') > INLINE_REQUEST_PAYLOAD_BYTES) {
+          const payload: Record<string, unknown> = {
+            messages: encoded.messages,
+            ...(encoded.tools === undefined ? {} : { tools: encoded.tools }),
+            ...(encoded.scheduling === undefined ? {} : { scheduling: encoded.scheduling }),
+            ...(encoded.schedulingHistory === undefined ? {} : { schedulingHistory: encoded.schedulingHistory }),
+          };
+          const body = Buffer.from(JSON.stringify(payload), 'utf8');
+          const ref = writeBody(path, body, responseArtifactsDir);
+          const {
+            messages: _messages,
+            tools: _tools,
+            scheduling: _scheduling,
+            schedulingHistory: _schedulingHistory,
+            ...inlineRest
+          } = encoded;
+          encoded = { ...inlineRest, requestBody: ref };
+        }
       }
     } else if (id.startsWith('attempt:') && 'responseRef' in value) {
       const { text: _text, blocks: _blocks, ...metadata } = value;
@@ -439,14 +490,31 @@ export function decodeResponses(
   const logical = changes.map(change => {
     const { id, value } = change;
     let hydrated = value;
-    if (id.startsWith('request:') && isJsonObject(value)
-      && ((value.result !== undefined && value.result !== null) || 'resultBody' in value)) {
-      requestRef(id, value);
-      const external = 'resultBody' in value;
-      if (!exact(value.result, external ? ['stop'] : ['blocks', 'stop'])) throw corrupt();
-      const blocks = external ? readBody(path, value.resultBody, responseArtifactsDir) : value.result.blocks;
-      const { resultBody: _body, ...request } = value;
-      hydrated = { ...request, result: resultOf({ text: blocksText(blocks), blocks, stop: value.result.stop }) };
+    if (id.startsWith('request:') && isJsonObject(value)) {
+      let current = value;
+      if ('requestBody' in current) {
+        requestRef(id, current);
+        if (
+          'messages' in current
+          || 'tools' in current
+          || 'scheduling' in current
+          || 'schedulingHistory' in current
+        ) {
+          throw corrupt();
+        }
+        const body = readRequestBody(path, current.requestBody, responseArtifactsDir);
+        const { requestBody: _reqBody, ...rest } = current;
+        current = { ...rest, ...body };
+      }
+      if ((current.result !== undefined && current.result !== null) || 'resultBody' in current) {
+        requestRef(id, current);
+        const external = 'resultBody' in current;
+        if (!exact(current.result, external ? ['stop'] : ['blocks', 'stop'])) throw corrupt();
+        const blocks = external ? readBody(path, current.resultBody, responseArtifactsDir) : current.result.blocks;
+        const { resultBody: _body, ...request } = current;
+        current = { ...request, result: resultOf({ text: blocksText(blocks), blocks, stop: current.result.stop }) };
+      }
+      hydrated = current;
     }
     local.set(id, hydrated);
     return { ...change, value: hydrated };

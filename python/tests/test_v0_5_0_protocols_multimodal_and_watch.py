@@ -984,6 +984,7 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
                 call_ref="cref_big_parts",
                 artifacts_dir=sess.artifacts_dir,
                 session_id=sess.session_id,
+                max_output_bytes=MODEL_OUTPUT_BYTES,
             )
             assert trunc_proj["continuation"] is not None
             assert trunc_proj["continuation"]["p1"].startswith("p1.")

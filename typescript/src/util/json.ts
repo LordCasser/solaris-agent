@@ -184,3 +184,91 @@ export function canonicalJson(value: unknown): string {
 export function sameJson(left: unknown, right: unknown): boolean {
   return canonicalJson(left) === canonicalJson(right);
 }
+
+/** Replace any unpaired UTF-16 surrogates via UTF-8 round-trip (zero allocation when already well-formed). */
+export function sanitizeUtf8String(text: string): string {
+  return text.isWellFormed() ? text : Buffer.from(text, 'utf8').toString('utf8');
+}
+
+/** UTF-8 byte length of JSON-stringified `text` (with UTF-8 emitted directly), minus the 2 surrounding quote bytes. */
+export function serializedInnerJsonBytes(text: string): number {
+  const safe = sanitizeUtf8String(text);
+  return Buffer.byteLength(JSON.stringify(safe), 'utf8') - 2;
+}
+
+/** Align byte offset downward to a UTF-8 code-point start boundary (or `buf.length` when at EOF). */
+export function alignUtf8Down(buf: Buffer, offset: number): number {
+  let end = Math.min(buf.length, Math.max(0, offset));
+  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return end;
+}
+
+/** Advance past one complete UTF-8 code point starting at valid boundary `start`. */
+export function nextUtf8CodepointEnd(buf: Buffer, start: number): number {
+  if (start >= buf.length) return buf.length;
+  let end = start + 1;
+  while (end < buf.length && (buf[end]! & 0xc0) === 0x80) end += 1;
+  return end;
+}
+
+/** Return the longest valid UTF-8 code-point prefix of sanitized `text` whose UTF-8 byte length is `<= maxBytes`. */
+export function utf8CodepointPrefix(text: string, maxBytes: number): string {
+  const safe = sanitizeUtf8String(text);
+  if (maxBytes <= 0 || safe.length === 0) return '';
+  const buf = Buffer.from(safe, 'utf8');
+  if (buf.length <= maxBytes) return safe;
+  const end = alignUtf8Down(buf, maxBytes);
+  return buf.subarray(0, end).toString('utf8');
+}
+
+/** Return the longest valid UTF-8 code-point prefix of sanitized `text` whose `serializedInnerJsonBytes <= maxSerializedInnerBytes`. */
+export function serializedPrefix(text: string, maxSerializedInnerBytes: number): string {
+  const safe = sanitizeUtf8String(text);
+  if (maxSerializedInnerBytes <= 0 || safe.length === 0) return '';
+  if (serializedInnerJsonBytes(safe) <= maxSerializedInnerBytes) return safe;
+  const buf = Buffer.from(safe, 'utf8');
+  let lo = 0;
+  let hi = alignUtf8Down(buf, Math.min(buf.length, maxSerializedInnerBytes));
+  while (lo < hi) {
+    const midRaw = Math.floor((lo + hi + 1) / 2);
+    let mid = alignUtf8Down(buf, midRaw);
+    if (mid <= lo) mid = nextUtf8CodepointEnd(buf, lo);
+    const candidate = buf.subarray(0, mid).toString('utf8');
+    if (serializedInnerJsonBytes(candidate) <= maxSerializedInnerBytes) {
+      lo = mid;
+    } else {
+      hi = alignUtf8Down(buf, mid - 1);
+    }
+  }
+  return buf.subarray(0, lo).toString('utf8');
+}
+
+/** Iteratively verify that every numeric leaf inside a parsed JSON tree is finite (rejects `NaN`, `±Infinity`, `1e999`). */
+export function hasOnlyFiniteNumbers(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (typeof item === 'number') {
+      if (!Number.isFinite(item)) return false;
+    } else if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i += 1) stack.push(item[i]);
+    } else if (typeof item === 'object' && item !== null) {
+      for (const v of Object.values(item as Record<string, unknown>)) stack.push(v);
+    }
+  }
+  return true;
+}
+
+/** Strict RFC 8259 finite JSON parse: rejects syntax errors AND non-finite numeric overflows (e.g. `1e999`). */
+export function parseStrictFiniteJson(
+  raw: string,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false };
+  }
+  if (!hasOnlyFiniteNumbers(parsed)) return { ok: false };
+  return { ok: true, value: parsed };
+}

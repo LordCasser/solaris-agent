@@ -6,15 +6,32 @@
     only ever sees a schema-conforming, independent snapshot. That snapshot is
     what the approval/policy hook and the dispatch both receive.
 
-    Oversized arguments (serialized >64KB) never enter a journal batch more
-    than once: their only full copy is the content-addressed artifact beside
-    the journal, and every record — assistant message, call record, prepared
-    snapshot — carries the `argumentsRef`/`preparedRef` marker instead, the
-    same artifact mechanism tool evidence uses and `read_artifact` reads back. */
+    In v0.15.0 the durability boundary for `call:<ref>` and the model-replay
+    budget for `conv:<cid>:msg:<idx>.toolCalls[].arguments` are decoupled:
+    - `call:<ref>.rawArguments` (and `prepared`) retain the 64 KiB offload
+      boundary: serialized payloads >64 KiB are written once as content-addressed
+      artifacts beside the journal and replaced on `call:<ref>` with
+      `{argumentsRef, bytes}` / `{preparedRef, bytes}`, preserving `read_artifact`
+      and `inspectRawArguments` semantics.
+    - `conv:<cid>:msg:<idx>.toolCalls[].arguments` is budgeted independently by
+      `selectMessageToolArguments`: non-oversized calls up to 256 KiB serialized
+      (within the batch budget minus actual Commit 1 overhead) are preserved 100%
+      verbatim for lossless model replay, while oversized or over-budget calls
+      degrade deterministically via `summarizeToolArguments` / `minimalArgumentSummary`
+      to compact valid JSON summaries (Tier-1 <= 8 KiB, Tier-2 minimal). */
 import { join } from 'node:path';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import { canPersist, clone, isJsonObject, persistableReplacer } from '../../util/json.js';
+import {
+  canPersist,
+  clone,
+  isJsonObject,
+  parseStrictFiniteJson,
+  persistableReplacer,
+  sanitizeUtf8String,
+  serializedInnerJsonBytes,
+  serializedPrefix,
+} from '../../util/json.js';
 import {
   ARTIFACT_REF,
   artifactBytes,
@@ -26,11 +43,272 @@ import {
 import type { Schema } from './schema.js';
 import { argumentViolation } from './schema.js';
 
-/** Arguments at or below this serialized size stay inline in every record. */
+/** Arguments at or below this serialized size stay inline in `call:<ref>.rawArguments`. */
 export const ARGUMENTS_INLINE_BYTES = 64 * 1024;
 
 /** The pre-dispatch bound: larger arguments are refused, never dispatched. */
 export const ARGUMENTS_MAX_BYTES = 1024 * 1024;
+
+/** Per-call verbatim inline cap (in `serializedInnerJsonBytes`) on `conv:*:msg:*.toolCalls[].arguments`. */
+export const MESSAGE_TOOL_ARGUMENTS_INLINE_BYTES = 262_144;
+
+/** Upper cap on total serialized `msg.toolCalls[].arguments` in a single `BatchAdmit`. */
+export const BATCH_MESSAGE_ARGUMENTS_BUDGET_BYTES = 393_216;
+
+/** Total serialized Commit 1 / `BatchAdmit` row target (leaves 128 KiB headroom below `MAX_RECORD_BYTES = 1 MiB`). */
+export const BATCH_ADMIT_ROW_CAP_BYTES = 917_504;
+
+/** Tier-1 argument summary bounds (identical across TypeScript, Python, and Rust). */
+export const ARG_SUMMARY_MAX_FIELD_BYTES = 512;
+export const ARG_SUMMARY_MAX_SCALARS_BYTES = 4_096;
+export const ARG_SUMMARY_MAX_OMITTED_NAMES = 64;
+export const ARG_SUMMARY_MAX_OMITTED_KEY_BYTES = 128;
+export const ARG_SUMMARY_MAX_OMITTED_TOTAL_BYTES = 2_048;
+export const ARG_SUMMARY_MAX_TOTAL_BYTES = 8_192;
+export const ARG_SUMMARY_INVALID_PREVIEW_BYTES = 1_024;
+export const ARG_SUMMARY_PARSE_LIMIT_BYTES = 2_097_152;
+
+export { serializedInnerJsonBytes };
+
+const ARG_SUMMARY_MAX_ENTRY_BYTES = 640;
+
+const RESERVED_SUMMARY_KEYS: ReadonlySet<string> = new Set([
+  '_argumentsTruncated',
+  '_argumentsOversized',
+  '_invalidJsonArguments',
+  '_totalBytes',
+  '_omittedFields',
+  '_omittedFieldCount',
+  '_artifactRef',
+  '_nonObject',
+  '_preview',
+]);
+
+function compareUtf8CodePoint(a: string, b: string): number {
+  const cmp = Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  if (cmp !== 0) return cmp;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Tier-2 minimal deterministic valid JSON summary (`<= 160` bytes). */
+export function minimalArgumentSummary(
+  totalBytes: number,
+  isOversized: boolean,
+  artifactRef?: string,
+): string {
+  const out: Record<string, unknown> = {
+    ...(isOversized ? { _argumentsOversized: true } : { _argumentsTruncated: true }),
+    _totalBytes: totalBytes,
+    ...(artifactRef !== undefined && !isOversized ? { _artifactRef: artifactRef } : {}),
+  };
+  return JSON.stringify(out);
+}
+
+/** Tier-1 deterministic valid JSON summary (`serializedInnerJsonBytes <= 8,192`), preserving short top-level scalars
+ *  (e.g. `file_path`, `command`, `path`) in Unicode code-point order plus explicit omission/truncation metadata. */
+export function summarizeToolArguments(
+  rawArguments: string,
+  options: { readonly isOversized: boolean; readonly artifactRef?: string },
+): string {
+  const { isOversized, artifactRef } = options;
+  const totalBytes = Buffer.byteLength(rawArguments, 'utf8');
+  if (totalBytes > ARG_SUMMARY_PARSE_LIMIT_BYTES) {
+    return minimalArgumentSummary(totalBytes, isOversized, artifactRef);
+  }
+
+  const parsed = parseStrictFiniteJson(rawArguments);
+  if (!parsed.ok) {
+    const preview = serializedPrefix(rawArguments, ARG_SUMMARY_INVALID_PREVIEW_BYTES);
+    const out: Record<string, unknown> = {
+      _invalidJsonArguments: true,
+      ...(isOversized ? { _argumentsOversized: true } : {}),
+      _totalBytes: totalBytes,
+      _preview: preview,
+      ...(artifactRef !== undefined && !isOversized ? { _artifactRef: artifactRef } : {}),
+    };
+    return JSON.stringify(out);
+  }
+
+  if (!isJsonObject(parsed.value)) {
+    const out: Record<string, unknown> = {
+      ...(isOversized ? { _argumentsOversized: true } : { _argumentsTruncated: true }),
+      _totalBytes: totalBytes,
+      _nonObject: true,
+      ...(artifactRef !== undefined && !isOversized ? { _artifactRef: artifactRef } : {}),
+    };
+    return JSON.stringify(out);
+  }
+
+  // Use a null-prototype object so keys like `"__proto__"` are serialized as ordinary own JSON keys.
+  const out = Object.create(null) as Record<string, unknown>;
+  let preservedBytes = 0;
+  const omittedAll: string[] = [];
+  const keys = Object.keys(parsed.value).sort(compareUtf8CodePoint);
+
+  for (const key of keys) {
+    if (RESERVED_SUMMARY_KEYS.has(key)) {
+      omittedAll.push(key);
+      continue;
+    }
+    const val = parsed.value[key];
+    const isShortScalar =
+      val === null
+      || typeof val === 'boolean'
+      || (typeof val === 'number' && Number.isFinite(val))
+      || (typeof val === 'string' && serializedInnerJsonBytes(val) <= ARG_SUMMARY_MAX_FIELD_BYTES);
+    if (isShortScalar) {
+      const entryBytes =
+        Buffer.byteLength(JSON.stringify(key), 'utf8')
+        + Buffer.byteLength(JSON.stringify(val), 'utf8')
+        + 2;
+      if (entryBytes <= ARG_SUMMARY_MAX_ENTRY_BYTES && preservedBytes + entryBytes <= ARG_SUMMARY_MAX_SCALARS_BYTES) {
+        out[key] = val;
+        preservedBytes += entryBytes;
+        continue;
+      }
+    }
+    omittedAll.push(key);
+  }
+
+  if (isOversized) out._argumentsOversized = true;
+  else out._argumentsTruncated = true;
+  out._totalBytes = totalBytes;
+  if (artifactRef !== undefined && !isOversized) out._artifactRef = artifactRef;
+
+  if (omittedAll.length > 0) {
+    const listed: string[] = [];
+    let omittedBytes = 2; // `[]`
+    const maxNames = Math.min(omittedAll.length, ARG_SUMMARY_MAX_OMITTED_NAMES);
+    for (let i = 0; i < maxNames; i += 1) {
+      const safeK = serializedPrefix(omittedAll[i]!, ARG_SUMMARY_MAX_OMITTED_KEY_BYTES);
+      const itemBytes = serializedInnerJsonBytes(safeK) + 3; // `""` + `,`
+      if (omittedBytes + itemBytes > ARG_SUMMARY_MAX_OMITTED_TOTAL_BYTES) break;
+      listed.push(safeK);
+      omittedBytes += itemBytes;
+    }
+    if (listed.length > 0) out._omittedFields = listed;
+    if (listed.length < omittedAll.length) out._omittedFieldCount = omittedAll.length;
+  }
+
+  const res = JSON.stringify(out);
+  if (serializedInnerJsonBytes(res) > ARG_SUMMARY_MAX_TOTAL_BYTES) {
+    return minimalArgumentSummary(totalBytes, isOversized, artifactRef);
+  }
+  return res;
+}
+
+export type MessageToolArgumentCandidate = {
+  readonly rawArguments: string;
+  readonly isOversized: boolean;
+  readonly artifactRef?: string;
+};
+
+/** Select persisted `conv:<cid>:msg:<idx>.toolCalls[].arguments` strings for one `BatchAdmit` commit.
+ *  Keeps all non-oversized calls `<= 256 KiB` serialized 100% verbatim whenever the batch fits within
+ *  `min(384 KiB, max(0, 896 KiB - fixedCommitOverhead))`, degrading overflow entries deterministically
+ *  to Tier-1 (`<= 8 KiB`) or Tier-2 (~130 B) valid JSON summaries while preserving smaller calls first. */
+export function selectMessageToolArguments(
+  entries: readonly MessageToolArgumentCandidate[],
+  fixedCommitOverhead: number,
+): string[] {
+  const n = entries.length;
+  if (n === 0) return [];
+  const out = new Array<string>(n);
+  let remainingBatchBudget = Math.max(
+    0,
+    Math.min(BATCH_MESSAGE_ARGUMENTS_BUDGET_BYTES, BATCH_ADMIT_ROW_CAP_BYTES - fixedCommitOverhead),
+  );
+
+  const rawSer = new Array<number>(n);
+  const forced: number[] = [];
+  const eligible: number[] = [];
+
+  for (let i = 0; i < n; i += 1) {
+    const entry = entries[i]!;
+    const ser = serializedInnerJsonBytes(entry.rawArguments);
+    rawSer[i] = ser;
+    if (!entry.isOversized && ser <= MESSAGE_TOOL_ARGUMENTS_INLINE_BYTES) {
+      eligible.push(i);
+    } else {
+      forced.push(i);
+    }
+  }
+
+  if (forced.length > 0) {
+    const t1 = new Map<number, string>();
+    const t2 = new Map<number, string>();
+    let forcedT1Total = 0;
+    let forcedT2Total = 0;
+    for (const i of forced) {
+      const entry = entries[i]!;
+      const totalBytes = Buffer.byteLength(entry.rawArguments, 'utf8');
+      const s1 = summarizeToolArguments(entry.rawArguments, {
+        isOversized: entry.isOversized,
+        artifactRef: entry.artifactRef,
+      });
+      const s2 = minimalArgumentSummary(totalBytes, entry.isOversized, entry.artifactRef);
+      t1.set(i, s1);
+      t2.set(i, s2);
+      forcedT1Total += serializedInnerJsonBytes(s1);
+      forcedT2Total += serializedInnerJsonBytes(s2);
+    }
+    if (forcedT1Total <= remainingBatchBudget) {
+      for (const i of forced) out[i] = t1.get(i)!;
+      remainingBatchBudget -= forcedT1Total;
+    } else {
+      for (const i of forced) out[i] = t2.get(i)!;
+      remainingBatchBudget = Math.max(0, remainingBatchBudget - forcedT2Total);
+    }
+  }
+
+  let eligibleRawTotal = 0;
+  for (const i of eligible) eligibleRawTotal += rawSer[i]!;
+  if (eligibleRawTotal <= remainingBatchBudget) {
+    for (const i of eligible) {
+      out[i] = sanitizeUtf8String(entries[i]!.rawArguments);
+    }
+    return out;
+  }
+
+  const t1 = new Map<number, string>();
+  const t2 = new Map<number, string>();
+  let t1Total = 0;
+  for (const i of eligible) {
+    const entry = entries[i]!;
+    const totalBytes = Buffer.byteLength(entry.rawArguments, 'utf8');
+    const s1 = summarizeToolArguments(entry.rawArguments, {
+      isOversized: entry.isOversized,
+      artifactRef: entry.artifactRef,
+    });
+    const s2 = minimalArgumentSummary(totalBytes, entry.isOversized, entry.artifactRef);
+    t1.set(i, s1);
+    t2.set(i, s2);
+    t1Total += serializedInnerJsonBytes(s1);
+  }
+  const useT1 = t1Total <= remainingBatchBudget;
+  const fallback = new Map<number, string>();
+  const fallbackSer = new Map<number, number>();
+  let baseFallbackTotal = 0;
+  for (const i of eligible) {
+    const fb = useT1 ? t1.get(i)! : t2.get(i)!;
+    const fbSer = serializedInnerJsonBytes(fb);
+    fallback.set(i, fb);
+    fallbackSer.set(i, fbSer);
+    baseFallbackTotal += fbSer;
+  }
+  let extraBudget = Math.max(0, remainingBatchBudget - baseFallbackTotal);
+  const sortedEligible = [...eligible].sort((a, b) => (rawSer[a]! - rawSer[b]!) || (a - b));
+  for (const i of sortedEligible) {
+    const delta = Math.max(0, rawSer[i]! - fallbackSer.get(i)!);
+    if (delta <= extraBudget) {
+      out[i] = sanitizeUtf8String(entries[i]!.rawArguments);
+      extraBudget -= delta;
+    } else {
+      out[i] = fallback.get(i)!;
+    }
+  }
+  return out;
+}
 
 /** The exact key set of one persisted prepared reference marker. */
 const PREPARED_KEYS = ['preparedRef', 'bytes'];

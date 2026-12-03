@@ -1,10 +1,15 @@
-"""Bounded UTF-8 byte tool output projection (8192 B) and load_skill overflow preview encoder."""
+"""Context-aware bounded tool output projection and load_skill overflow preview encoder."""
 
 import json
 from pathlib import Path
 from typing import Any
 
+from ...definitions.profile import (
+    DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+)
 from ...records.media import persist_content_parts, validate_content_parts
+from ...util.json_copy import serialized_inner_json_bytes
 from .evidence import (
     MODEL_OUTPUT_BYTES,
     address_display,
@@ -15,20 +20,20 @@ from .evidence import (
 MIN_SKILL_OVERFLOW_PREVIEW_BUDGET = 512
 
 
-def _binary_search_utf8_prefix(
+def binary_search_utf8_prefix(
     raw: bytes,
     build_json: Any,
     *,
-    max_json_bytes: int = MODEL_OUTPUT_BYTES,
+    max_json_bytes: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
 ) -> tuple[dict[str, Any], str]:
-    """Find the largest UTF-8 code-point-aligned prefix ``[0..end]`` whose serialized JSON fits ``<= max_json_bytes``."""
+    """Find the largest UTF-8 code-point-aligned prefix ``[0..end]`` whose serialized inner JSON fits ``<= max_json_bytes``."""
     total = len(raw)
 
     def _encode_at(end_pos: int) -> tuple[dict[str, Any], str, int]:
         preview_text = raw[:end_pos].decode("utf-8", errors="replace")
         obj = build_json(preview_text, end_pos)
         enc = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-        return obj, enc, len(enc.encode("utf-8"))
+        return obj, enc, serialized_inner_json_bytes(enc)
 
     lo = 0
     hi = min(total, max_json_bytes)
@@ -55,6 +60,9 @@ def _binary_search_utf8_prefix(
     return best_obj, best_enc
 
 
+_binary_search_utf8_prefix = binary_search_utf8_prefix
+
+
 def _truncate_receipt_text(
     rendered: str,
     *,
@@ -62,9 +70,10 @@ def _truncate_receipt_text(
     call_ref: str,
     artifacts_dir: Path | None,
     kind: str,
+    text_limit: int,
+    hint_limit: int,
 ) -> tuple[str, dict[str, Any] | None]:
-    raw_bytes = rendered.encode("utf-8")
-    if len(raw_bytes) <= MODEL_OUTPUT_BYTES:
+    if serialized_inner_json_bytes(rendered) <= text_limit:
         return rendered, None
 
     continuation, raw = address_display(
@@ -84,10 +93,10 @@ def _truncate_receipt_text(
             "totalBytes": total_bytes,
             "nextOffset": next_offset,
             "preview": preview_text,
-            "hint": f'Call read_artifact({{"artifactRef":"{p1}","offset":{next_offset},"limit":{MODEL_OUTPUT_BYTES}}}) to read the rest.',
+            "hint": f'Call read_artifact({{"artifactRef":"{p1}","offset":{next_offset},"limit":{hint_limit}}}) to read the rest.',
         }
 
-    _obj, envelope = _binary_search_utf8_prefix(raw, _build, max_json_bytes=MODEL_OUTPUT_BYTES)
+    _obj, envelope = binary_search_utf8_prefix(raw, _build, max_json_bytes=text_limit)
     return envelope, continuation
 
 
@@ -100,15 +109,17 @@ def build_skill_overflow_preview(
     resources: list[str] | None,
     body_bytes: bytes,
     artifact_ref: str,
-    max_json_bytes: int = MODEL_OUTPUT_BYTES,
+    max_json_bytes: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
 ) -> tuple[dict[str, Any], str]:
-    """Build bounded (<= 8192 UTF-8 JSON bytes) preview receipt for ``load_skill`` > 32 KiB overflow.
+    """Build bounded (<= ``max_json_bytes`` serialized inner JSON bytes) preview receipt for ``load_skill`` overflow.
 
     Progressively truncates ``resources`` (with ``resourcesTruncated: true``), then ``compatibility``,
     ``description``, and ``name`` on Unicode code-point boundaries whenever fixed metadata leaves less
-    than 512 UTF-8 JSON bytes for ``preview`` so the serialized envelope ALWAYS fits strictly within
-    ``max_json_bytes`` with ``nextOffset > 0`` for any non-empty ``body_bytes``.
+    than ``min(512, max_json_bytes // 4)`` serialized JSON bytes for ``preview`` so the serialized envelope
+    ALWAYS fits strictly within ``max_json_bytes`` with ``nextOffset > 0`` for any non-empty ``body_bytes``.
     """
+    eff_max = max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, max_json_bytes)
+    min_preview_budget = min(MIN_SKILL_OVERFLOW_PREVIEW_BUDGET, eff_max // 4)
     total_bytes = len(body_bytes)
     eff_resources = list(resources) if resources else None
     resources_truncated = False
@@ -142,7 +153,7 @@ def build_skill_overflow_preview(
         obj["nextOffset"] = next_offset
         obj["preview"] = preview_text
         obj["hint"] = (
-            f'Call read_artifact({{"artifactRef":"{artifact_ref}","offset":{next_offset},"limit":{MODEL_OUTPUT_BYTES}}}) to read the rest.'
+            f'Call read_artifact({{"artifactRef":"{artifact_ref}","offset":{next_offset},"limit":{eff_max}}}) to read the rest.'
         )
         return obj
 
@@ -154,7 +165,9 @@ def build_skill_overflow_preview(
         cur_compat: str | None,
     ) -> int:
         sample = _make_obj(res_list, res_trunc, cur_name, cur_desc, cur_compat, "", total_bytes)
-        return len(json.dumps(sample, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        return serialized_inner_json_bytes(
+            json.dumps(sample, ensure_ascii=False, separators=(",", ":"))
+        )
 
     def _shrink_str(text: str, fits_fn: Any) -> str:
         lo, hi = 0, len(text)
@@ -176,8 +189,8 @@ def build_skill_overflow_preview(
         cur_compat: str | None,
     ) -> bool:
         return (
-            max_json_bytes - _overhead(res_list, res_trunc, cur_name, cur_desc, cur_compat)
-        ) >= MIN_SKILL_OVERFLOW_PREVIEW_BUDGET
+            eff_max - _overhead(res_list, res_trunc, cur_name, cur_desc, cur_compat)
+        ) >= min_preview_budget
 
     # 1. Truncate resources first (marking resourcesTruncated=True)
     if eff_resources and not _has_preview_budget(
@@ -232,7 +245,7 @@ def build_skill_overflow_preview(
             ),
         )
 
-    return _binary_search_utf8_prefix(
+    return binary_search_utf8_prefix(
         body_bytes,
         lambda preview_text, next_offset: _make_obj(
             eff_resources,
@@ -243,7 +256,7 @@ def build_skill_overflow_preview(
             preview_text,
             next_offset,
         ),
-        max_json_bytes=max_json_bytes,
+        max_json_bytes=eff_max,
     )
 
 
@@ -255,8 +268,10 @@ def projected_content(
     session_id: str = "",
     call_ref: str,
     artifacts_dir: Path | None = None,
+    max_output_bytes: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
 ) -> dict[str, Any]:
-    """Project tool execution result into bounded (<= 8192 UTF-8 B) model receipt, multimodal parts, and continuation."""
+    """Project tool execution result into bounded model receipt, multimodal parts, and continuation."""
+    effective_limit = max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, max_output_bytes)
     to_model_parts = getattr(tool_def, "to_model_parts", None)
     if callable(to_model_parts):
         raw_parts = to_model_parts(raw_value)
@@ -278,12 +293,16 @@ def projected_content(
         plain = "\n".join(text_segments)
         if not plain and has_image:
             plain = "[image attachment]"
+        # Halve text budget whenever parts are persisted alongside content so content + partsText <= effective_limit.
+        parts_text_limit = max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, effective_limit // 2)
         bounded_text, continuation = _truncate_receipt_text(
             plain,
             session_id=session_id,
             call_ref=call_ref,
             artifacts_dir=artifacts_dir,
             kind="projection",
+            text_limit=parts_text_limit,
+            hint_limit=effective_limit,
         )
         if continuation is not None:
             image_only = [p for p in durable_parts if p.get("type") == "image"]
@@ -316,5 +335,7 @@ def projected_content(
         call_ref=call_ref,
         artifacts_dir=artifacts_dir,
         kind=kind,
+        text_limit=effective_limit,
+        hint_limit=effective_limit,
     )
     return {"content": bounded, "parts": None, "continuation": continuation}

@@ -108,14 +108,21 @@ function nonempty(value: unknown): value is string {
     their frozen-message originals, and attempt/message/turn responseRefs.
     Collecting more is harmless — the codec only reads these ids — while a
     missing one would fake a corruption dense replay would not report. */
-export function collectCodecRefs(changes: readonly Change[]): Set<string> {
+export function collectCodecRefs(
+  changes: readonly Change[],
+  readExternalRequestBody?: (descriptor: unknown) => Record<string, unknown>,
+): Set<string> {
   const ids = new Set<string>();
   for (const { id, value } of changes) {
     if (!isJsonObject(value)) continue;
     if (id.startsWith('request:')) {
-      if (!Array.isArray(value.messages)) continue;
+      let messages: unknown = value.messages;
+      if (!Array.isArray(messages) && 'requestBody' in value && readExternalRequestBody !== undefined) {
+        messages = readExternalRequestBody(value.requestBody).messages;
+      }
+      if (!Array.isArray(messages)) continue;
       const owner = isJsonObject(value.owner) && nonempty(value.owner.conversationId) ? value.owner.conversationId : null;
-      for (const message of value.messages) {
+      for (const message of messages) {
         if (!isJsonObject(message) || !nonempty(message.responseRef)) continue;
         if (owner !== null && typeof message.index === 'number') {
           ids.add(messageKey(owner, message.index));

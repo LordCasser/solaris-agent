@@ -750,6 +750,7 @@ async fn r1_p1_4_p1_10_p1_12_compaction_overflow_cas_discard_and_model_ceiling()
             prompt: None,
             tools_mode: None,
         }),
+        ..Default::default()
     });
 
     let sampling_calls = Arc::new(AtomicUsize::new(0));

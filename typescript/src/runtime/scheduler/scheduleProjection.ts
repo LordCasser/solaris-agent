@@ -1,10 +1,13 @@
 /** Frozen scheduling input (version 5), static scheduling prefix asset loader, and provider-only scheduling messages. */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+  MAX_TOOL_OUTPUT_BYTES,
+} from '../../definitions/profile.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
-import { isJsonObject } from '../../util/json.js';
-import { MODEL_OUTPUT_BYTES } from '../tools/records.js';
+import { isJsonObject, serializedInnerJsonBytes } from '../../util/json.js';
 
 const SCHEDULING_PROMPTS = join(import.meta.dirname, '..', 'prompts', 'scheduling');
 const schedulingPromptAssets = new Map<string, string>();
@@ -79,7 +82,7 @@ export type SchedulableRequest = {
 };
 
 export const SCHEDULE_XML_BYTES = 4 * 1024;
-export const SCHEDULE_RESULT_BYTES = 64 * 1024;
+export const SCHEDULE_RESULT_BYTES = BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES;
 const XML_ATTRIBUTE_BYTES = 512;
 const RESULT_DATA_TYPE = 'tool_scheduling_results';
 const RESULT_DATA_OVERHEAD = Buffer.byteLength(resultData([]), 'utf8');
@@ -160,15 +163,16 @@ function resultData(results: readonly ScheduleResult[], carriers?: ReadonlyMap<s
 }
 
 function boundedResult(content: unknown): content is string {
-  return typeof content === 'string' && content.length <= MODEL_OUTPUT_BYTES
-    && content.isWellFormed() && Buffer.byteLength(content, 'utf8') <= MODEL_OUTPUT_BYTES;
+  return typeof content === 'string'
+    && content.isWellFormed()
+    && serializedInnerJsonBytes(content) <= MAX_TOOL_OUTPUT_BYTES;
 }
 
 function needsLateResult(task: ScheduleView, delivered: ReadonlySet<string>): boolean {
   return task.ack !== undefined && task.state !== 'queued' && task.state !== 'running' && !delivered.has(task.callRef);
 }
 
-/** Take a bounded prefix of late results in terminal commit order. The rest stays pending. */
+/** Take a bounded prefix of late results in terminal commit order (with single-item forward progress). The rest stays pending. */
 function selectResults(tasks: readonly ScheduleView[], delivered: ReadonlySet<string>): ScheduleResult[] {
   const ready = tasks.filter(task => task.content !== undefined && needsLateResult(task, delivered));
   ready.sort((left, right) => (left.terminalOrder ?? Number.MAX_SAFE_INTEGER) - (right.terminalOrder ?? Number.MAX_SAFE_INTEGER));
@@ -185,7 +189,7 @@ function selectResults(tasks: readonly ScheduleView[], delivered: ReadonlySet<st
       ...(deliveredRef === undefined ? {} : { deliveredRef }),
     };
     const size = Buffer.byteLength(JSON.stringify(resultEntry(result)), 'utf8') + (results.length === 0 ? 0 : 1);
-    if (bytes + size > SCHEDULE_RESULT_BYTES) break;
+    if (results.length > 0 && bytes + size > SCHEDULE_RESULT_BYTES) break;
     results.push(result);
     bytes += size;
   }

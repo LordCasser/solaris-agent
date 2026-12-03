@@ -706,6 +706,7 @@ def test_turn_start_pinned_snapshot_kv_safe_load_skill_overflow_and_two_stage_di
             models={"default": "prov/fast"},
             tools=["wait_tool"],
             tool_scheduling={"maxConcurrentTools": 2},
+            context={"maxToolOutputBytes": MODEL_OUTPUT_BYTES},
             knowledge={
                 "defaultSkills": ["core/pinned"],
                 "allowedSkills": ["*"],
@@ -947,6 +948,7 @@ def test_encode_artifact_page_escaping_multibyte_progress_and_fork_multihop_p1(t
         call_ref="c-mp",
         artifacts_dir=tmp_path / "arts",
         session_id="s-mp",
+        max_output_bytes=MODEL_OUTPUT_BYTES,
     )
     assert proj["continuation"] is not None
     assert len([p for p in proj["parts"] if p["type"] == "image"]) == 1
@@ -959,7 +961,7 @@ def test_encode_artifact_page_escaping_multibyte_progress_and_fork_multihop_p1(t
             name="produce_big",
             description="Big output",
             parameters={"type": "object", "properties": {}},
-            execute=lambda _a, _c: "GRANDCHILD_PAYLOAD_" + ("Q" * 12_000),
+            execute=lambda _a, _c: "GRANDCHILD_PAYLOAD_" + ("Q" * 30_000),
         )
         p_root = define_profile(
             id="root",
@@ -1942,6 +1944,7 @@ def test_r2_p1_2_skill_overflow_preview_unconditionally_bounded(tmp_path: Path):
             **kwargs,
             body_bytes=body_bytes,
             artifact_ref=artifact_ref,
+            max_json_bytes=MODEL_OUTPUT_BYTES,
         )
         raw_utf8 = encoded.encode("utf-8")
         assert len(raw_utf8) <= MODEL_OUTPUT_BYTES, f"{label}: {len(raw_utf8)} > {MODEL_OUTPUT_BYTES}"
@@ -1984,7 +1987,7 @@ def test_r2_p1_2_skill_overflow_preview_unconditionally_bounded(tmp_path: Path):
                 }
             last_tool = [m for m in msgs if m["role"] == "tool"][-1]
             raw_content = last_tool["content"]
-            assert len(raw_content.encode("utf-8")) <= MODEL_OUTPUT_BYTES
+            assert len(raw_content.encode("utf-8")) <= 25_600
             payload = json.loads(raw_content)
             if state["step"] == 1:
                 assert payload["truncated"] is True

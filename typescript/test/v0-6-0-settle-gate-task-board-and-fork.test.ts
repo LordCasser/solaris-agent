@@ -921,9 +921,9 @@ test('v0.6.0 forkSession: error guards, historical safe-point fork while source 
   const dataDir = tempDataDir(t);
   const bigDumpTool = defineTool({
     name: 'big_dump',
-    description: 'Emit >12 KiB tool output stored in .artifacts/.',
+    description: 'Emit >52 KiB tool output stored in .artifacts/ with p1 continuation.',
     parameters: { type: 'object', properties: {} },
-    execute: () => 'ARTIFACT_HEADER:' + 'Z'.repeat(12_000) + ':ARTIFACT_TAIL',
+    execute: () => 'ARTIFACT_HEADER:' + 'Z'.repeat(60_000) + ':ARTIFACT_TAIL',
   });
 
   const profile = defineProfile({

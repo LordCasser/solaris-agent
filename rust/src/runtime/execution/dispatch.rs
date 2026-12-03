@@ -22,6 +22,7 @@ use crate::records::conversation::{
     conversation_change, load_compaction_view, message_change,
 };
 use crate::runtime::context::schedule_projection::collect_undelivered_late_settled;
+use crate::runtime::context::selection::resolve_conversation_tool_output_limit;
 use crate::runtime::interaction::ASK_USER_TOOL_NAME;
 use crate::runtime::scheduler::scheduling_turn::SchedulingTurn;
 use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
@@ -80,6 +81,8 @@ pub(super) struct BatchDispatchCtx {
     pub profile: ProfileDefinition,
     pub pinned_core: Arc<HostSurfaceSnapshot>,
     pub limits: ProfileLimits,
+    pub batch_size: usize,
+    pub effective_limit: usize,
     pub serial_set: HashSet<String>,
     pub batch_abort_rx: watch::Receiver<bool>,
     pub non_ack_refs: Arc<Mutex<HashSet<String>>>,
@@ -188,9 +191,18 @@ impl ConversationTurnDriver {
             .as_ref()
             .map(|s| s.serial_tools.iter().cloned().collect())
             .unwrap_or_default();
-        let limits = self
-            .core
-            .with_state(|st| Ok(st.effective_limits(profile)))?;
+        let batch_size = batch_entries.len().max(1);
+        let (limits, effective_limit) = self.core.with_state(|st| {
+            let lim = st.effective_limits(profile);
+            let conv = st.get_conversation(&self.cid);
+            let eff_lim = resolve_conversation_tool_output_limit(
+                &pinned_core.providers,
+                profile,
+                conv.as_ref(),
+                batch_size,
+            );
+            Ok((lim, eff_lim))
+        })?;
 
         let commit_call_terminal_with_parts = {
             let sess = Arc::clone(&self.core);
@@ -302,7 +314,10 @@ impl ConversationTurnDriver {
                                     .unwrap_or_else(|| {
                                         json!({"batchRef": rref, "callId": entry.call_id})
                                     });
-                                prev_sched["content"] = json!(content);
+                                // v0.15.0: Never duplicate `receiptContent` into `call.schedule.content`.
+                                if let Some(obj) = prev_sched.as_object_mut() {
+                                    obj.remove("content");
+                                }
                                 if let Some(o) = order {
                                     prev_sched["terminalOrder"] = json!(o);
                                 }
@@ -370,6 +385,8 @@ impl ConversationTurnDriver {
             profile: profile.clone(),
             pinned_core: Arc::clone(pinned_core),
             limits,
+            batch_size,
+            effective_limit,
             serial_set,
             batch_abort_rx: batch_abort_rx.clone(),
             non_ack_refs: Arc::clone(&non_ack_refs),
@@ -727,12 +744,16 @@ impl ConversationTurnDriver {
         batch_terminal: &Arc<Mutex<HashMap<String, TerminalReceipt>>>,
         scheduling_enabled: bool,
     ) -> Result<()> {
+        const PAIR_RECEIPTS_ROW_CAP_BYTES: usize = 768 * 1024;
+        const ACK_CHUNK_CAP_BYTES: usize = 512 * 1024;
+
         let term_snap = batch_terminal.lock().unwrap().clone();
         self.core.with_state(|st| -> Result<()> {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(());
             };
-            let mut changes = Vec::new();
+            let mut ack_call_changes = Vec::new();
+            let mut msg_and_conv_changes = Vec::new();
             let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);
             let stamp = now();
 
@@ -755,7 +776,7 @@ impl ConversationTurnDriver {
                     {
                         mrec["parts"] = Value::Array(p.clone());
                     }
-                    changes.push(message_change(&self.cid, mrec));
+                    msg_and_conv_changes.push(message_change(&self.cid, mrec));
                     cursor += 1;
                     continue;
                 }
@@ -779,9 +800,9 @@ impl ConversationTurnDriver {
                     && updated_call["schedule"].is_object()
                 {
                     updated_call["schedule"]["ack"] = json!(ack);
-                    changes.push(call_change(updated_call));
+                    ack_call_changes.push(call_change(updated_call));
                 }
-                changes.push(message_change(
+                msg_and_conv_changes.push(message_change(
                     &self.cid,
                     json!({
                         "index": cursor,
@@ -801,8 +822,45 @@ impl ConversationTurnDriver {
             let mut upd = conv;
             upd["messageCount"] = json!(cursor);
             upd["updatedAt"] = json!(stamp);
-            changes.push(conversation_change(upd));
-            st.commit_changes(&changes)?;
+            msg_and_conv_changes.push(conversation_change(upd));
+
+            let ack_bytes: usize = ack_call_changes
+                .iter()
+                .map(|c| c.to_string().len() + 1)
+                .sum();
+            let msg_conv_bytes: usize = msg_and_conv_changes
+                .iter()
+                .map(|c| c.to_string().len() + 1)
+                .sum();
+
+            if ack_call_changes.is_empty()
+                || ack_bytes + msg_conv_bytes <= PAIR_RECEIPTS_ROW_CAP_BYTES
+            {
+                let mut changes =
+                    Vec::with_capacity(ack_call_changes.len() + msg_and_conv_changes.len());
+                changes.extend(ack_call_changes);
+                changes.extend(msg_and_conv_changes);
+                st.commit_changes(&changes)?;
+            } else {
+                // Chunk sibling ACK `call:<ref>` updates (<= 512 KiB per chunk) inside the same
+                // commit lock immediately prior to `tool` messages + conversation update.
+                let mut chunk: Vec<Value> = Vec::new();
+                let mut chunk_bytes = 0usize;
+                for ch in ack_call_changes {
+                    let sz = ch.to_string().len() + 1;
+                    if !chunk.is_empty() && chunk_bytes + sz > ACK_CHUNK_CAP_BYTES {
+                        st.commit_changes(&chunk)?;
+                        chunk.clear();
+                        chunk_bytes = 0;
+                    }
+                    chunk_bytes += sz;
+                    chunk.push(ch);
+                }
+                if !chunk.is_empty() {
+                    st.commit_changes(&chunk)?;
+                }
+                st.commit_changes(&msg_and_conv_changes)?;
+            }
             Ok(())
         })
     }

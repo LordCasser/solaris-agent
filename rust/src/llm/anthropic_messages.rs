@@ -22,6 +22,44 @@ use crate::{
     llm::ModelStream,
 };
 
+pub(crate) const ANTHROPIC_RAW_FALLBACK_BYTES: usize = 8_192;
+
+fn utf8_codepoint_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Defensively decode a historical `toolCalls[].arguments` value into the JSON object
+/// required by Anthropic Messages `tool_use.input`:
+/// - Already an object -> shallow copy
+/// - Empty / whitespace string -> `{}`
+/// - Valid finite RFC 8259 JSON object -> parsed object
+/// - Valid non-object JSON -> `{"_value": parsed}`
+/// - Non-empty invalid / legacy-truncated / non-finite JSON -> `{"_raw": utf8_codepoint_prefix(raw, 8192)}`
+///   (NEVER silently collapsed to `{}`).
+pub(crate) fn parse_tool_use_input(raw_args: Option<&Value>) -> Value {
+    match raw_args {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() {
+                return json!({});
+            }
+            match serde_json::from_str::<Value>(raw) {
+                Ok(Value::Object(map)) => Value::Object(map),
+                Ok(non_object) => json!({"_value": non_object}),
+                Err(_) => json!({"_raw": utf8_codepoint_prefix(raw, ANTHROPIC_RAW_FALLBACK_BYTES)}),
+            }
+        }
+        _ => json!({}),
+    }
+}
+
 fn default_thinking_budget(effort: &str) -> Option<u64> {
     match effort {
         "minimal" => Some(1_024),
@@ -236,11 +274,7 @@ pub(crate) fn wire_body(
                 }
                 if let Some(calls) = msg.get("toolCalls").and_then(Value::as_array) {
                     for tc in calls {
-                        let raw_args = tc["arguments"].as_str().unwrap_or("{}");
-                        let parsed_input = serde_json::from_str::<Value>(raw_args)
-                            .ok()
-                            .filter(Value::is_object)
-                            .unwrap_or_else(|| json!({}));
+                        let parsed_input = parse_tool_use_input(tc.get("arguments"));
                         ablocks.push(json!({
                             "type": "tool_use",
                             "id": tc["id"],

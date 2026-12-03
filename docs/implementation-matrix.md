@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.14.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.15.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-03 历史工具参数完整保真、Anthropic 非破坏回放加固与 10% 上下文自适应输出兜底（v0.15.0 三语言齐平归档）
+
+[v0-15-0-tool-arguments-integrity-and-context-aware-output-limits](../openspec/changes/archive/2026-12-03-v0-15-0-tool-arguments-integrity-and-context-aware-output-limits/tasks.md) 在正式编码前经独立 `software-architect` 3 轮对抗规格审查清零全部 `4 P0 / 6 P1 / 3 P2` + `1 P0 / 2 P1 / 1 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地：（1）P0 彻底移除 Python/Rust 历史 `toolCalls[].arguments` 4,096 字符硬切片，保留单调用 `<= 256 KiB` 序列化字节完整原样保真（避免模型 `edit`/`write` 自生成内容被截断），修复 Python/Rust `persist_raw_arguments` 按序列化字节 `> 65,536` 外置与 `\ud800` 孤立代理对净化，超限/超批次按实际 Commit 1 物理开销生成严格 `<= 8 KiB` 合法自描述 JSON 摘要（含 Tier-2 极简回退），三语言 `anthropic-messages` 统一采用严格有限 RFC 8259 JSON 解析（拒绝 `NaN`/`Infinity`/`1e999`）并以 `{"_raw": ...}`/`{"_value": ...}` 非破坏回放（无痛修复既有 v0.14.0 损坏会话）；（2）P1 将领域工具输出、`read_artifact`、`load_skill` 与 Python/Rust `recall_context` 升级为基于当前模型 `contextTokens` **10% 占比**（IEEE-754 `f64`，默认上界 `256 KiB`、缺省兜底 `64 KiB`、并行批次共享 `<= 384 KiB`、`toModelParts` 减半文本预算、`errorContent` 独立 `<= 8 KiB`）的自适应安全兜底，并在 `Profile.context` 新增可选 `toolOutputContextRatio`/`maxToolOutputBytes`（双入口校验、规范 `context` 描述符与零 `implementationHash` v6 漂移）；（3）全链路消除 `call.schedule.content` 冗余复制、落实 `PairReceipts`/延迟调度整行 `<= 768 KiB` 物理安全、`recovery` 精确 `schedule.delivered = true` 守卫（覆盖未配对与已临时 ACK 配对两类场景）以及 TS `requestBody` 透明外置（含首尝无 `result` 解码、热索引 `collectCodecRefs` 与 `fork.ts` 复制）。三语言实现均经独立架构师对抗审查达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**429/429 通过**（含 `v0-15-0-tool-args-and-context-output-limits.test.ts` T1–T5 + Review P1-1：实测三协议 16 KiB/200 KiB `write`/`edit` 保真、`requestBody` 10×120 KiB 外置重开分叉、`recovery` Pass 4b 回归与并发批次防 `413`） | `npm run test:package`：**PASS**（`0.15.0`, 253 entries, 8 prompts） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，118 文件 0 向上/0 SCC） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**296 passed, 249 subtests passed**（核心 `dependencies = []`；`-W error` 下 `test_v0_15_0_tool_args_and_context_output_limits.py` 10 项 0 warnings） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.15.0-py3-none-any.whl`, 131 entries, 8 prompts；`uv lock --check` 通过） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，112 模块 0 向上/0 SCC） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --locked --all-targets --all-features`：**333 passed（202 unit + 131 integration）, 0 failed（0 warnings）**；`--all-targets`：**331 passed（200 unit + 131 integration）, 0 failed（0 warnings）**（`rust/src/llm/` `0` `unsafe`，`0` 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.15.0.crate`, 193 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 首轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，0 向上/0 SCC） |
 
 ## 2026-12-03 单逻辑 Provider 多协议模型级可选接入覆写（v0.14.0 三语言齐平归档）
 

@@ -1081,7 +1081,7 @@ async fn v090_unified_read_artifact_projection_multihop_and_fork() {
             }
             if cid.starts_with("edge_") {
                 let raw = m["content"].as_str().unwrap_or("{}");
-                assert!(raw.len() <= 8192, "read_artifact JSON page MUST be <= 8192 bytes");
+                assert!(raw.len() <= 13_107, "read_artifact JSON page MUST be <= dynamic 32K limit (13107 bytes)");
                 let v: Value = serde_json::from_str(raw).unwrap();
                 let mut list = er_c.lock().unwrap();
                 if !list.iter().any(|(id, _)| id == cid) {
@@ -1134,8 +1134,8 @@ async fn v090_unified_read_artifact_projection_multihop_and_fork() {
             }
             let last_raw = ra_pages.last().unwrap()["content"].as_str().unwrap();
             assert!(
-                last_raw.len() <= 8192,
-                "EVERY read_artifact JSON page MUST be <= 8192 UTF-8 bytes (got {})",
+                last_raw.len() <= 13_107,
+                "EVERY read_artifact JSON page MUST be <= dynamic 32K limit (13107 bytes, got {})",
                 last_raw.len()
             );
             let last_json: Value = serde_json::from_str(last_raw).unwrap();
@@ -2434,14 +2434,14 @@ async fn v090_round1_review_regressions_steer_intersect_fork_rewind_and_post_eve
             "emit_a",
             "Emit large output A",
             json!({"type": "object", "properties": {}, "additionalProperties": false}),
-            Arc::new(|_a, _c| Box::pin(async { Ok(json!("A".repeat(12_000))) })),
+            Arc::new(|_a, _c| Box::pin(async { Ok(json!("A".repeat(16_000))) })),
         ))
         .unwrap();
         let emit_b = define_tool(ToolOptions::new(
             "emit_b",
             "Emit large output B",
             json!({"type": "object", "properties": {}, "additionalProperties": false}),
-            Arc::new(|_a, _c| Box::pin(async { Ok(json!("B".repeat(12_000))) })),
+            Arc::new(|_a, _c| Box::pin(async { Ok(json!("B".repeat(16_000))) })),
         ))
         .unwrap();
 

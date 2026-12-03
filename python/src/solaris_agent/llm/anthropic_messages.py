@@ -16,6 +16,11 @@ from ..definitions.provider import (
 )
 from ..definitions.tool import LAYER7_NOTICE_NAMES
 from ..errors import ModelError
+from ..util.json_copy import (
+    all_finite_json,
+    parse_strict_finite_json,
+    utf8_codepoint_prefix,
+)
 from .chat_completions import (
     _FRAME_LIMIT,
     _UNBOUND,
@@ -151,20 +156,33 @@ def _encode_tool_result_block(message: dict[str, Any]) -> dict[str, Any]:
     return block
 
 
+_ANTHROPIC_RAW_FALLBACK_BYTES = 8_192
+
+
 def _parse_tool_use_input(raw_args: Any) -> dict[str, Any]:
     if isinstance(raw_args, dict):
-        return dict(raw_args)
+        if all_finite_json(raw_args):
+            try:
+                encoded = json.dumps(raw_args, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                encoded.encode("utf-8")
+                return dict(raw_args)
+            except (TypeError, ValueError, UnicodeEncodeError):
+                pass
+        try:
+            raw_repr = json.dumps(raw_args, ensure_ascii=False, allow_nan=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raw_repr = str(raw_args)
+        return {"_raw": utf8_codepoint_prefix(raw_repr, _ANTHROPIC_RAW_FALLBACK_BYTES)}
     if isinstance(raw_args, str):
         s = raw_args.strip()
         if not s:
             return {}
-        try:
-            parsed = json.loads(s)
-            if isinstance(parsed, dict):
-                return parsed
-            return {"_value": parsed}
-        except (json.JSONDecodeError, ValueError):
-            return {"_raw": raw_args}
+        ok, parsed = parse_strict_finite_json(s)
+        if not ok:
+            return {"_raw": utf8_codepoint_prefix(raw_args, _ANTHROPIC_RAW_FALLBACK_BYTES)}
+        if isinstance(parsed, dict):
+            return parsed
+        return {"_value": parsed}
     return {}
 
 

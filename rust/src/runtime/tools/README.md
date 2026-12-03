@@ -7,13 +7,13 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../tools.rs](../tools.rs) | 父模块声明 |
-| [builtin_catalog.rs](builtin_catalog.rs) | 全部内置系统工具 Schema 构造器与常量（`read_artifact({ artifactRef, offset?, limit? })`、`recall_context`、`search_tools`、`search_skills({ query, prefix?, limit? })`、`load_skill({ id })`、`ask_user`、`background_task`、`task_board`、`conversation_{spawn(含可选 skills，严禁 metadata), observe, ask, send, cancel}`） |
+| [builtin_catalog.rs](builtin_catalog.rs) | 全部内置系统工具 Schema 构造器与常量（`read_artifact({ artifactRef, offset?, limit? })`［声明动态上下文感知页上限］、`recall_context`、`search_tools`、`search_skills({ query, prefix?, limit? })`、`load_skill({ id })`、`ask_user`、`background_task`、`task_board`、`conversation_{spawn(含可选 skills，严禁 metadata), observe, ask, send, cancel}`） |
 | [registry.rs](registry.rs) | `evaluate_conversation_tools`：汇总内置能力工具（含同源 `read_artifact` 挂载谓词与非静默两阶段 `search_skills`/`load_skill` 挂载）与 L3 [surface/tool_pool.rs](../../surface/tool_pool.rs) 三层覆盖求值，生成 4 段出站 `tools` 数组、6 态 `SessionToolEntry`、`AnnouncedToolPool` 与 `toolFingerprints` |
-| [arguments.rs](arguments.rs) | 工具原始参数 1 MiB 边界校验、大 `prepared` 参数内容寻址落盘与恢复期引用还原（复用 L1 `records::summary::{INLINE_ARGUMENT_BYTES, parse_offload_stub}` 精确双键且 `bytes > 65_536` 判定） |
-| [evidence.rs](evidence.rs) | 工具执行证据内容寻址落盘（`<sha256>.json`）、统一 `address_display`（`p1.<sha256>` 原始 UTF-8 落盘）、二分编码器 `encode_artifact_page`（硬限 `<= 8192` UTF-8 JSON 字节）、字面 `p1.` `read_artifact_slice`，以及供观测层共享的非符号链接 + Unix `(dev, ino)` + 整文件 SHA-256 验签读原语 `read_verified_artifact_file`/`read_cas_artifact_bytes_verified` |
-| [projection.rs](projection.rs) | 工具结果与技能溢出面向模型投影（`to_model` / `to_model_parts` `"\n"` 拼接保 `image` / `p1.` 截断预览及 `format_skill_overflow_receipt` `<= 8192` 字节含资源截断预览） |
+| [arguments.rs](arguments.rs) | 工具原始参数 1 MiB 边界校验、按 `{"raw": raw}` 序列化字节外置（防 `\u0000` 膨胀）与大 `prepared` 参数内容寻址落盘/还原（复用 L1 `records::summary::{INLINE_ARGUMENT_BYTES, parse_offload_stub}`）、`serialized_inner_json_bytes` 精确序列化测量，以及面向历史消息的 `select_message_tool_arguments` / `summarize_tool_arguments` / `minimal_argument_summary`（256 KiB 单调用 / 384 KiB 同批原文保留、Tier-1 `<= 8,192` 键序确定规范摘要与 Tier-2 最小骨架兜底） |
+| [evidence.rs](evidence.rs) | 工具执行证据内容寻址落盘（`<sha256>.json`）、统一 `address_display`（`p1.<sha256>` 原始 UTF-8 落盘）、二分编码器 `encode_artifact_page`（按 `serialized_inner_json_bytes <= max_json_bytes` 动态硬限页大小）、字面 `p1.` `read_artifact_slice`（支持动态 `limit` 与 `max_limit`，独立回退 `65_536`），以及供观测层共享的非符号链接 + Unix `(dev, ino)` + 整文件 SHA-256 验签读原语 `read_verified_artifact_file`/`read_cas_artifact_bytes_verified` |
+| [projection.rs](projection.rs) | 工具结果与技能溢出面向模型动态投影（按 `effective_limit` 与 `serialized_inner_json_bytes` 门控、`to_model_parts` 附带图片持久化时将文本预算减半 `(effective_limit / 2).max(1_024)`、`p1.` 二分截断预览携带 `"limit": effective_limit`，以及 `format_skill_overflow_receipt` 动态预算含 `min_preview_budget = 512.min(effective_limit / 4)` 资源截断预览） |
 | [image_artifact.rs](image_artifact.rs) | 多模态图像魔数校验（PNG/JPEG/WebP/GIF）、20 MiB 上限、`> 8 KiB` 原子落盘 `<sha256>.bin` 及模型视觉模态判定 |
 | [schema.rs](schema.rs) | 工具 JSON Schema 参数递归校验器 `argument_violation` |
-| [records.rs](records.rs) | `call:<ref>` 持久化变更构造、规范错误文本 `error_content` 与调度终态序号计算 |
+| [records.rs](records.rs) | `call:<ref>` 持久化变更构造、经 UTF-8 二分硬限 `<= ERROR_CONTENT_MAX_BYTES`（`8_192` 序列化内字节）的规范错误文本 `error_content` 与调度终态序号计算 |
 | [submit_turn_output.rs](submit_turn_output.rs) | `CompletionPolicy::Strict` 下 Lane 5 独占 `submit_turn_output` 工具定义、Schema 与自定义 `validate` 回调求值 |
 | [mcp.rs](mcp.rs) | 重导出 L1 `definitions::mcp_tool` 契约类型并在 `#[cfg(feature = "mcp")]` 下编译基于 `rmcp` 的 stdio 客户端（`connect_stdio_mcp`、RAII `InflightGuard` 与有界 250 ms 关闭排空） |

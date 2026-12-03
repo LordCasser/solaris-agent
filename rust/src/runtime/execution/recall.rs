@@ -1,14 +1,18 @@
 //! Physical-order `recall_context` execution supporting multi-gen u_*/c_* IDs and 0-call verbatim recall.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::definitions::MIN_BATCH_PER_CALL_OUTPUT_BYTES;
 use crate::errors::{Error, Result};
 use crate::records::conversation::load_compaction_view;
 use crate::runtime::context::units::resolve_unit_physical_range;
 use crate::runtime::host::SessionCore;
 use crate::runtime::sideband::{SidebandOptions, run_sideband};
+use crate::runtime::tools::arguments::serialized_inner_json_bytes;
+use crate::runtime::tools::evidence::{address_display, store_evidence};
 
 pub(crate) const INLINE_RECALL_MAX_CHARS: usize = 12_000;
 
@@ -167,4 +171,114 @@ pub(crate) async fn run_recall_context(
         "synthesized": true,
         "requestRef": res["requestRef"],
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_recall_overflow_envelope(
+    mode: &str,
+    start_uid: &str,
+    end_uid: &str,
+    start_idx: u64,
+    end_idx: u64,
+    p1: &str,
+    total_bytes: usize,
+    preview: &str,
+    effective_limit: usize,
+) -> Value {
+    let next_offset = preview.len();
+    let hint = format!(
+        "Call read_artifact({{\"artifactRef\":\"{p1}\",\"offset\":{next_offset},\"limit\":{effective_limit}}}) to read the rest."
+    );
+    json!({
+        "mode": mode,
+        "startUnitId": start_uid,
+        "endUnitId": end_uid,
+        "startMsgIndex": start_idx,
+        "endMsgIndex": end_idx,
+        "truncated": true,
+        "artifactRef": p1,
+        "totalBytes": total_bytes,
+        "nextOffset": next_offset,
+        "preview": preview,
+        "hint": hint,
+    })
+}
+
+/// Persist `recall_context` evidence via `store_evidence` (offloading `> 16 KiB`) and bound
+/// the tool receipt to `serialized_inner_json_bytes <= effective_limit`. When overflowing,
+/// persists the full UTF-8 recall JSON via `address_display` + `p1.` `call.continuation` and
+/// returns a binary-searched preview envelope pointing to `read_artifact`.
+pub(crate) fn format_recall_receipt(
+    res: &Value,
+    session_id: &str,
+    call_ref: &str,
+    artifacts_dir: &Path,
+    effective_limit: usize,
+) -> Result<(String, Value, Option<Value>)> {
+    let effective_limit = effective_limit.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES);
+    let ev = store_evidence(res, artifacts_dir)?;
+    let encoded = res.to_string();
+    if serialized_inner_json_bytes(&encoded) <= effective_limit {
+        return Ok((encoded, ev, None));
+    }
+
+    let cont = address_display(
+        encoded.as_bytes(),
+        session_id,
+        call_ref,
+        "projection",
+        artifacts_dir,
+    )?;
+    let p1 = cont["p1"].as_str().unwrap_or_default();
+    let total_bytes = encoded.len();
+    let mode = res["mode"].as_str().unwrap_or("verbatim");
+    let start_uid = res["startUnitId"].as_str().unwrap_or_default();
+    let end_uid = res["endUnitId"].as_str().unwrap_or_default();
+    let start_idx = res["startMsgIndex"].as_u64().unwrap_or(0);
+    let end_idx = res["endMsgIndex"].as_u64().unwrap_or(0);
+
+    let mut boundaries = vec![0usize];
+    for (idx, ch) in encoded.char_indices() {
+        let end = idx + ch.len_utf8();
+        if end > effective_limit {
+            break;
+        }
+        boundaries.push(end);
+    }
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = boundaries[mid];
+        let env = build_recall_overflow_envelope(
+            mode,
+            start_uid,
+            end_uid,
+            start_idx,
+            end_idx,
+            p1,
+            total_bytes,
+            &encoded[..end],
+            effective_limit,
+        );
+        if serialized_inner_json_bytes(&env.to_string()) <= effective_limit {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let best_end = if lo > 0 { boundaries[lo - 1] } else { 0 };
+    let preview_str = build_recall_overflow_envelope(
+        mode,
+        start_uid,
+        end_uid,
+        start_idx,
+        end_idx,
+        p1,
+        total_bytes,
+        &encoded[..best_end],
+        effective_limit,
+    )
+    .to_string();
+    Ok((preview_str, ev, Some(cont)))
 }

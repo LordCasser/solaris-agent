@@ -16,8 +16,10 @@ use crate::definitions::skill::{
 };
 use crate::definitions::{
     ApprovalPolicy, BoxFuture, CompletionPolicy, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
-    ProfileDefinition, RESERVED_TOOL_NAMES, ToolDefinition, ToolDelivery, resolve_model_retry,
-    valid_tool_group, valid_tool_group_pattern, valid_tool_kind, validate_model_retry,
+    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, MAX_TOOL_OUTPUT_BYTES, ProfileDefinition,
+    RESERVED_TOOL_NAMES, ToolDefinition, ToolDelivery, resolve_model_retry,
+    validate_context_options, valid_tool_group, valid_tool_group_pattern, valid_tool_kind,
+    validate_model_retry,
 };
 use crate::errors::{Error, Result};
 use crate::surface::skills::{
@@ -641,6 +643,7 @@ pub(crate) fn build_surface_snapshot(
                 }
             }
         }
+        validate_context_options(prof.context.as_ref(), Some(&prof.id))?;
         validate_model_retry(prof.limits.model_retry.as_ref(), Some(&prof.id))?;
     }
 
@@ -755,8 +758,9 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
             "catalogBudgetTokens": k.catalog_budget_tokens,
         })
     });
-    let context = profile.context.as_ref().map(|c| {
-        let comp = c.compaction.as_ref().map(|co| {
+    let context = {
+        let c = profile.context.as_ref();
+        let comp = c.and_then(|ctx| ctx.compaction.as_ref()).map(|co| {
             json!({
                 "prompt": co.prompt,
                 "backgroundTriggerRatio": co.background_trigger_ratio,
@@ -765,12 +769,20 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
                 "toolsMode": co.tools_mode.map(|m| m.as_str()),
             })
         });
+        let eff_ratio = c
+            .and_then(|ctx| ctx.tool_output_context_ratio)
+            .unwrap_or(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO);
+        let eff_max = c
+            .and_then(|ctx| ctx.max_tool_output_bytes)
+            .unwrap_or(MAX_TOOL_OUTPUT_BYTES);
         json!({
-            "headroomTokens": c.headroom_tokens,
+            "headroomTokens": c.and_then(|ctx| ctx.headroom_tokens),
             "compaction": comp,
-            "recallSynthesis": c.recall_synthesis,
+            "recallSynthesis": c.and_then(|ctx| ctx.recall_synthesis),
+            "toolOutputContextRatio": eff_ratio,
+            "maxToolOutputBytes": eff_max,
         })
-    });
+    };
     json!({
         "id": profile.id,
         "instructions": profile.instructions,

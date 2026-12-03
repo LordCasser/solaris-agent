@@ -7,14 +7,19 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::definitions::skill::is_valid_skill_id;
-use crate::definitions::{BoxFuture, DEFAULT_ASK_TIMEOUT_MS, ProfileDefinition};
+use crate::definitions::skill::{SKILL_INLINE_RECEIPT_BYTES, is_valid_skill_id};
+use crate::definitions::{
+    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BoxFuture, DEFAULT_ASK_TIMEOUT_MS,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES, ProfileDefinition,
+};
 use crate::errors::{Error, Result};
 use crate::records::conversation::{is_descendant_in_records, load_compaction_view};
 use crate::records::task_board::{
     apply_task_board_update, empty_task_board_summary, load_task_board, task_board_change,
 };
-use crate::runtime::execution::recall::{parse_recall_arguments, run_recall_context};
+use crate::runtime::execution::recall::{
+    format_recall_receipt, parse_recall_arguments, run_recall_context,
+};
 use crate::runtime::interaction::{
     ask_user_fail_timeout_receipt, ask_user_timeout_receipt, parse_ask_user_arguments,
 };
@@ -22,10 +27,8 @@ use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
 use crate::runtime::taskboard::{
     TaskBoardToolArgs, can_read_conversation_task_board, parse_task_board_arguments,
 };
-use crate::runtime::tools::arguments::reference_prepared;
-use crate::runtime::tools::evidence::{
-    DEFAULT_READ_ARTIFACT_LIMIT, SKILL_INLINE_RECEIPT_BYTES, read_artifact_slice, store_evidence,
-};
+use crate::runtime::tools::arguments::{reference_prepared, serialized_inner_json_bytes};
+use crate::runtime::tools::evidence::{read_artifact_slice, store_evidence};
 use crate::runtime::tools::projection::format_skill_overflow_receipt;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::runtime::tools::registry::evaluate_conversation_tools;
@@ -341,6 +344,8 @@ impl ConversationTurnDriver {
         let drv_s = Arc::clone(self);
         let babort_s = ctx.batch_abort_rx.clone();
         let pinned_core_b = Arc::clone(&ctx.pinned_core);
+        let effective_limit_b = ctx.effective_limit;
+        let batch_size_b = ctx.batch_size;
 
         let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
             Box::pin(async move {
@@ -372,6 +377,8 @@ impl ConversationTurnDriver {
                         &rp_s,
                         &prof_s,
                         &pinned_core_b,
+                        effective_limit_b,
+                        batch_size_b,
                         &call_cancel,
                         &babort_s,
                     )
@@ -449,6 +456,8 @@ impl ConversationTurnDriver {
         raw_parsed: &Value,
         profile: &ProfileDefinition,
         pinned_core: &Arc<HostSurfaceSnapshot>,
+        effective_limit: usize,
+        batch_size: usize,
         call_cancel: &watch::Receiver<bool>,
         batch_abort: &watch::Receiver<bool>,
     ) -> Result<(String, Value, Option<Value>)> {
@@ -476,12 +485,13 @@ impl ConversationTurnDriver {
                         as usize,
                 };
                 let limit = match obj.get("limit") {
-                    None | Some(Value::Null) => DEFAULT_READ_ARTIFACT_LIMIT,
-                    Some(v) => v
-                        .as_u64()
-                        .filter(|n| *n >= 1)
-                        .ok_or_else(|| Error::new("invalid-arguments", 400))?
-                        as usize,
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .filter(|n| *n >= 1)
+                            .ok_or_else(|| Error::new("invalid-arguments", 400))?
+                            as usize,
+                    ),
                 };
                 let res = self.core.with_state(|st| {
                     read_artifact_slice(
@@ -491,6 +501,7 @@ impl ConversationTurnDriver {
                         aref,
                         offset,
                         limit,
+                        Some(effective_limit),
                     )
                 })?;
                 // Terminal paging primitive: NEVER re-truncated, NEVER creates secondary artifact.
@@ -501,7 +512,13 @@ impl ConversationTurnDriver {
                 let res =
                     run_recall_context(&self.core, &self.cid, &parsed, Some(call_cancel.clone()))
                         .await?;
-                Ok((res.to_string(), json!({"value": res}), None))
+                format_recall_receipt(
+                    &res,
+                    self.core.session_id(),
+                    call_ref,
+                    self.core.artifacts_dir(),
+                    effective_limit,
+                )
             }
             "search-tools" => {
                 let query = raw_parsed["query"]
@@ -653,7 +670,12 @@ impl ConversationTurnDriver {
                     receipt_obj["resources"] = json!(paths);
                 }
                 let receipt_str = receipt_obj.to_string();
-                if receipt_str.len() <= SKILL_INLINE_RECEIPT_BYTES {
+                let batch_cap_per_call = (BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES / batch_size.max(1))
+                    .max(MIN_BATCH_PER_CALL_OUTPUT_BYTES);
+                let skill_inline_limit = SKILL_INLINE_RECEIPT_BYTES
+                    .max(effective_limit)
+                    .min(batch_cap_per_call);
+                if serialized_inner_json_bytes(&receipt_str) <= skill_inline_limit {
                     let ev = store_evidence(&receipt_obj, self.core.artifacts_dir())?;
                     Ok((receipt_str, ev, None))
                 } else {
@@ -663,6 +685,7 @@ impl ConversationTurnDriver {
                         self.core.session_id(),
                         call_ref,
                         self.core.artifacts_dir(),
+                        effective_limit,
                     )?;
                     Ok((preview_str, json!({"value": preview_val}), Some(cont)))
                 }

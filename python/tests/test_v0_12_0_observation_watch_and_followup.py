@@ -112,7 +112,7 @@ async def _drain_watch(stream: Any) -> list[dict[str, Any]]:
 
 
 def test_v0_12_0_version_and_unchanged_schema_and_index() -> None:
-    assert __version__ == "0.14.0"
+    assert __version__ == "0.15.0"
     assert SESSION_SCHEMA_VERSION == 6
     assert INDEX_VERSION == 7
 
@@ -991,7 +991,7 @@ def test_pillar_c_artifact_source_zero_disk_io_all_kinds_branch_isolation_and_re
             parameters={"type": "object", "properties": {"payload": {"type": "string"}}},
             execute=lambda args, _c: {"big": "E" * 20_000, "argLen": len(args.get("payload", ""))},
             to_model_parts=lambda val: [
-                {"type": "text", "text": "LONG_OUT_" + ("M" * 12_000)},
+                {"type": "text", "text": "LONG_OUT_" + ("M" * 20_000)},
                 {"type": "image", "mediaType": "image/png", "data": _b64(png_tool)},
             ],
         )

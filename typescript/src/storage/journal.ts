@@ -35,6 +35,7 @@ import {
   hydrateAttemptShallow,
   hydrateMessageShallow,
   hydrateTurnShallow,
+  readRequestBody,
 } from './response.js';
 import {
   buildManifest,
@@ -1279,7 +1280,9 @@ export class Journal implements LazyBranchHost {
   private candidateFor(changes: readonly Change[], beforeSeq: number): ReadonlyMap<string, unknown> {
     const fast = this.fast;
     if (fast === null) return this.records;
-    const ids = collectCodecRefs(changes);
+    const ids = collectCodecRefs(changes, descriptor =>
+      readRequestBody(this.path, descriptor, this.responseArtifactsDirOption),
+    );
     const candidate = new Map<string, unknown>();
     for (const id of ids) {
       if (id.startsWith(REQUEST_PREFIX)) {
@@ -1410,7 +1413,9 @@ export class Journal implements LazyBranchHost {
       grew = false;
       for (const change of parsed.changes) {
         if (!closure.has(change.id)) continue;
-        for (const ref of collectCodecRefs([change])) {
+        for (const ref of collectCodecRefs([change], descriptor =>
+          readRequestBody(this.path, descriptor, this.responseArtifactsDirOption),
+        )) {
           if (byId.has(ref) && !closure.has(ref)) {
             closure.add(ref);
             grew = true;
@@ -1499,6 +1504,10 @@ export class Journal implements LazyBranchHost {
     if (this.openWindow) {
       const parsed = new Map<number, JournalRow>();
       for (const id of fast.keyOrder) {
+        if (this.fast === null) {
+          yield [id, this.recordValue(id)];
+          continue;
+        }
         const live = view === null ? undefined : view.peek(id);
         if (live !== undefined) { yield [id, live]; continue; }
         const seq = fast.latest.get(id);
@@ -1510,6 +1519,10 @@ export class Journal implements LazyBranchHost {
         }
         const change = row.changes.find(candidate => candidate.id === id);
         if (change === undefined) throw corrupt();
+        if (id.startsWith(REQUEST_PREFIX) && isJsonObject(change.value) && 'requestBody' in change.value) {
+          yield [id, this.afterDrift(() => this.recordValue(id))];
+          continue;
+        }
         yield [id, change.value];
       }
       return;

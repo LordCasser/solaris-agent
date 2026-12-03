@@ -324,6 +324,15 @@ export function collectRequiredArtifacts(
       ) {
         responseFiles.add(`${val.resultBody.artifactRef}.json`);
       }
+      if (
+        isJsonObject(val.requestBody)
+        && Object.keys(val.requestBody).length === 2
+        && typeof val.requestBody.artifactRef === 'string'
+        && SHA256_HEX.test(val.requestBody.artifactRef)
+        && typeof val.requestBody.bytes === 'number'
+      ) {
+        responseFiles.add(`${val.requestBody.artifactRef}.json`);
+      }
       if (Array.isArray(val.messages)) {
         for (const msg of val.messages) {
           if (!isJsonObject(msg)) continue;

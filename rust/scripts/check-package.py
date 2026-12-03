@@ -60,6 +60,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_12_0_observation_watch_and_followup.rs",
     "tests/v0_13_0_model_retry_and_transport_diagnostics.rs",
     "tests/v0_14_0_multi_protocol_provider_overrides.rs",
+    "tests/v0_15_0_tool_args_and_context_output_limits.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -109,24 +110,30 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind,
-    BranchSummary, CompletionPolicy, CreateSessionOptions, CustomProxyConfig, DEFAULT_JOURNAL_FILE,
-    DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DefaultProtocol,
-    DirectiveBehavior, DirectiveOptions, DiscoverSkillsOptions, EffectiveOverrideScope, Error,
+    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BranchSummary, CompletionPolicy, ContextOptions,
+    CreateSessionOptions, CustomProxyConfig, DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR,
+    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, DefaultProtocol, DirectiveBehavior, DirectiveOptions,
+    DiscoverSkillsOptions, ERROR_CONTENT_MAX_BYTES, EffectiveOverrideScope, Error,
     ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, InspectorSessionView,
-    KnowledgeOptions, MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
+    KnowledgeOptions, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_CONTEXT_RATIO,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES, MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, MIN_TOOL_OUTPUT_BYTES,
+    MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
     MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelRetryOptions, ModelStream,
     OverrideScope, ParseSkillOptions, PostEventOptions, ProbeOptions, ProfileOptions, Protocol,
-    ProxyConfig, ReadArtifactOptions, ResolveSpawnFn,
-    SESSION_SCHEMA_VERSION, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
+    ProxyConfig, ReadArtifactOptions, ResolveSpawnFn, SESSION_SCHEMA_VERSION,
+    SKILL_INLINE_RECEIPT_BYTES, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
     SessionSummaryStatus, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
     SkillDefinition, SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
     SkillReloadEvent, SkillReloadResult, SkillTransformFn, SkillWatchOptions, SpawnResolution,
-    SpawnResolveContext, StorageLayout, StorageLockScope, StorageOptions, TaskBoardConfig,
-    TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions,
-    ToolFactsByRefsResult, ToolFactsOptions, ToolGroupUpdate, ToolListFilter, ToolOptions,
-    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
-    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, create_agent_server,
-    define_profile, define_tool, discover_skills, parse_skill_dir, parse_skill_markdown,
+    SpawnResolveContext, StorageLayout, StorageLockScope, StorageOptions,
+    TOOL_OUTPUT_BYTES_PER_TOKEN, TaskBoardConfig, TaskBoardVisibility, ToolDelivery,
+    ToolDiscoveryMode, ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolFactsOptions,
+    ToolGroupUpdate, ToolListFilter, ToolOptions, ToolOverrideState, ToolOwner, ToolPoolConfig,
+    ToolPoolMode, ToolSchedulingOptions, ToolStatus, TurnSettleContext, UpdateMetadataOptions,
+    UpdateSurfacePatch, create_agent_server, define_profile, define_tool, discover_skills,
+    parse_skill_dir, parse_skill_markdown, resolve_single_tool_output_limit,
+    resolve_tool_output_limit,
 };
 
 struct ScriptedProtocol {
@@ -895,6 +902,26 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     assert!(!v14_upd.changed);
     v14_sess.close().await;
     v14_srv.close().await;
+
+    // v0.15.0 root exports & dynamic context-percentage tool output limit smoke check
+    assert_eq!(TOOL_OUTPUT_BYTES_PER_TOKEN, 4);
+    assert_eq!(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, 0.10);
+    assert_eq!(MAX_TOOL_OUTPUT_CONTEXT_RATIO, 0.50);
+    assert_eq!(MIN_TOOL_OUTPUT_BYTES, 8_192);
+    assert_eq!(MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, 4_096);
+    assert_eq!(MAX_TOOL_OUTPUT_BYTES, 262_144);
+    assert_eq!(DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, 65_536);
+    assert_eq!(BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, 393_216);
+    assert_eq!(MIN_BATCH_PER_CALL_OUTPUT_BYTES, 1_024);
+    assert_eq!(ERROR_CONTENT_MAX_BYTES, 8_192);
+    assert_eq!(SKILL_INLINE_RECEIPT_BYTES, 32_768);
+    assert_eq!(resolve_single_tool_output_limit(Some(200_000), None), 80_000);
+    assert_eq!(resolve_tool_output_limit(Some(200_000), None, 4), 40_000);
+    assert_eq!(resolve_tool_output_limit(None, None, 1), 65_536);
+    let custom_ctx = ContextOptions::new()
+        .with_tool_output_context_ratio(0.20)
+        .with_max_tool_output_bytes(131_072);
+    assert_eq!(resolve_single_tool_output_limit(Some(200_000), Some(&custom_ctx)), 131_072);
 
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }

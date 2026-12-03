@@ -19,6 +19,7 @@ use crate::llm::chat_completions::estimate_input_tokens;
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::conversation::{conversation_change, load_compaction_view, message_change};
+use crate::records::summary::parse_offload_stub;
 use crate::runtime::context::messages::{assemble_system_prompt, build_model_messages_for_model};
 use crate::runtime::context::request::{
     Layer7Notice, append_layer7_notices, build_layer7_notices, build_request_record,
@@ -27,7 +28,10 @@ use crate::runtime::context::request::{
 use crate::runtime::context::schedule_projection::build_scheduling_delivery_messages;
 use crate::runtime::context::selection::{resolve_context_budget, validate_model_for_profile};
 use crate::runtime::execution::quotas::resolve_turn_duration_ms;
-use crate::runtime::tools::arguments::{is_oversized_raw_arguments, persist_raw_arguments};
+use crate::runtime::tools::arguments::{
+    MessageToolArgInput, is_oversized_raw_arguments, persist_raw_arguments,
+    select_message_tool_arguments,
+};
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::records::call_change;
 use crate::runtime::tools::registry::{AnnouncedToolPool, evaluate_conversation_tools};
@@ -994,29 +998,6 @@ impl ConversationTurnDriver {
                 "requestId": request_id,
                 "createdAt": stamp,
             });
-            if !batch_entries.is_empty() {
-                let tcs: Vec<Value> = batch_entries
-                    .iter()
-                    .map(|e| {
-                        let bounded_args = if e.is_oversized {
-                            json!({"_oversized": true, "bytes": e.raw_arguments.len()})
-                                .to_string()
-                        } else if e.raw_arguments.chars().count() <= 4096 {
-                            e.raw_arguments.clone()
-                        } else {
-                            e.raw_arguments.chars().take(4096).collect()
-                        };
-                        json!({
-                            "id": e.call_id,
-                            "callRef": e.call_ref,
-                            "name": e.name,
-                            "arguments": bounded_args,
-                        })
-                    })
-                    .collect();
-                msg_rec["toolCalls"] = Value::Array(tcs);
-            }
-
             let mut upd_conv = live_conv;
             upd_conv["messageCount"] = json!(msg_idx + 1);
             upd_conv["updatedAt"] = json!(stamp);
@@ -1040,13 +1021,8 @@ impl ConversationTurnDriver {
             if !outcome.final_fields.is_empty() {
                 att_rec["finalFields"] = json!(outcome.final_fields);
             }
-            let mut changes = vec![
-                request_change(req_val),
-                attempt_change(att_rec),
-                message_change(&self.cid, msg_rec),
-                conversation_change(upd_conv),
-            ];
 
+            let mut call_changes = Vec::with_capacity(batch_entries.len());
             for e in &batch_entries {
                 let mut call_rec = json!({
                     "callRef": e.call_ref,
@@ -1071,8 +1047,102 @@ impl ConversationTurnDriver {
                 if scheduling_enabled {
                     call_rec["schedule"] = json!({"batchRef": req_ref, "callId": e.call_id});
                 }
-                changes.push(call_change(call_rec));
+                call_changes.push(call_change(call_rec));
             }
+
+            if !batch_entries.is_empty() {
+                // Measure exact physical Commit 1 overhead (mirroring `storage::response::encode_with_dir`)
+                // before choosing verbatim (`<= 256 KiB`) vs deterministic Tier-1/Tier-2 summaries.
+                let req_physical_bytes = {
+                    let mut req_shell = req_val.clone();
+                    let body_len =
+                        crate::util::canonical_json_bytes(&json!({"blocks": outcome.blocks})).len();
+                    if body_len > 8_192 {
+                        req_shell["result"] = json!({"stop": outcome.stop});
+                        req_shell["resultBody"] = json!({
+                            "artifactRef": "0".repeat(64),
+                            "bytes": body_len,
+                        });
+                    } else {
+                        req_shell["result"] = json!({
+                            "blocks": outcome.blocks,
+                            "stop": outcome.stop,
+                        });
+                    }
+                    request_change(req_shell).to_string().len()
+                };
+                let att_physical_bytes = {
+                    let mut att_shell = att_rec.clone();
+                    if let Some(obj) = att_shell.as_object_mut() {
+                        obj.remove("text");
+                        obj.remove("blocks");
+                    }
+                    attempt_change(att_shell).to_string().len()
+                };
+                let msg_shell_bytes = {
+                    let mut msg_shell = msg_rec.clone();
+                    if let Some(obj) = msg_shell.as_object_mut() {
+                        obj.remove("content");
+                        obj.remove("blocks");
+                    }
+                    let shell_tcs: Vec<Value> = batch_entries
+                        .iter()
+                        .map(|e| {
+                            json!({
+                                "id": e.call_id,
+                                "callRef": e.call_ref,
+                                "name": e.name,
+                                "arguments": "",
+                            })
+                        })
+                        .collect();
+                    msg_shell["toolCalls"] = Value::Array(shell_tcs);
+                    message_change(&self.cid, msg_shell).to_string().len()
+                };
+                let conv_bytes = conversation_change(upd_conv.clone()).to_string().len();
+                let calls_bytes: usize = call_changes.iter().map(|c| c.to_string().len() + 1).sum();
+                let fixed_overhead = req_physical_bytes
+                    + att_physical_bytes
+                    + msg_shell_bytes
+                    + conv_bytes
+                    + calls_bytes
+                    + 2_048;
+
+                let arg_inputs: Vec<MessageToolArgInput<'_>> = batch_entries
+                    .iter()
+                    .map(|e| MessageToolArgInput {
+                        raw_arguments: &e.raw_arguments,
+                        is_oversized: e.is_oversized,
+                        artifact_ref: e
+                            .persisted_raw_arguments
+                            .as_ref()
+                            .and_then(parse_offload_stub)
+                            .map(|(aref, _)| aref),
+                    })
+                    .collect();
+                let selected_args = select_message_tool_arguments(&arg_inputs, fixed_overhead);
+                let tcs: Vec<Value> = batch_entries
+                    .iter()
+                    .zip(selected_args)
+                    .map(|(e, bounded_args)| {
+                        json!({
+                            "id": e.call_id,
+                            "callRef": e.call_ref,
+                            "name": e.name,
+                            "arguments": bounded_args,
+                        })
+                    })
+                    .collect();
+                msg_rec["toolCalls"] = Value::Array(tcs);
+            }
+
+            let mut changes = vec![
+                request_change(req_val),
+                attempt_change(att_rec),
+                message_change(&self.cid, msg_rec),
+                conversation_change(upd_conv),
+            ];
+            changes.extend(call_changes);
             st.commit_changes(&changes)?;
             Ok(())
         })?;

@@ -1,5 +1,10 @@
 /** Deferred domain tool discovery (`search_tools`) and KV-cache-safe skill catalog search/loading (`search_skills`, `load_skill`). */
 import {
+  BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+  DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+  MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+} from '../../definitions/profile.js';
+import {
   isValidSkillId,
   isValidSkillPrefixFilter,
   SKILL_INLINE_RECEIPT_BYTES,
@@ -9,16 +14,20 @@ import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { SkillCatalogEntry } from '../../surface/skills.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
-import { isJsonObject, onlyKeys } from '../../util/json.js';
+import {
+  alignUtf8Down,
+  isJsonObject,
+  nextUtf8CodepointEnd,
+  onlyKeys,
+  serializedInnerJsonBytes,
+} from '../../util/json.js';
 import { addressDisplay, producerRef, storeEvidence } from '../tools/evidence.js';
-import { MODEL_OUTPUT_BYTES } from '../tools/projection.js';
 import type { CallContinuation, CallEvidence } from '../tools/records.js';
 
 export type { SkillCatalogEntry };
 
 const DEFAULT_SEARCH_SKILLS_LIMIT = 16;
 const MAX_SEARCH_SKILLS_LIMIT = 50;
-const MIN_SKILL_OVERFLOW_PREVIEW_BUDGET = 512;
 
 function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -185,10 +194,11 @@ export type LoadSkillReceiptResult = {
 };
 
 /** Build a KV-cache-safe `load_skill({ id })` tool receipt:
- *  - `<= 32,768` UTF-8 JSON bytes -> inline JSON receipt + `storeEvidence(receiptObj, artifactsDir)`
- *  - `> 32,768` UTF-8 JSON bytes -> raw UTF-8 `body` via `addressDisplay` + `p1.` `continuation`
- *    + strictly `<= 8192` UTF-8 JSON preview (truncating `resources` with `resourcesTruncated: true`
- *    whenever remaining preview budget `< 512` bytes). */
+ *  - `serializedInnerJsonBytes <= skillInlineLimit` (`min(max(32 KiB, effectiveLimit), max(1 KiB, floor(384 KiB / batchSize)))`)
+ *    -> inline JSON receipt + `storeEvidence(receiptObj, artifactsDir)`
+ *  - `> skillInlineLimit` -> raw UTF-8 `body` via `addressDisplay` + `p1.` `continuation`
+ *    + strictly `serializedInnerJsonBytes <= effectiveLimit` JSON preview (shrinking `resources`,
+ *    `compatibility`, `description`, and `name` as needed to preserve `min(512, floor(effectiveLimit / 4))` preview budget). */
 export function buildLoadSkillReceipt(params: {
   readonly id: string;
   readonly allowedIds: ReadonlySet<string>;
@@ -196,12 +206,24 @@ export function buildLoadSkillReceipt(params: {
   readonly artifactsDir: string;
   readonly sessionId: string;
   readonly callRef: string;
+  readonly effectiveLimit?: number;
+  readonly batchSize?: number;
 }): LoadSkillReceiptResult {
   const { id, allowedIds, serverSkills, artifactsDir, sessionId, callRef } = params;
   const entry = serverSkills.get(id);
   if (!allowedIds.has(id) || entry === undefined) {
     throw new ServiceError('skill-not-found', 404, { id });
   }
+
+  const effectiveLimit = params.effectiveLimit ?? DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES;
+  const batchSize = params.batchSize !== undefined && Number.isSafeInteger(params.batchSize) && params.batchSize > 1
+    ? params.batchSize
+    : 1;
+  const skillInlineLimit = Math.min(
+    Math.max(SKILL_INLINE_RECEIPT_BYTES, effectiveLimit),
+    Math.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, Math.floor(BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES / batchSize)),
+  );
+  const minPreviewBudget = Math.min(512, Math.floor(effectiveLimit / 4));
 
   const body = entry.body;
   const allResourcePaths = entry.resources?.map(r => r.path) ?? [];
@@ -215,12 +237,12 @@ export function buildLoadSkillReceipt(params: {
     content: body,
   };
   const fullJson = JSON.stringify(fullReceipt);
-  if (Buffer.byteLength(fullJson, 'utf8') <= SKILL_INLINE_RECEIPT_BYTES) {
+  if (serializedInnerJsonBytes(fullJson) <= skillInlineLimit) {
     const evidence = storeEvidence(fullReceipt, artifactsDir);
     return { content: fullJson, evidence };
   }
 
-  // Overflow (> 32 KiB): persist raw un-re-encoded UTF-8 `body` via `addressDisplay` and return <= 8192 byte preview.
+  // Overflow (> skillInlineLimit): persist raw un-re-encoded UTF-8 `body` via `addressDisplay` and return <= effectiveLimit preview.
   const addressed = addressDisplay(artifactsDir, { value: null }, body);
   const bodyBuf = Buffer.from(body, 'utf8');
   const totalBytes = bodyBuf.length;
@@ -232,6 +254,7 @@ export function buildLoadSkillReceipt(params: {
     bytes: totalBytes,
   };
 
+  let nameText = entry.name;
   let descText = entry.description;
   let compatText = entry.compatibility;
 
@@ -240,13 +263,13 @@ export function buildLoadSkillReceipt(params: {
     resTruncated: boolean,
     previewEnd: number,
     offsetHintOverride?: number,
-  ): { readonly obj: Record<string, unknown>; readonly encoded: string; readonly bytes: number } => {
+  ): { readonly obj: Record<string, unknown>; readonly encoded: string; readonly serializedBytes: number } => {
     const nextOff = offsetHintOverride ?? previewEnd;
     const previewText = bodyBuf.subarray(0, previewEnd).toString('utf8');
-    const hint = `Call read_artifact({"artifactRef":"${p1}","offset":${nextOff},"limit":8192}) to read the rest.`;
+    const hint = `Call read_artifact({"artifactRef":"${p1}","offset":${nextOff},"limit":${effectiveLimit}}) to read the rest.`;
     const obj: Record<string, unknown> = {
       id,
-      name: entry.name,
+      name: nameText,
       description: descText,
       ...(compatText === undefined ? {} : { compatibility: compatText }),
       ...(resList.length > 0 ? { resources: resList } : {}),
@@ -259,14 +282,14 @@ export function buildLoadSkillReceipt(params: {
       hint,
     };
     const encoded = JSON.stringify(obj);
-    return { obj, encoded, bytes: Buffer.byteLength(encoded, 'utf8') };
+    return { obj, encoded, serializedBytes: serializedInnerJsonBytes(encoded) };
   };
 
   let finalResources: readonly string[] = allResourcePaths;
   let resourcesTruncated = false;
 
   const baseCheck = buildPreview(allResourcePaths, false, 0, totalBytes);
-  if (MODEL_OUTPUT_BYTES - baseCheck.bytes < MIN_SKILL_OVERFLOW_PREVIEW_BUDGET && allResourcePaths.length > 0) {
+  if (effectiveLimit - baseCheck.serializedBytes < minPreviewBudget && allResourcePaths.length > 0) {
     resourcesTruncated = true;
     let lo = 0;
     let hi = allResourcePaths.length;
@@ -274,7 +297,7 @@ export function buildLoadSkillReceipt(params: {
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
       const cand = buildPreview(allResourcePaths.slice(0, mid), true, 0, totalBytes);
-      if (MODEL_OUTPUT_BYTES - cand.bytes >= MIN_SKILL_OVERFLOW_PREVIEW_BUDGET) {
+      if (effectiveLimit - cand.serializedBytes >= minPreviewBudget) {
         bestCount = mid;
         lo = mid + 1;
       } else {
@@ -284,10 +307,10 @@ export function buildLoadSkillReceipt(params: {
     finalResources = allResourcePaths.slice(0, bestCount);
   }
 
-  // Safeguard on UTF-8 code-point boundaries if large `description` and/or `compatibility`
-  // leave less than `MIN_SKILL_OVERFLOW_PREVIEW_BUDGET` or exceed `MODEL_OUTPUT_BYTES`.
-  const targetBaseMax = MODEL_OUTPUT_BYTES - MIN_SKILL_OVERFLOW_PREVIEW_BUDGET;
-  const emptyBaseBytes = (): number => buildPreview(finalResources, resourcesTruncated, 0, totalBytes).bytes;
+  // Safeguard on UTF-8 code-point boundaries if large `compatibility`, `description`, or `name`
+  // leave less than `minPreviewBudget` or exceed `effectiveLimit`.
+  const targetBaseMax = effectiveLimit - minPreviewBudget;
+  const emptyBaseBytes = (): number => buildPreview(finalResources, resourcesTruncated, 0, totalBytes).serializedBytes;
   if (emptyBaseBytes() > targetBaseMax) {
     if (compatText !== undefined) {
       compatText = shrinkUtf8Text(compatText, 256, cand => {
@@ -326,23 +349,31 @@ export function buildLoadSkillReceipt(params: {
         return ok;
       });
     }
+    if (emptyBaseBytes() > targetBaseMax) {
+      nameText = shrinkUtf8Text(nameText, 0, cand => {
+        const prev = nameText;
+        nameText = cand;
+        const ok = emptyBaseBytes() <= targetBaseMax;
+        nameText = prev;
+        return ok;
+      });
+    }
   }
 
-  // Collect all valid UTF-8 code-point boundaries within `[0..min(totalBytes, MODEL_OUTPUT_BYTES)]`.
-  const boundaries = utf8CodePointBoundaries(bodyBuf, MODEL_OUTPUT_BYTES);
-
-  let lo = 0;
-  let hi = boundaries.length - 1;
+  // Binary search preview end strictly along UTF-8 code-point boundaries within `[0..min(totalBytes, effectiveLimit)]`.
   let best = buildPreview(finalResources, resourcesTruncated, 0);
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const end = boundaries[mid]!;
-    const cand = buildPreview(finalResources, resourcesTruncated, end);
-    if (cand.bytes <= MODEL_OUTPUT_BYTES) {
+  let lo = 0;
+  let hi = alignUtf8Down(bodyBuf, Math.min(totalBytes, effectiveLimit));
+  while (lo < hi) {
+    const midRaw = Math.floor((lo + hi + 1) / 2);
+    let mid = alignUtf8Down(bodyBuf, midRaw);
+    if (mid <= lo) mid = nextUtf8CodepointEnd(bodyBuf, lo);
+    const cand = buildPreview(finalResources, resourcesTruncated, mid);
+    if (cand.serializedBytes <= effectiveLimit) {
       best = cand;
-      lo = mid + 1;
+      lo = mid;
     } else {
-      hi = mid - 1;
+      hi = alignUtf8Down(bodyBuf, mid - 1);
     }
   }
 

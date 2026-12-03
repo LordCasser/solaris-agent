@@ -33,13 +33,23 @@ const REQUIRED_PROMPT_ASSETS = [
 const CONSUMER_ESM = `import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
+  BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+  DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+  DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+  ERROR_CONTENT_MAX_BYTES,
   LAYER7_NOTICE_NAMES,
+  MAX_TOOL_OUTPUT_BYTES,
+  MAX_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
+  MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+  MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+  MIN_TOOL_OUTPUT_BYTES,
   ModelError,
   RETRYABLE_MODEL_CODES,
   SESSION_SCHEMA_VERSION,
   ServiceError,
+  TOOL_OUTPUT_BYTES_PER_TOKEN,
   TRANSPORT_SOURCES,
   createAgentServer,
   createDefaultProtocol,
@@ -50,6 +60,8 @@ import {
   intersectGroupPatterns,
   parseSkillMarkdown,
   resolveEffectiveProvider,
+  resolveSingleToolOutputLimit,
+  resolveToolOutputLimit,
   validateProvider,
 } from 'solaris-agent';
 
@@ -59,6 +71,20 @@ assert.equal(RETRYABLE_MODEL_CODES.has('stream-idle-timeout'), true);
 assert.equal(TRANSPORT_SOURCES.includes('send-exception'), true);
 assert.equal(MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES, 4096);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
+// v0.15.0: context-aware tool output limit constants & IEEE-754 resolvers
+assert.equal(TOOL_OUTPUT_BYTES_PER_TOKEN, 4);
+assert.equal(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, 0.10);
+assert.equal(MAX_TOOL_OUTPUT_CONTEXT_RATIO, 0.50);
+assert.equal(MIN_TOOL_OUTPUT_BYTES, 8_192);
+assert.equal(MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, 4_096);
+assert.equal(MAX_TOOL_OUTPUT_BYTES, 262_144);
+assert.equal(DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, 65_536);
+assert.equal(BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, 393_216);
+assert.equal(MIN_BATCH_PER_CALL_OUTPUT_BYTES, 1_024);
+assert.equal(ERROR_CONTENT_MAX_BYTES, 8_192);
+assert.equal(resolveSingleToolOutputLimit(200_000), 80_000);
+assert.equal(resolveToolOutputLimit(200_000, undefined, 4), 40_000);
+assert.equal(resolveToolOutputLimit(undefined), 65_536);
 assert.deepEqual(intersectGroupPatterns(['mcp:*'], ['mcp:gh*']), ['mcp:gh*']);
 const parsedSkill = parseSkillMarkdown('---\\nname: smoke\\ndescription: Smoke test skill.\\n---\\n# Smoke\\nBody.');
 assert.equal(parsedSkill.skill?.name, 'smoke');
@@ -454,20 +480,30 @@ console.log('CONSUMER_ESM_OK');
 `;
 
 const CONSUMER_TS = `import {
+  BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+  DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
   DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
   DEFAULT_MODEL_RETRY_ON_MID_STREAM,
+  DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+  ERROR_CONTENT_MAX_BYTES,
   LAYER7_NOTICE_NAMES,
   MAX_MODEL_RETRY_ATTEMPTS,
   MAX_MODEL_RETRY_INITIAL_DELAY_MS,
   MAX_MODEL_RETRY_MAX_DELAY_MS,
+  MAX_TOOL_OUTPUT_BYTES,
+  MAX_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
+  MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+  MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+  MIN_TOOL_OUTPUT_BYTES,
   ModelError,
   RETRYABLE_MODEL_CODES,
   SESSION_SCHEMA_VERSION,
   ServiceError,
   SessionInspector,
+  TOOL_OUTPUT_BYTES_PER_TOKEN,
   TRANSPORT_SOURCES,
   anthropicMessages,
   chatCompletions,
@@ -485,6 +521,8 @@ const CONSUMER_TS = `import {
   parseSkillDir,
   parseSkillMarkdown,
   resolveEffectiveProvider,
+  resolveSingleToolOutputLimit,
+  resolveToolOutputLimit,
   validateProvider,
   type AgentServer,
   type ArtifactKind,
@@ -787,6 +825,21 @@ export async function typeCheck(server: AgentServer): Promise<void> {
     models: [multiModel],
   });
   const resolvedProv: Provider = resolveEffectiveProvider(multiProv, multiProv.models[0]!);
+  const singleOutLimit: number = resolveSingleToolOutputLimit(200_000, {
+    toolOutputContextRatio: DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    maxToolOutputBytes: MAX_TOOL_OUTPUT_BYTES,
+  });
+  const batchOutLimit: number = resolveToolOutputLimit(200_000, undefined, 4);
+  void singleOutLimit;
+  void batchOutLimit;
+  void TOOL_OUTPUT_BYTES_PER_TOKEN;
+  void MAX_TOOL_OUTPUT_CONTEXT_RATIO;
+  void MIN_TOOL_OUTPUT_BYTES;
+  void MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES;
+  void DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES;
+  void BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES;
+  void MIN_BATCH_PER_CALL_OUTPUT_BYTES;
+  void ERROR_CONTENT_MAX_BYTES;
   void resolvedProv;
   void MAX_MODEL_RETRY_ATTEMPTS;
   void MAX_MODEL_RETRY_INITIAL_DELAY_MS;

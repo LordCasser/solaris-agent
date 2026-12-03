@@ -30,7 +30,7 @@ from ...records.conversation import (
 from ...surface.skills import load_active_skills
 from ...surface.snapshot import HostSurfaceSnapshot, compose_turn_surface
 from ...util.ids import new_ref
-from ...util.json_copy import clone
+from ...util.json_copy import clone, sanitize_utf8
 from ...util.time import now
 from ..context.messages import assemble_system_prompt, build_model_messages
 from ..context.request import (
@@ -41,9 +41,15 @@ from ..context.request import (
 )
 from ..context.schedule_projection import build_scheduling_delivery_messages
 from ..context.tool_assembly import assemble_conversation_tools
-from ..tools.arguments import is_oversized_raw_arguments, persist_raw_arguments
+from ..tools.arguments import (
+    is_oversized_raw_arguments,
+    persist_raw_arguments,
+    select_message_tool_arguments,
+)
 from ..tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
 from ..tools.records import call_change
+
+_INLINE_RESPONSE_BODY_BYTES = 8192
 
 
 def build_step_payload(
@@ -705,6 +711,7 @@ async def execute_sampling_step(
         raw_args = tc.get("arguments", "")
         if not isinstance(raw_args, str):
             raw_args = json.dumps(raw_args, ensure_ascii=False, separators=(",", ":"))
+        raw_args = sanitize_utf8(raw_args)
         oversized = is_oversized_raw_arguments(raw_args)
         persisted_raw = None if oversized else persist_raw_arguments(raw_args, host.artifacts_dir)
         batch_entries.append({
@@ -780,49 +787,29 @@ async def execute_sampling_step(
             "requestId": request_id,
             "createdAt": stamp,
         }
-        if batch_entries:
-            msg_rec["toolCalls"] = [
-                {
-                    "id": e["callId"],
-                    "callRef": e["callRef"],
-                    "name": e["name"],
-                    "arguments": (
-                        json.dumps(
-                            {"_oversized": True, "bytes": len(e["rawArguments"].encode("utf-8"))},
-                            separators=(",", ":"),
-                        )
-                        if e["isOversized"]
-                        else (e["rawArguments"] if len(e["rawArguments"]) <= 4096 else e["rawArguments"][:4096])
-                    ),
-                }
-                for e in batch_entries
-            ]
         updated_conv = clone(live_conv)
         updated_conv["messageCount"] = msg_idx + 1
         updated_conv["updatedAt"] = stamp
 
-        changes: list[dict[str, Any]] = [
-            request_change(req_val),
-            attempt_change({
-                "requestRef": req_ref,
-                "number": attempt_number,
-                "status": "succeeded",
-                "responseRef": req_ref,
-                "conversationId": cid,
-                "turnId": turn_id,
-                "purpose": "turn",
-                "model": model_key,
-                "text": outcome["text"],
-                "blocks": outcome["blocks"],
-                "stop": outcome["stop"],
-                "usage": outcome["usage"],
-                **({"finalFields": outcome["finalFields"]} if outcome.get("finalFields") else {}),
-                "createdAt": started_at,
-                "finishedAt": stamp,
-            }),
-            message_change(cid, msg_rec),
-            conversation_change(updated_conv),
-        ]
+        att_rec: dict[str, Any] = {
+            "requestRef": req_ref,
+            "number": attempt_number,
+            "status": "succeeded",
+            "responseRef": req_ref,
+            "conversationId": cid,
+            "turnId": turn_id,
+            "purpose": "turn",
+            "model": model_key,
+            "text": outcome["text"],
+            "blocks": outcome["blocks"],
+            "stop": outcome["stop"],
+            "usage": outcome["usage"],
+            **({"finalFields": outcome["finalFields"]} if outcome.get("finalFields") else {}),
+            "createdAt": started_at,
+            "finishedAt": stamp,
+        }
+
+        call_changes: list[dict[str, Any]] = []
         for e in batch_entries:
             call_rec: dict[str, Any] = {
                 "callRef": e["callRef"],
@@ -848,7 +835,70 @@ async def execute_sampling_step(
             }
             if scheduling_enabled:
                 call_rec["schedule"] = {"batchRef": req_ref, "callId": e["callId"]}
-            changes.append(call_change(call_rec))
+            call_changes.append(call_change(call_rec))
+
+        if batch_entries:
+            blocks_bytes = len(
+                json.dumps(
+                    {"blocks": outcome["blocks"]},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+            req_shell = dict(req_val)
+            if blocks_bytes <= _INLINE_RESPONSE_BODY_BYTES:
+                req_shell["result"] = {"stop": outcome["stop"], "blocks": outcome["blocks"]}
+            else:
+                req_shell["result"] = {"stop": outcome["stop"]}
+                req_shell["resultBody"] = {"artifactRef": "0" * 64, "bytes": blocks_bytes}
+
+            att_shell = {k: v for k, v in att_rec.items() if k not in ("text", "blocks")}
+            msg_shell = {k: v for k, v in msg_rec.items() if k not in ("content", "blocks")}
+            msg_shell["toolCalls"] = [
+                {
+                    "id": e["callId"],
+                    "callRef": e["callRef"],
+                    "name": e["name"],
+                    "arguments": "",
+                }
+                for e in batch_entries
+            ]
+            shell_changes = [
+                request_change(req_shell),
+                attempt_change(att_shell),
+                message_change(cid, msg_shell),
+                conversation_change(updated_conv),
+                *call_changes,
+            ]
+            next_seq = getattr(host.journal, "seq", 0) + 1
+            fixed_overhead = (
+                len(
+                    json.dumps(
+                        {"version": 1, "seq": next_seq, "changes": shell_changes},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                )
+                + 1
+            )
+            selected_args = select_message_tool_arguments(batch_entries, fixed_overhead)
+            msg_rec["toolCalls"] = [
+                {
+                    "id": e["callId"],
+                    "callRef": e["callRef"],
+                    "name": e["name"],
+                    "arguments": selected_args[i],
+                }
+                for i, e in enumerate(batch_entries)
+            ]
+
+        changes: list[dict[str, Any]] = [
+            request_change(req_val),
+            attempt_change(att_rec),
+            message_change(cid, msg_rec),
+            conversation_change(updated_conv),
+            *call_changes,
+        ]
         host.commit_changes(changes)
 
     await host.run_with_commit_lock(_commit_assistant_step)

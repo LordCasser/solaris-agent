@@ -159,7 +159,7 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
         "make_secret",
         "Make secret",
         json!({"type": "object"}),
-        Arc::new(|_, _| Box::pin(async { Ok(json!("SECRET_BLOB_".to_owned() + &"S".repeat(13_000))) })),
+        Arc::new(|_, _| Box::pin(async { Ok(json!("SECRET_BLOB_".to_owned() + &"S".repeat(16_000))) })),
     ))
     .unwrap();
 

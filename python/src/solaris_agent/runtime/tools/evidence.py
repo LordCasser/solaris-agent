@@ -9,12 +9,19 @@ import stat as stat_mod
 import tempfile
 from typing import Any
 
+from ...definitions.profile import (
+    DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_OUTPUT_BYTES,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+    MIN_TOOL_OUTPUT_BYTES,
+)
 from ...errors import ServiceError
+from ...util.json_copy import serialized_inner_json_bytes
 
 INLINE_EVIDENCE_BYTES = 16 * 1024
-MODEL_OUTPUT_BYTES = 8192
-DEFAULT_READ_ARTIFACT_LIMIT = 8192
-MAX_READ_ARTIFACT_LIMIT = 8192
+MODEL_OUTPUT_BYTES = MIN_TOOL_OUTPUT_BYTES
+DEFAULT_READ_ARTIFACT_LIMIT = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES
+MAX_READ_ARTIFACT_LIMIT = MAX_TOOL_OUTPUT_BYTES
 
 ARTIFACT_REF_RE = re.compile(r"^(?:p1\.[0-9a-f]{64}|[0-9a-f]{64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -174,15 +181,16 @@ def encode_artifact_page(
     offset: int,
     effective_limit: int,
     *,
-    max_json_bytes: int = MODEL_OUTPUT_BYTES,
+    max_json_bytes: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
 ) -> tuple[dict[str, Any], str]:
-    """Terminal self-capping binary-search page encoder guaranteeing final UTF-8 JSON bytes <= ``max_json_bytes``.
+    """Terminal self-capping binary-search page encoder guaranteeing ``serialized_inner_json_bytes(encoded) <= max_json_bytes``.
 
     - Advances ``offset`` forward if inside a multi-byte UTF-8 character (``align_utf8_start``).
     - Guarantees forward progress of >= 1 complete UTF-8 code point for any ``effective_limit >= 1``
       when ``start < totalBytes`` (even when ``limit`` is 1..3 on a 2..4 byte UTF-8 character).
-    - Binary searches over UTF-8 code-point boundaries so the exact serialized JSON (including all
-      ``\\n`` / ``\\"`` / ``\\\\`` / ``\\u00xx`` escapes and field overhead) is strictly ``<= max_json_bytes``.
+    - Binary searches over UTF-8 code-point boundaries so the exact serialized inner JSON size
+      (including all ``\\n`` / ``\\"`` / ``\\\\`` / ``\\u00xx`` escapes and field overhead) is strictly
+      ``<= max_json_bytes``.
     """
     total_bytes = len(data)
     start = align_utf8_start(data, offset)
@@ -212,7 +220,7 @@ def encode_artifact_page(
             "done": end_pos >= total_bytes,
         }
         enc = json.dumps(p, ensure_ascii=False, separators=(",", ":"))
-        return p, enc, len(enc.encode("utf-8"))
+        return p, enc, serialized_inner_json_bytes(enc)
 
     # Fast path: whole requested slice fits within max_json_bytes
     fast_page, fast_enc, fast_bytes = _try_end(max_end)
@@ -239,7 +247,6 @@ def encode_artifact_page(
             hi = cand - 1
 
     if best_page is None or best_enc is None:
-        # Even empty slice (should never happen for max_json_bytes=8192)
         p0, enc0, _ = _try_end(start)
         return p0, enc0
     return best_page, best_enc
@@ -407,17 +414,22 @@ def read_artifact_page(
     caller_cid: str,
     artifact_ref: str,
     offset: int = 0,
-    limit: int = DEFAULT_READ_ARTIFACT_LIMIT,
+    limit: int | None = None,
+    max_limit: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
 ) -> tuple[dict[str, Any], str]:
-    """Read one UTF-8 byte-aligned, self-capping (<= 8192 UTF-8 JSON bytes) page of a persisted artifact."""
+    """Read one UTF-8 byte-aligned, self-capping (<= ``max_limit`` serialized inner JSON bytes) page of a persisted artifact."""
     if not isinstance(artifact_ref, str) or not artifact_ref:
         raise ServiceError("invalid-arguments", 400, {"field": "artifactRef"})
     if type(offset) is not int or offset < 0:
         raise ServiceError("invalid-arguments", 400, {"field": "offset"})
-    if type(limit) is not int or limit < 1:
-        raise ServiceError("invalid-arguments", 400, {"field": "limit"})
+    cap = max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, max_limit)
+    if limit is None:
+        effective_limit = cap
+    else:
+        if type(limit) is not int or limit < 1:
+            raise ServiceError("invalid-arguments", 400, {"field": "limit"})
+        effective_limit = min(limit, cap)
 
-    effective_limit = min(limit, MAX_READ_ARTIFACT_LIMIT)
     call_rec, digest = find_accessible_call_for_artifact_ref(records, caller_cid, artifact_ref)
     if call_rec is None or digest is None:
         raise ServiceError("artifact-not-found", 404, {"artifactRef": artifact_ref})
@@ -435,5 +447,5 @@ def read_artifact_page(
         artifact_ref,
         offset,
         effective_limit,
-        max_json_bytes=MODEL_OUTPUT_BYTES,
+        max_json_bytes=cap,
     )

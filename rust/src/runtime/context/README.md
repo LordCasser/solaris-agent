@@ -11,5 +11,5 @@
 | [units.rs](units.rs) | 逻辑消息单元切分 `build_logical_units`、有效消息投影 `project_effective_messages`、单元物理范围解析及分支回退压缩视图裁剪 `trim_compaction_view_to_messages` |
 | [compaction_plan.rs](compaction_plan.rs) | 选择性压缩指令格式化、压缩计划 Schema 与校验物化 `validate_and_materialize_compaction_plan` |
 | [request.rs](request.rs) | 冻结请求记录 `build_request_record`、线载荷构造 `build_wire_payload` 及 Layer 7 尾部瞬态通知（`<task_board>` + `<tool_changes>`）构建与追加 |
-| [selection.rs](selection.rs) | Profile 白名单与推理力度校验 `validate_model_for_profile`、上下文窗口与软/硬压缩水位 `resolve_context_budget`（模型目录查找复用 `definitions::provider::lookup_catalog_model`） |
-| [schedule_projection.rs](schedule_projection.rs) | 异步调度迟到结果投影 `build_scheduling_delivery_messages`、`collect_undelivered_late_settled` 与边界物化 `materialize_late_scheduling_results`（保留迟到工具回执中的 `receiptParts` 图片片段） |
+| [selection.rs](selection.rs) | Profile 白名单与推理力度校验 `validate_model_for_profile`、上下文窗口与软/硬压缩水位 `resolve_context_budget` 及活跃模型/画像感知工具输出限幅 `resolve_conversation_tool_output_limit`（模型目录查找复用 `definitions::provider::lookup_catalog_model`） |
+| [schedule_projection.rs](schedule_projection.rs) | 异步调度迟到结果投影 `build_scheduling_delivery_messages`、`collect_undelivered_late_settled` 与边界物化 `materialize_late_scheduling_results`（读兼容旧 `schedule.content` 并对非 `running` 回退 `receiptContent`，共享 `select_bounded_late_settled` 按整行 `<= 768 KiB` 物理预算［含双层转义、`parts` 复本与已选 `call_updates`］安全分页且保单条前进，并保留迟到工具 `receiptParts` 图片片段） |

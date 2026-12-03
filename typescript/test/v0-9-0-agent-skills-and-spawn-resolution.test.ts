@@ -851,6 +851,7 @@ test('v0.9.0 T6: KV-cache-safe load_skill (20KiB inline + toolScheduling, 44KiB 
     id: 'agent',
     instructions: 'Disclosure test agent.',
     models: { default: 'prov/fast' },
+    context: { maxToolOutputBytes: 8_192 },
     knowledge: {
       defaultSkills: ['pinned/base'],
       allowedSkills: ['*'],
@@ -1043,6 +1044,7 @@ test('v0.9.0 T7: terminal read_artifact (multibyte limit=1..3 advance, <=8192 es
     instructions: 'Read artifact test.',
     models: { default: 'prov/fast' },
     tools: ['mm_big'],
+    context: { maxToolOutputBytes: 8_192 },
   });
 
   let capturedP1 = '';
@@ -1838,8 +1840,9 @@ test('v0.9.0 Review R1-3 (P1-3): buildLoadSkillReceipt overflow enforces UTF-8 c
     artifactsDir,
     sessionId: 'S_EMOJI',
     callRef: 'call-emoji-1',
+    effectiveLimit: 8_192,
   });
-  assert.ok(Buffer.byteLength(recA.content, 'utf8') <= MODEL_OUTPUT_BYTES, 'overflow receipt MUST be <= 8192 bytes');
+  assert.ok(Buffer.byteLength(recA.content, 'utf8') <= 8_192, 'overflow receipt MUST be <= 8192 bytes');
   assert.equal(canPersist(recA.content), true, 'receipt JSON MUST have zero lone surrogates');
   assert.equal(canPersist(recA.evidence), true, 'evidence object MUST have zero lone surrogates');
   const parsedA = JSON.parse(recA.content) as Record<string, unknown>;
@@ -1871,8 +1874,9 @@ test('v0.9.0 Review R1-3 (P1-3): buildLoadSkillReceipt overflow enforces UTF-8 c
     artifactsDir,
     sessionId: 'S_COMPAT',
     callRef: 'call-compat-1',
+    effectiveLimit: 8_192,
   });
-  assert.ok(Buffer.byteLength(recB.content, 'utf8') <= MODEL_OUTPUT_BYTES, '9 KiB compatibility overflow receipt MUST be <= 8192 bytes');
+  assert.ok(Buffer.byteLength(recB.content, 'utf8') <= 8_192, '9 KiB compatibility overflow receipt MUST be <= 8192 bytes');
   assert.equal(canPersist(recB.content), true);
   const parsedB = JSON.parse(recB.content) as Record<string, unknown>;
   assert.equal(parsedB.description, 'Short description.', 'short description must not be wiped when compatibility is huge');

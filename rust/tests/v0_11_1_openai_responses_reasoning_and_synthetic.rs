@@ -947,6 +947,7 @@ async fn multimodal_tool_scheduling_results_and_compacted_context_anchor_wire_pr
             tools_mode: None,
         }),
         recall_synthesis: Some(false),
+        ..Default::default()
     });
 
     let mut srv_opts =

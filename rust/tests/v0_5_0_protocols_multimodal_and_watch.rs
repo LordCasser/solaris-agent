@@ -968,6 +968,7 @@ async fn compaction_focus_preemption_compact_budget_anchor_allow_ask_user_and_cl
             tools_mode: None,
         }),
         recall_synthesis: None,
+        ..Default::default()
     });
 
     let hold_unfocused = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1266,6 +1267,7 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
             tools_mode: None,
         }),
         recall_synthesis: None,
+        ..Default::default()
     });
 
     let mut srv_opts =
@@ -1536,7 +1538,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
                 cm.lock().unwrap().push(ctx.conversation_metadata.clone());
                 entered.notify_one();
                 hold.notified().await;
-                Ok(json!({"bigPayload": "B".repeat(20_000)}))
+                Ok(json!({"bigPayload": "B".repeat(60_000)}))
             })
         }),
     ))
@@ -1562,6 +1564,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
             tools_mode: None,
         }),
         recall_synthesis: None,
+        ..Default::default()
     });
 
     let mut worker_p = ProfileOptions::new("worker", "Child worker", "prov/smart");

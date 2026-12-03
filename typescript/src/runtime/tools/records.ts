@@ -1,12 +1,16 @@
 /** Persisted tool call records without business-IAM source lineage. */
+import {
+  DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+  MAX_TOOL_OUTPUT_BYTES,
+} from '../../definitions/profile.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { StoredMessagePart } from '../../llm/types.js';
 import type { Change } from '../../records/change.js';
 import { isUuid, newRef } from '../../util/ids.js';
-import { canPersist, isJsonObject } from '../../util/json.js';
+import { canPersist, isJsonObject, serializedInnerJsonBytes } from '../../util/json.js';
 
-/** The UTF-8 byte bound of every model-visible tool text. */
-export const MODEL_OUTPUT_BYTES = 8192;
+/** Standalone fallback serialized byte bound when model `contextTokens` is unavailable. */
+export const MODEL_OUTPUT_BYTES = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES;
 
 const CALL_STATUSES: readonly string[] = ['running', 'succeeded', 'failed', 'not-executed', 'backgrounded'];
 const BACKGROUND_ORIGIN_REFS_MAX = 32;
@@ -126,8 +130,18 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   return call;
 }
 
+/** Resolve the bounded model receipt text for a non-running scheduled call
+ *  (new records keep it once in `receiptContent`; legacy v6 records may carry `schedule.content`). */
+export function resolveScheduledCallContent(call: CallRecord): string | undefined {
+  if (call.schedule?.content !== undefined) return call.schedule.content;
+  return call.status !== 'running' ? call.receiptContent : undefined;
+}
+
 export function isCallResultProducer(call: CallRecord): boolean {
-  return call.status === 'succeeded' || (call.status === 'backgrounded' && call.schedule?.content !== undefined && call.evidence != null);
+  return call.status === 'succeeded'
+    || (call.status === 'backgrounded'
+      && (call.receiptContent !== undefined || call.schedule?.content !== undefined)
+      && call.evidence != null);
 }
 
 function parseCallSchedule(value: unknown, callRef: string, name: string, status: string): void {
@@ -136,7 +150,7 @@ function parseCallSchedule(value: unknown, callRef: string, name: string, status
   if (value.ack !== undefined && value.ack !== 'queued' && value.ack !== 'running') throw corrupt();
   if (value.delivered !== undefined && typeof value.delivered !== 'boolean') throw corrupt();
   if (value.content !== undefined && (status === 'running' || typeof value.content !== 'string'
-    || Buffer.byteLength(value.content, 'utf8') > MODEL_OUTPUT_BYTES || !canPersist(value.content))) throw corrupt();
+    || !canPersist(value.content) || serializedInnerJsonBytes(value.content) > MAX_TOOL_OUTPUT_BYTES)) throw corrupt();
   if (value.terminalOrder !== undefined && (status === 'running' || !positiveInteger(value.terminalOrder))) throw corrupt();
   if (value.originRefs !== undefined) {
     if (name !== 'background_task' || status !== 'succeeded') throw corrupt();

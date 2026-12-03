@@ -16,7 +16,8 @@ zero-disk-I/O artifact_source, and 16th WatchStream usage event + v0.13.0
 Profile.limits.modelRetry in-step backoff retry, 17th WatchStream attempt_retry
 event, aligned delta fields, bounded prose-free Error.details, and read-time
 retryable projection + v0.14.0 multi-protocol provider per-model overrides and
-resolve_effective_provider
+resolve_effective_provider + v0.15.0 tool call arguments integrity, Anthropic
+replay hardening, and context-percentage-aware tool output limits
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -64,7 +65,16 @@ from pathlib import Path
 
 import solaris_agent
 from solaris_agent import (
+    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+    DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     DefaultProtocol,
+    ERROR_CONTENT_MAX_BYTES,
+    MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_OUTPUT_CONTEXT_RATIO,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+    MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+    MIN_TOOL_OUTPUT_BYTES,
     ModelError,
     ProxyConfig,
     SESSION_SCHEMA_VERSION,
@@ -73,6 +83,7 @@ from solaris_agent import (
     SkillLoader,
     SpawnResolution,
     StorageOptions,
+    TOOL_OUTPUT_BYTES_PER_TOKEN,
     ToolGroupUpdate,
     __version__,
     create_agent_server,
@@ -83,6 +94,8 @@ from solaris_agent import (
     intersect_group_patterns,
     parse_skill_markdown,
     resolve_effective_provider,
+    resolve_single_tool_output_limit,
+    resolve_tool_output_limit,
 )
 from solaris_agent.definitions import resolve_effective_provider as def_resolve_effective_provider
 assert resolve_effective_provider is def_resolve_effective_provider
@@ -244,11 +257,12 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 / v0.9.0 / v0.10.0 / v0.11.0 / v0.12.0 / v0.13.0 / v0.14.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
+        # v0.8.0 .. v0.15.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
         # list_tools, sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
         # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
-        # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session, multi-protocol provider overrides
-        assert __version__ == "0.14.0"
+        # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session, multi-protocol provider overrides,
+        # tool arguments integrity & context-aware output limits
+        assert __version__ == "0.15.0"
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -603,6 +617,110 @@ async def main():
             await sm.close()
         finally:
             await srv_mp.close()
+
+        # v0.15.0 out-of-tree check: exported output limit constants/calculators, Profile.context tuning,
+        # 20 KiB inline tool output on 200K model, and 16 KiB tool call arguments preserved verbatim!
+        assert TOOL_OUTPUT_BYTES_PER_TOKEN == 4
+        assert DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO == 0.10
+        assert MAX_TOOL_OUTPUT_CONTEXT_RATIO == 0.50
+        assert MIN_TOOL_OUTPUT_BYTES == 8_192
+        assert MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES == 4_096
+        assert MAX_TOOL_OUTPUT_BYTES == 262_144
+        assert DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES == 65_536
+        assert BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES == 393_216
+        assert MIN_BATCH_PER_CALL_OUTPUT_BYTES == 1_024
+        assert ERROR_CONTENT_MAX_BYTES == 8_192
+        assert resolve_single_tool_output_limit(200_000) == 80_000
+        assert resolve_single_tool_output_limit(None) == 65_536
+        assert resolve_tool_output_limit(200_000, batch_size=4) == 40_000
+
+        v15_prov = {
+            "id": "prov15",
+            "type": "chat-completions",
+            "baseUrl": "https://api.example.invalid/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "k"},
+            "models": [{"id": "big200k", "contextTokens": 200_000, "maxOutputTokens": 8192}],
+        }
+        write_16k = define_tool(
+            name="write_file",
+            description="Write file and return 20 KiB summary",
+            parameters={
+                "type": "object",
+                "required": ["file_path", "content"],
+                "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}},
+            },
+            execute=lambda args, _c: f"WROTE {args['file_path']}:" + ("S" * 20_000),
+        )
+        p_v15 = define_profile(
+            id="v15",
+            instructions="v0.15.0 consumer",
+            models={"default": "prov15/big200k"},
+            tools=["write_file"],
+            context={"toolOutputContextRatio": 0.10, "maxToolOutputBytes": 262_144},
+        )
+        big_arg_16k = json.dumps(
+            {"file_path": "/tmp/poc/poc.c", "content": "C" * 16_000},
+            separators=(",", ":"),
+        )
+        seen_v15_reqs = []
+
+        class V15Proto:
+            def __init__(self):
+                self._step = 0
+
+            async def stream(self, req):
+                seen_v15_reqs.append(req["payload"])
+                self._step += 1
+                if self._step == 1:
+                    yield {
+                        "type": "result",
+                        "text": "",
+                        "blocks": [],
+                        "stop": "tools",
+                        "toolCalls": [{"id": "w1", "name": "write_file", "arguments": big_arg_16k}],
+                        "usage": {"input": 10, "output": 10},
+                        "finalFields": ["input", "output"],
+                    }
+                    return
+                yield {
+                    "type": "result",
+                    "text": "v15-ok",
+                    "blocks": [{"type": "text", "text": "v15-ok"}],
+                    "stop": "stop",
+                    "usage": {"input": 20, "output": 5},
+                    "finalFields": ["input", "output"],
+                }
+
+        srv_v15 = create_agent_server(
+            data_dir=Path(td) / "v0150_check",
+            profiles=[p_v15],
+            providers=[v15_prov],
+            registered_tools=[write_16k],
+            protocol=V15Proto(),
+        )
+        try:
+            s15 = await srv_v15.create_session(session_id="S_V15", profile_id="v15")
+            await s15.submit("write 16k")
+            await s15.when_idle(timeout_s=5.0)
+            assert s15.turns("main")[-1]["output"] == "v15-ok"
+            # Step 2 outbound history preserves 16 KiB tool call arguments 100% verbatim and 20 KiB output inline!
+            step2_msgs = seen_v15_reqs[1]["messages"]
+            a_msg = next(m for m in step2_msgs if m["role"] == "assistant" and m.get("toolCalls"))
+            t_msg = next(m for m in step2_msgs if m["role"] == "tool")
+            assert a_msg["toolCalls"][0]["arguments"] == big_arg_16k
+            assert t_msg["content"] == "WROTE /tmp/poc/poc.c:" + ("S" * 20_000)
+            # Canonical update_surface: omitting context equals explicit default context -> changed == False
+            p_v15_omitted = define_profile(
+                id="v15",
+                instructions="v0.15.0 consumer",
+                models={"default": "prov15/big200k"},
+                tools=["write_file"],
+            )
+            upd_v15 = await srv_v15.update_surface(profiles=[p_v15_omitted])
+            assert upd_v15["changed"] is False
+            await s15.close()
+        finally:
+            await srv_v15.close()
 
 asyncio.run(main())
 print("CONSUMER_OK")

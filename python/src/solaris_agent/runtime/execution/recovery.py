@@ -5,6 +5,7 @@ import inspect
 import json
 from typing import Any, Callable
 
+from ...definitions.profile import resolve_tool_output_limit
 from ...errors import ServiceError
 from ...records.attempt import attempt_change
 from ...records.conversation import (
@@ -25,6 +26,7 @@ from ...util.ids import new_ref
 from ...util.json_copy import clone
 from ...util.time import expired, now
 from ..collaboration.inbox import load_queued_inbox
+from ..context.selection import resolve_conversation_context_tokens
 from ..interaction import (
     approval_denied_receipt,
     approval_timeout_receipt,
@@ -90,7 +92,8 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
         msgs = load_conversation_messages(host.journal.records, cid)
         paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
         unpaired_refs = None
-    changes: list[dict[str, Any]] = []
+    call_mark_changes: list[dict[str, Any]] = []
+    receipt_changes: list[dict[str, Any]] = []
     cursor = conv["messageCount"]
     stamp = now()
     for m in msgs:
@@ -115,8 +118,20 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
                 else:
                     rc = error_content("interrupted-by-crash", "Tool call interrupted by process crash.")
                     is_err = True
+                if isinstance(call_obj, dict):
+                    sched = call_obj.get("schedule")
+                    if (
+                        isinstance(sched, dict)
+                        and sched.get("ack") in ("running", "queued")
+                        and sched.get("delivered") is not True
+                    ):
+                        upd_call = clone(call_obj)
+                        upd_call["schedule"].pop("content", None)
+                        upd_call["schedule"].pop("parts", None)
+                        upd_call["schedule"]["delivered"] = True
+                        call_mark_changes.append(call_change(upd_call))
                 paired_refs.add(cref)
-                changes.append(
+                receipt_changes.append(
                     message_change(
                         cid,
                         {
@@ -135,12 +150,40 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
                     )
                 )
                 cursor += 1
-    if changes:
+    if receipt_changes:
         upd = clone(conv)
         upd["messageCount"] = cursor
         upd["updatedAt"] = stamp
-        changes.append(conversation_change(upd))
-        host.commit_changes(changes)
+        receipt_changes.append(conversation_change(upd))
+        combined = [*call_mark_changes, *receipt_changes]
+        row_bytes = (
+            len(
+                json.dumps(
+                    {"version": 1, "seq": 0, "changes": combined},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+            + 1
+        )
+        if not call_mark_changes or row_bytes <= 768 * 1024:
+            host.commit_changes(combined)
+        else:
+            chunk: list[dict[str, Any]] = []
+            chunk_bytes = 64
+            for ch in call_mark_changes:
+                item_bytes = (
+                    len(json.dumps(ch, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+                )
+                if chunk and chunk_bytes + item_bytes > 512 * 1024:
+                    host.commit_changes(chunk)
+                    chunk = []
+                    chunk_bytes = 64
+                chunk.append(ch)
+                chunk_bytes += item_bytes
+            if chunk:
+                host.commit_changes(chunk)
+            host.commit_changes(receipt_changes)
 
 
 async def recover_session(host: Any) -> dict[str, Any]:
@@ -379,6 +422,29 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                 continue
                             paired_refs.add(cref)
                             c_obj = updated_calls.get(cref) or host.journal.records.get(f"call:{cref}")
+                            if isinstance(c_obj, dict):
+                                c_sched = c_obj.get("schedule")
+                                if (
+                                    isinstance(c_sched, dict)
+                                    and c_sched.get("ack") in ("running", "queued")
+                                    and c_sched.get("delivered") is not True
+                                ):
+                                    if cref in updated_calls:
+                                        next_sched = {
+                                            k: v
+                                            for k, v in c_sched.items()
+                                            if k not in ("content", "parts")
+                                        }
+                                        next_sched["delivered"] = True
+                                        updated_calls[cref]["schedule"] = next_sched
+                                    else:
+                                        upd_sched_call = clone(c_obj)
+                                        upd_sched_call["schedule"].pop("content", None)
+                                        upd_sched_call["schedule"].pop("parts", None)
+                                        upd_sched_call["schedule"]["delivered"] = True
+                                        updated_calls[cref] = upd_sched_call
+                                        changes.append(call_change(upd_sched_call))
+                            rc_parts: list[dict[str, Any]] | None = None
                             if isinstance(c_obj, dict) and isinstance(c_obj.get("receiptContent"), str):
                                 rc = c_obj["receiptContent"]
                                 is_err = bool(
@@ -387,6 +453,8 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                         c_obj.get("status") in ("failed", "not-executed"),
                                     )
                                 )
+                                if isinstance(c_obj.get("receiptParts"), list) and c_obj["receiptParts"]:
+                                    rc_parts = c_obj["receiptParts"]
                             else:
                                 rc = error_content("interrupted-by-crash", "Tool call interrupted by process crash.")
                                 is_err = True
@@ -397,6 +465,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                         "index": cursor,
                                         "role": "tool",
                                         "content": rc,
+                                        **({"parts": rc_parts} if rc_parts else {}),
                                         "callRef": cref,
                                         "callId": tc["id"],
                                         "name": tc["name"],
@@ -547,6 +616,25 @@ async def resume_recovered_interactions(
     profile = pinned_profile if pinned_profile is not None else host.get_profile(conv["profileKey"])
     limits = host.effective_limits(profile)
     serial_set = set((profile.tool_scheduling or {}).get("serialTools") or [])
+    providers_map = (
+        driver._pinned_core.providers
+        if getattr(driver, "_pinned_core", None) is not None
+        else host.providers
+    )
+    recovered_context_tokens = resolve_conversation_context_tokens(providers_map, profile, conv)
+    tail_msg = host.journal.get_last_conversation_message(cid)
+    recovered_batch_size = max(1, len(pending_calls))
+    if (
+        isinstance(tail_msg, dict)
+        and tail_msg.get("role") == "assistant"
+        and isinstance(tail_msg.get("toolCalls"), list)
+    ):
+        recovered_batch_size = max(recovered_batch_size, len(tail_msg["toolCalls"]))
+    recovered_effective_limit = resolve_tool_output_limit(
+        recovered_context_tokens,
+        getattr(profile, "context", None),
+        recovered_batch_size,
+    )
     assert driver._scheduling_turn is not None
     loop = asyncio.get_running_loop()
 
@@ -789,6 +877,7 @@ async def resume_recovered_interactions(
                                 session_id=host.session_id,
                                 call_ref=_call["callRef"],
                                 artifacts_dir=host.artifacts_dir,
+                                max_output_bytes=recovered_effective_limit,
                             )
                             await commit_recovered_call_terminal(
                                 driver,

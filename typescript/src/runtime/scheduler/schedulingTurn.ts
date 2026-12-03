@@ -11,7 +11,13 @@ import {
   buildScheduleProjection, lastVisibleScheduleProjection, readScheduleProjection,
   type SchedulableRequest, type ScheduleProjection, type ScheduleView,
 } from './scheduleProjection.js';
-import { callChange, parseCall, type CallRecord, type CallSchedule } from '../tools/records.js';
+import {
+  callChange,
+  parseCall,
+  resolveScheduledCallContent,
+  type CallRecord,
+  type CallSchedule,
+} from '../tools/records.js';
 import { TurnScheduler } from './turnScheduler.js';
 
 const COALESCE_QUIET_MS = 250;
@@ -69,7 +75,8 @@ function* scheduledCallsAt(records: ReadonlyMap<string, unknown>, turnId: string
 
 function viewOf(call: ScheduledCallRecord): ScheduleView {
   const { callRef, name, status, schedule } = call;
-  const { batchRef, callId, ack, content, terminalOrder, deliveredRef } = schedule;
+  const { batchRef, callId, ack, terminalOrder, deliveredRef } = schedule;
+  const content = resolveScheduledCallContent(call);
   let state: ScheduleView['state'];
   if (status === 'running') state = call.dispatchStarted === true ? 'running' : 'queued';
   else if (status === 'succeeded') state = 'completed';
@@ -127,7 +134,8 @@ function immediateReceipts(messages: readonly unknown[], calls: ReadonlyMap<stri
       }
     } else if (typeof message.callId === 'string') {
       const call = pairs.get(message.callId);
-      if (call !== undefined && call.schedule.content !== undefined && message.content === call.schedule.content) included.push(call);
+      const callContent = call === undefined ? undefined : resolveScheduledCallContent(call);
+      if (call !== undefined && callContent !== undefined && message.content === callContent) included.push(call);
       pairs.delete(message.callId);
     }
   }
@@ -145,7 +153,7 @@ function includedResults(answer: ScheduledAnswer, calls: ReadonlyMap<string, Sch
   };
   for (const item of answer.scheduling.results) {
     const call = calls.get(item.callRef);
-    if (call !== undefined && call.status !== 'running' && item.content === call.schedule.content) include(call);
+    if (call !== undefined && call.status !== 'running' && item.content === resolveScheduledCallContent(call)) include(call);
   }
   for (const call of immediateReceipts(answer.messages, calls)) include(call);
   return included;
@@ -200,10 +208,15 @@ export function isAttemptInterrupted(records: ReadonlyMap<string, unknown>, requ
   return records.has(`interrupt:${requestRef}:${attempt}`) || records.has(`directive-interrupt:${requestRef}:${attempt}`);
 }
 
-/** Material covered by an adopted Turn request's precise frozen payload at this Journal cut. */
+/** Material covered by an adopted Turn request's precise frozen payload (or recovery-paired `delivered: true`) at this Journal cut. */
 export function scheduleDeliveredAt(records: ReadonlyMap<string, unknown>, turnId: string): ReadonlySet<string> {
   const calls = callsByRef(records, turnId);
   const delivered = new Set<string>();
+  for (const call of calls.values()) {
+    if (call.status !== 'running' && call.schedule.delivered === true) {
+      delivered.add(call.callRef);
+    }
+  }
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     for (const slot of metaView.attempts()) {
@@ -582,7 +595,7 @@ export class SchedulingTurn {
   private hasUnseen(): boolean {
     const records = this.port.records;
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
-      if (call.status === 'running' || call.schedule.ack === undefined || call.schedule.content === undefined
+      if (call.status === 'running' || call.schedule.ack === undefined || resolveScheduledCallContent(call) === undefined
         || this.delivered.has(call.callRef)) continue;
       return true;
     }
@@ -592,7 +605,7 @@ export class SchedulingTurn {
   private hasUnseenFailure(): boolean {
     const records = this.port.records;
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
-      if (call.status !== 'failed' || call.schedule.ack === undefined || call.schedule.content === undefined
+      if (call.status !== 'failed' || call.schedule.ack === undefined || resolveScheduledCallContent(call) === undefined
         || this.delivered.has(call.callRef)) continue;
       return true;
     }
@@ -604,7 +617,7 @@ export class SchedulingTurn {
     let count = 0;
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
       if (exclude.has(call.callRef) || call.status === 'running' || call.schedule.ack === undefined
-        || call.schedule.content === undefined || this.delivered.has(call.callRef)) continue;
+        || resolveScheduledCallContent(call) === undefined || this.delivered.has(call.callRef)) continue;
       count += 1;
     }
     return count;

@@ -2128,6 +2128,7 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
             tools_mode: Some(SidebandToolsMode::Disabled),
         }),
         recall_synthesis: Some(false),
+        ..Default::default()
     });
 
     let proto = MockProtocol::from_fn(|req| {

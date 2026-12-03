@@ -1,8 +1,20 @@
 /** Model-visible projection of one tool result: bounded text derived from evidence. */
+import {
+  DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+  ERROR_CONTENT_MAX_BYTES,
+  MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+} from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { StoredMessagePart } from '../../llm/types.js';
-import { canPersist, clone } from '../../util/json.js';
+import {
+  alignUtf8Down,
+  canPersist,
+  clone,
+  nextUtf8CodepointEnd,
+  serializedInnerJsonBytes,
+  serializedPrefix,
+} from '../../util/json.js';
 import { addressDisplay, materialize, nonFiniteNumber, producerRef } from './evidence.js';
 import {
   persistValidatedParts,
@@ -72,58 +84,96 @@ export type ProjectedReceipt = {
   continuation?: CallContinuation;
 };
 
-/** Cut one buffer at a character boundary, never below zero. */
-function cutBoundary(bytes: Buffer, limit: number): number {
-  let end = Math.max(0, limit);
-  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
-  return end;
-}
-
-/** Bound one standalone text, marking any omission. */
-export function boundedText(text: string): string {
-  const bytes = Buffer.from(text, 'utf8');
-  if (bytes.length <= MODEL_OUTPUT_BYTES) return text;
-  const end = cutBoundary(bytes, MODEL_OUTPUT_BYTES - TRUNCATED.length);
-  return `${bytes.subarray(0, end).toString('utf8')}${TRUNCATED}`;
+/** Bound one standalone text under `maxSerializedBytes` (defaults to `ERROR_CONTENT_MAX_BYTES = 8,192`), marking any omission. */
+export function boundedText(text: string, maxSerializedBytes = ERROR_CONTENT_MAX_BYTES): string {
+  if (serializedInnerJsonBytes(text) <= maxSerializedBytes) return text;
+  const suffixBytes = serializedInnerJsonBytes(TRUNCATED);
+  const prefixBudget = Math.max(0, maxSerializedBytes - suffixBytes);
+  const prefix = serializedPrefix(text, prefixBudget);
+  return `${prefix}${TRUNCATED}`;
 }
 
 /** Project one stored evidence into the receipt text the model sees.
 
     `toModel` runs on an independent copy of the value, once. Display text
-    that fits keeps the existing receipt, including an `[artifact:...]` line
-    when the evidence is already a file. Text past the bound, when a producer
-    is supplied, keeps a code-point prefix and the two continuation lines.
-    The stored evidence is not rewritten.
+    that fits `effectiveLimit` (by `serializedInnerJsonBytes`, including any
+    `[artifact:...]` line when the evidence is already a file) keeps the inline
+    receipt. Text past the bound, when a producer is supplied, keeps a
+    code-point prefix and the two continuation lines. The stored evidence is not
+    rewritten.
 
     Without a producer the previous marker remains. That caller cannot record
     a `p1.` link, so it must not publish one. */
-export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify?: () => void): string;
-export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify: (() => void) | undefined, producer: ContinuationProducer): ProjectedReceipt;
-export function projectedContent(tool: ToolDefinition, evidence: CallEvidence, value: unknown, artifactsDir: string, qualify?: () => void, producer?: ContinuationProducer): string | ProjectedReceipt {
+export function projectedContent(
+  tool: ToolDefinition,
+  evidence: CallEvidence,
+  value: unknown,
+  artifactsDir: string,
+  qualify?: () => void,
+  producer?: undefined,
+  effectiveLimit?: number,
+): string;
+export function projectedContent(
+  tool: ToolDefinition,
+  evidence: CallEvidence,
+  value: unknown,
+  artifactsDir: string,
+  qualify: (() => void) | undefined,
+  producer: ContinuationProducer,
+  effectiveLimit?: number,
+): ProjectedReceipt;
+export function projectedContent(
+  tool: ToolDefinition,
+  evidence: CallEvidence,
+  value: unknown,
+  artifactsDir: string,
+  qualify?: () => void,
+  producer?: ContinuationProducer,
+  effectiveLimit = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+): string | ProjectedReceipt {
   const base = baseText(tool, value);
   qualify?.();
-  if (producer === undefined || Buffer.byteLength(base, 'utf8') <= MODEL_OUTPUT_BYTES) {
-    const content = legacyReceipt(evidence, value, base, artifactsDir);
-    return producer === undefined ? content : { content };
+  if (producer === undefined) {
+    return legacyReceipt(evidence, value, base, artifactsDir, effectiveLimit);
   }
-  return continuedReceipt(evidence, base, artifactsDir, producer);
+  const line = 'artifactRef' in evidence ? artifactLine(evidence) : '';
+  const combined = `${base}${line}`;
+  if (serializedInnerJsonBytes(combined) <= effectiveLimit) {
+    return { content: combined };
+  }
+  return continuedReceipt(evidence, base, artifactsDir, producer, effectiveLimit, effectiveLimit);
 }
 
 /** The receipt used before continuation links: an artifact line, then the old truncation mark. */
-function legacyReceipt(evidence: CallEvidence, value: unknown, base: string, artifactsDir: string): string {
-  const line = 'artifactRef' in evidence ? artifactLine(evidence) : inlineLine(value, base, artifactsDir);
-  const bytes = Buffer.from(base, 'utf8');
-  if (bytes.length + Buffer.byteLength(line, 'utf8') <= MODEL_OUTPUT_BYTES) return `${base}${line}`;
-  const end = cutBoundary(bytes, MODEL_OUTPUT_BYTES - Buffer.byteLength(line, 'utf8') - TRUNCATED.length);
-  return `${bytes.subarray(0, end).toString('utf8')}${TRUNCATED}${line}`;
+function legacyReceipt(
+  evidence: CallEvidence,
+  value: unknown,
+  base: string,
+  artifactsDir: string,
+  effectiveLimit: number,
+): string {
+  const line = 'artifactRef' in evidence ? artifactLine(evidence) : inlineLine(value, base, artifactsDir, effectiveLimit);
+  const combined = `${base}${line}`;
+  if (serializedInnerJsonBytes(combined) <= effectiveLimit) return combined;
+  const suffix = `${TRUNCATED}${line}`;
+  const prefixBudget = Math.max(0, effectiveLimit - serializedInnerJsonBytes(suffix));
+  const prefix = serializedPrefix(base, prefixBudget);
+  return `${prefix}${suffix}`;
 }
 
 /** Prefix plus the two continuation lines, and the link that names their bytes.
 
     The session id is resolved before any new file, so a missing session writes
-    nothing. The marker's decimal offset is the prefix actually kept, and the
-    cut moves until the prefix and that exact marker fit the byte bound. */
-function continuedReceipt(evidence: CallEvidence, base: string, artifactsDir: string, producer: ContinuationProducer): ProjectedReceipt {
+    nothing. The marker's decimal offset is the UTF-8 byte length of the prefix
+    actually kept, found by binary search over UTF-8 code-point boundaries. */
+function continuedReceipt(
+  evidence: CallEvidence,
+  base: string,
+  artifactsDir: string,
+  producer: ContinuationProducer,
+  textLimit: number,
+  hintLimit: number,
+): ProjectedReceipt {
   const sessionId = producer.sessionId();
   const addressed = addressDisplay(artifactsDir, evidence, base);
   const continuation: CallContinuation = {
@@ -132,42 +182,62 @@ function continuedReceipt(evidence: CallEvidence, base: string, artifactsDir: st
     bytes: Buffer.byteLength(base, 'utf8'),
     digest: addressed.digest,
   };
-  return { content: continuedText(Buffer.from(base, 'utf8'), continuation), continuation };
+  return { content: continuedText(Buffer.from(base, 'utf8'), continuation, textLimit, hintLimit), continuation };
 }
 
 /** One LF, the source line, and the `read_artifact` call. No trailing newline. */
-function continuationMarker(continuation: CallContinuation, offset: number): string {
-  return `\n[truncated model text; source=${continuation.kind}]\nread_artifact({"artifactRef":"${continuation.p1}","offset":${String(offset)},"limit":8192})`;
+function continuationMarker(continuation: CallContinuation, offset: number, hintLimit: number): string {
+  return `\n[truncated model text; source=${continuation.kind}]\nread_artifact({"artifactRef":"${continuation.p1}","offset":${String(offset)},"limit":${String(hintLimit)}})`;
 }
 
-/** The bounded receipt. Digit width of `offset` is part of the marker, so the cut repeats until it fits. */
-function continuedText(bytes: Buffer, continuation: CallContinuation): string {
-  let offset = cutBoundary(bytes, MODEL_OUTPUT_BYTES);
-  for (let pass = 0; pass < 8; pass += 1) {
-    const marker = continuationMarker(continuation, offset);
-    if (offset < bytes.length && offset + Buffer.byteLength(marker, 'utf8') <= MODEL_OUTPUT_BYTES) {
-      return `${bytes.subarray(0, offset).toString('utf8')}${marker}`;
-    }
-    offset = cutBoundary(bytes, MODEL_OUTPUT_BYTES - Buffer.byteLength(marker, 'utf8'));
+/** The bounded receipt via binary search over UTF-8 code-point boundaries using `serializedInnerJsonBytes`. */
+function continuedText(
+  bytes: Buffer,
+  continuation: CallContinuation,
+  textLimit: number,
+  hintLimit: number,
+): string {
+  const fits = (offset: number): boolean => {
+    if (offset >= bytes.length) return false;
+    const prefix = bytes.subarray(0, offset).toString('utf8');
+    const marker = continuationMarker(continuation, offset, hintLimit);
+    return serializedInnerJsonBytes(`${prefix}${marker}`) <= textLimit;
+  };
+  if (!fits(0)) {
+    throw new ServiceError('invalid-tool-projection');
   }
-  throw new ServiceError('invalid-tool-projection');
+  let lo = 0;
+  let hi = alignUtf8Down(bytes, Math.min(bytes.length - 1, textLimit));
+  while (lo < hi) {
+    const midRaw = Math.floor((lo + hi + 1) / 2);
+    let mid = alignUtf8Down(bytes, midRaw);
+    if (mid <= lo) mid = nextUtf8CodepointEnd(bytes, lo);
+    if (mid < bytes.length && fits(mid)) {
+      lo = mid;
+    } else {
+      hi = alignUtf8Down(bytes, mid - 1);
+    }
+  }
+  return `${bytes.subarray(0, lo).toString('utf8')}${continuationMarker(continuation, lo, hintLimit)}`;
 }
 
 /** The reference line of one amplified inline projection; empty when it fits. */
-function inlineLine(value: unknown, base: string, artifactsDir: string): string {
-  if (Buffer.byteLength(base, 'utf8') <= MODEL_OUTPUT_BYTES) return '';
+function inlineLine(value: unknown, base: string, artifactsDir: string, effectiveLimit: number): string {
+  if (serializedInnerJsonBytes(base) <= effectiveLimit) return '';
   return `\n[artifact:${materialize(value, artifactsDir)}]`;
 }
 
 /** Project a domain tool result using `toModelParts` when declared, else `projectedContent`.
- *  Multiple text parts from `toModelParts` are joined with `"\n"`; when exceeding `MODEL_OUTPUT_BYTES`,
- *  the joined display text is persisted via `addressDisplay` with a `p1.` continuation while preserving all image parts. */
+ *  Multiple text parts from `toModelParts` are joined with `"\n"`; because `parts` are persisted alongside
+ *  `content`, the text budget is halved (`max(1_024, floor(effectiveLimit / 2))`) while continuation hints
+ *  still advertise `"limit": effectiveLimit` and preserve all image parts. */
 export function projectedToolReceipt(
   tool: ToolDefinition,
   evidence: CallEvidence,
   value: unknown,
   artifactsDir: string,
   producer: ContinuationProducer,
+  effectiveLimit = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
 ): ProjectedReceipt {
   if (tool.toModelParts !== undefined) {
     const encoded = jsonText(value);
@@ -186,14 +256,15 @@ export function projectedToolReceipt(
         textSegments.push(part.text);
       }
     }
+    const textLimit = Math.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, Math.floor(effectiveLimit / 2));
     const joinedText = textSegments.join('\n');
-    if (Buffer.byteLength(joinedText, 'utf8') <= MODEL_OUTPUT_BYTES) {
+    if (serializedInnerJsonBytes(joinedText) <= textLimit) {
       return {
         content: joinedText,
         parts: persistValidatedParts(validated.parts, artifactsDir),
       };
     }
-    const continued = continuedReceipt(evidence, joinedText, artifactsDir, producer);
+    const continued = continuedReceipt(evidence, joinedText, artifactsDir, producer, textLimit, effectiveLimit);
     const boundedParts: ValidatedContentPart[] = [];
     let insertedText = false;
     for (let i = 0; i < validated.parts.length; i += 1) {
@@ -214,10 +285,10 @@ export function projectedToolReceipt(
       continuation: continued.continuation,
     };
   }
-  return projectedContent(tool, evidence, value, artifactsDir, undefined, producer);
+  return projectedContent(tool, evidence, value, artifactsDir, undefined, producer, effectiveLimit);
 }
 
-/** The bounded structured JSON receipt text of one failed or refused call (preserves Prefix KV Cache). */
+/** The bounded structured JSON receipt text of one failed or refused call (decoupled at `<= 8,192` serialized bytes). */
 export function errorContent(code: string, message: string): string {
-  return boundedText(JSON.stringify({ error: { code, message } }));
+  return boundedText(JSON.stringify({ error: { code, message } }), ERROR_CONTENT_MAX_BYTES);
 }

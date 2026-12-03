@@ -1,6 +1,7 @@
 """Declarative Profile definition: completion policy, retention, scheduling, HITL, compaction, and 3-tier quotas."""
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Callable
 
 from ..errors import ServiceError
@@ -43,6 +44,17 @@ MAX_MODEL_RETRY_INITIAL_DELAY_MS = 60_000
 DEFAULT_MODEL_RETRY_MAX_DELAY_MS = 30_000
 MAX_MODEL_RETRY_MAX_DELAY_MS = 300_000
 DEFAULT_MODEL_RETRY_ON_MID_STREAM = True
+
+TOOL_OUTPUT_BYTES_PER_TOKEN = 4
+DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO = 0.10
+MAX_TOOL_OUTPUT_CONTEXT_RATIO = 0.50
+MIN_TOOL_OUTPUT_BYTES = 8_192
+MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES = 4_096
+MAX_TOOL_OUTPUT_BYTES = 262_144
+DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES = 65_536
+BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES = 393_216
+MIN_BATCH_PER_CALL_OUTPUT_BYTES = 1_024
+ERROR_CONTENT_MAX_BYTES = 8_192
 
 
 def _invalid_profile(details: dict[str, Any] | None = None) -> ServiceError:
@@ -585,18 +597,67 @@ def _read_tool_pool(value: Any) -> dict[str, Any]:
     }
 
 
-def _read_context(value: Any) -> dict[str, Any] | None:
+def read_context(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
     if not is_json_object(value):
         raise _invalid_profile({"field": "context"})
-    only_keys(value, {"headroomTokens", "headroom_tokens", "compaction", "recall"}, "invalid-profile")
+    only_keys(
+        value,
+        {
+            "headroomTokens",
+            "headroom_tokens",
+            "compaction",
+            "recall",
+            "toolOutputContextRatio",
+            "tool_output_context_ratio",
+            "maxToolOutputBytes",
+            "max_tool_output_bytes",
+        },
+        "invalid-profile",
+    )
     out: dict[str, Any] = {}
     headroom = optional_non_negative_int(
         value.get("headroomTokens", value.get("headroom_tokens")), "invalid-profile"
     )
     if headroom is not None:
         out["headroomTokens"] = headroom
+
+    if "toolOutputContextRatio" in value and "tool_output_context_ratio" in value:
+        raise _invalid_profile({"field": "context.toolOutputContextRatio"})
+    if "toolOutputContextRatio" in value or "tool_output_context_ratio" in value:
+        raw_ratio = (
+            value["toolOutputContextRatio"]
+            if "toolOutputContextRatio" in value
+            else value["tool_output_context_ratio"]
+        )
+        if (
+            raw_ratio is None
+            or isinstance(raw_ratio, bool)
+            or not isinstance(raw_ratio, (int, float))
+        ):
+            raise _invalid_profile({"field": "context.toolOutputContextRatio"})
+        f_ratio = float(raw_ratio)
+        if not math.isfinite(f_ratio) or not (0.0 < f_ratio <= MAX_TOOL_OUTPUT_CONTEXT_RATIO):
+            raise _invalid_profile({"field": "context.toolOutputContextRatio"})
+        out["toolOutputContextRatio"] = f_ratio
+
+    if "maxToolOutputBytes" in value and "max_tool_output_bytes" in value:
+        raise _invalid_profile({"field": "context.maxToolOutputBytes"})
+    if "maxToolOutputBytes" in value or "max_tool_output_bytes" in value:
+        raw_max_out = (
+            value["maxToolOutputBytes"]
+            if "maxToolOutputBytes" in value
+            else value["max_tool_output_bytes"]
+        )
+        if (
+            raw_max_out is None
+            or type(raw_max_out) is not int
+            or not (MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES <= raw_max_out <= MAX_TOOL_OUTPUT_BYTES)
+        ):
+            raise _invalid_profile({"field": "context.maxToolOutputBytes"})
+        out["maxToolOutputBytes"] = raw_max_out
+
     comp = value.get("compaction")
     if comp is not None:
         if not is_json_object(comp):
@@ -656,6 +717,84 @@ def _read_context(value: Any) -> dict[str, Any] | None:
             raise _invalid_profile({"field": "context.recall.synthesis"})
         out["recall"] = clone(recall)
     return out
+
+
+_read_context = read_context
+
+
+def _extract_tool_output_tuning(profile_context: dict[str, Any] | None) -> tuple[float, int]:
+    ratio = DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO
+    ceiling = MAX_TOOL_OUTPUT_BYTES
+    if isinstance(profile_context, dict):
+        raw_ratio = profile_context.get(
+            "toolOutputContextRatio",
+            profile_context.get("tool_output_context_ratio"),
+        )
+        if (
+            raw_ratio is not None
+            and not isinstance(raw_ratio, bool)
+            and isinstance(raw_ratio, (int, float))
+        ):
+            f_ratio = float(raw_ratio)
+            if math.isfinite(f_ratio) and 0.0 < f_ratio <= MAX_TOOL_OUTPUT_CONTEXT_RATIO:
+                ratio = f_ratio
+        raw_ceiling = profile_context.get(
+            "maxToolOutputBytes",
+            profile_context.get("max_tool_output_bytes"),
+        )
+        if (
+            type(raw_ceiling) is int
+            and MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES <= raw_ceiling <= MAX_TOOL_OUTPUT_BYTES
+        ):
+            ceiling = raw_ceiling
+    return ratio, ceiling
+
+
+def resolve_single_tool_output_limit(
+    context_tokens: int | None = None,
+    profile_context: dict[str, Any] | None = None,
+) -> int:
+    """Resolve dynamic single-tool output byte limit from active model ``contextTokens`` and ``Profile.context``."""
+    ratio, ceiling = _extract_tool_output_tuning(profile_context)
+    if type(context_tokens) is int and context_tokens > 0:
+        window_bytes = context_tokens * TOOL_OUTPUT_BYTES_PER_TOKEN
+        floor_bytes = max(
+            MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+            min(MIN_TOOL_OUTPUT_BYTES, ceiling, window_bytes),
+        )
+        raw = math.floor(float(context_tokens) * ratio * float(TOOL_OUTPUT_BYTES_PER_TOKEN))
+        return min(ceiling, max(floor_bytes, raw))
+    return min(ceiling, DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES)
+
+
+def resolve_tool_output_limit(
+    context_tokens: int | None = None,
+    profile_context: dict[str, Any] | None = None,
+    batch_size: int = 1,
+) -> int:
+    """Resolve dynamic per-call tool output byte limit scaled for ``batch_size`` parallel tool calls."""
+    single_limit = resolve_single_tool_output_limit(context_tokens, profile_context)
+    if type(batch_size) is not int or batch_size <= 1:
+        return single_limit
+    ratio, ceiling = _extract_tool_output_tuning(profile_context)
+    if type(context_tokens) is int and context_tokens > 0:
+        window_bytes = context_tokens * TOOL_OUTPUT_BYTES_PER_TOKEN
+        batch_floor = max(
+            MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+            min(MIN_TOOL_OUTPUT_BYTES * 2, ceiling * batch_size, window_bytes),
+        )
+        batch_ratio = min(ratio * 2.0, 0.30)
+        batch_cap = min(
+            BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+            max(
+                batch_floor,
+                math.floor(float(context_tokens) * batch_ratio * float(TOOL_OUTPUT_BYTES_PER_TOKEN)),
+            ),
+        )
+    else:
+        batch_cap = BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES
+    per_call_share = max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, batch_cap // batch_size)
+    return min(single_limit, per_call_share)
 
 
 def default_model_retry() -> dict[str, Any]:

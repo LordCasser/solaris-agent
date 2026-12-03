@@ -217,11 +217,15 @@ export type RecallOptions = {
   readonly synthesis?: boolean;
 };
 
-/** Context budget, compaction, and recall options. */
+/** Context budget, compaction, recall, and dynamic tool output limit options. */
 export type ContextOptions = {
   readonly headroomTokens?: number;
   readonly compaction?: CompactionOptions;
   readonly recall?: RecallOptions;
+  /** Fraction of active model `contextTokens` allocated per single tool output. Default: `0.10`. Range: `(0, 0.5]`. */
+  readonly toolOutputContextRatio?: number;
+  /** Hard per-tool output byte ceiling (also overrides default fallback when smaller). Default: `262_144`. Range: `[4_096, 262_144]`. */
+  readonly maxToolOutputBytes?: number;
 };
 
 /** Tier 1: per-turn soft autonomy budgets (auto-reset to 0 whenever conversation returns to 'idle'). */
@@ -332,6 +336,69 @@ export const DEFAULT_MODEL_RETRY_ON_MID_STREAM = true;
 export const MAX_MODEL_RETRY_ATTEMPTS = 10;
 export const MAX_MODEL_RETRY_INITIAL_DELAY_MS = 60_000;
 export const MAX_MODEL_RETRY_MAX_DELAY_MS = 300_000;
+
+export const TOOL_OUTPUT_BYTES_PER_TOKEN = 4;
+export const DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO = 0.10;
+export const MAX_TOOL_OUTPUT_CONTEXT_RATIO = 0.50;
+export const MIN_TOOL_OUTPUT_BYTES = 8_192;
+export const MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES = 4_096;
+export const MAX_TOOL_OUTPUT_BYTES = 262_144;
+export const DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES = 65_536;
+export const BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES = 393_216;
+export const MIN_BATCH_PER_CALL_OUTPUT_BYTES = 1_024;
+export const ERROR_CONTENT_MAX_BYTES = 8_192;
+
+const BATCH_FLOOR_MAX_BYTES = 16_384;
+const MAX_BATCH_CONTEXT_RATIO = 0.30;
+
+/** Resolve the dynamic single-tool serialized output byte limit from active model `contextTokens` and optional `Profile.context` tuning. */
+export function resolveSingleToolOutputLimit(
+  contextTokens?: number,
+  profileContext?: ContextOptions,
+): number {
+  const ratio = profileContext?.toolOutputContextRatio ?? DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO;
+  const ceiling = profileContext?.maxToolOutputBytes ?? MAX_TOOL_OUTPUT_BYTES;
+  if (typeof contextTokens === 'number' && Number.isSafeInteger(contextTokens) && contextTokens > 0) {
+    const windowBytes = contextTokens * TOOL_OUTPUT_BYTES_PER_TOKEN;
+    const floorBytes = Math.max(
+      MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+      Math.min(MIN_TOOL_OUTPUT_BYTES, ceiling, windowBytes),
+    );
+    const raw = Math.floor(contextTokens * ratio * TOOL_OUTPUT_BYTES_PER_TOKEN);
+    return Math.min(ceiling, Math.max(floorBytes, raw));
+  }
+  return Math.min(ceiling, DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES);
+}
+
+/** Resolve the per-call serialized tool output byte limit for a batch of `batchSize` parallel calls (default `1`). */
+export function resolveToolOutputLimit(
+  contextTokens?: number,
+  profileContext?: ContextOptions,
+  batchSize = 1,
+): number {
+  const singleLimit = resolveSingleToolOutputLimit(contextTokens, profileContext);
+  const k = Number.isSafeInteger(batchSize) && batchSize > 1 ? batchSize : 1;
+  if (k <= 1) return singleLimit;
+  const ratio = profileContext?.toolOutputContextRatio ?? DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO;
+  const ceiling = profileContext?.maxToolOutputBytes ?? MAX_TOOL_OUTPUT_BYTES;
+  let batchCap: number;
+  if (typeof contextTokens === 'number' && Number.isSafeInteger(contextTokens) && contextTokens > 0) {
+    const windowBytes = contextTokens * TOOL_OUTPUT_BYTES_PER_TOKEN;
+    const batchFloor = Math.max(
+      MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+      Math.min(BATCH_FLOOR_MAX_BYTES, ceiling * k, windowBytes),
+    );
+    const batchRatio = Math.min(ratio * 2.0, MAX_BATCH_CONTEXT_RATIO);
+    batchCap = Math.min(
+      BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+      Math.max(batchFloor, Math.floor(contextTokens * batchRatio * TOOL_OUTPUT_BYTES_PER_TOKEN)),
+    );
+  } else {
+    batchCap = BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES;
+  }
+  const perCallShare = Math.max(MIN_BATCH_PER_CALL_OUTPUT_BYTES, Math.floor(batchCap / k));
+  return Math.min(singleLimit, perCallShare);
+}
 
 const PROFILE_KEYS = [
   'id',
@@ -683,10 +750,15 @@ function readKnowledge(value: unknown): KnowledgeOptions | undefined {
   });
 }
 
-function readContext(value: unknown): ContextOptions | undefined {
+/** Validate optional `Profile.context` options (shared by `defineProfile` and `buildHostSurfaceSnapshot`). */
+export function validateProfileContext(value: unknown): ContextOptions | undefined {
   if (value === undefined) return undefined;
   if (!isJsonObject(value)) throw invalidProfile({ field: 'context' });
-  onlyKeys(value, ['headroomTokens', 'compaction', 'recall'], 'invalid-profile');
+  onlyKeys(
+    value,
+    ['headroomTokens', 'compaction', 'recall', 'toolOutputContextRatio', 'maxToolOutputBytes'],
+    'invalid-profile',
+  );
   const headroomTokens = optionalPositiveInt(value.headroomTokens, 'invalid-profile');
   let compaction: CompactionOptions | undefined;
   if (value.compaction !== undefined) {
@@ -733,10 +805,33 @@ function readContext(value: unknown): ContextOptions | undefined {
     if (raw.synthesis !== undefined && typeof raw.synthesis !== 'boolean') throw invalidProfile({ field: 'context.recall.synthesis' });
     recall = { ...(raw.synthesis === undefined ? {} : { synthesis: raw.synthesis as boolean }) };
   }
+  let toolOutputContextRatio: number | undefined;
+  if (value.toolOutputContextRatio !== undefined) {
+    const r = value.toolOutputContextRatio;
+    if (typeof r !== 'number' || !Number.isFinite(r) || r <= 0 || r > MAX_TOOL_OUTPUT_CONTEXT_RATIO) {
+      throw invalidProfile({ field: 'context.toolOutputContextRatio' });
+    }
+    toolOutputContextRatio = r;
+  }
+  let maxToolOutputBytes: number | undefined;
+  if (value.maxToolOutputBytes !== undefined) {
+    const m = value.maxToolOutputBytes;
+    if (
+      typeof m !== 'number'
+      || !Number.isSafeInteger(m)
+      || m < MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES
+      || m > MAX_TOOL_OUTPUT_BYTES
+    ) {
+      throw invalidProfile({ field: 'context.maxToolOutputBytes' });
+    }
+    maxToolOutputBytes = m;
+  }
   return clone({
     ...(headroomTokens === undefined ? {} : { headroomTokens }),
     ...(compaction === undefined ? {} : { compaction }),
     ...(recall === undefined ? {} : { recall }),
+    ...(toolOutputContextRatio === undefined ? {} : { toolOutputContextRatio }),
+    ...(maxToolOutputBytes === undefined ? {} : { maxToolOutputBytes }),
   });
 }
 
@@ -942,7 +1037,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
   const background = readBackground(raw.background);
   const humanInteraction = readHumanInteraction(raw.humanInteraction);
   const knowledge = readKnowledge(raw.knowledge);
-  const context = readContext(raw.context);
+  const context = validateProfileContext(raw.context);
   const taskBoard = readTaskBoard(raw.taskBoard);
   const limits = readLimits(raw.limits);
 

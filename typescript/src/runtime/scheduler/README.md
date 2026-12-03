@@ -11,8 +11,8 @@
 | 文件 | 功能说明 |
 |---|---|
 | [turnScheduler.ts](turnScheduler.ts) | 实现五车道 `TurnScheduler`：管理并发槽位上限（`maxConcurrentTools`）、`serialTools` 串行队列、即时释放槽位与原始 `Promise` 驱动的唤醒调度 |
-| [scheduleProjection.ts](scheduleProjection.ts) | 渲染 `prompts/scheduling/base.md`（`schedulingGuidance`），定义结构接口 `SchedulableRequest` / `ScheduleProjection`，负责冻结 `<tasks view="active"|"settled"/>` 差量视图、迟到结果预算裁剪与 `schedulingMessages` 投影 |
-| [schedulingTurn.ts](schedulingTurn.ts) | 实现轮次级异步聚拢器 `SchedulingTurn`：管理并发窗口合并、`running`/`queued` 占位回执、跨步迟到结果投递追踪，并导出 `buildScheduleDeliveredChanges` 供 `sampling.ts` 在 `stop === 'stop' | 'tools'` 采纳批次内原子落盘源 `CallRecord.schedule.delivered = true` |
+| [scheduleProjection.ts](scheduleProjection.ts) | 渲染 `prompts/scheduling/base.md`（`schedulingGuidance`），定义结构接口 `SchedulableRequest` / `ScheduleProjection`，负责冻结 `<tasks view="active"|"settled"/>` 差量视图、迟到结果预算裁剪（`SCHEDULE_RESULT_BYTES = 393_216`、单条保底前向推进、`boundedResult` 校验 `serializedInnerJsonBytes <= MAX_TOOL_OUTPUT_BYTES`）与 `schedulingMessages` 投影 |
+| [schedulingTurn.ts](schedulingTurn.ts) | 实现轮次级异步聚拢器 `SchedulingTurn`：管理并发窗口合并、`running`/`queued` 占位回执、跨步迟到结果投递追踪（统一通过 `resolveScheduledCallContent` 读取 `schedule.content ?? (status !== 'running' ? receiptContent : undefined)`，并在 `scheduleDeliveredAt` 中将已标 `schedule.delivered === true` 的非运行调用纳入已投递集合防止崩溃恢复重投），并导出 `buildScheduleDeliveredChanges` 供 `sampling.ts` 在 `stop === 'stop' | 'tools'` 采纳批次内原子落盘源 `CallRecord.schedule.delivered = true` |
 | [background.ts](background.ts) | 实现会话级后台任务管理器 `BackgroundTasks`：托管前台超时转后台与 `kind: 'service'` 常驻任务、任务上限、输出缓冲、进度汇报与关闭排空 |
 | [backgroundControl.ts](backgroundControl.ts) | 实现 `background_task` 控制面动作（`list`、`status`、`output`、`stop`、`wait`），支持事件驱动 `SuspendWait` 等待与一次性结果消费 |
 | [backgroundSpec.ts](backgroundSpec.ts) | 定义 `BACKGROUND_TASK_TOOL` 冻结 Schema 与 `parseBackgroundArguments` 参数校验 |

@@ -1,5 +1,10 @@
 /** Built-in system tool lane admission and execution (`submit_turn_output`, `ask_user`, collaboration, discovery, recall, task_board, background_task). */
-import { DEFAULT_ASK_TIMEOUT_MS, resolveModelRetryPolicy, type ProfileDefinition } from '../../definitions/profile.js';
+import {
+  DEFAULT_ASK_TIMEOUT_MS,
+  resolveModelRetryPolicy,
+  resolveToolOutputLimit,
+  type ProfileDefinition,
+} from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -57,7 +62,7 @@ import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import type { ScheduledCall } from '../scheduler/turnScheduler.js';
 import { canReadConversationTaskBoard, parseTaskBoardArguments } from '../taskboard.js';
 import { referencePrepared } from '../tools/arguments.js';
-import { CONTINUATION_REF, MAX_READ_BYTES, readArtifactPage } from '../tools/evidence.js';
+import { CONTINUATION_REF, readArtifactPage } from '../tools/evidence.js';
 import { errorContent } from '../tools/projection.js';
 import { callChange } from '../tools/records.js';
 import { evaluateTurnOutput } from '../tools/submitTurnOutput.js';
@@ -78,6 +83,7 @@ export type BuiltinAdmissionEnv = {
   readonly requestId: string;
   readonly responseRef: string;
   readonly batchProfile: ProfileDefinition;
+  readonly batchSize: number;
   readonly capabilities: AssembledCapabilities;
   readonly schedulingTurn: SchedulingTurn;
   readonly schedulingEnabled: boolean;
@@ -532,7 +538,7 @@ export function admitSystemBuiltin(
   rawParsed: unknown,
 ): void {
   const {
-    ctx, turnId, requestId, capabilities, schedulingTurn, nonAckRefs, allCallPromises, scheduledBatch,
+    ctx, turnId, requestId, batchSize, capabilities, schedulingTurn, nonAckRefs, allCallPromises, scheduledBatch,
     commitCallTerminal, makeCancelQueued,
   } = env;
   const isBackgroundWait = role === 'background-task' && isJsonObject(rawParsed) && rawParsed.action === 'wait';
@@ -547,7 +553,7 @@ export function admitSystemBuiltin(
       const releaseWait = isBackgroundWait ? schedulingTurn.beginWait() : undefined;
       const exitSuspend = isBackgroundWait ? ctx.enterSuspendPhase() : undefined;
       try {
-        const outcome = await executeBuiltinTool(ctx, role, entry, rawParsed, capabilities, turnId, requestId, callSignal);
+        const outcome = await executeBuiltinTool(ctx, role, entry, rawParsed, capabilities, turnId, requestId, callSignal, batchSize);
         await commitCallTerminal(entry, {
           status: 'succeeded',
           content: outcome.content,
@@ -591,10 +597,17 @@ export async function executeBuiltinTool(
   turnId: string,
   requestId: string,
   signal: AbortSignal,
+  batchSize = 1,
 ): Promise<BuiltinToolOutcome> {
   const cid = ctx.host.conversationId;
   const surface = ctx.effectiveTurnSurface();
   const profile = ctx.activeProfile(surface);
+  const resolveEffectiveOutputLimit = (): number => {
+    const conv = ctx.host.getConversation(cid);
+    const activeModelKey = conv?.activeBinding.model ?? profile.models.default;
+    const contextTokens = surface.modelCatalog.get(activeModelKey)?.entry.contextTokens;
+    return resolveToolOutputLimit(contextTokens, profile.context, batchSize);
+  };
 
   if (role === 'search-tools') {
     const { query } = parseSearchToolsArguments(rawParsed);
@@ -630,6 +643,7 @@ export async function executeBuiltinTool(
   if (role === 'skill-load') {
     const { id } = parseLoadSkillArguments(rawParsed);
     const allowedIds = new Set<string>(resolveProfileAllowedSkillIds(profile, surface.skills));
+    const effectiveLimit = resolveEffectiveOutputLimit();
     const receipt = buildLoadSkillReceipt({
       id,
       allowedIds,
@@ -637,6 +651,8 @@ export async function executeBuiltinTool(
       artifactsDir: ctx.host.artifactsDir,
       sessionId: ctx.host.sessionId,
       callRef: _entry.callRef,
+      effectiveLimit,
+      batchSize,
     });
     return {
       content: receipt.content,
@@ -657,11 +673,12 @@ export async function executeBuiltinTool(
     if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
       throw new ServiceError('invalid-arguments');
     }
-    const rawLimit = rawParsed.limit === undefined ? MAX_READ_BYTES : rawParsed.limit;
+    const effectiveLimit = resolveEffectiveOutputLimit();
+    const rawLimit = rawParsed.limit === undefined ? effectiveLimit : rawParsed.limit;
     if (typeof rawLimit !== 'number' || !Number.isSafeInteger(rawLimit) || rawLimit < 1) {
       throw new ServiceError('invalid-arguments');
     }
-    const limit = Math.min(MAX_READ_BYTES, rawLimit);
+    const limit = Math.min(effectiveLimit, rawLimit);
     const ref = rawParsed.artifactRef;
     const producerCallRef = resolveSessionArtifactProducer(ctx.host.records, ref, cid);
     const rawProducer = ctx.host.records.get(`call:${producerCallRef}`);
@@ -671,7 +688,7 @@ export async function executeBuiltinTool(
       && producerCall.continuation.p1 === ref
       ? producerCall.continuation as { p1: string; kind: 'evidence' | 'projection'; digest: string; bytes: number }
       : undefined;
-    const encoded = readArtifactPage(ctx.host.artifactsDir, ref, offset, limit, continuation);
+    const encoded = readArtifactPage(ctx.host.artifactsDir, ref, offset, limit, continuation, effectiveLimit);
     return {
       content: encoded.content,
       evidence: { value: encoded.page },

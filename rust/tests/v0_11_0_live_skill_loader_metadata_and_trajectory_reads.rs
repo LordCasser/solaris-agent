@@ -1238,7 +1238,7 @@ async fn v0110_complete_trajectory_reads_branches_turns_tool_facts_read_artifact
     }));
     big_tool_opts.to_model = Some(Arc::new(|val| {
         let tag = val["tag"].as_str().unwrap_or("x");
-        format!("MODEL_TEXT_{tag}_{}", "M".repeat(18_000))
+        format!("MODEL_TEXT_{tag}_{}", "M".repeat(60_000))
     }));
     let big_tool = define_tool(big_tool_opts).unwrap();
 

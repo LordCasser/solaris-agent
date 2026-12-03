@@ -1,10 +1,34 @@
-"""Scheduling history projection & durable BoundaryCommit materialization (Layer 2)."""
+"""Scheduling history projection & row-budgeted durable BoundaryCommit materialization (Layer 2)."""
 
 import json
 from typing import Any
 
+from ...records.conversation import message_change
 from ...records.synthetic import build_synthetic_exchange, materialize_synthetic_pair
 from ..tools.records import call_change
+
+LATE_SCHEDULING_ROW_CAP_BYTES = 768 * 1024
+_JOURNAL_ROW_ENVELOPE_OVERHEAD = 64
+
+
+def _scheduled_call_content(call: dict[str, Any]) -> Any:
+    """Read scheduled call result content, falling back to non-running ``receiptContent``."""
+    sched = call.get("schedule")
+    if isinstance(sched, dict) and sched.get("content") is not None:
+        return sched["content"]
+    if call.get("status") != "running":
+        return call.get("receiptContent")
+    return None
+
+
+def _scheduled_call_parts(call: dict[str, Any]) -> Any:
+    """Read scheduled call multimodal parts, falling back to non-running ``receiptParts``."""
+    sched = call.get("schedule")
+    if isinstance(sched, dict) and sched.get("parts") is not None:
+        return sched["parts"]
+    if call.get("status") != "running":
+        return call.get("receiptParts")
+    return None
 
 
 def _iter_turn_scheduled_calls(
@@ -62,6 +86,105 @@ def collect_undelivered_late_settled(
     return [item for _, _, item in found]
 
 
+def _select_late_settled_batch(
+    undelivered: list[dict[str, Any]],
+    *,
+    conversation_id: str,
+    turn_id: str,
+    request_id: str,
+    next_msg_index: int,
+    max_row_bytes: int = LATE_SCHEDULING_ROW_CAP_BYTES,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]] | None]:
+    """Select the maximal prefix of ``undelivered`` whose ENTIRE physical commit row fits ``<= max_row_bytes``.
+
+    Guarantees strict single-item forward progress even if the first item alone exceeds ``max_row_bytes``.
+    Accounts for ``a_msg + t_msg`` (including JSON-in-JSON double escaping and ``t_msg.parts``) PLUS all
+    selected ``call_updates``.
+    """
+    selected_items: list[dict[str, Any]] = []
+    selected_image_parts: list[dict[str, Any]] = []
+    selected_updates: list[dict[str, Any]] = []
+    selected_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+    updates_bytes = 0
+
+    for rec in undelivered:
+        sched = rec.get("schedule") or {}
+        status = rec.get("status")
+        content_val = _scheduled_call_content(rec)
+        parts_val = _scheduled_call_parts(rec)
+        item = {
+            "callId": sched.get("callId") or rec.get("callId"),
+            "callRef": rec.get("callRef"),
+            "name": rec.get("name"),
+            "status": status,
+            "content": content_val if isinstance(content_val, str) else "",
+            "isError": bool(rec.get("receiptIsError", status in ("failed", "not-executed"))),
+        }
+        imgs = [
+            p
+            for p in (parts_val or ())
+            if isinstance(p, dict) and p.get("type") == "image"
+        ]
+        upd_sched = {k: v for k, v in sched.items() if k not in ("content", "parts")}
+        upd_sched["delivered"] = True
+        upd_rec = {
+            **rec,
+            "schedule": upd_sched,
+        }
+        c_upd = call_change(upd_rec)
+        c_upd_bytes = (
+            len(json.dumps(c_upd, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        )
+
+        trial_items = [*selected_items, item]
+        trial_imgs = [*selected_image_parts, *imgs]
+        exchange = build_synthetic_exchange(
+            tool_name="tool_scheduling_results",
+            arguments={"settledCount": len(trial_items), "view": "settled"},
+            result={"settled": trial_items},
+            is_error=False,
+        )
+        trial_a_msg, trial_t_msg = materialize_synthetic_pair(
+            exchange,
+            start_index=next_msg_index,
+            turn_id=turn_id,
+            request_id=request_id,
+        )
+        if trial_imgs:
+            trial_t_msg["parts"] = [{"type": "text", "text": trial_t_msg["content"]}, *trial_imgs]
+
+        pair_bytes = (
+            len(
+                json.dumps(
+                    message_change(conversation_id, trial_a_msg),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+            + len(
+                json.dumps(
+                    message_change(conversation_id, trial_t_msg),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+            + 2
+        )
+        projected_row_bytes = (
+            _JOURNAL_ROW_ENVELOPE_OVERHEAD + updates_bytes + c_upd_bytes + pair_bytes
+        )
+        if selected_items and projected_row_bytes > max_row_bytes:
+            break
+
+        selected_items = trial_items
+        selected_image_parts = trial_imgs
+        selected_updates.append(c_upd)
+        updates_bytes += c_upd_bytes
+        selected_pair = (trial_a_msg, trial_t_msg)
+
+    return selected_updates, selected_items, selected_image_parts, selected_pair
+
+
 def materialize_late_scheduling_results(
     records: dict[str, Any],
     *,
@@ -69,12 +192,13 @@ def materialize_late_scheduling_results(
     turn_id: str,
     request_id: str,
     next_msg_index: int,
+    max_row_bytes: int = LATE_SCHEDULING_ROW_CAP_BYTES,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Convert undelivered late-settled scheduled calls into durable paired synthetic history messages + call marks (P0-4 / P1-3).
+    """Convert undelivered late-settled scheduled calls into durable paired synthetic history messages + call marks.
 
-    Because settled results are durably appended into ``conv:<cid>:msg:*`` at BoundaryCommit,
-    they survive into Turn 2+, are visible to ``sideband``/``compaction``/``recall_context``,
-    and never shift the KV-cache prefix on later steps!
+    Budgets the ENTIRE physical commit row (``a_msg + t_msg + selected call_updates <= 768 KiB``) with
+    single-item forward progress, emitting ``delivered = True`` ONLY for selected items and leaving any
+    overflow late results queued for the next turn boundary.
     """
     undelivered = collect_undelivered_late_settled(
         records,
@@ -84,43 +208,17 @@ def materialize_late_scheduling_results(
     if not undelivered:
         return [], [], next_msg_index
 
-    settled_items: list[dict[str, Any]] = []
-    settled_image_parts: list[dict[str, Any]] = []
-    call_updates: list[dict[str, Any]] = []
-    for rec in undelivered:
-        sched = rec.get("schedule") or {}
-        status = rec.get("status")
-        settled_items.append({
-            "callId": sched.get("callId") or rec.get("callId"),
-            "callRef": rec.get("callRef"),
-            "name": rec.get("name"),
-            "status": status,
-            "content": sched.get("content", rec.get("receiptContent", "")),
-            "isError": bool(rec.get("receiptIsError", status in ("failed", "not-executed"))),
-        })
-        for p in (sched.get("parts") or rec.get("receiptParts") or ()):
-            if isinstance(p, dict) and p.get("type") == "image":
-                settled_image_parts.append(p)
-        upd_rec = {
-            **rec,
-            "schedule": {**sched, "delivered": True},
-        }
-        call_updates.append(call_change(upd_rec))
-
-    exchange = build_synthetic_exchange(
-        tool_name="tool_scheduling_results",
-        arguments={"settledCount": len(settled_items), "view": "settled"},
-        result={"settled": settled_items},
-        is_error=False,
-    )
-    a_msg, t_msg = materialize_synthetic_pair(
-        exchange,
-        start_index=next_msg_index,
+    call_updates, _items, _imgs, pair = _select_late_settled_batch(
+        undelivered,
+        conversation_id=conversation_id,
         turn_id=turn_id,
         request_id=request_id,
+        next_msg_index=next_msg_index,
+        max_row_bytes=max_row_bytes,
     )
-    if settled_image_parts:
-        t_msg["parts"] = [{"type": "text", "text": t_msg["content"]}, *settled_image_parts]
+    if pair is None:
+        return [], [], next_msg_index
+    a_msg, t_msg = pair
     return call_updates, [a_msg, t_msg], next_msg_index + 2
 
 
@@ -130,10 +228,11 @@ def build_scheduling_delivery_messages(
     conversation_id: str,
     turn_id: str,
     include_active_status: bool = True,
+    max_row_bytes: int = LATE_SCHEDULING_ROW_CAP_BYTES,
 ) -> list[dict[str, Any]]:
-    """Project only still-active (or not-yet-materialized) scheduled tasks at the tail for mid-turn visibility."""
-    late_settled: list[tuple[int, dict[str, Any]]] = []
+    """Project still-active and row-budgeted undelivered late-settled scheduled tasks at the tail."""
     still_active: list[dict[str, Any]] = []
+    undelivered: list[tuple[int, str, dict[str, Any]]] = []
 
     for value in _iter_turn_scheduled_calls(records, conversation_id=conversation_id, turn_id=turn_id):
         sched = value.get("schedule")
@@ -152,33 +251,24 @@ def build_scheduling_delivery_messages(
             })
         elif sched.get("delivered") is not True:
             order = int(sched.get("terminalOrder", 0))
-            late_settled.append((
-                order,
-                {
-                    "callId": sched.get("callId") or value.get("callId"),
-                    "callRef": value.get("callRef"),
-                    "name": value.get("name"),
-                    "status": status,
-                    "content": sched.get("content", value.get("receiptContent", "")),
-                    "isError": bool(value.get("receiptIsError", status in ("failed", "not-executed"))),
-                    "_imageParts": [
-                        p
-                        for p in (sched.get("parts") or value.get("receiptParts") or ())
-                        if isinstance(p, dict) and p.get("type") == "image"
-                    ],
-                },
-            ))
+            undelivered.append((order, str(value.get("callRef") or ""), value))
 
-    if not late_settled and not (include_active_status and still_active):
+    if not undelivered and not (include_active_status and still_active):
         return []
 
-    late_settled.sort(key=lambda pair: (pair[0], pair[1].get("callRef") or ""))
-    settled_image_parts: list[dict[str, Any]] = []
+    undelivered.sort(key=lambda t: (t[0], t[1]))
     settled_items: list[dict[str, Any]] = []
-    for _, raw_item in late_settled:
-        imgs = raw_item.pop("_imageParts", None) or []
-        settled_image_parts.extend(imgs)
-        settled_items.append(raw_item)
+    settled_image_parts: list[dict[str, Any]] = []
+    if undelivered:
+        _updates, settled_items, settled_image_parts, _pair = _select_late_settled_batch(
+            [item for _, _, item in undelivered],
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            request_id="",
+            next_msg_index=0,
+            max_row_bytes=max_row_bytes,
+        )
+
     call_id = f"sched_{turn_id[:8]}_{len(settled_items)}_{len(still_active)}"
     payload: dict[str, Any] = {}
     if settled_items:
