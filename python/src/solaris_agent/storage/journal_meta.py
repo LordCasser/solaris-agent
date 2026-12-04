@@ -91,6 +91,7 @@ class SecondaryMetaIndex:
         self.active_queued_directives: set[str] = set()
         self.active_delegations: dict[str, tuple[int, dict[str, Any]]] = {}
         self.active_open_delegations: set[str] = set()
+        self.active_delegations_by_turn: dict[tuple[str, str], set[str]] = {}
         self.active_sidebands: dict[str, tuple[int, dict[str, Any]]] = {}
         self.timeline_latest: dict[str, dict[str, Any]] = {}
         self.rewinds: list[dict[str, Any]] = []
@@ -265,11 +266,31 @@ class SecondaryMetaIndex:
         for d_meta in meta.get("delegations") or ():
             dkey = d_meta.get("key")
             if isinstance(dkey, str) and dkey:
+                prev_entry = self.active_delegations.get(dkey)
+                if prev_entry is not None:
+                    prev_m = prev_entry[1]
+                    old_dcid = prev_m.get("delegatorConversationId")
+                    old_dtid = prev_m.get("delegatorTurnId")
+                    if (
+                        isinstance(old_dcid, str)
+                        and isinstance(old_dtid, str)
+                        and (old_dcid, old_dtid)
+                        != (d_meta.get("delegatorConversationId"), d_meta.get("delegatorTurnId"))
+                    ):
+                        old_bucket = self.active_delegations_by_turn.get((old_dcid, old_dtid))
+                        if old_bucket is not None:
+                            old_bucket.discard(dkey)
+                            if not old_bucket:
+                                self.active_delegations_by_turn.pop((old_dcid, old_dtid), None)
                 self.active_delegations[dkey] = (seq, d_meta)
                 if d_meta.get("status") in OPEN_DELEGATION_STATUSES:
                     self.active_open_delegations.add(dkey)
                 else:
                     self.active_open_delegations.discard(dkey)
+                dcid = d_meta.get("delegatorConversationId")
+                dtid = d_meta.get("delegatorTurnId")
+                if isinstance(dcid, str) and dcid and isinstance(dtid, str) and dtid:
+                    self.active_delegations_by_turn.setdefault((dcid, dtid), set()).add(dkey)
 
         for sb_meta in meta.get("sidebands") or ():
             skey = sb_meta.get("key")
@@ -282,8 +303,10 @@ class SecondaryMetaIndex:
         return True
 
     def _maybe_record_calibration_sample(self, att_seq: int, a_meta: dict[str, Any]) -> None:
-        """Strictly O(1) monotonic calibration slot update on finalized ``input`` turn attempts."""
+        """Strictly O(1) monotonic calibration slot update on finalized ``input`` turn attempts (policy-free L2 index)."""
         if (a_meta.get("purpose") or "turn") != "turn":
+            return
+        if a_meta.get("malformed"):
             return
         if a_meta.get("status") not in _TERMINAL_ATTEMPT_STATUSES:
             return
@@ -315,8 +338,7 @@ class SecondaryMetaIndex:
             return
         _latest_req_seq, req_meta = req_entry
         raw_est = req_meta.get("estimatedInputTokens")
-        if type(raw_est) is not int or raw_est < 4_096:
-            return
+        raw_est_val = raw_est if type(raw_est) is int else None
         req_hash = req_meta.get("modelBindingHash")
         if not isinstance(req_hash, str) or not req_hash:
             req_hash = None
@@ -327,15 +349,11 @@ class SecondaryMetaIndex:
             "attemptNumber": att_num,
             "model": a_model,
             "modelBindingHash": req_hash,
-            "rawEst": raw_est,
+            "rawEst": raw_est_val,
             "actualInput": actual_input,
         }
         self._calibration_samples_by_conv.setdefault(a_cid, []).append(sample)
 
-        # Late pre-compaction requests never pollute the active compaction view slot.
-        comp_barrier = self.active_compaction_commit_seq.get(a_cid, 0)
-        if req_commit_seq <= comp_barrier:
-            return
         cur_slot = self.active_calibration_slot.get(a_cid)
         if cur_slot is None or (req_commit_seq, att_num) > (
             cur_slot["requestCommitSeq"],
@@ -392,11 +410,8 @@ class SecondaryMetaIndex:
 
         next_slots: dict[str, dict[str, Any]] = {}
         for cid, samples in self._calibration_samples_by_conv.items():
-            comp_barrier = next_comp_seq.get(cid, 0)
             best: dict[str, Any] | None = None
             for sample in samples:
-                if sample["requestCommitSeq"] <= comp_barrier:
-                    continue
                 if not (_vis(sample["attSeq"]) and _vis(sample["requestCommitSeq"])):
                     continue
                 if best is None or (
@@ -425,8 +440,18 @@ class SecondaryMetaIndex:
             self.active_pending_interactions.discard(identifier)
             return
         if identifier.startswith(DELEGATION_PREFIX):
-            self.active_delegations.pop(identifier, None)
+            prev_entry = self.active_delegations.pop(identifier, None)
             self.active_open_delegations.discard(identifier)
+            if prev_entry is not None:
+                pm = prev_entry[1]
+                dcid = pm.get("delegatorConversationId")
+                dtid = pm.get("delegatorTurnId")
+                if isinstance(dcid, str) and isinstance(dtid, str):
+                    bucket = self.active_delegations_by_turn.get((dcid, dtid))
+                    if bucket is not None:
+                        bucket.discard(identifier)
+                        if not bucket:
+                            self.active_delegations_by_turn.pop((dcid, dtid), None)
             return
         if identifier.startswith(SIDEBAND_PREFIX):
             self.active_sidebands.pop(identifier, None)

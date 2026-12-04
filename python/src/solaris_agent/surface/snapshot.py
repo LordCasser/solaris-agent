@@ -1,6 +1,8 @@
 """Immutable versioned HostSurfaceSnapshot, ToolGroupState, validation, diff, and canonical equality."""
 
 import contextvars
+import copy
+import dataclasses
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
@@ -69,6 +71,28 @@ IN_COMMIT_LOCK_SESSIONS: contextvars.ContextVar[frozenset[str]] = contextvars.Co
     "_solaris_in_commit_lock_sessions",
     default=frozenset(),
 )
+
+
+def clone_preserving_callables(value: Any) -> Any:
+    """Deep-clone nested dicts/lists/tuples/dataclasses while preserving callable references."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return value
+    if callable(value):
+        return value
+    if isinstance(value, dict):
+        return {k: clone_preserving_callables(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clone_preserving_callables(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(clone_preserving_callables(v) for v in value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        kwargs = {
+            f.name: clone_preserving_callables(getattr(value, f.name))
+            for f in dataclasses.fields(value)
+            if f.init
+        }
+        return type(value)(**kwargs)
+    return copy.deepcopy(value)
 
 
 @dataclass(frozen=True)

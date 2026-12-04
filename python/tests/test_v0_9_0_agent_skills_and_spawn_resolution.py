@@ -403,7 +403,7 @@ def test_host_surface_skills_cas_storage_guards_and_corrupt_session(tmp_path: Pa
             upd = await srv.update_surface(skills=[*disc.skills, plain_v2])
             assert upd["changed"] is True
             assert srv.generation == gen_before + 1
-            assert srv.surface.skills["domain/jvm"].body == "JVM body v2 EDITED"
+            assert srv._surface.skills["domain/jvm"].body == "JVM body v2 EDITED"
             await s1.close()
 
             # Legacy leftover corrupt skills.json in an existing v6 session dir is silently ignored on open
@@ -456,7 +456,7 @@ def test_resolve_spawn_inherit_skills_cancel_race_live_update_and_active_binding
             delegation={
                 "allowedProfiles": ["verifier"],
                 "maxDepth": 2,
-                "maxActiveChildren": 1,
+                "maxOpenChildren": 1,
                 "inheritSkills": "intersect",
             },
         )
@@ -580,7 +580,7 @@ def test_resolve_spawn_inherit_skills_cancel_race_live_update_and_active_binding
                 delegation={
                     "allowedProfiles": ["verifier"],
                     "maxDepth": 2,
-                    "maxActiveChildren": 1,
+                    "maxOpenChildren": 1,
                     "inheritSkills": "intersect",
                 },
             )
@@ -618,7 +618,7 @@ def test_resolve_spawn_inherit_skills_cancel_race_live_update_and_active_binding
             # core/audit filtered out, verifier/rubric (default) + domain/jvm (intersect) + domain/native (requested)!
             assert v_full["activeBinding"]["loadedSkills"] == ["verifier/rubric", "domain/jvm", "domain/native"]
             assert sess.task_board("v_full")["items"][0]["title"] == "Verify PoC"
-            await sess.conversations.close("v_full")
+            await sess.conversations.terminate("v_full")
 
             # 3. Malformed return -> 400 invalid-spawn-resolution & releases slot
             mode_box[0] = "malformed"
@@ -635,7 +635,7 @@ def test_resolve_spawn_inherit_skills_cancel_race_live_update_and_active_binding
             v_clear = sess.conversations.get("v_clear").record()
             assert "metadata" not in v_clear
             assert v_clear["activeBinding"]["loadedSkills"] == []
-            await sess.conversations.close("v_clear")
+            await sess.conversations.terminate("v_clear")
 
             # 5. Cancellation during resolve_spawn aborts ctx["signal"], avoids zombie, and releases maxActiveChildren=1 slot!
             mode_box[0] = "cancel_wait"
@@ -969,21 +969,21 @@ def test_encode_artifact_page_escaping_multibyte_progress_and_fork_multihop_p1(t
             instructions="Root",
             models={"default": "prov/fast"},
             tools=[],  # Root does NOT have produce_big!
-            delegation={"allowedProfiles": ["mid"], "maxDepth": 2, "maxActiveChildren": 2, "allowCommunication": True},
+            delegation={"allowedProfiles": ["mid"], "maxDepth": 2, "maxOpenChildren": 2, "allowCommunication": True},
         )
         p_mid = define_profile(
             id="mid",
             instructions="Mid",
             models={"default": "prov/fast"},
             tools=[],
-            delegation={"allowedProfiles": ["leaf"], "maxDepth": 1, "maxActiveChildren": 2, "allowCommunication": True},
+            delegation={"allowedProfiles": ["leaf"], "maxDepth": 1, "maxOpenChildren": 2, "allowCommunication": True},
         )
         p_leaf = define_profile(
             id="leaf",
             instructions="Leaf",
             models={"default": "prov/fast"},
             tools=["produce_big"],
-            delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+            delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
         )
         p1_box: list[str] = []
 
@@ -1065,7 +1065,7 @@ def test_encode_artifact_page_escaping_multibyte_progress_and_fork_multihop_p1(t
             await sess.when_idle()
             main_inbox = [
                 v
-                for k, v in sess.records.items()
+                for k, v in sess._journal.records.items()
                 if k.startswith("conv:main:inbox:") and isinstance(v, dict)
             ]
             assert main_inbox and main_inbox[-1]["artifactProducers"][p1_ref] == leaf_fact["callRef"]
@@ -1128,7 +1128,7 @@ def test_structural_implementation_hash_v6_reconciliation_and_referential_guards
             models={"default": "prov/m1", "allowed": ["prov/m1", "prov/m2"]},
             completion={"mode": "open", "settlePresets": {"gate1": lambda _c: {"action": "settle"}}},
             knowledge={"defaultSkills": ["sk/a"], "allowedSkills": ["sk/*"]},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
         )
         p_worker_v1 = define_profile(
             id="worker",
@@ -1161,7 +1161,7 @@ def test_structural_implementation_hash_v6_reconciliation_and_referential_guards
                 models={"default": "prov/m1", "allowed": ["prov/m1", "prov/m2"]},
                 completion={"mode": "open", "settlePresets": {"gate1": lambda _c: {"action": "settle"}}},
                 knowledge={"defaultSkills": ["sk/a"], "allowedSkills": ["sk/*"]},
-                delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+                delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
             )
             with pytest.raises(ServiceError) as ei_ip:
                 await srv1.update_surface(profiles=[p_no_inst, p_worker_v1])
@@ -1174,7 +1174,7 @@ def test_structural_implementation_hash_v6_reconciliation_and_referential_guards
                 models={"default": "prov/m1", "allowed": ["prov/m1", "prov/m2"]},
                 completion={"mode": "open", "settlePresets": {}},
                 knowledge={"defaultSkills": ["sk/a"], "allowedSkills": ["sk/*"]},
-                delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+                delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
             )
             with pytest.raises(ServiceError) as ei_sp:
                 await srv1.update_surface(profiles=[p_no_settle, p_worker_v1])
@@ -1213,7 +1213,7 @@ def test_structural_implementation_hash_v6_reconciliation_and_referential_guards
             completion={"mode": "open", "settlePresets": {"gate1": lambda _c: {"action": "settle"}, "gate2": lambda _c: {"action": "settle"}}},
             knowledge={"defaultSkills": ["sk/a"], "allowedSkills": ["sk/*"], "staticText": "New static text"},
             limits={"maxTurnSteps": 50},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
         )
         # Note: change worker structurally (retention="ephemeral") while worker is ONLY on frozen branch pt_with_worker!
         p_worker_struct = define_profile(
@@ -1249,7 +1249,7 @@ def test_structural_implementation_hash_v6_reconciliation_and_referential_guards
             models={"default": "prov/m1", "allowed": ["prov/m1", "prov/m2"]},
             completion={"mode": "open", "settlePresets": {"gate1": lambda _c: {"action": "settle"}}},
             knowledge={"defaultSkills": ["sk/a"], "allowedSkills": ["sk/*"]},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
         )
         srv_del_inst = create_agent_server(
             data_dir=tmp_path / "ih",
@@ -1277,7 +1277,7 @@ def test_structural_implementation_hash_v6_reconciliation_and_referential_guards
             models={"default": "prov/m1", "allowed": ["prov/m1", "prov/m2"]},
             completion={"mode": "open", "settlePresets": {}},
             knowledge={"defaultSkills": ["sk/a"], "allowedSkills": ["sk/*"]},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
         )
         srv_del_settle = create_agent_server(
             data_dir=tmp_path / "ih",
@@ -1418,7 +1418,7 @@ def test_read_artifact_mount_predicate_incremental_spawn_materialization_and_bud
             id="root",
             instructions="Root",
             models={"default": "prov/fast", "allowed": ["prov/fast", "prov/pro"]},
-            delegation={"allowedProfiles": [], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": [], "maxDepth": 1, "maxOpenChildren": 2},
         )
         p_late = define_profile(
             id="late_child",
@@ -1452,7 +1452,7 @@ def test_read_artifact_mount_predicate_incremental_spawn_materialization_and_bud
                 id="root",
                 instructions="Root",
                 models={"default": "prov/fast", "allowed": ["prov/fast", "prov/pro"]},
-                delegation={"allowedProfiles": ["late_child"], "maxDepth": 1, "maxActiveChildren": 2},
+                delegation={"allowedProfiles": ["late_child"], "maxDepth": 1, "maxOpenChildren": 2},
             )
             await srv_late.update_surface(profiles=[p_root_with_late, p_late], skills=[late_skill])
             # Switch root to non-default prov/pro via Directive
@@ -1461,7 +1461,7 @@ def test_read_artifact_mount_predicate_incremental_spawn_materialization_and_bud
             # conversation_spawn binds late/sk purely from memory surface (zero skills.json!)
             assert s_l.conversations.get("c_late").record()["activeBinding"]["loadedSkills"] == ["late/sk"]
             assert not (l_paths.session_dir / "skills.json").exists()
-            assert srv_late.surface.skills["late/sk"].body == "LATE SKILL BODY"
+            assert srv_late._surface.skills["late/sk"].body == "LATE SKILL BODY"
             await s_l.close()
         finally:
             await srv_late.close()
@@ -1652,7 +1652,7 @@ def test_p1_2_fork_frozen_branch_preserves_offline_structural_drift(tmp_path: Pa
             id="main",
             instructions="Main v1",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
         )
         p_worker_v1 = define_profile(
             id="worker",

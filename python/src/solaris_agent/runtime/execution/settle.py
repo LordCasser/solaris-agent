@@ -33,6 +33,7 @@ from ...records.runtime_event import (
     build_settle_feedback_event,
     build_strict_mode_nudge_event,
     materialize_runtime_event,
+    materialize_staged_events_locked,
 )
 from ...records.task_board import load_task_board
 from ...util.json_copy import clone
@@ -41,14 +42,13 @@ from ..collaboration.inbox import load_queued_inbox
 from ..collaboration.settlement import (
     build_pause_delegation_settlements,
     build_turn_terminal_delegation_settlements,
-    commit_bounded_settlement_batches,
-    materialize_staged_events_locked,
 )
 from ..context.schedule_projection import collect_undelivered_late_settled
 from ..sideband import run_sideband
 from ..taskboard import check_task_board_clean_on_settle
 from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME
 from .boundary import CallbackContext, conv_meta_pair
+from .commit_batches import commit_bounded_settlement_batches
 
 _UNSET = object()
 
@@ -108,7 +108,7 @@ async def drain_scheduled_tools_for_gate(
     cid = driver.cid
 
     def _running_refs() -> list[str]:
-        sec = getattr(host.journal, "secondary_meta", None)
+        sec = getattr(host._journal, "secondary_meta", None)
         if sec is not None:
             refs: list[str] = []
             for cref in sec.active_running_calls:
@@ -119,16 +119,16 @@ async def drain_scheduled_tools_for_gate(
                         refs.append(cref)
             return refs
         refs = []
-        for key in host.records:
+        for key in host._journal.records:
             if not key.startswith("call:"):
                 continue
-            val = host.records.get(key)
+            val = host._journal.records.get(key)
             if isinstance(val, dict) and val.get("conversationId") == cid and val.get("turnId") == turn_id and val.get("status") == "running":
                 refs.append(val["callRef"])
         return refs
 
     def _has_new_failure() -> bool:
-        sec = getattr(host.journal, "secondary_meta", None)
+        sec = getattr(host._journal, "secondary_meta", None)
         if sec is not None:
             for cref, (_seq, cm) in sec.active_calls.items():
                 if cm.get("conversationId") != cid or cm.get("turnId") != turn_id:
@@ -141,10 +141,10 @@ async def drain_scheduled_tools_for_gate(
                     driver._seen_failed_call_refs.add(cref)
                     return True
             return False
-        for key in host.records:
+        for key in host._journal.records:
             if not key.startswith("call:"):
                 continue
-            val = host.records.get(key)
+            val = host._journal.records.get(key)
             if not isinstance(val, dict):
                 continue
             if val.get("conversationId") != cid or val.get("turnId") != turn_id:
@@ -166,7 +166,7 @@ async def drain_scheduled_tools_for_gate(
         has_interrupt_or_steer=driver.has_external_boundary,
     )
     if gate == "drained" and collect_undelivered_late_settled(
-        host.records, conversation_id=cid, turn_id=turn_id
+        host._journal.records, conversation_id=cid, turn_id=turn_id
     ):
         return "late-results"
     return gate
@@ -188,7 +188,7 @@ def _is_delegation_hitl_blocked(
         return False
 
     # Condition 1: target itself has >= 1 pending HITL interaction:*
-    if load_interactions(host.records, conversation_id=target_cid, status="pending"):
+    if load_interactions(host._journal.records, conversation_id=target_cid, status="pending"):
         return True
 
     # Condition 2: target is in_delegation_gate_wait, its active turn's open delegation set is
@@ -199,7 +199,7 @@ def _is_delegation_hitl_blocked(
     target_turn_id = target_conv.get("activeTurnId") or getattr(target_drv, "_active_turn_id", None)
     if not isinstance(target_turn_id, str) or not target_turn_id:
         return False
-    child_open = load_open_delegations_for_turn(host.records, target_cid, target_turn_id)
+    child_open = load_open_delegations_for_turn(host._journal.records, target_cid, target_turn_id)
     if not child_open:
         return False
     next_visited = visited | {target_cid}
@@ -224,7 +224,7 @@ async def drain_delegations_for_gate(
             return "cancelled", []
         if driver.has_round_interrupt_boundary():
             return "boundary-preempted", []
-        dels = load_delegations_for_delegator_turn(host.records, cid, turn_id)
+        dels = load_delegations_for_delegator_turn(host._journal.records, cid, turn_id)
         if not dels:
             return "drained", []
 
@@ -516,7 +516,7 @@ async def execute_completion_gate(
                 **({"usage": clone(sb_res["usage"])} if "usage" in sb_res and sb_res["usage"] is not None else {}),
             })
 
-        board_snap = load_task_board(host.records, cid)
+        board_snap = load_task_board(host._journal.records, cid)
         settle_ctx = CallbackContext({
             "sessionId": host.session_id,
             "session_id": host.session_id,
@@ -668,7 +668,7 @@ async def execute_completion_gate(
                     upd.pop("pauseNote", None)
                 upd["updatedAt"] = stamp
                 pause_del_ch, pause_del_refs = build_pause_delegation_settlements(
-                    host.records,
+                    host._journal.records,
                     target_cid=cid,
                     pause_reason="host_pause",
                     pause_note=note,
@@ -741,15 +741,15 @@ def _apply_ephemeral_auto_close_locked(
     driver._inbox_wake_pending = False
 
     tombstones: list[dict[str, Any]] = []
-    for pd in load_pending_directives(host.records, cid, only_queued=True):
+    for pd in load_pending_directives(host._journal.records, cid, only_queued=True):
         tombstones.append(
             pending_directive_change(build_cancelled_pending_directive_tombstone(pd, cancelled_at=stamp))
         )
-    for im in load_queued_inbox(host.records, cid):
+    for im in load_queued_inbox(host._journal.records, cid):
         tombstones.append(
             inbox_change(cid, build_cancelled_inbox_tombstone(im, cancelled_at=stamp))
         )
-    fg_ch = maybe_reset_foreground_on_close(host.records, {cid}, stamp=stamp)
+    fg_ch = maybe_reset_foreground_on_close(host._journal.records, {cid}, stamp=stamp)
     return fg_ch, tombstones
 
 
@@ -769,7 +769,7 @@ async def complete_turn(
         conv = host.get_conversation(cid)
         if conv is None or conv.get("lifecycle") == "closed" or host.is_closing(cid):
             return False
-        raw_turn = host.records.get(turn_key(cid, turn_id))
+        raw_turn = host._journal.records.get(turn_key(cid, turn_id))
         existing_turn = raw_turn if isinstance(raw_turn, dict) else None
         if existing_turn is None or existing_turn.get("status") != "running":
             return False
@@ -821,7 +821,7 @@ async def complete_turn(
         is_structured = output_kind == "contract"
         summary_text: str | None = None
         if is_structured:
-            last_msg = host.journal.get_last_conversation_message(cid)
+            last_msg = host._journal.get_last_conversation_message(cid)
             if (
                 isinstance(last_msg, dict)
                 and last_msg.get("role") == "assistant"
@@ -836,7 +836,7 @@ async def complete_turn(
             summary_text=summary_text,
         )
         del_changes, remove_wait_refs = build_turn_terminal_delegation_settlements(
-            host.records,
+            host._journal.records,
             target_cid=cid,
             target_turn_id=turn_id,
             status="completed",
@@ -889,7 +889,7 @@ async def fail_turn(
         conv = host.get_conversation(cid)
         if conv is None or conv.get("lifecycle") == "closed" or host.is_closing(cid):
             return False
-        raw_turn = host.records.get(turn_key(cid, turn_id))
+        raw_turn = host._journal.records.get(turn_key(cid, turn_id))
         existing_turn = raw_turn if isinstance(raw_turn, dict) else None
         if existing_turn is None or existing_turn.get("status") != "running":
             return False
@@ -934,7 +934,7 @@ async def fail_turn(
 
         del_outcome = build_failed_delegation_outcome(code, message, details)
         del_changes, remove_wait_refs = build_turn_terminal_delegation_settlements(
-            host.records,
+            host._journal.records,
             target_cid=cid,
             target_turn_id=turn_id,
             status="failed",

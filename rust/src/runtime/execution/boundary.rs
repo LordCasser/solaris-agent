@@ -13,14 +13,13 @@ use crate::errors::{Error, Result};
 use crate::records::conversation::{
     conversation_change, load_compaction_view, message_change, pending_directive_change,
 };
-use crate::records::delegation::{
-    delegation_change, load_unseen_settled_delegations_for_turn, settle_delegations_on_pause_locked,
-};
+use crate::records::delegation::delegation_change;
 use crate::records::runtime_event::{
     build_delegation_settled_event_message, build_route_handoff_event_message,
     materialize_staged_event,
 };
 use crate::runtime::collaboration::inbox::drain_inbox_to_event_changes;
+use crate::runtime::collaboration::settlement::settle_delegations_on_pause_locked;
 use crate::runtime::context::schedule_projection::materialize_late_scheduling_results;
 use crate::runtime::context::selection::resolve_effective_effort;
 use crate::surface::{
@@ -271,11 +270,9 @@ impl ConversationTurnDriver {
             }
 
             // 2.2. QNX-isolated `delegation_settled` delivery for `(self.cid, turn_id)` ONLY!
-            let unseen_delegations = load_unseen_settled_delegations_for_turn(
-                st.journal.working_set(),
-                &self.cid,
-                turn_id,
-            );
+            let unseen_delegations = st
+                .journal
+                .load_unseen_settled_delegations_for_turn(&self.cid, turn_id);
             for d in unseen_delegations {
                 let ev_msg =
                     build_delegation_settled_event_message(cursor, &d, turn_id, request_id, &stamp);
@@ -462,11 +459,8 @@ impl ConversationTurnDriver {
                     &mut changes,
                 );
                 removed_del_refs.extend(
-                    crate::records::delegation::collect_outbound_unsettled_delegation_refs(
-                        &records_snap,
-                        &self.cid,
-                        turn_id,
-                    ),
+                    st.journal
+                        .collect_outbound_unsettled_delegation_refs(&self.cid, turn_id),
                 );
                 updated["messageCount"] = json!(cursor);
                 updated["lifecycle"] = json!("paused");
@@ -508,11 +502,8 @@ impl ConversationTurnDriver {
                         &mut changes,
                     );
                     removed_del_refs.extend(
-                        crate::records::delegation::collect_outbound_unsettled_delegation_refs(
-                            &records_snap,
-                            &self.cid,
-                            turn_id,
-                        ),
+                        st.journal
+                            .collect_outbound_unsettled_delegation_refs(&self.cid, turn_id),
                     );
                     updated["messageCount"] = json!(cursor);
                     updated["lifecycle"] = json!("paused");

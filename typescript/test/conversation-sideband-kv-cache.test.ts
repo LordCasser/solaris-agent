@@ -43,7 +43,7 @@ test('sideband and probe preserve byte-identical systemPrefix + locked tools wit
 
   const session = await server.createSession({ profileId: 'sb-p' });
   const main = session.conversations.get('main')!;
-  await main.followUp('turn 1');
+  await main.submit('turn 1');
   await main.whenIdle();
 
   // Structured probe over sideband
@@ -94,7 +94,7 @@ test('SidebandCommit is single-use sealed after onComplete and discards all stag
 
   const session = await server.createSession({ profileId: 'seal-p' });
   const main = session.conversations.get('main')!;
-  await main.followUp('seed');
+  await main.submit('seed');
   await main.whenIdle();
 
   // 1. Escaped commit handle throws `sideband-sealed` (409) after onComplete returns

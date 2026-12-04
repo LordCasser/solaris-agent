@@ -2,6 +2,7 @@
 import {
   DEFAULT_BACKGROUND_TRIGGER_RATIO,
   DEFAULT_BLOCKING_LIMIT_RATIO,
+  resolveEffectiveMaxSessionTokens,
   type ProfileDefinition,
 } from '../../definitions/profile.js';
 import { modelBindingHash } from '../../definitions/provider.js';
@@ -346,6 +347,7 @@ export function computeDriverContextBudget(ctx: DriverExecutionContext): Context
   const effectiveEffort = resolveEffectiveEffort(resolved.binding);
   return computeContextBudget({
     entry: binding.entry,
+    protocol: binding.provider.type,
     maxOutputTokens: maxOut,
     headroomOverride: profile.context?.headroomTokens,
     messages,
@@ -372,7 +374,6 @@ export function toPendingDirectiveRecord(
     nextBinding: clone(item.nextBinding),
     ...(item.nextMaxSessionTokens === undefined ? {} : { nextMaxSessionTokens: item.nextMaxSessionTokens }),
     ...(item.delegation === undefined ? {} : { delegation: clone(item.delegation) }),
-    ...(item.closeConversation === undefined ? {} : { closeConversation: item.closeConversation }),
     ...(item.reclaimQueuedInputs === undefined ? {} : { reclaimQueuedInputs: item.reclaimQueuedInputs }),
     ...(item.cancelRunningTools === undefined ? {} : { cancelRunningTools: item.cancelRunningTools }),
     ...(item.discardUncommittedDraft === undefined ? {} : { discardUncommittedDraft: item.discardUncommittedDraft }),
@@ -763,9 +764,13 @@ export async function executeBoundaryCommit(
 
     // Step 3: Tier 3 `maxSessionTokens` watermark check -> recoverable `Paused(quota_paused)` (POSIX WUNTRACED).
     const meta = metaBox.current ?? ctx.host.getSessionMeta();
-    if (meta.maxSessionTokens !== undefined && meta.maxSessionTokens !== null) {
+    const effectiveMaxSessionTokens = resolveEffectiveMaxSessionTokens(
+      meta.maxSessionTokens,
+      ctx.effectiveTurnSurface().profiles.get(conv.profileKey),
+    );
+    if (effectiveMaxSessionTokens !== null) {
       const totalTokens = ctx.host.getConfirmedSessionTokensLowerBound();
-      if (isSessionTokenWatermarkReached(totalTokens, meta.maxSessionTokens)) {
+      if (isSessionTokenWatermarkReached(totalTokens, effectiveMaxSessionTokens)) {
         const pausedDels = settleTargetPausedDelegationsChanges(ctx.host.records, cid, 'quota_paused', stamp);
         const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
         const pausedConv: ConversationRecord = {
@@ -994,6 +999,7 @@ export async function prepareFrozenRequest(
     const effectiveEffort = resolveEffectiveEffort(latestConv.activeBinding);
     const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
       entry: binding.entry,
+      protocol: binding.provider.type,
       maxOutputTokens: maxOut,
       headroomOverride: latestProfile.context?.headroomTokens,
       messages: budgetMessages,

@@ -351,7 +351,7 @@ def _chat_sse(*, text: str = "", tool_calls: list[dict[str, Any]] | None = None)
 
 
 def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "0.19.0"
+    assert __version__ == "0.20.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
 
@@ -386,7 +386,7 @@ def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.19.0"' in pyproject
+    assert 'version = "0.20.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward imports, 0 SCCs)
@@ -1021,7 +1021,7 @@ def test_v0_15_0_live_aiohttp_all_three_protocols_16k_200k_and_legacy_4096_heali
             s_leg = await srv.create_session(session_id="s-legacy-4096", profile_id="p_anth")
             legacy_broken_arg = ('{"file_path":"/tmp/poc/poc.c","content":"' + ("Z" * 5000))[:4096]
             conv_rec = s_leg.conversations.foreground().record()
-            s_leg.journal.append([
+            s_leg._journal.append([
                 message_change("main", {"index": 0, "role": "user", "content": "old turn", "turnId": "t0", "requestId": "r0", "createdAt": conv_rec["createdAt"]}),
                 message_change("main", {
                     "index": 1,
@@ -1408,9 +1408,9 @@ def test_v0_15_0_dynamic_output_limits_all_4_sites_multimodal_parallel_and_error
             # read_artifact created ZERO secondary artifact files!
             assert artifacts_after_ra == artifacts_before_ra
             # Verify no new call:<ref> wrote schedule.content or schedule.parts
-            for key in list(sess.journal.records):
+            for key in list(sess._journal.records):
                 if key.startswith("call:"):
-                    cval = sess.journal.records.get(key)
+                    cval = sess._journal.records.get(key)
                     if isinstance(cval, dict) and isinstance(cval.get("schedule"), dict):
                         assert "content" not in cval["schedule"]
                         assert "parts" not in cval["schedule"]
@@ -1450,7 +1450,7 @@ def test_v0_15_0_dynamic_output_limits_all_4_sites_multimodal_parallel_and_error
                     except (asyncio.CancelledError, Exception):
                         pass
             s4.interactions.close()
-            s4.journal.close()
+            s4._journal.close()
             s4._closed = True
             srv4a._open_sessions.pop("s-site4", None)
             srv4a._open_by_identity.clear()
@@ -1721,7 +1721,7 @@ def test_v0_15_0_load_skill_32k_vs_200k_and_recall_context_large_verbatim_overfl
             assert reconstructed_recall["messages"][1]["content"] == big_asst_hist_1
             rc_fact = next(f for f in srec.tool_facts("main") if f["name"] == "recall_context")
             assert isinstance(rc_fact.get("continuation"), dict)
-            rc_call_rec = srec.journal.records.get(f"call:{rc_fact['callRef']}")
+            rc_call_rec = srec._journal.records.get(f"call:{rc_fact['callRef']}")
             assert isinstance(rc_call_rec["evidence"].get("artifactRef"), str)
             assert "value" not in rc_call_rec["evidence"]
             _assert_all_journal_rows_under_1mib(_session_paths(tmp_path / "recall_srv", "s-rec").journal_path)
@@ -1884,16 +1884,15 @@ def test_v0_15_0_scheduling_row_budget_ack_chunking_and_recovery_delivered_guard
 
         class _FakeHost:
             def __init__(self, journal: Journal) -> None:
-                self.journal = journal
-                self.records = journal.records
+                self._journal = journal
                 self.commit_count = 0
 
             def get_conversation(self, cid: str) -> dict[str, Any] | None:
-                return self.records.get(f"conversation:{cid}")
+                return self._journal.records.get(f"conversation:{cid}")
 
             def commit_changes(self, ch: list[dict[str, Any]]) -> None:
                 self.commit_count += 1
-                self.journal.append(ch)
+                self._journal.append(ch)
 
             async def run_with_commit_lock(self, fn: Any) -> Any:
                 return fn()
@@ -1977,12 +1976,12 @@ def test_v0_15_0_scheduling_row_budget_ack_chunking_and_recovery_delivered_guard
 
             # Simulate an ACK chunk having already committed schedule.ack="running" on sibling B right before SIGKILL!
             b_call_key = next(
-                k for k in list(sg1.journal.records)
-                if k.startswith("call:") and isinstance(sg1.journal.records.get(k), dict) and sg1.journal.records.get(k).get("name") == "slow_b"
+                k for k in list(sg1._journal.records)
+                if k.startswith("call:") and isinstance(sg1._journal.records.get(k), dict) and sg1._journal.records.get(k).get("name") == "slow_b"
             )
-            b_rec = dict(sg1.journal.records.get(b_call_key))
+            b_rec = dict(sg1._journal.records.get(b_call_key))
             b_rec["schedule"] = {**(b_rec.get("schedule") or {}), "ack": "running"}
-            sg1.journal.append([call_change(b_rec)])
+            sg1._journal.append([call_change(b_rec)])
 
             # Simulate abrupt SIGKILL (no graceful cancel)
             for drv in list(sg1.drivers.values()):
@@ -1994,7 +1993,7 @@ def test_v0_15_0_scheduling_row_budget_ack_chunking_and_recovery_delivered_guard
                         pass
             sib_b_release.set()
             sg1.interactions.close()
-            sg1.journal.close()
+            sg1._journal.close()
             sg1._closed = True
             srv_g1._open_sessions.pop("s-guard", None)
             srv_g1._open_by_identity.clear()
@@ -2017,7 +2016,7 @@ def test_v0_15_0_scheduling_row_budget_ack_chunking_and_recovery_delivered_guard
             assert sg2.turns("main")[-1]["output"] == "no-double-delivery"
 
             # Sibling B MUST have schedule.delivered == True AND MUST NOT be double-delivered as tool_scheduling_results!
-            b_after = sg2.journal.records.get(b_call_key)
+            b_after = sg2._journal.records.get(b_call_key)
             assert b_after["schedule"]["delivered"] is True
             late_sched_persisted = [
                 m for m in sg2.messages("main")
@@ -2163,9 +2162,15 @@ def test_v0_15_0_review_regressions_surrogates_nullish_schedule_and_ack_paired_r
             # Also verify defensive sanitize_utf8 fallback in BatchContext.write_call_terminal_locked (dispatch.py:138)
             committed_records: list[dict[str, Any]] = []
 
-            class _MiniHost:
-                records: dict[str, Any] = {}
+            class _MiniSurface:
                 providers: dict[str, Any] = {}
+
+            class _MiniJournal:
+                records: dict[str, Any] = {}
+
+            class _MiniHost:
+                _journal = _MiniJournal()
+                _surface = _MiniSurface()
                 def get_conversation(self, _cid: str) -> dict[str, Any] | None:
                     return {"conversationId": _cid, "lifecycle": "active"}
                 def effective_limits(self, _profile: Any) -> dict[str, Any]:
@@ -2279,10 +2284,10 @@ def test_v0_15_0_review_regressions_surrogates_nullish_schedule_and_ack_paired_r
             await asyncio.wait_for(s2_hitl_ready.wait(), timeout=5.0)
 
             s1_call_key = next(
-                k for k in list(sa1.journal.records)
-                if k.startswith("call:") and isinstance(sa1.journal.records.get(k), dict) and sa1.journal.records.get(k).get("name") == "slow_s1"
+                k for k in list(sa1._journal.records)
+                if k.startswith("call:") and isinstance(sa1._journal.records.get(k), dict) and sa1._journal.records.get(k).get("name") == "slow_s1"
             )
-            s1_before = sa1.journal.records.get(s1_call_key)
+            s1_before = sa1._journal.records.get(s1_call_key)
             assert s1_before["status"] == "running"
             assert s1_before["schedule"]["ack"] == "running"
 
@@ -2310,8 +2315,8 @@ def test_v0_15_0_review_regressions_surrogates_nullish_schedule_and_ack_paired_r
         try:
             sa2 = await srv_a2.open_session("s-ack-paired")
             # Confirm on-disk pre-recovery state: slow_s1 is STILL genuinely status="running" with ack="running"!
-            assert sa2.journal.records.get(s1_call_key)["status"] == "running"
-            assert sa2.journal.records.get(s1_call_key)["schedule"]["ack"] == "running"
+            assert sa2._journal.records.get(s1_call_key)["status"] == "running"
+            assert sa2._journal.records.get(s1_call_key)["schedule"]["ack"] == "running"
 
             rec_out = await sa2.recover()
             assert len(rec_out["resumedInteractions"]) == 1
@@ -2319,14 +2324,14 @@ def test_v0_15_0_review_regressions_surrogates_nullish_schedule_and_ack_paired_r
             # Right after recover(), non-idempotent dispatched slow_s1 MUST be settled to failed
             # (interrupted-unknown, effectUncertain=True), MUST NOT have schedule.delivered == True yet
             # (since it was ALREADY ACK-paired!), and MUST still be picked up by collect_undelivered_late_settled!
-            s1_post_recover = sa2.journal.records.get(s1_call_key)
+            s1_post_recover = sa2._journal.records.get(s1_call_key)
             assert s1_post_recover["status"] == "failed"
             assert s1_post_recover["error"]["code"] == "interrupted-unknown"
             assert s1_post_recover.get("effectUncertain") is True
             assert s1_post_recover["schedule"].get("ack") == "running"
             assert s1_post_recover["schedule"].get("delivered") is not True
             undel = collect_undelivered_late_settled(
-                sa2.journal.records,
+                sa2._journal.records,
                 conversation_id="main",
                 turn_id=s1_post_recover["turnId"],
             )
@@ -2354,7 +2359,7 @@ def test_v0_15_0_review_regressions_surrogates_nullish_schedule_and_ack_paired_r
                 and s1_post_recover["callRef"] in str(m.get("content", ""))
                 for m in rec_step_msgs[-1]
             )
-            assert sa2.journal.records.get(s1_call_key)["schedule"]["delivered"] is True
+            assert sa2._journal.records.get(s1_call_key)["schedule"]["delivered"] is True
             await sa2.close()
         finally:
             await srv_a2.close()

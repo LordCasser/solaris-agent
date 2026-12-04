@@ -21,8 +21,8 @@
 ## 子模块
 
 - [prompts/](prompts/README.md)：随 wheel 分发的 8 份系统提示词资产与缓存加载器（叶子层）。
-- [tools/](tools/README.md)：纯叶子工具基础件——参数外化与校验、内容寻址证据存储（含 `has_transferred_artifacts` 扫描 `inbox:* ∪ delegation:*`）、有界模型回执投影、调用记录（含 `is_call_idempotent`）、参数 Schema 校验与 `submit_turn_output`（叶子层）。
+- [tools/](tools/README.md)：纯叶子工具基础件——参数外化与校验、内容寻址证据存储、物理多模态图片 `.bin` 附件 I/O（`image_artifact.py`）、按需延迟加载 stdio MCP 客户端与转换器（`mcp_client.py` / `mcp_tool.py`）、有界模型回执投影、调用记录、参数 Schema 校验与 `submit_turn_output`（叶子层）。
 - [scheduler/](scheduler/README.md)：基于 `asyncio.Task` 的五车道重叠 `TurnScheduler`、异步调度状态机与有界后台任务管理器（叶子层）。
-- [collaboration/](collaboration/README.md)：Layer 3 持久化 `Inbox`、四源唤醒 `observe`（含 `lastTurnId` 与未见已结案委派唤醒）、统一 `DependencyWaitGraph`（`explicit ∪ activeDelegation`）、委派原子结案内核 `settlement.py` 以及全部 8 个内置协作工具（`spawn` / `configure` / `cancel` / `close` / `observe` / `ask` / `delegate` / `send`）。
-- [context/](context/README.md)：Layer 4 四段工具装配（`tool_assembly.py`，含第 8 协作工具 `conversation_delegate`）、消息构建与历史工具折叠、原生 `role: "event"` 原子闭合上下文单元、选择性压缩计划、冻结请求装配、统一出生绑定与 O(1) 校准模型选择（`selection.py`）及单事件异步调度结果投影。
-- [execution/](execution/README.md)：Layer 2 11 相位 `ConversationTurnDriver`、边界提交漏斗（物化 `stagedEvents` 与 `delegation_settled` + 单事件 `route_handoff`）、冻结请求采样、批量准入与领域/内置工具派发（`PairReceipts` 严格回标 `observedByDelegator`）、按委派子 Turn 解耦的 `CompletionGate` Step ②（含 QNX 隔离、`WUNTRACED`、`SIGTTIN`、OTP `DOWN`）、三维配额、单飞选择性压缩、物理序历史召回与两阶段崩溃恢复（4 类委派恢复 + `wait_graph` 重建 + 统一 `attempt`/`call` 故障收敛）。
+- [collaboration/](collaboration/README.md)：Layer 3 持久化 `Inbox`、四源唤醒 `observe`、统一 `DependencyWaitGraph`、委派原子结案内核 `settlement.py` 以及全部 8 个内置协作工具（`spawn` / `configure` / `cancel` / `terminate` / `observe` / `ask` / `delegate` / `send`）。
+- [context/](context/README.md)：Layer 4 四段工具装配（`tool_assembly.py`）、消息构建与历史工具折叠、原生 `role: "event"` 原子闭合上下文单元、选择性压缩计划、冻结请求装配（协议感知输入估值）、统一出生绑定与 O(1) 校准策略（`selection.py`）及单事件异步调度结果投影。
+- [execution/](execution/README.md)：Layer 2 11 相位 `ConversationTurnDriver`、通用有界分批提交器（`commit_batches.py`）、边界提交漏斗、冻结请求采样、批量准入与领域/内置工具派发、`CompletionGate`、三维配额、单飞选择性压缩、物理序历史召回以及拆分为主收敛 `recovery.py` 与 HITL 续接 `recovery_hitl.py` 的两阶段崩溃恢复。

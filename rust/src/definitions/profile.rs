@@ -131,26 +131,37 @@ pub enum MetadataOverride {
     Set(Value),
 }
 
-/// Three-way reasoning effort override distinguishing omitted (`Inherit`), explicit `null` (`Clear`),
+/// Three-way reasoning effort override distinguishing omitted (`Unspecified`), explicit `null` (`Clear`),
 /// and an explicit effort tier (`Set`).
+///
+/// - `Unspecified`: caller omitted the field (at birth, resolves via profile default rules; in a
+///   configure patch, retains the current value).
+/// - `Clear`: explicitly clears `activeBinding.effort` (`null`, omitted on wire).
+/// - `Set(String)`: explicitly binds a reasoning effort string (no `.trim()`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum EffortOverride {
-    /// Keep existing / inherit profile default (default).
+    /// Omitted by caller (birth resolves via profile default; configure patch keeps current value).
     #[default]
-    Inherit,
+    Unspecified,
     /// Explicitly clear `activeBinding.effort` (`null`).
     Clear,
     /// Explicitly bind a reasoning effort string (no `.trim()`).
     Set(String),
 }
 
-/// Three-way `maxOutputTokens` override distinguishing omitted (`Inherit`), explicit `null` (`Clear` ->
-/// reset to profile clamped default or omit), and an explicit positive limit (`Set`).
+/// Three-way `maxOutputTokens` override distinguishing omitted (`Unspecified`), explicit `null`
+/// (`Clear` -> reset to profile clamped default or omit), and an explicit positive limit (`Set`).
+///
+/// - `Unspecified`: caller omitted the field (at birth, resolves via profile default rules; in a
+///   configure patch, retains the current value).
+/// - `Clear`: explicitly clears custom `maxOutputTokens` override (falls back to clamped
+///   `profile.models.max_output_tokens`, or omits the key when profile sets none).
+/// - `Set(u64)`: explicitly binds a positive `maxOutputTokens` ceiling.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum MaxOutputTokensOverride {
-    /// Keep existing / inherit profile default (default).
+    /// Omitted by caller (birth resolves via profile default; configure patch keeps current value).
     #[default]
-    Inherit,
+    Unspecified,
     /// Explicitly clear custom `maxOutputTokens` (`null`).
     Clear,
     /// Explicitly bind a positive `maxOutputTokens` ceiling.
@@ -198,8 +209,8 @@ impl ConversationConfigurePatch {
 
     pub fn is_empty(&self) -> bool {
         self.model.is_none()
-            && self.effort == EffortOverride::Inherit
-            && self.max_output_tokens == MaxOutputTokensOverride::Inherit
+            && self.effort == EffortOverride::Unspecified
+            && self.max_output_tokens == MaxOutputTokensOverride::Unspecified
     }
 }
 
@@ -665,11 +676,21 @@ pub struct ProfileModelsOptions {
 pub struct DelegationOptions {
     pub allowed_profiles: Vec<String>,
     pub max_depth: u32,
-    pub max_active_children: u32,
+    /// Maximum number of non-closed direct children (including in-flight `pendingSpawn`
+    /// reservations) a parent conversation may hold simultaneously. Persistent children occupy
+    /// a slot while `idle | active | paused` and release it immediately upon `terminate()`.
+    pub max_open_children: u32,
     pub default_retention: Option<RetentionPolicy>,
     pub allow_communication: Option<bool>,
     pub allow_configure: Option<bool>,
     pub inherit_skills: InheritSkillsMode,
+}
+
+impl DelegationOptions {
+    pub fn with_max_open_children(mut self, max_open_children: u32) -> Self {
+        self.max_open_children = max_open_children;
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default)]

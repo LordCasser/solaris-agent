@@ -1,5 +1,5 @@
 //! Durable per-conversation Inbox (`conv:<cid>:inbox:<msgId>`) and native `conversation_inbox_delivery` event draining (Layer 3).
-//! Supports both peer-to-peer `conversation_send` and host-side `post_event` (with `coalesceKey` & `wake`).
+//! Supports both peer-to-peer `conversation_send` and host-side `post_to_inbox` (with `coalesceKey` & `wake`).
 
 use std::collections::BTreeMap;
 

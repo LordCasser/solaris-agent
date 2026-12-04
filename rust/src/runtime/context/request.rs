@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::definitions::ProfileDefinition;
 use crate::errors::Result;
-use crate::llm::chat_completions::estimate_input_tokens;
+use crate::llm::estimate::estimate_input_tokens;
 use crate::records::runtime_event::{
     EVENT_TASK_BOARD_NOTICE, EVENT_TOOL_CHANGES_NOTICE, build_runtime_event_message,
 };
@@ -96,12 +96,13 @@ pub(crate) fn build_request_record(
     owner: Value,
     model_key: &str,
     provider_id: &str,
+    provider_type: Option<&str>,
     payload: &Value,
     budget: &ContextBudget,
     created_at: &str,
     model_binding_hash: Option<&str>,
 ) -> Value {
-    let est = estimate_input_tokens(payload);
+    let est = estimate_input_tokens(payload, provider_type);
     let mut rec = json!({
         "requestRef": request_ref,
         "purpose": purpose,

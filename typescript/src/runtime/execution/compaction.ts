@@ -16,6 +16,7 @@ import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
 import type { CompactionViewRecord, StoredMessage } from '../../records/conversation.js';
+import { raceWithAbort } from '../../util/async.js';
 import { isJsonObject, onlyKeys } from '../../util/json.js';
 import {
   buildCompactionDirectivePrompt,
@@ -35,7 +36,6 @@ import {
   type SidebandPort,
   type SidebandSnapshot,
 } from '../sideband.js';
-import { raceWithAbort } from './types.js';
 
 export type CompactionTriggerKind = 'background' | 'blocking' | 'manual';
 
@@ -223,6 +223,7 @@ function fitCompactionSnapshotToBudget(params: {
     const messages: ModelMessage[] = [...historyMsgs, { role: 'user', content: promptText }];
     const { budget } = computeBudgetWithRaw({
       entry: modelChoice.entry,
+      protocol: modelChoice.provider.type,
       maxOutputTokens: modelChoice.maxOutputTokens,
       headroomOverride: port.headroomTokens,
       messages,
@@ -282,7 +283,10 @@ export class CompactionCoordinator {
   private inFlight: InFlightCompaction | null = null;
   private activeCount = 0;
 
-  constructor(private readonly onEvent?: (event: CompactionLifecycleEvent) => void) {}
+  constructor(
+    private readonly onEvent?: (event: CompactionLifecycleEvent) => void,
+    private readonly onSettled?: () => void,
+  ) {}
 
   /** Whether a compaction sideband is currently running on this conversation. */
   isInFlight(): boolean {
@@ -337,6 +341,7 @@ export class CompactionCoordinator {
       .finally(() => {
         parentSignal?.removeEventListener('abort', onParentAbort);
         if (this.inFlight?.promise === entryPromise) this.inFlight = null;
+        this.onSettled?.();
       });
     this.inFlight = {
       promise: entryPromise,
@@ -390,6 +395,7 @@ export class CompactionCoordinator {
     const promise = this.executeSingle(port, { ...options, signal: controller.signal }, 'blocking').finally(() => {
       parentSignal?.removeEventListener('abort', onParentAbort);
       if (this.inFlight?.promise === promise) this.inFlight = null;
+      this.onSettled?.();
     });
     this.inFlight = {
       promise,
@@ -451,6 +457,7 @@ export class CompactionCoordinator {
     const promise = this.executeSingle(port, { ...options, signal: controller.signal }, 'manual', explicitFlags).finally(() => {
       parentSignal?.removeEventListener('abort', onParentAbort);
       if (this.inFlight?.promise === promise) this.inFlight = null;
+      this.onSettled?.();
     });
     this.inFlight = {
       promise,

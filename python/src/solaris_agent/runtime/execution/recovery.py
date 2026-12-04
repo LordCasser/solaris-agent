@@ -1,12 +1,9 @@
-"""Two-phase explicit crash recovery convergence (SIGKILL) and Point 3 recovered HITL resumption."""
+"""Two-phase explicit crash recovery convergence (SIGKILL)."""
 
 import asyncio
-import inspect
 import json
-from typing import Any, Callable
+from typing import Any
 
-from ...definitions.profile import resolve_tool_output_limit
-from ...errors import ServiceError
 from ...records.attempt import attempt_change
 from ...records.conversation import (
     CONVERSATION_PREFIX,
@@ -19,7 +16,6 @@ from ...records.conversation import (
     load_conversation_messages,
     load_conversation_turns,
     load_pending_directives,
-    load_session_overrides,
     maybe_reset_foreground_on_close,
     message_change,
     message_key,
@@ -38,7 +34,7 @@ from ...records.delegation import (
     settle_delegation_record,
 )
 from ...records.interaction import interaction_change, load_interactions
-from ...surface.tool_pool import recheck_domain_tool_dispatch
+from ...records.runtime_event import materialize_staged_events_locked
 from ...util.ids import new_ref
 from ...util.json_copy import clone
 from ...util.time import expired, now
@@ -47,57 +43,14 @@ from ..collaboration.settlement import (
     build_close_delegation_settlements,
     build_pause_delegation_settlements,
     build_turn_terminal_delegation_settlements,
-    commit_bounded_settlement_batches,
-    materialize_staged_events_locked,
 )
-from ..context.selection import resolve_conversation_context_tokens
 from ..interaction import (
-    approval_denied_receipt,
     approval_timeout_receipt,
     ask_user_fail_timeout_receipt,
     ask_user_timeout_receipt,
 )
-from ..scheduler.turn_scheduler import ScheduledCall
-from ..tools.arguments import resolve_prepared_reference
-from ..tools.evidence import store_evidence
-from ..tools.projection import projected_content
 from ..tools.records import call_change, error_content, is_call_idempotent
-from .boundary import CallbackContext, conv_meta_pair
-from .quotas import ToolWatchdog
-
-
-async def await_interaction_or_abort(
-    settled_fut: asyncio.Future[dict[str, Any]],
-    call_cancel: asyncio.Event,
-    batch_abort: asyncio.Event,
-    turn_cancel: asyncio.Event,
-) -> dict[str, Any] | None:
-    if settled_fut.done():
-        if settled_fut.cancelled():
-            return None
-        return settled_fut.result()
-    if call_cancel.is_set() or batch_abort.is_set() or turn_cancel.is_set():
-        return None
-    w_call = asyncio.create_task(call_cancel.wait())
-    w_batch = asyncio.create_task(batch_abort.wait())
-    w_turn = asyncio.create_task(turn_cancel.wait())
-    try:
-        done, pending = await asyncio.wait(
-            {settled_fut, w_call, w_batch, w_turn},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for p in pending:
-            if p is not settled_fut:
-                p.cancel()
-        if settled_fut in done:
-            if settled_fut.cancelled():
-                return None
-            return settled_fut.result()
-        return None
-    finally:
-        w_call.cancel()
-        w_batch.cancel()
-        w_turn.cancel()
+from .commit_batches import commit_bounded_settlement_batches
 
 
 def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: str) -> None:
@@ -109,7 +62,7 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
         or (hasattr(host, "is_closing") and host.is_closing(cid))
     ):
         return
-    sec = getattr(host.journal, "secondary_meta", None)
+    sec = getattr(host._journal, "secondary_meta", None)
     if sec is not None:
         unpaired_refs, assistant_indices = sec.find_unpaired_tool_refs(cid)
         if not unpaired_refs:
@@ -117,11 +70,11 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
         msgs = [
             m
             for idx in assistant_indices
-            if isinstance((m := host.journal.records.get(message_key(cid, idx))), dict)
+            if isinstance((m := host._journal.records.get(message_key(cid, idx))), dict)
         ]
         paired_refs: set[str] = set()
     else:
-        msgs = load_conversation_messages(host.journal.records, cid)
+        msgs = load_conversation_messages(host._journal.records, cid)
         paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
         unpaired_refs = None
     call_mark_changes: list[dict[str, Any]] = []
@@ -136,7 +89,7 @@ def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: st
                     continue
                 if unpaired_refs is not None and cref not in unpaired_refs:
                     continue
-                call_obj = host.journal.records.get(f"call:{cref}")
+                call_obj = host._journal.records.get(f"call:{cref}")
                 rc_parts: list[dict[str, Any]] | None = None
                 if isinstance(call_obj, dict) and call_obj.get("status") != "running":
                     rc = call_obj.get("receiptContent") or error_content(
@@ -240,18 +193,18 @@ async def recover_session(host: Any) -> dict[str, Any]:
         skip_cids = live_running_cids | closing_cids
         root_cid = host.root_conversation_id() if hasattr(host, "root_conversation_id") else None
 
-        sec = getattr(host.journal, "secondary_meta", None)
+        sec = getattr(host._journal, "secondary_meta", None)
         conv_keys = (
             list(sec.active_conversation_keys)
             if sec is not None
-            else [k for k in host.journal.records if k.startswith(CONVERSATION_PREFIX)]
+            else [k for k in host._journal.records if k.startswith(CONVERSATION_PREFIX)]
         )
-        open_subtree_targets = find_open_subtree_close_targets(host.journal.records)
+        open_subtree_targets = find_open_subtree_close_targets(host._journal.records)
         subtree_close_cids: set[str] = set()
         subtree_members_by_target: dict[str, set[str]] = {t: {t} for t in open_subtree_targets}
         if open_subtree_targets:
             for key in conv_keys:
-                val = host.journal.records.get(key)
+                val = host._journal.records.get(key)
                 if not isinstance(val, dict):
                     continue
                 cid_i = val["conversationId"]
@@ -263,7 +216,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         if cid_i not in skip_cids:
                             subtree_close_cids.add(cid_i)
                     seen_anc.add(cur_id)
-                    c_rec = host.journal.records.get(conversation_key(cur_id))
+                    c_rec = host._journal.records.get(conversation_key(cur_id))
                     if not isinstance(c_rec, dict):
                         break
                     p_id = c_rec.get("parentId")
@@ -271,7 +224,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
 
         closed_cids_on_disk: set[str] = set()
         for key in conv_keys:
-            val = host.journal.records.get(key)
+            val = host._journal.records.get(key)
             if isinstance(val, dict):
                 cid = val["conversationId"]
                 if cid not in skip_cids and (
@@ -281,7 +234,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
 
         pending_all = [
             rec
-            for rec in load_interactions(host.journal.records, status="pending")
+            for rec in load_interactions(host._journal.records, status="pending")
             if rec["conversationId"] not in skip_cids
         ]
         expired_ids: dict[str, dict[str, Any]] = {}
@@ -311,10 +264,10 @@ async def recover_session(host: Any) -> dict[str, Any]:
         running_call_keys = (
             [f"call:{cref}" for cref in list(sec.active_running_calls)]
             if sec is not None
-            else [k for k in host.journal.records if k.startswith("call:")]
+            else [k for k in host._journal.records if k.startswith("call:")]
         )
         for key in running_call_keys:
-            val = host.journal.records.get(key)
+            val = host._journal.records.get(key)
             if not isinstance(val, dict):
                 continue
             call_cid = val.get("conversationId")
@@ -326,9 +279,9 @@ async def recover_session(host: Any) -> dict[str, Any]:
             if iid and iid in unexpired_by_id:
                 continue
             if iid and call_cid not in closed_cids_on_disk:
-                call_conv = host.journal.records.get(f"conversation:{call_cid}") if isinstance(call_cid, str) else None
+                call_conv = host._journal.records.get(f"conversation:{call_cid}") if isinstance(call_cid, str) else None
                 if isinstance(call_conv, dict) and call_conv.get("lifecycle") == "paused":
-                    settled_inter = host.journal.records.get(f"interaction:{iid}")
+                    settled_inter = host._journal.records.get(f"interaction:{iid}")
                     if isinstance(settled_inter, dict) and settled_inter.get("status") == "resolved":
                         continue
             if iid and iid in cancelled_closed_inter_ids:
@@ -394,7 +347,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         "receiptIsError": True,
                         "finishedAt": stamp,
                     }
-                elif is_call_idempotent(host.surface, val.get("name", "")):
+                elif is_call_idempotent(host._surface, val.get("name", "")):
                     upd_call = {
                         **val,
                         "status": "failed",
@@ -440,12 +393,12 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 if att_seq is None:
                     att_seq = sec.latest_seq.get(att_key)
                 full_att = (
-                    host.journal.read_record_at_seq(att_key, att_seq)
-                    if att_seq is not None and hasattr(host.journal, "read_record_at_seq")
+                    host._journal.read_record_at_seq(att_key, att_seq)
+                    if att_seq is not None and hasattr(host._journal, "read_record_at_seq")
                     else None
                 )
                 if not isinstance(full_att, dict):
-                    full_att = host.journal.records.get(att_key)
+                    full_att = host._journal.records.get(att_key)
                 if (
                     isinstance(full_att, dict)
                     and full_att.get("status") == "pending"
@@ -464,10 +417,10 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     if att_cid in closed_cids_on_disk:
                         closed_swept_cids.add(att_cid)
         else:
-            for att_key in list(host.journal.records):
+            for att_key in list(host._journal.records):
                 if not att_key.startswith("attempt:"):
                     continue
-                full_att = host.journal.records.get(att_key)
+                full_att = host._journal.records.get(att_key)
                 if (
                     isinstance(full_att, dict)
                     and full_att.get("status") == "pending"
@@ -494,7 +447,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
         skipped_paused_inter_ids: set[str] = set()
         compatible = host.implementation_info()["compatible"]
         for key in conv_keys:
-            val = host.journal.records.get(key)
+            val = host._journal.records.get(key)
             if not isinstance(val, dict):
                 continue
             cid = val["conversationId"]
@@ -512,11 +465,11 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     unpaired_assistant_msgs = [
                         m
                         for idx in assistant_indices
-                        if isinstance((m := host.journal.records.get(message_key(cid, idx))), dict)
+                        if isinstance((m := host._journal.records.get(message_key(cid, idx))), dict)
                     ]
                 paired_refs: set[str] = set()
             else:
-                msgs = load_conversation_messages(host.journal.records, cid)
+                msgs = load_conversation_messages(host._journal.records, cid)
                 paired_refs = {m.get("callRef") for m in msgs if m.get("role") == "tool" and m.get("callRef")}
                 unpaired_refs = set()
                 has_unpaired = False
@@ -532,12 +485,12 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                     has_live_unpaired = True
                 unpaired_assistant_msgs = msgs
 
-            running_tid = host.journal.active_running_turn_id(cid) if sec is not None else None
+            running_tid = host._journal.active_running_turn_id(cid) if sec is not None else None
             if sec is not None:
-                raw_rt = host.journal.records.get(turn_key(cid, running_tid)) if running_tid else None
+                raw_rt = host._journal.records.get(turn_key(cid, running_tid)) if running_tid else None
                 running_turn = raw_rt if isinstance(raw_rt, dict) and raw_rt.get("status") == "running" else None
             else:
-                turns = load_conversation_turns(host.journal.records, cid)
+                turns = load_conversation_turns(host._journal.records, cid)
                 running_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
 
             resolved_unpaired_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -545,13 +498,13 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 for cref in sorted(unpaired_refs):
                     if cref in live_call_refs:
                         continue
-                    c_chk = host.journal.records.get(f"call:{cref}")
+                    c_chk = host._journal.records.get(f"call:{cref}")
                     if (
                         isinstance(c_chk, dict)
                         and c_chk.get("status") == "running"
                         and isinstance(c_chk.get("interactionId"), str)
                     ):
-                        i_chk = host.journal.records.get(f"interaction:{c_chk['interactionId']}")
+                        i_chk = host._journal.records.get(f"interaction:{c_chk['interactionId']}")
                         if isinstance(i_chk, dict) and i_chk.get("status") == "resolved":
                             resolved_unpaired_items.append((c_chk, i_chk))
 
@@ -571,7 +524,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     )
                     t_id = running_turn["turnId"] if running_turn else first_inter_tid
                     r_id = running_turn["requestId"] if running_turn else new_ref()
-                    if running_turn is None and not isinstance(host.journal.records.get(turn_key(cid, t_id)), dict):
+                    if running_turn is None and not isinstance(host._journal.records.get(turn_key(cid, t_id)), dict):
                         phase3_settlements.append(
                             turn_change({
                                 "turnId": t_id,
@@ -596,7 +549,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         phase1_rest.append(conversation_change(upd))
                     pending_items = []
                     for inter in live_pending:
-                        c_obj = host.journal.records.get(f"call:{inter['callRef']}")
+                        c_obj = host._journal.records.get(f"call:{inter['callRef']}")
                         if isinstance(c_obj, dict):
                             fut = host.interactions.attach_recovered_pending(inter)
                             pending_items.append({"call": clone(c_obj), "interaction": clone(inter), "settled": fut})
@@ -625,7 +578,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     phase1_rest.append(conversation_change(upd))
                 # Recovery delegation case (3): WUNTRACED pause settles running & queued delegations.
                 p_del_changes, _ = build_pause_delegation_settlements(
-                    host.journal.records,
+                    host._journal.records,
                     target_cid=cid,
                     pause_reason="implementation-drift",
                     stamp=stamp,
@@ -658,7 +611,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                             if not cref or cref in paired_refs or cref not in unpaired_refs:
                                 continue
                             paired_refs.add(cref)
-                            c_obj = updated_calls.get(cref) or host.journal.records.get(f"call:{cref}")
+                            c_obj = updated_calls.get(cref) or host._journal.records.get(f"call:{cref}")
                             if isinstance(c_obj, dict):
                                 c_sched = c_obj.get("schedule")
                                 if (
@@ -727,12 +680,12 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     closed_running_turns = [
                         t
                         for tid in running_tids
-                        if isinstance((t := host.journal.records.get(turn_key(cid, tid))), dict)
+                        if isinstance((t := host._journal.records.get(turn_key(cid, tid))), dict)
                         and t.get("status") == "running"
                     ]
                 else:
                     closed_running_turns = [
-                        t for t in load_conversation_turns(host.journal.records, cid) if t.get("status") == "running"
+                        t for t in load_conversation_turns(host._journal.records, cid) if t.get("status") == "running"
                     ]
                 for rt in closed_running_turns:
                     phase3_settlements.append(
@@ -745,7 +698,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         })
                     )
                     closed_dirty = True
-                for pd in load_pending_directives(host.journal.records, cid, only_queued=True):
+                for pd in load_pending_directives(host._journal.records, cid, only_queued=True):
                     pd_k = pending_directive_key(cid, pd["requestId"])
                     if pd_k not in cancelled_pd_keys:
                         phase3_settlements.append(
@@ -755,7 +708,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         )
                         cancelled_pd_keys.add(pd_k)
                         closed_dirty = True
-                for im in load_queued_inbox(host.journal.records, cid):
+                for im in load_queued_inbox(host._journal.records, cid):
                     phase3_settlements.append(
                         inbox_change(cid, build_cancelled_inbox_tombstone(im, cancelled_at=stamp))
                     )
@@ -825,7 +778,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     # Recovery delegation cases (1) & (2): running delegation -> failed;
                     # if ephemeral auto-closing, other queued delegations -> closed.
                     t_del_changes, _ = build_turn_terminal_delegation_settlements(
-                        host.journal.records,
+                        host._journal.records,
                         target_cid=cid,
                         target_turn_id=running_turn["turnId"],
                         status="failed",
@@ -843,7 +796,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         phase3_settlements.append(ch)
                 elif is_ephemeral:
                     c_del_changes, _ = build_close_delegation_settlements(
-                        host.journal.records,
+                        host._journal.records,
                         closing_cids={cid},
                         stamp=stamp,
                         already_settled_refs=settled_delegation_refs,
@@ -862,7 +815,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     upd["closedAt"] = stamp
                     upd["stagedEvents"] = []
                     upd["updatedAt"] = stamp
-                    for pd in load_pending_directives(host.journal.records, cid, only_queued=True):
+                    for pd in load_pending_directives(host._journal.records, cid, only_queued=True):
                         pd_k = pending_directive_key(cid, pd["requestId"])
                         if pd_k not in cancelled_pd_keys:
                             phase3_settlements.append(
@@ -871,7 +824,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                 )
                             )
                             cancelled_pd_keys.add(pd_k)
-                    for im in load_queued_inbox(host.journal.records, cid):
+                    for im in load_queued_inbox(host._journal.records, cid):
                         phase3_settlements.append(
                             inbox_change(cid, build_cancelled_inbox_tombstone(im, cancelled_at=stamp))
                         )
@@ -935,13 +888,13 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 paused_surviving_turns.add((cid, running_turn["turnId"]))
 
             if val["lifecycle"] == "idle" and cid not in idle_to_drain:
-                has_queued_pd = bool(load_pending_directives(host.journal.records, cid, only_queued=True))
+                has_queued_pd = bool(load_pending_directives(host._journal.records, cid, only_queued=True))
                 has_wake_inbox = any(
                     m.get("wake") == "always"
-                    for m in load_queued_inbox(host.journal.records, cid)
+                    for m in load_queued_inbox(host._journal.records, cid)
                 ) and not any(
                     r.get("kind") == "ask_user"
-                    for r in load_interactions(host.journal.records, conversation_id=cid, status="pending")
+                    for r in load_interactions(host._journal.records, conversation_id=cid, status="pending")
                 )
                 if has_queued_pd or has_wake_inbox:
                     idle_to_drain.append(cid)
@@ -949,7 +902,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
         # Sweep any open delegations still targeting already-'closed' conversations (mid-close crash recovery).
         if closed_cids_on_disk:
             closed_del_changes, _ = build_close_delegation_settlements(
-                host.journal.records,
+                host._journal.records,
                 closing_cids=closed_cids_on_disk,
                 stamp=stamp,
                 already_settled_refs=settled_delegation_refs,
@@ -969,7 +922,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
             (item["cid"], item["turn_id"]) for item in resume_launches
         } | paused_surviving_turns
         for lcid in live_running_cids:
-            ltid = host.journal.active_running_turn_id(lcid) if sec is not None else None
+            ltid = host._journal.active_running_turn_id(lcid) if sec is not None else None
             if not ltid:
                 lconv = host.get_conversation(lcid)
                 if isinstance(lconv, dict):
@@ -980,7 +933,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
         dead_del_outcome = build_cancelled_delegation_outcome(
             "Delegator turn is no longer active after crash recovery."
         )
-        for d in load_all_delegations(host.journal.records):
+        for d in load_all_delegations(host._journal.records, statuses=frozenset({"queued"})):
             dref = d["delegationRef"]
             if dref in settled_delegation_refs:
                 continue
@@ -996,7 +949,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
             settled_delegation_refs.add(dref)
             t_cid = d.get("targetConversationId")
             if isinstance(t_cid, str) and t_cid:
-                for pd in load_pending_directives(host.journal.records, t_cid, only_queued=True):
+                for pd in load_pending_directives(host._journal.records, t_cid, only_queued=True):
                     if pd.get("delegationRef") == dref:
                         pd_k = pending_directive_key(t_cid, pd["requestId"])
                         if pd_k not in cancelled_pd_keys:
@@ -1010,7 +963,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
         closed_for_fg = ephemeral_closed_ids | closed_cids_on_disk
         if closed_for_fg:
             fg_ch = maybe_reset_foreground_on_close(
-                host.journal.records, closed_for_fg, stamp=stamp
+                host._journal.records, closed_for_fg, stamp=stamp
             )
             if fg_ch is not None:
                 phase1_priority.append(fg_ch)
@@ -1041,7 +994,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
             )
 
         # Rebuild in-memory wait_graph activeDelegation mirror edges from post-recovery truth.
-        host.wait_graph.rebuild_delegation_edges(host.journal.records)
+        host.wait_graph.rebuild_delegation_edges(host._journal.records)
 
         for item in resume_launches:
             host._driver_for(item["cid"]).start_turn(
@@ -1069,421 +1022,3 @@ async def recover_session(host: Any) -> dict[str, Any]:
             await host._drain_one_follow_up(cid)
     host.notify_state_change()
     return res
-
-
-async def commit_recovered_call_terminal(
-    driver: Any,
-    call_rec: dict[str, Any],
-    *,
-    status: str,
-    content: str,
-    is_error: bool,
-    parts: list[dict[str, Any]] | None = None,
-    error: dict[str, Any] | None = None,
-    evidence: dict[str, Any] | None = None,
-    continuation: dict[str, Any] | None = None,
-    dispatch_started: bool | None = None,
-) -> None:
-    host = driver.host
-
-    def _write() -> None:
-        live_c = host.get_conversation(driver.cid)
-        if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(driver.cid):
-            return
-        latest = host.records.get(f"call:{call_rec['callRef']}")
-        upd = dict(latest) if isinstance(latest, dict) else dict(call_rec)
-        upd["status"] = status
-        upd["receiptContent"] = content
-        upd["receiptIsError"] = is_error
-        if parts:
-            upd["receiptParts"] = parts
-        upd["finishedAt"] = now()
-        if dispatch_started is not None:
-            upd["dispatchStarted"] = dispatch_started
-        if error is not None:
-            upd["error"] = error
-        if evidence is not None:
-            upd["evidence"] = evidence
-        if continuation is not None:
-            upd["continuation"] = continuation
-        host.commit_changes([call_change(upd)])
-
-    await host.run_with_commit_lock(_write)
-
-
-async def resume_recovered_interactions(
-    driver: Any,
-    *,
-    turn_id: str,
-    request_id: str,
-    pending_calls: list[dict[str, Any]],
-    scheduling_enabled: bool,
-    pinned_profile: Any = None,
-) -> None:
-    """Resume unexpired pending ask_user / tool_approval interactions after SIGKILL recovery (Point 3 guard)."""
-    host = driver.host
-    cid = driver.cid
-    conv = host.get_conversation(cid)
-    if conv is None:
-        return
-    profile = pinned_profile if pinned_profile is not None else host.get_profile(conv["profileKey"])
-    limits = host.effective_limits(profile)
-    serial_set = set((profile.tool_scheduling or {}).get("serialTools") or [])
-    rec_surface = (
-        driver._pinned_core
-        if getattr(driver, "_pinned_core", None) is not None
-        else getattr(host, "surface", None)
-    )
-    providers_map = rec_surface.providers if rec_surface is not None else host.providers
-    recovered_context_tokens = resolve_conversation_context_tokens(
-        providers_map,
-        profile,
-        conv,
-        surface=rec_surface,
-        binding_fallback=getattr(host, "binding_fallback", "fallback"),
-        session_id=getattr(host, "session_id", ""),
-    )
-    tail_msg = host.journal.get_last_conversation_message(cid)
-    recovered_batch_size = max(1, len(pending_calls))
-    if (
-        isinstance(tail_msg, dict)
-        and tail_msg.get("role") == "assistant"
-        and isinstance(tail_msg.get("toolCalls"), list)
-    ):
-        recovered_batch_size = max(recovered_batch_size, len(tail_msg["toolCalls"]))
-    recovered_effective_limit = resolve_tool_output_limit(
-        recovered_context_tokens,
-        getattr(profile, "context", None),
-        recovered_batch_size,
-    )
-    assert driver._scheduling_turn is not None
-    loop = asyncio.get_running_loop()
-
-    exit_susp = driver._enter_suspend_phase()
-    exit_hitl = driver.quota_tracker.enter_hitl_wait()
-    try:
-        futs: list[asyncio.Future[None]] = []
-        for item in pending_calls:
-            call_rec = item["call"]
-            inter_rec = item["interaction"]
-            settled_fut = item["settled"]
-            fut: asyncio.Future[None] = loop.create_future()
-            futs.append(fut)
-
-            async def _handle_one(
-                _call: dict[str, Any] = call_rec,
-                _inter: dict[str, Any] = inter_rec,
-                _sfut: asyncio.Future[dict[str, Any]] = settled_fut,
-                _dfut: asyncio.Future[None] = fut,
-            ) -> None:
-                try:
-                    outcome = await await_interaction_or_abort(
-                        _sfut, driver._cancel_event, asyncio.Event(), driver._cancel_event
-                    )
-                    kind = _inter["kind"]
-                    if kind == "ask_user":
-                        cfg = profile.human_interaction or {}
-                        tb = cfg.get("onAskTimeout", "return_timeout_notice")
-                        if outcome is None or outcome["status"] == "cancelled":
-                            if not driver._cancel_event.is_set():
-                                await commit_recovered_call_terminal(
-                                    driver,
-                                    _call,
-                                    status="failed",
-                                    content=error_content("cancelled", "ask_user cancelled."),
-                                    is_error=True,
-                                    error={"code": "cancelled"},
-                                    evidence=None,
-                                )
-                            return
-                        elif outcome["status"] == "expired":
-                            rc = ask_user_fail_timeout_receipt() if tb == "fail_tool" else ask_user_timeout_receipt()
-                            status = "failed" if rc["isError"] else "succeeded"
-                            content, is_err = rc["content"], rc["isError"]
-                            err_obj = {"code": "ask-user-timed-out"} if is_err else None
-                            ev_obj = None if is_err else {"value": rc["value"]}
-                        else:
-                            payload = {
-                                "status": "answered",
-                                "interactionId": _inter["interactionId"],
-                                **(outcome.get("resolution") or {}),
-                            }
-                            status = "succeeded"
-                            content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                            is_err, err_obj, ev_obj = False, None, {"value": payload}
-                        await commit_recovered_call_terminal(
-                            driver, _call, status=status, content=content, is_error=is_err, error=err_obj, evidence=ev_obj
-                        )
-                        return
-
-                    if outcome is None or outcome["status"] == "cancelled":
-                        if not driver._cancel_event.is_set():
-                            await commit_recovered_call_terminal(
-                                driver,
-                                _call,
-                                status="failed",
-                                content=error_content("cancelled", "Tool approval cancelled."),
-                                is_error=True,
-                                error={"code": "cancelled"},
-                            )
-                        return
-                    if outcome["status"] == "expired":
-                        await commit_recovered_call_terminal(
-                            driver,
-                            _call,
-                            status="failed",
-                            content=approval_timeout_receipt(),
-                            is_error=True,
-                            error={"code": "approval-timed-out"},
-                        )
-                        return
-                    res_obj = outcome.get("resolution") or {}
-                    if res_obj.get("approved") is not True:
-                        reason = res_obj.get("reason") if isinstance(res_obj.get("reason"), str) else None
-                        await commit_recovered_call_terminal(
-                            driver,
-                            _call,
-                            status="failed",
-                            content=approval_denied_receipt(reason),
-                            is_error=True,
-                            error={"code": "approval-denied", **({"message": reason} if reason else {})},
-                        )
-                        return
-
-                    pargs = resolve_prepared_reference(_call.get("prepared"), host.artifacts_dir)
-                    exec_done: asyncio.Future[None] = loop.create_future()
-
-                    async def _exec_recovered(call_cancel: asyncio.Event) -> None:
-                        watchdog = ToolWatchdog(limits.get("toolExecutionTimeoutMs"))
-                        tool_lease: Callable[[], None] | None = None
-                        try:
-                            if call_cancel.is_set() or driver._cancel_event.is_set():
-                                if not driver._cancel_event.is_set():
-                                    await commit_recovered_call_terminal(
-                                        driver,
-                                        _call,
-                                        status="not-executed",
-                                        content=error_content("cancelled", "Cancelled before execution."),
-                                        is_error=True,
-                                        error={"code": "cancelled"},
-                                        dispatch_started=False,
-                                    )
-                                return
-
-                            def _recheck_and_mark_recovered() -> tuple[Any | None, Callable[[], None] | None]:
-                                live_c = host.get_conversation(cid)
-                                if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(cid):
-                                    return None, None
-                                live_def, bcode, bmsg = recheck_domain_tool_dispatch(
-                                    surface=host.surface,
-                                    conv_record=live_c,
-                                    memory_overrides=host._memory_overrides,
-                                    session_overrides=load_session_overrides(host.records),
-                                    tool_name=_call["name"],
-                                    expected_fingerprint=_call.get("toolFingerprint"),
-                                )
-                                if live_def is None:
-                                    assert bcode is not None
-                                    msg = bmsg or f"Tool '{_call['name']}' blocked before dispatch."
-                                    latest = host.records.get(f"call:{_call['callRef']}")
-                                    upd = dict(latest) if isinstance(latest, dict) else dict(_call)
-                                    upd["status"] = "not-executed"
-                                    upd["dispatchStarted"] = False
-                                    upd["error"] = {"code": bcode, "message": msg}
-                                    upd["receiptContent"] = error_content(bcode, msg)
-                                    upd["receiptIsError"] = True
-                                    upd["finishedAt"] = now()
-                                    host.commit_changes([call_change(upd)])
-                                    return None, None
-                                latest = host.records.get(f"call:{_call['callRef']}")
-                                upd = dict(latest) if isinstance(latest, dict) else dict(_call)
-                                upd["dispatchStarted"] = True
-                                host.commit_changes([call_change(upd)])
-                                return live_def, host.acquire_tool_lease(live_def)
-
-                            live_tdef, tool_lease = await host.run_with_commit_lock(
-                                _recheck_and_mark_recovered
-                            )
-                            if live_tdef is None:
-                                return
-
-                            live_c = host.get_conversation(cid)
-                            rec_call_id = _call.get("callId") or (_call.get("schedule") or {}).get("callId") or ""
-
-                            def _rec_report_progress(summary: str) -> None:
-                                if not isinstance(summary, str) or driver._cancel_event.is_set() or call_cancel.is_set():
-                                    return
-                                truncated = summary[:512]
-                                host.emit_watch({
-                                    "type": "tool_progress",
-                                    "conversationId": cid,
-                                    "turnId": turn_id,
-                                    "callRef": _call["callRef"],
-                                    "callId": rec_call_id,
-                                    "name": live_tdef.name,
-                                    "summary": truncated,
-                                    "progress": truncated,
-                                })
-
-                            ctx = CallbackContext({
-                                "sessionId": host.session_id,
-                                "session_id": host.session_id,
-                                "conversationId": cid,
-                                "conversation_id": cid,
-                                "parentConversationId": live_c.get("parentId") if live_c else None,
-                                "parent_conversation_id": live_c.get("parentId") if live_c else None,
-                                "depth": live_c.get("depth", 0) if live_c else 0,
-                                "profileKey": live_c.get("profileKey", "") if live_c else "",
-                                "profile_key": live_c.get("profileKey", "") if live_c else "",
-                                **conv_meta_pair(live_c),
-                                "turnId": turn_id,
-                                "turn_id": turn_id,
-                                "callId": rec_call_id,
-                                "call_id": rec_call_id,
-                                "callRef": _call["callRef"],
-                                "call_ref": _call["callRef"],
-                                "name": live_tdef.name,
-                                "cancelEvent": call_cancel,
-                                "cancel_event": call_cancel,
-                                "heartbeat": watchdog.heartbeat,
-                                "reportProgress": _rec_report_progress,
-                                "report_progress": _rec_report_progress,
-                            })
-                            raw_r = live_tdef.execute(clone(pargs), ctx)
-                            if inspect.isawaitable(raw_r):
-                                exec_task = asyncio.create_task(raw_r)
-                                w_task = asyncio.create_task(watchdog.cancel_event.wait())
-                                c_task = asyncio.create_task(call_cancel.wait())
-                                sc_task = asyncio.create_task(driver._cancel_event.wait())
-                                try:
-                                    done, pending = await asyncio.wait(
-                                        {exec_task, w_task, c_task, sc_task},
-                                        return_when=asyncio.FIRST_COMPLETED,
-                                    )
-                                    for p in pending:
-                                        p.cancel()
-                                    if exec_task in done:
-                                        val = exec_task.result()
-                                    else:
-                                        exec_task.cancel()
-                                        try:
-                                            await exec_task
-                                        except (asyncio.CancelledError, Exception):
-                                            pass
-                                        if watchdog.timed_out:
-                                            raise ServiceError("tool-timeout", 408)
-                                        raise ServiceError("cancelled", 499)
-                                finally:
-                                    if not exec_task.done():
-                                        exec_task.cancel()
-                                        try:
-                                            await exec_task
-                                        except (asyncio.CancelledError, Exception):
-                                            pass
-                                    w_task.cancel()
-                                    c_task.cancel()
-                                    sc_task.cancel()
-                            else:
-                                val = raw_r
-                            ev = store_evidence(val, host.artifacts_dir)
-                            proj = projected_content(
-                                live_tdef,
-                                ev,
-                                val,
-                                session_id=host.session_id,
-                                call_ref=_call["callRef"],
-                                artifacts_dir=host.artifacts_dir,
-                                max_output_bytes=recovered_effective_limit,
-                            )
-                            await commit_recovered_call_terminal(
-                                driver,
-                                _call,
-                                status="succeeded",
-                                content=proj["content"],
-                                is_error=False,
-                                parts=proj["parts"],
-                                evidence=ev,
-                                continuation=proj["continuation"],
-                                dispatch_started=True,
-                            )
-                        except asyncio.CancelledError:
-                            if not driver._cancel_event.is_set():
-                                await commit_recovered_call_terminal(
-                                    driver,
-                                    _call,
-                                    status="failed",
-                                    content=error_content("cancelled", f"Tool '{_call['name']}' was cancelled."),
-                                    is_error=True,
-                                    error={"code": "cancelled"},
-                                    dispatch_started=True,
-                                )
-                        except Exception as exc:
-                            code = (
-                                "tool-timeout"
-                                if watchdog.timed_out
-                                else (exc.code if isinstance(exc, ServiceError) else "tool-error")
-                            )
-                            await commit_recovered_call_terminal(
-                                driver,
-                                _call,
-                                status="failed",
-                                content=error_content(code, str(exc)),
-                                is_error=True,
-                                error={"code": code, "message": str(exc)},
-                                dispatch_started=True,
-                            )
-                        finally:
-                            watchdog.dispose()
-                            if tool_lease is not None:
-                                tool_lease()
-                            if not exec_done.done():
-                                exec_done.set_result(None)
-
-                    def _cancel_recovered_queued(
-                        _c: dict[str, Any] = _call,
-                        _ed: asyncio.Future[None] = exec_done,
-                    ) -> None:
-                        async def _settle() -> None:
-                            try:
-                                if not driver._cancel_event.is_set():
-                                    await commit_recovered_call_terminal(
-                                        driver,
-                                        _c,
-                                        status="not-executed",
-                                        content=error_content("cancelled", "Recovered tool call cancelled while queued."),
-                                        is_error=True,
-                                        error={"code": "cancelled"},
-                                        dispatch_started=False,
-                                    )
-                            finally:
-                                if not _ed.done():
-                                    _ed.set_result(None)
-
-                        asyncio.create_task(_settle())
-
-                    mode = "serial" if _call["name"] in serial_set else "parallel"
-                    driver._scheduling_turn.scheduler.admit([
-                        ScheduledCall(
-                            call_ref=_call["callRef"],
-                            mode=mode,
-                            start=_exec_recovered,
-                            cancel_queued=_cancel_recovered_queued,
-                        )
-                    ])
-                    await exec_done
-                finally:
-                    if not _dfut.done():
-                        _dfut.set_result(None)
-
-            asyncio.create_task(_handle_one())
-
-        if futs:
-            await asyncio.gather(*futs)
-
-        if not driver._cancel_event.is_set():
-            await host.run_with_commit_lock(
-                lambda: pair_unpaired_calls_locked(host, cid, turn_id, request_id)
-            )
-    finally:
-        exit_hitl()
-        exit_susp()

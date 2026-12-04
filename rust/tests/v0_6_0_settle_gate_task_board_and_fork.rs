@@ -256,7 +256,7 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 1,
+        max_open_children: 1,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -349,13 +349,13 @@ async fn default_protocol_decorator_4_callback_metadata_and_p1_1_spawn_metadata_
         "conversation-already-exists"
     );
 
-    // Parent active-child slot reservation (`max_active_children = 1`) -> `409 max-active-children`!
+    // Parent active-child slot reservation (`max_open_children = 1`) -> `409 max-active-children`!
     let mut slot_opts = CreateConversationOptions::new("worker");
     slot_opts.parent_id = Some("main".into());
     slot_opts.conversation_id = Some("c_other".into());
     assert_eq!(
         err_code(sess2.conversations().create(slot_opts).await.unwrap_err()),
-        "max-active-children"
+        "max-open-children"
     );
 
     // Cancel parent while `resolve_spawn` is parked -> ZERO orphan child created AND slot released!
@@ -421,7 +421,7 @@ async fn completion_gate_settle_policy_probe_timeout_abort_host_pause_rehydrate_
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -833,7 +833,7 @@ async fn task_board_lifecycle_visibility_rewind_p2_2_and_p0_1_anthropic_thinking
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["self_child".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -849,7 +849,7 @@ async fn task_board_lifecycle_visibility_rewind_p2_2_and_p0_1_anthropic_thinking
     p_self_child.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -1806,7 +1806,7 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
     p_sup2.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["sub".into(), "leaf".into()],
         max_depth: 2,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1815,7 +1815,7 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
     p_sub2.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["leaf".into()],
         max_depth: 1,
-        max_active_children: 1,
+        max_open_children: 1,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1888,7 +1888,7 @@ async fn carbon_cross_language_edge_cases_reply_rehydrate_rebind_limits_and_repa
                 .await
                 .unwrap_err()
         ),
-        "max-active-children"
+        "max-open-children"
     );
 
     sr2.notify_waiters();
@@ -1938,7 +1938,7 @@ async fn carbon_r1_rust_p1_2_child_drain_and_p1_3_multigen_fork_probe_accounting
     p_parent.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["child_p".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()

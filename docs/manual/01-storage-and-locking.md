@@ -1,14 +1,14 @@
 # 01 · 物理存储、声明式布局与双粒度排他锁
 
-> 对应共同合同：[session-service@0.15.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md) · [2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads](../../openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/design.md) · [2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads](../../openspec/changes/archive/2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads/design.md)
+> 对应共同合同：[session-service@0.17.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 相关变更：[v0-20-0-pre-1-0-api-freeze-and-structural-refactor](../../openspec/changes/v0-20-0-pre-1-0-api-freeze-and-structural-refactor/design.md) · [2026-12-05-v0-19-0-schema-v7-native-events-and-delegated-turns](../../openspec/changes/archive/2026-12-05-v0-19-0-schema-v7-native-events-and-delegated-turns/design.md) · [2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction](../../openspec/changes/archive/2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction/design.md)
 
-本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性以及启动期防护机制。
+本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性、内部存储封装以及启动期防护机制。
 
 ---
 
 ## 1. 声明式 `StorageOptions` 配置规格
 
-自 `v0.7.0` 起，`createAgentServer` 接受可选的声明式 `storage` 配置（不开放任意路径回调函数，以保证 `listSessions()` 反向枚举、`deleteSession()` 原子清理与 `forkSession()` 同卷硬链接的确定性）。
+`createAgentServer` 接受可选的声明式 `storage` 配置（不开放任意路径回调函数，以保证 `listSessions()` 反向枚举、`deleteSession()` 原子清理与 `forkSession()` 同卷硬链接的确定性）。
 
 | 字段（TS / Py / Rust） | 类型 / 枚举 | 默认值 | 校验规则（违规一律在触盘前同步报 `400 invalid-server-config`） |
 |---|---|---|---|
@@ -47,21 +47,21 @@
   <lockFile>                      # 仅 lockScope === 'volume'（默认 '.lock'）
   <sessionsDir>/                  # sessionsDir === '' 时子目录直接位于 <dataDir>/
     <sessionId>/
-      <journalFile>               # 默认 'journal.jsonl'（唯一事实权威源）
+      <journalFile>               # 默认 'journal.jsonl'（唯一事实权威源，Schema v7）
       artifacts/                  # 统一内容寻址不可变附件库：
         <64-hex-sha256>.json      #   > 8 KiB 工具证据、> 64 KiB 参数、> 8 KiB 模型大响应正文、> 32 KiB 技能溢出正文
         <64-hex-sha256>.bin       #   > 8 KiB 多模态图片二进制
-      index/                      # 可随时丢弃重建的派生读索引（TS v5 / Py & Rust v8）
+      index/                      # 可随时丢弃重建的派生读索引（TS v7 / Py & Rust v9）
         manifest.json             #   显式绑定 session.sessionId（绝不取 journal.jsonl basename）
         g/<sha256>.idx
       <lockFile>                  # 仅 lockScope === 'session'（默认 '.lock'）
 ```
 
-- **零跨会话共享技能目录、零每会话 `skills.json`（`v0.11.0`）**：技能统一由进程内内存 **`SkillLoader`** / `HostSurface.skills` 管理与监控热重载，单会话目录 100% 自包含，`deleteSession` 删会话目录即物理清空（零 GC；既有旧 v6 会话残留的 `skills.json` 打开时无害忽略、删除时尽力清理）。
+- **零跨会话共享技能目录、零每会话 `skills.json`**：技能统一由进程内内存 **`SkillLoader`** / `HostSurface.skills` 管理与监控热重载，单会话目录 100% 自包含，`deleteSession` 删会话目录即物理清空（零 GC）。
 - **单一 `artifacts/` 无冲突保证**：工具证据/参数与模型大响应正文均为 `<sha256>.json` 且以纯内容寻址写入，同字节天然幂等去重；图片为 `<sha256>.bin`，三者零冲突。
 - **`listSessions()` 枚举规则**：扫描 `sessionsRoot` 下匹配 `SESSION_ID_SHAPE` 且包含常规文件 `<journalFile>` 的子目录，按字典序排序返回；自动忽略 `.delete-*`、`.tmp-*`、锁文件与空目录，且遍历时对单项并发消失 `ENOENT` 局部容错。
 
-### 2.2 `'flat'`（兼容 0.6.0 扁平布局）
+### 2.2 `'flat'`（扁平布局）
 
 ```text
 <dataDir>/
@@ -107,7 +107,7 @@
 
 ---
 
-## 4. 启动期布局错配探测、大小写别名防线与 `0.6 → 0.7` 升级
+## 4. 启动期布局错配探测、大小写别名防线与 `SESSION_SCHEMA_VERSION = 7`
 
 ### 4.1 启动期 `409 storage-layout-mismatch` 防护
 
@@ -123,37 +123,28 @@
 - 若会话 `'abc'` 已打开，调用 `openSession('ABC')` 或 `deleteSession('ABC')` 命中底层文件身份 → 立即以 **`409 session-already-open`** 拒绝，绝不双写或误删活会话目录。
 - 若会话 `'abc'` 已关闭，调用 `openSession('ABC')` / `deleteSession('ABC')` / `forkSession('ABC')` 时，通过零副作用首行/只读预检发现权威 `session:meta.sessionId === 'abc' !== 'ABC'` → 立即以 **`404 session-not-found`** 拒绝，且不触发尾修或覆写 `index/manifest.json`，与大小写敏感的 Linux 语义 100% 一致。
 
-### 4.3 从 `0.6.0` 升级至 `0.7.0` 操作规程
+### 4.3 `SESSION_SCHEMA_VERSION = 7` 零副作用版本预检与兼容边界
 
-> **BREAKING（默认值变更）**：`0.6.0` 默认锁文件为 `.solaris-agent.lock` 且布局为 `'flat'`；`0.7.0` 默认锁文件为 `.lock` 且布局为 `'per-session-dir'`。两版本锁名不同，**严禁将 `0.6.0` 与 `0.7.0` 进程混跑于同一 `dataDir`**。
-
-升级步骤：
-1. 完整停止全部 `0.6.0` 进程并备份 `dataDir`。
-2. **原地沿用既有扁平数据卷**：在 `createAgentServer` 显式传入兼容配置：
-   ```ts
-   storage: { layout: 'flat', lockFile: '.solaris-agent.lock' }
-   ```
-3. **切换至新默认内聚布局**：先归档/清空旧 `sessions/*.jsonl`（或逐个迁移），再以默认 `storage` 启动（若未迁移，启动期将触发 `409 storage-layout-mismatch` 安全拦截，不会静默孤立历史）。
-
-### 4.4 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检与 `0.8 → 0.9` 升级
-
-- **`v0.9.0`–`v0.18.0` 存储格式约定**：`SESSION_SCHEMA_VERSION = 6` 自 `v0.9.0` 起沿用至 `v0.18.0`（100% 兼容既有 `0.9.0`–`0.17.0` 会话卷；旧会话目录残留的 `skills.json` 打开时无害忽略、`deleteSession` 时尽力清理；`v0.18.0` 将各语言内部可丢弃派生 `index/` 版本递进至 TS `5` / Python `8` / Rust `8` 自动自愈重建，新增 `RequestMeta.{estimatedInputTokens, modelBindingHash}` 与每 `attempt` 提交序号支撑 O(1) 同路由向上输入校准并保持暖/冷开 100% 行为等价）。
-- **零副作用首行预检**：`openSession`、`recover`、`forkSession` 与未打开会话 `deleteSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 6`（如 `v0.8.0` 的 `schemaVersion = 5`、`v0.7.0` 的 `4` 或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 6 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。
-- **升级规程**：`0.9.0` 不自动迁移 `0.8.0` 旧卷；升级前须先停机并归档/清理历史 `v5` 会话数据。
+- **当前存储格式约定（`v0.19.0` → `v0.20.0`）**：
+  - `SESSION_SCHEMA_VERSION = 7` 自 `v0.19.0` 启用，引入原生 `role: "event"` 系统事件、`delegation:<callRef>` 正式委派记录、`subtree-close:<targetId>` 持久子树终结意图及 `usage-statistics@0.4.0` 确认字段。
+  - **`v0.20.0` 100% 无缝打开既有 `v0.19.0` v7 会话卷（零 `409`）**：沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 不变；TypeScript 可丢弃派生 `index/` 版本由 `6` 递增至 **`7`**（`journal-dense-v7`，新增委派轮次索引元数据，冷开自动平滑自愈重建），Python 与 Rust 维持 **`9`** 不变（内存维护 `active_delegations_by_turn`）。
+- **零副作用首行预检（旧 v6 及未知版本卷）**：`openSession`、`recover`、`forkSession`、`inspectSession` 与未打开会话 `deleteSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 7`（例如 `v0.9.0`–`v0.18.0` 生成的旧 Schema v6 卷或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 7 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。`listSessionSummaries()` 对不匹配版本的卷以 `status: 'unsupported_schema'` 容错返回。
+- **升级规程**：`0.x.x` 阶段不提供旧 Schema v6 → v7 的原地自动迁移层；从 `<= v0.18.0` 升级前须先停机并归档旧卷或使用独立新目录。从 `v0.19.0` 升级至 `v0.20.0` 可直接原地打开既有 v7 卷。
 
 ---
 
-## 5. `SessionJournal` 写入与只读不变量
+## 5. `SessionJournal` 写入、存储封装与派生索引不变量
 
-1. **单行原子批次**：每次提交编码为单行 UTF-8 JSON `{ version, seq, changes: [{ id, value }] }\n`，物理上限 **`MAX_RECORD_BYTES = 1 MiB`**（超限报 `413 record-too-large`），写入后立即 `fsync` 落盘再刷新内存视图并推送 `watch` 事件。
+1. **单行原子批次与有界分批提交**：每次提交编码为单行 UTF-8 JSON `{ version, seq, changes: [{ id, value }] }\n`，物理上限 **`MAX_RECORD_BYTES = 1 MiB`**（超限报 `413 record-too-large`），写入后立即 `fsync` 落盘再刷新内存视图并推送 `watch` 事件。对于超宽子树终结（`conversations.terminate()` / `ephemeral` 自动关闭）伴随大积压队列场景，运行时自动采用**零正文复制紧凑取消墓碑**并按 **`<= 512 KiB`** 有界可恢复分批落盘（首批原子落盘 `subtree-close:<targetId>` 意图屏障），杜绝合法积压触发 `413 record-too-large`。
 2. **先附件后日志**：大于 `8,192` 字节的响应正文、工具原始证据、多模态图片（`> 8 KiB`）与大于 `65,536` 字节的工具参数，均先写同文件系统临时文件 → `fsync` → 原子 `rename` 至 `artifacts/<sha256>.{json|bin}`，最后才提交携带摘要引用的日志批次。孤立未引用附件不影响恢复；已引用附件缺失或 SHA-256 失配立即判定损坏。
-3. **故障熔断**：任意 `write`/`fsync` 失败立即将当前 `Journal` 标记为 `faulted`，拒绝本次及全部后续写入（`503 storage-failed`），不沿旧内存继续推进。
-4. **损坏分级**：完整区域（最后一个 `\n` 之前）的中间坏行或 UTF-8 解码错误立即以 `503 corrupt-session` 拒绝且**绝不改写原文件**；仅对可写打开时末尾无换行符的残缺尾字节按规则补换行（若批次完整合法）或 `ftruncate + fsync` 截断修复。
-5. **只读模式（`readOnly: true`）与钉死只读快照**：跨进程安全点 `forkSession(pointId)`、未打开会话 `deleteSession` 静止检查、无锁 `inspectSession(sessionId)` 与 `listSessionSummaries()` 均使用单次钉死的只读文件句柄（Windows `share_mode(7)`）与 `snapshotLimitOffset`（截断至最后一个完整 `0x0a` 字节）：绝不创建目录、绝不修尾、绝不写入或覆盖 `index/`，并复用已验真的只读索引（代际轮换 `ENOENT` 时有界重试 1 次）。
-6. **O(working_set) 惰性前缀冷开与可重算派生索引（`v0.10.0`–`v0.18.0`）**：
-   - `index/manifest.json`（含 `sessionId`、`schemaVersion: 6`、`initializationCommitDigest`、跨平台 `statSignals` 与 O(1) `summary`）与 `index/g/<sha256>.idx`（TS `INDEX_VERSION = 5`、Python/Rust `INDEX_VERSION = 8`；含有序 `ids` + 四类逻辑二级元数据 `messages`/`attempts`［含 `commitSeq`］/`calls`［含 `preparedArtifactRef`］/`requests`［含 `resultBodyArtifactRef`、`estimatedInputTokens` 与 `modelBindingHash`］，始终保留最近 **2** 代防止并发轮换读空）100% 为可丢弃重建的派生缓存；
-   - 暖冷开仅物化活跃工作集与末尾未索引增量，历史消息/轮次/调用记录通过钉死复用只读句柄按需 `pread` 并做浅结果水合 `readRequestResult`（`<= 2` 行 + `<= 1` 产物，绝不级联加载 `request.messages`）；
-   - 日志正文篡改（`lineDigest` 失配）立即报 `503 corrupt-session`；派生 `.idx` `valueDigest` 漂移或 `manifest.frontier.seq` 篡改则自动退回致密 `journal.jsonl` 重放（只读零写入，可写会话在 `close()` 原子覆写自愈，删除开放会话时自动跳过冗余 `publishDerived()`）。
+3. **内部存储严格封装（`v0.20.0` 冻结）**：三语言公开 `Session` 句柄**严禁对外直接暴露可写 `Journal` 实例或底层可变记录表**（TypeScript 私有 `journal`、Python 私有 `_journal` 且移除公有 `journal`/`records` 属性、Rust 封装于 `pub(super) SessionCore`），确保全部持久写入严格经由受控提交边界、关闭屏障与兼容守卫执行。
+4. **故障熔断**：任意 `write`/`fsync` 失败立即将当前 `Journal` 标记为 `faulted`，拒绝本次及全部后续写入（`503 storage-failed`），不沿旧内存继续推进。
+5. **损坏分级**：完整区域（最后一个 `\n` 之前）的中间坏行或 UTF-8 解码错误立即以 `503 corrupt-session` 拒绝且**绝不改写原文件**；仅对可写打开时末尾无换行符的残缺尾字节按规则补换行（若批次完整合法）或 `ftruncate + fsync` 截断修复。
+6. **只读模式（`readOnly: true`）与钉死只读快照**：跨进程安全点 `forkSession(pointId)`、未打开会话 `deleteSession` 静止检查、无锁 `inspectSession(sessionId)` 与 `listSessionSummaries()` 均使用单次钉死的只读文件句柄（Windows `share_mode(7)`）与 `snapshotLimitOffset`（截断至最后一个完整 `0x0a` 字节）：绝不创建目录、绝不修尾、绝不写入或覆盖 `index/`，并复用已验真的只读索引（代际轮换 `ENOENT` 时有界重试 1 次）。
+7. **O(working_set) 惰性前缀冷开与可重算派生索引（TS v7 / Py & Rust v9）**：
+   - `index/manifest.json`（含 `sessionId`、`schemaVersion: 7`、`initializationCommitDigest`、跨平台 `statSignals` 与 O(1) `summary`）与 `index/g/<sha256>.idx`（TypeScript `INDEX_VERSION = 7` / `VALIDATION_FAMILY = 'journal-dense-v7'`、Python `INDEX_VERSION = 9` / `journal-v7-meta`、Rust `INDEX_VERSION = 9` / `journal-v9`；含有序 `ids` + 二级元数据：`messages`［含 `event?`］/`attempts`［含 5 维可空用量、`finalFields` 与 `commitSeq`］/`calls`［含 `preparedArtifactRef`］/`requests`［含 `resultBodyArtifactRef`、`estimatedInputTokens` 与 `modelBindingHash`］及按 `(delegatorCid, delegatorTurnId)` 定向查询活跃委派所需索引元数据，始终保留最近 **2** 代防止并发轮换读空）100% 为可丢弃重建的派生缓存；
+   - 暖冷开仅物化活跃工作集与末尾未索引增量，历史消息/轮次/调用记录通过钉死复用只读句柄按需 `pread` 并做浅结果水合 `readRequestResult`（`<= 2` 行 + `<= 1` 产物，绝不级联加载 `request.messages`）；`CompletionGate` Step ② 查询本轮委派复杂度严格为 **O(本轮委派数)**，零全历史 `delegation:*` 扫描与盘读；
+   - 日志正文篡改（`lineDigest` 失配）立即报 `503 corrupt-session`；派生 `.idx` `valueDigest` 漂移或 `manifest.frontier.seq` 篡改则自动退回致密 `journal.jsonl` 重放（只读零写入，可写会话在 `close()` 原子覆写自愈，删除开放会话时自动跳过冗余发布），删除索引前后全部公开查询（含 `usage()` 与冻结分支读取）逐字节等价。
 
 ---
 
@@ -170,7 +161,7 @@ const server = await createAgentServer({
 });
 ```
 
-### 场景 B：无守护进程多终端 CLI（如 Grow v3：`session` 锁 + 自定义锁名 + 无嵌套 `sessions/`）
+### 场景 B：无守护进程多终端 CLI（`session` 锁 + 自定义锁名 + 无嵌套 `sessions/`）
 
 ```ts
 // TypeScript

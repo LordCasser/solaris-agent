@@ -1100,7 +1100,7 @@ impl SessionCore {
                 .is_some_and(|m| m["lifecycle"].as_str() != Some("closed"))
     }
 
-    /// Unified foreground reset helper across explicit close, `conversation_close`, and `ephemeral`
+    /// Unified foreground reset helper across explicit terminate, `conversation_terminate`, and `ephemeral`
     /// auto-close: resets `session:meta.foregroundConversationId` back to `rootConversationId` in
     /// the same atomic commit batch whenever the closed set contains the current foreground.
     pub(crate) fn maybe_reset_foreground_on_close_locked(

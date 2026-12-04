@@ -37,10 +37,8 @@ from solaris_agent import (
 )
 from solaris_agent.definitions.provider import model_binding_hash
 from solaris_agent.llm.anthropic_messages import _wire_input as anthropic_wire_input
-from solaris_agent.llm.chat_completions import (
-    _wire_input as chat_wire_input,
-    estimate_input_tokens,
-)
+from solaris_agent.llm.chat_completions import _wire_input as chat_wire_input
+from solaris_agent.llm.estimate import estimate_input_tokens
 from solaris_agent.llm.openai_responses import _wire_input as responses_wire_input
 from solaris_agent.llm.projection import (
     build_protocol_tool_id_map,
@@ -130,7 +128,7 @@ def _sys_text(req: dict[str, Any]) -> str:
 
 
 def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
-    assert solaris_agent.__version__ == "0.19.0"
+    assert solaris_agent.__version__ == "0.20.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
     assert "conversation_configure" in RESERVED_TOOL_NAMES
@@ -139,7 +137,7 @@ def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.19.0"
+    assert pyproject["project"]["version"] == "0.20.0"
     assert pyproject["project"]["dependencies"] == []
 
     # Reserved tool names cannot be shadowed by host tools
@@ -160,14 +158,14 @@ def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
         id="agent",
         instructions="base",
         models={"default": "prov/fast", "allowed": ["prov/fast", "prov/no-effort"]},
-        delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxActiveChildren": 4},
+        delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxOpenChildren": 4},
         context={"compaction": {}},
     )
     extended_profile = define_profile(
         id="agent",
         instructions="base",
         models={"default": "prov/fast", "allowed": ["prov/fast", "prov/no-effort"]},
-        delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxActiveChildren": 4, "allowConfigure": True},
+        delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxOpenChildren": 4, "allowConfigure": True},
         context={
             "compaction": {
                 "maxOutputTokens": 12_000,
@@ -199,7 +197,7 @@ def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
         id="agent",
         instructions="base",
         models={"default": "prov/fast", "allowed": ["prov/fast", "prov/no-effort"]},
-        delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxActiveChildren": 4, "allowConfigure": False},
+        delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxOpenChildren": 4, "allowConfigure": False},
         context={
             "compaction": {
                 "backgroundTriggerRatio": 0.75,
@@ -287,9 +285,9 @@ def test_p1_profile_snapshot_validation_and_max_output_tokens_fix() -> None:
 
     # 6. Dual-alias rejection & bad types for allowConfigure and compaction.{maxOutputTokens, effort}
     for bad_deleg in (
-        {"maxDepth": 1, "maxActiveChildren": 1, "allowConfigure": "yes"},
-        {"maxDepth": 1, "maxActiveChildren": 1, "allowConfigure": None},
-        {"maxDepth": 1, "maxActiveChildren": 1, "allowConfigure": True, "allow_configure": False},
+        {"maxDepth": 1, "maxOpenChildren": 1, "allowConfigure": "yes"},
+        {"maxDepth": 1, "maxOpenChildren": 1, "allowConfigure": None},
+        {"maxDepth": 1, "maxOpenChildren": 1, "allowConfigure": True, "allow_configure": False},
     ):
         with pytest.raises(ServiceError) as exc:
             define_profile(id="d", instructions="hi", models={"default": "prov/fast"}, delegation=bad_deleg)
@@ -471,10 +469,14 @@ def test_p1_configure_all_states_watch_event_and_dual_surface_guard(tmp_path: Pa
 
             # 2. Idle (no queued directives): in-place update + safePoint, emits conversation_binding with ASCII-sorted changedFields
             res_idle = await main.configure(model="prov/no-effort", max_output_tokens=2_048)
-            assert res_idle["lifecycle"] == "idle"
-            assert res_idle["activeBinding"]["model"] == "prov/no-effort"
-            assert res_idle["activeBinding"]["effort"] is None
-            assert res_idle["activeBinding"]["maxOutputTokens"] == 2_048
+            assert res_idle["applied"] == "immediate"
+            assert res_idle["model"] == "prov/no-effort"
+            assert "effort" not in res_idle
+            assert res_idle["maxOutputTokens"] == 2_048
+            assert res_idle["conversation"]["lifecycle"] == "idle"
+            assert res_idle["conversation"]["activeBinding"]["model"] == "prov/no-effort"
+            assert res_idle["conversation"]["activeBinding"]["effort"] is None
+            assert res_idle["conversation"]["activeBinding"]["maxOutputTokens"] == 2_048
             ev_binding = None
             for _ in range(5):
                 ev = await asyncio.wait_for(stream.__anext__(), timeout=2.0)
@@ -525,7 +527,10 @@ def test_p1_configure_all_states_watch_event_and_dual_surface_guard(tmp_path: Pa
 
             # Valid configure() while slow_tool is running queues pure-config steer; slow_tool is NOT interrupted!
             res_active = await main.configure(model="prov/no-effort")
-            assert res_active["lifecycle"] == "active"
+            assert res_active["applied"] == "queued"
+            assert res_active["model"] == "prov/no-effort"
+            assert "effort" not in res_active
+            assert res_active["conversation"]["lifecycle"] == "active"
             await asyncio.sleep(0.08)
             assert len(mock.requests) == 1  # wait_for_round did NOT exit prematurely!
 
@@ -553,15 +558,18 @@ def test_p1_configure_all_states_watch_event_and_dual_surface_guard(tmp_path: Pa
             assert child.record()["pauseReason"] == "user_interrupt"
             before_paused_reqs = len(mock.requests)
             res_paused = await child.configure(model="prov/no-effort")
-            assert res_paused["lifecycle"] == "paused"
-            assert res_paused["pauseReason"] == "user_interrupt"
-            assert res_paused["activeBinding"]["model"] == "prov/no-effort"
-            assert res_paused["activeBinding"]["effort"] is None
+            assert res_paused["applied"] == "immediate"
+            assert res_paused["model"] == "prov/no-effort"
+            assert "effort" not in res_paused
+            assert res_paused["conversation"]["lifecycle"] == "paused"
+            assert res_paused["conversation"]["pauseReason"] == "user_interrupt"
+            assert res_paused["conversation"]["activeBinding"]["model"] == "prov/no-effort"
+            assert res_paused["conversation"]["activeBinding"]["effort"] is None
             await asyncio.sleep(0.05)
             assert len(mock.requests) == before_paused_reqs  # NEVER woke paused conversation!
 
             # 5. Closed state: configure() raises 409 conversation-closed
-            await child.close()
+            await child.terminate()
             with pytest.raises(ServiceError) as exc:
                 await child.configure(model="prov/fast")
             assert exc.value.code == "conversation-closed" and exc.value.status == 409
@@ -610,11 +618,15 @@ def test_p1_idle_pure_config_fold_and_followup_fifo(tmp_path: Path) -> None:
                 ]
             )
             res = await main.configure(effort="low", max_output_tokens=2048)
-            assert res["lifecycle"] == "idle"
-            assert res["activeBinding"]["model"] == "prov/low-only"
-            assert res["activeBinding"]["effort"] == "low"
-            assert res["activeBinding"]["maxOutputTokens"] == 2048
-            assert load_pending_directives(session.records, "main") == []
+            assert res["applied"] == "immediate"
+            assert res["model"] == "prov/low-only"
+            assert res["effort"] == "low"
+            assert res["maxOutputTokens"] == 2048
+            assert res["conversation"]["lifecycle"] == "idle"
+            assert res["conversation"]["activeBinding"]["model"] == "prov/low-only"
+            assert res["conversation"]["activeBinding"]["effort"] == "low"
+            assert res["conversation"]["activeBinding"]["maxOutputTokens"] == 2048
+            assert load_pending_directives(session._journal.records, "main") == []
             assert len(mock.requests) == 0  # NO ghost turn started!
 
             # Seed a message followUp while idle -> configure() appends pure-config followUp at tail and drains FIFO
@@ -843,7 +855,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
             id="parent",
             instructions="PARENT_SYS",
             models={"default": "prov/fast", "allowed": ["prov/fast", "prov/no-effort"], "defaultEffort": "high"},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 4, "allowConfigure": True},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 4, "allowConfigure": True},
         )
         worker_prof = define_profile(
             id="worker",
@@ -853,14 +865,14 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
                 "allowed": ["prov/fast", "prov/low-only", "prov/no-effort"],
                 "defaultEffort": "medium",
             },
-            delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0},
+            delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0},
         )
         obs_parent_prof = define_profile(
             id="obs_parent",
             instructions="OBS_WAIT_PARENT",
             tools=["child_block"],
             models={"default": "prov/fast", "allowed": ["prov/fast", "prov/no-effort"]},
-            delegation={"allowedProfiles": ["wait_child"], "maxDepth": 1, "maxActiveChildren": 2, "allowConfigure": True},
+            delegation={"allowedProfiles": ["wait_child"], "maxDepth": 1, "maxOpenChildren": 2, "allowConfigure": True},
         )
         wait_child_prof = define_profile(
             id="wait_child",
@@ -872,7 +884,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
             id="parent_nocfg",
             instructions="NOCFG_SYS",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         server = create_agent_server(
             data_dir=tmp_path,
@@ -897,7 +909,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
             assert child_rec["activeBinding"]["effort"] is None
 
             # Closed target returns 409 target-closed with {conversationId, retention, canAsk: True, closedAt?}
-            await session.conversations.close("c_override")
+            await session.conversations.terminate("c_override")
             with pytest.raises(ServiceError) as exc:
                 await session.configure_descendant(
                     "main",
@@ -947,7 +959,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
                 id="worker",
                 instructions="WORKER_SYS",
                 models={"default": "prov/fast", "allowed": ["prov/fast", "prov/no-effort"]},
-                delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0},
+                delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0},
             )
             with pytest.raises(ServiceError) as exc:
                 await server.update_surface(
@@ -1498,7 +1510,7 @@ def test_p3_upstream_context_overflow_single_blocking_compact_retry_and_presend_
             t2_attempts = sorted(
                 (
                     v
-                    for k, v in session.journal.records.items()
+                    for k, v in session._journal.records.items()
                     if k.startswith("attempt:") and isinstance(v, dict) and v.get("turnId") == t2["turnId"]
                 ),
                 key=lambda a: (a.get("createdAt", ""), a.get("requestRef", "")),
@@ -1587,10 +1599,10 @@ def test_p3_o1_upward_calibration_no_recursive_amplification_and_resets(tmp_path
             t1 = main.turns()[-1]
             t1_att = next(
                 v
-                for k, v in session.journal.records.items()
+                for k, v in session._journal.records.items()
                 if k.startswith("attempt:") and isinstance(v, dict) and v.get("turnId") == t1["turnId"]
             )
-            req1 = session.journal.records.get(request_key(t1_att["requestRef"]))
+            req1 = session._journal.records.get(request_key(t1_att["requestRef"]))
             assert req1 is not None
             assert req1["estimatedInputTokens"] < 7_000  # rawEst, NOT calibrated!
             assert isinstance(req1.get("modelBindingHash"), str) and req1["modelBindingHash"]
@@ -1601,10 +1613,10 @@ def test_p3_o1_upward_calibration_no_recursive_amplification_and_resets(tmp_path
             t2 = main.turns()[-1]
             t2_att = next(
                 v
-                for k, v in session.journal.records.items()
+                for k, v in session._journal.records.items()
                 if k.startswith("attempt:") and isinstance(v, dict) and v.get("turnId") == t2["turnId"]
             )
-            req2 = session.journal.records.get(request_key(t2_att["requestRef"]))
+            req2 = session._journal.records.get(request_key(t2_att["requestRef"]))
             assert req2 is not None
             assert req2["estimatedInputTokens"] < 7_500
 
@@ -1718,13 +1730,13 @@ def test_p1_configure_monotonic_sticky_mount_with_zero_depth_descendant(tmp_path
             id="parent_cfg",
             instructions="PARENT",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 1, "allowConfigure": True},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 1, "allowConfigure": True},
         )
         parent_no_spawn = define_profile(
             id="parent_cfg",
             instructions="PARENT",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": [], "maxDepth": 1, "maxActiveChildren": 1, "allowConfigure": True},
+            delegation={"allowedProfiles": [], "maxDepth": 1, "maxOpenChildren": 1, "allowConfigure": True},
         )
         worker = define_profile(
             id="worker",
@@ -1749,7 +1761,7 @@ def test_p1_configure_monotonic_sticky_mount_with_zero_depth_descendant(tmp_path
             assert "conversation_configure" in tools_with_child
 
             # Close child -> conversation_configure STILL stays monotonically mounted (KV prefix stable)
-            await child.close()
+            await child.terminate()
             assert "conversation_configure" in [t["name"] for t in main.list_tools()]
 
             # Fresh sibling with parent_no_spawn and ZERO descendants -> conversation_configure hidden!
@@ -1984,7 +1996,7 @@ def test_p3_calibration_ignores_rewound_frozen_branch_attempts(tmp_path: Path) -
             await session.when_idle()
             bhash = model_binding_hash("prov/cal-a", cal_provider, cal_provider["models"][0])
             ratio_before = resolve_input_token_calibration_ratio(
-                session.journal, "main", "prov/cal-a", bhash, None
+                session._journal, "main", "prov/cal-a", bhash, None
             )
             assert ratio_before > 1.8
             assert main.context_budget()["estimatedInputTokens"] > int(raw_budget_sp1 * 1.8)
@@ -1993,7 +2005,7 @@ def test_p3_calibration_ignores_rewound_frozen_branch_attempts(tmp_path: Path) -
             # Calibration ratio MUST reset to 1.0 and estimatedInputTokens MUST match raw_budget_sp1 exactly!
             await session.rewind(point_id=sp1)
             ratio_after = resolve_input_token_calibration_ratio(
-                session.journal, "main", "prov/cal-a", bhash, None
+                session._journal, "main", "prov/cal-a", bhash, None
             )
             assert ratio_after == 1.0
             assert main.context_budget()["estimatedInputTokens"] == raw_budget_sp1
@@ -2092,9 +2104,10 @@ def test_p1_configure_during_driver_finally_window_paused_and_idle_fifo(tmp_path
             try:
                 assert drv_p.is_running is True
                 res_p = await c_paused.configure(model="prov/no-effort")
-                assert res_p["lifecycle"] == "paused"
-                assert res_p["activeBinding"]["model"] == "prov/no-effort"
-                assert load_pending_directives(session.records, "c_p", only_queued=True) == []
+                assert res_p["applied"] == "immediate"
+                assert res_p["conversation"]["lifecycle"] == "paused"
+                assert res_p["conversation"]["activeBinding"]["model"] == "prov/no-effort"
+                assert load_pending_directives(session._journal.records, "c_p", only_queued=True) == []
                 assert drv_p._steer_queue == []
             finally:
                 drv_p._turn_task = None
@@ -2126,7 +2139,7 @@ def test_p1_configure_during_driver_finally_window_paused_and_idle_fifo(tmp_path
                 await c_idle.configure(model="prov/low-only")
                 # MUST NOT have written to drv._steer_queue!
                 assert drv_i._steer_queue == []
-                queued = load_pending_directives(session.records, "c_i", only_queued=True)
+                queued = load_pending_directives(session._journal.records, "c_i", only_queued=True)
                 assert [d["control"] for d in queued] == ["followUp", "followUp"]
                 assert queued[0]["requestId"] == "pd_fifo_msg"
                 assert queued[1]["behaviors"] == [{"type": "model", "model": "prov/low-only"}]
@@ -2234,7 +2247,7 @@ def test_p1_no_default_effort_fallback_after_update_surface_adds_default_effort(
                 "default": "prov/fast",
                 "allowed": ["prov/fast", "prov/no-effort"],
             },
-            delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxOpenChildren": 4},
         )
         server = create_agent_server(
             data_dir=tmp_path,
@@ -2261,7 +2274,7 @@ def test_p1_no_default_effort_fallback_after_update_surface_adds_default_effort(
                     "defaultEffort": "high",
                     "maxOutputTokens": 16_000,
                 },
-                delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxActiveChildren": 4},
+                delegation={"allowedProfiles": ["agent"], "maxDepth": 2, "maxOpenChildren": 4},
             )
             upd = await server.update_surface(profiles=[prof_updated])
             assert upd["changed"] is True
@@ -2286,8 +2299,11 @@ def test_p1_no_default_effort_fallback_after_update_surface_adds_default_effort(
 
                 # 2. configure(max_output_tokens=2_048) MUST succeed and emit conversation_binding WITHOUT "effort"!
                 cfg_rec = await c.configure(max_output_tokens=2_048)
-                assert cfg_rec["activeBinding"]["maxOutputTokens"] == 2_048
-                assert "effort" not in cfg_rec["activeBinding"]
+                assert cfg_rec["applied"] == "immediate"
+                assert cfg_rec["maxOutputTokens"] == 2_048
+                assert "effort" not in cfg_rec
+                assert cfg_rec["conversation"]["activeBinding"]["maxOutputTokens"] == 2_048
+                assert "effort" not in cfg_rec["conversation"]["activeBinding"]
                 ev_b = None
                 for _ in range(5):
                     cand = await asyncio.wait_for(stream.__anext__(), timeout=2.0)

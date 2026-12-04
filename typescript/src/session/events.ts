@@ -1,4 +1,4 @@
-/** Session external event ingestion (`postEvent` coalescing + 3-state wake) and committed WatchStream fan-out. */
+/** Session external inbox ingestion (`postToInbox` coalescing + 3-state wake) and committed WatchStream fan-out. */
 import { ServiceError } from '../errors/serviceError.js';
 import type { Usage, UsageField } from '../llm/types.js';
 import { usageFields } from '../llm/usage.js';
@@ -37,11 +37,11 @@ import { INTERACTION_PREFIX, parseInteraction } from '../records/interaction.js'
 import { parseTaskBoardKey, parseTaskBoardRecord } from '../records/taskBoard.js';
 import {
   assertSessionArtifactRefsReachable,
-  prepareHostPostEvent,
-  validatePostEventInput,
-  type PostEventDelivery,
-  type PostEventOptions,
-  type PostEventResult,
+  prepareHostPostToInbox,
+  validatePostToInboxInput,
+  type PostToInboxDelivery,
+  type PostToInboxOptions,
+  type PostToInboxResult,
 } from '../runtime/collaboration/inbox.js';
 import type { RequestPurpose } from '../runtime/context/request.js';
 import { resolveEffectiveEffort } from '../runtime/context/selection.js';
@@ -50,21 +50,21 @@ import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js'
 import type { InteractionChannelImpl } from '../runtime/interaction.js';
 import type { Change } from '../storage/journal.js';
 import type { BindingFallbackReason } from '../surface/bindingFallback.js';
-import type { CommitMutex } from '../surface/snapshot.js';
+import type { CommitMutex } from '../surface/concurrency.js';
 import { newRef } from '../util/ids.js';
 import { canonicalJson, clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
 import type { ConversationRegistry } from './registry.js';
 
-export type SessionPostEventOptions = PostEventOptions & {
+export type SessionPostToInboxOptions = PostToInboxOptions & {
   readonly conversationId?: string;
 };
 
-export type PostEventContext = {
+export type PostToInboxContext = {
   readonly commitMutex: CommitMutex;
   readonly registry: ConversationRegistry;
   readonly interactionChannel: InteractionChannelImpl;
-  readonly inFlightPostEvents: Map<string, { fingerprint: string; promise: Promise<PostEventResult> }>;
+  readonly inFlightPostToInbox: Map<string, { fingerprint: string; promise: Promise<PostToInboxResult> }>;
   requireOpen(): void;
   requireCompatible(): void;
   isClosing(conversationId: string): boolean;
@@ -74,14 +74,14 @@ export type PostEventContext = {
   commitInternal(changes: readonly Change[]): number;
 };
 
-/** Commit a non-human external asynchronous event into a conversation's durable Inbox with coalescing & 3-state wake. */
-export async function executeSessionPostEvent(
-  ctx: PostEventContext,
+/** Commit a non-human external asynchronous inbox message into a conversation's durable Inbox with coalescing & 3-state wake. */
+export async function executeSessionPostToInbox(
+  ctx: PostToInboxContext,
   conversationId: string,
-  options: PostEventOptions,
-): Promise<PostEventResult> {
+  options: PostToInboxOptions,
+): Promise<PostToInboxResult> {
   ctx.requireOpen();
-  const validated = validatePostEventInput(options);
+  const validated = validatePostToInboxInput(options);
   const fingerprint = canonicalJson({
     source: validated.source,
     content: validated.content,
@@ -90,12 +90,13 @@ export async function executeSessionPostEvent(
     coalesceKey: validated.coalesceKey ?? null,
     wake: validated.wake,
   });
+  // Preserve v7 journal idempotency key format `post-event:<cid>:<rid>` for seamless v7 volume compatibility.
   const idemKey = validated.requestId === undefined
     ? undefined
     : `post-event:${conversationId}:${validated.requestId}`;
 
   if (idemKey !== undefined) {
-    const inFlight = ctx.inFlightPostEvents.get(idemKey);
+    const inFlight = ctx.inFlightPostToInbox.get(idemKey);
     if (inFlight !== undefined) {
       if (inFlight.fingerprint !== fingerprint) {
         throw new ServiceError('request-id-conflict', 409, { requestId: validated.requestId, conversationId });
@@ -105,14 +106,14 @@ export async function executeSessionPostEvent(
     }
   }
 
-  const workPromise = ctx.commitMutex.run(async (): Promise<PostEventResult> => {
+  const workPromise = ctx.commitMutex.run(async (): Promise<PostToInboxResult> => {
     ctx.requireOpen();
     const branchRecords = ctx.getBranchRecords();
     if (idemKey !== undefined) {
       const existing = branchRecords.get(idemKey);
       if (isJsonObject(existing)) {
         if (existing.fingerprint === fingerprint && isJsonObject(existing.result)) {
-          return { ...(clone(existing.result) as PostEventResult), replayed: true };
+          return { ...(clone(existing.result) as PostToInboxResult), replayed: true };
         }
         throw new ServiceError('request-id-conflict', 409, { requestId: validated.requestId, conversationId });
       }
@@ -135,17 +136,17 @@ export async function executeSessionPostEvent(
     const driver = ctx.ensureDriver(conversationId);
 
     const stamp = now();
-    const prepared = prepareHostPostEvent(branchRecords, conversationId, validated, stamp);
+    const prepared = prepareHostPostToInbox(branchRecords, conversationId, validated, stamp);
     const effectiveWake = prepared.record.wake ?? validated.wake;
     const predictedSeq = ctx.currentSeq() + 1;
 
     if (conv.lifecycle === 'idle' && !driver.isRunning && !isProtectedHumanWait && effectiveWake === 'always') {
-      let capturedResult: PostEventResult | null = null;
+      let capturedResult: PostToInboxResult | null = null;
       const turnRequestId = validated.requestId ?? newRef();
       const wokenTurnId = driver.wakeForPendingWork('inbox', {
         requestId: turnRequestId,
         buildExtraChanges: turnId => {
-          const res: PostEventResult = {
+          const res: PostToInboxResult = {
             conversationId,
             messageId: prepared.record.messageId,
             status: 'woken',
@@ -185,13 +186,13 @@ export async function executeSessionPostEvent(
       };
     }
 
-    const delivery: PostEventDelivery = conv.lifecycle === 'paused'
+    const delivery: PostToInboxDelivery = conv.lifecycle === 'paused'
       ? 'queued_paused'
       : conv.lifecycle === 'idle' && !driver.isRunning
         ? 'queued_idle'
         : 'queued_active_turn';
     const woke = delivery === 'queued_active_turn' && !isProtectedHumanWait && effectiveWake !== 'never';
-    const result: PostEventResult = {
+    const result: PostToInboxResult = {
       conversationId,
       messageId: prepared.record.messageId,
       status: woke ? 'woken' : 'queued',
@@ -224,12 +225,12 @@ export async function executeSessionPostEvent(
   if (idemKey === undefined) {
     return await workPromise;
   }
-  ctx.inFlightPostEvents.set(idemKey, { fingerprint, promise: workPromise });
+  ctx.inFlightPostToInbox.set(idemKey, { fingerprint, promise: workPromise });
   try {
     return await workPromise;
   } finally {
-    if (ctx.inFlightPostEvents.get(idemKey)?.promise === workPromise) {
-      ctx.inFlightPostEvents.delete(idemKey);
+    if (ctx.inFlightPostToInbox.get(idemKey)?.promise === workPromise) {
+      ctx.inFlightPostToInbox.delete(idemKey);
     }
   }
 }

@@ -65,8 +65,8 @@ async function waitFor<T>(fn: () => T | undefined | null | false, timeoutMs = 4_
 
 test('v0.19.0 Pillar 1.1: Schema v7 / Index v6, closed 12-kind taxonomy, SidebandCommit.recordEvent whitelist, stagedEvents idle invariant, recall/summary/artifactSource & RESERVED_TOOL_NAMES', async t => {
   assert.equal(SESSION_SCHEMA_VERSION, 7);
-  assert.equal(INDEX_VERSION, 6);
-  assert.equal(VALIDATION_FAMILY, 'journal-dense-v6');
+  assert.equal(INDEX_VERSION, 7);
+  assert.equal(VALIDATION_FAMILY, 'journal-dense-v7');
   assert.equal(RUNTIME_EVENT_KINDS.length, 12);
   assert.equal(PERSISTENT_RUNTIME_EVENT_KINDS.length, 9);
   assert.equal(TRANSIENT_RUNTIME_EVENT_KINDS.length, 3);
@@ -76,7 +76,7 @@ test('v0.19.0 Pillar 1.1: Schema v7 / Index v6, closed 12-kind taxonomy, Sideban
       'conversation_spawn',
       'conversation_configure',
       'conversation_cancel',
-      'conversation_close',
+      'conversation_terminate',
       'conversation_observe',
       'conversation_ask',
       'conversation_delegate',
@@ -233,7 +233,7 @@ test('v0.19.0 Pillar 1.1: Schema v7 / Index v6, closed 12-kind taxonomy, Sideban
   assert.equal('toolCalls' in (idleConsultMsg as unknown as Record<string, unknown>), false);
 
   //    b) Calling `recordEvent` on `active` stages into `stagedEvents`, then materializes & empties on turn completion!
-  await main.followUp('run-hold');
+  await main.submit('run-hold');
   await toolEntered.promise;
   await main.sideband({
     kind: 'custom',
@@ -253,7 +253,7 @@ test('v0.19.0 Pillar 1.1: Schema v7 / Index v6, closed 12-kind taxonomy, Sideban
   assert.equal(main.rawMessages().filter(m => m.role === 'event' && m.event === 'conversation_consulted').length, 2);
 
   // 3) Persisted multimodal late `tool_scheduling_results` (zero dynamic role=system/role=user) + MessageSummary!
-  await main.followUp('run-late-img');
+  await main.submit('run-late-img');
   await session.whenIdle();
   const lateEvMsg = main.rawMessages().find(m => m.role === 'event' && m.event === 'tool_scheduling_results');
   assert.ok(lateEvMsg !== undefined, 'late tool result must persist as native role=event tool_scheduling_results');
@@ -450,14 +450,14 @@ test('v0.19.0 Pillar 2 Golden Scenario A: spawn(no prompt) creates idle child; s
     id: 'parent',
     instructions: 'PARENT_ROLE',
     tools: ['host_hold'],
-    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
   const childProfile = makeProfile({
     id: 'child',
     instructions: 'CHILD_ROLE',
     retention: 'persistent',
     tools: ['host_hold'],
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true },
   });
 
   const server = await makeTestServer(dataDir, protocol, {
@@ -470,10 +470,10 @@ test('v0.19.0 Pillar 2 Golden Scenario A: spawn(no prompt) creates idle child; s
   const main = session.conversations.foreground();
 
   // Trigger Turn 1; as soon as `worker-c` finishes Turn 1 (`R`), immediately start independent `T_host` on `worker-c`!
-  await main.followUp('spawn-idle-and-active');
+  await main.submit('spawn-idle-and-active');
   const workerC = await waitFor(() => session.conversations.get('worker-c'));
   await waitFor(() => workerC.turns().length >= 1 && workerC.turns()[0]!.status === 'completed', 4_000, 'worker-c R completion');
-  await workerC.followUp('independent T_host');
+  await workerC.submit('independent T_host');
   await tHostRunning.promise;
 
   // Even while `worker-c` is actively running `T_host`, `main` Turn 1 settles cleanly via `delegation_settled`!
@@ -497,7 +497,7 @@ test('v0.19.0 Pillar 2 Golden Scenario A: spawn(no prompt) creates idle child; s
   assert.equal(delegations[0]!.deliveredToDelegator, true);
 
   // `main` Turn 2 completes IMMEDIATELY even while `worker-c` is STILL running `T_host`!
-  await main.followUp('parent turn 2 while T_host runs');
+  await main.submit('parent turn 2 while T_host runs');
   await waitFor(() => main.turns().length === 2 && main.turns()[1]!.status === 'completed', 4_000, 'parent Turn 2 unblocked');
   const mainT2 = main.turns()[1]!;
   assert.equal(mainT2.status, 'completed');
@@ -658,18 +658,18 @@ test('v0.19.0 Pillar 2 Golden Scenario B: conversation_delegate (1 delegation = 
     id: 'main',
     instructions: 'MAIN_ROLE',
     tools: ['produce_big', 'spec_hold'],
-    delegation: { allowedProfiles: ['delegA', 'delegB', 'specE', 'cycW'], maxDepth: 2, maxActiveChildren: 8, allowCommunication: true },
+    delegation: { allowedProfiles: ['delegA', 'delegB', 'specE', 'cycW'], maxDepth: 2, maxOpenChildren: 8, allowCommunication: true },
   });
   const delegAProf = makeProfile({
     id: 'delegA',
     instructions: 'DELEGATOR_A',
     tools: ['produce_big'],
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true },
   });
   const delegBProf = makeProfile({
     id: 'delegB',
     instructions: 'DELEGATOR_B',
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true },
   });
   const specEProf = makeProfile({
     id: 'specE',
@@ -681,7 +681,7 @@ test('v0.19.0 Pillar 2 Golden Scenario B: conversation_delegate (1 delegation = 
     id: 'cycW',
     instructions: 'CYCLE_WORKER',
     retention: 'persistent',
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true },
   });
 
   const server = await makeTestServer(dataDir, protocol, {
@@ -697,14 +697,14 @@ test('v0.19.0 Pillar 2 Golden Scenario B: conversation_delegate (1 delegation = 
   const cycW = await session.conversations.create({ conversationId: 'cyc-w', parentId: 'main', profileId: 'cycW' });
   const closedT = await session.conversations.create({ conversationId: 'closed-t', parentId: 'main', profileId: 'specE' });
   const pausedT = await session.conversations.create({ conversationId: 'paused-t', parentId: 'main', profileId: 'specE' });
-  await closedT.close();
+  await closedT.terminate();
   await pausedT.interrupt([]);
   assert.equal(pausedT.record().lifecycle, 'paused');
 
   // 1) A delegates with artifactRefs -> E enters dedicated Turn 1 and holds; B delegates while E is busy -> queued!
-  await convA.followUp('produce-and-delegate-A');
+  await convA.submit('produce-and-delegate-A');
   await eTurn1Entered.promise;
-  await convB.followUp('delegate-B');
+  await convB.submit('delegate-B');
   await waitFor(() => loadDelegations(getSessionJournalForInternal(session).records).some(d => d.delegatorConversationId === 'conv-b' && d.status === 'queued'));
 
   // Release E Turn 1 -> E runs 2 strictly separate Turns (`1 delegation = 1 dedicated Turn`) and settles A and B separately!
@@ -722,7 +722,7 @@ test('v0.19.0 Pillar 2 Golden Scenario B: conversation_delegate (1 delegation = 
   assert.ok(bOut.includes('done-for-B') && !bOut.includes('done-for-A'));
 
   // 2) Validation & deadlock matrix on main + cycle worker
-  await session.conversations.foreground().followUp('run-validations');
+  await session.conversations.foreground().submit('run-validations');
   await session.whenIdle();
 
   const mainFacts = new Map(session.toolFacts('main').map(f => [f.callId, f]));
@@ -787,13 +787,13 @@ test('v0.19.0 Pillar 2 Golden Scenario C: POSIX SIGTTIN (direct + transitive HIT
       makeProfile({
         id: 'pProf',
         instructions: 'ROOT_P',
-        delegation: { allowedProfiles: ['cProf'], maxDepth: 3, maxActiveChildren: 2, allowCommunication: true },
+        delegation: { allowedProfiles: ['cProf'], maxDepth: 3, maxOpenChildren: 2, allowCommunication: true },
         limits: { turnDurationMs: 1_200 },
       }),
       makeProfile({
         id: 'cProf',
         instructions: 'MIDDLE_C',
-        delegation: { allowedProfiles: ['gProf'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+        delegation: { allowedProfiles: ['gProf'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
         limits: { turnDurationMs: 1_200 },
       }),
       makeProfile({
@@ -878,9 +878,9 @@ test('v0.19.0 Pillar 2 Golden Scenario C: POSIX SIGTTIN (direct + transitive HIT
 
   const srv2 = await makeTestServer(join(dataDir, 'wuntraced'), protoW, {
     profiles: [
-      makeProfile({ id: 'root', instructions: 'ROOT', tools: ['slow_w'], delegation: { allowedProfiles: ['p1', 'p2', 'tgt'], maxDepth: 2, maxActiveChildren: 5, allowCommunication: true } }),
-      makeProfile({ id: 'p1', instructions: 'DEL_P1', delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true } }),
-      makeProfile({ id: 'p2', instructions: 'DEL_P2', delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true } }),
+      makeProfile({ id: 'root', instructions: 'ROOT', tools: ['slow_w'], delegation: { allowedProfiles: ['p1', 'p2', 'tgt'], maxDepth: 2, maxOpenChildren: 5, allowCommunication: true } }),
+      makeProfile({ id: 'p1', instructions: 'DEL_P1', delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true } }),
+      makeProfile({ id: 'p2', instructions: 'DEL_P2', delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true } }),
       makeProfile({ id: 'tgt', instructions: 'TARGET_T', retention: 'persistent', tools: ['slow_w'] }),
     ],
     registeredTools: [slowW],
@@ -892,12 +892,12 @@ test('v0.19.0 Pillar 2 Golden Scenario C: POSIX SIGTTIN (direct + transitive HIT
   const p2 = await s2.conversations.create({ conversationId: 'p2', parentId: 'main', profileId: 'p2' });
   const tgt = await s2.conversations.create({ conversationId: 'target-t', parentId: 'main', profileId: 'tgt' });
 
-  await p1.followUp('delegate 1');
+  await p1.submit('delegate 1');
   await targetToolEntered.promise;
   // Queue BOTH a second delegation (from P2) AND a normal host followUp on target-t!
-  await p2.followUp('delegate 2');
+  await p2.submit('delegate 2');
   await waitFor(() => loadDelegations(getSessionJournalForInternal(s2).records).some(d => d.delegatorConversationId === 'p2' && d.status === 'queued'));
-  await tgt.followUp('host-keep-me');
+  await tgt.submit('host-keep-me');
 
   // Pause target-t via empty interrupt([]) -> WUNTRACED settles BOTH running D1 & queued D2 as paused(user_interrupt)
   // while preserving 'host-keep-me' in target-t's queue!
@@ -990,8 +990,8 @@ test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.
 
   const srv1 = await makeTestServer(join(dataDir, 'qnx'), protoQnx, {
     profiles: [
-      makeProfile({ id: 'qnxP', instructions: 'QNX_P', tools: ['hold_child'], delegation: { allowedProfiles: ['slowC', 'dedupP', 'fastC'], maxDepth: 3, maxActiveChildren: 4, allowCommunication: true }, limits: { turnDurationMs: 160 } }),
-      makeProfile({ id: 'dedupP', instructions: 'DEDUP_P', delegation: { allowedProfiles: ['fastC'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true } }),
+      makeProfile({ id: 'qnxP', instructions: 'QNX_P', tools: ['hold_child'], delegation: { allowedProfiles: ['slowC', 'dedupP', 'fastC'], maxDepth: 3, maxOpenChildren: 4, allowCommunication: true }, limits: { turnDurationMs: 160 } }),
+      makeProfile({ id: 'dedupP', instructions: 'DEDUP_P', delegation: { allowedProfiles: ['fastC'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true } }),
       makeProfile({ id: 'slowC', instructions: 'SLOW_C', retention: 'persistent', tools: ['hold_child'] }),
       makeProfile({ id: 'fastC', instructions: 'FAST_C', retention: 'persistent' }),
     ],
@@ -1001,7 +1001,7 @@ test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.
 
   const s1 = await srv1.createSession({ profileId: 'qnxP' });
   const main = s1.conversations.foreground();
-  await main.followUp('qnx-turn-1');
+  await main.submit('qnx-turn-1');
   await slowChildStarted.promise;
   // Wait for QNX_P Turn 1 to fail with 408 turn-duration-exceeded while slow-c is STILL running!
   await waitFor(() => main.turns().length === 1 && main.turns()[0]!.status === 'failed', 4_000, 'P Turn 1 408 timeout');
@@ -1014,13 +1014,13 @@ test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.
   await s1.whenIdle();
   assert.equal(main.turns().length, 1, 'late child completion MUST NOT wake idle parent');
   assert.equal(main.rawMessages().some(m => m.role === 'event' && m.event === 'delegation_settled'), false);
-  await main.followUp('qnx-turn-2');
+  await main.submit('qnx-turn-2');
   await s1.whenIdle();
   assert.equal(parentTurn2SawLeakedDelegation, false, 'late delegation from dead Turn 1 MUST NOT leak into Turn 2');
 
   // ObserveItem.lastTurnId + observedByDelegator dedup (zero extra sampling step!)
   const dedupP = await s1.conversations.create({ conversationId: 'dedup-p', parentId: 'main', profileId: 'dedupP' });
-  await dedupP.followUp('spawn and observe');
+  await dedupP.submit('spawn and observe');
   await s1.whenIdle();
   assert.equal(dedupParentSteps, 3, 'observed delegation MUST NOT trigger extra Step 2 resampling');
   const obsFact = s1.toolFacts('dedup-p').find(f => f.callId === 'obs_f');
@@ -1055,7 +1055,7 @@ test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.
   ];
 
   const makeCrashProfiles = () => [
-    makeProfile({ id: 'root', instructions: 'R', tools: ['crash_hold'], delegation: { allowedProfiles: ['runC', 'ephC', 'hitlC'], maxDepth: 2, maxActiveChildren: 6, allowCommunication: true } }),
+    makeProfile({ id: 'root', instructions: 'R', tools: ['crash_hold'], delegation: { allowedProfiles: ['runC', 'ephC', 'hitlC'], maxDepth: 2, maxOpenChildren: 6, allowCommunication: true } }),
     makeProfile({ id: 'runC', instructions: 'RUN_C', retention: 'persistent', tools: ['crash_hold'] }),
     makeProfile({ id: 'ephC', instructions: 'EPH_C', retention: 'ephemeral', tools: ['crash_hold'] }),
     makeProfile({ id: 'hitlC', instructions: 'HITL_C', retention: 'persistent', tools: ['crash_hold'], humanInteraction: { allowAskUser: true, askTimeoutMs: 60_000 } }),
@@ -1255,7 +1255,7 @@ test('v0.19.0 Pillar 3.2 & 3.3: confirmedSessionTokensLowerBound, resume() 5-sta
         id: 'quotaP',
         tools: ['ping', 'charge_card'],
         limits: { maxSessionTokens: 500 },
-        delegation: { allowedProfiles: ['childP'], maxDepth: 1, maxActiveChildren: 2, allowCommunication: true },
+        delegation: { allowedProfiles: ['childP'], maxDepth: 1, maxOpenChildren: 2, allowCommunication: true },
       }),
       makeProfile({ id: 'childP', tools: ['charge_card'], retention: 'persistent' }),
     ],
@@ -1302,12 +1302,12 @@ test('v0.19.0 Pillar 3.2 & 3.3: confirmedSessionTokensLowerBound, resume() 5-sta
   }
 
   // Unconfirmed streaming usage > 500 does NOT trigger quota_paused!
-  await main.followUp('unconfirmed-spike');
+  await main.submit('unconfirmed-spike');
   await session.whenIdle();
   assert.equal(main.record().lifecycle, 'idle');
 
   // Confirmed incomplete attempt (`input: 600`, `totals.tokens.total === null`) DOES trigger `paused(quota_paused)`!
-  await main.followUp('confirmed-incomplete-hit');
+  await main.submit('confirmed-incomplete-hit');
   await waitFor(() => main.record().lifecycle === 'paused', 4_000, 'quota_paused');
   assert.equal(main.record().pauseReason, 'quota_paused');
   assert.equal(session.usage().totals.tokens.total, null, 'totals.tokens.total is null due to incomplete attempt');
@@ -1322,7 +1322,7 @@ test('v0.19.0 Pillar 3.2 & 3.3: confirmedSessionTokensLowerBound, resume() 5-sta
   // `resume()` at/above limit -> 429 session-token-quota-reached { limit: 500, actual: 600 }!
   await assert.rejects(() => main.resume(), checkQuota429);
   // `directive()` Joint Preflight rejects waking followUp/steer/non-empty interrupt with 429 (zero side effects)!
-  await assert.rejects(() => main.followUp('blocked-follow'), checkQuota429);
+  await assert.rejects(() => main.submit('blocked-follow'), checkQuota429);
   await assert.rejects(() => main.directive('steer', [{ type: 'message', content: 'blocked-steer' }]), checkQuota429);
   await assert.rejects(() => main.interrupt([{ type: 'message', content: 'blocked-int' }]), checkQuota429);
   // Empty `interrupt([])` on `paused(quota_paused)` is allowed (does NOT wake)!
@@ -1337,7 +1337,7 @@ test('v0.19.0 Pillar 3.2 & 3.3: confirmedSessionTokensLowerBound, resume() 5-sta
 
   // Live cancel & close of dispatched non-idempotent tool call -> `result-unknown` + `effectUncertain: true` + `409 rewind-busy` while active!
   const child = await session.conversations.create({ conversationId: 'c-live', parentId: 'main', profileId: 'childP' });
-  await child.followUp('run-non-idempotent');
+  await child.submit('run-non-idempotent');
   await nonIdempEntered.promise;
   // Active child blocks rewind with 409 rewind-busy AND resume() with 409 not-paused!
   await assert.rejects(
@@ -1350,7 +1350,7 @@ test('v0.19.0 Pillar 3.2 & 3.3: confirmedSessionTokensLowerBound, resume() 5-sta
   );
 
   // Close active child while `charge_card` is in flight -> `result-unknown` + `effectUncertain: true`!
-  const closeP = child.close();
+  const closeP = child.terminate();
   nonIdempRelease.resolve();
   await closeP;
   await session.whenIdle();
@@ -1401,7 +1401,7 @@ test('Pillar 4 / Horizontal Audit: closing ancestor (or re-closing target) settl
     makeProfile({
       id: 'coord',
       tools: ['hold_nested_tool'],
-      delegation: { allowedProfiles: ['coord'], maxDepth: 4, maxActiveChildren: 10 },
+      delegation: { allowedProfiles: ['coord'], maxDepth: 4, maxOpenChildren: 10 },
     }),
   ];
 
@@ -1435,7 +1435,7 @@ test('Pillar 4 / Horizontal Audit: closing ancestor (or re-closing target) settl
     await s1.conversations.create({ conversationId: 'leaf', parentId: 'inner', profileId: 'coord' });
 
     // Start a real running turn + running tool call on `inner`, then close server mid-tool (leaving running call/turn on disk).
-    await inner.followUp('start-inner-work');
+    await inner.submit('start-inner-work');
     await toolEntered.promise;
     const innerOrigRec = inner.record();
     await srv1.close();
@@ -1496,7 +1496,7 @@ test('Pillar 4 / Horizontal Audit: closing ancestor (or re-closing target) settl
     );
 
     const safePointsBefore = s2.listSafePoints().items.length;
-    const closedOuter = await s2.conversations.close('outer');
+    const closedOuter = await s2.conversations.terminate('outer');
     assert.equal(closedOuter.lifecycle, 'closed');
 
     // All 3 nodes closed, `inner`'s original `closedAt` preserved, unsettled call/turn paired & settled, zero active intents!
@@ -1568,7 +1568,7 @@ test('Pillar 4 / Horizontal Audit: closing ancestor (or re-closing target) settl
     const spBeforeB = sB2.listSafePoints().items.length;
 
     // Must NOT early-return while `subtree-close:inner-b` is still `closing`!
-    await sB2.conversations.close('inner-b');
+    await sB2.conversations.terminate('inner-b');
     assert.deepEqual(loadActiveSubtreeCloseIntents(jB2.records), []);
     assert.equal((jB2.records.get(subtreeCloseKey('inner-b')) as { status?: string } | undefined)?.status, 'completed');
     assert.equal(pointReady(jB2.records), true);

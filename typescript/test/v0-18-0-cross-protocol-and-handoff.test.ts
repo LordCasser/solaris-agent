@@ -16,7 +16,8 @@ import {
   isSameOriginModel,
   sanitizeWireToolArguments,
 } from '../src/llm/projection.js';
-import { estimateInputTokens, wireInput } from '../src/llm/protocol.js';
+import { estimateInputTokens } from '../src/llm/estimate.js';
+import { wireInput } from '../src/llm/protocol.js';
 import { MockProtocol, tempDataDir } from './fakes.js';
 
 test('v0.18.0 Pillar 2.1: isSameOriginModel, chat-completions foreign reasoning strip + empty assistant skip, and estimateInputTokens across all 3 protocols', () => {
@@ -306,7 +307,7 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   const main = session.conversations.foreground();
 
   // Case A: Mid-turn model switch (m1 -> m2) -> EXACTLY ONE `route_handoff` synthetic pair + modelBindingHash persisted!
-  await main.followUp('switch-model');
+  await main.submit('switch-model');
   await entered.promise;
   await main.configure({ model: 'prov/m2' });
   release.resolve();
@@ -327,7 +328,7 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   // Case B: Mid-turn PURE effort change (high -> low on same model m2) -> ZERO additional route_handoff!
   entered = Promise.withResolvers<void>();
   release = Promise.withResolvers<void>();
-  await main.followUp('switch-effort');
+  await main.submit('switch-effort');
   await entered.promise;
   await main.configure({ effort: 'low' });
   release.resolve();
@@ -339,7 +340,7 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   // Case C: `paused` after tool receipt -> silent `configure({ model: 'prov/m1' })` -> `resume()` (0 new steer/inbox) -> appends 1 route_handoff!
   entered = Promise.withResolvers<void>();
   release = Promise.withResolvers<void>();
-  await main.followUp('paused-switch');
+  await main.submit('paused-switch');
   await entered.promise;
   await main.interrupt([]); // parks in Paused after hold_op completes!
   release.resolve();
@@ -357,7 +358,7 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   // Case D: Same-key gateway hot-switch (`baseUrl` changed on `prov/m1` while paused -> resume) -> appends 1 route_handoff!
   entered = Promise.withResolvers<void>();
   release = Promise.withResolvers<void>();
-  await main.followUp('paused-switch');
+  await main.submit('paused-switch');
   await entered.promise;
   await main.interrupt([]);
   release.resolve();

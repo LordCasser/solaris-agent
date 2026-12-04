@@ -63,9 +63,11 @@ def _structural_profile_snapshot(profile: Any, core_tools: dict[str, Any]) -> di
     structural_deleg: dict[str, Any] | None = None
     if isinstance(profile.delegation, dict):
         d = profile.delegation
+        # Keep v7 internal descriptor key "maxActiveChildren" encoding maxOpenChildren so
+        # existing v0.19.0 v7 volumes open with zero 409 implementation-incompatible.
         structural_deleg = {
             "maxDepth": d.get("maxDepth", 0),
-            "maxActiveChildren": d.get("maxActiveChildren", 0),
+            "maxActiveChildren": d.get("maxOpenChildren", 0),
             "inheritSkills": d.get("inheritSkills", "none"),
         }
         if "defaultRetention" in d:

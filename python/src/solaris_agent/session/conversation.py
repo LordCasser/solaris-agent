@@ -14,10 +14,7 @@ from ..observation.views import (
     project_conversation_activity,
     project_last_response,
 )
-from ..records.conversation import (
-    load_conversation_messages,
-    load_conversation_turns,
-)
+from ..records.conversation import load_conversation_messages
 from ..runtime.context.selection import UNSET_BINDING_FIELD
 from ..util.json_copy import clone
 
@@ -38,7 +35,7 @@ class ConversationHandle:
 
     def messages(self) -> list[dict[str, Any]]:
         self._session._ensure_open()
-        return clone(load_conversation_messages(self._session.records, self.id))
+        return clone(load_conversation_messages(self._session._journal.records, self.id))
 
     def messages_page(
         self,
@@ -55,7 +52,7 @@ class ConversationHandle:
         """Indexed range pagination fixed to this conversation."""
         self._session._ensure_open()
         return query_messages_page(
-            self._session.journal,
+            self._session._journal,
             query,
             mode=mode,
             limit=limit,
@@ -82,7 +79,7 @@ class ConversationHandle:
         """Zero-body-pread lightweight outline page fixed to this conversation."""
         self._session._ensure_open()
         return query_message_summaries(
-            self._session.journal,
+            self._session._journal,
             options,
             branch_id=branch_id,
             roles=roles,
@@ -106,7 +103,7 @@ class ConversationHandle:
         """Orthogonal O(k) batch lookup of tool facts scoped strictly to this conversation."""
         self._session._ensure_open()
         return query_tool_facts_by_refs(
-            self._session.journal,
+            self._session._journal,
             self._session.artifacts_dir,
             call_refs,
             options,
@@ -125,7 +122,7 @@ class ConversationHandle:
         self._session._ensure_open()
         drv = self._session.drivers.get(self.id)
         return project_conversation_activity(
-            self._session.records,
+            self._session._journal.records,
             self.id,
             live_phase=drv.phase if drv else None,
         )
@@ -138,7 +135,7 @@ class ConversationHandle:
 
     def response(self) -> dict[str, Any] | None:
         self._session._ensure_open()
-        return project_last_response(self._session.records, self.id)
+        return project_last_response(self._session._journal.records, self.id)
 
     def task_board(self) -> dict[str, Any] | None:
         return self._session.task_board(self.id)
@@ -226,7 +223,7 @@ class ConversationHandle:
         )
 
     async def resume(self) -> dict[str, Any]:
-        return await self._session.resume(conversation_id=self.id)
+        return await self._session.resume(self.id)
 
     async def compact(
         self,
@@ -248,7 +245,7 @@ class ConversationHandle:
             effort=effort,
         )
 
-    async def post_event(
+    async def post_to_inbox(
         self,
         *,
         source: str,
@@ -259,7 +256,7 @@ class ConversationHandle:
         request_id: str | None = None,
         wake: str = "always",
     ) -> dict[str, Any]:
-        return await self._session.post_event(
+        return await self._session.post_to_inbox(
             source=source,
             content=content,
             conversation_id=self.id,
@@ -315,8 +312,8 @@ class ConversationHandle:
             on_complete=None,
         )
 
-    async def close(self) -> dict[str, Any]:
-        return await self._session.conversations.close(self.id)
+    async def terminate(self) -> dict[str, Any]:
+        return await self._session.conversations.terminate(self.id)
 
     async def configure(
         self,

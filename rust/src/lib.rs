@@ -33,7 +33,8 @@ pub use crate::definitions::{
     MIN_BATCH_PER_CALL_OUTPUT_BYTES, MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, MIN_TOOL_OUTPUT_BYTES,
     MaxOutputTokensOverride, McpToolSource, MetadataOverride, ModelRetryOptions, OutputValidateFn, ParseSkillOptions,
     ParsedSkill, ProfileDefinition, ProfileLimits, ProfileModelsOptions, ProfileOptions,
-    RESERVED_TOOL_NAMES, ResolveSpawnFn, RetentionPolicy, SKILL_INLINE_RECEIPT_BYTES,
+    REASONING_EFFORTS, RESERVED_TOOL_NAMES, ResolveSpawnFn, RetentionPolicy,
+    SKILL_INLINE_RECEIPT_BYTES,
     SettleCandidate, SettleDecision, SettlePolicyFn, SettleProbeFn, SettleProbeOptions,
     SettleProbeResult, SidebandToolsMode, SkillDefinition, SkillDiagnosticSeverity,
     SkillDirParseResult, SkillDisclosureMode, SkillDiscoveryDiagnostic, SkillDiscoveryResult,
@@ -76,7 +77,7 @@ pub use crate::session::{
     DEFAULT_READ_ARTIFACT_BYTES, DirectiveBehavior, DirectiveOptions, InteractionCallbackFn,
     InteractionChannel, InteractionSubscription, MAX_READ_ARTIFACT_BYTES, MAX_WATCH_QUEUE_BYTES,
     MAX_WATCH_QUEUE_ITEMS, MessageSummariesOptions, MessageSummary, MessageSummaryPage,
-    MessagesPage, MessagesPageOptions, MessagesPageQuery, PostEventOptions, ProbeOptions,
+    MessagesPage, MessagesPageOptions, MessagesPageQuery, PostToInboxOptions, ProbeOptions,
     ReadArtifactOptions, Session, ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolFactsOptions,
     UpdateMetadataOptions, WatchStream,
 };

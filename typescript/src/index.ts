@@ -23,14 +23,11 @@ export type {
   OpenSessionOptions,
   ProfileModelDefaults,
   ResolveBindingFallback,
-  ResolveSpawn,
   ServerToolView,
   SessionSummary,
   SessionSummaryStatus,
   SkillDefinition,
   SkillSummary,
-  SpawnResolution,
-  SpawnResolveContext,
   StorageLayoutMode,
   StorageLockScope,
   StorageOptions,
@@ -53,15 +50,20 @@ export type {
   RebindOptions,
   RecoveryReport,
   ResolveCredential,
+  ResumeResult,
   RewindOptions,
   RewindResult,
   SafePointsPage,
   SessionDirectiveOptions,
-  SessionPostEventOptions,
+  SessionPostToInboxOptions,
   SetOverridesOptions,
   UpdateMetadataOptions,
 } from './session/session.js';
-export type { PostEventDelivery, PostEventOptions, PostEventResult } from './runtime/collaboration/inbox.js';
+export type {
+  PostToInboxDelivery,
+  PostToInboxOptions,
+  PostToInboxResult,
+} from './runtime/collaboration/inbox.js';
 
 // Agent Skills (agentskills.io parser, live in-memory SkillLoader, disk discovery & validators)
 export { createSkillLoader } from './surface/skillLoader.js';
@@ -158,6 +160,7 @@ export type {
   ProfileLimits,
   ProfileModelsOptions,
   RecallOptions,
+  ResolveSpawn,
   RetentionPolicy,
   SessionLimitOptions,
   SettleCandidate,
@@ -167,6 +170,8 @@ export type {
   SettleProbeResult,
   SidebandToolsMode,
   SkillInheritancePolicy,
+  SpawnResolution,
+  SpawnResolveContext,
   TaskBoardOptions,
   TaskBoardVisibility,
   ToolDiscoveryMode,
@@ -244,7 +249,8 @@ export type {
 } from './errors/modelError.js';
 
 // Protocol & LLM types
-export { chatCompletions, estimateInputTokens } from './llm/protocol.js';
+export { chatCompletions } from './llm/protocol.js';
+export { estimateInputTokens } from './llm/estimate.js';
 export { openaiResponses } from './llm/openaiResponses.js';
 export { anthropicMessages } from './llm/anthropicMessages.js';
 export { createDefaultProtocol, defaultProtocol } from './llm/defaultProtocol.js';
@@ -267,15 +273,16 @@ export type {
   UsageField,
 } from './llm/types.js';
 
-// Directives & Configuration (Layer 2)
+// Directives & Configuration (Layer 5)
 export type {
   ConfigureConversationPatch,
+  ConfigureConversationResult,
   DirectiveBehavior,
   DirectiveControl,
   DirectiveOptions,
   DirectiveResult,
   DirectiveSubmission,
-} from './session/directive.js';
+} from './session/directiveValidation.js';
 
 // Sideband & Probe (Layer 3)
 export type {
@@ -329,7 +336,7 @@ export type {
   ConversationToolPool,
   InboxMessageRecord,
   PauseReason,
-  PostEventWakeMode,
+  PostToInboxWakeMode,
   ReActPhase,
   SessionMetaRecord,
   SessionOverridesLayer,
@@ -416,7 +423,6 @@ export type {
   ConversationMessagesPageOptions,
   ConversationMessageSummariesOptions,
   ImplementationView,
-  MessagePage,
   MessageRole,
   MessagesPage,
   MessagesPageOptions,

@@ -409,7 +409,7 @@ def test_openai_responses_end_to_end_sse_encrypted_reasoning_sideband_and_trunca
                 last_turn = sess.turns("main")[-1]
                 assert last_turn["status"] == "completed"
                 trunc_attempts = [
-                    v for k, v in sess.records.items()
+                    v for k, v in sess._journal.records.items()
                     if k.startswith("attempt:") and isinstance(v, dict) and v.get("turnId") == last_turn["turnId"]
                 ]
                 assert trunc_attempts[0]["stop"] == "length"
@@ -710,7 +710,7 @@ def test_anthropic_messages_end_to_end_sse_caching_thinking_signature_and_total_
 
                 # Check step 1 attempt usage normalization: 100 + 900 + 50 == 1050!
                 anth_attempts = [
-                    v for k, v in sess.records.items()
+                    v for k, v in sess._journal.records.items()
                     if k.startswith("attempt:") and isinstance(v, dict) and v.get("model") == "anth/sonnet"
                 ]
                 first_att = sorted(anth_attempts, key=lambda a: a["createdAt"])[0]
@@ -874,7 +874,7 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
         )
         try:
             sess = await srv.create_session(session_id="mm-s1", profile_id="main")
-            seq_before = sess.journal.seq
+            seq_before = sess._journal.seq
 
             # 0x0 dimension payloads across PNG, GIF, JPEG, WebP(VP8 )
             zero_png = _make_png_bytes(0, 10)
@@ -909,7 +909,7 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
                         ],
                     )
                 assert exc_img.value.code == "invalid-image" and exc_img.value.status == 400
-            assert sess.journal.seq == seq_before
+            assert sess._journal.seq == seq_before
 
             # 2. Joint Preflight: submitting image to text-only model immediately fails with 400 modality-not-supported
             # AND writes ZERO journal records and ZERO .bin artifacts!
@@ -919,7 +919,7 @@ def test_multimodal_images_inline_vs_artifact_bin_tool_parts_tile_budget_and_mod
                     {"type": "image", "mediaType": "image/png", "data": large_png_b64},
                 ])
             assert exc_mod.value.code == "modality-not-supported" and exc_mod.value.status == 400
-            assert sess.journal.seq == seq_before
+            assert sess._journal.seq == seq_before
             assert not sess.artifacts_dir.exists()
 
             # 3. Switch to p/vision + submit inline JPEG/GIF/WebP + > 8 KiB 32 KiB PNG!
@@ -1088,7 +1088,7 @@ def test_watch_stream_full_event_family_scoping_close_and_503_slow_observer(tmp_
             models={"default": "prov/fast"},
             tools=["prog"],
             human_interaction={"allowAskUser": True},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 4},
             context={"compaction": {"backgroundTriggerRatio": 0.85, "blockingLimitRatio": 0.95}},
         )
 
@@ -1160,7 +1160,7 @@ def test_watch_stream_full_event_family_scoping_close_and_503_slow_observer(tmp_
             # First frame MUST immediately be snapshot!
             snap_all = await anext(all_watch)
             snap_c1 = await anext(c1_watch)
-            assert snap_all["type"] == "snapshot" and snap_all["commitSeq"] == sess.journal.seq
+            assert snap_all["type"] == "snapshot" and snap_all["commitSeq"] == sess._journal.seq
             assert snap_c1["type"] == "snapshot" and [c["conversationId"] for c in snap_c1["conversations"]] == ["c1"]
 
             # Run HITL turn + second turn + manual compaction on `main`, and tool+progress turn on `c1`
@@ -1243,7 +1243,7 @@ def test_watch_stream_full_event_family_scoping_close_and_503_slow_observer(tmp_
             # Re-subscribing immediately yields a fresh snapshot!
             recovered_watch = sess.watch()
             fresh_snap = await anext(recovered_watch)
-            assert fresh_snap["type"] == "snapshot" and fresh_snap["commitSeq"] == sess.journal.seq
+            assert fresh_snap["type"] == "snapshot" and fresh_snap["commitSeq"] == sess._journal.seq
 
             # Closing session clears queue and ends async iteration cleanly without error
             sess.emit_watch({"type": "delta", "conversationId": "main", "turnId": "t", "kind": "text", "text": "buffered"})
@@ -1351,10 +1351,10 @@ def test_context_budget_allow_ask_user_compact_focus_preemption_and_tight_budget
             handle = sess.conversations.foreground()
 
             # 1. Real-time context() & context_budget() zero-side-effect inspection
-            seq0 = sess.journal.seq
+            seq0 = sess._journal.seq
             budget0 = handle.context_budget()
             ctx0 = sess.context()
-            assert sess.journal.seq == seq0
+            assert sess._journal.seq == seq0
             required_budget_keys = {
                 "contextTokens",
                 "headroomTokens",
@@ -1484,7 +1484,7 @@ def test_conversation_metadata_and_tool_context_isolation(tmp_path: Path):
             instructions="Main",
             models={"default": "prov/fast"},
             tools=["inspect_ctx"],
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 4},
         )
 
         class MetaProto:
@@ -1642,7 +1642,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             id="observer",
             instructions="Observer",
             models={"default": "prov/fast"},
-            delegation={"allowCommunication": True, "maxDepth": 0, "maxActiveChildren": 0},
+            delegation={"allowCommunication": True, "maxDepth": 0, "maxOpenChildren": 0},
         )
         main_prof = define_profile(
             id="main",
@@ -1651,7 +1651,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             tools=["par_op"],
             human_interaction={"allowAskUser": True},
             tool_scheduling={"maxConcurrentTools": 4},
-            delegation={"allowedProfiles": ["worker", "observer"], "maxDepth": 2, "maxActiveChildren": 6},
+            delegation={"allowedProfiles": ["worker", "observer"], "maxDepth": 2, "maxOpenChildren": 6},
         )
 
         class EventProto:
@@ -1752,24 +1752,24 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
 
             # 1. Closed target conversation MUST reject post_event with 409 target-closed and write zero inbox records!
             closed_child = await sess.conversations.create(profile_id="worker", parent_id="main", conversation_id="c_closed")
-            await closed_child.close()
-            seq_before_closed = sess.journal.seq
+            await closed_child.terminate()
+            seq_before_closed = sess._journal.seq
             with pytest.raises(ServiceError) as exc_closed:
-                await closed_child.post_event(source="watcher", content="ping")
+                await closed_child.post_to_inbox(source="watcher", content="ping")
             assert exc_closed.value.code == "target-closed" and exc_closed.value.status == 409
-            assert sess.journal.seq == seq_before_closed
+            assert sess._journal.seq == seq_before_closed
 
             # 1b. P0-4: artifact_refs format validation (400) & same-session reachability (404) + read_artifact handoff!
             for bad_refs in (["not-hex"], ["A" * 64], ["p2." + ("a" * 64)]):
                 with pytest.raises(ServiceError) as exc_fmt:
-                    await main_h.post_event(source="watcher", content="bad ref", artifact_refs=bad_refs)
+                    await main_h.post_to_inbox(source="watcher", content="bad ref", artifact_refs=bad_refs)
                 assert exc_fmt.value.code == "invalid-input" and exc_fmt.value.status == 400
 
-            seq_before_404 = sess.journal.seq
+            seq_before_404 = sess._journal.seq
             with pytest.raises(ServiceError) as exc_404:
-                await main_h.post_event(source="watcher", content="missing ref", artifact_refs=["f" * 64])
+                await main_h.post_to_inbox(source="watcher", content="missing ref", artifact_refs=["f" * 64])
             assert exc_404.value.code == "artifact-not-found" and exc_404.value.status == 404
-            assert sess.journal.seq == seq_before_404
+            assert sess._journal.seq == seq_before_404
 
             await main_h.submit("make-artifact")
             await sess.when_idle(timeout_s=5.0)
@@ -1778,7 +1778,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             assert len(real_artifact_ref) == 64
 
             reader_child = await sess.conversations.create(profile_id="worker", parent_id="main", conversation_id="c_reader")
-            r_handoff = await reader_child.post_event(
+            r_handoff = await reader_child.post_to_inbox(
                 source="watcher",
                 content="inspect handed-off artifact",
                 artifact_refs=[real_artifact_ref],
@@ -1798,7 +1798,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             assert len(pending_before) == 1
             inter_id = pending_before[0]["interactionId"]
 
-            e1 = await main_h.post_event(
+            e1 = await main_h.post_to_inbox(
                 source="schedule",
                 content="tick-1",
                 data={"seq": 1},
@@ -1809,7 +1809,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             assert e1["status"] == "queued" and e1["delivery"] == "queued_active_turn"
             assert "source" not in e1 and "coalesceKey" not in e1
             # Idempotent replay vs conflict on request_id
-            e1_replay = await main_h.post_event(
+            e1_replay = await main_h.post_to_inbox(
                 source="schedule",
                 content="tick-1",
                 data={"seq": 1},
@@ -1819,7 +1819,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             )
             assert e1_replay["replayed"] is True and e1_replay["messageId"] == e1["messageId"]
             with pytest.raises(ServiceError) as exc_conf:
-                await main_h.post_event(
+                await main_h.post_to_inbox(
                     source="schedule",
                     content="different-payload",
                     coalesce_key="loop:check",
@@ -1828,7 +1828,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
                 )
             assert exc_conf.value.code == "request-id-conflict" and exc_conf.value.status == 409
 
-            e2 = await main_h.post_event(
+            e2 = await main_h.post_to_inbox(
                 source="schedule",
                 content="tick-2",
                 data={"seq": 2},
@@ -1836,7 +1836,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
                 coalesce_key="loop:check",
                 wake="never",  # P0-5: monotonic wake MUST preserve earlier "always"!
             )
-            e3 = await main_h.post_event(
+            e3 = await main_h.post_to_inbox(
                 source="schedule",
                 content="tick-3",
                 data={"seq": 3},
@@ -1847,15 +1847,15 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             assert e2["coalesced"] is True and e2["coalesceCount"] == 2 and e2["woke"] is False
             assert e3["coalesced"] is True and e3["coalesceCount"] == 3 and e3["woke"] is False
             assert e1["messageId"] == e2["messageId"] == e3["messageId"]
-            assert sess.records[f"conv:main:inbox:{e1['messageId']}"]["wake"] == "always"
+            assert sess._journal.records[f"conv:main:inbox:{e1['messageId']}"]["wake"] == "always"
             # Union of artifactRefs preserved across subsequent coalesced tick without artifactRefs!
-            assert sess.records[f"conv:main:inbox:{e1['messageId']}"]["artifactRefs"] == [real_artifact_ref]
+            assert sess._journal.records[f"conv:main:inbox:{e1['messageId']}"]["artifactRefs"] == [real_artifact_ref]
             # Validate data must be dict <= 64 KiB
             with pytest.raises(ServiceError) as exc_non_dict:
-                await main_h.post_event(source="schedule", content="bad", data=["not-a-dict"])  # type: ignore[arg-type]
+                await main_h.post_to_inbox(source="schedule", content="bad", data=["not-a-dict"])  # type: ignore[arg-type]
             assert exc_non_dict.value.code == "invalid-input" and exc_non_dict.value.status == 400
             with pytest.raises(ServiceError) as exc_too_big:
-                await main_h.post_event(source="schedule", content="bad", data={"blob": "X" * 70_000})
+                await main_h.post_to_inbox(source="schedule", content="bad", data={"blob": "X" * 70_000})
             assert exc_too_big.value.code == "invalid-input" and exc_too_big.value.status == 400
             # ask_user MUST remain pending!
             assert len(sess.interactions.list_pending("main")) == 1
@@ -1880,14 +1880,14 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
 
             # 3. Idle wake modes: "if_active" and "never" do NOT wake Idle; "always" wakes Idle into a new Turn!
             turns_before_idle = len(main_h.turns())
-            r_if_act = await main_h.post_event(source="fs-watch", content="file-a changed", wake="if_active")
-            r_never = await main_h.post_event(source="fs-watch", content="file-b changed", wake="never")
+            r_if_act = await main_h.post_to_inbox(source="fs-watch", content="file-a changed", wake="if_active")
+            r_never = await main_h.post_to_inbox(source="fs-watch", content="file-b changed", wake="never")
             assert r_if_act["woke"] is False and r_if_act["delivery"] == "queued_idle" and r_if_act["status"] == "queued"
             assert r_never["woke"] is False and r_never["delivery"] == "queued_idle" and r_never["status"] == "queued"
             assert main_h.record()["lifecycle"] == "idle"
             assert len(main_h.turns()) == turns_before_idle
 
-            r_always = await main_h.post_event(source="fs-watch", content="flush-now", wake="always")
+            r_always = await main_h.post_to_inbox(source="fs-watch", content="flush-now", wake="always")
             assert r_always["woke"] is True and r_always["status"] == "woken" and r_always["delivery"] == "woke_idle_turn"
             assert "turnId" in r_always
             await sess.when_idle(timeout_s=5.0)
@@ -1905,7 +1905,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             await asyncio.sleep(0.05)
             assert main_h.record()["lifecycle"] == "paused"
 
-            r_paused = await main_h.post_event(source="daemon", content="exit code 0", wake="always")
+            r_paused = await main_h.post_to_inbox(source="daemon", content="exit code 0", wake="always")
             assert r_paused["woke"] is False and r_paused["delivery"] == "queued_paused" and r_paused["status"] == "queued"
             assert main_h.record()["lifecycle"] == "paused"
 
@@ -1930,7 +1930,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             await asyncio.wait_for(slow_sample_entered.wait(), timeout=2.0)
 
             # Sampling-state post_event parity + merged_wake monotonicity when coalesced with wake="never"!
-            r_samp_1 = await c_peer_active.post_event(
+            r_samp_1 = await c_peer_active.post_to_inbox(
                 source="samp-mon",
                 content="during-sampling-1",
                 coalesce_key="samp:k",
@@ -1941,7 +1941,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
                 and r_samp_1["status"] == "woken"
                 and r_samp_1["delivery"] == "queued_active_turn"
             )
-            r_samp_2 = await c_peer_active.post_event(
+            r_samp_2 = await c_peer_active.post_to_inbox(
                 source="samp-mon",
                 content="during-sampling-2",
                 coalesce_key="samp:k",
@@ -1958,7 +1958,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             await asyncio.wait_for(obs_entered.wait(), timeout=2.0)
             await asyncio.sleep(0.05)
 
-            r_obs_never = await c_obs.post_event(source="bg-probe", content="silent-note", wake="never")
+            r_obs_never = await c_obs.post_to_inbox(source="bg-probe", content="silent-note", wake="never")
             assert r_obs_never["woke"] is False and r_obs_never["delivery"] == "queued_active_turn"
             await asyncio.sleep(0.12)
             # c_obs MUST still be suspended in conversation_observe(wait=True)!
@@ -1966,7 +1966,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             assert [f for f in sess.tool_facts("c_obs") if f["name"] == "conversation_observe"][0]["status"] == "running"
 
             # Now send wake="if_active" -> c_obs wakes immediately and drains both events!
-            r_obs_wake = await c_obs.post_event(source="bg-probe", content="wake-note", wake="if_active")
+            r_obs_wake = await c_obs.post_to_inbox(source="bg-probe", content="wake-note", wake="if_active")
             assert r_obs_wake["woke"] is True and r_obs_wake["status"] == "woken"
             release_slow_sample.set()
             await sess.when_idle(timeout_s=5.0)
@@ -1982,7 +1982,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             await asyncio.wait_for(coalesce_tool_entered.wait(), timeout=2.0)
             await asyncio.sleep(0.02)
             t0 = time.monotonic()
-            r_coal = await main_h.post_event(source="probe", content="urgent-signal", wake="if_active")
+            r_coal = await main_h.post_to_inbox(source="probe", content="urgent-signal", wake="if_active")
             assert r_coal["woke"] is True
             # Release slow tool right after boundary wake has been triggered
             await asyncio.sleep(0.03)
@@ -2287,7 +2287,7 @@ def test_anthropic_thinking_auto_omission_three_scenarios_and_effort_max(tmp_pat
                 # Scenario A (v0.17.0): post_event wake projects synthetic inbox delivery as a pure role='user'
                 # message -> NO [Conversation context] shim needed AND Extended Thinking stays ENABLED!
                 sess_a = await srv.create_session(session_id="s-post", profile_id="main")
-                await sess_a.post_event(source="cron", content="wake from empty", wake="always")
+                await sess_a.post_to_inbox(source="cron", content="wake from empty", wake="always")
                 await sess_a.when_idle(timeout_s=5.0)
                 assert sess_a.turns("main")[-1]["status"] == "completed"
                 assert anth_bodies[-1]["messages"][0]["role"] == "user"
@@ -2300,7 +2300,7 @@ def test_anthropic_thinking_auto_omission_three_scenarios_and_effort_max(tmp_pat
                 assert anth_bodies[-1]["thinking"] == {"type": "enabled", "budget_tokens": 3072}
 
                 # Second post_event wake AFTER a signed thinking turn -> STILL projects as user and keeps thinking ENABLED!
-                await sess_a.post_event(source="cron", content="second tick", wake="always")
+                await sess_a.post_to_inbox(source="cron", content="second tick", wake="always")
                 await sess_a.when_idle(timeout_s=5.0)
                 assert sess_a.turns("main")[-1]["status"] == "completed"
                 assert anth_bodies[-1]["thinking"] == {"type": "enabled", "budget_tokens": 3072}
@@ -2311,7 +2311,7 @@ def test_anthropic_thinking_auto_omission_three_scenarios_and_effort_max(tmp_pat
                 await sess_a.when_idle(timeout_s=5.0)
                 cv = await sess_a.compact("main")
                 assert cv is not None
-                await sess_a.post_event(source="watcher", content="post-compact wake", wake="always")
+                await sess_a.post_to_inbox(source="watcher", content="post-compact wake", wake="always")
                 await sess_a.when_idle(timeout_s=5.0)
                 assert sess_a.turns("main")[-1]["status"] == "completed"
                 assert anth_bodies[-1]["messages"][0]["role"] == "user"

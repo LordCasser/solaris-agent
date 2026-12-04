@@ -1,6 +1,6 @@
 /** Unified Session coordinator integrating Layers 1–5 (delegates subsystems to cohesive siblings). */
 import type { ReasoningEffort } from '../definitions/configOptions.js';
-import type { RetentionPolicy } from '../definitions/profile.js';
+import type { ResolveSpawn, RetentionPolicy, SpawnResolution, SpawnResolveContext } from '../definitions/profile.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, ProviderProtocol } from '../llm/types.js';
 import { projectActivityView, type ActivityView } from '../observation/activity.js';
@@ -44,20 +44,14 @@ import {
   type SessionView,
 } from '../observation/views.js';
 import { SessionWatchObserver, type WatchOptions, type WatchStream } from '../observation/watch.js';
-import { ATTEMPT_PREFIX } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '../records/binding.js';
-import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   activeSubtreeCloseTargetIds,
   assertStrictMetadataPatch,
-  CONVERSATION_PREFIX,
-  conversationChange,
   hasActiveSubtreeCloseIntent,
   loadConversationMessages,
-  loadQueuedPendingDirectives,
   loadSessionOverrides,
   MAX_CONVERSATION_METADATA_BYTES,
-  parseConversationRecord,
   SESSION_SCHEMA_VERSION,
   sessionMetaChange,
   type ActiveBinding,
@@ -69,7 +63,7 @@ import {
   type SessionOverridesPatch,
   type SessionOverridesView,
 } from '../records/conversation.js';
-import { maxIsoTimestamp, OverlayRecords } from '../records/metaIndex.js';
+import { maxIsoTimestamp } from '../records/metaIndex.js';
 import { loadTaskBoard, type TaskBoardItemInput, type TaskBoardRecord } from '../records/taskBoard.js';
 import {
   checkedTimeline,
@@ -78,15 +72,13 @@ import {
   type OpenWork,
   type TimelinePoint,
 } from '../records/timeline.js';
-import type { CloseSubtreeResult } from '../runtime/collaboration/close.js';
 import type { ConfigureToolResult } from '../runtime/collaboration/configure.js';
 import { collectActiveDelegationMirrorEdges } from '../runtime/collaboration/delegationLifecycle.js';
-import { hasIdleWakeableInbox, type PostEventOptions, type PostEventResult } from '../runtime/collaboration/inbox.js';
+import type { PostToInboxOptions, PostToInboxResult } from '../runtime/collaboration/inbox.js';
+import type { TerminateSubtreeResult } from '../runtime/collaboration/terminate.js';
 import { resolveEffectiveEffort } from '../runtime/context/selection.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
-import { isSessionTokenWatermarkReached } from '../runtime/execution/quotas.js';
 import {
-  preparePausedUnpairedHitlForResume,
   recoverSessionState,
   type RecoveryReport,
 } from '../runtime/execution/recovery.js';
@@ -97,17 +89,24 @@ import {
   type InteractionHook,
 } from '../runtime/interaction.js';
 import { BackgroundTasks } from '../runtime/scheduler/background.js';
-import { runConversationSideband, type SidebandOutcome, type SidebandPort, type SidebandSpec } from '../runtime/sideband.js';
+import {
+  runConversationProbe,
+  runConversationSideband,
+  type ProbeOptions,
+  type ProbeResult,
+  type SidebandOutcome,
+  type SidebandPort,
+  type SidebandSpec,
+} from '../runtime/sideband.js';
 import { artifactsDirOf } from '../runtime/tools/evidence.js';
 import { Journal, type Change } from '../storage/journal.js';
 import type { LazyBranchView } from '../storage/secondaryIndex.js';
 import {
   DEFAULT_BINDING_FALLBACK,
-  resolveExecutionBindingOrThrow,
   type BindingFallbackPhase,
   type BindingFallbackPolicy,
-  type BindingFallbackReason,
 } from '../surface/bindingFallback.js';
+import { CommitMutex, type ToolRetirementTracker } from '../surface/concurrency.js';
 import {
   checkSessionReferentialIntegrity,
   extractActiveBranchImplementationSeeds,
@@ -118,11 +117,7 @@ import {
   resolveProfileDefaultSkillIds,
   validateExplicitSkillIds,
 } from '../surface/skills.js';
-import {
-  CommitMutex,
-  type HostSurfaceSnapshot,
-  type ToolRetirementTracker,
-} from '../surface/snapshot.js';
+import type { HostSurfaceSnapshot } from '../surface/snapshot.js';
 import type {
   ListToolsFilter,
   SessionOverridesPair,
@@ -133,38 +128,35 @@ import { clone, isJsonObject, onlyKeys, sameJson } from '../util/json.js';
 import { now } from '../util/time.js';
 import { AttemptObservations, pendingAttemptChanges } from './attempts.js';
 import {
-  buildObserveItem,
-  cancelConversationSubtree,
-  closeConversationSubtree,
-  createConversationHandle,
-  createSidebandPort,
-  delegateTaskToConversation,
-  spawnChildConversation,
-  wakePeerConversation,
-  type CloseSubtreeOptions,
-  type ConversationHandle,
-  type ResolveSpawn,
-  type SpawnResolution,
-  type SpawnResolveContext,
-} from './conversation.js';
+  executeSessionCommit,
+  executeSessionResume,
+  executeSessionResumeAll,
+  type SessionCommitOptions,
+} from './commitCoordinator.js';
+import { executeSessionConfigure, formatConfigureConversationResult } from './configure.js';
 import {
-  executeSessionConfigure,
-  executeSessionDirective,
-  type ConfigureConversationPatch,
-  type DirectiveBehavior,
-  type DirectiveControl,
-  type DirectiveOptions,
-  type DirectiveResult,
-} from './directive.js';
+  buildObserveItem,
+  createConversationHandle,
+  type ConversationHandle,
+  type ResumeResult,
+} from './conversationHandle.js';
+import { executeSessionDirective } from './directive.js';
+import type {
+  ConfigureConversationPatch,
+  ConfigureConversationResult,
+  DirectiveBehavior,
+  DirectiveControl,
+  DirectiveOptions,
+  DirectiveResult,
+} from './directiveValidation.js';
 import {
   emitAttemptRetryWatchEvent,
   emitCompactionWatchEvent,
   emitConversationBindingEvents,
   emitDeltaWatchEvent,
   emitToolProgressWatchEvent,
-  executeSessionPostEvent,
-  publishSessionWatchEvents,
-  type SessionPostEventOptions,
+  executeSessionPostToInbox,
+  type SessionPostToInboxOptions,
 } from './events.js';
 import {
   applySessionOverrides,
@@ -185,6 +177,17 @@ import {
   type ConversationListFilter,
   type TopologyPolicy,
 } from './registry.js';
+import { createSidebandPort } from './sidebandPort.js';
+import {
+  delegateTaskToConversation,
+  spawnChildConversation,
+  wakePeerConversation,
+} from './spawnDelegate.js';
+import {
+  cancelConversationSubtree,
+  terminateConversationSubtree,
+  type TerminateSubtreeOptions,
+} from './subtreeStop.js';
 import {
   activeCompactionViewOnBranch,
   allCompactionViewsOnBranch,
@@ -211,10 +214,11 @@ export type {
   RebindOptions,
   RecoveryReport,
   ResolveSpawn,
+  ResumeResult,
   RewindOptions,
   RewindResult,
   SafePointsPage,
-  SessionPostEventOptions,
+  SessionPostToInboxOptions,
   SetOverridesOptions,
   SpawnResolution,
   SpawnResolveContext,
@@ -253,10 +257,10 @@ export type ConversationRegistryHandle = {
   get(conversationId: string): ConversationHandle | undefined;
   foreground(): ConversationHandle;
   create(options: CreateChildConversationInput): Promise<ConversationHandle>;
-  configure(conversationId: string, patch: ConfigureConversationPatch): Promise<ConversationRecord>;
+  configure(conversationId: string, patch: ConfigureConversationPatch): Promise<ConfigureConversationResult>;
   setForeground(conversationId: string): Promise<void>;
   reparent(conversationId: string, newParentId: string): Promise<void>;
-  close(conversationId: string): Promise<ConversationRecord>;
+  terminate(conversationId: string): Promise<ConversationRecord>;
 };
 
 export type SessionRuntimeDeps = {
@@ -313,6 +317,16 @@ export type SessionServerControl = {
 const sessionServerControls = new WeakMap<Session, SessionServerControl>();
 const sessionJournals = new WeakMap<Session, Journal>();
 
+const ALLOWED_SESSION_DIRECTIVE_OPTION_KEYS = [
+  'conversationId',
+  'requestId',
+  'branchId',
+  'reclaimQueuedInputs',
+  'cancelRunningTools',
+  'cascadeChildren',
+  'discardUncommittedDraft',
+] as const;
+
 /** Obtain the internal `AgentServer` control bridge for a `Session` instance. */
 export function getSessionServerControl(session: Session): SessionServerControl {
   const ctrl = sessionServerControls.get(session);
@@ -345,14 +359,15 @@ export class Session {
   private readonly handles = new Map<string, ConversationHandle>();
   private readonly watchers = new Set<SessionWatchObserver>();
   private readonly lastPublishedConvState = new Map<string, string>();
-  private readonly inFlightSidebands = new Set<string>();
+  private readonly inFlightSidebands = new Map<string, string>();
   private readonly closingConversations = new Map<string, number>();
+  private readonly idleWaiters = new Set<() => void>();
   private readonly pendingSpawnIds = new Set<string>();
   private readonly pendingSpawnProfiles = new Map<string, string>();
   private readonly pendingSpawnModels = new Map<string, { readonly profileKey: string; readonly model: string; readonly effort?: ReasoningEffort | null }>();
   private readonly pendingSpawnCountsByParent = new Map<string, number>();
   private readonly inFlightDirectives = new Map<string, { fingerprint: string; promise: Promise<DirectiveResult> }>();
-  private readonly inFlightPostEvents = new Map<string, { fingerprint: string; promise: Promise<PostEventResult> }>();
+  private readonly inFlightPostToInbox = new Map<string, { fingerprint: string; promise: Promise<PostToInboxResult> }>();
   private readonly commitMutex: CommitMutex;
   private readonly sessionAbort = new AbortController();
   private memoryOverrides: MutableOverridesLayer = { toolGroups: {}, tools: {} };
@@ -488,7 +503,7 @@ export class Session {
       initialTasks: options.initialTasks,
       commitSeq: deps.journal.seq + 1,
       workspaceInstructions: surface.workspaceInstructions,
-      maxSessionTokens: options.maxSessionTokens,
+      ...(options.maxSessionTokens === undefined ? {} : { maxSessionTokens: options.maxSessionTokens }),
       createdAt,
     });
 
@@ -518,7 +533,7 @@ export class Session {
       configure: (cid, patch) => this.configureConversation(cid, patch),
       setForeground: cid => this.setForeground(cid),
       reparent: (cid, newParentId) => this.reparent(cid, newParentId),
-      close: cid => this.closeConversation(cid),
+      terminate: cid => this.terminateConversation(cid),
     };
   }
 
@@ -545,8 +560,7 @@ export class Session {
     });
   }
 
-  /** Atomically merge-patch top-level `session:meta.metadata` (never mutates any `conversation:<cid>.metadata`).
-   *  Allowed during active turns & drifted sessions; commits via standard timeline path without emitting safe points or WatchStream events. */
+  /** Atomically merge-patch top-level `session:meta.metadata` (never mutates any `conversation:<cid>.metadata`). */
   async updateMetadata(
     patch: Record<string, unknown>,
     options?: UpdateMetadataOptions,
@@ -675,7 +689,7 @@ export class Session {
   async configureConversation(
     conversationId: string,
     patch: ConfigureConversationPatch,
-  ): Promise<ConversationRecord> {
+  ): Promise<ConfigureConversationResult> {
     const outcome = await executeSessionConfigure(
       {
         sessionId: this.sessionId,
@@ -694,7 +708,7 @@ export class Session {
       conversationId,
       patch,
     );
-    return outcome.record;
+    return formatConfigureConversationResult(outcome.record, outcome.applied, outcome.projectedBinding);
   }
 
   async setForeground(conversationId: string): Promise<void> {
@@ -745,23 +759,29 @@ export class Session {
     });
   }
 
-  async closeConversation(conversationId: string): Promise<ConversationRecord> {
-    await this.closeConversationSubtreeInternal(conversationId);
-    const closed = this.registry.get(conversationId);
-    if (closed === undefined) {
-      throw new ServiceError('conversation-not-found', 404, { conversationId });
-    }
-    return closed;
-  }
-
   async directive(
     control: DirectiveControl,
     behaviors?: readonly DirectiveBehavior[],
     options?: SessionDirectiveOptions,
   ): Promise<DirectiveResult> {
     this.requireOpen();
-    const cid = options?.conversationId ?? this.registry.foregroundConversationId;
-    return await this.executeDirective(cid, control, behaviors, options);
+    let cid = this.registry.foregroundConversationId;
+    let forwarded: DirectiveOptions | undefined;
+    if (options !== undefined) {
+      if (!isJsonObject(options)) {
+        throw new ServiceError('invalid-input', 400);
+      }
+      onlyKeys(options, ALLOWED_SESSION_DIRECTIVE_OPTION_KEYS, 'invalid-input');
+      const { conversationId, ...rest } = options;
+      if (conversationId !== undefined) {
+        if (typeof conversationId !== 'string' || conversationId.length === 0) {
+          throw new ServiceError('invalid-input', 400, { field: 'conversationId' });
+        }
+        cid = conversationId;
+      }
+      forwarded = Object.keys(rest).length === 0 ? undefined : (rest as DirectiveOptions);
+    }
+    return await this.executeDirective(cid, control, behaviors, forwarded);
   }
 
   async submit(
@@ -780,12 +800,12 @@ export class Session {
     return await this.ensureDriver(cid).compactNow(rest);
   }
 
-  async postEvent(options: SessionPostEventOptions): Promise<PostEventResult> {
+  async postToInbox(options: SessionPostToInboxOptions): Promise<PostToInboxResult> {
     this.requireOpen();
     const cid = isJsonObject(options) && options.conversationId !== undefined
       ? String(options.conversationId)
       : this.registry.foregroundConversationId;
-    return await this.executePostEvent(cid, options);
+    return await this.executePostToInbox(cid, options);
   }
 
   messages(options: { readonly conversationId?: string; readonly limit?: number; readonly cursor?: number } = {}): MessagePage {
@@ -839,8 +859,7 @@ export class Session {
     });
   }
 
-  /** Complete topology enumeration of all active and frozen branches sorted by `(createdSeq ASC, branchId ASCII ASC)`.
-   *  Performs zero `journal.jsonl` body `pread`s on a warm index. */
+  /** Complete topology enumeration of all active and frozen branches sorted by `(createdSeq ASC, branchId ASCII ASC)`. */
   branches(): BranchSummary[] {
     this.requireOpen();
     return projectBranches(this.journal.records);
@@ -1043,126 +1062,14 @@ export class Session {
     return this.view();
   }
 
-  async resume(conversationId?: string): Promise<void> {
-    this.requireOpen();
-    await this.commitMutex.run(async () => {
-      this.requireOpen();
-      this.requireCompatible();
-      const hasPendingAskUser = (cid: string): boolean =>
-        this.interactionChannel.listPending({ conversationId: cid }).some(item => item.kind === 'ask_user');
-      const hasIdleDrainableWork = (cid: string): boolean =>
-        loadQueuedPendingDirectives(this.branchRecords, cid).length > 0
-        || (hasIdleWakeableInbox(this.branchRecords, cid) && !hasPendingAskUser(cid));
+  /** Resume a single conversation (defaults strictly to `foregroundConversationId` when omitted). */
+  async resume(conversationId?: string): Promise<ResumeResult> {
+    return await executeSessionResume(this.resumeCoordinatorContext(), conversationId);
+  }
 
-      const meta = this.registry.meta;
-      const actual = confirmedSessionTokensLowerBound(this.branchRecords);
-      const limit = meta.maxSessionTokens ?? null;
-
-      const resumePausedConv = (cid: string, conv: ConversationRecord): void => {
-        const hitlPlan = preparePausedUnpairedHitlForResume({
-          records: this.branchRecords,
-          interactionChannel: this.interactionChannel,
-          conv,
-          cancelRunningTools: false,
-          stamp: now(),
-        });
-        if (hitlPlan.kind === 'settled') {
-          const updatedConv: ConversationRecord = { ...conv, messageCount: hitlPlan.nextMessageCount };
-          this.commitInternal([...hitlPlan.changes, conversationChange(updatedConv)]);
-          this.interactionChannel.adoptRecovered(hitlPlan.expiredInteractions);
-          this.registry.adoptConversation(updatedConv);
-          this.ensureDriver(cid).wakeForPendingWork('resume');
-          return;
-        }
-        if (hitlPlan.kind === 'waiting') {
-          const surface = this.deps.getSurface();
-          const fb = resolveExecutionBindingOrThrow({
-            surface,
-            policy: this.bindingFallbackPolicy(),
-            sessionId: this.sessionId,
-            conversationId: cid,
-            profileId: conv.profileKey,
-            currentBinding: conv.activeBinding,
-          });
-          const activeConv: ConversationRecord = {
-            ...conv,
-            lifecycle: 'active',
-            pauseReason: undefined,
-            pauseNote: undefined,
-            activeBinding: fb.binding,
-            messageCount: hitlPlan.nextMessageCount,
-          };
-          const fallbackReasons = fb.fallbackReason === undefined
-            ? undefined
-            : new Map<string, BindingFallbackReason>([[cid, fb.fallbackReason]]);
-          this.commitInternal(
-            [...hitlPlan.preChanges, conversationChange(activeConv)],
-            fallbackReasons === undefined ? undefined : { fallbackReasons },
-          );
-          this.interactionChannel.adoptRecovered(hitlPlan.expiredInteractions);
-          this.registry.adoptConversation(activeConv);
-          this.registry.waitGraph.syncDelegations(collectActiveDelegationMirrorEdges(this.branchRecords));
-          this.ensureDriver(cid).resumeRecoveredPendingInteractions(hitlPlan.waitingItems);
-          return;
-        }
-        this.ensureDriver(cid).wakeForPendingWork('resume');
-      };
-
-      if (conversationId !== undefined) {
-        const conv = this.registry.peek(conversationId);
-        if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
-        if (this.isClosing(conversationId) || conv.lifecycle === 'closed') {
-          throw new ServiceError('conversation-closed', 409, { conversationId });
-        }
-        if (conv.lifecycle === 'idle' && hasIdleDrainableWork(conversationId)) {
-          const driver = this.ensureDriver(conversationId);
-          driver.syncFromRecord();
-          driver.wakeForPendingWork('queued');
-          return;
-        }
-        if (conv.lifecycle !== 'paused') {
-          throw new ServiceError('not-paused', 409, { conversationId, lifecycle: conv.lifecycle });
-        }
-        if (conv.pauseReason === 'quota_paused' && isSessionTokenWatermarkReached(actual, limit)) {
-          throw new ServiceError('session-token-quota-reached', 429, { limit, actual });
-        }
-        resumePausedConv(conversationId, conv);
-        return;
-      }
-
-      const targets = this.registry.all()
-        .filter(c => !this.isClosing(c.conversationId) && (c.lifecycle === 'paused' || (c.lifecycle === 'idle' && hasIdleDrainableWork(c.conversationId))))
-        .map(c => c.conversationId);
-
-      if (targets.length === 0) {
-        const fgId = this.registry.foregroundConversationId;
-        const fg = this.registry.peek(fgId);
-        if (fg === undefined || fg.lifecycle === 'closed' || this.isClosing(fgId)) {
-          throw new ServiceError('conversation-closed', 409, { conversationId: fgId });
-        }
-        throw new ServiceError('not-paused', 409, { conversationId: fgId, lifecycle: fg.lifecycle });
-      }
-
-      // Atomic preflight across ALL targets BEFORE waking any conversation (zero partial wake/commit on 429).
-      for (const cid of targets) {
-        const conv = this.registry.peek(cid);
-        if (conv !== undefined && conv.lifecycle === 'paused' && conv.pauseReason === 'quota_paused' && isSessionTokenWatermarkReached(actual, limit)) {
-          throw new ServiceError('session-token-quota-reached', 429, { limit, actual });
-        }
-      }
-
-      for (const cid of targets) {
-        const conv = this.registry.peek(cid);
-        if (conv === undefined) continue;
-        if (conv.lifecycle === 'paused') {
-          resumePausedConv(cid, conv);
-        } else if (conv.lifecycle === 'idle' && hasIdleDrainableWork(cid)) {
-          const driver = this.ensureDriver(cid);
-          driver.syncFromRecord();
-          driver.wakeForPendingWork('queued');
-        }
-      }
-    });
+  /** Atomically preflight and resume/drain ALL eligible active-branch conversations in ASCII `conversationId` order. */
+  async resumeAll(): Promise<readonly ResumeResult[]> {
+    return await executeSessionResumeAll(this.resumeCoordinatorContext());
   }
 
   safePoints(): TimelinePoint[] {
@@ -1217,20 +1124,10 @@ export class Session {
     return await executeSessionRebind(this.timelineContext(), options);
   }
 
+  /** Zero-polling wait until every active turn, follow-up drain, compaction, sideband/probe, and closing barrier settles. */
   async whenIdle(): Promise<void> {
-    while (true) {
-      let waited = false;
-      for (const driver of [...this.drivers.values()]) {
-        if (driver.isRunning || driver.isDraining || driver.compaction.isInFlight()) {
-          await driver.whenIdle();
-          waited = true;
-        }
-      }
-      if (this.inFlightSidebands.size > 0 || this.closingConversations.size > 0) {
-        await new Promise(resolve => setTimeout(resolve, 10));
-        waited = true;
-      }
-      if (!waited) return;
+    while (this.isSessionBusy()) {
+      await this.waitForIdleChange();
     }
   }
 
@@ -1253,11 +1150,13 @@ export class Session {
       }
       await this.backgroundTasks.close(2_000);
       await this.whenIdle().catch(() => undefined);
+      this.notifyIdleWaiters();
       await this.commitMutex.run(() => undefined).catch(() => undefined);
       this.memoryOverrides = { toolGroups: {}, tools: {} };
       try {
         this.journal.close();
       } finally {
+        this.notifyIdleWaiters();
         this.deps.onClose?.();
       }
     })();
@@ -1268,6 +1167,59 @@ export class Session {
 
   private requireOpen(): void {
     if (this.closed) throw new ServiceError('session-closed', 503);
+  }
+
+  private notifyIdleWaiters(): void {
+    for (const resolve of [...this.idleWaiters]) {
+      this.idleWaiters.delete(resolve);
+      resolve();
+    }
+  }
+
+  private waitForIdleChange(): Promise<void> {
+    return new Promise(resolve => {
+      this.idleWaiters.add(resolve);
+    });
+  }
+
+  private hasInFlightSidebandFor(cid: string): boolean {
+    for (const targetCid of this.inFlightSidebands.values()) {
+      if (targetCid === cid) return true;
+    }
+    return false;
+  }
+
+  private isConversationBusy(cid: string): boolean {
+    const drv = this.drivers.get(cid);
+    if (drv !== undefined && (drv.isRunning || drv.isDraining || drv.compaction.isInFlight())) {
+      return true;
+    }
+    if ((this.closingConversations.get(cid) ?? 0) > 0) return true;
+    if (this.hasInFlightSidebandFor(cid)) return true;
+    return false;
+  }
+
+  private isSessionBusy(): boolean {
+    for (const drv of this.drivers.values()) {
+      if (drv.isRunning || drv.isDraining || drv.compaction.isInFlight()) return true;
+    }
+    if (this.inFlightSidebands.size > 0 || this.closingConversations.size > 0) return true;
+    return false;
+  }
+
+  private async waitConversationIdle(conversationId: string): Promise<void> {
+    while (this.isConversationBusy(conversationId)) {
+      await this.waitForIdleChange();
+    }
+  }
+
+  private async terminateConversation(conversationId: string): Promise<ConversationRecord> {
+    await this.terminateConversationSubtreeInternal(conversationId);
+    const closed = this.registry.get(conversationId);
+    if (closed === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId });
+    }
+    return closed;
   }
 
   private isCoveredByDurableSubtreeClose(cid: string): boolean {
@@ -1289,11 +1241,11 @@ export class Session {
     return (this.closingConversations.get(cid) ?? 0) > 0 || this.isCoveredByDurableSubtreeClose(cid);
   }
 
-  private closeConversationSubtreeInternal(
+  private terminateConversationSubtreeInternal(
     targetId: string,
-    options?: CloseSubtreeOptions,
-  ): Promise<CloseSubtreeResult> {
-    return closeConversationSubtree(
+    options?: TerminateSubtreeOptions,
+  ): Promise<TerminateSubtreeResult> {
+    return terminateConversationSubtree(
       {
         commitMutex: this.commitMutex,
         registry: this.registry,
@@ -1306,10 +1258,28 @@ export class Session {
         getSurface: () => this.deps.getSurface(),
         getBranchRecords: () => this.branchRecords,
         commitInternal: (changes, opts) => this.commitInternal(changes, opts),
+        onIdleChange: () => this.notifyIdleWaiters(),
       },
       targetId,
       options,
     );
+  }
+
+  private resumeCoordinatorContext() {
+    return {
+      sessionId: this.sessionId,
+      commitMutex: this.commitMutex,
+      registry: this.registry,
+      drivers: this.drivers,
+      interactionChannel: this.interactionChannel,
+      bindingFallback: this.bindingFallbackPolicy(),
+      requireOpen: () => this.requireOpen(),
+      requireCompatible: () => this.requireCompatible(),
+      isClosing: (cid: string) => this.isClosing(cid),
+      getBranchRecords: () => this.branchRecords,
+      getSurface: () => this.deps.getSurface(),
+      ensureDriver: (cid: string) => this.ensureDriver(cid),
+    };
   }
 
   private requireCompatible(): void {
@@ -1402,7 +1372,6 @@ export class Session {
       toolGroups: { ...loadedOverrides.toolGroups },
       tools: { ...loadedOverrides.tools },
     };
-    // Warm tiny active-branch binding control record once during open so `view()` / `updateSurface()` do 0 prefix preads.
     this.branchRecords.get(BINDING_KEY);
   }
 
@@ -1522,100 +1491,30 @@ export class Session {
     return allCompactionViewsOnBranch(this.branchRecords, cid);
   }
 
-  private commitInternal(
-    changes: readonly Change[],
-    options?: {
-      readonly safePoint?: boolean;
-      readonly emitWatch?: boolean;
-      readonly fallbackReasons?: ReadonlyMap<string, BindingFallbackReason>;
-    },
-  ): number {
-    if (this.closed) throw new ServiceError('session-closed', 503);
-    let effectiveChanges: readonly Change[] = changes;
-    let pendingNextAvailableHash: string | undefined;
-    const touchesConversation = changes.some(c => c.id.startsWith(CONVERSATION_PREFIX));
-    const hasExplicitBinding = changes.some(c => c.id === BINDING_KEY);
-    if (touchesConversation && !hasExplicitBinding && this.implementationStatus()?.compatible === true) {
-      const candRecords = new OverlayRecords(this.branchRecords, changes);
-      const surface = this.deps.getSurface();
-      const seeds = extractActiveBranchImplementationSeeds(candRecords, surface.defaultProfileId, {
-        surface,
-        policy: this.bindingFallbackPolicy(),
+  private commitInternal(changes: readonly Change[], options?: SessionCommitOptions): number {
+    return executeSessionCommit(
+      {
         sessionId: this.sessionId,
-        phase: 'execution',
-      });
-      const nextHash = this.deps.computeAvailableHash(seeds);
-      if (nextHash !== this.currentAvailableHash) {
-        effectiveChanges = [...changes, { id: BINDING_KEY, value: bindingRecord(nextHash, now()) }];
-        pendingNextAvailableHash = nextHash;
-      }
-    }
-
-    const decorated = decorateTimeline(
-      this.journal.records,
-      this.branchRecords,
-      this.journal.seq + 1,
-      effectiveChanges,
-      options?.safePoint ? 'quiescent-turn' : undefined,
-    );
-    const shouldEmitWatch = options?.emitWatch !== false && this.watchers.size > 0;
-    let prevAttemptStatuses: Map<string, string | undefined> | undefined;
-    let prevConvBindings: Map<string, ActiveBinding | undefined> | undefined;
-    if (shouldEmitWatch) {
-      const metaView = getBranchMetaView(this.branchRecords);
-      for (const ch of decorated.changes) {
-        if (ch.id.startsWith(ATTEMPT_PREFIX)) {
-          prevAttemptStatuses ??= new Map<string, string | undefined>();
-          if (metaView?.attemptByKey !== undefined) {
-            prevAttemptStatuses.set(ch.id, metaView.attemptByKey(ch.id)?.meta.status);
-          } else {
-            const prev = this.branchRecords.get(ch.id);
-            prevAttemptStatuses.set(
-              ch.id,
-              isJsonObject(prev) && typeof prev.status === 'string' ? prev.status : undefined,
-            );
-          }
-          continue;
-        }
-        if (ch.id.startsWith(CONVERSATION_PREFIX)) {
-          const cid = ch.id.slice(CONVERSATION_PREFIX.length);
-          prevConvBindings ??= new Map<string, ActiveBinding | undefined>();
-          const prevRaw = this.branchRecords.get(ch.id);
-          prevConvBindings.set(
-            cid,
-            prevRaw === undefined ? undefined : parseConversationRecord(cid, prevRaw).activeBinding,
-          );
-        }
-      }
-    }
-    let seq = this.journal.seq;
-    let appendedBatch: readonly Change[] = decorated.changes;
-    this.observations.append(decorated.changes, batch => {
-      appendedBatch = batch;
-      seq = this.journal.append(batch);
-    });
-    if (pendingNextAvailableHash !== undefined) {
-      this.currentAvailableHash = pendingNextAvailableHash;
-    }
-    this.branchRecords.addCommitSeq(seq);
-    this.observations.settle(appendedBatch, this.branchRecords);
-    if (shouldEmitWatch) {
-      publishSessionWatchEvents(
-        {
-          watchers: this.watchers,
-          drivers: this.drivers,
-          lastPublishedConvState: this.lastPublishedConvState,
-          getBranchRecords: () => this.branchRecords,
-          activity: cid => this.activity(cid),
+        journal: this.journal,
+        branchRecords: this.branchRecords,
+        observations: this.observations,
+        watchers: this.watchers,
+        drivers: this.drivers,
+        lastPublishedConvState: this.lastPublishedConvState,
+        bindingFallback: this.bindingFallbackPolicy(),
+        isClosed: () => this.closed,
+        isCompatible: () => this.implementationStatus()?.compatible === true,
+        getSurface: () => this.deps.getSurface(),
+        getAvailableHash: () => this.currentAvailableHash,
+        setAvailableHash: hash => {
+          this.currentAvailableHash = hash;
         },
-        seq,
-        appendedBatch,
-        prevAttemptStatuses,
-        prevConvBindings,
-        options?.fallbackReasons,
-      );
-    }
-    return seq;
+        computeAvailableHash: seeds => this.deps.computeAvailableHash(seeds),
+        activity: cid => this.activity(cid),
+      },
+      changes,
+      options,
+    );
   }
 
   private ensureDriver(conversationId: string): ConversationTurnDriver {
@@ -1715,8 +1614,8 @@ export class Session {
           targetId,
           requiredAncestor,
         ),
-      closeSubtree: (targetId, requiredAncestor) =>
-        this.closeConversationSubtreeInternal(targetId, { requiredAncestor }),
+      terminateSubtree: (targetId, requiredAncestor) =>
+        this.terminateConversationSubtreeInternal(targetId, { requiredAncestor }),
       configureDescendant: async (targetId, requiredAncestor, patch): Promise<ConfigureToolResult> => {
         const outcome = await executeSessionConfigure(
           {
@@ -1782,6 +1681,7 @@ export class Session {
         emitCompactionWatchEvent(this.watchers, ev);
       },
       onStateChanged: () => this.registry.waitGraph.notify(conversationId),
+      onIdleChange: () => this.notifyIdleWaiters(),
     });
 
     this.drivers.set(conversationId, driver);
@@ -1795,14 +1695,13 @@ export class Session {
       {
         registry: this.registry,
         requireOpen: () => this.requireOpen(),
-        isClosing: cid => (this.closingConversations.get(cid) ?? 0) > 0,
         getBranchRecords: () => this.branchRecords,
         ensureDriver: cid => this.ensureDriver(cid),
         executeDirective: (cid, control, behaviors, opts) => this.executeDirective(cid, control, behaviors, opts),
         configureConversation: (cid, patch) => this.configureConversation(cid, patch),
-        executePostEvent: (cid, opts) => this.executePostEvent(cid, opts),
+        executePostToInbox: (cid, opts) => this.executePostToInbox(cid, opts),
         runSidebandOn: (cid, spec) => this.runSidebandOn(cid, spec),
-        createSidebandPort: cid => this.createSidebandPort(cid),
+        runProbeOn: (cid, options) => this.runProbeOn(cid, options),
         messages: opts => this.messages(opts),
         messagesPage: (cid, opts) => {
           this.requireOpen();
@@ -1841,8 +1740,9 @@ export class Session {
         context: cid => this.context(cid),
         listTools: (cid, filter) => this.listTools(cid, filter),
         activeCompactionViewOf: cid => this.activeCompactionViewOf(cid),
+        waitConversationIdle: cid => this.waitConversationIdle(cid),
         resume: cid => this.resume(cid),
-        closeConversation: cid => this.closeConversation(cid),
+        terminateConversation: cid => this.terminateConversation(cid),
       },
       conversationId,
     );
@@ -1869,7 +1769,6 @@ export class Session {
         requireCompatible: () => this.requireCompatible(),
         isCompatible: () => this.implementationStatus()?.compatible ?? true,
         isClosing: cid => this.isClosing(cid),
-        closeConversationSubtree: (cid, opts) => this.closeConversationSubtreeInternal(cid, opts),
         getBranchRecords: () => this.branchRecords,
         getSurface: () => this.deps.getSurface(),
         ensureDriver: cid => this.ensureDriver(cid),
@@ -1881,13 +1780,13 @@ export class Session {
     );
   }
 
-  private executePostEvent(conversationId: string, options: PostEventOptions): Promise<PostEventResult> {
-    return executeSessionPostEvent(
+  private executePostToInbox(conversationId: string, options: PostToInboxOptions): Promise<PostToInboxResult> {
+    return executeSessionPostToInbox(
       {
         commitMutex: this.commitMutex,
         registry: this.registry,
         interactionChannel: this.interactionChannel,
-        inFlightPostEvents: this.inFlightPostEvents,
+        inFlightPostToInbox: this.inFlightPostToInbox,
         requireOpen: () => this.requireOpen(),
         requireCompatible: () => this.requireCompatible(),
         isClosing: cid => this.isClosing(cid),
@@ -1923,6 +1822,7 @@ export class Session {
         onAttemptRetry: ev => {
           if (!this.closed) emitAttemptRetryWatchEvent(this.watchers, ev);
         },
+        onIdleChange: () => this.notifyIdleWaiters(),
       },
       conversationId,
     );
@@ -1935,5 +1835,14 @@ export class Session {
     this.requireOpen();
     const port = this.createSidebandPort(conversationId);
     return await runConversationSideband(port, spec);
+  }
+
+  private async runProbeOn<TOutput = string>(
+    conversationId: string,
+    options: ProbeOptions,
+  ): Promise<ProbeResult<TOutput>> {
+    this.requireOpen();
+    const port = this.createSidebandPort(conversationId);
+    return await runConversationProbe(port, options);
   }
 }

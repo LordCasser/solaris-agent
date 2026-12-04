@@ -1,4 +1,4 @@
-/** v0.17.0 Pillar 2: `conversation_close`, convergent subtree close, root invariant, 3-tier mounting, and bounded receipts. */
+/** v0.17.0 Pillar 2: `conversation_terminate`, convergent subtree close, root invariant, 3-tier mounting, and bounded receipts. */
 import assert from 'node:assert/strict';
 import { getSessionJournalForInternal } from '../src/session/session.js';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -19,14 +19,14 @@ import { canPersist, serializedInnerJsonBytes } from '../src/util/json.js';
 import { DEFAULT_PROVIDER, makeProfile, makeTestServer, MockProtocol, tempDataDir } from './fakes.js';
 
 test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolation, 3-tier Layer 4a prompts, and monotonic-sticky canManageChildren', async t => {
-  assert.ok(RESERVED_TOOL_NAMES.includes('conversation_close'));
+  assert.ok(RESERVED_TOOL_NAMES.includes('conversation_terminate'));
   const cancelIdx = COLLABORATION_TOOL_NAMES.indexOf('conversation_cancel');
-  const closeIdx = COLLABORATION_TOOL_NAMES.indexOf('conversation_close');
-  assert.equal(closeIdx, cancelIdx + 1, 'conversation_close must immediately follow conversation_cancel');
+  const closeIdx = COLLABORATION_TOOL_NAMES.indexOf('conversation_terminate');
+  assert.equal(closeIdx, cancelIdx + 1, 'conversation_terminate must immediately follow conversation_cancel');
   assert.throws(
     () =>
       defineTool({
-        name: 'conversation_close',
+        name: 'conversation_terminate',
         description: 'shadow attempt',
         parameters: { type: 'object', properties: {} },
         execute: () => ({}),
@@ -82,7 +82,7 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
           toolCalls: [
             {
               id: 'cl_b',
-              name: 'conversation_close',
+              name: 'conversation_terminate',
               arguments: JSON.stringify({ targetId: 'child-b' }),
             },
           ],
@@ -97,12 +97,12 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'ROLE_MAIN',
-    delegation: { allowedProfiles: ['stickyParent', 'noDeleg', 'leafComm'], maxDepth: 3, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['stickyParent', 'noDeleg', 'leafComm'], maxDepth: 3, maxOpenChildren: 4, allowCommunication: true },
   });
   const stickyParentProfile = makeProfile({
     id: 'stickyParent',
     instructions: 'ROLE_STICKY_PARENT',
-    delegation: { allowedProfiles: ['leafComm'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+    delegation: { allowedProfiles: ['leafComm'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
   });
   const noDelegProfile = makeProfile({
     id: 'noDeleg',
@@ -111,7 +111,7 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   const leafCommProfile = makeProfile({
     id: 'leafComm',
     instructions: 'ROLE_LEAF_COMM',
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true },
   });
 
   const server = await makeTestServer(dataDir, protocol, {
@@ -124,7 +124,7 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   // 1) Non-delegation profile NEVER gets collaboration tools even when host creates a child under it!
   const noDeleg = await session.conversations.create({ conversationId: 'no-deleg', parentId: 'main', profileId: 'noDeleg' });
   await session.conversations.create({ conversationId: 'host-sub', parentId: 'no-deleg', profileId: 'leafComm' });
-  await noDeleg.followUp('hello');
+  await noDeleg.submit('hello');
   await session.whenIdle();
   const noDelegReq = seenByRole.get('no_deleg')![0]!;
   assert.equal(noDelegReq.tools.some(n => n.startsWith('conversation_')), false, 'non-delegation profile must have zero conversation_* tools');
@@ -132,7 +132,7 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
 
   // 2) Pure comm-only leaf mounts ONLY observe/ask/send and Layer 4a NEVER mentions spawn/cancel/close!
   const leaf = await session.conversations.create({ conversationId: 'leaf-1', parentId: 'main', profileId: 'leafComm' });
-  await leaf.followUp('ping');
+  await leaf.submit('ping');
   await session.whenIdle();
   const leafReq = seenByRole.get('leaf_comm')![0]!;
   assert.deepEqual(
@@ -141,20 +141,20 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   );
   assert.equal(leafReq.system.includes('conversation_spawn'), false, 'comm-only prompt must never mention conversation_spawn');
   assert.equal(leafReq.system.includes('conversation_cancel'), false, 'comm-only prompt must never mention conversation_cancel');
-  assert.equal(leafReq.system.includes('conversation_close'), false, 'comm-only prompt must never mention conversation_close');
+  assert.equal(leafReq.system.includes('conversation_terminate'), false, 'comm-only prompt must never mention conversation_terminate');
 
   // 3) Parent `sticky` spawns persistent `child-b` (Tier 1 full prompt + exact Segment 2 order),
   //    then `updateSurface` empties `allowedProfiles` -> Tier 2 manage+comm prompt (NO `conversation_spawn`!),
-  //    closes `child-b` via `conversation_close`, and AFTER close STILL retains `cancel`/`close` (zero KV Cache bust)!
+  //    closes `child-b` via `conversation_terminate`, and AFTER close STILL retains `cancel`/`close` (zero KV Cache bust)!
   const sticky = await session.conversations.create({ conversationId: 'sticky-a', parentId: 'main', profileId: 'stickyParent' });
-  await sticky.followUp('spawn child');
+  await sticky.submit('spawn child');
   await session.whenIdle();
 
   const stickyBefore = seenByRole.get('sticky')![0]!;
   const stickyBeforeCount = seenByRole.get('sticky')!.length;
   assert.deepEqual(
     stickyBefore.tools.filter(n => n.startsWith('conversation_')),
-    ['conversation_spawn', 'conversation_cancel', 'conversation_close', 'conversation_observe', 'conversation_ask', 'conversation_delegate', 'conversation_send'],
+    ['conversation_spawn', 'conversation_cancel', 'conversation_terminate', 'conversation_observe', 'conversation_ask', 'conversation_delegate', 'conversation_send'],
   );
   assert.ok(stickyBefore.system.includes('conversation_spawn'));
 
@@ -165,7 +165,7 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
       makeProfile({
         id: 'stickyParent',
         instructions: 'ROLE_STICKY_PARENT',
-        delegation: { allowedProfiles: [], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+        delegation: { allowedProfiles: [], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
       }),
       noDelegProfile,
       leafCommProfile,
@@ -173,7 +173,7 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   });
   await session.rebind();
 
-  await sticky.followUp('close child after demotion');
+  await sticky.submit('close child after demotion');
   await session.whenIdle();
 
   const stickyAfterReqs = seenByRole.get('sticky')!.slice(stickyBeforeCount);
@@ -181,10 +181,10 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   const demotedStep2 = stickyAfterReqs[1]!;
   assert.deepEqual(
     demotedStep1.tools.filter(n => n.startsWith('conversation_')),
-    ['conversation_cancel', 'conversation_close', 'conversation_observe', 'conversation_ask', 'conversation_delegate', 'conversation_send'],
+    ['conversation_cancel', 'conversation_terminate', 'conversation_observe', 'conversation_ask', 'conversation_delegate', 'conversation_send'],
   );
   assert.equal(demotedStep1.system.includes('conversation_spawn'), false, 'Tier 2 manage+comm prompt must NEVER mention conversation_spawn');
-  assert.ok(demotedStep1.system.includes('conversation_close'));
+  assert.ok(demotedStep1.system.includes('conversation_terminate'));
   assert.equal(session.conversations.get('child-b')!.record().lifecycle, 'closed');
   // After closing child-b, `tools[]` stays IDENTICAL (monotonic stickiness -> zero KV Cache bust!)
   assert.deepEqual(demotedStep2.tools, demotedStep1.tools, 'closing child must not shrink tools[] or bust KV cache');
@@ -202,7 +202,7 @@ test('v0.17.0 Pillar 2: root survival invariant (ephemeral root rejected, 409 ca
     id: 'root',
     instructions: 'ROOT',
     retention: 'persistent',
-    delegation: { allowedProfiles: ['ephem', 'pers'], maxDepth: 2, maxActiveChildren: 5, allowCommunication: true },
+    delegation: { allowedProfiles: ['ephem', 'pers'], maxDepth: 2, maxOpenChildren: 5, allowCommunication: true },
   });
   const ephemeralProfile = makeProfile({ id: 'ephem', instructions: 'EPHEM', retention: 'ephemeral' });
   const persProfile = makeProfile({ id: 'pers', instructions: 'PERS', retention: 'persistent' });
@@ -224,11 +224,10 @@ test('v0.17.0 Pillar 2: root survival invariant (ephemeral root rejected, 409 ca
   const session = await server.createSession({ profileId: 'root' });
   const main = session.conversations.get('main')!;
 
-  // 2) All 3 root close paths rejected with 409 cannot-close-root
+  // 2) Both root terminate paths rejected with 409 cannot-close-root, and removed closeConversation rejected with 400 invalid-input
   for (const attempt of [
-    () => session.conversations.close('main'),
-    () => main.close(),
-    () => main.cancel({ closeConversation: true }),
+    () => session.conversations.terminate('main'),
+    () => main.terminate(),
   ]) {
     await assert.rejects(
       attempt,
@@ -239,35 +238,43 @@ test('v0.17.0 Pillar 2: root survival invariant (ephemeral root rejected, 409 ca
         && err.details?.conversationId === 'main',
     );
   }
+  await assert.rejects(
+    () => main.cancel({ closeConversation: true } as unknown as Record<string, unknown>),
+    (err: unknown) => err instanceof ServiceError && err.code === 'invalid-input' && err.status === 400,
+  );
   assert.equal(main.record().lifecycle, 'idle');
 
-  // 3) Foreground reset to rootConversationId across all 4 close paths
-  // Path A: session.conversations.close(fg)
+  // 3) Foreground reset to rootConversationId across terminate & ephemeral auto-close paths
+  // Path A: session.conversations.terminate(fg)
   const cA = await session.conversations.create({ conversationId: 'fg-a', parentId: 'main', profileId: 'pers' });
   await session.conversations.setForeground('fg-a');
   assert.equal(session.conversations.foreground().id, 'fg-a');
-  const closedA = await session.conversations.close('fg-a');
+  const closedA = await session.conversations.terminate('fg-a');
   assert.equal(closedA.lifecycle, 'closed');
   assert.ok(typeof closedA.closedAt === 'string' && closedA.closedAt.length > 0);
   assert.equal(session.conversations.foreground().id, 'main');
   assert.equal(cA.record().lifecycle, 'closed');
 
-  // Path B: handle.close()
+  // Path B: handle.terminate()
   const cB = await session.conversations.create({ conversationId: 'fg-b', parentId: 'main', profileId: 'pers' });
   await session.conversations.setForeground('fg-b');
-  await cB.close();
+  await cB.terminate();
   assert.equal(session.conversations.foreground().id, 'main');
 
-  // Path C: cancel({ closeConversation: true })
+  // Path C: cancel({ closeConversation: true }) rejected with 400 invalid-input; handle.terminate() resets foreground
   const cC = await session.conversations.create({ conversationId: 'fg-c', parentId: 'main', profileId: 'pers' });
   await session.conversations.setForeground('fg-c');
-  await cC.cancel({ closeConversation: true });
+  await assert.rejects(
+    () => cC.cancel({ closeConversation: true } as unknown as Record<string, unknown>),
+    (err: unknown) => err instanceof ServiceError && err.code === 'invalid-input' && err.status === 400,
+  );
+  await cC.terminate();
   assert.equal(session.conversations.foreground().id, 'main');
 
   // Path D: ephemeral auto-close on completion
   const cD = await session.conversations.create({ conversationId: 'fg-d', parentId: 'main', profileId: 'ephem' });
   await session.conversations.setForeground('fg-d');
-  await cD.followUp('auto close me');
+  await cD.submit('auto close me');
   await session.whenIdle();
   assert.equal(cD.record().lifecycle, 'closed');
   assert.equal(session.conversations.foreground().id, 'main');
@@ -291,13 +298,13 @@ test('v0.17.0 Pillar 2: root survival invariant (ephemeral root rejected, 409 ca
   const reopened = await server.openSession(sid);
   assert.equal(reopened.conversations.foreground().id, 'main');
   await assert.rejects(
-    () => reopened.conversations.close('main'),
+    () => reopened.conversations.terminate('main'),
     (err: unknown) => err instanceof ServiceError && err.code === 'cannot-close-root',
   );
   await reopened.close();
 });
 
-test('v0.17.0 Pillar 2: conversation_close strict args (NO trim), not-descendant, closed-intermediate traversal, idempotent alreadyClosed, and maxActiveChildren turnover', async t => {
+test('v0.17.0 Pillar 2: conversation_terminate strict args (NO trim), not-descendant, closed-intermediate traversal, idempotent alreadyClosed, and maxOpenChildren turnover', async t => {
   const dataDir = tempDataDir(t, 'solaris-v017-close-tool-');
   let mainStep = 0;
 
@@ -313,10 +320,10 @@ test('v0.17.0 Pillar 2: conversation_close strict args (NO trim), not-descendant
         text: '',
         stop: 'tools',
         toolCalls: [
-          { id: 'bad_extra', name: 'conversation_close', arguments: JSON.stringify({ targetId: 'mid', extra: true }) },
-          { id: 'bad_empty', name: 'conversation_close', arguments: JSON.stringify({ targetId: '' }) },
-          { id: 'bad_pad', name: 'conversation_close', arguments: JSON.stringify({ targetId: ' mid ' }) },
-          { id: 'bad_self', name: 'conversation_close', arguments: JSON.stringify({ targetId: 'main' }) },
+          { id: 'bad_extra', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: 'mid', extra: true }) },
+          { id: 'bad_empty', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: '' }) },
+          { id: 'bad_pad', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: ' mid ' }) },
+          { id: 'bad_self', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: 'main' }) },
         ],
       };
     }
@@ -325,7 +332,7 @@ test('v0.17.0 Pillar 2: conversation_close strict args (NO trim), not-descendant
       return {
         text: '',
         stop: 'tools',
-        toolCalls: [{ id: 'cl_mid_1', name: 'conversation_close', arguments: JSON.stringify({ targetId: 'mid' }) }],
+        toolCalls: [{ id: 'cl_mid_1', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: 'mid' }) }],
       };
     }
     if (mainStep === 3) {
@@ -333,15 +340,15 @@ test('v0.17.0 Pillar 2: conversation_close strict args (NO trim), not-descendant
       return {
         text: '',
         stop: 'tools',
-        toolCalls: [{ id: 'cl_mid_2', name: 'conversation_close', arguments: JSON.stringify({ targetId: 'mid' }) }],
+        toolCalls: [{ id: 'cl_mid_2', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: 'mid' }) }],
       };
     }
     if (mainStep === 4) {
-      // `p1` currently occupies maxActiveChildren=1; close `p1` and immediately spawn `p2`
+      // `p1` currently occupies maxOpenChildren=1; close `p1` and immediately spawn `p2`
       return {
         text: '',
         stop: 'tools',
-        toolCalls: [{ id: 'cl_p1', name: 'conversation_close', arguments: JSON.stringify({ targetId: 'p1' }) }],
+        toolCalls: [{ id: 'cl_p1', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: 'p1' }) }],
       };
     }
     if (mainStep === 5) {
@@ -363,13 +370,13 @@ test('v0.17.0 Pillar 2: conversation_close strict args (NO trim), not-descendant
   const rootProfile = makeProfile({
     id: 'root',
     instructions: 'ROOT_COORD',
-    delegation: { allowedProfiles: ['ephem', 'pers'], maxDepth: 3, maxActiveChildren: 1, allowCommunication: true },
+    delegation: { allowedProfiles: ['ephem', 'pers'], maxDepth: 3, maxOpenChildren: 1, allowCommunication: true },
   });
   const ephemProfile = makeProfile({
     id: 'ephem',
     instructions: 'EPHEM',
     retention: 'ephemeral',
-    delegation: { allowedProfiles: ['pers'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+    delegation: { allowedProfiles: ['pers'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
   });
   const persProfile = makeProfile({ id: 'pers', instructions: 'PERS', retention: 'persistent' });
 
@@ -380,12 +387,12 @@ test('v0.17.0 Pillar 2: conversation_close strict args (NO trim), not-descendant
   // Create main -> mid (ephemeral) -> grand (persistent), then let mid auto-close while grand stays idle!
   const mid = await session.conversations.create({ conversationId: 'mid', parentId: 'main', profileId: 'ephem' });
   const grand = await session.conversations.create({ conversationId: 'grand', parentId: 'mid', profileId: 'pers' });
-  await mid.followUp('finish mid');
+  await mid.submit('finish mid');
   await session.whenIdle();
   assert.equal(mid.record().lifecycle, 'closed');
   assert.equal(grand.record().lifecycle, 'idle');
 
-  // Now create `p1` occupying main's single maxActiveChildren=1 slot
+  // Now create `p1` occupying main's single maxOpenChildren=1 slot
   await session.conversations.create({ conversationId: 'p1', parentId: 'main', profileId: 'pers' });
 
   await session.submit('run close checks');
@@ -507,7 +514,7 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
     id: 'root',
     instructions: 'ROOT',
     tools: ['start_bg_worker', 'slow_abort_work'],
-    delegation: { allowedProfiles: ['parentP', 'childG', 'idleLeaf'], maxDepth: 3, maxActiveChildren: 5, allowCommunication: true },
+    delegation: { allowedProfiles: ['parentP', 'childG', 'idleLeaf'], maxDepth: 3, maxOpenChildren: 5, allowCommunication: true },
   });
   const parentPProfile = makeProfile({
     id: 'parentP',
@@ -515,7 +522,7 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
     tools: ['start_bg_worker', 'slow_abort_work'],
     retention: 'persistent',
     humanInteraction: { allowAskUser: true, askTimeoutMs: 60_000 },
-    delegation: { allowedProfiles: ['childG'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['childG'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
   const childGProfile = makeProfile({ id: 'childG', instructions: 'ROLE_G', tools: ['slow_abort_work'], retention: 'persistent' });
   const idleLeafProfile = makeProfile({ id: 'idleLeaf', instructions: 'IDLE', retention: 'persistent' });
@@ -535,7 +542,7 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
   // 1) Pure idle close creates ZERO redundant timeline safe points
   const idleNode = await session.conversations.create({ conversationId: 'idle-only', parentId: 'main', profileId: 'idleLeaf' });
   const spCountBefore = session.safePoints().length;
-  await idleNode.close();
+  await idleNode.terminate();
   assert.equal(idleNode.record().lifecycle, 'closed');
   assert.equal(session.safePoints().length, spCountBefore, 'pure idle close must not add redundant safe point');
 
@@ -544,18 +551,18 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
   const G = await session.conversations.create({ conversationId: 'node-g', parentId: 'node-p', profileId: 'childG' });
   const other = await session.conversations.create({ conversationId: 'other', parentId: 'main', profileId: 'idleLeaf' });
 
-  await P.followUp('start bg and ask');
+  await P.submit('start bg and ask');
   // Wait until P reaches pending ask_user HITL
   for (let i = 0; i < 60 && session.interactions.listPending({ conversationId: 'node-p' }).length === 0; i += 1) {
     await new Promise(r => setTimeout(r, 20));
   }
   assert.equal(session.interactions.listPending({ conversationId: 'node-p' }).length, 1);
   // Queue a durable followUp & durable postEvent on P
-  await P.followUp('queued while HITL');
-  await P.postEvent({ source: 'ci', content: 'queued inbox event', wake: 'always' });
+  await P.submit('queued while HITL');
+  await P.postToInbox({ source: 'ci', content: 'queued inbox event', wake: 'always' });
 
   // Launch G and wait until G is executing `slow_abort_work` so closing barrier stays held until released
-  await G.followUp('run G');
+  await G.submit('run G');
   await childToolEntered.promise;
 
   // Launch concurrent read-only sideband on P that stages a runtime event on complete!
@@ -579,15 +586,15 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
   // Fire overlapping close(P) AND close(G) concurrently, then queue barrier assertions immediately behind
   // Round 1 on `commitMutex` (zero timing flake: Round 1 populates `closingConversations` and yields on abortForClose)!
   const sp0 = session.safePoints()[0]!;
-  const closePPromise = session.conversations.close('node-p');
-  const closeGPromise = session.conversations.close('node-g');
+  const closePPromise = session.conversations.terminate('node-p');
+  const closeGPromise = session.conversations.terminate('node-g');
   const rewindAttempt = session.rewind(sp0.pointId);
   const rebindAttempt = session.rebind();
-  const followUpAttempt = P.followUp('blocked while closing');
+  const followUpAttempt = P.submit('blocked while closing');
   const fgAttempt = session.conversations.setForeground('node-p');
   const reparentToAttempt = session.conversations.reparent('other', 'node-p');
   const reparentFromAttempt = session.conversations.reparent('node-p', 'other');
-  const postEventAttempt = P.postEvent({ source: 'late', content: 'nope' });
+  const postEventAttempt = P.postToInbox({ source: 'late', content: 'nope' });
 
   await assert.rejects(
     () => rewindAttempt,
@@ -642,9 +649,9 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
   await session.whenIdle();
   assert.equal(session.hasActiveWork(), false);
   const queuedNode = await session.conversations.create({ conversationId: 'queued-settle', parentId: 'main', profileId: 'idleLeaf' });
-  await queuedNode.postEvent({ source: 'ci', content: 'pending work', wake: 'never' });
+  await queuedNode.postToInbox({ source: 'ci', content: 'pending work', wake: 'never' });
   const spBeforeSettleClose = session.safePoints().length;
-  await queuedNode.close();
+  await queuedNode.terminate();
   assert.equal(session.safePoints().length, spBeforeSettleClose + 1, 'close with business settlement must emit safe point when session becomes quiescent');
 
   // Rewind succeeds cleanly (no poisoned pointReady!)
@@ -722,13 +729,13 @@ test('v0.17.0 Pillar 2: conversation_cancel & default cancel() NEVER close persi
     id: 'main',
     instructions: 'ROLE_MAIN',
     tools: ['bg_ephem'],
-    delegation: { allowedProfiles: ['persP', 'persG', 'ephem'], maxDepth: 3, maxActiveChildren: 5, allowCommunication: true },
+    delegation: { allowedProfiles: ['persP', 'persG', 'ephem'], maxDepth: 3, maxOpenChildren: 5, allowCommunication: true },
   });
   const persPProfile = makeProfile({
     id: 'persP',
     instructions: 'ROLE_P',
     retention: 'persistent',
-    delegation: { allowedProfiles: ['persG'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['persG'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
   const persGProfile = makeProfile({ id: 'persG', instructions: 'ROLE_GRAND', retention: 'persistent' });
   const ephemProfile = makeProfile({ id: 'ephem', instructions: 'ROLE_EPHEM', retention: 'ephemeral', tools: ['bg_ephem'] });
@@ -747,7 +754,7 @@ test('v0.17.0 Pillar 2: conversation_cancel & default cancel() NEVER close persi
   const P = await session.conversations.create({ conversationId: 'pers-p', parentId: 'main', profileId: 'persP' });
   const G = await session.conversations.create({ conversationId: 'pers-g', parentId: 'pers-p', profileId: 'persG' });
 
-  await G.followUp('spin forever');
+  await G.submit('spin forever');
   await grandEntered.promise;
 
   // 1) Model `conversation_cancel` on P cancels G but keeps BOTH persistent P and persistent G `idle` (NEVER `closed`!)
@@ -764,9 +771,9 @@ test('v0.17.0 Pillar 2: conversation_cancel & default cancel() NEVER close persi
   // 3) Ephemeral conversation auto-close cleans detached bg task + queued inbox + foreground reset
   const E = await session.conversations.create({ conversationId: 'ephem-e', parentId: 'main', profileId: 'ephem' });
   await session.conversations.setForeground('ephem-e');
-  await E.followUp('run bg then complete');
+  await E.submit('run bg then complete');
   // Post a wake:'never' event so it sits queued in E's inbox right as E finishes!
-  await E.postEvent({ source: 'late', content: 'queued before close', wake: 'never' });
+  await E.postToInbox({ source: 'late', content: 'queued before close', wake: 'never' });
   await session.whenIdle();
 
   assert.equal(E.record().lifecycle, 'closed');
@@ -809,13 +816,13 @@ test('v0.17.0 Pillar 2: observe acceptsSend/closedAt, pure structured target-clo
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'ROLE_MAIN',
-    delegation: { allowedProfiles: ['leaf'], maxDepth: 2, maxActiveChildren: 1, allowCommunication: true },
+    delegation: { allowedProfiles: ['leaf'], maxDepth: 2, maxOpenChildren: 1, allowCommunication: true },
   });
   const leafProfile = makeProfile({
     id: 'leaf',
     instructions: 'ROLE_LEAF',
     retention: 'persistent',
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true },
   });
   const ephemProfile = makeProfile({ id: 'ephem', instructions: 'EPHEM', retention: 'ephemeral' });
 
@@ -824,25 +831,25 @@ test('v0.17.0 Pillar 2: observe acceptsSend/closedAt, pure structured target-clo
 
   const session = await server.createSession({ profileId: 'main' });
   const dead = await session.conversations.create({ conversationId: 'dead', parentId: 'main', profileId: 'ephem' });
-  await dead.close();
-  // Create `alive` occupying main's single maxActiveChildren=1 slot
+  await dead.terminate();
+  // Create `alive` occupying main's single maxOpenChildren=1 slot
   const alive = await session.conversations.create({ conversationId: 'alive', parentId: 'main', profileId: 'leaf' });
 
-  // Host `conversations.create()` hitting `max-active-children` MUST NOT leak model tool names!
+  // Host `conversations.create()` hitting `max-open-children` MUST NOT leak model tool names!
   await assert.rejects(
     () => session.conversations.create({ conversationId: 'overflow-host', parentId: 'main', profileId: 'leaf' }),
     (err: unknown) =>
       err instanceof ServiceError
-      && err.code === 'max-active-children'
+      && err.code === 'max-open-children'
       && err.status === 409
-      && !err.message.includes('conversation_close')
+      && !err.message.includes('conversation_terminate')
       && err.details?.parentId === 'main'
       && err.details?.limit === 1
       && !('hint' in (err.details ?? {})),
   );
 
   await session.submit('test receipts');
-  await alive.followUp('test leaf receipt');
+  await alive.submit('test leaf receipt');
   await session.whenIdle();
 
   // 1) conversation_observe exposes acceptsSend & closedAt
@@ -880,11 +887,11 @@ test('v0.17.0 Pillar 2: observe acceptsSend/closedAt, pure structured target-clo
   assert.ok(leafSendFact.error?.message?.includes('conversation_ask'));
   assert.equal(leafSendFact.error?.message?.includes('conversation_spawn'), false, 'leaf receipt must NEVER recommend unmounted conversation_spawn');
 
-  // 4) Model `conversation_spawn` max-active-children receipt mentions `conversation_close`, details stay pure
+  // 4) Model `conversation_spawn` max-open-children receipt mentions `conversation_terminate`, details stay pure
   const spawnFullFact = session.toolFacts('main').find(f => f.callId === 'spawn_full')!;
-  assert.equal(spawnFullFact.error?.code, 'max-active-children');
+  assert.equal(spawnFullFact.error?.code, 'max-open-children');
   assert.deepEqual(spawnFullFact.error?.details, { parentId: 'main', limit: 1 });
-  assert.ok(spawnFullFact.error?.message?.includes('conversation_close'));
+  assert.ok(spawnFullFact.error?.message?.includes('conversation_terminate'));
 
   // 5) Direct boundedErrorReceiptAndRecord invariants: code <= 256 bytes even on fast path, truncate message BEFORE dropping details
   const longCode = 'E'.repeat(400);
@@ -908,7 +915,7 @@ test('v0.17.0 Pillar 2: observe acceptsSend/closedAt, pure structured target-clo
   await session.close();
 });
 
-test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomically, and close settles orphan turn/compaction pending attempts without touching concurrent read-only sideband', async t => {
+test('v0.17.0 Pillar 2: reparent transfers conversation_terminate ownership atomically, and close settles orphan turn/compaction pending attempts without touching concurrent read-only sideband', async t => {
   const dataDir = tempDataDir(t, 'solaris-v017-reparent-attempts-');
   const sbEntered = Promise.withResolvers<void>();
   const sbRelease = Promise.withResolvers<void>();
@@ -925,14 +932,14 @@ test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomical
       return {
         text: '',
         stop: 'tools',
-        toolCalls: [{ id: 'a_close_c', name: 'conversation_close', arguments: JSON.stringify({ targetId: 'conv-c' }) }],
+        toolCalls: [{ id: 'a_close_c', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: 'conv-c' }) }],
       };
     }
     if (sys.includes('ROLE_B') && last.role === 'user') {
       return {
         text: '',
         stop: 'tools',
-        toolCalls: [{ id: 'b_close_c', name: 'conversation_close', arguments: JSON.stringify({ targetId: 'conv-c' }) }],
+        toolCalls: [{ id: 'b_close_c', name: 'conversation_terminate', arguments: JSON.stringify({ targetId: 'conv-c' }) }],
       };
     }
     return { text: 'done', stop: 'stop' };
@@ -941,19 +948,19 @@ test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomical
   const rootProfile = makeProfile({
     id: 'root',
     instructions: 'ROOT',
-    delegation: { allowedProfiles: ['branchA', 'branchB', 'leafC'], maxDepth: 3, maxActiveChildren: 5, allowCommunication: true },
+    delegation: { allowedProfiles: ['branchA', 'branchB', 'leafC'], maxDepth: 3, maxOpenChildren: 5, allowCommunication: true },
   });
   const branchA = makeProfile({
     id: 'branchA',
     instructions: 'ROLE_A',
     retention: 'persistent',
-    delegation: { allowedProfiles: ['leafC'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['leafC'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
   const branchB = makeProfile({
     id: 'branchB',
     instructions: 'ROLE_B',
     retention: 'persistent',
-    delegation: { allowedProfiles: ['leafC'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['leafC'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
   const leafC = makeProfile({ id: 'leafC', instructions: 'LEAF_C', retention: 'persistent' });
 
@@ -969,7 +976,7 @@ test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomical
   await session.conversations.reparent('conv-c', 'conv-b');
 
   // A tries to close C -> MUST fail with not-descendant
-  await A.followUp('close C');
+  await A.submit('close C');
   await session.whenIdle();
   assert.equal(session.toolFacts('conv-a').find(f => f.callId === 'a_close_c')?.error?.code, 'not-descendant');
   assert.equal(C.record().lifecycle, 'idle');
@@ -1039,8 +1046,8 @@ test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomical
   const sbPromise = C2.sideband({ kind: 'ask', directivePrompt: 'SIDEBAND_CHECK' });
   await sbEntered.promise;
 
-  // B closes C via `conversation_close` -> succeeds AND settles orphan turn/compaction attempts + compaction sideband!
-  await B2.followUp('close C now');
+  // B closes C via `conversation_terminate` -> succeeds AND settles orphan turn/compaction attempts + compaction sideband!
+  await B2.submit('close C now');
   await B2.whenIdle();
 
   const bCloseFact = reopened.toolFacts('conv-b').find(f => f.callId === 'b_close_c')!;
@@ -1099,7 +1106,7 @@ test('v0.17.0 Pillar 2 (P0-1): closing active streaming persistent conversation 
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'ROLE_MAIN',
-    delegation: { allowedProfiles: ['streamChild', 'hitlChild'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['streamChild', 'hitlChild'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true },
   });
   const streamChildProfile = makeProfile({
     id: 'streamChild',
@@ -1132,10 +1139,10 @@ test('v0.17.0 Pillar 2 (P0-1): closing active streaming persistent conversation 
   })();
 
   // Part A: close active streaming persistent conversation
-  await streamChild.followUp('start streaming');
+  await streamChild.submit('start streaming');
   await streamEntered.promise;
   const spBeforeStream = session.listSafePoints().items.length;
-  const closedStream = await session.conversations.close('stream-child');
+  const closedStream = await session.conversations.terminate('stream-child');
   assert.equal(closedStream.lifecycle, 'closed');
   assert.equal(session.listSafePoints().items.length, spBeforeStream + 1, 'closing active streaming child must add 1 safePoint');
   const streamTurns = streamChild.turns();
@@ -1156,11 +1163,11 @@ test('v0.17.0 Pillar 2 (P0-1): closing active streaming persistent conversation 
     }
   })();
 
-  await hitlChild.followUp('ask human');
+  await hitlChild.submit('ask human');
   const interactionId = await pendingCreated.promise;
   await subTask;
   const spBeforeHitl = session.listSafePoints().items.length;
-  const closedHitl = await session.conversations.close('hitl-child');
+  const closedHitl = await session.conversations.terminate('hitl-child');
   assert.equal(closedHitl.lifecycle, 'closed');
   assert.equal(session.listSafePoints().items.length, spBeforeHitl + 1, 'closing HITL-blocked child must add 1 safePoint');
 
@@ -1260,7 +1267,7 @@ test('v0.17.0 Pillar 2 (P0-2 & P2-2): closing while async approvalPolicy is pend
     id: 'main',
     instructions: 'ROLE_MAIN',
     tools: ['slow_slot_tool', 'queued_tool', 'gated_tool'],
-    delegation: { allowedProfiles: ['queueChild', 'gatedChild'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['queueChild', 'gatedChild'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true },
   });
   const queueChildProfile = makeProfile({
     id: 'queueChild',
@@ -1291,9 +1298,9 @@ test('v0.17.0 Pillar 2 (P0-2 & P2-2): closing while async approvalPolicy is pend
   const c2 = await session.conversations.create({ conversationId: 'c-gated', parentId: 'main', profileId: 'gatedChild' });
 
   // Part A: close while `queued_tool` is waiting on the concurrency slot
-  await c1.followUp('run two tools');
+  await c1.submit('run two tools');
   await slowStarted.promise;
-  await c1.close();
+  await c1.terminate();
   assert.equal(c1.record().lifecycle, 'closed');
   assert.equal(queuedExecuted, false, 'queued domain tool must NEVER execute after close');
   const c1Facts = session.toolFacts('c-queue');
@@ -1301,9 +1308,9 @@ test('v0.17.0 Pillar 2 (P0-2 & P2-2): closing while async approvalPolicy is pend
   assert.equal(c1Facts.some(f => f.status === 'running'), false, 'zero running calls after close');
 
   // Part B: close while async `approvalPolicy` callback is still pending (must NOT hang on approvalRelease!)
-  await c2.followUp('run gated tool');
+  await c2.submit('run gated tool');
   await approvalEntered.promise;
-  await c2.close();
+  await c2.terminate();
   assert.equal(c2.record().lifecycle, 'closed');
   const c2CallAfterClose = session.toolFacts('c-gated');
   assert.equal(c2CallAfterClose.length, 1);
@@ -1341,13 +1348,13 @@ test('v0.17.0 Pillar 2 (P1-1): ConversationHandle.whenIdle() waits until the clo
   const rootProfile = makeProfile({
     id: 'root',
     instructions: 'ROOT',
-    delegation: { allowedProfiles: ['mid', 'gc'], maxDepth: 3, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['mid', 'gc'], maxDepth: 3, maxOpenChildren: 4, allowCommunication: true },
   });
   const midProfile = makeProfile({
     id: 'mid',
     instructions: 'ROLE_MID',
     retention: 'persistent',
-    delegation: { allowedProfiles: ['gc'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['gc'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true },
   });
   const gcProfile = makeProfile({
     id: 'gc',
@@ -1377,12 +1384,12 @@ test('v0.17.0 Pillar 2 (P1-1): ConversationHandle.whenIdle() waits until the clo
   const gc = await session.conversations.create({ conversationId: 'gc-1', parentId: 'mid-1', profileId: 'gc' });
 
   // `mid-1` itself is IDLE while its child `gc-1` is paused in Sampling (`resolveSecret`) so `abortForClose()` waits deterministically.
-  await gc.followUp('stream in gc');
+  await gc.submit('stream in gc');
   await gcCredEntered.promise;
   assert.equal(mid.record().lifecycle, 'idle');
 
   // Start closing `mid-1`: Round 1 places BOTH `mid-1` and `gc-1` in `closingConversations`, then awaits `gc-1`'s driver quiesce.
-  const closeP = mid.close();
+  const closeP = mid.terminate();
   // Yield so Round 1 finishes and `closingConversations['mid-1'] === 1` is active while `gc-1` blocks quiesce.
   await new Promise(resolve => setTimeout(resolve, 15));
 
@@ -1434,7 +1441,7 @@ test('v0.17.0 Pillar 2 (P1-2): compactNow({ focus }) preempting background compa
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'MAIN',
-    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true },
   });
   const workerProfile = makeProfile({
     id: 'worker',
@@ -1471,7 +1478,7 @@ test('v0.17.0 Pillar 2 (P1-2): compactNow({ focus }) preempting background compa
   const worker = await session.conversations.create({ conversationId: 'w-compact', parentId: 'main', profileId: 'worker' });
 
   // Turn 1 crosses `backgroundTriggerRatio: 0.01` and launches detached background compaction on `prov-compact/fast`.
-  await worker.followUp('turn 1 seed ' + 'x'.repeat(200));
+  await worker.submit('turn 1 seed ' + 'x'.repeat(200));
   await bgCredEntered.promise;
   // Wait for Turn 1 foreground reply to settle while background compaction stays deterministically suspended in `resolveCredential('compact-cred')`.
   while (worker.record().lifecycle === 'active') {
@@ -1485,7 +1492,7 @@ test('v0.17.0 Pillar 2 (P1-2): compactNow({ focus }) preempting background compa
   const compactFocusP = worker.compact({ focus: 'preserve critical facts' });
   await new Promise(resolve => setTimeout(resolve, 5));
 
-  const closeP = worker.close();
+  const closeP = worker.terminate();
   // Yield so `close()` acquires Round 1 and sets `closingConversations['w-compact'] = 1` before bg exits `resolveCredential`.
   await new Promise(resolve => setTimeout(resolve, 15));
   bgCredRelease.resolve();
@@ -1549,7 +1556,7 @@ test('v0.17.0 Pillar 2 (P1-R2-1): ephemeral auto-close while background compacti
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'MAIN',
-    delegation: { allowedProfiles: ['ephemWorker'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['ephemWorker'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true },
   });
   const ephemWorkerProfile = makeProfile({
     id: 'ephemWorker',
@@ -1592,7 +1599,7 @@ test('v0.17.0 Pillar 2 (P1-R2-1): ephemeral auto-close while background compacti
 
   // Trigger Turn 1 on the ephemeral child -> background compaction starts and suspends in `resolveCredential('compact-cred')`,
   // while Turn 1 finishes and auto-closes `e-bg-compact` (`lifecycle === 'closed'`).
-  await ephem.followUp('ephemeral turn ' + 'q'.repeat(200));
+  await ephem.submit('ephemeral turn ' + 'q'.repeat(200));
   await bgCredEntered.promise;
   while (ephem.record().lifecycle !== 'closed') {
     await new Promise(resolve => setTimeout(resolve, 5));

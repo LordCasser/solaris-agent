@@ -24,7 +24,7 @@ from ..surface.tool_pool import (
 def get_session_overrides(session: Any) -> dict[str, Any]:
     """Return current memory, session-journal, and merged effective overrides."""
     session._ensure_open()
-    sess_ov = load_session_overrides(session.journal.records)
+    sess_ov = load_session_overrides(session._journal.records)
     mem_ov = session._memory_overrides
     eff_groups = {**(sess_ov.get("toolGroups") or {}), **(mem_ov.get("toolGroups") or {})}
     eff_tools = {**(sess_ov.get("tools") or {}), **(mem_ov.get("tools") or {})}
@@ -74,12 +74,12 @@ async def set_session_overrides(
         raise ServiceError("reentrant-surface-update", 409)
 
     def _apply() -> dict[str, Any]:
-        surf = session.surface
-        before_sess_ov = load_session_overrides(session.journal.records)
+        surf = session._surface
+        before_sess_ov = load_session_overrides(session._journal.records)
         before_mem_ov = session._memory_overrides
         before_states: dict[str, dict[str, Any]] = {}
-        for key in session.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-            val = session.journal.records.get(key)
+        for key in session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = session._journal.records.get(key)
             if not isinstance(val, dict):
                 continue
             if val.get("lifecycle") == "closed":
@@ -131,8 +131,8 @@ async def set_session_overrides(
         session._overrides_rev += 1
         after_mem_ov = session._memory_overrides
 
-        for key in session.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-            val = session.journal.records.get(key)
+        for key in session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = session._journal.records.get(key)
             if not isinstance(val, dict):
                 continue
             if val.get("lifecycle") == "closed":
@@ -197,19 +197,19 @@ def list_session_tools(
     if conv is None:
         raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
     profile = session.get_profile(conv["profileKey"])
-    surf = session.surface
-    sess_ov = load_session_overrides(session.journal.records)
+    surf = session._surface
+    sess_ov = load_session_overrides(session._journal.records)
     mem_ov = session._memory_overrides
-    comp_view = load_compaction_view(session.journal.records, cid)
+    comp_view = load_compaction_view(session._journal.records, cid)
     has_compaction_view = bool(
         isinstance(comp_view, dict)
         and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
     )
-    has_inbox_artifacts = has_transferred_artifacts(session.journal.records, cid) or any(
+    has_inbox_artifacts = has_transferred_artifacts(session._journal.records, cid) or any(
         bool(m.get("artifactRefs"))
-        for m in load_queued_inbox(session.journal.records, cid)
+        for m in load_queued_inbox(session._journal.records, cid)
     )
-    has_own_artifacts = has_own_persisted_artifacts(session.journal.records, cid)
+    has_own_artifacts = has_own_persisted_artifacts(session._journal.records, cid)
     has_active_bg = session.background_tasks.has_active_for_conversation(cid)
 
     assembled = assemble_conversation_tools(
@@ -218,7 +218,7 @@ def list_session_tools(
         surface=surf,
         memory_overrides=mem_ov,
         session_overrides=sess_ov,
-        journal=session.journal,
+        journal=session._journal,
         has_compaction_view=has_compaction_view,
         has_inbox_artifacts=has_inbox_artifacts,
         has_own_persisted_artifacts=has_own_artifacts,

@@ -37,14 +37,14 @@ test('P0-1: child birthTools is strictly intersected with parent.birthTools on b
     instructions: 'Parent',
     models: { default: 'prov/fast' },
     tools: ['tool_a', 'tool_b'],
-    delegation: { allowedProfiles: ['child'], maxDepth: 3, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['child'], maxDepth: 3, maxOpenChildren: 4 },
   });
   const childProfile = defineProfile({
     id: 'child',
     instructions: 'Child',
     models: { default: 'prov/fast' },
     tools: ['tool_a', 'tool_b'],
-    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxOpenChildren: 4 },
   });
 
   const protocol = new MockProtocol(req => {
@@ -88,7 +88,7 @@ test('P0-1: child birthTools is strictly intersected with parent.birthTools on b
   assert.deepEqual(gcHost.record().toolPool, { mode: 'locked', tools: ['tool_a'] });
 
   // Delegation spawn from narrowed `mid` MUST ALSO intersect to `['tool_a']`!
-  await mid.followUp('spawn-grandchild');
+  await mid.submit('spawn-grandchild');
   await session.whenIdle();
   assert.deepEqual(session.conversations.get('gc-spawn')?.record().toolPool, { mode: 'locked', tools: ['tool_a'] });
 
@@ -100,13 +100,13 @@ test('P0-1: child birthTools is strictly intersected with parent.birthTools on b
   await session.close();
 });
 
-test('P0-2: idle persistent children occupy maxActiveChildren on both delegation and host create until closed', async t => {
+test('P0-2: idle persistent children occupy maxOpenChildren on both delegation and host create until closed', async t => {
   const dataDir = tempDataDir(t, 'solaris-p0-2-');
   const root = defineProfile({
     id: 'root',
     instructions: 'Root',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 1 },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 1 },
   });
   const worker = defineProfile({
     id: 'worker',
@@ -126,18 +126,18 @@ test('P0-2: idle persistent children occupy maxActiveChildren on both delegation
 
   const session = await server.createSession({ profileId: 'root' });
   const c1 = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
-  await c1.followUp('do work');
+  await c1.submit('do work');
   await c1.whenIdle();
   assert.equal(c1.record().lifecycle, 'idle');
 
-  // Even though w1 is 'idle', it is NOT 'closed', so it still occupies maxActiveChildren=1!
+  // Even though w1 is 'idle', it is NOT 'closed', so it still occupies maxOpenChildren=1!
   await assert.rejects(
     session.conversations.create({ conversationId: 'w2', parentId: 'main', profileId: 'worker' }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'max-active-children' && e.status === 409,
+    (e: unknown) => e instanceof ServiceError && e.code === 'max-open-children' && e.status === 409,
   );
 
-  // Explicitly closing w1 frees the slot!
-  await c1.cancel({ closeConversation: true });
+  // Explicitly terminating w1 frees the slot!
+  await c1.terminate();
   assert.equal(c1.record().lifecycle, 'closed');
   const c2 = await session.conversations.create({ conversationId: 'w2', parentId: 'main', profileId: 'worker' });
   assert.equal(c2.record().lifecycle, 'idle');
@@ -258,13 +258,13 @@ test('P1-1: reparent monotonically preserves remainingDepth=0 under a shallower 
     id: 'root',
     instructions: 'Root',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['node'], maxDepth: 5, maxActiveChildren: 8 },
+    delegation: { allowedProfiles: ['node'], maxDepth: 5, maxOpenChildren: 8 },
   });
   const node = defineProfile({
     id: 'node',
     instructions: 'Node',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['node'], maxDepth: 3, maxActiveChildren: 8 },
+    delegation: { allowedProfiles: ['node'], maxDepth: 3, maxOpenChildren: 8 },
   });
 
   const server = await createAgentServer({
@@ -933,7 +933,7 @@ test('P1-6 & P1-7: SuspendedWait phase, config-only steer does NOT wake observe(
         instructions: 'Parent',
         models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/smart'] },
         tools: ['wait_child'],
-        delegation: { allowedProfiles: ['child'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+        delegation: { allowedProfiles: ['child'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
       }),
       defineProfile({
         id: 'child',
@@ -952,7 +952,7 @@ test('P1-6 & P1-7: SuspendedWait phase, config-only steer does NOT wake observe(
 
   const s2 = await server2.createSession({ profileId: 'parent' });
   const c1 = await s2.conversations.create({ conversationId: 'c1', parentId: 'main', profileId: 'child' });
-  await c1.followUp('run-child-blocker');
+  await c1.submit('run-child-blocker');
   await childEnteredP;
 
   await s2.submit('observe child');

@@ -34,7 +34,7 @@ from ..llm.attempt import (
     is_retryable_model_error,
     run_model_attempt,
 )
-from ..llm.chat_completions import estimate_input_tokens
+from ..llm.estimate import estimate_input_tokens
 from ..llm.transport_diagnostics import public_diagnostics
 from ..records.attempt import attempt_change, request_change
 from ..records.closure import closed_boundary_index
@@ -184,7 +184,7 @@ async def run_sideband(
                     isinstance(comp_override_model, str) and chosen_model == comp_override_model
                 )
                 if is_compaction_override:
-                    provider, entry = lookup_catalog_model(host.providers, chosen_model)
+                    provider, entry = lookup_catalog_model(host._surface.providers, chosen_model)
                 else:
                     allowed_models = allowed_models_for_profile(profile)
                     if chosen_model not in allowed_models:
@@ -193,13 +193,13 @@ async def run_sideband(
                             400,
                             {"model": chosen_model, "allowedModels": allowed_models},
                         )
-                    provider, entry = lookup_catalog_model(host.providers, chosen_model)
+                    provider, entry = lookup_catalog_model(host._surface.providers, chosen_model)
             elif isinstance(comp_override_model, str) and comp_override_model:
                 chosen_model = comp_override_model
-                provider, entry = lookup_catalog_model(host.providers, chosen_model)
+                provider, entry = lookup_catalog_model(host._surface.providers, chosen_model)
             else:
                 res_b = resolve_binding_with_fallback(
-                    surface=host.surface,
+                    surface=host._surface,
                     policy=policy,
                     phase="execution",
                     session_id=host.session_id,
@@ -259,7 +259,7 @@ async def run_sideband(
                 resolved_max_out = default_compaction_max_output_tokens(entry)
         elif model is None:
             res_b = resolve_binding_with_fallback(
-                surface=host.surface,
+                surface=host._surface,
                 policy=policy,
                 phase="execution",
                 session_id=host.session_id,
@@ -281,7 +281,7 @@ async def run_sideband(
             if effort is not None:
                 validate_model_for_profile(
                     profile,
-                    host.providers,
+                    host._surface.providers,
                     chosen_model,
                     effort=effort,
                 )
@@ -291,7 +291,7 @@ async def run_sideband(
             if max_output_tokens is not None:
                 _, _, resolved_max_out = validate_model_for_profile(
                     profile,
-                    host.providers,
+                    host._surface.providers,
                     chosen_model,
                     max_output_tokens=max_output_tokens,
                 )
@@ -301,7 +301,7 @@ async def run_sideband(
             chosen_model = model
             provider, entry, _ = validate_model_for_profile(
                 profile,
-                host.providers,
+                host._surface.providers,
                 chosen_model,
             )
             entry_max = int(entry["maxOutputTokens"])
@@ -327,7 +327,7 @@ async def run_sideband(
                 )
             provider, entry, resolved_max_out = validate_model_for_profile(
                 profile,
-                host.providers,
+                host._surface.providers,
                 chosen_model,
                 effort=chosen_effort,
                 max_output_tokens=chosen_max_out,
@@ -336,14 +336,14 @@ async def run_sideband(
         chosen_binding_hash = model_binding_hash(chosen_model, provider, entry)
 
         budget = resolve_context_budget(profile, entry, resolved_max_out)
-        comp_view = load_compaction_view(host.records, conversation_id)
-        raw_msgs = load_active_window_messages(host.records, conversation_id, comp_view)
+        comp_view = load_compaction_view(host._journal.records, conversation_id)
+        raw_msgs = load_active_window_messages(host._journal.records, conversation_id, comp_view)
         closed_end = closed_boundary_index(
-            host.records, conversation_id, raw_msgs, compaction_view=comp_view
+            host._journal.records, conversation_id, raw_msgs, compaction_view=comp_view
         )
         closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
         staged = list(conv.get("stagedEvents") or [])
-        cur_branch = (host.records.get("current") or {}).get("branchId")
+        cur_branch = (host._journal.records.get("current") or {}).get("branchId")
 
         drv = getattr(host, "drivers", {}).get(conversation_id)
         pinned_core = (
@@ -352,9 +352,9 @@ async def run_sideband(
             else None
         )
         eff_surface = (
-            compose_turn_surface(pinned_core, host.surface)
+            compose_turn_surface(pinned_core, host._surface)
             if pinned_core is not None
-            else host.surface
+            else host._surface
         )
         eff_profile = eff_surface.profiles.get(conv["profileKey"]) or profile
         loaded_skills = load_active_skills(
@@ -380,11 +380,11 @@ async def run_sideband(
                 conv_record=conv,
                 surface=eff_surface,
                 memory_overrides=host._memory_overrides,
-                session_overrides=load_session_overrides(host.records),
-                journal=host.journal,
+                session_overrides=load_session_overrides(host._journal.records),
+                journal=host._journal,
                 has_compaction_view=_has_compact_span(comp_view),
-                has_inbox_artifacts=has_delivered_inbox_artifacts(host.records, conversation_id),
-                has_own_persisted_artifacts=has_own_persisted_artifacts(host.records, conversation_id),
+                has_inbox_artifacts=has_delivered_inbox_artifacts(host._journal.records, conversation_id),
+                has_own_persisted_artifacts=has_own_persisted_artifacts(host._journal.records, conversation_id),
                 has_active_background_tasks=host.background_tasks.has_active_for_conversation(conversation_id),
             )
             catalog_text = assembled["skill_disclosure"]["catalog_text"]
@@ -451,6 +451,9 @@ async def run_sideband(
                 active_model_binding_hash=chosen_binding_hash,
             )
 
+        eff_provider = resolve_effective_provider(provider, entry)
+        stripped_entry = strip_model_transport_overrides(entry)
+
         def _estimate_payload_tokens(
             msgs_subset: list[dict[str, Any]],
             text: str,
@@ -463,7 +466,7 @@ async def run_sideband(
                 text,
                 comp_view if use_default_view else view_override,
             )
-            return estimate_input_tokens(pl)
+            return estimate_input_tokens(pl, eff_provider.get("type"))
 
         selected_closed_msgs = closed_msgs
         selected_comp_view = comp_view
@@ -473,7 +476,7 @@ async def run_sideband(
                 "profile": eff_profile,
                 "closed_msgs": clone(closed_msgs),
                 "comp_view": clone(comp_view) if comp_view is not None else None,
-                "snapshot_seq": host.journal.seq,
+                "snapshot_seq": host._journal.seq,
                 "budget": dict(budget),
                 "estimate_tokens": _estimate_payload_tokens,
             })
@@ -497,8 +500,6 @@ async def run_sideband(
 
         payload = _build_payload_for(selected_closed_msgs, prompt_text, selected_comp_view)
         eff_limits = host.effective_limits(eff_profile) if hasattr(host, "effective_limits") else eff_profile.limits
-        eff_provider = resolve_effective_provider(provider, entry)
-        stripped_entry = strip_model_transport_overrides(entry)
         return {
             "conv": clone(conv),
             "closed_msgs": clone(selected_closed_msgs),
@@ -512,7 +513,7 @@ async def run_sideband(
             "model_binding_hash": chosen_binding_hash,
             "budget": budget,
             "payload": payload,
-            "snapshot_seq": host.journal.seq,
+            "snapshot_seq": host._journal.seq,
             "closed_end": closed_end,
             "target_closed": (
                 conv["lifecycle"] == "closed"
@@ -564,6 +565,7 @@ async def run_sideband(
                     budget=snap["budget"],
                     created_at=_started,
                     model_binding_hash=snap.get("model_binding_hash"),
+                    provider_type=snap["provider"].get("type"),
                 )
                 host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
             else:
@@ -727,7 +729,7 @@ async def run_sideband(
     finished_at = now()
 
     def _record_success() -> None:
-        existing_req = host.records.get(f"request:{req_ref}")
+        existing_req = host._journal.records.get(f"request:{req_ref}")
         req_val = dict(existing_req) if isinstance(existing_req, dict) else {}
         req_val["result"] = {
             "text": outcome["text"],
@@ -810,7 +812,7 @@ async def run_sideband(
     if commit.events or commit.compaction_view is not None or commit.meta_updates:
         def _flush_sideband_mutations() -> None:
             nonlocal committed_seq
-            live_branch = (host.records.get("current") or {}).get("branchId")
+            live_branch = (host._journal.records.get("current") or {}).get("branchId")
             if live_branch != snap["branch_id"]:
                 return
             live = host.get_conversation(conversation_id)
@@ -849,7 +851,7 @@ async def run_sideband(
                 updated_conv["updatedAt"] = now()
                 changes.append(conversation_change(updated_conv))
             if commit.compaction_view is not None:
-                current_view = load_compaction_view(host.records, conversation_id)
+                current_view = load_compaction_view(host._journal.records, conversation_id)
                 cur_gen = int(current_view.get("generation", 0)) if current_view else 0
                 cur_snap = int(current_view.get("snapshotSeq", 0)) if current_view else 0
                 new_gen = int(commit.compaction_view.get("generation", 1))

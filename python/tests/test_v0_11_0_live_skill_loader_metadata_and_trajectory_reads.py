@@ -123,7 +123,7 @@ async def _wait_for(predicate, *, timeout: float = 4.0, interval: float = 0.02) 
 
 def test_v0_11_0_skill_loader_standalone_merge_errors_reads_and_coalescing(tmp_path: Path):
     async def run():
-        assert __version__ == "0.19.0"
+        assert __version__ == "0.20.0"
         assert SESSION_SCHEMA_VERSION == 7
         assert INDEX_VERSION == 9
 
@@ -344,7 +344,7 @@ def test_v0_11_0_skill_loader_watch_binding_and_skills_changed(tmp_path: Path):
             instructions="Domain",
             models={"default": "prov/fast"},
             knowledge={"defaultSkills": ["domain/alpha"], "allowedSkills": ["domain/*"]},
-            delegation={"allowedProfiles": ["dom", "ops"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["dom", "ops"], "maxDepth": 2, "maxOpenChildren": 4},
         )
         p_ops = define_profile(
             id="ops",
@@ -450,7 +450,7 @@ def test_v0_11_0_skill_loader_watch_binding_and_skills_changed(tmp_path: Path):
                 parent_id="main",
                 conversation_id="c_closed",
             )
-            await c_closed.close()
+            await c_closed.terminate()
 
             # Subscribe WatchStream for the whole session
             stream = sess.watch()
@@ -623,7 +623,7 @@ def test_v0_11_0_live_skills_4way_validation_turn_pinning_and_legacy_cleanup(tmp
             models={"default": "prov/fast"},
             tools=["wait_gate"],
             knowledge={"defaultSkills": ["domain/a", "domain/future"], "allowedSkills": ["domain/*"]},
-            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxActiveChildren": 4, "inheritSkills": "intersect"},
+            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxOpenChildren": 4, "inheritSkills": "intersect"},
         )
         p_child = define_profile(
             id="child",
@@ -828,7 +828,7 @@ def test_v0_11_0_update_metadata_view_rewind_fork_and_summaries(tmp_path: Path):
             instructions="Main",
             models={"default": "prov/fast"},
             tools=["hold"],
-            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxOpenChildren": 4},
         )
         p_child = define_profile(id="child", instructions="Child", models={"default": "prov/fast"})
 
@@ -893,10 +893,10 @@ def test_v0_11_0_update_metadata_view_rewind_fork_and_summaries(tmp_path: Path):
             # Top-level merge-patch preserving nested None; updatedAt untouched when touch_updated_at=False
             sp_count_before = len(sess.safe_points())
             upd_at_before = sess.view()["updatedAt"]
-            seq_before = sess.journal.seq
+            seq_before = sess._journal.seq
             res1 = await sess.update_metadata({"title": "New", "nested": {"keepNull": None}})
             assert res1 == {"tenantId": "t-1", "title": "New", "nested": {"keepNull": None}}
-            assert sess.journal.seq == seq_before + 1
+            assert sess._journal.seq == seq_before + 1
             assert len(sess.safe_points()) == sp_count_before  # no new safe point!
             assert sess.view()["metadata"] == res1
             assert sess.view()["updatedAt"] == upd_at_before
@@ -904,16 +904,16 @@ def test_v0_11_0_update_metadata_view_rewind_fork_and_summaries(tmp_path: Path):
             assert sess.conversations.foreground().record()["metadata"] == {"tenantId": "t-1", "title": "Old"}
 
             # Canonical zero-write no-op when unchanged and touch_updated_at=False
-            seq_noop = sess.journal.seq
+            seq_noop = sess._journal.seq
             res_noop = await sess.update_metadata({"title": "New", "nested": {"keepNull": None}})
             assert res_noop == res1
-            assert sess.journal.seq == seq_noop
+            assert sess._journal.seq == seq_noop
 
             # touch_updated_at=True commits even on empty patch / deleting missing key and advances updatedAt!
             await asyncio.sleep(0.015)
             res_touch = await sess.update_metadata({"missingKey": None}, touch_updated_at=True)
             assert res_touch == res1
-            assert sess.journal.seq == seq_noop + 1
+            assert sess._journal.seq == seq_noop + 1
             assert sess.view()["updatedAt"] >= upd_at_before
 
             # Allowed DURING an active running turn!
@@ -1105,7 +1105,7 @@ def test_v0_11_0_branches_turns_tool_facts_read_artifact_and_index_v7(tmp_path: 
             instructions="Main",
             models={"default": "prov/fast"},
             tools=["big_tool", "branch_b_tool", "inline_ref_tool", "hold_tool"],
-            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxOpenChildren": 4},
         )
         p_child = define_profile(
             id="child",
@@ -1196,19 +1196,19 @@ def test_v0_11_0_branches_turns_tool_facts_read_artifact_and_index_v7(tmp_path: 
             ev_ref_a = big_fact["artifactRef"]
             p1_ref_a = big_fact["continuation"]["p1"]
             cont_digest_a = big_fact["continuation"]["digest"]
-            big_call_meta = sess.journal.secondary_meta.active_calls[big_fact["callRef"]][1]
+            big_call_meta = sess._journal.secondary_meta.active_calls[big_fact["callRef"]][1]
             args_ref_a = big_call_meta["argsArtifactRef"]
             prep_ref_a = big_call_meta["preparedArtifactRef"]
             assert args_ref_a and prep_ref_a
 
             # Verify inline_ref_tool did NOT pollute preparedArtifactRef with orphan_hex!
             inl_fact = next(f for f in facts_a if f["name"] == "inline_ref_tool")
-            inl_call_meta = sess.journal.secondary_meta.active_calls[inl_fact["callRef"]][1]
+            inl_call_meta = sess._journal.secondary_meta.active_calls[inl_fact["callRef"]][1]
             assert "preparedArtifactRef" not in inl_call_meta
 
             # Identify the 4 resultBodyArtifactRef hashes for TURN_A1, S_pre, S_post
             def _rb_ref_for(marker: str) -> str:
-                for rb_ref in sess.journal.secondary_meta.request_refs_by_result_body:
+                for rb_ref in sess._journal.secondary_meta.request_refs_by_result_body:
                     p = sess.artifacts_dir / f"{rb_ref}.json"
                     if p.is_file() and marker in p.read_text(encoding="utf-8"):
                         return rb_ref
@@ -1263,7 +1263,7 @@ def test_v0_11_0_branches_turns_tool_facts_read_artifact_and_index_v7(tmp_path: 
                 sess.read_artifact(inline_img_sha, branch_id=branch_a_id)
             assert ei_inl.value.code == "artifact-not-found" and ei_inl.value.status == 404
             with pytest.raises(ServiceError) as ei_pe:
-                await sess.post_event(source="test", content="bad", artifact_refs=[inline_img_sha])
+                await sess.post_to_inbox(source="test", content="bad", artifact_refs=[inline_img_sha])
             assert ei_pe.value.code == "artifact-not-found" and ei_pe.value.status == 404
 
             # Force close + inspect warm vs cold equivalence!
@@ -1414,7 +1414,7 @@ def test_v0_11_0_branches_turns_tool_facts_read_artifact_and_index_v7(tmp_path: 
                 _assert_all_reads(sess_rebuilt)
                 # Also verify post_event rejects inline image sha256 on cold path!
                 with pytest.raises(ServiceError) as ei_pe_cold:
-                    await sess_rebuilt.post_event(source="test", content="bad", artifact_refs=[inline_img_sha])
+                    await sess_rebuilt.post_to_inbox(source="test", content="bad", artifact_refs=[inline_img_sha])
                 assert ei_pe_cold.value.code == "artifact-not-found" and ei_pe_cold.value.status == 404
             finally:
                 await sess_rebuilt.close()

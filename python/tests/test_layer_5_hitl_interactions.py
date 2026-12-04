@@ -250,7 +250,7 @@ def test_p1_11_p1_12_tool_approval_slot_release_no_premature_ack_profile_policy_
                 if len(seen_ids) >= 2:
                     break
                 await asyncio.sleep(0.01)
-            seq_before = s2.journal.seq
+            seq_before = s2._journal.seq
             cancel_res = await s2.conversations.foreground().cancel()
             assert cancel_res["commitSeq"] == seq_before + 1  # ONE single atomic JSONL line!
             assert s2.interactions.get(seen_ids[1])["status"] == "cancelled"

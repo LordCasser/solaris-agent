@@ -657,7 +657,7 @@ async fn v0110_skill_loader_server_binding_skills_changed_live_lifecycle_and_leg
     co_closed.parent_id = Some("main".into());
     co_closed.conversation_id = Some("closed_c".into());
     sess.conversations().create(co_closed).await.unwrap();
-    sess.conversations().close("closed_c").await.unwrap();
+    sess.conversations().terminate("closed_c").await.unwrap();
 
     // Subscribe to WatchStream
     let mut watch = sess.watch(None).unwrap();
@@ -1935,7 +1935,7 @@ async fn v0110_spawn_and_resolve_spawn_explicit_skill_errors_and_intersect() {
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         inherit_skills: InheritSkillsMode::Intersect,

@@ -163,7 +163,7 @@ class ScriptProtocol:
 
 
 def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "0.19.0"
+    assert __version__ == "0.20.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
     assert VALIDATION_FAMILY == "journal-v7-meta"
@@ -175,10 +175,10 @@ def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.19.0"
+    assert pyproject["project"]["version"] == "0.20.0"
     assert pyproject["project"]["dependencies"] == []
     uv_lock = (py_root / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "0.19.0"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "0.20.0"' in uv_lock
     assert not (py_root / "src" / "solaris_agent" / "records" / "synthetic.py").exists()
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)
@@ -405,7 +405,7 @@ def test_p1_12_kind_taxonomy_sideband_record_event_and_idle_staged_events_invari
                 and "toolCalls" not in m
                 for m in main_h.messages()
             )
-            assert point_ready(sess.records) is True
+            assert point_ready(sess._journal.records) is True
 
             # (b) record_event while ACTIVE -> staged in stagedEvents; cancel() materializes & clears stagedEvents!
             await main_h.submit("RUN_SLOW")
@@ -418,7 +418,7 @@ def test_p1_12_kind_taxonomy_sideband_record_event_and_idle_staged_events_invari
                 }),
             )
             assert len(main_h.record()["stagedEvents"]) == 1
-            assert point_ready(sess.records) is False
+            assert point_ready(sess._journal.records) is False
 
             gate_release.set()
             await main_h.cancel()
@@ -426,13 +426,13 @@ def test_p1_12_kind_taxonomy_sideband_record_event_and_idle_staged_events_invari
             assert main_h.record()["lifecycle"] == "idle"
             assert main_h.record()["stagedEvents"] == []
             assert sum(1 for m in main_h.messages() if m.get("role") == "event" and m.get("event") == "conversation_consulted") == 2
-            assert point_ready(sess.records) is True
+            assert point_ready(sess._journal.records) is True
 
             # (c) Crash recovery with planted stagedEvents on idle/active conversation materializes & clears!
             c_rec = dict(main_h.record())
             c_rec["stagedEvents"] = [{"event": "conversation_consulted", "content": '{"q":"recover"}', "createdAt": now()}]
             sess.commit_changes([conversation_change(c_rec)])
-            assert point_ready(sess.records) is False
+            assert point_ready(sess._journal.records) is False
             await sess.close()
 
             reopened = await srv.open_session("s-inv")
@@ -443,7 +443,7 @@ def test_p1_12_kind_taxonomy_sideband_record_event_and_idle_staged_events_invari
                 1 for m in reopened.messages("main")
                 if m.get("role") == "event" and m.get("event") == "conversation_consulted"
             ) == 3
-            assert point_ready(reopened.records) is True
+            assert point_ready(reopened._journal.records) is True
             await reopened.close()
         finally:
             await srv.close()
@@ -793,7 +793,7 @@ def test_p2_spawn_atomic_prompt_send_autowake_and_delegate_validation_and_artifa
             instructions="LEAD",
             models={"default": "prov/fast"},
             tools=["make_art"],
-            delegation={"allowedProfiles": ["child", "plain_exp"], "maxDepth": 2, "maxActiveChildren": 6},
+            delegation={"allowedProfiles": ["child", "plain_exp"], "maxDepth": 2, "maxOpenChildren": 6},
         )
         p_child = define_profile(id="child", instructions="CHILD_SYS", models={"default": "prov/fast"})
         # Tool-less plain expert MUST automatically mount `read_artifact` when delegated artifactRefs!
@@ -825,12 +825,12 @@ def test_p2_spawn_atomic_prompt_send_autowake_and_delegate_validation_and_artifa
 
             # Verify conversation_send(autoWake=False) persisted wake="if_active" and NEVER woke c_idle!
             assert len(sess.turns("c_idle")) == 0
-            c_idle_inbox = [v for k, v in sess.records.items() if k.startswith("conv:c_idle:inbox:") and isinstance(v, dict)]
+            c_idle_inbox = [v for k, v in sess._journal.records.items() if k.startswith("conv:c_idle:inbox:") and isinstance(v, dict)]
             assert len(c_idle_inbox) == 1
             assert c_idle_inbox[0]["wake"] == "if_active" and c_idle_inbox[0]["status"] == "queued"
 
             # Verify delegation:<callRef> records exist and were settled & delivered
-            delegs = load_delegations(sess.records)
+            delegs = load_delegations(sess._journal.records)
             assert len(delegs) == 2
             assert all(d["status"] == "completed" and d["deliveredToDelegator"] is True for d in delegs)
             exp_del = next(d for d in delegs if d["targetConversationId"] == "plain_exp")
@@ -903,8 +903,8 @@ def test_p2_golden_scenario_a_peer_delegation_non_idle_target_and_zero_false_dea
             return {"text": "ok", "stop": "stop"}
 
         p_root = define_profile(id="root", instructions="ROOT", models={"default": "prov/fast"})
-        p_a = define_profile(id="pa", instructions="PEER_A", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True})
-        p_c = define_profile(id="pc", instructions="PEER_C", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True})
+        p_a = define_profile(id="pa", instructions="PEER_A", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True})
+        p_c = define_profile(id="pc", instructions="PEER_C", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True})
 
         srv = create_agent_server(
             data_dir=tmp_path / "scen_a",
@@ -1001,8 +1001,8 @@ def test_p2_golden_scenario_b_fifo_expert_and_abnormal_sibling_preemption(tmp_pa
             data_dir=tmp_path / "scen_b1",
             profiles=[
                 define_profile(id="root", instructions="ROOT", models={"default": "prov/fast"}),
-                define_profile(id="pa", instructions="DEL_A", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True}),
-                define_profile(id="pb", instructions="DEL_B", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True}),
+                define_profile(id="pa", instructions="DEL_A", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True}),
+                define_profile(id="pb", instructions="DEL_B", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True}),
                 define_profile(id="pe", instructions="EXPERT", models={"default": "prov/fast"}),
             ],
             providers=[DEFAULT_PROVIDER],
@@ -1019,10 +1019,10 @@ def test_p2_golden_scenario_b_fifo_expert_and_abnormal_sibling_preemption(tmp_pa
             await h_b.submit("go B")
             # Wait until B's delegation is queued on exp
             for _ in range(100):
-                if any(d["delegatorConversationId"] == "conv_b" and d["status"] == "queued" for d in load_delegations(sess.records)):
+                if any(d["delegatorConversationId"] == "conv_b" and d["status"] == "queued" for d in load_delegations(sess._journal.records)):
                     break
                 await asyncio.sleep(0.01)
-            assert any(d["delegatorConversationId"] == "conv_b" and d["status"] == "queued" for d in load_delegations(sess.records))
+            assert any(d["delegatorConversationId"] == "conv_b" and d["status"] == "queued" for d in load_delegations(sess._journal.records))
 
             e_first_release.set()
             await sess.when_idle(timeout_s=5.0)
@@ -1078,7 +1078,7 @@ def test_p2_golden_scenario_b_fifo_expert_and_abnormal_sibling_preemption(tmp_pa
         srv2 = create_agent_server(
             data_dir=tmp_path / "scen_b2",
             profiles=[
-                define_profile(id="root", instructions="PARENT_PRE", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["sf", "ss"], "maxDepth": 2, "maxActiveChildren": 4}),
+                define_profile(id="root", instructions="PARENT_PRE", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["sf", "ss"], "maxDepth": 2, "maxOpenChildren": 4}),
                 define_profile(id="sf", instructions="FAIL_SIB", models={"default": "prov/fast"}),
                 define_profile(id="ss", instructions="SLOW_SIB", models={"default": "prov/fast"}),
             ],
@@ -1150,8 +1150,8 @@ def test_p2_golden_scenario_c_wuntraced_pause_and_sigttin_2hop_hitl_clock_freeze
             data_dir=tmp_path / "scen_c1",
             profiles=[
                 define_profile(id="root", instructions="ROOT", models={"default": "prov/fast"}, tools=["gate_c"]),
-                define_profile(id="la", instructions="LEAD_A", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True}),
-                define_profile(id="lb", instructions="LEAD_B", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True}),
+                define_profile(id="la", instructions="LEAD_A", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True}),
+                define_profile(id="lb", instructions="LEAD_B", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True}),
                 define_profile(id="wc", instructions="WORKER_C", models={"default": "prov/fast"}, tools=["gate_c"]),
             ],
             providers=[DEFAULT_PROVIDER],
@@ -1170,7 +1170,7 @@ def test_p2_golden_scenario_c_wuntraced_pause_and_sigttin_2hop_hitl_clock_freeze
             await h_c.directive("followUp", [{"type": "message", "content": "host ordinary followUp"}])
             await h_b.submit("delegate queued")
             for _ in range(100):
-                if any(d["delegatorConversationId"] == "lead_b" and d["status"] == "queued" for d in load_delegations(sess.records)):
+                if any(d["delegatorConversationId"] == "lead_b" and d["status"] == "queued" for d in load_delegations(sess._journal.records)):
                     break
                 await asyncio.sleep(0.01)
 
@@ -1193,13 +1193,13 @@ def test_p2_golden_scenario_c_wuntraced_pause_and_sigttin_2hop_hitl_clock_freeze
             assert h_b.record()["lifecycle"] == "idle"
 
             # Verify queued host followUp stayed intact, while queued delegation PD was reclaimed!
-            remaining_pds = load_pending_directives(sess.records, "worker_c", only_queued=True)
+            remaining_pds = load_pending_directives(sess._journal.records, "worker_c", only_queued=True)
             assert len(remaining_pds) == 1
             assert "delegationRef" not in remaining_pds[0]
             assert remaining_pds[0]["behaviors"][0]["content"] == "host ordinary followUp"
 
             # Verify both delegations settled as paused & delivered to lead_a and lead_b!
-            delegs = {d["delegatorConversationId"]: d for d in load_delegations(sess.records)}
+            delegs = {d["delegatorConversationId"]: d for d in load_delegations(sess._journal.records)}
             assert delegs["lead_a"]["status"] == "paused" and delegs["lead_a"]["deliveredToDelegator"] is True
             assert delegs["lead_b"]["status"] == "paused" and delegs["lead_b"]["deliveredToDelegator"] is True
             a_turns_before = len(h_a.turns())
@@ -1258,14 +1258,14 @@ def test_p2_golden_scenario_c_wuntraced_pause_and_sigttin_2hop_hitl_clock_freeze
                     id="hp",
                     instructions="HOP_P",
                     models={"default": "prov/fast"},
-                    delegation={"allowedProfiles": ["hc"], "maxDepth": 3, "maxActiveChildren": 4, "allowCommunication": True},
+                    delegation={"allowedProfiles": ["hc"], "maxDepth": 3, "maxOpenChildren": 4, "allowCommunication": True},
                     limits={"turnDurationMs": 220},  # Short 220ms budget!
                 ),
                 define_profile(
                     id="hc",
                     instructions="HOP_C",
                     models={"default": "prov/fast"},
-                    delegation={"allowedProfiles": ["hg"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True},
+                    delegation={"allowedProfiles": ["hg"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True},
                     limits={"turnDurationMs": 220},
                 ),
                 define_profile(
@@ -1338,7 +1338,7 @@ def test_p2_golden_scenario_d_qnx_isolation_otp_down_reclaim_reparent_and_wait_g
         srv = create_agent_server(
             data_dir=tmp_path / "scen_d1",
             profiles=[
-                define_profile(id="qp", instructions="QNX_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["qc"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True}, limits={"turnDurationMs": 150}),
+                define_profile(id="qp", instructions="QNX_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["qc"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}, limits={"turnDurationMs": 150}),
                 define_profile(id="qc", instructions="QNX_CHILD", models={"default": "prov/fast"}),
             ],
             providers=[DEFAULT_PROVIDER],
@@ -1411,8 +1411,8 @@ def test_p2_golden_scenario_d_qnx_isolation_otp_down_reclaim_reparent_and_wait_g
         srv2 = create_agent_server(
             data_dir=tmp_path / "scen_d2",
             profiles=[
-                define_profile(id="wgp", instructions="WG_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["wgc"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True}),
-                define_profile(id="wgc", instructions="WG_CHILD", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True}),
+                define_profile(id="wgp", instructions="WG_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["wgc"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}),
+                define_profile(id="wgc", instructions="WG_CHILD", models={"default": "prov/fast"}, delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True}),
             ],
             providers=[DEFAULT_PROVIDER],
             protocol=ScriptProtocol(handler_wg),
@@ -1461,7 +1461,7 @@ def test_p2_golden_scenario_d_qnx_isolation_otp_down_reclaim_reparent_and_wait_g
         srv3 = create_agent_server(
             data_dir=tmp_path / "scen_d3",
             profiles=[
-                define_profile(id="dl", instructions="DOWN_LEAD", models={"default": "prov/fast"}, tools=["blk"], delegation={"allowedProfiles": ["dt"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True}),
+                define_profile(id="dl", instructions="DOWN_LEAD", models={"default": "prov/fast"}, tools=["blk"], delegation={"allowedProfiles": ["dt"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}),
                 define_profile(id="dt", instructions="DOWN_TARGET", models={"default": "prov/fast"}, tools=["blk"]),
             ],
             providers=[DEFAULT_PROVIDER],
@@ -1474,10 +1474,10 @@ def test_p2_golden_scenario_d_qnx_isolation_otp_down_reclaim_reparent_and_wait_g
             await sess3.submit("start down")
             await asyncio.wait_for(entered_ev.wait(), timeout=5.0)
             block_ev.set()
-            await h_tgt.close()
+            await h_tgt.terminate()
             await sess3.when_idle(timeout_s=5.0)
             assert sess3.turns("main")[-1]["output"] == "lead-handled-down"
-            ds = load_delegations(sess3.records)
+            ds = load_delegations(sess3._journal.records)
             assert len(ds) == 1 and ds[0]["status"] == "closed" and ds[0]["deliveredToDelegator"] is True
 
             # Also verify interrupt(reclaimQueuedInputs=True) cancels a queued delegation PD!
@@ -1515,8 +1515,8 @@ def test_p2_golden_scenario_d_qnx_isolation_otp_down_reclaim_reparent_and_wait_g
                 }),
             ])
             await h_tgt2.directive("interrupt", [], reclaim_queued_inputs=True)
-            assert sess3.records[delegation_key("del_reclaim")]["status"] == "cancelled"
-            assert load_pending_directives(sess3.records, "tgt2", only_queued=True) == []
+            assert sess3._journal.records[delegation_key("del_reclaim")]["status"] == "cancelled"
+            assert load_pending_directives(sess3._journal.records, "tgt2", only_queued=True) == []
             await sess3.close()
         finally:
             await srv3.close()
@@ -1532,7 +1532,7 @@ def test_p2_recover_all_4_delegation_cases_and_bounded_outcome(tmp_path: Path) -
     assert struct_big["output"]["_truncated"] is True and struct_big["output"]["bytes"] > DELEGATION_OUTPUT_MAX_BYTES
 
     async def run() -> None:
-        prof = define_profile(id="p", instructions="P", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["p"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True})
+        prof = define_profile(id="p", instructions="P", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["p"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True})
         srv = create_agent_server(
             data_dir=tmp_path / "rec4",
             profiles=[prof],
@@ -1579,9 +1579,9 @@ def test_p2_recover_all_4_delegation_cases_and_bounded_outcome(tmp_path: Path) -
 
             reopened = await srv.open_session("s-rec4")
             await reopened.recover()
-            assert reopened.records[delegation_key("del_orphan_q")]["status"] == "cancelled"
-            assert load_pending_directives(reopened.records, "c_dead_parent", only_queued=True) == []
-            assert point_ready(reopened.records) is True
+            assert reopened._journal.records[delegation_key("del_orphan_q")]["status"] == "cancelled"
+            assert load_pending_directives(reopened._journal.records, "c_dead_parent", only_queued=True) == []
+            assert point_ready(reopened._journal.records) is True
             await reopened.close()
         finally:
             await srv.close()
@@ -1858,7 +1858,7 @@ def test_p3_max_session_tokens_confirmed_lower_bound_5_state_resume_and_quota_pr
             assert exc_res.value.details == {"limit": 1000, "actual": 1100}
 
             # directive() preflight on paused(quota_paused): followUp / steer / non-empty interrupt -> 429 zero side effect!
-            seq_before = sess.journal.seq
+            seq_before = sess._journal.seq
             for ctrl, behs in (
                 ("followUp", [{"type": "message", "content": "hi"}]),
                 ("steer", [{"type": "message", "content": "hi"}]),
@@ -1867,7 +1867,7 @@ def test_p3_max_session_tokens_confirmed_lower_bound_5_state_resume_and_quota_pr
                 with pytest.raises(ServiceError) as exc_dir:
                     await main_h.directive(ctrl, behs)
                 assert exc_dir.value.code == "session-token-quota-reached" and exc_dir.value.status == 429
-            assert sess.journal.seq == seq_before  # ZERO journal writes!
+            assert sess._journal.seq == seq_before  # ZERO journal writes!
 
             # Non-waking configure() & empty interrupt([]) ARE allowed while quota_paused!
             await main_h.configure(model="prov/pro")
@@ -1883,7 +1883,7 @@ def test_p3_max_session_tokens_confirmed_lower_bound_5_state_resume_and_quota_pr
 
             # 5-state resume() on closed conversation -> 409 conversation-closed!
             child_h = await sess.create_conversation(profile_id="qp", parent_id="main", conversation_id="c_cl")
-            await child_h.close()
+            await child_h.terminate()
             with pytest.raises(ServiceError) as exc_cl:
                 await child_h.resume()
             assert exc_cl.value.code == "conversation-closed" and exc_cl.value.status == 409
@@ -1905,13 +1905,13 @@ def test_p3_unified_error_codes_and_crash_recovery_attempt_and_call_semantics(tm
             instructions="R",
             models={"default": "prov/fast"},
             tools=["read_op", "write_op"],
-            delegation={"allowedProfiles": ["mid"], "maxDepth": 1, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["mid"], "maxDepth": 1, "maxOpenChildren": 4},
         )
         p_mid = define_profile(
             id="mid",
             instructions="M",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["mid"], "maxDepth": 1, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["mid"], "maxDepth": 1, "maxOpenChildren": 4},
         )
         p_other = define_profile(id="other", instructions="O", models={"default": "prov/fast"})
 
@@ -2035,13 +2035,13 @@ def test_p3_unified_error_codes_and_crash_recovery_attempt_and_call_semantics(tm
 
             reopened = await srv.open_session("s-errs")
             await reopened.recover()
-            att = reopened.records["attempt:req_crash_att:1"]
+            att = reopened._journal.records["attempt:req_crash_att:1"]
             assert att["status"] == "failed" and att["error"]["code"] == "interrupted-by-crash"
-            c_nd = reopened.records["call:c_nodisp"]
+            c_nd = reopened._journal.records["call:c_nodisp"]
             assert c_nd["status"] == "not-executed" and c_nd["error"]["code"] == "not-executed"
-            c_id = reopened.records["call:c_idemp"]
+            c_id = reopened._journal.records["call:c_idemp"]
             assert c_id["status"] == "failed" and c_id["error"]["code"] == "interrupted-by-crash" and not c_id.get("effectUncertain")
-            c_ni = reopened.records["call:c_nonidemp"]
+            c_ni = reopened._journal.records["call:c_nonidemp"]
             assert c_ni["status"] == "failed" and c_ni["error"]["code"] == "interrupted-unknown" and c_ni.get("effectUncertain") is True
             await reopened.close()
         finally:
@@ -2099,7 +2099,7 @@ def test_p2_observe_last_turn_id_strict_pair_receipts_dedup_ephemeral_down_and_r
         srv = create_agent_server(
             data_dir=tmp_path / "obs_dedup",
             profiles=[
-                define_profile(id="op", instructions="OBS_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["oc"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True}),
+                define_profile(id="op", instructions="OBS_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["oc"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}),
                 define_profile(id="oc", instructions="OBS_CHILD", models={"default": "prov/fast"}),
             ],
             providers=[DEFAULT_PROVIDER],
@@ -2112,7 +2112,7 @@ def test_p2_observe_last_turn_id_strict_pair_receipts_dedup_ephemeral_down_and_r
             await sess.when_idle(timeout_s=5.0)
             assert obs_seen_running["ok"] is True
             assert obs_seen_done["lastTurnId"] is not None
-            dels = load_delegations(sess.records)
+            dels = load_delegations(sess._journal.records)
             assert len(dels) == 1
             assert dels[0]["observedByDelegator"] is True
             assert dels[0]["deliveredToDelegator"] is False
@@ -2154,9 +2154,9 @@ def test_p2_observe_last_turn_id_strict_pair_receipts_dedup_ephemeral_down_and_r
         srv2 = create_agent_server(
             data_dir=tmp_path / "eph_rep",
             profiles=[
-                define_profile(id="root", instructions="ROOT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["pa", "pb", "pe"], "maxDepth": 3, "maxActiveChildren": 6}),
-                define_profile(id="pa", instructions="A_DEL", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["pe"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True}),
-                define_profile(id="pb", instructions="B_DEL", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["pe"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True}),
+                define_profile(id="root", instructions="ROOT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["pa", "pb", "pe"], "maxDepth": 3, "maxOpenChildren": 6}),
+                define_profile(id="pa", instructions="A_DEL", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["pe"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}),
+                define_profile(id="pb", instructions="B_DEL", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["pe"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}),
                 define_profile(id="pe", instructions="EPH_TGT", models={"default": "prov/fast"}, retention="ephemeral"),
             ],
             providers=[DEFAULT_PROVIDER],
@@ -2172,7 +2172,7 @@ def test_p2_observe_last_turn_id_strict_pair_receipts_dedup_ephemeral_down_and_r
             await asyncio.wait_for(eph_started.wait(), timeout=5.0)
             await h_b.submit("go b")
             for _ in range(100):
-                if any(d["delegatorConversationId"] == "conv_b" and d["status"] == "queued" for d in load_delegations(sess2.records)):
+                if any(d["delegatorConversationId"] == "conv_b" and d["status"] == "queued" for d in load_delegations(sess2._journal.records)):
                     break
                 await asyncio.sleep(0.01)
 
@@ -2181,7 +2181,7 @@ def test_p2_observe_last_turn_id_strict_pair_receipts_dedup_ephemeral_down_and_r
             eph_release.set()
             await sess2.when_idle(timeout_s=5.0)
 
-            by_del = {d["delegatorConversationId"]: d for d in load_delegations(sess2.records)}
+            by_del = {d["delegatorConversationId"]: d for d in load_delegations(sess2._journal.records)}
             # Real terminal status `completed` wins on eph_c's finishing turn AND still delivers to original delegator conv_a!
             assert by_del["conv_a"]["status"] == "completed" and by_del["conv_a"]["deliveredToDelegator"] is True
             # Queued delegation from conv_b settles as `closed` via OTP DOWN when eph_c auto-closes!
@@ -2271,7 +2271,7 @@ def test_p3_live_cancel_non_idempotent_effect_uncertain_and_recover_case3_drift_
             instructions="PH",
             models={"default": "prov/fast"},
             human_interaction={"allowAskUser": True, "askTimeoutMs": 60_000},
-            delegation={"allowedProfiles": ["ph"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True},
+            delegation={"allowedProfiles": ["ph"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True},
         )
         ask_ev = asyncio.Event()
         srv_a = create_agent_server(
@@ -2367,10 +2367,10 @@ def test_p3_live_cancel_non_idempotent_effect_uncertain_and_recover_case3_drift_
             c_after = sb.get_conversation("child_hitl")
             assert c_after["lifecycle"] == "paused"
             assert c_after["pauseReason"] == "implementation-drift"
-            assert sb.records[delegation_key("del_run_drift")]["status"] == "paused"
-            assert sb.records[delegation_key("del_q_drift")]["status"] == "paused"
+            assert sb._journal.records[delegation_key("del_run_drift")]["status"] == "paused"
+            assert sb._journal.records[delegation_key("del_q_drift")]["status"] == "paused"
             # Ordinary host followUp PD MUST survive untouched while queued delegation PD was reclaimed!
-            kept_pds = load_pending_directives(sb.records, "child_hitl", only_queued=True)
+            kept_pds = load_pending_directives(sb._journal.records, "child_hitl", only_queued=True)
             assert [p["requestId"] for p in kept_pds] == ["pd_host_keep"]
             await sb.close()
         finally:

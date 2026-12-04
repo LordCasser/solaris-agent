@@ -49,7 +49,7 @@ test('v0.18.0 Pillar 1.1: birth-time resolveInitialBinding across createSession,
     delegation: {
       allowedProfiles: ['worker'],
       maxDepth: 2,
-      maxActiveChildren: 4,
+      maxOpenChildren: 4,
       allowCommunication: true,
     },
   });
@@ -235,7 +235,7 @@ test('v0.18.0 Pillar 1.1: birth-time resolveInitialBinding across createSession,
 
   // 5) conversation_spawn passes parentModel/parentEffort/requestedModel/requestedEffort to resolveSpawn
   //    and echoes `{ model, effort }` in receipt; conversation_observe also echoes `{ model, effort }`.
-  await main.followUp('spawn-requested');
+  await main.submit('spawn-requested');
   await session.whenIdle();
   assert.equal(seenSpawnCtxs.length, 1);
   assert.equal(seenSpawnCtxs[0]!.parentModel, 'prov/m-full');
@@ -254,7 +254,7 @@ test('v0.18.0 Pillar 1.1: birth-time resolveInitialBinding across createSession,
   assert.equal(spawnReceipt.model, 'prov/m-low');
   assert.equal(spawnReceipt.effort, 'low');
 
-  await main.followUp('observe-c-spawn');
+  await main.submit('observe-c-spawn');
   await session.whenIdle();
   const obsMsg = main.rawMessages().find(m => m.role === 'tool' && m.name === 'conversation_observe');
   assert.ok(obsMsg !== undefined);
@@ -263,7 +263,7 @@ test('v0.18.0 Pillar 1.1: birth-time resolveInitialBinding across createSession,
   assert.equal(obsReceipt.conversations[0]!.effort, 'low');
 
   // 6) Leading/trailing whitespace in conversation_spawn.model is NOT trimmed -> fails tool with model-not-allowed
-  await main.followUp('spawn-bad-space');
+  await main.submit('spawn-bad-space');
   await session.whenIdle();
   const badSpawnMsg = [...main.rawMessages()].reverse().find(m => m.role === 'tool' && m.name === 'conversation_spawn');
   assert.equal(badSpawnMsg?.isError, true);
@@ -271,7 +271,7 @@ test('v0.18.0 Pillar 1.1: birth-time resolveInitialBinding across createSession,
 
   // 7) resolveSpawn returning `model: null` rejects with `invalid-spawn-resolution`
   spawnHookMode = 'null-model';
-  await main.followUp('spawn-null-model');
+  await main.submit('spawn-null-model');
   await session.whenIdle();
   const nullModelMsg = [...main.rawMessages()].reverse().find(m => m.role === 'tool' && m.name === 'conversation_spawn');
   assert.equal(nullModelMsg?.isError, true);
@@ -376,10 +376,14 @@ test('v0.18.0 Pillar 1.2: configure() across idle/paused/active/closed, non-inte
 
   // 2) Idle configure changes model + clears incompatible effort + clamps maxOutputTokens -> ASCII changedFields!
   const cfgIdle = await session.conversations.configure('main', { model: 'prov/m-low', maxOutputTokens: 1500 });
-  assert.equal(cfgIdle.lifecycle, 'idle');
-  assert.equal(cfgIdle.activeBinding.model, 'prov/m-low');
-  assert.equal(cfgIdle.activeBinding.effort, null);
-  assert.equal(cfgIdle.activeBinding.maxOutputTokens, 1500);
+  assert.equal(cfgIdle.applied, 'immediate');
+  assert.equal(cfgIdle.model, 'prov/m-low');
+  assert.equal('effort' in cfgIdle, false);
+  assert.equal(cfgIdle.maxOutputTokens, 1500);
+  assert.equal(cfgIdle.conversation.lifecycle, 'idle');
+  assert.equal(cfgIdle.conversation.activeBinding.model, 'prov/m-low');
+  assert.equal(cfgIdle.conversation.activeBinding.effort, null);
+  assert.equal(cfgIdle.conversation.activeBinding.maxOutputTokens, 1500);
   assert.equal(main.turns().length, 0);
   await new Promise(r => setTimeout(r, 20));
   const bindingEv1 = watchEvents.filter((e): e is ConversationBindingWatchEvent => e.type === 'conversation_binding').at(-1)!;
@@ -393,12 +397,15 @@ test('v0.18.0 Pillar 1.2: configure() across idle/paused/active/closed, non-inte
   await main.interrupt([]);
   assert.equal(main.record().lifecycle, 'paused');
   const pausedCfg = await main.configure({ model: 'prov/m-full', effort: 'medium' });
-  assert.equal(pausedCfg.lifecycle, 'paused');
-  assert.equal(pausedCfg.activeBinding.model, 'prov/m-full');
-  assert.equal(pausedCfg.activeBinding.effort, 'medium');
+  assert.equal(pausedCfg.applied, 'immediate');
+  assert.equal(pausedCfg.model, 'prov/m-full');
+  assert.equal(pausedCfg.effort, 'medium');
+  assert.equal(pausedCfg.conversation.lifecycle, 'paused');
+  assert.equal(pausedCfg.conversation.activeBinding.model, 'prov/m-full');
+  assert.equal(pausedCfg.conversation.activeBinding.effort, 'medium');
   assert.equal(protocol.calls, 0, 'paused configure MUST NOT wake or trigger model call');
   // Resume via followUp uses the configured binding immediately!
-  await main.followUp('resume-after-paused-cfg');
+  await main.submit('resume-after-paused-cfg');
   await session.whenIdle();
   assert.equal(seenRequests.at(-1)!.model, 'm-full');
   assert.equal(seenRequests.at(-1)!.effort, 'medium');
@@ -406,12 +413,15 @@ test('v0.18.0 Pillar 1.2: configure() across idle/paused/active/closed, non-inte
   // 4) Active toolScheduling coalesce window: configure() MUST NOT wake waitForRound prematurely or emit fake running ACK!
   slowMode = true;
   toolEntered = Promise.withResolvers<void>();
-  await main.followUp('run-coalesce');
+  await main.submit('run-coalesce');
   await toolEntered.promise;
   const activeCfgRet = await main.configure({ model: 'prov/m-low', effort: 'low' });
-  // Active configure returns committed ConversationRecord (still m-full until BoundaryCommit!)
-  assert.equal(activeCfgRet.lifecycle, 'active');
-  assert.equal(activeCfgRet.activeBinding.model, 'prov/m-full');
+  // Active configure returns receipt with queued projected model/effort and committed conversation snapshot (still m-full until BoundaryCommit!)
+  assert.equal(activeCfgRet.applied, 'queued');
+  assert.equal(activeCfgRet.model, 'prov/m-low');
+  assert.equal(activeCfgRet.effort, 'low');
+  assert.equal(activeCfgRet.conversation.lifecycle, 'active');
+  assert.equal(activeCfgRet.conversation.activeBinding.model, 'prov/m-full');
   await session.whenIdle();
   // Step 2 received the REAL completed tool result (NO fake `"status":"running"` ACK!) on the new model `m-low`!
   const step2Req = seenRequests.at(-1)!;
@@ -425,7 +435,7 @@ test('v0.18.0 Pillar 1.2: configure() across idle/paused/active/closed, non-inte
   slowMode = false;
   toolEntered = Promise.withResolvers<void>();
   toolRelease = Promise.withResolvers<void>();
-  await main.followUp('run-hold');
+  await main.submit('run-hold');
   await toolEntered.promise;
 
   // Retire `prov/m-no-effort` from `main.models.allowed` while turn is active (active branch only uses `prov/m-low`)
@@ -449,7 +459,7 @@ test('v0.18.0 Pillar 1.2: configure() across idle/paused/active/closed, non-inte
     parentId: 'main',
     profileId: 'main',
   });
-  await child.close();
+  await child.terminate();
   await assert.rejects(
     child.configure({ effort: 'low' }),
     (e: unknown) => e instanceof ServiceError && e.code === 'conversation-closed' && e.status === 409,
@@ -475,7 +485,7 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
         id: 'bad-ac',
         instructions: 'x',
         models: { default: 'prov/m-full' },
-        delegation: { allowedProfiles: ['w'], maxDepth: 1, maxActiveChildren: 1, allowConfigure: null as unknown as boolean },
+        delegation: { allowedProfiles: ['w'], maxDepth: 1, maxOpenChildren: 1, allowConfigure: null as unknown as boolean },
       }),
     (e: unknown) => e instanceof ServiceError && e.code === 'invalid-profile' && e.status === 400,
   );
@@ -504,7 +514,7 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
     delegation: {
       allowedProfiles: ['worker'],
       maxDepth: 2,
-      maxActiveChildren: 4,
+      maxOpenChildren: 4,
       allowCommunication: true,
       ...(allowConfigure === undefined ? {} : { allowConfigure }),
     },
@@ -595,7 +605,7 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
   const main = session.conversations.foreground();
 
   // Default `allowConfigure` omitted === `false`: tool NOT mounted, prompt does NOT mention `conversation_configure`
-  await main.followUp('check-default');
+  await main.submit('check-default');
   await session.whenIdle();
   assert.equal(seenMainTools.at(-1)!.includes('conversation_configure'), false);
   assert.equal(seenMainSystems.at(-1)!.includes('conversation_configure'), false);
@@ -612,7 +622,7 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
   const w1 = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
 
   // Call `conversation_configure` on idle child (`applied: 'immediate'`) & self (`403 not-descendant`)
-  await main.followUp('cfg-idle');
+  await main.submit('cfg-idle');
   await session.whenIdle();
   assert.equal(seenMainTools.at(-1)!.includes('conversation_configure'), true);
   assert.equal(seenMainSystems.at(-1)!.includes('conversation_configure'), true);
@@ -631,9 +641,9 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
   assert.equal(w1.record().activeBinding.model, 'prov/m-low');
 
   // Call `conversation_configure` on ACTIVE child -> `applied: 'queued'` returning projected `{ model, effort }`!
-  await w1.followUp('hold-child');
+  await w1.submit('hold-child');
   await childToolEntered.promise;
-  await main.followUp('cfg-active');
+  await main.submit('cfg-active');
   // Wait for `conversation_configure` receipt to commit while `w1` is still active in `child_wait`, then release `w1`
   // so `main`'s CompletionGate drains `w1` and `w1` applies the queued binding at its next BoundaryCommit!
   for (let i = 0; i < 200; i += 1) {
@@ -655,8 +665,8 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
   assert.equal(w1.record().activeBinding.effort, 'high');
 
   // Call `conversation_configure` on CLOSED child -> `409 target-closed`!
-  await w1.close();
-  await main.followUp('cfg-closed');
+  await w1.terminate();
+  await main.submit('cfg-closed');
   await session.whenIdle();
   const rClosed = [...main.rawMessages()].reverse().find(m => m.role === 'tool' && m.name === 'conversation_configure')!;
   assert.equal(rClosed.isError, true);
@@ -669,7 +679,7 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
     id: 'mid',
     instructions: 'MidNode.',
     models: { default: 'prov/m-full', allowed: ['prov/m-full', 'prov/m-low'] },
-    delegation: { allowedProfiles, maxDepth: 2, maxActiveChildren: 2, allowConfigure: true },
+    delegation: { allowedProfiles, maxDepth: 2, maxOpenChildren: 2, allowConfigure: true },
     retention: 'persistent',
   });
   await server.updateSurface({ profiles: [makeCoord(true), worker, makeMid([])] });
@@ -680,7 +690,7 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
   });
   // canSpawn=false & hasAnyDescendants=false -> NOT mounted
   const reqIdx0 = protocol.requests.length;
-  await midNoChild.followUp('check-mid-no-child');
+  await midNoChild.submit('check-mid-no-child');
   await session.whenIdle();
   assert.equal((protocol.requests[reqIdx0]!.payload.tools ?? []).some(tl => tl.name === 'conversation_configure'), false);
 
@@ -692,10 +702,10 @@ test('v0.18.0 Pillar 1.3: Profile.delegation.allowConfigure, 7th tool conversati
     profileId: 'mid',
   });
   const leaf = await session.conversations.create({ conversationId: 'leaf1', parentId: 'mid1', profileId: 'worker' });
-  await leaf.close();
+  await leaf.terminate();
   await server.updateSurface({ profiles: [makeCoord(true), worker, makeMid([])] });
   const reqIdxAfter = protocol.requests.length;
-  await midWithChild.followUp('check-mid-with-closed-child');
+  await midWithChild.submit('check-mid-with-closed-child');
   await session.whenIdle();
   const midToolsAfter = (protocol.requests[reqIdxAfter]!.payload.tools ?? []).map(tl => tl.name);
   assert.equal(midToolsAfter.includes('conversation_configure'), true, 'conversation_configure MUST stay monotonically mounted once descendants exist');
@@ -723,7 +733,7 @@ test('v0.18.0 Review P1-2: unified resolveEffectiveEffort across all 6 entry poi
         allowed: ['prov/m1', 'prov/m2'],
         ...(withDefaultEffort ? { defaultEffort: 'high' as const } : {}),
       },
-      delegation: { allowedProfiles: ['worker', 'leaf'], maxDepth: 3, maxActiveChildren: 8, allowConfigure: true },
+      delegation: { allowedProfiles: ['worker', 'leaf'], maxDepth: 3, maxOpenChildren: 8, allowConfigure: true },
     }),
     defineProfile({
       id: 'worker',
@@ -733,7 +743,7 @@ test('v0.18.0 Review P1-2: unified resolveEffectiveEffort across all 6 entry poi
         allowed: ['prov/m1', 'prov/m2'],
         ...(withDefaultEffort ? { defaultEffort: 'high' as const } : {}),
       },
-      delegation: { allowedProfiles: ['leaf'], maxDepth: 2, maxActiveChildren: 4, allowConfigure: true },
+      delegation: { allowedProfiles: ['leaf'], maxDepth: 2, maxOpenChildren: 4, allowConfigure: true },
       retention: 'persistent',
     }),
     defineProfile({
@@ -817,7 +827,7 @@ test('v0.18.0 Review P1-2: unified resolveEffectiveEffort across all 6 entry poi
   })();
 
   // Trigger `conversation_configure({ targetId: 'w1', model: 'prov/m2' })` + `conversation_observe(['w1'])`
-  await mainA.followUp('cfg-and-observe-w1');
+  await mainA.submit('cfg-and-observe-w1');
   await sA.whenIdle();
 
   const cfgReceipt = mainA.rawMessages().find(m => m.role === 'tool' && m.name === 'conversation_configure')!;
@@ -836,7 +846,7 @@ test('v0.18.0 Review P1-2: unified resolveEffectiveEffort across all 6 entry poi
   assert.equal('effort' in obsW1, false, 'conversation_observe MUST NOT leak hot-updated defaultEffort onto m2');
 
   // Have `w1` run a turn and spawn a child to check outbound `payload.effort` and `SpawnResolveContext.parentEffort`
-  await w1.followUp('w1-spawn-leaf');
+  await w1.submit('w1-spawn-leaf');
   await sA.whenIdle();
   assert.deepEqual(seenEffortsByTag.get('w1-spawn-leaf'), [undefined]);
   const w1SpawnCtx = seenSpawnContexts.find(c => c.parentConversationId === 'w1')!;
@@ -850,8 +860,11 @@ test('v0.18.0 Review P1-2: unified resolveEffectiveEffort across all 6 entry poi
 
   // Switch `w2` (which had explicit `effort: 'high'`) to `prov/m2` without specifying `effort` -> MUST write explicit `effort: null`
   const w2After = await w2.configure({ model: 'prov/m2' });
-  assert.equal(w2After.activeBinding.model, 'prov/m2');
-  assert.equal(w2After.activeBinding.effort, null, 'switching away from unsupported effort MUST explicitly write null');
+  assert.equal(w2After.applied, 'immediate');
+  assert.equal(w2After.model, 'prov/m2');
+  assert.equal('effort' in w2After, false);
+  assert.equal(w2After.conversation.activeBinding.model, 'prov/m2');
+  assert.equal(w2After.conversation.activeBinding.effort, null, 'switching away from unsupported effort MUST explicitly write null');
 
   wsAbortA.abort();
   await pumpA;
@@ -945,7 +958,7 @@ test('v0.18.0 Review P1-2: unified resolveEffectiveEffort across all 6 entry poi
     }
   })();
 
-  await mainB2.followUp('check-legacy');
+  await mainB2.submit('check-legacy');
   await sB2.whenIdle();
 
   const legacyObs = mainB2.rawMessages().find(m => m.role === 'tool' && m.name === 'conversation_observe')!;
@@ -966,7 +979,7 @@ test('v0.18.0 Review P1-2: unified resolveEffectiveEffort across all 6 entry poi
   await wLegacy2.configure({ maxOutputTokens: 1024 });
 
   // Run a turn + spawn from `wLegacy2`
-  await wLegacy2.followUp('legacy-spawn');
+  await wLegacy2.submit('legacy-spawn');
   await sB2.whenIdle();
 
   wsAbortB2.abort();

@@ -801,11 +801,8 @@ impl ConversationTurnDriver {
                         )
                         && let Some(items) = parsed.get("conversations").and_then(Value::as_array)
                     {
-                        let turn_delegations = crate::records::delegation::load_turn_delegations(
-                            st.journal.working_set(),
-                            &self.cid,
-                            turn_id,
-                        );
+                        let turn_delegations =
+                            st.journal.load_turn_delegations(&self.cid, turn_id);
                         for item in items {
                             let Some(obs_cid) = item["conversationId"].as_str() else {
                                 continue;

@@ -53,7 +53,7 @@ from solaris_agent.records.delegation import (
     settle_delegation_record,
 )
 from solaris_agent.records.runtime_event import build_delegation_settled_event
-from solaris_agent.runtime.collaboration.settlement import CLOSE_BATCH_CAP_BYTES
+from solaris_agent.runtime.execution.commit_batches import CLOSE_BATCH_CAP_BYTES
 from solaris_agent.runtime.context.messages import provider_tool_receipt_messages
 from solaris_agent.runtime.context.selection import resolve_input_token_calibration_ratio
 from solaris_agent.runtime.tools.records import call_change
@@ -102,7 +102,7 @@ def test_p0_1_rebind_materialization_survives_head_fork_and_rewind(tmp_path: Pat
                     id="root",
                     instructions="ROOT",
                     models={"default": "prov/m1", "allowed": ["prov/m1", "prov/m2"]},
-                    delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxActiveChildren": 4},
+                    delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxOpenChildren": 4},
                 ),
                 define_profile(
                     id="child",
@@ -132,7 +132,7 @@ def test_p0_1_rebind_materialization_survives_head_fork_and_rewind(tmp_path: Pat
                     id="root",
                     instructions="ROOT",
                     models={"default": "prov/m2", "allowed": ["prov/m2"]},
-                    delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxActiveChildren": 4},
+                    delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxOpenChildren": 4},
                 ),
                 define_profile(
                     id="child",
@@ -530,11 +530,11 @@ def test_p1_2_double_rewind_preserves_compaction_calibration_without_phantom_bar
                 mkey = sess.get_conversation("main")["activeBinding"]["model"]
                 bhash = model_binding_hash(mkey, prov, prov["models"][0])
                 return resolve_input_token_calibration_ratio(
-                    sess.journal,
+                    sess._journal,
                     "main",
                     mkey,
                     bhash,
-                    load_compaction_view(sess.records, "main"),
+                    load_compaction_view(sess._journal.records, "main"),
                 )
 
             # Measure calibration ratio at P_mid
@@ -880,7 +880,7 @@ def test_p1_6_multibatch_cancel_exact_final_commit_seq_and_row_cap(tmp_path: Pat
                     id="root",
                     instructions="ROOT",
                     models={"default": "prov/fast"},
-                    delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxActiveChildren": 100},
+                    delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxOpenChildren": 100},
                 ),
                 define_profile(
                     id="child",
@@ -947,9 +947,9 @@ def test_p1_6_multibatch_cancel_exact_final_commit_seq_and_row_cap(tmp_path: Pat
             for i in range(0, len(call_changes), 4):
                 sess.commit_changes(call_changes[i : i + 4])
 
-            seq_before = sess.journal.seq
+            seq_before = sess._journal.seq
             first = await sess.directive("cancel", [], conversation_id="main", request_id="req-cancel-big")
-            seq_after = sess.journal.seq
+            seq_after = sess._journal.seq
             # Must have spanned multiple batches!
             assert seq_after - seq_before >= 2
             assert first["commitSeq"] == seq_after
@@ -1077,7 +1077,7 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
                     id="root",
                     instructions="ROOT",
                     models={"default": "prov/fast"},
-                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True},
+                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True},
                 ),
                 define_profile(id="w", instructions="W", models={"default": "prov/fast"}),
             ],
@@ -1149,7 +1149,7 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
                     id="root",
                     instructions="ROOT",
                     models={"default": "prov/fast"},
-                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True},
+                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True},
                 ),
                 define_profile(id="w", instructions="W", models={"default": "prov/fast"}),
             ],
@@ -1161,7 +1161,7 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
             await sess2.recover()
             await asyncio.wait_for(worker_ran.wait(), timeout=5.0)
             await sess2.when_idle(timeout_s=5.0)
-            dels = {d["delegationRef"]: d for d in load_all_delegations(sess2.records)}
+            dels = {d["delegationRef"]: d for d in load_all_delegations(sess2._journal.records)}
             # Delegation was NOT cancelled during recover()! It ran to completion on worker!
             assert dels["del_keep_me"]["status"] == "completed"
             await sess2.close()
@@ -1199,7 +1199,7 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
                     id="root",
                     instructions="ROOT",
                     models={"default": "prov/fast"},
-                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxActiveChildren": 6, "allowCommunication": True},
+                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxOpenChildren": 6, "allowCommunication": True},
                 ),
                 define_profile(id="w", instructions="W", models={"default": "prov/fast"}),
             ],
@@ -1211,7 +1211,7 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
             await sess3.create_conversation(profile_id="w", parent_id="main", conversation_id="c_closed")
             await sess3.create_conversation(profile_id="w", parent_id="main", conversation_id="c_paused")
             await sess3.create_conversation(profile_id="w", parent_id="main", conversation_id="c_idle")
-            await sess3.conversations.close("c_closed")
+            await sess3.conversations.terminate("c_closed")
             p_rec = dict(sess3.get_conversation("c_paused"))
             p_rec["lifecycle"] = "paused"
             p_rec["pauseReason"] = "user_interrupt"
@@ -1247,7 +1247,7 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
                     models={"default": "prov/fast"},
                     tools=["ping"],
                     human_interaction={"allowAskUser": True, "askTimeoutMs": 60_000},
-                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True},
+                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True},
                 ),
                 define_profile(id="w", instructions="W", models={"default": "prov/fast"}),
             ],
@@ -1313,7 +1313,7 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
                     models={"default": "prov/fast"},
                     tools=["ping"],
                     human_interaction={"allowAskUser": True, "askTimeoutMs": 60_000},
-                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxActiveChildren": 4, "allowCommunication": True},
+                    delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True},
                 ),
                 define_profile(id="w", instructions="W", models={"default": "prov/fast"}),
             ],
@@ -1326,9 +1326,9 @@ def test_p2_2_and_crosscheck5_paused_delegator_recover_and_delegate_validation_o
             await sess_p22_d.recover()
             assert sess_p22_d.get_conversation("main")["lifecycle"] == "paused"
             assert sess_p22_d.get_conversation("main")["pauseReason"] == "implementation-drift"
-            pd_after = sess_p22_d.records.get("conv:main:pending-directive:pd_p22")
+            pd_after = sess_p22_d._journal.records.get("conv:main:pending-directive:pd_p22")
             assert isinstance(pd_after, dict) and pd_after["status"] == "cancelled"
-            dels22 = {d["delegationRef"]: d for d in load_all_delegations(sess_p22_d.records)}
+            dels22 = {d["delegationRef"]: d for d in load_all_delegations(sess_p22_d._journal.records)}
             assert dels22["del_p22"]["status"] == "paused"
             assert dels22["del_p22"]["pauseReason"] == "implementation-drift"
             await sess_p22_d.close()
@@ -1387,7 +1387,7 @@ def test_crosscheck1_and_3_wait_graph_pause_resume_outbound_edges_and_steer_recl
                     id="pa",
                     instructions="ROLE_A",
                     models={"default": "prov/fast"},
-                    delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+                    delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
                 ),
                 define_profile(id="pb", instructions="ROLE_B", models={"default": "prov/fast"}),
             ],
@@ -1424,12 +1424,12 @@ def test_crosscheck1_and_3_wait_graph_pause_resume_outbound_edges_and_steer_recl
             rel = sess.wait_graph.try_acquire_wait_edge("conv_b", ["conv_a"])
             rel()
             # Also verify rebuild_delegation_edges excludes paused delegator A
-            sess.wait_graph.rebuild_delegation_edges(sess.records)
+            sess.wait_graph.rebuild_delegation_edges(sess._journal.records)
             rel2 = sess.wait_graph.try_acquire_wait_edge("conv_b", ["conv_a"])
             rel2()
 
             # Delegation A -> B is STILL open (running on B), NOT settled!
-            dels_mid = load_all_delegations(sess.records)
+            dels_mid = load_all_delegations(sess._journal.records)
             assert len(dels_mid) == 1 and dels_mid[0]["status"] == "running"
 
             # Resume A while B is still running -> outbound edge A -> B MUST be restored in wait_graph!
@@ -1658,7 +1658,7 @@ def test_r2_p0_1b_paused_drift_offline_expired_ask_user_submit(tmp_path: Path) -
                 "user",
                 "assistant",
             ]
-            inter_rec = sess.records.get(f"interaction:{iid}")
+            inter_rec = sess._journal.records.get(f"interaction:{iid}")
             assert isinstance(inter_rec, dict) and inter_rec["status"] == "expired"
             await sess.close()
         finally:
@@ -1699,7 +1699,7 @@ def test_r2_p0_1c_paused_drift_interrupt_cancel_running_tools(tmp_path: Path) ->
             assert sampled[0][3].get("isError") is True
             assert "cancelled" in str(sampled[0][3].get("content", ""))
             assert sampled[0][4]["content"] == "abort-and-pivot"
-            inter_rec = sess.records.get(f"interaction:{iid}")
+            inter_rec = sess._journal.records.get(f"interaction:{iid}")
             assert isinstance(inter_rec, dict) and inter_rec["status"] == "cancelled"
             assert sess.interactions.list_pending() == []
             await sess.close()
@@ -1849,7 +1849,7 @@ def test_r2_crosscheck_recover_preserves_user_paused_pending_hitl_and_explicit_r
             rec_after_rec = sess.get_conversation("main")
             assert rec_after_rec["lifecycle"] == "paused"
             assert rec_after_rec["pauseReason"] == "user_interrupt"
-            dels = {d["delegationRef"]: d for d in load_all_delegations(sess.records)}
+            dels = {d["delegationRef"]: d for d in load_all_delegations(sess._journal.records)}
             assert dels["del_paused_hitl_keep"]["status"] == "queued"
 
             # 3. Resolving the pending ask_user while still paused MUST trigger ZERO automatic Sampling!
@@ -1866,7 +1866,7 @@ def test_r2_crosscheck_recover_preserves_user_paused_pending_hitl_and_explicit_r
 
             # Settle the synthetic queued delegation (already verified preserved across both recover() calls)
             # so CompletionGate Step ② can complete main's turn cleanly after explicit resume().
-            dels_now = {d["delegationRef"]: d for d in load_all_delegations(sess.records)}
+            dels_now = {d["delegationRef"]: d for d in load_all_delegations(sess._journal.records)}
             assert dels_now["del_paused_hitl_keep"]["status"] == "queued"
             sess.commit_changes([
                 delegation_change(
@@ -1919,7 +1919,7 @@ def test_r2_drift_paused_resolve_then_drifted_recover_and_compatible_recover(tmp
             assert sess_d.get_conversation("main")["pauseReason"] == "implementation-drift"
 
             await sess_d.interactions.resolve(iid, {"answer": "HUMAN_ANSWER_42"})
-            inter_rec = sess_d.records.get(f"interaction:{iid}")
+            inter_rec = sess_d._journal.records.get(f"interaction:{iid}")
             assert isinstance(inter_rec, dict) and inter_rec["status"] == "resolved"
             cref = inter_rec["callRef"]
 
@@ -1928,7 +1928,7 @@ def test_r2_drift_paused_resolve_then_drifted_recover_and_compatible_recover(tmp
             rec_after_drift = sess_d.get_conversation("main")
             assert rec_after_drift["lifecycle"] == "paused"
             assert rec_after_drift["pauseReason"] == "implementation-drift"
-            call_after_drift = sess_d.records.get(f"call:{cref}")
+            call_after_drift = sess_d._journal.records.get(f"call:{cref}")
             assert isinstance(call_after_drift, dict) and call_after_drift["status"] == "running"
             assert [m["role"] for m in sess_d.messages("main")] == ["user", "assistant"]
             await sess_d.close()
@@ -1987,13 +1987,13 @@ def test_pre_release_p1_1_wide_subtree_close_durable_intent_crash_recovery(tmp_p
             id="root",
             instructions="ROOT",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["child"], "maxDepth": 4, "maxActiveChildren": 100},
+            delegation={"allowedProfiles": ["child"], "maxDepth": 4, "maxOpenChildren": 100},
         )
         p_child = define_profile(
             id="child",
             instructions="CHILD",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["child"], "maxDepth": 4, "maxActiveChildren": 100},
+            delegation={"allowedProfiles": ["child"], "maxDepth": 4, "maxOpenChildren": 100},
         )
 
         src_dir = tmp_path / "p1_1_src"
@@ -2034,13 +2034,13 @@ def test_pre_release_p1_1_wide_subtree_close_durable_intent_crash_recovery(tmp_p
                 metadata={"pad": big_pad},
             )
             await sess.conversations.set_foreground("desc_54")
-            seq_before_close = sess.journal.seq
+            seq_before_close = sess._journal.seq
 
-            res = await sess.conversations.close("target")
+            res = await sess.conversations.terminate("target")
             assert res["lifecycle"] == "closed"
-            assert point_ready(sess.journal.records) is True
-            assert sess.records.get("subtree-close:target") is None
-            journal_path = sess.journal.path
+            assert point_ready(sess._journal.records) is True
+            assert sess._journal.records.get("subtree-close:target") is None
+            journal_path = sess._journal.path
             await sess.close()
 
             raw_lines = journal_path.read_text(encoding="utf-8").splitlines()
@@ -2087,7 +2087,7 @@ def test_pre_release_p1_1_wide_subtree_close_durable_intent_crash_recovery(tmp_p
                 s_crash = await srv_crash.open_session("s-wide")
                 target_desc = unclosed_after_b1[-1]
                 assert s_crash.get_conversation(target_desc)["lifecycle"] == "idle"
-                assert point_ready(s_crash.journal.records) is False
+                assert point_ready(s_crash._journal.records) is False
                 assert s_crash.is_busy() is True
                 assert s_crash.is_closing(target_desc) is True
                 obs_desc = s_crash.snapshot_observe_item(target_desc)
@@ -2107,7 +2107,7 @@ def test_pre_release_p1_1_wide_subtree_close_durable_intent_crash_recovery(tmp_p
                 assert e_cr.value.code == "conversation-closed" and e_cr.value.status == 409
 
                 with pytest.raises(ServiceError) as e_pe:
-                    await s_crash.post_event(conversation_id=target_desc, source="host", content="hi")
+                    await s_crash.post_to_inbox(conversation_id=target_desc, source="host", content="hi")
                 assert e_pe.value.code == "target-closed" and e_pe.value.status == 409
 
                 with pytest.raises(ServiceError) as e_fg:
@@ -2134,8 +2134,8 @@ def test_pre_release_p1_1_wide_subtree_close_durable_intent_crash_recovery(tmp_p
                     assert c_rec is not None and c_rec["lifecycle"] == "closed"
                     assert isinstance(c_rec.get("closedAt"), str) and c_rec["closedAt"]
                     assert c_rec.get("stagedEvents") == []
-                assert s_crash.records.get("subtree-close:target") is None
-                assert point_ready(s_crash.journal.records) is True
+                assert s_crash._journal.records.get("subtree-close:target") is None
+                assert point_ready(s_crash._journal.records) is True
                 await s_crash.close()
             finally:
                 await srv_crash.close()
@@ -2159,7 +2159,7 @@ def test_pre_release_p1_1_wide_subtree_close_durable_intent_crash_recovery(tmp_p
             await s_eph.when_idle(timeout_s=5.0)
             assert s_eph.get_conversation("eph_p")["lifecycle"] == "closed"
             assert s_eph.get_conversation("pers_k")["lifecycle"] == "idle"
-            assert s_eph.records.get("subtree-close:eph_p") is None
+            assert s_eph._journal.records.get("subtree-close:eph_p") is None
             await s_eph.close()
 
             s_eph2 = await srv.open_session("s-eph-ctrl")
@@ -2360,7 +2360,7 @@ def test_pre_release_p2_3_sideband_record_event_rejects_created_at_and_unknown_k
             id="lead",
             instructions="LEAD",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["peer"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["peer"], "maxDepth": 2, "maxOpenChildren": 4},
         )
         p_peer = define_profile(id="peer", instructions="PEER", models={"default": "prov/fast"})
 
@@ -2425,7 +2425,7 @@ def test_pre_release_p2_5_model_defaults_per_generation_cache_isolation(tmp_path
             protocol=MockProtocol([]),
         )
         try:
-            cached_ref = srv.surface.model_defaults
+            cached_ref = srv._surface.model_defaults
             assert cached_ref["generation"] == 1
             snap_a = srv.model_defaults()
             assert snap_a is not cached_ref
@@ -2490,7 +2490,7 @@ def test_pre_release_item6_per_conversation_when_idle_exports_accepts_send_and_c
             id="root",
             instructions="ROOT",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 10},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 10},
         )
         p_worker = define_profile(id="worker", instructions="WORKER", models={"default": "prov/fast"})
 
@@ -2598,7 +2598,7 @@ def test_pre_release_r3_p1_1_callable_only_update_surface_preserves_model_defaul
             assert upd["changed"] is False
             assert upd["generation"] == before_gen
             assert srv.model_defaults()["generation"] == before_gen
-            assert srv.surface.model_defaults["generation"] == before_gen
+            assert srv._surface.model_defaults["generation"] == before_gen
         finally:
             await srv.close()
 
@@ -2710,7 +2710,7 @@ def test_pre_release_r3_p1_3_ancestor_close_clears_nested_subtree_close_intent(t
             id="node",
             instructions="NODE",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["node"], "maxDepth": 5, "maxActiveChildren": 10},
+            delegation={"allowedProfiles": ["node"], "maxDepth": 5, "maxOpenChildren": 10},
         )
         srv = create_agent_server(
             data_dir=tmp_path / "r3_p1_3",
@@ -2734,17 +2734,17 @@ def test_pre_release_r3_p1_3_ancestor_close_clears_nested_subtree_close_intent(t
                 conversation_change(inner_upd),
                 subtree_close_change("inner", started_at=stamp),
             ])
-            assert find_open_subtree_close_targets(sess.journal.records) == {"inner"}
-            assert point_ready(sess.journal.records) is False
+            assert find_open_subtree_close_targets(sess._journal.records) == {"inner"}
+            assert point_ready(sess._journal.records) is False
             assert sess.is_busy() is True
             assert sess.get_conversation("leaf")["lifecycle"] == "idle"
 
             # Closing ancestor 'outer' MUST seal outer+leaf AND clear nested subtree-close:inner!
-            await sess.conversations.close("outer")
+            await sess.conversations.terminate("outer")
             for cid in ("outer", "inner", "leaf"):
                 assert sess.get_conversation(cid)["lifecycle"] == "closed"
-            assert find_open_subtree_close_targets(sess.journal.records) == set()
-            assert point_ready(sess.journal.records) is True
+            assert find_open_subtree_close_targets(sess._journal.records) == set()
+            assert point_ready(sess._journal.records) is True
             assert sess.is_busy() is False
 
             # Quiescent session MUST now fork cleanly!

@@ -16,6 +16,7 @@ import {
   loadTaskBoard,
   taskBoardChange,
 } from '../../records/taskBoard.js';
+import { raceWithAbort } from '../../util/async.js';
 import { newRef } from '../../util/ids.js';
 import { isJsonObject, onlyKeys } from '../../util/json.js';
 import { now } from '../../util/time.js';
@@ -27,7 +28,6 @@ import {
 import { onDemandSkillEntriesFor, resolveProfileAllowedSkillIds } from '../../surface/skills.js';
 import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
 import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
-import { parseCloseArguments, runConversationClose } from '../collaboration/close.js';
 import { parseConfigureToolArguments, runConversationConfigure } from '../collaboration/configure.js';
 import { parseDelegateArguments, runConversationDelegate } from '../collaboration/delegate.js';
 import { hasUnseenSettledDelegationForTargets } from '../collaboration/delegationLifecycle.js';
@@ -35,6 +35,7 @@ import { hasActiveWakeableInbox, resolveSessionArtifactProducer } from '../colla
 import { parseObserveArguments, runConversationObserve } from '../collaboration/observe.js';
 import { parseSendArguments, runConversationSend } from '../collaboration/send.js';
 import { parseSpawnArguments, runConversationSpawn } from '../collaboration/spawn.js';
+import { parseTerminateArguments, runConversationTerminate } from '../collaboration/terminate.js';
 import {
   buildLoadSkillReceipt,
   parseLoadSkillArguments,
@@ -77,7 +78,6 @@ import { collaborationErrorReceiptAndRecord, errorContent } from '../tools/proje
 import { callChange } from '../tools/records.js';
 import { evaluateTurnOutput } from '../tools/submitTurnOutput.js';
 import {
-  raceWithAbort,
   type BatchEntry,
   type BuiltinToolOutcome,
   type CommitCallTerminalFn,
@@ -323,7 +323,7 @@ export function admitAskUser(env: BuiltinAdmissionEnv, entry: BatchEntry, rawPar
   });
 }
 
-/** Admit built-in Conversation Collaboration tools (`spawn` / `observe` / `ask` / `send` / `cancel` / `close`). */
+/** Admit built-in Conversation Collaboration tools (`spawn` / `configure` / `cancel` / `terminate` / `observe` / `ask` / `delegate` / `send`). */
 export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntry, rawParsed: unknown): void {
   const {
     ctx, cid, turnId, capabilities, schedulingTurn, batchAbort, nonAckRefs, allCallPromises, scheduledBatch,
@@ -480,7 +480,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
     return;
   }
 
-  // `conversation_spawn`, `conversation_send`, `conversation_cancel`, `conversation_close` -> Lane 1 (`control`)
+  // `conversation_spawn`, `conversation_send`, `conversation_cancel`, `conversation_terminate` -> Lane 1 (`control`)
   // `conversation_ask` -> Lane 3 (`parallel`, async sideband call, registered in DependencyWaitGraph!)
   const isAsk = entry.name === 'conversation_ask';
   let preAcquiredAskEdge: (() => void) | undefined;
@@ -571,11 +571,11 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
             callerId: cid,
             cancelSubtree: (targetId, requiredAncestor) => ctx.host.cancelSubtree(targetId, requiredAncestor),
           });
-        } else if (entry.name === 'conversation_close') {
-          const parsed = parseCloseArguments(rawParsed);
-          value = await runConversationClose(parsed, {
+        } else if (entry.name === 'conversation_terminate') {
+          const parsed = parseTerminateArguments(rawParsed);
+          value = await runConversationTerminate(parsed, {
             callerId: cid,
-            closeSubtree: (targetId, requiredAncestor) => ctx.host.closeSubtree(targetId, requiredAncestor),
+            terminateSubtree: (targetId, requiredAncestor) => ctx.host.terminateSubtree(targetId, requiredAncestor),
           });
         } else {
           ctx.activeToolCallRefs.add(entry.callRef);
@@ -845,11 +845,13 @@ export async function executeBuiltinTool(
         model: binding.model,
         maxOutputTokens: maxOut,
         contextTokens: binding.entry.contextTokens,
+        protocol: binding.provider.type,
       });
       if (synthMessages !== null) {
         const bindingHash = modelBindingHash(binding.model, binding.provider, binding.entry);
         const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
           entry: binding.entry,
+          protocol: binding.provider.type,
           maxOutputTokens: maxOut,
           headroomOverride: profile.context?.headroomTokens,
           messages: synthMessages,

@@ -15,11 +15,13 @@ import {
 } from '../surface/bindingFallback.js';
 import {
   assertNotReentrantForServer,
-  buildHostSurfaceSnapshot,
   CommitMutex,
+  type ToolRetirementTracker,
+} from '../surface/concurrency.js';
+import {
+  buildHostSurfaceSnapshot,
   diffHostSurfaceSnapshots,
   type HostSurfaceSnapshot,
-  type ToolRetirementTracker,
   type UpdateSurfacePatch,
   type UpdateSurfaceResult,
 } from '../surface/snapshot.js';

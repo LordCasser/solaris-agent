@@ -883,7 +883,7 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
         "delegation": profile.delegation.as_ref().map(|d| json!({
             "allowedProfiles": d.allowed_profiles,
             "maxDepth": d.max_depth,
-            "maxActiveChildren": d.max_active_children,
+            "maxOpenChildren": d.max_open_children,
             "defaultRetention": d.default_retention.map(|r| r.as_str()),
             "allowCommunication": d.allow_communication,
             "allowConfigure": d.allow_configure.unwrap_or(false),

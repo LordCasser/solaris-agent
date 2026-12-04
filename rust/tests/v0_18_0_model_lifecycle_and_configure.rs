@@ -73,7 +73,7 @@ async fn v0180_unified_birth_binding_spawn_resolution_and_pending_spawn_models()
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         allow_communication: Some(true),
         default_retention: Some(RetentionPolicy::Persistent),
         ..Default::default()
@@ -164,7 +164,7 @@ async fn v0180_unified_birth_binding_spawn_resolution_and_pending_spawn_models()
         let call_idx = sc_cb.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let req_eff_json = match &ctx.requested_effort {
-                EffortOverride::Inherit => Value::Null,
+                EffortOverride::Unspecified => Value::Null,
                 EffortOverride::Clear => json!("__clear__"),
                 EffortOverride::Set(s) => json!(s),
             };
@@ -376,7 +376,7 @@ async fn v0180_configure_lifecycle_matrix_watch_event_18_dual_surface_and_non_pr
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         ..Default::default()
     });
@@ -474,10 +474,23 @@ async fn v0180_configure_lifecycle_matrix_watch_event_18_dual_surface_and_non_pr
         )
         .await
         .unwrap();
-    assert_eq!(res_idle["lifecycle"], json!("idle"));
-    assert_eq!(res_idle["activeBinding"]["model"], json!("prov/mid"));
-    assert_eq!(res_idle["activeBinding"]["effort"], json!("low"));
-    assert_eq!(res_idle["activeBinding"]["maxOutputTokens"], json!(4_096));
+    assert_eq!(res_idle["applied"], json!("immediate"));
+    assert_eq!(res_idle["model"], json!("prov/mid"));
+    assert_eq!(res_idle["effort"], json!("low"));
+    assert_eq!(res_idle["maxOutputTokens"], json!(4_096));
+    assert_eq!(res_idle["conversation"]["lifecycle"], json!("idle"));
+    assert_eq!(
+        res_idle["conversation"]["activeBinding"]["model"],
+        json!("prov/mid")
+    );
+    assert_eq!(
+        res_idle["conversation"]["activeBinding"]["effort"],
+        json!("low")
+    );
+    assert_eq!(
+        res_idle["conversation"]["activeBinding"]["maxOutputTokens"],
+        json!(4_096)
+    );
     assert_eq!(sess.turns(Some("main")).unwrap().len(), 0, "configure on idle MUST NOT start a turn");
     assert_eq!(sess.conversation("main").unwrap().activity().unwrap()["model"], json!("prov/mid"));
     assert_eq!(sess.conversation("main").unwrap().activity().unwrap()["effort"], json!("low"));
@@ -537,8 +550,15 @@ async fn v0180_configure_lifecycle_matrix_watch_event_18_dual_surface_and_non_pr
         )
         .await
         .unwrap();
-    assert_eq!(res_q["lifecycle"], json!("active"));
-    assert_eq!(res_q["activeBinding"]["model"], json!("prov/mid"));
+    assert_eq!(res_q["applied"], json!("queued"));
+    assert_eq!(res_q["model"], json!("prov/big"));
+    assert!(res_q.get("effort").is_none(), "cleared effort must be omitted");
+    assert_eq!(res_q["maxOutputTokens"], json!(16_384));
+    assert_eq!(res_q["conversation"]["lifecycle"], json!("active"));
+    assert_eq!(
+        res_q["conversation"]["activeBinding"]["model"],
+        json!("prov/mid")
+    );
 
     // Give the scheduler 40ms to verify config-only steer did NOT preempt `wait_for_round`!
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -594,9 +614,18 @@ async fn v0180_configure_lifecycle_matrix_watch_event_18_dual_surface_and_non_pr
         )
         .await
         .unwrap();
-    assert_eq!(res_paused["lifecycle"], json!("paused"));
-    assert_eq!(res_paused["activeBinding"]["model"], json!("prov/mid"));
-    assert_eq!(res_paused["activeBinding"]["effort"], json!("high"));
+    assert_eq!(res_paused["applied"], json!("immediate"));
+    assert_eq!(res_paused["model"], json!("prov/mid"));
+    assert_eq!(res_paused["effort"], json!("high"));
+    assert_eq!(res_paused["conversation"]["lifecycle"], json!("paused"));
+    assert_eq!(
+        res_paused["conversation"]["activeBinding"]["model"],
+        json!("prov/mid")
+    );
+    assert_eq!(
+        res_paused["conversation"]["activeBinding"]["effort"],
+        json!("high")
+    );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         sess.conversation("main").unwrap().record().unwrap()["lifecycle"],
@@ -612,7 +641,7 @@ async fn v0180_configure_lifecycle_matrix_watch_event_18_dual_surface_and_non_pr
         .await
         .unwrap();
     let c_close_id = c_close.id().to_owned();
-    sess.conversations().close(&c_close_id).await.unwrap();
+    sess.conversations().terminate(&c_close_id).await.unwrap();
     let err_closed = sess
         .conversations()
         .configure(
@@ -655,7 +684,7 @@ async fn v0180_allow_configure_flag_zero_v6_drift_and_builtin_conversation_confi
         p_root.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["worker".into()],
             max_depth: 2,
-            max_active_children: 4,
+            max_open_children: 4,
             allow_communication: Some(true),
             allow_configure: allow_cfg,
             default_retention: Some(RetentionPolicy::Persistent),
@@ -819,7 +848,7 @@ async fn v0180_allow_configure_flag_zero_v6_drift_and_builtin_conversation_confi
     assert_eq!(self_fact["error"]["code"], json!("not-descendant"));
 
     // Closed descendant MUST fail with `409 target-closed`!
-    sess2.conversations().close(&child_id).await.unwrap();
+    sess2.conversations().terminate(&child_id).await.unwrap();
     sess2.submit("CALL_CONFIGURE_CHILD", None, None).await.unwrap();
     sess2.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     let closed_fact = sess2
@@ -872,7 +901,7 @@ async fn v0180_review_p1_1_and_p2_1_omitted_effort_no_default_fallback_and_direc
         p.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["main".into()],
             max_depth: 2,
-            max_active_children: 4,
+            max_open_children: 4,
             allow_communication: Some(true),
             allow_configure: Some(true),
             ..Default::default()
@@ -996,7 +1025,14 @@ async fn v0180_review_p1_1_and_p2_1_omitted_effort_no_default_fallback_and_direc
         )
         .await
         .unwrap();
-    assert_eq!(configured["activeBinding"]["maxOutputTokens"], json!(2_048));
+    assert_eq!(configured["applied"], json!("immediate"));
+    assert_eq!(configured["model"], json!("prov/fast"));
+    assert!(configured.get("effort").is_none());
+    assert_eq!(configured["maxOutputTokens"], json!(2_048));
+    assert_eq!(
+        configured["conversation"]["activeBinding"]["maxOutputTokens"],
+        json!(2_048)
+    );
     let mut binding_ev: Option<Value> = None;
     for _ in 0..8 {
         if let Ok(Some(Ok(ev))) = tokio::time::timeout(Duration::from_millis(500), w.next()).await {

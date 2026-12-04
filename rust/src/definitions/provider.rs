@@ -64,7 +64,7 @@ pub(crate) const PROVIDER_TYPES: [&str; 3] = [
     "openai-responses",
     "anthropic-messages",
 ];
-pub(crate) const REASONING_EFFORTS: [&str; 7] = [
+pub const REASONING_EFFORTS: [&str; 7] = [
     "none", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
 const THINKING_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];

@@ -290,7 +290,7 @@ async def run_boundary_commit(
         boundary_surface = (
             driver._pinned_core
             if getattr(driver, "_pinned_core", None) is not None
-            else host.surface
+            else host._surface
         )
         boundary_providers = boundary_surface.providers
         policy = getattr(host, "binding_fallback", DEFAULT_BINDING_FALLBACK)
@@ -329,9 +329,9 @@ async def run_boundary_commit(
 
         _resolve_updated_binding()
 
-        # 1. Claim queued inbox messages (and post_event deliveries) as native role: "event" messages
+        # 1. Claim queued inbox messages (and post_to_inbox deliveries) as native role: "event" messages
         driver._inbox_wake_pending = False
-        inbox_ch, inbox_events = claim_inbox_changes_and_events(host.records, cid)
+        inbox_ch, inbox_events = claim_inbox_changes_and_events(host._journal.records, cid)
         if inbox_ch:
             changes.extend(inbox_ch)
             for ev in inbox_events:
@@ -357,7 +357,7 @@ async def run_boundary_commit(
             updated.get("lifecycle") == "active"
             and (updated.get("activeTurnId") in (None, turn_id))
         ):
-            unseen_dels = load_unseen_settled_delegations_for_turn(host.records, cid, turn_id)
+            unseen_dels = load_unseen_settled_delegations_for_turn(host._journal.records, cid, turn_id)
             for d in unseen_dels:
                 ev = build_delegation_settled_event(delegation=d, created_at=stamp)
                 msg = materialize_runtime_event(
@@ -369,7 +369,7 @@ async def run_boundary_commit(
 
         # 2.5. Durably materialize any undelivered late-settled scheduled tool results
         sched_call_ch, sched_msgs, cursor = materialize_late_scheduling_results(
-            host.records,
+            host._journal.records,
             conversation_id=cid,
             turn_id=turn_id,
             request_id=request_id,
@@ -421,7 +421,7 @@ async def run_boundary_commit(
                             )
                             cursor += 1
                 pd_key = f"conv:{cid}:pending-directive:{item['request_id']}"
-                pd = host.records.get(pd_key)
+                pd = host._journal.records.get(pd_key)
                 if isinstance(pd, dict) and pd.get("status") == "queued":
                     changes.append(pending_directive_change({**pd, "status": "absorbed", "absorbedAt": stamp}))
                     absorbed_pd_keys.add(pd_key)
@@ -429,7 +429,7 @@ async def run_boundary_commit(
         if reclaim_queued_inputs:
             driver._steer_queue.clear()
             reclaimed_pds: list[dict[str, Any]] = []
-            for pd in load_pending_directives(host.records, cid, only_queued=True):
+            for pd in load_pending_directives(host._journal.records, cid, only_queued=True):
                 pd_key = f"conv:{cid}:pending-directive:{pd['requestId']}"
                 if pd_key in absorbed_pd_keys:
                     continue
@@ -441,7 +441,7 @@ async def run_boundary_commit(
                 reclaimed_pds.append(pd)
             if reclaimed_pds:
                 del_ch, del_refs = build_reclaimed_queued_delegation_settlements(
-                    host.records, reclaimed_pds, stamp=stamp
+                    host._journal.records, reclaimed_pds, stamp=stamp
                 )
                 if del_ch:
                     changes.extend(del_ch)
@@ -479,7 +479,7 @@ async def run_boundary_commit(
                         )
                         cursor += 1
                 pd_key = f"conv:{cid}:pending-directive:{item['request_id']}"
-                pd = host.records.get(pd_key)
+                pd = host._journal.records.get(pd_key)
                 if isinstance(pd, dict) and pd.get("status") == "queued":
                     changes.append(pending_directive_change({**pd, "status": "absorbed", "absorbedAt": stamp}))
                     absorbed_pd_keys.add(pd_key)
@@ -507,7 +507,7 @@ async def run_boundary_commit(
             updated.pop("pauseNote", None)
             updated["updatedAt"] = stamp
             pause_del_ch, pause_del_refs = build_pause_delegation_settlements(
-                host.records,
+                host._journal.records,
                 target_cid=cid,
                 pause_reason="user_interrupt",
                 stamp=stamp,
@@ -541,7 +541,7 @@ async def run_boundary_commit(
                 updated.pop("pauseNote", None)
                 updated["updatedAt"] = stamp
                 pause_del_ch, pause_del_refs = build_pause_delegation_settlements(
-                    host.records,
+                    host._journal.records,
                     target_cid=cid,
                     pause_reason="quota_paused",
                     stamp=stamp,
@@ -574,8 +574,8 @@ async def run_boundary_commit(
             and getattr(driver, "_accepted_contract_output", None) is None
             and getattr(driver, "_pending_reply_candidate", None) is None
         ):
-            comp_view = load_compaction_view(host.records, cid)
-            raw_msgs = load_active_window_messages(host.records, cid, comp_view)
+            comp_view = load_compaction_view(host._journal.records, cid)
+            raw_msgs = load_active_window_messages(host._journal.records, cid, comp_view)
             eff_msgs = project_effective_messages(raw_msgs, comp_view)
             if eff_msgs and eff_msgs[-1].get("role") == "tool":
                 idx = len(eff_msgs) - 1

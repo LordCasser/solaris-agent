@@ -202,7 +202,7 @@ async def test_settle_gate_open_mode_probe_bounce_observe_and_normalized_output(
         id="coordinator",
         instructions="Coordinate worker.",
         models={"default": "prov/fast"},
-        delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 2},
+        delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 2},
         completion={
             "mode": "open",
             "on_before_settle": lambda ctx: {
@@ -797,7 +797,7 @@ async def test_task_board_topological_visibility_and_observe_summary(tmp_path: P
         delegation={
             "allowedProfiles": ["ancestors_child", "self_child", "peer_no_comm"],
             "maxDepth": 2,
-            "maxActiveChildren": 4,
+            "maxOpenChildren": 4,
             "allowCommunication": True,
         },
         task_board=True,
@@ -806,21 +806,21 @@ async def test_task_board_topological_visibility_and_observe_summary(tmp_path: P
         id="ancestors_child",
         instructions="Ancestors-visible child.",
         models={"default": "prov/fast"},
-        delegation={"maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+        delegation={"maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
         task_board={"visibility": "ancestors"},
     )
     self_child = define_profile(
         id="self_child",
         instructions="Private board child.",
         models={"default": "prov/fast"},
-        delegation={"maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+        delegation={"maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
         task_board={"visibility": "self"},
     )
     peer_no_comm = define_profile(
         id="peer_no_comm",
         instructions="Sibling with allowCommunication=False.",
         models={"default": "prov/fast"},
-        delegation={"maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": False},
+        delegation={"maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": False},
         task_board=True,
     )
 
@@ -973,7 +973,7 @@ async def test_resolve_spawn_metadata_four_callbacks_and_p1_1_guards(tmp_path: P
         models={"default": "prov/fast"},
         tools=["secure_op"],
         tool_scheduling={"maxConcurrentTools": 4},
-        delegation={"allowedProfiles": ["child_cb"], "maxDepth": 2, "maxActiveChildren": 2},
+        delegation={"allowedProfiles": ["child_cb"], "maxDepth": 2, "maxOpenChildren": 2},
     )
 
     class SpawnProto:
@@ -1136,8 +1136,8 @@ async def test_resolve_spawn_metadata_four_callbacks_and_p1_1_guards(tmp_path: P
         assert seen_callbacks[cb_name] == (expected_meta, expected_meta)
 
     # Close those 2 children to free maxActiveChildren slots for race tests
-    await sess.conversations.close("c_custom")
-    await sess.conversations.close("c_stripped")
+    await sess.conversations.terminate("c_custom")
+    await sess.conversations.terminate("c_stripped")
 
     # 4c. [P1-1]: Concurrent duplicate conversationId rejected BEFORE invoking resolve_spawn_metadata a 2nd time!
     spawn_gate.set()
@@ -1152,7 +1152,7 @@ async def test_resolve_spawn_metadata_four_callbacks_and_p1_1_guards(tmp_path: P
     ]
     assert any(r.get("conversationId") == "same_id" for r in dup_receipts)
     assert any((r.get("error") or {}).get("code") == "conversation-already-exists" for r in dup_receipts)
-    await sess.conversations.close("same_id")
+    await sess.conversations.terminate("same_id")
 
     # 4d. [P1-1]: Cancelling parent while resolve_spawn_metadata is suspended MUST NOT create a zombie child!
     spawn_gate.clear()
@@ -1612,7 +1612,7 @@ async def test_collaborative_normalized_object_max_children_race_and_validation_
         instructions="p",
         models={"default": "prov/fast"},
         tool_scheduling={"maxConcurrentTools": 4},
-        delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxActiveChildren": 1},
+        delegation={"allowedProfiles": ["w"], "maxDepth": 2, "maxOpenChildren": 1},
     )
 
     class CapProto:
@@ -1680,8 +1680,8 @@ async def test_collaborative_normalized_object_max_children_race_and_validation_
     # Only 1 of the 2 concurrent spawns could enter resolve_spawn_metadata because maxActiveChildren == 1!
     assert hook_calls == 1
     cap_receipts = [json.loads(m["content"]) for m in s_cap.messages("main") if m["role"] == "tool"]
-    assert any((r.get("error") or {}).get("code") == "max-active-children" for r in cap_receipts)
-    await s_cap.conversations.close("w_a")
+    assert any((r.get("error") or {}).get("code") == "max-open-children" for r in cap_receipts)
+    await s_cap.conversations.terminate("w_a")
 
     # > 16 KiB metadata returned from resolve_spawn_metadata -> 400 invalid-input error receipt, child NOT created!
     await s_cap.submit("HUGE_META")
@@ -2157,13 +2157,13 @@ async def test_carbon_r2_p2_1_reparent_respects_pending_spawn_reservation(tmp_pa
         id="sub_parent",
         instructions="sub_parent",
         models={"default": "prov/fast"},
-        delegation={"allowedProfiles": ["leaf"], "maxDepth": 2, "maxActiveChildren": 1},
+        delegation={"allowedProfiles": ["leaf"], "maxDepth": 2, "maxOpenChildren": 1},
     )
     root_prof = define_profile(
         id="root_p",
         instructions="root",
         models={"default": "prov/fast"},
-        delegation={"allowedProfiles": ["sub_parent", "leaf"], "maxDepth": 3, "maxActiveChildren": 4},
+        delegation={"allowedProfiles": ["sub_parent", "leaf"], "maxDepth": 3, "maxOpenChildren": 4},
     )
 
     class SubSpawnProto:
@@ -2208,7 +2208,7 @@ async def test_carbon_r2_p2_1_reparent_respects_pending_spawn_reservation(tmp_pa
     # Attempting to reparent free_leaf under sub_p while sub_p's single slot is reserved MUST reject with 409 max-active-children!
     with pytest.raises(ServiceError) as exc_rep:
         await sess.conversations.reparent("free_leaf", "sub_p")
-    assert exc_rep.value.code == "max-active-children"
+    assert exc_rep.value.code == "max-open-children"
     assert exc_rep.value.status == 409
 
     release_hook.set()

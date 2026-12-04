@@ -12,7 +12,7 @@ transport is always stdio.
 
 import asyncio
 
-from ..errors import ServiceError
+from ...errors import ServiceError
 
 _INSTALL = 'pip install "solaris-agent[mcp]"'
 

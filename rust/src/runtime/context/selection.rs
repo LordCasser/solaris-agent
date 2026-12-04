@@ -10,9 +10,72 @@ use crate::definitions::{
     EffortOverride, MaxOutputTokensOverride, ProfileDefinition, resolve_tool_output_limit,
 };
 use crate::errors::{Error, Result};
+use crate::storage::Journal;
 use crate::surface::{
     BindingFallbackPhase, BindingFallbackPolicy, HostSurfaceSnapshot, resolve_binding_with_fallback,
 };
+
+/// Minimum uncalibrated static request estimate eligible for upward input calibration (`4_096`).
+pub(crate) const MIN_CALIBRATION_RAW_TOKENS: u64 = 4_096;
+
+/// Upper clamp for upward input token calibration ratio (`2.5`).
+pub(crate) const MAX_CALIBRATION_RATIO: f64 = 2.5;
+
+/// Strictly O(1) upward dynamic input token calibration ratio for `cid` on the active branch
+/// (Layer 4 business policy over Layer 2 physical index slots):
+///
+/// Queries `Journal::latest_confirmed_turn_attempt_sample(cid)` and
+/// `Journal::active_compaction_commit_seq(cid)` and returns
+/// `clamp(actual / rawEst, 1.0, MAX_CALIBRATION_RATIO)` iff:
+/// 1. `slot.request_commit_seq > max(comp_view.coveredThroughSeq, active_compaction_commit_seq)`,
+/// 2. `slot.model == active_model`,
+/// 3. `slot.raw_est >= MIN_CALIBRATION_RAW_TOKENS` (`4_096`),
+/// 4. `slot.model_binding_hash` matches `active_model_binding_hash` when both are non-empty,
+/// 5. `slot.actual_input > slot.raw_est`;
+/// otherwise returns `1.0`.
+pub(crate) fn resolve_input_token_calibration_ratio(
+    journal: &Journal,
+    cid: &str,
+    active_model: &str,
+    active_model_binding_hash: Option<&str>,
+    comp_view: Option<&Value>,
+) -> f64 {
+    let Some(slot) = journal.latest_confirmed_turn_attempt_sample(cid) else {
+        return 1.0;
+    };
+
+    let covered_through_seq = comp_view
+        .and_then(|v| v["coveredThroughSeq"].as_u64())
+        .unwrap_or(0);
+    let comp_view_commit_seq = journal.active_compaction_commit_seq(cid);
+    let barrier = covered_through_seq.max(comp_view_commit_seq);
+    if slot.request_commit_seq <= barrier {
+        return 1.0;
+    }
+
+    if slot.model != active_model {
+        return 1.0;
+    }
+
+    if slot.raw_est < MIN_CALIBRATION_RAW_TOKENS {
+        return 1.0;
+    }
+
+    if let (Some(req_h), Some(act_h)) = (
+        slot.model_binding_hash
+            .as_deref()
+            .filter(|s| !s.is_empty()),
+        active_model_binding_hash.filter(|s| !s.is_empty()),
+    ) && req_h != act_h
+    {
+        return 1.0;
+    }
+
+    if slot.actual_input <= slot.raw_est {
+        return 1.0;
+    }
+    ((slot.actual_input as f64) / (slot.raw_est as f64)).clamp(1.0, MAX_CALIBRATION_RATIO)
+}
 
 /// Extract normalized `supportedEfforts` from a catalog model entry (omitted -> `[]`).
 pub(crate) fn entry_supported_efforts(entry: &Value) -> Vec<String> {
@@ -118,7 +181,7 @@ pub(crate) fn resolve_initial_binding<'a>(
             Some(Some(eff.clone()))
         }
         EffortOverride::Clear => Some(None),
-        EffortOverride::Inherit => match &profile.models.default_effort {
+        EffortOverride::Unspecified => match &profile.models.default_effort {
             Some(def) => {
                 if supported_efforts.iter().any(|s| s == def) {
                     Some(Some(def.clone()))
@@ -143,7 +206,7 @@ pub(crate) fn resolve_initial_binding<'a>(
             }
             Some(*m)
         }
-        MaxOutputTokensOverride::Inherit | MaxOutputTokensOverride::Clear => {
+        MaxOutputTokensOverride::Unspecified | MaxOutputTokensOverride::Clear => {
             profile.models.max_output_tokens.map(|pm| pm.min(entry_max))
         }
     };

@@ -28,7 +28,7 @@ use solaris_agent::{
     BindingFallbackPolicy, BindingFallbackReason, CompactionOptions, ContextOptions,
     ConversationConfigurePatch, CreateConversationOptions, CreateSessionOptions, DelegationOptions,
     DirectiveBehavior, DirectiveOptions, EffortOverride, Error, HumanInteractionOptions,
-    MaxOutputTokensOverride, ModelStream, PostEventOptions, ProfileLimits, ProfileModelsOptions,
+    MaxOutputTokensOverride, ModelStream, PostToInboxOptions, ProfileLimits, ProfileModelsOptions,
     ProfileOptions, Protocol, RetentionPolicy, SidebandOptions, SpawnResolution, ToolOptions,
     UpdateSurfacePatch, UsageQuery, create_agent_server, define_profile, define_tool,
 };
@@ -369,7 +369,7 @@ async fn p4_item8_model_defaults_snapshot_and_three_tier_fallback_matrix() {
     };
     p_cfg.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["p_single".into(), "p_multi_none".into()],
-        max_active_children: 8,
+        max_open_children: 8,
         ..Default::default()
     });
     p_cfg.tools = vec!["ping".into()];
@@ -752,7 +752,7 @@ async fn p4_item8_strict_custom_pending_spawn_closed_immutability_and_rewind_gua
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into(), "extra".into()],
         max_depth: 3,
-        max_active_children: 8,
+        max_open_children: 8,
         ..Default::default()
     });
     let mut p_worker = ProfileOptions::new("worker", "Worker", "prov/multi");
@@ -1029,7 +1029,7 @@ async fn p4_item8_strict_custom_pending_spawn_closed_immutability_and_rewind_gua
     co_cl.conversation_id = Some("c_closed".into());
     co_cl.model = Some("prov/retired".into());
     let h_cl = sess_ps.conversations().create(co_cl).await.unwrap();
-    h_cl.close().await.unwrap();
+    h_cl.terminate().await.unwrap();
     assert_eq!(h_cl.record().unwrap()["lifecycle"], json!("closed"));
     assert_eq!(
         h_cl.record().unwrap()["activeBinding"]["model"],
@@ -1152,7 +1152,7 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 4,
-        max_active_children: 8,
+        max_open_children: 8,
         ..Default::default()
     });
     let mut p_worker = ProfileOptions::new("worker", "Worker", "prov/default");
@@ -1160,7 +1160,7 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
     p_worker.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 4,
-        max_active_children: 8,
+        max_open_children: 8,
         ..Default::default()
     });
     p_worker.human_interaction = Some(HumanInteractionOptions {
@@ -1231,9 +1231,9 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
             .unwrap();
     }
     for i in 0..6 {
-        let mut pe = PostEventOptions::new("ext", format!("ev-{i}-{big_msg}"));
+        let mut pe = PostToInboxOptions::new("ext", format!("ev-{i}-{big_msg}"));
         pe.request_id = Some(format!("ev-req-{i}"));
-        h_leaf.post_event(pe).await.unwrap();
+        h_leaf.post_to_inbox(pe).await.unwrap();
     }
 
     let mut cancel_dopts = DirectiveOptions::new();
@@ -1258,7 +1258,7 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
     assert_eq!(replay["replayed"], json!(true));
 
     // Also close `leaf_c` cleanly.
-    h_leaf.close().await.unwrap();
+    h_leaf.terminate().await.unwrap();
     assert_eq!(h_leaf.record().unwrap()["lifecycle"], json!("closed"));
 
     // Inspect raw `journal.jsonl`:
@@ -1367,7 +1367,7 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
     }
     let lines_before_close = (next_seq - 1) as usize;
     let sess_big = srv.open_session("s-chunk").await.unwrap();
-    sess_big.conversations().close("chunk_c").await.unwrap();
+    sess_big.conversations().terminate("chunk_c").await.unwrap();
     assert_eq!(
         sess_big.conversation("chunk_c").unwrap().record().unwrap()["lifecycle"],
         json!("closed")
@@ -1553,7 +1553,7 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
     co_l2.conversation_id = Some("leaf2".into());
     co_l2.parent_id = Some("mid1".into());
     let h_l2 = sess_rec.conversations().create(co_l2).await.unwrap();
-    h_l2.close().await.unwrap();
+    h_l2.terminate().await.unwrap();
     sess_rec
         .conversations()
         .reparent("mid1", "mid2")

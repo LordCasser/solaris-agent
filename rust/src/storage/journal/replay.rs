@@ -259,9 +259,10 @@ impl Journal {
         self.secondary.max_schedule_terminal_order_by_turn =
             ws.max_schedule_terminal_order_by_turn.clone();
         self.warm_prefix_installed = true;
-        // Restore active branch's O(1) calibration slots from the verified prefix index
-        // (zero disk `pread`s; tail lines below advance them incrementally in O(1)).
+        // Restore active branch's O(1) calibration slots & O(turn delegations) bucket index from
+        // the verified prefix index (zero disk `pread`s; tail lines below advance incrementally).
         self.rebuild_calibration_slots_for_active_branch();
+        self.rebuild_active_delegations_for_active_branch();
 
         // Stream ONLY `[frontier_offset .. complete_offset]` tail!
         // If tail hydration hits `DigestDrift` on a prefix row whose line digest matches

@@ -1,14 +1,18 @@
 //! Lock-free, zero-mutation read-only server operations:
+//! - Catalog & state queries (`generation`, `model_defaults`, `profiles`, `is_closed`, `list_tools`, `list_skills`, `list_sessions`, `data_dir`, `storage`)
 //! - [`AgentServer::inspect_session`] (pinned `(File, snapshot_limit_offset)` -> [`SessionInspector`])
 //! - [`AgentServer::list_session_summaries`] (per-item fault-tolerant O(1) manifest + tail advance)
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::definitions::ProfileDefinition;
+use crate::definitions::skill::SkillSummary;
 use crate::errors::{Error, Result};
 use crate::observation::indexed::{SessionSummary, SessionSummaryStatus};
 use crate::records::binding::BINDING_KEY;
@@ -24,9 +28,12 @@ use crate::storage::journal_index::{
     find_last_newline, observe_file_metadata, open_readonly_shared, read_exact_at_full,
 };
 use crate::storage::{
-    FirstLineSummaryCheck, Journal, JournalOpenOptions, SessionPaths,
+    FirstLineSummaryCheck, Journal, JournalOpenOptions, SessionPaths, StorageOptions,
     inspect_first_line_for_summary, is_valid_session_id, list_stored_session_ids, session_paths_of,
     verify_readonly_meta_from_file,
+};
+use crate::surface::{
+    ModelDefaultsSnapshot, ServerToolEntry, ToolListFilter, server_list_skills, server_list_tools,
 };
 
 use super::agent_server::AgentServer;
@@ -342,6 +349,66 @@ fn summarize_unopened_session(paths: &SessionPaths, session_id: &str) -> Option<
 }
 
 impl AgentServer {
+    pub fn generation(&self) -> u64 {
+        self.surface_snapshot().generation
+    }
+
+    /// Zero-side-effect true O(1) cached memory snapshot of current live default models, built-in
+    /// 3-tier `fallback_effort` values, allowed model lists, and model capability summaries
+    /// (zero disk I/O, zero credentials, cached per `HostSurfaceSnapshot` generation).
+    pub fn model_defaults(&self) -> Arc<ModelDefaultsSnapshot> {
+        Arc::clone(&self.surface_snapshot().cached_model_defaults)
+    }
+
+    /// Read-only list of live registered profiles sorted by `id` ASCII ascending
+    /// (independent cloned vector, never exposing mutable internal snapshot references).
+    pub fn profiles(&self) -> Vec<ProfileDefinition> {
+        let snap = self.surface_snapshot();
+        snap.profiles.values().cloned().collect()
+    }
+
+    /// Whether [`AgentServer::close`] has begun or completed closing this server.
+    pub fn is_closed(&self) -> bool {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
+    /// Read-only enumeration of currently registered tools on this server.
+    /// Passing `filter.owner == Some(ToolOwner::System)` returns an empty vector because
+    /// built-in system tools are capability-mounted per conversation.
+    pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<ServerToolEntry>> {
+        self.ensure_open()?;
+        let snap = self.surface_snapshot();
+        Ok(server_list_tools(&snap, filter.as_ref()))
+    }
+
+    /// Read-only list of server-registered skills sorted by `id`, optionally filtered by `prefix`.
+    /// Returns `400 invalid-skill-id` if `prefix` violates skill prefix syntax.
+    pub fn list_skills(&self, prefix: Option<&str>) -> Result<Vec<SkillSummary>> {
+        self.ensure_open()?;
+        let snap = self.surface_snapshot();
+        server_list_skills(&snap, prefix)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn storage(&self) -> &StorageOptions {
+        &self.storage
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<String>> {
+        self.ensure_open()?;
+        Ok(list_stored_session_ids(
+            &self.data_dir,
+            &self.storage,
+            is_valid_session_id,
+        ))
+    }
+
     fn acquire_readonly_op_guard(&self) -> Result<ServerOpGuard> {
         let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if lc.closed {

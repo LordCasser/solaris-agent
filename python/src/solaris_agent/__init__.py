@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 from .definitions import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
@@ -22,9 +22,9 @@ from .definitions import (
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
     MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
     MIN_TOOL_OUTPUT_BYTES,
-    McpToolSource,
     ParsedSkill,
     ProfileDefinition,
+    REASONING_EFFORTS,
     RESERVED_TOOL_NAMES,
     SKILL_INLINE_RECEIPT_BYTES,
     TOOL_OUTPUT_BYTES_PER_TOKEN,
@@ -38,7 +38,6 @@ from .definitions import (
     SpawnResolution,
     ToolDefinition,
     ToolGroupUpdate,
-    define_mcp_tools,
     define_profile,
     define_tool,
     is_reserved_tool_name,
@@ -61,6 +60,7 @@ from .records.runtime_event import (
 )
 from .runtime.interaction import InteractionChannel
 from .runtime.sideband import SidebandCommit
+from .runtime.tools.mcp_tool import McpToolSource, define_mcp_tools
 from .server import AgentServer, create_agent_server
 from .session import ConversationHandle, ConversationRegistry, Session, SessionInspector
 from .storage.layout import StorageOptions
@@ -123,6 +123,7 @@ __all__ = [
     "ParsedSkill",
     "ProfileDefinition",
     "ProxyConfig",
+    "REASONING_EFFORTS",
     "RESERVED_TOOL_NAMES",
     "RUNTIME_EVENT_KINDS",
     "SESSION_SCHEMA_VERSION",

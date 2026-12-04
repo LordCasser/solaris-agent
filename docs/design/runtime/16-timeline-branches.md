@@ -1,60 +1,61 @@
 # 16. Timeline 树状分支与原子 Rewind
 
-> **架构状态说明**：本章定义单个会话日志内的不可变前驱树状时间线、**面向多对话注册表的全会话静止安全点（Safe Points）判定规则**、空闲时的幂等原子分叉切换（`rewind`），以及跨分支的 `CompactionView` 压缩视图与对话注册表状态隔离规范。
+> **架构状态说明**：本章定义 `v0.20.0`（Schema v7，`timeline-branches@0.7.0`）单日志内的不可变前驱树状时间线、**全会话多对话静止安全点判定（含 `stagedEvents`、未结案 `delegation:*` 与活跃 `subtree-close:*` 意图）**、空闲态幂等原子 `rewind` 与 `409 implementation-incompatible` 门禁、分支拓扑枚举 `branches()` 与冻结分支黑盒等价查询，以及 `CompactionView` 分支继承规范。
 
 ## 16.1 同日志不可变前驱链表达树状分支
 
-当分析人员或宿主编排逻辑希望从历史上的某个稳定节点（如 `A3`）换一种假设或角色配置重新推演时，系统既不物理覆写日志抹除 `A4` 的历史记录，也不克隆整个会话目录，而是在同一个 `main.jsonl` 内通过提交节点的**不可变前驱指针（`parentCommitSeq`）**表达分支树：
+当业务希望从历史稳定安全点（如 `A3`）换一种假设或配置重新推演时，系统既不物理覆写日志抹除 `A4`，也不必克隆整个会话目录，而是在同一个 `journal.jsonl` 内通过不可变前驱指针（`parentCommitSeq`）与统一 `forkNode` 表达分支树：
 
 ```text
-                 A4       原分支 A（冻结保留，仍可指定 branchId 只读查询）
+                 A4       原分支 A（冻结保留，仍可通过 branches() 枚举并指定 branchId 黑盒等价查询）
                 /
 A1 ── A2 ── A3
                 \
                  B4 ── B5 当前活动分支 B（head = B5）
 ```
 
-在物理日志顺序上 `A4` 早于 `B4`，但在逻辑时间线上 `A4` 与 `B4` 的前驱均为 `A3`。当会话当前分支指针指向 `{ branchId: B, head: B5 }` 时，沿前驱链回溯唯一确定逻辑历史 `A1 → A2 → A3 → B4 → B5`，完整共享公共前缀 `A1..A3` 并彻底隔离旁支 `A4`。
+逻辑时间线沿前驱链回溯唯一确定 `A1 → A2 → A3 → B4 → B5`，共享公共前缀并彻底隔离旁支 `A4`。所有只读查询接口（`messagesPage`、`messageSummaries`、`turns`、`toolFacts`、`listSafePoints`、`artifactSource`、`readArtifact`）均支持指定冻结 `branchId`（未知 `branchId` 三语言统一报 `404 branch-not-found`），基于时间线区间会计请求可见性返回与活跃分支等价的黑盒查询结果。
 
 树状时间线由五类持久记录协同维护：
 
 | 记录类型 | 核心持久信息 | 架构职责 |
 |---|---|---|
-| 提交节点（Commit Node） | 物理 `commitSeq`、所属 `branchId`、前驱 `parentCommitSeq` 与本批变更集 | 唯一标识逻辑分支路径上的每一次原子状态演进 |
-| 分支起点（`branch:<id>`） | 新 `branchId`、父分支标识、继承截点 `baseCommitSeq` | 使刚分叉尚未产生新提交的空分支也能精确定位共享前缀 |
-| 当前活动头（`session:head`） | `{ branchId, head }` | 标记会话当前唯一允许继续写入推进的活跃分支末端 |
-| 静止安全点（`SafePoint`） | `safePointId`、对应 `commitSeq`、关联 `directiveId` 与对话注册表闭合摘要 | 暴露可安全作为分叉起点的全会话完整闭合边界 |
-| 分叉回执（`rewind:<opId>`） | 幂等 `operationId`、目标 `safePointId`、原 `head` 与新 `branchId` | 保障网络重试按 `operationId` 幂等返回并留存操作轨迹 |
+| 提交节点（Commit Node） | 物理 `commitSeq`、所属 `branchId`、前驱 `parentCommitSeq` 与 `changes[]` | 唯一标识逻辑分支路径上的原子状态演进 |
+| 分支起点（`branch:<id>` / `forkNode`） | 新 `branchId`、父分支标识、继承截点 `baseCommitSeq` | 使刚分叉空分支精确定位共享前缀，并支撑 `branches()` 拓扑枚举 |
+| 当前活动头（`session:head`） | `{ branchId, head }` | 标记会话当前唯一允许推进写入的活跃分支末端 |
+| 静止安全点（`SafePoint`） | `pointId`、对应 `commitSeq` 与全会话闭合摘要 | 暴露可安全作为 `rewind` 或跨会话 `forkSession(pointId)` 起点的闭合边界 |
+| 分叉回执（`rewind:<opId>`） | 幂等 `operationId`、目标 `pointId`、`expectedHead` 与新 `branchId` | 保障重试幂等与异参冲突校验 |
 
-## 16.2 全会话多对话静止安全点判定规则
+## 16.2 全会话多对话静止安全点判定规则（`pointReady`）
 
-在支持多持久存续对话（`ConversationRegistry`）与异步工具调度的架构下，若在某个子对话仍有工具在途或收件箱尚有未投递消息的中间时刻切分分支，新分支恢复时将面临悬空的 `tool_call` 或半截协同状态。
+只有当某次提交完成后**整个 `Session` 满足全局闭合静止条件（`pointReady === true`）**时，运行时才将该提交节点登记为合法安全点（`SafePoint`）：
 
-因此，只有当某次提交完成后**整个 `Session` 满足全局闭合静止条件（Quiescent Boundary）**时，运行时才将该提交节点登记为合法安全点（`SafePoint`）：
+1. **会话初始化完成节点**：根对话已登记且处于初始 `'idle'` 状态；
+2. **全会话多对话闭合静止节点**：当前活跃分支内 `ConversationRegistry` 中的**全部对话**均处于 `'idle'` 或 `'closed'`，同时满足以下全部条件：
+   - 无未封口工具批次、无在途后台工具任务、无未投递 `deferredResults`、无待消费 `pending-directive`、无挂起 `pending` HITL 交互单、无未投递 `conv:<cid>:inbox:*`、无 `'running'` `sideband:*`；
+   - **全部对话的 `stagedEvents.length === 0`**（因 `lifecycle === 'idle' => stagedEvents.length === 0` 强制物化不变量，未物化事件绝不产生半截安全点）；
+   - **不存在未结案的正式委派 `delegation:*`**（仅 `status ∈ { 'queued', 'running' }` 阻塞 `pointReady()`；已结案但因 QNX 隔离未交付的记录不阻塞）；
+   - **不存在未清除的持久子树关闭意图 `subtree-close:*`**（大子树 `> 512 KiB` 分块终结期间，仅在最终收口批次清除意图并提交 `safePoint: true`）。
 
-1. **会话初始化完成节点**：根对话 `'main'` 已登记且处于初始 `Idle` 状态；
-2. **轮次完整闭合静止节点**：某条外部 `Directive` 驱动的轮次正常完结，且在该提交边界上，`ConversationRegistry` 中的**全部对话**均处于闭合静止态（`lifecycle` 为 `'idle'` 或 `'closed'`），同时满足：
-   - 没有任何对话存在未封口的工具批次、在途后台工具任务或未投递的 `deferredResults`；
-   - 没有任何对话存在尚未汇入主历史的 `stagedBackfills` 或未消费的收件箱 `inbox` 消息。
+处于流式生成、工具执行、委派等待或 `paused` 的中间节点均不登记为安全点。
 
-处于模型流式生成中、异步工具运行中、挂起等待子对话中，或停留在 `Paused`（如等待人工审批）的中间提交节点均不登记为安全点。
+## 16.3 空闲态原子 `rewind` 执行协议与漂移门禁
 
-## 16.3 空闲态原子 `rewind` 执行协议
+`rewind` 遵循**“兼容性核验 → 先停稳 → 校验目标分支 → 原子分叉 → 零自动重跑”**契约：
 
-`rewind` 遵循严格的**“先停稳、后分叉、零自动重跑”**契约：
+1. **三语言统一前置校验与错误码**：
+   - 入口先执行 `ensureCompatible()`（已漂移会话直接报 `409 implementation-incompatible`）；
+   - 校验 `operationId` 格式与长度（正则 + `<= 128`，非法报 **`400 invalid-request-id`**）；同 `operationId` 重复调用同时比对 `pointId` 与 `expectedHead`（完全一致幂等返回，任一冲突报 **`409 request-id-conflict`**）；
+   - 未知安全点报 **`404 rewind-point-not-found`**；内部游标损坏（`current === null`）报 **`503 corrupt-session`**；
+   - 会话未满足静止或存在 `closingConversations` 内存关闭屏障时，拒绝隐式强杀并报 **`409 rewind-busy`**；
+   - 传入 `expectedHead` 与当前 `session:head` 不一致时报 **`409 stale-branch`**。
+2. **目标安全点快照引用完整性与 `bindingFallback` 单哈希漂移门禁**：
+   - 在提交 `forkNode` 前，检查目标安全点快照（含 `rootProfileId` 与目标分支全部对话，包括已 `'closed'` 对话）在当前 `HostSurfaceSnapshot` 与 `bindingFallback` 下的引用完整性；
+   - 对目标分支未 `'closed'` 对话上失效的持久化绑定经 `bindingFallback(phase: 'rewind')` 解析（`'strict'` 或拒收报 `409 implementation-incompatible`，自定义非法返回报 `400 invalid-fallback-binding`）；单哈希门禁比较经回落后的目标有效实体集合与当前活跃分支实体集合：若不重引入新实体（`reintroducesEntity === false`）则放行，否则保守拒绝报 **`409 implementation-incompatible`**。
+3. **单行原子切换**：校验通过后，在单次提交中写入新分支 `forkNode`、切换 `session:head`、仅对目标分支**非 `'closed'` 对话**物化回落后的 `activeBinding`（已 `'closed'` 对话保持不可变）、分支作用域清理 `subtree-close:*`、同步重建内存 `ConversationRegistry` 与 `DependencyWaitGraph`（零残留旧分支边），并记录 `rewind` 回执；随后由宿主显式提交新指令驱动新分支演进。
 
-1. **幂等与静止状态核验**：
-   - 调用方传入 `{ operationId, safePointId, expectedHead?: { branchId, head } }`；
-   - 若会话内已存在相同 `operationId` 且参数一致的成功记录，直接幂等返回原分叉结果；参数冲突则返回 `409 rewind-id-conflict`；
-   - **忙时拒绝隐式强杀**：若当前会话存在任何活跃 `Turn`、在途工具或未决旁路采样（即 `whenIdle` 未满足），立即返回 `409 rewind-busy`。调用方若需中止当前工作并回退，须先显式发送 `cancel`、等待 `whenIdle()` 停稳后再执行 `rewind`；
-   - 若传入了 `expectedHead` 且与当前 `session:head` 不一致，返回 `409 stale-branch` 防止并发误覆盖。
-2. **单行原子切换**：校验通过后，在单次 JSONL 提交中写入新分支起点记录（`baseCommitSeq = safePoint.commitSeq`）、将 `session:head` 切换至 `{ branchId: newBranchId, head: safePoint.commitSeq }`、从该截点精确还原内存 `ConversationRegistry` 拓扑快照（包括截点时刻已存在的各 `persistent` 子对话及其当时的上下文与前台焦点状态；截点之后在旧分支才派生的子对话在新分支中自然不存在），并记录 `rewind` 回执。
-3. **显式指令驱动新分支演进**：`rewind` 本身不自动发起任何模型采样；切换完成后，宿主向新分支提交新的 `session.directive({ control: 'followUp', ... })` 即可基于截点状态向新方向推进，原分支自此冻结为只读历史。
+## 16.4 跨分支的 `CompactionView` 继承、附件归属与快照隔离
 
-## 16.4 跨分支的 `CompactionView` 继承与快照隔离
-
-在树状时间线下，每个对话的 `ContextManager` 投影严格沿**所选分支的祖先路径**独立计算：
-
-1. **`CompactionView` 压缩视图的分支继承边界**：设分支 B 从节点 `A3` 分叉。对于任意对话 `cid`，只有当某份 `compaction-view:<cid>:<viewId>` **在 `A3` 或其祖先节点上已经完成提交**（即其生成提交点位于 `A1..A3` 路径上，且 `coveredThroughSeq` 完全落在 `A3` 之前）时，分支 B 才继承该压缩视图；在原分支 `A3` 之后的 `A4` 节点上才产生的压缩视图对分支 B 完全不可见，分支 B 直接使用 `A3` 截点当时的有效闭合单元序列。
-2. **冻结请求快照隔离**：历史已提交的每个 `request:<requestRef>` 绑定其创建时的分支节点与当时的 `CompactionView` 引用；后续无论发生多少次分叉或新分支压缩，按旧 `requestRef` 查询响应或预算快照均逐字还原当时的真实输入视图。
-3. **外部副作用边界声明**：`rewind` 仅回退会话内部的对话状态、注册表拓扑与上下文投影，不回滚截点后已对外部业务系统产生的物理副作用，且会话级总 `usage` 报表忠实统计包含冻结分支在内的全部历史实际 `attempt` 消耗。
+1. **`CompactionView` 分支继承边界**：分支 B 从节点 `A3` 分叉时，仅继承提交点位于 `A1..A3` 祖先路径上且 `coveredThroughSeq <= A3` 的压缩视图；`A4` 产生的压缩视图对 B 不可见；L2 校准样本槽在 `rewind` 时同步一次性重建恢复目标分支状态（与冷开逐字节等价）。
+2. **冻结请求快照与附件隔离**：历史 `request:<requestRef>` 绑定其分支节点与当时 `CompactionView`；跨对话交接的 `artifactRefs` 严格受目标分支可达性校验保护。
+3. **外部副作用与用量总账边界**：`rewind` 不回滚截点后已对外部系统产生的物理副作用；会话总 `usage()` 与 `confirmedSessionTokensLowerBound` 忠实覆盖全部物理分支（含已冻结分支）的真实 `attempt` 消耗。

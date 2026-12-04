@@ -46,6 +46,7 @@ export class SecondaryMetaIndex {
   private readonly requestRefsByCid = new Map<string, Set<string>>();
   private readonly lifecycleSlotsById = new Map<string, IndexedLifecycleSlot[]>();
   private readonly lifecycleIdsByKind = new Map<LifecycleMetaKind, Set<string>>();
+  private readonly delegationIdsByTurn = new Map<string, Set<string>>();
 
   /** Cached sorted message slots per conversation for one pinned branch seq set (e.g. active branch). */
   private cachedBranchKey: ReadonlySet<number> | null | undefined = undefined;
@@ -68,6 +69,7 @@ export class SecondaryMetaIndex {
     this.requestRefsByCid.clear();
     this.lifecycleSlotsById.clear();
     this.lifecycleIdsByKind.clear();
+    this.delegationIdsByTurn.clear();
     this.invalidateBranchCache();
   }
 
@@ -186,6 +188,15 @@ export class SecondaryMetaIndex {
           this.lifecycleIdsByKind.set(lc.kind, ids);
         }
         ids.add(lc.id);
+        if (lc.kind === 'delegation' && lc.delegatorCid !== undefined && lc.delegatorTurnId !== undefined) {
+          const turnBucketKey = `${lc.delegatorCid}\0${lc.delegatorTurnId}`;
+          let turnIds = this.delegationIdsByTurn.get(turnBucketKey);
+          if (turnIds === undefined) {
+            turnIds = new Set();
+            this.delegationIdsByTurn.set(turnBucketKey, turnIds);
+          }
+          turnIds.add(lc.id);
+        }
       }
     }
   }
@@ -427,6 +438,33 @@ export class SecondaryMetaIndex {
     }
     return out;
   }
+
+  /** O(turn delegations) lookup of branch-visible `delegation:*` slots owned by `(delegatorCid, delegatorTurnId)`. */
+  delegationsForTurn(
+    delegatorCid: string,
+    delegatorTurnId: string,
+    branchSeqs: ReadonlySet<number> | null,
+  ): IndexedLifecycleSlot[] {
+    const ids = this.delegationIdsByTurn.get(`${delegatorCid}\0${delegatorTurnId}`);
+    if (ids === undefined || ids.size === 0) return [];
+    const out: IndexedLifecycleSlot[] = [];
+    for (const id of ids) {
+      const targetSeq = this.resolveSeq(id, branchSeqs);
+      if (targetSeq === undefined) continue;
+      const slots = this.lifecycleSlotsById.get(id);
+      if (slots === undefined) continue;
+      for (let i = slots.length - 1; i >= 0; i -= 1) {
+        const s = slots[i]!;
+        if (s.seq === targetSeq) {
+          if (s.meta.delegatorCid === delegatorCid && s.meta.delegatorTurnId === delegatorTurnId) {
+            out.push(s);
+          }
+          break;
+        }
+      }
+    }
+    return out;
+  }
 }
 
 /** Lazy branch-scoped `ReadonlyMap<string, unknown>` view over a `Journal` without materializing history.
@@ -456,6 +494,8 @@ export class LazyBranchView implements ReadonlyMap<string, unknown> {
       allPhysicalRequests: () => self.host.secondaryIndex.allPhysicalRequests(),
       requestByRef: ref => self.host.secondaryIndex.requestByRef(ref, self.branchSeqs),
       lifecycleByKind: (kind, cid) => self.host.secondaryIndex.lifecycleByKind(kind, self.branchSeqs, cid),
+      delegationsForTurn: (delegatorCid, delegatorTurnId) =>
+        self.host.secondaryIndex.delegationsForTurn(delegatorCid, delegatorTurnId, self.branchSeqs),
       firstCommitSeq: id => self.host.firstCommitSeq(id),
       readRequestAnnouncedToolPool: ref => self.host.readRequestAnnouncedToolPool(ref),
       readRequestResponse: ref => self.host.readRequestResponse(ref),

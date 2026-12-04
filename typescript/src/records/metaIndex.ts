@@ -575,6 +575,9 @@ export function extractRowMeta(
     if (ch.id.startsWith('delegation:')) {
       const targetCid = typeof val.targetConversationId === 'string' ? val.targetConversationId : '';
       const delegatorCid = typeof val.delegatorConversationId === 'string' ? val.delegatorConversationId : undefined;
+      const delegatorTurnId = typeof val.delegatorTurnId === 'string' ? val.delegatorTurnId : undefined;
+      const deliveredToDelegator = typeof val.deliveredToDelegator === 'boolean' ? val.deliveredToDelegator : undefined;
+      const observedByDelegator = typeof val.observedByDelegator === 'boolean' ? val.observedByDelegator : undefined;
       const hasArtifacts = Array.isArray(val.artifactRefs) && val.artifactRefs.length > 0;
       lifecycle.push({
         id: ch.id,
@@ -582,6 +585,9 @@ export function extractRowMeta(
         cid: targetCid,
         status: typeof val.status === 'string' ? val.status : '',
         ...(delegatorCid === undefined ? {} : { delegatorCid }),
+        ...(delegatorTurnId === undefined ? {} : { delegatorTurnId }),
+        ...(deliveredToDelegator === undefined ? {} : { deliveredToDelegator }),
+        ...(observedByDelegator === undefined ? {} : { observedByDelegator }),
         ...(hasArtifacts ? { hasArtifacts: true as const } : {}),
       });
       continue;
@@ -809,6 +815,19 @@ export class OverlayRecords implements ReadonlyMap<string, unknown> {
         lifecycleByKind(kind: LifecycleMetaKind, cid?: string): readonly IndexedLifecycleSlot[] {
           const baseItems = baseMeta.lifecycleByKind(kind, cid);
           const added = (overlayRow?.lifecycle ?? []).filter(l => l.kind === kind && (cid === undefined || l.cid === cid));
+          const out = baseItems.filter(s => !overridden.has(s.meta.id));
+          for (const l of added) out.push({ seq: nextSeq, meta: l });
+          return out;
+        },
+        delegationsForTurn(delegatorCid: string, delegatorTurnId: string): readonly IndexedLifecycleSlot[] {
+          const baseItems = baseMeta.delegationsForTurn !== undefined
+            ? baseMeta.delegationsForTurn(delegatorCid, delegatorTurnId)
+            : baseMeta.lifecycleByKind('delegation').filter(
+                s => s.meta.delegatorCid === delegatorCid && s.meta.delegatorTurnId === delegatorTurnId,
+              );
+          const added = (overlayRow?.lifecycle ?? []).filter(
+            l => l.kind === 'delegation' && l.delegatorCid === delegatorCid && l.delegatorTurnId === delegatorTurnId,
+          );
           const out = baseItems.filter(s => !overridden.has(s.meta.id));
           for (const l of added) out.push({ seq: nextSeq, meta: l });
           return out;

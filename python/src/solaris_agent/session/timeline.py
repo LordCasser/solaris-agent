@@ -379,16 +379,16 @@ async def rebind_session(
     def _commit() -> dict[str, Any]:
         if session.is_busy():
             raise ServiceError("session-busy", 409)
-        if expected_commit_seq is not None and session.journal.seq != expected_commit_seq:
+        if expected_commit_seq is not None and session._journal.seq != expected_commit_seq:
             raise ServiceError(
                 "stale-branch",
                 409,
-                {"expectedCommitSeq": expected_commit_seq, "actual": session.journal.seq},
+                {"expectedCommitSeq": expected_commit_seq, "actual": session._journal.seq},
             )
-        surf = session.surface
+        surf = session._surface
         policy = getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK)
         ref_check = check_active_branch_referential_integrity(
-            session.journal.records,
+            session._journal.records,
             surf,
             binding_fallback=policy,
             session_id=session.session_id,
@@ -420,7 +420,7 @@ async def rebind_session(
             raise ServiceError("invalid-settle-preset", 400, {"preset": missing_settle[0]})
 
         root_pid, seed_profiles, active_models = extract_active_branch_seeds(
-            session.journal.records,
+            session._journal.records,
             surface=surf,
             binding_fallback=policy,
             session_id=session.session_id,
@@ -438,8 +438,8 @@ async def rebind_session(
         changes: list[dict[str, Any]] = []
         fallback_reasons: dict[str, str] = {}
         defaults_cache = project_model_defaults(surf) if callable(policy) else None
-        for key in sorted(session.journal.iter_keys_with_prefix(CONVERSATION_PREFIX)):
-            val = session.journal.records.get(key)
+        for key in sorted(session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX)):
+            val = session._journal.records.get(key)
             if not isinstance(val, dict) or val.get("lifecycle") == "closed":
                 continue
             cid = val["conversationId"]
@@ -497,7 +497,7 @@ async def rewind_session(
     session.ensure_compatible()
 
     def _validate_target(snap: dict[str, Any]) -> None:
-        surf = session.surface
+        surf = session._surface
         policy = getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK)
         ref_check = check_active_branch_referential_integrity(
             snap,
@@ -511,7 +511,7 @@ async def rewind_session(
             raise ServiceError("implementation-incompatible", 409, details)
 
         cur_root, cur_profiles, cur_models = extract_active_branch_seeds(
-            session.journal.records,
+            session._journal.records,
             surface=surf,
             binding_fallback=policy,
             session_id=session.session_id,
@@ -547,7 +547,7 @@ async def rewind_session(
                 )
 
     def _reconcile_binding(snap: dict[str, Any]) -> dict[str, Any] | None:
-        surf = session.surface
+        surf = session._surface
         policy = getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK)
         snap_root, snap_profiles, snap_models = extract_active_branch_seeds(
             snap,
@@ -557,7 +557,7 @@ async def rewind_session(
             phase="rewind",
         )
         new_hash = session._compute_impl_hash(snap_root, snap_profiles, snap_models)
-        cur_bind = session.journal.records.get(binding_rec.BINDING_KEY)
+        cur_bind = session._journal.records.get(binding_rec.BINDING_KEY)
         snap_bind = snap.get(binding_rec.BINDING_KEY)
         cur_matches = isinstance(cur_bind, dict) and cur_bind.get("boundHash") == new_hash
         snap_matches = isinstance(snap_bind, dict) and snap_bind.get("boundHash") == new_hash
@@ -569,18 +569,18 @@ async def rewind_session(
         if operation_id is not None:
             if not isinstance(operation_id, str) or _OPERATION_ID_RE.fullmatch(operation_id) is None:
                 raise ServiceError("invalid-request-id", 400)
-            op_rec = session.journal.records.get(f"rewind-op:{operation_id}")
+            op_rec = session._journal.records.get(f"rewind-op:{operation_id}")
             if isinstance(op_rec, dict):
                 return rewind_to_safe_point(
-                    journal=session.journal,
+                    journal=session._journal,
                     point_id=point_id,
                     expected_head=expected_head,
                     operation_id=operation_id,
                 )
         if session.is_busy():
             raise ServiceError("rewind-busy", 409)
-        before_sess_ov = load_session_overrides(session.journal.records)
-        surf = session.surface
+        before_sess_ov = load_session_overrides(session._journal.records)
+        surf = session._surface
         policy = getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK)
         defaults_cache = project_model_defaults(surf) if callable(policy) else None
 
@@ -610,7 +610,7 @@ async def rewind_session(
             return materialize_resolved_binding(binding, res)
 
         res = rewind_to_safe_point(
-            journal=session.journal,
+            journal=session._journal,
             point_id=point_id,
             expected_head=expected_head,
             operation_id=operation_id,
@@ -626,12 +626,12 @@ async def rewind_session(
                 seq=bw["seq"],
                 changes=bw["changes"],
                 prev_map=bw["prev_map"],
-                profiles=session.profiles,
-                providers=session.providers,
+                profiles=session._surface.profiles,
+                providers=session._surface.providers,
                 fallback_reasons=bw["fallback_reasons"] or None,
             )
-        session.wait_graph.rebuild_delegation_edges(session.journal.records)
-        after_sess_ov = load_session_overrides(session.journal.records)
+        session.wait_graph.rebuild_delegation_edges(session._journal.records)
+        after_sess_ov = load_session_overrides(session._journal.records)
         if before_sess_ov != after_sess_ov:
             session._overrides_rev += 1
         return res

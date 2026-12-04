@@ -19,7 +19,7 @@ use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::errors::{Error, Result};
-use crate::llm::chat_completions::estimate_input_tokens;
+use crate::llm::estimate::estimate_input_tokens;
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, foreground_conversation_id_from_meta,
     load_compaction_view, load_conversation_turns,
@@ -340,8 +340,13 @@ pub(crate) fn project_context_budget(
         Some(model_key),
         Some(&active_binding_hash),
     );
-    let raw_estimated = estimate_input_tokens(&payload) as u64;
-    let cal_ratio = journal.resolve_input_token_calibration_ratio(
+    let eff_provider_type = model_entry
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| raw_provider.get("type").and_then(Value::as_str));
+    let raw_estimated = estimate_input_tokens(&payload, eff_provider_type) as u64;
+    let cal_ratio = crate::runtime::context::selection::resolve_input_token_calibration_ratio(
+        journal,
         conversation_id,
         model_key,
         Some(&active_binding_hash),

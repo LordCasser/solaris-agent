@@ -128,7 +128,8 @@ function structuralProfileDescriptor(profile: ProfileDefinition): Record<string,
       : {
           delegation: {
             maxDepth: profile.delegation.maxDepth,
-            maxActiveChildren: profile.delegation.maxActiveChildren,
+            // Internal v7 hash descriptor key stays `maxActiveChildren` for v0.19.0 v7 volume compatibility.
+            maxActiveChildren: profile.delegation.maxOpenChildren,
             ...(profile.delegation.defaultRetention === undefined
               ? {}
               : { defaultRetention: profile.delegation.defaultRetention }),

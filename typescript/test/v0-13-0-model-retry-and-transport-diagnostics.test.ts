@@ -1506,7 +1506,7 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
   })();
 
   // Seed history for compaction + recall (large enough to guarantee net token reduction)
-  await main.followUp('seed ALPHA ' + 'Y'.repeat(2000));
+  await main.submit('seed ALPHA ' + 'Y'.repeat(2000));
   await main.whenIdle();
 
   const sbRes = await main.sideband({ kind: 'custom', directivePrompt: 'AUX_SIDEBAND' });
@@ -1516,7 +1516,7 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
   const cmpRes = await main.compact();
   assert.equal(cmpRes.compacted, true, `expected compaction to succeed, got reason=${cmpRes.reason}`);
 
-  await main.followUp('RUN_RECALL');
+  await main.submit('RUN_RECALL');
   await main.whenIdle();
 
   assert.equal(counts.sideband, 2);

@@ -279,7 +279,7 @@ def read_delegation(value: Any) -> dict[str, Any] | None:
         {
             "allowedProfiles", "allowed_profiles",
             "maxDepth", "max_depth",
-            "maxActiveChildren", "max_active_children",
+            "maxOpenChildren", "max_open_children",
             "defaultRetention", "default_retention",
             "allowCommunication", "allow_communication",
             "allowConfigure", "allow_configure",
@@ -287,15 +287,17 @@ def read_delegation(value: Any) -> dict[str, Any] | None:
         },
         "invalid-profile",
     )
+    if "maxOpenChildren" in value and "max_open_children" in value:
+        raise _invalid_profile({"field": "delegation.maxOpenChildren"})
     if "inheritSkills" in value and "inherit_skills" in value:
         raise _invalid_profile({"field": "delegation.inheritSkills"})
     if "allowConfigure" in value and "allow_configure" in value:
         raise _invalid_profile({"field": "delegation.allowConfigure"})
     max_depth = optional_non_negative_int(value.get("maxDepth", value.get("max_depth")), "invalid-profile")
-    max_active = optional_non_negative_int(
-        value.get("maxActiveChildren", value.get("max_active_children")), "invalid-profile"
+    max_open = optional_non_negative_int(
+        value.get("maxOpenChildren", value.get("max_open_children")), "invalid-profile"
     )
-    if max_depth is None or max_active is None:
+    if max_depth is None or max_open is None:
         raise _invalid_profile({"field": "delegation"})
 
     allowed_profiles = value.get("allowedProfiles", value.get("allowed_profiles"))
@@ -335,7 +337,7 @@ def read_delegation(value: Any) -> dict[str, Any] | None:
 
     out: dict[str, Any] = {
         "maxDepth": max_depth,
-        "maxActiveChildren": max_active,
+        "maxOpenChildren": max_open,
         "inheritSkills": inherit_skills,
     }
     if parsed_allowed is not None:

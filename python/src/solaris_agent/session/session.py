@@ -8,12 +8,14 @@ from typing import Any, Callable, Sequence
 
 from ..definitions.tool import ToolDefinition
 from ..errors import ServiceError
-from ..observation.indexed_reads import (
+from ..observation.artifacts import (
     query_artifact_source,
+    query_read_artifact,
+)
+from ..observation.indexed_reads import (
     query_branches,
     query_message_summaries,
     query_messages_page,
-    query_read_artifact,
     query_tool_facts_by_refs,
     query_turns,
 )
@@ -39,7 +41,6 @@ from ..records.conversation import (
     find_open_subtree_close_targets,
     is_in_open_subtree_close,
     load_conversation_messages,
-    load_conversation_turns,
     load_pending_directives,
     resolve_root_conversation_id,
     session_meta_change,
@@ -70,25 +71,30 @@ from ..surface.implementation import (
     check_active_branch_referential_integrity,
     extract_active_branch_seeds,
 )
-from ..surface.snapshot import IN_COMMIT_LOCK_SESSIONS, HostSurfaceSnapshot
+from ..surface.snapshot import (
+    IN_COMMIT_LOCK_SESSIONS,
+    HostSurfaceSnapshot,
+    clone_preserving_callables,
+)
 from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
+from .configure import configure_conversation
 from .conversation import ConversationHandle
-from .directive import (
-    cancel_session_conversation,
+from .directive import execute_directive_entry
+from .directive_validate import effective_directive_surface
+from .drain_resume import (
     drain_one_follow_up,
-    effective_directive_surface,
-    execute_directive_entry,
+    resume_all_conversations,
     resume_conversation,
 )
-from .events import post_session_event
+from .events import post_session_inbox
 from .overrides import get_session_overrides, list_session_tools, set_session_overrides
-from .registry import (
-    ConversationRegistry,
-    close_conversation_subtree,
-    configure_conversation,
-    spawn_child_conversation,
+from .registry import ConversationRegistry
+from .spawn import spawn_child_conversation
+from .stop_settlement import (
+    cancel_session_conversation,
+    terminate_conversation_subtree,
 )
 from .timeline import (
     commit_with_timeline,
@@ -119,7 +125,7 @@ class Session:
         cold_open: bool = False,
     ) -> None:
         self.session_id = session_id
-        self.journal = journal
+        self._journal = journal
         self._get_surface = get_surface
         self._acquire_tool_lease = acquire_tool_lease
         self._resolve_credential = resolve_credential
@@ -133,8 +139,8 @@ class Session:
         self._resources_closed = False
         self._close_task: asyncio.Task[None] | None = None
 
-        for key in self.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-            val = self.journal.records.get(key)
+        for key in self._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+            val = self._journal.records.get(key)
             if val is not None:
                 check_conversation_record(val)
 
@@ -157,12 +163,12 @@ class Session:
 
         self.watch_hub = WatchHub()
         self.wait_graph = DependencyWaitGraph()
-        self.wait_graph.rebuild_delegation_edges(self.journal.records)
+        self.wait_graph.rebuild_delegation_edges(self._journal.records)
         self.compactor = ConversationCompactor()
         max_bg = 8
-        root_meta = self.journal.records.get(SESSION_META_KEY)
+        root_meta = self._journal.records.get(SESSION_META_KEY)
         if isinstance(root_meta, dict):
-            rp = self.profiles.get(root_meta.get("rootProfileId"))
+            rp = self._surface.profiles.get(root_meta.get("rootProfileId"))
             if rp is not None and isinstance(rp.background, dict) and "maxTasks" in rp.background:
                 max_bg = int(rp.background["maxTasks"])
         self.background_tasks = BackgroundTaskManager(max_tasks=max_bg)
@@ -172,29 +178,26 @@ class Session:
         self._drain_tasks: set[asyncio.Task[None]] = set()
         self._drain_tasks_by_conv: dict[str, set[asyncio.Task[None]]] = {}
         self._closing_conversations: dict[str, int] = {}
+        self._in_flight_sidebands_by_conv: dict[str, int] = {}
         self._bg_cleanup_tasks: set[asyncio.Task[None]] = set()
         if cold_open:
             self._cold_open_drifted = not bool(self.implementation_info(phase="open")["compatible"])
 
     @property
-    def surface(self) -> HostSurfaceSnapshot:
+    def _surface(self) -> HostSurfaceSnapshot:
         return self._get_surface()
 
     @property
     def profiles(self) -> dict[str, Any]:
-        return self._get_surface().profiles
+        return {k: clone_preserving_callables(v) for k, v in self._get_surface().profiles.items()}
 
     @property
     def providers(self) -> dict[str, dict[str, Any]]:
-        return self._get_surface().providers
+        return {k: clone_preserving_callables(v) for k, v in self._get_surface().providers.items()}
 
     @property
     def registered_tools(self) -> dict[str, ToolDefinition]:
-        return self._get_surface().all_tools
-
-    @property
-    def core_tools(self) -> dict[str, ToolDefinition]:
-        return self._get_surface().core_tools
+        return {k: clone_preserving_callables(v) for k, v in self._get_surface().all_tools.items()}
 
     @property
     def workspace_instructions(self) -> str | None:
@@ -211,35 +214,31 @@ class Session:
     def acquire_tool_lease(self, tdef: ToolDefinition) -> Callable[[], None]:
         return self._acquire_tool_lease(tdef)
 
-    @property
-    def records(self) -> dict[str, Any]:
-        return self.journal.records
-
     def _ensure_open(self) -> None:
         if self._closed:
             raise ServiceError("session-closed", 503)
 
     def get_profile(self, profile_id: str) -> Any:
-        prof = self.profiles.get(profile_id)
+        prof = self._surface.profiles.get(profile_id)
         if prof is None:
             raise ServiceError("profile-not-found", 404, {"profileId": profile_id})
         return prof
 
     def get_conversation(self, cid: str) -> dict[str, Any] | None:
-        val = self.journal.records.get(conversation_key(cid))
+        val = self._journal.records.get(conversation_key(cid))
         return val if isinstance(val, dict) else None
 
     def root_conversation_id(self) -> str:
-        return resolve_root_conversation_id(self.journal.records)
+        return resolve_root_conversation_id(self._journal.records)
 
     def is_closing(self, cid: str) -> bool:
         if self._closing_conversations.get(cid, 0) > 0:
             return True
-        return is_in_open_subtree_close(self.journal.records, cid)
+        return is_in_open_subtree_close(self._journal.records, cid)
 
     def has_any_closing(self) -> bool:
         return bool(self._closing_conversations) or bool(
-            find_open_subtree_close_targets(self.journal.records)
+            find_open_subtree_close_targets(self._journal.records)
         )
 
     async def _stop_background_tasks_shielded(self, cids: list[str]) -> None:
@@ -255,39 +254,39 @@ class Session:
     def effective_limits(self, profile: Any) -> dict[str, Any]:
         out: dict[str, Any] = dict(profile.limits)
         out.update(self._limit_overrides)
-        meta = self.journal.records.get(SESSION_META_KEY)
+        meta = self._journal.records.get(SESSION_META_KEY)
         if isinstance(meta, dict) and isinstance(meta.get("limitOverrides"), dict):
             out.update(meta["limitOverrides"])
         return out
 
     def confirmed_session_tokens_lower_bound(self) -> int:
         """Exact confirmed session token lower bound (sum of finalFields-confirmed input + output)."""
-        return confirmed_session_tokens_lower_bound(self.journal.records)
+        return confirmed_session_tokens_lower_bound(self._journal.records)
 
     def implementation_info(
         self,
         *,
         phase: BindingFallbackPhase | None = None,
     ) -> dict[str, Any]:
-        surf = self.surface
+        surf = self._surface
         eff_phase: BindingFallbackPhase = (
             phase if phase is not None else ("open" if self._cold_open_drifted else "execution")
         )
         root_pid, seed_profiles, active_models = extract_active_branch_seeds(
-            self.journal.records,
+            self._journal.records,
             surface=surf,
             binding_fallback=self._binding_fallback,
             session_id=self.session_id,
             phase=eff_phase,
         )
         ref_check = check_active_branch_referential_integrity(
-            self.journal.records,
+            self._journal.records,
             surf,
             binding_fallback=self._binding_fallback,
             session_id=self.session_id,
             phase=eff_phase,
         )
-        bind = self.journal.records.get(binding_rec.BINDING_KEY)
+        bind = self._journal.records.get(binding_rec.BINDING_KEY)
         available_hash = self._compute_impl_hash(root_pid, seed_profiles, active_models)
         bound_hash = bind["boundHash"] if isinstance(bind, dict) else available_hash
         out: dict[str, Any] = {
@@ -315,17 +314,17 @@ class Session:
         stamp: str,
     ) -> dict[str, Any] | None:
         """Atomically reconcile ``BINDING_KEY`` when a compatible session changes active-branch profiles or bound models."""
-        surf = self.surface
+        surf = self._surface
         eff_phase: BindingFallbackPhase = "open" if self._cold_open_drifted else "execution"
         pre_root, pre_profiles, pre_models = extract_active_branch_seeds(
-            self.journal.records,
+            self._journal.records,
             surface=surf,
             binding_fallback=self._binding_fallback,
             session_id=self.session_id,
             phase=eff_phase,
         )
         pre_hash = self._compute_impl_hash(pre_root, pre_profiles, pre_models)
-        cur_bind = self.journal.records.get(binding_rec.BINDING_KEY)
+        cur_bind = self._journal.records.get(binding_rec.BINDING_KEY)
         if isinstance(cur_bind, dict) and cur_bind.get("boundHash") != pre_hash:
             return None
 
@@ -333,7 +332,7 @@ class Session:
         for ch in pending_changes:
             if isinstance(ch, dict) and isinstance(ch.get("id"), str):
                 overlay[ch["id"]] = ch.get("value")
-        post_records = OverlayRecords(self.journal.records, overlay)
+        post_records = OverlayRecords(self._journal.records, overlay)
         post_root, post_profiles, post_models = extract_active_branch_seeds(
             post_records,
             surface=surf,
@@ -385,7 +384,7 @@ class Session:
             return True
         if any(d.is_running for d in self.drivers.values()):
             return True
-        return not point_ready(self.journal.records)
+        return not point_ready(self._journal.records)
 
     def _commit_and_emit(
         self,
@@ -398,10 +397,10 @@ class Session:
         prev_map: dict[str, Any] = {}
         for ch in changes:
             if isinstance(ch, dict) and isinstance(ch.get("id"), str):
-                prev_map[ch["id"]] = self.journal.records.get(ch["id"])
+                prev_map[ch["id"]] = self._journal.records.get(ch["id"])
 
         seq = commit_with_timeline(
-            self.journal,
+            self._journal,
             changes,
             kind=kind,
             emit_safe_point=emit_safe_point,
@@ -409,14 +408,15 @@ class Session:
         if self._closed:
             return seq
 
+        surf = self._surface
         emit_commit_watch_events(
             emit_watch=self.emit_watch,
             drivers=self.drivers,
             seq=seq,
             changes=changes,
             prev_map=prev_map,
-            profiles=self.profiles,
-            providers=self.providers,
+            profiles=surf.profiles,
+            providers=surf.providers,
             fallback_reasons=fallback_reasons,
         )
         return seq
@@ -442,20 +442,21 @@ class Session:
         prev_map: dict[str, Any] = {}
         for ch in changes:
             if isinstance(ch, dict) and isinstance(ch.get("id"), str):
-                prev_map[ch["id"]] = self.journal.records.get(ch["id"])
+                prev_map[ch["id"]] = self._journal.records.get(ch["id"])
 
-        seq = self.journal.append(changes)
+        seq = self._journal.append(changes)
         if self._closed:
             return seq
 
+        surf = self._surface
         emit_commit_watch_events(
             emit_watch=self.emit_watch,
             drivers=self.drivers,
             seq=seq,
             changes=changes,
             prev_map=prev_map,
-            profiles=self.profiles,
-            providers=self.providers,
+            profiles=surf.profiles,
+            providers=surf.providers,
             fallback_reasons=fallback_reasons,
         )
         return seq
@@ -513,7 +514,7 @@ class Session:
     def view(self) -> dict[str, Any]:
         self._ensure_open()
         return project_session_view(
-            records=self.journal.records,
+            records=self._journal.records,
             implementation_info=self.implementation_info(),
             session_id=self.session_id,
         )
@@ -521,7 +522,7 @@ class Session:
     def branches(self) -> list[dict[str, Any]]:
         """Return deterministic topology of all active and frozen branches (0 journal body pread)."""
         self._ensure_open()
-        return query_branches(self.journal)
+        return query_branches(self._journal)
 
     def turns(
         self,
@@ -530,12 +531,12 @@ class Session:
         branch_id: str | None = None,
     ) -> list[dict[str, Any]]:
         self._ensure_open()
-        return query_turns(self.journal, conversation_id, branch_id=branch_id)
+        return query_turns(self._journal, conversation_id, branch_id=branch_id)
 
     def messages(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
         self._ensure_open()
         cid = conversation_id or self.conversations.foreground().id
-        return clone(load_conversation_messages(self.journal.records, cid))
+        return clone(load_conversation_messages(self._journal.records, cid))
 
     def messages_page(
         self,
@@ -553,7 +554,7 @@ class Session:
         """Indexed O(log N + k) message pagination (``latest`` / ``before`` / ``after`` / ``around``)."""
         self._ensure_open()
         return query_messages_page(
-            self.journal,
+            self._journal,
             query,
             mode=mode,
             limit=limit,
@@ -581,7 +582,7 @@ class Session:
         """Zero-body-pread lightweight message outline page."""
         self._ensure_open()
         return query_message_summaries(
-            self.journal,
+            self._journal,
             options,
             conversation_id=conversation_id,
             branch_id=branch_id,
@@ -600,7 +601,7 @@ class Session:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
         drv = self.drivers.get(cid)
         return project_conversation_activity(
-            self.journal.records,
+            self._journal.records,
             cid,
             live_phase=drv.phase if drv else None,
         )
@@ -610,7 +611,7 @@ class Session:
         cid = conversation_id or self.conversations.foreground().id
         if self.get_conversation(cid) is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-        return load_task_board(self.journal.records, cid)
+        return load_task_board(self._journal.records, cid)
 
     taskBoard = task_board
 
@@ -626,7 +627,7 @@ class Session:
     ) -> list[dict[str, Any]]:
         self._ensure_open()
         return project_tool_facts(
-            self.journal.records,
+            self._journal.records,
             conversation_id=conversation_id,
             turn_id=turn_id,
             limit=limit,
@@ -650,7 +651,7 @@ class Session:
         """Orthogonal O(k) batch lookup of tool facts by ``callRefs`` (max 256)."""
         self._ensure_open()
         return query_tool_facts_by_refs(
-            self.journal,
+            self._journal,
             self.artifacts_dir,
             call_refs,
             options,
@@ -664,7 +665,7 @@ class Session:
     def tool_value(self, call_ref: str, *, branch_id: str | None = None) -> Any:
         self._ensure_open()
         return project_tool_value(
-            self.journal.records,
+            self._journal.records,
             self.artifacts_dir,
             call_ref,
             branch_id=branch_id,
@@ -682,7 +683,7 @@ class Session:
         """Pure in-memory zero-disk-I/O provenance lookup for ``artifact_ref`` on the target branch."""
         self._ensure_open()
         return query_artifact_source(
-            self.journal,
+            self._journal,
             self.artifacts_dir,
             artifact_ref,
             options,
@@ -703,7 +704,7 @@ class Session:
         """Controlled, branch-scoped, SHA-256-verified bounded slice read of one session artifact."""
         self._ensure_open()
         return query_read_artifact(
-            self.journal,
+            self._journal,
             self.artifacts_dir,
             artifact_ref,
             options,
@@ -723,16 +724,16 @@ class Session:
     ) -> dict[str, Any]:
         self._ensure_open()
         return project_usage(
-            self.journal.records,
+            self._journal.records,
             conversation_id=conversation_id,
             turn_id=turn_id,
             purpose=purpose,
-            commit_seq=self.journal.seq,
+            commit_seq=self._journal.seq,
         )
 
     def safe_points(self, *, branch_id: str | None = None) -> list[dict[str, Any]]:
         self._ensure_open()
-        return _list_safe_points(self.journal.records, branch_id=branch_id)["items"]
+        return _list_safe_points(self._journal.records, branch_id=branch_id)["items"]
 
     def list_safe_points(
         self,
@@ -742,7 +743,7 @@ class Session:
         cursor: int = 0,
     ) -> dict[str, Any]:
         self._ensure_open()
-        return _list_safe_points(self.journal.records, branch_id=branch_id, limit=limit, cursor=cursor)
+        return _list_safe_points(self._journal.records, branch_id=branch_id, limit=limit, cursor=cursor)
 
     def context(self, conversation_id: str | None = None) -> dict[str, Any]:
         self._ensure_open()
@@ -764,14 +765,15 @@ class Session:
 
     def watch(self, *, conversation_id: str | None = None) -> WatchStream:
         self._ensure_open()
+        surf = self._surface
         snapshot = project_watch_snapshot(
-            records=self.journal.records,
+            records=self._journal.records,
             session_id=self.session_id,
-            commit_seq=self.journal.seq,
+            commit_seq=self._journal.seq,
             drivers=self.drivers,
             conversation_id=conversation_id,
-            profiles=self.profiles,
-            providers=self.providers,
+            profiles=surf.profiles,
+            providers=surf.providers,
         )
         return self.watch_hub.subscribe(snapshot, conversation_id=conversation_id)
 
@@ -853,9 +855,13 @@ class Session:
             reclaim_queued_inputs=reclaim_queued_inputs,
         )
 
-    async def resume(self, *, conversation_id: str | None = None) -> dict[str, Any]:
-        """Resume a Paused conversation (preserving Tier 1 quotas) or drain queued directives on Idle."""
+    async def resume(self, conversation_id: str | None = None) -> dict[str, Any]:
+        """Resume a Paused conversation (preserving Tier 1 quotas) or drain queued directives on Idle; defaults to foreground."""
         return await resume_conversation(self, conversation_id=conversation_id)
+
+    async def resume_all(self) -> list[dict[str, Any]]:
+        """Atomically resume all paused/draining conversations under a single commit lock (all-or-nothing quota & binding preflight)."""
+        return await resume_all_conversations(self)
 
     async def cancel_conversation(
         self,
@@ -953,7 +959,7 @@ class Session:
             return json.dumps(val, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
         def _commit() -> dict[str, Any] | None:
-            meta = self.journal.records.get(SESSION_META_KEY)
+            meta = self._journal.records.get(SESSION_META_KEY)
             if not isinstance(meta, dict):
                 raise ServiceError("corrupt-session", 503)
             raw_existing = meta.get("metadata")
@@ -1007,7 +1013,7 @@ class Session:
 
             # Standard timeline commit without emitting a safe point or WatchStream event.
             commit_with_timeline(
-                self.journal,
+                self._journal,
                 [session_meta_change(next_rec)],
                 kind="conversation-turn",
                 emit_safe_point=False,
@@ -1052,7 +1058,7 @@ class Session:
 
         def _commit() -> dict[str, int]:
             self._limit_overrides.update(parsed)
-            meta = clone(self.journal.records.get(SESSION_META_KEY) or {})
+            meta = clone(self._journal.records.get(SESSION_META_KEY) or {})
             overrides = dict(meta.get("limitOverrides") or {})
             overrides.update(parsed)
             meta["limitOverrides"] = overrides
@@ -1121,7 +1127,7 @@ class Session:
             initial_tasks=initial_tasks,
         )
 
-    async def post_event(
+    async def post_to_inbox(
         self,
         *,
         source: str,
@@ -1133,7 +1139,7 @@ class Session:
         request_id: str | None = None,
         wake: str = "always",
     ) -> dict[str, Any]:
-        return await post_session_event(
+        return await post_session_inbox(
             self,
             source=source,
             content=content,
@@ -1185,18 +1191,27 @@ class Session:
         on_complete: Any = None,
     ) -> dict[str, Any]:
         self.ensure_compatible()
-        return await run_sideband(
-            host=self,
-            conversation_id=cid,
-            directive_prompt=directive_prompt,
-            purpose=purpose,
-            model=model,
-            effort=effort,
-            max_output_tokens=max_output_tokens,
-            output_schema=output_schema,
-            tools_mode=tools_mode,
-            on_complete=on_complete,
-        )
+        self._in_flight_sidebands_by_conv[cid] = self._in_flight_sidebands_by_conv.get(cid, 0) + 1
+        try:
+            return await run_sideband(
+                host=self,
+                conversation_id=cid,
+                directive_prompt=directive_prompt,
+                purpose=purpose,
+                model=model,
+                effort=effort,
+                max_output_tokens=max_output_tokens,
+                output_schema=output_schema,
+                tools_mode=tools_mode,
+                on_complete=on_complete,
+            )
+        finally:
+            rem = self._in_flight_sidebands_by_conv.get(cid, 0) - 1
+            if rem <= 0:
+                self._in_flight_sidebands_by_conv.pop(cid, None)
+            else:
+                self._in_flight_sidebands_by_conv[cid] = rem
+            self.notify_state_change()
 
     # ==================== Delegation Host Hooks ====================
 
@@ -1227,12 +1242,13 @@ class Session:
         conv = self.get_conversation(cid)
         if conv is None:
             return None
-        latest_tid = self.journal.latest_turn_id(cid)
-        raw_last = self.journal.records.get(turn_key(cid, latest_tid)) if latest_tid else None
+        latest_tid = self._journal.latest_turn_id(cid)
+        raw_last = self._journal.records.get(turn_key(cid, latest_tid)) if latest_tid else None
         last_turn = raw_last if isinstance(raw_last, dict) else None
-        prof = self.profiles.get(conv["profileKey"])
+        surf = self._surface
+        prof = surf.profiles.get(conv["profileKey"])
         eff_model, eff_effort, _ = resolve_effective_binding(
-            prof, conv.get("activeBinding"), self.providers
+            prof, conv.get("activeBinding"), surf.providers
         )
         out: dict[str, Any] = {
             "conversationId": cid,
@@ -1266,11 +1282,11 @@ class Session:
         if caller_id is not None:
             caller_conv = self.get_conversation(caller_id)
             caller_prof = (
-                self.profiles.get(caller_conv["profileKey"])
+                surf.profiles.get(caller_conv["profileKey"])
                 if isinstance(caller_conv, dict)
                 else None
             )
-            target_prof = self.profiles.get(conv["profileKey"])
+            target_prof = surf.profiles.get(conv["profileKey"])
             if can_read_conversation_task_board(
                 caller_id=caller_id,
                 target_id=cid,
@@ -1278,7 +1294,7 @@ class Session:
                 target_profile=target_prof,
                 is_descendant=self.is_descendant,
             ):
-                board = load_task_board(self.journal.records, cid)
+                board = load_task_board(self._journal.records, cid)
                 out["activeHeadline"] = board["activeHeadline"] if board is not None else None
                 if board is not None:
                     out["taskBoard"] = clone(board["summary"])
@@ -1294,8 +1310,8 @@ class Session:
             required_ancestor=caller_id,
         )
 
-    async def close_subtree(self, target_id: str, caller_id: str) -> dict[str, Any]:
-        res = await close_conversation_subtree(self, target_id, required_ancestor=caller_id)
+    async def terminate_subtree(self, target_id: str, caller_id: str) -> dict[str, Any]:
+        res = await terminate_conversation_subtree(self, target_id, required_ancestor=caller_id)
         rec = res["record"]
         return {
             "conversationId": target_id,
@@ -1330,16 +1346,26 @@ class Session:
         return out
 
     async def run_peer_sideband(self, target_id: str, spec: dict[str, Any]) -> dict[str, Any]:
-        return await run_sideband(
-            host=self,
-            conversation_id=target_id,
-            directive_prompt=spec["directivePrompt"],
-            purpose=spec.get("purpose", "sideband"),
-            model=spec.get("model"),
-            effort=spec.get("effort"),
-            tools_mode=spec.get("toolsMode", spec.get("tools_mode", "inherit")),
-            on_complete=spec.get("onComplete"),
-        )
+        self._ensure_open()
+        self._in_flight_sidebands_by_conv[target_id] = self._in_flight_sidebands_by_conv.get(target_id, 0) + 1
+        try:
+            return await run_sideband(
+                host=self,
+                conversation_id=target_id,
+                directive_prompt=spec["directivePrompt"],
+                purpose=spec.get("purpose", "sideband"),
+                model=spec.get("model"),
+                effort=spec.get("effort"),
+                tools_mode=spec.get("toolsMode", spec.get("tools_mode", "inherit")),
+                on_complete=spec.get("onComplete"),
+            )
+        finally:
+            rem = self._in_flight_sidebands_by_conv.get(target_id, 0) - 1
+            if rem <= 0:
+                self._in_flight_sidebands_by_conv.pop(target_id, None)
+            else:
+                self._in_flight_sidebands_by_conv[target_id] = rem
+            self.notify_state_change()
 
     def wake_peer(self, target_id: str, mode: str) -> bool:
         """Wake target peer after durable inbox delivery (called inside commit_lock)."""
@@ -1350,7 +1376,7 @@ class Session:
             return False
         if any(
             r.get("kind") == "ask_user"
-            for r in load_interactions(self.journal.records, conversation_id=target_id, status="pending")
+            for r in load_interactions(self._journal.records, conversation_id=target_id, status="pending")
         ):
             return False
         drv = self._driver_for(target_id)
@@ -1388,10 +1414,16 @@ class Session:
         *,
         timeout_s: float | None = None,
     ) -> None:
-        """Await until ONLY target conversation ``cid`` settles (driver, drains, compaction, close barrier, wake-always inbox)."""
+        """Await until ONLY target conversation ``cid`` settles (driver, drains, compaction, sideband/probe, close barrier, wake-always inbox)."""
         self._ensure_open()
         loop = asyncio.get_running_loop()
         deadline = (loop.time() + timeout_s) if timeout_s is not None else None
+
+        def _has_in_memory_wait() -> bool:
+            return (
+                self._closing_conversations.get(cid, 0) > 0
+                or self._in_flight_sidebands_by_conv.get(cid, 0) > 0
+            )
 
         def _conv_running_tasks() -> list[asyncio.Task[Any]]:
             tasks: list[asyncio.Task[Any]] = []
@@ -1407,11 +1439,15 @@ class Session:
             return tasks
 
         while True:
-            if self._closing_conversations.get(cid, 0) > 0:
+            if self._closed:
+                return
+            if _has_in_memory_wait():
                 ev = asyncio.Event()
                 unsub = self.subscribe_state_events(ev.set)
                 try:
-                    if self._closing_conversations.get(cid, 0) > 0:
+                    if self._closed:
+                        return
+                    if _has_in_memory_wait():
                         wait_t = asyncio.create_task(ev.wait())
                         try:
                             if deadline is not None:
@@ -1434,40 +1470,46 @@ class Session:
             running_tasks = _conv_running_tasks()
             if not running_tasks:
                 await asyncio.sleep(0)
-                if self._closing_conversations.get(cid, 0) > 0:
+                if self._closed:
+                    return
+                if _has_in_memory_wait():
                     continue
                 running_tasks = _conv_running_tasks()
                 if not running_tasks:
+                    if self._closed:
+                        return
                     if not self.implementation_info()["compatible"]:
                         return
                     conv = self.get_conversation(cid)
                     if not isinstance(conv, dict) or conv.get("lifecycle") != "idle" or self.is_closing(cid):
-                        if self._closing_conversations.get(cid, 0) > 0:
+                        if _has_in_memory_wait() or _conv_running_tasks():
                             continue
                         return
-                    needs_drain = bool(load_pending_directives(self.journal.records, cid, only_queued=True)) or (
+                    needs_drain = bool(load_pending_directives(self._journal.records, cid, only_queued=True)) or (
                         any(
                             m.get("wake") == "always"
-                            for m in load_queued_inbox(self.journal.records, cid)
+                            for m in load_queued_inbox(self._journal.records, cid)
                         )
                         and not any(
                             r.get("kind") == "ask_user"
                             for r in load_interactions(
-                                self.journal.records,
+                                self._journal.records,
                                 conversation_id=cid,
                                 status="pending",
                             )
                         )
                     )
                     if not needs_drain:
-                        if self._closing_conversations.get(cid, 0) > 0:
+                        if _has_in_memory_wait() or _conv_running_tasks():
                             continue
                         return
-                    seq_before = self.journal.seq
+                    seq_before = self._journal.seq
                     await self._drain_one_follow_up(cid)
+                    if self._closed:
+                        return
                     if (
-                        self.journal.seq == seq_before
-                        and self._closing_conversations.get(cid, 0) <= 0
+                        self._journal.seq == seq_before
+                        and not _has_in_memory_wait()
                         and not _conv_running_tasks()
                     ):
                         return
@@ -1483,16 +1525,34 @@ class Session:
             await asyncio.wait(running_tasks, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
 
     async def when_idle(self, *, timeout_s: float | None = None) -> None:
-        """Await until all active TurnDrivers and queued follow-up drains settle."""
+        """Await until all active TurnDrivers, compactions, sidebands/probes, close barriers, and queued follow-up drains settle."""
         self._ensure_open()
         loop = asyncio.get_running_loop()
         deadline = (loop.time() + timeout_s) if timeout_s is not None else None
+
+        def _has_in_memory_wait() -> bool:
+            return bool(self._closing_conversations) or bool(self._in_flight_sidebands_by_conv)
+
+        def _all_running_tasks() -> list[asyncio.Task[Any]]:
+            tasks: list[asyncio.Task[Any]] = [
+                d._turn_task
+                for d in list(self.drivers.values())
+                if d._turn_task is not None and not d._turn_task.done()
+            ]
+            tasks.extend(self.compactor.all_running_tasks())
+            tasks.extend(t for t in list(self._drain_tasks) if not t.done())
+            return tasks
+
         while True:
-            if self._closing_conversations:
+            if self._closed:
+                return
+            if _has_in_memory_wait():
                 ev = asyncio.Event()
                 unsub = self.subscribe_state_events(ev.set)
                 try:
-                    if self._closing_conversations:
+                    if self._closed:
+                        return
+                    if _has_in_memory_wait():
                         wait_t = asyncio.create_task(ev.wait())
                         try:
                             if deadline is not None:
@@ -1511,43 +1571,37 @@ class Session:
                 finally:
                     unsub()
                 continue
-            running_tasks: list[asyncio.Task[Any]] = [
-                d._turn_task
-                for d in list(self.drivers.values())
-                if d._turn_task is not None and not d._turn_task.done()
-            ]
-            running_tasks.extend(t for t in list(self._drain_tasks) if not t.done())
+            running_tasks = _all_running_tasks()
             if not running_tasks:
                 await asyncio.sleep(0)
-                if self._closing_conversations:
+                if self._closed:
+                    return
+                if _has_in_memory_wait():
                     continue
-                running_tasks = [
-                    d._turn_task
-                    for d in list(self.drivers.values())
-                    if d._turn_task is not None and not d._turn_task.done()
-                ]
-                running_tasks.extend(t for t in list(self._drain_tasks) if not t.done())
+                running_tasks = _all_running_tasks()
                 if not running_tasks:
+                    if self._closed:
+                        return
                     # Double drift guard (P0-1): never drain queued work on an incompatible session.
                     if not self.implementation_info()["compatible"]:
                         return
                     pending_idle: list[str] = []
-                    for key in self.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-                        val = self.journal.records.get(key)
+                    for key in self._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                        val = self._journal.records.get(key)
                         if not isinstance(val, dict) or val.get("lifecycle") != "idle":
                             continue
                         cid_i = val["conversationId"]
                         if self.is_closing(cid_i):
                             continue
-                        if load_pending_directives(self.journal.records, cid_i, only_queued=True) or (
+                        if load_pending_directives(self._journal.records, cid_i, only_queued=True) or (
                             any(
                                 m.get("wake") == "always"
-                                for m in load_queued_inbox(self.journal.records, cid_i)
+                                for m in load_queued_inbox(self._journal.records, cid_i)
                             )
                             and not any(
                                 r.get("kind") == "ask_user"
                                 for r in load_interactions(
-                                    self.journal.records,
+                                    self._journal.records,
                                     conversation_id=cid_i,
                                     status="pending",
                                 )
@@ -1555,21 +1609,21 @@ class Session:
                         ):
                             pending_idle.append(cid_i)
                     if not pending_idle:
-                        if self._closing_conversations:
+                        if _has_in_memory_wait() or _all_running_tasks():
                             continue
                         return
-                    seq_before = self.journal.seq
+                    seq_before = self._journal.seq
                     for cid in pending_idle:
+                        if self._closed:
+                            return
                         await self._drain_one_follow_up(cid)
-                    any_running_now = (
-                        bool(self._closing_conversations)
-                        or any(
-                            d._turn_task is not None and not d._turn_task.done()
-                            for d in list(self.drivers.values())
-                        )
-                        or any(not t.done() for t in list(self._drain_tasks))
-                    )
-                    if self.journal.seq == seq_before and not any_running_now:
+                    if self._closed:
+                        return
+                    if (
+                        self._journal.seq == seq_before
+                        and not _has_in_memory_wait()
+                        and not _all_running_tasks()
+                    ):
                         return
                     continue
             if deadline is not None:
@@ -1590,6 +1644,7 @@ class Session:
             return
         self._closed = True
         self._resources_closed = True
+        self.notify_state_change()
 
         async def _do_close() -> None:
             try:
@@ -1613,10 +1668,13 @@ class Session:
                 self.watch_hub.close()
             finally:
                 try:
-                    self.journal.close()
+                    self._journal.close()
                 finally:
-                    if self._on_close is not None:
-                        self._on_close(self.session_id)
+                    try:
+                        if self._on_close is not None:
+                            self._on_close(self.session_id)
+                    finally:
+                        self.notify_state_change()
 
         task = asyncio.create_task(_do_close())
         self._close_task = task

@@ -717,15 +717,33 @@ impl ConversationCompactor {
         let sess = Arc::clone(session);
         let cid = conversation_id.to_owned();
         let handle = tokio::spawn(async move {
-            let res = Self::execute_once(&sess, &cid, trigger, manual_opts).await;
-            // R2-P1-5: Remove in_flight entry BEFORE broadcasting tx.send so a follow-up BlockingCompact
-            // pass never joins a stale completed entry!
-            {
-                let mut map = map_ref.lock().unwrap();
-                if map.get(&cid).is_some_and(|e| e.run_id == run_id) {
-                    map.remove(&cid);
+            struct CompactionFinishGuard {
+                map_ref: Arc<Mutex<HashMap<String, InFlightEntry>>>,
+                sess: Arc<SessionCore>,
+                cid: String,
+                run_id: u64,
+            }
+            impl Drop for CompactionFinishGuard {
+                fn drop(&mut self) {
+                    {
+                        let mut map = self.map_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if map.get(&self.cid).is_some_and(|e| e.run_id == self.run_id) {
+                            map.remove(&self.cid);
+                        }
+                    }
+                    self.sess.notify_state_change();
                 }
             }
+            let guard = CompactionFinishGuard {
+                map_ref: Arc::clone(&map_ref),
+                sess: Arc::clone(&sess),
+                cid: cid.clone(),
+                run_id,
+            };
+            let res = Self::execute_once(&sess, &cid, trigger, manual_opts).await;
+            // R2-P1-5: Remove in_flight entry and notify waiters BEFORE broadcasting tx.send so
+            // a follow-up BlockingCompact pass never joins a stale entry and when_idle() wakes!
+            drop(guard);
             let _ = tx.send(Some(res));
         });
         guard.insert(

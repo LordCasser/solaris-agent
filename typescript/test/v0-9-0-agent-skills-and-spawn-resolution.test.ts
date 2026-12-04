@@ -45,7 +45,7 @@ import {
   type SpawnResolveContext,
 } from '../src/index.js';
 import { buildLoadSkillReceipt } from '../src/runtime/context/discovery.js';
-import { raceWithAbort } from '../src/runtime/execution/types.js';
+import { raceWithAbort } from '../src/util/async.js';
 import type { NormalizedSkill } from '../src/definitions/skill.js';
 import { MODEL_OUTPUT_BYTES } from '../src/runtime/tools/projection.js';
 import { canPersist } from '../src/util/json.js';
@@ -439,7 +439,7 @@ test('v0.9.0 T4: Volume CAS dedup, 0-skill omission, symlink/tamper corruption g
     id: 'root_zero',
     instructions: 'Root without skills.',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['skilled_worker'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['skilled_worker'], maxDepth: 2, maxOpenChildren: 4 },
   });
   const skilledWorker = defineProfile({
     id: 'skilled_worker',
@@ -636,7 +636,7 @@ test('v0.9.0 T5: resolveSpawnMetadata rejected, symmetric birth, inheritSkills, 
     delegation: {
       allowedProfiles: ['child'],
       maxDepth: 2,
-      maxActiveChildren: 2,
+      maxOpenChildren: 2,
       allowCommunication: true,
       inheritSkills: 'intersect',
     },
@@ -730,7 +730,7 @@ test('v0.9.0 T5: resolveSpawnMetadata rejected, symmetric birth, inheritSkills, 
   });
   assert.deepEqual(hostChild.record().activeBinding.loadedSkills, []);
   assert.equal(hostChild.record().activeBinding.instructionPreset, 'strict');
-  await sess.directive('cancel', [], { conversationId: 'host_c1', closeConversation: true });
+  await sess.conversations.terminate('host_c1');
 
   // 3) `inheritSkills: 'intersect'` + top-level `null` return inherits metadata + intersected skills + child defaultSkills
   const seenContexts: SpawnResolveContext[] = [];
@@ -746,7 +746,7 @@ test('v0.9.0 T5: resolveSpawnMetadata rejected, symmetric birth, inheritSkills, 
   const cNull = sess.conversations.get('c_null')!.record();
   assert.deepEqual(cNull.metadata, { tenant: 'acme' });
   assert.deepEqual(cNull.activeBinding.loadedSkills, ['child/only', 'shared/a', 'shared/b']);
-  await sess.directive('cancel', [], { conversationId: 'c_null', closeConversation: true });
+  await sess.conversations.terminate('c_null');
 
   // 4) Structured SpawnResolution: `metadata: null` clears, `skills: []` clears defaults, `instructionPreset`, `initialTasks`
   spawnHandler = () => ({
@@ -762,7 +762,7 @@ test('v0.9.0 T5: resolveSpawnMetadata rejected, symmetric birth, inheritSkills, 
   assert.deepEqual(cClear.activeBinding.loadedSkills, []);
   assert.equal(cClear.activeBinding.instructionPreset, 'strict');
   assert.equal(sess.taskBoard('c_clear')?.items.length, 1);
-  await sess.directive('cancel', [], { conversationId: 'c_clear', closeConversation: true });
+  await sess.conversations.terminate('c_clear');
 
   // 5) Malformed resolveSpawn return -> `400 invalid-spawn-resolution` tool receipt, zero crash, slot freed
   spawnHandler = () => ({ bogusField: 123 });
@@ -793,7 +793,7 @@ test('v0.9.0 T5: resolveSpawnMetadata rejected, symmetric birth, inheritSkills, 
   };
   const hungTurn = sess.submit('SPAWN:' + JSON.stringify({ conversationId: 'c_hung', profileId: 'child', prompt: 'hi' }));
   await hungEntered.promise;
-  await sess.directive('cancel', [], { conversationId: 'main', closeConversation: false });
+  await sess.directive('cancel', [], { conversationId: 'main' });
   await hungTurn;
   await sess.whenIdle();
   assert.equal(sess.conversations.get('c_hung'), undefined, 'cancelled resolveSpawn must not persist zombie child');
@@ -803,7 +803,7 @@ test('v0.9.0 T5: resolveSpawnMetadata rejected, symmetric birth, inheritSkills, 
   await sess.submit('SPAWN:' + JSON.stringify({ conversationId: 'c_reused', profileId: 'child', prompt: 'hi' }));
   await sess.whenIdle();
   assert.ok(sess.conversations.get('c_reused') !== undefined);
-  await sess.directive('cancel', [], { conversationId: 'c_reused', closeConversation: true });
+  await sess.conversations.terminate('c_reused');
 
   // 8) Unlocked `updateSurface({ skills })` INSIDE `resolveSpawn` succeeds without `409 reentrant-surface-update`
   //    AND Phase-2 live re-validation catches newly added/removed skills!
@@ -1240,7 +1240,7 @@ test('v0.9.0 T8: structural implementation_hash v7 (soft edits zero 409, M1<->M2
       delegation: {
         allowedProfiles: ['worker_a', 'worker_b', ...(opts?.extraAllowedProfiles ?? [])],
         maxDepth: 2,
-        maxActiveChildren: 4,
+        maxOpenChildren: 4,
       },
       humanInteraction: {
         allowAskUser: true,
@@ -1432,7 +1432,7 @@ test('v0.9.0 T9: conversation_spawn incremental materialization, queued-directiv
     id: 'root_zero',
     instructions: 'Root without skills.',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: [], maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: [], maxDepth: 2, maxOpenChildren: 2 },
   });
   const skilledChild = defineProfile({
     id: 'hot_worker',
@@ -1479,7 +1479,7 @@ test('v0.9.0 T9: conversation_spawn incremental materialization, queued-directiv
         id: 'root_zero',
         instructions: 'Root without skills.',
         models: { default: 'prov/fast' },
-        delegation: { allowedProfiles: ['hot_worker'], maxDepth: 2, maxActiveChildren: 2 },
+        delegation: { allowedProfiles: ['hot_worker'], maxDepth: 2, maxOpenChildren: 2 },
       }),
       skilledChild,
     ],
@@ -1956,7 +1956,7 @@ test('v0.9.0 Review R1-5 (P2-1): live in-memory updateSurface delivers updated s
     instructions: 'Root.',
     models: { default: 'prov/fast' },
     knowledge: { defaultSkills: ['ops/shared'] },
-    delegation: { allowedProfiles, maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles, maxDepth: 2, maxOpenChildren: 2 },
   });
   const workerProf = defineProfile({
     id: 'worker_p',

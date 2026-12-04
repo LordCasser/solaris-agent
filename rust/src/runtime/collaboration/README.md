@@ -14,4 +14,6 @@
 | [observe.rs](observe.rs) | `conversation_observe` 参数解析、即时快照与阻塞等待变化（含归属当前轮已结案未见 `delegation:*` 立即唤醒判据并集成 `WaitLease`） |
 | [ask.rs](ask.rs) | `conversation_ask` 参数解析与基于 `&Arc<SessionCore>` + `run_sideband` 的目标对话非侵入只读咨询 `run_conversation_ask`（经 `SidebandCommit::record_event` 写入原生 `conversation_consulted` 事件） |
 | [send.rs](send.rs) | `conversation_send({ targetId, content, autoWake?, artifactRefs? })` 参数解析（`additionalProperties: false`，移除 `wakeMode`，拒纯空白 `content`）与短锁收件箱投递预备 `prepare_conversation_send_locked`（校验 `p1.`/`<sha256>`、`autoWake` 写 `wake = "if_active" \| "always"` 并向 `wake_peer_locked` 透传对应模式——`"if_active"` 不唤醒 `idle` 但对活跃且无挂起 `ask_user` 目标触发 `notify_boundary()`、对 `closed`/`closing` 返纯结构 `409 target-closed`） |
-| [cancel.rs](cancel.rs) | `conversation_cancel`、严格 `additionalProperties: false`（禁止 `.trim()`、违规返回 `400 invalid-arguments`）的 `conversation_close` 与 `conversation_configure` 参数解析 |
+| [cancel.rs](cancel.rs) | `conversation_cancel` 与严格 `additionalProperties: false`（禁止 `.trim()`、违规返回 `400 invalid-arguments`）的 `conversation_terminate` 参数解析 |
+| [configure.rs](configure.rs) | 严格 `additionalProperties: false` 的 `conversation_configure` 参数解析与校验（从 `cancel.rs` 拆出解耦，违规返回 `400 invalid-arguments`） |
+| [settlement.rs](settlement.rs) | 多记录跨对话委派结算与状态转移编排（从 L1 `records/delegation.rs` 上移至 L4）：结案子对话目标轮 `delegation:*`、取消未结案委派并生成紧凑墓碑与更新 `wait_graph` 镜像边 |

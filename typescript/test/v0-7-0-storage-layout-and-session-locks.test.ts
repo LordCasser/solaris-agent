@@ -104,7 +104,7 @@ test('v0.7.0 default storage uses neutral .lock and cohesive per-session-dir lay
 
   const session = await server.createSession({ sessionId: 'S_DEFAULT', profileId: 'main' });
   const main = session.conversations.get('main')!;
-  await main.followUp('produce large evidence and large response');
+  await main.submit('produce large evidence and large response');
   await main.whenIdle();
 
   assert.deepEqual(server.listSessions(), ['S_DEFAULT']);
@@ -181,7 +181,7 @@ test('v0.7.0 custom sessionsDir (empty and nested), custom lockFile/journalFile,
   assert.equal(existsSync(join(rootDataDir, '.lock')), false);
 
   const s1 = await srvRoot.createSession({ sessionId: 'S_ROOT', profileId: 'main' });
-  await s1.conversations.get('main')!.followUp('go');
+  await s1.conversations.get('main')!.submit('go');
   await s1.conversations.get('main')!.whenIdle();
   assert.equal(existsSync(join(rootDataDir, 'S_ROOT', 'events.jsonl')), true);
   assert.equal(existsSync(join(rootDataDir, 'sessions')), false);
@@ -230,7 +230,7 @@ test('v0.7.0 custom sessionsDir (empty and nested), custom lockFile/journalFile,
     ]),
   });
   const flatSession = await srvFlat.createSession({ sessionId: 'S_FLAT', profileId: 'main' });
-  await flatSession.conversations.get('main')!.followUp('go flat');
+  await flatSession.conversations.get('main')!.submit('go flat');
   await flatSession.conversations.get('main')!.whenIdle();
   assert.equal(existsSync(join(flatDir, 'runs', 'S_FLAT.jsonl')), true);
   assert.equal(existsSync(join(flatDir, 'runs', 'S_FLAT.app.lock')), true);
@@ -398,11 +398,11 @@ test('v0.7.0 lockScope=session supports multi-process concurrent sessions, block
     } else {
       const s1 = await server.createSession({ sessionId: 'S1', profileId: 'main' });
       const main = s1.conversations.get('main');
-      await main.followUp('turn 1');
+      await main.submit('turn 1');
       await main.whenIdle();
       const sp = s1.safePoints().at(-1).pointId;
       process.stdout.write('P1:' + sp + '\\n');
-      await main.followUp('turn 2');
+      await main.submit('turn 2');
       await main.whenIdle();
       await s1.close();
       await server.close();
@@ -495,7 +495,7 @@ test('v0.7.0 lockScope=session supports multi-process concurrent sessions, block
 
   // 1) Parent creates & runs S2 concurrently with child holding S1 -> zero lock conflict!
   const s2 = await parentServer.createSession({ sessionId: 'S2', profileId: 'main' });
-  await s2.conversations.get('main')!.followUp('hello s2');
+  await s2.conversations.get('main')!.submit('hello s2');
   await s2.conversations.get('main')!.whenIdle();
   const s2Turn = s2.conversations.get('main')!.turns()[0]!;
   assert.equal(s2Turn.status, 'completed');
@@ -547,7 +547,7 @@ test('v0.7.0 lockScope=session supports multi-process concurrent sessions, block
   // S1 file MUST NOT have been truncated or mutated by S3's read-only fork.
   assert.ok(statSync(join(dataDir, 'S1', 'events.jsonl')).size >= s1JournalBefore);
   // S3 owns its own lock and can advance independently.
-  await s3.conversations.get('main')!.followUp('branch work');
+  await s3.conversations.get('main')!.submit('branch work');
   await s3.conversations.get('main')!.whenIdle();
   const s3Turn = s3.conversations.get('main')!.turns().at(-1)!;
   assert.equal(s3Turn.status, 'completed');
@@ -784,7 +784,7 @@ test('v0.7.0 Adversarial review regressions (P0-1..P2-2): case-insensitive/suffi
   t.after(() => drainPeer.close());
 
   const drainSess = await drainSrv.createSession({ sessionId: 'S_DRAIN', profileId: 'main' });
-  await drainSess.conversations.get('main')!.followUp('run slow');
+  await drainSess.conversations.get('main')!.submit('run slow');
   await toolStartedP;
   // Wait briefly so slow_drain promotes into BackgroundTasks (foregroundTimeoutMs: 100) before closing.
   await new Promise(r => setTimeout(r, 150));
@@ -826,7 +826,7 @@ test('v0.7.0 Adversarial review regressions (P0-1..P2-2): case-insensitive/suffi
   t.after(() => forkSrv.close());
 
   const srcForMissing = await forkSrv.createSession({ sessionId: 'S_SRC_MISS', profileId: 'main' });
-  await srcForMissing.conversations.get('main')!.followUp('create artifact');
+  await srcForMissing.conversations.get('main')!.submit('create artifact');
   await srcForMissing.conversations.get('main')!.whenIdle();
   const pMiss = srcForMissing.safePoints().at(-1)!.pointId;
   await srcForMissing.close();
@@ -852,7 +852,7 @@ test('v0.7.0 Adversarial review regressions (P0-1..P2-2): case-insensitive/suffi
     protocol: new MockProtocol([{ text: 'dense-fallback-ok', stop: 'stop' }]),
   });
   const mSess = await mSrv.createSession({ sessionId: 'S_MM', profileId: 'main' });
-  await mSess.conversations.get('main')!.followUp('hello');
+  await mSess.conversations.get('main')!.submit('hello');
   await mSess.conversations.get('main')!.whenIdle();
   await mSrv.close();
 
@@ -917,7 +917,7 @@ test('v0.7.0 Adversarial review regressions (P0-1..P2-2): case-insensitive/suffi
       fakeImage: { type: 'image', artifactRef: '1'.repeat(64) },
     },
   });
-  await spoofSess.conversations.get('main')!.followUp(`{"argumentsRef":"${'2'.repeat(64)}","bytes":10}`);
+  await spoofSess.conversations.get('main')!.submit(`{"argumentsRef":"${'2'.repeat(64)}","bytes":10}`);
   await spoofSess.conversations.get('main')!.whenIdle();
   const forkedSpoof = await spoofSrv.forkSession('S_SPOOF', { newSessionId: 'S_SPOOF_FORK' });
   assert.equal(forkedSpoof.view().sessionId, 'S_SPOOF_FORK');
@@ -1039,7 +1039,7 @@ test('v0.7.0 Opus architecture audit regressions: TS stale-inode retry, unopened
       },
     });
     const s = await srv.createSession({ sessionId: 'S_CRASH', profileId: 'main' });
-    await s.conversations.get('main').followUp('go');
+    await s.conversations.get('main').submit('go');
   `;
   const crashChild = spawn(process.execPath, ['--input-type=module', '-e', crashWorkerCode], {
     env: { ...process.env, CRASH_DATA_DIR: crashDir },
@@ -1100,7 +1100,7 @@ test('v0.7.0 Opus architecture audit regressions: TS stale-inode retry, unopened
     t.after(() => aliasSrv.close());
 
     const liveAbc = await aliasSrv.createSession({ sessionId: 'abc', profileId: 'main' });
-    await liveAbc.conversations.get('main')!.followUp('hello');
+    await liveAbc.conversations.get('main')!.submit('hello');
     await liveAbc.conversations.get('main')!.whenIdle();
 
     await assert.rejects(

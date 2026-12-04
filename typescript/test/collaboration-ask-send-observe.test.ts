@@ -58,7 +58,7 @@ test('conversation_spawn + conversation_ask leaves paired synthetic conversation
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'MAIN_ROLE',
-    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
   });
   const workerProfile = makeProfile({
     id: 'worker',
@@ -124,7 +124,7 @@ test('conversation_send 4-state routing: auto-wakes idle persistent target, reje
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'SENDER_ROLE',
-    delegation: { allowedProfiles: ['recv'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['recv'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
   const recvProfile = makeProfile({ id: 'recv', instructions: 'RECEIVER_ROLE', retention: 'persistent' });
 
@@ -134,7 +134,7 @@ test('conversation_send 4-state routing: auto-wakes idle persistent target, reje
   const session = await server.createSession({ profileId: 'main' });
   const recv = await session.conversations.create({ conversationId: 'recv', parentId: 'main', profileId: 'recv' });
   const dead = await session.conversations.create({ conversationId: 'dead', parentId: 'main', profileId: 'recv' });
-  await dead.cancel({ closeConversation: true });
+  await dead.terminate();
   assert.equal(recv.record().lifecycle, 'idle');
   assert.equal(dead.record().lifecycle, 'closed');
 
@@ -200,18 +200,18 @@ test('conversation_observe detects cyclic wait deadlocks synchronously (deadlock
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'MAIN',
-    delegation: { allowedProfiles: ['peerA', 'peerB'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['peerA', 'peerB'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
   const peerAProfile = makeProfile({
     id: 'peerA',
     instructions: 'PEER_A',
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0, allowCommunication: true },
   });
   const peerBProfile = makeProfile({
     id: 'peerB',
     instructions: 'PEER_B',
-    // v0.17.0: pure leaves no longer mount `conversation_cancel`/`conversation_close`; give peerB `canManageChildren` to test strict descendant enforcement while asserting peerA omits them.
-    delegation: { allowedProfiles: ['peerA'], maxDepth: 1, maxActiveChildren: 1, allowCommunication: true },
+    // v0.17.0: pure leaves no longer mount `conversation_cancel`/`conversation_terminate`; give peerB `canManageChildren` to test strict descendant enforcement while asserting peerA omits them.
+    delegation: { allowedProfiles: ['peerA'], maxDepth: 1, maxOpenChildren: 1, allowCommunication: true },
   });
 
   const server = await makeTestServer(dataDir, protocol, { profiles: [mainProfile, peerAProfile, peerBProfile] });
@@ -223,12 +223,12 @@ test('conversation_observe detects cyclic wait deadlocks synchronously (deadlock
 
   const peerAToolNames = peerA.listTools().map(t => t.name);
   assert.equal(peerAToolNames.includes('conversation_cancel'), false, 'pure leaf must not mount conversation_cancel');
-  assert.equal(peerAToolNames.includes('conversation_close'), false, 'pure leaf must not mount conversation_close');
+  assert.equal(peerAToolNames.includes('conversation_terminate'), false, 'pure leaf must not mount conversation_terminate');
   assert.equal(peerAToolNames.includes('conversation_observe'), true, 'comm-only leaf must still mount conversation_observe');
 
   // Kick off both peers; once A enters SuspendedWait on B, let B try waiting on A
-  await peerB.followUp('start B');
-  await peerA.followUp('start A');
+  await peerB.submit('start B');
+  await peerA.submit('start A');
   // Give A a brief moment to register its wait edge A -> B
   await new Promise(r => setTimeout(r, 60));
   aWaiting.resolve();

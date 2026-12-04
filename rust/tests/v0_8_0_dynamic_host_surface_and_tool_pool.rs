@@ -397,7 +397,7 @@ async fn v080_neutral_tool_pool_directive_narrowing_and_delegation_algebra() {
     p_dyn.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["dyn_child".into(), "locked_child".into()],
         max_depth: 3,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -414,7 +414,7 @@ async fn v080_neutral_tool_pool_directive_narrowing_and_delegation_algebra() {
     p_dyn_child.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["dyn_child".into(), "locked_child".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -686,7 +686,7 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker_old".into(), "worker_spawn".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()

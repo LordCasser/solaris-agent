@@ -724,7 +724,15 @@ async fn r2_p1_5_blocking_compaction_second_pass_never_joins_stale_completed_ent
     tokio::time::timeout(Duration::from_secs(3), pass1_started.notified())
         .await
         .expect("background compaction Pass 1 must start");
-    sess.when_idle(Some(Duration::from_secs(4))).await.unwrap();
+    // Wait for Turn 2 to finish while Pass 1 stays blocked (`when_idle()` waits for in-flight
+    // compaction per v0.20.0, so poll Turn 2 completion instead).
+    let t2_deadline = Instant::now() + Duration::from_secs(4);
+    while sess.conversation("main").unwrap().record().unwrap()["lifecycle"] != json!("idle")
+        || sess.turns(Some("main")).unwrap().len() < 2
+    {
+        assert!(Instant::now() < t2_deadline, "Turn 2 must finish while Pass 1 stays blocked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(compact_calls.load(Ordering::SeqCst), 1);
 
     // Turn 3: adds ~300 tokens -> total ~700 tokens (>= blocking 600, < available 1000)

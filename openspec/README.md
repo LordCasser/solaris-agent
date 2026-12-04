@@ -9,24 +9,24 @@ OpenSpec 分为两层：根目录 `openspec/specs/` 定义 TypeScript、Rust、P
 | [rust/openspec/](../rust/openspec/README.md) | Rust 的所有权、Tokio 任务生命周期、同步提交守卫与 crate 导出边界 | 照搬其他语言的类层次或回调包装 |
 | [python/openspec/](../python/openspec/README.md) | Python 的 `asyncio` 生命周期、跨平台存储与包导出边界 | 照搬其他语言的类型或内部模块树 |
 
-## 当前共同规格与 Schema 版本（v0.5.0）
+## 当前共同规格与 Schema 版本（v0.20.0）
 
 除治理规格 `multilanguage-sdk` 外，其余 12 份根规格各自声明独立的共同 Schema 标识与版本，并由 [scripts/check-release.py](../scripts/check-release.py) 与 [根 README](../README.md#版本与兼容性) 自动核对一致性：
 
 | 共同规格 / Schema 标识 | 当前 Schema 版本 | 核心约束范围 |
 |---|---|---|
-| [conversation-runtime](specs/conversation-runtime/spec.md) | `0.2.0` | 统一 `Session`/`ConversationRegistry`、宿主权威只读 `Conversation.metadata`、声明式 `Profile`、三模式 `CompletionPolicy`、双层工具装配、纯拓扑守卫与三维解耦配额 |
-| [async-execution-engine](specs/async-execution-engine/spec.md) | `0.2.0` | 11 相位 `ReActLoop`、`BoundaryCommit` 单一漏斗、五车道 `ToolScheduler`、宿主 `postEvent` 合成收件箱投递与含多模态 `message` / 单调 `allowAskUser` 槽的正交 `Directive` |
-| [sideband-and-collaboration](specs/sideband-and-collaboration/spec.md) | `0.1.0` | 非侵入 `sideband`（KV Prefix 一致）、受控 `SidebandCommit` 与 `stagedBackfills`、成对合成工具记录与只读 `probe` |
-| [context-compaction](specs/context-compaction/spec.md) | `0.2.0` | 闭合 `ContextUnit` 寻址、聚焦 `compact({ focus?, model? })` 抢占、紧凑 `maxOutputTokens <= 4096`、`replaced_history_only` 作用域锚点与无锁尾部拼接 |
-| [human-interaction](specs/human-interaction/spec.md) | `0.1.0` | 持久化非破坏性 `InteractionChannel`、`ask_user` 零槽位挂起、`tool_approval` 释放槽位审批与有界超时默认降级 |
-| [session-service](specs/session-service/spec.md) | `0.5.0` | 会话创建与打开、按 `requestId` 持久幂等接纳、实时 `context`/`contextBudget`、显式 `recover` 与 12 事件有界 `watch`（`503 slow-observer(lastCommitSeq)`） |
-| [session-configuration](specs/session-configuration/spec.md) | `0.4.0` | 声明式 `Profile` 配置面、会话技能快照与可发现目录、动态绑定校验 |
-| [tool-conversations](specs/tool-conversations/spec.md) | `0.5.0` | 本机与 MCP 工具、多模态 `image` 块与有界 `toModelParts`、全工具 `reportProgress`、五车道并发与压缩、附件续读、历史召回、按需发现工具与加载技能 |
-| [timeline-branches](specs/timeline-branches/spec.md) | `0.3.0` | 安全截点、固定历史与游标、空闲 `rewind`、压缩视图范围继承与同树附件分支归属 |
-| [model-catalog](specs/model-catalog/spec.md) | `0.4.0` | `providerId/modelId` 精确身份、`chat-completions` / 无状态 `openai-responses` / `anthropic-messages` 三内置协议、源模型签名隔离与无签名步 thinking 安全降级 |
-| [usage-statistics](specs/usage-statistics/spec.md) | `0.3.0` | token 与缓存用量逐字段确认（含总量语义归一）、按对话/轮次/用途只读聚合与旁路/压缩计量 |
-| [conversation-delegation](specs/conversation-delegation/spec.md) | `0.4.0` | 五正交跨对话工具（子对话只读继承父宿主 `metadata` 并禁止模型伪造）、`reparent` 拓扑守卫、无采样四源等待、sideband 问答、四态零丢弃收件箱与同树附件交接 |
+| [conversation-runtime](specs/conversation-runtime/spec.md) | `0.12.0` | 统一 `Session`/`ConversationRegistry`、四动词生命周期（`close`/`cancel`/`terminate`/`deleteSession`）、`maxOpenChildren`/`409 max-open-children`、Schema v7 原生 `role: "event"` 与 `stagedEvents`、`<= 512 KiB` 分批 `subtree-close:<targetId>`、宿主 `configure()` 结构化回执与零轮询 `whenIdle()` |
+| [async-execution-engine](specs/async-execution-engine/spec.md) | `0.8.0` | 11 相位 `ReActLoop`、`BoundaryCommit` 单一漏斗、五车道 `ToolScheduler`、`CompletionGate` Step ②（O(本轮委派) 索引查询）、宿主 `postToInbox()`、`resume(id?)` 前台缺省 + 单锁原子 `resumeAll()`、`idle` 严格持久化 FIFO 与统一 5 动词 `ConversationHandle` |
+| [sideband-and-collaboration](specs/sideband-and-collaboration/spec.md) | `0.6.0` | 非侵入 `sideband`（KV Prefix 一致、先提交 `attempt` 后锁外 `onComplete`）、`SidebandCommit.recordEvent`（9 类持久化事件白名单）与 `stagedEvents`、只读 `probe` 及按 `cid` 纳入 `whenIdle()` |
+| [context-compaction](specs/context-compaction/spec.md) | `0.4.0` | 闭合 `ContextUnit`（含原子 `"event"`）、OpenAI `strict: true` `COMPACTION_PLAN_SCHEMA`、最长可容纳前缀拟合 `[u_1..u_k]`、严格 O(1) 单调确认输入校准（策略归位 L4 `runtime/context/selection`）、省略 `Profile.context.compaction` 禁用自动压缩与独立压缩预算/强度 |
+| [human-interaction](specs/human-interaction/spec.md) | `0.1.0` | 持久化非破坏性 `InteractionChannel`、`ask_user` 零槽位挂起与委派链传递 `SIGTTIN` 冻表、`tool_approval` 释放槽位审批与有界超时默认降级 |
+| [session-service](specs/session-service/spec.md) | `0.17.0` | 会话生命周期、`SESSION_SCHEMA_VERSION=7` 与按位稳定 `implementationHash` v7、派生索引（TS v7 / Py & Rust v9）、O(1) 缓存冻结 `server.modelDefaults()`（`fallbackEffort`）、不可变/深拷贝只读目录、私有存储封装、18 事件有界 `watch`、无锁 `inspectSession` 与显式 `recover` |
+| [session-configuration](specs/session-configuration/spec.md) | `0.10.0` | 声明式 `Profile`（含 `maxOpenChildren`）、统一内存 `SkillLoader`、`Profile.knowledge`、开放式 `bindingFallback`（`'fallback'` / `'strict'` / 自定义同步回调）与活跃分支收窄 `updateSurface(patch)` |
+| [tool-conversations](specs/tool-conversations/spec.md) | `0.16.0` | 本机与 MCP 工具、`RESERVED_TOOL_NAMES`（含 `conversation_terminate` 与 `conversation_*` 历史保留）、历史参数完整保真、10% 上下文占比自适应工具输出兜底、`delegation:<callRef>` 产物交接与 `read_artifact`/`recall_context`/`load_skill` |
+| [timeline-branches](specs/timeline-branches/spec.md) | `0.7.0` | 安全截点（含 `stagedEvents`/活跃委派/`subtree-close:*`）、三语言统一 `rewind` `409 implementation-incompatible` 门禁、分支拓扑 `branches()`、冻结分支黑盒等价查询与 CompactionView 分支继承 |
+| [model-catalog](specs/model-catalog/spec.md) | `0.12.0` | `providerId/modelId` 精确身份、单逻辑 Provider 多协议模型覆写、三内置协议解耦式 L2 流式解码与封闭 16 枚举 `invalid-stream`、L2 `llm/projection` 原生 `role: "event"` 投影、L2 `llm/estimate` 协议感知输入估算（活图统一先剥离）与 `DefaultProtocol` 原生可选代理 |
+| [usage-statistics](specs/usage-statistics/spec.md) | `0.4.0` | 全三语言齐平逐字段确认五维 token 与 7 字段 `cache`、`scope`/`purpose` 过滤、`incompleteAttempts`、`503 usage-overflow` 与真 Unicode 标量码点排序 |
+| [conversation-delegation](specs/conversation-delegation/spec.md) | `0.12.0` | 八正交内置跨对话工具（`conversation_spawn`/`configure`/`cancel`/`terminate`/`observe`/`ask`/`delegate`/`send`）、分离监督树（`maxOpenChildren`）与委派等待（`delegation:<callRef>`、`1 delegation = 1 dedicated Turn`、`activeDelegation` 无环等待图）及两阶段 `resolveSpawn` |
 | [multilanguage-sdk](specs/multilanguage-sdk/spec.md) | 治理合同 | 三语言原生实现边界、公开包消费要求、SemVer 与共同 Schema 升版规则、跨语言验收门禁 |
 
 ## 变更管理（Changes）与分层规则

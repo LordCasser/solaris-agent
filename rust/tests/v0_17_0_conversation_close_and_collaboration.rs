@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ApprovalPolicy, BackgroundOptions, CompletionPolicy,
     CreateConversationOptions, CreateSessionOptions, DelegationOptions, DirectiveOptions, Error,
-    HumanInteractionOptions, ModelStream, PostEventOptions, ProfileOptions, Protocol,
+    HumanInteractionOptions, ModelStream, PostToInboxOptions, ProfileOptions, Protocol,
     RetentionPolicy, SettleDecision, ToolBackground, ToolFactsByRefsOptions, ToolOptions,
     UpdateMetadataOptions, create_agent_server, define_profile, define_tool,
 };
@@ -49,7 +49,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["ephem".into(), "persist".into()],
         max_depth: 1,
-        max_active_children: 1,
+        max_open_children: 1,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -60,7 +60,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
     p_ephem.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -110,7 +110,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
                     "name": "conversation_send",
                     "arguments": "{\"targetId\":\"c_ephem\",\"content\":\"follow up\"}"
                 })])),
-                // 3. Spawn persistent child p_1 (fills max_active_children = 1)
+                // 3. Spawn persistent child p_1 (fills max_open_children = 1)
                 3 => Ok(tool_reply(vec![json!({
                     "id": "sp_p1",
                     "name": "conversation_spawn",
@@ -131,13 +131,13 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
                 // 6. Close c_p1 via conversation_close
                 6 => Ok(tool_reply(vec![json!({
                     "id": "close_p1",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"c_p1\"}"
                 })])),
                 // 7. Idempotent second close of c_p1
                 7 => Ok(tool_reply(vec![json!({
                     "id": "close_p1_again",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"c_p1\"}"
                 })])),
                 // 8. Send to closed persistent child -> pure structured details + persistent message
@@ -181,7 +181,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
         .unwrap();
 
     let main_tools = sess.list_tools(Some("main"), None).unwrap();
-    assert!(main_tools.iter().any(|t| t.name == "conversation_close"));
+    assert!(main_tools.iter().any(|t| t.name == "conversation_terminate"));
 
     sess.submit("run-flow", Some("main"), None).await.unwrap();
     wait_until_idle_or_closed(&sess, "main").await;
@@ -192,7 +192,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
     host_over.parent_id = Some("main".into());
     host_over.conversation_id = Some("c_p3_host".into());
     let host_err = sess.conversations().create(host_over).await.unwrap_err();
-    assert_eq!(host_err.code, "max-active-children");
+    assert_eq!(host_err.code, "max-open-children");
     assert_eq!(host_err.status, 409);
     let host_details = host_err.details.as_ref().unwrap();
     assert_eq!(host_details["parentId"], json!("main"));
@@ -202,12 +202,12 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
         "host max-active-children details must not contain prose hint: {host_details}"
     );
     assert!(
-        !host_err.to_string().contains("conversation_close"),
+        !host_err.to_string().contains("conversation_terminate"),
         "host API error must not leak model tool names"
     );
 
     let leaf_tools = sess.list_tools(Some("c_p2"), None).unwrap();
-    assert!(!leaf_tools.iter().any(|t| t.name == "conversation_close"));
+    assert!(!leaf_tools.iter().any(|t| t.name == "conversation_terminate"));
 
     let msgs = sess.messages(Some("main")).unwrap();
     let tool_msg = |call_id: &str| -> Value {
@@ -255,13 +255,13 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
 
     // Model `conversation_spawn` max-active-children: pure details (NO hint), message recommends conversation_close
     let sp_blocked = tool_msg("sp_p2_blocked");
-    assert_eq!(sp_blocked["error"]["code"], json!("max-active-children"));
+    assert_eq!(sp_blocked["error"]["code"], json!("max-open-children"));
     assert!(sp_blocked["error"]["details"].get("hint").is_none());
     assert!(
         sp_blocked["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("conversation_close")
+            .contains("conversation_terminate")
     );
 
     // conversation_close succeeded then idempotently succeeded
@@ -311,7 +311,7 @@ async fn root_survival_invariant_legacy_fallback_and_foreground_reset_across_all
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into(), "ephem".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -361,12 +361,12 @@ async fn root_survival_invariant_legacy_fallback_and_foreground_reset_across_all
     cs.session_id = Some("root-surv".into());
     let sess = server.create_session(cs).await.unwrap();
 
-    let err_reg = sess.conversations().close("main").await.unwrap_err();
+    let err_reg = sess.conversations().terminate("main").await.unwrap_err();
     assert_eq!(err_reg.code, "cannot-close-root");
     assert_eq!(err_reg.status, 409);
     assert_eq!(err_reg.details, Some(json!({"conversationId": "main"})));
 
-    let err_hdl = sess.conversation("main").unwrap().close().await.unwrap_err();
+    let err_hdl = sess.conversation("main").unwrap().terminate().await.unwrap_err();
     assert_eq!(err_hdl.code, "cannot-close-root");
     assert_eq!(err_hdl.status, 409);
     assert_eq!(err_hdl.details, Some(json!({"conversationId": "main"})));
@@ -386,13 +386,13 @@ async fn root_survival_invariant_legacy_fallback_and_foreground_reset_across_all
     assert_eq!(sess.conversations().foreground().unwrap().id(), "w1");
 
     // Host close resets foreground -> rootConversationId
-    let _ = sess.conversations().close("w1").await.unwrap();
+    let _ = sess.conversations().terminate("w1").await.unwrap();
     assert_eq!(sess.conversations().foreground().unwrap().id(), "main");
 
     // Rewind back to start point and confirm root is still protected!
     sess.rewind(&start_pt, None, None).await.unwrap();
     assert_eq!(
-        sess.conversations().close("main").await.unwrap_err().code,
+        sess.conversations().terminate("main").await.unwrap_err().code,
         "cannot-close-root"
     );
 
@@ -489,7 +489,7 @@ async fn root_survival_invariant_legacy_fallback_and_foreground_reset_across_all
     }
 
     let reopened = server.open_session("root-surv").await.unwrap();
-    let legacy_err = reopened.conversations().close("main").await.unwrap_err();
+    let legacy_err = reopened.conversations().terminate("main").await.unwrap_err();
     assert_eq!(legacy_err.code, "cannot-close-root");
     assert_eq!(legacy_err.status, 409);
 
@@ -502,7 +502,7 @@ async fn root_survival_invariant_legacy_fallback_and_foreground_reset_across_all
         .set_foreground("legacy_fg")
         .await
         .unwrap();
-    reopened.conversations().close("legacy_fg").await.unwrap();
+    reopened.conversations().terminate("legacy_fg").await.unwrap();
     assert_eq!(reopened.conversations().foreground().unwrap().id(), "main");
 
     reopened.close().await;
@@ -582,7 +582,7 @@ async fn ephemeral_auto_close_cleans_directives_inbox_detached_bg_and_keeps_rewi
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["ephem".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Ephemeral),
         allow_communication: Some(true),
         ..Default::default()
@@ -674,10 +674,10 @@ async fn ephemeral_auto_close_cleans_directives_inbox_detached_bg_and_keeps_rewi
     )
     .await
     .unwrap();
-    let mut ev_opts = PostEventOptions::new("cron", "orphaned inbox");
+    let mut ev_opts = PostToInboxOptions::new("cron", "orphaned inbox");
     ev_opts.conversation_id = Some("e_bg".into());
     ev_opts.wake = Some("never".into());
-    sess.post_event(ev_opts).await.unwrap();
+    sess.post_to_inbox(ev_opts).await.unwrap();
 
     // Release gate -> ephemeral turn completes and auto-closes!
     release_gate.notify_one();
@@ -756,7 +756,7 @@ async fn conversation_close_enforces_strict_args_no_trim_404_403_and_closes_subt
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid".into(), "leaf".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -771,7 +771,7 @@ async fn conversation_close_enforces_strict_args_no_trim_404_403_and_closes_subt
     p_mid.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["leaf".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -819,27 +819,27 @@ async fn conversation_close_enforces_strict_args_no_trim_404_403_and_closes_subt
             return Ok(tool_reply(vec![
                 json!({
                     "id": "bad_extra",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"mid_1\",\"extra\":true}"
                 }),
                 json!({
                     "id": "bad_empty",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"\"}"
                 }),
                 json!({
                     "id": "padded_no_trim",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\" mid_1 \"}"
                 }),
                 json!({
                     "id": "missing_tgt",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"does_not_exist\"}"
                 }),
                 json!({
                     "id": "self_tgt",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"main\"}"
                 }),
             ]));
@@ -849,7 +849,7 @@ async fn conversation_close_enforces_strict_args_no_trim_404_403_and_closes_subt
         {
             return Ok(tool_reply(vec![json!({
                 "id": "close_mid",
-                "name": "conversation_close",
+                "name": "conversation_terminate",
                 "arguments": "{\"targetId\":\"mid_1\"}"
             })]));
         }
@@ -979,7 +979,7 @@ async fn closed_intermediate_node_penetration_for_both_cancel_and_close() {
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid_eph".into(), "leaf_persist".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         allow_communication: Some(true),
         ..Default::default()
     });
@@ -990,7 +990,7 @@ async fn closed_intermediate_node_penetration_for_both_cancel_and_close() {
     p_mid.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["leaf_persist".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1020,14 +1020,14 @@ async fn closed_intermediate_node_penetration_for_both_cancel_and_close() {
         if last == "close-mid" {
             return Ok(tool_reply(vec![json!({
                 "id": "cls_mid",
-                "name": "conversation_close",
+                "name": "conversation_terminate",
                 "arguments": "{\"targetId\":\"mid_c\"}"
             })]));
         }
         if last == "close-mid-again" {
             return Ok(tool_reply(vec![json!({
                 "id": "cls_mid_2",
-                "name": "conversation_close",
+                "name": "conversation_terminate",
                 "arguments": "{\"targetId\":\"mid_c\"}"
             })]));
         }
@@ -1125,7 +1125,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid".into(), "comm_leaf".into(), "no_deleg".into()],
         max_depth: 3,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1135,7 +1135,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
     p_mid.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["comm_leaf".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1145,7 +1145,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
     p_comm_leaf.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -1166,7 +1166,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
         if last == "mid-close-child" {
             return Ok(tool_reply(vec![json!({
                 "id": "mc1",
-                "name": "conversation_close",
+                "name": "conversation_terminate",
                 "arguments": "{\"targetId\":\"child_of_mid\"}"
             })]));
         }
@@ -1210,7 +1210,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
         .create(create_conv("closed_peer", "main", "comm_leaf"))
         .await
         .unwrap();
-    sess.conversations().close("closed_peer").await.unwrap();
+    sess.conversations().terminate("closed_peer").await.unwrap();
     sess.conversations()
         .create(create_conv("holder", "main", "mid"))
         .await
@@ -1256,7 +1256,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
     assert!(leaf_tools.contains(&"conversation_send".to_owned()));
     assert!(!leaf_tools.contains(&"conversation_spawn".to_owned()));
     assert!(!leaf_tools.contains(&"conversation_cancel".to_owned()));
-    assert!(!leaf_tools.contains(&"conversation_close".to_owned()));
+    assert!(!leaf_tools.contains(&"conversation_terminate".to_owned()));
 
     // Leaf `conversation_send` -> `target-closed`: pure details (NO hint), message NEVER mentions `conversation_spawn`!
     // Also inspect the ACTUAL outbound request payload (system prompt & mounted tool descriptions) sent for `comm_only`!
@@ -1277,7 +1277,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
         assert!(leaf_sys.contains("closedAt"));
         assert!(!leaf_sys.contains("conversation_spawn"));
         assert!(!leaf_sys.contains("conversation_cancel"));
-        assert!(!leaf_sys.contains("conversation_close"));
+        assert!(!leaf_sys.contains("conversation_terminate"));
         let send_tool_desc = leaf_req["tools"]
             .as_array()
             .unwrap()
@@ -1323,7 +1323,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
     p_mid_no_spawn.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1332,7 +1332,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
     p_main_2.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid".into(), "comm_leaf".into(), "no_deleg".into()],
         max_depth: 3,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1341,7 +1341,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
     p_comm_leaf_2.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -1366,7 +1366,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
         .collect();
     assert!(!mid_tools_before.contains(&"conversation_spawn".to_owned()));
     assert!(mid_tools_before.contains(&"conversation_cancel".to_owned()));
-    assert!(mid_tools_before.contains(&"conversation_close".to_owned()));
+    assert!(mid_tools_before.contains(&"conversation_terminate".to_owned()));
     assert!(mid_tools_before.contains(&"conversation_observe".to_owned()));
     assert!(mid_tools_before.contains(&"conversation_ask".to_owned()));
     assert!(mid_tools_before.contains(&"conversation_send".to_owned()));
@@ -1384,7 +1384,7 @@ async fn monotonic_sticky_mounting_three_tier_layer4a_prompts_and_leaf_target_cl
             .as_str()
             .unwrap();
         assert!(mid_sys.contains("conversation_cancel"));
-        assert!(mid_sys.contains("conversation_close"));
+        assert!(mid_sys.contains("conversation_terminate"));
         assert!(
             !mid_sys.contains("conversation_spawn"),
             "Tier 2 prompt must NEVER mention unmounted conversation_spawn: {mid_sys}"
@@ -1461,7 +1461,7 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid".into(), "leaf".into()],
         max_depth: 2,
-        max_active_children: 6,
+        max_open_children: 6,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1471,7 +1471,7 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
     p_mid.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["leaf".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1532,7 +1532,7 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
     // guaranteeing BOTH `mid_b` and `child_b` are registered in `closing_conversations` while
     // `child_b` is still `lifecycle == "idle"` in the journal.
     let sess_mid = Arc::clone(&sess);
-    let close_mid_task = tokio::spawn(async move { sess_mid.conversations().close("mid_b").await });
+    let close_mid_task = tokio::spawn(async move { sess_mid.conversations().terminate("mid_b").await });
     tokio::time::timeout(Duration::from_secs(2), cancel_observed.notified())
         .await
         .expect("close(mid_b) must cancel slow_barrier_tool and enter closing_conversations");
@@ -1597,9 +1597,9 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
         assert_eq!(rep_dst_err.status, 409);
         assert_eq!(rep_dst_err.code, "conversation-closed");
 
-        let mut ev_o = PostEventOptions::new("webhook", "raced");
+        let mut ev_o = PostToInboxOptions::new("webhook", "raced");
         ev_o.conversation_id = Some(target.into());
-        let ev_err = sess.post_event(ev_o).await.unwrap_err();
+        let ev_err = sess.post_to_inbox(ev_o).await.unwrap_err();
         assert_eq!(ev_err.status, 409);
         assert_eq!(ev_err.code, "target-closed");
         assert_eq!(ev_err.details, Some(json!({"conversationId": target})));
@@ -1615,7 +1615,7 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
 
     // 4. Overlapping `close("child_b")` completes immediately (ref-count 1 -> 2 -> 1) WITHOUT
     // clearing `close("mid_b")`'s ref-count for `child_b` or `mid_b`.
-    let closed_child = sess.conversations().close("child_b").await.unwrap();
+    let closed_child = sess.conversations().terminate("child_b").await.unwrap();
     assert_eq!(closed_child["lifecycle"], json!("closed"));
     // `close("mid_b")` is STILL holding the barrier!
     assert_eq!(
@@ -1691,9 +1691,9 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
             .code,
         "invalid-reparent"
     );
-    let mut ev_after = PostEventOptions::new("webhook", "too late");
+    let mut ev_after = PostToInboxOptions::new("webhook", "too late");
     ev_after.conversation_id = Some("mid_b".into());
-    let ev_err = sess.post_event(ev_after).await.unwrap_err();
+    let ev_err = sess.post_to_inbox(ev_after).await.unwrap_err();
     assert_eq!(ev_err.code, "target-closed");
     assert_eq!(ev_err.status, 409);
     assert_eq!(ev_err.details, Some(json!({"conversationId": "mid_b"})));
@@ -1746,7 +1746,7 @@ async fn close_enforces_ensure_compatible_preserves_sideband_attempts_and_is_fut
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1793,7 +1793,7 @@ async fn close_enforces_ensure_compatible_preserves_sideband_attempts_and_is_fut
 
     // Close `w_sb` while BOTH turn attempt and sideband probe are in flight!
     // Also exercise cancelling a close future cleanly via RAII drop on a second child below.
-    let closed = sess.conversations().close("w_sb").await.unwrap();
+    let closed = sess.conversations().terminate("w_sb").await.unwrap();
     assert_eq!(closed["lifecycle"], json!("closed"));
 
     // Release the concurrent read-only sideband probe -> it MUST still complete cleanly AND
@@ -1816,16 +1816,16 @@ async fn close_enforces_ensure_compatible_preserves_sideband_attempts_and_is_fut
     turn_started.notified().await;
     let _ = tokio::time::timeout(
         Duration::from_nanos(1),
-        sess.conversations().close("w_cancel_fut"),
+        sess.conversations().terminate("w_cancel_fut"),
     )
     .await;
-    let closed3 = sess.conversations().close("w_cancel_fut").await.unwrap();
+    let closed3 = sess.conversations().terminate("w_cancel_fut").await.unwrap();
     assert_eq!(closed3["lifecycle"], json!("closed"));
     sess.when_idle(Some(Duration::from_secs(3))).await.unwrap();
 
     // 3. Test `ensure_compatible()` enforcement (P1-3) on cold-reopened drifted session:
     //    close session + server, reopen with structurally drifted `main` profile,
-    //    then `conversations().close("w_drift")` MUST fail with `409 implementation-incompatible`!
+    //    then `conversations().terminate("w_drift")` MUST fail with `409 implementation-incompatible`!
     let mut w2_opts = CreateConversationOptions::new("worker");
     w2_opts.parent_id = Some("main".into());
     w2_opts.conversation_id = Some("w_drift".into());
@@ -1842,7 +1842,7 @@ async fn close_enforces_ensure_compatible_preserves_sideband_attempts_and_is_fut
     drifted_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1860,13 +1860,13 @@ async fn close_enforces_ensure_compatible_preserves_sideband_attempts_and_is_fut
     let server2 = create_agent_server(s_opts2).unwrap();
     let reopened = server2.open_session(&sid).await.unwrap();
 
-    let drift_err = reopened.conversations().close("w_drift").await.unwrap_err();
+    let drift_err = reopened.conversations().terminate("w_drift").await.unwrap_err();
     assert_eq!(drift_err.code, "implementation-incompatible");
     assert_eq!(drift_err.status, 409);
 
     // Rebind makes session compatible again, then close succeeds!
     reopened.rebind(None, None).await.unwrap();
-    let closed2 = reopened.conversations().close("w_drift").await.unwrap();
+    let closed2 = reopened.conversations().terminate("w_drift").await.unwrap();
     assert_eq!(closed2["lifecycle"], json!("closed"));
 
     reopened.close().await;
@@ -1881,7 +1881,7 @@ async fn closing_paused_child_with_pending_hitl_and_unpaired_call_settles_cleanl
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1947,7 +1947,7 @@ async fn closing_paused_child_with_pending_hitl_and_unpaired_call_settles_cleanl
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 
-    let closed = sess.conversations().close("w1").await.unwrap();
+    let closed = sess.conversations().terminate("w1").await.unwrap();
     assert_eq!(closed["lifecycle"], json!("closed"));
     assert!(sess.interactions().list_pending(Some("w1")).unwrap().is_empty());
     assert!(
@@ -1995,7 +1995,7 @@ async fn closing_child_with_pending_tool_approval_aborts_approval_monitor_cleanl
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2050,7 +2050,7 @@ async fn closing_child_with_pending_tool_approval_aborts_approval_monitor_cleanl
     };
 
     // Close `w_app` while approval monitor is suspended!
-    let closed = sess.conversations().close("w_app").await.unwrap();
+    let closed = sess.conversations().terminate("w_app").await.unwrap();
     assert_eq!(closed["lifecycle"], json!("closed"));
     assert!(sess.interactions().list_pending(Some("w_app")).unwrap().is_empty());
     // Attempting late resolve on the cancelled interaction MUST fail and NEVER execute `risky_op`!
@@ -2097,7 +2097,7 @@ async fn closing_paused_child_settles_parked_turn_and_queued_directives_atomical
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2196,7 +2196,7 @@ async fn closing_paused_child_settles_parked_turn_and_queued_directives_atomical
     assert_eq!(obs_val["conversations"][0]["lifecycle"], json!("paused"));
     assert_eq!(obs_val["conversations"][0]["acceptsSend"], json!(true));
 
-    let closed = sess.conversations().close("w_paused").await.unwrap();
+    let closed = sess.conversations().terminate("w_paused").await.unwrap();
     assert_eq!(closed["lifecycle"], json!("closed"));
     assert!(closed.get("pauseReason").is_none());
     assert!(closed.get("pauseNote").is_none());
@@ -2229,7 +2229,7 @@ async fn conversation_ask_model_error_is_sanitized_through_public_diagnostics() 
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["peer".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2360,7 +2360,7 @@ async fn concurrent_cancel_and_close_never_resurrect_active_subtree_and_enforce_
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid".into(), "leaf".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2371,7 +2371,7 @@ async fn concurrent_cancel_and_close_never_resurrect_active_subtree_and_enforce_
     p_mid.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["leaf".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2395,12 +2395,12 @@ async fn concurrent_cancel_and_close_never_resurrect_active_subtree_and_enforce_
             return Ok(tool_reply(vec![
                 json!({
                     "id": "close_parent",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"main\"}"
                 }),
                 json!({
                     "id": "close_sibling",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"mid_live\"}"
                 }),
             ]));
@@ -2414,12 +2414,12 @@ async fn concurrent_cancel_and_close_never_resurrect_active_subtree_and_enforce_
                 }),
                 json!({
                     "id": "cc_close_1",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"mid_live\"}"
                 }),
                 json!({
                     "id": "cc_close_2",
-                    "name": "conversation_close",
+                    "name": "conversation_terminate",
                     "arguments": "{\"targetId\":\"mid_live\"}"
                 }),
             ]));
@@ -2547,7 +2547,7 @@ async fn closing_conversations_barrier_rejects_interaction_resolve_deterministic
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid".into(), "hitl_leaf".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2557,7 +2557,7 @@ async fn closing_conversations_barrier_rejects_interaction_resolve_deterministic
     p_mid.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["hitl_leaf".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2645,7 +2645,7 @@ async fn closing_conversations_barrier_rejects_interaction_resolve_deterministic
 
     let sess_close = Arc::clone(&sess);
     let close_task =
-        tokio::spawn(async move { sess_close.conversations().close("mid_hitl").await });
+        tokio::spawn(async move { sess_close.conversations().terminate("mid_hitl").await });
     tokio::time::timeout(Duration::from_secs(2), cancel_observed.notified())
         .await
         .expect("close(mid_hitl) must enter closing_conversations for mid_hitl + child_hitl");
@@ -2775,7 +2775,7 @@ async fn closing_caller_cannot_commit_conversation_send_or_wake_non_subtree_peer
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["mid".into(), "comm_leaf".into()],
         max_depth: 2,
-        max_active_children: 6,
+        max_open_children: 6,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2785,7 +2785,7 @@ async fn closing_caller_cannot_commit_conversation_send_or_wake_non_subtree_peer
     p_mid.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["comm_leaf".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2794,7 +2794,7 @@ async fn closing_caller_cannot_commit_conversation_send_or_wake_non_subtree_peer
     p_comm.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -2846,7 +2846,7 @@ async fn closing_caller_cannot_commit_conversation_send_or_wake_non_subtree_peer
     // `child_sender`'s `cancel_tx` is even fired.
     let sess_close = Arc::clone(&sess);
     let close_task =
-        tokio::spawn(async move { sess_close.conversations().close("mid_hold").await });
+        tokio::spawn(async move { sess_close.conversations().terminate("mid_hold").await });
     tokio::time::timeout(Duration::from_secs(2), mid_cancel_observed.notified())
         .await
         .expect("close(mid_hold) must enter closing_conversations");

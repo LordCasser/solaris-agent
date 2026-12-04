@@ -20,8 +20,9 @@ import {
 } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { canonicalJson, clone, isJsonObject, onlyKeys } from '../util/json.js';
+import { runDetachedFromCommitLock } from './concurrency.js';
 import { discoverSkills } from './skillParser.js';
-import { runDetachedFromCommitLock, surfaceSkillCanonical } from './snapshot.js';
+import { surfaceSkillCanonical } from './snapshot.js';
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const MIN_POLL_INTERVAL_MS = 50;

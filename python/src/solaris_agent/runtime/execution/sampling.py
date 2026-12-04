@@ -19,7 +19,7 @@ from ...llm.attempt import (
     is_retryable_model_error,
     run_model_attempt,
 )
-from ...llm.chat_completions import estimate_input_tokens
+from ...llm.estimate import estimate_input_tokens
 from ...llm.transport_diagnostics import public_diagnostics
 from ...records.attempt import attempt_change, request_change
 from ...records.conversation import (
@@ -74,25 +74,25 @@ def build_step_payload(
     host = driver.host
     cid = driver.cid
     live_conv = host.get_conversation(cid) or conv
-    live_comp = load_compaction_view(host.records, cid)
+    live_comp = load_compaction_view(host._journal.records, cid)
     has_compacted_span = bool(
         isinstance(live_comp, dict)
         and any(e.get("kind") == "compact" for e in live_comp.get("entries") or ())
     )
-    step_surface = compose_turn_surface(pinned_core, host.surface)
+    step_surface = compose_turn_surface(pinned_core, host._surface)
     step_assembled = assemble_conversation_tools(
         profile=profile,
         conv_record=live_conv,
         surface=step_surface,
         memory_overrides=host._memory_overrides,
-        session_overrides=load_session_overrides(host.records),
-        journal=host.journal,
+        session_overrides=load_session_overrides(host._journal.records),
+        journal=host._journal,
         has_compaction_view=has_compacted_span,
-        has_inbox_artifacts=has_transferred_artifacts(host.records, cid),
-        has_own_persisted_artifacts=has_own_persisted_artifacts(host.records, cid),
+        has_inbox_artifacts=has_transferred_artifacts(host._journal.records, cid),
+        has_own_persisted_artifacts=has_own_persisted_artifacts(host._journal.records, cid),
         has_active_background_tasks=host.background_tasks.has_active_for_conversation(cid),
     )
-    raw_msgs = load_active_window_messages(host.records, cid, live_comp)
+    raw_msgs = load_active_window_messages(host._journal.records, cid, live_comp)
     loaded_skills = load_active_skills(
         active_binding.get("loadedSkills") or [],
         profile=profile,
@@ -119,7 +119,7 @@ def build_step_payload(
     )
     sched_msgs = (
         build_scheduling_delivery_messages(
-            records=host.records,
+            records=host._journal.records,
             conversation_id=cid,
             turn_id=turn_id,
         )
@@ -138,7 +138,7 @@ def build_step_payload(
         target_model_binding_hash=active_binding_hash,
     )
     l7_notices = collect_layer7_notices(
-        records=host.records,
+        records=host._journal.records,
         conversation_id=cid,
         profile=profile,
         raw_messages=raw_msgs,
@@ -157,9 +157,10 @@ def build_step_payload(
         active_model_key=model_key,
         active_model_binding_hash=active_binding_hash,
     )
-    raw_est = estimate_input_tokens(step_payload)
+    eff_provider = resolve_effective_provider(provider, model_entry)
+    raw_est = estimate_input_tokens(step_payload, eff_provider.get("type"))
     cal_ratio = resolve_input_token_calibration_ratio(
-        host.journal,
+        host._journal,
         cid,
         model_key,
         active_binding_hash,
@@ -429,6 +430,7 @@ async def execute_sampling_step(
                     tool_fingerprints=frozen_tool_fingerprints,
                     raw_estimated_input_tokens=cur_raw_est,
                     model_binding_hash=active_binding_hash,
+                    provider_type=eff_provider.get("type"),
                 )
                 host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
             else:
@@ -823,7 +825,7 @@ async def execute_sampling_step(
                 if live_c is None or live_c.get("lifecycle") == "closed":
                     return
                 stamp = now()
-                existing_req = host.records.get(f"request:{req_ref}")
+                existing_req = host._journal.records.get(f"request:{req_ref}")
                 req_val = dict(existing_req) if isinstance(existing_req, dict) else {}
                 req_val["result"] = {
                     "text": outcome["text"],
@@ -862,7 +864,7 @@ async def execute_sampling_step(
         if live_conv is None or live_conv.get("lifecycle") == "closed":
             return False
         stamp = now()
-        existing_req = host.records.get(f"request:{req_ref}")
+        existing_req = host._journal.records.get(f"request:{req_ref}")
         req_val = dict(existing_req) if isinstance(existing_req, dict) else {}
         req_val["result"] = {
             "text": outcome["text"],
@@ -965,7 +967,7 @@ async def execute_sampling_step(
                 conversation_change(updated_conv),
                 *call_changes,
             ]
-            next_seq = getattr(host.journal, "seq", 0) + 1
+            next_seq = getattr(host._journal, "seq", 0) + 1
             fixed_overhead = (
                 len(
                     json.dumps(

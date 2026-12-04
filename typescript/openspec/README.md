@@ -19,7 +19,7 @@
   - 单事件循环下的同步 Journal 提交、`fsyncSync` 落盘确认、响应正文去重与按需派生发布索引；
   - 基于 Node.js 24+ 内置 `node:sqlite` 的声明式存储布局与跨进程独占锁（默认中性名 `.lock`、默认内聚 `'per-session-dir'` 布局，支持 `lockScope: 'volume' | 'session'`）；
   - 每通道 `implementationHash` 计算、会话绑定与显式 `rebind` / `recover`；
-  - 受监督父子对话委派（含隔离 `metadata` 透传）、同树 `observe(wait=true)` 有向图防环、`ask`/`send` 来源闭包与宿主 `postEvent` 异步事件合并入箱；
+  - 受监督父子对话委派（含隔离 `metadata` 透传）、同树 `observe(wait=true)` 有向图防环、`ask`/`delegate`/`send` 来源闭包与宿主 `postToInbox` 异步事件合并入箱；
   - 内置三线协议（`chat-completions`、无状态 `openai-responses`、四断点缓存 `anthropic-messages`）与来源模型绑定的推理签名隔离、受检多模态图片 `> 8 KiB` 内容寻址原子落盘、语义与传输字节上限、五项总量 Token 用量确认及有界全事件 `watch` 观察流（`503 slow-observer`）；
   - 可选 peer 依赖 `@modelcontextprotocol/sdk` 的惰性动态加载与打包产物边界。
 - `changes/`：TypeScript 内部优化与诊断变更记录（如 `journal-read-index`、`journal-publication`、`loop-input-birth-index`、`transport-attribution-diagnostics`）。

@@ -6,7 +6,7 @@
  *  - Unit IDs are strictly monotonic across compaction generations (zero ID reuse or cross-generation range collision);
  *  - Compacted summary anchors project as a single transient `role: 'event'` (`compacted_context_anchor`) message. */
 import type { CompactionViewEntry, CompactionViewRecord, StoredMessage } from '../../records/conversation.js';
-import { estimateInputTokens } from '../../llm/protocol.js';
+import { estimateInputTokens } from '../../llm/estimate.js';
 import type { ModelMessage } from '../../llm/types.js';
 
 export type ContextUnitKind =

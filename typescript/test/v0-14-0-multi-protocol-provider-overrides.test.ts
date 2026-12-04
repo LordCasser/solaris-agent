@@ -1136,7 +1136,7 @@ test('v0.14.0 live multi-protocol HTTP router: 3 protocols, steer switching + re
       defaultEffort: 'low',
     },
     tools: ['echo_tool', 'slow_tool'],
-    delegation: { allowedProfiles: ['claude_worker'], maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: ['claude_worker'], maxDepth: 2, maxOpenChildren: 2 },
     context: {
       compaction: { model: 'router/claude-msg' },
       recall: { synthesis: true },
@@ -1176,7 +1176,7 @@ test('v0.14.0 live multi-protocol HTTP router: 3 protocols, steer switching + re
   const main = session.conversations.get('main')!;
 
   // Turn 1: router/gpt-resp (OpenAI Responses)
-  await main.followUp('Start with ORBITAL_BEACON_42 ' + 'A'.repeat(400));
+  await main.submit('Start with ORBITAL_BEACON_42 ' + 'A'.repeat(400));
   await main.whenIdle();
 
   // Verify Turn 1 Step 1 & Step 2 hit /oai/v1/responses with cred-openai, mode=resp, x-route=openai, max_output_tokens (NO max_completion_tokens)
@@ -1196,7 +1196,7 @@ test('v0.14.0 live multi-protocol HTTP router: 3 protocols, steer switching + re
   assert.ok(JSON.stringify(recorded[1]!.body.input).includes('enc_gpt_secret_1'));
 
   // Turn 2: start on router/gpt-resp, steer to router/claude-msg mid-tool-loop (NO user message -> unsigned tail!)
-  await main.followUp('Run slow tool then switch model.');
+  await main.submit('Run slow tool then switch model.');
   await slowToolStarted;
   await main.directive('steer', [{ type: 'model', model: 'router/claude-msg' }]);
   releaseSlowTool();
@@ -1306,7 +1306,7 @@ test('v0.14.0 live multi-protocol HTTP router: 3 protocols, steer switching + re
 
   // Purpose 5: recall synthesis (`recall_context({ query })` while bound to `router/gpt-resp`)
   const countBeforeRecall = recorded.length;
-  await main.followUp('Recall the beacon code from compacted history.');
+  await main.submit('Recall the beacon code from compacted history.');
   await main.whenIdle();
   const recallReqs = recorded.slice(countBeforeRecall);
   // Step 1 (oai tool call recall_context) + recall synthesis (oai) + Step 2 (oai final) = 3 requests
@@ -1443,7 +1443,7 @@ test('v0.14.0 custom Protocol decorator mutation preservation, direct defaultPro
   const decSession = await decServer.createSession({ sessionId: 'S_DEC', profileId: 'dec_prof' });
   const decMain = decSession.conversations.get('main')!;
 
-  await decMain.followUp('Hit Anthropic via decorator');
+  await decMain.submit('Hit Anthropic via decorator');
   await decMain.whenIdle();
   await decMain.directive('followUp', [
     { type: 'model', model: 'router/gpt-dec' },
@@ -1657,7 +1657,7 @@ test('v0.14.0 custom Protocol decorator mutation preservation, direct defaultPro
   const sharedSession = await sharedServer.createSession({ sessionId: 'S_SHARED', profileId: 'shared_prof' });
   const sharedMain = sharedSession.conversations.get('main')!;
 
-  await sharedMain.followUp('Call shared wire via OpenAI Responses');
+  await sharedMain.submit('Call shared wire via OpenAI Responses');
   await sharedMain.whenIdle();
   await sharedMain.directive('followUp', [
     { type: 'model', model: 'shared/via-anth' },

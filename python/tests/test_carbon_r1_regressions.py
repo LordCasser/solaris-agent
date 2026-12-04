@@ -454,14 +454,14 @@ def test_p0_7_p1_7_p1_9_send_artifact_auth_autowake_false_and_leaf_gating(tmp_pa
             tools=["make_secret", "hidden_tool"],
             deferred_tools=["hidden_tool"],
             context={"compaction": {"backgroundTriggerRatio": 0.75}},
-            delegation={"allowedProfiles": ["leaf"], "maxDepth": 1, "maxActiveChildren": 4, "allowCommunication": True},
+            delegation={"allowedProfiles": ["leaf"], "maxDepth": 1, "maxOpenChildren": 4, "allowCommunication": True},
         )
         p_leaf = define_profile(
             id="leaf",
             instructions="Leaf",
             models={"default": "prov/fast"},
             tools=[],
-            delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+            delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
         )
 
         # Call sequence on root: make_secret -> done
@@ -965,14 +965,14 @@ def test_r2_p0_1_multi_branch_undo_cross_branch_calls_inbox_foreground_and_cold_
             instructions="Main",
             models={"default": "prov/fast"},
             tools=["ping"],
-            delegation={"allowedProfiles": ["child"], "maxDepth": 1, "maxActiveChildren": 4, "allowCommunication": True},
+            delegation={"allowedProfiles": ["child"], "maxDepth": 1, "maxOpenChildren": 4, "allowCommunication": True},
         )
         p_child = define_profile(
             id="child",
             instructions="Child",
             models={"default": "prov/fast"},
             tools=[],
-            delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+            delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
         )
 
         def proto(req):
@@ -1158,7 +1158,7 @@ def test_r2_p1_2_p1_3_p2_1_p2_3_p2_4_closed_subhandles_cancel_replay_and_compact
             await sess.submit("make_big")
             await sess.when_idle(timeout_s=5.0)
             cref = sess.tool_facts("main")[0]["callRef"]
-            assert sess.records[f"call:{cref}"].get("argumentsOversized") is True
+            assert sess._journal.records[f"call:{cref}"].get("argumentsOversized") is True
 
             # R2-P1-3: directive("cancel", [], cancel_running_tools=True, request_id="c1") sequential & concurrent replay!
             c1, c2 = await asyncio.gather(
@@ -1174,7 +1174,7 @@ def test_r2_p1_2_p1_3_p2_1_p2_3_p2_4_closed_subhandles_cancel_replay_and_compact
 
             # v0.17.0 root survival invariant: closing session root MUST fail with 409 cannot-close-root.
             with pytest.raises(ServiceError) as exc_root_close:
-                await sess.conversations.close("main")
+                await sess.conversations.terminate("main")
             assert exc_root_close.value.code == "cannot-close-root" and exc_root_close.value.status == 409
 
             # R2-P2-1 & R2-P2-4: Closing an IDLE non-root conversation with in-flight compaction cancels compaction
@@ -1190,12 +1190,12 @@ def test_r2_p1_2_p1_3_p2_1_p2_3_p2_4_closed_subhandles_cancel_replay_and_compact
             await sess.when_idle(timeout_s=5.0)
             comp_task = asyncio.create_task(sess.compact("child_idle_comp"))
             await asyncio.wait_for(comp_started.wait(), timeout=2.0)
-            await sess.conversations.close("child_idle_comp")
+            await sess.conversations.terminate("child_idle_comp")
             with pytest.raises((asyncio.CancelledError, Exception)):
                 await comp_task
             pending_attempts = [
                 (k, v.get("status"))
-                for k, v in sess.records.items()
+                for k, v in sess._journal.records.items()
                 if k.startswith("attempt:") and isinstance(v, dict) and v.get("status") == "pending"
             ]
             assert pending_attempts == []

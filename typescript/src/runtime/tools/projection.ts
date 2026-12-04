@@ -446,8 +446,8 @@ export function collaborationErrorReceiptAndRecord(
     message = pauseReason !== undefined
       ? `Target conversation is paused (${pauseReason}) and cannot accept conversation_delegate until resumed by the host.`
       : 'Target conversation is paused and cannot accept conversation_delegate until resumed by the host.';
-  } else if (code === 'max-active-children' && toolName === 'conversation_spawn') {
-    message = 'Active child conversation limit reached. Close finished persistent child conversations with conversation_close to free a slot.';
+  } else if (code === 'max-open-children' && toolName === 'conversation_spawn') {
+    message = 'Open child conversation limit reached. Terminate finished persistent child conversations with conversation_terminate to free a slot.';
   }
 
   return boundedErrorReceiptAndRecord(code, message, details);

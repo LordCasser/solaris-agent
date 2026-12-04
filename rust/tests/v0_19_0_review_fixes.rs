@@ -18,7 +18,7 @@ use solaris_agent::{
     BindingFallbackPolicy, ConversationConfigurePatch, ConversationToolPool,
     CreateConversationOptions, CreateSessionOptions, DelegationOptions, DirectiveBehavior,
     DirectiveOptions, Error, ForkSessionOptions, HumanInteractionOptions, ModelStream,
-    OverrideScope, PERSISTENT_RUNTIME_EVENT_KINDS, PostEventOptions, ProfileLimits, ProfileOptions,
+    OverrideScope, PERSISTENT_RUNTIME_EVENT_KINDS, PostToInboxOptions, ProfileLimits, ProfileOptions,
     Protocol, RetentionPolicy, SessionOverridesPatch, SettleDecision, SidebandOptions,
     TRANSIENT_RUNTIME_EVENT_KINDS, ToolOptions, ToolOverrideState, UpdateSurfacePatch,
     create_agent_server, define_profile, define_tool, is_reserved_tool_name,
@@ -91,7 +91,7 @@ fn deleg_opts(allowed: Vec<&str>, max_depth: u32, max_children: u32) -> Delegati
     DelegationOptions {
         allowed_profiles: allowed.into_iter().map(str::to_owned).collect(),
         max_depth,
-        max_active_children: max_children,
+        max_open_children: max_children,
         default_retention: None,
         allow_communication: Some(true),
         allow_configure: None,
@@ -1757,7 +1757,7 @@ async fn r_p1_5_6_7_reparent_chunked_budget_and_reserved_namespace() {
         c_b.conversation_id = Some("c_b".into());
         c_b.parent_id = Some("main".into());
         sess.conversations().create(c_b).await.unwrap();
-        sess.conversations().close("c_a").await.unwrap();
+        sess.conversations().terminate("c_a").await.unwrap();
 
         let e_src = sess.conversations().reparent("c_a", "c_b").await.unwrap_err();
         assert_eq!(e_src.status, 409);
@@ -1781,7 +1781,7 @@ async fn r_p1_5_6_7_reparent_chunked_budget_and_reserved_namespace() {
         }
         sess.conversations().set_foreground("wide_leaf_119").await.unwrap();
         let lines_before = read_journal_lines(dir.path(), "s-p1-567").len();
-        sess.conversations().close("wide_root").await.unwrap();
+        sess.conversations().terminate("wide_root").await.unwrap();
         let lines_after = read_journal_lines(dir.path(), "s-p1-567");
         let close_rows = &lines_after[lines_before..];
         assert!(
@@ -3188,7 +3188,7 @@ async fn r3_p1_1_wide_subtree_close_durable_intent_crash_recovery() {
     sess.conversations().set_foreground("child_000").await.unwrap();
 
     // Perform full wide subtree close on `parent_c`.
-    sess.conversations().close("parent_c").await.unwrap();
+    sess.conversations().terminate("parent_c").await.unwrap();
     // Session is quiescent & pointReady (rebind succeeds).
     sess.rebind(None, None).await.unwrap();
     sess.close().await;
@@ -3353,9 +3353,9 @@ async fn r3_p1_1_wide_subtree_close_durable_intent_crash_recovery() {
             .code,
         "conversation-closed"
     );
-    let mut pe = PostEventOptions::new("host", "ping");
+    let mut pe = PostToInboxOptions::new("host", "ping");
     pe.conversation_id = Some(unsealed_cid.clone());
-    assert_eq!(sess_c.post_event(pe).await.unwrap_err().code, "target-closed");
+    assert_eq!(sess_c.post_to_inbox(pe).await.unwrap_err().code, "target-closed");
     assert_eq!(
         sess_c
             .compact(Some(&unsealed_cid), None)
@@ -4092,7 +4092,7 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
     let child_count = 55usize;
 
     // ------------------------------------------------------------------------
-    // Case A: Retry `conversations().close("conv_a")` directly after a Batch-1 crash
+    // Case A: Retry `conversations().terminate("conv_a")` directly after a Batch-1 crash
     // where `conv_a` was ALREADY sealed `"closed"` in Batch 1 while its Phase 2/3 records
     // (running turn, running call, unpaired assistant(toolCalls), pending ask_user HITL,
     // queued inbox, queued followUp directive) were NOT yet committed!
@@ -4132,9 +4132,9 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
         }
         assert!(!ask_iid.is_empty(), "conv_a must have pending ask_user");
 
-        let mut pe = PostEventOptions::new("host", "queued-inbox-for-a");
+        let mut pe = PostToInboxOptions::new("host", "queued-inbox-for-a");
         pe.conversation_id = Some("conv_a".into());
-        sess.post_event(pe).await.unwrap();
+        sess.post_to_inbox(pe).await.unwrap();
         sess.directive(
             "followUp",
             vec![DirectiveBehavior::Message("queued-followup-for-a".into()).to_json()],
@@ -4160,7 +4160,7 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
         fs::write(mid_sess_dir.join("journal.jsonl"), &sigkill_bytes).unwrap();
         let srv_mid = create_agent_server(make_hitl_opts(mid_dir.path())).unwrap();
         let sess_mid = srv_mid.open_session(sid).await.unwrap();
-        sess_mid.conversations().close("conv_a").await.unwrap();
+        sess_mid.conversations().terminate("conv_a").await.unwrap();
         sess_mid.close().await;
         srv_mid.close().await;
 
@@ -4202,8 +4202,8 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
             "sanity: Batch-1 crash MUST leave conv_a's running turn unsettled"
         );
 
-        // Retry `conversations().close("conv_a")` directly (WITHOUT calling `recover()`)!
-        let close_res = sess_c.conversations().close("conv_a").await.unwrap();
+        // Retry `conversations().terminate("conv_a")` directly (WITHOUT calling `recover()`)!
+        let close_res = sess_c.conversations().terminate("conv_a").await.unwrap();
         assert_eq!(close_res["lifecycle"], json!("closed"));
         assert_eq!(
             close_res["closedAt"], orig_closed_at,
@@ -4254,7 +4254,7 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
         forked.close().await;
 
         // Subsequent idempotent `close("conv_a")` stays clean and preserves `closedAt`.
-        let idem = sess_c.conversations().close("conv_a").await.unwrap();
+        let idem = sess_c.conversations().terminate("conv_a").await.unwrap();
         assert_eq!(idem["closedAt"], orig_closed_at);
 
         sess_c.close().await;
@@ -4262,7 +4262,7 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
     }
 
     // ------------------------------------------------------------------------
-    // Case B: Ancestor `conversations().close("anc_a")` over a crashed descendant
+    // Case B: Ancestor `conversations().terminate("anc_a")` over a crashed descendant
     // `subtree-close:mid_b` (`anc_a -> mid_b -> g_000..g_054`), where `mid_b` was sealed
     // in Batch 1 with active Phase 2/3 residuals and some `g_i` remain unclosed!
     // ------------------------------------------------------------------------
@@ -4305,9 +4305,9 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
         }
         assert!(!ask_iid.is_empty(), "mid_b must have pending ask_user");
 
-        let mut pe = PostEventOptions::new("host", "queued-inbox-for-b");
+        let mut pe = PostToInboxOptions::new("host", "queued-inbox-for-b");
         pe.conversation_id = Some("mid_b".into());
-        sess.post_event(pe).await.unwrap();
+        sess.post_to_inbox(pe).await.unwrap();
         sess.directive(
             "followUp",
             vec![DirectiveBehavior::Message("queued-followup-for-b".into()).to_json()],
@@ -4329,7 +4329,7 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
         fs::write(mid_sess_dir.join("journal.jsonl"), &sigkill_bytes).unwrap();
         let srv_mid = create_agent_server(make_hitl_opts(mid_dir.path())).unwrap();
         let sess_mid = srv_mid.open_session(sid).await.unwrap();
-        sess_mid.conversations().close("mid_b").await.unwrap();
+        sess_mid.conversations().terminate("mid_b").await.unwrap();
         sess_mid.close().await;
         srv_mid.close().await;
 
@@ -4360,7 +4360,7 @@ async fn r4_p0_1_close_retry_after_batch1_crash_and_nested_descendant_intent() {
         );
 
         // Close ancestor `anc_a` directly over crashed descendant `subtree-close:mid_b`!
-        sess_c.conversations().close("anc_a").await.unwrap();
+        sess_c.conversations().terminate("anc_a").await.unwrap();
 
         assert_eq!(
             sess_c.conversation("anc_a").unwrap().record().unwrap()["lifecycle"],
@@ -4469,7 +4469,7 @@ async fn r4_p1_2_rewind_clears_and_restores_subtree_close_intent() {
 
     // Run wide close (`> 512 KiB`) which creates `subtree-close:parent_c` (closing -> completed)
     // and then complete another turn to create a safePoint AFTER the wide close.
-    sess.conversations().close("parent_c").await.unwrap();
+    sess.conversations().terminate("parent_c").await.unwrap();
     assert_eq!(
         latest_journal_record(dir.path(), sid, "subtree-close:parent_c").unwrap()["status"],
         json!("completed")

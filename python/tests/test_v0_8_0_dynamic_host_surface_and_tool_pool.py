@@ -26,7 +26,7 @@ from solaris_agent import (
 )
 from solaris_agent.runtime.context.messages import fold_tool_history_to_text
 from solaris_agent.surface.tool_pool import compute_tool_changes_notice
-from solaris_agent.definitions.mcp_tool import McpToolSource, convert_face
+from solaris_agent.runtime.tools.mcp_tool import McpToolSource, convert_face
 from solaris_agent.llm.anthropic_messages import _wire_input as anthropic_wire_input
 from solaris_agent.llm.chat_completions import _wire_input as chat_wire_input
 from solaris_agent.llm.openai_responses import _wire_input as responses_wire_input
@@ -253,8 +253,8 @@ def test_tool_taxonomy_partition_conflicts_and_startup_mcp_preservation(tmp_path
             },
         )
         try:
-            assert srv.surface.tool_groups["mcp:inferred"].kind == "mcp"
-            assert srv.surface.tool_groups["custom:default"].kind == DEFAULT_TOOL_KIND
+            assert srv._surface.tool_groups["mcp:inferred"].kind == "mcp"
+            assert srv._surface.tool_groups["custom:default"].kind == DEFAULT_TOOL_KIND
 
             # Replace static core tools while keeping startup mcp_sources intact
             p_main_2 = define_profile(
@@ -266,9 +266,9 @@ def test_tool_taxonomy_partition_conflicts_and_startup_mcp_preservation(tmp_path
             )
             upd = await srv.update_surface(profiles=[p_main_2], registered_tools=[t_static_2])
             assert upd["changed"] is True
-            assert "mcp_s1_ping" in srv.surface.core_tools
-            assert "static_2" in srv.surface.core_tools
-            assert "static_1" not in srv.surface.core_tools
+            assert "mcp_s1_ping" in srv._surface.core_tools
+            assert "static_2" in srv._surface.core_tools
+            assert "static_1" not in srv._surface.core_tools
         finally:
             await srv.close()
 
@@ -375,7 +375,7 @@ def test_intersect_group_patterns_and_delegation_convergence_matrix(tmp_path: Pa
             delegation={
                 "allowedProfiles": ["dyn_child", "locked_child"],
                 "maxDepth": 3,
-                "maxActiveChildren": 5,
+                "maxOpenChildren": 5,
             },
         )
         p_dyn_child = define_profile(
@@ -384,7 +384,7 @@ def test_intersect_group_patterns_and_delegation_convergence_matrix(tmp_path: Pa
             models={"default": "prov/fast"},
             tools=["core_b", "core_c"],
             tool_pool={"mode": "dynamic", "groups": ["mcp:git*", "other:*"], "dynamicDelivery": "eager"},
-            delegation={"allowedProfiles": ["dyn_child"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["dyn_child"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_locked_child = define_profile(
             id="locked_child",
@@ -392,7 +392,7 @@ def test_intersect_group_patterns_and_delegation_convergence_matrix(tmp_path: Pa
             models={"default": "prov/fast"},
             tools=["core_a", "core_c"],
             tool_pool={"mode": "locked"},
-            delegation={"allowedProfiles": ["dyn_child"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["dyn_child"], "maxDepth": 2, "maxOpenChildren": 2},
         )
 
         srv = create_agent_server(
@@ -538,8 +538,8 @@ def test_update_surface_concurrency_closure_refresh_and_retired_drain(tmp_path: 
                 srv.update_surface(tool_groups={"mcp:slack": {"tools": [t_slack]}}),
             )
             assert r1["changed"] is True and r2["changed"] is True
-            assert set(srv.surface.tool_groups.keys()) == {"mcp:github", "mcp:slack"}
-            gen_after_inject = srv.surface.generation
+            assert set(srv._surface.tool_groups.keys()) == {"mcp:github", "mcp:slack"}
+            gen_after_inject = srv._surface.generation
 
             # 2) True no-op -> changed=False, same generation
             noop_res = await srv.update_surface(tool_groups={"mcp:slack": {"tools": [t_slack]}})
@@ -617,7 +617,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
             id="main",
             instructions="M",
             models={"default": "prov/fast", "allowed": ["prov/fast", "prov/pro"]},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_worker = define_profile(
             id="worker",
@@ -654,7 +654,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
 
             # Create child with worker profile, switch main to prov/pro, capture frozen branch point, then rewind!
             c = await sess.conversations.create(profile_id="worker", parent_id="main", conversation_id="w-old")
-            await c.close()
+            await c.terminate()
             await sess.directive("followUp", [{"type": "model", "model": "prov/pro"}])
             sp_on_frozen = sess.safe_points()[-1]["pointId"]
 
@@ -673,7 +673,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
                 id="main",
                 instructions="M",
                 models={"default": "prov/fast", "allowed": ["prov/fast"]},
-                delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 2},
+                delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 2},
             )
             with pytest.raises(ServiceError) as exc_mod1:
                 await srv.update_surface(providers=[prov_one_model], profiles=[p_main_one, p_worker])
@@ -1585,7 +1585,7 @@ def test_three_point_pre_dispatch_recheck_and_crash_recovery(tmp_path: Path):
             sess._closed = True
             sess.drivers["main"]._turn_task.cancel()
             await asyncio.gather(sess.drivers["main"]._turn_task, return_exceptions=True)
-            sess.journal.close()
+            sess._journal.close()
             srv_3a._open_sessions.clear()
         finally:
             await srv_3a.close()
@@ -1772,8 +1772,8 @@ def test_sideband_dual_mode_inherit_vs_disabled_across_three_wire_adapters(tmp_p
                 assert "[tool_result name=calc" in joined
 
             # Budget check on persisted FrozenRequests: disabled < inherit
-            req_inh = sess.records[f"request:{r_inh['requestRef']}"]
-            req_dis = sess.records[f"request:{r_dis['requestRef']}"]
+            req_inh = sess._journal.records[f"request:{r_inh['requestRef']}"]
+            req_dis = sess._journal.records[f"request:{r_dis['requestRef']}"]
             assert req_dis["estimatedInputTokens"] < req_inh["estimatedInputTokens"]
 
             # Wire adapter verification across ALL 3 protocols: ZERO tool_use/tool_result/function_call/tool_calls!
@@ -1818,7 +1818,7 @@ def test_rewind_fork_tool_changes_baseline_and_descriptor_v5_and_ask_inherit(tmp
             delegation={
                 "allowedProfiles": ["peer"],
                 "maxDepth": 2,
-                "maxActiveChildren": 2,
+                "maxOpenChildren": 2,
                 "allowCommunication": True,
             },
         )

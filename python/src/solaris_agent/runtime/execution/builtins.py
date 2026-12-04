@@ -26,13 +26,13 @@ from ...surface.tool_pool import resolve_conversation_tool_states
 from ...util.json_copy import clone, serialized_inner_json_bytes
 from ..collaboration.ask import parse_ask_arguments, run_conversation_ask
 from ..collaboration.cancel import parse_cancel_arguments, run_conversation_cancel
-from ..collaboration.close import parse_close_arguments, run_conversation_close
 from ..collaboration.configure import parse_configure_arguments, run_conversation_configure
 from ..collaboration.delegate import parse_delegate_arguments, run_conversation_delegate_locked
 from ..collaboration.inbox import load_queued_inbox
 from ..collaboration.observe import parse_observe_arguments, run_conversation_observe
 from ..collaboration.send import parse_send_arguments, run_conversation_send_locked
 from ..collaboration.spawn import parse_spawn_arguments, run_conversation_spawn
+from ..collaboration.terminate import parse_terminate_arguments, run_conversation_terminate
 from .recall import format_recall_receipt, parse_recall_arguments, run_recall_context
 from ..context.schedule_projection import collect_undelivered_late_settled
 from ..interaction import (
@@ -53,7 +53,7 @@ from ..tools.projection import build_skill_overflow_preview
 from ..tools.records import bounded_error_receipt_and_record, call_change, error_content
 from ..tools.submit_turn_output import evaluate_turn_output
 from .boundary import CallbackContext, conv_meta_pair
-from .recovery import await_interaction_or_abort
+from .recovery_hitl import await_interaction_or_abort
 
 
 def collaboration_error_receipt_and_record(
@@ -80,9 +80,9 @@ def collaboration_error_receipt_and_record(
                 )
             else:
                 message = "Target conversation is closed; use conversation_ask for read-only inspection."
-        elif code == "max-active-children" and tool_name == "conversation_spawn":
+        elif code == "max-open-children" and tool_name == "conversation_spawn":
             message = (
-                "Maximum active child conversations reached; use conversation_close to reclaim "
+                "Maximum open child conversations reached; use conversation_terminate to reclaim "
                 "finished persistent child conversations."
             )
         elif code == "cannot-close-root":
@@ -139,7 +139,7 @@ def schedule_submit_output_call(batch_ctx: Any, entry: dict[str, Any]) -> None:
                     )
                 return
             if batch_ctx.scheduling_enabled and collect_undelivered_late_settled(
-                host.records, conversation_id=cid, turn_id=batch_ctx.turn_id
+                host._journal.records, conversation_id=cid, turn_id=batch_ctx.turn_id
             ):
                 await batch_ctx.commit_call_terminal(
                     _e,
@@ -387,7 +387,7 @@ def schedule_ask_user_call(batch_ctx: Any, entry: dict[str, Any], raw_parsed: An
 
 
 def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_parsed: Any) -> None:
-    """Schedule cross-conversation collaboration tools (``observe``, ``spawn``, ``send``, ``cancel``, ``close``, ``ask``)."""
+    """Schedule cross-conversation collaboration tools (``spawn``, ``configure``, ``cancel``, ``terminate``, ``observe``, ``ask``, ``delegate``, ``send``)."""
     driver = batch_ctx.driver
     host = driver.host
     cid = driver.cid
@@ -435,7 +435,7 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                         snapshot_item=lambda i: host.snapshot_observe_item(i, caller_id=cid),
                         has_queued_inbox=lambda i: any(
                             m.get("wake", "always") != "never"
-                            for m in load_queued_inbox(host.records, i)
+                            for m in load_queued_inbox(host._journal.records, i)
                         ),
                         has_interruptive_boundary=driver.has_interruptive_boundary,
                         subscribe_events=host.subscribe_state_events,
@@ -558,14 +558,14 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     snapshot_item=lambda i: host.snapshot_observe_item(i, caller_id=cid),
                     has_queued_inbox=lambda i: any(
                         m.get("wake", "always") != "never"
-                        for m in load_queued_inbox(host.records, i)
+                        for m in load_queued_inbox(host._journal.records, i)
                     ),
                     has_interruptive_boundary=driver.has_interruptive_boundary,
                     subscribe_events=host.subscribe_state_events,
                     has_unseen_settled_delegation=lambda tids: any(
                         d.get("targetConversationId") in set(tids)
                         for d in load_unseen_settled_delegations_for_turn(
-                            host.records, cid, batch_ctx.turn_id
+                            host._journal.records, cid, batch_ctx.turn_id
                         )
                     ),
                     pre_acquired_release=_rel,
@@ -723,7 +723,7 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                         parsed,
                         caller_id=cid,
                         call_ref=_e["callRef"],
-                        records=host.records,
+                        records=host._journal.records,
                         get_conversation=host.get_conversation,
                         commit_changes=host.commit_changes,
                         wake_target=host.wake_peer,
@@ -738,12 +738,12 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     caller_id=cid,
                     cancel_subtree=host.cancel_subtree,
                 )
-            elif _e["name"] == "conversation_close":
-                parsed = parse_close_arguments(_rp)
-                val = await run_conversation_close(
+            elif _e["name"] == "conversation_terminate":
+                parsed = parse_terminate_arguments(_rp)
+                val = await run_conversation_terminate(
                     parsed,
                     caller_id=cid,
-                    close_subtree=host.close_subtree,
+                    terminate_subtree=host.terminate_subtree,
                 )
             else:
                 assert _pask is not None
@@ -940,7 +940,7 @@ async def execute_builtin_tool(
         else:
             limit = None
         page, encoded = read_artifact_page(
-            records=host.records,
+            records=host._journal.records,
             artifacts_dir=host.artifacts_dir,
             caller_cid=cid,
             artifact_ref=artifact_ref,
@@ -972,9 +972,9 @@ async def execute_builtin_tool(
         limit = int(raw_parsed.get("limit", 10))
         conv = host.get_conversation(cid)
         eff_surface = (
-            compose_turn_surface(pinned_core, host.surface)
+            compose_turn_surface(pinned_core, host._surface)
             if pinned_core is not None
-            else host.surface
+            else host._surface
         )
         matches: list[dict[str, Any]] = []
         admitted_names: list[str] = []
@@ -984,8 +984,8 @@ async def execute_builtin_tool(
                 profile=profile,
                 conv_record=conv,
                 memory_overrides=host._memory_overrides,
-                session_overrides=load_session_overrides(host.records),
-                journal=host.journal,
+                session_overrides=load_session_overrides(host._journal.records),
+                journal=host._journal,
             )
             for tdef in resolved["deferred_pool"]:
                 t_grp = tdef.group or DEFAULT_TOOL_GROUP
@@ -1020,7 +1020,7 @@ async def execute_builtin_tool(
         limit_val = raw_parsed["limit"] if "limit" in raw_parsed else DEFAULT_SEARCH_SKILLS_LIMIT
         conv = host.get_conversation(cid)
         loaded_skills = list((conv or {}).get("activeBinding", {}).get("loadedSkills") or ())
-        eff_surface = pinned_core if pinned_core is not None else host.surface
+        eff_surface = pinned_core if pinned_core is not None else host._surface
         res = search_surface_skills(
             profile=profile,
             loaded_skill_ids=loaded_skills,
@@ -1042,7 +1042,7 @@ async def execute_builtin_tool(
             raise ServiceError("invalid-arguments", 400, {"field": "id"})
         assert isinstance(sid, str)
 
-        eff_surface = pinned_core if pinned_core is not None else host.surface
+        eff_surface = pinned_core if pinned_core is not None else host._surface
         allowed_ids = set(resolve_profile_allowed_skill_ids(profile, eff_surface.skills))
         if sid not in allowed_ids or sid not in eff_surface.skills:
             raise ServiceError("skill-not-found", 404, {"skillId": sid})

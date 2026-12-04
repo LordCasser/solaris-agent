@@ -163,25 +163,56 @@ def build_delegation_record(
     return rec
 
 
-def load_all_delegations(records: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return all active-branch ``delegation:*`` records sorted deterministically."""
+def load_all_delegations(
+    records: Mapping[str, Any],
+    *,
+    statuses: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return active-branch ``delegation:*`` records sorted deterministically, pre-filtering via ``SecondaryMetaIndex`` before ``records.get``."""
     journal = getattr(records, "_journal", None)
     sec = getattr(journal, "secondary_meta", None) if journal is not None else None
     items: list[dict[str, Any]] = []
     if sec is not None and hasattr(sec, "active_delegations"):
-        for key in list(sec.active_delegations):
+        if (
+            statuses is not None
+            and statuses <= OPEN_DELEGATION_STATUSES
+            and hasattr(sec, "active_open_delegations")
+        ):
+            keys_iter = list(sec.active_open_delegations)
+        else:
+            keys_iter = list(sec.active_delegations)
+        for key in keys_iter:
+            if statuses is not None:
+                entry = sec.active_delegations.get(key)
+                if entry is None or entry[1].get("status") not in statuses:
+                    continue
             val = records.get(key)
-            if isinstance(val, dict):
+            if isinstance(val, dict) and (statuses is None or val.get("status") in statuses):
                 items.append(val)
     else:
         for key in records:
             if not key.startswith(DELEGATION_PREFIX):
                 continue
             val = records.get(key)
-            if isinstance(val, dict):
+            if isinstance(val, dict) and (statuses is None or val.get("status") in statuses):
                 items.append(val)
     items.sort(key=lambda d: (d.get("createdAt", ""), d.get("delegationRef", "")))
     return items
+
+
+def _turn_delegation_index(
+    records: Mapping[str, Any],
+    delegator_conversation_id: str,
+    delegator_turn_id: str,
+) -> tuple[Any, set[str] | None]:
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None and hasattr(sec, "active_delegations_by_turn"):
+        bucket = sec.active_delegations_by_turn.get(
+            (delegator_conversation_id, delegator_turn_id)
+        )
+        return sec, (set(bucket) if bucket else set())
+    return None, None
 
 
 def load_delegations_for_delegator_turn(
@@ -189,7 +220,22 @@ def load_delegations_for_delegator_turn(
     delegator_conversation_id: str,
     delegator_turn_id: str,
 ) -> list[dict[str, Any]]:
-    """Return all delegations initiated by ``(delegator_conversation_id, delegator_turn_id)``."""
+    """Return all delegations initiated by ``(delegator_conversation_id, delegator_turn_id)`` in O(turn delegations)."""
+    sec, keys = _turn_delegation_index(records, delegator_conversation_id, delegator_turn_id)
+    if sec is not None and keys is not None:
+        if not keys:
+            return []
+        items: list[dict[str, Any]] = []
+        for key in keys:
+            val = records.get(key)
+            if (
+                isinstance(val, dict)
+                and val.get("delegatorConversationId") == delegator_conversation_id
+                and val.get("delegatorTurnId") == delegator_turn_id
+            ):
+                items.append(val)
+        items.sort(key=lambda d: (d.get("createdAt", ""), d.get("delegationRef", "")))
+        return items
     return [
         d
         for d in load_all_delegations(records)
@@ -204,6 +250,25 @@ def load_open_delegations_for_turn(
     delegator_turn_id: str,
 ) -> list[dict[str, Any]]:
     """Return open (``queued`` / ``running``) delegations for ``(delegator_conversation_id, delegator_turn_id)``."""
+    sec, keys = _turn_delegation_index(records, delegator_conversation_id, delegator_turn_id)
+    if sec is not None and keys is not None:
+        if not keys:
+            return []
+        items: list[dict[str, Any]] = []
+        for key in keys:
+            entry = sec.active_delegations.get(key)
+            if entry is None or entry[1].get("status") not in OPEN_DELEGATION_STATUSES:
+                continue
+            val = records.get(key)
+            if (
+                isinstance(val, dict)
+                and val.get("status") in OPEN_DELEGATION_STATUSES
+                and val.get("delegatorConversationId") == delegator_conversation_id
+                and val.get("delegatorTurnId") == delegator_turn_id
+            ):
+                items.append(val)
+        items.sort(key=lambda d: (d.get("createdAt", ""), d.get("delegationRef", "")))
+        return items
     return [
         d
         for d in load_delegations_for_delegator_turn(
@@ -219,6 +284,34 @@ def load_unseen_settled_delegations_for_turn(
     delegator_turn_id: str,
 ) -> list[dict[str, Any]]:
     """Return settled delegations for ``(delegator_conversation_id, delegator_turn_id)`` not yet delivered or observed."""
+    sec, keys = _turn_delegation_index(records, delegator_conversation_id, delegator_turn_id)
+    if sec is not None and keys is not None:
+        if not keys:
+            return []
+        items: list[dict[str, Any]] = []
+        for key in keys:
+            entry = sec.active_delegations.get(key)
+            if entry is None:
+                continue
+            dm = entry[1]
+            if (
+                dm.get("status") not in SETTLED_DELEGATION_STATUSES
+                or dm.get("deliveredToDelegator") is True
+                or dm.get("observedByDelegator") is True
+            ):
+                continue
+            val = records.get(key)
+            if (
+                isinstance(val, dict)
+                and val.get("delegatorConversationId") == delegator_conversation_id
+                and val.get("delegatorTurnId") == delegator_turn_id
+                and val.get("status") in SETTLED_DELEGATION_STATUSES
+                and val.get("deliveredToDelegator") is not True
+                and val.get("observedByDelegator") is not True
+            ):
+                items.append(val)
+        items.sort(key=lambda d: (d.get("createdAt", ""), d.get("delegationRef", "")))
+        return items
     return [
         d
         for d in load_delegations_for_delegator_turn(
@@ -240,11 +333,40 @@ def load_open_delegations_targeting(
     statuses: frozenset[str] = OPEN_DELEGATION_STATUSES,
 ) -> list[dict[str, Any]]:
     """Return open delegations targeting ``target_conversation_id`` (optionally matching ``target_turn_id``)."""
-    out: list[dict[str, Any]] = []
-    for d in load_all_delegations(records):
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None and hasattr(sec, "active_delegations"):
+        keys_iter = (
+            list(sec.active_open_delegations)
+            if (statuses <= OPEN_DELEGATION_STATUSES and hasattr(sec, "active_open_delegations"))
+            else list(sec.active_delegations)
+        )
+        out: list[dict[str, Any]] = []
+        for key in keys_iter:
+            entry = sec.active_delegations.get(key)
+            if entry is None:
+                continue
+            dm = entry[1]
+            if dm.get("targetConversationId") != target_conversation_id:
+                continue
+            if dm.get("status") not in statuses:
+                continue
+            if target_turn_id is not None and dm.get("targetTurnId") != target_turn_id:
+                continue
+            val = records.get(key)
+            if (
+                isinstance(val, dict)
+                and val.get("targetConversationId") == target_conversation_id
+                and val.get("status") in statuses
+                and (target_turn_id is None or val.get("targetTurnId") == target_turn_id)
+            ):
+                out.append(val)
+        out.sort(key=lambda d: (d.get("createdAt", ""), d.get("delegationRef", "")))
+        return out
+
+    out = []
+    for d in load_all_delegations(records, statuses=statuses):
         if d.get("targetConversationId") != target_conversation_id:
-            continue
-        if d.get("status") not in statuses:
             continue
         if target_turn_id is not None and d.get("targetTurnId") != target_turn_id:
             continue

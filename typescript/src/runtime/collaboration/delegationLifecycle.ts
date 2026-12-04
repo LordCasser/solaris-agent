@@ -184,7 +184,7 @@ export function collectActiveDelegationMirrorEdges(
     convCache.set(cid, parsed);
     return parsed;
   };
-  for (const d of loadDelegations(records)) {
+  for (const d of loadDelegations(records, meta => isOpenDelegationStatus(meta.status))) {
     if (!isOpenDelegationStatus(d.status)) continue;
     const delegator = readConv(d.delegatorConversationId);
     if (delegator !== null && delegator.lifecycle === 'active' && delegator.activeTurnId === d.delegatorTurnId) {
@@ -205,7 +205,7 @@ export function collectDelegatorTurnOpenCallRefs(
   delegatorCid: string,
   delegatorTurnId: string,
 ): string[] {
-  return loadDelegationsForTurn(records, delegatorCid, delegatorTurnId)
+  return loadDelegationsForTurn(records, delegatorCid, delegatorTurnId, meta => isOpenDelegationStatus(meta.status))
     .filter(d => isOpenDelegationStatus(d.status))
     .map(d => d.delegationRef);
 }
@@ -217,7 +217,12 @@ export function collectUndeliveredSettledDelegations(
   delegatorCid: string,
   delegatorTurnId: string,
 ): DelegationRecord[] {
-  const list = loadDelegationsForTurn(records, delegatorCid, delegatorTurnId).filter(
+  const list = loadDelegationsForTurn(
+    records,
+    delegatorCid,
+    delegatorTurnId,
+    meta => !isOpenDelegationStatus(meta.status) && meta.deliveredToDelegator !== true && meta.observedByDelegator !== true,
+  ).filter(
     d => !isOpenDelegationStatus(d.status) && !d.deliveredToDelegator && !d.observedByDelegator,
   );
   list.sort((a, b) => {
@@ -239,7 +244,12 @@ export function hasUnseenSettledDelegationForTargets(
 ): boolean {
   if (targetIds.length === 0) return false;
   const targets = new Set(targetIds);
-  for (const d of loadDelegationsForTurn(records, callerId, callerTurnId)) {
+  for (const d of loadDelegationsForTurn(
+    records,
+    callerId,
+    callerTurnId,
+    meta => targets.has(meta.cid) && !isOpenDelegationStatus(meta.status) && meta.deliveredToDelegator !== true && meta.observedByDelegator !== true,
+  )) {
     if (
       targets.has(d.targetConversationId)
       && !isOpenDelegationStatus(d.status)
@@ -280,7 +290,12 @@ export function isDelegationHitlBlocked(params: {
   if (targetConv === undefined || targetConv.lifecycle !== 'active') return false;
   if (hasPendingInteraction(targetCid)) return true;
   if (!isInDelegationGateWait(targetCid) || targetConv.activeTurnId === null) return false;
-  const childOpen = loadDelegationsForTurn(records, targetCid, targetConv.activeTurnId).filter(child =>
+  const childOpen = loadDelegationsForTurn(
+    records,
+    targetCid,
+    targetConv.activeTurnId,
+    meta => isOpenDelegationStatus(meta.status),
+  ).filter(child =>
     isOpenDelegationStatus(child.status),
   );
   if (childOpen.length === 0) return false;

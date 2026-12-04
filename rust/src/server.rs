@@ -3,6 +3,7 @@
 
 pub mod agent_server;
 mod lifecycle;
+mod options;
 mod readonly;
 mod surface_update;
 

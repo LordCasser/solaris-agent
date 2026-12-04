@@ -29,7 +29,7 @@ async fn layer_3_sideband_kv_parity_meta_and_closed_ask() {
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["peer".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -39,7 +39,7 @@ async fn layer_3_sideband_kv_parity_meta_and_closed_ask() {
     p_peer.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -128,7 +128,7 @@ async fn layer_3_sideband_kv_parity_meta_and_closed_ask() {
     let p1 = sess.conversations().create(p1_opts).await.unwrap();
     p1.submit("peer info", None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
-    p1.close().await.unwrap();
+    p1.terminate().await.unwrap();
     assert_eq!(p1.record().unwrap()["lifecycle"], json!("closed"));
 
     sess.submit("ask peer", None, None).await.unwrap();
@@ -168,7 +168,7 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["leaf".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -178,7 +178,7 @@ async fn layer_3_send_artifact_auth_autowake_false_observe_and_descendant_cancel
     p_leaf.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()

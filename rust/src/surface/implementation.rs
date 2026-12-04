@@ -110,9 +110,11 @@ fn structural_profile_descriptor(
     });
 
     let delegation = profile.delegation.as_ref().map(|d| {
+        // Keep internal v7 descriptor key `"maxActiveChildren"` so existing v0.19.0 v7 volumes
+        // open seamlessly with zero `409 implementation-incompatible`.
         json!({
             "maxDepth": d.max_depth,
-            "maxActiveChildren": d.max_active_children,
+            "maxActiveChildren": d.max_open_children,
             "defaultRetention": d.default_retention.map(|r| r.as_str()),
             "allowCommunication": d.allow_communication,
             "inheritSkills": d.inherit_skills.as_str(),

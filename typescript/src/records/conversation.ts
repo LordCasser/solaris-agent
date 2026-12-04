@@ -153,7 +153,7 @@ export type TurnRecord = {
   readonly finishedAt?: string;
 };
 
-export type PostEventWakeMode = 'always' | 'if_active' | 'never';
+export type PostToInboxWakeMode = 'always' | 'if_active' | 'never';
 
 export type InboxMessageRecord = {
   readonly messageId: string;
@@ -169,7 +169,7 @@ export type InboxMessageRecord = {
   readonly producerCallRefs?: Readonly<Record<string, string>>;
   readonly coalesceKey?: string;
   readonly coalesceCount?: number;
-  readonly wake?: PostEventWakeMode;
+  readonly wake?: PostToInboxWakeMode;
   readonly status: 'queued' | 'delivered' | 'cancelled';
   readonly createdAt: string;
   readonly updatedAt?: string;
@@ -268,7 +268,6 @@ export type PendingDirectiveRecord = {
   /** Omitted on compact `status === 'reclaimed'` tombstones. */
   readonly nextBinding?: ActiveBinding;
   readonly nextMaxSessionTokens?: number | null;
-  readonly closeConversation?: boolean;
   readonly reclaimQueuedInputs?: boolean;
   readonly cancelRunningTools?: boolean;
   readonly discardUncommittedDraft?: boolean;
@@ -437,6 +436,15 @@ export function pendingDirectiveChange(record: PendingDirectiveRecord): Change {
   return { id: pendingDirectiveKey(record.conversationId, record.requestId), value: record };
 }
 
+function compareQueuedPendingDirectives(
+  a: QueuedPendingDirectiveRecord,
+  b: QueuedPendingDirectiveRecord,
+): number {
+  if (a.order !== b.order) return a.order - b.order;
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  return a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0;
+}
+
 export function loadQueuedPendingDirectives(
   records: ReadonlyMap<string, unknown>,
   cid: string,
@@ -450,7 +458,7 @@ export function loadQueuedPendingDirectives(
       if (!isJsonObject(value) || value.status !== 'queued') continue;
       out.push(value as unknown as QueuedPendingDirectiveRecord);
     }
-    out.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
+    out.sort(compareQueuedPendingDirectives);
     return out;
   }
   const prefix = pendingDirectivePrefixFor(cid);
@@ -460,7 +468,7 @@ export function loadQueuedPendingDirectives(
     if (!isJsonObject(value) || value.status !== 'queued') continue;
     out.push(value as unknown as QueuedPendingDirectiveRecord);
   }
-  out.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
+  out.sort(compareQueuedPendingDirectives);
   return out;
 }
 

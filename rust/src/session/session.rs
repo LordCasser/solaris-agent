@@ -36,12 +36,12 @@ use crate::records::conversation::{
 };
 use crate::records::delegation::{
     build_terminal_delegation_outcome, collect_active_delegation_edges, delegation_change,
-    settle_delegations_for_target_turn_locked,
 };
 use crate::records::runtime_event::materialize_staged_events_into_changes;
 use crate::records::summary::DELEGATION_PREFIX;
 use crate::records::task_board::load_task_board;
 use crate::runtime::collaboration::inbox::{has_always_wake_inbox, has_pending_ask_user};
+use crate::runtime::collaboration::settlement::settle_delegations_for_target_turn_locked;
 use crate::runtime::collaboration::wait_graph::DependencyWaitGraph;
 use crate::runtime::execution::compaction::{CompactOptions, ConversationCompactor};
 use crate::runtime::execution::recovery::recover_session;
@@ -62,7 +62,7 @@ use crate::util::time::now;
 
 pub use crate::definitions::CredentialResolverFn;
 pub(crate) use crate::runtime::host::SessionState;
-pub use super::events::PostEventOptions;
+pub use super::events::PostToInboxOptions;
 
 pub(super) type InFlightSlot = watch::Receiver<Option<std::result::Result<(Value, String), Error>>>;
 
@@ -75,6 +75,7 @@ pub struct Session {
     pub(super) on_close_fired: AtomicBool,
     pub(super) close_done_tx: watch::Sender<bool>,
     pub(super) in_flight_directives: Mutex<HashMap<(String, String), InFlightSlot>>,
+    pub(super) in_flight_sidebands: Mutex<HashMap<String, usize>>,
     pub(super) drivers: Mutex<HashMap<String, Arc<ConversationTurnDriver>>>,
     pub(super) watch_hub: Arc<WatchHub>,
     pub(super) wait_graph: DependencyWaitGraph,
@@ -153,6 +154,7 @@ impl Session {
             on_close_fired: AtomicBool::new(false),
             close_done_tx,
             in_flight_directives: Mutex::new(HashMap::new()),
+            in_flight_sidebands: Mutex::new(HashMap::new()),
             drivers: Mutex::new(HashMap::new()),
             watch_hub,
             wait_graph,
@@ -327,6 +329,24 @@ impl Session {
             .unwrap()
             .values()
             .any(|d| d.is_running())
+    }
+
+    pub(crate) fn has_any_in_flight_sideband(&self) -> bool {
+        !self
+            .in_flight_sidebands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub(crate) fn has_in_flight_sideband(&self, cid: &str) -> bool {
+        self.in_flight_sidebands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cid)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     pub(crate) fn is_busy_locked(&self, st: &SessionState) -> bool {
@@ -655,6 +675,39 @@ impl Session {
         opts: SidebandOptions,
     ) -> Result<Option<Value>> {
         self.ensure_compatible()?;
+        struct SidebandInFlightGuard<'a> {
+            session: &'a Session,
+            cid: String,
+        }
+        impl Drop for SidebandInFlightGuard<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut map = self
+                        .session
+                        .in_flight_sidebands
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(cnt) = map.get_mut(&self.cid) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            map.remove(&self.cid);
+                        }
+                    }
+                }
+                self.session.notify_state_change();
+            }
+        }
+        {
+            let mut map = self
+                .in_flight_sidebands
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *map.entry(cid.to_owned()).or_insert(0) += 1;
+        }
+        let _guard = SidebandInFlightGuard {
+            session: self,
+            cid: cid.to_owned(),
+        };
         run_sideband(&self.core, cid, opts).await
     }
 
@@ -664,7 +717,7 @@ impl Session {
         let state_notify = self.core.state_notifier();
 
         loop {
-            // P0-2: Register & enable Notify BEFORE checking drivers/pending so wakeups are NEVER lost!
+            // P0-2: Register & enable Notify BEFORE checking drivers/pending/sideband/compactor so wakeups are NEVER lost!
             let notified = state_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -715,10 +768,13 @@ impl Session {
                             }
                             Ok((any_active, has_closing, cids, seq_now))
                         })?;
+                    let has_aux_busy =
+                        self.has_any_in_flight_sideband() || self.compactor.has_in_flight();
                     if !has_active_conv
                         && !has_closing
                         && pending_idle.is_empty()
                         && !self.any_driver_running()
+                        && !has_aux_busy
                     {
                         return Ok(());
                     }
@@ -726,12 +782,18 @@ impl Session {
                     for cid in pending_idle {
                         self.drain_one_follow_up(&cid).await;
                     }
-                    if !has_active_conv && !has_closing {
+                    let has_aux_busy_after =
+                        self.has_any_in_flight_sideband() || self.compactor.has_in_flight();
+                    if !has_active_conv && !has_closing && !has_aux_busy_after {
                         if drained_any && !self.any_driver_running() {
                             let (seq_after, closing_after) = self.with_state(|st| {
                                 Ok((st.journal.seq(), st.has_in_memory_closing_conversations()))
                             })?;
-                            if seq_after == seq_before && !closing_after {
+                            if seq_after == seq_before
+                                && !closing_after
+                                && !self.has_any_in_flight_sideband()
+                                && !self.compactor.has_in_flight()
+                            {
                                 return Ok(());
                             }
                         }
@@ -757,8 +819,9 @@ impl Session {
         }
     }
 
-    /// Wait until a single conversation `cid` is no longer active, running, closing, or holding
-    /// drainable queued directives / `wake == "always"` inbox entries (unaffected by busy siblings).
+    /// Wait until a single conversation `cid` is no longer active, running, closing, running
+    /// in-flight compaction or sideband/probe, or holding drainable queued directives /
+    /// `wake == "always"` inbox entries (unaffected by busy siblings).
     pub(crate) async fn when_conversation_idle(
         self: &Arc<Self>,
         cid: &str,
@@ -806,18 +869,31 @@ impl Session {
                                         && !has_pending_ask_user(records, cid)));
                             Ok((is_active, is_closing, should_drain, seq_now))
                         })?;
-                    if !is_active && !is_closing && !should_drain && !self.is_driver_running(cid) {
+                    let has_aux_busy =
+                        self.has_in_flight_sideband(cid) || self.compactor.is_running(cid);
+                    if !is_active
+                        && !is_closing
+                        && !should_drain
+                        && !self.is_driver_running(cid)
+                        && !has_aux_busy
+                    {
                         return Ok(());
                     }
                     if should_drain {
                         self.drain_one_follow_up(cid).await;
                     }
-                    if !is_active && !is_closing {
+                    let has_aux_busy_after =
+                        self.has_in_flight_sideband(cid) || self.compactor.is_running(cid);
+                    if !is_active && !is_closing && !has_aux_busy_after {
                         if should_drain && !self.is_driver_running(cid) {
                             let (seq_after, closing_after) = self.with_state(|st| {
                                 Ok((st.journal.seq(), st.is_in_memory_conversation_closing(cid)))
                             })?;
-                            if seq_after == seq_before && !closing_after {
+                            if seq_after == seq_before
+                                && !closing_after
+                                && !self.has_in_flight_sideband(cid)
+                                && !self.compactor.is_running(cid)
+                            {
                                 return Ok(());
                             }
                         }
@@ -1287,9 +1363,9 @@ impl ExecutionHost for Session {
         })
     }
 
-    fn close_conversation(&self, caller_id: String, cid: String) -> BoxFuture<Result<Value>> {
+    fn terminate_conversation(&self, caller_id: String, cid: String) -> BoxFuture<Result<Value>> {
         let sess = self.arc_self();
-        Box::pin(async move { sess.close_conversation_for_tool(&caller_id, &cid).await })
+        Box::pin(async move { sess.terminate_conversation_for_tool(&caller_id, &cid).await })
     }
 
     fn configure_conversation(

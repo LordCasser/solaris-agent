@@ -100,7 +100,7 @@ test('v0.6.0 SettleGate: open mode onBeforeSettle + ctx.probe() bounces in-turn 
     models: { default: 'prov/fast' },
     tools: ['run_checks'],
     completion: { mode: 'open' },
-    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
   });
 
   let coordinatorStep = 0;
@@ -572,7 +572,7 @@ test('v0.6.0 TaskBoard visibility (`tree` | `ancestors` | `self`) & zero-samplin
     id: 'coord',
     instructions: 'Coordinator',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['child_tree', 'child_anc', 'child_self'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['child_tree', 'child_anc', 'child_self'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true },
     taskBoard: true,
   });
   const childTreeProfile = defineProfile({
@@ -647,7 +647,7 @@ test('v0.6.0 TaskBoard visibility (`tree` | `ancestors` | `self`) & zero-samplin
   assert.equal(ancHandle.taskBoard()?.activeHeadline, 'Ancestor-visible work');
 
   const treeHandle = session.conversations.get('c_tree')!;
-  await treeHandle.followUp('Check sibling boards');
+  await treeHandle.submit('Check sibling boards');
   await treeHandle.whenIdle();
   const siblingFacts = session.toolFacts('c_tree').filter(f => f.name === 'task_board');
   assert.equal(siblingFacts.length, 3);
@@ -769,7 +769,7 @@ test('v0.6.0 resolveSpawnMetadata & all-callback conversationMetadata parity + C
     instructions: 'Parent coordinator.',
     models: { default: 'prov/fast' },
     tools: ['write_isolated'],
-    delegation: { allowedProfiles: ['isolated_worker'], maxDepth: 2, maxActiveChildren: 3, allowCommunication: true },
+    delegation: { allowedProfiles: ['isolated_worker'], maxDepth: 2, maxOpenChildren: 3, allowCommunication: true },
   });
 
   let parentStep = 0;
@@ -1301,7 +1301,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
   }
   await sAnthReopened.close();
 
-  // 2. [P1-1]: Concurrent `conversation_spawn` TOCTOU reservation (`conversationId` & `maxActiveChildren`) + cancel abort
+  // 2. [P1-1]: Concurrent `conversation_spawn` TOCTOU reservation (`conversationId` & `maxOpenChildren`) + cancel abort
   let hookCalls: string[] = [];
   const hookEntered = Promise.withResolvers<void>();
   const releaseHook = Promise.withResolvers<void>();
@@ -1310,7 +1310,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
     id: 'spawn_parent',
     instructions: 'Spawn parent.',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['spawn_child'], maxDepth: 2, maxActiveChildren: 1 },
+    delegation: { allowedProfiles: ['spawn_child'], maxDepth: 2, maxOpenChildren: 1 },
     toolScheduling: { maxConcurrentTools: 4 },
     retention: 'persistent',
   });
@@ -1382,16 +1382,16 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
   const spawnSess = await spawnServer.createSession({ sessionId: 'S_spawn', profileId: 'spawn_parent' });
   await spawnSess.submit('Test oversubscribe');
   await spawnSess.whenIdle();
-  // Both `dup_w` duplicate AND `extra_w` (exceeding maxActiveChildren=1) MUST be rejected BEFORE calling resolveSpawnMetadata!
+  // Both `dup_w` duplicate AND `extra_w` (exceeding maxOpenChildren=1) MUST be rejected BEFORE calling resolveSpawnMetadata!
   assert.deepEqual(hookCalls, ['dup_w']);
 
   // Close `dup_w` so slot frees up, then test parent cancel while `resolveSpawnMetadata` is awaiting
-  await spawnSess.directive('cancel', [], { conversationId: 'dup_w', closeConversation: true });
+  await spawnSess.conversations.terminate('dup_w');
   hookCalls = [];
   blockHookForCancel = true;
   await spawnSess.submit('Test cancel during spawn');
   await hookEntered.promise;
-  await spawnSess.directive('cancel', [], { conversationId: 'main', closeConversation: false });
+  await spawnSess.directive('cancel', [], { conversationId: 'main' });
   releaseHook.resolve();
   await spawnSess.whenIdle();
   assert.equal(
@@ -1477,7 +1477,7 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
 
   const strictSess = await strictServer.createSession({ sessionId: 'S_strict', profileId: 'strict_pause' });
   const strictMain = strictSess.conversations.foreground();
-  await strictMain.followUp('Deliver contract output');
+  await strictMain.submit('Deliver contract output');
   await strictMain.whenIdle();
 
   assert.equal(strictMain.record().lifecycle, 'paused');
@@ -1524,11 +1524,11 @@ test('v0.6.0 Adversarial regressions: Anthropic Extended Thinking + cache breakp
     conversationId: 'strict_pause_cancel',
     profileId: 'strict_pause',
   });
-  await pauseCancelChild.followUp('Pause then cancel child');
+  await pauseCancelChild.submit('Pause then cancel child');
   await pauseCancelChild.whenIdle();
   assert.equal(pauseCancelChild.record().lifecycle, 'paused');
   assert.equal(pauseCancelChild.record().pauseNote, 'awaiting external deployment window');
-  await pauseCancelChild.cancel({ closeConversation: false });
+  await pauseCancelChild.cancel();
   assert.equal(pauseCancelChild.record().lifecycle, 'idle');
   assert.equal(pauseCancelChild.record().pauseNote, undefined, 'Cancelling Paused(host_pause) must clear pauseNote');
   assert.equal(

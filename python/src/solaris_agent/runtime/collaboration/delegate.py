@@ -102,7 +102,7 @@ def run_conversation_delegate_locked(
 
     artifact_refs = _validate_artifact_refs(args.get("artifactRefs"))
     producer_call_refs = validate_and_resolve_transferred_artifacts(
-        session.journal.records, caller_id, artifact_refs
+        session._journal.records, caller_id, artifact_refs
     )
 
     # Atomic cycle check & mirror edge insertion under commit_lock -> wait_graph.
@@ -111,10 +111,10 @@ def run_conversation_delegate_locked(
     prompt = args["prompt"]
 
     try:
-        pending_q = load_pending_directives(session.journal.records, target_id, only_queued=True)
+        pending_q = load_pending_directives(session._journal.records, target_id, only_queued=True)
         has_pending_ask_user = any(
             r.get("kind") == "ask_user"
-            for r in load_interactions(session.journal.records, conversation_id=target_id, status="pending")
+            for r in load_interactions(session._journal.records, conversation_id=target_id, status="pending")
         )
         target_drv = session._driver_for(target_id)
         can_start_now = (

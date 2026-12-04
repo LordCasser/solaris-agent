@@ -1,4 +1,4 @@
-/** Shared execution driver types, ports, phase context interface, and abort-racing utility. */
+/** Shared execution driver types, ports, and phase context interface. */
 import type { ReasoningEffort } from '../../definitions/configOptions.js';
 import type { ModelRetryOptions, ProfileDefinition } from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
@@ -20,7 +20,7 @@ import type {
 import type { HostSurfaceSnapshot, ModelBinding } from '../../surface/snapshot.js';
 import type { BindingFallbackPolicy, BindingFallbackReason } from '../../surface/bindingFallback.js';
 import type { SessionOverridesPair } from '../../surface/toolPool.js';
-import type { CloseSubtreeResult } from '../collaboration/close.js';
+import type { TerminateSubtreeResult } from '../collaboration/terminate.js';
 import type { ConfigureToolResult } from '../collaboration/configure.js';
 import type { DelegateArguments, DelegateResult } from '../collaboration/delegate.js';
 import type { ObserveItem } from '../collaboration/observe.js';
@@ -64,7 +64,6 @@ export type PendingDirectiveItem = {
   readonly nextBinding: ActiveBinding;
   readonly nextMaxSessionTokens?: number | null;
   readonly delegation?: PendingDelegationPayload;
-  readonly closeConversation?: boolean;
   readonly reclaimQueuedInputs?: boolean;
   readonly cancelRunningTools?: boolean;
   readonly discardUncommittedDraft?: boolean;
@@ -72,7 +71,6 @@ export type PendingDirectiveItem = {
 
 export type PendingCancelState = {
   requestId: string;
-  closeConversation: boolean;
   reclaimQueuedInputs: boolean;
   buildExtraChanges?: (conv: ConversationRecord) => readonly Change[];
   extraCommitted?: boolean;
@@ -202,7 +200,7 @@ export type TurnDriverHost = {
     targetId: string,
     requiredAncestor: string,
   ) => Promise<{ cancelledIds: readonly string[]; cancelledInteractions: number }>;
-  readonly closeSubtree: (targetId: string, requiredAncestor: string) => Promise<CloseSubtreeResult>;
+  readonly terminateSubtree: (targetId: string, requiredAncestor: string) => Promise<TerminateSubtreeResult>;
   readonly configureDescendant: (
     targetId: string,
     requiredAncestor: string,
@@ -217,6 +215,7 @@ export type TurnDriverHost = {
   readonly onToolProgress?: (turnId: string, callRef: string, name: string, summary: string) => void;
   readonly onCompactionEvent?: (event: CompactionLifecycleEvent) => void;
   readonly onStateChanged?: () => void;
+  readonly onIdleChange?: () => void;
 };
 
 /** Internal execution context exposed by `ConversationTurnDriver` to its phase submodules. */
@@ -259,28 +258,6 @@ export interface DriverExecutionContext {
   enterSuspendPhase(): () => void;
   onBoundary(wake: () => void): () => void;
   notifyBoundary(): void;
-  driveTurn(turnId: string, initialRequestId: string): Promise<void>;
+  driveTurn(turnId: string, initialRequestId: string, isCurrentLoop?: () => boolean): Promise<void>;
   finishLoopCleanup(loop: Promise<void>): void;
-}
-
-/** Race `promise` against an `AbortSignal`, returning `'aborted'` if the signal fires first. */
-export async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | 'aborted'> {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return 'aborted';
-  }
-  return await new Promise<T | 'aborted'>((resolve, reject) => {
-    const onAbort = (): void => resolve('aborted');
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      val => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(val);
-      },
-      err => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
 }

@@ -1,4 +1,4 @@
-"""Host async event delivery (post_event) with durable Inbox coalescing and 3-state wake."""
+"""Host async inbox delivery (post_to_inbox) with durable Inbox coalescing and 3-state wake."""
 
 import hashlib
 import json
@@ -89,7 +89,7 @@ def _is_session_artifact_reachable(records: dict[str, Any], ref: str) -> bool:
     return False
 
 
-async def post_session_event(
+async def post_session_inbox(
     session: Any,
     *,
     source: str,
@@ -101,7 +101,7 @@ async def post_session_event(
     request_id: str | None = None,
     wake: str = "always",
 ) -> dict[str, Any]:
-    """Enqueue a non-human async host event into durable Inbox with optional coalescing and safe wake."""
+    """Enqueue a non-human async host message into durable Inbox with optional coalescing and safe wake."""
     session.ensure_compatible()
     if not isinstance(source, str) or not source.strip():
         raise ServiceError("invalid-input", 400, {"field": "source"})
@@ -164,7 +164,7 @@ async def post_session_event(
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
 
         if request_id is not None:
-            prior = session.journal.records.get(post_event_key(cid, request_id))
+            prior = session._journal.records.get(post_event_key(cid, request_id))
             if isinstance(prior, dict):
                 if prior.get("fingerprint") != fp:
                     raise ServiceError("request-id-conflict", 409, {"requestId": request_id})
@@ -175,11 +175,11 @@ async def post_session_event(
 
         if norm_refs:
             for ref in norm_refs:
-                if not _is_session_artifact_reachable(session.journal.records, ref):
+                if not _is_session_artifact_reachable(session._journal.records, ref):
                     raise ServiceError("artifact-not-found", 404, {"artifactRef": ref})
 
         stamp = now()
-        queued = load_queued_inbox(session.journal.records, cid)
+        queued = load_queued_inbox(session._journal.records, cid)
         existing_inbox = (
             next((m for m in queued if m.get("coalesceKey") == coalesce_key), None)
             if coalesce_key is not None
@@ -236,7 +236,7 @@ async def post_session_event(
 
         has_pending_ask_user = any(
             r.get("kind") == "ask_user"
-            for r in load_interactions(session.journal.records, conversation_id=cid, status="pending")
+            for r in load_interactions(session._journal.records, conversation_id=cid, status="pending")
         )
         lifecycle = conv.get("lifecycle")
         is_paused = lifecycle == "paused"
@@ -283,7 +283,7 @@ async def post_session_event(
         else:
             delivery = "queued_active_turn"
 
-        next_seq = session.journal.seq + 1
+        next_seq = session._journal.seq + 1
         receipt: dict[str, Any] = {
             "conversationId": cid,
             "messageId": inbox_rec["messageId"],

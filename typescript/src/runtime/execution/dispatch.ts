@@ -22,7 +22,8 @@ import {
   loadDelegationsForTurn,
 } from '../../records/delegation.js';
 import type { Change } from '../../storage/journal.js';
-import { runDetachedFromCommitLock } from '../../surface/snapshot.js';
+import { runDetachedFromCommitLock } from '../../surface/concurrency.js';
+import { raceWithAbort } from '../../util/async.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
 import type { AssembledCapabilities } from '../context/selection.js';
@@ -58,7 +59,6 @@ import {
 } from './builtins.js';
 import { createToolWatchdog } from './quotas.js';
 import {
-  raceWithAbort,
   type BatchEntry,
   type BatchTerminalEntry,
   type CallTerminalUpdate,

@@ -22,7 +22,7 @@
 
 | 关注问题 | 文档入口 |
 |---|---|
-| **内核级逐层特性与实战用法手册（v0.8.0 推荐首选）** | **[Solaris Agent Kernel Reference Manual](manual/README.md)**（存储与双粒度锁、服务装配/动态热更新与三协议、Layers 1–5、崩溃恢复与 `forkSession`、错误码目录与 5 套宿主装配范式） |
+| **内核级逐层特性与实战用法手册（v0.20.0 推荐首选）** | **[Solaris Agent Kernel Reference Manual](manual/README.md)**（存储与双粒度锁、服务装配/动态热更新/`modelDefaults()`/`bindingFallback` 与三协议、Layers 1–5、Pre-1.0 冻结 API、崩溃恢复与 `forkSession`、错误码目录与 5 套宿主装配范式） |
 | 产品定位、适用场景与功能边界 | [产品需求 PRD](prd/README.md) |
 | 各阶段交付进度、已实现能力与 OpenSpec 对应关系 | [交付记录](prd/delivery-plan.md) |
 | 暂缓纳入核心 SDK 的能力及后续触发条件 | [待确认清单](prd/deferred-decisions.md) |
@@ -37,7 +37,7 @@
 
 | 路径 | 内容说明 |
 |---|---|
-| [docs/manual/](manual/README.md) | **Kernel Reference Manual（v0.8.0）**：按物理存储、服务装配与 Layers 1–5 逐层编写的严谨内核技术参考与多语言使用手册 |
+| [docs/manual/](manual/README.md) | **Kernel Reference Manual（v0.20.0）**：按物理存储、服务装配与 Layers 1–5 逐层编写的严谨内核技术参考与多语言使用手册（Schema v7 + Pre-1.0 冻结公开 API） |
 | [docs/prd/](prd/README.md) | 产品需求、场景分析、交付记录与暂缓事项 |
 | [docs/design/](design/README.md) | 共同架构设计：运行时机制（`runtime/`）、对外服务契约（`service/`）、验证与演进范围（`validation/`）及修订依据（`references/`） |
 | `docs/presentation/` | 面向架构汇报的单页 HTML 演示材料，不构成独立规格合同 |

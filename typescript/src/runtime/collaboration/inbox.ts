@@ -1,4 +1,4 @@
-/** Cross-conversation inbox queueing, host `postEvent` coalescing, native `role: 'event'` draining, and same-session artifact handoff (Layer 3). */
+/** Cross-conversation inbox queueing, host `postToInbox` coalescing, native `role: 'event'` draining, and same-session artifact handoff (Layer 3). */
 import { ServiceError } from '../../errors/serviceError.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
@@ -6,7 +6,7 @@ import {
   inboxChange,
   inboxPrefixFor,
   type InboxMessageRecord,
-  type PostEventWakeMode,
+  type PostToInboxWakeMode,
 } from '../../records/conversation.js';
 import {
   buildInboxDeliveryEvent,
@@ -20,26 +20,26 @@ import { now } from '../../util/time.js';
 import { ARTIFACT_REF, CONTINUATION_REF } from '../tools/evidence.js';
 import { isCallResultProducer, parseCall, type CallRecord } from '../tools/records.js';
 
-const MAX_POST_EVENT_DATA_BYTES = 64 * 1024;
-const VALID_WAKE_MODES: readonly PostEventWakeMode[] = ['always', 'if_active', 'never'];
+const MAX_POST_TO_INBOX_DATA_BYTES = 64 * 1024;
+const VALID_WAKE_MODES: readonly PostToInboxWakeMode[] = ['always', 'if_active', 'never'];
 
-export type PostEventDelivery = 'woke_idle_turn' | 'queued_active_turn' | 'queued_idle' | 'queued_paused';
+export type PostToInboxDelivery = 'woke_idle_turn' | 'queued_active_turn' | 'queued_idle' | 'queued_paused';
 
-export type PostEventOptions = {
+export type PostToInboxOptions = {
   readonly source: string;
   readonly content: string;
   readonly data?: Record<string, unknown>;
   readonly artifactRefs?: readonly string[];
   readonly coalesceKey?: string;
   readonly requestId?: string;
-  readonly wake?: PostEventWakeMode;
+  readonly wake?: PostToInboxWakeMode;
 };
 
-export type PostEventResult = {
+export type PostToInboxResult = {
   readonly conversationId: string;
   readonly messageId: string;
   readonly status: 'woken' | 'queued';
-  readonly delivery: PostEventDelivery;
+  readonly delivery: PostToInboxDelivery;
   readonly woke: boolean;
   readonly coalesced: boolean;
   readonly coalesceCount: number;
@@ -49,17 +49,17 @@ export type PostEventResult = {
   readonly turnId?: string;
 };
 
-export type ValidatedPostEventInput = {
+export type ValidatedPostToInboxInput = {
   readonly source: string;
   readonly content: string;
   readonly data?: Record<string, unknown>;
   readonly artifactRefs?: readonly string[];
   readonly coalesceKey?: string;
   readonly requestId?: string;
-  readonly wake: PostEventWakeMode;
+  readonly wake: PostToInboxWakeMode;
 };
 
-export function validatePostEventInput(options: unknown): ValidatedPostEventInput {
+export function validatePostToInboxInput(options: unknown): ValidatedPostToInboxInput {
   if (!isJsonObject(options)) {
     throw new ServiceError('invalid-input', 400, { reason: 'options-must-be-object' });
   }
@@ -74,8 +74,8 @@ export function validatePostEventInput(options: unknown): ValidatedPostEventInpu
     if (!isJsonObject(options.data) || !canPersist(options.data)) {
       throw new ServiceError('invalid-input', 400, { field: 'data' });
     }
-    if (Buffer.byteLength(JSON.stringify(options.data), 'utf8') > MAX_POST_EVENT_DATA_BYTES) {
-      throw new ServiceError('invalid-input', 400, { field: 'data', maxBytes: MAX_POST_EVENT_DATA_BYTES });
+    if (Buffer.byteLength(JSON.stringify(options.data), 'utf8') > MAX_POST_TO_INBOX_DATA_BYTES) {
+      throw new ServiceError('invalid-input', 400, { field: 'data', maxBytes: MAX_POST_TO_INBOX_DATA_BYTES });
     }
     cleanData = clone(options.data);
   }
@@ -111,12 +111,12 @@ export function validatePostEventInput(options: unknown): ValidatedPostEventInpu
     }
     cleanRequestId = options.requestId.trim();
   }
-  let wake: PostEventWakeMode = 'always';
+  let wake: PostToInboxWakeMode = 'always';
   if (options.wake !== undefined) {
     if (typeof options.wake !== 'string' || !(VALID_WAKE_MODES as readonly string[]).includes(options.wake)) {
       throw new ServiceError('invalid-input', 400, { field: 'wake' });
     }
-    wake = options.wake as PostEventWakeMode;
+    wake = options.wake as PostToInboxWakeMode;
   }
   return {
     source: options.source.trim(),
@@ -261,18 +261,18 @@ export function countQueuedInbox(records: ReadonlyMap<string, unknown>): number 
   return count;
 }
 
-function mergeWakeMode(a: PostEventWakeMode | undefined, b: PostEventWakeMode): PostEventWakeMode {
+function mergeWakeMode(a: PostToInboxWakeMode | undefined, b: PostToInboxWakeMode): PostToInboxWakeMode {
   const prev = a ?? 'always';
   if (prev === 'always' || b === 'always') return 'always';
   if (prev === 'if_active' || b === 'if_active') return 'if_active';
   return 'never';
 }
 
-/** Build or coalesce a host `postEvent` record in `conversationId`'s durable Inbox. */
-export function prepareHostPostEvent(
+/** Build or coalesce a host `postToInbox` record in `conversationId`'s durable Inbox. */
+export function prepareHostPostToInbox(
   records: ReadonlyMap<string, unknown>,
   conversationId: string,
-  input: ValidatedPostEventInput,
+  input: ValidatedPostToInboxInput,
   stamp = now(),
 ): {
   readonly record: InboxMessageRecord;
@@ -383,7 +383,7 @@ function hasCommittedMessageImageRef(records: ReadonlyMap<string, unknown>, arti
   return false;
 }
 
-/** Stage 2 commit-lock reachability check for host `postEvent.artifactRefs`:
+/** Stage 2 commit-lock reachability check for host `postToInbox.artifactRefs`:
  *  every `ref` MUST exist on the active branch (`records`) as either a committed tool call result producer
  *  or a committed message image part; otherwise fails atomically with `404 artifact-not-found`. */
 export function assertSessionArtifactRefsReachable(
@@ -398,7 +398,7 @@ export function assertSessionArtifactRefsReachable(
   }
 }
 
-/** Resolve and validate an `artifactRef` handed off via `conversation_send`, `conversation_delegate`, or `postEvent` in the same session.
+/** Resolve and validate an `artifactRef` handed off via `conversation_send`, `conversation_delegate`, or `postToInbox` in the same session.
  *  Enforces sender reachability: `senderConversationId` may hand off an artifact ONLY if it
  *  produced the artifact itself OR legitimately received it via an earlier `inbox:*` or `delegation:*` delivery. */
 export function resolveSessionArtifactProducer(
@@ -493,7 +493,7 @@ export function createInboxMessage(params: {
   readonly toConversationId: string;
   readonly senderCallRef: string;
   readonly content: string;
-  readonly wake?: PostEventWakeMode;
+  readonly wake?: PostToInboxWakeMode;
   readonly artifactRefs?: readonly string[];
   readonly producerCallRefs?: Readonly<Record<string, string>>;
 }): InboxMessageRecord {

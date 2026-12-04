@@ -328,7 +328,7 @@ async def _start_local_http_router(responder: Any) -> tuple[Any, str, list[dict[
 
 
 def test_v0_14_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "0.19.0"
+    assert __version__ == "0.20.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
     assert resolve_effective_provider is def_resolve_effective_provider
@@ -336,7 +336,7 @@ def test_v0_14_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.19.0"' in pyproject
+    assert 'version = "0.20.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)
@@ -860,7 +860,7 @@ def test_v0_14_0_pinned_binding_hash_invariance_equivalence_and_update_surface(t
             sess = await srv.create_session(session_id="s-iso", profile_id="main")
             await sess.submit("hello")
             await sess.when_idle(timeout_s=5.0)
-            gen_0 = srv.surface.generation
+            gen_0 = srv._surface.generation
             impl_before = sess.implementation_info()
             assert impl_before["compatible"] is True
 
@@ -1152,7 +1152,7 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                 tools=["ping"],
                 delegation={
                     "maxDepth": 2,
-                    "maxActiveChildren": 4,
+                    "maxOpenChildren": 4,
                     "allowedProfiles": ["child_default", "child_multi"],
                 },
                 completion={"mode": "open", "onBeforeSettle": _on_before_settle},
@@ -1318,7 +1318,7 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                 # Confirm all 5 purposes exist in persisted requests!
                 purposes_seen = {
                     rec["purpose"]
-                    for k, rec in sess.journal.records.items()
+                    for k, rec in sess._journal.records.items()
                     if k.startswith("request:") and isinstance(rec, dict)
                 }
                 assert {"turn", "sideband", "probe", "compaction", "recall"}.issubset(purposes_seen)

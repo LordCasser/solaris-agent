@@ -148,7 +148,7 @@ test('Pillar 4.1: server.modelDefaults() O(1) cached live projection (zero secre
   const main = session.conversations.foreground();
   assert.equal(main.record().activeBinding.model, 'prov/sole-tier');
   assert.equal(main.record().activeBinding.effort ?? null, null, 'birth on sole-tier MUST keep effort unset/null');
-  await main.followUp('verify-no-effort-on-wire');
+  await main.submit('verify-no-effort-on-wire');
   await session.whenIdle();
   assert.deepEqual(seenEfforts, [undefined], 'birth on sole-tier without profile defaultEffort MUST NOT send effort on the wire');
   await main.configure({ model: 'prov/multi-tier' });
@@ -266,7 +266,7 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
     instructions: 'Main',
     models: { default: 'prov/old-m', allowed: ['prov/old-m', 'prov/new-multi', 'prov/sole-m'], defaultEffort: 'high', maxOutputTokens: 6_000 },
     tools: ['ping', 'slow_ping'],
-    delegation: { allowedProfiles: ['main'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['main'], maxDepth: 2, maxOpenChildren: 4 },
     context: { recall: { synthesis: false } },
   });
 
@@ -286,7 +286,7 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
   assert.equal(main.record().activeBinding.effort, 'high');
   assert.equal(main.record().activeBinding.maxOutputTokens, 6_000);
 
-  await main.followUp('seed ' + 'A'.repeat(600));
+  await main.submit('seed ' + 'A'.repeat(600));
   await session.whenIdle();
 
   // Retire `prov/old-m` via updateSurface -> default `bindingFallback: 'fallback'` succeeds & keeps compatible!
@@ -303,7 +303,7 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
     // No defaultEffort + multi-tier ['low', 'medium'] -> Tier 3 -> effort: null!
     models: { default: 'prov/new-multi', allowed: ['prov/new-multi', 'prov/sole-m'] },
     tools: ['ping', 'slow_ping'],
-    delegation: { allowedProfiles: ['main'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['main'], maxDepth: 2, maxOpenChildren: 4 },
   });
   await server.updateSurface({ providers: [providerV2], profiles: [profV2] });
   assert.equal(session.view().implementation?.compatible, true);
@@ -340,11 +340,11 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
   // Verify `conversation_ask` tool on a conversation with retired persisted model resolves in-memory without mutating activeBinding!
   const asker = await reopened.conversations.create({ conversationId: 'asker', parentId: 'main', profileId: 'main' });
   const askProtoCallsBefore = seenPayloads.length;
-  await asker.followUp('ask-main-now');
+  await asker.submit('ask-main-now');
   await reopened.whenIdle();
   assert.ok(seenPayloads.length >= askProtoCallsBefore + 3, 'asker turn + main ask sideband + asker receipt follow-up');
   assert.equal(mainR.record().activeBinding.model, 'prov/old-m', 'conversation_ask MUST NOT mutate persisted activeBinding');
-  await asker.close();
+  await asker.terminate();
 
   // Explicit invalid overrides NEVER fall back!
   await assert.rejects(
@@ -366,7 +366,7 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
     }
   })();
 
-  await mainR.followUp('post-fallback-turn');
+  await mainR.submit('post-fallback-turn');
   await reopened.whenIdle();
   assert.equal(mainR.record().activeBinding.model, 'prov/new-multi');
   assert.equal(mainR.record().activeBinding.effort, null);
@@ -393,7 +393,7 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
   // Narrow `sole-m` reasoningEfforts to `['low']` -> Tier 2 sole tier!
   await server.updateSurface({ providers: [providerV2] });
   bindingEvents.length = 0;
-  await mainR.followUp('after-effort-narrow');
+  await mainR.submit('after-effort-narrow');
   await reopened.whenIdle();
   assert.equal(mainR.record().activeBinding.model, 'prov/sole-m');
   assert.equal(mainR.record().activeBinding.effort, 'low', 'Tier 2 sole tier MUST be materialized on effort-unsupported');
@@ -406,7 +406,7 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
   holdNextTool = true;
   holdToolStart = Promise.withResolvers<void>();
   releaseTool = Promise.withResolvers<void>();
-  await mainR.followUp('run-slow-tool');
+  await mainR.submit('run-slow-tool');
   await holdToolStart.promise;
   // Retire `prov/sole-m` while slow_ping is executing!
   await server.updateSurface({
@@ -428,7 +428,7 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
   assert.equal(mainR.record().activeBinding.model, 'prov/sole-m', 'active turn pins Turn-Start surface cleanly');
 
   // Next turn smoothly materializes fallback onto `prov/new-multi`!
-  await mainR.followUp('next-turn-after-retire');
+  await mainR.submit('next-turn-after-retire');
   await reopened.whenIdle();
   assert.equal(mainR.record().activeBinding.model, 'prov/new-multi');
   assert.equal(mainR.record().activeBinding.effort, null);
@@ -526,7 +526,7 @@ test('Pillar 4.3: strict mode 409 effort-in-use, pendingSpawn always-409 under f
         id: 'root',
         instructions: 'Root',
         models: { default: 'prov/m1', allowed: ['prov/m1', 'prov/m2'] },
-        delegation: { allowedProfiles: ['w'], maxDepth: 2, maxActiveChildren: 4 },
+        delegation: { allowedProfiles: ['w'], maxDepth: 2, maxOpenChildren: 4 },
       }),
       defineProfile({
         id: 'w',
@@ -547,7 +547,7 @@ test('Pillar 4.3: strict mode 409 effort-in-use, pendingSpawn always-409 under f
 
   const fbSess = await fbSrv.createSession({ sessionId: 's-fb2', profileId: 'root' });
   const main = fbSess.conversations.foreground();
-  await main.followUp('do-spawn');
+  await main.submit('do-spawn');
   await spawnEntered.promise;
 
   // Queue a followUp referencing `prov/m2` while active
@@ -574,7 +574,7 @@ test('Pillar 4.3: strict mode 409 effort-in-use, pendingSpawn always-409 under f
     fbSrv.updateSurface({
       providers: [{ ...prov, models: [prov.models[0]!] }],
       profiles: [
-        defineProfile({ id: 'root', instructions: 'Root', models: { default: 'prov/m1', allowed: ['prov/m1'] }, delegation: { allowedProfiles: ['w'], maxDepth: 2, maxActiveChildren: 4 } }),
+        defineProfile({ id: 'root', instructions: 'Root', models: { default: 'prov/m1', allowed: ['prov/m1'] }, delegation: { allowedProfiles: ['w'], maxDepth: 2, maxOpenChildren: 4 } }),
         defineProfile({ id: 'w', instructions: 'Worker', models: { default: 'prov/m1', allowed: ['prov/m1'] } }),
       ],
     }),
@@ -610,7 +610,7 @@ test('Pillar 4.3: strict mode 409 effort-in-use, pendingSpawn always-409 under f
   t.after(() => srvQueued.close());
   const sq = await srvQueued.createSession({ sessionId: 's-q', profileId: 'root' });
   const mq = sq.conversations.foreground();
-  await mq.followUp('hold-me');
+  await mq.submit('hold-me');
   await slowEntered.promise;
   await mq.directive('followUp', [
     { type: 'model', model: 'prov/m2' },
@@ -660,7 +660,7 @@ test('Pillar 4.4: custom bindingFallback callback (candidate liveDefaults, rejec
         id: 'main',
         instructions: 'Main',
         models: { default: 'prov/m1', allowed: ['prov/m1', 'prov/m2', 'prov/m3'], defaultEffort: 'high' },
-        delegation: { allowedProfiles: ['child'], maxDepth: 2, maxActiveChildren: 4 },
+        delegation: { allowedProfiles: ['child'], maxDepth: 2, maxOpenChildren: 4 },
       }),
       defineProfile({
         id: 'child',
@@ -694,7 +694,7 @@ test('Pillar 4.4: custom bindingFallback callback (candidate liveDefaults, rejec
     profileId: 'child',
     model: 'prov/m2',
   });
-  await closedChild.close();
+  await closedChild.terminate();
   assert.equal(closedChild.record().activeBinding.model, 'prov/m2');
 
   const provNoM2: Provider = { ...provV1, models: provV1.models.filter(m => m.id !== 'm2') };
@@ -703,7 +703,7 @@ test('Pillar 4.4: custom bindingFallback callback (candidate liveDefaults, rejec
       id: 'main',
       instructions: 'Main',
       models: { default: 'prov/m1', allowed: ['prov/m1', 'prov/m3'], defaultEffort: 'high' },
-      delegation: { allowedProfiles: ['child'], maxDepth: 2, maxActiveChildren: 4 },
+      delegation: { allowedProfiles: ['child'], maxDepth: 2, maxOpenChildren: 4 },
     }),
     defineProfile({
       id: 'child',
@@ -739,7 +739,7 @@ test('Pillar 4.4: custom bindingFallback callback (candidate liveDefaults, rejec
   assert.equal(session.view().implementation?.compatible, true);
 
   // Execute turn -> materializes custom callback choice on `main`, while `closed_c` stays untouched!
-  await main.followUp('hello-m3');
+  await main.submit('hello-m3');
   await session.whenIdle();
   assert.equal(main.record().activeBinding.model, 'prov/m3');
   assert.equal(main.record().activeBinding.effort, null);
@@ -766,7 +766,7 @@ test('Pillar 4.4: custom bindingFallback callback (candidate liveDefaults, rejec
   });
   const sSeed = await srvSeed.createSession({ sessionId: 's-cold-cb', profileId: 'main' });
   const cClosed = await sSeed.conversations.create({ conversationId: 'c_dead', parentId: 'main', profileId: 'child', model: 'prov/m2' });
-  await cClosed.close();
+  await cClosed.terminate();
   await sSeed.close();
   await srvSeed.close();
 
@@ -859,13 +859,13 @@ test('Pillar 4.5: compact cancel tombstones, >512 KiB recoverable chunked close 
         id: 'root',
         tools: largeTools.map(t => t.name),
         toolScheduling: { maxConcurrentTools: 20 },
-        delegation: { allowedProfiles: ['worker'], maxDepth: 3, maxActiveChildren: 10 },
+        delegation: { allowedProfiles: ['worker'], maxDepth: 3, maxOpenChildren: 10 },
       }),
       makeProfile({
         id: 'worker',
         tools: largeTools.map(t => t.name),
         toolScheduling: { maxConcurrentTools: 20 },
-        delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 10 },
+        delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 10 },
       }),
     ],
     providers: [DEFAULT_PROVIDER],
@@ -879,16 +879,16 @@ test('Pillar 4.5: compact cancel tombstones, >512 KiB recoverable chunked close 
   const child = await session.conversations.create({ conversationId: 'c1', parentId: 'main', profileId: 'worker' });
 
   // Start 16 concurrent huge-arg calls on `c1`
-  await child.followUp('run-16-huge');
+  await child.submit('run-16-huge');
   await bigToolStarted.promise;
 
   // Also queue large inbox event (50 KiB, wake:'never' so it stays queued until close!) & large followUp directive (50 KiB) on `c1`
-  const bigInboxRes = await child.postEvent({ source: 'host', content: 'I'.repeat(50_000), requestId: 'ev-big-1', wake: 'never' });
+  const bigInboxRes = await child.postToInbox({ source: 'host', content: 'I'.repeat(50_000), requestId: 'ev-big-1', wake: 'never' });
   await child.directive('followUp', [{ type: 'message', content: 'D'.repeat(50_000) }], { requestId: 'dir-big-1' });
 
-  // Close `c1` via `cancel({ closeConversation: true })` -> MUST split cleanly across multiple <= 512 KiB chunks without 413!
+  // Terminate `c1` via `terminate()` -> MUST split cleanly across multiple <= 512 KiB chunks without 413!
   const seqBeforeClose = getSessionJournalForInternal(session).seq;
-  await child.cancel({ closeConversation: true, requestId: 'cancel-close-big-1' });
+  await child.terminate();
   const seqAfterClose = getSessionJournalForInternal(session).seq;
   assert.ok(seqAfterClose - seqBeforeClose >= 2, `expected multi-chunk close (>1 commits), got ${seqAfterClose - seqBeforeClose}`);
   assert.equal(child.record().lifecycle, 'closed');
@@ -908,15 +908,15 @@ test('Pillar 4.5: compact cancel tombstones, >512 KiB recoverable chunked close 
   // Invariant ①: First close chunk MUST already mark `conversation:c1` as `lifecycle: 'closed'`
   const firstCloseConv = closeRows[0]!.row.changes.find(c => c.id === 'conversation:c1');
   assert.equal(firstCloseConv?.value.lifecycle, 'closed', 'Chunk 1 MUST immediately seal lifecycle=closed');
-  // Invariant ③: `directive:c1:cancel-close-big-1` and `point:*` safePoint MUST appear ONLY on the final chunk!
+  // Invariant ③: completed `subtree-close:c1` and `point:*` safePoint MUST appear ONLY on the final chunk!
   for (let i = 0; i < closeRows.length - 1; i += 1) {
     assert.equal(
-      closeRows[i]!.row.changes.some(c => c.id === 'directive:c1:cancel-close-big-1' || c.id.startsWith('point:')),
+      closeRows[i]!.row.changes.some(c => (c.id === 'subtree-close:c1' && c.value.status === 'completed') || c.id.startsWith('point:')),
       false,
-      `intermediate chunk #${i} MUST NOT commit directive idempotency or safePoint`,
+      `intermediate chunk #${i} MUST NOT commit completed subtree-close intent or safePoint`,
     );
   }
-  assert.ok(closeRows.at(-1)!.row.changes.some(c => c.id === 'directive:c1:cancel-close-big-1'));
+  assert.ok(closeRows.at(-1)!.row.changes.some(c => c.id === 'subtree-close:c1' && c.value.status === 'completed'));
   assert.ok(closeRows.at(-1)!.row.changes.some(c => c.id.startsWith('point:')));
 
   // Compact tombstones MUST strip bulky content/reduced/nextBinding while retaining identity keys!
@@ -956,8 +956,8 @@ test('Pillar 4.5: compact cancel tombstones, >512 KiB recoverable chunked close 
   const srvRep = await createAgentServer({
     dataDir: join(dataDir, 'rep'),
     profiles: [
-      makeProfile({ id: 'root', delegation: { allowedProfiles: ['worker'], maxDepth: 3, maxActiveChildren: 10 } }),
-      makeProfile({ id: 'worker', delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 10 } }),
+      makeProfile({ id: 'root', delegation: { allowedProfiles: ['worker'], maxDepth: 3, maxOpenChildren: 10 } }),
+      makeProfile({ id: 'worker', delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 10 } }),
     ],
     providers: [DEFAULT_PROVIDER],
     resolveCredential: async () => {
@@ -976,11 +976,11 @@ test('Pillar 4.5: compact cancel tombstones, >512 KiB recoverable chunked close 
   const gNode = await sRep.conversations.create({ conversationId: 'g_node', parentId: 'p_node', profileId: 'worker' });
   await sRep.conversations.create({ conversationId: 's_node', parentId: 'main', profileId: 'worker' });
   holdCred = true;
-  await gNode.followUp('hold-in-cred');
+  await gNode.submit('hold-in-cred');
   await credEntered.promise;
 
   // Begin closing `g_node`: enters `closingConversations` barrier and waits for `resolveCredential` to finish!
-  const closingPromise = gNode.close();
+  const closingPromise = gNode.terminate();
   await new Promise(r => setTimeout(r, 25));
 
   // Attempting to reparent `p_node` (whose subtree contains closing `g_node`) MUST reject with 409 conversation-closed!
@@ -1112,10 +1112,10 @@ test('Pillar 4.6: OpenAI strict COMPACTION_PLAN_SCHEMA, schema.ts validator, com
   //         while prefix `[u_1..u_k]` (k >= 1, k < 8) DOES fit -> compresses ONLY prefix and preserves tail!
   const sA = await server.createSession({ sessionId: 's-fit', profileId: 'p-fit' });
   const mainA = sA.conversations.foreground();
-  await mainA.followUp('U1:' + 'A'.repeat(2_000));
-  await mainA.followUp('U2:' + 'C'.repeat(2_000));
-  await mainA.followUp('U3:' + 'D'.repeat(2_000));
-  await mainA.followUp('U4:' + 'E'.repeat(2_000));
+  await mainA.submit('U1:' + 'A'.repeat(2_000));
+  await mainA.submit('U2:' + 'C'.repeat(2_000));
+  await mainA.submit('U3:' + 'D'.repeat(2_000));
+  await mainA.submit('U4:' + 'E'.repeat(2_000));
   await sA.whenIdle();
 
   const fitRes = await mainA.compact();
@@ -1138,7 +1138,7 @@ test('Pillar 4.6: OpenAI strict COMPACTION_PLAN_SCHEMA, schema.ts validator, com
     }
   })();
 
-  await mainB.followUp('GIANT:' + 'X'.repeat(9_000));
+  await mainB.submit('GIANT:' + 'X'.repeat(9_000));
   await sB.whenIdle();
   const callsBefore = compactCallCount;
   const tooLargeRes = await mainB.compact();
@@ -1235,11 +1235,11 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   const sNoCmp = await srvNoCmp.createSession({ sessionId: 's-nocmp', profileId: 'plain' });
   const mNoCmp = sNoCmp.conversations.foreground();
   // Cross >75% watermark (availableInput = 2500 -> 2000 tokens ~ 6000 chars)
-  await mNoCmp.followUp('Q'.repeat(6_000));
+  await mNoCmp.submit('Q'.repeat(6_000));
   await sNoCmp.whenIdle();
   assert.equal(noCompactCalls, 0, 'omitting context.compaction MUST disable soft-watermark auto-compaction');
   // Cross >95% hard watermark (push over 2500 tokens) -> fails context-overflow with ZERO auto-compaction!
-  await mNoCmp.followUp('R'.repeat(3_000));
+  await mNoCmp.submit('R'.repeat(3_000));
   await sNoCmp.whenIdle();
   assert.equal(noCompactCalls, 0, 'omitting context.compaction MUST disable hard-watermark blocking auto-compaction');
   const lastNoCmpTurn = mNoCmp.turns().at(-1)!;
@@ -1297,7 +1297,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   // Turn 1: unconfirmed input (`finalFields: ['output']`) MUST be ignored -> ratio stays 1.0!
   nextUsage = { input: 15_000, output: 10 };
   nextFinalFields = ['output'];
-  await mCal.followUp('A'.repeat(18_000)); // rawEst ~ 6_000
+  await mCal.submit('A'.repeat(18_000)); // rawEst ~ 6_000
   await sCal.whenIdle();
   assert.equal(
     resolveInputTokenCalibrationRatio({
@@ -1314,7 +1314,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   // Turn 2: confirmed input (`finalFields: ['input', 'output']`) -> ratio jumps to ~2.0 (with 0 preads)!
   nextUsage = { input: 16_000, output: 10 };
   nextFinalFields = ['input', 'output'];
-  await mCal.followUp('small');
+  await mCal.submit('small');
   await sCal.whenIdle();
   getSessionJournalForInternal(sCal).resetReadStats();
   const r2 = resolveInputTokenCalibrationRatio({
@@ -1330,7 +1330,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   // Turn 3: unconfirmed input again MUST NOT overwrite the confirmed Turn 2 slot!
   nextUsage = { input: 100, output: 10 };
   nextFinalFields = ['output'];
-  await mCal.followUp('tiny');
+  await mCal.submit('tiny');
   await sCal.whenIdle();
   const r3 = resolveInputTokenCalibrationRatio({
     records: getSessionJournalForInternal(sCal).records,
@@ -1344,7 +1344,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   // Turn 4: newer confirmed input <= rawEst DOES advance the slot monotonically -> ratio drops back to 1.0!
   nextUsage = { input: 5_000, output: 10 };
   nextFinalFields = ['input', 'output'];
-  await mCal.followUp('tiny2');
+  await mCal.submit('tiny2');
   await sCal.whenIdle();
   const r4 = resolveInputTokenCalibrationRatio({
     records: getSessionJournalForInternal(sCal).records,
@@ -1485,7 +1485,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   t.after(() => srvRecall.close());
   const sRec = await srvRecall.createSession({ sessionId: 's-rec', profileId: 'p-rec' });
   const mRec = sRec.conversations.foreground();
-  await mRec.followUp('NEEDLE_TOKEN ' + 'N'.repeat(4_500));
+  await mRec.submit('NEEDLE_TOKEN ' + 'N'.repeat(4_500));
   await sRec.whenIdle();
   const cRes = await mRec.compact();
   assert.equal(cRes.compacted, true);
@@ -1493,7 +1493,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   // Switch to `tiny-recall` whose `availableInputBudget` (~788 tokens) fits the short compacted anchor + 'do-recall',
   // while `recall_context`'s synthesis prompt over the 4500-char matched evidence exceeds 788 tokens!
   await mRec.configure({ model: 'prov/tiny-recall' });
-  await mRec.followUp('do-recall');
+  await mRec.submit('do-recall');
   await sRec.whenIdle();
   assert.equal(synthCalls, 0, 'recall_context synthesis MUST NOT call model when payload exceeds availableInputBudget');
   const recallToolMsg = mRec.rawMessages().find(m => m.role === 'tool' && m.name === 'recall_context');
@@ -1590,14 +1590,14 @@ test('Pillar 4.8: P1-1 warm/cold waitGraph delegation sync on pause/resume, P1-3
       instructions: 'Main',
       models: { default: 'prov/fast' },
       tools: ['hold_worker'],
-      delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4 },
+      delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 4 },
     }),
     defineProfile({
       id: 'worker',
       instructions: 'Worker',
       models: { default: 'prov/fast' },
       tools: ['hold_worker'],
-      delegation: { allowCommunication: true, maxDepth: 0, maxActiveChildren: 0 },
+      delegation: { allowCommunication: true, maxDepth: 0, maxOpenChildren: 0 },
       humanInteraction: { allowAskUser: true, askTimeoutMs: 60_000 },
     }),
   ];
@@ -1617,7 +1617,7 @@ test('Pillar 4.8: P1-1 warm/cold waitGraph delegation sync on pause/resume, P1-3
   const worker1 = await s1.conversations.create({ conversationId: 'worker', parentId: 'main', profileId: 'worker' });
 
   // Warm P1-1: main delegates -> worker holds -> main pauses (user_interrupt) -> worker observes main(wait=true) -> NO false deadlock!
-  await main1.followUp('delegate-warm');
+  await main1.submit('delegate-warm');
   await holdWorkerStart.promise;
   // Wait briefly for main to enter CompletionGate Step 2
   for (let i = 0; i < 40 && main1.phase() !== 'SuspendedWait' && main1.phase() !== 'CompletionGate'; i += 1) {
@@ -1642,7 +1642,7 @@ test('Pillar 4.8: P1-1 warm/cold waitGraph delegation sync on pause/resume, P1-3
   await s1.whenIdle();
 
   // Cold P1-1: main delegates -> worker parks on pending ask_user -> main pauses -> close & cold reopen + recover + resume(main) -> worker observe(main, wait=true) MUST detect real deadlock!
-  await main1.followUp('delegate-cold');
+  await main1.submit('delegate-cold');
   for (let i = 0; i < 80 && s1.interactions.listPending({ conversationId: 'worker' }).length === 0; i += 1) {
     await new Promise(r => setTimeout(r, 10));
   }
@@ -1724,7 +1724,7 @@ test('Pillar 4.8: P1-1 warm/cold waitGraph delegation sync on pause/resume, P1-3
 
   const sP13 = await srvP13.createSession({ sessionId: 's-p13', profileId: 'p13' });
   const cP13 = sP13.conversations.foreground();
-  await cP13.followUp('start-hold');
+  await cP13.submit('start-hold');
   await holdP13Start.promise;
 
   // Queue a steer while tool is running, then reclaim via interrupt({ reclaimQueuedInputs: true })!
@@ -1748,7 +1748,7 @@ test('Pillar 4.8: P1-1 warm/cold waitGraph delegation sync on pause/resume, P1-3
         id: 'p14',
         instructions: 'P14',
         models: { default: 'prov/fast' },
-        delegation: { allowedProfiles: ['p14'], maxDepth: 2, maxActiveChildren: 4 },
+        delegation: { allowedProfiles: ['p14'], maxDepth: 2, maxOpenChildren: 4 },
         limits: { maxSessionTokens: 100 },
       }),
     ],
@@ -1784,19 +1784,19 @@ test('Pillar 4.8: P1-1 warm/cold waitGraph delegation sync on pause/resume, P1-3
   assert.equal(cMain14.record().pauseReason, 'user_interrupt');
 
   // Drive `z_child` (second in registry order) past `maxSessionTokens = 100` -> `paused(quota_paused)`!
-  await cChild14.followUp('trigger-quota-pause');
+  await cChild14.submit('trigger-quota-pause');
   await sP14.whenIdle();
   assert.equal(cChild14.record().lifecycle, 'paused');
   assert.equal(cChild14.record().pauseReason, 'quota_paused');
 
   const seqBefore = sP14.activity().commitSeq;
   await assert.rejects(
-    sP14.resume(),
+    sP14.resumeAll(),
     (e: unknown) => e instanceof ServiceError && e.code === 'session-token-quota-reached' && e.status === 429,
   );
-  assert.equal(cMain14.record().lifecycle, 'paused', 'earlier paused conversation MUST NOT be partially woken when no-arg resume() fails 429');
+  assert.equal(cMain14.record().lifecycle, 'paused', 'earlier paused conversation MUST NOT be partially woken when resumeAll() fails 429');
   assert.equal(cChild14.record().lifecycle, 'paused');
-  assert.equal(sP14.activity().commitSeq, seqBefore, 'no-arg resume() 429 MUST commit zero records');
+  assert.equal(sP14.activity().commitSeq, seqBefore, 'resumeAll() 429 MUST commit zero records');
   await sP14.close();
 });
 
@@ -1977,7 +1977,7 @@ test('Pillar 4.9: P1-2 consecutive 2x surface shrink, P1-5 paused delegator queu
         instructions: 'P',
         models: { default: 'prov/fast' },
         tools: ['hold_busy'],
-        delegation: { allowedProfiles: ['p'], maxDepth: 3, maxActiveChildren: 8 },
+        delegation: { allowedProfiles: ['p'], maxDepth: 3, maxOpenChildren: 8 },
         humanInteraction: { allowAskUser: true, askTimeoutMs: 60_000 },
       }),
     ],
@@ -2028,7 +2028,7 @@ test('Pillar 4.9: P1-2 consecutive 2x surface shrink, P1-5 paused delegator queu
   const idleC = await sMisc.conversations.create({ conversationId: 'idle_c', parentId: 'main', profileId: 'p' });
   const busyW = await sMisc.conversations.create({ conversationId: 'busy_w', parentId: 'main', profileId: 'p' });
 
-  await closedC.close();
+  await closedC.terminate();
   await pausedC.interrupt([]);
 
   // P1-6: reparent with closed target OR closed newParent MUST throw 409 invalid-reparent (reason: conversation-closed)
@@ -2050,7 +2050,7 @@ test('Pillar 4.9: P1-2 consecutive 2x surface shrink, P1-5 paused delegator queu
   );
 
   // P1-8: conversation_delegate target errors MUST precede artifactRefs regex validation!
-  await mMisc.followUp('test-delegate-precedence');
+  await mMisc.submit('test-delegate-precedence');
   await sMisc.whenIdle();
   const msgs8 = mMisc.rawMessages();
   assert.ok(msgs8.find(m => m.role === 'tool' && m.callId === 'd_self')!.content.includes('self-target-forbidden'));
@@ -2060,11 +2060,11 @@ test('Pillar 4.9: P1-2 consecutive 2x surface shrink, P1-5 paused delegator queu
   assert.ok(msgs8.find(m => m.role === 'tool' && m.callId === 'd_badref')!.content.includes('invalid-input'));
 
   // P1-5: paused delegator with non-terminal activeTurnId MUST preserve its queued delegation across recover()!
-  await busyW.followUp('hold-worker-hitl');
+  await busyW.submit('hold-worker-hitl');
   for (let i = 0; i < 60 && sMisc.interactions.listPending({ conversationId: 'busy_w' }).length === 0; i += 1) {
     await new Promise(r => setTimeout(r, 10));
   }
-  await mMisc.followUp('queue-del-to-busy');
+  await mMisc.submit('queue-del-to-busy');
   for (let i = 0; i < 50 && mMisc.phase() !== 'SuspendedWait' && mMisc.phase() !== 'CompletionGate'; i += 1) {
     await new Promise(r => setTimeout(r, 10));
   }
@@ -2165,7 +2165,7 @@ test('Pillar 4.10: paused(implementation-drift) HITL resume() & recover(), plain
       protocol: protoDrift,
     });
     const s1 = await srvGood1.createSession({ sessionId: 's-dh', profileId: 'p' });
-    await s1.conversations.foreground().followUp('ask-before-drift');
+    await s1.conversations.foreground().submit('ask-before-drift');
     for (let i = 0; i < 60 && s1.interactions.listPending().length === 0; i += 1) {
       await new Promise(r => setTimeout(r, 10));
     }
@@ -2306,7 +2306,7 @@ test('Pillar 4.10: paused(implementation-drift) HITL resume() & recover(), plain
         protocol: protoCase,
       });
       const s1 = await srv1.createSession({ sessionId: 's-dd', profileId: 'p' });
-      await s1.conversations.foreground().followUp('ask-before-drift');
+      await s1.conversations.foreground().submit('ask-before-drift');
       for (let i = 0; i < 60 && s1.interactions.listPending().length === 0; i += 1) {
         await new Promise(r => setTimeout(r, 5));
       }
@@ -2375,7 +2375,7 @@ test('Pillar 4.10: paused(implementation-drift) HITL resume() & recover(), plain
         await s2.interactions.resolve(pending.interactionId, { answer: 'human-ok' });
         await s2.whenIdle();
       } else if (directiveCase === 'offline-expired-followup') {
-        await c2.followUp('AFTER_OFFLINE_EXPIRE');
+        await c2.submit('AFTER_OFFLINE_EXPIRE');
         await s2.whenIdle();
       } else {
         await c2.interrupt([{ type: 'message', content: 'INTERRUPT_CANCEL_HITL' }], { cancelRunningTools: true });
@@ -2462,7 +2462,7 @@ test('Pillar 4.10: paused(implementation-drift) HITL resume() & recover(), plain
       protocol: protoR2,
     });
     const sSeed = await srvSeed.createSession({ sessionId: 's-r2', profileId: 'p' });
-    await sSeed.conversations.foreground().followUp('ask-r2');
+    await sSeed.conversations.foreground().submit('ask-r2');
     for (let i = 0; i < 60 && sSeed.interactions.listPending().length === 0; i += 1) {
       await new Promise(r => setTimeout(r, 5));
     }
@@ -2572,7 +2572,7 @@ test('Pillar 4.10: paused(implementation-drift) HITL resume() & recover(), plain
         id: 'p',
         instructions: 'P',
         models: { default: 'prov/fast' },
-        delegation: { allowedProfiles: ['p'], maxDepth: 2, maxActiveChildren: 4 },
+        delegation: { allowedProfiles: ['p'], maxDepth: 2, maxOpenChildren: 4 },
       }),
     ],
     providers: [DEFAULT_PROVIDER],
@@ -2585,14 +2585,14 @@ test('Pillar 4.10: paused(implementation-drift) HITL resume() & recover(), plain
   // Queue 600 small directives (each ~950 B -> > 550 KiB total tombstones) so close MUST chunk
   await cChunk.interrupt([]);
   for (let i = 0; i < 600; i += 1) {
-    await cChunk.postEvent({ source: `src_${i}`, content: 'X'.repeat(500), wake: 'never' });
+    await cChunk.postToInbox({ source: `src_${i}`, content: 'X'.repeat(500), wake: 'never' });
   }
   const jPath = join(dataDir, 'cl-chunk', 'sessions', 's-cl-chunk', 'journal.jsonl');
   const linesBeforeClose = readFileSync(jPath, 'utf8').split('\n').filter(Boolean).length;
-  const closeRes = await cChunk.cancel({ closeConversation: true, requestId: 'req-close-big' });
+  const closeRes = await cChunk.terminate();
   assert.equal(closeRes.lifecycle, 'closed');
-  const replayRes = await cChunk.cancel({ closeConversation: true, requestId: 'req-close-big' });
-  assert.equal(replayRes.replayed, true);
+  const replayRes = await cChunk.terminate();
+  assert.equal(replayRes.lifecycle, 'closed');
 
   const linesAfterClose = readFileSync(jPath, 'utf8').split('\n').filter(Boolean);
   const closeLines = linesAfterClose.slice(linesBeforeClose);
@@ -2635,17 +2635,17 @@ test('Pillar 4.10: paused(implementation-drift) HITL resume() & recover(), plain
   const sRew = await srvRew.createSession({ sessionId: 's-rew', profileId: 'p' });
   const mRew = sRew.conversations.foreground();
   // Build raw estimated input >= 4096 tokens (~18,000 ASCII chars) so calibration activates (> 1.0x)
-  await mRew.followUp('C'.repeat(20_000));
+  await mRew.submit('C'.repeat(20_000));
   await sRew.whenIdle();
   const ratioBefore = mRew.contextBudget().estimatedInputTokens;
   assert.ok(ratioBefore > 10_000, `calibration MUST be genuinely active (>10,000), got ${ratioBefore}`);
   const sp1 = sRew.safePoints().at(-1)!;
-  await mRew.followUp('extra-branch-1');
+  await mRew.submit('extra-branch-1');
   await sRew.whenIdle();
   await sRew.rewind(sp1.pointId);
   const ratioAfterRewind1 = sRew.conversations.foreground().contextBudget().estimatedInputTokens;
   assert.equal(ratioAfterRewind1, ratioBefore, 'first rewind MUST preserve calibrated estimate');
-  await sRew.conversations.foreground().followUp('extra-branch-2');
+  await sRew.conversations.foreground().submit('extra-branch-2');
   await sRew.whenIdle();
   await sRew.rewind(sp1.pointId);
   const ratioAfterRewind2 = sRew.conversations.foreground().contextBudget().estimatedInputTokens;
@@ -2701,21 +2701,21 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
         id: 'root',
         instructions: 'Root coordinator.',
         models: { default: 'prov/fast' },
-        delegation: { maxDepth: 4, maxActiveChildren: 100 },
+        delegation: { maxDepth: 4, maxOpenChildren: 100 },
       }),
       defineProfile({
         id: 'worker',
         instructions: 'Persistent worker.',
         models: { default: 'prov/fast' },
         retention: 'persistent',
-        delegation: { maxDepth: 4, maxActiveChildren: 100 },
+        delegation: { maxDepth: 4, maxOpenChildren: 100 },
       }),
       defineProfile({
         id: 'eph',
         instructions: 'Ephemeral worker.',
         models: { default: 'prov/fast' },
         retention: 'ephemeral',
-        delegation: { maxDepth: 4, maxActiveChildren: 10 },
+        delegation: { maxDepth: 4, maxOpenChildren: 10 },
       }),
     ];
     const srvSrc = await createAgentServer({
@@ -2756,7 +2756,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     // Park `eph-parent` as `active` in journal (simulating crash of an ephemeral parent without subtree-close intent)
     const ephJ = getSessionJournalForInternal(sSrc);
     const seqBeforeClose = ephJ.seq;
-    await sSrc.conversations.close('big-parent');
+    await sSrc.conversations.terminate('big-parent');
     const seqAfterClose = ephJ.seq;
     assert.ok(seqAfterClose - seqBeforeClose >= 2, `wide subtree Phase 1 MUST span >= 2 commits (got ${seqAfterClose - seqBeforeClose})`);
     const finalIntent = ephJ.records.get(subtreeCloseKey('big-parent')) as { status?: string; targetConversationId?: string } | undefined;
@@ -2794,7 +2794,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
 
     // ALL admission entry points MUST reject unsealed `child-39` BEFORE recover()!
     await assert.rejects(
-      sCrash.conversations.get('child-39')!.followUp('nope'),
+      sCrash.conversations.get('child-39')!.submit('nope'),
       (e: unknown) => e instanceof ServiceError && e.code === 'conversation-closed' && e.status === 409,
     );
     await assert.rejects(
@@ -2814,7 +2814,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
       (e: unknown) => e instanceof ServiceError && e.code === 'conversation-closed' && e.status === 409,
     );
     await assert.rejects(
-      sCrash.postEvent({ conversationId: 'child-39', source: 'host', content: 'ev' }),
+      sCrash.postToInbox({ conversationId: 'child-39', source: 'host', content: 'ev' }),
       (e: unknown) => e instanceof ServiceError && e.code === 'target-closed' && e.status === 409,
     );
     await assert.rejects(
@@ -2827,7 +2827,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     );
 
     // Probe `conversation_observe` (`acceptsSend: false`) & `conversation_send` (`target-closed`) from `main`
-    await sCrash.conversations.foreground().followUp('probe-subtree-barrier');
+    await sCrash.conversations.foreground().submit('probe-subtree-barrier');
     await sCrash.whenIdle();
     const obsItems = (observedDuringCrash as { conversations?: Array<{ conversationId: string; acceptsSend: boolean }> } | null)?.conversations ?? [];
     assert.equal(obsItems.find(x => x.conversationId === 'child-39')?.acceptsSend, false, 'observe MUST report acceptsSend: false under durable subtree-close barrier');
@@ -2848,7 +2848,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     assert.equal(sCrash.hasActiveWork(), false);
     assert.equal(sCrash.conversations.get('eph-pers-child')!.record().lifecycle, 'idle', 'unrelated persistent child MUST stay untouched');
     await assert.rejects(
-      sCrash.conversations.get('child-39')!.followUp('still-closed'),
+      sCrash.conversations.get('child-39')!.submit('still-closed'),
       (e: unknown) => e instanceof ServiceError && e.code === 'conversation-closed' && e.status === 409,
     );
     await sCrash.close();
@@ -2880,8 +2880,8 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     const srvEph = await createAgentServer({
       dataDir: dirEph,
       profiles: [
-        defineProfile({ id: 'root', instructions: 'R', models: { default: 'prov/fast' }, tools: ['hold_eph'], delegation: { maxDepth: 3, maxActiveChildren: 10 } }),
-        defineProfile({ id: 'eph', instructions: 'E', models: { default: 'prov/fast' }, retention: 'ephemeral', tools: ['hold_eph'], delegation: { maxDepth: 3, maxActiveChildren: 10 } }),
+        defineProfile({ id: 'root', instructions: 'R', models: { default: 'prov/fast' }, tools: ['hold_eph'], delegation: { maxDepth: 3, maxOpenChildren: 10 } }),
+        defineProfile({ id: 'eph', instructions: 'E', models: { default: 'prov/fast' }, retention: 'ephemeral', tools: ['hold_eph'], delegation: { maxDepth: 3, maxOpenChildren: 10 } }),
         defineProfile({ id: 'pers', instructions: 'P', models: { default: 'prov/fast' }, retention: 'persistent' }),
       ],
       providers: [DEFAULT_PROVIDER],
@@ -2900,15 +2900,15 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     const sEph = await srvEph.createSession({ sessionId: 's-eph', profileId: 'root' });
     const ephConv = await sEph.conversations.create({ conversationId: 'eph-1', parentId: 'main', profileId: 'eph' });
     await sEph.conversations.create({ conversationId: 'pers-under-eph', parentId: 'eph-1', profileId: 'pers' });
-    await ephConv.followUp('start-eph');
+    await ephConv.submit('start-eph');
     await toolStarted;
     await srvEph.close();
 
     const srvEph2 = await createAgentServer({
       dataDir: dirEph,
       profiles: [
-        defineProfile({ id: 'root', instructions: 'R', models: { default: 'prov/fast' }, tools: ['hold_eph'], delegation: { maxDepth: 3, maxActiveChildren: 10 } }),
-        defineProfile({ id: 'eph', instructions: 'E', models: { default: 'prov/fast' }, retention: 'ephemeral', tools: ['hold_eph'], delegation: { maxDepth: 3, maxActiveChildren: 10 } }),
+        defineProfile({ id: 'root', instructions: 'R', models: { default: 'prov/fast' }, tools: ['hold_eph'], delegation: { maxDepth: 3, maxOpenChildren: 10 } }),
+        defineProfile({ id: 'eph', instructions: 'E', models: { default: 'prov/fast' }, retention: 'ephemeral', tools: ['hold_eph'], delegation: { maxDepth: 3, maxOpenChildren: 10 } }),
         defineProfile({ id: 'pers', instructions: 'P', models: { default: 'prov/fast' }, retention: 'persistent' }),
       ],
       providers: [DEFAULT_PROVIDER],
@@ -3005,7 +3005,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     assert.ok(seenPhases.some(e => e.sid === 's-live-phase' && e.phase === 'execution'));
     assert.equal(seenPhases.some(e => e.sid === 's-live-phase' && e.phase === 'open'), false);
 
-    await sLive.conversations.foreground().followUp('live-turn');
+    await sLive.conversations.foreground().submit('live-turn');
     await sLive.whenIdle();
     assert.deepEqual(seenModels, ['m-next']);
     assert.equal(sLive.conversations.foreground().record().activeBinding.model, 'prov/m-next');
@@ -3042,7 +3042,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
       false,
       'view() on forked live handle MUST use execution phase, never open',
     );
-    await sLiveFork.conversations.foreground().followUp('fork-live-turn');
+    await sLiveFork.conversations.foreground().submit('fork-live-turn');
     await sLiveFork.whenIdle();
     assert.equal(sLiveFork.conversations.foreground().record().activeBinding.model, 'prov/m-next');
     await sLiveFork.close();
@@ -3059,7 +3059,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     assert.ok(seenPhases.some(e => e.sid === 's-cold-phase-fork' && e.phase === 'open'));
     await sColdFork.close();
     await assert.rejects(
-      sCold.conversations.foreground().followUp('blocked-cold'),
+      sCold.conversations.foreground().submit('blocked-cold'),
       (e: unknown) => e instanceof ServiceError && e.code === 'implementation-incompatible' && e.status === 409,
     );
     // Explicit `rebind()` passes `phase: 'rebind'` -> callback allows fallback -> clears coldOpenDrifted -> compatible === true!
@@ -3081,7 +3081,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     const srvDel = await createAgentServer({
       dataDir: dirDel,
       profiles: [
-        defineProfile({ id: 'p', instructions: 'P', models: { default: 'prov/fast' }, delegation: { maxDepth: 2, maxActiveChildren: 5 } }),
+        defineProfile({ id: 'p', instructions: 'P', models: { default: 'prov/fast' }, delegation: { maxDepth: 2, maxOpenChildren: 5 } }),
       ],
       providers: [DEFAULT_PROVIDER],
       resolveCredential: () => 'k',
@@ -3107,7 +3107,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     t.after(() => srvDel.close());
     const sDel = await srvDel.createSession({ sessionId: 's-del-raw', profileId: 'p' });
     await sDel.conversations.create({ conversationId: 'C', parentId: 'main', profileId: 'p' });
-    await sDel.conversations.foreground().followUp('delegate-with-spaces');
+    await sDel.conversations.foreground().submit('delegate-with-spaces');
     await sDel.whenIdle();
     assert.equal((delegateToolReceipt as { error?: { code?: string } } | null)?.error?.code, 'conversation-not-found');
     assert.equal(sDel.conversations.get('C')!.turns().length, 0, 'padded " C " MUST NOT delegate to "C"');
@@ -3156,7 +3156,7 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     const srvObs = await createAgentServer({
       dataDir: dirObs,
       profiles: [
-        defineProfile({ id: 'root', instructions: 'R', models: { default: 'prov/fast' }, tools: ['slow_close_tool'], delegation: { maxDepth: 2, maxActiveChildren: 5 } }),
+        defineProfile({ id: 'root', instructions: 'R', models: { default: 'prov/fast' }, tools: ['slow_close_tool'], delegation: { maxDepth: 2, maxOpenChildren: 5 } }),
         defineProfile({ id: 'child', instructions: 'C', models: { default: 'prov/fast' }, tools: ['slow_close_tool'] }),
       ],
       providers: [DEFAULT_PROVIDER],
@@ -3184,12 +3184,12 @@ test('Pillar 4.11: durable subtree-close:<targetId> mid-Phase-1 crash barrier & 
     t.after(() => srvObs.close());
     const sObs = await srvObs.createSession({ sessionId: 's-obs-close', profileId: 'root' });
     const child = await sObs.conversations.create({ conversationId: 'slow-child', parentId: 'main', profileId: 'child' });
-    await child.followUp('run-slow');
+    await child.submit('run-slow');
     await childToolStarted.promise;
     // Start close(slow-child) — enters `closingConversations` barrier and waits for `slow_close_tool` to finish aborting
-    const closePromise = sObs.conversations.close('slow-child');
+    const closePromise = sObs.conversations.terminate('slow-child');
     await new Promise(r => setTimeout(r, 20));
-    await sObs.conversations.foreground().followUp('observe-closing-child');
+    await sObs.conversations.foreground().submit('observe-closing-child');
     await sObs.conversations.foreground().whenIdle();
     assert.equal(observedWhileClosing, false, 'observe MUST report acceptsSend: false while target is inside in-memory closingConversations barrier');
     releaseChildAbort.resolve();

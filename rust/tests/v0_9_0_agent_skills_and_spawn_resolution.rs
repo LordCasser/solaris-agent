@@ -19,7 +19,7 @@ use solaris_agent::{
     AgentServerOptions, ContentPart, ContextOptions, CreateConversationOptions,
     CreateSessionOptions, DelegationOptions, DirectiveOptions, DiscoverSkillsOptions,
     ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, KnowledgeOptions,
-    MetadataOverride, ParseSkillOptions, PostEventOptions, ProfileLimits, ProfileOptions,
+    MetadataOverride, ParseSkillOptions, PostToInboxOptions, ProfileLimits, ProfileOptions,
     RetentionPolicy, SESSION_SCHEMA_VERSION, SettleDecision, SkillDefinition,
     SkillDisclosureMode, SkillDuplicatePolicy, SkillIdStrategy, SkillResourceEntry,
     SkillResourceKind, SkillValidationMode, SpawnResolution, StorageLockScope, StorageOptions,
@@ -1046,7 +1046,7 @@ async fn v090_unified_read_artifact_projection_multihop_and_fork() {
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["hop".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1055,7 +1055,7 @@ async fn v090_unified_read_artifact_projection_multihop_and_fork() {
     p_hop.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["hop".into()],
         max_depth: 1,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1431,7 +1431,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         inherit_skills: InheritSkillsMode::Intersect,
@@ -1581,7 +1581,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
                     p_r2.delegation = Some(DelegationOptions {
                         allowed_profiles: vec!["worker".into()],
                         max_depth: 2,
-                        max_active_children: 8,
+                        max_open_children: 8,
                         default_retention: Some(RetentionPolicy::Persistent),
                         allow_communication: Some(true),
                         inherit_skills: InheritSkillsMode::Intersect,
@@ -1797,7 +1797,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
     p_r3.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         inherit_skills: InheritSkillsMode::Intersect,
@@ -2327,7 +2327,7 @@ async fn v090_round1_review_regressions_steer_intersect_fork_rewind_and_post_eve
             p_root.delegation = Some(DelegationOptions {
                 allowed_profiles: vec!["worker".into()],
                 max_depth: 1,
-                max_active_children: 2,
+                max_open_children: 2,
                 default_retention: Some(RetentionPolicy::Persistent),
                 allow_communication: Some(true),
                 ..Default::default()
@@ -2516,36 +2516,36 @@ async fn v090_round1_review_regressions_steer_intersect_fork_rewind_and_post_eve
         tc.conversation_id = Some("target_conv".into());
         sess.conversations().create(tc).await.unwrap();
 
-        let mut ev1 = PostEventOptions::new("ci", "event 1 with A");
+        let mut ev1 = PostToInboxOptions::new("ci", "event 1 with A");
         ev1.conversation_id = Some("target_conv".into());
         ev1.artifact_refs = Some(vec![p1_a.clone()]);
         ev1.coalesce_key = Some("build-1".into());
         ev1.wake = Some("never".into());
-        let r1 = sess.post_event(ev1).await.unwrap();
+        let r1 = sess.post_to_inbox(ev1).await.unwrap();
         assert_eq!(r1["coalesced"], json!(false));
 
-        let mut ev2 = PostEventOptions::new("ci", "event 2 with B");
+        let mut ev2 = PostToInboxOptions::new("ci", "event 2 with B");
         ev2.conversation_id = Some("target_conv".into());
         ev2.artifact_refs = Some(vec![p1_b.clone()]);
         ev2.coalesce_key = Some("build-1".into());
         ev2.wake = Some("never".into());
-        let r2 = sess.post_event(ev2).await.unwrap();
+        let r2 = sess.post_to_inbox(ev2).await.unwrap();
         assert_eq!(r2["coalesced"], json!(true));
         assert_eq!(r2["coalesceCount"], json!(2));
 
         // Also test coalescing when event 1 had NO artifacts and event 2 attaches artifact B.
-        let mut ev3 = PostEventOptions::new("ci", "plain first");
+        let mut ev3 = PostToInboxOptions::new("ci", "plain first");
         ev3.conversation_id = Some("target_conv".into());
         ev3.coalesce_key = Some("build-2".into());
         ev3.wake = Some("never".into());
-        sess.post_event(ev3).await.unwrap();
+        sess.post_to_inbox(ev3).await.unwrap();
 
-        let mut ev4 = PostEventOptions::new("ci", "second adds B");
+        let mut ev4 = PostToInboxOptions::new("ci", "second adds B");
         ev4.conversation_id = Some("target_conv".into());
         ev4.artifact_refs = Some(vec![p1_b.clone()]);
         ev4.coalesce_key = Some("build-2".into());
         ev4.wake = Some("never".into());
-        sess.post_event(ev4).await.unwrap();
+        sess.post_to_inbox(ev4).await.unwrap();
 
         // Inspect persisted JSONL inbox records directly!
         let journal_raw = fs::read_to_string(data_dir.join("sessions/s-ev/journal.jsonl")).unwrap();

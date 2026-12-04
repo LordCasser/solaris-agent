@@ -21,7 +21,7 @@ use crate::records::conversation::ConversationToolPool;
 use crate::runtime::execution::compaction::CompactOptions;
 use crate::runtime::sideband::SidebandOptions;
 use crate::session::directive::DirectiveOptions;
-use crate::session::{PostEventOptions, Session};
+use crate::session::{PostToInboxOptions, Session};
 use crate::surface::{SessionToolEntry, ToolListFilter};
 
 /// Options for read-only [`ConversationHandle::probe_with`] inspection.
@@ -261,9 +261,41 @@ impl ConversationHandle {
             .await
     }
 
-    pub async fn post_event(&self, mut opts: PostEventOptions) -> Result<Value> {
+    pub async fn post_to_inbox(&self, mut opts: PostToInboxOptions) -> Result<Value> {
         opts.conversation_id = Some(self.id.clone());
-        self.session.post_event(opts).await
+        self.session.post_to_inbox(opts).await
+    }
+
+    pub async fn steer(
+        &self,
+        behaviors: Vec<Value>,
+        request_id: Option<&str>,
+    ) -> Result<Value> {
+        let mut options = DirectiveOptions::new();
+        options.conversation_id = Some(self.id.clone());
+        options.request_id = request_id.map(str::to_owned);
+        self.session.directive("steer", behaviors, options).await
+    }
+
+    pub async fn steer_message(
+        &self,
+        content: &str,
+        request_id: Option<&str>,
+    ) -> Result<Value> {
+        self.steer(
+            vec![json!({"type": "message", "content": content})],
+            request_id,
+        )
+        .await
+    }
+
+    pub async fn interrupt(
+        &self,
+        behaviors: Vec<Value>,
+        mut options: DirectiveOptions,
+    ) -> Result<Value> {
+        options.conversation_id = Some(self.id.clone());
+        self.session.directive("interrupt", behaviors, options).await
     }
 
     pub async fn directive(
@@ -337,14 +369,16 @@ impl ConversationHandle {
             .await
     }
 
-    /// Wait until this conversation alone has settled (not active, not closing, and no
-    /// drainable queued directives or `wake == "always"` inbox entries), unaffected by busy siblings.
+    /// Wait until this conversation alone has settled (not active, not closing, no in-flight
+    /// compaction or sideband/probe, and no drainable queued directives or `wake == "always"` inbox
+    /// entries), unaffected by busy siblings.
     pub async fn when_idle(&self, timeout: Option<Duration>) -> Result<()> {
         self.session.when_conversation_idle(&self.id, timeout).await
     }
 
-    pub async fn close(&self) -> Result<Value> {
-        self.session.conversations().close(&self.id).await
+    /// Irreversibly terminate this non-root conversation and its descendant subtree on the active branch.
+    pub async fn terminate(&self) -> Result<Value> {
+        self.session.conversations().terminate(&self.id).await
     }
 }
 

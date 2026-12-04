@@ -29,6 +29,7 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
+    "src/llm/estimate.rs",
     "src/llm/projection.rs",
     "src/llm/proxy.rs",
     "src/llm/sse.rs",
@@ -39,10 +40,18 @@ REQUIRED_ENTRIES = (
     "src/records/delegation.rs",
     "src/records/runtime_event.rs",
     "src/records/summary.rs",
+    "src/runtime/collaboration/configure.rs",
     "src/runtime/collaboration/delegate.rs",
-    "src/observation/indexed.rs",
+    "src/runtime/collaboration/settlement.rs",
+    "src/runtime/execution/recovery/mod.rs",
+    "src/observation/indexed/mod.rs",
+    "src/server/options.rs",
     "src/server/readonly.rs",
+    "src/session/directive/resume.rs",
     "src/session/inspector.rs",
+    "src/session/registry/mod.rs",
+    "src/storage/journal/meta_index.rs",
+    "src/storage/journal/queries.rs",
     "src/surface/binding_fallback.rs",
     "src/surface/skill_loader.rs",
     "src/surface/skill_parser.rs",
@@ -78,6 +87,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_19_0_schema_v7_events_and_delegated_turns.rs",
     "tests/v0_19_0_pillar4_model_defaults_fallback_and_hardening.rs",
     "tests/v0_19_0_review_fixes.rs",
+    "tests/v0_20_0_pre_1_0_api_freeze.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -142,9 +152,10 @@ use solaris_agent::{
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
     MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelCapabilitySummary,
     ModelDefaultsSnapshot, ModelRetryOptions, ModelStream, OverrideScope,
-    PERSISTENT_RUNTIME_EVENT_KINDS, ParseSkillOptions, PostEventOptions, ProbeOptions,
-    ProfileModelDefaults, ProfileOptions, Protocol, ProxyConfig, RUNTIME_EVENT_KINDS,
-    ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, RuntimeEventSpec, SESSION_SCHEMA_VERSION,
+    PERSISTENT_RUNTIME_EVENT_KINDS, ParseSkillOptions, PostToInboxOptions, ProbeOptions,
+    ProfileModelDefaults, ProfileOptions, Protocol, ProxyConfig, REASONING_EFFORTS,
+    RUNTIME_EVENT_KINDS, ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, RuntimeEventSpec,
+    SESSION_SCHEMA_VERSION,
     SKILL_INLINE_RECEIPT_BYTES, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
     SessionSummaryStatus, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
     SkillDefinition, SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
@@ -584,7 +595,7 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     dyn_sess.close().await;
     dyn_srv.close().await;
 
-    // v0.10.1 multi-turn open reply (responseRef) + live messages_page + Turn 2 BoundaryCommit + post_event key-order idempotency
+    // v0.10.1 multi-turn open reply (responseRef) + live messages_page + Turn 2 BoundaryCommit + post_to_inbox key-order idempotency
     // Critically catches Cargo workspace feature unification of `serde_json/preserve_order`.
     let mt_dir = tempfile::tempdir().unwrap();
     let mt_proto = Arc::new(ScriptedProtocol {
@@ -628,7 +639,7 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     let mt_page_2 = mt_sess.messages_page(MessagesPageOptions::latest(10)).unwrap();
     assert_eq!(mt_page_2.items.len(), 4);
     assert_eq!(mt_page_2.items[3]["content"], json!("assistant turn two reply"));
-    // post_event idempotency with reversed JSON object key insertion order
+    // post_to_inbox idempotency with reversed JSON object key insertion order
     let mut inner_a = serde_json::Map::new();
     inner_a.insert("b".into(), json!(2));
     inner_a.insert("a".into(), json!(1));
@@ -641,16 +652,16 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     let mut data_b = serde_json::Map::new();
     data_b.insert("nested".into(), serde_json::Value::Object(inner_b));
     data_b.insert("z".into(), json!("end"));
-    let mut ev1 = PostEventOptions::new("ci", "check");
+    let mut ev1 = PostToInboxOptions::new("ci", "check");
     ev1.request_id = Some("ev-order-1".into());
     ev1.wake = Some("never".into());
     ev1.data = Some(serde_json::Value::Object(data_a));
-    let mut ev2 = PostEventOptions::new("ci", "check");
+    let mut ev2 = PostToInboxOptions::new("ci", "check");
     ev2.request_id = Some("ev-order-1".into());
     ev2.wake = Some("never".into());
     ev2.data = Some(serde_json::Value::Object(data_b));
-    let r1 = mt_sess.post_event(ev1).await.unwrap();
-    let r2 = mt_sess.post_event(ev2).await.unwrap();
+    let r1 = mt_sess.post_to_inbox(ev1).await.unwrap();
+    let r2 = mt_sess.post_to_inbox(ev2).await.unwrap();
     assert_eq!(r1["replayed"], json!(false));
     assert_eq!(r2["replayed"], json!(true));
     mt_sess.close().await;
@@ -946,13 +957,13 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         .with_max_tool_output_bytes(131_072);
     assert_eq!(resolve_single_tool_output_limit(Some(200_000), Some(&custom_ctx)), 131_072);
 
-    // v0.17.0 root survival + conversations().close() + 409 cannot-close-root smoke check
+    // v0.17.0 / v0.20.0 root survival + conversations().terminate() + 409 cannot-close-root smoke check
     let v17_dir = tempfile::tempdir().unwrap();
     let mut v17_root = ProfileOptions::new("root", "Root coordinator", "prov/fast");
     v17_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         allow_communication: Some(true),
         allow_configure: Some(true),
         default_retention: None,
@@ -972,6 +983,9 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         vec![provider()],
     ))
     .unwrap();
+    assert!(!v17_srv.is_closed());
+    let profile_ids: Vec<String> = v17_srv.profiles().into_iter().map(|p| p.id).collect();
+    assert_eq!(profile_ids, vec!["ephem", "root", "worker"]);
     let ephem_root_err = v17_srv
         .create_session(CreateSessionOptions::new("ephem"))
         .await
@@ -985,7 +999,7 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         .unwrap();
     let root_close_err = v17_sess
         .conversations()
-        .close("main")
+        .terminate("main")
         .await
         .unwrap_err();
     assert_eq!(root_close_err.status, 409);
@@ -997,12 +1011,13 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     let child_id = child.id().to_owned();
     v17_sess.conversations().set_foreground(&child_id).await.unwrap();
     assert_eq!(v17_sess.conversations().foreground().unwrap().id(), child_id);
-    let closed_rec = v17_sess.conversations().close(&child_id).await.unwrap();
+    let closed_rec = child.terminate().await.unwrap();
     assert_eq!(closed_rec["lifecycle"], json!("closed"));
     assert!(closed_rec["closedAt"].as_str().is_some());
     assert_eq!(v17_sess.conversations().foreground().unwrap().id(), "main");
-    // v0.18.0 root exports & configure() / CompactOptions / CompactionOptions smoke check
-    let _ = (EffortOverride::Inherit, MaxOutputTokensOverride::Clear);
+    // v0.18.0 / v0.20.0 root exports & configure() receipt / CompactOptions / CompactionOptions / Unspecified smoke check
+    assert_eq!(REASONING_EFFORTS.len(), 7);
+    let _ = (EffortOverride::Unspecified, MaxOutputTokensOverride::Unspecified, MaxOutputTokensOverride::Clear);
     let _ = CompactOptions::new().with_max_output_tokens(8_192);
     let _ = CompactionOptions::new().with_max_output_tokens(8_192);
     let cfg_res = v17_sess
@@ -1010,14 +1025,27 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         .configure("main", ConversationConfigurePatch::new().with_max_output_tokens(2_048))
         .await
         .unwrap();
-    assert_eq!(cfg_res["activeBinding"]["maxOutputTokens"], json!(2_048));
+    assert_eq!(cfg_res["applied"], json!("immediate"));
+    assert_eq!(cfg_res["model"], json!("prov/fast"));
+    assert!(cfg_res.get("effort").is_none());
+    assert_eq!(cfg_res["maxOutputTokens"], json!(2_048));
+    assert_eq!(cfg_res["conversation"]["activeBinding"]["maxOutputTokens"], json!(2_048));
     let handle_cfg = v17_sess
         .conversation("main")
         .unwrap()
         .configure(ConversationConfigurePatch::new().clear_max_output_tokens())
         .await
         .unwrap();
-    assert_eq!(handle_cfg["lifecycle"], json!("idle"));
+    assert_eq!(handle_cfg["applied"], json!("immediate"));
+    assert!(handle_cfg.get("maxOutputTokens").is_none());
+    assert_eq!(handle_cfg["conversation"]["lifecycle"], json!("idle"));
+    // v0.20.0 frozen API surface: resume_all() + ConversationHandle 5 verbs + reserved names
+    assert!(v17_sess.resume_all().await.unwrap().is_empty());
+    let main_hdl = v17_sess.conversation("main").unwrap();
+    let _ = main_hdl.interrupt(vec![], DirectiveOptions::new()).await.unwrap();
+    let _ = main_hdl.steer(vec![json!({"type": "maxOutputTokens", "maxOutputTokens": 1024})], None).await.unwrap();
+    assert!(is_reserved_tool_name("conversation_terminate"));
+    assert!(is_reserved_tool_name("conversation_close"));
     // v0.19.0 root exports: Schema v7 native event constants + UsageQuery (`usage-statistics@0.4.0`) + is_reserved_tool_name
     assert_eq!(RUNTIME_EVENT_KINDS.len(), 12);
     assert_eq!(PERSISTENT_RUNTIME_EVENT_KINDS.len(), 9);
@@ -1078,6 +1106,7 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         .with_binding_fallback(BindingFallbackPolicy::Strict);
     v17_sess.close().await;
     v17_srv.close().await;
+    assert!(v17_srv.is_closed());
 
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }
@@ -1187,6 +1216,53 @@ def verify() -> int:
                 c_res.returncode == 0 and "CONSUMER_OK" in c_res.stdout,
                 f"consumer ({label}) test failed:\n{c_res.stdout}\n{c_res.stderr}",
             )
+            if label == "default":
+                # Negative freeze checks: ALL Pillar 1 removed/renamed APIs MUST NOT compile!
+                for neg_name, neg_src, expected_err in (
+                    (
+                        "neg_conv_close",
+                        "#[allow(dead_code)]\nasync fn bad(h: solaris_agent::ConversationHandle) { let _ = h.close().await; }\n",
+                        "no method named `close`",
+                    ),
+                    (
+                        "neg_registry_close",
+                        "#[allow(dead_code)]\nasync fn bad(r: solaris_agent::ConversationRegistry) { let _ = r.close(\"x\").await; }\n",
+                        "no method named `close`",
+                    ),
+                    (
+                        "neg_session_post_event",
+                        "#[allow(dead_code)]\nasync fn bad(s: std::sync::Arc<solaris_agent::Session>, o: solaris_agent::PostToInboxOptions) { let _ = s.post_event(o).await; }\n",
+                        "no method named `post_event`",
+                    ),
+                    (
+                        "neg_post_event_options",
+                        "#[allow(unused_imports)]\nuse solaris_agent::PostEventOptions;\n",
+                        "no `PostEventOptions`",
+                    ),
+                    (
+                        "neg_max_active_children",
+                        "#[allow(dead_code)]\nfn bad() { let _ = solaris_agent::DelegationOptions::default().with_max_active_children(2); }\n",
+                        "no method named `with_max_active_children`",
+                    ),
+                    (
+                        "neg_effort_inherit",
+                        "#[allow(dead_code)]\nfn bad() -> solaris_agent::EffortOverride { solaris_agent::EffortOverride::Inherit }\n",
+                        "named `Inherit` found for enum",
+                    ),
+                    (
+                        "neg_max_output_inherit",
+                        "#[allow(dead_code)]\nfn bad() -> solaris_agent::MaxOutputTokensOverride { solaris_agent::MaxOutputTokensOverride::Inherit }\n",
+                        "named `Inherit` found for enum",
+                    ),
+                ):
+                    neg_file = consumer / "tests" / f"{neg_name}.rs"
+                    neg_file.write_text(neg_src, encoding="utf-8")
+                    neg_res = run(["cargo", "check", "--test", neg_name], consumer, c_env)
+                    neg_file.unlink(missing_ok=True)
+                    require(
+                        neg_res.returncode != 0 and expected_err in neg_res.stderr,
+                        f"negative freeze check {neg_name} unexpectedly passed or wrong error:\n{neg_res.stderr}",
+                    )
         prompts = sum(
             1 for p in present
             if p.startswith("src/runtime/prompts/") and p.endswith(".md") and not p.endswith("/README.md")

@@ -45,11 +45,11 @@ from .helpers import DEFAULT_PROVIDER, MockProtocol
 
 
 def test_reserved_tool_name_and_bounded_capability_aware_error_receipts(tmp_path: Path) -> None:
-    assert "conversation_close" in RESERVED_TOOL_NAMES
+    assert "conversation_terminate" in RESERVED_TOOL_NAMES
 
     with pytest.raises(ServiceError) as exc:
         define_tool(
-            name="conversation_close",
+            name="conversation_terminate",
             description="Shadow built-in",
             parameters={"type": "object"},
             execute=lambda _a, _c: None,
@@ -112,11 +112,11 @@ def test_reserved_tool_name_and_bounded_capability_aware_error_receipts(tmp_path
     assert "conversation_spawn" not in rc_leaf
 
     # max-active-children on conversation_spawn recommends conversation_close
-    mac_err = ServiceError("max-active-children", 409, {"parentId": "main", "limit": 1})
+    mac_err = ServiceError("max-open-children", 409, {"parentId": "main", "limit": 1})
     _rc_mac, rec_mac = collaboration_error_receipt_and_record(
         mac_err, caller_can_spawn=True, tool_name="conversation_spawn"
     )
-    assert "conversation_close" in rec_mac["message"]
+    assert "conversation_terminate" in rec_mac["message"]
     assert rec_mac["details"] == {"parentId": "main", "limit": 1}
 
 
@@ -142,7 +142,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
                 if not has_tool:
                     return {
                         "stop": "tools",
-                        "toolCalls": [{"id": "cl1", "name": "conversation_close", "arguments": json.dumps({"targetId": "child_b"})}],
+                        "toolCalls": [{"id": "cl1", "name": "conversation_terminate", "arguments": json.dumps({"targetId": "child_b"})}],
                     }
             return {"text": "ok", "stop": "stop"}
 
@@ -153,7 +153,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             delegation={
                 "allowedProfiles": ["mid", "leaf_comm", "plain"],
                 "maxDepth": 2,
-                "maxActiveChildren": 4,
+                "maxOpenChildren": 4,
             },
         )
         p_mid = define_profile(
@@ -163,7 +163,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             delegation={
                 "allowedProfiles": ["leaf_comm"],
                 "maxDepth": 2,
-                "maxActiveChildren": 2,
+                "maxOpenChildren": 2,
             },
         )
         p_leaf_comm = define_profile(
@@ -173,7 +173,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             delegation={
                 "allowedProfiles": [],
                 "maxDepth": 0,
-                "maxActiveChildren": 0,
+                "maxOpenChildren": 0,
                 "allowCommunication": True,
             },
         )
@@ -200,14 +200,14 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
                 "read_artifact",
                 "conversation_spawn",
                 "conversation_cancel",
-                "conversation_close",
+                "conversation_terminate",
                 "conversation_observe",
                 "conversation_ask",
                 "conversation_delegate",
                 "conversation_send",
             ]
             assert "conversation_spawn" in t1["sys"]
-            assert "conversation_close" in t1["sys"]
+            assert "conversation_terminate" in t1["sys"]
 
             # Non-delegated profile (delegation=None) even WITH a host-created child -> ZERO collaboration tools!
             plain_h = await sess.create_conversation(profile_id="plain", parent_id="main", conversation_id="plain_p")
@@ -216,7 +216,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             await sess.when_idle(timeout_s=5.0)
             tp = captured["PLAIN"][-1]
             assert tp["tools"] == []
-            assert "conversation_close" not in tp["sys"] and "conversation_spawn" not in tp["sys"]
+            assert "conversation_terminate" not in tp["sys"] and "conversation_spawn" not in tp["sys"]
 
             # Tier 3: leaf with allowCommunication=True and zero descendants -> ONLY observe/ask/delegate/send, NO spawn/cancel/close!
             leaf_h = await sess.create_conversation(profile_id="leaf_comm", parent_id="main", conversation_id="leaf1")
@@ -232,7 +232,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             ]
             assert "conversation_spawn" not in t3["sys"]
             assert "conversation_cancel" not in t3["sys"]
-            assert "conversation_close" not in t3["sys"]
+            assert "conversation_terminate" not in t3["sys"]
             assert "acceptsSend" in t3["sys"]
 
             # Tier 2: parent mid creates child_b, then surface empties mid's allowedProfiles (so canSpawn=False, hasAnyDescendants=True):
@@ -249,7 +249,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
                 delegation={
                     "allowedProfiles": [],
                     "maxDepth": 2,
-                    "maxActiveChildren": 2,
+                    "maxOpenChildren": 2,
                 },
             )
             await srv.update_surface(profiles=[p_root, p_mid_no_spawn, p_leaf_comm, p_plain])
@@ -259,7 +259,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             expected_t2_tools = [
                 "read_artifact",
                 "conversation_cancel",
-                "conversation_close",
+                "conversation_terminate",
                 "conversation_observe",
                 "conversation_ask",
                 "conversation_delegate",
@@ -267,7 +267,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             ]
             assert t2_step1["tools"] == expected_t2_tools
             assert "conversation_spawn" not in t2_step1["sys"]
-            assert "conversation_close" in t2_step1["sys"]
+            assert "conversation_terminate" in t2_step1["sys"]
             assert sess.conversations.get("child_b").record()["lifecycle"] == "closed"
             # Monotonic sticky after closing child_b: identical tools[] & system prompt prefix!
             assert t2_step2["tools"] == expected_t2_tools
@@ -291,7 +291,7 @@ def test_root_survival_invariant_ephemeral_root_rejection_and_foreground_reset(t
             id="root",
             instructions="Root",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["eph", "pers"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["eph", "pers"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_eph = define_profile(
             id="eph",
@@ -322,7 +322,7 @@ def test_root_survival_invariant_ephemeral_root_rejection_and_foreground_reset(t
 
             # 2. Persistent root persists rootConversationId="main" on session:meta
             sess = await srv.create_session(session_id="s-root", profile_id="root")
-            meta = sess.records[SESSION_META_KEY]
+            meta = sess._journal.records[SESSION_META_KEY]
             assert meta["rootConversationId"] == "main"
             assert sess.root_conversation_id() == "main"
 
@@ -330,10 +330,10 @@ def test_root_survival_invariant_ephemeral_root_rejection_and_foreground_reset(t
             assert resolve_root_conversation_id({SESSION_META_KEY: {"foregroundConversationId": "x"}}) == "main"
             assert resolve_root_conversation_id({SESSION_META_KEY: {"rootConversationId": "custom_r"}}) == "custom_r"
 
-            # 3. Closing root via registry.close() AND handle.close() MUST raise 409 cannot-close-root
+            # 3. Closing root via registry.terminate() AND handle.terminate() MUST raise 409 cannot-close-root
             for call in (
-                lambda: sess.conversations.close("main"),
-                lambda: sess.conversations.get("main").close(),
+                lambda: sess.conversations.terminate("main"),
+                lambda: sess.conversations.get("main").terminate(),
             ):
                 with pytest.raises(ServiceError) as exc_rc:
                     await call()
@@ -341,14 +341,14 @@ def test_root_survival_invariant_ephemeral_root_rejection_and_foreground_reset(t
                 assert exc_rc.value.status == 409
                 assert exc_rc.value.details == {"conversationId": "main"}
 
-            # 4. Foreground reset on explicit conversations.close()
+            # 4. Foreground reset on explicit conversations.terminate()
             c_pers = await sess.create_conversation(profile_id="pers", parent_id="main", conversation_id="p1")
             await sess.conversations.set_foreground("p1")
             assert sess.conversations.foreground().id == "p1"
             # update_metadata preserves rootConversationId
             await sess.update_metadata({"k": "v"})
-            assert sess.records[SESSION_META_KEY]["rootConversationId"] == "main"
-            closed_rec = await c_pers.close()
+            assert sess._journal.records[SESSION_META_KEY]["rootConversationId"] == "main"
+            closed_rec = await c_pers.terminate()
             assert closed_rec["lifecycle"] == "closed"
             assert sess.conversations.foreground().id == "main"
 
@@ -364,15 +364,15 @@ def test_root_survival_invariant_ephemeral_root_rejection_and_foreground_reset(t
             # 6. Custom rootConversationId (non-"main") respected by cannot-close-root and foreground reset!
             c_alt_root = await sess.create_conversation(profile_id="pers", parent_id=None, conversation_id="alt_root")
             c_sub = await sess.create_conversation(profile_id="pers", parent_id="alt_root", conversation_id="alt_sub")
-            custom_meta = dict(sess.records[SESSION_META_KEY])
+            custom_meta = dict(sess._journal.records[SESSION_META_KEY])
             custom_meta["rootConversationId"] = "alt_root"
             custom_meta["foregroundConversationId"] = "alt_sub"
             sess.commit_changes([session_meta_change(custom_meta)])
             with pytest.raises(ServiceError) as exc_alt:
-                await c_alt_root.close()
+                await c_alt_root.terminate()
             assert exc_alt.value.code == "cannot-close-root"
             assert exc_alt.value.details == {"conversationId": "alt_root"}
-            await c_sub.close()
+            await c_sub.terminate()
             assert sess.conversations.foreground().id == "alt_root"
 
             await sess.close()
@@ -466,7 +466,7 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
             instructions="Root",
             models={"default": "prov/fast"},
             tools=["bg_svc"],
-            delegation={"allowedProfiles": ["worker", "eph_mid"], "maxDepth": 3, "maxActiveChildren": 1},
+            delegation={"allowedProfiles": ["worker", "eph_mid"], "maxDepth": 3, "maxOpenChildren": 1},
         )
         p_worker = define_profile(
             id="worker",
@@ -474,14 +474,14 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
             models={"default": "prov/fast"},
             tools=["bg_svc"],
             human_interaction={"allowAskUser": True, "askTimeoutMs": 60_000},
-            delegation={"allowedProfiles": ["eph_mid", "worker"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["eph_mid", "worker"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_eph_mid = define_profile(
             id="eph_mid",
             instructions="Ephemeral intermediate",
             models={"default": "prov/fast"},
             retention="ephemeral",
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 1, "maxOpenChildren": 2},
         )
 
         srv = create_agent_server(
@@ -581,7 +581,7 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
             await asyncio.wait_for(g_running.wait(), timeout=5.0)
 
             sp_before_dirty = len(sess.safe_points())
-            closed_p = await sess.conversations.close("P")
+            closed_p = await sess.conversations.terminate("P")
 
             # Verify full subtree closure penetrating closed intermediate E -> G!
             assert closed_p["lifecycle"] == "closed" and isinstance(closed_p.get("closedAt"), str)
@@ -589,32 +589,32 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
             assert h_p.record()["stagedEvents"] == []
             assert sess.conversations.foreground().id == "main"
             assert sess.interactions.list_pending("P") == []
-            assert load_pending_directives(sess.records, "P", only_queued=True) == []
-            assert load_queued_inbox(sess.records, "P") == []
+            assert load_pending_directives(sess._journal.records, "P", only_queued=True) == []
+            assert load_queued_inbox(sess._journal.records, "P") == []
             # Detached background task stopped & cancelled!
             assert bg_cancelled.is_set()
             assert sess.background_tasks.list_views("P") == []
             # Orphaned turn/compaction/recall attempts settled to cancelled; sideband & probe UNTOUCHED!
-            assert sess.records["attempt:req_orphan_turn:1"]["status"] == "cancelled"
-            assert sess.records["attempt:req_orphan_comp:1"]["status"] == "cancelled"
-            assert sess.records["attempt:req_orphan_recall:1"]["status"] == "cancelled"
-            assert sess.records["attempt:req_live_sideband:1"]["status"] == "pending"
-            assert sess.records["attempt:req_live_probe:1"]["status"] == "pending"
+            assert sess._journal.records["attempt:req_orphan_turn:1"]["status"] == "cancelled"
+            assert sess._journal.records["attempt:req_orphan_comp:1"]["status"] == "cancelled"
+            assert sess._journal.records["attempt:req_orphan_recall:1"]["status"] == "cancelled"
+            assert sess._journal.records["attempt:req_live_sideband:1"]["status"] == "pending"
+            assert sess._journal.records["attempt:req_live_probe:1"]["status"] == "pending"
             # Dirty close created a timeline safe point AND session is point_ready()!
             assert len(sess.safe_points()) == sp_before_dirty + 1
-            assert point_ready(sess.records) is True
+            assert point_ready(sess._journal.records) is True
             # Parent maxActiveChildren=1 slot immediately released!
             h_clean = await sess.create_conversation(profile_id="worker", parent_id="main", conversation_id="CLEAN")
             assert h_clean.record()["lifecycle"] == "idle"
 
             # Pure idle close does NOT create a redundant timeline safe point!
             sp_before_idle_close = len(sess.safe_points())
-            await h_clean.close()
+            await h_clean.terminate()
             assert h_clean.record()["lifecycle"] == "closed"
             assert len(sess.safe_points()) == sp_before_idle_close
 
             # Idempotent re-close on already-closed P returns closed record cleanly
-            again = await sess.conversations.close("P")
+            again = await sess.conversations.terminate("P")
             assert again["lifecycle"] == "closed"
 
             # ensure_compatible() enforced on conversations.close(): simulate drifted boundHash
@@ -622,7 +622,7 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
 
             sess.commit_changes([{"id": binding_rec.BINDING_KEY, "value": binding_rec.record("0" * 64, now())}])
             with pytest.raises(ServiceError) as exc_drift:
-                await sess.conversations.close("CLEAN")
+                await sess.conversations.terminate("CLEAN")
             assert exc_drift.value.code == "implementation-incompatible" and exc_drift.value.status == 409
 
             await sess.close()
@@ -658,13 +658,13 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
             id="root",
             instructions="Root",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["pers", "eph"], "maxDepth": 3, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["pers", "eph"], "maxDepth": 3, "maxOpenChildren": 4},
         )
         p_pers = define_profile(
             id="pers",
             instructions="Pers",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["pers"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["pers"], "maxDepth": 2, "maxOpenChildren": 4},
             context={"compaction": {}},
         )
         p_eph = define_profile(
@@ -704,7 +704,7 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
 
             drv_p.abort_for_cancel = _paused_abort  # type: ignore[method-assign]
 
-            close_p_task = asyncio.create_task(sess.conversations.close("P"))
+            close_p_task = asyncio.create_task(sess.conversations.terminate("P"))
             await asyncio.wait_for(in_abort.wait(), timeout=5.0)
 
             # Barrier MUST hold BOTH P and C!
@@ -735,7 +735,7 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
                     assert exc_rep.value.code == "conversation-closed" and exc_rep.value.status == 409
 
                 with pytest.raises(ServiceError) as exc_pe:
-                    await sess.post_event(source="sys", content="blocked", conversation_id="P")
+                    await sess.post_to_inbox(source="sys", content="blocked", conversation_id="P")
                 assert exc_pe.value.code == "target-closed" and exc_pe.value.details == {"conversationId": "P"}
 
                 with pytest.raises(ServiceError) as exc_rw:
@@ -758,7 +758,7 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
 
                 # Overlapping close("C") runs & completes while close("P") is still paused;
                 # ref-count on "C" MUST stay >= 1 until close("P") ALSO exits!
-                await sess.conversations.close("C")
+                await sess.conversations.terminate("C")
                 assert h_c.record()["lifecycle"] == "closed"
                 assert sess.is_closing("C") is True  # close("P") still holds ref-count 1!
                 assert sess.is_closing("P") is True
@@ -803,10 +803,10 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
             await sess.when_idle(timeout_s=5.0)
             assert h_eph.record()["lifecycle"] == "closed"
             assert h_eph.record()["stagedEvents"] == []
-            assert load_pending_directives(sess.records, "EPH1", only_queued=True) == []
-            assert load_queued_inbox(sess.records, "EPH1") == []
+            assert load_pending_directives(sess._journal.records, "EPH1", only_queued=True) == []
+            assert load_queued_inbox(sess._journal.records, "EPH1") == []
             assert sess.conversations.foreground().id == "main"
-            assert point_ready(sess.records) is True
+            assert point_ready(sess._journal.records) is True
 
             # Detached approval monitor cancelled cleanly on close() with zero post-close writes!
             appr_created = asyncio.Event()
@@ -829,7 +829,7 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
                 instructions="Root",
                 models={"default": "prov/fast"},
                 tools=["gated_op"],
-                delegation={"allowedProfiles": ["appr_worker"], "maxDepth": 2, "maxActiveChildren": 4},
+                delegation={"allowedProfiles": ["appr_worker"], "maxDepth": 2, "maxOpenChildren": 4},
             )
 
             class ApprProto:
@@ -856,10 +856,10 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
                 ha = await sa.create_conversation(profile_id="appr_worker", parent_id="main", conversation_id="AP1")
                 await ha.submit("run gated")
                 await asyncio.wait_for(appr_created.wait(), timeout=5.0)
-                await ha.close()
+                await ha.terminate()
                 assert ha.record()["lifecycle"] == "closed"
                 assert sa.interactions.list_pending("AP1") == []
-                assert point_ready(sa.records) is True
+                assert point_ready(sa._journal.records) is True
                 await sa.close()
             finally:
                 await srv_appr.close()
@@ -914,26 +914,26 @@ def test_model_tools_close_cancel_observe_spawn_send_e2e(tmp_path: Path) -> None
             id="root",
             instructions="Root",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["pers", "eph", "leaf"], "maxDepth": 3, "maxActiveChildren": 1},
+            delegation={"allowedProfiles": ["pers", "eph", "leaf"], "maxDepth": 3, "maxOpenChildren": 1},
         )
         p_pers = define_profile(
             id="pers",
             instructions="Pers",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["pers", "eph"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["pers", "eph"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_eph = define_profile(
             id="eph",
             instructions="Eph",
             models={"default": "prov/fast"},
             retention="ephemeral",
-            delegation={"allowedProfiles": ["pers"], "maxDepth": 1, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["pers"], "maxDepth": 1, "maxOpenChildren": 2},
         )
         p_leaf = define_profile(
             id="leaf",
             instructions="Leaf",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+            delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
         )
 
         srv = create_agent_server(
@@ -954,15 +954,15 @@ def test_model_tools_close_cancel_observe_spawn_send_e2e(tmp_path: Path) -> None
             # Host API max-active-children leaks ZERO model tool names!
             with pytest.raises(ServiceError) as exc_host_mac:
                 await sess.create_conversation(profile_id="pers", parent_id="main", conversation_id="C_HOST_FAIL")
-            assert exc_host_mac.value.code == "max-active-children" and exc_host_mac.value.status == 409
-            assert "conversation_close" not in json.dumps(exc_host_mac.value.details or {})
+            assert exc_host_mac.value.code == "max-open-children" and exc_host_mac.value.status == 409
+            assert "conversation_terminate" not in json.dumps(exc_host_mac.value.details or {})
 
             # Model conversation_spawn max-active-children recommends conversation_close in error.message!
             await sess.submit("CALL:" + json.dumps({"name": "conversation_spawn", "args": {"profileId": "pers", "conversationId": "C_MOD_FAIL"}}))
             await sess.when_idle(timeout_s=5.0)
             mac_receipt = json.loads(sess.turns("main")[-1]["output"])
-            assert mac_receipt["error"]["code"] == "max-active-children"
-            assert "conversation_close" in mac_receipt["error"]["message"]
+            assert mac_receipt["error"]["code"] == "max-open-children"
+            assert "conversation_terminate" in mac_receipt["error"]["message"]
             assert "hint" not in mac_receipt["error"]["details"]
 
             # 2. Strict conversation_close argument checks (additionalProperties: false, non-empty str, NO .strip()!)
@@ -972,13 +972,13 @@ def test_model_tools_close_cancel_observe_spawn_send_e2e(tmp_path: Path) -> None
                 {"targetId": 123},
                 {},
             ):
-                await sess.submit("CALL:" + json.dumps({"name": "conversation_close", "args": bad_args}))
+                await sess.submit("CALL:" + json.dumps({"name": "conversation_terminate", "args": bad_args}))
                 await sess.when_idle(timeout_s=5.0)
                 err_r = json.loads(sess.turns("main")[-1]["output"])
                 assert err_r["error"]["code"] == "invalid-arguments"
 
             # Whitespace-padded targetId MUST NOT be stripped -> 404 conversation-not-found!
-            await sess.submit("CALL:" + json.dumps({"name": "conversation_close", "args": {"targetId": " C1 "}}))
+            await sess.submit("CALL:" + json.dumps({"name": "conversation_terminate", "args": {"targetId": " C1 "}}))
             await sess.when_idle(timeout_s=5.0)
             ws_err = json.loads(sess.turns("main")[-1]["output"])
             assert ws_err["error"]["code"] == "conversation-not-found"
@@ -1007,7 +1007,7 @@ def test_model_tools_close_cancel_observe_spawn_send_e2e(tmp_path: Path) -> None
             assert h_g1.turns()[-1]["status"] == "cancelled"
 
             # conversation_close on already-closed E_MID with open persistent child G1 -> closedSubtreeCount=1, alreadyClosed=False!
-            await sess.submit("CALL:" + json.dumps({"name": "conversation_close", "args": {"targetId": "E_MID"}}))
+            await sess.submit("CALL:" + json.dumps({"name": "conversation_terminate", "args": {"targetId": "E_MID"}}))
             await sess.when_idle(timeout_s=5.0)
             cl_emid = json.loads(sess.turns("main")[-1]["output"])
             assert cl_emid["lifecycle"] == "closed"
@@ -1016,13 +1016,13 @@ def test_model_tools_close_cancel_observe_spawn_send_e2e(tmp_path: Path) -> None
             assert h_g1.record()["lifecycle"] == "closed"
 
             # Second conversation_close on E_MID -> idempotent closedSubtreeCount=0, alreadyClosed=True!
-            await sess.submit("CALL:" + json.dumps({"name": "conversation_close", "args": {"targetId": "E_MID"}}))
+            await sess.submit("CALL:" + json.dumps({"name": "conversation_terminate", "args": {"targetId": "E_MID"}}))
             await sess.when_idle(timeout_s=5.0)
             cl_idem = json.loads(sess.turns("main")[-1]["output"])
             assert cl_idem["closedSubtreeCount"] == 0 and cl_idem["alreadyClosed"] is True
 
             # 5. Close C1 -> releases slot=1; spawn leaf L1 succeeds!
-            await sess.submit("CALL:" + json.dumps({"name": "conversation_close", "args": {"targetId": "C1"}}))
+            await sess.submit("CALL:" + json.dumps({"name": "conversation_terminate", "args": {"targetId": "C1"}}))
             await sess.when_idle(timeout_s=5.0)
             cl_c1 = json.loads(sess.turns("main")[-1]["output"])
             assert cl_c1["closedSubtreeCount"] == 1 and cl_c1["alreadyClosed"] is False
@@ -1056,25 +1056,25 @@ def test_model_tools_close_cancel_observe_spawn_send_e2e(tmp_path: Path) -> None
             assert "conversation_spawn" not in send_leaf_err["message"]
 
             # 7. Atomic reparent descendant isolation: A spawns X, host reparents X under B -> A fails 403 not-descendant, B succeeds!
-            await h_l1.close()
+            await h_l1.terminate()
             h_a = await sess.create_conversation(profile_id="pers", parent_id="main", conversation_id="A")
             # Temporarily relax main maxActiveChildren via update_surface so main can hold A and B
             p_root_2 = define_profile(
                 id="root",
                 instructions="Root",
                 models={"default": "prov/fast"},
-                delegation={"allowedProfiles": ["pers", "eph", "leaf"], "maxDepth": 3, "maxActiveChildren": 4},
+                delegation={"allowedProfiles": ["pers", "eph", "leaf"], "maxDepth": 3, "maxOpenChildren": 4},
             )
             await srv.update_surface(profiles=[p_root_2, p_pers, p_eph, p_leaf])
             h_b = await sess.create_conversation(profile_id="pers", parent_id="main", conversation_id="B")
             await sess.create_conversation(profile_id="pers", parent_id="A", conversation_id="X")
             await sess.conversations.reparent("X", "B")
 
-            await h_a.submit("CALL:" + json.dumps({"name": "conversation_close", "args": {"targetId": "X"}}))
+            await h_a.submit("CALL:" + json.dumps({"name": "conversation_terminate", "args": {"targetId": "X"}}))
             await sess.when_idle(timeout_s=5.0)
             assert json.loads(h_a.turns()[-1]["output"])["error"]["code"] == "not-descendant"
 
-            await h_b.submit("CALL:" + json.dumps({"name": "conversation_close", "args": {"targetId": "X"}}))
+            await h_b.submit("CALL:" + json.dumps({"name": "conversation_terminate", "args": {"targetId": "X"}}))
             await sess.when_idle(timeout_s=5.0)
             b_res = json.loads(h_b.turns()[-1]["output"])
             assert b_res["lifecycle"] == "closed" and b_res["closedSubtreeCount"] == 1
@@ -1110,7 +1110,7 @@ def test_review_r1_compactor_teardown_recovery_barrier_ephemeral_bg_and_rewind(t
             id="root",
             instructions="Root",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["pers"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["pers"], "maxDepth": 2, "maxOpenChildren": 4},
             context={"compaction": {}},
         )
         p_pers = define_profile(
@@ -1154,14 +1154,14 @@ def test_review_r1_compactor_teardown_recovery_barrier_ephemeral_bg_and_rewind(t
             assert sess_a.compactor.is_running("C1") is True
 
             # Launch close("C1") #1 -> triggers cancel_conversation("C1") and blocks in teardown
-            close1 = asyncio.create_task(sess_a.conversations.close("C1"))
+            close1 = asyncio.create_task(sess_a.conversations.terminate("C1"))
             await asyncio.wait_for(teardown_entered.wait(), timeout=5.0)
             # Entry MUST remain in _in_flight while teardown is running!
             assert sess_a.compactor.is_running("C1") is True
             assert h_c1.record()["lifecycle"] != "closed"
 
             # Concurrent close("C1") #2 MUST ALSO see is_running("C1") == True and wait for teardown!
-            close2 = asyncio.create_task(sess_a.conversations.close("C1"))
+            close2 = asyncio.create_task(sess_a.conversations.terminate("C1"))
             await asyncio.sleep(0.05)
             assert not close1.done() and not close2.done()
             assert sess_a.compactor.is_running("C1") is True
@@ -1269,9 +1269,9 @@ def test_review_r1_compactor_teardown_recovery_barrier_ephemeral_bg_and_rewind(t
             try:
                 rec_res = await sess_b.recover()
                 assert rec_res["recoveredConversations"] == []
-                assert sess_b.records["conv:RC1:turn:t_rc1"]["status"] == "running"
-                assert sess_b.records["call:cref_rc1"]["status"] == "running"
-                assert sess_b.records["attempt:req_att_rc1:1"]["status"] == "pending"
+                assert sess_b._journal.records["conv:RC1:turn:t_rc1"]["status"] == "running"
+                assert sess_b._journal.records["call:cref_rc1"]["status"] == "running"
+                assert sess_b._journal.records["attempt:req_att_rc1:1"]["status"] == "pending"
                 assert sess_b.get_conversation("RC1")["messageCount"] == 1
 
                 # Direct pair_unpaired_calls_locked MUST also be a no-op while closing!
@@ -1282,12 +1282,12 @@ def test_review_r1_compactor_teardown_recovery_barrier_ephemeral_bg_and_rewind(t
             finally:
                 sess_b._closing_conversations.pop("RC1", None)
 
-            # Once released, close("RC1") settles RC1 cleanly to cancelled (never interrupted-by-crash!)
-            await h_rc.close()
+            # Once released, terminate("RC1") settles RC1 cleanly to cancelled (never interrupted-by-crash!)
+            await h_rc.terminate()
             assert h_rc.record()["lifecycle"] == "closed"
-            assert sess_b.records["conv:RC1:turn:t_rc1"]["status"] == "cancelled"
-            assert sess_b.records["attempt:req_att_rc1:1"]["status"] == "cancelled"
-            assert point_ready(sess_b.records) is True
+            assert sess_b._journal.records["conv:RC1:turn:t_rc1"]["status"] == "cancelled"
+            assert sess_b._journal.records["attempt:req_att_rc1:1"]["status"] == "cancelled"
+            assert point_ready(sess_b._journal.records) is True
             await sess_b.close()
         finally:
             await srv_b.close()
@@ -1359,7 +1359,7 @@ def test_review_r1_compactor_teardown_recovery_barrier_ephemeral_bg_and_rewind(t
             instructions="Root",
             models={"default": "prov/fast"},
             tools=["eph_bg_svc"],
-            delegation={"allowedProfiles": ["eph_bg"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["eph_bg"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_eph_bg = define_profile(
             id="eph_bg",
@@ -1456,15 +1456,15 @@ def test_review_r1_compactor_teardown_recovery_barrier_ephemeral_bg_and_rewind(t
             await sess_d.when_idle(timeout_s=5.0)
             rw_main = await sess_d.rewind(point_id=sp_main)
             assert rw_main["branchId"] != "main"
-            assert sess_d.records[SESSION_META_KEY]["rootConversationId"] == "main"
+            assert sess_d._journal.records[SESSION_META_KEY]["rootConversationId"] == "main"
             assert sess_d.root_conversation_id() == "main"
             with pytest.raises(ServiceError) as exc_rw_main:
-                await sess_d.conversations.close("main")
+                await sess_d.conversations.terminate("main")
             assert exc_rw_main.value.code == "cannot-close-root"
 
             # Also verify a custom rootConversationId persisted before sp_custom survives rewind across branch fork!
             await sess_d.create_conversation(profile_id="pers", parent_id=None, conversation_id="custom_root")
-            meta_custom = dict(sess_d.records[SESSION_META_KEY])
+            meta_custom = dict(sess_d._journal.records[SESSION_META_KEY])
             meta_custom["rootConversationId"] = "custom_root"
             sess_d.commit_with_timeline_point([session_meta_change(meta_custom)], kind="conversation-turn")
             sp_custom = sess_d.safe_points()[-1]["pointId"]
@@ -1473,10 +1473,10 @@ def test_review_r1_compactor_teardown_recovery_barrier_ephemeral_bg_and_rewind(t
 
             rw_custom = await sess_d.rewind(point_id=sp_custom)
             assert rw_custom["branchId"] != rw_main["branchId"]
-            assert sess_d.records[SESSION_META_KEY]["rootConversationId"] == "custom_root"
+            assert sess_d._journal.records[SESSION_META_KEY]["rootConversationId"] == "custom_root"
             assert sess_d.root_conversation_id() == "custom_root"
             with pytest.raises(ServiceError) as exc_rw_custom:
-                await sess_d.conversations.close("custom_root")
+                await sess_d.conversations.terminate("custom_root")
             assert exc_rw_custom.value.code == "cannot-close-root"
 
             await sess_d.close()

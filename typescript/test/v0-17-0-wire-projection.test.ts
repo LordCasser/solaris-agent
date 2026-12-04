@@ -10,7 +10,8 @@ import {
   projectRuntimeEvent,
   stripTrailingLayer7Notices,
 } from '../src/llm/projection.js';
-import { estimateImagePartTokens, estimateInputTokens, wireInput } from '../src/llm/protocol.js';
+import { estimateImagePartTokens, estimateInputTokens } from '../src/llm/estimate.js';
+import { wireInput } from '../src/llm/protocol.js';
 import type { ImageMediaType, ModelMessage, ModelPayload } from '../src/llm/types.js';
 
 const TINY_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';

@@ -23,7 +23,7 @@ Coordinate with existing child and peer conversations using the mounted `convers
 - `conversation_delegate`: formally delegate a tracked sub-task (`prompt`, optional `artifactRefs`) to an existing non-closed, non-paused conversation (`1 delegation = 1 dedicated Turn`). Your current turn waits for active delegations before settling and receives bounded `delegation_settled` events automatically unless already observed.\n\
 - `conversation_send`: deliver a durable non-blocking message to a non-closed conversation's inbox (wakes `idle` persistent targets unless `autoWake: false`; queues durably on `paused` targets without auto-waking; does not block your turn's completion gate). Never retry `conversation_send` against a `closed` conversation (`acceptsSend: false`): use `conversation_ask` for read-only follow-up.\n\
 - `conversation_cancel`: cancel a strict descendant conversation's active turn and subtree (persistent targets return to `idle`).\n\
-- `conversation_close`: permanently close a strict descendant conversation and its non-closed descendant subtree to free slots in `maxActiveChildren`.\n\
+- `conversation_terminate`: permanently terminate a strict descendant conversation and its non-closed descendant subtree to free slots in `maxOpenChildren`.\n\
 Native runtime events (`conversation_consulted`, `conversation_inbox_delivery`, `delegation_assigned`, `delegation_settled`) in history record prior consultations, inbound messages, and delegated work.\n\
 </conversation_collaboration>";
 

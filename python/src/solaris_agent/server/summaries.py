@@ -1,6 +1,7 @@
 """Lock-free, zero-side-effect session summary scanning and SessionInspector opening helpers."""
 
 import os
+import re
 import threading
 from typing import Any
 
@@ -35,6 +36,7 @@ from ..storage.layout import SessionPaths
 from ..util.json_copy import clone
 
 _TAIL_CHUNK_BYTES = 65536
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 def format_ok_session_summary(

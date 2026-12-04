@@ -1,7 +1,7 @@
 """OpenAI-compatible Chat Completions streaming protocol.
 
 Cleanly separated into:
-1. Outbound wire request encoding (``_wire_input``, ``estimate_input_tokens``)
+1. Outbound wire request encoding (``_wire_input``)
 2. Pure synchronous SSE protocol decoder (``ChatStreamDecoder``)
 3. Thin async HTTP/SSE adapter (``ChatCompletions``) delegating transport and
    framing to ``.wire`` + ``.sse`` + ``.usage``.
@@ -11,7 +11,6 @@ import asyncio
 import base64
 from collections.abc import AsyncIterator, Iterator
 import json
-import math
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -20,7 +19,7 @@ from ..definitions.provider import (
     strip_model_transport_overrides,
 )
 from ..errors import ModelError
-from ..records.media import estimate_image_tokens, image_ref_prefix
+from ..records.media import image_ref_prefix
 from .projection import (
     build_protocol_tool_id_map,
     extract_assistant_text,
@@ -371,32 +370,6 @@ def _wire_input(
     if payload.get("reasoningEffort") is not None:
         result["reasoning_effort"] = payload["reasoningEffort"]
     return result
-
-
-def estimate_input_tokens(payload: dict[str, Any]) -> int:
-    has_live_images = any(
-        isinstance(m, dict) and has_live_image_part(m.get("parts"))
-        for m in payload.get("messages", ())
-    )
-    if not has_live_images:
-        wire = json.dumps(_wire_input(payload), ensure_ascii=False, separators=(",", ":"))
-        return math.ceil(len(wire.encode("utf-8")) / 3)
-
-    image_tokens = 0
-    stripped_messages: list[dict[str, Any]] = []
-    for m in payload["messages"]:
-        parts = m.get("parts") if isinstance(m, dict) else None
-        if not has_live_image_part(parts):
-            stripped_messages.append(m)
-            continue
-        for p in parts:
-            if live_image_part(p) is not None:
-                image_tokens += estimate_image_tokens(p)
-        stripped_messages.append({k: v for k, v in m.items() if k != "parts"})
-
-    stripped_payload = {**payload, "messages": stripped_messages}
-    wire = json.dumps(_wire_input(stripped_payload), ensure_ascii=False, separators=(",", ":"))
-    return math.ceil(len(wire.encode("utf-8")) / 3) + image_tokens
 
 
 def _map_chat_finish_reason(raw_reason: Any) -> str | None:

@@ -1,12 +1,12 @@
 /** Frozen model requests, context window budget computation, unified Layer 7 notice projection, and `<tool_changes>` diffing. */
 import type { ReasoningEffort } from '../../definitions/configOptions.js';
-import type { Provider, ProviderModel } from '../../definitions/provider.js';
+import type { Provider, ProviderModel, ProviderType } from '../../definitions/provider.js';
 import {
   DEFAULT_TOOL_GROUP,
   DEFAULT_TOOL_KIND,
   type ToolDefinition,
 } from '../../definitions/tool.js';
-import { estimateInputTokens } from '../../llm/protocol.js';
+import { estimateInputTokens } from '../../llm/estimate.js';
 import type { ContentBlock, ModelMessage, ModelTool } from '../../llm/types.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import type { CompactionViewRecord } from '../../records/conversation.js';
@@ -376,6 +376,7 @@ export function resolveHeadroomTokens(contextTokens: number, override?: number):
 /** Compute deterministic context budget snapshot together with raw uncalibrated static estimate. */
 export function computeBudgetWithRaw(params: {
   readonly entry: ProviderModel;
+  readonly protocol?: ProviderType;
   readonly maxOutputTokens: number;
   readonly headroomOverride?: number;
   readonly messages: ModelMessage[];
@@ -388,6 +389,7 @@ export function computeBudgetWithRaw(params: {
 }): { readonly budget: ContextBudgetSnapshot; readonly rawEstimatedInputTokens: number } {
   const {
     entry,
+    protocol,
     maxOutputTokens,
     headroomOverride,
     messages,
@@ -400,16 +402,19 @@ export function computeBudgetWithRaw(params: {
   } = params;
   const headroomTokens = resolveHeadroomTokens(entry.contextTokens, headroomOverride);
   const availableInputBudget = Math.max(1, entry.contextTokens - maxOutputTokens - headroomTokens);
-  const rawEstimatedInputTokens = estimateInputTokens({
-    model: entry.wireModelId ?? entry.id,
-    ...(activeModelKey === undefined ? {} : { activeModelKey }),
-    ...(activeModelBindingHash === undefined ? {} : { activeModelBindingHash }),
-    messages,
-    ...(tools === undefined ? {} : { tools }),
-    ...(toolChoice === undefined ? {} : { toolChoice }),
-    maxOutputTokens,
-    ...(effort === undefined ? {} : { effort }),
-  });
+  const rawEstimatedInputTokens = estimateInputTokens(
+    {
+      model: entry.wireModelId ?? entry.id,
+      ...(activeModelKey === undefined ? {} : { activeModelKey }),
+      ...(activeModelBindingHash === undefined ? {} : { activeModelBindingHash }),
+      messages,
+      ...(tools === undefined ? {} : { tools }),
+      ...(toolChoice === undefined ? {} : { toolChoice }),
+      maxOutputTokens,
+      ...(effort === undefined ? {} : { effort }),
+    },
+    protocol,
+  );
   const effectiveRatio = calibrationRatio !== undefined && Number.isFinite(calibrationRatio) && calibrationRatio > 1.0
     ? calibrationRatio
     : 1.0;
@@ -435,6 +440,7 @@ export function computeBudgetWithRaw(params: {
 /** Compute deterministic context budget snapshot for a candidate model payload. */
 export function computeContextBudget(params: {
   readonly entry: ProviderModel;
+  readonly protocol?: ProviderType;
   readonly maxOutputTokens: number;
   readonly headroomOverride?: number;
   readonly messages: ModelMessage[];

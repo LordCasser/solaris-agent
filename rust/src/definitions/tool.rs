@@ -129,7 +129,7 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "conversation_delegate",
     "conversation_send",
     "conversation_cancel",
-    "conversation_close",
+    "conversation_terminate",
     "background_task",
     "ask_user",
     "task_board",

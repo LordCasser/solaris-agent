@@ -743,7 +743,7 @@ async fn conversation_spawn_child_default_and_explicit_model_override_on_multi_p
     parent.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["child-default".into(), "child-flex".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: None,
         allow_communication: Some(true),
         inherit_skills: Default::default(),

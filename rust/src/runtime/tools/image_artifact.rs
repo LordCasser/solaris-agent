@@ -22,7 +22,7 @@ pub const ALLOWED_IMAGE_MEDIA_TYPES: &[&str] = &[
 pub const INLINE_IMAGE_BYTES: usize = 8_192;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 #[allow(unused_imports)]
-pub(crate) use crate::llm::chat_completions::DEFAULT_VISION_FALLBACK_TOKENS;
+pub(crate) use crate::llm::estimate::DEFAULT_VISION_FALLBACK_TOKENS;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ValidatedImage {
@@ -274,7 +274,7 @@ pub(crate) fn omitted_image_placeholder(part: &Value) -> String {
     )
 }
 
-pub(crate) use crate::llm::chat_completions::estimate_image_part_tokens;
+pub(crate) use crate::llm::estimate::estimate_image_part_tokens;
 
 /// Whether `model_entry` supports `"image"` input modality.
 pub(crate) fn model_supports_image(model_entry: &Value) -> bool {

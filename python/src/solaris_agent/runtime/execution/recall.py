@@ -63,8 +63,8 @@ async def run_recall_context(
     conversation_id: str,
 ) -> dict[str, Any]:
     """Recover verbatim or synthesized details from ``[startUnitId .. endUnitId]``."""
-    raw_messages = load_conversation_messages(host.records, conversation_id)
-    comp_view = load_compaction_view(host.records, conversation_id)
+    raw_messages = load_conversation_messages(host._journal.records, conversation_id)
+    comp_view = load_compaction_view(host._journal.records, conversation_id)
 
     start_range = resolve_unit_physical_range(args["startUnitId"], raw_messages, comp_view)
     end_range = resolve_unit_physical_range(args["endUnitId"], raw_messages, comp_view)

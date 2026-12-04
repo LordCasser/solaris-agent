@@ -675,7 +675,7 @@ async fn v0190_pillar1_live_http_three_protocols_meta_isolation_and_anthropic_th
 
     // 2. Post an external event (standalone `role: "event"` `conversation_inbox_delivery` after plain assistant)
     //    and wake `anth/sonnet` -> standalone event refreshes `last_pure_user_idx` -> `thinking` IS enabled!
-    sess.post_event(solaris_agent::PostEventOptions::new(
+    sess.post_to_inbox(solaris_agent::PostToInboxOptions::new(
         "ci",
         "build-green-secret-check",
     ))
@@ -793,7 +793,7 @@ async fn v0190_pillar2_golden_interleaved_delegate_fifo_artifacts_and_qnx_isolat
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into(), "expert".into()],
         max_depth: 2,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         allow_configure: Some(true),
@@ -805,7 +805,7 @@ async fn v0190_pillar2_golden_interleaved_delegate_fifo_artifacts_and_qnx_isolat
     p_worker.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -816,7 +816,7 @@ async fn v0190_pillar2_golden_interleaved_delegate_fifo_artifacts_and_qnx_isolat
     p_expert.delegation = Some(DelegationOptions {
         allowed_profiles: vec![],
         max_depth: 0,
-        max_active_children: 0,
+        max_open_children: 0,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -849,7 +849,7 @@ async fn v0190_pillar2_golden_interleaved_delegate_fifo_artifacts_and_qnx_isolat
                 "conversation_spawn",
                 "conversation_configure",
                 "conversation_cancel",
-                "conversation_close",
+                "conversation_terminate",
                 "conversation_observe",
                 "conversation_ask",
                 "conversation_delegate",
@@ -1124,7 +1124,7 @@ async fn v0190_pillar2_golden_interleaved_delegate_fifo_artifacts_and_qnx_isolat
     q_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["qchild".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         ..Default::default()
@@ -1247,7 +1247,7 @@ async fn v0190_pillar2_wuntraced_sigttin_otp_down_observe_dedup_wait_graph_and_a
         p_root.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["worker".into()],
             max_depth: 1,
-            max_active_children: 4,
+            max_open_children: 4,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1257,7 +1257,7 @@ async fn v0190_pillar2_wuntraced_sigttin_otp_down_observe_dedup_wait_graph_and_a
         p_w.delegation = Some(DelegationOptions {
             allowed_profiles: vec![],
             max_depth: 0,
-            max_active_children: 0,
+            max_open_children: 0,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1385,7 +1385,7 @@ async fn v0190_pillar2_wuntraced_sigttin_otp_down_observe_dedup_wait_graph_and_a
         p_top.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["mid".into()],
             max_depth: 2,
-            max_active_children: 4,
+            max_open_children: 4,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1395,7 +1395,7 @@ async fn v0190_pillar2_wuntraced_sigttin_otp_down_observe_dedup_wait_graph_and_a
         p_mid.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["leaf_hitl".into()],
             max_depth: 1,
-            max_active_children: 4,
+            max_open_children: 4,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1496,7 +1496,7 @@ async fn v0190_pillar2_wuntraced_sigttin_otp_down_observe_dedup_wait_graph_and_a
         p_root.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["peer".into()],
             max_depth: 1,
-            max_active_children: 4,
+            max_open_children: 4,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1505,7 +1505,7 @@ async fn v0190_pillar2_wuntraced_sigttin_otp_down_observe_dedup_wait_graph_and_a
         p_peer.delegation = Some(DelegationOptions {
             allowed_profiles: vec![],
             max_depth: 0,
-            max_active_children: 0,
+            max_open_children: 0,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1683,7 +1683,7 @@ async fn v0190_pillar2_sigttin_negative_control_otp_down_and_observe_race_t_c_pl
         p_root.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["worker".into()],
             max_depth: 1,
-            max_active_children: 4,
+            max_open_children: 4,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1790,7 +1790,7 @@ async fn v0190_pillar2_sigttin_negative_control_otp_down_and_observe_race_t_c_pl
         p_root.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["w_pers".into(), "w_ephem".into()],
             max_depth: 1,
-            max_active_children: 8,
+            max_open_children: 8,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -1864,7 +1864,7 @@ async fn v0190_pillar2_sigttin_negative_control_otp_down_and_observe_race_t_c_pl
         tokio::time::timeout(Duration::from_secs(5), close_in.wait())
             .await
             .unwrap();
-        sess.conversations().close("c_cl").await.unwrap();
+        sess.conversations().terminate("c_cl").await.unwrap();
         sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
         assert_eq!(sess.turns(Some("main")).unwrap()[0]["output"], json!("saw-closed-down"));
         let cl_ev = sess
@@ -1964,7 +1964,7 @@ async fn v0190_pillar2_sigttin_negative_control_otp_down_and_observe_race_t_c_pl
         p_root.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["worker".into()],
             max_depth: 1,
-            max_active_children: 4,
+            max_open_children: 4,
             default_retention: Some(RetentionPolicy::Persistent),
             allow_communication: Some(true),
             ..Default::default()
@@ -2779,7 +2779,7 @@ async fn v0190_pillar3_usage_0_4_0_confirmed_quota_gate_errors_and_crash_recover
         p_root.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["allowed_w".into()],
             max_depth: 1,
-            max_active_children: 4,
+            max_open_children: 4,
             allow_communication: Some(true),
             ..Default::default()
         });
@@ -2787,7 +2787,7 @@ async fn v0190_pillar3_usage_0_4_0_confirmed_quota_gate_errors_and_crash_recover
         p_allowed.delegation = Some(DelegationOptions {
             allowed_profiles: vec!["allowed_w".into()],
             max_depth: 1,
-            max_active_children: 4,
+            max_open_children: 4,
             ..Default::default()
         });
         let p_forbidden = ProfileOptions::new("forbidden_w", "Forbidden", "prov/fast");

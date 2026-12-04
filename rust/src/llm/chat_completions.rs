@@ -1,8 +1,7 @@
 //! Chat Completions (`POST .../chat/completions`) streaming wire adapter (Layer 2).
 //!
 //! Cleanly separated into:
-//! 1. Outbound request encoding & static input token estimation (`wire_input`,
-//!    `estimate_image_part_tokens`, `estimate_input_tokens`)
+//! 1. Outbound request encoding (`wire_input`, `wire_body`)
 //! 2. Pure synchronous protocol state machine ([`ChatStreamDecoder`]) deferring `result` to EOF
 //! 3. Thin async transport wrapper delegating HTTP/SSE/errors to [`super::wire`]
 //!
@@ -51,7 +50,7 @@ use crate::{
 #[derive(Default)]
 pub struct ChatCompletions;
 
-// ==================== 1. Outbound Request Encoding & Token Estimation ====================
+// ==================== 1. Outbound Request Encoding ====================
 
 fn chat_user_multimodal_content_blocks(content: &str, parts: &[Value]) -> Vec<Value> {
     let mut blocks = Vec::new();
@@ -407,54 +406,6 @@ pub(crate) fn wire_input_with_origin(
         result.insert("reasoning_effort".into(), eff.clone());
     }
     Value::Object(result)
-}
-
-pub(crate) const DEFAULT_VISION_FALLBACK_TOKENS: usize = 1_600;
-
-/// Conservative tile-based vision token estimate (never inflates by base64 string byte count).
-pub(crate) fn estimate_image_part_tokens(part: &Value) -> usize {
-    if let (Some(w), Some(h)) = (part["width"].as_u64(), part["height"].as_u64())
-        && w > 0
-        && h > 0
-    {
-        let tiles = w.div_ceil(512).saturating_mul(h.div_ceil(512));
-        return (tiles.saturating_mul(170).saturating_add(85)).clamp(255, 2560) as usize;
-    }
-    DEFAULT_VISION_FALLBACK_TOKENS
-}
-
-pub(crate) fn estimate_input_tokens(payload: &Value) -> usize {
-    let mut vision_tokens = 0usize;
-    let mut has_images = false;
-    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
-        for m in msgs {
-            if let Some(parts) = m.get("parts").and_then(Value::as_array) {
-                for p in parts {
-                    if live_image_part(p).is_some() {
-                        has_images = true;
-                        vision_tokens =
-                            vision_tokens.saturating_add(estimate_image_part_tokens(p));
-                    }
-                }
-            }
-        }
-    }
-    if !has_images {
-        return (serde_json::to_vec(&wire_input(payload)).map_or(0, |bytes| bytes.len()) + 2) / 3;
-    }
-    let mut stripped = payload.clone();
-    if let Some(msgs) = stripped.get_mut("messages").and_then(Value::as_array_mut) {
-        for m in msgs {
-            if has_live_image_part(m.get("parts").and_then(Value::as_array))
-                && let Some(obj) = m.as_object_mut()
-            {
-                obj.remove("parts");
-            }
-        }
-    }
-    let text_tokens =
-        (serde_json::to_vec(&wire_input(&stripped)).map_or(0, |bytes| bytes.len()) + 2) / 3;
-    text_tokens.saturating_add(vision_tokens)
 }
 
 fn wire_body(provider: &Value, entry: Option<&Value>, payload: &Value) -> Value {

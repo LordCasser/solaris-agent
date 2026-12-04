@@ -23,12 +23,12 @@ import {
   BACKGROUND_TASK_TOOL,
   CONVERSATION_ASK_TOOL,
   CONVERSATION_CANCEL_TOOL,
-  CONVERSATION_CLOSE_TOOL,
   CONVERSATION_CONFIGURE_TOOL,
   CONVERSATION_DELEGATE_TOOL,
   CONVERSATION_OBSERVE_TOOL,
   CONVERSATION_SEND_TOOL,
   CONVERSATION_SPAWN_TOOL,
+  CONVERSATION_TERMINATE_TOOL,
   LOAD_SKILL_TOOL,
   READ_ARTIFACT_TOOL,
   RECALL_CONTEXT_TOOL,
@@ -170,7 +170,7 @@ const MANAGE_AND_COMM_PROMPT = [
   '<conversation_collaboration>',
   'Coordinate with existing conversations using the mounted `conversation_*` tools:',
   '- `conversation_cancel`: cancel active work on a strict descendant subtree without closing persistent descendants.',
-  '- `conversation_close`: permanently close a strict descendant subtree (cancelling any active work, freeing active child slots, and preserving read-only history).',
+  '- `conversation_terminate`: permanently terminate a strict descendant subtree (cancelling any active work, freeing open child slots, and preserving read-only history).',
   '- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend`, `lastTurnId`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).',
   '- `conversation_ask`: ask a read-only question against another conversation\'s closed context without interrupting its active turn (works on closed targets too).',
   '- `conversation_delegate`: formally delegate a result-bearing task to an existing conversation (`1 delegation = 1 dedicated Turn`, queued FIFO if busy; tracked by this turn\'s CompletionGate and delivered via `delegation_settled`).',
@@ -299,7 +299,7 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     && (delegation.allowedProfiles === undefined || delegation.allowedProfiles.length > 0)
     && conversation.depth < conversation.maxDepthCeiling
     && conversation.remainingDepth > 0
-    && delegation.maxActiveChildren > 0;
+    && delegation.maxOpenChildren > 0;
   const canManageChildren = hasDelegation && (canSpawn || hasAnyDescendants);
   const canConfigure = hasDelegation && delegation.allowConfigure === true && (canSpawn || hasAnyDescendants);
   const canCommunicate = hasDelegation && (delegation.allowCommunication === true || canManageChildren);
@@ -312,7 +312,7 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
   }
   if (canManageChildren) {
     systemTools.push(CONVERSATION_CANCEL_TOOL);
-    systemTools.push(CONVERSATION_CLOSE_TOOL);
+    systemTools.push(CONVERSATION_TERMINATE_TOOL);
   }
   if (canCommunicate) {
     systemTools.push(CONVERSATION_OBSERVE_TOOL);

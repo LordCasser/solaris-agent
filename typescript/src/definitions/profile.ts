@@ -1,7 +1,7 @@
 /** Declarative Profile contract: completion policy, retention, scheduling, HITL, compaction, TaskBoard, and 3-tier quotas. */
 import { ServiceError } from '../errors/serviceError.js';
 import type { Usage } from './content.js';
-import type { TaskBoardRecord } from './taskBoard.js';
+import type { TaskBoardItemInput, TaskBoardRecord } from './taskBoard.js';
 import { clone, isJsonObject, onlyKeys } from '../util/json.js';
 import {
   isReasoningEffort,
@@ -188,12 +188,50 @@ export type SkillInheritancePolicy = 'none' | 'intersect';
 export type DelegationOptions = {
   readonly allowedProfiles?: readonly string[];
   readonly maxDepth: number;
-  readonly maxActiveChildren: number;
+  readonly maxOpenChildren: number;
   readonly defaultRetention?: RetentionPolicy;
   readonly allowCommunication?: boolean;
   readonly allowConfigure?: boolean;
   readonly inheritSkills?: SkillInheritancePolicy;
 };
+
+/** Read-only context supplied to `AgentServerOptions.resolveSpawn(ctx)` outside `commitMutex`. */
+export type SpawnResolveContext = {
+  readonly sessionId: string;
+  readonly parentConversationId: string;
+  readonly parentProfileId: string;
+  readonly parentModel: string;
+  readonly parentEffort: ReasoningEffort | null;
+  readonly parentMetadata?: Readonly<Record<string, unknown>>;
+  readonly parentPinnedSkills: readonly string[];
+  readonly parentInstructionPreset: string | null;
+  readonly childConversationId: string;
+  readonly profileId: string;
+  readonly requestedModel?: string;
+  readonly requestedEffort?: ReasoningEffort | null;
+  readonly requestedSkills?: readonly string[];
+  readonly signal: AbortSignal;
+};
+
+/** Host override returned by `AgentServerOptions.resolveSpawn(ctx)`.
+ *  - Top-level `null` / `undefined`: use all default rules (inherit `parentMetadata`, base skills, no preset/tasks).
+ *  - Inside object: omitted `metadata` inherits `parentMetadata`; `metadata: null` clears metadata.
+ *  - `model`: omitted retains requested/default; `null` is rejected (`400 invalid-spawn-resolution`).
+ *  - `effort`: omitted retains requested/default; `null` clears effort explicitly; string overrides.
+ *  - `maxOutputTokens`: omitted/`null` falls back to clamped profile default; positive integer overrides. */
+export type SpawnResolution = {
+  readonly metadata?: Record<string, unknown> | null;
+  readonly skills?: readonly string[];
+  readonly instructionPreset?: string | null;
+  readonly initialTasks?: readonly TaskBoardItemInput[];
+  readonly model?: string;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
+};
+
+export type ResolveSpawn = (
+  ctx: SpawnResolveContext,
+) => SpawnResolution | null | undefined | Promise<SpawnResolution | null | undefined>;
 
 /** Pure declarative knowledge and skill selector options (references server-level `HostSurface.skills`). */
 export type KnowledgeOptions = {
@@ -580,17 +618,27 @@ function readTaskBoard(value: unknown): NormalizedTaskBoardConfig | undefined {
   });
 }
 
-function readDelegation(value: unknown): DelegationOptions | undefined {
+/** Resolve effective `maxSessionTokens` watermark: explicit session override (`number` or `null`) takes precedence
+ *  over the target conversation's `Profile.limits.maxSessionTokens`, while `undefined` inherits the profile default. */
+export function resolveEffectiveMaxSessionTokens(
+  sessionMaxTokens: number | null | undefined,
+  profile: Pick<ProfileDefinition, 'limits'> | undefined,
+): number | null {
+  return sessionMaxTokens !== undefined ? sessionMaxTokens : (profile?.limits.maxSessionTokens ?? null);
+}
+
+/** Validate and normalize `Profile.delegation` (shared by `defineProfile` and `buildHostSurfaceSnapshot`). */
+export function validateProfileDelegation(value: unknown): DelegationOptions | undefined {
   if (value === undefined) return undefined;
   if (!isJsonObject(value)) throw invalidProfile({ field: 'delegation' });
   onlyKeys(
     value,
-    ['allowedProfiles', 'maxDepth', 'maxActiveChildren', 'defaultRetention', 'allowCommunication', 'allowConfigure', 'inheritSkills'],
+    ['allowedProfiles', 'maxDepth', 'maxOpenChildren', 'defaultRetention', 'allowCommunication', 'allowConfigure', 'inheritSkills'],
     'invalid-profile',
   );
   const maxDepth = optionalNonNegativeInt(value.maxDepth, 'invalid-profile');
-  const maxActiveChildren = optionalNonNegativeInt(value.maxActiveChildren, 'invalid-profile');
-  if (maxDepth === undefined || maxActiveChildren === undefined) throw invalidProfile({ field: 'delegation' });
+  const maxOpenChildren = optionalNonNegativeInt(value.maxOpenChildren, 'invalid-profile');
+  if (maxDepth === undefined || maxOpenChildren === undefined) throw invalidProfile({ field: 'delegation' });
   let allowedProfiles: readonly string[] | undefined;
   if (value.allowedProfiles !== undefined) {
     if (!Array.isArray(value.allowedProfiles)) throw invalidProfile({ field: 'delegation.allowedProfiles' });
@@ -618,7 +666,7 @@ function readDelegation(value: unknown): DelegationOptions | undefined {
   return clone({
     ...(allowedProfiles === undefined ? {} : { allowedProfiles }),
     maxDepth,
-    maxActiveChildren,
+    maxOpenChildren,
     ...(value.defaultRetention === undefined ? {} : { defaultRetention: value.defaultRetention as RetentionPolicy }),
     ...(value.allowCommunication === undefined ? {} : { allowCommunication: value.allowCommunication as boolean }),
     ...(value.allowConfigure === undefined ? {} : { allowConfigure: value.allowConfigure as boolean }),
@@ -1053,7 +1101,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
   const completion = readCompletion<unknown>(raw.completion);
   const retention = raw.retention === undefined ? 'persistent' : raw.retention;
   if (retention !== 'persistent' && retention !== 'ephemeral') throw invalidProfile({ field: 'retention' });
-  const delegation = readDelegation(raw.delegation);
+  const delegation = validateProfileDelegation(raw.delegation);
   const toolScheduling = readToolScheduling(raw.toolScheduling);
   if (toolScheduling?.serialTools !== undefined) {
     const allowed = new Set(tools);

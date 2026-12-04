@@ -86,7 +86,7 @@ def test_p0_9_and_p1_9_collaboration_ask_closed_send_artifact_ownership_and_3nod
         p_main = define_profile(
             id="main", instructions="Main", models={"default": "prov/fast"},
             tools=["produce"],
-            delegation={"allowedProfiles": ["ephem", "peer"], "maxDepth": 2, "maxActiveChildren": 5, "allowCommunication": True},
+            delegation={"allowedProfiles": ["ephem", "peer"], "maxDepth": 2, "maxOpenChildren": 5, "allowCommunication": True},
         )
         p_ephem = define_profile(
             id="ephem", instructions="Ephem", models={"default": "prov/fast"}, retention="ephemeral",
@@ -94,7 +94,7 @@ def test_p0_9_and_p1_9_collaboration_ask_closed_send_artifact_ownership_and_3nod
         p_peer = define_profile(
             id="peer", instructions="Peer", models={"default": "prov/fast"},
             tools=["produce"],
-            delegation={"allowedProfiles": [], "maxDepth": 0, "maxActiveChildren": 0, "allowCommunication": True},
+            delegation={"allowedProfiles": [], "maxDepth": 0, "maxOpenChildren": 0, "allowCommunication": True},
         )
 
         # Scripted protocol routes by system/user content

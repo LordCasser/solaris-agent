@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,11 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
-use crate::definitions::skill::{SkillDefinition, SkillSummary};
-use crate::definitions::{
-    DEFAULT_TOOL_GROUP, EffortOverride, MaxOutputTokensOverride, McpToolSource, ProfileDefinition,
-    ToolDefinition, ToolPoolMode,
-};
+use crate::definitions::{DEFAULT_TOOL_GROUP, ToolDefinition, ToolPoolMode};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::records::binding::{BINDING_KEY, binding_record};
@@ -35,10 +31,10 @@ use crate::storage::fork::{
 };
 use crate::storage::journal_index::{find_last_newline, open_readonly_shared};
 use crate::storage::{
-    Journal, JournalOpenOptions, StorageLayout, StorageLockScope, StorageOptions, VolumeLock,
-    detect_storage_layout_mismatch, file_identity, is_valid_session_id, list_stored_session_ids,
-    locked_cleanup_session_paths, sessions_root_of, validate_storage_options,
-    verify_readonly_meta_from_file, verify_readonly_meta_from_path,
+    Journal, JournalOpenOptions, StorageLockScope, StorageOptions, VolumeLock,
+    detect_storage_layout_mismatch, file_identity, locked_cleanup_session_paths,
+    sessions_root_of, validate_storage_options, verify_readonly_meta_from_file,
+    verify_readonly_meta_from_path,
 };
 use crate::surface::implementation::{
     check_active_branch_referential_integrity, compute_session_implementation_hash,
@@ -49,8 +45,7 @@ use crate::surface::skills::{
 };
 use crate::surface::{
     BindingFallbackPhase, BindingFallbackPolicy, EffectiveSurface, HostSurfaceSnapshot,
-    InFlightToolTracker, ModelDefaultsSnapshot, ServerToolEntry, SkillLoader, ToolGroupUpdate,
-    ToolListFilter, build_surface_snapshot, server_list_skills, server_list_tools,
+    InFlightToolTracker, SkillLoader, build_surface_snapshot,
 };
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -65,207 +60,7 @@ use super::surface_update::{ServerSkillSink, SurfaceCoordinator};
 pub use crate::definitions::{
     MetadataOverride, ResolveSpawnFn, SpawnResolution, SpawnResolveContext,
 };
-
-/// Options for cloning a quiescent session or historical safePoint via [`AgentServer::fork_session`].
-#[derive(Clone, Debug, Default)]
-pub struct ForkSessionOptions {
-    pub point_id: Option<String>,
-    pub new_session_id: Option<String>,
-    pub metadata: Option<Value>,
-}
-
-pub struct AgentServerOptions {
-    pub data_dir: PathBuf,
-    pub storage: StorageOptions,
-    pub profiles: Vec<ProfileDefinition>,
-    pub default_profile_id: Option<String>,
-    pub providers: Vec<Value>,
-    pub registered_tools: Vec<ToolDefinition>,
-    pub tool_groups: BTreeMap<String, ToolGroupUpdate>,
-    pub mcp_sources: Vec<McpToolSource>,
-    /// Server-level registered skills (pure data, host paths stripped).
-    /// Mutually exclusive with `skill_loader` (`400 invalid-server-config`).
-    pub skills: Vec<SkillDefinition>,
-    /// Optional unified in-memory [`SkillLoader`] bound 1-to-1 to this `AgentServer`.
-    /// Mutually exclusive with `skills` (`400 invalid-server-config`).
-    pub skill_loader: Option<Arc<SkillLoader>>,
-    skills_explicitly_set: bool,
-    pub workspace_instructions: Option<String>,
-    pub resolve_credential: Option<CredentialResolverFn>,
-    /// Unified child spawn resolution hook (replaces removed `resolve_spawn_metadata`).
-    pub resolve_spawn: Option<ResolveSpawnFn>,
-    pub protocol: Option<Arc<dyn Protocol>>,
-    pub on_interaction: Option<InteractionCallbackFn>,
-    /// Open policy governing persisted `(model, effort)` bindings invalidated by `update_surface`,
-    /// cold restart, or `rewind` (default: [`BindingFallbackPolicy::Fallback`]).
-    pub binding_fallback: BindingFallbackPolicy,
-}
-
-impl AgentServerOptions {
-    pub fn new(
-        data_dir: impl Into<PathBuf>,
-        profiles: Vec<ProfileDefinition>,
-        providers: Vec<Value>,
-    ) -> Self {
-        Self {
-            data_dir: data_dir.into(),
-            storage: StorageOptions::default(),
-            profiles,
-            default_profile_id: None,
-            providers,
-            registered_tools: Vec::new(),
-            tool_groups: BTreeMap::new(),
-            mcp_sources: Vec::new(),
-            skills: Vec::new(),
-            skill_loader: None,
-            skills_explicitly_set: false,
-            workspace_instructions: None,
-            resolve_credential: None,
-            resolve_spawn: None,
-            protocol: None,
-            on_interaction: None,
-            binding_fallback: BindingFallbackPolicy::Fallback,
-        }
-    }
-
-    pub fn with_binding_fallback(mut self, policy: BindingFallbackPolicy) -> Self {
-        self.binding_fallback = policy;
-        self
-    }
-
-    pub fn with_skills(mut self, skills: Vec<SkillDefinition>) -> Self {
-        self.skills = skills;
-        self.skills_explicitly_set = true;
-        self
-    }
-
-    pub fn with_skill_loader(mut self, skill_loader: Arc<SkillLoader>) -> Self {
-        self.skill_loader = Some(skill_loader);
-        self
-    }
-
-    pub fn with_resolve_spawn(mut self, resolve_spawn: ResolveSpawnFn) -> Self {
-        self.resolve_spawn = Some(resolve_spawn);
-        self
-    }
-
-    pub fn with_default_profile_id(mut self, id: impl Into<String>) -> Self {
-        self.default_profile_id = Some(id.into());
-        self
-    }
-
-    pub fn with_tool_groups(mut self, tool_groups: BTreeMap<String, ToolGroupUpdate>) -> Self {
-        self.tool_groups = tool_groups;
-        self
-    }
-
-    pub fn with_tool_group(
-        mut self,
-        group_id: impl Into<String>,
-        update: ToolGroupUpdate,
-    ) -> Self {
-        self.tool_groups.insert(group_id.into(), update);
-        self
-    }
-
-    pub fn with_workspace_instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.workspace_instructions = Some(instructions.into());
-        self
-    }
-
-    pub fn with_storage(mut self, storage: StorageOptions) -> Self {
-        self.storage = storage;
-        self
-    }
-
-    pub fn with_lock_scope(mut self, lock_scope: StorageLockScope) -> Self {
-        self.storage.lock_scope = lock_scope;
-        self
-    }
-
-    pub fn with_lock_file(mut self, lock_file: impl Into<String>) -> Self {
-        self.storage.lock_file = lock_file.into();
-        self
-    }
-
-    pub fn with_layout(mut self, layout: StorageLayout) -> Self {
-        self.storage.layout = layout;
-        self
-    }
-
-    pub fn with_sessions_dir(mut self, sessions_dir: impl Into<String>) -> Self {
-        self.storage.sessions_dir = sessions_dir.into();
-        self
-    }
-
-    pub fn with_journal_file(mut self, journal_file: impl Into<String>) -> Self {
-        self.storage.journal_file = journal_file.into();
-        self
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CreateSessionOptions {
-    pub profile_id: String,
-    pub session_id: Option<String>,
-    pub metadata: Option<Value>,
-    pub initial_tasks: Option<Vec<Value>>,
-    /// Optional initial Layer 3 pinned skill IDs (`None` -> `profile.knowledge.default_skills`; `Some(vec![])` clears all).
-    pub skills: Option<Vec<String>>,
-    /// Optional named preset key in `profile.instruction_presets` (persisted as `activeBinding.instructionPreset`).
-    pub instruction_preset: Option<String>,
-    /// Optional initial model key override (must be allowed by `profile.models.allowed ?? [default]`).
-    pub model: Option<String>,
-    /// Optional three-state initial reasoning effort override (`Inherit` / `Clear` / `Set`).
-    pub effort: EffortOverride,
-    /// Optional three-state initial `maxOutputTokens` override (`Inherit` / `Clear` / `Set`).
-    pub max_output_tokens: MaxOutputTokensOverride,
-}
-
-impl CreateSessionOptions {
-    pub fn new(profile_id: impl Into<String>) -> Self {
-        Self {
-            profile_id: profile_id.into(),
-            ..Default::default()
-        }
-    }
-
-    pub fn with_skills(mut self, skills: Vec<String>) -> Self {
-        self.skills = Some(skills);
-        self
-    }
-
-    pub fn with_instruction_preset(mut self, preset: impl Into<String>) -> Self {
-        self.instruction_preset = Some(preset.into());
-        self
-    }
-
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
-        self.effort = EffortOverride::Set(effort.into());
-        self
-    }
-
-    pub fn clear_effort(mut self) -> Self {
-        self.effort = EffortOverride::Clear;
-        self
-    }
-
-    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
-        self.max_output_tokens = MaxOutputTokensOverride::Set(max_output_tokens);
-        self
-    }
-
-    pub fn clear_max_output_tokens(mut self) -> Self {
-        self.max_output_tokens = MaxOutputTokensOverride::Clear;
-        self
-    }
-}
-
+pub use super::options::{AgentServerOptions, CreateSessionOptions, ForkSessionOptions};
 
 /// In-process Solaris Agent host holding volume/session exclusive ownership locks,
 /// versioned `HostSurfaceSnapshot`, and Session registry.
@@ -295,51 +90,6 @@ pub struct AgentServer {
 impl AgentServer {
     pub(super) fn surface_snapshot(&self) -> Arc<HostSurfaceSnapshot> {
         Arc::clone(&self.surface.read().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.surface_snapshot().generation
-    }
-
-    /// Zero-side-effect true O(1) cached memory snapshot of current live default models, built-in
-    /// 3-tier `fallback_effort` values, allowed model lists, and model capability summaries
-    /// (zero disk I/O, zero credentials, cached per `HostSurfaceSnapshot` generation).
-    pub fn model_defaults(&self) -> Arc<ModelDefaultsSnapshot> {
-        Arc::clone(&self.surface_snapshot().cached_model_defaults)
-    }
-
-    /// Read-only enumeration of currently registered tools on this server.
-    /// Passing `filter.owner == Some(ToolOwner::System)` returns an empty vector because
-    /// built-in system tools are capability-mounted per conversation.
-    pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<ServerToolEntry>> {
-        self.ensure_open()?;
-        let snap = self.surface_snapshot();
-        Ok(server_list_tools(&snap, filter.as_ref()))
-    }
-
-    /// Read-only list of server-registered skills sorted by `id`, optionally filtered by `prefix`.
-    /// Returns `400 invalid-skill-id` if `prefix` violates skill prefix syntax.
-    pub fn list_skills(&self, prefix: Option<&str>) -> Result<Vec<SkillSummary>> {
-        self.ensure_open()?;
-        let snap = self.surface_snapshot();
-        server_list_skills(&snap, prefix)
-    }
-
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    pub fn storage(&self) -> &StorageOptions {
-        &self.storage
-    }
-
-    pub fn list_sessions(&self) -> Result<Vec<String>> {
-        self.ensure_open()?;
-        Ok(list_stored_session_ids(
-            &self.data_dir,
-            &self.storage,
-            is_valid_session_id,
-        ))
     }
 
     /// Create a new durable Session initialized with root `main` Conversation and start safePoint (P2-4 atomic batch!).

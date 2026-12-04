@@ -30,7 +30,7 @@ use crate::llm::attempt::{
     PartialUsage, build_attempt_retry_event, compute_retry_delay_ms, is_retryable_model_error,
     run_model_attempt,
 };
-use crate::llm::chat_completions::estimate_input_tokens;
+use crate::llm::estimate::estimate_input_tokens;
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::conversation::{
@@ -616,9 +616,10 @@ pub(crate) async fn run_sideband(
                     .and_then(|m| m.get(&idx))
                     .map(|slot| slot.seq)
             };
+            let provider_type = provider["type"].as_str();
             let estimate_wire_tokens = |projected_msgs: &[Value], prompt: &str| -> Result<u64> {
                 let candidate = build_candidate_payload(projected_msgs, prompt)?;
-                Ok(estimate_input_tokens(&candidate) as u64)
+                Ok(estimate_input_tokens(&candidate, provider_type) as u64)
             };
             let cap = SidebandCaptureContext {
                 conv: &conv,
@@ -654,7 +655,8 @@ pub(crate) async fn run_sideband(
         };
 
         if opts.abort_if_over_budget
-            && (estimate_input_tokens(&payload) as u64) > budget.available_input_tokens
+            && (estimate_input_tokens(&payload, provider["type"].as_str()) as u64)
+                > budget.available_input_tokens
         {
             return Ok(None);
         }
@@ -834,6 +836,7 @@ pub(crate) async fn run_sideband(
                     json!({"conversationId": conversation_id, "snapshotSeq": snap.snapshot_seq}),
                     &snap.model_key,
                     snap.provider["id"].as_str().unwrap_or_default(),
+                    snap.provider["type"].as_str(),
                     &snap.payload,
                     &snap.budget,
                     &started_at,

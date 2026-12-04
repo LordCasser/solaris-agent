@@ -1,15 +1,16 @@
 """Public MCP tool source: declared launch command and converted ToolDefinition list.
 
-Business IAM / submitter attestations are removed per Layer 1 contract; MCP
-tools execute through the same ``ToolDefinition`` path as local domain tools.
+Moved to L4 ``runtime/tools/`` alongside ``mcp_client.py`` so L1 ``definitions/``
+performs zero process/network I/O and has zero upward imports.
 """
 
 import copy
 from dataclasses import dataclass
 from typing import Any
 
-from ..errors import ServiceError
-from ..util.json_copy import clone
+from ...definitions.tool import define_tool
+from ...errors import ServiceError
+from ...util.json_copy import clone
 from . import mcp_client
 
 _SUBSET = ("type", "required", "properties", "items", "enum", "description")
@@ -128,8 +129,6 @@ def _success_text(result: Any) -> str:
 
 def convert_face(connection: Any, source: McpToolSource) -> list[Any]:
     """Convert listed MCP tools into unified ToolDefinition instances."""
-    from .tool import define_tool
-
     face = []
     for tool in connection.tools:
         mcp_name = getattr(tool, "name", None)

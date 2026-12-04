@@ -3,7 +3,7 @@
 import json
 from typing import Any
 
-from ...llm.chat_completions import estimate_input_tokens
+from ...llm.estimate import estimate_input_tokens
 from ...surface.tool_pool import compute_tool_changes_notice, find_last_announced_tool_pool
 from ..taskboard import build_task_board_layer7_notice
 
@@ -111,12 +111,13 @@ def build_request_record(
     tool_fingerprints: dict[str, str] | None = None,
     raw_estimated_input_tokens: int | None = None,
     model_binding_hash: str | None = None,
+    provider_type: str | None = None,
 ) -> dict[str, Any]:
     """Build the persisted ``request:<ref>`` record (``estimatedInputTokens`` is always raw uncalibrated)."""
     est_tokens = (
         raw_estimated_input_tokens
         if type(raw_estimated_input_tokens) is int and raw_estimated_input_tokens >= 0
-        else estimate_input_tokens(payload)
+        else estimate_input_tokens(payload, provider_type)
     )
     rec: dict[str, Any] = {
         "requestRef": request_ref,

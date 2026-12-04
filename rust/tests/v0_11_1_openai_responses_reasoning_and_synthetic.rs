@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, CompactionOptions, ContentPart, ContextOptions, CreateSessionOptions,
-    DirectiveOptions, MessagesPageOptions, PostEventOptions, ProbeOptions, ProfileOptions,
+    DirectiveOptions, MessagesPageOptions, PostToInboxOptions, ProbeOptions, ProfileOptions,
     SESSION_SCHEMA_VERSION, SettleDecision, SidebandToolsMode, TaskBoardConfig, ToolDelivery,
     ToolDiscoveryMode, ToolGroupUpdate, ToolOptions, ToolPoolConfig, ToolPoolMode,
     ToolSchedulingOptions, UpdateSurfacePatch, create_agent_server, define_profile, define_tool,
@@ -701,10 +701,10 @@ async fn layer7_notices_synthetic_pairs_and_d8_sideband_disabled_over_live_sse()
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
 
     // Deliver a `post_event` synthetic inbox message and wake the conversation!
-    let mut ev_opts = PostEventOptions::new("ci", "build_passed");
+    let mut ev_opts = PostToInboxOptions::new("ci", "build_passed");
     ev_opts.data = Some(json!({"sha": "abc123"}));
     ev_opts.wake = Some("always".into());
-    sess.post_event(ev_opts).await.unwrap();
+    sess.post_to_inbox(ev_opts).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
 
     // Run `sideband(tools_mode = Disabled)` (D8)

@@ -1,4 +1,4 @@
-//! `WatchStream` subscription and external event ingestion (`PostEventOptions`, `Session::post_event`)
+//! `WatchStream` subscription and external inbox ingestion (`PostToInboxOptions`, `Session::post_to_inbox`)
 //! with coalescing and 3-state wake.
 
 use std::collections::HashSet;
@@ -18,9 +18,9 @@ use crate::session::Session;
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
-/// Options for host-side non-human asynchronous event delivery via `Session::post_event` / `ConversationHandle::post_event`.
+/// Options for host-side non-human asynchronous inbox delivery via `Session::post_to_inbox` / `ConversationHandle::post_to_inbox`.
 #[derive(Clone, Debug)]
-pub struct PostEventOptions {
+pub struct PostToInboxOptions {
     pub conversation_id: Option<String>,
     pub source: String,
     pub content: String,
@@ -32,7 +32,7 @@ pub struct PostEventOptions {
     pub wake: Option<String>,
 }
 
-impl PostEventOptions {
+impl PostToInboxOptions {
     pub fn new(source: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             conversation_id: None,
@@ -73,7 +73,7 @@ impl Session {
     }
 
 
-    pub async fn post_event(self: &Arc<Self>, opts: PostEventOptions) -> Result<Value> {
+    pub async fn post_to_inbox(self: &Arc<Self>, opts: PostToInboxOptions) -> Result<Value> {
         let source = opts.source.trim().to_owned();
         if source.is_empty() || source.len() > 128 {
             return Err(Error::new("invalid-input", 400).with_details(json!({"field": "source"})));

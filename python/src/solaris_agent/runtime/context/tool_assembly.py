@@ -276,12 +276,12 @@ def build_conversation_cancel_tool() -> ToolDefinition:
     )
 
 
-def build_conversation_close_tool() -> ToolDefinition:
+def build_conversation_terminate_tool() -> ToolDefinition:
     return ToolDefinition(
-        name="conversation_close",
+        name="conversation_terminate",
         description=(
-            "Permanently close a strict descendant conversation and its subtree, "
-            "releasing its active child slot while keeping its history readable via conversation_ask."
+            "Permanently terminate a strict descendant conversation and its subtree, "
+            "releasing its open child slot while keeping its history readable via conversation_ask."
         ),
         parameters={
             "type": "object",
@@ -370,7 +370,7 @@ def assemble_conversation_tools(
     can_spawn = (
         has_delegation_cfg
         and conv_record.get("remainingDepth", 0) > 0
-        and deleg.get("maxActiveChildren", 0) > 0
+        and deleg.get("maxOpenChildren", 0) > 0
         and bool(deleg.get("allowedProfiles"))
     )
     if has_any_descendants is None:
@@ -430,14 +430,14 @@ def assemble_conversation_tools(
     if has_load_skill:
         builtin_defs.append(build_load_skill_tool())
 
-    # 6. Delegation / collaboration tools (exact Segment 2 order: spawn -> configure -> cancel -> close -> observe -> ask -> delegate -> send)
+    # 6. Delegation / collaboration tools (exact Segment 2 order: spawn -> configure -> cancel -> terminate -> observe -> ask -> delegate -> send)
     if can_spawn:
         builtin_defs.append(build_conversation_spawn_tool())
     if can_configure:
         builtin_defs.append(build_conversation_configure_tool())
     if can_manage_children:
         builtin_defs.append(build_conversation_cancel_tool())
-        builtin_defs.append(build_conversation_close_tool())
+        builtin_defs.append(build_conversation_terminate_tool())
     if can_comm:
         builtin_defs.append(build_conversation_observe_tool())
         builtin_defs.append(build_conversation_ask_tool())

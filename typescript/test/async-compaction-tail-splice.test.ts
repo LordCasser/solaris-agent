@@ -87,12 +87,12 @@ test('background compaction runs detached at soft watermark, splices concurrent 
   const main = session.conversations.get('main')!;
 
   // Turn 1: seeds enough tokens (~750 tokens) to cross backgroundTriggerRatio (0.40 of 2100 = 840) on Turn 2
-  await main.followUp('TURN_1_SECRET_VALUE ' + 'Q'.repeat(1200));
+  await main.submit('TURN_1_SECRET_VALUE ' + 'Q'.repeat(1200));
   await main.whenIdle();
   assert.equal(compactionCalls, 0);
 
   // Turn 2: crosses 40% soft watermark -> triggers background compaction detached WITHOUT blocking Turn 2!
-  await main.followUp('TURN_2 concurrent while compacting');
+  await main.submit('TURN_2 concurrent while compacting');
   await compactionStarted.promise;
 
   // Turn 2 finishes completely even while background compaction is STILL blocked on `releaseCompaction`!
@@ -113,7 +113,7 @@ test('background compaction runs detached at soft watermark, splices concurrent 
   assert.ok(main.activeCompactionView() !== null);
 
   // Turn 3: verifies tail splicing preserved Turn 2 AND exact coordinate recall_context works with 0 synthesis calls!
-  await main.followUp('TURN_3_RECALL');
+  await main.submit('TURN_3_RECALL');
   await main.whenIdle();
 
   assert.equal(recallSynthCalls, 0, 'exact unit coordinate recall must trigger ZERO synthesis model calls');
@@ -152,9 +152,9 @@ test('background compaction failure is fully fault-isolated and never disrupts f
 
   const session = await server.createSession({ profileId: 'fault-p' });
   const main = session.conversations.get('main')!;
-  await main.followUp('U1 ' + 'X'.repeat(1200));
+  await main.submit('U1 ' + 'X'.repeat(1200));
   await main.whenIdle();
-  await main.followUp('U2 short');
+  await main.submit('U2 short');
   await main.whenIdle();
 
   assert.ok(compactionAttempts >= 1);

@@ -43,7 +43,7 @@ import {
 import { wireAnthropicMessagesInput } from '../src/llm/anthropicMessages.js';
 import { wireOpenaiResponsesInput } from '../src/llm/openaiResponses.js';
 import { wireInput } from '../src/llm/protocol.js';
-import { CommitMutex, assertNotReentrantForServer } from '../src/surface/snapshot.js';
+import { CommitMutex, assertNotReentrantForServer } from '../src/surface/concurrency.js';
 import { getSessionServerControl, getSessionJournalForInternal } from '../src/session/session.js';
 import { DEFAULT_PROVIDER, makeProfile, MockProtocol, tempDataDir } from './fakes.js';
 
@@ -382,18 +382,18 @@ test('v0.8.0 P0-3: neutral ToolPool (locked vs dynamic), Directive tools narrowi
     id: 'dyn_parent',
     tools: ['tool_a', 'tool_b'],
     toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' },
-    delegation: { allowedProfiles: ['dyn_child', 'locked_child'], maxDepth: 3, maxActiveChildren: 8 },
+    delegation: { allowedProfiles: ['dyn_child', 'locked_child'], maxDepth: 3, maxOpenChildren: 8 },
   });
   const dynChildProfile = makeProfile({
     id: 'dyn_child',
     tools: ['tool_a'],
     toolPool: { mode: 'dynamic', groups: ['mcp:gh*'], dynamicDelivery: 'eager' },
-    delegation: { allowedProfiles: ['dyn_child', 'locked_child'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['dyn_child', 'locked_child'], maxDepth: 2, maxOpenChildren: 4 },
   });
   const lockedChildProfile = makeProfile({
     id: 'locked_child',
     tools: ['tool_a', 'tool_b'],
-    delegation: { allowedProfiles: ['dyn_child'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['dyn_child'], maxDepth: 2, maxOpenChildren: 4 },
   });
 
   const protocol = new MockProtocol(req => {
@@ -473,7 +473,7 @@ test('v0.8.0 P0-3: neutral ToolPool (locked vs dynamic), Directive tools narrowi
   // Also apply memory override disabling mcp:github on main BEFORE spawning `dyn_child`
   // -> delegation MUST use parentBoundary ONLY (ignoring memory override AND activeBinding.tools narrowing!)
   await session.setOverrides({ toolGroups: { 'mcp:github': 'disabled' } }, { scope: 'memory' });
-  await main.followUp('spawn-dyn');
+  await main.submit('spawn-dyn');
   await session.whenIdle();
   const cDyn = session.conversations.get('c_dyn')!;
   assert.deepEqual(cDyn.record().toolPool, {
@@ -489,7 +489,7 @@ test('v0.8.0 P0-3: neutral ToolPool (locked vs dynamic), Directive tools narrowi
   assert.equal(main.listTools().find(x => x.name === 'tool_b')?.status, 'active');
 
   // Dynamic parent + explicit `tools` -> child converges to `locked`!
-  await main.followUp('spawn-dyn-explicit');
+  await main.submit('spawn-dyn-explicit');
   await session.whenIdle();
   assert.deepEqual(session.conversations.get('c_explicit')!.record().toolPool, {
     mode: 'locked',
@@ -497,7 +497,7 @@ test('v0.8.0 P0-3: neutral ToolPool (locked vs dynamic), Directive tools narrowi
   });
 
   // Locked parent spawning a `dynamic` child profile -> child MUST converge to `locked`!
-  await lockedC.followUp('spawn-from-locked');
+  await lockedC.submit('spawn-from-locked');
   await session.whenIdle();
   const cFromLocked = session.conversations.get('c_from_locked')!;
   assert.deepEqual(cFromLocked.record().toolPool, {
@@ -569,7 +569,7 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
     id: 'main',
     tools: ['core_a'],
     toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' },
-    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 4 },
   });
   const workerProf = makeProfile({
     id: 'worker',
@@ -637,7 +637,7 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
 
   const main = session.conversations.get('main')!;
   // Start Turn 1 executing ghToolV1 (pauses inside old execute)
-  await main.followUp('run-gh');
+  await main.submit('run-gh');
   await oldToolRunning.promise;
   assert.equal(oldExecCount, 1);
 
@@ -661,7 +661,7 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
   await main.whenIdle();
 
   // Next call to `gh_call` MUST execute the NEW closure (`ghToolV2`) AND emit ZERO `<tool_changes>` / `tools_changed`!
-  await main.followUp('run-gh-2');
+  await main.submit('run-gh-2');
   await main.whenIdle();
   assert.equal(newExecCount, 1, 'new execute closure MUST run after closure-only refresh');
   assert.equal(watchEvents.filter(e => e.type === 'tools_changed').length, 0, 'closure-only refresh MUST emit zero tools_changed events');
@@ -694,7 +694,7 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
   await server.updateSurface({
     providers: [providerWithoutSmart],
     profiles: [
-      makeProfile({ id: 'main', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/tiny'] }, toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' }, delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4 } }),
+      makeProfile({ id: 'main', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/tiny'] }, toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' }, delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 4 } }),
       makeProfile({ id: 'worker', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/tiny'] } }),
     ],
   });
@@ -711,7 +711,7 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
 
   // PendingSpawn referencing `worker` profile blocks deleting `worker` with `409 surface-in-use`!
   blockSpawnHook = true;
-  await main.followUp('spawn-worker');
+  await main.submit('spawn-worker');
   await spawnHookEntered.promise;
   // Also queue a followUp with `prov/tiny` while active to verify queued PendingDirective check!
   await main.directive('followUp', [
@@ -733,7 +733,7 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
     server.updateSurface({
       providers: [providerWithoutTiny],
       profiles: [
-        makeProfile({ id: 'main', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/smart'] }, toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' }, delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4 } }),
+        makeProfile({ id: 'main', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/smart'] }, toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' }, delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 4 } }),
         makeProfile({ id: 'worker', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/smart'] } }),
       ],
     }),
@@ -1713,7 +1713,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
   const main = session.conversations.get('main')!;
 
   // Run Turn 1 with a real tool call + tool receipt AND settleProbe (`toolsMode: 'disabled'`)!
-  await main.followUp('do-tool-work ' + 'X'.repeat(600));
+  await main.submit('do-tool-work ' + 'X'.repeat(600));
   await main.whenIdle();
   assert.equal(settleProbeRan, true);
 
@@ -1790,7 +1790,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
   assert.equal(compPayload.toolChoice, undefined);
 
   // Sideband NEVER advanced `<tool_changes>` baseline: Turn 2 still sees `Removed groups: mcp:gh [mcp]`!
-  await main.followUp('after-sidebands');
+  await main.submit('after-sidebands');
   await main.whenIdle();
   assert.ok(
     protocol.requests.at(-1)!.payload.messages.some(m => typeof m.content === 'string' && m.content.includes('Removed groups: mcp:gh [mcp]')),
@@ -1992,7 +1992,7 @@ test('v0.8.0 Review R1-3 (P1-2): updateSurface detects endpoint.headers/query an
   assert.equal(r2.changed, true);
   assert.equal(r2.generation, 3);
 
-  await session.conversations.get('main')!.followUp('turn-2');
+  await session.conversations.get('main')!.submit('turn-2');
   await session.whenIdle();
   assert.equal(capturedProviders.at(-1)!.outputLimitField, 'max_tokens');
 
@@ -2259,7 +2259,7 @@ test('v0.8.0 Review R1-5 (P2-3, P2-5c, streaming schema-change): sideband.onComp
   assert.equal(execV2Calls, 0);
 
   // Part C (P2-3): Hot-swap `hot_parse_op`'s `parse` closure while it is queued behind `blocker`!
-  await main.followUp('trigger-hot-parse-swap');
+  await main.submit('trigger-hot-parse-swap');
   await blockerStarted.promise;
   const swapRes = await server.updateSurface({ toolGroups: { 'mcp:hot': { tools: [hotSwapToolNew] } } });
   assert.equal(swapRes.changed, false, 'closure-only refresh preserves generation');
@@ -2385,7 +2385,7 @@ test('v0.8.0 Review R2-1 (P1-1): active turn pins core tool across Point 1/2 and
   assert.ok(turn1Facts.every(f => f.status === 'succeeded'), 'no false tool-changed failures on pinned core tool');
 
   // Turn 2 picks up `coreV2` cleanly!
-  await main.followUp('turn-2');
+  await main.submit('turn-2');
   await session.whenIdle();
 
   assert.equal(v1Calls, 3);

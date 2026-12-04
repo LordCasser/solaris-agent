@@ -736,7 +736,7 @@ export async function finalizeCancelledTurn(
     const stamp = now();
     const startedAt = typeof existingTurn.startedAt === 'string' ? existingTurn.startedAt : stamp;
     const shouldClose =
-      (ctx.pendingCancel?.closeConversation === true || conv.retention === 'ephemeral')
+      conv.retention === 'ephemeral'
       && cid !== ctx.host.getSessionMeta().rootConversationId;
     const extraChanges: Change[] = [];
     let msgCount = conv.messageCount;

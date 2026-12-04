@@ -17,6 +17,7 @@ from typing import Any
 from ..errors import ServiceError
 from ..util.json_copy import clone
 from ..util.time import now
+from .conversation import message_change
 
 EVENT_CONVERSATION_CONSULTED = "conversation_consulted"
 EVENT_CONVERSATION_INBOX_DELIVERY = "conversation_inbox_delivery"
@@ -183,6 +184,31 @@ def materialize_runtime_event(
     if isinstance(request_id, str) and request_id:
         msg["requestId"] = request_id
     return msg
+
+
+def materialize_staged_events_locked(
+    cid: str,
+    staged_events: list[dict[str, Any]],
+    *,
+    start_index: int,
+    turn_id: str | None = None,
+    request_id: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Materialize every staged event into durable ``role: 'event'`` messages starting at ``start_index``."""
+    if not staged_events:
+        return [], start_index
+    changes: list[dict[str, Any]] = []
+    cursor = start_index
+    for ev in staged_events:
+        msg = materialize_runtime_event(
+            ev,
+            index=cursor,
+            turn_id=turn_id,
+            request_id=request_id,
+        )
+        changes.append(message_change(cid, msg))
+        cursor += 1
+    return changes, cursor
 
 
 def build_transient_event(

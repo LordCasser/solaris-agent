@@ -28,7 +28,7 @@ from ..tools.records import call_change, error_content
 from ..tools.schema import argument_violation
 from .boundary import CallbackContext, conv_meta_pair
 from .quotas import ToolWatchdog
-from .recovery import await_interaction_or_abort
+from .recovery_hitl import await_interaction_or_abort
 
 
 def _build_domain_callback_ctx(
@@ -129,15 +129,15 @@ def schedule_domain_tool_call(
             if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(cid):
                 return None, None, "conversation-closed", "Conversation is closed."
             recheck_surface = (
-                compose_turn_surface(batch_ctx.pinned_core, host.surface)
+                compose_turn_surface(batch_ctx.pinned_core, host._surface)
                 if batch_ctx.pinned_core is not None
-                else host.surface
+                else host._surface
             )
             live_def, bcode, bmsg = recheck_domain_tool_dispatch(
                 surface=recheck_surface,
                 conv_record=live_c,
                 memory_overrides=host._memory_overrides,
-                session_overrides=load_session_overrides(host.records),
+                session_overrides=load_session_overrides(host._journal.records),
                 tool_name=_e["name"],
                 expected_fingerprint=_e.get("toolFingerprint"),
             )
@@ -154,7 +154,7 @@ def schedule_domain_tool_call(
                     dispatch_started=False,
                 )
                 return None, None, bcode, msg
-            existing = host.records.get(f"call:{_e['callRef']}")
+            existing = host._journal.records.get(f"call:{_e['callRef']}")
             base = dict(existing) if isinstance(existing, dict) else {
                 "callRef": _e["callRef"],
                 "callId": _e["callId"],
@@ -493,15 +493,15 @@ def schedule_domain_tool_call(
                 if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(cid):
                     return None, "conversation-closed", "Conversation is closed."
                 recheck_surface = (
-                    compose_turn_surface(batch_ctx.pinned_core, host.surface)
+                    compose_turn_surface(batch_ctx.pinned_core, host._surface)
                     if batch_ctx.pinned_core is not None
-                    else host.surface
+                    else host._surface
                 )
                 live_def_1, bcode, bmsg = recheck_domain_tool_dispatch(
                     surface=recheck_surface,
                     conv_record=live_c,
                     memory_overrides=host._memory_overrides,
-                    session_overrides=load_session_overrides(host.records),
+                    session_overrides=load_session_overrides(host._journal.records),
                     tool_name=_e["name"],
                     expected_fingerprint=_e.get("toolFingerprint"),
                 )
@@ -599,7 +599,7 @@ def schedule_domain_tool_call(
                 if "metadata" in approval:
                     payload_obj["metadata"] = approval["metadata"]
                 def _build_approval_call_changes(iid: str) -> list[dict[str, Any]]:
-                    existing = host.records.get(f"call:{_e['callRef']}")
+                    existing = host._journal.records.get(f"call:{_e['callRef']}")
                     existing_dict = dict(existing) if isinstance(existing, dict) else {}
                     rec: dict[str, Any] = {
                         **existing_dict,

@@ -2,7 +2,12 @@
 //! multimodal image preflight/persistence, and commutative fingerprinting.
 
 mod commit;
-mod control;
+mod drain;
+mod resume;
+mod stop;
+mod terminate_subtree;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -674,33 +679,45 @@ pub(crate) fn normalize_and_validate_directive(
                 Ok(())
             };
 
-            for pd in pending_directives {
-                if pd["control"].as_str() != Some("interrupt") {
-                    continue;
-                }
-                if current_request_id.is_some()
-                    && pd["requestId"].as_str() == current_request_id
-                {
-                    break;
-                }
-                replay_pd(pd, &mut cur_binding)?;
-            }
-            for pd in pending_directives {
-                if pd["control"].as_str() != Some("steer") {
-                    continue;
-                }
-                if current_request_id.is_some()
-                    && pd["requestId"].as_str() == current_request_id
-                {
-                    break;
-                }
-                replay_pd(pd, &mut cur_binding)?;
-            }
-            if control == "followUp" && conv["lifecycle"].as_str() != Some("paused") {
+            let lc = conv["lifecycle"].as_str();
+            if lc == Some("active") {
                 for pd in pending_directives {
-                    if pd["control"].as_str() != Some("followUp") {
+                    if pd["control"].as_str() != Some("interrupt") {
                         continue;
                     }
+                    if current_request_id.is_some()
+                        && pd["requestId"].as_str() == current_request_id
+                    {
+                        break;
+                    }
+                    replay_pd(pd, &mut cur_binding)?;
+                }
+                for pd in pending_directives {
+                    if pd["control"].as_str() != Some("steer") {
+                        continue;
+                    }
+                    if current_request_id.is_some()
+                        && pd["requestId"].as_str() == current_request_id
+                    {
+                        break;
+                    }
+                    replay_pd(pd, &mut cur_binding)?;
+                }
+                if control == "followUp" {
+                    for pd in pending_directives {
+                        if pd["control"].as_str() != Some("followUp") {
+                            continue;
+                        }
+                        if current_request_id.is_some()
+                            && pd["requestId"].as_str() == current_request_id
+                        {
+                            break;
+                        }
+                        replay_pd(pd, &mut cur_binding)?;
+                    }
+                }
+            } else if lc == Some("idle") && control == "followUp" {
+                for pd in pending_directives {
                     if current_request_id.is_some()
                         && pd["requestId"].as_str() == current_request_id
                     {

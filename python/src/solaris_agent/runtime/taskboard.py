@@ -183,7 +183,7 @@ async def check_task_board_clean_on_settle(
     """Enforce bounded once-per-rev ``requireCleanOnSettle`` guard."""
     if profile.task_board is None or profile.task_board.get("requireCleanOnSettle") is not True:
         return False, last_reminded_rev
-    board = load_task_board(host.records, conversation_id)
+    board = load_task_board(host._journal.records, conversation_id)
     if board is None:
         return False, last_reminded_rev
     in_progress_ids = [
@@ -246,14 +246,14 @@ async def execute_task_board_tool(
                 raise ServiceError("unknown-tool", 400)
             if live_conv.get("lifecycle") == "closed" or host.is_closing(conversation_id):
                 raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
-            existing = load_task_board(host.records, conversation_id)
+            existing = load_task_board(host._journal.records, conversation_id)
             next_board = apply_task_board_update(
                 conversation_id=conversation_id,
                 existing=existing,
                 raw_items=tb_args["items"],
                 max_items=int(tb_cfg["maxItems"]),
                 step=current_step,
-                commit_seq=host.journal.seq + 1,
+                commit_seq=host._journal.seq + 1,
                 msg_index=max(0, int(live_conv["messageCount"]) - 1),
                 updated_at=now(),
             )
@@ -276,7 +276,7 @@ async def execute_task_board_tool(
         raise ServiceError("conversation-not-found", 404, {"conversationId": target_id})
     target_prof = (
         host.get_profile(target_conv["profileKey"])
-        if target_conv["profileKey"] in host.profiles
+        if target_conv["profileKey"] in host._surface.profiles
         else None
     )
     if not can_read_conversation_task_board(
@@ -287,7 +287,7 @@ async def execute_task_board_tool(
         is_descendant=host.is_descendant,
     ):
         raise ServiceError("board-access-denied", 403, {"conversationId": target_id})
-    board = load_task_board(host.records, target_id)
+    board = load_task_board(host._journal.records, target_id)
     payload_out = {
         "conversationId": target_id,
         "rev": board["rev"] if board is not None else 0,

@@ -45,11 +45,11 @@ test('crossing blockingLimitRatio while background compaction is in-flight await
   const main = session.conversations.get('main')!;
 
   // Turn 1 seeds ~900 tokens
-  await main.followUp('P1 ' + 'A'.repeat(1200));
+  await main.submit('P1 ' + 'A'.repeat(1200));
   await main.whenIdle();
 
   // Turn 2 crosses 35% soft watermark -> launches 1 background compaction (held on releaseCompaction)
-  await main.followUp('P2 ' + 'B'.repeat(400));
+  await main.submit('P2 ' + 'B'.repeat(400));
   await compactionStarted.promise;
   // Wait for Turn 2 to finish while compaction is still running
   for (let i = 0; i < 100; i += 1) {
@@ -59,7 +59,7 @@ test('crossing blockingLimitRatio while background compaction is in-flight await
   assert.equal(compactionCalls, 1);
 
   // Turn 3 immediately pushes ratio past 70% blockingLimitRatio while compaction #1 is STILL in flight!
-  await main.followUp('P3 ' + 'C'.repeat(600));
+  await main.submit('P3 ' + 'C'.repeat(600));
   // Release compaction #1 shortly after Turn 3 enters BlockingCompact
   setTimeout(() => releaseCompaction.resolve(), 40);
   await main.whenIdle();

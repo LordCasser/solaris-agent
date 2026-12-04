@@ -81,7 +81,7 @@ function makeBaseProfile(tools: string[] = [], withDelegation = false) {
     completion: { mode: 'open' },
     retention: 'persistent',
     ...(withDelegation
-      ? { delegation: { allowedProfiles: ['main', 'worker'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true } }
+      ? { delegation: { allowedProfiles: ['main', 'worker'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true } }
       : {}),
   });
 }
@@ -175,7 +175,7 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
 
   const TOTAL_TURNS = 105;
   for (let i = 1; i <= TOTAL_TURNS; i += 1) {
-    await main.followUp(`turn-${i}`);
+    await main.submit(`turn-${i}`);
     await main.whenIdle();
   }
 
@@ -233,7 +233,7 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
   assert.equal(recov.settledCalls, 0);
   const toolsList = warm.listTools();
   assert.ok(toolsList.some(item => item.name === 'make_blob'));
-  const postEv = await warm.postEvent({
+  const postEv = await warm.postToInbox({
     source: 'monitor',
     content: 'artifact-check',
     artifactRefs: [blobFact.artifactRef!],
@@ -286,7 +286,7 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
   const warm2 = await server.openSession('big-105');
   assert.equal(getSessionJournalForInternal(warm2).getReadStats().warmIndexUsed, true);
   getSessionJournalForInternal(warm2).resetReadStats();
-  await warm2.conversations.get('main')!.followUp('turn-106-after-compaction');
+  await warm2.conversations.get('main')!.submit('turn-106-after-compaction');
   await warm2.conversations.get('main')!.whenIdle();
   const nextTurnPreads = getSessionJournalForInternal(warm2).getReadStats().preadCount;
   assert.ok(
@@ -336,11 +336,11 @@ test('v0.10.0 T2: deleted/corrupt index falls back identically; mid-file journal
 
   const s = await server.createSession({ sessionId: 'heal-1', profileId: 'main' });
   const m = s.conversations.get('main')!;
-  await m.followUp('first');
+  await m.submit('first');
   await m.whenIdle();
-  await m.followUp('second');
+  await m.submit('second');
   await m.whenIdle();
-  await m.followUp('third');
+  await m.submit('third');
   await m.whenIdle();
   const callRef = s.toolFacts('main')[0]!.callRef;
   await s.close();
@@ -472,21 +472,21 @@ test('v0.10.0 T3: messagesPage 4 modes, compact UTF-8 maxBytes, gapless around, 
   const main = session.conversations.get('main')!;
 
   // Turn 0 (idx 0: user, idx 1: assistant 'r0')
-  await main.followUp('u0');
+  await main.submit('u0');
   await main.whenIdle();
   const spAfterTurn0 = session.safePoints().at(-1)!.pointId;
 
   // Turn 1 with tool (idx 2: user, idx 3: assistant toolCalls, idx 4: tool receipt, idx 5: assistant 'r1_after_tool')
-  await main.followUp('u1');
+  await main.submit('u1');
   await main.whenIdle();
   // Turn 2 with huge multi-byte UTF-8 reply (idx 6: user, idx 7: assistant HUGE)
-  await main.followUp('u2');
+  await main.submit('u2');
   await main.whenIdle();
   // Turn 3 (idx 8: user, idx 9: assistant 'r3_tiny')
-  await main.followUp('u3');
+  await main.submit('u3');
   await main.whenIdle();
   // Turn 4 (idx 10: user, idx 11: assistant 'r4_tiny')
-  await main.followUp('u4');
+  await main.submit('u4');
   await main.whenIdle();
 
   // Verify persisted tool.callId on isolated single-item page (NO cross-page scan!)
@@ -590,14 +590,14 @@ test('v0.10.0 T3: messagesPage 4 modes, compact UTF-8 maxBytes, gapless around, 
   const branchA = session.view().branch!.branchId;
   const c2 = await session.conversations.create({ conversationId: 'c2', profileId: 'worker' });
   await session.setForeground('c2');
-  await c2.followUp('hello_c2');
+  await c2.submit('hello_c2');
   await c2.whenIdle();
 
   // Rewind back to spAfterTurn0 (before c2 and before msg idx 2!) -> creates Branch B
   const rw = await session.rewind(spAfterTurn0);
   const branchB = rw.branchId;
   // Overwrite msg idx 2 & 3 on Branch B!
-  await session.conversations.get('main')!.followUp('u_branchB_new');
+  await session.conversations.get('main')!.submit('u_branchB_new');
   await session.conversations.get('main')!.whenIdle();
 
   const checkDualBranches = (sess: Awaited<ReturnType<typeof server.openSession>>) => {
@@ -688,15 +688,15 @@ test('v0.10.0 T4: toolFactsByRefs max-256, dedup, scoping, 0 artifact I/O by def
   const session = await server.createSession({ sessionId: 'tf-1', profileId: 'main' });
   const main = session.conversations.get('main')!;
 
-  await main.followUp('run big');
+  await main.submit('run big');
   await main.whenIdle();
   const spAfterBig = session.safePoints().at(-1)!.pointId;
 
-  await main.followUp('run small');
+  await main.submit('run small');
   await main.whenIdle();
 
   const child = await session.conversations.create({ conversationId: 'child1', profileId: 'worker' });
-  await child.followUp('run child small');
+  await child.submit('run child small');
   await child.whenIdle();
 
   const allBeforeRewind = session.toolFacts();
@@ -827,7 +827,7 @@ test('v0.10.0 T5: messageSummaries 0 body preads, pure-image contentBytes=0 & [i
 
   const s = await server.createSession({ sessionId: 'ms-1', profileId: 'main' });
   const main = s.conversations.get('main')!;
-  await main.followUp('hello');
+  await main.submit('hello');
   await main.whenIdle();
 
   // Pure-image user message (no text content!)
@@ -937,15 +937,15 @@ test('v0.10.0 T6: usage() across rewind aggregates all physical branches with 0 
 
   const s = await server.createSession({ sessionId: 'usage-rw', profileId: 'main' });
   const m = s.conversations.get('main')!;
-  await m.followUp('one');
+  await m.submit('one');
   await m.whenIdle();
   const sp1 = s.safePoints().at(-1)!.pointId;
 
-  await m.followUp('two');
+  await m.submit('two');
   await m.whenIdle();
 
   await s.rewind(sp1);
-  await s.conversations.get('main')!.followUp('three');
+  await s.conversations.get('main')!.submit('three');
   await s.conversations.get('main')!.whenIdle();
   await s.close();
 
@@ -988,12 +988,12 @@ test('v0.10.0 T7: concurrent dual openSession converges idempotently, cancelled 
   t.after(() => server.close());
 
   const s1 = await server.createSession({ sessionId: 'conc-s1', profileId: 'main' });
-  await s1.conversations.get('main')!.followUp('hi1');
+  await s1.conversations.get('main')!.submit('hi1');
   await s1.conversations.get('main')!.whenIdle();
   await s1.close();
 
   const s2 = await server.createSession({ sessionId: 'conc-s2', profileId: 'main' });
-  await s2.conversations.get('main')!.followUp('hi2');
+  await s2.conversations.get('main')!.submit('hi2');
   await s2.conversations.get('main')!.whenIdle();
   await s2.close();
 
@@ -1075,18 +1075,18 @@ test('v0.10.0 T8: listSessionSummaries fault-tolerant across open/warm/tail-fg/t
 
   // 1. s_open (remains open -> isOpen: true)
   const sOpen = await server.createSession({ sessionId: 's_open', profileId: 'main', metadata: { tag: 'open' } });
-  await sOpen.conversations.get('main')!.followUp('open msg');
+  await sOpen.conversations.get('main')!.submit('open msg');
   await sOpen.conversations.get('main')!.whenIdle();
 
   // 2. s_warm (closed with clean index -> O(1) manifest.summary)
   const sWarm = await server.createSession({ sessionId: 's_warm', profileId: 'main', metadata: { tag: 'warm' } });
-  await sWarm.conversations.get('main')!.followUp('warm msg');
+  await sWarm.conversations.get('main')!.submit('warm msg');
   await sWarm.conversations.get('main')!.whenIdle();
   await sWarm.close();
 
   // 3. s_tail_fg: create + publish index, save index, then add child + setForeground + message, close, restore OLD index
   const sTail = await server.createSession({ sessionId: 's_tail_fg', profileId: 'main' });
-  await sTail.conversations.get('main')!.followUp('tail1');
+  await sTail.conversations.get('main')!.submit('tail1');
   await sTail.conversations.get('main')!.whenIdle();
   await sTail.close();
   const tailIdxDir = join(dataDir, 'sessions', 's_tail_fg', 'index');
@@ -1097,7 +1097,7 @@ test('v0.10.0 T8: listSessionSummaries fault-tolerant across open/warm/tail-fg/t
   const sTail2 = await server.openSession('s_tail_fg');
   const cSub = await sTail2.conversations.create({ conversationId: 'sub', profileId: 'worker' });
   await sTail2.setForeground('sub');
-  await cSub.followUp('tail2');
+  await cSub.submit('tail2');
   await cSub.whenIdle();
   await sTail2.close();
   // Restore pre-tail index so listSessionSummaries exercises tail advance!
@@ -1108,10 +1108,10 @@ test('v0.10.0 T8: listSessionSummaries fault-tolerant across open/warm/tail-fg/t
 
   // 4. s_tail_rewind: save index before rewind, perform rewind, restore old index -> exercises tail fallback to warm read-only Journal!
   const sRw = await server.createSession({ sessionId: 's_tail_rewind', profileId: 'main' });
-  await sRw.conversations.get('main')!.followUp('rw1');
+  await sRw.conversations.get('main')!.submit('rw1');
   await sRw.conversations.get('main')!.whenIdle();
   const spRw = sRw.safePoints().at(-1)!.pointId;
-  await sRw.conversations.get('main')!.followUp('rw2');
+  await sRw.conversations.get('main')!.submit('rw2');
   await sRw.conversations.get('main')!.whenIdle();
   await sRw.close();
   const rwIdxDir = join(dataDir, 'sessions', 's_tail_rewind', 'index');
@@ -1129,7 +1129,7 @@ test('v0.10.0 T8: listSessionSummaries fault-tolerant across open/warm/tail-fg/t
 
   // 5. s_noindex (deleted index -> read-only stream, MUST NOT recreate index!)
   const sNoIdx = await server.createSession({ sessionId: 's_noindex', profileId: 'main' });
-  await sNoIdx.conversations.get('main')!.followUp('no idx msg');
+  await sNoIdx.conversations.get('main')!.submit('no idx msg');
   await sNoIdx.conversations.get('main')!.whenIdle();
   await sNoIdx.close();
   rmSync(join(dataDir, 'sessions', 's_noindex', 'index'), { recursive: true, force: true });
@@ -1240,7 +1240,7 @@ test('v0.10.0 T8: listSessionSummaries fault-tolerant across open/warm/tail-fg/t
     protocol: new MockProtocol([{ text: 'flat-ok', stop: 'stop' }]),
   });
   const fs1 = await flatSrv.createSession({ sessionId: 'flat_a', profileId: 'main' });
-  await fs1.conversations.get('main')!.followUp('flat hi');
+  await fs1.conversations.get('main')!.submit('flat hi');
   await fs1.conversations.get('main')!.whenIdle();
   await fs1.close();
   writeFileSync(join(flatDir, 'sessions', 'flat_bad.jsonl'), '{broken\n');
@@ -1302,7 +1302,7 @@ test('v0.10.0 T9: inspectSession lock-free under live writer, torn tail, 2-gen r
   // Server A creates and holds session 'live_s1', triggering multiple index generations
   const live = await srvA.createSession({ sessionId: 'live_s1', profileId: 'main', metadata: { env: 'prod' } });
   const main = live.conversations.get('main')!;
-  await main.followUp('first live');
+  await main.submit('first live');
   await main.whenIdle();
   const callRef = live.toolFacts('main')[0]!.callRef;
   const artRef = live.toolFacts('main')[0]!.artifactRef!;
@@ -1310,7 +1310,7 @@ test('v0.10.0 T9: inspectSession lock-free under live writer, torn tail, 2-gen r
   // Trigger 3 forced index publications via close/reopen or rewind/forced pub so we verify 2-generation retention!
   await live.close();
   const live2 = await srvA.openSession('live_s1');
-  await live2.conversations.get('main')!.followUp('second live');
+  await live2.conversations.get('main')!.submit('second live');
   await live2.conversations.get('main')!.whenIdle();
   await live2.close();
   const live3 = await srvA.openSession('live_s1');
@@ -1651,7 +1651,7 @@ test('v0.10.0 Review R1 (P1-1): server.close() drains in-flight forkSession befo
   });
 
   const src = await server.createSession({ sessionId: 'r1_src', profileId: 'main' });
-  await src.conversations.get('main')!.followUp('msg 1');
+  await src.conversations.get('main')!.submit('msg 1');
   await src.conversations.get('main')!.whenIdle();
   await src.close();
 
@@ -1723,7 +1723,7 @@ test('v0.10.0 Review R2 (P1-2): microtask-boundary openSession abort never leaks
   t.after(() => server.close());
 
   const s = await server.createSession({ sessionId: 'r2_race', profileId: 'main' });
-  await s.conversations.get('main')!.followUp('seed');
+  await s.conversations.get('main')!.submit('seed');
   await s.conversations.get('main')!.whenIdle();
   await s.close();
 
@@ -2039,13 +2039,13 @@ test('v0.10.0 Review R5-R8 (P2-1..P2-4): branch cache invalidation, changeIndex 
   t.after(() => server.close());
 
   const s1 = await server.createSession({ sessionId: 'r5_cache', profileId: 'main' });
-  await s1.conversations.get('main')!.followUp('first');
+  await s1.conversations.get('main')!.submit('first');
   await s1.conversations.get('main')!.whenIdle();
   // Populate branch message cache for pinned active branchSeqs
   assert.equal(s1.messagesPage({ mode: 'latest', limit: 10 }).totalMessages, 2);
   assert.equal(s1.messageSummaries({ limit: 10 }).totalMessages, 2);
   // Append new turn -> addCommitSeq MUST invalidate cache immediately
-  await s1.conversations.get('main')!.followUp('second');
+  await s1.conversations.get('main')!.submit('second');
   await s1.conversations.get('main')!.whenIdle();
   assert.equal(s1.messagesPage({ mode: 'latest', limit: 10 }).totalMessages, 4);
   assert.equal(s1.messageSummaries({ limit: 10 }).totalMessages, 4);
@@ -2168,7 +2168,7 @@ test('v0.10.0 Review R2-1 (P1-R2-1): tampered index/manifest.json frontier.seq w
 
   // 1. Create a session, run turn 1, close so index/manifest.json is published at frontier (turn 1).
   const s1 = await server.createSession({ sessionId: 'r2_tamper_seq', profileId: 'main' });
-  await s1.conversations.get('main')!.followUp('turn-1');
+  await s1.conversations.get('main')!.submit('turn-1');
   await s1.conversations.get('main')!.whenIdle();
   await s1.close();
 
@@ -2185,7 +2185,7 @@ test('v0.10.0 Review R2-1 (P1-R2-1): tampered index/manifest.json frontier.seq w
   const turn1GenBytes = readFileSync(turn1GenPath);
 
   const s2 = await server.openSession('r2_tamper_seq');
-  await s2.conversations.get('main')!.followUp('turn-2');
+  await s2.conversations.get('main')!.submit('turn-2');
   await s2.conversations.get('main')!.whenIdle();
   const expectedSummary = (await server.listSessionSummaries()).find(x => x.sessionId === 'r2_tamper_seq')!;
   assert.equal(expectedSummary.status, 'ok');
@@ -2236,7 +2236,7 @@ test('v0.10.0 Review R2-2 (P2-R2-1): deleteSession on open session skips Journal
   t.after(() => srvPer.close());
 
   const openPer = await srvPer.createSession({ sessionId: 'del_open_per', profileId: 'main' });
-  await openPer.conversations.get('main')!.followUp('pending batch');
+  await openPer.conversations.get('main')!.submit('pending batch');
   await openPer.conversations.get('main')!.whenIdle();
   const perIndexDir = join(dirPerSession, 'sessions', 'del_open_per', 'index');
   assert.equal(existsSync(perIndexDir), false, 'index/ must not exist yet before close');
@@ -2267,7 +2267,7 @@ test('v0.10.0 Review R2-2 (P2-R2-1): deleteSession on open session skips Journal
   t.after(() => srvFlat.close());
 
   const openFlat = await srvFlat.createSession({ sessionId: 'del_open_flat', profileId: 'main' });
-  await openFlat.conversations.get('main')!.followUp('pending flat batch');
+  await openFlat.conversations.get('main')!.submit('pending flat batch');
   await openFlat.conversations.get('main')!.whenIdle();
   const flatIndexDir = join(dirFlat, 'sessions', 'del_open_flat.index');
   assert.equal(existsSync(flatIndexDir), false, 'flat .index/ must not exist yet before close');

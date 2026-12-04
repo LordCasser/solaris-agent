@@ -37,7 +37,7 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
     p_root.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -49,7 +49,7 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
     p_worker.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 2,
+        max_open_children: 2,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -95,7 +95,7 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
     c3_opts.parent_id = Some("main".into());
     c3_opts.conversation_id = Some("c3".into());
     let err = sess.conversations().create(c3_opts).await.err().unwrap();
-    assert_eq!(err.code, "max-active-children");
+    assert_eq!(err.code, "max-open-children");
 
     // Ephemeral child c2 closes automatically on turn completion, freeing parent slot!
     c2.submit("ephemeral run", None).await.unwrap();

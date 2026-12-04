@@ -11,3 +11,6 @@
 - `schema.py`：面向工具参数子集的轻量 JSON Schema 校验器（`argument_violation`）。
 - `records.py`：`call:<ref>` 持久化调用记录键、变更构造、重放幂等判定 `is_call_idempotent(surface, call_name)`（检索内置安全只读表及 `surface.all_tools` 判定 `replay == "safe"` / `idempotent is True`，支撑崩溃与活取消 `effectUncertain` 语义）、严格按 `ERROR_CONTENT_MAX_BYTES = 8192` 序列化内层字节封顶的错误回执与记录辅助以及 `next_schedule_terminal_order`。
 - `submit_turn_output.py`：`strict` / `collaborative` 模式 `submit_turn_output` 内置声明构造与结构化输出校验（`SUBMIT_TURN_OUTPUT_NAME`、`build_submit_turn_output_tool`、`evaluate_turn_output`）。
+- `image_artifact.py`：从 L1 `records/media.py` 迁入的物理多模态附件磁盘 I/O（`persist_binary_artifact`、`load_binary_artifact`、`persist_content_parts`、`project_parts_for_model`），负责 `> 8192` B 二进制附件 `artifacts/<sha256>.bin` 的临时文件 + `fsync` + `os.replace` 原子落盘与按模型能力读取水合或降级占位。
+- `mcp_client.py`：从 L1 `definitions/` 迁入的可选 `mcp` 依赖边界（全部 `import mcp` 延迟位于函数体内，非 MCP 路径零加载），提供 `require_mcp`、`McpConnection` 与 stdio 预连接/工具列表分页拉取 `connect`。
+- `mcp_tool.py`：从 L1 `definitions/` 迁入的 `define_mcp_tools`、`McpToolSource` 与远端 MCP 工具到统一 `ToolDefinition` 的转换 `convert_face`（经 `.mcp_client` 建连并自动标记 `kind="mcp"`，包根 `__init__.py` 直接导出 `McpToolSource` / `define_mcp_tools`）。

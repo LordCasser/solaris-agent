@@ -133,7 +133,7 @@ export function buildConsultedEvent(params: {
   };
 }
 
-/** Construct a persistent `conversation_inbox_delivery` runtime event for cross-conversation send or host `postEvent`. */
+/** Construct a persistent `conversation_inbox_delivery` runtime event for cross-conversation send or host `postToInbox`. */
 export function buildInboxDeliveryEvent(params: {
   readonly messages: ReadonlyArray<{
     readonly messageId: string;

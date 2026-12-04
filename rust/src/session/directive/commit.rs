@@ -15,9 +15,8 @@ use crate::records::conversation::{
     load_conversation_turns, load_pending_directives, message_change, pending_directive_change,
     turn_change,
 };
-use crate::records::delegation::{
-    cancel_delegation_by_ref_locked, collect_active_delegation_edges,
-};
+use crate::records::delegation::collect_active_delegation_edges;
+use crate::runtime::collaboration::settlement::cancel_delegation_by_ref_locked;
 use crate::runtime::execution::recovery::prepare_paused_hitl_before_resume_locked;
 use crate::runtime::execution::turn_driver::{
     ConversationTurnDriver, InterruptEntry, RecoveredPendingCall, StagedInterrupt, SteerEntry,

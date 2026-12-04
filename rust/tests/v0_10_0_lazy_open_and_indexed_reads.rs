@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ContentPart, CreateConversationOptions, CreateSessionOptions,
     DelegationOptions, ForkSessionOptions, InheritSkillsMode, MessageSummariesOptions,
-    MessagesPageOptions, PostEventOptions, ProfileOptions, SESSION_SCHEMA_VERSION,
+    MessagesPageOptions, PostToInboxOptions, ProfileOptions, SESSION_SCHEMA_VERSION,
     SessionSummaryStatus, StorageLayout, StorageLockScope, StorageOptions, ToolFactsByRefsOptions,
     ToolOptions, create_agent_server, define_profile, define_tool,
 };
@@ -57,7 +57,7 @@ fn base_profile(id: &str, tools: Vec<String>) -> solaris_agent::ProfileDefinitio
     opts.delegation = Some(DelegationOptions {
         allowed_profiles: vec![id.to_owned()],
         max_depth: 2,
-        max_active_children: 8,
+        max_open_children: 8,
         default_retention: None,
         allow_communication: Some(false),
         inherit_skills: InheritSkillsMode::default(),
@@ -302,9 +302,9 @@ async fn v0100_100_turn_response_ref_warm_open_o1_pread_mid_tamper_and_index_del
         .find(|m| m.preview.contains("prompt-0010"))
         .unwrap()
         .index;
-    let mut tail_ev = PostEventOptions::new("ci", "tail-advance-past-frontier");
+    let mut tail_ev = PostToInboxOptions::new("ci", "tail-advance-past-frontier");
     tail_ev.wake = Some("never".to_owned());
-    s_tail.post_event(tail_ev).await.unwrap();
+    s_tail.post_to_inbox(tail_ev).await.unwrap();
     s_tail.close().await;
 
     // Restore frontier to turn 101 so `size > frontier.offset` (warm prefix `[0..frontier]` + 1-line tail),
@@ -336,10 +336,10 @@ async fn v0100_100_turn_response_ref_warm_open_o1_pread_mid_tamper_and_index_del
     );
     let _ = warm_tampered.recover().await.unwrap();
     // `post_event(artifact_refs)` validates producer reachability via SecondaryMetaIndex (zero historical preads)!
-    let mut ev_opts = PostEventOptions::new("ci", "artifact check");
+    let mut ev_opts = PostToInboxOptions::new("ci", "artifact check");
     ev_opts.artifact_refs = Some(vec![prod_artifact_ref]);
     ev_opts.wake = Some("never".to_owned());
-    let ev_res = warm_tampered.post_event(ev_opts).await.unwrap();
+    let ev_res = warm_tampered.post_to_inbox(ev_opts).await.unwrap();
     assert_eq!(ev_res["status"], "queued");
 
     // Demand-reading the tampered prefix line MUST immediately return 503 corrupt-session (zero panic)!
@@ -2543,9 +2543,9 @@ async fn v0100_tampered_idx_value_digest_falls_back_and_heals_while_line_tamper_
         })
         .collect();
     let s_tail = server.open_session("s_idx_drift").await.unwrap();
-    let mut ev = PostEventOptions::new("ci", "tail-line");
+    let mut ev = PostToInboxOptions::new("ci", "tail-line");
     ev.wake = Some("never".to_owned());
-    s_tail.post_event(ev).await.unwrap();
+    s_tail.post_to_inbox(ev).await.unwrap();
     s_tail.close().await;
     fs::write(index_dir.join("manifest.json"), &healed_manifest_bytes).unwrap();
     for (name, bytes) in &healed_gens {

@@ -137,12 +137,12 @@ async def _start_raw_http_server(
 
 
 def test_v0_13_0_version_invariants_and_model_retry_schema(tmp_path: Path) -> None:
-    assert __version__ == "0.19.0"
+    assert __version__ == "0.20.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.19.0"' in pyproject
+    assert 'version = "0.20.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Valid camelCase & snake_case normalization
@@ -829,11 +829,11 @@ def test_in_step_retry_recovery_credential_rotation_partial_usage_and_watch_orde
             assert u["totals"]["tokens"]["output"]["observed"] == 12
 
             # Journal has ONE request:<ref> and TWO attempts :1 (failed with sanitized details) & :2 (succeeded)
-            req_keys = [k for k in sess.journal.records if k.startswith("request:")]
+            req_keys = [k for k in sess._journal.records if k.startswith("request:")]
             assert len(req_keys) == 1
             req_ref = req_keys[0][len("request:"):]
-            att1 = sess.journal.records.get(f"attempt:{req_ref}:1")
-            att2 = sess.journal.records.get(f"attempt:{req_ref}:2")
+            att1 = sess._journal.records.get(f"attempt:{req_ref}:1")
+            att2 = sess._journal.records.get(f"attempt:{req_ref}:2")
             assert att1["status"] == "failed" and att1["number"] == 1
             assert att1["usage"] == {"input": 40}
             assert att1["error"] == {
@@ -1027,8 +1027,8 @@ def test_retry_eligibility_mid_stream_closed_set_and_quota_boundaries(tmp_path: 
             await se.submit("go")
             await se.when_idle(timeout_s=5.0)
             assert se.turns()[-1]["status"] == "completed" and se.turns()[-1]["output"] == "after-empty"
-            req_k = next(k for k in se.journal.records if k.startswith("request:"))
-            a1 = se.journal.records.get(f"attempt:{req_k[len('request:'):]}:1")
+            req_k = next(k for k in se._journal.records if k.startswith("request:"))
+            a1 = se._journal.records.get(f"attempt:{req_k[len('request:'):]}:1")
             assert a1["status"] == "failed" and a1["error"]["code"] == "incomplete-stream"
             assert isinstance(a1["error"]["details"]["elapsedMs"], int)
             await se.close()
@@ -1099,8 +1099,8 @@ def test_retry_eligibility_mid_stream_closed_set_and_quota_boundaries(tmp_path: 
             await si.submit("go")
             await si.when_idle(timeout_s=5.0)
             assert si.turns()[-1]["status"] == "completed" and si.turns()[-1]["output"] == "unstalled"
-            req_k = next(k for k in si.journal.records if k.startswith("request:"))
-            a1 = si.journal.records.get(f"attempt:{req_k[len('request:'):]}:1")
+            req_k = next(k for k in si._journal.records if k.startswith("request:"))
+            a1 = si._journal.records.get(f"attempt:{req_k[len('request:'):]}:1")
             assert a1["error"]["code"] == "stream-idle-timeout"
             assert a1["error"]["details"]["limit"] == 60
             assert isinstance(a1["error"]["details"]["elapsedMs"], int)
@@ -1139,8 +1139,8 @@ def test_turn_duration_exceeded_settles_attempt_and_bounds_retry_delay(tmp_path:
             ft = sess.turns()[-1]
             assert ft["status"] == "failed" and ft["code"] == "turn-duration-exceeded"
             assert "retryable" not in ft  # non-model failure -> omit retryable!
-            req_k = next(k for k in sess.journal.records if k.startswith("request:"))
-            a1 = sess.journal.records.get(f"attempt:{req_k[len('request:'):]}:1")
+            req_k = next(k for k in sess._journal.records if k.startswith("request:"))
+            a1 = sess._journal.records.get(f"attempt:{req_k[len('request:'):]}:1")
             assert a1["status"] == "failed" and a1["error"]["code"] == "turn-duration-exceeded"
             assert a1["usage"] == {"input": 33} and a1["finalFields"] == ["input"]
             assert sess.usage()["totals"]["tokens"]["input"]["observed"] == 33
@@ -1234,8 +1234,8 @@ def test_turn_duration_exceeded_settles_attempt_and_bounds_retry_delay(tmp_path:
             assert ft3["status"] == "failed" and ft3["code"] == "turn-duration-exceeded"
             assert "retryable" not in ft3
             rref3 = ar3["requestRef"]
-            assert s3.journal.records.get(f"attempt:{rref3}:1")["status"] == "failed"
-            assert s3.journal.records.get(f"attempt:{rref3}:2") is None
+            assert s3._journal.records.get(f"attempt:{rref3}:1")["status"] == "failed"
+            assert s3._journal.records.get(f"attempt:{rref3}:2") is None
             await s3.close()
         finally:
             await srv3.close()
@@ -1307,8 +1307,8 @@ def test_backoff_sleep_zero_ms_preemption_on_interrupt_and_cancel(tmp_path: Path
             assert sess.turns()[-1]["status"] == "completed" and sess.turns()[-1]["output"] == "pivoted-ok"
             # Original request has ONLY attempt:1 (NO phantom attempt:2!)
             orig_ref = ar_ev["requestRef"]
-            assert sess.journal.records.get(f"attempt:{orig_ref}:1")["status"] == "failed"
-            assert sess.journal.records.get(f"attempt:{orig_ref}:2") is None
+            assert sess._journal.records.get(f"attempt:{orig_ref}:1")["status"] == "failed"
+            assert sess._journal.records.get(f"attempt:{orig_ref}:2") is None
             await sess.close()
         finally:
             await srv.close()
@@ -1344,8 +1344,8 @@ def test_backoff_sleep_zero_ms_preemption_on_interrupt_and_cancel(tmp_path: Path
             await w2.aclose()
 
             assert proto_can.n == 1
-            assert s2.journal.records.get(f"attempt:{ar2['requestRef']}:1")["status"] == "failed"
-            assert s2.journal.records.get(f"attempt:{ar2['requestRef']}:2") is None
+            assert s2._journal.records.get(f"attempt:{ar2['requestRef']}:1")["status"] == "failed"
+            assert s2._journal.records.get(f"attempt:{ar2['requestRef']}:2") is None
             await s2.close()
         finally:
             await srv2.close()
@@ -1511,8 +1511,8 @@ def test_sideband_probe_compaction_recall_retry_and_sleep_cancel_guard(tmp_path:
             await w3.aclose()
 
             rref = ar3["requestRef"]
-            att1 = s3.journal.records.get(f"attempt:{rref}:1")
-            att2 = s3.journal.records.get(f"attempt:{rref}:2")
+            att1 = s3._journal.records.get(f"attempt:{rref}:1")
+            att2 = s3._journal.records.get(f"attempt:{rref}:2")
             assert att1 is not None and att1["status"] == "failed"  # NOT overwritten as cancelled!
             assert att2 is None  # NO phantom :2!
             await s3.close()
@@ -1598,9 +1598,9 @@ def test_recovery_settles_orphaned_pending_attempts_warm_cold_and_sec_none(tmp_p
             sw = await srv_warm.open_session("s-rec")
             assert (data_dir / "sessions" / "s-rec" / "index" / "manifest.json").is_file()
             await sw.recover()
-            a1 = sw.journal.records.get("attempt:req1:1")
-            a2_1 = sw.journal.records.get("attempt:req2:1")
-            a2_2 = sw.journal.records.get("attempt:req2:2")
+            a1 = sw._journal.records.get("attempt:req1:1")
+            a2_1 = sw._journal.records.get("attempt:req2:1")
+            a2_2 = sw._journal.records.get("attempt:req2:2")
             assert a1["status"] == "failed" and a1["number"] == 1
             assert a1["error"] == {"code": "interrupted-by-crash"}
             assert a1["createdAt"] == "2026-01-01T00:00:01+00:00" and a1["turnId"] == "t1"
@@ -1636,10 +1636,10 @@ def test_recovery_settles_orphaned_pending_attempts_warm_cold_and_sec_none(tmp_p
             # Exercise recovery.py's `sec is None` fallback branch (while leaving
             # Journal._secondary intact for Journal's own helper methods).
             from unittest.mock import PropertyMock, patch
-            with patch.object(type(sc.journal), "secondary_meta", new_callable=PropertyMock, return_value=None):
-                assert getattr(sc.journal, "secondary_meta") is None
+            with patch.object(type(sc._journal), "secondary_meta", new_callable=PropertyMock, return_value=None):
+                assert getattr(sc._journal, "secondary_meta") is None
                 await sc.recover()
-            a3 = sc.journal.records.get("attempt:req3:3")
+            a3 = sc._journal.records.get("attempt:req3:3")
             assert a3["status"] == "failed" and a3["number"] == 3
             assert a3["error"] == {"code": "interrupted-by-crash"}
             assert a3["createdAt"] == "2026-01-01T00:00:09+00:00"
@@ -2411,7 +2411,7 @@ def test_p2_1_interrupt_and_cancel_during_commit_req_pending_skips_outbound_atte
             assert s.turns()[-1]["status"] == "completed"
             assert s.turns()[-1]["output"] == "reply:pivoted-before-stream"
             # First request's attempt:1 was cleanly settled as cancelled (no orphan pending!)
-            att_recs = [v for k, v in s.journal.records.items() if k.startswith("attempt:") and isinstance(v, dict)]
+            att_recs = [v for k, v in s._journal.records.items() if k.startswith("attempt:") and isinstance(v, dict)]
             assert any(a["status"] == "cancelled" for a in att_recs)
             assert not any(a["status"] == "pending" for a in att_recs)
             await s.close()
@@ -2450,7 +2450,7 @@ def test_p2_1_interrupt_and_cancel_during_commit_req_pending_skips_outbound_atte
             assert triggered_c is True
             assert proto_can.calls == 0
             assert sc.turns()[-1]["status"] == "cancelled"
-            att_recs_c = [v for k, v in sc.journal.records.items() if k.startswith("attempt:") and isinstance(v, dict)]
+            att_recs_c = [v for k, v in sc._journal.records.items() if k.startswith("attempt:") and isinstance(v, dict)]
             assert len(att_recs_c) == 1 and att_recs_c[0]["status"] == "cancelled"
             await sc.close()
         finally:
@@ -2554,10 +2554,10 @@ def test_p2_3_sideband_record_pending_failure_and_sleep_close_write_no_phantom_a
                 await sa.conversations.foreground().sideband(directive_prompt="check")
 
             assert pending_calls == 2
-            req_k = next(k for k in sa.journal.records if k.startswith("request:"))
+            req_k = next(k for k in sa._journal.records if k.startswith("request:"))
             rref = req_k[len("request:"):]
-            assert sa.journal.records.get(f"attempt:{rref}:1")["status"] == "failed"
-            assert sa.journal.records.get(f"attempt:{rref}:2") is None
+            assert sa._journal.records.get(f"attempt:{rref}:1")["status"] == "failed"
+            assert sa._journal.records.get(f"attempt:{rref}:2") is None
             await sa.close()
         finally:
             await srv_a.close()

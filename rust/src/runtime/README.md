@@ -13,9 +13,9 @@
             ↓
 [3 旁路]  sideband.rs (SidebandCommit, SidebandOptions, run_sideband)
             ↓
-[4 协作]  collaboration/ (inbox, wait_graph, spawn/delegate/observe/ask/send/cancel)
+[4 协作]  collaboration/ (inbox, wait_graph, spawn/delegate/observe/ask/send/cancel/configure/settlement)
             ↓
-[5 引擎]  execution/ (ExecutionHost, ConversationTurnDriver, compaction, recall, recovery)
+[5 引擎]  execution/ (ExecutionHost, ConversationTurnDriver, compaction, recall, recovery/)
 ```
 
 ## 子目录导航
@@ -23,11 +23,11 @@
 | 子目录 | 职责边界 |
 |---|---|
 | [prompts/](prompts/README.md) | 全部 8 份编译期 `include_str!` 内嵌 Markdown 提示词资产 |
-| [tools/](tools/README.md) | 纯工具叶子层：内置系统工具目录（含 `ask_user`/`background_task`/`task_board` Schema）、4 段注册装配、参数/证据/多模态图像、Schema 校验、`submit_turn_output` 与 `#[cfg(feature = "mcp")]` stdio 客户端 |
+| [tools/](tools/README.md) | 纯工具叶子层：内置系统工具目录（含 `ask_user`/`background_task`/`task_board`/`conversation_terminate` Schema）、4 段注册装配、参数/证据/多模态图像、Schema 校验、`submit_turn_output` 与 `#[cfg(feature = "mcp")]` stdio 客户端 |
 | [scheduler/](scheduler/README.md) | 5 泳道 `TurnScheduler`、自适应合并窗口 `SchedulingTurn` 与后台分离任务管理器 `BackgroundTaskManager` |
-| [context/](context/README.md) | 纯只读上下文投影与请求装配：消息投影与工具历史折叠、逻辑单元、选择性压缩计划、冻结请求与 Layer 7 通知、模型选择与预算、异步调度投影 |
-| [collaboration/](collaboration/README.md) | 跨对话持久化收件箱、同步 DFS 防死锁统一 `DependencyWaitGraph`（`explicit ∪ activeDelegation`）及 8 个 `conversation_{spawn, configure, cancel, close, observe, ask, delegate, send}` 协议 |
-| [execution/](execution/README.md) | 11 相位异步执行引擎：`ExecutionHost` 回调边界、`ConversationTurnDriver`、`BoundaryCommit`、采样、分泳道工具派发、通用 `CompletionGate`、两阶段 `recover()`、三维配额、单飞压缩器 `compaction` 与上下文召回 `recall` |
+| [context/](context/README.md) | 纯只读上下文投影与请求装配：消息投影与工具历史折叠、逻辑单元、选择性压缩计划、冻结请求与 Layer 7 通知（调用 L2 协议感知 `llm::estimate`）、模型选择/预算与输入 Token 校准策略（`MIN_CALIBRATION_RAW_TOKENS`/`MAX_CALIBRATION_RATIO`/`resolve_input_token_calibration_ratio`）、异步调度投影 |
+| [collaboration/](collaboration/README.md) | 跨对话持久化收件箱、同步 DFS 防死锁统一 `DependencyWaitGraph`（`explicit ∪ activeDelegation`）、多记录委派结算编排（`settlement.rs`）及 8 个 `conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}` 协议（`configure.rs` 独立拆出） |
+| [execution/](execution/README.md) | 11 相位异步执行引擎：`ExecutionHost` 回调边界、`ConversationTurnDriver`、`BoundaryCommit`、采样、分泳道工具派发、通用 `CompletionGate`（借 O(turn delegations) `load_turn_delegations`）、拆分式两阶段 `recovery/{mod,hitl,phase1,phase2,interactions}`、三维配额、单飞压缩器 `compaction`（完成守卫通知 `when_idle`）与上下文召回 `recall` |
 
 ## 文件说明
 

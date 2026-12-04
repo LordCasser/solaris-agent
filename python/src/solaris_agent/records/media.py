@@ -1,14 +1,10 @@
-"""Validated multimodal image blocks, > 8 KiB content-addressed .bin storage, and tile token estimation."""
+"""Pure multimodal image validation, placeholder formatting, and visual tile token estimation (zero disk I/O)."""
 
 import base64
 import binascii
 import hashlib
 import math
-import os
-import re
 import struct
-import tempfile
-from pathlib import Path
 from typing import Any
 
 from ..errors import ServiceError
@@ -23,8 +19,6 @@ INLINE_IMAGE_BYTES = 8192
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 # Strict Base64 expanded ceiling for 20 MiB raw payload (+ small safety margin before decode).
 _MAX_BASE64_CHARS = ((MAX_IMAGE_BYTES + 2) // 3) * 4
-_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
-_WINDOWS = os.name == "nt"
 
 _JPEG_SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3,
@@ -37,16 +31,6 @@ _JPEG_SOF_MARKERS = frozenset({
 def _invalid_image(reason: str | None = None) -> ServiceError:
     details = {"reason": reason} if reason else None
     return ServiceError("invalid-image", 400, details)
-
-
-def _sync_directory(path: Path) -> None:
-    if _WINDOWS:
-        return
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _inspect_png(raw: bytes) -> tuple[int, int]:
@@ -233,105 +217,6 @@ def validate_content_parts(
     return normalized, has_image
 
 
-def persist_binary_artifact(raw_bytes: bytes, artifacts_dir: Path, expected_digest: str | None = None) -> str:
-    """Atomically persist binary bytes to ``<artifacts_dir>/<sha256>.bin`` with fsync before returning sha256."""
-    digest = hashlib.sha256(raw_bytes).hexdigest()
-    if expected_digest is not None and digest != expected_digest:
-        raise ServiceError("storage-failed", 503)
-    target = artifacts_dir / f"{digest}.bin"
-    tmp: Path | None = None
-    try:
-        artifacts_dir.mkdir(parents=True, exist_ok=True)
-        _sync_directory(artifacts_dir.parent)
-        if target.exists():
-            with target.open("rb") as fh:
-                existing = fh.read()
-                if len(existing) != len(raw_bytes) or hashlib.sha256(existing).hexdigest() != digest:
-                    raise OSError("binary artifact content mismatch")
-                if not _WINDOWS:
-                    os.fsync(fh.fileno())
-        else:
-            with tempfile.NamedTemporaryFile(dir=artifacts_dir, prefix=".img-", delete=False) as fh:
-                tmp = Path(fh.name)
-                fh.write(raw_bytes)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, target)
-            tmp = None
-        _sync_directory(artifacts_dir)
-    except OSError:
-        raise ServiceError("storage-failed", 503) from None
-    finally:
-        if tmp is not None:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                raise ServiceError("storage-failed", 503) from None
-    return digest
-
-
-def load_binary_artifact(artifact_ref: str, expected_bytes: int | None, artifacts_dir: Path) -> bytes:
-    """Read and verify ``<artifacts_dir>/<sha256>.bin``."""
-    if not isinstance(artifact_ref, str) or _DIGEST_RE.fullmatch(artifact_ref) is None:
-        raise ServiceError("corrupt-session", 503)
-    target = artifacts_dir / f"{artifact_ref}.bin"
-    if not target.is_file():
-        raise ServiceError("artifact-unavailable", 503, {"artifactRef": artifact_ref})
-    try:
-        raw = target.read_bytes()
-    except OSError:
-        raise ServiceError("storage-failed", 503) from None
-    if expected_bytes is not None and len(raw) != expected_bytes:
-        raise ServiceError("corrupt-session", 503)
-    if hashlib.sha256(raw).hexdigest() != artifact_ref:
-        raise ServiceError("corrupt-session", 503)
-    return raw
-
-
-def persist_content_parts(parts: list[dict[str, Any]], artifacts_dir: Path) -> list[dict[str, Any]]:
-    """Convert validated content parts into durable JSONL parts (spilling > 8 KiB images to ``.bin`` first)."""
-    durable: list[dict[str, Any]] = []
-    for p in parts:
-        if p["type"] == "text":
-            durable.append({"type": "text", "text": p["text"]})
-            continue
-        # Already persisted reference (e.g. absorbed from PendingDirective)
-        if "artifactRef" in p and "data" not in p:
-            item: dict[str, Any] = {
-                "type": "image",
-                "mediaType": p["mediaType"],
-                "bytes": p["bytes"],
-                "artifactRef": p["artifactRef"],
-            }
-            if "width" in p and "height" in p:
-                item["width"] = p["width"]
-                item["height"] = p["height"]
-            durable.append(item)
-            continue
-
-        nbytes = int(p["bytes"])
-        dims = {"width": p["width"], "height": p["height"]} if ("width" in p and "height" in p) else {}
-        if nbytes <= INLINE_IMAGE_BYTES:
-            durable.append({
-                "type": "image",
-                "mediaType": p["mediaType"],
-                "bytes": nbytes,
-                "data": p["data"],
-                **dims,
-            })
-        else:
-            raw_bytes = base64.b64decode(p["data"])
-            digest = persist_binary_artifact(raw_bytes, artifacts_dir, p.get("sha256"))
-            durable.append({
-                "type": "image",
-                "mediaType": p["mediaType"],
-                "bytes": nbytes,
-                "artifactRef": digest,
-                **dims,
-            })
-    return durable
-
-
 def parts_plain_text(parts: list[dict[str, Any]]) -> str:
     """Concatenate text parts from a multimodal part list."""
     return "".join(p["text"] for p in parts if p.get("type") == "text" and isinstance(p.get("text"), str))
@@ -356,74 +241,6 @@ def format_omitted_image_placeholder(part: dict[str, Any]) -> str:
     nbytes = part.get("bytes", 0)
     prefix = image_ref_prefix(part)
     return f"[Image omitted: {media_type}, {nbytes} bytes, ref={prefix}; active model does not support image input]"
-
-
-def project_parts_for_model(
-    parts: list[dict[str, Any]],
-    *,
-    supports_image: bool,
-    artifacts_dir: Path | None = None,
-    hydrate_artifacts: bool = True,
-) -> tuple[str, list[dict[str, Any]] | None]:
-    """Project persisted message ``parts`` for an outbound model request.
-
-    - When ``supports_image`` is False: replaces every image block with the lossless
-      ``[Image omitted: ...]`` placeholder and returns ``(text_only_str, None)``.
-    - When ``supports_image`` is True: hydrates ``artifactRef`` from ``<sha256>.bin``
-      (when ``hydrate_artifacts`` is True) and returns ``(plain_text, hydrated_parts)``.
-    """
-    if not supports_image:
-        chunks: list[str] = []
-        for p in parts:
-            if p.get("type") == "text":
-                t = p.get("text", "")
-                if t:
-                    chunks.append(t)
-            elif p.get("type") == "image":
-                placeholder = format_omitted_image_placeholder(p)
-                if chunks and not chunks[-1].endswith(("\n", " ")):
-                    chunks.append(" ")
-                chunks.append(placeholder)
-        return "".join(chunks), None
-
-    hydrated: list[dict[str, Any]] = []
-    for p in parts:
-        if p.get("type") == "text":
-            hydrated.append({"type": "text", "text": p.get("text", "")})
-        elif p.get("type") == "image":
-            dims = {"width": p["width"], "height": p["height"]} if ("width" in p and "height" in p) else {}
-            if "data" in p and isinstance(p["data"], str):
-                hydrated.append({
-                    "type": "image",
-                    "mediaType": p["mediaType"],
-                    "bytes": p["bytes"],
-                    "data": p["data"],
-                    **({"artifactRef": p["artifactRef"]} if "artifactRef" in p else {}),
-                    **dims,
-                })
-            elif "artifactRef" in p:
-                if hydrate_artifacts:
-                    if artifacts_dir is None:
-                        raise ServiceError("artifact-unavailable", 503, {"artifactRef": p["artifactRef"]})
-                    raw = load_binary_artifact(p["artifactRef"], p.get("bytes"), artifacts_dir)
-                    b64 = base64.b64encode(raw).decode("ascii")
-                    hydrated.append({
-                        "type": "image",
-                        "mediaType": p["mediaType"],
-                        "bytes": p["bytes"],
-                        "artifactRef": p["artifactRef"],
-                        "data": b64,
-                        **dims,
-                    })
-                else:
-                    hydrated.append({
-                        "type": "image",
-                        "mediaType": p["mediaType"],
-                        "bytes": p["bytes"],
-                        "artifactRef": p["artifactRef"],
-                        **dims,
-                    })
-    return parts_plain_text(hydrated), hydrated
 
 
 def estimate_image_tokens(part: dict[str, Any]) -> int:

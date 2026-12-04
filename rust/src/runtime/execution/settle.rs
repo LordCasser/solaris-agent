@@ -3,7 +3,7 @@
 //! enforces `strict` / `task_board` clean guards, evaluates host settle policies
 //! (`settle_presets` / `on_before_settle` + `SettleProbeFn`), and settles or pauses (`WUNTRACED`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -18,19 +18,18 @@ use crate::errors::{Error, Result};
 use crate::records::conversation::{
     conversation_change, conversation_key, load_conversation_turns, message_change,
 };
-use crate::records::delegation::{
-    is_delegation_abnormal_or_paused, is_delegation_unsettled, load_turn_delegations,
-    settle_delegations_on_pause_locked,
-};
+use crate::records::delegation::{is_delegation_abnormal_or_paused, is_delegation_unsettled};
 use crate::records::interaction::load_interactions;
 use crate::records::runtime_event::{
     build_completion_settle_feedback_event_message, build_strict_mode_nudge_event_message,
     build_task_board_settle_reminder_event_message,
 };
 use crate::records::task_board::load_task_board;
+use crate::runtime::collaboration::settlement::settle_delegations_on_pause_locked;
 use crate::runtime::context::schedule_projection::collect_undelivered_late_settled;
 use crate::runtime::scheduler::scheduling_turn::SchedulingTurn;
 use crate::runtime::sideband::{SidebandOptions, run_sideband};
+use crate::storage::Journal;
 use crate::util::time::now;
 
 use super::quotas::{HitlWaitGuard, resolve_turn_duration_ms};
@@ -68,11 +67,12 @@ impl Drop for DelegationGateWaitGuard {
 ///    `(C, C.activeTurnId)` owns a NON-EMPTY set of unsettled delegations, and EVERY ONE
 ///    recursively satisfies this predicate (cycle-guarded by `visited`).
 fn is_delegation_hitl_blocked(
-    ws: &BTreeMap<String, Value>,
+    journal: &Journal,
     host: &Arc<dyn ExecutionHost>,
     delegation: &Value,
     visited: &mut HashSet<String>,
 ) -> bool {
+    let ws = journal.working_set();
     let Some(target_cid) = delegation["targetConversationId"].as_str() else {
         return false;
     };
@@ -113,7 +113,8 @@ fn is_delegation_hitl_blocked(
         let Some(t_tid) = target_active_tid else {
             return false;
         };
-        let sub_unsettled: Vec<Value> = load_turn_delegations(ws, target_cid, &t_tid)
+        let sub_unsettled: Vec<Value> = journal
+            .load_turn_delegations(target_cid, &t_tid)
             .into_iter()
             .filter(|d| is_delegation_unsettled(d["status"].as_str().unwrap_or_default()))
             .collect();
@@ -122,7 +123,7 @@ fn is_delegation_hitl_blocked(
         }
         sub_unsettled
             .iter()
-            .all(|sub_d| is_delegation_hitl_blocked(ws, host, sub_d, visited))
+            .all(|sub_d| is_delegation_hitl_blocked(journal, host, sub_d, visited))
     })();
     visited.remove(target_cid);
     blocked
@@ -294,8 +295,7 @@ impl ConversationTurnDriver {
             }
 
             let decision = self.core.with_state(|st| -> Result<Step2Decision> {
-                let ws = st.journal.working_set();
-                let delegations = load_turn_delegations(ws, &self.cid, turn_id);
+                let delegations = st.journal.load_turn_delegations(&self.cid, turn_id);
 
                 // Priority ①: Any unseen abnormal/paused settled delegation -> immediate preemption!
                 let has_unseen_abnormal = delegations.iter().any(|d| {
@@ -316,7 +316,7 @@ impl ConversationTurnDriver {
                 if !unsettled.is_empty() {
                     let all_hitl_blocked = unsettled.iter().all(|d| {
                         let mut visited = HashSet::from([self.cid.clone()]);
-                        is_delegation_hitl_blocked(ws, &self.host, d, &mut visited)
+                        is_delegation_hitl_blocked(&st.journal, &self.host, d, &mut visited)
                     });
                     let eff = st.effective_limits(profile);
                     let dur = st
@@ -781,11 +781,8 @@ impl ConversationTurnDriver {
                             &mut changes,
                         );
                         removed_del_refs.extend(
-                            crate::records::delegation::collect_outbound_unsettled_delegation_refs(
-                                &records_snap,
-                                &self.cid,
-                                turn_id,
-                            ),
+                            st.journal
+                                .collect_outbound_unsettled_delegation_refs(&self.cid, turn_id),
                         );
                         let mut upd = live_conv;
                         upd["lifecycle"] = json!("paused");

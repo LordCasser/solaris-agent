@@ -18,13 +18,16 @@ event, aligned delta fields, bounded prose-free Error.details, and read-time
 retryable projection + v0.14.0 multi-protocol provider per-model overrides and
 resolve_effective_provider + v0.15.0 tool call arguments integrity, Anthropic
 replay hardening, and context-percentage-aware tool output limits + v0.17.0
-shared L2 wire projection, built-in conversation_close, convergent subtree close,
+shared L2 wire projection, built-in conversation_terminate, convergent subtree terminate,
 and root survival invariant (409 cannot-close-root) + v0.18.0 model/effort full
 lifecycle, conversations.configure(), built-in conversation_configure, 18th WatchEvent
 conversation_binding, cross-protocol/same-key gateway hardening (route_handoff),
 1M compaction recovery loop, O(1) upward token calibration, and narrowed update_surface +
 v0.19.0 Schema v7, native role="event" runtime events, built-in conversation_delegate &
-delegated turns, usage-statistics@0.4.0, and confirmed maxSessionTokens quota
+delegated turns, usage-statistics@0.4.0, and confirmed maxSessionTokens quota +
+v0.20.0 Pre-1.0 Public API Freeze (terminate/post_to_inbox/resume_all/maxOpenChildren,
+structured configure() receipt, private _journal/_surface, deep-cloned catalog isolation,
+REASONING_EFFORTS export, and strict 6-layer AST DAG)
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -83,9 +86,11 @@ from solaris_agent import (
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
     MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
     MIN_TOOL_OUTPUT_BYTES,
+    McpToolSource,
     ModelError,
     PERSISTENT_RUNTIME_EVENT_KINDS,
     ProxyConfig,
+    REASONING_EFFORTS,
     RESERVED_TOOL_NAMES,
     RUNTIME_EVENT_KINDS,
     SESSION_SCHEMA_VERSION,
@@ -270,14 +275,16 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 .. v0.19.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
+        # v0.8.0 .. v0.20.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
         # list_tools, sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
         # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
-        # tool arguments integrity, context-aware output limits, conversation_close, conversation_configure,
-        # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0
-        assert __version__ == "0.19.0"
-        assert "conversation_close" in RESERVED_TOOL_NAMES
+        # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
+        # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
+        assert __version__ == "0.20.0"
+        assert REASONING_EFFORTS == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        assert "conversation_terminate" in RESERVED_TOOL_NAMES
+        assert "conversation_close" not in RESERVED_TOOL_NAMES
         assert "conversation_configure" in RESERVED_TOOL_NAMES
         assert "conversation_delegate" in RESERVED_TOOL_NAMES
         assert "route_handoff" in RESERVED_TOOL_NAMES
@@ -747,12 +754,12 @@ async def main():
             await srv_v15.close()
 
         # v0.17.0 out-of-tree check: root survival invariant (reject ephemeral root & 409 cannot-close-root),
-        # convergent conversations.close() on persistent child subtree, and foreground reset to rootConversationId.
+        # convergent conversations.terminate() on persistent child subtree, and foreground reset to rootConversationId.
         p_v17_root = define_profile(
             id="v17_root",
             instructions="v0.17.0 root consumer",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["v17_child", "v17_eph"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["v17_child", "v17_eph"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_v17_child = define_profile(
             id="v17_child",
@@ -781,7 +788,7 @@ async def main():
 
             s17 = await srv_v17.create_session(session_id="S_V17", profile_id="v17_root")
             try:
-                await s17.conversations.close("main")
+                await s17.conversations.terminate("main")
                 raise SystemExit("expected 409 cannot-close-root")
             except ServiceError as exc:
                 assert exc.code == "cannot-close-root" and exc.status == 409
@@ -794,7 +801,7 @@ async def main():
             )
             await s17.conversations.set_foreground("child_17")
             assert s17.conversations.foreground().id == "child_17"
-            closed17 = await s17.conversations.close("child_17")
+            closed17 = await s17.conversations.terminate("child_17")
             assert closed17["lifecycle"] == "closed" and isinstance(closed17.get("closedAt"), str)
             assert s17.conversations.foreground().id == "main"
             await s17.close()
@@ -835,7 +842,7 @@ async def main():
             delegation={
                 "allowedProfiles": ["v18_agent"],
                 "maxDepth": 1,
-                "maxActiveChildren": 2,
+                "maxOpenChildren": 2,
                 "allowConfigure": True,
             },
             context={"compaction": {"maxOutputTokens": 8_000, "effort": "low"}},
@@ -862,9 +869,13 @@ async def main():
                 assert "conversation_configure" in [t["name"] for t in h18.list_tools()]
 
                 cfg18 = await h18.configure(model="prov18/reasoner", effort="medium", max_output_tokens=8_192)
-                assert cfg18["activeBinding"]["model"] == "prov18/reasoner"
-                assert cfg18["activeBinding"]["effort"] == "medium"
-                assert cfg18["activeBinding"]["maxOutputTokens"] == 8_192
+                assert cfg18["applied"] == "immediate"
+                assert cfg18["model"] == "prov18/reasoner"
+                assert cfg18["effort"] == "medium"
+                assert cfg18["maxOutputTokens"] == 8_192
+                assert cfg18["conversation"]["activeBinding"]["model"] == "prov18/reasoner"
+                assert cfg18["conversation"]["activeBinding"]["effort"] == "medium"
+                assert cfg18["conversation"]["activeBinding"]["maxOutputTokens"] == 8_192
                 ev_b = None
                 for _ in range(5):
                     cand = await w18.__anext__()
@@ -933,7 +944,7 @@ async def main():
             id="v19_lead",
             instructions="V19_LEAD",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["v19_expert"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["v19_expert"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_v19_expert = define_profile(
             id="v19_expert",
@@ -984,6 +995,31 @@ async def main():
             assert "effectiveDefaultEffort" not in md19["profiles"]["v19_lead"]
             assert md19["models"]["prov/fast"]["model"] == "prov/fast"
             assert "credentialRef" not in json.dumps(md19)
+
+            # v0.20.0 Pre-1.0 API Freeze out-of-tree checks: zero legacy aliases, post_to_inbox(),
+            # resume_all(), and deep-cloned mutation-isolated catalog properties.
+            main19 = s19.conversations.foreground()
+            assert not hasattr(main19, "close")
+            assert not hasattr(main19, "post_event")
+            assert not hasattr(s19.conversations, "close")
+            assert not hasattr(s19, "journal")
+            assert not hasattr(s19, "records")
+            assert not hasattr(s19, "post_event")
+            assert not hasattr(s19, "surface")
+            assert not hasattr(s19, "core_tools")
+            assert not hasattr(srv_v19, "surface")
+            inbox_rec = await main19.post_to_inbox(source="pkg-check", content="hello inbox", wake="never")
+            assert inbox_rec["status"] == "queued" and inbox_rec["conversationId"] == "main"
+            assert await s19.resume_all() == []
+            # Catalog immutability: mutating returned copies MUST NOT mutate live server/session state
+            provs_copy = srv_v19.providers
+            provs_copy["prov"]["models"].clear()
+            assert len(srv_v19.providers["prov"]["models"]) == 1
+            profs_copy = srv_v19.profiles
+            profs_copy.clear()
+            assert "v19_lead" in srv_v19.profiles
+            assert "v19_lead" in s19.profiles
+
             await s19.close()
         finally:
             await srv_v19.close()
@@ -1043,24 +1079,40 @@ def _inspect_wheel(wheel: Path) -> dict[str, object]:
         names = set(zf.namelist())
         if "solaris_agent/__init__.py" not in names:
             raise PackageCheckError("wheel missing solaris_agent/__init__.py")
-        if "solaris_agent/llm/projection.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/llm/projection.py")
-        if "solaris_agent/runtime/collaboration/close.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/close.py")
-        if "solaris_agent/runtime/collaboration/configure.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/configure.py")
-        if "solaris_agent/runtime/collaboration/delegate.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/delegate.py")
-        if "solaris_agent/runtime/collaboration/settlement.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/settlement.py")
-        if "solaris_agent/records/runtime_event.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/records/runtime_event.py")
-        if "solaris_agent/records/delegation.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/records/delegation.py")
-        if "solaris_agent/surface/binding_fallback.py" not in names:
-            raise PackageCheckError("wheel missing solaris_agent/surface/binding_fallback.py")
-        if "solaris_agent/records/synthetic.py" in names:
-            raise PackageCheckError("wheel still contains removed solaris_agent/records/synthetic.py")
+        for required_mod in (
+            "solaris_agent/llm/projection.py",
+            "solaris_agent/llm/estimate.py",
+            "solaris_agent/runtime/collaboration/terminate.py",
+            "solaris_agent/runtime/collaboration/configure.py",
+            "solaris_agent/runtime/collaboration/delegate.py",
+            "solaris_agent/runtime/collaboration/settlement.py",
+            "solaris_agent/runtime/tools/mcp_client.py",
+            "solaris_agent/runtime/tools/mcp_tool.py",
+            "solaris_agent/runtime/tools/image_artifact.py",
+            "solaris_agent/runtime/execution/commit_batches.py",
+            "solaris_agent/runtime/execution/recovery_hitl.py",
+            "solaris_agent/records/runtime_event.py",
+            "solaris_agent/records/delegation.py",
+            "solaris_agent/surface/binding_fallback.py",
+            "solaris_agent/observation/artifacts.py",
+            "solaris_agent/session/directive_validate.py",
+            "solaris_agent/session/stop_settlement.py",
+            "solaris_agent/session/drain_resume.py",
+            "solaris_agent/session/configure.py",
+            "solaris_agent/session/spawn.py",
+            "solaris_agent/server/session_readonly.py",
+            "solaris_agent/server/session_lifecycle.py",
+        ):
+            if required_mod not in names:
+                raise PackageCheckError(f"wheel missing {required_mod}")
+        for removed_mod in (
+            "solaris_agent/records/synthetic.py",
+            "solaris_agent/runtime/collaboration/close.py",
+            "solaris_agent/definitions/mcp_client.py",
+            "solaris_agent/definitions/mcp_tool.py",
+        ):
+            if removed_mod in names:
+                raise PackageCheckError(f"wheel still contains removed {removed_mod}")
         missing_prompts = sorted(EXPECTED_PROMPTS - names)
         if missing_prompts:
             raise PackageCheckError(f"wheel missing prompt assets: {missing_prompts}")

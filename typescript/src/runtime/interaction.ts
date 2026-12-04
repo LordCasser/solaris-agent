@@ -12,7 +12,7 @@ import {
   type InteractionRecord,
   type InteractionTimeoutBehavior,
 } from '../records/interaction.js';
-import { runDetachedFromCommitLock } from '../surface/snapshot.js';
+import { runDetachedFromCommitLock } from '../surface/concurrency.js';
 import { newRef } from '../util/ids.js';
 import { canPersist, clone, isJsonObject, sameJson } from '../util/json.js';
 import { callLater, deadlineAfter, expired, millisecondsUntil, now, type Timer } from '../util/time.js';

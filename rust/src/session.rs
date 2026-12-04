@@ -34,7 +34,7 @@ pub use crate::observation::indexed::{
 pub use crate::records::attempt::UsageQuery;
 pub use conversation::{ConversationHandle, CreateConversationOptions, ProbeOptions};
 pub use directive::{DirectiveBehavior, DirectiveOptions};
-pub use events::PostEventOptions;
+pub use events::PostToInboxOptions;
 pub use inspector::SessionInspector;
 pub use interactions::{InteractionCallbackFn, InteractionChannel, InteractionSubscription};
 pub use overrides::UpdateMetadataOptions;

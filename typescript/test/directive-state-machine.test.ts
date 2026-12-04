@@ -190,7 +190,7 @@ test('interrupt([]) aborts only target stream (not sibling conversations), parks
   const mainProfile = makeProfile({
     id: 'main',
     instructions: 'MAIN_COORDINATOR',
-    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxOpenChildren: 2 },
   });
   const childProfile = makeProfile({ id: 'child', instructions: 'CHILD_WORKER', retention: 'persistent' });
 
@@ -201,8 +201,8 @@ test('interrupt([]) aborts only target stream (not sibling conversations), parks
   const main = session.conversations.get('main')!;
   const child = await session.conversations.create({ conversationId: 'c1', parentId: 'main', profileId: 'child' });
 
-  await main.followUp('initial main');
-  await child.followUp('child task');
+  await main.submit('initial main');
+  await child.submit('child task');
   await Promise.all([mainStarted.promise, childStarted.promise]);
 
   // Interrupt main with empty behaviors -> parks main in Paused(user_interrupt), leaves child untouched!
@@ -228,7 +228,7 @@ test('interrupt([]) aborts only target stream (not sibling conversations), parks
   assert.equal(reopenedMain.record().pauseReason, 'user_interrupt');
 
   // Follow-up wakes paused main cleanly
-  await reopenedMain.followUp('continue now');
+  await reopenedMain.submit('continue now');
   await reopenedMain.whenIdle();
   assert.equal(reopenedMain.record().lifecycle, 'idle');
   assert.ok(reopenedMain.messages().items.some(m => m.role === 'assistant' && m.content === 'after-pause:continue now'));

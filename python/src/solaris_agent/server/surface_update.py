@@ -210,7 +210,7 @@ def validate_open_sessions_referential_integrity(
         conv_profiles: dict[str, str] = {}
         conv_records: list[tuple[str, str, dict[str, Any]]] = []
 
-        journal = sess.journal
+        journal = sess._journal
         meta = journal.records.get(SESSION_META_KEY)
         if isinstance(meta, dict) and isinstance(meta.get("rootProfileId"), str) and meta["rootProfileId"]:
             used_profiles.add(meta["rootProfileId"])
@@ -661,10 +661,10 @@ async def execute_update_surface(
             for sid, sess in active_sessions:
                 impl = sess.implementation_info()
                 pre_session_info[sid] = (bool(impl["compatible"]), str(impl["availableHash"]))
-                sess_ov = load_session_overrides(sess.journal.records)
+                sess_ov = load_session_overrides(sess._journal.records)
                 mem_ov = sess._memory_overrides
-                for key in sess.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-                    val = sess.journal.records.get(key)
+                for key in sess._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                    val = sess._journal.records.get(key)
                     if not isinstance(val, dict):
                         continue
                     if val.get("lifecycle") == "closed":
@@ -696,7 +696,7 @@ async def execute_update_surface(
                     new_hash = str(new_impl["availableHash"])
                     if new_hash != old_hash:
                         try:
-                            sess.journal.append([
+                            sess._journal.append([
                                 {"id": binding_rec.BINDING_KEY, "value": binding_rec.record(new_hash, stamp)}
                             ])
                         except Exception as exc:
@@ -705,10 +705,10 @@ async def execute_update_surface(
                     if sess.implementation_info(phase="open")["compatible"]:
                         sess._cold_open_drifted = False
 
-                sess_ov = load_session_overrides(sess.journal.records)
+                sess_ov = load_session_overrides(sess._journal.records)
                 mem_ov = sess._memory_overrides
-                for key in sess.journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-                    val = sess.journal.records.get(key)
+                for key in sess._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                    val = sess._journal.records.get(key)
                     if not isinstance(val, dict):
                         continue
                     if val.get("lifecycle") == "closed":

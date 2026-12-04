@@ -8,7 +8,7 @@ from ...definitions.profile import (
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
 )
-from ...records.media import persist_content_parts, validate_content_parts
+from ...records.media import validate_content_parts
 from ...util.json_copy import serialized_inner_json_bytes
 from .evidence import (
     MODEL_OUTPUT_BYTES,
@@ -16,6 +16,7 @@ from .evidence import (
     align_utf8_end,
     utf8_char_end,
 )
+from .image_artifact import persist_content_parts
 
 MIN_SKILL_OVERFLOW_PREVIEW_BUDGET = 512
 

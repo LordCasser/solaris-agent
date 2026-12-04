@@ -112,7 +112,7 @@ async def _drain_watch(stream: Any) -> list[dict[str, Any]]:
 
 
 def test_v0_12_0_version_and_unchanged_schema_and_index() -> None:
-    assert __version__ == "0.19.0"
+    assert __version__ == "0.20.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
 
@@ -308,7 +308,7 @@ def test_pillar_a_binding_only_followed_by_message_or_wake_inbox_launches_single
             await sess.submit("turn 1")
             await asyncio.wait_for(started_b.wait(), timeout=2.0)
             await sess.directive("followUp", [{"type": "model", "model": "prov/rich"}])
-            await sess.post_event(source="timer", content="tick_payload_42", wake="always")
+            await sess.post_to_inbox(source="timer", content="tick_payload_42", wake="always")
             gate_b.set()
             await sess.when_idle(timeout_s=5.0)
             # Inbox event may be claimed mid-turn at BoundaryCommit if posted before Turn 1 Step 2,
@@ -444,7 +444,7 @@ def test_pillar_a_model_change_normalization_idle_binding_only_and_paused_empty_
             await sess.run_with_commit_lock(_force_paused)
             res_pause = await sess.directive("interrupt", [], request_id="paused-empty-int")
             assert "turnId" not in res_pause
-            d_rec = sess.records.get("directive:main:paused-empty-int")
+            d_rec = sess._journal.records.get("directive:main:paused-empty-int")
             assert isinstance(d_rec, dict) and "turnId" not in d_rec
             assert sess.get_conversation("main")["lifecycle"] == "paused"
             await sess.close()
@@ -506,7 +506,7 @@ def test_pillar_a_idle_fifo_guard_double_drift_guard_and_recovery_added_receipts
             assert sess_d.implementation_info()["compatible"] is False
             # Double drift guard (P0-1): when_idle MUST return promptly without busy-looping or draining!
             await asyncio.wait_for(sess_d.when_idle(timeout_s=1.0), timeout=1.0)
-            pd_rec = sess_d.records.get("conv:main:pending-directive:pd-1")
+            pd_rec = sess_d._journal.records.get("conv:main:pending-directive:pd-1")
             assert isinstance(pd_rec, dict) and pd_rec["status"] == "queued"
             assert sess_d.get_conversation("main")["activeBinding"]["model"] == "prov/plain"
             await sess_d.close()
@@ -528,8 +528,8 @@ def test_pillar_a_idle_fifo_guard_double_drift_guard_and_recovery_added_receipts
             assert len(sess_ok.turns("main")) == 0
             b = sess_ok.get_conversation("main")["activeBinding"]
             assert b["model"] == "prov/rich" and b["effort"] == "high"
-            assert sess_ok.records["conv:main:pending-directive:pd-1"]["status"] == "absorbed"
-            assert sess_ok.records["conv:main:pending-directive:pd-2"]["status"] == "absorbed"
+            assert sess_ok._journal.records["conv:main:pending-directive:pd-1"]["status"] == "absorbed"
+            assert sess_ok._journal.records["conv:main:pending-directive:pd-2"]["status"] == "absorbed"
 
             # 3b. resume() on idle with durable queued binding-only directive absorbs & stays idle!
             def _seed_resume_bind() -> None:
@@ -605,7 +605,7 @@ def test_pillar_a_idle_fifo_guard_double_drift_guard_and_recovery_added_receipts
             msgs = s_rec2.messages("main")
             assert len(msgs) == 2 and msgs[1]["role"] == "tool" and msgs[1]["callRef"] == "cref_orphan_1"
             assert s_rec2.get_conversation("main")["activeBinding"]["model"] == "prov/rich"
-            assert s_rec2.records["conv:main:pending-directive:pd-rec-1"]["status"] == "absorbed"
+            assert s_rec2._journal.records["conv:main:pending-directive:pd-rec-1"]["status"] == "absorbed"
             assert s_rec2.get_conversation("main")["lifecycle"] == "idle"
             assert len(s_rec2.turns("main")) == 0
             await s_rec2.close()
@@ -893,7 +893,7 @@ def test_pillar_b_async_react_watch_schedule_ack_delivered_raw_args_bound_and_ap
         def _on_inter(rec: dict[str, Any]) -> None:
             if sess_box:
                 s = sess_box[0]
-                call_rec = s.records.get(f"call:{rec['callRef']}")
+                call_rec = s._journal.records.get(f"call:{rec['callRef']}")
                 created_at_during_approval.append((
                     call_rec.get("createdAt") if isinstance(call_rec, dict) else None,
                     call_rec.get("interactionId") if isinstance(call_rec, dict) else None,
@@ -1043,7 +1043,7 @@ def test_pillar_c_artifact_source_zero_disk_io_all_kinds_branch_isolation_and_re
             call_ref = tf["callRef"]
             p1_ref = tf["continuation"]["p1"]
             cont_digest = tf["continuation"]["digest"]
-            ev_ref = tf["artifactRef"] if not tf["artifactRef"].startswith("p1.") else sess.records[f"call:{call_ref}"]["evidence"]["artifactRef"]
+            ev_ref = tf["artifactRef"] if not tf["artifactRef"].startswith("p1.") else sess._journal.records[f"call:{call_ref}"]["evidence"]["artifactRef"]
             args_ref = tf["argumentsArtifactRef"]
             prep_ref = tf["preparedArtifactRef"]
             tool_img_ref = hashlib.sha256(png_tool).hexdigest()
@@ -1051,7 +1051,7 @@ def test_pillar_c_artifact_source_zero_disk_io_all_kinds_branch_isolation_and_re
             inline_img_sha = hashlib.sha256(png_small).hexdigest()
 
             # Find both timeline response_body and non-node sideband response_body refs from SecondaryMetaIndex
-            sec = sess.journal.secondary_meta
+            sec = sess._journal.secondary_meta
             turn_resp_ref = next(
                 ref for ref, pairs in sec.request_refs_by_result_body.items()
                 if any(sec.requests_meta_at.get((r, s), {}).get("purpose") == "turn" for r, s in pairs)
@@ -1117,10 +1117,10 @@ def test_pillar_c_artifact_source_zero_disk_io_all_kinds_branch_isolation_and_re
             for p in sess.artifacts_dir.iterdir():
                 p.unlink()
 
-            orig_read_at_seq = sess.journal.read_record_at_seq
+            orig_read_at_seq = sess._journal.read_record_at_seq
             def _forbid_pread(*_a: Any, **_k: Any) -> Any:
                 raise AssertionError("artifact_source MUST NOT pread journal.jsonl!")
-            monkeypatch.setattr(sess.journal, "read_record_at_seq", _forbid_pread)
+            monkeypatch.setattr(sess._journal, "read_record_at_seq", _forbid_pread)
 
             # artifact_source STILL succeeds with 0 disk reads & 0 preads even when files are deleted!
             assert sess.artifact_source(p1_ref, branch_id=branch_a)["toolName"] == "rich_tool"
@@ -1134,7 +1134,7 @@ def test_pillar_c_artifact_source_zero_disk_io_all_kinds_branch_isolation_and_re
                 sess.read_artifact(p1_ref, branch_id=branch_a)
             assert exc_unavail.value.code == "artifact-unavailable" and exc_unavail.value.status == 503
 
-            monkeypatch.setattr(sess.journal, "read_record_at_seq", orig_read_at_seq)
+            monkeypatch.setattr(sess._journal, "read_record_at_seq", orig_read_at_seq)
             for p in backup_dir.iterdir():
                 shutil.copy2(p, sess.artifacts_dir / p.name)
 
@@ -1618,7 +1618,7 @@ def test_p1_1_raced_interrupt_and_steer_pruned_from_driver_queues_on_drain(
             assert len(drv._interrupt_queue) == 1 and drv._interrupt_event.is_set()
 
             await sess.when_idle(timeout_s=5.0)
-            assert sess.records["conv:main:pending-directive:raced-empty-int-1"]["status"] == "absorbed"
+            assert sess._journal.records["conv:main:pending-directive:raced-empty-int-1"]["status"] == "absorbed"
             assert drv._interrupt_queue == []
             assert not drv._interrupt_event.is_set()
             assert sess.get_conversation("main")["lifecycle"] == "idle"
@@ -1726,7 +1726,7 @@ def test_p1_2_paused_followup_preflight_does_not_project_queued_followups(
                 ])
 
             await sess.run_with_commit_lock(_seed_paused_with_queued_fu)
-            seq_before = sess.journal.seq
+            seq_before = sess._journal.seq
 
             # followUp([effort: "high"]) on paused prov/plain MUST fail preflight with 400 effort-not-allowed!
             with pytest.raises(ServiceError) as exc:
@@ -1734,7 +1734,7 @@ def test_p1_2_paused_followup_preflight_does_not_project_queued_followups(
             assert exc.value.code == "effort-not-allowed" and exc.value.status == 400
 
             # Zero state mutation!
-            assert sess.journal.seq == seq_before
+            assert sess._journal.seq == seq_before
             conv = sess.get_conversation("main")
             assert conv["lifecycle"] == "paused"
             assert conv["activeBinding"]["model"] == "prov/plain"

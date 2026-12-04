@@ -414,6 +414,7 @@ export async function runConversationSideband<TOutput = string>(
     const bindingHash = modelBindingHash(modelChoice.model, modelChoice.provider, modelChoice.entry);
     const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
       entry: modelChoice.entry,
+      protocol: modelChoice.provider.type,
       maxOutputTokens: modelChoice.maxOutputTokens,
       headroomOverride: port.headroomTokens,
       messages,

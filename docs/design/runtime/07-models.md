@@ -1,60 +1,104 @@
-# 7. 模型接入、协议序列化与前缀缓存兼容
+# 7. 模型接入、实时默认回落、协议投影与估算
 
-> **架构状态说明**：本章定义模型服务商（`Provider`）目录注册、模型唯一身份（`providerId/modelId`）、BYOK 动态凭证解析、推理强度（`effort`）与流式完整性校验、**旁路采样下的远端前缀缓存保护（`tool_choice: 'none'`）**，以及**合成工具记录在推理模型协议下的无损序列化规则**。五项 Token 计数与缓存覆盖率统计细则见 [第 17 章](17-model-identity-and-usage.md)。
+> **架构状态说明**：本章定义 `v0.20.0`（Schema v7）的模型服务商目录（含单逻辑 Provider 多协议模型级覆写与原生可选代理）、**实时 O(1) `server.modelDefaults()` 观测与开放式 `bindingFallback` 兜底策略**、**解耦式 L2 `llm/` 流式线协议栈**、**原生 `role: "event"` 四步共享线层投影（`llm/projection`）**、**协议感知 L2 输入 Token 估算（`llm/estimate`）**、全三协议同源路由签名门控及跨用途步内退避重试（`modelRetry`）。五维用量统计见 [第 17 章](17-model-identity-and-usage.md)。
 
-## 7.1 统一模型采样入口（`Sampler`）
+## 7.1 统一模型采样入口（`Sampler`）与五类用途
 
-运行时内的全部模型调用——包括各 `Conversation` 的主轮推理采样与 `conversation.sideband` 派生的旁路采样（跨对话 `conversation_ask`、异步/阻塞区间压缩、进度探针等）——统一经由受控采样边界（`Sampler`）执行，遵循相同的三步协议：
+运行时内的全部模型调用覆盖五类用途——`turn`（主轮推理）、`sideband`（跨对话 `ask` 与自定义旁路）、`probe`（只读进度探针）、`compaction`（异步/阻塞/手动区间压缩）与 `recall`（历史召回辅助合成）——统一经由受控采样边界（`Sampler`）执行：
 
-1. **确定性组装与冻结落盘**：调用方按对话当前生效的 `activeBinding` 选定完整 `<providerId>/<modelId>`，完成 [第 15 章](15-context.md) 的八层上下文组装与 [第 8 章](08-context-budget.md) 的输入窗口预算核验，并在 `main.jsonl` 中持久化冻结请求记录 `request:<requestRef>`。
-2. **信号量获取与动态凭证解析**：`Sampler` 登记新的 `attempt:<requestRef>:<n>`，申请服务级模型并发信号量，确认当前对话未被取消或抢占，并通过宿主 `resolveCredential(credentialRef)` 动态解析当前 BYOK 密钥（明文密钥仅驻留本次请求内存，严禁写入日志、快照或错误详情），随后发起流式 HTTP 请求。
-3. **流完整性确认与响应提交**：底层协议适配器按序产出增量片段（`delta`）、累计用量（`usage`）与完整结项事件（`result`）。仅当流正常产出 `result` 且底层流无异常闭合时，调用方才持久化响应内容块（`blocks`）、工具调用与最终用量；若中途断流、被 `interrupt` 抢占或超时，按对应状态确定性收尾。
+1. **绑定解析与确定性冻结落盘**：调用方按当前 `activeBinding`（若因配置变更失效，经 `bindingFallback` 统一解析有效绑定，显式非法当次入参直接报 `400`）选定 `<providerId>/<modelId>`，完成 [第 15 章](15-context.md) 八层组装与 [第 8 章](08-context-budget.md) 窗口预算预检（发前超窗统一报 `400 context-overflow`），在 `journal.jsonl` 持久化冻结请求 `request:<requestRef>`（记录原始未校准 `estimatedInputTokens`、完整模型身份与可选 `modelBindingHash`）。
+2. **信号量获取与动态凭证解析**：登记 `attempt:<requestRef>:<n>`（初始 `status: 'pending'`），锁外申请服务级并发信号量，复核对话未取消/抢占，按有效 Provider（含模型级覆写）调用宿主 `resolveCredential(credentialRef)` 解析明文 BYOK 密钥（严禁写入日志、快照、错误详情或 `stderr`），发起流式 HTTP 请求。
+3. **流完整性确认与响应提交**：L2 协议适配器经纯增量 SSE 分帧与纯同步解码器产出 `delta`、宽容五维 `usage` 与终态 `result`（统一延迟至干净 EOF 发射）；仅流正常闭合产出 `result` 后持久化助手响应、工具调用（带完整 `modelBindingHash`）与已确认用量，并派生第 16 类 `WatchEvent` `usage`。
 
-## 7.2 Provider 目录、网关配置与推理强度（`effort`）
+## 7.2 Provider 目录、多协议模型级覆写、代理与实时默认回落
 
-服务启动时在 `server.providers` 中注册模型接入目录。每个 Provider 显式声明协议类型、端点地址、认证方式与模型能力元数据，不按域名猜测协议行为：
+### 7.2.1 三内置流式协议与单逻辑 Provider 模型级覆写
 
-| 协议标识（`provider.type`） | 默认相对路径 | 允许的 `outputLimitField` | 核心协议语义与前缀缓存适配 |
+`Provider.type` 支持三类内置流式协议（其余值在装配期以 `unsupported-provider` 拒绝），同时允许单个逻辑 `Provider` 在 `provider.models[]` 条目上声明可选的模型级接入覆写（`type`、`auth`、`baseUrl`、`endpoint`、`outputLimitField`），通过幂等公开函数 **`resolveEffectiveProvider(provider, model)`** 归一有效路由（兼容聚合网关在同一逻辑 Provider 下混挂多协议模型）：
+
+| 协议标识（`type`） | 默认相对路径 | 允许的 `outputLimitField` | 核心协议语义与前缀缓存适配 |
 |---|---|---|---|
-| `chat-completions`（缺省） | `chat/completions` | `max_tokens` \| `max_completion_tokens` | OpenAI 兼容 Chat Completions 流式协议（含 `reasoning_content`、用户消息 `image_url` Data URI、工具回执图片原位文本占位降级［严禁伪造 `role: "user"`］与结构化 JSON Schema 输出） |
-| `openai-responses` | `responses` | `max_output_tokens` | **无状态** OpenAI Responses 流式协议（固定写 `"store": false`，严禁依赖服务端 `previous_response_id` 状态以保证分支回滚确定性；支持 `reasoning.encrypted_content`、`input_image` 及工具回执原生视觉块） |
-| `anthropic-messages` | `messages` | `max_tokens` | Anthropic Messages 流式协议（默认注入 `anthropic-version: 2023-06-01` 并保证 `messages[0].role === "user"`；将 `effort` 映射为 `thinking.budget_tokens`［当 `max_tokens >= 2048` 时统一预留 `1024` 输出余量，且当最后一条真实 `user` 消息后存在无签名 `assistant` 步时自动降级省略 `thinking` 防 HTTP 400］；自动维护最多 4 个 `cache_control: { type: "ephemeral" }` 断点；按总量语义归一 `Usage.input`） |
+| `chat-completions`（缺省） | `chat/completions` | `max_tokens` \| `max_completion_tokens` | OpenAI 兼容 Chat Completions 流式协议（同源门控 `reasoning_content`、空助手跳过、用户消息 `image_url` Data URI、工具回执图片原位占位文本降级［严禁伪造 `role: "user"`］、`x_groq.usage` 与缓存别名兼容） |
+| `openai-responses` | `responses` | `max_output_tokens` | **无状态** OpenAI Responses 流式协议（固定 `"store": false` 保障分支回滚确定性；支持 `reasoning.encrypted_content`、孤立加密推理守卫、`reasoningSummary` 段落分隔、独立 `itemId`/`callId` 追踪、`input_image` 与工具回执原生传图） |
+| `anthropic-messages` | `messages` | `max_tokens` | Anthropic Messages 流式协议（保证 `messages[0].role === "user"`；映射 `effort` 至 `thinking.budget_tokens`；维护 `<= 4` 个 `cache_control` 断点；精确 `lastPureUserIdx` 判定防止跨路由工具续行触发 HTTP 400；按总量语义归一 `Usage.input` 并识别 `thinking_tokens` 为 `reasoning`） |
 
-目录条目的核心能力声明如下：
+`DefaultProtocol` 内置零新增第三方依赖的可选 HTTP(S) 代理配置 `ProxyConfig`（默认直连，支持 `'none' | 'env' | CustomProxyConfig`），三语言纯 BYOK、零 OAuth、零非流式 2xx JSON 回退。模型能力条目声明 `contextTokens`、`maxOutputTokens`、`inputModalities`（缺省 `['text']`）、`reasoningEfforts`（**省略时三语言统一视为 `[]`**）及可选 `thinkingBudgets`。
 
-- **唯一 `<providerId>/<modelId>` 身份与 `wireModelId` 映射**：模型绑定统一使用 `<providerId>/<modelId>` 寻址；目录项可独立指定发往远端网关的 `wireModelId`（省略时等于 `modelId`），支持将不同网关路由或不同配额池映射到同一底层模型而保持独立计量账目。
-- **窗口限额与流字节保护**：声明 `contextTokens`（总上下文窗口 $W$）、`maxOutputTokens`（最大输出上限）以及 `streamByteLimit`（底层 SSE 原始字节上限，缺省 `max(4 MiB, 语义正文上限 1 MiB × 8)`）。
-- **模态声明（`inputModalities`）与推理强度档位映射（`effort` / `thinkingBudgets`）**：模型目录项声明支持的输入模态 `inputModalities`（缺省 `['text']`，视觉模型声明 `['text', 'image']`）、是否支持推理（`supportsReasoning: boolean`）、支持的 `effort` 档位（`'low' | 'medium' | 'high' | 'max'`）及可选的 `thinkingBudgets` Token 映射。当通过 `Directive` 提交图片或热切换模型时，三段式预检器会联合校验目标模型对输入模态与目标 `effort` 的兼容性（当次向纯文本模型提交图片立即以 `400 modality-not-supported` 零副作用拒绝）。
+### 7.2.2 实时 O(1) 默认观测 `server.modelDefaults()` 与出生 `effort` 规则
 
-## 7.3 推理块回传、前缀缓存保护与合成工具协议编码
+`AgentServer` 暴露按 `HostSurfaceSnapshot` 代次缓存、深度冻结/不可变隔离、零磁盘读、零密钥泄露的真 O(1) 观测接口 **`server.modelDefaults()`**（Python/Rust `server.model_defaults()`），返回：
 
-多轮工具调用与旁路采样在协议序列化（`wireInput`）阶段必须严格遵守以下三项底层协议不变量，以兼顾远端 Prefix KV Cache 命中率与跨厂商推理网关兼容性：
+```ts
+export type ModelDefaultsSnapshot = {
+  readonly generation: number;
+  readonly defaultProfileId: string;
+  readonly profiles: Readonly<Record<string, ProfileModelDefaults>>;
+  readonly models: Readonly<Record<string, ModelCapabilitySummary>>;
+};
+export type ProfileModelDefaults = {
+  readonly profileId: string;
+  readonly defaultModel: string;
+  readonly defaultEffort: ReasoningEffort | null;
+  /** 内置 bindingFallback 策略针对该 Profile 默认模型推导出的兜底档位（不预测自定义回调决策） */
+  readonly fallbackEffort: ReasoningEffort | null;
+  readonly defaultMaxOutputTokens: number | null;
+  readonly allowedModels: readonly string[];
+};
+```
 
-### 1. 旁路采样保留锁定 `tools` 声明并强制 `tool_choice: 'none'`
+**关键不变量（出生规则 vs 回落规则）**：
+- **新对话出生（`createSession` / `conversations.create` / `conversation_spawn`）**：调用方省略 `effort` 时，仅当 `profile.models.defaultEffort` 已配置且被所选模型支持时才写入并上送该档位；**若无有效配置的 `defaultEffort`，即使目标模型仅支持唯一 1 个 `reasoningEfforts` 档位，出生亦写入 `null` 且出站省略 `effort` 交由上游决定**（该行为由三语言 Pre-1.0 冻结消费端黄金用例 G1 硬门禁锁死）。
+- **`fallbackEffort` 仅表达内置回落推导**：字段名冻结为 `fallbackEffort`（无旧名别名），表示当既有持久化绑定失效且启用内置 `'fallback'` 策略时，按三级顺序解析的结果：① 已配置且兼容的 `profile.models.defaultEffort` → ② 目标模型仅支持唯一 1 档时选用 `supported[0]` → ③ 其余情况回落 `null`（出站省略 `effort`）。
 
-在大模型推理服务端（如 DeepSeek、OpenAI、Anthropic、vLLM 等），请求体中的 `tools` JSON Schema 数组被编码在整個输入序列的最前端（位于全部历史 `messages` 之前）。
+### 7.2.3 开放式绑定失效兜底策略 `AgentServerOptions.bindingFallback`
 
-- **主轮推理请求**：稳定序列化对话锁定的工具列表（除非宿主通过 `Directive` 显式变更了 `activeBinding.tools`），绝不在普通轮次间打乱工具排列顺序。
-- **`conversation.sideband` 旁路请求**：当旁路采样（如 `conversation_ask`、异步区间压缩或进度探针）沿用当前对话模型时，协议层**严禁将 `tools` 置空或删除字段**，而是**逐字节保留该对话锁定的 `tools` 数组，并显式设置 `tool_choice: 'none'`**（同时在接收流时硬性拒绝任何违规工具调用块）。这样可确保多达数万 Token 的固定前缀与闭合对话历史 **100% 命中远端已建立的 Prefix KV Cache**。
+当 `updateSurface`、冷重启或 `rewind` 导致既有持久化 `(model, effort)` 绑定失效（`reason: 'model-unavailable' | 'effort-unsupported'`，`isSurfaceShrunk` 同步检测同键 `reasoningEfforts` 收窄）时，由 `AgentServerOptions.bindingFallback`（默认 `'fallback'`；可选 `'fallback' | 'strict' | ResolveBindingFallback`）通过唯一纯解析器在 5 个阶段（`phase ∈ { 'surface_update', 'open', 'rebind', 'rewind', 'execution' }`）统一裁决：
 
-### 2. 推理块有序保存、源模型绑定签名隔离与多模态图片降级
+- **`'strict'` 或自定义回调返回 `{ action: 'reject' }`**：`surface_update` 报 `409 model-in-use` / `409 effort-in-use`；真冷开 `open` 标 `compatible = false`（诊断字段 `invalidFallbackBindings`）；`rebind` 报 `400`；`rewind`/`execution` 报 `409 implementation-incompatible`。
+- **`'fallback'`（默认）**：`effort-unsupported` 保持原模型、`model-unavailable` 回落至实时 `profile.models.default`，按三级 `resolveFallbackEffort` 选档并钳位 `maxOutputTokens`；写边界（`directive`/`configure`/`BoundaryCommit`/`drain`/`rewind`/`rebind`，仅对非 `'closed'` 对话物化写回，绝不改写已 `'closed'` 对话）原子落盘并推送携带 `fallbackReason` 的第 18 类 `WatchEvent` `conversation_binding`；全部只读与辅助入口（`probe`/`sideband`/`ask`/`context`/`contextBudget`/`compact`/`recall_context`）在内存执行完全一致的等效解析且零盘写。
+- **自定义同步回调 `resolveBindingFallback(ctx)`**：接收 `{ reason, phase, sessionId, conversationId, profileId, currentBinding, liveDefaults }`（在 `surface_update` 阶段读取候选快照 `ctx.liveDefaults`），返回合法回落决策或 `{ action: 'reject' }`；非法返回或抛错在写/执行期 fail-closed 报 `400 invalid-fallback-binding`。在途 `pendingSpawn` 预留属显式创建调用，恒不受回落豁免直接报 `409`；当次调用显式传入非法 `model`/`effort`/`maxOutputTokens` 永不走回落，严格报 `400`。
 
-已提交的模型响应完整保存源模型身份 `model: "<providerId>/<modelId>"` 与有序内容块数组 `blocks`（元素为 `text`、`reasoning` 或 `image`）：
+## 7.3 解耦式 L2 `llm/` 架构、原生 `role: "event"` 四步线层投影与同源门控
 
-- **源模型绑定不透明签名隔离（Origin-Model-Bound Reasoning Signatures）**：`anthropic-messages`（`signature` / `redacted_thinking`）与 `openai-responses`（`encrypted_content`）返回的加密推理签名均与生成它的精确底层模型强绑定。出站序列化时，**仅当历史 `assistant` 记录的源 `model` 与本次请求目标 `<providerId>/<modelId>` 完全一致时**才原样回放不透明签名字段；一旦中途跨模型或跨协议热切换，自动剥离不兼容的不透明签名（对无明文的 `redacted_thinking` 安全跳过该块），杜绝远端网关因异构签名校验失败返回 HTTP `400 Invalid signature`。
-- **多模态图片内容寻址落盘与纯文本模型无损降级**：用户消息与工具 `toModelParts` 回执中的 `image` 块在提交锁外严格校验 Base64 与文件头魔数（`image/png`、`image/jpeg`、`image/webp`、`image/gif`，单图上限 `20 MiB`，严禁外部 URL）；原始字节超过 `8192` 时原子落盘至 `<session>.artifacts/<sha256>.bin` 并在日志中保存 `artifactRef`。若后续轮次将对话热切换至不含 `'image'` 模态的纯文本模型，历史消息中的 `image` 块在出站组装时无损降级为 `[Image omitted: mediaType=..., bytes=..., artifactRef=...]` 文本占位说明，无需重写历史日志即可平滑续接对话。
+L2 `llm/` 彻底拆分为正交无环子模块，三内置协议之间**零横向耦合**：
+- **纯基础层**：`sse`（纯增量 HTML SSE §9.2.6 分帧，跨分片 BOM、严格 UTF-8、总流与单帧 `1 MiB` 双上限）、`usage`（宽容安全非负整数五维归一）、`projection`（四步线层共享投影）、`wire`（共享 HTTP/SSE 驱动、错误信封与无散文 `isContextOverflow`）、`transportDiagnostics`（封闭 7 枚举 `transport.source` + 封闭 16 枚举 `INVALID_STREAM_REASONS` + 互斥 `publicDiagnostics` 白名单，默认零 `stderr`）。
+- **严格层内 DAG**：**`projection -> {chat_completions, openai_responses, anthropic_messages} -> estimate`**。三协议适配器模块严禁反向重导出 `estimate`。
 
-### 3. 合成工具记录（`synthetic: true`）在推理模型下的协议兼容
+### 1. 旁路采样双模式前缀缓存策略（`toolsMode: 'inherit' | 'disabled'`）
 
-部分强推理模型网关（典型如 `deepseek-reasoner`）实施严格的协议校验：**在当前活跃轮次最新一条 `role: 'user'` 消息之后出现的任何携带 `tool_calls` 的 `role: 'assistant'` 消息，请求载荷中必须包含 `reasoning_content` 字段，否则直接返回 HTTP `400` 错误**。
+- **主轮推理请求**：稳定序列化四段确定性 `tools[]` 数组（见 [第 15.1 节](15-context.md#151-八层确定性请求组装管线与四段工具排序)）。
+- **`conversation.sideband` 旁路请求**：默认 `toolsMode: 'inherit'` 逐字节保留目标对话锁定 `tools[]` 并设 `tool_choice: 'none'`（同时在接收流阶段先于 `length` 截断强制拒收任何违规工具调用报 `disallowed-tool-call`），实现 100% 远端 Prefix KV Cache 复用；当切换异构模型或希望省去工具 Schema Token 时可显式指定 `toolsMode: 'disabled'`，省略 `tools`/`tool_choice` 并确定性折叠历史工具交互为纯文本。
 
-当运行时在 `BoundaryCommit` 将跨对话咨询留痕（`conversation_consulted`）或收件箱投递（`conversation_inbox_delivery`）作为 `synthetic: true` 的成对工具记录回插进上下文时，协议序列化层强制执行两项规则：
+### 2. 全三协议同源路由门控（`model` + `modelBindingHash`）与非破坏工具净化
 
-1. **同边界批量合并**：同一步前汇合边界产生的 $k$ 条合成工具交互，统一合并编码为**单条** `role: 'assistant'` 消息（含 $k$ 个 `tool_calls` 项，`content: ""`）紧跟 $k$ 条对应的 `role: 'tool'` 回执消息，避免连续出现多个冗余空助手块。
-2. **`reasoning_content` 空串补齐**：若当前模型开启了推理模式且该合成 `assistant` 消息位于最新外部 `user` 消息之后，序列化器显式写出 `"reasoning_content": ""` 空字符串字段，确保所有推理模型网关 100% 合法通过且不引入虚假推理文本。
+- **同源路由门控 `isSameOriginModel(msg, activeModelKey, activeModelBindingHash)`**：真实 `assistant` 消息持久化源 `model` 与可选 `modelBindingHash`（`ModelPayload` 顶层透传当前 `(activeModelKey, activeModelBindingHash)`）。仅当历史消息与本次目标同源时，才回放不透明推理字段（Anthropic `signature`/`redacted_thinking`、Responses `encrypted_content`、Chat `reasoning_content`）；跨模型或同键换底层网关热切时全三协议一律剥离异源推理，`chat-completions` 同时跳过无文本无工具无推理的空助手步。
+- **确定性协议工具 ID 重映射（`buildProtocolToolIdMap`）**：仅扫描真实 `assistant.toolCalls[].id` 与 `role: "tool".callId`：全合规时零开销原样透传保 KV Cache；遇超长或非法字符 ID（如跨协议热切）在出站层按 `tc_<sha256_24>` 成对映射（Anthropic `^[A-Za-z0-9_-]{1,64}$`、Chat `<= 40`、Responses `<= 64`），零日志改写。
+- **历史工具参数非破坏净化（`sanitizeWireToolArguments`）**：空/空白归一 `"{}"`；合法有限 JSON 对象原样透传；合法非对象 JSON 包装为 `{"_value": parsed}`；非空非法/截断/非有限 JSON 包装为 `{"_raw": boundedUtf8Prefix(raw, 8192)}`（杜绝旧版退化 `{}`）。
+- **多模态有效图片谓词与纯文本降级**：有效内联图片统一定义为 `type === "image"` 且非空 `mediaType` 与非空 `data`；空文本块不抑制非空 `content` 回退；纯文本模型自动将历史图片降级为占位说明，无需改写日志。
 
-## 7.4 流式截断零容忍与有界重试规则
+### 3. 原生 `role: "event"` 四步共享线层投影
 
-1. **工具派发严格延后至完整流闭合**：流式接收 `delta` 期间绝不提前解析或派发半截工具参数；仅当收到完整 `result` 且流正常结束落盘后，才将 `toolCalls` 送入 `BatchAdmit` 准入。
-2. **`length` 截断熔断**：若模型因触及输出 Token 上限返回 `finish_reason: 'length'`，即使已输出的半截 JSON 字符串表面可解析，运行时一律判定为 `model-output-truncated` 错误，严禁执行半截响应中的任何工具调用或将其送入 `CompletionPolicy.validate`。
-3. **单层有界重试**：网络瞬态故障（连接重置、远端 `429` 或 `5xx`）在 `maxAttempts` 与剩余时间允许时，由运行时在**同一冻结 `requestRef`** 下登记新 `attempt` 重发逐字节一致的请求体；底层 HTTP 客户端禁止私自嵌套隐式重试。收到用户 `interrupt`、`cancel` 或确定性网关配置/凭证错误（`400`/`401`/`403`）时立即终止，绝不转入重试。
+Schema v7 不再使用合成工具对或 `syntheticCalls` 配对状态机，三内置协议在出站编码前共用单一四步管线：
+
+1. **剥离尾部 Layer 7 通知**：从消息尾部循环剥离连续的瞬态通知事件（`role === "event"` 且 `event ∈ { "task_board_notice", "tool_changes_notice" }`）。
+2. **`buildProtocolToolIdMap`**：仅扫描真实工具调用 ID，零合成 ID 劫持路径。
+3. **逐消息线层投影**：
+   - 所有 `role: "event"` 仅基于 `content` 与有效多模态 `parts`（`meta` 仅用于索引与审计，永不上送 LLM）投影为线层 `role: "user"`：
+     - `event === "compacted_context_anchor"`：原样透传 `content` + 有效图片 `parts`；
+     - 其余 11 类事件（`conversation_consulted`、`conversation_inbox_delivery`、`delegation_assigned`、`delegation_settled`、`route_handoff`、`tool_scheduling_results`、`strict_mode_nudge`、`task_board_settle_reminder`、`completion_settle_feedback` 等）：封装为 `<runtime_event name="${event}">${content}</runtime_event>` + 有效图片 `parts`；
+   - **Anthropic `lastPureUserIdx` 精确规则**：仅当投影出的 `user` 消息**独立不含 `tool_result` 块**时（如前缀 `compacted_context_anchor`，或纯文本 `assistant` 后的 `delegation_settled` / `conversation_inbox_delivery`）才刷新 `lastPureUserIdx`；当 `role: "event"`（尤其是同轮换路由追加的 `route_handoff`）紧随 `role: "tool"` 并合并进含 `tool_result` 的同一 `user` 消息时，**绝不刷新 `lastPureUserIdx`**，确保跨路由工具续行遇无签名旧路由助手步时正确降级省略 `thinking` 防 HTTP 400。
+4. **折回尾部 Layer 7 通知**：在 Anthropic BP3 与 thinking 校验完成后，按原序折叠追加至尾部 `user` 消息。
+
+## 7.4 协议感知 L2 输入 Token 估算（`llm/estimate`）
+
+`v0.20.0` 在三语言 L2 独立新增 **`llm/estimate`** 模块（公开根导出 `estimateInputTokens`），替代旧版固定按 Chat 结构粗估的做法：
+
+- 依据有效 `provider.type`（`'chat-completions' | 'openai-responses' | 'anthropic-messages'`，缺省 `'chat-completions'`）派发至对应协议的纯线层请求编码器计量出站 UTF-8 字节并换算估算 Token，并复用同一 `(activeModelKey, activeModelBindingHash)` 同源判定避免误剥离同源推理块；
+- **活图片先剥离防 Base64 灌水**：在调用协议编码器前统一剥离有效内联多模态图片 `parts`（视觉图片 Token 由独立瓦片规则核算，不将 Base64 文本灌入 JSON 字节估算）；
+- 使 `openai-responses` 专有 `reasoningSummary` 与 `anthropic-messages` 块结构均能如实反映在上下文预算评估、发前超窗门卫与压缩前缀拟合中。
+
+## 7.5 流式截断零容忍、封闭诊断与 `modelRetry` 有界步内重试
+
+1. **工具派发延后至完整流闭合 & `length` 截断熔断**：流式 `delta` 期间不提前派发工具；遇 `finish_reason: 'length'` 严格清空半截工具调用，绝不派发或送入 `CompletionPolicy.validate`。
+2. **全五用途步内退避重试（`Profile.limits.modelRetry`）**：覆盖 `turn | sideband | probe | compaction | recall` 全部五类采样，仅对封闭 4 码可重试集合（`transport`、`rate-limit`、`incomplete-stream`、`stream-idle-timeout`）在**同一冻结 `requestRef`** 下新建递增 `attempt` 退避重试（支持 HTTP `429`/`503`/`529` `Retry-After`、默认 `maxAttempts: 4, initialDelayMs: 500, maxDelayMs: 30_000, retryOnMidStream: true`），每次重试发射第 17 类 `WatchEvent` `attempt_retry`，退避睡眠 `0ms` 响应 `cancel > interrupt > turnDurationMs` 抢占；其余 11 类模型码（`context-overflow`、`model-auth`、`invalid-stream` 等）不可重试立即收敛（其中主轮 `context-overflow` 在启用 `compaction` 时按 [第 8.4 节](08-context-budget.md#84-统一压缩引擎基于-sideband-的异步阻塞与溢出恢复闭环) 执行单次阻塞压缩重发）。
+3. **无散文封闭 `invalid-stream` 诊断**：L2 协议错误统一产出封闭 16 枚举 `INVALID_STREAM_REASONS` 并经 `publicDiagnostics` 净化，底层 HTTP 客户端严禁私自嵌套隐式重试。

@@ -26,10 +26,10 @@ import {
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { BackgroundTasks } from '../runtime/scheduler/background.js';
 import type { Change } from '../storage/journal.js';
+import type { CommitMutex } from '../surface/concurrency.js';
 import { resolveProfileAllowedSkillIds } from '../surface/skills.js';
 import {
   surfaceSkillCanonical,
-  type CommitMutex,
   type HostSurfaceSnapshot,
 } from '../surface/snapshot.js';
 import {

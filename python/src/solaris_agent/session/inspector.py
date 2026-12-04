@@ -4,12 +4,11 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..errors import ServiceError
+from ..observation.artifacts import query_artifact_source, query_read_artifact
 from ..observation.indexed_reads import (
-    query_artifact_source,
     query_branches,
     query_message_summaries,
     query_messages_page,
-    query_read_artifact,
     query_tool_facts_by_refs,
     query_turns,
 )

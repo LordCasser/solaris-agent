@@ -7,6 +7,7 @@ pub mod skill;
 pub mod tool;
 
 pub use mcp_tool::{McpToolSource, define_mcp_tools};
+pub use provider::REASONING_EFFORTS;
 pub use profile::{
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BackgroundOptions, CompactionOptions, CompletionPolicy,
     ContextOptions, ConversationConfigurePatch, CredentialResolverFn, DEFAULT_APPROVAL_TIMEOUT_MS,

@@ -12,7 +12,7 @@ use crate::definitions::{
 use crate::records::conversation::ConversationToolPool;
 use crate::runtime::tools::builtin_catalog::{
     build_ask_user_tool, build_background_task_tool, build_conversation_ask_tool,
-    build_conversation_cancel_tool, build_conversation_close_tool,
+    build_conversation_cancel_tool, build_conversation_terminate_tool,
     build_conversation_configure_tool, build_conversation_delegate_tool,
     build_conversation_observe_tool, build_conversation_send_tool, build_conversation_spawn_tool,
     build_load_skill_tool, build_read_artifact_tool, build_recall_context_tool,
@@ -349,7 +349,7 @@ pub(crate) fn evaluate_conversation_tools(
     let (can_spawn, can_configure, can_manage_children, can_comm) = match &profile.delegation {
         Some(deleg) => {
             let spawn = rem_depth > 0
-                && deleg.max_active_children > 0
+                && deleg.max_open_children > 0
                 && !deleg.allowed_profiles.is_empty();
             let manage = spawn || has_any_descendants;
             let configure = deleg.allow_configure == Some(true) && manage;
@@ -408,7 +408,7 @@ pub(crate) fn evaluate_conversation_tools(
     }
     if can_manage_children {
         seg2_builtins.push(build_conversation_cancel_tool());
-        seg2_builtins.push(build_conversation_close_tool());
+        seg2_builtins.push(build_conversation_terminate_tool());
     }
     if can_comm {
         seg2_builtins.push(build_conversation_observe_tool());

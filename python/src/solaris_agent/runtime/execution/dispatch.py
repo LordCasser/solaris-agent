@@ -77,15 +77,15 @@ class BatchContext:
         self.scheduling_turn = scheduling_turn
         self.batch_abort = batch_abort
         self.batch_size = max(1, batch_size)
-        eff_surface = pinned_core if pinned_core is not None else getattr(driver.host, "surface", None)
-        providers = eff_surface.providers if eff_surface is not None else driver.host.providers
+        eff_surface = pinned_core if pinned_core is not None else driver.host._surface
+        providers = eff_surface.providers
         conv = driver.host.get_conversation(driver.cid)
         deleg = getattr(profile, "delegation", None)
         self.caller_can_spawn = bool(
             deleg is not None
             and isinstance(conv, dict)
             and conv.get("remainingDepth", 0) > 0
-            and deleg.get("maxActiveChildren", 0) > 0
+            and deleg.get("maxOpenChildren", 0) > 0
             and bool(deleg.get("allowedProfiles"))
         )
         self.context_tokens = resolve_conversation_context_tokens(
@@ -132,9 +132,9 @@ class BatchContext:
             or (hasattr(host, "is_closing") and host.is_closing(self.driver.cid))
         ):
             return
-        existing = host.records.get(f"call:{entry['callRef']}")
+        existing = host._journal.records.get(f"call:{entry['callRef']}")
         existing_dict = dict(existing) if isinstance(existing, dict) else {}
-        order = next_schedule_terminal_order(host.records, self.turn_id) if self.scheduling_enabled else None
+        order = next_schedule_terminal_order(host._journal.records, self.turn_id) if self.scheduling_enabled else None
         next_rec: dict[str, Any] = {
             "callRef": entry["callRef"],
             "callId": entry["callId"],
@@ -352,7 +352,7 @@ async def commit_batch_receipts(
                 )
                 cursor += 1
                 continue
-            raw_call = host.records.get(f"call:{entry['callRef']}")
+            raw_call = host._journal.records.get(f"call:{entry['callRef']}")
             ack = "running" if (isinstance(raw_call, dict) and raw_call.get("dispatchStarted")) else "queued"
             ack_content = json.dumps({"status": ack}, separators=(",", ":"))
             if scheduling_enabled and isinstance(raw_call, dict) and isinstance(raw_call.get("schedule"), dict):
@@ -408,7 +408,7 @@ async def commit_batch_receipts(
 
         if observed_items_by_target:
             marked_refs: set[str] = set()
-            for d in load_delegations_for_delegator_turn(host.records, cid, turn_id):
+            for d in load_delegations_for_delegator_turn(host._journal.records, cid, turn_id):
                 dref = d["delegationRef"]
                 if dref in marked_refs:
                     continue

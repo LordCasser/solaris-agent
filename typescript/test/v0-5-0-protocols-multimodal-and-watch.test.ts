@@ -611,7 +611,7 @@ test('v0.5.0 anthropic-messages <=4 cache_control breakpoints, total Usage.input
 
   // Inject a synthetic postEvent before hot-switching to `anthropic/claude-sonnet-4-6`:
   // BOTH opus signatures AND unsigned synthetic reasoning must be stripped -> zero HTTP 400!
-  await main.postEvent({ source: 'watcher', content: 'background check ok', wake: 'never' });
+  await main.postToInbox({ source: 'watcher', content: 'background check ok', wake: 'never' });
   await main.directive('followUp', [
     { type: 'model', model: 'anthropic/claude-sonnet-4-6' },
     { type: 'message', content: 'Summarize on sonnet' },
@@ -928,7 +928,7 @@ test('v0.5.0 WatchStream full event family, conversation-scoped isolation, 512-c
     id: 'main-w',
     instructions: 'ROOT_COORD',
     tools: ['scan_files'],
-    delegation: { allowedProfiles: ['child-w'], maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: ['child-w'], maxDepth: 2, maxOpenChildren: 2 },
   });
   const childProfile = makeProfile({
     id: 'child-w',
@@ -960,7 +960,7 @@ test('v0.5.0 WatchStream full event family, conversation-scoped isolation, 512-c
   // Run root AND child concurrently, then manual compact on C1
   await Promise.all([
     session.submit('root work'),
-    child.followUp('child work ' + 'Y'.repeat(500)),
+    child.submit('child work ' + 'Y'.repeat(500)),
   ]);
   await session.whenIdle();
   await child.compact({ focus: 'keep scan count' });
@@ -1175,7 +1175,7 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
     id: 'main-m',
     instructions: 'MAIN_COORD',
     tools: ['inspect_env'],
-    delegation: { allowedProfiles: ['worker-m'], maxDepth: 2, maxActiveChildren: 3 },
+    delegation: { allowedProfiles: ['worker-m'], maxDepth: 2, maxOpenChildren: 3 },
     humanInteraction: { allowAskUser: true, askTimeoutMs: 10_000 },
   });
   const workerProfile = makeProfile({
@@ -1242,12 +1242,12 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
 
   // 1) postEvent to closed `wt-child` -> 409 target-closed!
   await assert.rejects(
-    () => wtChild.postEvent({ source: 'monitor', content: 'late ping' }),
+    () => wtChild.postToInbox({ source: 'monitor', content: 'late ping' }),
     (err: unknown) => err instanceof ServiceError && err.code === 'target-closed' && err.status === 409,
   );
 
   // 2) While `main` is awaiting `ask_user`, post 3 coalesced schedule ticks with `wake: 'always'` + requestId idempotency check!
-  const p1 = await main.postEvent({
+  const p1 = await main.postToInbox({
     source: 'schedule',
     content: 'tick-1',
     data: { n: 1 },
@@ -1264,7 +1264,7 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
   assert.equal(p1.requestId, 'pe-req-1');
   assert.ok(typeof p1.commitSeq === 'number' && p1.commitSeq > 0);
 
-  const p1Replay = await main.postEvent({
+  const p1Replay = await main.postToInbox({
     source: 'schedule',
     content: 'tick-1',
     data: { n: 1 },
@@ -1277,18 +1277,18 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
   assert.equal(p1Replay.commitSeq, p1.commitSeq);
 
   await assert.rejects(
-    () => main.postEvent({ source: 'schedule', content: 'DIFFERENT', requestId: 'pe-req-1' }),
+    () => main.postToInbox({ source: 'schedule', content: 'DIFFERENT', requestId: 'pe-req-1' }),
     (err: unknown) => err instanceof ServiceError && err.code === 'request-id-conflict' && err.status === 409,
   );
 
-  const p2 = await main.postEvent({
+  const p2 = await main.postToInbox({
     source: 'schedule',
     content: 'tick-2',
     data: { n: 2 },
     coalesceKey: 'loop:check',
     wake: 'always',
   });
-  const p3 = await main.postEvent({
+  const p3 = await main.postToInbox({
     source: 'schedule',
     content: 'tick-3',
     data: { n: 3 },
@@ -1327,7 +1327,7 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
   );
 
   // 3) Verify `wake: 'if_active'` and `wake: 'never'` do NOT wake `Idle` `host-c1`, and `Paused` is NEVER unfrozen by `wake: 'always'`!
-  const idleNoWake = await hostChild.postEvent({ source: 'probe', content: 'dormant-1', wake: 'if_active' });
+  const idleNoWake = await hostChild.postToInbox({ source: 'probe', content: 'dormant-1', wake: 'if_active' });
   assert.equal(idleNoWake.status, 'queued');
   assert.equal(idleNoWake.delivery, 'queued_idle');
   assert.equal(idleNoWake.woke, false);
@@ -1337,7 +1337,7 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
 
   await hostChild.interrupt([]); // Park host-c1 in Paused(user_interrupt)
   assert.equal(hostChild.record().lifecycle, 'paused');
-  const pausedPost = await hostChild.postEvent({ source: 'alert', content: 'while-paused', wake: 'always' });
+  const pausedPost = await hostChild.postToInbox({ source: 'alert', content: 'while-paused', wake: 'always' });
   assert.equal(pausedPost.status, 'queued');
   assert.equal(pausedPost.delivery, 'queued_paused');
   assert.equal(pausedPost.woke, false);
@@ -1352,7 +1352,7 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
 
   // And on `Idle` `main`, `wake: 'always'` atomically wakes a fresh Turn with `delivery: 'woke_idle_turn'` and `turnId`!
   const turnsBeforeWake = main.turns().length;
-  const woken = await session.postEvent({ source: 'goal', content: 'idle wake check', wake: 'always' });
+  const woken = await session.postToInbox({ source: 'goal', content: 'idle wake check', wake: 'always' });
   assert.equal(woken.status, 'woken');
   assert.equal(woken.delivery, 'woke_idle_turn');
   assert.equal(woken.woke, true);
@@ -1491,11 +1491,11 @@ test('v0.5.0 compact({ focus }) preempts background compaction with maxOutputTok
   })();
 
   // Turn 1: seed closed units
-  await main1.followUp('Seed 1 ' + 'A'.repeat(2400));
+  await main1.submit('Seed 1 ' + 'A'.repeat(2400));
   await main1.whenIdle();
 
   // Turn 2: crosses 0.15 soft watermark -> triggers focus-less background compaction #1 (held open!)
-  await main1.followUp('Seed 2 ' + 'B'.repeat(2400));
+  await main1.submit('Seed 2 ' + 'B'.repeat(2400));
   await bgStarted.promise;
 
   // Call `compact({ focus })` while background compaction #1 is in flight -> MUST preempt #1 and run #2 with focus!
@@ -1511,7 +1511,7 @@ test('v0.5.0 compact({ focus }) preempts background compaction with maxOutputTok
   assert.ok(seenCompactionPrompts[1]!.includes('<compaction_focus>\nKeep deadlock stack trace and fix\n</compaction_focus>'));
 
   // Run Turn 3 that spawns the persistent child process AND verifies `compacted_context_anchor` carries `scope: "replaced_history_only"`!
-  await main1.followUp('spawn-daemon');
+  await main1.submit('spawn-daemon');
   await session1.whenIdle();
   assert.ok(childPid !== undefined && childPid > 0);
 
@@ -1761,7 +1761,7 @@ test('v0.5.0 Round 2 P0-2: anthropic-messages thinking budget clamping & auto-om
   await session.whenIdle();
   assert.deepEqual(seenForegroundReqs[0]!.thinking, { type: 'enabled', budget_tokens: 7168 });
 
-  await main.postEvent({ source: 'watcher', content: 'Async build event', wake: 'always' });
+  await main.postToInbox({ source: 'watcher', content: 'Async build event', wake: 'always' });
   await session.whenIdle();
   assert.deepEqual(seenForegroundReqs[1]!.thinking, { type: 'enabled', budget_tokens: 7168 }, 'v0.17.0 postEvent projects to pure user message so thinking stays enabled');
 
@@ -1772,7 +1772,7 @@ test('v0.5.0 Round 2 P0-2: anthropic-messages thinking budget clamping & auto-om
   // Scenario B: Compaction (`compacted_context_anchor`) + postEvent wake -> both project to pure user messages, so thinking STAYS ENABLED!
   const cmpRes = await main.compact();
   assert.equal(cmpRes.compacted, true);
-  await main.postEvent({ source: 'cron', content: 'Wake right after compaction', wake: 'always' });
+  await main.postToInbox({ source: 'cron', content: 'Wake right after compaction', wake: 'always' });
   await session.whenIdle();
   assert.deepEqual(seenForegroundReqs[3]!.thinking, { type: 'enabled', budget_tokens: 7168 }, 'v0.17.0 compaction anchor + postEvent project to pure user so thinking stays enabled');
 
@@ -1941,7 +1941,7 @@ test('v0.5.0 Round 2 P0-4, P0-5, & P1-2: postEvent artifactRefs (400/404/read_ar
     models: { default: 'prov/vision-m' },
     tools: ['produce_big_evidence', 'huge_mm_tool', 'slow_child_work'],
     context: { maxToolOutputBytes: 8_192 },
-    delegation: { allowedProfiles: ['slow-p', 'reader-p'], maxDepth: 2, maxActiveChildren: 3 },
+    delegation: { allowedProfiles: ['slow-p', 'reader-p'], maxDepth: 2, maxOpenChildren: 3 },
   });
   const slowProfile = defineProfile({
     id: 'slow-p',
@@ -1998,18 +1998,18 @@ test('v0.5.0 Round 2 P0-4, P0-5, & P1-2: postEvent artifactRefs (400/404/read_ar
 
   // 2) P0-4: `postEvent.artifactRefs` Stage 1 format error (400) & Stage 2 missing ref error (404 + zero commitSeq change)!
   await assert.rejects(
-    () => readerChild.postEvent({ source: 'host', content: 'bad format', artifactRefs: ['not-a-valid-sha256'] }),
+    () => readerChild.postToInbox({ source: 'host', content: 'bad format', artifactRefs: ['not-a-valid-sha256'] }),
     (err: unknown) => err instanceof ServiceError && err.code === 'invalid-input' && err.status === 400,
   );
   const seqBefore404 = session.activity().commitSeq;
   await assert.rejects(
-    () => readerChild.postEvent({ source: 'host', content: 'missing ref', artifactRefs: ['0'.repeat(64)] }),
+    () => readerChild.postToInbox({ source: 'host', content: 'missing ref', artifactRefs: ['0'.repeat(64)] }),
     (err: unknown) => err instanceof ServiceError && err.code === 'artifact-not-found' && err.status === 404,
   );
   assert.equal(session.activity().commitSeq, seqBefore404, '404 artifact-not-found MUST write zero journal commits');
 
   // Valid `artifactRefs` handoff via `postEvent` -> `reader-c1` wakes and reads it via `read_artifact`!
-  const handoffRes = await readerChild.postEvent({
+  const handoffRes = await readerChild.postToInbox({
     source: 'host-pipeline',
     content: 'Inspect handed-off evidence',
     artifactRefs: [validArtifactRef],
@@ -2028,7 +2028,7 @@ test('v0.5.0 Round 2 P0-4, P0-5, & P1-2: postEvent artifactRefs (400/404/read_ar
   }
   assert.equal(main.phase(), 'SuspendedWait');
 
-  const silentPost = await main.postEvent({
+  const silentPost = await main.postToInbox({
     source: 'monitor',
     content: 'quiet-background-note',
     wake: 'never',

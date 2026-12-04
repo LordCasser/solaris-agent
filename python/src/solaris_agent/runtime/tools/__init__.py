@@ -50,6 +50,13 @@ from .evidence import (
     utf8_char_end,
     validate_and_resolve_transferred_artifacts,
 )
+from .image_artifact import (
+    load_binary_artifact,
+    persist_binary_artifact,
+    persist_content_parts,
+    project_parts_for_model,
+)
+from .mcp_tool import McpToolSource, convert_face, define_mcp_tools
 from .projection import build_skill_overflow_preview, projected_content
 from .records import call_change, error_content, next_schedule_terminal_order
 from .schema import argument_violation
@@ -78,6 +85,7 @@ __all__ = [
     "MAX_READ_ARTIFACT_LIMIT",
     "MESSAGE_TOOL_ARGUMENTS_INLINE_BYTES",
     "MODEL_OUTPUT_BYTES",
+    "McpToolSource",
     "RESERVED_SUMMARY_KEYS",
     "SUBMIT_TURN_OUTPUT_NAME",
     "address_display",
@@ -89,6 +97,8 @@ __all__ = [
     "call_change",
     "can_conversation_access_artifact",
     "compute_producer_ref",
+    "convert_face",
+    "define_mcp_tools",
     "encode_artifact_page",
     "error_content",
     "evaluate_turn_output",
@@ -97,11 +107,15 @@ __all__ = [
     "has_own_persisted_artifacts",
     "has_transferred_artifacts",
     "is_oversized_raw_arguments",
+    "load_binary_artifact",
     "load_evidence_value",
     "minimal_argument_summary",
     "next_schedule_terminal_order",
     "parse_strict_finite_json",
+    "persist_binary_artifact",
+    "persist_content_parts",
     "persist_raw_arguments",
+    "project_parts_for_model",
     "projected_content",
     "read_artifact_page",
     "reference_prepared",

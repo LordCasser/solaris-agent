@@ -413,13 +413,13 @@ test('SIGKILL right after Directive + reparent preserves single-batch idempotenc
     id: 'main',
     instructions: 'Root.',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['child'], maxDepth: 3, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['child'], maxDepth: 3, maxOpenChildren: 4 },
   });
   const childProfile = defineProfile({
     id: 'child',
     instructions: 'Child.',
     models: { default: 'prov/fast' },
-    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['child'], maxDepth: 2, maxOpenChildren: 4 },
   });
 
   const server = await createAgentServer({

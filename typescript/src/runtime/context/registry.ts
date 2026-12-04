@@ -297,13 +297,13 @@ export const CONVERSATION_CANCEL_TOOL: ToolDefinition = {
   idempotent: false,
 };
 
-/** Built-in `conversation_close`: permanently close a strict descendant conversation subtree and reclaim active child slots. */
-export const CONVERSATION_CLOSE_TOOL: ToolDefinition = {
-  name: 'conversation_close',
+/** Built-in `conversation_terminate`: permanently terminate a strict descendant conversation subtree and reclaim open child slots. */
+export const CONVERSATION_TERMINATE_TOOL: ToolDefinition = {
+  name: 'conversation_terminate',
   description:
-    'Permanently close a strict descendant conversation subtree (cancelling any active work and releasing active child slots). '
+    'Permanently terminate a strict descendant conversation subtree on the current branch (cancelling any active work and releasing open child slots). '
     + 'Idempotent on already-closed descendant subtrees; fails with not-descendant for non-descendants. '
-    + 'Closed conversations remain readable via conversation_ask and conversation_observe.',
+    + 'Terminated conversations enter lifecycle "closed" and remain readable via conversation_ask and conversation_observe.',
   parameters: {
     type: 'object',
     properties: {

@@ -1,5 +1,6 @@
 /** Optional single-call synthesis helper for `recall_context` lexical queries (zero business IAM). */
-import { estimateInputTokens } from '../../llm/protocol.js';
+import type { ProviderType } from '../../definitions/provider.js';
+import { estimateInputTokens } from '../../llm/estimate.js';
 import type { ModelMessage, ModelResult } from '../../llm/types.js';
 import { isJsonObject } from '../../util/json.js';
 import { hitOffset, type RecallItem } from './recall.js';
@@ -21,7 +22,7 @@ export function buildRecallSynthesisMessages(
   query: string,
   candidates: readonly RecallItem[],
   phrase: string,
-  bounds: { model: string; maxOutputTokens: number; contextTokens: number },
+  bounds: { model: string; maxOutputTokens: number; contextTokens: number; protocol?: ProviderType },
 ): ModelMessage[] | null {
   if (candidates.length === 0) return null;
   const allowance = bounds.contextTokens - bounds.maxOutputTokens;
@@ -54,7 +55,7 @@ export function buildRecallSynthesisMessages(
       { role: 'system', content: RECALL_SYNTHESIS_INSTRUCTION },
       { role: 'user', content: `Historical evidence only.\n${JSON.stringify(payload)}` },
     ];
-    if (estimateInputTokens({ model: bounds.model, maxOutputTokens: bounds.maxOutputTokens, messages }) < allowance) {
+    if (estimateInputTokens({ model: bounds.model, maxOutputTokens: bounds.maxOutputTokens, messages }, bounds.protocol) < allowance) {
       return messages;
     }
     if (windowBytes <= 64) return null;

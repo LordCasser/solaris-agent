@@ -404,7 +404,7 @@ def test_binding_fallback_default_effort_narrowing_model_retirement_write_bounda
                 effort="high",
                 max_output_tokens=6_000,
             )
-            await closed_child.close()
+            await closed_child.terminate()
 
             await sess.submit("hello initial " + ("Z" * 400))
             await sess.when_idle()
@@ -417,7 +417,7 @@ def test_binding_fallback_default_effort_narrowing_model_retirement_write_bounda
 
             # Read/aux consumers resolve in memory with ZERO disk write to activeBinding
             assert sess.get_conversation("main")["activeBinding"]["effort"] == "high"
-            pre_seq = sess.journal.seq
+            pre_seq = sess._journal.seq
             _ = sess.conversations.get("main").context_budget()
             _ = sess.conversations.get("main").context()
             probe_res = await sess.conversations.get("main").probe(prompt="quick check")
@@ -425,7 +425,7 @@ def test_binding_fallback_default_effort_narrowing_model_retirement_write_bounda
             assert "reasoningEffort" not in proto.requests[-1]["payload"]
             # activeBinding on disk was NOT mutated by read/aux!
             assert sess.get_conversation("main")["activeBinding"]["effort"] == "high"
-            assert sess.journal.seq >= pre_seq  # probe recorded accounting only
+            assert sess._journal.seq >= pre_seq  # probe recorded accounting only
 
             # Narrow pro reasoningEfforts -> ["low"] (single -> Tier 2 fallback "low"!)
             await srv.update_surface(
@@ -642,7 +642,7 @@ def test_binding_fallback_inflight_pending_spawn_and_rewind_reintroduces_entity(
             id="main",
             instructions="main",
             models={"default": "prov/fast", "allowed": ["prov/fast", "prov/pro", "prov/alt"]},
-            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 2},
+            delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 2},
         )
         p_worker = define_profile(
             id="worker",
@@ -697,7 +697,7 @@ def test_binding_fallback_inflight_pending_spawn_and_rewind_reintroduces_entity(
                 id="main",
                 instructions="main",
                 models={"default": "prov/fast", "allowed": ["prov/fast", "prov/alt"]},
-                delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxActiveChildren": 2},
+                delegation={"allowedProfiles": ["worker"], "maxDepth": 2, "maxOpenChildren": 2},
             )
             p_worker_fast = define_profile(
                 id="worker",
@@ -871,14 +871,14 @@ def test_compact_tombstones_batched_close_crash_recovery_reparent_and_root_guard
                 ]
                 sess.commit_changes(chunk)
 
-            seq_before_close = sess.journal.seq
-            closed_rec = await c_root.close()
+            seq_before_close = sess._journal.seq
+            closed_rec = await c_root.terminate()
             assert closed_rec["lifecycle"] == "closed"
             assert sess.conversations.foreground().id == "main"
-            assert point_ready(sess.records, journal=sess.journal) is True
+            assert point_ready(sess._journal.records, journal=sess._journal) is True
 
             # Verify multi-batch close wrote > 1 journal rows and satisfied all 3 atomicity invariants!
-            journal_path = Path(sess.journal.path)
+            journal_path = Path(sess._journal.path)
             all_rows = [json.loads(line) for line in journal_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             close_rows = [r for r in all_rows if r["seq"] > seq_before_close]
             assert len(close_rows) >= 2
@@ -903,11 +903,11 @@ def test_compact_tombstones_batched_close_crash_recovery_reparent_and_root_guard
             assert any(ch["id"].startswith("point:") for ch in close_rows[-1]["changes"])
 
             # Verify compact tombstones stripped bulky payloads while preserving identity keys
-            pd_tomb = sess.records[pending_directive_key("sub_root", "req_pd_compact_1")]
+            pd_tomb = sess._journal.records[pending_directive_key("sub_root", "req_pd_compact_1")]
             assert pd_tomb["status"] == "cancelled"
             assert "behaviors" not in pd_tomb and "message" not in pd_tomb
             assert pd_tomb["requestId"] == "req_pd_compact_1"
-            im_tomb = sess.records[inbox_key("sub_root", "im_0000")]
+            im_tomb = sess._journal.records[inbox_key("sub_root", "im_0000")]
             assert im_tomb["status"] == "cancelled"
             assert "content" not in im_tomb and "data" not in im_tomb
             assert im_tomb["messageId"] == "im_0000" and im_tomb["source"] == "monitor"
@@ -937,7 +937,7 @@ def test_compact_tombstones_batched_close_crash_recovery_reparent_and_root_guard
             hc["activeTurnId"] = "t_hc"
             hc["stagedEvents"] = [{"event": "route_handoff", "content": "dirty"}]
             hc["messageCount"] = 1
-            sm = dict(sess.records["session:meta"])
+            sm = dict(sess._journal.records["session:meta"])
             sm["foregroundConversationId"] = "half_closed"
             # Also test ephemeral root guard: corrupt root retention to ephemeral + active turn
             root_c = dict(sess.get_conversation("main"))
@@ -1031,13 +1031,13 @@ def test_compact_tombstones_batched_close_crash_recovery_reparent_and_root_guard
                     "createdAt": stamp,
                 }),
             ])
-            assert point_ready(sess.records, journal=sess.journal) is False
+            assert point_ready(sess._journal.records, journal=sess._journal) is False
             await sess.close()
 
             sess_rec = await srv.open_session("batched")
             rec_res = await sess_rec.recover()
             assert "half_closed" in rec_res["recoveredConversations"]
-            assert point_ready(sess_rec.records, journal=sess_rec.journal) is True
+            assert point_ready(sess_rec._journal.records, journal=sess_rec._journal) is True
             # Root conversation MUST NEVER auto-close even if marked ephemeral!
             assert sess_rec.get_conversation("main")["lifecycle"] == "idle"
             # Foreground reset to main
@@ -1048,12 +1048,12 @@ def test_compact_tombstones_batched_close_crash_recovery_reparent_and_root_guard
             assert hc_after["stagedEvents"] == []
             assert "activeTurnId" not in hc_after
             assert hc_after["messageCount"] == 2
-            assert sess_rec.records["interaction:hc_int"]["status"] == "cancelled"
-            assert sess_rec.records["delegation:hc_del"]["status"] == "closed"
-            assert sess_rec.records[pending_directive_key("half_closed", "hc_pd")]["status"] == "cancelled"
-            assert "behaviors" not in sess_rec.records[pending_directive_key("half_closed", "hc_pd")]
-            assert sess_rec.records[inbox_key("half_closed", "hc_im")]["status"] == "cancelled"
-            assert "content" not in sess_rec.records[inbox_key("half_closed", "hc_im")]
+            assert sess_rec._journal.records["interaction:hc_int"]["status"] == "cancelled"
+            assert sess_rec._journal.records["delegation:hc_del"]["status"] == "closed"
+            assert sess_rec._journal.records[pending_directive_key("half_closed", "hc_pd")]["status"] == "cancelled"
+            assert "behaviors" not in sess_rec._journal.records[pending_directive_key("half_closed", "hc_pd")]
+            assert sess_rec._journal.records[inbox_key("half_closed", "hc_im")]["status"] == "cancelled"
+            assert "content" not in sess_rec._journal.records[inbox_key("half_closed", "hc_im")]
             await sess_rec.close()
         finally:
             await srv.close()
@@ -1258,23 +1258,23 @@ def test_o1_confirmed_calibration_anti_poisoning_warm_cold_rewind_and_no_compact
             # Turn 1: rawEst >= 4096, unconfirmed input -> ratio MUST stay 1.0
             await main.submit("U" * 16_000)
             await sess.when_idle()
-            assert resolve_input_token_calibration_ratio(sess.journal, "main", "prov/cal", bhash, None) == 1.0
+            assert resolve_input_token_calibration_ratio(sess._journal, "main", "prov/cal", bhash, None) == 1.0
 
             # Turn 2: confirmed input 15_000 > rawEst (~5_500) -> ratio == 2.5 (clamped)
             await main.submit("step 2")
             await sess.when_idle()
-            r_high = resolve_input_token_calibration_ratio(sess.journal, "main", "prov/cal", bhash, None)
+            r_high = resolve_input_token_calibration_ratio(sess._journal, "main", "prov/cal", bhash, None)
             assert r_high > 1.8
             sp_high = sess.safe_points()[-1]["pointId"]
 
             # Turn 3: same view, newer confirmed input 4_500 <= rawEst -> ratio drops back to 1.0!
             await main.submit("step 3")
             await sess.when_idle()
-            assert resolve_input_token_calibration_ratio(sess.journal, "main", "prov/cal", bhash, None) == 1.0
+            assert resolve_input_token_calibration_ratio(sess._journal, "main", "prov/cal", bhash, None) == 1.0
 
             # Rewind back to sp_high -> O(1) slot restored to r_high!
             await sess.rewind(point_id=sp_high)
-            r_rewound = resolve_input_token_calibration_ratio(sess.journal, "main", "prov/cal", bhash, None)
+            r_rewound = resolve_input_token_calibration_ratio(sess._journal, "main", "prov/cal", bhash, None)
             assert r_rewound == pytest.approx(r_high)
 
             # Simulate late pre-compaction request finishing AFTER explicit manual compact()!
@@ -1296,7 +1296,7 @@ def test_o1_confirmed_calibration_anti_poisoning_warm_cold_rewind_and_no_compact
             # Explicit manual compact() STILL works even when Profile.context.compaction is omitted!
             cv = await main.compact()
             assert cv is not None
-            assert resolve_input_token_calibration_ratio(sess.journal, "main", "prov/cal", bhash, cv) == 1.0
+            assert resolve_input_token_calibration_ratio(sess._journal, "main", "prov/cal", bhash, cv) == 1.0
 
             # Now late attempt for pre_comp_req_ref commits AFTER compaction!
             sess.commit_accounting_changes([
@@ -1315,15 +1315,15 @@ def test_o1_confirmed_calibration_anti_poisoning_warm_cold_rewind_and_no_compact
                 })
             ])
             # Because pre_comp_req_ref was frozen BEFORE compaction, calibration ratio MUST stay 1.0!
-            assert resolve_input_token_calibration_ratio(sess.journal, "main", "prov/cal", bhash, cv) == 1.0
+            assert resolve_input_token_calibration_ratio(sess._journal, "main", "prov/cal", bhash, cv) == 1.0
 
             # Warm open vs Cold open (delete index/) parity check!
-            journal_idx_dir = Path(sess.journal.path).parent / "index"
+            journal_idx_dir = Path(sess._journal.path).parent / "index"
             await sess.close()
 
             sess_warm = await srv.open_session("cal_sess")
             warm_ratio = resolve_input_token_calibration_ratio(
-                sess_warm.journal, "main", "prov/cal", bhash, sess_warm.records.get("conv:main:compaction")
+                sess_warm._journal, "main", "prov/cal", bhash, sess_warm._journal.records.get("conv:main:compaction")
             )
             await sess_warm.close()
 
@@ -1331,7 +1331,7 @@ def test_o1_confirmed_calibration_anti_poisoning_warm_cold_rewind_and_no_compact
                 shutil.rmtree(journal_idx_dir)
             sess_cold = await srv.open_session("cal_sess")
             cold_ratio = resolve_input_token_calibration_ratio(
-                sess_cold.journal, "main", "prov/cal", bhash, sess_cold.records.get("conv:main:compaction")
+                sess_cold._journal, "main", "prov/cal", bhash, sess_cold._journal.records.get("conv:main:compaction")
             )
             assert warm_ratio == cold_ratio == 1.0
             await sess_cold.close()
@@ -1450,16 +1450,16 @@ def test_recall_presend_budget_fallback_and_sideband_on_complete_throw(tmp_path:
             def _boom(_res: dict[str, Any], _commit: Any) -> None:
                 raise RuntimeError("on_complete crashed")
 
-            before_attempts = {k for k in sess.records if k.startswith("attempt:")}
+            before_attempts = {k for k in sess._journal.records if k.startswith("attempt:")}
             with pytest.raises(RuntimeError, match="on_complete crashed"):
                 await sess.conversations.get("main").sideband(directive_prompt="ping", on_complete=_boom)
 
-            new_attempts = [sess.records[k] for k in sess.records if k.startswith("attempt:") and k not in before_attempts]
+            new_attempts = [sess._journal.records[k] for k in sess._journal.records if k.startswith("attempt:") and k not in before_attempts]
             assert len(new_attempts) == 1
             assert new_attempts[0]["status"] == "succeeded"
             req_ref = new_attempts[0]["requestRef"]
-            assert isinstance(sess.records[f"request:{req_ref}"].get("result"), dict)
-            assert point_ready(sess.records, journal=sess.journal) is True
+            assert isinstance(sess._journal.records[f"request:{req_ref}"].get("result"), dict)
+            assert point_ready(sess._journal.records, journal=sess._journal) is True
             await sess.close()
         finally:
             await srv.close()
@@ -1546,7 +1546,7 @@ def test_pillar4_extra_edges_queued_pd_drain_fallback_idempotency_and_failed_con
 
             # Verify compact cancel tombstones preserve requestId idempotency & conflict on post_event
             child = await sess.conversations.create(profile_id="main", parent_id="main", conversation_id="c_idem")
-            pe1 = await sess.post_event(
+            pe1 = await sess.post_to_inbox(
                 source="timer",
                 content="HUGE_EVENT_" + ("E" * 8_000),
                 conversation_id="c_idem",
@@ -1554,13 +1554,13 @@ def test_pillar4_extra_edges_queued_pd_drain_fallback_idempotency_and_failed_con
                 request_id="pe_req_1",
             )
             assert pe1["replayed"] is False
-            await child.close()
+            await child.terminate()
             # Compact tombstone stripped content
-            tomb = sess.records[inbox_key("c_idem", pe1["messageId"])]
+            tomb = sess._journal.records[inbox_key("c_idem", pe1["messageId"])]
             assert tomb["status"] == "cancelled" and "content" not in tomb
             # Closed target rejects new post_event with 409 target-closed
             with pytest.raises(ServiceError) as exc_tc:
-                await sess.post_event(
+                await sess.post_to_inbox(
                     source="timer",
                     content="HUGE_EVENT_" + ("E" * 8_000),
                     conversation_id="c_idem",
@@ -1616,7 +1616,7 @@ def test_pillar4_extra_edges_queued_pd_drain_fallback_idempotency_and_failed_con
             await s_nc.when_idle()
             assert s_nc.turns("main")[-1]["status"] == "failed"
             # Failed attempt with finalized "input" WAS accepted into O(1) calibration slot!
-            ratio_after_fail = resolve_input_token_calibration_ratio(s_nc.journal, "main", "prov/cal", bhash_nc, None)
+            ratio_after_fail = resolve_input_token_calibration_ratio(s_nc._journal, "main", "prov/cal", bhash_nc, None)
             assert ratio_after_fail > 1.5
 
             # Crossing 0.75 watermark + receiving upstream context-overflow trigger ZERO auto-compaction when compaction=None!

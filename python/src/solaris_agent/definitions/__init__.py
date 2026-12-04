@@ -1,4 +1,4 @@
-"""Public declaration factories and validators for Profile, Tool, Provider, and MCP."""
+"""Public declaration factories and validators for Profile, Tool, Provider, and Skill."""
 
 from .config_options import (
     CONVERSATION_ID,
@@ -8,7 +8,6 @@ from .config_options import (
     is_json_object,
     is_reasoning_effort,
 )
-from .mcp_tool import McpToolSource, convert_face, define_mcp_tools
 from .profile import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
     DEFAULT_APPROVAL_TIMEOUT_MS,
@@ -146,7 +145,6 @@ __all__ = [
     "MIN_BATCH_PER_CALL_OUTPUT_BYTES",
     "MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES",
     "MIN_TOOL_OUTPUT_BYTES",
-    "McpToolSource",
     "PROFILE_ID",
     "ParsedSkill",
     "ProfileDefinition",
@@ -172,10 +170,8 @@ __all__ = [
     "VALID_SKILL_DISCLOSURES",
     "VALID_SKILL_RESOURCE_KINDS",
     "classify_skill_resource_kind",
-    "convert_face",
     "default_model_retry",
     "default_output_limit_field",
-    "define_mcp_tools",
     "define_profile",
     "define_tool",
     "is_json_object",

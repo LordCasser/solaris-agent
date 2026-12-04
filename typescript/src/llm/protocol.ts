@@ -1,8 +1,7 @@
 /** Built-in OpenAI-compatible Chat Completions (`POST /chat/completions`) streaming adapter.
  *
- *  Cleanly separates request encoding (`wireInput`), static input token estimation
- *  (`estimateInputTokens`), pure synchronous stream state machine (`ChatStreamDecoder`),
- *  and thin HTTP/SSE wrapper (`streamChatCompletions` / `chatCompletions`). */
+ *  Cleanly separates request encoding (`wireInput`), pure synchronous stream state machine
+ *  (`ChatStreamDecoder`), and thin HTTP/SSE wrapper (`streamChatCompletions` / `chatCompletions`). */
 import {
   resolveEffectiveProvider,
   stripModelTransportOverrides,
@@ -318,52 +317,6 @@ export function wireInput(
       : {}),
     ...(payload.effort !== undefined ? { reasoning_effort: payload.effort } : {}),
   };
-}
-
-/** Estimate visual tokens of one image content part using standard 512x512 tile accounting. */
-export function estimateImagePartTokens(width?: number, height?: number): number {
-  if (
-    typeof width === 'number'
-    && Number.isFinite(width)
-    && width > 0
-    && typeof height === 'number'
-    && Number.isFinite(height)
-    && height > 0
-  ) {
-    const tiles = Math.ceil(width / 512) * Math.ceil(height / 512);
-    return Math.min(2560, Math.max(255, tiles * 170 + 85));
-  }
-  return 1600;
-}
-
-export function estimateInputTokens(payload: ModelPayload): number {
-  let imageTokens = 0;
-  let sawLiveImage = false;
-  for (const msg of payload.messages) {
-    if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasLiveImagePart(msg.parts)) {
-      sawLiveImage = true;
-      for (const part of msg.parts!) {
-        const img = liveImagePart(part);
-        if (img !== null) {
-          imageTokens += estimateImagePartTokens(img.width, img.height);
-        }
-      }
-    }
-  }
-  if (!sawLiveImage) {
-    return Math.ceil(Buffer.byteLength(JSON.stringify(wireInput(payload)), 'utf8') / 3);
-  }
-  const strippedMessages: ModelMessage[] = payload.messages.map(msg => {
-    if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasLiveImagePart(msg.parts)) {
-      const { parts: _parts, ...rest } = msg;
-      return rest as ModelMessage;
-    }
-    return msg;
-  });
-  const textTokens = Math.ceil(
-    Buffer.byteLength(JSON.stringify(wireInput({ ...payload, messages: strippedMessages })), 'utf8') / 3,
-  );
-  return textTokens + imageTokens;
 }
 
 function mapChatFinishReason(rawReason: unknown): ModelResult['stop'] | undefined {

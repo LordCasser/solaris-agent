@@ -1025,9 +1025,9 @@ test('v0.11.1 E2E openai-responses with Layer 7 (task_board + dynamic MCP tool_c
   assert.ok(input2.some(i => i.type === 'reasoning'), 'same-origin Step 1 reasoning replayed alongside settle feedback');
 
   // Inject postEvent (`conversation_inbox_delivery`) + dynamic MCP tool group (`tool_changes_notice`) -> Turn 2!
-  await main.postEvent({ source: 'ci', content: 'build passed', wake: 'never' });
+  await main.postToInbox({ source: 'ci', content: 'build passed', wake: 'never' });
   await server.updateSurface({ toolGroups: { 'mcp:gh': { tools: [mcpTool], kind: 'mcp', delivery: 'deferred' } } });
-  await main.followUp('Finish audit');
+  await main.submit('Finish audit');
   await session.whenIdle();
   assert.equal(seenRequests.length, 3);
 

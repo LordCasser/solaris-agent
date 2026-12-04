@@ -32,7 +32,7 @@ def test_p0_1_child_birth_tools_intersection_and_non_escalation(tmp_path: Path):
             instructions="Parent",
             models={"default": "prov/fast"},
             tools=["tool_a", "tool_b"],
-            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxActiveChildren": 4},
+            delegation={"allowedProfiles": ["child"], "maxDepth": 2, "maxOpenChildren": 4},
         )
         proto = MockProtocol([
             {
@@ -91,7 +91,7 @@ def test_p0_2_max_active_children_counts_non_closed_until_closed(tmp_path: Path)
             id="main",
             instructions="Main",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["worker", "ephem"], "maxDepth": 2, "maxActiveChildren": 1},
+            delegation={"allowedProfiles": ["worker", "ephem"], "maxDepth": 2, "maxOpenChildren": 1},
         )
         srv = create_agent_server(
             data_dir=tmp_path,
@@ -106,11 +106,11 @@ def test_p0_2_max_active_children_counts_non_closed_until_closed(tmp_path: Path)
             # Idle persistent child STILL occupies maxActiveChildren=1!
             with pytest.raises(ServiceError) as exc:
                 await sess.conversations.create(profile_id="worker", parent_id="main", conversation_id="w2")
-            assert exc.value.code == "max-active-children"
+            assert exc.value.code == "max-open-children"
             assert exc.value.status == 409
 
             # Closing w1 releases slot!
-            await c1.close()
+            await c1.terminate()
             assert c1.record()["lifecycle"] == "closed"
 
             # Ephemeral child closes automatically after Turn completes and releases slot!
@@ -236,7 +236,7 @@ def test_p1_1_reparent_monotonic_depth_and_cycle_and_descendant_cancel(tmp_path:
             id="node",
             instructions="Node",
             models={"default": "prov/fast"},
-            delegation={"allowedProfiles": ["node"], "maxDepth": 2, "maxActiveChildren": 5},
+            delegation={"allowedProfiles": ["node"], "maxDepth": 2, "maxOpenChildren": 5},
         )
         srv = create_agent_server(data_dir=tmp_path, profiles=[p], providers=[DEFAULT_PROVIDER], protocol=MockProtocol())
         try:
@@ -327,7 +327,7 @@ def test_p1_2_implementation_hash_rebind_cas_and_delete_session(tmp_path: Path):
                 await s3.rebind(expected_hash="wrong-hash")
             assert exc_hash.value.code == "implementation-mismatch"
 
-            rebound = await s3.rebind(expected_commit_seq=s3.journal.seq, expected_hash=impl["availableHash"])
+            rebound = await s3.rebind(expected_commit_seq=s3._journal.seq, expected_hash=impl["availableHash"])
             assert rebound["compatible"] is True
             await s3.submit("now ok")
             await s3.when_idle()

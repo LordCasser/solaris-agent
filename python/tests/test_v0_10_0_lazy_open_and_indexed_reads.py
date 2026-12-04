@@ -120,7 +120,7 @@ def _compact_utf8_len(obj: Any) -> int:
 
 
 def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equivalence(tmp_path: Path):
-    assert __version__ == "0.19.0"
+    assert __version__ == "0.20.0"
     assert SESSION_SCHEMA_VERSION == 7
 
     async def run() -> None:
@@ -266,10 +266,10 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
                 mock.patch.object(Path, "read_bytes", _forbid_journal_read_bytes),
             ):
                 warm_s = await srv.open_session("S100")
-                assert warm_s.journal.fast is not None
+                assert warm_s._journal.fast is not None
 
                 # Reset counter after open so we can verify both open-time AND query-time preads
-                open_prefix_preads = warm_s.journal._prefix_pread_count
+                open_prefix_preads = warm_s._journal._prefix_pread_count
                 # Open MUST NOT scan all 100+ historical messages (only working set: session:meta, binding, conv, taskboard)
                 assert open_prefix_preads <= 6, f"too many prefix preads on warm open: {open_prefix_preads}"
 
@@ -280,7 +280,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
                     raise AssertionError("hot path or incremental commit MUST NEVER call records.items() / dict(records)")
 
                 with mock.patch.object(_LazyRecords, "items", _forbid_full_items):
-                    warm_s.journal._prefix_pread_count = 0
+                    warm_s._journal._prefix_pread_count = 0
                     warm_view = warm_s.view()
                     warm_usage = warm_s.usage()
                     warm_activity = warm_s.activity()
@@ -291,34 +291,34 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
                     assert ws is not None
                     ws.close()
                     await warm_s.recover()
-                    assert has_own_persisted_artifacts(warm_s.journal.records, "main") is True
-                    admitted = derive_admitted_deferred_tools(warm_s.journal, "main", {"deferred_echo"})
+                    assert has_own_persisted_artifacts(warm_s._journal.records, "main") is True
+                    admitted = derive_admitted_deferred_tools(warm_s._journal, "main", {"deferred_echo"})
                     assert "deferred_echo" in admitted
-                    last_pool = find_last_announced_tool_pool(warm_s.journal.records, "main")
+                    last_pool = find_last_announced_tool_pool(warm_s._journal.records, "main")
                     assert isinstance(last_pool, dict) and "mcp:ext" in last_pool.get("groups", {})
-                    last_resp = project_last_response(warm_s.journal.records, "main")
+                    last_resp = project_last_response(warm_s._journal.records, "main")
                     assert last_resp is not None and str(last_resp["output"]).startswith(f"{big_reply_prefix}101_")
                     # Daily hot paths MUST perform <= 4 prefix preads (0 for usage/summaries/safe_points/admitted/has_artifacts,
                     # at most 1-2 shallow reads for last_pool/last_response) — NEVER O(N)!
-                    assert warm_s.journal._prefix_pread_count <= 4, (
-                        f"hot paths triggered unexpected prefix preads: {warm_s.journal._prefix_pread_count}"
+                    assert warm_s._journal._prefix_pread_count <= 4, (
+                        f"hot paths triggered unexpected prefix preads: {warm_s._journal._prefix_pread_count}"
                     )
 
                     # messages_page(mode="latest", limit=1) on a >9 KiB responseRef message -> O(1) preads (<= 2 lines)!
-                    warm_s.journal._prefix_pread_count = 0
+                    warm_s._journal._prefix_pread_count = 0
                     latest_page = warm_s.messages_page({"mode": "latest", "limit": 1})
                     assert len(latest_page["items"]) == 1
                     assert latest_page["items"][0]["role"] == "assistant"
                     assert latest_page["items"][0]["content"].startswith(f"{big_reply_prefix}101_")
                     assert len(latest_page["items"][0]["content"]) > 9500
                     # Shallow read: 1 msg line + 1 request line (<= 2 journal line preads, ZERO request.messages cascade!)
-                    assert warm_s.journal._prefix_pread_count <= 2, (
-                        f"messages_page(limit=1) cascaded too many preads: {warm_s.journal._prefix_pread_count}"
+                    assert warm_s._journal._prefix_pread_count <= 2, (
+                        f"messages_page(limit=1) cascaded too many preads: {warm_s._journal._prefix_pread_count}"
                     )
 
                     # post_event(artifact_refs=...) & set_overrides & update_surface -> 0 full-table copies & 0 history scans!
-                    warm_s.journal._prefix_pread_count = 0
-                    ev_res = await warm_s.post_event(
+                    warm_s._journal._prefix_pread_count = 0
+                    ev_res = await warm_s.post_to_inbox(
                         source="ci",
                         content="check artifact ref",
                         artifact_refs=[ev_ref],
@@ -329,7 +329,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
                     upd = await srv.update_surface(workspace_instructions="Updated WS without full scan")
                     assert upd["changed"] is True
                     await upd["retired"]
-                    assert warm_s.journal._prefix_pread_count <= 2
+                    assert warm_s._journal._prefix_pread_count <= 2
 
                 # Next-turn sampling uses Overlay (no full-history copy) and succeeds cleanly
                 await warm_s.submit("turn 102 after warm open")
@@ -381,7 +381,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
             # Mid-file tamper (same file length!) -> on-demand pread raises 503 corrupt-session!
             # ------------------------------------------------------------------
             s_tamper = await srv.open_session("S100")
-            assert s_tamper.journal.fast is not None
+            assert s_tamper._journal.fast is not None
             # Find a historical mid-file message line offset from the index and flip one byte on disk!
             j_path = s_dir / "journal.jsonl"
             raw_bytes = bytearray(j_path.read_bytes())
@@ -448,7 +448,7 @@ def test_v0_10_0_messages_page_four_modes_max_bytes_gapless_around_and_rewind_fr
             instructions="Main.",
             models={"default": "prov/fast"},
             tools=["emit_data"],
-            delegation={"maxDepth": 1, "maxActiveChildren": 4, "allowedProfiles": ["worker"]},
+            delegation={"maxDepth": 1, "maxOpenChildren": 4, "allowedProfiles": ["worker"]},
         )
 
         # Turn 0 (main): user -> assistant (reply 0)
@@ -698,7 +698,7 @@ def test_v0_10_0_messages_page_four_modes_max_bytes_gapless_around_and_rewind_fr
 
             # Reopen WARM (with index/) -> identical!
             warm_s = await srv.open_session("S_MP")
-            assert warm_s.journal.fast is not None
+            assert warm_s._journal.fast is not None
             assert _assert_branch_isolation(warm_s) == live_snap
             await warm_s.close()
 
@@ -729,7 +729,7 @@ def test_v0_10_0_tool_facts_by_refs_batch_dedup_scope_frozen_and_artifact_errors
             instructions="M.",
             models={"default": "prov/fast"},
             tools=["emit_data"],
-            delegation={"maxDepth": 1, "maxActiveChildren": 4, "allowedProfiles": ["worker"]},
+            delegation={"maxDepth": 1, "maxOpenChildren": 4, "allowedProfiles": ["worker"]},
         )
         proto = ScriptProtocol([
             {
@@ -766,7 +766,7 @@ def test_v0_10_0_tool_facts_by_refs_batch_dedup_scope_frozen_and_artifact_errors
             c3 = next(f["callRef"] for f in all_facts if f["conversationId"] == "sub1")
 
             # Empty list
-            assert sess.tool_facts_by_refs([]) == {"items": [], "missing": [], "commitSeq": sess.journal.seq}
+            assert sess.tool_facts_by_refs([]) == {"items": [], "missing": [], "commitSeq": sess._journal.seq}
 
             # Validation limits (>256, non-str, empty str, invalid options)
             with pytest.raises(ServiceError) as exc_max:
@@ -884,11 +884,11 @@ def test_v0_10_0_message_summaries_zero_pread_unicode_image_and_tool_null_create
 
             # Reopen WARM and verify ZERO message-body preads during message_summaries!
             warm = await srv.open_session("S_MS")
-            assert warm.journal.fast is not None
-            warm.journal._prefix_pread_count = 0
+            assert warm._journal.fast is not None
+            warm._journal._prefix_pread_count = 0
 
             full = warm.message_summaries()
-            assert warm.journal._prefix_pread_count == 0, "warm message_summaries MUST perform 0 journal body preads!"
+            assert warm._journal._prefix_pread_count == 0, "warm message_summaries MUST perform 0 journal body preads!"
             items = full["items"]
             assert len(items) == 6  # user0, asst(toolCall), tool, asst0, user(image-only), asst1
 
@@ -902,7 +902,7 @@ def test_v0_10_0_message_summaries_zero_pread_unicode_image_and_tool_null_create
 
             # Truncation to 5 Unicode scalar code points: "你好🎉世界" (never splits 4-byte emoji!)
             trunc5 = warm.message_summaries(roles=["user"], max_preview_chars=5)
-            assert warm.journal._prefix_pread_count == 0
+            assert warm._journal._prefix_pread_count == 0
             assert trunc5["totalMatching"] == 2
             assert trunc5["items"][0]["preview"] == "你好🎉世界"
             assert len(trunc5["items"][0]["preview"]) == 5
@@ -952,7 +952,7 @@ def test_v0_10_0_message_summaries_zero_pread_unicode_image_and_tool_null_create
                 assert exc_bad.value.code == "invalid-arguments" and exc_bad.value.status == 400
 
             assert warm.conversations.foreground().message_summaries() == full
-            assert warm.journal._prefix_pread_count == 0
+            assert warm._journal._prefix_pread_count == 0
             await warm.close()
 
             # Delete index/ -> cold reopen MUST match warm message_summaries byte-for-byte!
@@ -1076,7 +1076,7 @@ def test_v0_10_0_non_blocking_async_open_idempotency_cancellation_and_fork_prote
                 await s_reopened.close()
 
             # 3) fork_readers protection: delete_session("S_FORK_SRC") waits for in-flight fork_session!
-            from solaris_agent.server import agent_server as srv_mod
+            from solaris_agent.server import session_lifecycle as srv_mod
 
             fork_reading = threading.Event()
             release_fork_read = threading.Event()
@@ -1122,7 +1122,7 @@ def test_v0_10_0_list_session_summaries_fault_tolerant_both_layouts(tmp_path: Pa
             id="main",
             instructions="M.",
             models={"default": "prov/fast"},
-            delegation={"maxDepth": 1, "maxActiveChildren": 4, "allowedProfiles": ["worker"]},
+            delegation={"maxDepth": 1, "maxOpenChildren": 4, "allowedProfiles": ["worker"]},
         )
         srv = create_agent_server(
             data_dir=data_dir,
@@ -1154,8 +1154,8 @@ def test_v0_10_0_list_session_summaries_fault_tolerant_both_layouts(tmp_path: Pa
             # Reopen, switch foreground to sub_fg, suppress index publish on close so tail remains unindexed!
             s_tfg2 = await srv.open_session("s_tail_fg")
             await s_tfg2.conversations.set_foreground("sub_fg")
-            s_tfg2.journal._derived["pending_batches"] = 0
-            s_tfg2.journal._derived["force_publish"] = False
+            s_tfg2._journal._derived["pending_batches"] = 0
+            s_tfg2._journal._derived["force_publish"] = False
             await s_tfg2.close()
 
             # 4) s_tail_rw: closed with manifest, then tail rewind without publishing new index!
@@ -1168,16 +1168,16 @@ def test_v0_10_0_list_session_summaries_fault_tolerant_both_layouts(tmp_path: Pa
             await s_trw.close()
             s_trw2 = await srv.open_session("s_tail_rw")
             await s_trw2.rewind(point_id=sp_rw)
-            expected_rw_updated = s_trw2.journal.compute_active_summary()["updatedAt"]
-            s_trw2.journal._derived["pending_batches"] = 0
-            s_trw2.journal._derived["force_publish"] = False
+            expected_rw_updated = s_trw2._journal.compute_active_summary()["updatedAt"]
+            s_trw2._journal._derived["pending_batches"] = 0
+            s_trw2._journal._derived["force_publish"] = False
             await s_trw2.close()
 
             # 5) s_noindex: closed with index/ removed & synthetic future mtime (updatedAt MUST NOT use mtime!)
             s_ni = await srv.create_session(session_id="s_noindex", profile_id="main", metadata={"k": "ni"})
             await s_ni.submit("no index msg")
             await s_ni.when_idle(timeout_s=5.0)
-            expected_ni_updated = s_ni.journal.compute_active_summary()["updatedAt"]
+            expected_ni_updated = s_ni._journal.compute_active_summary()["updatedAt"]
             await s_ni.close()
             ni_paths = srv._paths_for("s_noindex")
             shutil.rmtree(ni_paths.index_dir)
@@ -1285,7 +1285,7 @@ def test_v0_10_0_list_session_summaries_fault_tolerant_both_layouts(tmp_path: Pa
             assert not v5_paths.lock_path.exists()
 
             # Concurrent ENOENT disappearance mid-scan is silently skipped!
-            from solaris_agent.server import agent_server as srv_mod
+            from solaris_agent.server import session_readonly as srv_mod
 
             real_list = srv_mod.list_stored_session_ids
 
@@ -1351,12 +1351,12 @@ def test_v0_10_0_inspect_session_lock_free_live_writer_torn_tail_generation_rota
             s_live = await srv_writer.create_session(session_id="S_LIVE", profile_id="main", metadata={"gen": 1})
             await s_live.submit("prompt 0")
             await s_live.when_idle(timeout_s=5.0)
-            s_live.journal._derived["force_publish"] = True
-            s_live.journal._publish_derived()
+            s_live._journal._derived["force_publish"] = True
+            s_live._journal._publish_derived()
             await s_live.submit("prompt 1")
             await s_live.when_idle(timeout_s=5.0)
-            s_live.journal._derived["force_publish"] = True
-            s_live.journal._publish_derived()
+            s_live._journal._derived["force_publish"] = True
+            s_live._journal._publish_derived()
 
             live_paths = srv_writer._paths_for("S_LIVE")
             assert live_paths.lock_path.is_file()
@@ -1676,33 +1676,33 @@ def test_v0_10_0_r1_p0_2_digest_drift_fallback_returns_values_and_heals_index_on
             # Case 1: records.get("conv:main:msg:1") triggers _DigestDrift -> MUST return exact message, NOT None!
             _inject_logical_digest_drift()
             s1 = await srv.open_session("S_DRIFT")
-            assert s1.journal.fast is not None
-            msg1 = s1.journal.records.get("conv:main:msg:1")
+            assert s1._journal.fast is not None
+            msg1 = s1._journal.records.get("conv:main:msg:1")
             assert isinstance(msg1, dict) and msg1["content"] == "reply-one"
-            assert s1.journal.fast is None
+            assert s1._journal.fast is None
             await s1.close()  # MUST heal index/!
 
             # Reopen after close -> index MUST be healed (fast path succeeds without drift!)
             s1_healed = await srv.open_session("S_DRIFT")
-            assert s1_healed.journal.fast is not None
-            assert s1_healed.journal.records.get("conv:main:msg:1")["content"] == "reply-one"
-            assert s1_healed.journal.fast is not None, "index/ MUST have been healed on close()"
+            assert s1_healed._journal.fast is not None
+            assert s1_healed._journal.records.get("conv:main:msg:1")["content"] == "reply-one"
+            assert s1_healed._journal.fast is not None, "index/ MUST have been healed on close()"
             await s1_healed.close()
 
             # Case 2: messages_page() -> read_record_at_seq() triggers _DigestDrift -> MUST return real page, NOT 503!
             _inject_logical_digest_drift()
             s2 = await srv.open_session("S_DRIFT")
-            assert s2.journal.fast is not None
+            assert s2._journal.fast is not None
             page = s2.messages_page(mode="latest", limit=10)
             assert page["items"] == expected_msgs
-            assert s2.journal.fast is None
+            assert s2._journal.fast is None
             await s2.close()
 
             # Verify healed again!
             s2_healed = await srv.open_session("S_DRIFT")
-            assert s2_healed.journal.fast is not None
+            assert s2_healed._journal.fast is not None
             assert s2_healed.messages_page(mode="latest", limit=10)["items"] == expected_msgs
-            assert s2_healed.journal.fast is not None
+            assert s2_healed._journal.fast is not None
             await s2_healed.close()
         finally:
             await srv.close()
@@ -1791,17 +1791,17 @@ def test_v0_10_0_r1_p1_1_fork_session_50_turns_zero_turn_pread_inside_commit_loc
             await s.close()
 
             warm_s = await srv.open_session("S55")
-            assert warm_s.journal.fast is not None
+            assert warm_s._journal.fast is not None
 
-            from solaris_agent.server import agent_server as srv_mod
+            from solaris_agent.server import session_lifecycle as srv_mod
 
             real_extract = srv_mod.extract_fork_plan
             plan_pread_deltas: list[int] = []
 
             def _spy_extract(*args, **kwargs):
-                before = warm_s.journal._prefix_pread_count
+                before = warm_s._journal._prefix_pread_count
                 plan = real_extract(*args, **kwargs)
-                plan_pread_deltas.append(warm_s.journal._prefix_pread_count - before)
+                plan_pread_deltas.append(warm_s._journal._prefix_pread_count - before)
                 return plan
 
             with mock.patch.object(srv_mod, "extract_fork_plan", side_effect=_spy_extract):
@@ -1842,7 +1842,7 @@ def test_v0_10_0_r1_p1_2_inspect_session_mid_worker_cancellation_closes_fd_and_b
         await s.when_idle(timeout_s=5.0)
         await s.close()
 
-        from solaris_agent.server import agent_server as srv_mod
+        from solaris_agent.server import session_readonly as srv_mod
 
         real_open_insp = srv_mod.open_session_inspector_sync
         worker_opened_insp = threading.Event()
@@ -1930,7 +1930,7 @@ def test_v0_10_0_r1_p1_3_concurrent_open_and_head_fork_zero_spurious_409_or_503(
 
             # Direction B: head fork_session("SRC_B") starts first (holding _exclusive_ops["SRC_B"] = "fork_source"),
             # concurrent open_session("SRC_B") waits until fork completes & releases source_lock, then succeeds!
-            from solaris_agent.server import agent_server as srv_mod
+            from solaris_agent.server import session_lifecycle as srv_mod
 
             real_cold_cut = srv_mod.read_cold_fork_cut
             fork_entered = threading.Event()
@@ -1984,17 +1984,17 @@ def test_v0_10_0_r1_p2_1_p2_2_p2_3_hardening(tmp_path: Path):
 
             # [P2-1] Direct read of latest request:<ref> on warm session uses shallow candidate for prior requests (bounded preads!)
             s_warm = await srv.open_session("S_P2")
-            assert s_warm.journal.fast is not None
+            assert s_warm._journal.fast is not None
             latest_req_key = max(
-                (k for k in s_warm.journal.secondary_meta.key_order if k.startswith("request:")),
-                key=lambda k: s_warm.journal.secondary_meta.latest_seq[k],
+                (k for k in s_warm._journal.secondary_meta.key_order if k.startswith("request:")),
+                key=lambda k: s_warm._journal.secondary_meta.latest_seq[k],
             )
-            s_warm.journal._prefix_pread_count = 0
-            req_val = s_warm.journal.records.get(latest_req_key)
+            s_warm._journal._prefix_pread_count = 0
+            req_val = s_warm._journal.records.get(latest_req_key)
             assert isinstance(req_val, dict) and isinstance(req_val.get("result"), dict)
             # Shallow request candidate reads each referenced msg/req line O(1) without cascading prior request.messages!
             # (12 turns = 12 msg lines + 12 req lines + 1 target req line; deep cascade would be O(N^2)!)
-            assert s_warm.journal._prefix_pread_count <= 28
+            assert s_warm._journal._prefix_pread_count <= 28
             await s_warm.close()
 
             # [P2-2a] _rows_aligned MUST reject rows[0]["digest"] != manifest.session.initializationCommitDigest
@@ -2029,11 +2029,11 @@ def test_v0_10_0_r1_p2_1_p2_2_p2_3_hardening(tmp_path: Path):
             with j_path.open("ab") as fh:
                 fh.write(b'{"version":1,"seq":9999,"changes":[{"id":"partial_garbage')
             s_torn = await srv.open_session("S_P2")
-            assert s_torn.journal.fast is not None
+            assert s_torn._journal.fast is not None
             await s_torn.close()
             # Reopen with stat_signals check -> MUST STILL hit fast path!
             s_after_trunc = await srv.open_session("S_P2")
-            assert s_after_trunc.journal.fast is not None, "_truncate() MUST trigger manifest republish on close()"
+            assert s_after_trunc._journal.fast is not None, "_truncate() MUST trigger manifest republish on close()"
             await s_after_trunc.close()
 
             # [P2-2b] _try_advance_summary_tail clears metadata when tail session:meta sets explicit `"metadata": None`
@@ -2157,22 +2157,22 @@ def test_v0_10_0_r2_p0_1_mid_tail_and_torn_tail_digest_drift_no_duplicate_and_se
 
             _inject_prefix_msg1_drift(idx_dir)
             s_open = await srv.open_session("S_R2_TAIL")
-            assert s_open.journal.fast is None, "mid-tail drift MUST fall back to dense"
-            assert s_open.journal.seq == expected_seq
-            assert len(s_open.journal._rows) == expected_seq
-            assert [r["seq"] for r in s_open.journal._rows] == list(range(1, expected_seq + 1))
-            for k, seqs in s_open.journal.secondary_meta.version_seqs.items():
+            assert s_open._journal.fast is None, "mid-tail drift MUST fall back to dense"
+            assert s_open._journal.seq == expected_seq
+            assert len(s_open._journal._rows) == expected_seq
+            assert [r["seq"] for r in s_open._journal._rows] == list(range(1, expected_seq + 1))
+            for k, seqs in s_open._journal.secondary_meta.version_seqs.items():
                 assert len(seqs) == len(set(seqs)), f"duplicate version_seqs for {k}: {seqs}"
-            assert s_open.journal._derived["published"] is None
-            assert s_open.journal._derived["force_publish"] is True
-            assert s_open.journal.records.get("request:r-tail-ref")["messages"][0] == msg1
-            assert s_open.journal.records.get("note:tail-after") == {"ok": True}
+            assert s_open._journal._derived["published"] is None
+            assert s_open._journal._derived["force_publish"] is True
+            assert s_open._journal.records.get("request:r-tail-ref")["messages"][0] == msg1
+            assert s_open._journal.records.get("note:tail-after") == {"ok": True}
             await s_open.close()  # self-heals index/!
 
             # Reopen after close -> healed fast path!
             s_healed = await srv.open_session("S_R2_TAIL")
-            assert s_healed.journal.fast is not None
-            assert s_healed.journal.seq == expected_seq
+            assert s_healed._journal.fast is not None
+            assert s_healed._journal.seq == expected_seq
             assert s_healed.messages("main")[1] == msg1
             await s_healed.close()
 
@@ -2277,8 +2277,8 @@ def test_v0_10_0_r2_p0_2_list_session_summaries_tampered_manifest_frontier_seq_f
             s2 = await srv.open_session("S_MSEQ")
             await s2.submit("turn 1")
             await s2.when_idle(timeout_s=5.0)
-            expected_updated = s2.journal.compute_active_summary()["updatedAt"]
-            s2.journal.suppress_derived_publication()
+            expected_updated = s2._journal.compute_active_summary()["updatedAt"]
+            s2._journal.suppress_derived_publication()
             await s2.close()
 
             s_dir = data_dir / "sessions" / "S_MSEQ"
@@ -2334,7 +2334,7 @@ def test_v0_10_0_r2_p1_1_cold_delete_cancellation_and_open_delete_skips_index_pu
             await s.when_idle(timeout_s=5.0)
             await s.close()
 
-            from solaris_agent.server import agent_server as srv_mod
+            from solaris_agent.server import session_lifecycle as srv_mod
 
             real_first_meta = srv_mod.first_line_meta_info
             worker_has_lock = threading.Event()
@@ -2379,14 +2379,14 @@ def test_v0_10_0_r2_p1_1_cold_delete_cancellation_and_open_delete_skips_index_pu
             await s_open_del.submit("turn before delete")
             await s_open_del.when_idle(timeout_s=5.0)
             publish_calls = 0
-            orig_build = s_open_del.journal._build_publication
+            orig_build = s_open_del._journal._build_publication
 
             def _spy_build():
                 nonlocal publish_calls
                 publish_calls += 1
                 return orig_build()
 
-            with mock.patch.object(s_open_del.journal, "_build_publication", side_effect=_spy_build):
+            with mock.patch.object(s_open_del._journal, "_build_publication", side_effect=_spy_build):
                 await srv.delete_session("S_OPEN_DEL")
             assert publish_calls == 0, "delete_session on open session MUST skip index publication on close"
             assert not (data_dir / "sessions" / "S_OPEN_DEL").exists()

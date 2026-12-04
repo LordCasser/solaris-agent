@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from ...llm.projection import is_same_origin_model, merge_event_text
-from ...records.media import format_omitted_image_placeholder, project_parts_for_model
+from ...records.media import format_omitted_image_placeholder
+from ..tools.image_artifact import project_parts_for_model
 from ..prompts import (
     ask_user_prompt,
     baseline_prompt,
@@ -26,7 +27,7 @@ _MANAGE_AND_COMMUNICATE_PROMPT = (
     "- `conversation_delegate`: formally assign a dedicated delegated turn to an open conversation (returns a `delegationRef`, queues if busy without colliding with `inbox`, and automatically reports completion back to your turn via `delegation_settled`). Rejects `closed` (`target-closed`) and `paused` (`target-paused`) targets.\n"
     "- `conversation_send`: deliver an informational message to another conversation's inbox without creating a delegation contract (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).\n"
     "- `conversation_cancel`: cancel a strict descendant conversation subtree (persistent descendants return to `idle` rather than closing).\n"
-    "- `conversation_close`: permanently close a strict descendant conversation subtree, releasing its active child slot while keeping its history readable via `conversation_ask`.\n"
+    "- `conversation_terminate`: permanently terminate a strict descendant conversation subtree, releasing its open child slot while keeping its history readable via `conversation_ask`.\n"
     "Runtime event messages (`conversation_consulted`, `conversation_inbox_delivery`, `delegation_assigned`, `delegation_settled`) in history record cross-conversation consultations, inbound inbox messages, and formal delegation lifecycle events.\n"
     "</conversation_collaboration>"
 )

@@ -133,7 +133,7 @@ pub(crate) fn build_load_skill_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_spawn",
-        "Spawn a supervised child conversation under an allowed profile. Provide optional `prompt` to start a tracked delegated turn immediately (returns `turnId` and `delegationRef`); omit `prompt` to create an `idle` child ready for later `conversation_delegate` or `conversation_send`. Check `retention`: \"persistent\" stays idle until retired with `conversation_close`; \"ephemeral\" permanently auto-closes when its turn finishes.",
+        "Spawn a supervised child conversation under an allowed profile. Provide optional `prompt` to start a tracked delegated turn immediately (returns `turnId` and `delegationRef`); omit `prompt` to create an `idle` child ready for later `conversation_delegate` or `conversation_send`. Check `retention`: \"persistent\" stays idle until retired with `conversation_terminate`; \"ephemeral\" permanently auto-closes when its turn finishes.",
         json!({
             "type": "object",
             "required": ["profileId"],
@@ -257,7 +257,7 @@ pub(crate) fn build_conversation_send_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_cancel_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_cancel",
-        "Cancel a strict descendant conversation's active turn and subtree without closing persistent targets (use conversation_close to permanently retire persistent children and free active child slots).",
+        "Cancel a strict descendant conversation's active turn and subtree without closing persistent targets (use conversation_terminate to permanently retire persistent children and free open child slots).",
         json!({
             "type": "object",
             "required": ["targetId"],
@@ -268,10 +268,10 @@ pub(crate) fn build_conversation_cancel_tool() -> ToolDefinition {
     )
 }
 
-pub(crate) fn build_conversation_close_tool() -> ToolDefinition {
+pub(crate) fn build_conversation_terminate_tool() -> ToolDefinition {
     builtin_stub(
-        "conversation_close",
-        "Permanently close a strict descendant conversation and its non-closed descendant subtree (aborting any live turn/compaction and releasing its slot in maxActiveChildren).",
+        "conversation_terminate",
+        "Permanently terminate a strict descendant conversation and its non-closed descendant subtree (aborting any live turn/compaction and releasing its slot in maxOpenChildren).",
         json!({
             "type": "object",
             "required": ["targetId"],

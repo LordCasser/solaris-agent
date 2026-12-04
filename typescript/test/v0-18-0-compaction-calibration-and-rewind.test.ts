@@ -194,7 +194,7 @@ test('v0.18.0 Pillar 3.1: compaction config validation, 32768 default cap, zero 
   })();
 
   // Seed a large turn -> crosses 0.0005 background watermark; hold first background compaction in flight!
-  await main.followUp('Seed 1 ' + 'A'.repeat(2400));
+  await main.submit('Seed 1 ' + 'A'.repeat(2400));
   await main.whenIdle();
   // Drain first compaction (which ran on default settings: maxOutputTokens === 32768, effort === undefined!)
   assert.equal(seenCompactionReqs.length, 1);
@@ -205,7 +205,7 @@ test('v0.18.0 Pillar 3.1: compaction config validation, 32768 default cap, zero 
   holdFirstBg = true;
   bgStarted = Promise.withResolvers<void>();
   bgAborted = Promise.withResolvers<void>();
-  await main.followUp('Seed 2 ' + 'B'.repeat(2400));
+  await main.submit('Seed 2 ' + 'B'.repeat(2400));
   await bgStarted.promise;
 
   // Invalid manual `compact({ maxOutputTokens: 999_999 })` MUST reject BEFORE preempting bg #2 & BEFORE emitting compaction_started!
@@ -228,7 +228,7 @@ test('v0.18.0 Pillar 3.1: compaction config validation, 32768 default cap, zero 
   assert.equal(seenCompactionReqs.at(-1)!.effort, 'low');
 
   // Truncated compaction (`stop: 'length'`) emits `compaction_settled({ status: 'failed', reason: 'stop-length', stopReason: 'length' })`!
-  await main.followUp('Seed 3 ' + 'C'.repeat(2400));
+  await main.submit('Seed 3 ' + 'C'.repeat(2400));
   await main.whenIdle();
   forceTruncatedCompaction = true;
   await assert.rejects(
@@ -407,13 +407,13 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   const sA = await srvA.createSession({ sessionId: 's-ov', profileId: 'main' });
   const mainA = sA.conversations.foreground();
   // Seed Turn 1 so there is a closed unit to compact
-  await mainA.followUp('Seed turn ' + 'X'.repeat(4000));
+  await mainA.submit('Seed turn ' + 'X'.repeat(4000));
   await sA.whenIdle();
 
   // Turn 2 with `maxTurnSteps: 1`: first attempt throws upstream `context-overflow` -> triggers BlockingCompact ->
   // creates brand-new `request:<newRef>` -> retries and SUCCEEDS without hitting `turn-step-limit`!
   overflowOnTurn = true;
-  await mainA.followUp('Trigger overflow recovery');
+  await mainA.submit('Trigger overflow recovery');
   await sA.whenIdle();
   assert.equal(mainA.turns().at(-1)!.status, 'completed', 'overflow retry MUST NOT double-count maxTurnSteps');
   assert.equal(compactCalls, 1);
@@ -430,11 +430,11 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   assert.equal(seenTurnRequestRefs.size, 2, 'overflow retry MUST create a brand-new FrozenRequest');
 
   // Turn 3: if BlockingCompact itself fails, original `context-overflow` MUST NOT be masked!
-  await mainA.followUp('Seed more ' + 'Y'.repeat(4000));
+  await mainA.submit('Seed more ' + 'Y'.repeat(4000));
   await sA.whenIdle();
   overflowOnTurn = true;
   failNextCompaction = true;
-  await mainA.followUp('Overflow with failed compaction');
+  await mainA.submit('Overflow with failed compaction');
   await sA.whenIdle();
   const lastTurn3 = mainA.turns().at(-1)!;
   assert.equal(lastTurn3.status, 'failed');
@@ -497,7 +497,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   // Turn 1: rawEst ~ 6_000 (>= 4_096), upstream reports actualInput = 12_000 -> ratio = ~2.0!
   // Uncalibrated budget is ~6_000 / 16_976 (~0.35), calibrated is ~12_000 / 16_976 (~0.71)!
   reportedActualInput = 12_000;
-  await mainB.followUp('D'.repeat(18_000));
+  await mainB.submit('D'.repeat(18_000));
   await sB.whenIdle();
 
   const warmBudget = mainB.contextBudget();
@@ -548,7 +548,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   // Switch back to cal-m1 -> calibration resumes; next turn crosses calibrated 0.75 soft watermark -> triggers compaction -> resets to 1.0!
   await coldReopen.conversations.foreground().configure({ model: 'prov/cal-m1' });
   reportedActualInput = 14_000;
-  await coldReopen.conversations.foreground().followUp('E'.repeat(3_000));
+  await coldReopen.conversations.foreground().submit('E'.repeat(3_000));
   await coldReopen.whenIdle();
   assert.equal(bgCompactionTriggered, true, 'calibrated upward ratio MUST trigger background compaction earlier');
   const postCompactBudget = coldReopen.conversations.foreground().contextBudget();
@@ -612,7 +612,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   // Turn 1 triggers held background compaction at snapshotSeq = S1 while foreground finishes at S2 > S1 with 2x actual input!
   holdAsyncBg = true;
   asyncReportedInput = 12_000;
-  await mainC.followUp('F'.repeat(18_000));
+  await mainC.submit('F'.repeat(18_000));
   await asyncBgStarted.promise;
   // Wait briefly for Turn 1 foreground reply to settle while background compaction is STILL held open
   for (let i = 0; i < 100; i += 1) {
@@ -639,7 +639,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
 
   // Part D: Pre-send hard overflow after BlockingCompact fails/cannot shrink -> fails with `400 context-overflow`
   failAsyncCompaction = true;
-  await mainC.followUp('Z'.repeat(80_000));
+  await mainC.submit('Z'.repeat(80_000));
   await sC.whenIdle();
   const overflowTurn = mainC.turns().at(-1)!;
   assert.equal(overflowTurn.status, 'failed');
@@ -672,7 +672,7 @@ test('v0.18.0 Pillar 4: updateSurface active-branch narrowing + surfaceShrunk fa
       allowed: opts?.dropM2 ? ['prov/m1', 'prov/m3'] : ['prov/m1', 'prov/m2', 'prov/m3'],
     },
     instructionPresets: opts?.dropOldPreset ? { keep: 'Keep.' } : { keep: 'Keep.', old_preset: 'Old.' },
-    delegation: { allowedProfiles: ['worker_old', 'worker_live'], maxDepth: 2, maxActiveChildren: 4 },
+    delegation: { allowedProfiles: ['worker_old', 'worker_live'], maxDepth: 2, maxOpenChildren: 4 },
   });
   const workerOld = defineProfile({
     id: 'worker_old',
@@ -727,7 +727,7 @@ test('v0.18.0 Pillar 4: updateSurface active-branch narrowing + surfaceShrunk fa
 
   // Create a closed child using `worker_old` (model `prov/m2`) AND set `old_preset` on Branch A -> record `spBranchA`
   const oldChild = await session.conversations.create({ conversationId: 'c-old', parentId: 'main', profileId: 'worker_old' });
-  await oldChild.close();
+  await oldChild.terminate();
   await main.directive('followUp', [
     { type: 'instructions', preset: 'old_preset' },
     { type: 'message', content: 'branch-a-turn' },
@@ -751,7 +751,7 @@ test('v0.18.0 Pillar 4: updateSurface active-branch narrowing + surfaceShrunk fa
         instructions: 'Root',
         models: { default: 'prov/m1', allowed: ['prov/m1', 'prov/m3'] },
         instructionPresets: { keep: 'Keep.' },
-        delegation: { allowedProfiles: ['worker_live'], maxDepth: 2, maxActiveChildren: 4 },
+        delegation: { allowedProfiles: ['worker_live'], maxDepth: 2, maxOpenChildren: 4 },
       }),
       workerLive,
     ],
@@ -775,7 +775,7 @@ test('v0.18.0 Pillar 4: updateSurface active-branch narrowing + surfaceShrunk fa
   holdSpawn = true;
   spawnHookEntered = Promise.withResolvers<void>();
   spawnHookRelease = Promise.withResolvers<void>();
-  await main.followUp('spawn-pending-m3');
+  await main.submit('spawn-pending-m3');
   await spawnHookEntered.promise;
   await assert.rejects(
     server.updateSurface({
@@ -786,7 +786,7 @@ test('v0.18.0 Pillar 4: updateSurface active-branch narrowing + surfaceShrunk fa
           instructions: 'Root',
           models: { default: 'prov/m1', allowed: ['prov/m1'] },
           instructionPresets: { keep: 'Keep.' },
-          delegation: { allowedProfiles: ['worker_live'], maxDepth: 2, maxActiveChildren: 4 },
+          delegation: { allowedProfiles: ['worker_live'], maxDepth: 2, maxOpenChildren: 4 },
         }),
         defineProfile({
           id: 'worker_live',
@@ -811,7 +811,7 @@ test('v0.18.0 Pillar 4: updateSurface active-branch narrowing + surfaceShrunk fa
         instructions: 'Root',
         models: { default: 'prov/m1', allowed: ['prov/m1', 'prov/m3'] },
         instructionPresets: { keep: 'Keep.' },
-        delegation: { allowedProfiles: ['worker_live'], maxDepth: 5, maxActiveChildren: 4 }, // structural maxDepth drift!
+        delegation: { allowedProfiles: ['worker_live'], maxDepth: 5, maxOpenChildren: 4 }, // structural maxDepth drift!
       }),
       workerLive,
     ],
@@ -884,11 +884,11 @@ test('v0.18.0 Review P1-1: upstream context-overflow skips BlockingCompact when 
     }
   })();
 
-  await main.followUp('Seed turn ' + 'X'.repeat(2000));
+  await main.submit('Seed turn ' + 'X'.repeat(2000));
   await session.whenIdle();
   assert.equal(main.turns().at(-1)!.status, 'completed');
 
-  await main.followUp('Trigger overflow without compaction');
+  await main.submit('Trigger overflow without compaction');
   await session.whenIdle();
 
   wsAbort.abort();
@@ -983,7 +983,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
     const mainA = sA.conversations.foreground();
 
     // Turn 1: exceeds soft watermark (0.25) -> starts held background compaction, foreground finishes!
-    await mainA.followUp('A'.repeat(16_000));
+    await mainA.submit('A'.repeat(16_000));
     await bgStarted.promise;
     for (let i = 0; i < 100; i += 1) {
       if (mainA.turns().at(-1)?.status === 'completed') break;
@@ -993,7 +993,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
 
     // Turn 2: throws upstream context-overflow -> enters BlockingCompact joining held bg compaction!
     triggerOverflow = true;
-    await mainA.followUp('turn2-will-overflow');
+    await mainA.submit('turn2-will-overflow');
     for (let i = 0; i < 100; i += 1) {
       if (sA.activity('main').conversations[0]?.phase === 'BlockingCompact') break;
       await new Promise(r => setTimeout(r, 10));
@@ -1073,7 +1073,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
     const sB = await srvB.createSession({ sessionId: 's-dur', profileId: 'p-dur' });
     const mainB = sB.conversations.foreground();
 
-    await mainB.followUp('B'.repeat(16_000));
+    await mainB.submit('B'.repeat(16_000));
     await bgStarted.promise;
     for (let i = 0; i < 200; i += 1) {
       if (mainB.turns().at(-1)?.status === 'completed') break;
@@ -1084,7 +1084,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
     // Turn 2 enters BlockingCompact joining held bg compaction -> turnDurationMs (200ms) MUST preempt promptly!
     triggerOverflow = true;
     const t0 = Date.now();
-    await mainB.followUp('turn2-duration-timeout');
+    await mainB.submit('turn2-duration-timeout');
     for (let i = 0; i < 500; i += 1) {
       if (mainB.turns().length === 2 && mainB.turns().at(-1)?.status === 'failed') break;
       await new Promise(r => setTimeout(r, 10));

@@ -1,63 +1,86 @@
-# 17. 模型身份、五维 Token 统计与缓存覆盖率
+# 17. 模型身份、五维 Token 统计与 `usage-statistics@0.4.0`
 
-> **架构状态说明**：本章定义 `<providerId>/<modelId>` 唯一模型身份、五项无重叠 Token 用量计数与 `finalFields` 逐字段流式确认机制、主轮推理与 `sideband` 旁路采样的分账规则、缓存命中率与覆盖率计算公式，以及会话内多维度只读统计契约。
+> **架构状态说明**：本章定义 `v0.20.0`（Schema v7，三语言 100% 对齐的 **`usage-statistics@0.4.0`**）的 `<providerId>/<modelId>` 唯一模型身份、五维无重叠 Token 用量与 `finalFields` 逐字段确认机制、7 字段 `cache` 覆盖率公式、全五类 `purpose` 分账、`confirmedSessionTokensLowerBound` 独立确认下界，以及暖冷开逐字节等价的只读查询契约。
 
-## 17.1 计量事实来源
+## 17.1 计量事实来源与唯一尝试身份
 
-运行时在每次实际网络采样尝试（`attempt:<requestRef>:<n>`）记录中持久化五项可选 Token 计数（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`）及已由流终态确认的字段集合 `finalFields`：
+运行时在每次实际网络采样尝试（`attempt:<requestRef>:<n>`）记录中持久化封闭 4 态 `status`（`'pending' | 'succeeded' | 'failed' | 'cancelled'`，绝不写入不兼容的 `'interrupted'`）、五项可选非负安全整数 Token 计数（`input`、`output`、`cacheRead`、`cacheWrite`、`reasoning`）及已由协议流明确确认最终的字段集合 `finalFields`：
 
-- 同一 `attempt` 流式传输期间多次上报的累计 `usage` 原地更新该记录；因瞬态故障触发的重试新建独立 `attempt` 记录。
-- 每个冻结请求 `request:<requestRef>` 固定记录所选目录身份 `<providerId>/<modelId>` 及发往远端网关的 `wireModelId`。
-- 统计查询直接从当前会话 `main.jsonl` 的已提交 `attempt` 事实只读聚合，不维护需要双写对账的冗余累加器。
+- **按 `(requestRef, number)` 唯一统计且零静默丢弃**：全部符合筛选条件的尝试——**包括无任何已报告用量的 `failed`、`cancelled` 与 `pending` 尝试**——均纳入 `attempts` 与 `incompleteAttempts` 计数；形态去重冲突报 `503 corrupt-session`。
+- **顶层 `null` 容忍 vs 内层 `null` 严拒**：持久记录顶层可选 `attempt.usage` 或 `attempt.finalFields` 缺失或为 `null` 时视同无观测/无新增确认（绝不误报损坏）；`usage` 对象内某计量字段值为 `null`、负数、小数、布尔值或超安全整数一律报 `503 corrupt-session`。
+- **单向累进快照与零双写账本**：同一 `attempt` 流式上报累计用量按字段更新累计快照（省略字段保留、不逐事件相加、不强制 `max`，最终确认不因较晚缺省降级）；统计直接从 `journal.jsonl` 与侧车 `AttemptMeta` 索引（记录真实 5 维可空字段与 `finalFields`）零正文只读聚合，暖开与删除侧车索引冷开产出逐字节等价结果。
 
 ## 17.2 唯一模型身份规范
 
 1. **精确 `<providerId>/<modelId>` 格式**：`providerId` 不含 `/`，首个 `/` 之后的完整字符串为 `modelId`（允许内部继续含 `/`）。严格区分大小写，不做空白裁剪或模糊匹配。
-2. **目录身份与远端 `wireModelId` 解耦**：不同目录项可映射到同一远端 `wireModelId`（例如区分不同区域网关或不同业务配额池），在冻结请求归属与 `byModel` 统计中始终按各自的 `<providerId>/<modelId>` 独立核算。
-3. **历史统计与当前目录解耦**：即使服务升级后从目录移除了某个旧模型，只读统计仍直接按日志锁定的模型身份正常聚合返回。
+2. **目录身份与远端 `wireModelId` 解耦**：不同目录项可映射到同一远端 `wireModelId`（例如区分不同区域网关或业务配额池），在冻结请求归属与 `byModel` 分组中始终按各自的冻结 `<providerId>/<modelId>` 独立核算，绝不用响应回传别名改名。
+3. **历史统计与当前目录解耦**：即使 `updateSurface` 移除或更改了旧模型，只读统计仍按日志冻结的模型身份完整聚合返回。
 
-## 17.3 五项归一化计数与三种确认状态
+## 17.3 五项归一化计数与 `UsageMetric` 覆盖结构
 
-协议适配层将不同服务商的原始计数字段统一映射为以下五个非负整数（未报告时严格保持 `null`，绝不凭空填 `0`）：
+协议适配层共用宽容安全非负整数原语（子字段缺失或显式 `null` 视同未知，接受 `0..=2^53-1` 整值含 `12.0`），统一映射为五个互不重叠的非负整数：
 
 | 字段 | 归一化定义与包含关系 |
 |---|---|
-| `input` | 本次请求的**完整输入 Token 总数**（已包含 `cacheRead` 与 `cacheWrite` 涉及的输入部分） |
-| `output` | 本次请求的**完整输出 Token 总数**（已包含计入输出的内部推理 `reasoning` 部分） |
-| `cacheRead` | `input` 中命中远端前缀缓存读取的分项（汇总总输入时不再与 `input` 重复相加） |
-| `cacheWrite` | `input` 中新写入远端前缀缓存的分项（汇总总输入时不再与 `input` 重复相加） |
-| `reasoning` | `output` 中用于内部思考推理的分项（汇总总输出时不再与 `output` 重复相加） |
+| `input` | 本次请求的**完整输入 Token 总数**（已包含 `cacheRead` 与 `cacheWrite`，例如 Anthropic 归一为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`） |
+| `output` | 本次请求的**完整输出 Token 总数**（已包含计入输出的内部推理 `reasoning` 分项） |
+| `cacheRead` | `input` 中命中远端前缀缓存读取的分项（汇总总量时不与 `input` 重复相加） |
+| `cacheWrite` | `input` 中新写入远端前缀缓存的分项（汇总总量时不与 `input` 重复相加） |
+| `reasoning` | `output` 中用于内部思考推理的分项（如 `reasoning_tokens` / Anthropic `output_tokens_details.thinking_tokens`；不与 `output` 重复相加） |
 
-每个字段在单次 `attempt` 中依据数值存在性与是否进入 `finalFields` 区分三种状态：**未知（Unknown，`null`）**、**流中途已报告但未终态确认（Reported）**与**流正常结束最终确认（Final）**。
+每个统计桶（`totals` 以及 `byModel`、`byConversation`、`byPurpose` 各组）均返回严格一致的结构：
 
-## 17.4 主轮采样、旁路采样与多对话拓扑的分账规则
+```ts
+export type UsageMetric = {
+  /** 所有已报告值之和（可能含临时值）；空范围为 0，attempts > 0 且从未报告时为 null */
+  readonly observed: number | null;
+  readonly reportedAttempts: number;
+  readonly finalAttempts: number;
+};
 
-会话内发生的每一次 `attempt` 均按采样用途（`purpose`）准确归类并在 `byPurpose` 中分别汇总：
+export type UsageBucket = {
+  readonly attempts: number;
+  /** input 或 output 尚未最终确认的 attempt 数 */
+  readonly incompleteAttempts: number;
+  readonly tokens: {
+    readonly input: UsageMetric;
+    readonly output: UsageMetric;
+    readonly cacheRead: UsageMetric;
+    readonly cacheWrite: UsageMetric;
+    readonly reasoning: UsageMetric;
+    /** 仅当 incompleteAttempts === 0 时为 input.observed + output.observed，否则为 null */
+    readonly total: number | null;
+  };
+  readonly cache: {
+    readonly eligibleAttempts: number;          // input 与 cacheRead 同时最终确认的样本数
+    readonly eligibleInputTokens: number;       // 上述样本的 input 总和
+    readonly hitTokens: number;                 // 上述样本的 cacheRead 总和
+    readonly hitRate: number | null;            // eligibleInputTokens > 0 时为 hitTokens / eligibleInputTokens，否则 null
+    readonly attemptCoverage: number | null;    // attempts > 0 时为 eligibleAttempts / attempts，否则 null
+    readonly inputCoverage: number | null;      // 全部 attempt 的 input 均最终确认且总和 > 0 时为 eligibleInputTokens / totalInput，否则 null
+    readonly nonReadInputTokens: number | null; // 全部 input 与 cacheRead 均最终确认时为 sum(input - cacheRead)（含写缓存），空范围为 0，否则 null
+  };
+};
+```
 
-| 用途分类 | 涵盖的采样场景 | 归属与入账规则 |
+- **安全整数溢出守卫（`503 usage-overflow`）**：全部数字求和保持非负安全整数精度，一旦超出 `9007199254740991`（$2^{53} - 1$）三语言统一返回 **`503 usage-overflow`**，绝不舍入、饱和或忽略记录。
+- **确定性分组排序**：`byModel`、`byConversation` 与 `byPurpose` 按真 ASCII / Unicode 标量码点升序排列（不依赖宿主系统 `locale`）。
+
+## 17.4 五类采样用途分账与多对话/多分支不变量
+
+| `purpose` 用途分类 | 涵盖的采样场景 | 归属与入账规则 |
 |---|---|---|
-| `turn` | 各 `Conversation` 在 `Sampling` 阶段发起的主轮推理与工具规划采样 | 归属于当前 `conversationId` 及其活跃 `turnId`（以及触发或并入该轮的 `Directive`）；瞬态重试或被 `interrupt` 中断前已观测到的消耗如实入账 |
-| `sideband`（细分子类：`ask` / `compact` / `probe` / 自定义 `kind`） | 通过 `conversation.sideband`（[第 10 章](10-convenience.md)）发起的一切旁路派生采样 | 压缩（`compact`）与探针（`probe`）归入目标 `conversationId` 自身；跨对话咨询（`conversation_ask`）归入**发起咨询的调用方对话**账下，同时保留 `sidebandKind` 供精细审计 |
+| `turn` | 各 `Conversation` 主轮推理采样 | 归属发起该轮的 `conversationId` 与 `turnId`；重试或打断前已观测消耗独立入账 |
+| `sideband` | 通过 `conversation.sideband` 发起的旁路采样（含 `conversation_ask`） | 保留原请求的模型与归属对话，与主轮独立分账 |
+| `probe` | `conv.probe()` 只读进度探针 | 归属目标 `conversationId` |
+| `compaction` | 后台异步、步前阻塞、上游溢出及手动 `compact()` 区间压缩 | 归属目标 `conversationId`，不冒充主轮业务输入 |
+| `recall` | `recall_context` 辅助历史召回合成 | 归属目标 `conversationId` |
 
 两项跨对话与跨分支统计不变量：
-- **父子拓扑零重复累加**：按整个 `Session` 聚合时直接遍历会话内全部底层 `attempt` 求和，绝不将子对话小计与父对话消耗重复叠加。
-- **树状分支 `rewind` 保留真实历史消耗**：执行 `rewind` 切换至新分支后，原冻结分支上已真实发生过的网络采样消耗继续保留在会话总账（`scope = session`）中，确保统计数据与外部供应商真实计费一致。
+- **父子拓扑零重复累加**：`byModel`、`byConversation` 与 `byPurpose` 各自将同一范围内唯一 `attempt` 完整不重叠划分，各维度先对分子分母求和再算比率，不平均各组比率。
+- **树状分支 `rewind` 保留真实历史消耗**：`rewind` 切至新分支后，原冻结分支上已发生的真实 `attempt` 消耗完整保留在会话统计与配额核算中。
 
-## 17.5 缓存命中率与有效样本覆盖率
+## 17.5 `confirmedSessionTokensLowerBound` 与外部计费边界
 
-为防止未返回缓存字段的网关样本稀释真实 Prefix KV Cache 命中率，统计视图同时输出有效分母覆盖率：
-
-- **`finalCacheReadInput`**：在同时具备最终确认 `input` 与最终确认 `cacheRead` 的有效 `attempt` 子集中，`input` 的总和；
-- **`finalCacheRead`**：同一有效子集中 `cacheRead` 的总和；
-- **`hitRate`**：当 $\text{finalCacheReadInput} > 0$ 时为 $\text{finalCacheRead} / \text{finalCacheReadInput}$，否则为 `null`；
-- **`attemptCoverage` / `inputCoverage`**：有效缓存样本占总尝试数及已确认总输入的比例，使调用方能一眼区分“缓存未命中（`hitRate = 0`）”与“网关未上报缓存指标（`attemptCoverage = 0`）”。
-
-## 17.6 多维度只读查询接口
-
-原生 SDK（`session.usage(query?)`）与参考 HTTP 层（`GET /sessions/{sessionId}/usage`）支持按以下范围只读查询：
-
-- **全会话范围**（默认）：汇总会话内所有对话、所有轮次与旁路采样的完整消耗；
-- **单对话范围**（`?conversationId=<cid>&includeSubtree=true|false`）：汇总指定对话（或含其后代子树）的消耗；
-- **单指令 / 单轮范围**（`?requestId=<directiveId>` 或 `?turnId=<turnId>`）：汇总特定交互轮次的消耗。
-
-统计接口仅输出聚合数值与模型标识，不加载任何 `artifacts/` 附件正文。
+- **`maxSessionTokens` 确认下界独立核算**：为防止单条不完整尝试将 `totals.tokens.total` 置为 `null` 而破坏水位保护，三语言统一实现独立的 `confirmedSessionTokensLowerBound`，遍历整会话全部物理分支唯一 `attempt`，**仅对已进入 `finalFields` 的 `input` 与 `output` 求和**（未确认临时值按 `0` 计入下界，溢出报 `503 usage-overflow`），驱动 `quota_paused` 与 `429 session-token-quota-reached { limit, actual }` 门控。
+- **只读查询接口与定价外置**：`Session.usage(filter?)` 与 `SessionInspector.usage(filter?)` 支持整会话及按 `{ conversationId?, turnId?, purpose? }` 过滤，统一返回 `{ scope, snapshot: { commitSeq }, totals, byModel, byConversation, byPurpose }`，零附件盘读。SDK 核心不内置厂商单价表；宿主计费层直接按 `byModel` 中的五维 Token 事实与自有商业单价表核算多模型账单成本（参见 [待排期特性](../validation/deferred-features.md)）。

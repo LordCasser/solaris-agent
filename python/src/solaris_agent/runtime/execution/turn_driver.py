@@ -25,7 +25,7 @@ from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME
 from .boundary import CallbackContext, apply_binding_behaviors, run_boundary_commit
 from .dispatch import execute_tool_batch
 from .quotas import TurnQuotaTracker
-from .recovery import resume_recovered_interactions
+from .recovery_hitl import resume_recovered_interactions
 from .sampling import apply_compaction_watermarks, build_step_payload, execute_sampling_step
 from .settle import execute_completion_gate, fail_turn
 
@@ -121,7 +121,7 @@ class ConversationTurnDriver:
             return False
         return any(
             m.get("wake", "always") != "never"
-            for m in load_queued_inbox(self.host.records, self.cid)
+            for m in load_queued_inbox(self.host._journal.records, self.cid)
         )
 
     def has_external_boundary(self) -> bool:
@@ -209,7 +209,7 @@ class ConversationTurnDriver:
         self._pending_reply_candidate = None
         self._active_turn_id = turn_id
         self._active_request_id = request_id
-        self._pinned_core = self.host.surface
+        self._pinned_core = self.host._surface
         self._seen_failed_call_refs.clear()
         if fresh_turn:
             self.quota_tracker.reset_for_fresh_turn()
@@ -218,7 +218,7 @@ class ConversationTurnDriver:
         else:
             self.quota_tracker.resume_clock()
             if not recovered_pending_calls:
-                tail = self.host.journal.get_last_conversation_message(self.cid)
+                tail = self.host._journal.get_last_conversation_message(self.cid)
                 if tail is not None:
                     if (
                         tail.get("turnId") == turn_id
@@ -227,7 +227,7 @@ class ConversationTurnDriver:
                         and tail.get("isError") is not True
                         and isinstance(tail.get("callRef"), str)
                     ):
-                        call_rec = self.host.records.get(f"call:{tail['callRef']}")
+                        call_rec = self.host._journal.records.get(f"call:{tail['callRef']}")
                         if isinstance(call_rec, dict) and call_rec.get("status") == "succeeded":
                             val = load_evidence_value(call_rec.get("evidence"), self.host.artifacts_dir)
                             self._accepted_contract_output = {"hasOutput": True, "value": clone(val)}
@@ -244,6 +244,7 @@ class ConversationTurnDriver:
                         }
 
         async def _runner() -> None:
+            current_task = asyncio.current_task()
             try:
                 await self._run_turn_loop(
                     turn_id=turn_id,
@@ -251,30 +252,35 @@ class ConversationTurnDriver:
                     recovered_pending_calls=recovered_pending_calls,
                 )
             finally:
-                self.quota_tracker.pause_clock()
-                if self._scheduling_turn is not None:
-                    try:
-                        await self._scheduling_turn.close()
-                    except Exception:
-                        pass
+                if self._turn_task is current_task:
+                    self.quota_tracker.pause_clock()
+                    sched = self._scheduling_turn
                     self._scheduling_turn = None
-                live_conv_end = self.host.get_conversation(self.cid)
-                if live_conv_end is None or live_conv_end.get("lifecycle") == "closed":
-                    await self.host.background_tasks.stop_conversation(self.cid)
-                else:
-                    await self.host.background_tasks.stop_turn(self.cid, turn_id)
-                self._pinned_core = None
-                self._active_turn_id = None
-                self._active_request_id = None
-                self.host.notify_state_change()
-                live_conv_post = self.host.get_conversation(self.cid)
-                if (
-                    not self._cancel_event.is_set()
-                    and not self.host.is_closing(self.cid)
-                    and live_conv_post is not None
-                    and live_conv_post.get("lifecycle") != "closed"
-                ):
-                    self.host.schedule_post_turn_drain(self.cid)
+                    if sched is not None:
+                        try:
+                            await sched.close()
+                        except Exception:
+                            pass
+                    live_conv_end = self.host.get_conversation(self.cid)
+                    if live_conv_end is None or live_conv_end.get("lifecycle") == "closed":
+                        await self.host.background_tasks.stop_conversation(self.cid)
+                    elif self._turn_task is current_task:
+                        await self.host.background_tasks.stop_turn(self.cid, turn_id)
+                    if self._turn_task is current_task:
+                        self._pinned_core = None
+                        self._active_turn_id = None
+                        self._active_request_id = None
+                        self._turn_task = None
+                    self.host.notify_state_change()
+                    live_conv_post = self.host.get_conversation(self.cid)
+                    if (
+                        self._turn_task is None
+                        and not self._cancel_event.is_set()
+                        and not self.host.is_closing(self.cid)
+                        and live_conv_post is not None
+                        and live_conv_post.get("lifecycle") != "closed"
+                    ):
+                        self.host.schedule_post_turn_drain(self.cid)
 
         # Launch with a clean IN_COMMIT_LOCK_SESSIONS context so start_turn() can be called
         # synchronously inside _commit_lock without leaking lock ownership into async callbacks.
@@ -303,7 +309,7 @@ class ConversationTurnDriver:
             live_c = self.host.get_conversation(self.cid)
             if live_c is None or live_c.get("lifecycle") == "closed":
                 return None
-            live_t = self.host.records.get(turn_key(self.cid, turn_id))
+            live_t = self.host._journal.records.get(turn_key(self.cid, turn_id))
             if not isinstance(live_t, dict) or live_t.get("status") != "running":
                 return None
             return live_c
@@ -311,7 +317,7 @@ class ConversationTurnDriver:
         conv = await self.host.run_with_commit_lock(_verify_turn_live)
         if conv is None:
             return
-        pinned_core = self._pinned_core if self._pinned_core is not None else self.host.surface
+        pinned_core = self._pinned_core if self._pinned_core is not None else self.host._surface
         self._pinned_core = pinned_core
         pinned_profile = pinned_core.profiles.get(conv["profileKey"]) or self.host.get_profile(conv["profileKey"])
         sched_cfg = pinned_profile.tool_scheduling
@@ -526,4 +532,5 @@ class ConversationTurnDriver:
             if not self._cancel_event.is_set():
                 await fail_turn(self, turn_id, request_id, "internal-error", str(exc))
         finally:
-            self._pinned_core = None
+            if self._turn_task is asyncio.current_task():
+                self._pinned_core = None

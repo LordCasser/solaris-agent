@@ -471,7 +471,7 @@ test('v0.11.0 T3: skills_changed WatchEvent (skills & profiles), strict load_ski
     instructions: 'Main.',
     models: { default: 'prov/fast' },
     knowledge: { allowedSkills: allowed, defaultSkills: defaults },
-    delegation: { allowedProfiles: ['ops_prof', 'eph_prof', 'closed_prof'], maxDepth: 2, maxActiveChildren: 5, inheritSkills: 'intersect' },
+    delegation: { allowedProfiles: ['ops_prof', 'eph_prof', 'closed_prof'], maxDepth: 2, maxOpenChildren: 5, inheritSkills: 'intersect' },
   });
   const makeOpsProfile = (allowed: readonly string[]) => defineProfile({
     id: 'ops_prof',
@@ -554,7 +554,7 @@ test('v0.11.0 T3: skills_changed WatchEvent (skills & profiles), strict load_ski
         models: { default: 'prov/fast' },
         tools: ['hold_t3'],
         knowledge: { allowedSkills: ['domain/*'], defaultSkills: ['domain/rust'] },
-        delegation: { allowedProfiles: ['ops_prof', 'eph_prof', 'closed_prof'], maxDepth: 2, maxActiveChildren: 5, inheritSkills: 'intersect' },
+        delegation: { allowedProfiles: ['ops_prof', 'eph_prof', 'closed_prof'], maxDepth: 2, maxOpenChildren: 5, inheritSkills: 'intersect' },
       }),
       makeOpsProfile(['ops/*']),
       ephProf,
@@ -586,7 +586,7 @@ test('v0.11.0 T3: skills_changed WatchEvent (skills & profiles), strict load_ski
   const opsChild = await session.conversations.create({ conversationId: 'ops_c', parentId: 'main', profileId: 'ops_prof' });
   const ephChild = await session.conversations.create({ conversationId: 'eph_c', parentId: 'main', profileId: 'eph_prof' });
   const closedChild = await session.conversations.create({ conversationId: 'closed_c', parentId: 'main', profileId: 'closed_prof' });
-  await closedChild.cancel({ closeConversation: true });
+  await closedChild.terminate();
   void opsChild;
   void ephChild;
 
@@ -658,7 +658,7 @@ test('v0.11.0 T3: skills_changed WatchEvent (skills & profiles), strict load_ski
         tools: ['hold_t3'],
         // Revoke `domain/rust` from main_prof while leaving `domain/new` allowed!
         knowledge: { allowedSkills: ['domain/new'], defaultSkills: [] },
-        delegation: { allowedProfiles: ['ops_prof', 'eph_prof', 'closed_prof'], maxDepth: 2, maxActiveChildren: 5, inheritSkills: 'intersect' },
+        delegation: { allowedProfiles: ['ops_prof', 'eph_prof', 'closed_prof'], maxDepth: 2, maxOpenChildren: 5, inheritSkills: 'intersect' },
       }),
       // Expand ops_prof to also allow `domain/rust`!
       makeOpsProfile(['ops/*', 'domain/rust']),
@@ -762,7 +762,7 @@ test('v0.11.0 T4: Session.updateMetadata Merge-Patch, 16 KiB cap, zero-write no-
     instructions: 'Meta test.',
     models: { default: 'prov/fast' },
     tools: ['hold_meta'],
-    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2 },
   });
   const workerProf = defineProfile({
     id: 'worker',
@@ -1094,7 +1094,7 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
       instructions: 'Trajectory test.',
       models: { default: 'prov/fast' },
       tools: ['emit_artifacts', 'branch_b_tool'],
-      delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2 },
+      delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2 },
     }),
     defineProfile({
       id: 'worker',
@@ -1179,7 +1179,7 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
     const branchBId = session.view().branch!.branchId;
     const w1 = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
     await session.conversations.setForeground('w1');
-    await w1.followUp('branch-b-worker');
+    await w1.submit('branch-b-worker');
     await session.whenIdle();
 
     // Capture Branch B's artifact ref
@@ -1204,7 +1204,7 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
       verification: { family: string };
     };
     assert.equal(manifest.indexVersion, INDEX_VERSION);
-    assert.equal(INDEX_VERSION, 6);
+    assert.equal(INDEX_VERSION, 7);
     assert.equal(manifest.verification.family, VALIDATION_FAMILY);
 
     const warmSession = await server.openSession('S_TRAJ');
@@ -1402,12 +1402,12 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
     verifyAllArtifacts(coldInsp);
     coldInsp.close();
 
-    // Force publication and close -> rebuilt manifest is v6!
+    // Force publication and close -> rebuilt manifest is v7!
     getSessionJournalForInternal(coldSession).requestForcedPublication();
     await coldSession.close();
     const rebuiltManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { indexVersion: number; verification: { family: string } };
-    assert.equal(rebuiltManifest.indexVersion, 6);
-    assert.equal(rebuiltManifest.verification.family, 'journal-dense-v6');
+    assert.equal(rebuiltManifest.indexVersion, 7);
+    assert.equal(rebuiltManifest.verification.family, 'journal-dense-v7');
 
     // 5f) Queued pending-directive image MUST NOT be readable via readArtifact until committed to a message!
     if (layout === 'per-session-dir') {

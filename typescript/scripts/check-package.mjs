@@ -60,7 +60,9 @@ import {
   defineProfile,
   defineTool,
   discoverSkills,
+  estimateInputTokens,
   intersectGroupPatterns,
+  isReservedToolName,
   parseSkillMarkdown,
   resolveEffectiveProvider,
   resolveSingleToolOutputLimit,
@@ -76,9 +78,12 @@ assert.equal(INVALID_STREAM_REASONS.length, 16);
 assert.equal(INVALID_STREAM_REASONS.includes('invalid-delta'), true);
 assert.equal(MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES, 4096);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
-// v0.17.0: conversation_close reserved & ordered immediately after conversation_cancel
-assert.equal(RESERVED_TOOL_NAMES.includes('conversation_close'), true);
-assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_close'), COLLABORATION_TOOL_NAMES.indexOf('conversation_cancel') + 1);
+// v0.20.0: conversation_terminate replaces conversation_close (ordered immediately after conversation_cancel); conversation_close still reserved by conversation_* prefix
+assert.equal(RESERVED_TOOL_NAMES.includes('conversation_terminate'), true);
+assert.equal(RESERVED_TOOL_NAMES.includes('conversation_close'), false);
+assert.equal(isReservedToolName('conversation_close'), true);
+assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_terminate'), COLLABORATION_TOOL_NAMES.indexOf('conversation_cancel') + 1);
+assert.ok(estimateInputTokens({ model: 'm', messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 64 }, 'openai-responses') > 0);
 // v0.18.0: conversation_configure & route_handoff reserved; conversation_configure ordered immediately after conversation_spawn
 assert.equal(RESERVED_TOOL_NAMES.includes('conversation_configure'), true);
 assert.equal(RESERVED_TOOL_NAMES.includes('route_handoff'), true);
@@ -198,7 +203,7 @@ const mainProfile = defineProfile({
     settlePresets: { strictGoal: () => ({ action: 'settle' }) },
   },
   retention: 'persistent',
-  delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
+  delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true },
   toolScheduling: { maxConcurrentTools: 1 },
   humanInteraction: { allowAskUser: true, askTimeoutMs: 5000, approvalTimeoutMs: 5000 },
   limits: { modelRetry: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0 } },
@@ -295,6 +300,10 @@ const server = await createAgentServer({
   protocol,
 });
 assert.deepEqual(server.listSkills({ prefix: 'ops/' }).map(s => s.id), ['ops/smoke']);
+const frozenProfiles = server.profiles();
+assert.equal(Object.isFrozen(frozenProfiles), true);
+assert.equal(Object.isFrozen(frozenProfiles[0].models), true);
+assert.throws(() => { frozenProfiles[0].models.default = 'mutated'; }, TypeError);
 const modelDefaultsSnap = server.modelDefaults();
 assert.equal(server.modelDefaults(), modelDefaultsSnap, 'server.modelDefaults() MUST return cached O(1) snapshot');
 assert.equal(Object.isFrozen(modelDefaultsSnap), true);
@@ -326,13 +335,23 @@ const bindOnly = await main.directive('followUp', [{ type: 'effort', effort: 'me
 assert.equal(bindOnly.lifecycle, 'idle');
 assert.equal(bindOnly.turnId, undefined);
 assert.equal(main.turns().length, 0);
-// v0.18.0: conversations.configure() & handle.configure() in-place idle binding update + conversation_binding event
+// v0.20.0: conversations.configure() & handle.configure() return structured receipt + handle.submit() replaces handle.followUp()
 const cfgRec = await session.conversations.configure('main', { effort: 'low' });
-assert.equal(cfgRec.activeBinding.effort, 'low');
-await main.configure({ effort: 'medium' });
+assert.equal(cfgRec.applied, 'immediate');
+assert.equal(cfgRec.model, 'prov/fast');
+assert.equal(cfgRec.effort, 'low');
+assert.equal(cfgRec.conversation.activeBinding.effort, 'low');
+const cfgRec2 = await main.configure({ effort: 'medium' });
+assert.equal(cfgRec2.applied, 'immediate');
+assert.equal(cfgRec2.effort, 'medium');
+assert.equal('close' in main, false);
+assert.equal('followUp' in main, false);
+assert.equal('postEvent' in main, false);
+assert.equal('postEvent' in session, false);
+assert.deepEqual(await session.resumeAll(), []);
 
 // Layer 1 + 2 + 5: start turn -> approve deploy (after slot release) -> answer ask_user -> contract output
-await main.followUp('run release ' + 'X'.repeat(600));
+await main.submit('run release ' + 'X'.repeat(600));
 
 let approvedId = '';
 for (let i = 0; i < 200; i += 1) {
@@ -436,17 +455,23 @@ assert.equal(session.artifactSource('0'.repeat(64)), null);
 const srvSummaries = await server.listSessionSummaries();
 assert.ok(srvSummaries.some(s => s.sessionId === session.sessionId && s.status === 'ok' && s.isOpen === true));
 
-// Layer 1: child conversation create + v0.17.0 close() & 409 cannot-close-root + forkSession + cold reopen
+// Layer 1: child conversation create + v0.20.0 terminate() & 409 cannot-close-root + postToInbox + forkSession + cold reopen
 const child = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
 assert.equal(child.record().depth, 1);
+const inboxRes = await child.postToInbox({ source: 'pkg-check', content: 'hello inbox', wake: 'never' });
+assert.equal(inboxRes.conversationId, 'w1');
 await assert.rejects(
-  () => session.conversations.close('main'),
+  () => session.conversations.terminate('main'),
   err => err instanceof ServiceError && err.code === 'cannot-close-root' && err.status === 409 && err.details?.conversationId === 'main',
 );
-const closedChild = await session.conversations.close('w1');
+await assert.rejects(
+  () => child.cancel({ closeConversation: true }),
+  err => err instanceof ServiceError && err.code === 'invalid-input' && err.status === 400,
+);
+const closedChild = await session.conversations.terminate('w1');
 assert.equal(closedChild.lifecycle, 'closed');
 assert.equal(typeof closedChild.closedAt, 'string');
-const closedAgain = await child.close();
+const closedAgain = await child.terminate();
 assert.equal(closedAgain.lifecycle, 'closed');
 const forked = await server.forkSession(session.sessionId, { metadata: { forkedFromPkg: true } });
 assert.notEqual(forked.sessionId, session.sessionId);
@@ -483,6 +508,7 @@ assert.ok(inspector.listSafePoints().items.length >= 1);
 inspector.close();
 assert.throws(() => inspector.view(), err => err instanceof ServiceError && err.code === 'session-closed' && err.status === 503);
 await server.close();
+assert.throws(() => server.profiles(), err => err instanceof ServiceError && err.code === 'server-closed' && err.status === 503);
 await skillLoader.close();
 
 // v0.7.0: session-scoped multi-server lock + custom neutral lockFile & flat/empty sessionsDir
@@ -554,6 +580,7 @@ const CONSUMER_TS = `import {
   defineProfile,
   defineTool,
   discoverSkills,
+  estimateInputTokens,
   intersectGroupPatterns,
   isValidGroupPattern,
   isValidSkillId,
@@ -578,6 +605,7 @@ const CONSUMER_TS = `import {
   type BranchSummary,
   type CompactionOutcome,
   type ConfigureConversationPatch,
+  type ConfigureConversationResult,
   type ConversationBindingChangedField,
   type ConversationBindingWatchEvent,
   type ConversationHandle,
@@ -613,8 +641,10 @@ const CONSUMER_TS = `import {
   type NormalizedModelRetryPolicy,
   type OpenSessionOptions,
   type OverrideScope,
-  type PostEventOptions,
-  type PostEventResult,
+  type PostToInboxDelivery,
+  type PostToInboxOptions,
+  type PostToInboxResult,
+  type PostToInboxWakeMode,
   type ProbeResult,
   type ProfileModelDefaults,
   type Provider,
@@ -626,10 +656,12 @@ const CONSUMER_TS = `import {
   type RequestPurpose,
   type ResolveBindingFallback,
   type ResolveSpawn,
+  type ResumeResult,
   type RetryableModelCode,
   type ServerToolView,
   type SessionOverridesPatch,
   type SessionOverridesView,
+  type SessionPostToInboxOptions,
   type SessionSummary,
   type SessionSummaryStatus,
   type SessionToolStatus,
@@ -772,20 +804,47 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void _badSideband1;
   void _badSideband2;
   const handle: ConversationHandle = session.conversations.foreground();
-  const closedRec: Promise<ConversationRecord> = session.conversations.close('w1');
-  const closedViaHandle: Promise<ConversationRecord> = handle.close();
+  const terminatedRec: Promise<ConversationRecord> = session.conversations.terminate('w1');
+  const terminatedViaHandle: Promise<ConversationRecord> = handle.terminate();
+  // @ts-expect-error conversations.close was renamed to conversations.terminate with zero alias
+  void session.conversations.close('w1');
+  // @ts-expect-error ConversationHandle.close was renamed to terminate with zero alias
+  void handle.close();
+  // @ts-expect-error ConversationHandle.followUp was replaced by submit with zero alias
+  void handle.followUp('hi');
+  // @ts-expect-error DirectiveOptions.closeConversation was removed with zero alias
+  void handle.cancel({ closeConversation: true });
+  // @ts-expect-error Session.postEvent was renamed to postToInbox with zero alias
+  void session.postEvent({ source: 's', content: 'c' });
+  // @ts-expect-error ConversationHandle.postEvent was renamed to postToInbox with zero alias
+  void handle.postEvent({ source: 's', content: 'c' });
+  defineProfile({
+    id: 'bad-deleg',
+    instructions: 'x',
+    models: { default: 'prov/fast' },
+    // @ts-expect-error DelegationOptions.maxActiveChildren was renamed to maxOpenChildren with zero alias
+    delegation: { maxActiveChildren: 2 },
+  });
   const cfgPatch: ConfigureConversationPatch = { model: 'prov/fast', effort: null, maxOutputTokens: null };
-  const configuredRec: Promise<ConversationRecord> = session.conversations.configure('main', cfgPatch);
-  const configuredViaHandle: Promise<ConversationRecord> = handle.configure(cfgPatch);
+  const configuredRec: Promise<ConfigureConversationResult> = session.conversations.configure('main', cfgPatch);
+  const configuredViaHandle: Promise<ConfigureConversationResult> = handle.configure(cfgPatch);
+  const resumeSingle: Promise<ResumeResult> = session.resume();
+  const resumeHandle: Promise<ResumeResult> = handle.resume();
+  const resumeAllRes: Promise<readonly ResumeResult[]> = session.resumeAll();
+  const estTok: number = estimateInputTokens({ model: 'm', messages: [], maxOutputTokens: 64 }, 'anthropic-messages');
   const changedField: ConversationBindingChangedField = 'model';
   let _bindEv: ConversationBindingWatchEvent | undefined;
   void configuredRec;
   void configuredViaHandle;
+  void resumeSingle;
+  void resumeHandle;
+  void resumeAllRes;
+  void estTok;
   void changedField;
   void _bindEv;
   const eventMsg: ModelMessage = { role: 'event', event: 'delegation_settled', content: '{}' };
-  void closedRec;
-  void closedViaHandle;
+  void terminatedRec;
+  void terminatedViaHandle;
   void eventMsg;
   const board: TaskBoardRecord | null = handle.taskBoard();
   void board;
@@ -793,13 +852,20 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const forked = await server.forkSession(session.sessionId, forkOpts);
   void forked;
   const parts: InputContentPart[] = [{ type: 'text', text: 'hello' }];
+  await handle.submit(parts);
   const behaviors: DirectiveBehavior[] = [
     { type: 'message', content: parts },
     { type: 'settlePolicy', preset: null },
   ];
   await handle.directive('followUp', behaviors);
-  const postOpts: PostEventOptions = { source: 'monitor', content: 'ready', coalesceKey: 'k1', wake: 'if_active' };
-  const postRes: PostEventResult = await handle.postEvent(postOpts);
+  const wakeMode: PostToInboxWakeMode = 'if_active';
+  const postOpts: PostToInboxOptions = { source: 'monitor', content: 'ready', coalesceKey: 'k1', wake: wakeMode };
+  const sessionPostOpts: SessionPostToInboxOptions = { ...postOpts, conversationId: 'main' };
+  const postRes: PostToInboxResult = await handle.postToInbox(postOpts);
+  const postRes2: PostToInboxResult = await session.postToInbox(sessionPostOpts);
+  const delivery: PostToInboxDelivery = postRes.delivery;
+  void postRes2;
+  void delivery;
   const spec: SidebandSpec<string> = { kind: 'inspect', directivePrompt: 'check' };
   await handle.sideband(spec);
   const probe: ProbeResult<string> = await handle.probe({ prompt: 'status', toolsMode: 'disabled' });
@@ -1067,8 +1133,20 @@ try {
   run(tscBin, ['-p', join(consumerDir, 'tsconfig.json'), '--noEmit'], consumerDir);
 
   const indexDts = readFileSync(join(consumerDir, 'node_modules', 'solaris-agent', 'dist', 'src', 'index.d.ts'), 'utf8');
-  for (const forbiddenExport of ['CreateConversationOptions', 'getSessionJournalForInternal', 'InternalSidebandOptions', 'effectiveDefaultEffort', 'invalidFallbacks']) {
-    assert.equal(indexDts.includes(forbiddenExport), false, `index.d.ts MUST NOT export internal/legacy symbol: ${forbiddenExport}`);
+  for (const forbiddenExport of [
+    'CreateConversationOptions',
+    'getSessionJournalForInternal',
+    'InternalSidebandOptions',
+    'effectiveDefaultEffort',
+    'invalidFallbacks',
+    'PostEventOptions',
+    'SessionPostEventOptions',
+    'PostEventResult',
+    'PostEventDelivery',
+    'PostEventWakeMode',
+    'MessagePage',
+  ]) {
+    assert.equal(new RegExp(`\\b${forbiddenExport}\\b`).test(indexDts), false, `index.d.ts MUST NOT export internal/legacy symbol: ${forbiddenExport}`);
   }
 
   console.log(`package-check passed (${entries.length} tarball entries, ${REQUIRED_PROMPT_ASSETS.length} prompt assets, ESM + strict TS consumer verified)`);

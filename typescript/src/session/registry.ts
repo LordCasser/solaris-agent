@@ -230,7 +230,7 @@ export class ConversationRegistry {
     return out;
   }
 
-  /** Count of direct non-closed children occupying `maxActiveChildren` (`idle`, `active`, or `paused`). */
+  /** Count of direct non-closed children occupying `maxOpenChildren` (`idle`, `active`, or `paused`). */
   nonClosedChildCount(parentId: string): number {
     let count = 0;
     for (const cid of this.children.get(parentId) ?? []) {
@@ -358,17 +358,15 @@ export class ConversationRegistry {
       createdAt,
     };
 
-    const effectiveMaxTokens = params.maxSessionTokens !== undefined
-      ? params.maxSessionTokens
-      : (profile.limits.maxSessionTokens ?? null);
-
+    // Omit `maxSessionTokens` unless explicitly passed so runtime quota checks inherit target profile defaults
+    // while explicit `null` clears profile limits cleanly.
     const meta: SessionMetaRecord = {
       sessionId: params.sessionId,
       schemaVersion: params.schemaVersion,
       rootConversationId: ROOT_CONVERSATION_ID,
       foregroundConversationId: ROOT_CONVERSATION_ID,
       ...(cleanMetadata === undefined ? {} : { metadata: clone(cleanMetadata) }),
-      maxSessionTokens: effectiveMaxTokens,
+      ...(params.maxSessionTokens === undefined ? {} : { maxSessionTokens: params.maxSessionTokens }),
       ...(params.workspaceInstructions === undefined ? {} : { workspaceInstructions: params.workspaceInstructions }),
       createdAt,
     };
@@ -430,10 +428,10 @@ export class ConversationRegistry {
         throw new ServiceError('max-depth-exceeded', 409, { depth: parent.depth + 1, ceiling: parent.maxDepthCeiling });
       }
       const inFlightChildren = options.reservedChildCount ?? 0;
-      if (delegation !== undefined && this.nonClosedChildCount(parentId) + inFlightChildren >= delegation.maxActiveChildren) {
-        throw new ServiceError('max-active-children', 409, {
+      if (delegation !== undefined && this.nonClosedChildCount(parentId) + inFlightChildren >= delegation.maxOpenChildren) {
+        throw new ServiceError('max-open-children', 409, {
           parentId,
-          limit: delegation.maxActiveChildren,
+          limit: delegation.maxOpenChildren,
         });
       }
     }
@@ -596,7 +594,7 @@ export class ConversationRegistry {
    *  Enforces all 4 mandatory invariants:
    *  1. Target is non-root and neither target nor newParent is `'closed'` (`409 invalid-reparent`);
    *  2. Acyclicity (`newParentId` is neither `cid` nor in `cid`'s subtree -> `reparent-cycle`);
-   *  3. Subtree depth bound (`max-depth-exceeded`) and `newParent` `maxActiveChildren`;
+   *  3. Subtree depth bound (`max-depth-exceeded`) and `newParent` `maxOpenChildren`;
    *  4. `toolPool` NEVER widened or mutated (nor changed from `locked` to `dynamic`). */
   prepareReparent(
     conversationId: string,
@@ -636,7 +634,7 @@ export class ConversationRegistry {
       return { oldParentId: target.parentId, updatedRecords: [], changes: [] };
     }
 
-    // Invariant 3: Depth bound & maxActiveChildren (reparent never checks implicit parent->child wait edges
+    // Invariant 3: Depth bound & maxOpenChildren (reparent never checks implicit parent->child wait edges
     // and never alters in-flight delegation delegatorConversationId/delegatorTurnId ownership).
     const subtree = this.subtreeIds(conversationId);
     let maxRelativeDepth = 0;
@@ -656,10 +654,10 @@ export class ConversationRegistry {
     const surface = this.getSurface();
     const newParentProfile = surface.profiles.get(newParent.profileKey);
     if (newParentProfile?.delegation !== undefined) {
-      if (this.nonClosedChildCount(newParentId) + reservedChildCount >= newParentProfile.delegation.maxActiveChildren) {
-        throw new ServiceError('max-active-children', 409, {
+      if (this.nonClosedChildCount(newParentId) + reservedChildCount >= newParentProfile.delegation.maxOpenChildren) {
+        throw new ServiceError('max-open-children', 409, {
           parentId: newParentId,
-          limit: newParentProfile.delegation.maxActiveChildren,
+          limit: newParentProfile.delegation.maxOpenChildren,
         });
       }
     }

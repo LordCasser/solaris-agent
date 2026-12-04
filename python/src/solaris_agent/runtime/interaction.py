@@ -208,15 +208,15 @@ class InteractionChannel:
     def list_pending(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
         """Pure idempotent read of all currently pending interactions."""
         self._host._ensure_open()
-        return [clone(r) for r in load_interactions(self._host.records, conversation_id=conversation_id, status="pending")]
+        return [clone(r) for r in load_interactions(self._host._journal.records, conversation_id=conversation_id, status="pending")]
 
     def list_all(self, conversation_id: str | None = None) -> list[dict[str, Any]]:
         self._host._ensure_open()
-        return [clone(r) for r in load_interactions(self._host.records, conversation_id=conversation_id)]
+        return [clone(r) for r in load_interactions(self._host._journal.records, conversation_id=conversation_id)]
 
     def get(self, interaction_id: str) -> dict[str, Any] | None:
         self._host._ensure_open()
-        raw = self._host.records.get(interaction_key(interaction_id))
+        raw = self._host._journal.records.get(interaction_key(interaction_id))
         return clone(raw) if isinstance(raw, dict) else None
 
     def subscribe(
@@ -325,7 +325,7 @@ class InteractionChannel:
 
         def _commit() -> tuple[dict[str, Any], bool]:
             nonlocal expired_to_broadcast
-            existing = self._host.records.get(interaction_key(interaction_id))
+            existing = self._host._journal.records.get(interaction_key(interaction_id))
             if not isinstance(existing, dict):
                 raise ServiceError("interaction-not-found", 404, {"interactionId": interaction_id})
 
@@ -381,7 +381,7 @@ class InteractionChannel:
 
     async def _expire_interaction(self, interaction_id: str) -> None:
         def _commit() -> dict[str, Any] | None:
-            existing = self._host.records.get(interaction_key(interaction_id))
+            existing = self._host._journal.records.get(interaction_key(interaction_id))
             if not isinstance(existing, dict) or existing.get("status") != "pending":
                 return None
             if not expired(existing["expiresAt"]):
@@ -408,7 +408,7 @@ class InteractionChannel:
 
     def build_cancel_changes_for_conversation(self, conversation_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Build journal changes to cancel all pending interactions of ``conversation_id`` in one atomic batch."""
-        pending = load_interactions(self._host.records, conversation_id=conversation_id, status="pending")
+        pending = load_interactions(self._host._journal.records, conversation_id=conversation_id, status="pending")
         changes: list[dict[str, Any]] = []
         cancelled_records: list[dict[str, Any]] = []
         stamp = now()

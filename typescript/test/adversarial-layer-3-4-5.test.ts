@@ -125,7 +125,7 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
     instructions: 'Coordinator',
     models: { default: 'prov/fast', allowed: ['prov/fast'] },
     tools: ['make_big'],
-    delegation: { allowedProfiles: ['ephem', 'peer'], maxDepth: 3, maxActiveChildren: 6, allowCommunication: true },
+    delegation: { allowedProfiles: ['ephem', 'peer'], maxDepth: 3, maxOpenChildren: 6, allowCommunication: true },
   });
   const ephemProfile = defineProfile({
     id: 'ephem',
@@ -139,7 +139,7 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
     models: { default: 'prov/fast' },
     tools: ['make_big'],
     retention: 'persistent',
-    delegation: { allowedProfiles: ['peer'], maxDepth: 2, maxActiveChildren: 4, allowCommunication: true },
+    delegation: { allowedProfiles: ['peer'], maxDepth: 2, maxOpenChildren: 4, allowCommunication: true },
   });
 
   // 1) Self-ask, self-send, closed ephemeral read-only ask, sideband onComplete reentrancy, sideband model allowlist!
@@ -281,7 +281,7 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
   const s2 = await server2.createSession({ profileId: 'coord' });
   const pb = await s2.conversations.create({ conversationId: 'peerB', parentId: 'main', profileId: 'peer' });
   const pc = await s2.conversations.create({ conversationId: 'peerC', parentId: 'main', profileId: 'peer' });
-  await pc.followUp('c-produce');
+  await pc.submit('c-produce');
   await pc.whenIdle();
 
   const cFact = s2.toolFacts('peerC').find(f => f.name === 'make_big')!;
@@ -290,12 +290,12 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
   assert.ok(producedArtifactRef.length > 0, 'large tool output should offload to artifactRef');
 
   // Sibling peerB tries to forward peerC's artifactRef -> MUST be rejected!
-  await pb.followUp(`b-hijack:${producedArtifactRef}`);
+  await pb.submit(`b-hijack:${producedArtifactRef}`);
   await pb.whenIdle();
   assert.equal(sawForeignArtifactErr, true, 'sibling MUST NOT forward unowned artifactRef');
 
   // Producer peerC legitimately sends artifactRef to peerB -> peerB auto-wakes & reads via read_artifact!
-  await pc.followUp(`c-legit-send:${producedArtifactRef}`);
+  await pc.submit(`c-legit-send:${producedArtifactRef}`);
   await s2.whenIdle();
   assert.equal(sawLegitArtifactRead, true, 'recipient MUST be able to read legitimately transferred artifactRef');
   await s2.close();
@@ -349,10 +349,10 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
   const nodeC = await s3.conversations.create({ conversationId: 'nodeC', parentId: 'main', profileId: 'peer' });
 
   // Start C (active, gated), then B observes active C, then A observes active B!
-  await nodeC.followUp('start-C');
-  await nodeB.followUp('start-B');
+  await nodeC.submit('start-C');
+  await nodeB.submit('start-B');
   for (let i = 0; i < 40 && nodeB.phase() !== 'SuspendedWait'; i++) await new Promise(r => setTimeout(r, 15));
-  await nodeA.followUp('start-A');
+  await nodeA.submit('start-A');
   for (let i = 0; i < 40 && nodeA.phase() !== 'SuspendedWait'; i++) await new Promise(r => setTimeout(r, 15));
   assert.equal(nodeB.phase(), 'SuspendedWait');
   assert.equal(nodeA.phase(), 'SuspendedWait');
@@ -429,9 +429,9 @@ test('P0-10, P1-10, P2-1: 2-generation progressive compaction keeps monotonic ID
 
   const session = await server.createSession({ profileId: 'main' });
   const main = session.conversations.foreground();
-  await main.followUp('GEN1_UNIQUE_TOKEN_ALPHA ' + 'Q'.repeat(450));
+  await main.submit('GEN1_UNIQUE_TOKEN_ALPHA ' + 'Q'.repeat(450));
   await main.whenIdle();
-  await main.followUp('GEN1_SECOND_MSG ' + 'W'.repeat(450));
+  await main.submit('GEN1_SECOND_MSG ' + 'W'.repeat(450));
   await main.whenIdle();
 
   // Gen 1 compaction (and concurrent single-flight check!)
@@ -447,9 +447,9 @@ test('P0-10, P1-10, P2-1: 2-generation progressive compaction keeps monotonic ID
   assert.equal(compactionCalls, 1, 'already-covered history MUST skip with 0 LLM calls');
 
   // Add more messages -> Gen 2 progressive compaction!
-  await main.followUp('GEN2_THIRD_MSG ' + 'E'.repeat(450));
+  await main.submit('GEN2_THIRD_MSG ' + 'E'.repeat(450));
   await main.whenIdle();
-  await main.followUp('GEN2_FOURTH_MSG ' + 'R'.repeat(450));
+  await main.submit('GEN2_FOURTH_MSG ' + 'R'.repeat(450));
   await main.whenIdle();
 
   const gen2Outcome = await main.compact();
@@ -460,7 +460,7 @@ test('P0-10, P1-10, P2-1: 2-generation progressive compaction keeps monotonic ID
   assert.ok(v2.nextSummaryOrdinal! > v1.nextSummaryOrdinal!, 'summary anchor ordinals MUST be strictly monotonic across generations');
 
   // Now ask model to call recall_context({ startUnitId: 'u_1', endUnitId: 'u_2' }) -> exact Gen 1 content restored!
-  await main.followUp('recall-gen1');
+  await main.submit('recall-gen1');
   await main.whenIdle();
   assert.equal(sawMidHistorySystem, false, 'MUST NEVER emit mid-history role: system on wire');
   assert.equal(sawRecallContent, true, 'sub-unit recall after 2-gen compaction MUST recover exact Gen 1 messages');

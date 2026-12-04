@@ -751,7 +751,7 @@ async fn v0180_pillar4_surface_shrunk_fast_path_closed_conv_guard_and_unified_re
     let cid = c.id().to_owned();
     c.submit("work on sub", None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
-    sess.conversations().close(&cid).await.unwrap();
+    sess.conversations().terminate(&cid).await.unwrap();
     let pt_with_closed_sub = sess.safe_points(None).unwrap().last().unwrap()["pointId"]
         .as_str()
         .unwrap()

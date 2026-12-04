@@ -573,7 +573,7 @@ async fn r1_p1_1_p1_3_p1_7_and_p2_invariants() {
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 5,
+        max_open_children: 5,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -582,7 +582,7 @@ async fn r1_p1_1_p1_3_p1_7_and_p2_invariants() {
     p_worker.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 5,
+        max_open_children: 5,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -647,7 +647,7 @@ async fn r1_p1_1_p1_3_p1_7_and_p2_invariants() {
     assert_eq!(cancel_fact["error"]["code"], json!("not-descendant"));
 
     // P2-4: Closed conversation reports activity().phase == "Closed"!
-    w1.close().await.unwrap();
+    w1.terminate().await.unwrap();
     assert_eq!(w1.activity().unwrap()["phase"], json!("Closed"));
 
     // P1-3: Concurrent directive() calls with identical (cid, req_id) deduplicate without TOCTOU race!

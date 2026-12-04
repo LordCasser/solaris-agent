@@ -32,7 +32,7 @@ async fn adversarial_r2_p0_1_multi_branch_undo_cross_branch_foreground_and_cold_
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["child".into()],
         max_depth: 1,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()

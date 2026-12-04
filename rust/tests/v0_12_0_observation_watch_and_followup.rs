@@ -42,7 +42,7 @@ use solaris_agent::{
     ArtifactSourceKind, CompactOptions, CompletionPolicy, ContentPart, ConversationHandle,
     ConversationRegistry, CreateConversationOptions, CreateSessionOptions, DirectiveBehavior,
     DirectiveOptions, ForkSessionOptions, HumanInteractionOptions, InteractionChannel,
-    InteractionSubscription, KnowledgeOptions, ModelStream, OverrideScope, PostEventOptions,
+    InteractionSubscription, KnowledgeOptions, ModelStream, OverrideScope, PostToInboxOptions,
     ProbeOptions, ProfileOptions, Protocol, ReadArtifactOptions, Session, SessionOverridesPatch,
     SidebandOptions, SkillDefinition, SkillDisclosureMode, SkillLoader, ToolFactsByRefsOptions,
     ToolFactsOptions, ToolOptions, ToolSchedulingOptions, UpdateMetadataOptions,
@@ -80,7 +80,7 @@ fn compile_time_assert_all_46_public_async_fns_send(
     // Session (16)
     assert_send(&session.resume(None));
     assert_send(&session.cancel_conversation("main", true, None));
-    assert_send(&session.post_event(PostEventOptions::new("src", "body")));
+    assert_send(&session.post_to_inbox(PostToInboxOptions::new("src", "body")));
     assert_send(&session.set_overrides(SessionOverridesPatch::new(), OverrideScope::Memory));
     assert_send(&session.update_limits(json!({})));
     assert_send(&session.update_metadata(json!({}), UpdateMetadataOptions::default()));
@@ -94,17 +94,22 @@ fn compile_time_assert_all_46_public_async_fns_send(
     assert_send(&session.directive("followUp", vec![], DirectiveOptions::new()));
     assert_send(&session.submit("hi", None, None));
     assert_send(&session.submit_parts(vec![ContentPart::text("hi")], None, None));
+    assert_send(&session.resume_all());
 
-    // ConversationRegistry (4)
+    // ConversationRegistry (5)
     assert_send(&registry.set_foreground("main"));
     assert_send(&registry.create(CreateConversationOptions::new("main")));
     assert_send(&registry.reparent("c1", "main"));
-    assert_send(&registry.close("c1"));
+    assert_send(&registry.configure("c1", solaris_agent::ConversationConfigurePatch::new()));
+    assert_send(&registry.terminate("c1"));
 
-    // ConversationHandle (11)
+    // ConversationHandle (16)
     assert_send(&handle.submit("hi", None));
     assert_send(&handle.submit_parts(vec![ContentPart::text("hi")], None));
-    assert_send(&handle.post_event(PostEventOptions::new("src", "body")));
+    assert_send(&handle.post_to_inbox(PostToInboxOptions::new("src", "body")));
+    assert_send(&handle.steer(vec![], None));
+    assert_send(&handle.steer_message("adjust", None));
+    assert_send(&handle.interrupt(vec![], DirectiveOptions::new()));
     assert_send(&handle.directive("followUp", vec![], DirectiveOptions::new()));
     assert_send(&handle.cancel(true, None));
     assert_send(&handle.resume());
@@ -112,8 +117,9 @@ fn compile_time_assert_all_46_public_async_fns_send(
     assert_send(&handle.sideband(SidebandOptions::new("check")));
     assert_send(&handle.probe("q", None, None, None));
     assert_send(&handle.probe_with(ProbeOptions::new("q")));
+    assert_send(&handle.configure(solaris_agent::ConversationConfigurePatch::new()));
     assert_send(&handle.when_idle(None));
-    assert_send(&handle.close());
+    assert_send(&handle.terminate());
 
     // SkillLoader (2)
     assert_send(&loader.reload());
@@ -2050,23 +2056,20 @@ async fn v0120_p1_1_and_p2_1_drain_orders_interrupt_steer_followup_and_turn2_cle
     sess.close().await;
     srv.close().await;
 
-    // Inject queued directives with `steer` at seq=1 (switches to smart), `interrupt` at seq=2
-    // (switches to compact), `followUp` at seq=3 (sets effort=high).
-    // Under `interrupt -> steer -> followUp`:
-    //   1) interrupt(compact) runs first (clears effort)
-    //   2) steer(smart) runs second (switches back to smart)
-    //   3) followUp(effort=high) runs third (sets effort=high on smart!)
-    // If raw sequence order were used (`steer` then `interrupt`), `interrupt(compact)` would overwrite `smart`!
+    // v0.20.0 strict persisted FIFO on `idle`:
+    // Inject queued directives `[1: followUp(compact), 2: steer(smart), 3: interrupt(effort=high)]`.
+    // Replayed strictly in persisted sequence order (`1 -> 2 -> 3`) rather than re-sorted as
+    // `interrupt > steer > followUp`, ending on `prov/smart` with `effort: "high"`!
     append_journal_commit_on_head(
         &dir.path().join("sessions/p2-1-ord"),
         vec![
             json!({
-                "id": "conv:main:pending-directive:pd_steer_1",
+                "id": "conv:main:pending-directive:pd_fu_1",
                 "value": {
                     "conversationId": "main",
-                    "requestId": "pd_steer_1",
-                    "control": "steer",
-                    "behaviors": [{"type": "model", "model": "prov/smart"}],
+                    "requestId": "pd_fu_1",
+                    "control": "followUp",
+                    "behaviors": [{"type": "model", "model": "prov/compact"}],
                     "hasMessage": false,
                     "status": "queued",
                     "sequence": 1,
@@ -2074,12 +2077,12 @@ async fn v0120_p1_1_and_p2_1_drain_orders_interrupt_steer_followup_and_turn2_cle
                 }
             }),
             json!({
-                "id": "conv:main:pending-directive:pd_int_2",
+                "id": "conv:main:pending-directive:pd_steer_2",
                 "value": {
                     "conversationId": "main",
-                    "requestId": "pd_int_2",
-                    "control": "interrupt",
-                    "behaviors": [{"type": "model", "model": "prov/compact"}],
+                    "requestId": "pd_steer_2",
+                    "control": "steer",
+                    "behaviors": [{"type": "model", "model": "prov/smart"}],
                     "hasMessage": false,
                     "status": "queued",
                     "sequence": 2,
@@ -2087,11 +2090,11 @@ async fn v0120_p1_1_and_p2_1_drain_orders_interrupt_steer_followup_and_turn2_cle
                 }
             }),
             json!({
-                "id": "conv:main:pending-directive:pd_fu_3",
+                "id": "conv:main:pending-directive:pd_int_3",
                 "value": {
                     "conversationId": "main",
-                    "requestId": "pd_fu_3",
-                    "control": "followUp",
+                    "requestId": "pd_int_3",
+                    "control": "interrupt",
                     "behaviors": [{"type": "effort", "effort": "high"}],
                     "hasMessage": false,
                     "status": "queued",

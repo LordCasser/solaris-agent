@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, CompactOptions, CompactionOptions, ContentPart, ContextOptions,
     CreateConversationOptions, CreateSessionOptions, DelegationOptions, DirectiveOptions,
-    HumanInteractionOptions, PostEventOptions, ProfileOptions, ToolOptions, create_agent_server,
+    HumanInteractionOptions, PostToInboxOptions, ProfileOptions, ToolOptions, create_agent_server,
     define_profile, define_tool, util::base64,
 };
 use tokio::sync::Notify;
@@ -656,7 +656,7 @@ async fn watch_stream_events_tool_progress_and_503_slow_observer_reconnect() {
     p.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["main".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -828,7 +828,7 @@ async fn post_event_coalescing_ask_user_paused_safety_target_closed_and_conversa
     p.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["main".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -894,11 +894,11 @@ async fn post_event_coalescing_ask_user_paused_safety_target_closed_and_conversa
 
     // Fire 3 rapid `post_event` ticks with `coalesce_key = "loop:ci"` while `ask_user` is pending!
     for i in 1..=3 {
-        let mut ev = PostEventOptions::new("schedule", format!("CI status tick #{i}"));
+        let mut ev = PostToInboxOptions::new("schedule", format!("CI status tick #{i}"));
         ev.coalesce_key = Some("loop:ci".into());
         ev.data = Some(json!({"tick": i}));
         ev.wake = Some("always".into());
-        let out = worker.post_event(ev).await.unwrap();
+        let out = worker.post_to_inbox(ev).await.unwrap();
         assert_eq!(out["coalesced"], json!(i > 1));
         assert_eq!(
             out["woke"],
@@ -935,9 +935,9 @@ async fn post_event_coalescing_ask_user_paused_safety_target_closed_and_conversa
     assert_eq!(delivery_json["coalesceCount"], json!(3));
 
     // Close `worker_1` -> `post_event` MUST deterministically fail with `409 target-closed`!
-    worker.close().await.unwrap();
+    worker.terminate().await.unwrap();
     let closed_err = worker
-        .post_event(PostEventOptions::new("monitor", "late log line"))
+        .post_to_inbox(PostToInboxOptions::new("monitor", "late log line"))
         .await
         .unwrap_err();
     assert_eq!(closed_err.code, "target-closed");
@@ -1281,7 +1281,7 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
 
     // Scenario A: `post_event` wakes idle conversation before ANY user message!
     let ev1 = sess
-        .post_event(PostEventOptions::new("monitor", "CPU spike alert"))
+        .post_to_inbox(PostToInboxOptions::new("monitor", "CPU spike alert"))
         .await
         .unwrap();
     assert_eq!(ev1["delivery"], json!("woke_idle_turn"));
@@ -1318,7 +1318,7 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
         sess.compact(Some("main"), None).await.unwrap().is_some(),
         "compaction plan covering u_1..u_5 must commit a compaction view"
     );
-    sess.post_event(PostEventOptions::new("schedule", "Post-compact tick"))
+    sess.post_to_inbox(PostToInboxOptions::new("schedule", "Post-compact tick"))
         .await
         .unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
@@ -1563,7 +1563,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
     root_p.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 2,
-        max_active_children: 4,
+        max_open_children: 4,
         default_retention: None,
         allow_communication: Some(true),
         ..Default::default()
@@ -1746,9 +1746,9 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
     );
 
     // P0-5: While `main` is suspended in `conversation_observe(wait=true)`, post `wake: "never"` event to `main`!
-    let mut silent_ev = PostEventOptions::new("monitor", "silent background note");
+    let mut silent_ev = PostToInboxOptions::new("monitor", "silent background note");
     silent_ev.wake = Some("never".into());
-    let silent_res = sess.post_event(silent_ev).await.unwrap();
+    let silent_res = sess.post_to_inbox(silent_ev).await.unwrap();
     assert_eq!(silent_res["woke"], json!(false));
     assert_eq!(silent_res["status"], json!("queued"));
     assert_eq!(silent_res["delivery"], json!("queued_active_turn"));
@@ -1767,15 +1767,15 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
 
     // P0-4: Verify `post_event.artifactRefs` format (`400`) & session reachability (`404` vs `200` on real child artifact)!
-    let mut bad_fmt = PostEventOptions::new("monitor", "bad ref");
+    let mut bad_fmt = PostToInboxOptions::new("monitor", "bad ref");
     bad_fmt.artifact_refs = Some(vec!["../etc/passwd".into()]);
-    let e_fmt = sess.post_event(bad_fmt).await.unwrap_err();
+    let e_fmt = sess.post_to_inbox(bad_fmt).await.unwrap_err();
     assert_eq!(e_fmt.code, "invalid-input");
     assert_eq!(e_fmt.status, 400);
 
-    let mut missing_ref = PostEventOptions::new("monitor", "missing ref");
+    let mut missing_ref = PostToInboxOptions::new("monitor", "missing ref");
     missing_ref.artifact_refs = Some(vec!["0".repeat(64)]);
-    let e_miss = sess.post_event(missing_ref).await.unwrap_err();
+    let e_miss = sess.post_to_inbox(missing_ref).await.unwrap_err();
     assert_eq!(e_miss.code, "artifact-not-found");
     assert_eq!(e_miss.status, 404);
 
@@ -1783,9 +1783,9 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
     // Bare UUID `callRef` MUST be rejected with `400 invalid-input` in v0.9.0!
     let child_facts = sess.tool_facts(Some("c_ok"), None, None, 0).unwrap();
     let bare_uuid_call_ref = child_facts[0]["callRef"].as_str().unwrap().to_owned();
-    let mut bad_uuid = PostEventOptions::new("monitor", "bare uuid rejected");
+    let mut bad_uuid = PostToInboxOptions::new("monitor", "bare uuid rejected");
     bad_uuid.artifact_refs = Some(vec![bare_uuid_call_ref]);
-    let e_uuid = sess.post_event(bad_uuid).await.unwrap_err();
+    let e_uuid = sess.post_to_inbox(bad_uuid).await.unwrap_err();
     assert_eq!(e_uuid.code, "invalid-input");
     assert_eq!(e_uuid.status, 400);
 
@@ -1794,11 +1794,11 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
         .unwrap()
         .to_owned();
     assert!(real_art_ref.starts_with("p1."));
-    let mut ok_ref_ev = PostEventOptions::new("monitor", "valid artifact ref");
+    let mut ok_ref_ev = PostToInboxOptions::new("monitor", "valid artifact ref");
     ok_ref_ev.artifact_refs = Some(vec![real_art_ref.clone()]);
     ok_ref_ev.wake = Some("if_active".into());
     ok_ref_ev.coalesce_key = Some("m:1".into());
-    let ok_res1 = sess.post_event(ok_ref_ev).await.unwrap();
+    let ok_res1 = sess.post_to_inbox(ok_ref_ev).await.unwrap();
     assert_eq!(ok_res1["delivery"], json!("queued_idle"));
     assert_eq!(ok_res1["status"], json!("queued"));
     assert_eq!(ok_res1["woke"], json!(false));
@@ -1809,18 +1809,18 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
     sess.directive("interrupt", vec![], DirectiveOptions::new())
         .await
         .unwrap(); // Pause? On idle `interrupt([])` is no-op; start a turn or test on queued inbox directly:
-    let mut m1_never = PostEventOptions::new("monitor", "valid artifact ref 2");
+    let mut m1_never = PostToInboxOptions::new("monitor", "valid artifact ref 2");
     m1_never.coalesce_key = Some("m:1".into());
     m1_never.wake = Some("never".into());
-    let ok_res2 = sess.post_event(m1_never).await.unwrap();
+    let ok_res2 = sess.post_to_inbox(m1_never).await.unwrap();
     assert_eq!(ok_res2["coalesced"], json!(true));
     assert_eq!(ok_res2["coalesceCount"], json!(2));
     // Verify `m:1` preserved `real_art_ref` via order-preserving union when `m1_never` omitted `artifactRefs`,
     // AND upgraded wake when `m:1` receives `wake: "always"` on Idle -> wakes into turn and delivers `[real_art_ref]`!
-    let mut m1_wake = PostEventOptions::new("monitor", "valid artifact ref 3");
+    let mut m1_wake = PostToInboxOptions::new("monitor", "valid artifact ref 3");
     m1_wake.coalesce_key = Some("m:1".into());
     m1_wake.wake = Some("always".into());
-    let ok_res3 = sess.post_event(m1_wake).await.unwrap();
+    let ok_res3 = sess.post_to_inbox(m1_wake).await.unwrap();
     assert_eq!(ok_res3["coalesced"], json!(true));
     assert_eq!(ok_res3["coalesceCount"], json!(3));
     assert_eq!(ok_res3["woke"], json!(true));

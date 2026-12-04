@@ -65,6 +65,13 @@ class ConversationCompactor:
             return entry.task
         return None
 
+    def all_running_tasks(self) -> list[asyncio.Task[Any]]:
+        return [
+            entry.task
+            for entry in list(self._in_flight.values())
+            if not entry.task.done()
+        ]
+
     async def _execute_once(
         self,
         host: Any,
@@ -180,7 +187,7 @@ class ConversationCompactor:
 
             prefix_units, prefix_msgs, prefix_view, suffix_entries, prefix_dir = best_tuple
             end_idx = prefix_units[-1]["endMsgIndex"]
-            sec = getattr(host.journal, "secondary_meta", None)
+            sec = getattr(host._journal, "secondary_meta", None)
             end_seq = (
                 sec.latest_non_null_seq.get(message_key(conversation_id, end_idx))
                 if sec is not None
@@ -376,6 +383,8 @@ class ConversationCompactor:
                 cur = self._in_flight.get(conversation_id)
                 if cur is entry:
                     self._in_flight.pop(conversation_id, None)
+                if hasattr(host, "notify_state_change"):
+                    host.notify_state_change()
 
         task: asyncio.Task[dict[str, Any] | None] = asyncio.create_task(_guarded())
         entry = _InFlightCompaction(
@@ -493,7 +502,7 @@ class ConversationCompactor:
 
             def _resolve_inherited_model() -> tuple[str, dict[str, Any]]:
                 res_b = resolve_binding_with_fallback(
-                    surface=host.surface,
+                    surface=host._surface,
                     policy=policy,
                     phase="execution",
                     session_id=host.session_id,
@@ -514,7 +523,7 @@ class ConversationCompactor:
             if model is not None:
                 eff_model = model
                 if isinstance(comp_override_model, str) and eff_model == comp_override_model:
-                    _prov, entry = lookup_catalog_model(host.providers, eff_model)
+                    _prov, entry = lookup_catalog_model(host._surface.providers, eff_model)
                 else:
                     allowed_models = allowed_models_for_profile(profile)
                     if eff_model not in allowed_models:
@@ -523,10 +532,10 @@ class ConversationCompactor:
                             400,
                             {"model": eff_model, "allowedModels": allowed_models},
                         )
-                    _prov, entry = lookup_catalog_model(host.providers, eff_model)
+                    _prov, entry = lookup_catalog_model(host._surface.providers, eff_model)
             elif isinstance(comp_override_model, str) and comp_override_model:
                 eff_model = comp_override_model
-                _prov, entry = lookup_catalog_model(host.providers, eff_model)
+                _prov, entry = lookup_catalog_model(host._surface.providers, eff_model)
             else:
                 eff_model, entry = _resolve_inherited_model()
 
@@ -555,7 +564,7 @@ class ConversationCompactor:
             # Compute default background values so we preempt whenever ANY explicit override differs.
             if isinstance(comp_override_model, str) and comp_override_model:
                 bg_model = comp_override_model
-                bg_eff_model_entry = entry if bg_model == eff_model else lookup_catalog_model(host.providers, bg_model)[1]
+                bg_eff_model_entry = entry if bg_model == eff_model else lookup_catalog_model(host._surface.providers, bg_model)[1]
             elif model is None:
                 bg_model = eff_model
                 bg_eff_model_entry = entry

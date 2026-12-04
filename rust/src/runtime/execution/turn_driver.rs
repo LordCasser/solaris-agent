@@ -17,11 +17,12 @@ use crate::records::conversation::{
 };
 use crate::records::delegation::{
     build_completed_delegation_outcome, build_terminal_delegation_outcome,
-    collect_outbound_unsettled_delegation_refs, settle_delegations_for_target_turn_locked,
-    settle_delegations_on_close_locked,
 };
 use crate::records::runtime_event::materialize_staged_events_into_changes;
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
+use crate::runtime::collaboration::settlement::{
+    settle_delegations_for_target_turn_locked, settle_delegations_on_close_locked,
+};
 use crate::runtime::collaboration::wait_graph::DependencyWaitGraph;
 use crate::runtime::execution::boundary::BoundaryAction;
 use crate::runtime::execution::compaction::ConversationCompactor;
@@ -77,7 +78,7 @@ pub(crate) trait ExecutionHost: Send + Sync {
         cascade_children: bool,
         request_id: Option<String>,
     ) -> BoxFuture<Result<Value>>;
-    fn close_conversation(&self, caller_id: String, cid: String) -> BoxFuture<Result<Value>>;
+    fn terminate_conversation(&self, caller_id: String, cid: String) -> BoxFuture<Result<Value>>;
     fn configure_conversation(
         &self,
         caller_id: String,
@@ -1025,11 +1026,10 @@ impl ConversationTurnDriver {
                 &mut changes,
             );
             let already_settled: HashSet<String> = graph_edges_to_remove.iter().cloned().collect();
-            graph_edges_to_remove.extend(collect_outbound_unsettled_delegation_refs(
-                &records_snap,
-                &self.cid,
-                turn_id,
-            ));
+            graph_edges_to_remove.extend(
+                st.journal
+                    .collect_outbound_unsettled_delegation_refs(&self.cid, turn_id),
+            );
 
             let root_cid = SessionCore::root_conversation_id_locked(st);
             let ephemeral_close =
@@ -1252,11 +1252,10 @@ impl ConversationTurnDriver {
                 &mut changes,
             );
             let already_settled: HashSet<String> = graph_edges_to_remove.iter().cloned().collect();
-            graph_edges_to_remove.extend(collect_outbound_unsettled_delegation_refs(
-                &records_snap,
-                &self.cid,
-                turn_id,
-            ));
+            graph_edges_to_remove.extend(
+                st.journal
+                    .collect_outbound_unsettled_delegation_refs(&self.cid, turn_id),
+            );
 
             let orig_msg_count = conv["messageCount"].as_u64().unwrap_or(0);
             let mut upd_conv = conv;

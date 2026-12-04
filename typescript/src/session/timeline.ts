@@ -60,7 +60,8 @@ import {
 } from '../surface/implementation.js';
 import { resolveEffectiveEffort } from '../runtime/context/selection.js';
 import type { ConversationBindingChangedField, ConversationBindingWatchEvent } from '../observation/watch.js';
-import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
+import type { CommitMutex } from '../surface/concurrency.js';
+import type { HostSurfaceSnapshot } from '../surface/snapshot.js';
 import { newRef } from '../util/ids.js';
 import { canonicalJson, clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
@@ -798,7 +799,7 @@ export function computeSessionOpenWork(params: {
   readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
   readonly branchRecords: ReadonlyMap<string, unknown>;
   readonly interactionChannel: InteractionChannelImpl;
-  readonly inFlightSidebands: ReadonlySet<string>;
+  readonly inFlightSidebands: ReadonlyMap<string, string>;
   readonly closed: boolean;
   readonly hasClosingConversations?: boolean;
 }): OpenWork {

@@ -23,8 +23,8 @@ import type {
 } from '../records/metaIndex.js';
 import { canonicalJson, isJsonObject } from '../util/json.js';
 
-export const INDEX_VERSION = 6;
-export const VALIDATION_FAMILY = 'journal-dense-v6';
+export const INDEX_VERSION = 7;
+export const VALIDATION_FAMILY = 'journal-dense-v7';
 export const PUBLISH_PENDING_BYTES = 1024 * 1024;
 export const PUBLISH_PENDING_BATCHES = 128;
 
@@ -287,6 +287,9 @@ function validateLifecycleMeta(raw: unknown): LifecycleMeta {
   if (raw.settlePreset !== undefined && typeof raw.settlePreset !== 'string') throw new Error('lifecycle settlePreset');
   if (raw.loadedSkills !== undefined && !isStringArray(raw.loadedSkills)) throw new Error('lifecycle loadedSkills');
   if (raw.delegatorCid !== undefined && typeof raw.delegatorCid !== 'string') throw new Error('lifecycle delegatorCid');
+  if (raw.delegatorTurnId !== undefined && typeof raw.delegatorTurnId !== 'string') throw new Error('lifecycle delegatorTurnId');
+  if (raw.deliveredToDelegator !== undefined && typeof raw.deliveredToDelegator !== 'boolean') throw new Error('lifecycle deliveredToDelegator');
+  if (raw.observedByDelegator !== undefined && typeof raw.observedByDelegator !== 'boolean') throw new Error('lifecycle observedByDelegator');
   return raw as unknown as LifecycleMeta;
 }
 

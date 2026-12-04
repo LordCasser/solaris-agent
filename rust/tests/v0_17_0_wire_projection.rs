@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use solaris_agent::{
-    AgentServerOptions, CompactionOptions, ContextOptions, CreateSessionOptions, PostEventOptions,
+    AgentServerOptions, CompactionOptions, ContextOptions, CreateSessionOptions, PostToInboxOptions,
     ProfileOptions, TaskBoardConfig, ToolOptions, create_agent_server, define_profile, define_tool,
 };
 
@@ -531,7 +531,7 @@ async fn strict_wire_validator_accepts_zero_raw_user_post_compaction_wake_across
         assert!(comp.is_some(), "proto={proto}");
 
         let ev = sess
-            .post_event(PostEventOptions::new("goal", "Continue autonomous objective"))
+            .post_to_inbox(PostToInboxOptions::new("goal", "Continue autonomous objective"))
             .await
             .unwrap();
         assert_eq!(ev["status"], json!("woken"), "proto={proto}");
@@ -618,10 +618,10 @@ async fn strict_wire_validator_merges_multiple_post_events_and_real_tools_cleanl
 
         // Queue one `wake: "never"` event followed by one `wake: "always"` event so two synthetic
         // inbox deliveries land back-to-back in the same BoundaryCommit!
-        let mut ev1 = PostEventOptions::new("cron", "First synthetic signal");
+        let mut ev1 = PostToInboxOptions::new("cron", "First synthetic signal");
         ev1.wake = Some("never".into());
-        sess.post_event(ev1).await.unwrap();
-        sess.post_event(PostEventOptions::new("webhook", "Second synthetic signal"))
+        sess.post_to_inbox(ev1).await.unwrap();
+        sess.post_to_inbox(PostToInboxOptions::new("webhook", "Second synthetic signal"))
             .await
             .unwrap();
         sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();

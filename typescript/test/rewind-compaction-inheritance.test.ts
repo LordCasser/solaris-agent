@@ -38,7 +38,7 @@ test('rewind inherits CompactionView committed before the fork cut and excludes 
   const main = session.conversations.get('main')!;
 
   // Turn 1 -> safe point P1 (NO compaction yet)
-  await main.followUp('MSG_1 ' + 'X'.repeat(800));
+  await main.submit('MSG_1 ' + 'X'.repeat(800));
   await main.whenIdle();
   const pointBeforeV1 = session.safePoints().at(-1)!.pointId;
   assert.equal(main.activeCompactionView(), null);
@@ -47,7 +47,7 @@ test('rewind inherits CompactionView committed before the fork cut and excludes 
   const v1 = await main.compact();
   assert.equal(v1.compacted, true);
   assert.ok(v1.viewId !== undefined);
-  await main.followUp('MSG_2 ' + 'Y'.repeat(800));
+  await main.submit('MSG_2 ' + 'Y'.repeat(800));
   await main.whenIdle();
   const pointAfterV1 = session.safePoints().at(-1)!.pointId;
 
@@ -63,7 +63,7 @@ test('rewind inherits CompactionView committed before the fork cut and excludes 
   assert.equal(mainAfterRw1.activeCompactionView()?.viewId, v1.viewId);
 
   // Run a turn on the forked branch and verify prompt uses SUMMARY_GEN_1 (NOT SUMMARY_GEN_2)
-  await mainAfterRw1.followUp('check inherited v1');
+  await mainAfterRw1.submit('check inherited v1');
   await mainAfterRw1.whenIdle();
   const reqAfterRw1 = protocol.requests.at(-1)!;
   const text1 = reqAfterRw1.payload.messages.map(m => m.content).join('\n');
@@ -76,7 +76,7 @@ test('rewind inherits CompactionView committed before the fork cut and excludes 
   const mainAfterRw0 = session.conversations.get('main')!;
   assert.equal(mainAfterRw0.activeCompactionView(), null);
 
-  await mainAfterRw0.followUp('check raw fallback');
+  await mainAfterRw0.submit('check raw fallback');
   await mainAfterRw0.whenIdle();
   const reqAfterRw0 = protocol.requests.at(-1)!;
   const text0 = reqAfterRw0.payload.messages.map(m => m.content).join('\n');

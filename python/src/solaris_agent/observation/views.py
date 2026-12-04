@@ -4,9 +4,9 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ..definitions.provider import model_binding_hash, model_supports_image
+from ..definitions.provider import model_binding_hash, model_supports_image, resolve_effective_provider
 from ..errors import ServiceError
-from ..llm.chat_completions import estimate_input_tokens
+from ..llm.estimate import estimate_input_tokens
 from ..records.closure import closed_boundary_index
 from ..records.conversation import (
     CONVERSATION_PREFIX,
@@ -395,7 +395,7 @@ def project_live_conversation_budget_and_context(
     active_binding = conv["activeBinding"]
 
     res_b = resolve_binding_with_fallback(
-        surface=session.surface,
+        surface=session._surface,
         policy=getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK),
         phase="execution",
         session_id=session.session_id,
@@ -418,8 +418,8 @@ def project_live_conversation_budget_and_context(
     resolved_max_out = res_b["resolvedMaxOutputTokens"]
     raw_budget = resolve_context_budget(profile, model_entry, resolved_max_out)
 
-    comp_view = load_compaction_view(session.records, conversation_id)
-    raw_msgs = load_active_window_messages(session.records, conversation_id, comp_view)
+    comp_view = load_compaction_view(session._journal.records, conversation_id)
+    raw_msgs = load_active_window_messages(session._journal.records, conversation_id, comp_view)
     has_compacted_span = bool(
         isinstance(comp_view, dict)
         and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
@@ -427,19 +427,19 @@ def project_live_conversation_budget_and_context(
     assembled = assemble_conversation_tools(
         profile=profile,
         conv_record=conv,
-        surface=session.surface,
+        surface=session._surface,
         memory_overrides=session._memory_overrides,
-        session_overrides=load_session_overrides(session.records),
-        journal=session.journal,
+        session_overrides=load_session_overrides(session._journal.records),
+        journal=session._journal,
         has_compaction_view=has_compacted_span,
-        has_inbox_artifacts=has_transferred_artifacts(session.records, conversation_id),
-        has_own_persisted_artifacts=has_own_persisted_artifacts(session.records, conversation_id),
+        has_inbox_artifacts=has_transferred_artifacts(session._journal.records, conversation_id),
+        has_own_persisted_artifacts=has_own_persisted_artifacts(session._journal.records, conversation_id),
         has_active_background_tasks=session.background_tasks.has_active_for_conversation(conversation_id),
     )
     loaded_skills = load_active_skills(
         active_binding.get("loadedSkills") or [],
         profile=profile,
-        surface=session.surface,
+        surface=session._surface,
     )
     catalog_text = assembled["skill_disclosure"]["catalog_text"]
     sys_prompt = assemble_system_prompt(
@@ -473,7 +473,7 @@ def project_live_conversation_budget_and_context(
         target_model_binding_hash=active_binding_hash,
     )
     layer7_notices = collect_layer7_notices(
-        records=session.records,
+        records=session._journal.records,
         conversation_id=conversation_id,
         profile=profile,
         raw_messages=raw_msgs,
@@ -492,9 +492,10 @@ def project_live_conversation_budget_and_context(
         active_model_key=model_key,
         active_model_binding_hash=active_binding_hash,
     )
-    raw_est = estimate_input_tokens(payload)
+    eff_provider = resolve_effective_provider(_provider, model_entry)
+    raw_est = estimate_input_tokens(payload, eff_provider.get("type"))
     cal_ratio = resolve_input_token_calibration_ratio(
-        session.journal,
+        session._journal,
         conversation_id,
         model_key,
         active_binding_hash,
@@ -518,7 +519,7 @@ def project_live_conversation_budget_and_context(
     }
 
     closed_end = closed_boundary_index(
-        session.records, conversation_id, raw_msgs, compaction_view=comp_view
+        session._journal.records, conversation_id, raw_msgs, compaction_view=comp_view
     )
     closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
     units, _, _ = build_logical_units(closed_msgs, comp_view)
@@ -536,7 +537,7 @@ def project_live_conversation_budget_and_context(
     total_msg_count = int(conv.get("messageCount", len(raw_msgs)))
     context_view: dict[str, Any] = {
         "conversationId": conversation_id,
-        "commitSeq": session.journal.seq,
+        "commitSeq": session._journal.seq,
         "messageCount": total_msg_count,
         "compaction": clone(comp_view) if comp_view is not None else None,
         "closedUnits": closed_units_view,

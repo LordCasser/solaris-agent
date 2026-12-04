@@ -1,5 +1,5 @@
 //! Cross-conversation collaboration tool admission (`conversation_observe`, `conversation_spawn`,
-//! `conversation_delegate`, `conversation_send`, `conversation_cancel`, `conversation_close`,
+//! `conversation_delegate`, `conversation_send`, `conversation_cancel`, `conversation_terminate`,
 //! `conversation_configure`, `conversation_ask`) with unified `DependencyWaitGraph` checks.
 
 use std::sync::{Arc, Mutex};
@@ -10,11 +10,9 @@ use tokio::sync::watch;
 use crate::definitions::{BoxFuture, ProfileDefinition};
 use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::public_diagnostics;
-use crate::records::delegation::load_unseen_settled_delegations_for_turn;
 use crate::runtime::collaboration::ask::{parse_ask_arguments, run_conversation_ask};
-use crate::runtime::collaboration::cancel::{
-    parse_cancel_arguments, parse_close_arguments, parse_configure_arguments,
-};
+use crate::runtime::collaboration::cancel::{parse_cancel_arguments, parse_terminate_arguments};
+use crate::runtime::collaboration::configure::parse_configure_arguments;
 use crate::runtime::collaboration::delegate::parse_delegate_arguments;
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::collaboration::observe::{
@@ -36,7 +34,7 @@ fn compute_caller_can_spawn(drv: &ConversationTurnDriver, profile: &ProfileDefin
     let Some(ref deleg) = profile.delegation else {
         return false;
     };
-    if deleg.max_active_children == 0 || deleg.allowed_profiles.is_empty() {
+    if deleg.max_open_children == 0 || deleg.allowed_profiles.is_empty() {
         return false;
     }
     let rem_depth = drv
@@ -88,8 +86,8 @@ fn collaboration_error_receipt_and_record(
                 ),
             }
         }
-        "max-active-children" if tool_name == "conversation_spawn" => {
-            "Active child limit reached; call conversation_close on finished persistent children to free slots.".to_owned()
+        "max-open-children" if tool_name == "conversation_spawn" => {
+            "Open child limit reached; call conversation_terminate on finished persistent children to free slots.".to_owned()
         }
         _ => safe_details
             .as_ref()
@@ -314,11 +312,11 @@ impl ConversationTurnDriver {
                             drv_s
                                 .core
                                 .with_state(|st| {
-                                    let unseen = load_unseen_settled_delegations_for_turn(
-                                        st.journal.working_set(),
-                                        &drv_s.cid,
-                                        &tid_obs,
-                                    );
+                                    let unseen = st
+                                        .journal
+                                        .load_unseen_settled_delegations_for_turn(
+                                            &drv_s.cid, &tid_obs,
+                                        );
                                     Ok(unseen.iter().any(|d| {
                                         d["targetConversationId"]
                                             .as_str()
@@ -556,12 +554,12 @@ impl ConversationTurnDriver {
                         }
                         Err(e) => Err(e),
                     },
-                    "conversation_close" => match parse_close_arguments(&rp_s) {
+                    "conversation_terminate" => match parse_terminate_arguments(&rp_s) {
                         Ok(pa) => {
                             let tid = pa["targetId"].as_str().unwrap_or_default().to_owned();
                             drv_s
                                 .host
-                                .close_conversation(drv_s.cid.clone(), tid)
+                                .terminate_conversation(drv_s.cid.clone(), tid)
                                 .await
                         }
                         Err(e) => Err(e),

@@ -8,8 +8,9 @@ from .attempt import (
     is_retryable_model_error,
     run_model_attempt,
 )
-from .chat_completions import ChatCompletions, estimate_input_tokens
+from .chat_completions import ChatCompletions
 from .default_protocol import DefaultProtocol
+from .estimate import estimate_input_tokens
 from .openai_responses import OpenAIResponses
 from .proxy import ProxyConfig, ProxyMode, normalize_proxy_config, resolve_proxy_for_url
 from .transport_diagnostics import (

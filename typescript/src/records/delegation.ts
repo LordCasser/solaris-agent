@@ -1,7 +1,7 @@
 /** Durable first-class `delegation:<callRef>` records, bounded outcome builders, and branch-scoped queries (Schema v7). */
 import { ServiceError } from '../errors/serviceError.js';
 import { alignUtf8Down, canPersist, clone, isJsonObject } from '../util/json.js';
-import { getBranchMetaView } from './branchMetaView.js';
+import { getBranchMetaView, type LifecycleMeta } from './branchMetaView.js';
 import type { Change } from './change.js';
 import type { PauseReason } from './conversation.js';
 
@@ -214,12 +214,17 @@ export function parseDelegationRecord(delegationRef: string, value: unknown): De
   return value as unknown as DelegationRecord;
 }
 
-/** Load all visible `delegation:*` records on the target branch (O(delegations) via `BranchMetaView`). */
-export function loadDelegations(records: ReadonlyMap<string, unknown>): DelegationRecord[] {
+/** Load visible `delegation:*` records on the target branch (O(delegations) via `BranchMetaView`).
+ *  When `metaFilter` is supplied, skips `records.get(id)` (disk `pread`) for slots whose `LifecycleMeta` fails the filter. */
+export function loadDelegations(
+  records: ReadonlyMap<string, unknown>,
+  metaFilter?: (meta: LifecycleMeta) => boolean,
+): DelegationRecord[] {
   const out: DelegationRecord[] = [];
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     for (const slot of metaView.lifecycleByKind('delegation')) {
+      if (metaFilter !== undefined && !metaFilter(slot.meta)) continue;
       const ref = slot.meta.id.slice(DELEGATION_PREFIX.length);
       const raw = records.get(slot.meta.id);
       if (raw !== undefined) {
@@ -240,17 +245,25 @@ export function loadDelegations(records: ReadonlyMap<string, unknown>): Delegati
   return out;
 }
 
-/** Load visible `delegation:*` records owned by a specific `(delegatorConversationId, delegatorTurnId)`. */
+/** Load visible `delegation:*` records owned by a specific `(delegatorConversationId, delegatorTurnId)`.
+ *  Uses O(turn delegations) `BranchMetaView.delegationsForTurn` when backed by `SecondaryMetaIndex` / `OverlayRecords`,
+ *  performing ZERO scans or `pread`s on historical turns' closed delegations. */
 export function loadDelegationsForTurn(
   records: ReadonlyMap<string, unknown>,
   delegatorConversationId: string,
   delegatorTurnId: string,
+  metaFilter?: (meta: LifecycleMeta) => boolean,
 ): DelegationRecord[] {
   const out: DelegationRecord[] = [];
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
-    for (const slot of metaView.lifecycleByKind('delegation')) {
+    const slots = metaView.delegationsForTurn !== undefined
+      ? metaView.delegationsForTurn(delegatorConversationId, delegatorTurnId)
+      : metaView.lifecycleByKind('delegation');
+    for (const slot of slots) {
       if (slot.meta.delegatorCid !== undefined && slot.meta.delegatorCid !== delegatorConversationId) continue;
+      if (slot.meta.delegatorTurnId !== undefined && slot.meta.delegatorTurnId !== delegatorTurnId) continue;
+      if (metaFilter !== undefined && !metaFilter(slot.meta)) continue;
       const ref = slot.meta.id.slice(DELEGATION_PREFIX.length);
       const raw = records.get(slot.meta.id);
       if (raw === undefined) continue;

@@ -667,7 +667,7 @@ def test_v0_7_0_review_hardening_rollback_single_flight_and_artifact_completenes
             )
             await s_op.submit(f"please echo {fake_digest}")
             await s_op.when_idle(timeout_s=5.0)
-            await s_op.conversations.foreground().post_event(
+            await s_op.conversations.foreground().post_to_inbox(
                 source="webhook",
                 content=json.dumps({"artifactRef": fake_digest, "bytes": 42}),
                 data={"artifactRef": fake_digest, "bytes": 42},
@@ -733,7 +733,7 @@ def test_v0_7_0_review_hardening_rollback_single_flight_and_artifact_completenes
 
             # [P0-1] create_session rollback cleans up session_dir atomically while locked & releases lock!
             with mock.patch(
-                "solaris_agent.server.agent_server.commit_with_timeline",
+                "solaris_agent.server.session_lifecycle.commit_with_timeline",
                 side_effect=ServiceError("storage-failed", 503),
             ):
                 with pytest.raises(ServiceError) as exc_cr:
@@ -793,13 +793,13 @@ def test_v0_7_0_review_hardening_rollback_single_flight_and_artifact_completenes
 
             # [P1-1] Session.close() ALWAYS releases session lock via finally even if journal.close() raises!
             s_err = await srv1.create_session(session_id="S_CLOSE_ERR", profile_id="main")
-            real_j_close = s_err.journal.close
+            real_j_close = s_err._journal.close
 
             def _boom_close():
                 real_j_close()
                 raise ServiceError("storage-failed", 503)
 
-            with mock.patch.object(s_err.journal, "close", side_effect=_boom_close):
+            with mock.patch.object(s_err._journal, "close", side_effect=_boom_close):
                 with pytest.raises(ServiceError) as exc_jc:
                     await s_err.close()
                 assert exc_jc.value.code == "storage-failed"

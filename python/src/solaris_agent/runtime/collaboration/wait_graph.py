@@ -5,7 +5,11 @@ import threading
 from typing import Any, Callable, Iterable, Mapping
 
 from ...errors import ServiceError
-from ...records.delegation import OPEN_DELEGATION_STATUSES, load_all_delegations
+from ...records.delegation import (
+    OPEN_DELEGATION_STATUSES,
+    load_all_delegations,
+    load_open_delegations_for_turn,
+)
 
 
 class DependencyWaitGraph:
@@ -161,13 +165,28 @@ class DependencyWaitGraph:
     ) -> None:
         """Re-register open outbound ``activeDelegation`` mirror edges for a resumed ``(delegator_cid, delegator_turn_id)``."""
         to_restore: list[tuple[str, str, str]] = []
-        for d in load_all_delegations(records):
-            if d.get("status") not in OPEN_DELEGATION_STATUSES:
-                continue
-            if (
-                d.get("delegatorConversationId") == delegator_cid
-                and d.get("delegatorTurnId") == delegator_turn_id
-            ):
+        journal = getattr(records, "_journal", None)
+        sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+        if (
+            sec is not None
+            and hasattr(sec, "active_delegations_by_turn")
+            and hasattr(sec, "active_delegations")
+        ):
+            bucket = sec.active_delegations_by_turn.get((delegator_cid, delegator_turn_id))
+            if bucket:
+                for key in list(bucket):
+                    entry = sec.active_delegations.get(key)
+                    if entry is None:
+                        continue
+                    dm = entry[1]
+                    if dm.get("status") not in OPEN_DELEGATION_STATUSES:
+                        continue
+                    dref = dm.get("delegationRef")
+                    target = dm.get("targetConversationId")
+                    if isinstance(dref, str) and dref and isinstance(target, str) and target:
+                        to_restore.append((delegator_cid, target, dref))
+        else:
+            for d in load_open_delegations_for_turn(records, delegator_cid, delegator_turn_id):
                 dref = d.get("delegationRef")
                 target = d.get("targetConversationId")
                 if isinstance(dref, str) and dref and isinstance(target, str) and target:
@@ -181,9 +200,22 @@ class DependencyWaitGraph:
     def rebuild_delegation_edges(self, records: Mapping[str, Any]) -> None:
         """Rebuild all ``activeDelegation`` mirror edges strictly from durable active-branch ``delegation:*`` records."""
         open_edges: list[tuple[str, str, str]] = []
-        for d in load_all_delegations(records):
-            if d.get("status") not in OPEN_DELEGATION_STATUSES:
-                continue
+        journal = getattr(records, "_journal", None)
+        sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+        if (
+            sec is not None
+            and hasattr(sec, "active_open_delegations")
+            and hasattr(sec, "active_delegations")
+        ):
+            meta_rows: list[dict[str, Any]] = []
+            for key in list(sec.active_open_delegations):
+                entry = sec.active_delegations.get(key)
+                if entry is not None and entry[1].get("status") in OPEN_DELEGATION_STATUSES:
+                    meta_rows.append(entry[1])
+        else:
+            meta_rows = load_all_delegations(records, statuses=OPEN_DELEGATION_STATUSES)
+
+        for d in meta_rows:
             dref = d.get("delegationRef")
             delegator = d.get("delegatorConversationId")
             target = d.get("targetConversationId")

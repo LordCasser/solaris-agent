@@ -17,7 +17,7 @@ use crate::llm::attempt::{
     PartialUsage, build_attempt_retry_event, compute_retry_delay_ms, is_retryable_model_error,
     run_model_attempt,
 };
-use crate::llm::chat_completions::estimate_input_tokens;
+use crate::llm::estimate::estimate_input_tokens;
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::conversation::{conversation_change, load_compaction_view, message_change};
@@ -255,13 +255,16 @@ impl ConversationTurnDriver {
                     Some(&model_key),
                     Some(&active_binding_hash),
                 );
-                let raw_est = estimate_input_tokens(&payload) as u64;
-                let cal_ratio = st.journal.resolve_input_token_calibration_ratio(
-                    &self.cid,
-                    &model_key,
-                    Some(&active_binding_hash),
-                    live_comp.as_ref(),
-                );
+                let raw_est =
+                    estimate_input_tokens(&payload, provider["type"].as_str()) as u64;
+                let cal_ratio =
+                    crate::runtime::context::selection::resolve_input_token_calibration_ratio(
+                        &st.journal,
+                        &self.cid,
+                        &model_key,
+                        Some(&active_binding_hash),
+                        live_comp.as_ref(),
+                    );
                 let est_tokens = if cal_ratio > 1.0 {
                     ((raw_est as f64) * cal_ratio).ceil() as u64
                 } else {
@@ -492,6 +495,7 @@ impl ConversationTurnDriver {
                                 }),
                                 &model_key,
                                 provider["id"].as_str().unwrap_or_default(),
+                                provider["type"].as_str(),
                                 &payload,
                                 &budget,
                                 &started_at,

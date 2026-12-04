@@ -95,6 +95,9 @@ export type LifecycleMeta = {
   readonly settlePreset?: string;
   readonly loadedSkills?: readonly string[];
   readonly delegatorCid?: string;
+  readonly delegatorTurnId?: string;
+  readonly deliveredToDelegator?: boolean;
+  readonly observedByDelegator?: boolean;
 };
 
 export type TimelineRowMeta = {
@@ -187,6 +190,8 @@ export interface BranchMetaView {
   allPhysicalRequests?(): readonly IndexedRequestSlot[];
   requestByRef(requestRef: string): IndexedRequestSlot | undefined;
   lifecycleByKind(kind: LifecycleMetaKind, cid?: string): readonly IndexedLifecycleSlot[];
+  /** O(turn delegations) lookup of branch-visible `delegation:*` slots owned by `(delegatorCid, delegatorTurnId)`. */
+  delegationsForTurn?(delegatorCid: string, delegatorTurnId: string): readonly IndexedLifecycleSlot[];
   firstCommitSeq(id: string): number | undefined;
   readRequestAnnouncedToolPool?(requestRef: string): unknown | null;
   readRequestResponse?(requestRef: string): ShallowRequestResponse | null;

@@ -5,10 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from solaris_agent.llm.anthropic_messages import _wire_input as anthropic_wire_input
-from solaris_agent.llm.chat_completions import (
-    _wire_input as chat_wire_input,
-    estimate_input_tokens,
-)
+from solaris_agent.llm.chat_completions import _wire_input as chat_wire_input
+from solaris_agent.llm.estimate import estimate_input_tokens
 from solaris_agent.llm.openai_responses import _wire_input as responses_wire_input
 from solaris_agent.llm.projection import (
     extract_assistant_text,

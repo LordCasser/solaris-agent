@@ -1,31 +1,5 @@
-use super::{estimate_input_tokens, wire_input};
+use super::wire_input;
 use serde_json::json;
-
-#[test]
-fn estimate_counts_the_wire_messages_tools_and_utf8_bytes() {
-    let payload = json!({
-        "model":"m",
-        "messages":[{"role":"user","content":"你好"}],
-        "tools":[{"name":"lookup","description":"d","parameters":{"type":"object"}}],
-        "maxOutputTokens":50
-    });
-    let wire = json!({
-        "messages":[{"role":"user","content":"你好"}],
-        "tools":[{"type":"function","function":{"name":"lookup","description":"d","parameters":{"type":"object"}}}]
-    });
-    let bytes = serde_json::to_vec(&wire).unwrap().len();
-    assert_eq!(estimate_input_tokens(&payload), (bytes + 2) / 3);
-}
-
-#[test]
-fn tool_messages_use_provider_wire_names() {
-    let payload = json!({"messages":[{"role":"tool","callId":"c1","content":"done"}]});
-    let wire = json!({"messages":[{"role":"tool","tool_call_id":"c1","content":"done"}]});
-    assert_eq!(
-        estimate_input_tokens(&payload),
-        (serde_json::to_vec(&wire).unwrap().len() + 2) / 3
-    );
-}
 
 #[test]
 fn assistant_history_replays_only_typed_reasoning_as_provider_reasoning_content() {
@@ -1269,7 +1243,6 @@ fn post_compaction_and_runtime_events_project_to_user_with_multimodal_and_mergin
     });
     let w3 = wire_input(&broken_img);
     assert_eq!(w3["messages"][0], json!({"role": "user", "content": ""}));
-    assert!(estimate_input_tokens(&broken_img) < 50);
 
     // Native `role: "event"` after plain assistant projects as a separate `user` message.
     let after_asst = json!({

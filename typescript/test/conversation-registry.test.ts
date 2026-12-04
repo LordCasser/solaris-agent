@@ -24,13 +24,13 @@ test('ConversationRegistry initializes main root, creates/lists children, switch
   const rootProfile = makeProfile({
     id: 'root',
     tools: ['echo', 'ping'],
-    delegation: { allowedProfiles: ['worker'], maxDepth: 3, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 3, maxOpenChildren: 2 },
   });
   const workerProfile = makeProfile({
     id: 'worker',
     tools: ['echo'],
     retention: 'persistent',
-    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2 },
   });
 
   const server = await makeTestServer(dataDir, protocol, {
@@ -86,17 +86,17 @@ test('reparent enforces acyclicity, depth ceiling, non-root, non-closed, and nev
   const rootProfile = makeProfile({
     id: 'root',
     tools: ['echo', 'ping'],
-    delegation: { allowedProfiles: ['mid', 'leaf'], maxDepth: 2, maxActiveChildren: 3 },
+    delegation: { allowedProfiles: ['mid', 'leaf'], maxDepth: 2, maxOpenChildren: 3 },
   });
   const midProfile = makeProfile({
     id: 'mid',
     tools: ['echo', 'ping'],
-    delegation: { allowedProfiles: ['mid', 'leaf'], maxDepth: 2, maxActiveChildren: 2 },
+    delegation: { allowedProfiles: ['mid', 'leaf'], maxDepth: 2, maxOpenChildren: 2 },
   });
   const leafProfile = makeProfile({
     id: 'leaf',
     tools: ['echo'],
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0 },
+    delegation: { allowedProfiles: [], maxDepth: 0, maxOpenChildren: 0 },
   });
 
   const server = await makeTestServer(dataDir, protocol, {
@@ -145,7 +145,7 @@ test('reparent enforces acyclicity, depth ceiling, non-root, non-closed, and nev
   );
 
   // 5. Closed conversation cannot be reparented or setForeground
-  await a.cancel({ closeConversation: true });
+  await a.terminate();
   assert.equal(a.record().lifecycle, 'closed');
   await assert.rejects(
     session.conversations.setForeground('a'),
@@ -171,7 +171,7 @@ test('ephemeral conversation auto-closes after completing one turn, freeing pare
   ]);
   const rootProfile = makeProfile({
     id: 'root',
-    delegation: { allowedProfiles: ['eph', 'per'], maxDepth: 2, maxActiveChildren: 1 },
+    delegation: { allowedProfiles: ['eph', 'per'], maxDepth: 2, maxOpenChildren: 1 },
   });
   const ephProfile = makeProfile({ id: 'eph', retention: 'ephemeral' });
   const perProfile = makeProfile({ id: 'per', retention: 'persistent' });
@@ -181,20 +181,20 @@ test('ephemeral conversation auto-closes after completing one turn, freeing pare
 
   const session = await server.createSession({ sessionId: 'ret-1', profileId: 'root' });
   const eph = await session.conversations.create({ conversationId: 'e1', parentId: 'main', profileId: 'eph' });
-  await eph.followUp('do once');
+  await eph.submit('do once');
   await eph.whenIdle();
   assert.equal(eph.record().lifecycle, 'closed');
   assert.ok(eph.record().closedAt !== undefined);
   await assert.rejects(
-    eph.followUp('second'),
+    eph.submit('second'),
     (e: unknown) => e instanceof ServiceError && e.code === 'conversation-closed',
   );
 
   const per = await session.conversations.create({ conversationId: 'p1', parentId: 'main', profileId: 'per' });
-  await per.followUp('turn 1');
+  await per.submit('turn 1');
   await per.whenIdle();
   assert.equal(per.record().lifecycle, 'idle');
-  await per.followUp('turn 2');
+  await per.submit('turn 2');
   await per.whenIdle();
   assert.equal(per.record().lifecycle, 'idle');
   assert.equal(per.turns().length, 2);

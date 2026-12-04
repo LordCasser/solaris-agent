@@ -245,7 +245,7 @@ test('v0.12.0 Pillar A2 & A3: consecutive queued binding-only followUps absorb s
     for await (const ev of watch) watchEvents.push(ev);
   })();
 
-  await main.followUp('start turn 1');
+  await main.submit('start turn 1');
   await toolEntered.promise;
 
   // Mid-turn steer for effort='high' MUST FAIL because active model is m1 (only ['low']) — steer never projects followUpQueue!
@@ -296,7 +296,7 @@ test('v0.12.0 Pillar A2 & A3: consecutive queued binding-only followUps absorb s
   // === Scenario A3a: binding-only followUps + trailing message followUp -> ONE single Turn 2 on m1 ===
   toolEntered = Promise.withResolvers<void>();
   toolRelease = Promise.withResolvers<void>();
-  await main.followUp('start turn 2');
+  await main.submit('start turn 2');
   await toolEntered.promise;
 
   await main.directive('followUp', [{ type: 'model', model: 'prov/m1' }]);
@@ -314,14 +314,14 @@ test('v0.12.0 Pillar A2 & A3: consecutive queued binding-only followUps absorb s
   // === Scenario A3b: binding-only followUps + wake=always inbox event -> ONE single inbox Turn 5 on m2/high ===
   toolEntered = Promise.withResolvers<void>();
   toolRelease = Promise.withResolvers<void>();
-  await main.followUp('start turn 4');
+  await main.submit('start turn 4');
   await toolEntered.promise;
 
   await main.directive('followUp', [{ type: 'model', model: 'prov/m2' }]);
   await main.directive('followUp', [{ type: 'effort', effort: 'high' }]);
   toolRelease.resolve();
   await turn4SamplingEntered.promise;
-  await main.postEvent({ source: 'timer', content: 'wake-tick', wake: 'always' });
+  await main.postToInbox({ source: 'timer', content: 'wake-tick', wake: 'always' });
   turn4SamplingRelease.resolve();
   await session.whenIdle();
 
@@ -689,7 +689,7 @@ test('v0.12.0 Pillar B: callId, P1-3 marker classification (<=4KiB / >4KiB / >64
     }
   })();
 
-  await main.followUp('run batch');
+  await main.submit('run batch');
   await slow1Started.promise;
   // Wait for slow_bash calls to get ACKed (coalescing window ~1.2s) before step 2 releases them!
   await session.whenIdle();
@@ -1307,7 +1307,7 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
         models: { default: 'prov/m1' },
         tools: ['echo'],
         context: { recall: { synthesis: true } },
-        delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2 },
+        delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2 },
         limits: { modelRetry: { maxAttempts: 1 } },
       }),
       defineProfile({
@@ -1335,7 +1335,7 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
   const pChild = (async () => { for await (const e of wChild) childEvents.push(e); })();
 
   // 1. Multi-step main turn (2 usage events before turn_completed, accepting cacheRead: 0!)
-  await main.followUp('seed ALPHA_NEEDLE ' + 'Z'.repeat(500));
+  await main.submit('seed ALPHA_NEEDLE ' + 'Z'.repeat(500));
   await main.whenIdle();
 
   // 2. Sideband (purpose='sideband'), Probe (purpose='probe'), and empty-usage sideband (0 usage events!)
@@ -1346,18 +1346,18 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
   // 3. Compaction (purpose='compaction') + recall_context synthesis success & failure (purpose='recall')
   const cmp = await main.compact();
   assert.equal(cmp.compacted, true);
-  await main.followUp('TRIGGER_RECALL_1');
+  await main.submit('TRIGGER_RECALL_1');
   await main.whenIdle();
-  await main.followUp('TRIGGER_RECALL_2');
+  await main.submit('TRIGGER_RECALL_2');
   await main.whenIdle();
 
   // 4. Child turn (verified via conversationId-scoped watcher!)
-  await child.followUp('CHILD_WORK');
+  await child.submit('CHILD_WORK');
   await child.whenIdle();
 
   // 5. Failed main turn with partial streamed usage (enriched via AttemptObservations!)
   failNextStream = true;
-  await main.followUp('fail this stream');
+  await main.submit('fail this stream');
   await main.whenIdle();
 
   await wAll.return();
@@ -1548,7 +1548,7 @@ test('v0.12.0 Review P1-1: paused directives and idle steer/interrupt preflight 
   // Direction A: active m1 (['low']) + durable queued followUp(m2) + paused -> resuming followUp(effort='high') MUST reject 400 with zero mutation!
   const sessA = await server.createSession({ sessionId: 'p1-1-a', profileId: 'main' });
   const mainA = sessA.conversations.get('main')!;
-  await mainA.followUp('start A');
+  await mainA.submit('start A');
   await holdEntered.promise;
   await mainA.directive('followUp', [{ type: 'model', model: 'prov/m2' }]);
   await mainA.directive('interrupt', []);
@@ -1592,7 +1592,7 @@ test('v0.12.0 Review P1-1: paused directives and idle steer/interrupt preflight 
   await mainB.directive('followUp', [{ type: 'model', model: 'prov/m2' }]);
   assert.equal(mainB.record().activeBinding.model, 'prov/m2');
 
-  await mainB.followUp('start B');
+  await mainB.submit('start B');
   await holdEntered.promise;
   await mainB.directive('followUp', [{ type: 'model', model: 'prov/m1' }]);
   await mainB.directive('interrupt', []);
@@ -1714,7 +1714,7 @@ test('v0.12.0 Review P1-2: raced non-empty and empty interrupts across turn exit
   };
 
   // Seed driver creation with Turn 0
-  await main.followUp('turn-0');
+  await main.submit('turn-0');
   await session.whenIdle();
 
   // Case 1: Raced non-empty interrupt WITH message + model=m2 across Turn 1 exit -> Turn 2 gets message ONCE & model=m2 (zero duplicate/clobber!)
@@ -1724,7 +1724,7 @@ test('v0.12.0 Review P1-2: raced non-empty and empty interrupts across turn exit
       { type: 'model', model: 'prov/m2' },
     ]),
   );
-  await main.followUp('turn-1');
+  await main.submit('turn-1');
   await raced1;
   await session.whenIdle();
 
@@ -1740,7 +1740,7 @@ test('v0.12.0 Review P1-2: raced non-empty and empty interrupts across turn exit
   const raced2 = interceptNextFinish(() =>
     main.directive('interrupt', [{ type: 'model', model: 'prov/m1' }]),
   );
-  await main.followUp('turn-3');
+  await main.submit('turn-3');
   await raced2;
   await session.whenIdle();
 
@@ -1758,7 +1758,7 @@ test('v0.12.0 Review P1-2: raced non-empty and empty interrupts across turn exit
 
   // Case 3: Raced EMPTY interrupt([]) across Turn 5 exit -> cleared in finishLoopCleanup, next Turn 6 MUST NOT spuriously pause!
   const raced3 = interceptNextFinish(() => main.directive('interrupt', []));
-  await main.followUp('turn-5');
+  await main.submit('turn-5');
   await raced3;
   await session.whenIdle();
 
@@ -1766,7 +1766,7 @@ test('v0.12.0 Review P1-2: raced non-empty and empty interrupts across turn exit
   assert.equal(getDriver().pendingInterrupt, null, 'raced empty interrupt([]) must be cleared in finishLoopCleanup');
 
   const turnsBeforeCase3Next = main.turns().length;
-  await main.followUp('turn-6-must-not-pause');
+  await main.submit('turn-6-must-not-pause');
   await session.whenIdle();
   assert.equal(main.record().lifecycle, 'idle', 'Turn 6 must complete to idle instead of spuriously pausing');
   assert.equal(main.turns().length, turnsBeforeCase3Next + 1);
