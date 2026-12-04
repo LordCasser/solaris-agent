@@ -622,7 +622,7 @@ impl ConversationTurnDriver {
                 continue;
             }
 
-            // 3. Cross-conversation collaboration tools (`observe`, `spawn`, `send`, `cancel`, `ask`)
+            // 3. Cross-conversation collaboration tools (`observe`, `spawn`, `send`, `cancel`, `close`, `ask`)
             if tdef.system.as_deref() == Some("conversation") {
                 self.admit_collaboration_call(&mut ctx, entry, raw_parsed);
                 continue;

@@ -12,8 +12,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, BackgroundOptions, CreateConversationOptions, CreateSessionOptions,
-    DelegationOptions, Error, HumanInteractionOptions, ProfileOptions, RetentionPolicy,
-    SettleDecision, ToolBackground, ToolOptions, create_agent_server, define_profile, define_tool,
+    DelegationOptions, DirectiveOptions, Error, HumanInteractionOptions, ProfileOptions,
+    RetentionPolicy, SettleDecision, ToolBackground, ToolFactsByRefsOptions, ToolOptions,
+    create_agent_server, define_profile, define_tool,
 };
 
 use common::{MockProtocol, default_provider, text_reply, tool_reply};
@@ -204,7 +205,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
     let sp_p1 = tool_msg("sp_p1");
     assert_eq!(sp_p1["acceptsSend"], json!(true));
 
-    // Ephemeral target-closed receipt contains structured recovery hint & metadata
+    // Ephemeral target-closed receipt AND persisted CallRecord.error contain structured recovery hint & metadata
     let send_ephem = tool_msg("send_ephem");
     assert_eq!(send_ephem["error"]["code"], json!("target-closed"));
     assert_eq!(send_ephem["error"]["details"]["retention"], json!("ephemeral"));
@@ -215,6 +216,21 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
     assert!(ephem_hint.contains("conversation_ask"));
     assert!(ephem_hint.contains("conversation_spawn"));
     assert_eq!(send_ephem["error"]["message"], json!(ephem_hint));
+    let send_ephem_ref = msgs
+        .iter()
+        .find(|m| m["role"].as_str() == Some("tool") && m["callId"].as_str() == Some("send_ephem"))
+        .and_then(|m| m["callRef"].as_str())
+        .unwrap();
+    let send_ephem_fact = sess
+        .conversation("main")
+        .unwrap()
+        .tool_facts_by_refs(&[send_ephem_ref], ToolFactsByRefsOptions::default())
+        .unwrap();
+    let call_err = &send_ephem_fact.items[0]["error"];
+    assert_eq!(call_err["code"], json!("target-closed"));
+    assert_eq!(call_err["message"], json!(ephem_hint));
+    assert_eq!(call_err["details"]["retention"], json!("ephemeral"));
+    assert_eq!(call_err["details"]["canAsk"], json!(true));
 
     // max-active-children surfaces conversation_close hint
     let sp_blocked = tool_msg("sp_p2_blocked");
@@ -608,18 +624,30 @@ async fn closing_paused_child_with_pending_hitl_and_unpaired_call_settles_cleanl
 }
 
 #[tokio::test]
-async fn closing_quota_paused_child_settles_parked_turn_and_queued_directives_atomically() {
+async fn closing_paused_child_settles_parked_turn_and_queued_directives_atomically() {
     let dir = tempfile::tempdir().unwrap();
-    let t_noop = define_tool(ToolOptions::new(
-        "noop",
-        "Noop",
+    let tool_entered = Arc::new(tokio::sync::Notify::new());
+    let release_tool = Arc::new(tokio::sync::Notify::new());
+    let te_c = Arc::clone(&tool_entered);
+    let rt_c = Arc::clone(&release_tool);
+    let t_gate = define_tool(ToolOptions::new(
+        "gate_tool",
+        "Gate tool",
         json!({"type": "object"}),
-        Arc::new(|_, _| Box::pin(async { Ok(json!({"ok": true})) })),
+        Arc::new(move |_, _| {
+            let te = Arc::clone(&te_c);
+            let rt = Arc::clone(&rt_c);
+            Box::pin(async move {
+                te.notify_one();
+                rt.notified().await;
+                Ok(json!({"ok": true}))
+            })
+        }),
     ))
     .unwrap();
 
     let mut p_main = ProfileOptions::new("main", "Main", "prov/fast");
-    p_main.tools = vec!["noop".into()];
+    p_main.tools = vec!["gate_tool".into()];
     p_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["worker".into()],
         max_depth: 1,
@@ -630,7 +658,7 @@ async fn closing_quota_paused_child_settles_parked_turn_and_queued_directives_at
     });
 
     let mut p_worker = ProfileOptions::new("worker", "Worker", "prov/fast");
-    p_worker.tools = vec!["noop".into()];
+    p_worker.tools = vec!["gate_tool".into()];
     p_worker.on_before_settle = Some(Arc::new(|_| {
         Box::pin(async {
             Ok(SettleDecision::Pause {
@@ -639,11 +667,20 @@ async fn closing_quota_paused_child_settles_parked_turn_and_queued_directives_at
         })
     }));
 
+    let worker_called_gate = Arc::new(AtomicBool::new(false));
+    let wcg_c = Arc::clone(&worker_called_gate);
     let proto = MockProtocol::from_fn(move |req| {
         let msgs = req["payload"]["messages"].as_array().unwrap();
         let sys = msgs[0]["content"].as_str().unwrap_or("");
         let last = msgs.last().unwrap();
         if sys.contains("Worker") {
+            if !wcg_c.swap(true, Ordering::SeqCst) {
+                return Ok(tool_reply(vec![json!({
+                    "id": "g1",
+                    "name": "gate_tool",
+                    "arguments": "{}"
+                })]));
+            }
             return Ok(text_reply("worker-draft-ready"));
         }
         if last["role"].as_str() == Some("user")
@@ -663,7 +700,7 @@ async fn closing_quota_paused_child_settles_parked_turn_and_queued_directives_at
         vec![define_profile(p_main).unwrap(), define_profile(p_worker).unwrap()],
         vec![default_provider()],
     );
-    s_opts.registered_tools = vec![t_noop];
+    s_opts.registered_tools = vec![t_gate];
     s_opts.protocol = Some(proto);
     let server = create_agent_server(s_opts).unwrap();
     let sess = server
@@ -676,10 +713,23 @@ async fn closing_quota_paused_child_settles_parked_turn_and_queued_directives_at
     w_opts.conversation_id = Some("w_paused".into());
     sess.conversations().create(w_opts).await.unwrap();
 
-    // Exceed max_turn_steps = 1 -> w_paused enters lifecycle = "paused" with a parked "running" turn!
-    sess.submit("trigger quota pause", Some("w_paused"), None)
+    // Start w_paused; while it is blocked inside `gate_tool`, queue a `followUp` directive,
+    // then release `gate_tool` so `on_before_settle` parks w_paused in `lifecycle = "paused"`.
+    sess.submit("trigger host pause", Some("w_paused"), None)
         .await
         .unwrap();
+    tool_entered.notified().await;
+    let mut dir_opts = DirectiveOptions::default();
+    dir_opts.conversation_id = Some("w_paused".into());
+    sess.directive(
+        "followUp",
+        vec![json!({"type": "message", "content": "queued follow-up"})],
+        dir_opts,
+    )
+    .await
+    .unwrap();
+    release_tool.notify_one();
+
     let rec = wait_until_idle_or_closed(&sess, "w_paused").await;
     assert_eq!(rec["lifecycle"], json!("paused"));
     assert!(
@@ -704,7 +754,8 @@ async fn closing_quota_paused_child_settles_parked_turn_and_queued_directives_at
     assert_eq!(obs_val["conversations"][0]["lifecycle"], json!("paused"));
     assert_eq!(obs_val["conversations"][0]["acceptsSend"], json!(true));
 
-    // Close the paused child -> parked running turn MUST be cancelled and pauseReason/pauseNote stripped!
+    // Close the paused child -> parked running turn AND queued followUp directive MUST be cancelled
+    // and pauseReason/pauseNote stripped!
     let closed = sess.conversations().close("w_paused").await.unwrap();
     assert_eq!(closed["lifecycle"], json!("closed"));
     assert!(closed.get("pauseReason").is_none());
@@ -715,6 +766,14 @@ async fn closing_quota_paused_child_settles_parked_turn_and_queued_directives_at
             .iter()
             .all(|t| t["status"].as_str() != Some("running")),
         "closing a paused child must cancel its parked running turn"
+    );
+    // Verify queued follow-up never executes on closed child (only original user prompt exists).
+    let w_msgs = sess.messages(Some("w_paused")).unwrap();
+    assert!(
+        !w_msgs
+            .iter()
+            .any(|m| m["content"].as_str() == Some("queued follow-up")),
+        "queued followUp directive must be cancelled when paused child closes"
     );
 
     server.close().await;
@@ -799,6 +858,350 @@ async fn conversation_ask_model_error_is_sanitized_through_public_diagnostics() 
         json!("invalid_request_error")
     );
     assert!(parsed["error"]["details"]["upstream"].get("rawMessage").is_none());
+
+    // Persisted CallRecord.error must also be sanitized through public_diagnostics!
+    let ask_ref = tool_m["callRef"].as_str().unwrap();
+    let fact = sess
+        .conversation("main")
+        .unwrap()
+        .tool_facts_by_refs(&[ask_ref], ToolFactsByRefsOptions::default())
+        .unwrap();
+    let persisted_err_str = fact.items[0]["error"].to_string();
+    assert!(
+        !persisted_err_str.contains("SUPER_SECRET_TOKEN")
+            && !persisted_err_str.contains("internal stack trace"),
+        "CallRecord.error must not leak raw upstream diagnostics: {persisted_err_str}"
+    );
+    assert_eq!(
+        fact.items[0]["error"]["details"]["upstream"]["type"],
+        json!("invalid_request_error")
+    );
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_cancel_and_close_never_resurrect_active_subtree_and_enforce_sibling_parent_403() {
+    let dir = tempfile::tempdir().unwrap();
+    let mid_started = Arc::new(tokio::sync::Notify::new());
+    let grand_started = Arc::new(tokio::sync::Notify::new());
+    let ms_c = Arc::clone(&mid_started);
+    let gs_c = Arc::clone(&grand_started);
+
+    let t_slow = define_tool(ToolOptions::new(
+        "slow_work",
+        "Slow cancellable work",
+        json!({"type": "object"}),
+        Arc::new(move |_, ctx| {
+            let ms = Arc::clone(&ms_c);
+            let gs = Arc::clone(&gs_c);
+            Box::pin(async move {
+                if ctx.conversation_id == "mid_live" {
+                    ms.notify_one();
+                } else if ctx.conversation_id == "grand_live" {
+                    gs.notify_one();
+                }
+                let mut sig = ctx.cancel;
+                // Deliberately take a short grace delay after cancel before finishing to stress
+                // concurrent `abort_for_cancel()` callers (B1 regression test).
+                loop {
+                    if *sig.borrow() {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        return Ok(json!({"late": true}));
+                    }
+                    if sig.changed().await.is_err() {
+                        return Err(Error::new("cancelled", 499));
+                    }
+                }
+            })
+        }),
+    ))
+    .unwrap();
+
+    let mut p_main = ProfileOptions::new("main", "Main", "prov/fast");
+    p_main.tools = vec!["slow_work".into()];
+    p_main.delegation = Some(DelegationOptions {
+        allowed_profiles: vec!["mid".into(), "leaf".into()],
+        max_depth: 2,
+        max_active_children: 4,
+        default_retention: Some(RetentionPolicy::Persistent),
+        allow_communication: Some(true),
+        ..Default::default()
+    });
+
+    let mut p_mid = ProfileOptions::new("mid", "Mid", "prov/fast");
+    p_mid.tools = vec!["slow_work".into()];
+    p_mid.delegation = Some(DelegationOptions {
+        allowed_profiles: vec!["leaf".into()],
+        max_depth: 1,
+        max_active_children: 2,
+        default_retention: Some(RetentionPolicy::Persistent),
+        allow_communication: Some(true),
+        ..Default::default()
+    });
+
+    let mut p_leaf = ProfileOptions::new("leaf", "Leaf", "prov/fast");
+    p_leaf.tools = vec!["slow_work".into()];
+
+    let proto = MockProtocol::from_fn(move |req| {
+        let msgs = req["payload"]["messages"].as_array().unwrap();
+        let last = msgs.last().unwrap();
+        let last_content = last["content"].as_str().unwrap_or("");
+        if last["role"].as_str() == Some("user") && last_content == "run-slow" {
+            return Ok(tool_reply(vec![json!({
+                "id": "sw1",
+                "name": "slow_work",
+                "arguments": "{}"
+            })]));
+        }
+        if last["role"].as_str() == Some("user") && last_content == "try-close-non-descendants" {
+            return Ok(tool_reply(vec![
+                json!({
+                    "id": "close_parent",
+                    "name": "conversation_close",
+                    "arguments": "{\"targetId\":\"main\"}"
+                }),
+                json!({
+                    "id": "close_sibling",
+                    "name": "conversation_close",
+                    "arguments": "{\"targetId\":\"mid_live\"}"
+                }),
+            ]));
+        }
+        if last["role"].as_str() == Some("user") && last_content == "concurrent-cancel-and-close" {
+            return Ok(tool_reply(vec![
+                json!({
+                    "id": "cc_cancel",
+                    "name": "conversation_cancel",
+                    "arguments": "{\"targetId\":\"mid_live\"}"
+                }),
+                json!({
+                    "id": "cc_close_1",
+                    "name": "conversation_close",
+                    "arguments": "{\"targetId\":\"mid_live\"}"
+                }),
+                json!({
+                    "id": "cc_close_2",
+                    "name": "conversation_close",
+                    "arguments": "{\"targetId\":\"mid_live\"}"
+                }),
+            ]));
+        }
+        Ok(text_reply("settled"))
+    });
+
+    let mut s_opts = AgentServerOptions::new(
+        dir.path(),
+        vec![
+            define_profile(p_main).unwrap(),
+            define_profile(p_mid).unwrap(),
+            define_profile(p_leaf).unwrap(),
+        ],
+        vec![default_provider()],
+    );
+    s_opts.registered_tools = vec![t_slow];
+    s_opts.protocol = Some(proto);
+    let server = create_agent_server(s_opts).unwrap();
+    let sess = server
+        .create_session(CreateSessionOptions::new("main"))
+        .await
+        .unwrap();
+
+    // Create mid_live -> grand_live AND sibling mid_other
+    for (cid, parent, prof) in [
+        ("mid_live", "main", "mid"),
+        ("grand_live", "mid_live", "leaf"),
+        ("mid_other", "main", "mid"),
+    ] {
+        let mut opts = CreateConversationOptions::new(prof);
+        opts.parent_id = Some(parent.into());
+        opts.conversation_id = Some(cid.into());
+        sess.conversations().create(opts).await.unwrap();
+    }
+
+    // Sibling / parent 403 not-descendant check (mid_other cannot close main or sibling mid_live)
+    sess.submit("try-close-non-descendants", Some("mid_other"), None)
+        .await
+        .unwrap();
+    wait_until_idle_or_closed(&sess, "mid_other").await;
+    let other_msgs = sess.messages(Some("mid_other")).unwrap();
+    for call_id in ["close_parent", "close_sibling"] {
+        let m = other_msgs
+            .iter()
+            .find(|m| m["role"].as_str() == Some("tool") && m["callId"].as_str() == Some(call_id))
+            .unwrap();
+        let v: Value = serde_json::from_str(m["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            v["error"]["code"],
+            json!("not-descendant"),
+            "call_id={call_id} must be rejected with 403 not-descendant"
+        );
+    }
+
+    // Start BOTH mid_live and grand_live concurrently
+    sess.submit("run-slow", Some("mid_live"), None).await.unwrap();
+    sess.submit("run-slow", Some("grand_live"), None).await.unwrap();
+    mid_started.notified().await;
+    grand_started.notified().await;
+
+    // Fire concurrent [conversation_cancel, conversation_close, conversation_close] in ONE batch!
+    sess.submit("concurrent-cancel-and-close", Some("main"), None)
+        .await
+        .unwrap();
+    wait_until_idle_or_closed(&sess, "main").await;
+    // Allow any lingering async cleanup to finish, then confirm NEITHER resurrected to "idle"!
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    for cid in ["mid_live", "grand_live"] {
+        let rec = sess.conversation(cid).unwrap().record().unwrap();
+        assert_eq!(
+            rec["lifecycle"],
+            json!("closed"),
+            "{cid} must remain permanently closed after concurrent cancel+close"
+        );
+        assert!(
+            sess.turns(Some(cid))
+                .unwrap()
+                .iter()
+                .all(|t| t["status"].as_str() != Some("running")),
+            "{cid} must have zero running turns after close"
+        );
+    }
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn already_closed_ephemeral_detached_bg_task_is_swept_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let bg_dropped = Arc::new(AtomicBool::new(false));
+    let bg_started = Arc::new(tokio::sync::Notify::new());
+    let bd_c = Arc::clone(&bg_dropped);
+    let bs_c = Arc::clone(&bg_started);
+
+    let mut t_bg_opts = ToolOptions::new(
+        "ephem_bg",
+        "Background tool for ephemeral child",
+        json!({"type": "object"}),
+        Arc::new(move |_, ctx| {
+            let dropped = Arc::clone(&bd_c);
+            let started = Arc::clone(&bs_c);
+            Box::pin(async move {
+                struct DropFlag(Arc<AtomicBool>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _flag = DropFlag(dropped);
+                started.notify_one();
+                let mut sig = ctx.cancel;
+                loop {
+                    if *sig.borrow() {
+                        return Err(Error::new("cancelled", 499));
+                    }
+                    if sig.changed().await.is_err() {
+                        return Err(Error::new("cancelled", 499));
+                    }
+                }
+            })
+        }),
+    );
+    t_bg_opts.background = Some(ToolBackground {
+        foreground_timeout_ms: Some(120),
+        max_lifetime_ms: Some(60_000),
+        allow_detach: Some(true),
+        kind: Some("service".into()),
+    });
+    let t_bg = define_tool(t_bg_opts).unwrap();
+
+    let mut p_main = ProfileOptions::new("main", "Main", "prov/fast");
+    p_main.tools = vec!["ephem_bg".into()];
+    p_main.background = Some(BackgroundOptions {
+        max_tasks: Some(1),
+        allow_detach: Some(true),
+    });
+    p_main.delegation = Some(DelegationOptions {
+        allowed_profiles: vec!["ephem".into()],
+        max_depth: 1,
+        max_active_children: 2,
+        default_retention: Some(RetentionPolicy::Ephemeral),
+        allow_communication: Some(true),
+        ..Default::default()
+    });
+
+    let mut p_ephem = ProfileOptions::new("ephem", "Ephem", "prov/fast");
+    p_ephem.retention = RetentionPolicy::Ephemeral;
+    p_ephem.tools = vec!["ephem_bg".into()];
+    p_ephem.background = Some(BackgroundOptions {
+        max_tasks: Some(1),
+        allow_detach: Some(true),
+    });
+
+    let ephem_step = Arc::new(AtomicUsize::new(0));
+    let es_c = Arc::clone(&ephem_step);
+    let proto = MockProtocol::from_fn(move |req| {
+        let msgs = req["payload"]["messages"].as_array().unwrap();
+        let sys = msgs[0]["content"].as_str().unwrap_or("");
+        let last = msgs.last().unwrap();
+        if sys.contains("Ephem") {
+            let n = es_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Ok(tool_reply(vec![json!({
+                    "id": "ebg_1",
+                    "name": "ephem_bg",
+                    "arguments": "{}"
+                })]));
+            }
+            if n == 1 {
+                let parsed: Value =
+                    serde_json::from_str(last["content"].as_str().unwrap_or("{}")).unwrap_or_default();
+                let task_id = parsed["taskId"].as_str().unwrap_or_default();
+                return Ok(tool_reply(vec![json!({
+                    "id": "ebg_detach",
+                    "name": "background_task",
+                    "arguments": json!({"action": "detach", "taskId": task_id}).to_string()
+                })]));
+            }
+            return Ok(text_reply("ephem-done"));
+        }
+        Ok(text_reply("main-done"))
+    });
+
+    let mut s_opts = AgentServerOptions::new(
+        dir.path(),
+        vec![define_profile(p_main).unwrap(), define_profile(p_ephem).unwrap()],
+        vec![default_provider()],
+    );
+    s_opts.registered_tools = vec![t_bg];
+    s_opts.protocol = Some(proto);
+    let server = create_agent_server(s_opts).unwrap();
+    let sess = server
+        .create_session(CreateSessionOptions::new("main"))
+        .await
+        .unwrap();
+
+    let mut e_opts = CreateConversationOptions::new("ephem");
+    e_opts.parent_id = Some("main".into());
+    e_opts.conversation_id = Some("e_bg".into());
+    sess.conversations().create(e_opts).await.unwrap();
+
+    // Ephemeral child detaches background task and auto-closes at turn end
+    sess.submit("launch detached", Some("e_bg"), None).await.unwrap();
+    bg_started.notified().await;
+    let rec = wait_until_idle_or_closed(&sess, "e_bg").await;
+    assert_eq!(rec["lifecycle"], json!("closed"));
+    assert!(
+        !bg_dropped.load(Ordering::SeqCst),
+        "detached bg task survives ephemeral turn completion until explicitly swept"
+    );
+
+    // Calling close on the already-closed ephemeral child MUST still sweep its detached bg task (I2)!
+    let _ = sess.conversations().close("e_bg").await.unwrap();
+    assert!(
+        bg_dropped.load(Ordering::SeqCst),
+        "close() must stop detached background tasks even on already-closed nodes"
+    );
 
     server.close().await;
 }

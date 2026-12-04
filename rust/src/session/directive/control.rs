@@ -462,10 +462,12 @@ impl Session {
     pub(crate) async fn close_subtree_internal(
         self: &Arc<Self>,
         cid: &str,
+        required_ancestor: Option<&str>,
     ) -> Result<CloseSubtreeOutcome> {
         const MAX_CONVERGE_ROUNDS: usize = 32;
         let mut settled_hitl: Vec<Value> = Vec::new();
-        let mut closed_ids: Vec<String> = Vec::new();
+        let mut subtree_cleanup_ids: Vec<String> = Vec::new();
+        let mut did_commit = false;
         let mut outcome: Option<CloseSubtreeOutcome> = None;
 
         for _ in 0..MAX_CONVERGE_ROUNDS {
@@ -479,6 +481,14 @@ impl Session {
                 })?;
 
                 let ws = st.journal.working_set();
+                if let Some(anc) = required_ancestor
+                    && !crate::records::conversation::is_descendant_in_records(ws, anc, cid)
+                {
+                    return Err(Error::new("not-descendant", 403)
+                        .with_details(json!({"callerId": anc, "targetId": cid})));
+                }
+
+                let mut all_subtree_ids: Vec<String> = vec![cid.to_owned()];
                 let mut target_ids: Vec<String> = Vec::new();
                 let mut q = VecDeque::from([cid.to_owned()]);
                 let mut seen = HashSet::from([cid.to_owned()]);
@@ -490,6 +500,7 @@ impl Session {
                         if let Some(chid) = child["conversationId"].as_str()
                             && seen.insert(chid.to_owned())
                         {
+                            all_subtree_ids.push(chid.to_owned());
                             if child["lifecycle"].as_str() != Some("closed") {
                                 target_ids.push(chid.to_owned());
                             }
@@ -498,7 +509,19 @@ impl Session {
                     }
                 }
 
-                if target_ids.is_empty() {
+                let needs_fg_reset = ws
+                    .get(SESSION_META_KEY)
+                    .and_then(|m| m["foregroundConversationId"].as_str())
+                    .is_some_and(|fg| {
+                        seen.contains(fg)
+                            && !seen.contains("main")
+                            && st
+                                .get_conversation("main")
+                                .is_some_and(|m| m["lifecycle"].as_str() != Some("closed"))
+                    });
+
+                if target_ids.is_empty() && !needs_fg_reset {
+                    subtree_cleanup_ids = all_subtree_ids;
                     return Ok(Some(CloseSubtreeOutcome {
                         record: root,
                         closed_subtree_count: 0,
@@ -547,11 +570,8 @@ impl Session {
                     }
                 }
 
-                let target_set: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
-                if let Some(meta_val) = st.journal.working_set().get(SESSION_META_KEY)
-                    && let Some(fg) = meta_val["foregroundConversationId"].as_str()
-                    && target_set.contains(fg)
-                    && !target_set.contains("main")
+                if needs_fg_reset
+                    && let Some(meta_val) = st.journal.working_set().get(SESSION_META_KEY)
                 {
                     let mut next_meta = meta_val.clone();
                     next_meta["foregroundConversationId"] = json!("main");
@@ -564,14 +584,16 @@ impl Session {
                 } else {
                     st.commit_changes(&changes)?;
                 }
+                did_commit = true;
 
-                closed_ids = target_ids;
-                let closed_subtree_count = closed_ids.len();
+                let closed_subtree_count = target_ids.len();
+                let already_closed = target_ids.is_empty();
+                subtree_cleanup_ids = all_subtree_ids;
                 let record = updated_root.unwrap_or(root);
                 Ok(Some(CloseSubtreeOutcome {
                     record,
                     closed_subtree_count,
-                    already_closed: false,
+                    already_closed,
                 }))
             })?;
 
@@ -601,10 +623,10 @@ impl Session {
         if !settled_hitl.is_empty() {
             self.interactions.finalize_settled_records(&settled_hitl);
         }
-        for tid in &closed_ids {
+        for tid in &subtree_cleanup_ids {
             self.background_tasks().stop_conversation(tid).await;
         }
-        if !res.already_closed {
+        if did_commit {
             self.notify_state_change();
         }
         Ok(res)
@@ -612,9 +634,10 @@ impl Session {
 
     pub(crate) async fn close_conversation_for_tool(
         self: &Arc<Self>,
+        caller_id: &str,
         cid: &str,
     ) -> Result<Value> {
-        let outcome = self.close_subtree_internal(cid).await?;
+        let outcome = self.close_subtree_internal(cid, Some(caller_id)).await?;
         let mut out = json!({
             "conversationId": cid,
             "lifecycle": "closed",

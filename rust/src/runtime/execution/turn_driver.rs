@@ -62,7 +62,7 @@ pub(crate) trait ExecutionHost: Send + Sync {
         cascade_children: bool,
         request_id: Option<String>,
     ) -> BoxFuture<Result<Value>>;
-    fn close_conversation(&self, cid: String) -> BoxFuture<Result<Value>>;
+    fn close_conversation(&self, caller_id: String, cid: String) -> BoxFuture<Result<Value>>;
     fn resolve_observe_targets(&self, caller_id: &str, requested: Option<&[String]>)
         -> Vec<String>;
     fn snapshot_observe_item(&self, caller_id: &str, cid: &str) -> Option<Value>;
@@ -206,6 +206,7 @@ pub(crate) struct ConversationTurnDriver {
     pub(in crate::runtime::execution) interrupt_tx: watch::Sender<bool>,
     pub(in crate::runtime::execution) interrupt_rx: watch::Receiver<bool>,
     pub(in crate::runtime::execution) done_notify: Arc<Notify>,
+    pub(in crate::runtime::execution) abort_lock: tokio::sync::Mutex<()>,
     pub(in crate::runtime::execution) state: Mutex<DriverMutable>,
 }
 
@@ -229,6 +230,7 @@ impl ConversationTurnDriver {
             interrupt_tx,
             interrupt_rx,
             done_notify: Arc::new(Notify::new()),
+            abort_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(DriverMutable {
                 phase: "Idle".to_owned(),
                 turn_task: None,
@@ -409,7 +411,10 @@ impl ConversationTurnDriver {
     }
 
     /// Stop in-flight model attempt and scheduler for conversation `cancel()` within a bounded window.
+    /// Serialized per driver by `abort_lock` so concurrent `cancel`/`close` callers wait until
+    /// `sched` and `turn_task` have completely stopped before `running` becomes `false`.
     pub(crate) async fn abort_for_cancel(&self) {
+        let _abort_guard = self.abort_lock.lock().await;
         let _ = self.cancel_tx.send(true);
         let _ = self.interrupt_tx.send(true);
         let (abort_model, batch_tx, sched, task) = {
@@ -527,39 +532,42 @@ impl ConversationTurnDriver {
             // P1-4: Resuming from Paused MUST preserve Tier 1 counters & settle bounce count!
             self.quota_tracker.resume_clock();
         }
-        self.running.store(true, Ordering::SeqCst);
 
         let drv = Arc::clone(self);
         let tid_run = turn_id.clone();
         let req_run = request_id.clone();
-        let handle = tokio::spawn(async move {
-            drv.run_turn_loop(
-                tid_run.clone(),
-                req_run,
-                recovered_pending_calls,
-                pinned_core,
-            )
-            .await;
-            drv.quota_tracker.pause_clock();
-            let sched = {
-                let mut g = drv.state.lock().unwrap();
-                g.active_pinned_core = None;
-                g.scheduling_turn.take()
-            };
-            if let Some(st) = sched {
-                st.close().await;
-            }
-            drv.core
-                .background_tasks()
-                .stop_turn(&drv.cid, &tid_run)
+        {
+            let mut g = self.state.lock().unwrap();
+            self.running.store(true, Ordering::SeqCst);
+            let handle = tokio::spawn(async move {
+                drv.run_turn_loop(
+                    tid_run.clone(),
+                    req_run,
+                    recovered_pending_calls,
+                    pinned_core,
+                )
                 .await;
-            drv.running.store(false, Ordering::SeqCst);
-            drv.done_notify.notify_waiters();
-            drv.core.notify_state_change();
-            // Drain queued followUp directives ONLY after Turn has cleanly reached Idle!
-            drv.host.schedule_post_turn_drain(&drv.cid);
-        });
-        self.state.lock().unwrap().turn_task = Some(handle);
+                drv.quota_tracker.pause_clock();
+                let sched = {
+                    let mut g = drv.state.lock().unwrap();
+                    g.active_pinned_core = None;
+                    g.scheduling_turn.take()
+                };
+                if let Some(st) = sched {
+                    st.close().await;
+                }
+                drv.core
+                    .background_tasks()
+                    .stop_turn(&drv.cid, &tid_run)
+                    .await;
+                drv.running.store(false, Ordering::SeqCst);
+                drv.done_notify.notify_waiters();
+                drv.core.notify_state_change();
+                // Drain queued followUp directives ONLY after Turn has cleanly reached Idle!
+                drv.host.schedule_post_turn_drain(&drv.cid);
+            });
+            g.turn_task = Some(handle);
+        }
     }
 
     async fn run_turn_loop(
@@ -856,6 +864,9 @@ impl ConversationTurnDriver {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(());
             };
+            if conv["lifecycle"].as_str() == Some("closed") {
+                return Ok(());
+            }
             let stamp = now();
             let existing = st
                 .journal
@@ -916,6 +927,9 @@ impl ConversationTurnDriver {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(());
             };
+            if conv["lifecycle"].as_str() == Some("closed") {
+                return Ok(());
+            }
             let stamp = now();
             let mut changes: Vec<Value> = Vec::new();
             let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);

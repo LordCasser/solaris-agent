@@ -631,7 +631,7 @@ impl ConversationRegistry {
     pub async fn close(&self, conversation_id: &str) -> Result<Value> {
         Ok(self
             .session
-            .close_subtree_internal(conversation_id)
+            .close_subtree_internal(conversation_id, None)
             .await?
             .record)
     }

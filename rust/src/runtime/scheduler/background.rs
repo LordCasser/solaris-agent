@@ -495,7 +495,7 @@ impl BackgroundTaskManager {
     /// Stop, cancel, and remove ALL background tasks owned by `conversation_id` (including
     /// `detached` tasks) so permanently closed conversations never leak session-global slots.
     pub(crate) async fn stop_conversation(&self, conversation_id: &str) {
-        let handles: Vec<tokio::task::JoinHandle<()>> = {
+        let (had_any, handles): (bool, Vec<tokio::task::JoinHandle<()>>) = {
             let mut g = self.tasks.lock().unwrap();
             let mut out = Vec::new();
             let ids: Vec<String> = g
@@ -503,6 +503,7 @@ impl BackgroundTaskManager {
                 .filter(|(_, t)| t.conversation_id == conversation_id)
                 .map(|(id, _)| id.clone())
                 .collect();
+            let had_any = !ids.is_empty();
             for id in ids {
                 if let Some(mut t) = g.remove(&id) {
                     let _ = t.cancel_tx.send(true);
@@ -512,12 +513,14 @@ impl BackgroundTaskManager {
                     }
                 }
             }
-            out
+            (had_any, out)
         };
         for h in handles {
             let _ = h.await;
         }
-        self.notify.notify_waiters();
+        if had_any {
+            self.notify.notify_waiters();
+        }
     }
 
     pub(crate) async fn close(&self) {

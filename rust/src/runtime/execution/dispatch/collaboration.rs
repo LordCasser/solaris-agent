@@ -315,7 +315,7 @@ impl ConversationTurnDriver {
             return;
         }
 
-        // spawn / send / cancel (Lane 1 control) & ask (Lane 3 parallel + WaitGraph!)
+        // spawn / send / cancel / close (Lane 1 control) & ask (Lane 3 parallel + WaitGraph!)
         let is_ask = entry.name == "conversation_ask";
         let mut parsed_ask: Option<Value> = None;
         let mut pre_ask_lease = None;
@@ -472,29 +472,10 @@ impl ConversationTurnDriver {
                     "conversation_close" => match parse_close_arguments(&rp_s) {
                         Ok(pa) => {
                             let tid = pa["targetId"].as_str().unwrap_or_default().to_owned();
-                            let (exists, is_desc) = drv_s
-                                .core
-                                .with_state(|st| {
-                                    Ok((
-                                        st.get_conversation(&tid).is_some(),
-                                        crate::records::conversation::is_descendant_in_records(
-                                            st.journal.working_set(),
-                                            &drv_s.cid,
-                                            &tid,
-                                        ),
-                                    ))
-                                })
-                                .unwrap_or((false, false));
-                            if !exists {
-                                Err(Error::new("conversation-not-found", 404)
-                                    .with_details(json!({"conversationId": tid})))
-                            } else if !is_desc {
-                                Err(Error::new("not-descendant", 403).with_details(
-                                    json!({"callerId": drv_s.cid, "targetId": tid}),
-                                ))
-                            } else {
-                                drv_s.host.close_conversation(tid).await
-                            }
+                            drv_s
+                                .host
+                                .close_conversation(drv_s.cid.clone(), tid)
+                                .await
                         }
                         Err(e) => Err(e),
                     },
