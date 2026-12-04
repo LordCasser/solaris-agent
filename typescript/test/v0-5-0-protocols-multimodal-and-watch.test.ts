@@ -619,14 +619,17 @@ test('v0.5.0 anthropic-messages <=4 cache_control breakpoints, total Usage.input
   await session.whenIdle();
 
   assert.equal(main.turns().at(-1)!.status, 'completed');
-  // Verify tool_result + user message merged cleanly with tool_result at front of user content array!
+  // v0.17.0: synthetic postEvent inbox delivery projects to `<runtime_event>` user text merged cleanly with the follow-up user turn!
   const sonnetMsgs = seenRequests[3]!.body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
   for (let i = 1; i < sonnetMsgs.length; i += 1) {
     assert.notEqual(sonnetMsgs[i]!.role, sonnetMsgs[i - 1]!.role, 'Anthropic messages must strictly alternate user/assistant');
   }
   const mergedTailUser = sonnetMsgs.at(-1)!;
   assert.equal(mergedTailUser.role, 'user');
-  assert.equal(mergedTailUser.content[0]!.type, 'tool_result', 'tool_result must be placed at front of merged user message');
+  assert.equal(mergedTailUser.content[0]!.type, 'text');
+  assert.ok(mergedTailUser.content.some(b => b.type === 'text' && b.text === 'Summarize on sonnet'));
+  assert.ok(mergedTailUser.content.some(b => b.type === 'text' && String(b.text).includes('<runtime_event name="conversation_inbox_delivery">')));
+  assert.equal(mergedTailUser.content.some(b => b.type === 'tool_result'), false, 'synthetic delivery must not emit undeclared tool_result');
 
   await session.close();
 });
@@ -1748,25 +1751,25 @@ test('v0.5.0 Round 2 P0-2: anthropic-messages thinking budget clamping & auto-om
   const session = await server.createSession({ profileId: 'anth-guard-p' });
   const main = session.conversations.foreground();
 
-  // Scenario A: Turn 1 real user -> thinking enabled; Turn 2 `postEvent` wake -> thinking OMITTED; Turn 3 real user -> thinking RESUMED!
+  // Scenario A: Turn 1 real user -> thinking enabled; Turn 2 `postEvent` wake (projected to pure user <runtime_event> in v0.17.0) -> thinking STAYS ENABLED!
   await session.submit('Real user turn 1 ' + 'U'.repeat(600));
   await session.whenIdle();
   assert.deepEqual(seenForegroundReqs[0]!.thinking, { type: 'enabled', budget_tokens: 7168 });
 
   await main.postEvent({ source: 'watcher', content: 'Async build event', wake: 'always' });
   await session.whenIdle();
-  assert.equal(seenForegroundReqs[1]!.thinking, undefined, 'postEvent wake with unsigned synthetic assistant must omit thinking');
+  assert.deepEqual(seenForegroundReqs[1]!.thinking, { type: 'enabled', budget_tokens: 7168 }, 'v0.17.0 postEvent projects to pure user message so thinking stays enabled');
 
   await session.submit('Real user turn 3 after postEvent ' + 'V'.repeat(600));
   await session.whenIdle();
-  assert.deepEqual(seenForegroundReqs[2]!.thinking, { type: 'enabled', budget_tokens: 7168 }, 'real user turn must resume thinking');
+  assert.deepEqual(seenForegroundReqs[2]!.thinking, { type: 'enabled', budget_tokens: 7168 }, 'real user turn must keep thinking enabled');
 
-  // Scenario B: Compaction (`compacted_context_anchor`) followed by non-user wake -> thinking OMITTED; next real user -> thinking RESUMED!
+  // Scenario B: Compaction (`compacted_context_anchor`) + postEvent wake -> both project to pure user messages, so thinking STAYS ENABLED!
   const cmpRes = await main.compact();
   assert.equal(cmpRes.compacted, true);
   await main.postEvent({ source: 'cron', content: 'Wake right after compaction', wake: 'always' });
   await session.whenIdle();
-  assert.equal(seenForegroundReqs[3]!.thinking, undefined, 'wake after compaction without new real user must omit thinking');
+  assert.deepEqual(seenForegroundReqs[3]!.thinking, { type: 'enabled', budget_tokens: 7168 }, 'v0.17.0 compaction anchor + postEvent project to pure user so thinking stays enabled');
 
   await session.submit('Real user turn after compaction');
   await session.whenIdle();

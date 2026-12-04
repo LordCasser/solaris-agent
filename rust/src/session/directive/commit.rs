@@ -62,7 +62,7 @@ impl Session {
                 Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
             })?;
             let pending_q = load_pending_directives(st.journal.working_set(), Some(&cid), true);
-            normalize_and_validate_directive(
+            let parsed = normalize_and_validate_directive(
                 control,
                 &behaviors,
                 &conv,
@@ -73,7 +73,19 @@ impl Session {
                 options.cancel_running_tools,
                 options.cascade_children,
                 reclaim,
-            )
+            )?;
+            if control != "cancel"
+                && st.is_conv_record_closed_or_closing(&cid, &conv)
+                && st
+                    .journal
+                    .get_record(&directive_key(&cid, &req_id))?
+                    .filter(|v| v.is_object())
+                    .is_none()
+            {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": cid})));
+            }
+            Ok(parsed)
         })?;
 
         // P0-8 / R2-P1-3 / P1-3: Atomic single-lock Entry + RAII cancel-safety guard for (cid, req_id)!
@@ -206,6 +218,7 @@ impl Session {
                 reclaim_queued_inputs,
                 Some(req_id),
                 Some(fingerprint),
+                None,
             )
             .await?;
         Ok((val, fingerprint.to_owned()))
@@ -287,7 +300,7 @@ impl Session {
                     return Ok(Some((out, parsed.fingerprint)));
                 }
 
-                if conv["lifecycle"].as_str() == Some("closed") {
+                if st.is_conv_record_closed_or_closing(cid, &conv) {
                     return Err(Error::new("conversation-closed", 409)
                         .with_details(json!({"conversationId": cid})));
                 }

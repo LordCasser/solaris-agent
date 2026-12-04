@@ -305,7 +305,9 @@ def _resolve_target_branch_and_conversation(
     if conversation_id is None:
         meta = journal.read_record_in_branch(SESSION_META_KEY, branch_seqs)
         fg = meta.get("foregroundConversationId") if isinstance(meta, dict) else None
-        cid = fg if isinstance(fg, str) and fg else "main"
+        raw_root = meta.get("rootConversationId") if isinstance(meta, dict) else None
+        root_cid = raw_root if isinstance(raw_root, str) and raw_root else "main"
+        cid = fg if isinstance(fg, str) and fg else root_cid
     else:
         cid = conversation_id
 

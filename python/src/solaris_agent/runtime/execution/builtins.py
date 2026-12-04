@@ -12,7 +12,8 @@ from ...definitions.profile import (
 )
 from ...definitions.skill import SKILL_INLINE_RECEIPT_BYTES, is_valid_skill_id
 from ...definitions.tool import DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND
-from ...errors import ServiceError
+from ...errors import ModelError, ServiceError
+from ...llm.transport_diagnostics import public_diagnostics
 from ...records.conversation import load_session_overrides
 from ...surface.skills import (
     DEFAULT_SEARCH_SKILLS_LIMIT,
@@ -24,6 +25,7 @@ from ...surface.tool_pool import resolve_conversation_tool_states
 from ...util.json_copy import clone, serialized_inner_json_bytes
 from ..collaboration.ask import parse_ask_arguments, run_conversation_ask
 from ..collaboration.cancel import parse_cancel_arguments, run_conversation_cancel
+from ..collaboration.close import parse_close_arguments, run_conversation_close
 from ..collaboration.inbox import load_queued_inbox
 from ..collaboration.observe import parse_observe_arguments, run_conversation_observe
 from ..collaboration.send import parse_send_arguments, run_conversation_send_locked
@@ -45,10 +47,64 @@ from ..tools.evidence import (
     store_evidence,
 )
 from ..tools.projection import build_skill_overflow_preview
-from ..tools.records import call_change, error_content
+from ..tools.records import bounded_error_receipt_and_record, call_change, error_content
 from ..tools.submit_turn_output import evaluate_turn_output
 from .boundary import CallbackContext, conv_meta_pair
 from .recovery import await_interaction_or_abort
+
+
+def collaboration_error_receipt_and_record(
+    exc: BaseException,
+    *,
+    caller_can_spawn: bool,
+    tool_name: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Build bounded, sanitized, capability-aware error receipt & CallRecord.error for collaboration tools."""
+    if isinstance(exc, ModelError):
+        code = exc.code
+        details = public_diagnostics(exc.code, exc.details)
+        message = exc.code
+        return bounded_error_receipt_and_record(code, message, details)
+
+    if isinstance(exc, ServiceError):
+        code = exc.code
+        details = exc.details
+        if code == "target-closed":
+            if caller_can_spawn:
+                message = (
+                    "Target conversation is closed; use conversation_ask for read-only inspection "
+                    "or conversation_spawn for a new task."
+                )
+            else:
+                message = "Target conversation is closed; use conversation_ask for read-only inspection."
+        elif code == "max-active-children" and tool_name == "conversation_spawn":
+            message = (
+                "Maximum active child conversations reached; use conversation_close to reclaim "
+                "finished persistent child conversations."
+            )
+        elif code == "cannot-close-root":
+            message = "Cannot close the session root conversation."
+        elif code == "not-descendant":
+            message = (
+                f"Target conversation is not a strict descendant of the caller for {tool_name}."
+                if tool_name
+                else "Target conversation is not a strict descendant of the caller."
+            )
+        elif code == "self-target-forbidden":
+            message = (
+                f"A conversation cannot target itself with {tool_name}."
+                if tool_name
+                else "A conversation cannot target itself."
+            )
+        elif code == "deadlock-detected":
+            message = "Cyclic cross-conversation wait detected (deadlock-detected)."
+        elif code == "invalid-arguments" and tool_name:
+            message = f"Invalid {tool_name} arguments."
+        else:
+            message = str(exc) or code
+        return bounded_error_receipt_and_record(code, message, details)
+
+    return bounded_error_receipt_and_record("tool-error", str(exc) or "tool-error", None)
 
 
 def schedule_submit_output_call(batch_ctx: Any, entry: dict[str, Any]) -> None:
@@ -295,6 +351,18 @@ def schedule_ask_user_call(batch_ctx: Any, entry: dict[str, Any], raw_parsed: An
                     prepared=_args,
                     dispatch_started=created_inter_id is not None,
                 )
+        except ServiceError as exc:
+            if not driver._cancel_event.is_set() and exc.code != "conversation-closed":
+                await batch_ctx.commit_call_terminal(
+                    _e,
+                    status="failed",
+                    content=error_content(exc.code, str(exc)),
+                    is_error=True,
+                    error={"code": exc.code, "message": str(exc)},
+                    interaction_id=created_inter_id,
+                    prepared=_args,
+                    dispatch_started=created_inter_id is not None,
+                )
         finally:
             batch_ctx.non_ack_refs.discard(_e["callRef"])
             exit_hitl()
@@ -314,7 +382,7 @@ def schedule_ask_user_call(batch_ctx: Any, entry: dict[str, Any], raw_parsed: An
 
 
 def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_parsed: Any) -> None:
-    """Schedule cross-conversation collaboration tools (``observe``, ``spawn``, ``send``, ``cancel``, ``ask``)."""
+    """Schedule cross-conversation collaboration tools (``observe``, ``spawn``, ``send``, ``cancel``, ``close``, ``ask``)."""
     driver = batch_ctx.driver
     host = driver.host
     cid = driver.cid
@@ -322,8 +390,13 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
     if entry["name"] == "conversation_observe":
         try:
             obs_args = parse_observe_arguments(raw_parsed)
-        except ServiceError:
-            batch_ctx.fail_immediately(entry, "invalid-arguments", "Invalid conversation_observe arguments.")
+        except ServiceError as exc:
+            rc, err_rec = collaboration_error_receipt_and_record(
+                exc,
+                caller_can_spawn=batch_ctx.caller_can_spawn,
+                tool_name="conversation_observe",
+            )
+            batch_ctx.fail_immediately_bounded(entry, rc, err_rec)
             return
         if not obs_args.get("wait"):
             batch_ctx.non_ack_refs.add(entry["callRef"])
@@ -337,6 +410,18 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                 _fut: asyncio.Future[None] = fut,
             ) -> None:
                 try:
+                    if call_cancel.is_set() or batch_ctx.batch_abort.is_set():
+                        if not driver._cancel_event.is_set():
+                            await batch_ctx.commit_call_terminal(
+                                _e,
+                                status="not-executed",
+                                content=error_content("cancelled", "Cancelled before execution."),
+                                is_error=True,
+                                error={"code": "cancelled"},
+                                prepared=_oa,
+                                dispatch_started=False,
+                            )
+                        return
                     res = await run_conversation_observe(
                         _oa,
                         caller_id=cid,
@@ -350,15 +435,16 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                         has_interruptive_boundary=driver.has_interruptive_boundary,
                         subscribe_events=host.subscribe_state_events,
                     )
-                    await batch_ctx.commit_call_terminal(
-                        _e,
-                        status="succeeded",
-                        content=json.dumps(res, ensure_ascii=False, separators=(",", ":")),
-                        is_error=False,
-                        evidence={"value": res},
-                        prepared=_oa,
-                        dispatch_started=True,
-                    )
+                    if not driver._cancel_event.is_set():
+                        await batch_ctx.commit_call_terminal(
+                            _e,
+                            status="succeeded",
+                            content=json.dumps(res, ensure_ascii=False, separators=(",", ":")),
+                            is_error=False,
+                            evidence={"value": res},
+                            prepared=_oa,
+                            dispatch_started=True,
+                        )
                 except asyncio.CancelledError:
                     if not driver._cancel_event.is_set():
                         await batch_ctx.commit_call_terminal(
@@ -371,16 +457,21 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                             dispatch_started=True,
                         )
                 except Exception as exc:
-                    code = exc.code if isinstance(exc, ServiceError) else "tool-error"
-                    await batch_ctx.commit_call_terminal(
-                        _e,
-                        status="failed",
-                        content=error_content(code, str(exc)),
-                        is_error=True,
-                        error={"code": code, "message": str(exc)},
-                        prepared=_oa,
-                        dispatch_started=True,
-                    )
+                    if not driver._cancel_event.is_set():
+                        rc, err_rec = collaboration_error_receipt_and_record(
+                            exc,
+                            caller_can_spawn=batch_ctx.caller_can_spawn,
+                            tool_name="conversation_observe",
+                        )
+                        await batch_ctx.commit_call_terminal(
+                            _e,
+                            status="failed",
+                            content=rc,
+                            is_error=True,
+                            error=err_rec,
+                            prepared=_oa,
+                            dispatch_started=True,
+                        )
                 finally:
                     batch_ctx.non_ack_refs.discard(_e["callRef"])
                     if not _fut.done():
@@ -402,7 +493,12 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                 if host.snapshot_observe_item(tid) is None:
                     raise ServiceError("conversation-not-found", 404, {"conversationId": tid})
         except ServiceError as exc:
-            batch_ctx.fail_immediately(entry, exc.code, "Unknown target conversation for observe.")
+            rc, err_rec = collaboration_error_receipt_and_record(
+                exc,
+                caller_can_spawn=batch_ctx.caller_can_spawn,
+                tool_name="conversation_observe",
+            )
+            batch_ctx.fail_immediately_bounded(entry, rc, err_rec)
             return
 
         pre_release: Callable[[], None] | None = None
@@ -410,7 +506,12 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
             if target_ids:
                 pre_release = host.wait_graph.try_acquire_wait_edge(cid, target_ids)
         except ServiceError as exc:
-            batch_ctx.fail_immediately(entry, exc.code, "Cyclic cross-conversation wait detected (deadlock-detected).")
+            rc, err_rec = collaboration_error_receipt_and_record(
+                exc,
+                caller_can_spawn=batch_ctx.caller_can_spawn,
+                tool_name="conversation_observe",
+            )
+            batch_ctx.fail_immediately_bounded(entry, rc, err_rec)
             return
 
         batch_ctx.non_ack_refs.add(entry["callRef"])
@@ -429,6 +530,20 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
             exit_susp = driver._enter_suspend_phase()
             unsub_b = driver.on_boundary(lambda: host.notify_state_change())
             try:
+                if call_cancel.is_set() or batch_ctx.batch_abort.is_set():
+                    if _rel is not None:
+                        _rel()
+                    if not driver._cancel_event.is_set():
+                        await batch_ctx.commit_call_terminal(
+                            _e,
+                            status="not-executed",
+                            content=error_content("cancelled", "Cancelled before execution."),
+                            is_error=True,
+                            error={"code": "cancelled"},
+                            prepared=_oa,
+                            dispatch_started=False,
+                        )
+                    return
                 res = await run_conversation_observe(
                     _oa,
                     caller_id=cid,
@@ -443,15 +558,16 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     subscribe_events=host.subscribe_state_events,
                     pre_acquired_release=_rel,
                 )
-                await batch_ctx.commit_call_terminal(
-                    _e,
-                    status="succeeded",
-                    content=json.dumps(res, ensure_ascii=False, separators=(",", ":")),
-                    is_error=False,
-                    evidence={"value": res},
-                    prepared=_oa,
-                    dispatch_started=True,
-                )
+                if not driver._cancel_event.is_set():
+                    await batch_ctx.commit_call_terminal(
+                        _e,
+                        status="succeeded",
+                        content=json.dumps(res, ensure_ascii=False, separators=(",", ":")),
+                        is_error=False,
+                        evidence={"value": res},
+                        prepared=_oa,
+                        dispatch_started=True,
+                    )
             except asyncio.CancelledError:
                 if _rel is not None:
                     _rel()
@@ -468,16 +584,21 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
             except Exception as exc:
                 if _rel is not None:
                     _rel()
-                code = exc.code if isinstance(exc, ServiceError) else "tool-error"
-                await batch_ctx.commit_call_terminal(
-                    _e,
-                    status="failed",
-                    content=error_content(code, str(exc)),
-                    is_error=True,
-                    error={"code": code, "message": str(exc)},
-                    prepared=_oa,
-                    dispatch_started=True,
-                )
+                if not driver._cancel_event.is_set():
+                    rc, err_rec = collaboration_error_receipt_and_record(
+                        exc,
+                        caller_can_spawn=batch_ctx.caller_can_spawn,
+                        tool_name="conversation_observe",
+                    )
+                    await batch_ctx.commit_call_terminal(
+                        _e,
+                        status="failed",
+                        content=rc,
+                        is_error=True,
+                        error=err_rec,
+                        prepared=_oa,
+                        dispatch_started=True,
+                    )
             finally:
                 batch_ctx.non_ack_refs.discard(_e["callRef"])
                 unsub_b()
@@ -502,16 +623,31 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
     if is_ask:
         try:
             parsed_ask = parse_ask_arguments(raw_parsed)
-        except ServiceError:
-            batch_ctx.fail_immediately(entry, "invalid-arguments", "Invalid conversation_ask arguments.")
+        except ServiceError as exc:
+            rc, err_rec = collaboration_error_receipt_and_record(
+                exc,
+                caller_can_spawn=batch_ctx.caller_can_spawn,
+                tool_name="conversation_ask",
+            )
+            batch_ctx.fail_immediately_bounded(entry, rc, err_rec)
             return
         if parsed_ask["targetId"] == cid:
-            batch_ctx.fail_immediately(entry, "self-target-forbidden", "A conversation cannot ask itself.")
+            rc, err_rec = collaboration_error_receipt_and_record(
+                ServiceError("self-target-forbidden", 400, {"conversationId": cid}),
+                caller_can_spawn=batch_ctx.caller_can_spawn,
+                tool_name="conversation_ask",
+            )
+            batch_ctx.fail_immediately_bounded(entry, rc, err_rec)
             return
         try:
             pre_ask_rel = host.wait_graph.try_acquire_wait_edge(cid, [parsed_ask["targetId"]])
         except ServiceError as exc:
-            batch_ctx.fail_immediately(entry, exc.code, "Cyclic cross-conversation ask/wait detected (deadlock-detected).")
+            rc, err_rec = collaboration_error_receipt_and_record(
+                exc,
+                caller_can_spawn=batch_ctx.caller_can_spawn,
+                tool_name="conversation_ask",
+            )
+            batch_ctx.fail_immediately_bounded(entry, rc, err_rec)
             return
     if not is_ask:
         batch_ctx.non_ack_refs.add(entry["callRef"])
@@ -528,15 +664,16 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
     ) -> None:
         try:
             if call_cancel.is_set() or batch_ctx.batch_abort.is_set():
-                await batch_ctx.commit_call_terminal(
-                    _e,
-                    status="not-executed",
-                    content=error_content("cancelled", "Cancelled before execution."),
-                    is_error=True,
-                    error={"code": "cancelled"},
-                    prepared=_rp,
-                    dispatch_started=False,
-                )
+                if not driver._cancel_event.is_set():
+                    await batch_ctx.commit_call_terminal(
+                        _e,
+                        status="not-executed",
+                        content=error_content("cancelled", "Cancelled before execution."),
+                        is_error=True,
+                        error={"code": "cancelled"},
+                        prepared=_rp,
+                        dispatch_started=False,
+                    )
                 return
             if _e["name"] == "conversation_spawn":
                 parsed = parse_spawn_arguments(_rp)
@@ -557,6 +694,7 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                         get_conversation=host.get_conversation,
                         commit_changes=host.commit_changes,
                         wake_target=host.wake_peer,
+                        is_target_closing=host.is_closing,
                     )
                 )
                 host.notify_state_change()
@@ -565,9 +703,14 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                 val = await run_conversation_cancel(
                     parsed,
                     caller_id=cid,
-                    has_conversation=lambda i: host.get_conversation(i) is not None,
-                    is_descendant=host.is_descendant,
                     cancel_subtree=host.cancel_subtree,
+                )
+            elif _e["name"] == "conversation_close":
+                parsed = parse_close_arguments(_rp)
+                val = await run_conversation_close(
+                    parsed,
+                    caller_id=cid,
+                    close_subtree=host.close_subtree,
                 )
             else:
                 assert _pask is not None
@@ -577,15 +720,16 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     get_conversation=host.get_conversation,
                     run_peer_sideband=host.run_peer_sideband,
                 )
-            await batch_ctx.commit_call_terminal(
-                _e,
-                status="succeeded",
-                content=json.dumps(val, ensure_ascii=False, separators=(",", ":")),
-                is_error=False,
-                evidence={"value": val},
-                prepared=_rp,
-                dispatch_started=True,
-            )
+            if not driver._cancel_event.is_set():
+                await batch_ctx.commit_call_terminal(
+                    _e,
+                    status="succeeded",
+                    content=json.dumps(val, ensure_ascii=False, separators=(",", ":")),
+                    is_error=False,
+                    evidence={"value": val},
+                    prepared=_rp,
+                    dispatch_started=True,
+                )
         except asyncio.CancelledError:
             if not driver._cancel_event.is_set():
                 await batch_ctx.commit_call_terminal(
@@ -598,16 +742,21 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     dispatch_started=True,
                 )
         except Exception as exc:
-            code = exc.code if isinstance(exc, ServiceError) else "tool-error"
-            await batch_ctx.commit_call_terminal(
-                _e,
-                status="failed",
-                content=error_content(code, str(exc)),
-                is_error=True,
-                error={"code": code, "message": str(exc)},
-                prepared=_rp,
-                dispatch_started=True,
-            )
+            if not driver._cancel_event.is_set():
+                rc, err_rec = collaboration_error_receipt_and_record(
+                    exc,
+                    caller_can_spawn=batch_ctx.caller_can_spawn,
+                    tool_name=_e["name"],
+                )
+                await batch_ctx.commit_call_terminal(
+                    _e,
+                    status="failed",
+                    content=rc,
+                    is_error=True,
+                    error=err_rec,
+                    prepared=_rp,
+                    dispatch_started=True,
+                )
         finally:
             batch_ctx.non_ack_refs.discard(_e["callRef"])
             if _ask_rel is not None:
@@ -650,15 +799,16 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
         exit_s = driver._enter_suspend_phase() if _is_bw else None
         try:
             if call_cancel.is_set() or batch_ctx.batch_abort.is_set():
-                await batch_ctx.commit_call_terminal(
-                    _e,
-                    status="not-executed",
-                    content=error_content("cancelled", "Cancelled before execution."),
-                    is_error=True,
-                    error={"code": "cancelled"},
-                    prepared=_rp,
-                    dispatch_started=False,
-                )
+                if not driver._cancel_event.is_set():
+                    await batch_ctx.commit_call_terminal(
+                        _e,
+                        status="not-executed",
+                        content=error_content("cancelled", "Cancelled before execution."),
+                        is_error=True,
+                        error={"code": "cancelled"},
+                        prepared=_rp,
+                        dispatch_started=False,
+                    )
                 return
             out_content, out_ev, out_disc, out_cont = await execute_builtin_tool(
                 driver,
@@ -670,17 +820,18 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
                 effective_output_limit=batch_ctx.effective_output_limit,
                 batch_size=batch_ctx.batch_size,
             )
-            await batch_ctx.commit_call_terminal(
-                _e,
-                status="succeeded",
-                content=out_content,
-                is_error=False,
-                evidence=out_ev,
-                continuation=out_cont,
-                discovery=out_disc,
-                prepared=_rp,
-                dispatch_started=True,
-            )
+            if not driver._cancel_event.is_set():
+                await batch_ctx.commit_call_terminal(
+                    _e,
+                    status="succeeded",
+                    content=out_content,
+                    is_error=False,
+                    evidence=out_ev,
+                    continuation=out_cont,
+                    discovery=out_disc,
+                    prepared=_rp,
+                    dispatch_started=True,
+                )
         except asyncio.CancelledError:
             if not driver._cancel_event.is_set():
                 await batch_ctx.commit_call_terminal(
@@ -693,16 +844,17 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
                     dispatch_started=True,
                 )
         except Exception as exc:
-            code = exc.code if isinstance(exc, ServiceError) else "tool-error"
-            await batch_ctx.commit_call_terminal(
-                _e,
-                status="failed",
-                content=error_content(code, str(exc)),
-                is_error=True,
-                error={"code": code, "message": str(exc)},
-                prepared=_rp,
-                dispatch_started=True,
-            )
+            if not driver._cancel_event.is_set():
+                code = exc.code if isinstance(exc, ServiceError) else "tool-error"
+                await batch_ctx.commit_call_terminal(
+                    _e,
+                    status="failed",
+                    content=error_content(code, str(exc)),
+                    is_error=True,
+                    error={"code": code, "message": str(exc)},
+                    prepared=_rp,
+                    dispatch_started=True,
+                )
         finally:
             batch_ctx.non_ack_refs.discard(_e["callRef"])
             if exit_s is not None:

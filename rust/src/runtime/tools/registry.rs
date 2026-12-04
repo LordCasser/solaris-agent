@@ -339,15 +339,23 @@ pub(crate) fn evaluate_conversation_tools(
     };
 
     let rem_depth = conv_record["remainingDepth"].as_u64().unwrap_or(0);
-    let (can_spawn, can_comm) = match &profile.delegation {
+    // Pure in-memory O(N_convs) zero-pread check over active branch `conversation:*` records
+    // (including `closed` children so mounting is monotonic sticky and preserves KV cache!).
+    let has_any_descendants = journal.working_set().iter().any(|(k, v)| {
+        k.starts_with(crate::records::conversation::CONVERSATION_PREFIX)
+            && v.is_object()
+            && v["parentId"].as_str() == Some(cid)
+    });
+    let (can_spawn, can_manage_children, can_comm) = match &profile.delegation {
         Some(deleg) => {
             let spawn = rem_depth > 0
                 && deleg.max_active_children > 0
                 && !deleg.allowed_profiles.is_empty();
-            let comm = deleg.allow_communication == Some(true) || spawn;
-            (spawn, comm)
+            let manage = spawn || has_any_descendants;
+            let comm = deleg.allow_communication == Some(true) || manage;
+            (spawn, manage, comm)
         }
-        None => (false, false),
+        None => (false, false, false),
     };
 
     let discovery_always = profile.effective_tool_pool().discovery == ToolDiscoveryMode::Always;
@@ -393,6 +401,8 @@ pub(crate) fn evaluate_conversation_tools(
 
     if can_spawn {
         seg2_builtins.push(build_conversation_spawn_tool());
+    }
+    if can_manage_children {
         seg2_builtins.push(build_conversation_cancel_tool());
         seg2_builtins.push(build_conversation_close_tool());
     }
@@ -543,6 +553,7 @@ pub(crate) fn evaluate_conversation_tools(
         has_submit_output,
         has_search_tools,
         can_spawn,
+        can_manage_children,
         can_comm,
         has_ask_user,
         scheduling_limit,

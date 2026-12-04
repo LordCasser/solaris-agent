@@ -358,8 +358,11 @@ impl ConversationTurnDriver {
                         st_s.scheduler.suspend_for_approval(&e_s.call_ref);
                         guard.hand_off();
 
-                        // Spawn approval monitor with its OWN RAII guard so it can NEVER deadlock done_tx!
-                        tokio::spawn(async move {
+                        // Spawn approval monitor with its OWN RAII guard and register it on
+                        // TurnScheduler so cancel/close ALWAYS drains and aborts it cleanly!
+                        let mon_call_ref = e_s.call_ref.clone();
+                        let mon_sched = st_s.scheduler.clone();
+                        let mon_handle = tokio::spawn(async move {
                             let mut mon_guard = CallDoneGuard::new(
                                 e_s.call_ref.clone(),
                                 Arc::clone(&nar_s),
@@ -557,6 +560,7 @@ impl ConversationTurnDriver {
                                 );
                             }
                         });
+                        mon_sched.track_approval_monitor(&mon_call_ref, mon_handle);
                         return;
                     }
                     ApprovalOutcome::Allow => {

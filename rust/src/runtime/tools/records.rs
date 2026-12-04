@@ -14,29 +14,24 @@ pub(crate) fn call_change(record: Value) -> Value {
     json!({"id": call_key(&cref), "value": record})
 }
 
-pub(crate) fn error_content(code: &str, message: Option<&str>) -> String {
-    let mut err = json!({"code": code});
-    if let Some(m) = message {
-        err["message"] = json!(m);
-    }
-    let full = json!({"error": err}).to_string();
-    if serialized_inner_json_bytes(&full) <= ERROR_CONTENT_MAX_BYTES {
-        return full;
-    }
-
-    let safe_code = if serialized_inner_json_bytes(code) > 256 {
+fn bound_error_code(code: &str) -> String {
+    if serialized_inner_json_bytes(code) > 256 {
         serialized_prefix(code, 256)
     } else {
         code.to_owned()
-    };
-    let Some(m) = message else {
-        return json!({"error": {"code": safe_code}}).to_string();
-    };
+    }
+}
 
-    // Binary search longest UTF-8 char-boundary prefix of `m` whose error envelope
-    // satisfies `serialized_inner_json_bytes <= ERROR_CONTENT_MAX_BYTES`.
+/// Binary-search the longest UTF-8 char-boundary prefix of `message` (suffixed with `"..."`)
+/// such that `{"error": {"code": safe_code, "message": truncated, ("details": details)?}}`
+/// fits within `ERROR_CONTENT_MAX_BYTES`. Returns `None` if even `"..."` cannot fit.
+fn truncate_message_for_envelope(
+    safe_code: &str,
+    message: &str,
+    details: Option<&Value>,
+) -> Option<String> {
     let mut boundaries = vec![0usize];
-    for (idx, ch) in m.char_indices() {
+    for (idx, ch) in message.char_indices() {
         let end = idx + ch.len_utf8();
         if end > ERROR_CONTENT_MAX_BYTES {
             break;
@@ -48,8 +43,12 @@ pub(crate) fn error_content(code: &str, message: Option<&str>) -> String {
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let end = boundaries[mid];
-        let truncated = format!("{}...", &m[..end]);
-        let cand = json!({"error": {"code": safe_code, "message": truncated}}).to_string();
+        let truncated = format!("{}...", &message[..end]);
+        let mut err = json!({"code": safe_code, "message": truncated});
+        if let Some(d) = details {
+            err["details"] = d.clone();
+        }
+        let cand = json!({"error": err}).to_string();
         if serialized_inner_json_bytes(&cand) <= ERROR_CONTENT_MAX_BYTES {
             lo = mid + 1;
         } else {
@@ -58,26 +57,47 @@ pub(crate) fn error_content(code: &str, message: Option<&str>) -> String {
     }
     if lo > 0 {
         let best_end = boundaries[lo - 1];
-        let truncated = format!("{}...", &m[..best_end]);
+        Some(format!("{}...", &message[..best_end]))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn error_content(code: &str, message: Option<&str>) -> String {
+    let safe_code = bound_error_code(code);
+    let mut err = json!({"code": safe_code});
+    if let Some(m) = message {
+        err["message"] = json!(m);
+    }
+    let full = json!({"error": err}).to_string();
+    if serialized_inner_json_bytes(&full) <= ERROR_CONTENT_MAX_BYTES {
+        return full;
+    }
+
+    let Some(m) = message else {
+        return json!({"error": {"code": safe_code}}).to_string();
+    };
+    if let Some(truncated) = truncate_message_for_envelope(&safe_code, m, None) {
         return json!({"error": {"code": safe_code, "message": truncated}}).to_string();
     }
     json!({"error": {"code": safe_code}}).to_string()
 }
 
 /// Build a bounded structured error receipt (`{"error": {"code", "message"?, "details"?}}`)
-/// and its matching `CallRecord.error` JSON object, strictly enforcing
-/// `serialized_inner_json_bytes <= ERROR_CONTENT_MAX_BYTES`.
-///
-/// Omits `"details"` when `None` or `Value::Null`, and drops `"details"` (falling back to
-/// `error_content(code, message)`) whenever including it would exceed `ERROR_CONTENT_MAX_BYTES`.
+/// and its matching `CallRecord.error` JSON object, strictly enforcing:
+/// - `serialized_inner_json_bytes(code) <= 256` even on the fast path;
+/// - `serialized_inner_json_bytes(receipt) <= ERROR_CONTENT_MAX_BYTES`;
+/// - On overflow, truncates `message` (UTF-8 char-boundary binary search) BEFORE dropping `details`;
+///   only drops `details` when `{"error": {"code": safe_code, "details": d}}` itself exceeds budget.
 pub(crate) fn bounded_error_receipt_and_record(
     code: &str,
     message: Option<&str>,
     details: Option<&Value>,
 ) -> (String, Value) {
+    let safe_code = bound_error_code(code);
     let non_null_details = details.filter(|v| !v.is_null());
     if let Some(d) = non_null_details {
-        let mut err = json!({"code": code});
+        let mut err = json!({"code": safe_code});
         if let Some(m) = message {
             err["message"] = json!(m);
         }
@@ -86,12 +106,29 @@ pub(crate) fn bounded_error_receipt_and_record(
         if serialized_inner_json_bytes(&full) <= ERROR_CONTENT_MAX_BYTES {
             return (full, err);
         }
+        // Check if `details` itself fits when `message` is omitted.
+        let details_only_err = json!({"code": safe_code, "details": d});
+        let details_only_full = json!({"error": details_only_err}).to_string();
+        if serialized_inner_json_bytes(&details_only_full) <= ERROR_CONTENT_MAX_BYTES {
+            if let Some(m) = message
+                && let Some(truncated) = truncate_message_for_envelope(&safe_code, m, Some(d))
+            {
+                let trunc_err = json!({
+                    "code": safe_code,
+                    "message": truncated,
+                    "details": d,
+                });
+                let trunc_full = json!({"error": trunc_err}).to_string();
+                return (trunc_full, trunc_err);
+            }
+            return (details_only_full, details_only_err);
+        }
     }
-    let receipt = error_content(code, message);
+    let receipt = error_content(&safe_code, message);
     let record = serde_json::from_str::<Value>(&receipt)
         .ok()
         .and_then(|v| v.get("error").cloned())
-        .unwrap_or_else(|| json!({"code": code}));
+        .unwrap_or_else(|| json!({"code": safe_code}));
     (receipt, record)
 }
 
@@ -118,12 +155,12 @@ mod tests {
     }
 
     #[test]
-    fn bounded_error_receipt_and_record_preserves_small_details_and_drops_oversized() {
+    fn bounded_error_receipt_and_record_preserves_details_truncates_message_first_and_caps_code() {
+        // 1. Small details preserved cleanly (no hint).
         let details = json!({
             "conversationId": "child-1",
             "retention": "ephemeral",
             "canAsk": true,
-            "hint": "Use conversation_ask instead."
         });
         let (receipt, record) = bounded_error_receipt_and_record(
             "target-closed",
@@ -136,7 +173,30 @@ mod tests {
         assert_eq!(record["code"], json!("target-closed"));
         assert_eq!(record["details"]["canAsk"], json!(true));
 
-        // Null details are omitted.
+        // 2. Fast path ALWAYS caps `code` <= 256 serialized UTF-8 bytes even when total < 8 KiB.
+        let huge_code = "c\"\\".repeat(120);
+        let (code_receipt, code_record) =
+            bounded_error_receipt_and_record(&huge_code, Some("short"), Some(&details));
+        assert!(serialized_inner_json_bytes(&code_receipt) <= ERROR_CONTENT_MAX_BYTES);
+        assert!(serialized_inner_json_bytes(code_record["code"].as_str().unwrap()) <= 256);
+        assert_eq!(code_record["details"], details);
+
+        // 3. Oversized `message` + small `details`: MUST truncate `message` while KEEPING `details`!
+        let huge_msg = "中文\"\\".repeat(4_000);
+        let (trunc_receipt, trunc_record) =
+            bounded_error_receipt_and_record("target-closed", Some(&huge_msg), Some(&details));
+        assert!(serialized_inner_json_bytes(&trunc_receipt) <= ERROR_CONTENT_MAX_BYTES);
+        assert_eq!(
+            serde_json::from_str::<Value>(&trunc_receipt).unwrap()["error"],
+            trunc_record
+        );
+        assert_eq!(
+            trunc_record["details"], details,
+            "structured details MUST survive oversized message truncation"
+        );
+        assert!(trunc_record["message"].as_str().unwrap().ends_with("..."));
+
+        // 4. Null details are omitted.
         let (null_receipt, null_record) =
             bounded_error_receipt_and_record("err", Some("msg"), Some(&Value::Null));
         assert!(null_record.get("details").is_none());
@@ -145,7 +205,7 @@ mod tests {
             null_record
         );
 
-        // Oversized details (including escape-heavy strings) are dropped and message is bounded.
+        // 5. Oversized details alone (> 8 KiB) are dropped and message is bounded.
         let huge_details = json!({"blob": "\x00\"\\".repeat(3_000)});
         let (bounded_receipt, bounded_record) = bounded_error_receipt_and_record(
             "resolve-failed",

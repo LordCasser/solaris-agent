@@ -39,6 +39,7 @@ from ..records.conversation import (
     load_conversation_messages,
     load_conversation_turns,
     load_pending_directives,
+    resolve_root_conversation_id,
     session_meta_change,
     turn_change,
     turn_key,
@@ -75,7 +76,7 @@ from .directive import (
 )
 from .events import post_session_event
 from .overrides import get_session_overrides, list_session_tools, set_session_overrides
-from .registry import ConversationRegistry, spawn_child_conversation
+from .registry import ConversationRegistry, close_conversation_subtree, spawn_child_conversation
 from .timeline import (
     commit_with_timeline,
     list_safe_points as _list_safe_points,
@@ -151,6 +152,8 @@ class Session:
         self.conversations = ConversationRegistry(self)
         self.drivers: dict[str, ConversationTurnDriver] = {}
         self._drain_tasks: set[asyncio.Task[None]] = set()
+        self._closing_conversations: dict[str, int] = {}
+        self._bg_cleanup_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def surface(self) -> HostSurfaceSnapshot:
@@ -200,6 +203,25 @@ class Session:
     def get_conversation(self, cid: str) -> dict[str, Any] | None:
         val = self.journal.records.get(conversation_key(cid))
         return val if isinstance(val, dict) else None
+
+    def root_conversation_id(self) -> str:
+        return resolve_root_conversation_id(self.journal.records)
+
+    def is_closing(self, cid: str) -> bool:
+        return self._closing_conversations.get(cid, 0) > 0
+
+    def has_any_closing(self) -> bool:
+        return bool(self._closing_conversations)
+
+    async def _stop_background_tasks_shielded(self, cids: list[str]) -> None:
+        async def _do_stop() -> None:
+            for tid in cids:
+                await self.background_tasks.stop_conversation(tid)
+
+        task = asyncio.create_task(_do_stop())
+        self._bg_cleanup_tasks.add(task)
+        task.add_done_callback(self._bg_cleanup_tasks.discard)
+        await asyncio.shield(task)
 
     def effective_limits(self, profile: Any) -> dict[str, Any]:
         out: dict[str, Any] = dict(profile.limits)
@@ -281,7 +303,9 @@ class Session:
                 IN_COMMIT_LOCK_SESSIONS.reset(token)
 
     def is_busy(self) -> bool:
-        """True if any TurnDriver is running or persisted journal state has open work."""
+        """True if any conversation close barrier is active, TurnDriver is running, or persisted journal state has open work."""
+        if self._closing_conversations:
+            return True
         if any(d.is_running for d in self.drivers.values()):
             return True
         return not point_ready(self.journal.records)
@@ -725,6 +749,7 @@ class Session:
         cascade_children: bool = True,
         request_id: str | None = None,
         fingerprint: str | None = None,
+        required_ancestor: str | None = None,
     ) -> dict[str, Any]:
         """Universal cancel: allowed even when drifted, commits HITL/turns/calls/directives in ONE batch."""
         return await cancel_session_conversation(
@@ -733,12 +758,13 @@ class Session:
             cascade_children=cascade_children,
             request_id=request_id,
             fingerprint=fingerprint,
+            required_ancestor=required_ancestor,
         )
 
     # ==================== Post-Turn Follow-Up Drain & Crash Recovery ====================
 
     def schedule_post_turn_drain(self, cid: str) -> None:
-        if self._closed:
+        if self._closed or self.is_closing(cid):
             return
         task = asyncio.create_task(self._drain_one_follow_up(cid))
         self._drain_tasks.add(task)
@@ -923,8 +949,11 @@ class Session:
         if tools_mode is not None and tools_mode not in ("inherit", "disabled"):
             raise ServiceError("invalid-sideband", 400, {"field": "toolsMode", "value": tools_mode})
         cid = conversation_id or self.conversations.foreground().id
-        if self.get_conversation(cid) is None:
+        conv = self.get_conversation(cid)
+        if conv is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
+        if conv.get("lifecycle") == "closed" or self.is_closing(cid):
+            raise ServiceError("conversation-closed", 409, {"conversationId": cid})
         return await self.compactor.run_manual(self, cid, focus=focus, model=model, tools_mode=tools_mode)
 
     async def create_conversation(
@@ -1073,8 +1102,12 @@ class Session:
             "profileKey": conv["profileKey"],
             "retention": conv["retention"],
             "lifecycle": conv["lifecycle"],
+            "acceptsSend": conv["lifecycle"] != "closed",
             "messageCount": conv["messageCount"],
         }
+        closed_at = conv.get("closedAt")
+        if isinstance(closed_at, str) and closed_at:
+            out["closedAt"] = closed_at
         if "pauseReason" in conv:
             out["pauseReason"] = conv["pauseReason"]
         if "pauseNote" in conv:
@@ -1111,8 +1144,23 @@ class Session:
     def is_descendant(self, ancestor_id: str, target_id: str) -> bool:
         return self.conversations.is_descendant(ancestor_id, target_id)
 
-    async def cancel_subtree(self, target_id: str) -> dict[str, Any]:
-        return await self.cancel_conversation(target_id, cascade_children=True)
+    async def cancel_subtree(self, target_id: str, caller_id: str | None = None) -> dict[str, Any]:
+        return await self.cancel_conversation(
+            target_id,
+            cascade_children=True,
+            required_ancestor=caller_id,
+        )
+
+    async def close_subtree(self, target_id: str, caller_id: str) -> dict[str, Any]:
+        res = await close_conversation_subtree(self, target_id, required_ancestor=caller_id)
+        rec = res["record"]
+        return {
+            "conversationId": target_id,
+            "lifecycle": "closed",
+            "closedAt": rec.get("closedAt"),
+            "closedSubtreeCount": res["closedSubtreeCount"],
+            "alreadyClosed": res["alreadyClosed"],
+        }
 
     async def run_peer_sideband(self, target_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         return await run_sideband(
@@ -1128,6 +1176,8 @@ class Session:
 
     def wake_peer(self, target_id: str, mode: str) -> bool:
         """Wake target peer after durable inbox delivery (called inside commit_lock)."""
+        if self.is_closing(target_id):
+            return False
         conv = self.get_conversation(target_id)
         if conv is None or conv["lifecycle"] in ("closed", "paused"):
             return False
@@ -1170,6 +1220,29 @@ class Session:
         loop = asyncio.get_running_loop()
         deadline = (loop.time() + timeout_s) if timeout_s is not None else None
         while True:
+            if self._closing_conversations:
+                ev = asyncio.Event()
+                unsub = self.subscribe_state_events(ev.set)
+                try:
+                    if self._closing_conversations:
+                        wait_t = asyncio.create_task(ev.wait())
+                        try:
+                            if deadline is not None:
+                                raw_rem = deadline - loop.time()
+                                if raw_rem <= 0:
+                                    raise TimeoutError("when_idle timed out")
+                                await asyncio.wait_for(wait_t, timeout=max(0.001, raw_rem))
+                            else:
+                                await wait_t
+                        except TimeoutError:
+                            raise TimeoutError("when_idle timed out") from None
+                        finally:
+                            if not wait_t.done():
+                                wait_t.cancel()
+                                await asyncio.gather(wait_t, return_exceptions=True)
+                finally:
+                    unsub()
+                continue
             running_tasks: list[asyncio.Task[Any]] = [
                 d._turn_task
                 for d in list(self.drivers.values())
@@ -1178,6 +1251,8 @@ class Session:
             running_tasks.extend(t for t in list(self._drain_tasks) if not t.done())
             if not running_tasks:
                 await asyncio.sleep(0)
+                if self._closing_conversations:
+                    continue
                 running_tasks = [
                     d._turn_task
                     for d in list(self.drivers.values())
@@ -1194,6 +1269,8 @@ class Session:
                         if not isinstance(val, dict) or val.get("lifecycle") != "idle":
                             continue
                         cid_i = val["conversationId"]
+                        if self.is_closing(cid_i):
+                            continue
                         if load_pending_directives(self.journal.records, cid_i, only_queued=True) or (
                             any(
                                 m.get("wake") == "always"
@@ -1210,14 +1287,20 @@ class Session:
                         ):
                             pending_idle.append(cid_i)
                     if not pending_idle:
+                        if self._closing_conversations:
+                            continue
                         return
                     seq_before = self.journal.seq
                     for cid in pending_idle:
                         await self._drain_one_follow_up(cid)
-                    any_running_now = any(
-                        d._turn_task is not None and not d._turn_task.done()
-                        for d in list(self.drivers.values())
-                    ) or any(not t.done() for t in list(self._drain_tasks))
+                    any_running_now = (
+                        bool(self._closing_conversations)
+                        or any(
+                            d._turn_task is not None and not d._turn_task.done()
+                            for d in list(self.drivers.values())
+                        )
+                        or any(not t.done() for t in list(self._drain_tasks))
+                    )
                     if self.journal.seq == seq_before and not any_running_now:
                         return
                     continue
@@ -1251,6 +1334,10 @@ class Session:
                 if pending_drains:
                     await asyncio.gather(*pending_drains, return_exceptions=True)
                 self._drain_tasks.clear()
+                pending_bg_cleanups = [t for t in list(self._bg_cleanup_tasks) if not t.done()]
+                if pending_bg_cleanups:
+                    await asyncio.gather(*pending_bg_cleanups, return_exceptions=True)
+                self._bg_cleanup_tasks.clear()
                 await self.compactor.close()
                 await self.background_tasks.close()
                 self.interactions.close()

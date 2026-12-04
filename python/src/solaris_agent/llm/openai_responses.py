@@ -17,8 +17,16 @@ from ..definitions.provider import (
     resolve_effective_provider,
     strip_model_transport_overrides,
 )
-from ..definitions.tool import LAYER7_NOTICE_NAMES
 from ..errors import ModelError
+from .projection import (
+    clear_real_tool_calls,
+    extract_assistant_text,
+    has_live_image_part,
+    live_image_part,
+    record_synthetic_calls,
+    resolve_synthetic_tool_projection,
+    strip_trailing_layer7_notices,
+)
 from .proxy import ProxyConfig, normalize_proxy_config
 from .sse import SseEvent
 from .transport_diagnostics import invalid_stream_error
@@ -49,19 +57,33 @@ _AIOHTTP_DETAILS = {
 
 def _encode_user_parts(message: dict[str, Any]) -> list[dict[str, Any]]:
     parts = message.get("parts")
-    if parts:
+    if isinstance(parts, (list, tuple)) and parts:
         out: list[dict[str, Any]] = []
+        saw_text = False
         for p in parts:
+            if not isinstance(p, dict):
+                continue
             if p.get("type") == "text":
-                out.append({"type": "input_text", "text": p.get("text", "")})
-            elif p.get("type") == "image" and isinstance(p.get("data"), str):
-                out.append({
-                    "type": "input_image",
-                    "image_url": f"data:{p['mediaType']};base64,{p['data']}",
-                })
+                t = p.get("text")
+                if isinstance(t, str) and t:
+                    saw_text = True
+                    out.append({"type": "input_text", "text": t})
+            else:
+                img = live_image_part(p)
+                if img is not None:
+                    media_type, data = img
+                    out.append({
+                        "type": "input_image",
+                        "image_url": f"data:{media_type};base64,{data}",
+                    })
+        if not saw_text:
+            raw_c = message.get("content")
+            if isinstance(raw_c, str) and raw_c:
+                out.insert(0, {"type": "input_text", "text": raw_c})
         if out:
             return out
-    return [{"type": "input_text", "text": message.get("content", "")}]
+    raw_c = message.get("content")
+    return [{"type": "input_text", "text": raw_c if isinstance(raw_c, str) else ""}]
 
 
 def _push_user_parts(items: list[dict[str, Any]], parts: list[dict[str, Any]]) -> None:
@@ -80,34 +102,6 @@ def _push_user_parts(items: list[dict[str, Any]], parts: list[dict[str, Any]]) -
             "role": "user",
             "content": list(parts),
         })
-
-
-def _format_synthetic_tool_parts(
-    tool_name: str,
-    args: str,
-    message: dict[str, Any],
-) -> list[dict[str, Any]]:
-    if tool_name == "compacted_context_anchor":
-        return _encode_user_parts(message)
-    content = message.get("content", "")
-    args_stripped = args.strip() if isinstance(args, str) else ""
-    if args_stripped and args_stripped != "{}":
-        event_text = (
-            f'<runtime_event name="{tool_name}">\n'
-            f"<arguments>{args_stripped}</arguments>\n"
-            f"<result>{content}</result>\n"
-            "</runtime_event>"
-        )
-    else:
-        event_text = f'<runtime_event name="{tool_name}">{content}</runtime_event>'
-    out: list[dict[str, Any]] = [{"type": "input_text", "text": event_text}]
-    for p in message.get("parts") or ():
-        if isinstance(p, dict) and p.get("type") == "image" and isinstance(p.get("data"), str):
-            out.append({
-                "type": "input_image",
-                "image_url": f"data:{p['mediaType']};base64,{p['data']}",
-            })
-    return out
 
 
 def _extract_reasoning_parts(raw_parts: Any, expected_type: str) -> str:
@@ -129,18 +123,32 @@ def _extract_reasoning_parts(raw_parts: Any, expected_type: str) -> str:
 
 def _encode_tool_output(message: dict[str, Any]) -> str | list[dict[str, Any]]:
     parts = message.get("parts")
-    if parts and any(p.get("type") == "image" and isinstance(p.get("data"), str) for p in parts):
+    if has_live_image_part(parts):
         out: list[dict[str, Any]] = []
+        saw_text = False
         for p in parts:
+            if not isinstance(p, dict):
+                continue
             if p.get("type") == "text":
-                out.append({"type": "input_text", "text": p.get("text", "")})
-            elif p.get("type") == "image" and isinstance(p.get("data"), str):
-                out.append({
-                    "type": "input_image",
-                    "image_url": f"data:{p['mediaType']};base64,{p['data']}",
-                })
+                t = p.get("text")
+                if isinstance(t, str) and t:
+                    saw_text = True
+                    out.append({"type": "input_text", "text": t})
+            else:
+                img = live_image_part(p)
+                if img is not None:
+                    media_type, data = img
+                    out.append({
+                        "type": "input_image",
+                        "image_url": f"data:{media_type};base64,{data}",
+                    })
+        if not saw_text:
+            raw_c = message.get("content")
+            if isinstance(raw_c, str) and raw_c and raw_c != "[image attachment]":
+                out.insert(0, {"type": "input_text", "text": raw_c})
         return out
-    return message.get("content", "")
+    raw_c = message.get("content")
+    return raw_c if isinstance(raw_c, str) else ""
 
 
 def _wire_input(
@@ -148,27 +156,7 @@ def _wire_input(
     *,
     target_model_key: str | None = None,
 ) -> dict[str, Any]:
-    raw_messages = list(payload["messages"])
-    trailing_notices_rev: list[str] = []
-    while len(raw_messages) >= 2:
-        prev = raw_messages[-2]
-        tail = raw_messages[-1]
-        tcs = prev.get("toolCalls") or ()
-        if (
-            prev.get("role") == "assistant"
-            and prev.get("synthetic") is True
-            and len(tcs) == 1
-            and tcs[0].get("name") in LAYER7_NOTICE_NAMES
-            and tail.get("role") == "tool"
-            and tail.get("callId") == tcs[0].get("id")
-        ):
-            notice_text = tail.get("content", "")
-            if notice_text:
-                trailing_notices_rev.append(notice_text)
-            raw_messages = raw_messages[:-2]
-        else:
-            break
-    trailing_notices = list(reversed(trailing_notices_rev))
+    raw_messages, trailing_notices = strip_trailing_layer7_notices(payload["messages"])
 
     system_parts: list[str] = []
     items: list[dict[str, Any]] = []
@@ -178,7 +166,7 @@ def _wire_input(
         role = message["role"]
         if role == "system":
             content = message.get("content", "")
-            if content:
+            if isinstance(content, str) and content:
                 system_parts.append(content)
             continue
 
@@ -190,21 +178,25 @@ def _wire_input(
             is_synthetic = message.get("synthetic") is True
             tool_calls = message.get("toolCalls") or ()
             if is_synthetic and tool_calls:
-                for call in tool_calls:
-                    raw_args = call.get("arguments", "")
-                    if not isinstance(raw_args, str):
-                        raw_args = json.dumps(raw_args, ensure_ascii=False, separators=(",", ":"))
-                    synthetic_calls[call["id"]] = (call["name"], raw_args)
-                if message.get("content"):
+                record_synthetic_calls(tool_calls, synthetic_calls)
+                syn_text = extract_assistant_text(message)
+                if syn_text:
                     items.append({
                         "type": "message",
                         "role": "assistant",
-                        "content": [{"type": "output_text", "text": message["content"]}],
+                        "content": [{"type": "output_text", "text": syn_text}],
                     })
                 continue
 
+            if not is_synthetic and tool_calls:
+                clear_real_tool_calls(tool_calls, synthetic_calls)
+
             blocks = message.get("blocks") or []
             emitted_text = False
+            final_text = extract_assistant_text(message)
+            has_tool_calls = bool(tool_calls)
+            can_emit_encrypted_reasoning = bool(final_text) or has_tool_calls
+
             msg_origin = message.get("model")
             if is_synthetic:
                 origin_ok = False
@@ -217,6 +209,8 @@ def _wire_input(
             else:
                 origin_ok = isinstance(msg_origin, str) and msg_origin != ""
             for block in blocks:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type")
                 if btype == "reasoning":
                     if not origin_ok:
@@ -226,20 +220,30 @@ def _wire_input(
                     rid = block.get("reasoningId") if isinstance(block.get("reasoningId"), str) else ""
                     rsum = block.get("reasoningSummary") if isinstance(block.get("reasoningSummary"), str) else ""
                     if block.get("reasoningFormat") == "content":
-                        if rtext or enc:
+                        if enc:
+                            if not can_emit_encrypted_reasoning:
+                                continue
                             r_item: dict[str, Any] = {
                                 "type": "reasoning",
                                 "summary": [{"type": "summary_text", "text": rsum}] if rsum else [],
+                                "encrypted_content": enc,
                             }
-                            if rid and enc:
+                            if rid:
                                 r_item["id"] = rid
                             if rtext:
                                 r_item["content"] = [{"type": "reasoning_text", "text": rtext}]
-                            if enc:
-                                r_item["encrypted_content"] = enc
                             items.append(r_item)
+                        elif rtext:
+                            items.append({
+                                "type": "reasoning",
+                                "summary": [{"type": "summary_text", "text": rsum}] if rsum else [],
+                                "content": [{"type": "reasoning_text", "text": rtext}],
+                            })
                     elif enc:
-                        # Official OpenAI store=false: ONLY replay encrypted reasoning items, never emit `content`.
+                        # Official OpenAI store=false: ONLY replay encrypted reasoning items when
+                        # paired with a subsequent assistant message or function_call item.
+                        if not can_emit_encrypted_reasoning:
+                            continue
                         r_item = {
                             "type": "reasoning",
                             "summary": [{"type": "summary_text", "text": rtext}] if rtext else [],
@@ -248,14 +252,14 @@ def _wire_input(
                         if rid:
                             r_item["id"] = rid
                         items.append(r_item)
-                elif btype == "text" and block.get("text"):
+                elif btype == "text" and isinstance(block.get("text"), str) and block["text"]:
                     emitted_text = True
                     items.append({
                         "type": "message",
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": block["text"]}],
                     })
-            if not emitted_text and message.get("content"):
+            if not emitted_text and isinstance(message.get("content"), str) and message["content"]:
                 items.append({
                     "type": "message",
                     "role": "assistant",
@@ -271,16 +275,22 @@ def _wire_input(
             continue
 
         if role == "tool":
-            call_id = message.get("callId", "")
-            if call_id in synthetic_calls or message.get("synthetic") is True:
-                if call_id in synthetic_calls:
-                    tool_name, args = synthetic_calls[call_id]
+            proj = resolve_synthetic_tool_projection(message, synthetic_calls)
+            if proj is not None:
+                if proj.kind == "raw_anchor":
+                    _push_user_parts(items, _encode_user_parts(message))
                 else:
-                    raw_name = message.get("name")
-                    tool_name = raw_name if isinstance(raw_name, str) and raw_name else "runtime_event"
-                    args = ""
-                _push_user_parts(items, _format_synthetic_tool_parts(tool_name, args, message))
+                    parts_out: list[dict[str, Any]] = []
+                    if proj.text:
+                        parts_out.append({"type": "input_text", "text": proj.text})
+                    for media_type, data in proj.live_images:
+                        parts_out.append({
+                            "type": "input_image",
+                            "image_url": f"data:{media_type};base64,{data}",
+                        })
+                    _push_user_parts(items, parts_out)
             else:
+                call_id = message.get("callId", "")
                 items.append({
                     "type": "function_call_output",
                     "call_id": call_id,

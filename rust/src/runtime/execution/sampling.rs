@@ -203,6 +203,7 @@ impl ConversationTurnDriver {
                     &loaded_skills,
                     skill_disc.catalog_text.as_deref(),
                     assembled.can_spawn,
+                    assembled.can_manage_children,
                     assembled.can_comm,
                     assembled.has_submit_output,
                     assembled.has_ask_user,
@@ -419,7 +420,10 @@ impl ConversationTurnDriver {
             self.quota_tracker.inc_model_calls();
 
             let started_at = now();
-            self.core.with_state(|st| -> Result<()> {
+            let committed_attempt = self.core.with_state(|st| -> Result<bool> {
+                if st.is_conversation_closed_or_closing(&self.cid) {
+                    return Ok(false);
+                }
                 let att_rec = json!({
                     "requestRef": req_ref,
                     "number": attempt_number,
@@ -462,8 +466,11 @@ impl ConversationTurnDriver {
                 } else {
                     st.commit_accounting_changes(&[attempt_change(att_rec)])?;
                 }
-                Ok(())
+                Ok(true)
             })?;
+            if !committed_attempt {
+                return Ok(StepSamplingOutcome::Cancelled);
+            }
 
             let partial_usage = Arc::new(Mutex::new(PartialUsage::default()));
             let partial_usage_cb = Arc::clone(&partial_usage);
@@ -931,6 +938,9 @@ impl ConversationTurnDriver {
             {
                 // P1-11: Persist completed attempt + usage BEFORE failing with turn-tool-limit!
                 self.core.with_state(|st| -> Result<()> {
+                    if st.is_conversation_closed_or_closing(&self.cid) {
+                        return Ok(());
+                    }
                     let stamp = now();
                     let mut req_val = st
                         .journal
@@ -972,10 +982,13 @@ impl ConversationTurnDriver {
         }
 
         // Commit 1: succeeded request + attempt + assistant message + running CallRecords
-        self.core.with_state(|st| -> Result<()> {
+        let committed_step = self.core.with_state(|st| -> Result<bool> {
             let Some(live_conv) = st.get_conversation(&self.cid) else {
-                return Ok(());
+                return Ok(false);
             };
+            if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
+                return Ok(false);
+            }
             let stamp = now();
             let mut req_val = st
                 .journal
@@ -1144,8 +1157,11 @@ impl ConversationTurnDriver {
             ];
             changes.extend(call_changes);
             st.commit_changes(&changes)?;
-            Ok(())
+            Ok(true)
         })?;
+        if !committed_step {
+            return Ok(StepSamplingOutcome::Cancelled);
+        }
 
         if !batch_entries.is_empty() {
             Ok(StepSamplingOutcome::ToolBatch {

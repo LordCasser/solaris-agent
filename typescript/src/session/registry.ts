@@ -264,12 +264,9 @@ export class ConversationRegistry {
     return out;
   }
 
-  /** Whether there is more than one non-closed conversation in the session tree. */
-  hasTreePeers(conversationId: string): boolean {
-    for (const rec of this.map.values()) {
-      if (rec.conversationId !== conversationId && rec.lifecycle !== 'closed') return true;
-    }
-    return false;
+  /** Whether `conversationId` has at least one direct child on the active branch (including `closed`; O(1) zero-pread). */
+  hasAnyDescendants(conversationId: string): boolean {
+    return (this.children.get(conversationId)?.size ?? 0) > 0;
   }
 
   /** Build the initial root conversation + session metadata records for a brand-new session. */
@@ -291,6 +288,12 @@ export class ConversationRegistry {
     const profile = surface.profiles.get(params.profileId);
     if (profile === undefined) {
       throw new ServiceError('profile-not-found', 404, { profileId: params.profileId });
+    }
+    if (profile.retention === 'ephemeral') {
+      throw new ServiceError('invalid-input', 400, {
+        field: 'profile',
+        reason: 'root-must-be-persistent',
+      });
     }
     if (!surface.modelCatalog.has(profile.models.default)) {
       throw new ServiceError('invalid-model', 400, { model: profile.models.default });

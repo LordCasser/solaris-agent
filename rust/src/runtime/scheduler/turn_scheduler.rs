@@ -40,6 +40,7 @@ struct SchedulerInner {
     running_serial: Option<ActiveSlot>,
     running_nonpool: HashMap<String, ActiveSlot>,
     awaiting_approval: HashMap<String, (LaneMode, watch::Sender<bool>)>,
+    approval_monitors: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -59,6 +60,7 @@ impl TurnScheduler {
                 running_serial: None,
                 running_nonpool: HashMap::new(),
                 awaiting_approval: HashMap::new(),
+                approval_monitors: HashMap::new(),
             })),
             notify: Arc::new(Notify::new()),
         }
@@ -233,6 +235,22 @@ impl TurnScheduler {
         self.notify.notify_waiters();
     }
 
+    /// Track a spawned approval-wait monitor task so `TurnScheduler::stop()` drains and aborts it.
+    pub(crate) fn track_approval_monitor(
+        &self,
+        call_ref: &str,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            handle.abort();
+            return;
+        }
+        if let Some(old) = g.approval_monitors.insert(call_ref.to_owned(), handle) {
+            old.abort();
+        }
+    }
+
     /// Re-enqueue an approved tool call at the FRONT of the queue (high-priority slot reclaim).
     pub(crate) fn resume_approved(
         &self,
@@ -242,6 +260,7 @@ impl TurnScheduler {
     ) -> bool {
         let ok = {
             let mut g = self.inner.lock().unwrap();
+            g.approval_monitors.remove(call_ref);
             let Some((mode, _prev_tx)) = g.awaiting_approval.remove(call_ref) else {
                 return false;
             };
@@ -264,6 +283,7 @@ impl TurnScheduler {
     pub(crate) fn finish_without_slot(&self, call_ref: &str) {
         {
             let mut g = self.inner.lock().unwrap();
+            g.approval_monitors.remove(call_ref);
             g.awaiting_approval.remove(call_ref);
             self.pump_locked(&mut g);
         }
@@ -313,6 +333,9 @@ impl TurnScheduler {
             }
             for (_, (_, tx)) in g.awaiting_approval.drain() {
                 let _ = tx.send(true);
+            }
+            for (_, h) in g.approval_monitors.drain() {
+                handles.push(h);
             }
             for slot in g.running_pool.values_mut() {
                 let _ = slot.cancel_tx.send(true);

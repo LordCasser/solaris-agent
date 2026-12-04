@@ -27,7 +27,7 @@ export type ModelMessage =
   | { role: 'system'; content: string }
   | { role: 'user'; content: string; parts?: readonly ModelMessagePart[] }
   | { role: 'assistant'; content: string; model?: string; toolCalls?: ModelToolCall[]; blocks?: ContentBlock[]; synthetic?: true }
-  | { role: 'tool'; content: string; callId: string; parts?: readonly ModelMessagePart[]; isError?: boolean; synthetic?: true };
+  | { role: 'tool'; content: string; callId: string; name?: string; parts?: readonly ModelMessagePart[]; isError?: boolean; synthetic?: true };
 
 export type ModelTool = { name: string; description: string; parameters: unknown };
 

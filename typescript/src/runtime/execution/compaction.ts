@@ -177,11 +177,22 @@ export class CompactionCoordinator {
     return await promise;
   }
 
+  private assertNotClosingOrClosed(port: SidebandPort): void {
+    if (
+      port.isClosing?.() === true
+      || port.isClosed?.() === true
+      || port.currentConversation()?.lifecycle === 'closed'
+    ) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+    }
+  }
+
   /** Explicit manual `conversation.compact(...)`:
    *  - When `options.focus` is non-empty and a focus-less background soft-watermark compaction is in flight,
    *    aborts that background pass and immediately runs a new focused compaction.
    *  - Otherwise reuses any in-flight compaction or runs one now. */
   async compactNow(port: SidebandPort, options: CompactionRunOptions = {}): Promise<CompactionOutcome> {
+    this.assertNotClosingOrClosed(port);
     const requestedFocus = options.focus?.trim();
     const hasRequestedFocus = requestedFocus !== undefined && requestedFocus.length > 0;
 
@@ -193,8 +204,13 @@ export class CompactionCoordinator {
         continue;
       }
       const existing = await this.inFlight.promise;
+      if (!existing.compacted) {
+        this.assertNotClosingOrClosed(port);
+      }
       return { ...existing, reusedInFlight: true };
     }
+
+    this.assertNotClosingOrClosed(port);
 
     const controller = new AbortController();
     const parentSignal = options.signal;
@@ -225,6 +241,7 @@ export class CompactionCoordinator {
     this.activeCount += 1;
     let emittedStart = false;
     try {
+      this.assertNotClosingOrClosed(port);
       const previewSnapshot = port.captureSnapshot();
       if (previewSnapshot.units.length === 0) {
         return { compacted: false, reason: 'no-closed-units' };

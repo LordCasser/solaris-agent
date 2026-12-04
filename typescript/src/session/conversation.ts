@@ -15,24 +15,39 @@ import type {
 } from '../observation/views.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
+  conversationChange,
   loadConversationMessages,
+  loadQueuedPendingDirectives,
+  maybeResetForegroundOnClose,
+  messageChange,
   messageKey,
   parseStoredMessage,
+  pendingDirectiveChange,
+  sessionMetaChange,
+  SIDEBAND_PREFIX,
+  sidebandChange,
+  turnChange,
   validateConversationMetadata,
   type CompactionViewRecord,
   type ConversationRecord,
   type ReActPhase,
+  type SessionMetaRecord,
+  type SidebandRunRecord,
   type StoredMessage,
+  type TurnRecord,
 } from '../records/conversation.js';
 import { loadTaskBoard, type TaskBoardItemInput, type TaskBoardRecord } from '../records/taskBoard.js';
-import type { PostEventOptions, PostEventResult } from '../runtime/collaboration/inbox.js';
+import type { CloseSubtreeResult } from '../runtime/collaboration/close.js';
+import { cancelQueuedInboxChanges, type PostEventOptions, type PostEventResult } from '../runtime/collaboration/inbox.js';
 import type { ObserveItem } from '../runtime/collaboration/observe.js';
 import type { SpawnArguments } from '../runtime/collaboration/spawn.js';
 import { effectiveMaxOutputTokens, type ContextBudgetSnapshot } from '../runtime/context/request.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import { raceWithAbort } from '../runtime/execution/types.js';
+import type { InteractionChannelImpl } from '../runtime/interaction.js';
 import type { AttemptRetryWatchEvent } from '../runtime/modelRetry.js';
+import type { BackgroundTasks } from '../runtime/scheduler/background.js';
 import {
   runConversationProbe,
   type ProbeOptions,
@@ -42,6 +57,8 @@ import {
   type SidebandSpec,
 } from '../runtime/sideband.js';
 import { canReadConversationTaskBoard } from '../runtime/taskboard.js';
+import { errorContent } from '../runtime/tools/projection.js';
+import { callChange, parseCall, type CallRecord } from '../runtime/tools/records.js';
 import type { Change } from '../storage/journal.js';
 import {
   resolveProfileAllowedSkillIds,
@@ -52,6 +69,8 @@ import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
 import type { ListToolsFilter, SessionToolView } from '../surface/toolPool.js';
 import { newRef } from '../util/ids.js';
 import { clone, isJsonObject } from '../util/json.js';
+import { now } from '../util/time.js';
+import { cancelledAttemptChangesForConversations } from './attempts.js';
 import type {
   DirectiveBehavior,
   DirectiveControl,
@@ -115,11 +134,13 @@ export type ConversationHandle = {
   activeCompactionView(): CompactionViewRecord | null;
   whenIdle(): Promise<void>;
   resume(): Promise<void>;
+  close(): Promise<ConversationRecord>;
 };
 
 export type ConversationHandleContext = {
   readonly registry: ConversationRegistry;
   requireOpen(): void;
+  isClosing(conversationId: string): boolean;
   getBranchRecords(): ReadonlyMap<string, unknown>;
   ensureDriver(conversationId: string): ConversationTurnDriver;
   executeDirective(
@@ -146,6 +167,7 @@ export type ConversationHandleContext = {
   listTools(conversationId: string, filter?: ListToolsFilter): SessionToolView[];
   activeCompactionViewOf(conversationId: string): CompactionViewRecord | null;
   resume(conversationId: string): Promise<void>;
+  closeConversation(conversationId: string): Promise<ConversationRecord>;
 };
 
 /** Create a thin `ConversationHandle` bound to one conversation id. */
@@ -198,8 +220,15 @@ export function createConversationHandle(
       ctx.requireOpen();
       return ctx.activeCompactionViewOf(conversationId);
     },
-    whenIdle: () => ctx.ensureDriver(conversationId).whenIdle(),
+    whenIdle: async () => {
+      while (true) {
+        await ctx.ensureDriver(conversationId).whenIdle();
+        if (!ctx.isClosing(conversationId)) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    },
     resume: () => ctx.resume(conversationId),
+    close: () => ctx.closeConversation(conversationId),
   };
 }
 
@@ -264,6 +293,8 @@ export function buildObserveItem(
     parentId: rec.parentId,
     profileKey: rec.profileKey,
     lifecycle: rec.lifecycle,
+    acceptsSend: rec.lifecycle !== 'closed',
+    ...(rec.closedAt === undefined ? {} : { closedAt: rec.closedAt }),
     ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),
     ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
     activeTurnId: rec.activeTurnId,
@@ -290,6 +321,7 @@ export type SidebandPortContext = {
   readonly registry: ConversationRegistry;
   readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
   readonly inFlightSidebands: Set<string>;
+  isClosing(conversationId: string): boolean;
   getSurface(): HostSurfaceSnapshot;
   resolveCredential(credentialRef: string): string | Promise<string>;
   ensureDriver(conversationId: string): ConversationTurnDriver;
@@ -371,6 +403,8 @@ export function createSidebandPort(
     resolveSecret: async provider => await ctx.resolveCredential(provider.auth.credentialRef),
     runWithCommitLock: fn => ctx.commitMutex.run(fn),
     currentConversation: () => ctx.registry.get(conversationId),
+    isClosing: () => ctx.isClosing(conversationId),
+    isClosed: () => ctx.registry.peek(conversationId)?.lifecycle === 'closed',
     currentBranchId: () => ctx.currentBranchId(),
     currentCompactionView: () => ctx.activeCompactionViewOf(conversationId),
     commitChanges: changes => ctx.commitInternal(changes),
@@ -400,6 +434,7 @@ export type SpawnChildContext = {
   readonly pendingSpawnCountsByParent: Map<string, number>;
   readonly resolveSpawn?: ResolveSpawn;
   requireOpen(): void;
+  isClosing(conversationId: string): boolean;
   getSurface(): HostSurfaceSnapshot;
   currentBranchId(): string;
   currentSeq(): number;
@@ -522,6 +557,9 @@ export async function spawnChildConversation(
     if (parentConv === undefined) {
       throw new ServiceError('conversation-not-found', 404, { conversationId: parentId });
     }
+    if (parentConv.lifecycle === 'closed' || ctx.isClosing(parentId)) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: parentId });
+    }
     if (parentConv.lifecycle !== 'active' || parentConv.activeTurnId !== turnId) {
       throw new ServiceError('cancelled');
     }
@@ -599,6 +637,9 @@ export async function spawnChildConversation(
         throw new ServiceError('cancelled');
       }
       const liveParent = ctx.registry.peek(parentId);
+      if (liveParent !== undefined && (liveParent.lifecycle === 'closed' || ctx.isClosing(parentId))) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: parentId });
+      }
       if (liveParent === undefined || liveParent.lifecycle !== 'active' || liveParent.activeTurnId !== turnId) {
         throw new ServiceError('cancelled');
       }
@@ -733,21 +774,534 @@ export function wakePeerConversation(
   registry.waitGraph.notify(targetId);
 }
 
-/** Cancel a conversation subtree bottom-up so descendants stop cleanly before their ancestor. */
+/** Cancel active work on a conversation subtree bottom-up without permanently closing persistent targets/descendants.
+ *  Verifies existence and optional `requiredAncestor` atomically inside `commitMutex` (eliminating `reparent` TOCTOU),
+ *  penetrates already-closed intermediate nodes, and skips redundant writes on already-closed nodes. */
 export async function cancelConversationSubtree(
+  commitMutex: CommitMutex,
   registry: ConversationRegistry,
   ensureDriver: (cid: string) => ConversationTurnDriver,
+  isClosing: (cid: string) => boolean,
   rootId: string,
-  closeTarget: boolean,
+  requiredAncestor?: string,
 ): Promise<{ readonly cancelledIds: readonly string[]; readonly cancelledInteractions: number }> {
-  const subtree = registry.subtreeIds(rootId);
+  const subtree = await commitMutex.run(async () => {
+    if (registry.peek(rootId) === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: rootId });
+    }
+    if (requiredAncestor !== undefined && !registry.isDescendant(requiredAncestor, rootId)) {
+      throw new ServiceError('not-descendant', 403, {
+        callerId: requiredAncestor,
+        targetId: rootId,
+      });
+    }
+    return registry.subtreeIds(rootId);
+  });
   const reverseOrder = [...subtree].reverse();
   let totalInteractions = 0;
   for (const cid of reverseOrder) {
+    const rec = registry.peek(cid);
+    if (rec === undefined || rec.lifecycle === 'closed' || isClosing(cid)) continue;
     const driver = ensureDriver(cid);
-    const shouldClose = cid === rootId ? closeTarget : true;
-    const res = await driver.submitCancel(newRef(), shouldClose);
+    const res = await driver.submitCancel(newRef(), false);
     totalInteractions += res.cancelledInteractions;
   }
   return { cancelledIds: subtree, cancelledInteractions: totalInteractions };
+}
+
+const CLOSE_SETTLED_ATTEMPT_PURPOSES: ReadonlySet<string> = new Set(['turn', 'compaction', 'recall']);
+const CLOSE_SETTLED_SIDEBAND_PURPOSES: ReadonlySet<string> = new Set(['compaction', 'recall']);
+
+export type CloseSubtreeContext = {
+  readonly commitMutex: CommitMutex;
+  readonly registry: ConversationRegistry;
+  readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
+  readonly interactionChannel: InteractionChannelImpl;
+  readonly backgroundTasks: BackgroundTasks;
+  readonly closingConversations: Map<string, number>;
+  requireOpen(): void;
+  requireCompatible(): void;
+  getBranchRecords(): ReadonlyMap<string, unknown>;
+  commitInternal(changes: readonly Change[], options?: { readonly safePoint?: boolean }): number;
+};
+
+export type CloseSubtreeOptions = {
+  readonly requiredAncestor?: string;
+  readonly skipCompatibleCheck?: boolean;
+  readonly buildExtraChanges?: (conv: ConversationRecord) => readonly Change[];
+};
+
+function registerClosingIds(
+  closingMap: Map<string, number>,
+  acquired: Set<string>,
+  ids: readonly string[],
+): void {
+  for (const id of ids) {
+    if (acquired.has(id)) continue;
+    acquired.add(id);
+    closingMap.set(id, (closingMap.get(id) ?? 0) + 1);
+  }
+}
+
+function releaseClosingIds(closingMap: Map<string, number>, acquired: ReadonlySet<string>): void {
+  for (const id of acquired) {
+    const cur = closingMap.get(id) ?? 0;
+    if (cur <= 1) closingMap.delete(id);
+    else closingMap.set(id, cur - 1);
+  }
+}
+
+/** Convergent, race-free, cancellation-safe subtree close kernel shared by
+ *  `session.conversations.close()`, `handle.close()`, `conversation_close`, and `cancel({ closeConversation: true })`. */
+export async function closeConversationSubtree(
+  ctx: CloseSubtreeContext,
+  targetId: string,
+  options: CloseSubtreeOptions = {},
+): Promise<CloseSubtreeResult> {
+  ctx.requireOpen();
+  if (options.skipCompatibleCheck !== true) {
+    ctx.requireCompatible();
+  }
+
+  const acquiredClosing = new Set<string>();
+  let finalAllSubtreeIds: string[] = [];
+
+  try {
+    while (true) {
+      const step = await ctx.commitMutex.run(async () => {
+        ctx.requireOpen();
+        if (options.skipCompatibleCheck !== true) {
+          ctx.requireCompatible();
+        }
+        const target = ctx.registry.peek(targetId);
+        if (target === undefined) {
+          throw new ServiceError('conversation-not-found', 404, { conversationId: targetId });
+        }
+        if (options.requiredAncestor !== undefined && !ctx.registry.isDescendant(options.requiredAncestor, targetId)) {
+          throw new ServiceError('not-descendant', 403, {
+            callerId: options.requiredAncestor,
+            targetId,
+          });
+        }
+        if (targetId === ctx.registry.rootConversationId) {
+          throw new ServiceError('cannot-close-root', 409, { conversationId: targetId });
+        }
+
+        // `subtreeIds` traverses ALL children (`includeClosed = true`), penetrating closed intermediate nodes.
+        const allSubtreeIds = ctx.registry.subtreeIds(targetId);
+        registerClosingIds(ctx.closingConversations, acquiredClosing, allSubtreeIds);
+        finalAllSubtreeIds = allSubtreeIds;
+
+        // Quiesce ALL active drivers & compactions across `allSubtreeIds` BEFORE any fast-return check!
+        const busyDrivers: ConversationTurnDriver[] = [];
+        for (const cid of allSubtreeIds) {
+          const drv = ctx.drivers.get(cid);
+          if (drv !== undefined && (drv.isRunning || drv.isDraining || drv.compaction.isInFlight())) {
+            busyDrivers.push(drv);
+          }
+        }
+        if (busyDrivers.length > 0) {
+          return { kind: 'quiesce' as const, drivers: busyDrivers };
+        }
+
+        const targetIds = allSubtreeIds.filter(id => ctx.registry.peek(id)?.lifecycle !== 'closed');
+        const nextMeta: SessionMetaRecord | null = maybeResetForegroundOnClose(
+          ctx.registry.meta,
+          new Set(allSubtreeIds),
+        );
+        if (targetIds.length === 0 && nextMeta === null && options.buildExtraChanges === undefined) {
+          return {
+            kind: 'done' as const,
+            result: {
+              conversationId: targetId,
+              lifecycle: 'closed' as const,
+              closedAt: target.closedAt ?? now(),
+              closedSubtreeCount: 0,
+              alreadyClosed: true,
+            },
+          };
+        }
+
+        const stamp = now();
+        const targetSet = new Set(targetIds);
+        const branchRecords = ctx.getBranchRecords();
+        const metaView = getBranchMetaView(branchRecords);
+        const changes: Change[] = [];
+        let hasBusinessSettlement = false;
+
+        // 1. Pending HITL interactions
+        const preparedHitl = ctx.interactionChannel.prepareCancelForConversations(targetSet, 'conversation-closed');
+        if (preparedHitl.changes.length > 0) {
+          changes.push(...preparedHitl.changes);
+          hasBusinessSettlement = true;
+        }
+
+        // 2. Orphan pending `attempt:*` ONLY for `purpose ∈ {'turn', 'compaction', 'recall'}` (NEVER `sideband`/`probe`!)
+        const attemptChanges = cancelledAttemptChangesForConversations(
+          branchRecords,
+          targetSet,
+          CLOSE_SETTLED_ATTEMPT_PURPOSES,
+        );
+        if (attemptChanges.length > 0) {
+          changes.push(...attemptChanges);
+          hasBusinessSettlement = true;
+        }
+
+        // 3. Orphan running `sideband:*` ONLY for `compaction` / `recall` (NEVER concurrent read-only `ask`/`probe`!)
+        const shouldSettleSideband = (run: SidebandRunRecord): boolean => {
+          if (run.status !== 'running' || !targetSet.has(run.conversationId)) return false;
+          if (metaView !== undefined) {
+            const reqSlot = metaView.requestByRef(run.requestRef);
+            if (reqSlot?.meta.purpose !== undefined) {
+              return CLOSE_SETTLED_SIDEBAND_PURPOSES.has(reqSlot.meta.purpose);
+            }
+          }
+          const rawReq = branchRecords.get(`request:${run.requestRef}`);
+          if (isJsonObject(rawReq) && typeof rawReq.purpose === 'string') {
+            return CLOSE_SETTLED_SIDEBAND_PURPOSES.has(rawReq.purpose);
+          }
+          return CLOSE_SETTLED_SIDEBAND_PURPOSES.has(run.kind);
+        };
+        if (metaView !== undefined) {
+          for (const slot of metaView.lifecycleByKind('sideband')) {
+            if (slot.meta.status !== 'running') continue;
+            const raw = branchRecords.get(slot.meta.id);
+            if (!isJsonObject(raw)) continue;
+            const run = raw as unknown as SidebandRunRecord;
+            if (!shouldSettleSideband(run)) continue;
+            changes.push(sidebandChange({ ...run, status: 'cancelled', finishedAt: stamp }));
+            hasBusinessSettlement = true;
+          }
+        } else {
+          for (const key of branchRecords.keys()) {
+            if (!key.startsWith(SIDEBAND_PREFIX)) continue;
+            const raw = branchRecords.get(key);
+            if (!isJsonObject(raw)) continue;
+            const run = raw as unknown as SidebandRunRecord;
+            if (!shouldSettleSideband(run)) continue;
+            changes.push(sidebandChange({ ...run, status: 'cancelled', finishedAt: stamp }));
+            hasBusinessSettlement = true;
+          }
+        }
+
+        // 4. Per-conversation atomic settlement (queued directives, queued inbox, running turns, running & unpaired calls, stagedBackfills)
+        const updatedConvs: ConversationRecord[] = [];
+        for (const tid of targetIds) {
+          const conv = ctx.registry.peek(tid)!;
+          let msgCursor = conv.messageCount;
+
+          // 4a. Queued pending directives -> reclaimed
+          for (const rec of loadQueuedPendingDirectives(branchRecords, tid)) {
+            changes.push(pendingDirectiveChange({ ...rec, status: 'reclaimed', settledAt: stamp }));
+            hasBusinessSettlement = true;
+          }
+
+          // 4b. Queued inbox -> cancelled
+          const inboxCancels = cancelQueuedInboxChanges(branchRecords, tid, stamp);
+          if (inboxCancels.length > 0) {
+            changes.push(...inboxCancels);
+            hasBusinessSettlement = true;
+          }
+
+          // 4c. Running turns -> cancelled
+          const settledTurnIds = new Set<string>();
+          if (conv.activeTurnId !== null) {
+            const rawTurn = branchRecords.get(`conv:${tid}:turn:${conv.activeTurnId}`);
+            if (isJsonObject(rawTurn) && rawTurn.status === 'running') {
+              const turn = rawTurn as unknown as TurnRecord;
+              changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
+              settledTurnIds.add(turn.turnId);
+              hasBusinessSettlement = true;
+            }
+          }
+          if (metaView !== undefined) {
+            for (const slot of metaView.lifecycleByKind('turn')) {
+              if (slot.meta.cid !== tid || slot.meta.status !== 'running') continue;
+              const rawTurn = branchRecords.get(slot.meta.id);
+              if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
+              const turn = rawTurn as unknown as TurnRecord;
+              if (settledTurnIds.has(turn.turnId)) continue;
+              changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
+              settledTurnIds.add(turn.turnId);
+              hasBusinessSettlement = true;
+            }
+          } else {
+            const turnPrefix = `conv:${tid}:turn:`;
+            for (const key of branchRecords.keys()) {
+              if (!key.startsWith(turnPrefix)) continue;
+              const rawTurn = branchRecords.get(key);
+              if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
+              const turn = rawTurn as unknown as TurnRecord;
+              if (settledTurnIds.has(turn.turnId)) continue;
+              changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
+              settledTurnIds.add(turn.turnId);
+              hasBusinessSettlement = true;
+            }
+          }
+
+          // 4d. Unpaired `assistant.toolCalls` in declaration order + stray `running` calls
+          const pairedRefs = new Set<string>();
+          const callIdByRef = new Map<string, string>();
+          const unpairedDecls: Array<{
+            readonly callRef: string;
+            readonly callId: string;
+            readonly name: string;
+            readonly turnId?: string;
+            readonly requestId?: string;
+          }> = [];
+          if (metaView !== undefined) {
+            const slots = metaView.messagesForConversation(tid);
+            for (const slot of slots) {
+              if (slot.meta.role === 'tool' && typeof slot.meta.callRef === 'string' && slot.meta.callRef.length > 0) {
+                pairedRefs.add(slot.meta.callRef);
+              }
+            }
+            for (const slot of slots) {
+              const refs = slot.meta.assistantToolCallRefs;
+              if (slot.meta.role !== 'assistant' || refs === undefined || refs.length === 0) continue;
+              if (!refs.some(ref => !pairedRefs.has(ref))) continue;
+              const key = messageKey(tid, slot.meta.index);
+              const rawMsg = branchRecords.get(key);
+              if (rawMsg === undefined) continue;
+              const msg = parseStoredMessage(key, tid, rawMsg);
+              for (const tc of msg.toolCalls ?? []) {
+                callIdByRef.set(tc.callRef, tc.id);
+                if (!pairedRefs.has(tc.callRef)) {
+                  unpairedDecls.push({
+                    callRef: tc.callRef,
+                    callId: tc.id,
+                    name: tc.name,
+                    ...(msg.turnId === undefined ? {} : { turnId: msg.turnId }),
+                    ...(msg.requestId === undefined ? {} : { requestId: msg.requestId }),
+                  });
+                }
+              }
+            }
+          } else {
+            const msgs = loadConversationMessages(branchRecords, tid);
+            for (const msg of msgs) {
+              if (msg.role === 'tool' && msg.callRef) pairedRefs.add(msg.callRef);
+            }
+            for (const msg of msgs) {
+              if (msg.role !== 'assistant' || msg.toolCalls === undefined) continue;
+              for (const tc of msg.toolCalls) {
+                callIdByRef.set(tc.callRef, tc.id);
+                if (!pairedRefs.has(tc.callRef)) {
+                  unpairedDecls.push({
+                    callRef: tc.callRef,
+                    callId: tc.id,
+                    name: tc.name,
+                    ...(msg.turnId === undefined ? {} : { turnId: msg.turnId }),
+                    ...(msg.requestId === undefined ? {} : { requestId: msg.requestId }),
+                  });
+                }
+              }
+            }
+          }
+
+          const processedCallRefs = new Set<string>();
+          for (const decl of unpairedDecls) {
+            processedCallRefs.add(decl.callRef);
+            const rawCall = branchRecords.get(`call:${decl.callRef}`);
+            if (!isJsonObject(rawCall)) {
+              const receipt = errorContent('cancelled', `Tool "${decl.name}" cancelled because conversation closed.`);
+              changes.push(
+                messageChange(tid, {
+                  index: msgCursor,
+                  role: 'tool',
+                  content: receipt,
+                  callRef: decl.callRef,
+                  callId: decl.callId,
+                  name: decl.name,
+                  isError: true,
+                  ...(decl.turnId === undefined ? {} : { turnId: decl.turnId }),
+                  ...(decl.requestId === undefined ? {} : { requestId: decl.requestId }),
+                  createdAt: stamp,
+                }),
+              );
+              msgCursor += 1;
+              pairedRefs.add(decl.callRef);
+              hasBusinessSettlement = true;
+              continue;
+            }
+            const call = parseCall(decl.callRef, rawCall);
+            if (call.status === 'running') {
+              const receipt = errorContent('cancelled', `Tool "${call.name}" cancelled because conversation closed.`);
+              changes.push(
+                callChange({
+                  ...call,
+                  ...(call.schedule?.ack !== undefined && call.schedule.delivered !== true
+                    ? { schedule: { ...call.schedule, delivered: true } }
+                    : {}),
+                  status: 'failed',
+                  receiptContent: receipt,
+                  receiptIsError: true,
+                  error: { code: 'cancelled' },
+                }),
+              );
+              changes.push(
+                messageChange(tid, {
+                  index: msgCursor,
+                  role: 'tool',
+                  content: receipt,
+                  callRef: call.callRef,
+                  callId: decl.callId,
+                  name: call.name,
+                  isError: true,
+                  turnId: call.turnId,
+                  requestId: call.requestId,
+                  createdAt: stamp,
+                }),
+              );
+            } else {
+              const content = call.receiptContent ?? errorContent('cancelled', `Tool "${call.name}" cancelled because conversation closed.`);
+              const isError = call.receiptIsError ?? (call.status !== 'succeeded');
+              if (call.schedule?.ack !== undefined && call.schedule.delivered !== true) {
+                changes.push(callChange({ ...call, schedule: { ...call.schedule, delivered: true } }));
+              }
+              changes.push(
+                messageChange(tid, {
+                  index: msgCursor,
+                  role: 'tool',
+                  content,
+                  ...(call.receiptParts === undefined ? {} : { parts: call.receiptParts }),
+                  callRef: call.callRef,
+                  callId: decl.callId,
+                  name: call.name,
+                  isError,
+                  turnId: call.turnId,
+                  requestId: call.requestId,
+                  createdAt: stamp,
+                }),
+              );
+            }
+            msgCursor += 1;
+            pairedRefs.add(decl.callRef);
+            hasBusinessSettlement = true;
+          }
+
+          // Stray `running` calls not already covered by `unpairedDecls`
+          const strayRunningCalls: CallRecord[] = [];
+          if (metaView !== undefined) {
+            for (const slot of metaView.calls(tid)) {
+              if (slot.meta.status !== 'running' || processedCallRefs.has(slot.meta.callRef)) continue;
+              const rawCall = branchRecords.get(`call:${slot.meta.callRef}`);
+              if (!isJsonObject(rawCall)) continue;
+              const call = parseCall(slot.meta.callRef, rawCall);
+              if (call.status === 'running') strayRunningCalls.push(call);
+            }
+          } else {
+            for (const key of branchRecords.keys()) {
+              if (!key.startsWith('call:')) continue;
+              const callRef = key.slice('call:'.length);
+              if (processedCallRefs.has(callRef)) continue;
+              const rawCall = branchRecords.get(key);
+              if (!isJsonObject(rawCall)) continue;
+              const call = parseCall(callRef, rawCall);
+              if (call.conversationId === tid && call.status === 'running') strayRunningCalls.push(call);
+            }
+          }
+          for (const call of strayRunningCalls) {
+            const receipt = errorContent('cancelled', `Tool "${call.name}" cancelled because conversation closed.`);
+            changes.push(
+              callChange({
+                ...call,
+                ...(call.schedule?.ack !== undefined && call.schedule.delivered !== true
+                  ? { schedule: { ...call.schedule, delivered: true } }
+                  : {}),
+                status: 'failed',
+                receiptContent: receipt,
+                receiptIsError: true,
+                error: { code: 'cancelled' },
+              }),
+            );
+            if (!pairedRefs.has(call.callRef)) {
+              const callId = callIdByRef.get(call.callRef) ?? call.callId ?? call.schedule?.callId ?? call.callRef;
+              changes.push(
+                messageChange(tid, {
+                  index: msgCursor,
+                  role: 'tool',
+                  content: receipt,
+                  callRef: call.callRef,
+                  callId,
+                  name: call.name,
+                  isError: true,
+                  turnId: call.turnId,
+                  requestId: call.requestId,
+                  createdAt: stamp,
+                }),
+              );
+              msgCursor += 1;
+              pairedRefs.add(call.callRef);
+            }
+            hasBusinessSettlement = true;
+          }
+
+          if (conv.stagedBackfills.length > 0) {
+            hasBusinessSettlement = true;
+          }
+
+          const closedConv: ConversationRecord = {
+            ...conv,
+            lifecycle: 'closed',
+            pauseReason: undefined,
+            pauseNote: undefined,
+            activeTurnId: null,
+            messageCount: msgCursor,
+            stagedBackfills: [],
+            closedAt: stamp,
+          };
+          changes.push(conversationChange(closedConv));
+          updatedConvs.push(closedConv);
+        }
+
+        if (nextMeta !== null) {
+          changes.push(sessionMetaChange(nextMeta));
+        }
+        const rootClosed = updatedConvs.find(c => c.conversationId === targetId) ?? target;
+        if (options.buildExtraChanges !== undefined) {
+          changes.push(...options.buildExtraChanges(rootClosed));
+        }
+
+        if (changes.length > 0) {
+          ctx.commitInternal(changes, { safePoint: hasBusinessSettlement });
+        }
+        if (nextMeta !== null) {
+          ctx.registry.adoptMeta(nextMeta);
+        }
+        for (const updated of updatedConvs) {
+          ctx.registry.adoptConversation(updated);
+          ctx.drivers.get(updated.conversationId)?.markClosedSynchronized();
+        }
+        if (preparedHitl.cancelled.length > 0) {
+          ctx.interactionChannel.adoptCancelled(preparedHitl.cancelled);
+        }
+
+        return {
+          kind: 'done' as const,
+          result: {
+            conversationId: targetId,
+            lifecycle: 'closed' as const,
+            closedAt: rootClosed.closedAt ?? stamp,
+            closedSubtreeCount: targetIds.length,
+            alreadyClosed: targetIds.length === 0,
+          },
+        };
+      });
+
+      if (step.kind === 'quiesce') {
+        await Promise.all(step.drivers.map(d => d.abortForClose()));
+        continue;
+      }
+
+      // Synchronous post-commit notification & cancellation-safe background task cleanup (including detached tasks!)
+      for (const cid of finalAllSubtreeIds) {
+        ctx.registry.waitGraph.notify(cid);
+        ctx.backgroundTasks.stopConversation(cid);
+      }
+      return step.result;
+    }
+  } finally {
+    releaseClosingIds(ctx.closingConversations, acquiredClosing);
+  }
 }

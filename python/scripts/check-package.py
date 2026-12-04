@@ -17,7 +17,9 @@ Profile.limits.modelRetry in-step backoff retry, 17th WatchStream attempt_retry
 event, aligned delta fields, bounded prose-free Error.details, and read-time
 retryable projection + v0.14.0 multi-protocol provider per-model overrides and
 resolve_effective_provider + v0.15.0 tool call arguments integrity, Anthropic
-replay hardening, and context-percentage-aware tool output limits
+replay hardening, and context-percentage-aware tool output limits + v0.17.0
+shared L2 wire projection, built-in conversation_close, convergent subtree close,
+and root survival invariant (409 cannot-close-root)
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -77,6 +79,7 @@ from solaris_agent import (
     MIN_TOOL_OUTPUT_BYTES,
     ModelError,
     ProxyConfig,
+    RESERVED_TOOL_NAMES,
     SESSION_SCHEMA_VERSION,
     ServiceError,
     SessionInspector,
@@ -262,7 +265,8 @@ async def main():
         # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
         # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity & context-aware output limits
-        assert __version__ == "0.16.0"
+        assert __version__ == "0.17.0"
+        assert "conversation_close" in RESERVED_TOOL_NAMES
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -722,6 +726,61 @@ async def main():
         finally:
             await srv_v15.close()
 
+        # v0.17.0 out-of-tree check: root survival invariant (reject ephemeral root & 409 cannot-close-root),
+        # convergent conversations.close() on persistent child subtree, and foreground reset to rootConversationId.
+        p_v17_root = define_profile(
+            id="v17_root",
+            instructions="v0.17.0 root consumer",
+            models={"default": "prov/fast"},
+            delegation={"allowedProfiles": ["v17_child", "v17_eph"], "maxDepth": 2, "maxActiveChildren": 2},
+        )
+        p_v17_child = define_profile(
+            id="v17_child",
+            instructions="v0.17.0 child consumer",
+            models={"default": "prov/fast"},
+        )
+        p_v17_eph = define_profile(
+            id="v17_eph",
+            instructions="v0.17.0 ephemeral consumer",
+            models={"default": "prov/fast"},
+            retention="ephemeral",
+        )
+        srv_v17 = create_agent_server(
+            data_dir=Path(td) / "v0170_check",
+            profiles=[p_v17_root, p_v17_child, p_v17_eph],
+            providers=[PROV],
+            protocol=OfflineProto([{"text": "v17-ok", "stop": "stop"}]),
+        )
+        try:
+            try:
+                await srv_v17.create_session(session_id="S_V17_BAD", profile_id="v17_eph")
+                raise SystemExit("expected 400 invalid-input for ephemeral root")
+            except ServiceError as exc:
+                assert exc.code == "invalid-input" and exc.status == 400
+                assert exc.details == {"field": "profile", "reason": "root-must-be-persistent"}
+
+            s17 = await srv_v17.create_session(session_id="S_V17", profile_id="v17_root")
+            try:
+                await s17.conversations.close("main")
+                raise SystemExit("expected 409 cannot-close-root")
+            except ServiceError as exc:
+                assert exc.code == "cannot-close-root" and exc.status == 409
+                assert exc.details == {"conversationId": "main"}
+
+            child17 = await s17.create_conversation(
+                profile_id="v17_child",
+                parent_id="main",
+                conversation_id="child_17",
+            )
+            await s17.conversations.set_foreground("child_17")
+            assert s17.conversations.foreground().id == "child_17"
+            closed17 = await s17.conversations.close("child_17")
+            assert closed17["lifecycle"] == "closed" and isinstance(closed17.get("closedAt"), str)
+            assert s17.conversations.foreground().id == "main"
+            await s17.close()
+        finally:
+            await srv_v17.close()
+
 asyncio.run(main())
 print("CONSUMER_OK")
 '''
@@ -777,6 +836,10 @@ def _inspect_wheel(wheel: Path) -> dict[str, object]:
         names = set(zf.namelist())
         if "solaris_agent/__init__.py" not in names:
             raise PackageCheckError("wheel missing solaris_agent/__init__.py")
+        if "solaris_agent/llm/projection.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/llm/projection.py")
+        if "solaris_agent/runtime/collaboration/close.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/close.py")
         missing_prompts = sorted(EXPECTED_PROMPTS - names)
         if missing_prompts:
             raise PackageCheckError(f"wheel missing prompt assets: {missing_prompts}")

@@ -177,7 +177,7 @@ impl Session {
                     }
                 }
 
-                if conv["lifecycle"].as_str() == Some("closed") {
+                if st.is_conv_record_closed_or_closing(&cid, &conv) {
                     return Err(Error::new("target-closed", 409)
                         .with_details(json!({"conversationId": cid})));
                 }

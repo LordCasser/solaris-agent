@@ -74,6 +74,7 @@ pub(crate) struct BackgroundTaskManager {
     max_tasks: usize,
     tasks: Arc<Mutex<HashMap<String, TaskState>>>,
     notify: Arc<Notify>,
+    draining: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl BackgroundTaskManager {
@@ -82,6 +83,7 @@ impl BackgroundTaskManager {
             max_tasks: max_tasks.max(1),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
+            draining: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -214,8 +216,13 @@ impl BackgroundTaskManager {
             }
             notify_run.notify_waiters();
         });
-        if let Some(t) = self.tasks.lock().unwrap().get_mut(&task_id) {
-            t.handle = Some(handle);
+        {
+            let mut g = self.tasks.lock().unwrap();
+            if let Some(t) = g.get_mut(&task_id) {
+                t.handle = Some(handle);
+            } else {
+                handle.abort();
+            }
         }
 
         let tasks_fg = Arc::clone(&self.tasks);
@@ -493,14 +500,27 @@ impl BackgroundTaskManager {
     }
 
     /// Stop, cancel, and remove ALL background tasks owned by `conversation_id` (including
-    /// `detached` tasks) so permanently closed conversations never leak session-global slots.
+    /// `detached` tasks) cancel-safely so permanently closed conversations never leak slots.
     pub(crate) async fn stop_conversation(&self, conversation_id: &str) {
+        self.stop_conversations(&[conversation_id.to_owned()]).await;
+    }
+
+    /// Cancel-safely stop, abort, and drain ALL background tasks across `conversation_ids`
+    /// (including `detached` tasks). Removal, `cancel_tx`, `handle.abort()`, and waiter wakeup
+    /// all happen synchronously BEFORE any `.await`; awaiting task exits runs inside a tracked
+    /// drain task drained by `close()`, so dropping the caller future NEVER leaks un-aborted tasks.
+    pub(crate) async fn stop_conversations(&self, conversation_ids: &[String]) {
+        if conversation_ids.is_empty() {
+            return;
+        }
+        let id_set: std::collections::HashSet<&str> =
+            conversation_ids.iter().map(String::as_str).collect();
         let (had_any, handles): (bool, Vec<tokio::task::JoinHandle<()>>) = {
             let mut g = self.tasks.lock().unwrap();
             let mut out = Vec::new();
             let ids: Vec<String> = g
                 .iter()
-                .filter(|(_, t)| t.conversation_id == conversation_id)
+                .filter(|(_, t)| id_set.contains(t.conversation_id.as_str()))
                 .map(|(id, _)| id.clone())
                 .collect();
             let had_any = !ids.is_empty();
@@ -515,11 +535,28 @@ impl BackgroundTaskManager {
             }
             (had_any, out)
         };
-        for h in handles {
-            let _ = h.await;
-        }
         if had_any {
             self.notify.notify_waiters();
+        }
+        if handles.is_empty() {
+            return;
+        }
+        let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+        let drain_handle = tokio::spawn(async move {
+            for h in handles {
+                let _ = h.await;
+            }
+            let _ = done_tx.send(true);
+        });
+        {
+            let mut dg = self.draining.lock().unwrap();
+            dg.retain(|h| !h.is_finished());
+            dg.push(drain_handle);
+        }
+        while !*done_rx.borrow_and_update() {
+            if done_rx.changed().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -536,7 +573,15 @@ impl BackgroundTaskManager {
             }
             out
         };
+        self.notify.notify_waiters();
         for h in handles {
+            let _ = h.await;
+        }
+        let drain_handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut dg = self.draining.lock().unwrap();
+            std::mem::take(&mut *dg)
+        };
+        for h in drain_handles {
             let _ = h.await;
         }
     }

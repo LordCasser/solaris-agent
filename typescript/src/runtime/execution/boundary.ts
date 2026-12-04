@@ -218,7 +218,7 @@ export function assembleDriverCapabilities(
     workspaceInstructions: surface.workspaceInstructions,
     admittedDeferredTools: admittedOrdered,
     hasCompactedHistory: activeView !== null,
-    hasTreePeers: ctx.host.hasTreePeers(),
+    hasAnyDescendants: ctx.host.hasAnyDescendants(),
     hasActiveBackgroundTasks: ctx.host.backgroundTasks.hasActiveForConversation(ctx.host.conversationId),
     hasInboxArtifacts: hasConversationInboxArtifacts(ctx.host.records, ctx.host.conversationId),
     hasOwnPersistedArtifacts: hasConversationPersistedArtifacts(ctx.host.records, ctx.host.conversationId),
@@ -508,10 +508,13 @@ export async function executeBoundaryCommit(
 > {
   const cid = ctx.host.conversationId;
   return await ctx.host.runWithCommitLock(async () => {
-    if (ctx.pendingCancel !== null || ctx.turnAbort?.signal.aborted) {
+    if (ctx.pendingCancel !== null || ctx.turnAbort?.signal.aborted || ctx.host.isClosing(cid)) {
       return { kind: 'cancelled' as const };
     }
-    let conv = ctx.host.getConversation(cid)!;
+    let conv = ctx.host.getConversation(cid);
+    if (conv === undefined || conv.lifecycle === 'closed') {
+      return { kind: 'cancelled' as const };
+    }
     const changes: Change[] = [];
     const metaBox: { current: SessionMetaRecord | null } = { current: null };
     let nextRequestId = currentRequestId;
@@ -739,7 +742,7 @@ export async function prepareFrozenRequest(
         ctx.compactionOptions(compactionAbort.signal),
       );
     } catch (error) {
-      if (signal.aborted || ctx.pendingInterrupt !== null || ctx.pendingCancel !== null) {
+      if (signal.aborted || ctx.pendingInterrupt !== null || ctx.pendingCancel !== null || ctx.host.isClosing(cid)) {
         throw error;
       }
       // Graceful degradation when foreground payload still fits within physical headroom.

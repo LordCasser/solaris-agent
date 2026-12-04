@@ -5,13 +5,17 @@ import {
   MIN_BATCH_PER_CALL_OUTPUT_BYTES,
 } from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
+import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
+import { publicDiagnostics } from '../../llm/transportDiagnostics.js';
 import type { StoredMessagePart } from '../../llm/types.js';
 import {
   alignUtf8Down,
   canPersist,
   clone,
+  isJsonObject,
   nextUtf8CodepointEnd,
+  sanitizeUtf8String,
   serializedInnerJsonBytes,
   serializedPrefix,
 } from '../../util/json.js';
@@ -291,4 +295,145 @@ export function projectedToolReceipt(
 /** The bounded structured JSON receipt text of one failed or refused call (decoupled at `<= 8,192` serialized bytes). */
 export function errorContent(code: string, message: string): string {
   return boundedText(JSON.stringify({ error: { code, message } }), ERROR_CONTENT_MAX_BYTES);
+}
+
+const MAX_ERROR_CODE_SERIALIZED_BYTES = 256;
+
+export type BoundedErrorOutcome = {
+  readonly content: string;
+  readonly error: {
+    readonly code: string;
+    readonly message: string;
+    readonly details?: Record<string, unknown>;
+  };
+};
+
+function fitBoundedErrorMessage(
+  code: string,
+  message: string,
+  details: Record<string, unknown> | undefined,
+  maxBytes: number,
+): { readonly content: string; readonly message: string } | null {
+  const encode = (msg: string): string =>
+    JSON.stringify({
+      error: {
+        code,
+        message: msg,
+        ...(details === undefined ? {} : { details }),
+      },
+    });
+
+  const full = encode(message);
+  if (serializedInnerJsonBytes(full) <= maxBytes) {
+    return { content: full, message };
+  }
+  const empty = encode('');
+  if (serializedInnerJsonBytes(empty) > maxBytes) {
+    return null;
+  }
+
+  const bytes = Buffer.from(message, 'utf8');
+  const search = (suffix: string): { readonly content: string; readonly message: string } | null => {
+    if (serializedInnerJsonBytes(encode(suffix)) > maxBytes) return null;
+    let lo = 0;
+    let hi = alignUtf8Down(bytes, bytes.length);
+    while (lo < hi) {
+      const midRaw = Math.floor((lo + hi + 1) / 2);
+      let mid = alignUtf8Down(bytes, midRaw);
+      if (mid <= lo) mid = nextUtf8CodepointEnd(bytes, lo);
+      if (mid > bytes.length) break;
+      const candidate = `${bytes.subarray(0, mid).toString('utf8')}${suffix}`;
+      if (serializedInnerJsonBytes(encode(candidate)) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = alignUtf8Down(bytes, mid - 1);
+      }
+    }
+    const finalMsg = `${bytes.subarray(0, lo).toString('utf8')}${suffix}`;
+    return { content: encode(finalMsg), message: finalMsg };
+  };
+
+  return search(TRUNCATED) ?? search('') ?? { content: empty, message: '' };
+}
+
+/** Build a synchronized bounded JSON receipt AND `CallRecord.error` strictly within `maxSerializedBytes`
+ *  (default `ERROR_CONTENT_MAX_BYTES = 8,192`):
+ *  - Clamps `code` to `<= 256` serialized UTF-8 bytes even on the fast path;
+ *  - Truncates `message` by UTF-8 code-point binary search while preserving structured `details`;
+ *  - Drops `details` ONLY if `{ code, message: "", details }` itself still exceeds the budget. */
+export function boundedErrorReceiptAndRecord(
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+  maxSerializedBytes = ERROR_CONTENT_MAX_BYTES,
+): BoundedErrorOutcome {
+  const cleanCode = sanitizeUtf8String(code);
+  const safeCode = serializedInnerJsonBytes(cleanCode) <= MAX_ERROR_CODE_SERIALIZED_BYTES
+    ? cleanCode
+    : serializedPrefix(cleanCode, MAX_ERROR_CODE_SERIALIZED_BYTES);
+  const safeMessage = canPersist(message) ? message : '';
+  const safeDetails = details !== undefined && isJsonObject(details) && canPersist(details)
+    ? clone(details)
+    : undefined;
+
+  if (safeDetails !== undefined) {
+    const fitted = fitBoundedErrorMessage(safeCode, safeMessage, safeDetails, maxSerializedBytes);
+    if (fitted !== null) {
+      return {
+        content: fitted.content,
+        error: { code: safeCode, message: fitted.message, details: safeDetails },
+      };
+    }
+  }
+  const withoutDetails = fitBoundedErrorMessage(safeCode, safeMessage, undefined, maxSerializedBytes);
+  if (withoutDetails !== null) {
+    return {
+      content: withoutDetails.content,
+      error: { code: safeCode, message: withoutDetails.message },
+    };
+  }
+  const fallback = JSON.stringify({ error: { code: safeCode, message: '' } });
+  return {
+    content: boundedText(fallback, maxSerializedBytes),
+    error: { code: safeCode, message: '' },
+  };
+}
+
+/** Build capability-aware, sanitized, bounded error receipt & `CallRecord.error` for all collaboration tools. */
+export function collaborationErrorReceiptAndRecord(
+  err: unknown,
+  toolName: string,
+  callerCanSpawn: boolean,
+): BoundedErrorOutcome {
+  let code = 'tool-error';
+  let details: Record<string, unknown> | undefined;
+  let defaultMessage = `${toolName} failed`;
+
+  if (err instanceof ModelError) {
+    code = err.code;
+    const diag = publicDiagnostics(err.code, err.details);
+    if (diag !== undefined) {
+      details = clone(diag as Record<string, unknown>);
+    }
+    defaultMessage = err.message || `${toolName} model call failed (${code}).`;
+  } else if (err instanceof ServiceError) {
+    code = err.code;
+    if (err.details !== undefined && isJsonObject(err.details)) {
+      details = clone(err.details);
+    }
+    defaultMessage = err.message || `${toolName} failed (${code}).`;
+  } else if (err instanceof Error && err.message.length > 0) {
+    defaultMessage = err.message;
+  }
+
+  let message = defaultMessage;
+  if (code === 'target-closed') {
+    message = callerCanSpawn
+      ? 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions or conversation_spawn to start a new child conversation.'
+      : 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions.';
+  } else if (code === 'max-active-children' && toolName === 'conversation_spawn') {
+    message = 'Active child conversation limit reached. Close finished persistent child conversations with conversation_close to free a slot.';
+  }
+
+  return boundedErrorReceiptAndRecord(code, message, details);
 }

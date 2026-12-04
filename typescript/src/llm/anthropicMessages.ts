@@ -8,9 +8,18 @@ import {
   stripModelTransportOverrides,
   type ProviderModel,
 } from '../definitions/provider.js';
-import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
 import { hasOnlyFiniteNumbers, parseStrictFiniteJson, utf8CodepointPrefix } from '../util/json.js';
+import {
+  clearRealToolCalls,
+  extractAssistantText,
+  hasLiveImagePart,
+  liveImagePart,
+  recordSyntheticCalls,
+  resolveSyntheticToolProjection,
+  stripTrailingLayer7Notices,
+  type SyntheticCallEntry,
+} from './projection.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import type { SseEvent } from './sse.js';
 import { invalidStreamError } from './transportDiagnostics.js';
@@ -18,7 +27,6 @@ import type {
   ContentBlock,
   ModelEvent,
   ModelMessage,
-  ModelMessagePart,
   ModelPayload,
   ModelRequest,
   ModelResult,
@@ -108,26 +116,32 @@ type ActiveAnthropicBlock =
     }
   | { kind: 'ignored' };
 
-function hasImagePart(parts: readonly ModelMessagePart[] | undefined): boolean {
-  return parts !== undefined && parts.some(p => p.type === 'image' && typeof p.data === 'string' && p.data !== '');
-}
-
 function encodeUserBlocks(message: Extract<ModelMessage, { role: 'user' }>): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   if (message.parts !== undefined && message.parts.length > 0) {
+    let sawText = false;
     for (const part of message.parts) {
       if (part.type === 'text') {
-        if (part.text.length > 0) out.push({ type: 'text', text: part.text });
-      } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-        out.push({
-          type: 'image',
-          source: {
-            type: 'base64',
-            media_type: part.mediaType,
-            data: part.data,
-          },
-        });
+        if (part.text.length > 0) {
+          sawText = true;
+          out.push({ type: 'text', text: part.text });
+        }
+      } else {
+        const img = liveImagePart(part);
+        if (img !== null) {
+          out.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: img.mediaType,
+              data: img.data,
+            },
+          });
+        }
       }
+    }
+    if (!sawText && message.content.length > 0) {
+      out.unshift({ type: 'text', text: message.content });
     }
     if (out.length > 0) return out;
   }
@@ -149,22 +163,27 @@ function isErrorToolReceipt(message: Extract<ModelMessage, { role: 'tool' }>): b
 
 function encodeToolResultBlock(message: Extract<ModelMessage, { role: 'tool' }>): Record<string, unknown> {
   let content: string | Array<Record<string, unknown>> = message.content;
-  if (hasImagePart(message.parts)) {
+  if (hasLiveImagePart(message.parts)) {
     const blocks: Array<Record<string, unknown>> = [];
     let includedText = false;
     for (const part of message.parts!) {
       if (part.type === 'text') {
-        includedText = true;
-        if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
-      } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-        blocks.push({
-          type: 'image',
-          source: {
-            type: 'base64',
-            media_type: part.mediaType,
-            data: part.data,
-          },
-        });
+        if (part.text.length > 0) {
+          includedText = true;
+          blocks.push({ type: 'text', text: part.text });
+        }
+      } else {
+        const img = liveImagePart(part);
+        if (img !== null) {
+          blocks.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: img.mediaType,
+              data: img.data,
+            },
+          });
+        }
       }
     }
     if (!includedText && message.content.length > 0) {
@@ -254,72 +273,88 @@ export function wireAnthropicMessagesInput(
 ): Record<string, unknown> {
   const systemTexts: string[] = [];
   const wireMessages: AnthropicWireMessage[] = [];
+  const emittedAsstSigned: boolean[] = [];
 
-  let sourceMessages = payload.messages;
-  const trailingNotices: string[] = [];
-  while (sourceMessages.length >= 2) {
-    const prev = sourceMessages[sourceMessages.length - 2]!;
-    const tail = sourceMessages[sourceMessages.length - 1]!;
-    if (
-      prev.role === 'assistant'
-      && prev.synthetic === true
-      && prev.toolCalls?.length === 1
-      && LAYER7_NOTICE_NAMES.has(prev.toolCalls[0]!.name)
-      && tail.role === 'tool'
-      && tail.callId === prev.toolCalls[0]!.id
-    ) {
-      sourceMessages = sourceMessages.slice(0, -2);
-      if (tail.content.length > 0) {
-        trailingNotices.unshift(tail.content);
-      }
-    } else {
-      break;
-    }
-  }
+  const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
+  const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
-  let lastPayloadUserIdx = -1;
-  for (let i = sourceMessages.length - 1; i >= 0; i -= 1) {
-    if (sourceMessages[i]!.role === 'user') {
-      lastPayloadUserIdx = i;
-      break;
-    }
-  }
-  let hasUnsignedTailAssistant = false;
-
-  const pushMessage = (role: 'user' | 'assistant', blocks: Array<Record<string, unknown>>): void => {
+  const pushUserBlocks = (blocks: readonly Record<string, unknown>[]): void => {
     if (blocks.length === 0) return;
     const prev = wireMessages.at(-1);
-    if (prev !== undefined && prev.role === role) {
-      if (role === 'user') {
-        appendUserBlocks(prev.content, blocks);
-      } else {
-        prev.content.push(...blocks);
-      }
+    if (prev !== undefined && prev.role === 'user') {
+      appendUserBlocks(prev.content, blocks);
       return;
     }
-    wireMessages.push({ role, content: [...blocks] });
+    wireMessages.push({ role: 'user', content: [...blocks] });
+    emittedAsstSigned.push(true);
   };
 
-  for (let i = 0; i < sourceMessages.length; i += 1) {
-    const message = sourceMessages[i]!;
+  const pushAssistantBlocks = (blocks: readonly Record<string, unknown>[]): void => {
+    if (blocks.length === 0) return;
+    const prev = wireMessages.at(-1);
+    if (prev !== undefined && prev.role === 'assistant') {
+      const stripped = blocks.filter(b => b.type !== 'thinking' && b.type !== 'redacted_thinking');
+      if (stripped.length > 0) {
+        prev.content.push(...stripped);
+      }
+      emittedAsstSigned[emittedAsstSigned.length - 1] = false;
+      return;
+    }
+    wireMessages.push({ role: 'assistant', content: [...blocks] });
+    emittedAsstSigned.push(startsWithSignedThinkingBlock(blocks));
+  };
+
+  for (const message of durableMessages) {
     if (message.role === 'system') {
       if (message.content.length > 0) systemTexts.push(message.content);
       continue;
     }
-    if (message.role === 'tool') {
-      pushMessage('user', [encodeToolResultBlock(message)]);
+    if (message.role === 'user') {
+      pushUserBlocks(encodeUserBlocks(message));
       continue;
     }
-    if (message.role === 'user') {
-      pushMessage('user', encodeUserBlocks(message));
+    if (message.role === 'tool') {
+      const projected = resolveSyntheticToolProjection(message, syntheticCalls);
+      if (projected !== null) {
+        const blocks: Array<Record<string, unknown>> = [];
+        for (const part of projected.parts) {
+          if (part.type === 'text') {
+            if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
+          } else {
+            blocks.push({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: part.image.mediaType,
+                data: part.image.data,
+              },
+            });
+          }
+        }
+        if (blocks.length > 0) {
+          pushUserBlocks(blocks);
+        } else if (projected.text.length > 0) {
+          pushUserBlocks([{ type: 'text', text: projected.text }]);
+        }
+        continue;
+      }
+      pushUserBlocks([encodeToolResultBlock(message)]);
       continue;
     }
     if (message.role === 'assistant') {
-      const blocks = encodeAssistantBlocks(message, activeModelKey);
-      if (i > lastPayloadUserIdx && !startsWithSignedThinkingBlock(blocks)) {
-        hasUnsignedTailAssistant = true;
+      if (message.synthetic === true && message.toolCalls !== undefined && message.toolCalls.length > 0) {
+        recordSyntheticCalls(message.toolCalls, syntheticCalls);
+        const text = extractAssistantText(message);
+        if (text.length > 0) {
+          pushAssistantBlocks([{ type: 'text', text }]);
+        }
+        continue;
       }
-      pushMessage('assistant', blocks);
+      if (message.synthetic !== true) {
+        clearRealToolCalls(message.toolCalls, syntheticCalls);
+      }
+      const blocks = encodeAssistantBlocks(message, activeModelKey);
+      pushAssistantBlocks(blocks);
     }
   }
 
@@ -328,18 +363,24 @@ export function wireAnthropicMessagesInput(
       role: 'user',
       content: [{ type: 'text', text: '[Conversation context]' }],
     });
+    emittedAsstSigned.unshift(true);
   }
 
-  let lastRealUserIdx = -1;
-  for (let i = 0; i < wireMessages.length; i += 1) {
+  let lastPureUserIdx = -1;
+  for (let i = wireMessages.length - 1; i >= 0; i -= 1) {
     const msg = wireMessages[i]!;
-    if (msg.role === 'user' && msg.content.some(b => b.type !== 'tool_result')) {
-      lastRealUserIdx = i;
+    if (
+      msg.role === 'user'
+      && msg.content.length > 0
+      && !msg.content.some(b => b.type === 'tool_result')
+    ) {
+      lastPureUserIdx = i;
+      break;
     }
   }
-  for (let j = lastRealUserIdx + 1; j < wireMessages.length; j += 1) {
-    const msg = wireMessages[j]!;
-    if (msg.role === 'assistant' && !startsWithSignedThinkingBlock(msg.content)) {
+  let hasUnsignedTailAssistant = false;
+  for (let j = lastPureUserIdx + 1; j < wireMessages.length; j += 1) {
+    if (wireMessages[j]!.role === 'assistant' && emittedAsstSigned[j] === false) {
       hasUnsignedTailAssistant = true;
       break;
     }
@@ -387,7 +428,7 @@ export function wireAnthropicMessagesInput(
   }
 
   for (const notice of trailingNotices) {
-    pushMessage('user', [{ type: 'text', text: notice }]);
+    pushUserBlocks([{ type: 'text', text: notice }]);
   }
 
   let thinking: { type: 'enabled'; budget_tokens: number } | undefined;

@@ -7,8 +7,17 @@ import {
   stripModelTransportOverrides,
   type ProviderModel,
 } from '../definitions/provider.js';
-import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { ModelError } from '../errors/modelError.js';
+import {
+  clearRealToolCalls,
+  extractAssistantText,
+  hasLiveImagePart,
+  liveImagePart,
+  recordSyntheticCalls,
+  resolveSyntheticToolProjection,
+  stripTrailingLayer7Notices,
+  type SyntheticCallEntry,
+} from './projection.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import type { SseEvent } from './sse.js';
 import { invalidStreamError } from './transportDiagnostics.js';
@@ -16,7 +25,6 @@ import type {
   ContentBlock,
   ModelEvent,
   ModelMessage,
-  ModelMessagePart,
   ModelPayload,
   ModelRequest,
   ModelResult,
@@ -70,10 +78,6 @@ type ActiveReasoningItem = {
   encryptedContent?: string;
 };
 
-function hasImagePart(parts: readonly ModelMessagePart[] | undefined): boolean {
-  return parts !== undefined && parts.some(p => p.type === 'image' && typeof p.data === 'string' && p.data !== '');
-}
-
 function pushUserParts(
   input: Array<Record<string, unknown>>,
   parts: readonly Record<string, unknown>[],
@@ -94,36 +98,21 @@ function pushUserParts(
 function encodeUserContent(message: Extract<ModelMessage, { role: 'user' }>): Array<Record<string, unknown>> {
   if (message.parts !== undefined && message.parts.length > 0) {
     const out: Array<Record<string, unknown>> = [];
-    for (const part of message.parts) {
-      if (part.type === 'text') {
-        if (part.text.length > 0) out.push({ type: 'input_text', text: part.text });
-      } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-        out.push({
-          type: 'input_image',
-          image_url: `data:${part.mediaType};base64,${part.data}`,
-        });
-      }
-    }
-    if (out.length > 0) return out;
-  }
-  return [{ type: 'input_text', text: message.content }];
-}
-
-function encodeSyntheticAnchorParts(
-  message: Extract<ModelMessage, { role: 'tool' }>,
-): Array<Record<string, unknown>> {
-  if (message.parts !== undefined && message.parts.length > 0) {
-    const out: Array<Record<string, unknown>> = [];
     let sawText = false;
     for (const part of message.parts) {
       if (part.type === 'text') {
-        sawText = true;
-        if (part.text.length > 0) out.push({ type: 'input_text', text: part.text });
-      } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-        out.push({
-          type: 'input_image',
-          image_url: `data:${part.mediaType};base64,${part.data}`,
-        });
+        if (part.text.length > 0) {
+          sawText = true;
+          out.push({ type: 'input_text', text: part.text });
+        }
+      } else {
+        const img = liveImagePart(part);
+        if (img !== null) {
+          out.push({
+            type: 'input_image',
+            image_url: `data:${img.mediaType};base64,${img.data}`,
+          });
+        }
       }
     }
     if (!sawText && message.content.length > 0) {
@@ -134,49 +123,28 @@ function encodeSyntheticAnchorParts(
   return [{ type: 'input_text', text: message.content }];
 }
 
-function encodeSyntheticEventParts(
-  toolName: string,
-  args: string,
-  message: Extract<ModelMessage, { role: 'tool' }>,
-): Array<Record<string, unknown>> {
-  if (toolName === 'compacted_context_anchor') {
-    return encodeSyntheticAnchorParts(message);
-  }
-  const trimmedArgs = args.trim();
-  const text = trimmedArgs !== '' && trimmedArgs !== '{}'
-    ? `<runtime_event name="${toolName}">\n<arguments>${trimmedArgs}</arguments>\n<result>${message.content}</result>\n</runtime_event>`
-    : `<runtime_event name="${toolName}">${message.content}</runtime_event>`;
-  const out: Array<Record<string, unknown>> = [{ type: 'input_text', text }];
-  if (message.parts !== undefined) {
-    for (const part of message.parts) {
-      if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-        out.push({
-          type: 'input_image',
-          image_url: `data:${part.mediaType};base64,${part.data}`,
-        });
-      }
-    }
-  }
-  return out;
-}
-
 function encodeToolOutput(
   message: Extract<ModelMessage, { role: 'tool' }>,
 ): string | Array<Record<string, unknown>> {
-  if (!hasImagePart(message.parts)) {
+  if (!hasLiveImagePart(message.parts)) {
     return message.content;
   }
   const out: Array<Record<string, unknown>> = [];
   let includedText = false;
   for (const part of message.parts!) {
     if (part.type === 'text') {
-      includedText = true;
-      if (part.text.length > 0) out.push({ type: 'input_text', text: part.text });
-    } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-      out.push({
-        type: 'input_image',
-        image_url: `data:${part.mediaType};base64,${part.data}`,
-      });
+      if (part.text.length > 0) {
+        includedText = true;
+        out.push({ type: 'input_text', text: part.text });
+      }
+    } else {
+      const img = liveImagePart(part);
+      if (img !== null) {
+        out.push({
+          type: 'input_image',
+          image_url: `data:${img.mediaType};base64,${img.data}`,
+        });
+      }
     }
   }
   if (!includedText && message.content.length > 0) {
@@ -214,59 +182,39 @@ export function wireOpenaiResponsesInput(
   const systemParts: string[] = [];
   const input: Array<Record<string, unknown>> = [];
 
-  // Strip ALL consecutive trailing transient Layer 7 synthetic pairs (`task_board_notice`, `tool_changes_notice`)
-  // and fold them onto the tail `user` message at the end of `input`.
-  let sourceMessages = payload.messages;
-  const trailingNotices: string[] = [];
-  while (sourceMessages.length >= 2) {
-    const prev = sourceMessages[sourceMessages.length - 2]!;
-    const tail = sourceMessages[sourceMessages.length - 1]!;
-    if (
-      prev.role === 'assistant'
-      && prev.synthetic === true
-      && prev.toolCalls?.length === 1
-      && LAYER7_NOTICE_NAMES.has(prev.toolCalls[0]!.name)
-      && tail.role === 'tool'
-      && tail.callId === prev.toolCalls[0]!.id
-    ) {
-      sourceMessages = sourceMessages.slice(0, -2);
-      if (tail.content.length > 0) {
-        trailingNotices.unshift(tail.content);
-      }
-    } else {
-      break;
-    }
-  }
+  const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
+  const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
-  const syntheticCalls = new Map<string, { name: string; arguments: string }>();
-
-  for (const message of sourceMessages) {
+  for (const message of durableMessages) {
     if (message.role === 'system') {
       if (message.content.length > 0) systemParts.push(message.content);
       continue;
     }
     if (message.role === 'user') {
-      input.push({
-        type: 'message',
-        role: 'user',
-        content: encodeUserContent(message),
-      });
+      pushUserParts(input, encodeUserContent(message));
       continue;
     }
     if (message.role === 'assistant') {
       if (message.synthetic === true && message.toolCalls !== undefined && message.toolCalls.length > 0) {
-        for (const call of message.toolCalls) {
-          syntheticCalls.set(call.id, { name: call.name, arguments: call.arguments });
-        }
-        if (message.content.length > 0) {
+        recordSyntheticCalls(message.toolCalls, syntheticCalls);
+        const text = extractAssistantText(message);
+        if (text.length > 0) {
           input.push({
             type: 'message',
             role: 'assistant',
-            content: [{ type: 'output_text', text: message.content }],
+            content: [{ type: 'output_text', text }],
           });
         }
         continue;
       }
+
+      if (message.synthetic !== true) {
+        clearRealToolCalls(message.toolCalls, syntheticCalls);
+      }
+
+      const finalText = extractAssistantText(message);
+      const hasToolCalls = message.toolCalls !== undefined && message.toolCalls.length > 0;
+      const hasFollowingOutput = finalText.length > 0 || hasToolCalls;
 
       const hasNonEmptyOriginModel = typeof message.model === 'string' && message.model !== '';
       const sameOriginModel = message.synthetic !== true
@@ -282,19 +230,30 @@ export function wireOpenaiResponsesInput(
             ? block.reasoningId
             : undefined;
           if (block.reasoningFormat === 'content') {
-            if (block.text.length > 0 || enc !== undefined) {
+            if (enc !== undefined) {
+              if (hasFollowingOutput) {
+                const summaryText = typeof block.reasoningSummary === 'string' && block.reasoningSummary !== ''
+                  ? block.reasoningSummary
+                  : undefined;
+                input.push({
+                  type: 'reasoning',
+                  ...(rid !== undefined ? { id: rid } : {}),
+                  summary: summaryText !== undefined ? [{ type: 'summary_text', text: summaryText }] : [],
+                  ...(block.text.length > 0 ? { content: [{ type: 'reasoning_text', text: block.text }] } : {}),
+                  encrypted_content: enc,
+                });
+              }
+            } else if (block.text.length > 0) {
               const summaryText = typeof block.reasoningSummary === 'string' && block.reasoningSummary !== ''
                 ? block.reasoningSummary
                 : undefined;
               input.push({
                 type: 'reasoning',
-                ...(rid !== undefined && enc !== undefined ? { id: rid } : {}),
                 summary: summaryText !== undefined ? [{ type: 'summary_text', text: summaryText }] : [],
-                ...(block.text.length > 0 ? { content: [{ type: 'reasoning_text', text: block.text }] } : {}),
-                ...(enc !== undefined ? { encrypted_content: enc } : {}),
+                content: [{ type: 'reasoning_text', text: block.text }],
               });
             }
-          } else if (enc !== undefined) {
+          } else if (enc !== undefined && hasFollowingOutput) {
             input.push({
               type: 'reasoning',
               ...(rid !== undefined ? { id: rid } : {}),
@@ -304,11 +263,11 @@ export function wireOpenaiResponsesInput(
           }
         }
       }
-      if (message.content.length > 0) {
+      if (finalText.length > 0) {
         input.push({
           type: 'message',
           role: 'assistant',
-          content: [{ type: 'output_text', text: message.content }],
+          content: [{ type: 'output_text', text: finalText }],
         });
       }
       for (const call of message.toolCalls ?? []) {
@@ -322,11 +281,23 @@ export function wireOpenaiResponsesInput(
       continue;
     }
     if (message.role === 'tool') {
-      const synCall = syntheticCalls.get(message.callId);
-      if (synCall !== undefined || message.synthetic === true) {
-        const toolName = synCall?.name ?? 'runtime_event';
-        const args = synCall?.arguments ?? '';
-        pushUserParts(input, encodeSyntheticEventParts(toolName, args, message));
+      const projected = resolveSyntheticToolProjection(message, syntheticCalls);
+      if (projected !== null) {
+        const parts: Array<Record<string, unknown>> = [];
+        for (const part of projected.parts) {
+          if (part.type === 'text') {
+            if (part.text.length > 0) parts.push({ type: 'input_text', text: part.text });
+          } else {
+            parts.push({
+              type: 'input_image',
+              image_url: `data:${part.image.mediaType};base64,${part.image.data}`,
+            });
+          }
+        }
+        pushUserParts(
+          input,
+          parts.length > 0 ? parts : [{ type: 'input_text', text: projected.text }],
+        );
         continue;
       }
       input.push({

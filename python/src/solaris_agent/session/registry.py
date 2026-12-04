@@ -18,6 +18,7 @@ from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
     conversation_change,
+    maybe_reset_foreground_on_close,
     session_meta_change,
     validate_conversation_metadata,
     validate_tool_pool_record,
@@ -34,6 +35,7 @@ from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
 from .conversation import ConversationHandle
+from .directive import settle_conversation_for_stop_locked
 
 
 class _SpawnAbortSignal(asyncio.Event):
@@ -198,7 +200,7 @@ class ConversationRegistry:
     def foreground(self) -> ConversationHandle:
         self._session._ensure_open()
         meta = self._session.records.get(SESSION_META_KEY) or {}
-        cid = meta.get("foregroundConversationId", "main")
+        cid = meta.get("foregroundConversationId") or self._session.root_conversation_id()
         return ConversationHandle(self._session, cid)
 
     def list(self) -> list[dict[str, Any]]:
@@ -261,7 +263,7 @@ class ConversationRegistry:
             conv = self._session.get_conversation(conversation_id)
             if conv is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
-            if conv.get("lifecycle") == "closed":
+            if conv.get("lifecycle") == "closed" or self._session.is_closing(conversation_id):
                 raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
             meta = clone(self._session.records.get(SESSION_META_KEY) or {})
             meta["foregroundConversationId"] = conversation_id
@@ -338,7 +340,7 @@ class ConversationRegistry:
                 parent = self._session.get_conversation(parent_id)
                 if parent is None:
                     raise ServiceError("conversation-not-found", 404, {"conversationId": parent_id})
-                if parent.get("lifecycle") == "closed":
+                if parent.get("lifecycle") == "closed" or self._session.is_closing(parent_id):
                     raise ServiceError("conversation-closed", 409, {"conversationId": parent_id})
                 parent_profile = self._session.get_profile(parent["profileKey"])
                 parent_deleg = parent_profile.delegation
@@ -467,12 +469,18 @@ class ConversationRegistry:
             target = self._session.get_conversation(conversation_id)
             if target is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
-            if target.get("parentId") is None:
+            root_id = self._session.root_conversation_id()
+            if conversation_id == root_id or target.get("parentId") is None:
                 raise ServiceError("invalid-reparent", 400, {"conversationId": conversation_id, "reason": "cannot-reparent-root"})
             new_parent = self._session.get_conversation(new_parent_id)
             if new_parent is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": new_parent_id})
-            if target["lifecycle"] == "closed" or new_parent["lifecycle"] == "closed":
+            if (
+                target["lifecycle"] == "closed"
+                or new_parent["lifecycle"] == "closed"
+                or self._session.is_closing(conversation_id)
+                or self._session.is_closing(new_parent_id)
+            ):
                 raise ServiceError("conversation-closed", 409)
             if new_parent_id == conversation_id or self.is_descendant(conversation_id, new_parent_id):
                 raise ServiceError("conversation-cycle", 400, {"conversationId": conversation_id, "newParentId": new_parent_id})
@@ -521,33 +529,144 @@ class ConversationRegistry:
         return res
 
     async def close(self, conversation_id: str) -> dict[str, Any]:
-        """Close a non-active conversation (releasing its slot in parent's maxActiveChildren)."""
-        self._session._ensure_open()
-        drv = self._session.drivers.get(conversation_id)
-        if drv is not None and drv.is_running:
-            await self._session.cancel_conversation(conversation_id, cascade_children=True)
-        else:
-            await self._session.compactor.cancel_conversation(conversation_id)
+        """Idempotently and convergently close ``conversation_id`` and its full subtree (rejecting root with 409 cannot-close-root)."""
+        res = await close_conversation_subtree(self._session, conversation_id)
+        return res["record"]
 
-        def _commit() -> dict[str, Any]:
-            conv = self._session.get_conversation(conversation_id)
-            if conv is None:
-                raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
-            if conv["lifecycle"] == "closed":
-                return clone(conv)
-            stamp = now()
-            upd = clone(conv)
-            upd["lifecycle"] = "closed"
-            upd.pop("pauseReason", None)
-            upd.pop("pauseNote", None)
-            upd["closedAt"] = stamp
-            upd["updatedAt"] = stamp
-            self._session.commit_changes([conversation_change(upd)])
-            return clone(upd)
 
-        res = await self._session.run_with_commit_lock(_commit)
-        self._session.notify_state_change()
-        return res
+async def close_conversation_subtree(
+    session: Any,
+    conversation_id: str,
+    *,
+    required_ancestor: str | None = None,
+) -> dict[str, Any]:
+    """Convergent, race-free, cancellation-safe subtree close kernel shared by host API & ``conversation_close``.
+
+    Returns ``{"record": ConversationRecord, "closedSubtreeCount": int, "alreadyClosed": bool}``.
+    """
+    session.ensure_compatible()
+
+    marked_ids: set[str] = set()
+
+    def _mark_closing_locked(ids: list[str]) -> None:
+        for cid in ids:
+            if cid not in marked_ids:
+                marked_ids.add(cid)
+                session._closing_conversations[cid] = session._closing_conversations.get(cid, 0) + 1
+
+    def _release_closing_sync() -> bool:
+        had_marked = bool(marked_ids)
+        for cid in marked_ids:
+            cur = session._closing_conversations.get(cid, 0) - 1
+            if cur <= 0:
+                session._closing_conversations.pop(cid, None)
+            else:
+                session._closing_conversations[cid] = cur
+        marked_ids.clear()
+        return had_marked
+
+    cancelled_hitl: list[dict[str, Any]] = []
+    cleanup_bg_ids: list[str] = []
+    result_payload: dict[str, Any] | None = None
+    did_settle = False
+
+    try:
+        while True:
+            def _step_locked() -> tuple[str, list[str], dict[str, Any] | None]:
+                conv = session.get_conversation(conversation_id)
+                if conv is None:
+                    raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
+                root_id = session.root_conversation_id()
+                if conversation_id == root_id:
+                    raise ServiceError("cannot-close-root", 409, {"conversationId": root_id})
+                if required_ancestor is not None:
+                    if not session.conversations.is_descendant(required_ancestor, conversation_id):
+                        raise ServiceError(
+                            "not-descendant",
+                            403,
+                            {"callerId": required_ancestor, "targetId": conversation_id},
+                        )
+
+                subtree = session.conversations._subtree_nodes(conversation_id)
+                all_ids = [n["conversationId"] for n in subtree]
+                _mark_closing_locked(all_ids)
+
+                # Quiesce ALL subtree nodes (including already-closed intermediates) BEFORE fast-return!
+                live_ids = [
+                    tid
+                    for tid in all_ids
+                    if (
+                        ((d := session.drivers.get(tid)) is not None and d.is_running)
+                        or session.compactor.is_running(tid)
+                    )
+                ]
+                if live_ids:
+                    return ("quiesce", all_ids, None)
+
+                stamp = now()
+                changes: list[dict[str, Any]] = []
+                had_business_settlement = False
+                closed_count = 0
+
+                for tid in all_ids:
+                    c_changes, c_hitl, c_biz, c_became_closed = settle_conversation_for_stop_locked(
+                        session, tid, closing=True, stamp=stamp
+                    )
+                    changes.extend(c_changes)
+                    cancelled_hitl.extend(c_hitl)
+                    if c_biz:
+                        had_business_settlement = True
+                    if c_became_closed:
+                        closed_count += 1
+
+                fg_ch = maybe_reset_foreground_on_close(
+                    session.journal.records, set(all_ids), stamp=stamp
+                )
+                if fg_ch is not None:
+                    changes.append(fg_ch)
+
+                if changes:
+                    if had_business_settlement:
+                        session.commit_with_timeline_point(changes, kind="conversation-turn")
+                    else:
+                        session.commit_changes(changes)
+
+                final_rec = session.get_conversation(conversation_id)
+                assert final_rec is not None
+                return (
+                    "done",
+                    all_ids,
+                    {
+                        "record": clone(final_rec),
+                        "closedSubtreeCount": closed_count,
+                        "alreadyClosed": closed_count == 0,
+                    },
+                )
+
+            action, ids_snapshot, payload = await session.run_with_commit_lock(_step_locked)
+            if action == "done":
+                assert payload is not None
+                result_payload = payload
+                cleanup_bg_ids = ids_snapshot
+                did_settle = True
+                break
+
+            for tid in ids_snapshot:
+                drv = session.drivers.get(tid)
+                if drv is not None and drv.is_running:
+                    await drv.abort_for_cancel()
+                await session.compactor.cancel_conversation(tid)
+    finally:
+        had_marked = _release_closing_sync()
+        if cancelled_hitl:
+            session.interactions.finalize_settled_records(cancelled_hitl)
+        if did_settle or had_marked:
+            session.notify_state_change()
+
+    if cleanup_bg_ids:
+        await session._stop_background_tasks_shielded(cleanup_bg_ids)
+    assert result_payload is not None
+    return result_payload
 
 
 async def spawn_child_conversation(
@@ -581,7 +700,7 @@ async def spawn_child_conversation(
         parent = session.get_conversation(parent_cid)
         if parent is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": parent_cid})
-        if parent.get("lifecycle") == "closed":
+        if parent.get("lifecycle") == "closed" or session.is_closing(parent_cid):
             raise ServiceError("conversation-closed", 409, {"conversationId": parent_cid})
         parent_profile_id = parent["profileKey"]
         parent_profile = session.get_profile(parent_profile_id)
@@ -751,7 +870,7 @@ async def spawn_child_conversation(
             parsed_res = _parse_spawn_resolution(raw_res)
 
         def _commit_spawn() -> dict[str, Any]:
-            if session._closed or any(ev.is_set() for ev in cancel_events):
+            if session._closed or session.is_closing(parent_cid) or any(ev.is_set() for ev in cancel_events):
                 raise ServiceError("cancelled", 499)
             parent = session.get_conversation(parent_cid)
             parent_turn = session.journal.records.get(f"conv:{parent_cid}:turn:{turn_id}")
@@ -958,6 +1077,7 @@ async def spawn_child_conversation(
         "profileId": rec["profileKey"],
         "retention": rec["retention"],
         "lifecycle": rec["lifecycle"],
+        "acceptsSend": True,
         "depth": rec["depth"],
         "remainingDepth": rec["remainingDepth"],
         **({"metadata": clone(rec["metadata"])} if "metadata" in rec else {}),

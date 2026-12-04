@@ -17,12 +17,20 @@ from ..definitions.provider import (
     resolve_effective_provider,
     strip_model_transport_overrides,
 )
-from ..definitions.tool import LAYER7_NOTICE_NAMES
 from ..errors import ModelError
 from ..util.json_copy import (
     all_finite_json,
     parse_strict_finite_json,
     utf8_codepoint_prefix,
+)
+from .projection import (
+    clear_real_tool_calls,
+    extract_assistant_text,
+    has_live_image_part,
+    live_image_part,
+    record_synthetic_calls,
+    resolve_synthetic_tool_projection,
+    strip_trailing_layer7_notices,
 )
 from .proxy import ProxyConfig, normalize_proxy_config
 from .sse import SseEvent
@@ -64,45 +72,71 @@ _ANTHROPIC_RAW_FALLBACK_BYTES = 8_192
 def _encode_user_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     parts = message.get("parts")
     blocks: list[dict[str, Any]] = []
-    if parts:
+    saw_text = False
+    if isinstance(parts, (list, tuple)) and parts:
         for p in parts:
+            if not isinstance(p, dict):
+                continue
             if p.get("type") == "text":
-                if p.get("text"):
-                    blocks.append({"type": "text", "text": p["text"]})
-            elif p.get("type") == "image" and isinstance(p.get("data"), str):
-                blocks.append({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": p["mediaType"],
-                        "data": p["data"],
-                    },
-                })
+                t = p.get("text")
+                if isinstance(t, str) and t:
+                    saw_text = True
+                    blocks.append({"type": "text", "text": t})
+            else:
+                img = live_image_part(p)
+                if img is not None:
+                    media_type, data = img
+                    blocks.append({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data,
+                        },
+                    })
+        if not saw_text:
+            raw_c = message.get("content")
+            if isinstance(raw_c, str) and raw_c:
+                blocks.insert(0, {"type": "text", "text": raw_c})
         if not blocks:
-            blocks.append({"type": "text", "text": message.get("content") or " "})
+            blocks.append({"type": "text", "text": " "})
         return blocks
-    content = message.get("content", "")
-    return [{"type": "text", "text": content if content else " "}]
+    content = message.get("content")
+    return [{"type": "text", "text": content if isinstance(content, str) and content else " "}]
 
 
 def _encode_tool_result_block(message: dict[str, Any]) -> dict[str, Any]:
     parts = message.get("parts")
-    if parts and any(p.get("type") == "image" and isinstance(p.get("data"), str) for p in parts):
+    if has_live_image_part(parts):
         tr_content: str | list[dict[str, Any]] = []
+        saw_text = False
         for p in parts:
-            if p.get("type") == "text" and p.get("text"):
-                tr_content.append({"type": "text", "text": p["text"]})
-            elif p.get("type") == "image" and isinstance(p.get("data"), str):
-                tr_content.append({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": p["mediaType"],
-                        "data": p["data"],
-                    },
-                })
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "text":
+                t = p.get("text")
+                if isinstance(t, str) and t:
+                    saw_text = True
+                    tr_content.append({"type": "text", "text": t})
+            else:
+                img = live_image_part(p)
+                if img is not None:
+                    media_type, data = img
+                    tr_content.append({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data,
+                        },
+                    })
+        if not saw_text:
+            raw_c = message.get("content")
+            if isinstance(raw_c, str) and raw_c and raw_c != "[image attachment]":
+                tr_content.insert(0, {"type": "text", "text": raw_c})
     else:
-        tr_content = message.get("content", "")
+        raw_c = message.get("content")
+        tr_content = raw_c if isinstance(raw_c, str) else ""
 
     block: dict[str, Any] = {
         "type": "tool_result",
@@ -220,34 +254,41 @@ def _wire_input(
     if system_blocks:
         result["system"] = system_blocks
 
-    # 3. Conversation messages (coalescing contiguous tool_results into user start & skipping unsigned reasoning)
+    # 3. Conversation messages: unconditionally strip trailing Layer 7 notices, project
+    #    synthetic pairs to user, coalesce tool_results, and keep emitted_asst_signed 1-to-1.
     raw_non_sys = [m for m in payload["messages"] if m["role"] != "system"]
-    trailing_notices_rev: list[str] = []
-    non_sys = list(raw_non_sys)
-    if not is_sideband:
-        while len(non_sys) >= 2:
-            penultimate = non_sys[-2]
-            tail = non_sys[-1]
-            tcs = penultimate.get("toolCalls") or ()
-            if (
-                penultimate.get("role") == "assistant"
-                and penultimate.get("synthetic") is True
-                and len(tcs) == 1
-                and tcs[0].get("name") in LAYER7_NOTICE_NAMES
-                and tail.get("role") == "tool"
-                and tail.get("callId") == tcs[0].get("id")
-            ):
-                notice_text = tail.get("content", "")
-                if notice_text:
-                    trailing_notices_rev.append(notice_text)
-                non_sys = non_sys[:-2]
-            else:
-                break
-    trailing_notices = list(reversed(trailing_notices_rev))
+    non_sys, trailing_notices = strip_trailing_layer7_notices(raw_non_sys)
 
     anth_messages: list[dict[str, Any]] = []
+    emitted_asst_signed: list[bool] = []
+    synthetic_calls: dict[str, tuple[str, str]] = {}
     sideband_closed_anchor: tuple[int, int] | None = None
-    has_unsigned_assistant_since_last_real_user = False
+
+    def _push_user_blocks(blocks: list[dict[str, Any]]) -> None:
+        if not blocks:
+            return
+        if anth_messages and anth_messages[-1]["role"] == "user":
+            anth_messages[-1]["content"].extend(blocks)
+        else:
+            anth_messages.append({"role": "user", "content": list(blocks)})
+            emitted_asst_signed.append(True)
+
+    def _push_assistant_blocks(blocks: list[dict[str, Any]], *, starts_signed: bool) -> None:
+        if not blocks:
+            return
+        if anth_messages and anth_messages[-1]["role"] == "assistant":
+            stripped = [
+                b
+                for b in blocks
+                if b.get("type") not in ("thinking", "redacted_thinking")
+            ]
+            if stripped:
+                anth_messages[-1]["content"].extend(stripped)
+            # Merged assistant can never be trusted as starting with a single valid signed turn.
+            emitted_asst_signed[-1] = False
+        else:
+            anth_messages.append({"role": "assistant", "content": list(blocks)})
+            emitted_asst_signed.append(starts_signed)
 
     for idx, msg in enumerate(non_sys):
         is_sideband_tail = is_sideband and idx == len(non_sys) - 1 and msg["role"] == "user"
@@ -256,6 +297,28 @@ def _wire_input(
 
         role = msg["role"]
         if role == "tool":
+            proj = resolve_synthetic_tool_projection(msg, synthetic_calls)
+            if proj is not None:
+                if proj.kind == "raw_anchor":
+                    _push_user_blocks(_encode_user_blocks(msg))
+                else:
+                    u_blocks: list[dict[str, Any]] = []
+                    if proj.text:
+                        u_blocks.append({"type": "text", "text": proj.text})
+                    for media_type, data in proj.live_images:
+                        u_blocks.append({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data,
+                            },
+                        })
+                    if not u_blocks:
+                        u_blocks.append({"type": "text", "text": " "})
+                    _push_user_blocks(u_blocks)
+                continue
+
             tr_block = _encode_tool_result_block(msg)
             if anth_messages and anth_messages[-1]["role"] == "user" and all(
                 b.get("type") == "tool_result" for b in anth_messages[-1]["content"]
@@ -271,21 +334,28 @@ def _wire_input(
                 anth_messages[-1]["content"].insert(insert_at, tr_block)
             else:
                 anth_messages.append({"role": "user", "content": [tr_block]})
+                emitted_asst_signed.append(True)
             continue
 
         if role == "user":
-            has_unsigned_assistant_since_last_real_user = False
-            u_blocks = _encode_user_blocks(msg)
-            if anth_messages and anth_messages[-1]["role"] == "user":
-                anth_messages[-1]["content"].extend(u_blocks)
-            else:
-                anth_messages.append({"role": "user", "content": u_blocks})
+            _push_user_blocks(_encode_user_blocks(msg))
             continue
 
         if role == "assistant":
+            is_synthetic = msg.get("synthetic") is True
+            tool_calls = msg.get("toolCalls") or ()
+            if is_synthetic and tool_calls:
+                record_synthetic_calls(tool_calls, synthetic_calls)
+                syn_text = extract_assistant_text(msg)
+                if syn_text:
+                    _push_assistant_blocks([{"type": "text", "text": syn_text}], starts_signed=False)
+                continue
+
+            if not is_synthetic and tool_calls:
+                clear_real_tool_calls(tool_calls, synthetic_calls)
+
             a_blocks: list[dict[str, Any]] = []
             emitted_text = False
-            is_synthetic = msg.get("synthetic") is True
             msg_origin = msg.get("model")
             if is_synthetic:
                 origin_ok = False
@@ -298,6 +368,8 @@ def _wire_input(
             else:
                 origin_ok = isinstance(msg_origin, str) and msg_origin != ""
             for b in msg.get("blocks") or ():
+                if not isinstance(b, dict):
+                    continue
                 btype = b.get("type")
                 if btype == "reasoning":
                     if origin_ok:
@@ -311,14 +383,14 @@ def _wire_input(
                                 "thinking": b.get("text", ""),
                                 "signature": sig,
                             })
-                elif btype == "text" and b.get("text"):
+                elif btype == "text" and isinstance(b.get("text"), str) and b["text"]:
                     emitted_text = True
                     a_blocks.append({"type": "text", "text": b["text"]})
 
-            if not emitted_text and msg.get("content"):
+            if not emitted_text and isinstance(msg.get("content"), str) and msg["content"]:
                 a_blocks.append({"type": "text", "text": msg["content"]})
 
-            for call in msg.get("toolCalls") or ():
+            for call in tool_calls:
                 a_blocks.append({
                     "type": "tool_use",
                     "id": call["id"],
@@ -329,13 +401,8 @@ def _wire_input(
             if not a_blocks:
                 a_blocks.append({"type": "text", "text": " "})
 
-            if a_blocks[0].get("type") not in ("thinking", "redacted_thinking"):
-                has_unsigned_assistant_since_last_real_user = True
-
-            if anth_messages and anth_messages[-1]["role"] == "assistant":
-                anth_messages[-1]["content"].extend(a_blocks)
-            else:
-                anth_messages.append({"role": "assistant", "content": a_blocks})
+            starts_signed = a_blocks[0].get("type") in ("thinking", "redacted_thinking")
+            _push_assistant_blocks(a_blocks, starts_signed=starts_signed)
 
     # Guarantee outbound messages[0].role == "user"
     if not anth_messages or anth_messages[0]["role"] != "user":
@@ -343,6 +410,7 @@ def _wire_input(
             0,
             {"role": "user", "content": [{"type": "text", "text": "[Conversation context]"}]},
         )
+        emitted_asst_signed.insert(0, True)
         if sideband_closed_anchor is not None:
             sideband_closed_anchor = (sideband_closed_anchor[0] + 1, sideband_closed_anchor[1])
 
@@ -369,21 +437,20 @@ def _wire_input(
 
     result["messages"] = anth_messages
 
-    last_real_user_idx = -1
+    # 5. Extended Thinking eligibility: scan for last PURE user message (non-empty & zero tool_result).
+    last_pure_user_idx = -1
     for m_idx, m in enumerate(anth_messages):
-        if m.get("role") == "user" and any(
-            isinstance(b, dict) and b.get("type") != "tool_result"
-            for b in (m.get("content") or ())
+        c_blocks = m.get("content") or ()
+        if (
+            m.get("role") == "user"
+            and len(c_blocks) > 0
+            and all(isinstance(b, dict) and b.get("type") != "tool_result" for b in c_blocks)
         ):
-            last_real_user_idx = m_idx
+            last_pure_user_idx = m_idx
 
-    tail_has_unsigned_assistant = has_unsigned_assistant_since_last_real_user or any(
-        m.get("role") == "assistant"
-        and (
-            not m.get("content")
-            or m["content"][0].get("type") not in ("thinking", "redacted_thinking")
-        )
-        for m in anth_messages[last_real_user_idx + 1 :]
+    tail_has_unsigned_assistant = any(
+        anth_messages[i].get("role") == "assistant" and not emitted_asst_signed[i]
+        for i in range(last_pure_user_idx + 1, len(anth_messages))
     )
 
     if trailing_notices:
@@ -395,6 +462,7 @@ def _wire_input(
                 "role": "user",
                 "content": [{"type": "text", "text": notice_text} for notice_text in trailing_notices],
             })
+            emitted_asst_signed.append(True)
 
     effort = payload.get("reasoningEffort")
     if (

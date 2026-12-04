@@ -9,13 +9,17 @@ import {
   conversationChange,
   loadConversationMessages,
   loadQueuedPendingDirectives,
+  maybeResetForegroundOnClose,
   messageChange,
   messageKey,
   parseStoredMessage,
+  pendingDirectiveChange,
+  sessionMetaChange,
   SIDEBAND_PREFIX,
   sidebandChange,
   turnChange,
   type ConversationRecord,
+  type SessionMetaRecord,
   type SidebandRunRecord,
   type StoredMessage,
   type TurnRecord,
@@ -25,7 +29,7 @@ import type { Change } from '../../storage/journal.js';
 import { runDetachedFromCommitLock, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
-import { hasIdleWakeableInbox } from '../collaboration/inbox.js';
+import { cancelQueuedInboxChanges, hasIdleWakeableInbox } from '../collaboration/inbox.js';
 import {
   approvalDeniedReceipt,
   approvalTimeoutReceipt,
@@ -65,6 +69,8 @@ export type SessionRecoveryContext = {
   readonly allConversations: () => readonly ConversationRecord[];
   readonly peekConversation: (cid: string) => ConversationRecord | undefined;
   readonly adoptConversation: (conv: ConversationRecord) => void;
+  readonly getSessionMeta: () => SessionMetaRecord;
+  readonly adoptMeta: (meta: SessionMetaRecord) => void;
   readonly pendingAttemptChanges: () => Change[];
   readonly commitChanges: (changes: readonly Change[], options?: { readonly safePoint?: boolean }) => number;
   readonly syncAllDrivers: () => void;
@@ -433,14 +439,22 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
 
   // 5. Conversations left `active` (preserving `paused` untouched!)
   const recoveredConversations: string[] = [];
+  const closedByRecovery = new Set<string>();
   for (const [cid, conv] of convUpdates) {
     if (conv.lifecycle === 'active' && !pendingInteractionConvs.has(cid)) {
       const isEphemeral = conv.retention === 'ephemeral';
+      if (isEphemeral) {
+        closedByRecovery.add(cid);
+        for (const rec of loadQueuedPendingDirectives(ctx.branchRecords, cid)) {
+          changes.push(pendingDirectiveChange({ ...rec, status: 'reclaimed', settledAt: stamp }));
+        }
+        changes.push(...cancelQueuedInboxChanges(ctx.branchRecords, cid, stamp));
+      }
       const nextConv: ConversationRecord = {
         ...conv,
         lifecycle: isEphemeral ? 'closed' : 'idle',
         activeTurnId: null,
-        ...(isEphemeral ? { closedAt: stamp } : {}),
+        ...(isEphemeral ? { stagedBackfills: [], closedAt: stamp } : {}),
       };
       convUpdates.set(cid, nextConv);
       changes.push(conversationChange(nextConv));
@@ -466,8 +480,17 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     }
   }
 
+  let nextMeta: SessionMetaRecord | null = null;
+  if (closedByRecovery.size > 0) {
+    nextMeta = maybeResetForegroundOnClose(ctx.getSessionMeta(), closedByRecovery);
+    if (nextMeta !== null) {
+      changes.push(sessionMetaChange(nextMeta));
+    }
+  }
+
   if (changes.length > 0) {
     ctx.commitChanges(changes, { safePoint: true });
+    if (nextMeta !== null) ctx.adoptMeta(nextMeta);
     for (const conv of convUpdates.values()) {
       ctx.adoptConversation(conv);
     }
@@ -516,7 +539,7 @@ export function resumeDriverRecoveredPendingInteractions(
   if (items.length === 0 || ctx.loopPromise !== null) return;
   const cid = ctx.host.conversationId;
   const conv = ctx.host.getConversation(cid);
-  if (conv === undefined || conv.lifecycle === 'closed') return;
+  if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
 
   const firstCall = items[0]!.call;
   const turnId = conv.activeTurnId ?? firstCall.turnId;
@@ -588,7 +611,7 @@ export function resumeDriverRecoveredPendingInteractions(
           ): Promise<void> => {
             await ctx.host.runWithCommitLock(async () => {
               const liveConv = ctx.host.getConversation(cid);
-              if (liveConv === undefined) return;
+              if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
               const stamp = now();
               const updatedCall: CallRecord = {
                 ...call,
@@ -693,7 +716,7 @@ export function resumeDriverRecoveredPendingInteractions(
             let blocked = false;
             await ctx.host.runWithCommitLock(async () => {
               liveConv = ctx.host.getConversation(cid);
-              if (liveConv === undefined) {
+              if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid) || signal.aborted) {
                 blocked = true;
                 return;
               }

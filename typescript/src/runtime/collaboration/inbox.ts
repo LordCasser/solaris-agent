@@ -297,6 +297,22 @@ export function prepareHostPostEvent(
   return { record, coalesced: false, coalesceCount: 1 };
 }
 
+/** Build durable cancellation changes for every `status === 'queued'` inbox record of `conversationId`. */
+export function cancelQueuedInboxChanges(
+  records: ReadonlyMap<string, unknown>,
+  conversationId: string,
+  stamp = now(),
+): Change[] {
+  const queued = loadQueuedInbox(records, conversationId);
+  return queued.map(item =>
+    inboxChange({
+      ...item,
+      status: 'cancelled',
+      cancelledAt: stamp,
+    }),
+  );
+}
+
 function findAnySessionProducer(records: ReadonlyMap<string, unknown>, artifactRef: string): string | undefined {
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {

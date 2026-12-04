@@ -2284,26 +2284,29 @@ def test_anthropic_thinking_auto_omission_three_scenarios_and_effort_max(tmp_pat
                 resolve_credential=lambda _r: "secret",
             )
             try:
-                # Scenario A: post_event wake + effort="high" -> omits thinking on synthetic wake, restores on real user turn!
+                # Scenario A (v0.17.0): post_event wake projects synthetic inbox delivery as a pure role='user'
+                # message -> NO [Conversation context] shim needed AND Extended Thinking stays ENABLED!
                 sess_a = await srv.create_session(session_id="s-post", profile_id="main")
                 await sess_a.post_event(source="cron", content="wake from empty", wake="always")
                 await sess_a.when_idle(timeout_s=5.0)
                 assert sess_a.turns("main")[-1]["status"] == "completed"
-                assert anth_bodies[-1]["messages"][0]["content"][0]["text"] == "[Conversation context]"
-                assert "thinking" not in anth_bodies[-1]
+                assert anth_bodies[-1]["messages"][0]["role"] == "user"
+                assert '<runtime_event name="conversation_inbox_delivery">' in anth_bodies[-1]["messages"][0]["content"][0]["text"]
+                assert anth_bodies[-1]["thinking"] == {"type": "enabled", "budget_tokens": 3072}
 
                 await sess_a.submit("Now real human follow-up " + ("h" * 200))
                 await sess_a.when_idle(timeout_s=5.0)
                 assert "thinking" in anth_bodies[-1]
                 assert anth_bodies[-1]["thinking"] == {"type": "enabled", "budget_tokens": 3072}
 
-                # Second post_event wake AFTER a signed thinking turn -> STILL omits thinking!
+                # Second post_event wake AFTER a signed thinking turn -> STILL projects as user and keeps thinking ENABLED!
                 await sess_a.post_event(source="cron", content="second tick", wake="always")
                 await sess_a.when_idle(timeout_s=5.0)
                 assert sess_a.turns("main")[-1]["status"] == "completed"
-                assert "thinking" not in anth_bodies[-1]
+                assert anth_bodies[-1]["thinking"] == {"type": "enabled", "budget_tokens": 3072}
 
-                # Scenario B: Compaction + effort="high" -> post_event wake after compaction omits thinking, real user restores!
+                # Scenario B (v0.17.0): Compaction + post_event wake -> compacted_context_anchor & inbox both project
+                # as pure user context so Extended Thinking stays ENABLED without [Conversation context] shim!
                 await sess_a.submit("Extra turn for compaction " + ("k" * 200))
                 await sess_a.when_idle(timeout_s=5.0)
                 cv = await sess_a.compact("main")
@@ -2311,8 +2314,9 @@ def test_anthropic_thinking_auto_omission_three_scenarios_and_effort_max(tmp_pat
                 await sess_a.post_event(source="watcher", content="post-compact wake", wake="always")
                 await sess_a.when_idle(timeout_s=5.0)
                 assert sess_a.turns("main")[-1]["status"] == "completed"
-                assert anth_bodies[-1]["messages"][0]["content"][0]["text"] == "[Conversation context]"
-                assert "thinking" not in anth_bodies[-1]
+                assert anth_bodies[-1]["messages"][0]["role"] == "user"
+                assert anth_bodies[-1]["messages"][0]["content"][0]["text"] != "[Conversation context]"
+                assert anth_bodies[-1]["thinking"] == {"type": "enabled", "budget_tokens": 3072}
 
                 await sess_a.submit("Real user after compaction")
                 await sess_a.when_idle(timeout_s=5.0)

@@ -21,6 +21,7 @@ import { now } from '../../util/time.js';
 import { onDemandSkillEntriesFor, resolveProfileAllowedSkillIds } from '../../surface/skills.js';
 import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
 import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
+import { parseCloseArguments, runConversationClose } from '../collaboration/close.js';
 import { hasActiveWakeableInbox, resolveSessionArtifactProducer } from '../collaboration/inbox.js';
 import { parseObserveArguments, runConversationObserve } from '../collaboration/observe.js';
 import { parseSendArguments, runConversationSend } from '../collaboration/send.js';
@@ -63,7 +64,7 @@ import type { ScheduledCall } from '../scheduler/turnScheduler.js';
 import { canReadConversationTaskBoard, parseTaskBoardArguments } from '../taskboard.js';
 import { referencePrepared } from '../tools/arguments.js';
 import { CONTINUATION_REF, readArtifactPage } from '../tools/evidence.js';
-import { errorContent } from '../tools/projection.js';
+import { collaborationErrorReceiptAndRecord, errorContent } from '../tools/projection.js';
 import { callChange } from '../tools/records.js';
 import { evaluateTurnOutput } from '../tools/submitTurnOutput.js';
 import {
@@ -190,39 +191,74 @@ export function admitAskUser(env: BuiltinAdmissionEnv, entry: BatchEntry, rawPar
       const exitSuspend = ctx.enterSuspendPhase();
       const exitHitl = ctx.quotaTracker.enterHitlWait();
       try {
+        if (callSignal.aborted || batchAbort.signal.aborted) {
+          await commitCallTerminal(entry, {
+            status: 'failed',
+            content: errorContent('cancelled', 'ask_user interaction was cancelled.'),
+            isError: true,
+            error: { code: 'cancelled' },
+            prepared: askArgs,
+            dispatchStarted: false,
+          });
+          return;
+        }
         const cfg = batchProfile.humanInteraction;
         const timeoutMs = askArgs.timeoutMs ?? cfg?.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS;
         const timeoutBehavior = cfg?.onAskTimeout ?? 'return_timeout_notice';
-        const { record: interaction, settled } = await ctx.host.interactions.createPending({
-          conversationId: cid,
-          turnId,
-          callRef: entry.callRef,
-          kind: 'ask_user',
-          payload: {
-            question: askArgs.question,
-            ...(askArgs.options === undefined ? {} : { options: askArgs.options }),
-            ...(askArgs.multiSelect === undefined ? {} : { multiSelect: askArgs.multiSelect }),
-            ...(askArgs.responseSchema === undefined ? {} : { responseSchema: askArgs.responseSchema }),
-          },
-          timeoutMs,
-          timeoutBehavior,
-          buildExtraChanges: interactionId => [
-            callChange({
-              callRef: entry.callRef,
-              callId: entry.callId,
-              conversationId: cid,
-              name: entry.name,
-              rawArguments: entry.persistedRawArguments,
-              prepared: referencePrepared(askArgs, ctx.host.artifactsDir),
-              status: 'running',
-              dispatchStarted: true,
-              interactionId,
-              turnId,
-              requestId,
-              ...(schedulingEnabled ? { schedule: { batchRef: responseRef, callId: entry.callId } } : {}),
-            }),
-          ],
-        });
+        let created: Awaited<ReturnType<typeof ctx.host.interactions.createPending>>;
+        try {
+          created = await ctx.host.interactions.createPending({
+            conversationId: cid,
+            turnId,
+            callRef: entry.callRef,
+            kind: 'ask_user',
+            payload: {
+              question: askArgs.question,
+              ...(askArgs.options === undefined ? {} : { options: askArgs.options }),
+              ...(askArgs.multiSelect === undefined ? {} : { multiSelect: askArgs.multiSelect }),
+              ...(askArgs.responseSchema === undefined ? {} : { responseSchema: askArgs.responseSchema }),
+            },
+            timeoutMs,
+            timeoutBehavior,
+            buildExtraChanges: interactionId => {
+              const liveConv = ctx.host.getConversation(cid);
+              if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+                throw new ServiceError('conversation-closed', 409, { conversationId: cid });
+              }
+              return [
+                callChange({
+                  callRef: entry.callRef,
+                  callId: entry.callId,
+                  conversationId: cid,
+                  name: entry.name,
+                  rawArguments: entry.persistedRawArguments,
+                  prepared: referencePrepared(askArgs, ctx.host.artifactsDir),
+                  status: 'running',
+                  dispatchStarted: true,
+                  interactionId,
+                  turnId,
+                  requestId,
+                  ...(schedulingEnabled ? { schedule: { batchRef: responseRef, callId: entry.callId } } : {}),
+                }),
+              ];
+            },
+          });
+        } catch (err) {
+          if (err instanceof ServiceError && (err.code === 'conversation-closed' || err.code === 'session-closed')) {
+            return;
+          }
+          const code = err instanceof ServiceError ? err.code : 'tool-error';
+          await commitCallTerminal(entry, {
+            status: 'failed',
+            content: errorContent(code, 'Failed to create ask_user interaction.'),
+            isError: true,
+            error: { code },
+            prepared: askArgs,
+            dispatchStarted: false,
+          }).catch(() => undefined);
+          return;
+        }
+        const { record: interaction, settled } = created;
 
         const outcome = await raceWithAbort(settled, AbortSignal.any([callSignal, batchAbort.signal]));
         if (outcome === 'aborted' || outcome.status === 'cancelled') {
@@ -278,19 +314,25 @@ export function admitAskUser(env: BuiltinAdmissionEnv, entry: BatchEntry, rawPar
   });
 }
 
-/** Admit built-in Conversation Collaboration tools (`spawn` / `observe` / `ask` / `send` / `cancel`). */
+/** Admit built-in Conversation Collaboration tools (`spawn` / `observe` / `ask` / `send` / `cancel` / `close`). */
 export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntry, rawParsed: unknown): void {
   const {
-    ctx, cid, turnId, schedulingTurn, batchAbort, nonAckRefs, allCallPromises, scheduledBatch,
+    ctx, cid, turnId, capabilities, schedulingTurn, batchAbort, nonAckRefs, allCallPromises, scheduledBatch,
     commitCallTerminal, failCallImmediately, makeCancelQueued,
   } = env;
+  const callerCanSpawn = capabilities.canSpawn;
+
+  const failCollabImmediately = (err: unknown): void => {
+    const outcome = collaborationErrorReceiptAndRecord(err, entry.name, callerCanSpawn);
+    failCallImmediately(entry, outcome.error.code, outcome.error.message, outcome.error.details);
+  };
 
   if (entry.name === 'conversation_observe') {
     let obsArgs: ReturnType<typeof parseObserveArguments>;
     try {
       obsArgs = parseObserveArguments(rawParsed);
-    } catch {
-      failCallImmediately(entry, 'invalid-arguments', 'Invalid conversation_observe arguments.');
+    } catch (err) {
+      failCollabImmediately(err);
       return;
     }
     if (!obsArgs.wait) {
@@ -302,6 +344,9 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
         mode: 'control',
         start: async callSignal => {
           try {
+            if (callSignal.aborted || batchAbort.signal.aborted || ctx.pendingCancel !== null) {
+              throw new ServiceError('cancelled');
+            }
             const res = await runConversationObserve(obsArgs, {
               callerId: cid,
               signal: callSignal,
@@ -321,13 +366,12 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
               dispatchStarted: true,
             });
           } catch (err) {
-            const code = err instanceof ServiceError ? err.code : 'tool-error';
-            const msg = err instanceof Error ? err.message : 'conversation_observe failed';
+            const outcome = collaborationErrorReceiptAndRecord(err, entry.name, callerCanSpawn);
             await commitCallTerminal(entry, {
               status: 'failed',
-              content: errorContent(code, msg),
+              content: outcome.content,
               isError: true,
-              error: { code, message: msg },
+              error: outcome.error,
               prepared: obsArgs,
               dispatchStarted: true,
             });
@@ -350,8 +394,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
         }
       }
     } catch (err) {
-      const code = err instanceof ServiceError ? err.code : 'conversation-not-found';
-      failCallImmediately(entry, code, 'Unknown target conversation for observe.');
+      failCollabImmediately(err);
       return;
     }
 
@@ -361,8 +404,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
         preAcquiredRelease = ctx.host.waitGraph.tryAcquireWaitEdge(cid, targetIds);
       }
     } catch (err) {
-      const code = err instanceof ServiceError ? err.code : 'deadlock-detected';
-      failCallImmediately(entry, code, 'Cyclic cross-conversation wait detected (deadlock-detected).');
+      failCollabImmediately(err);
       return;
     }
 
@@ -376,6 +418,9 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
         const releaseWait = schedulingTurn.beginWait();
         const exitSuspend = ctx.enterSuspendPhase();
         try {
+          if (callSignal.aborted || batchAbort.signal.aborted || ctx.pendingCancel !== null) {
+            throw new ServiceError('cancelled');
+          }
           const res = await runConversationObserve(
             obsArgs,
             {
@@ -400,13 +445,12 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
           });
         } catch (err) {
           preAcquiredRelease?.();
-          const code = err instanceof ServiceError ? err.code : 'tool-error';
-          const msg = err instanceof Error ? err.message : 'conversation_observe failed';
+          const outcome = collaborationErrorReceiptAndRecord(err, entry.name, callerCanSpawn);
           await commitCallTerminal(entry, {
             status: 'failed',
-            content: errorContent(code, msg),
+            content: outcome.content,
             isError: true,
-            error: { code, message: msg },
+            error: outcome.error,
             prepared: obsArgs,
             dispatchStarted: true,
           });
@@ -423,7 +467,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
     return;
   }
 
-  // `conversation_spawn`, `conversation_send`, `conversation_cancel` -> Lane 1 (`control`)
+  // `conversation_spawn`, `conversation_send`, `conversation_cancel`, `conversation_close` -> Lane 1 (`control`)
   // `conversation_ask` -> Lane 3 (`parallel`, async sideband call, registered in DependencyWaitGraph!)
   const isAsk = entry.name === 'conversation_ask';
   let preAcquiredAskEdge: (() => void) | undefined;
@@ -431,19 +475,18 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
   if (isAsk) {
     try {
       parsedAskArgs = parseAskArguments(rawParsed);
-    } catch {
-      failCallImmediately(entry, 'invalid-arguments', 'Invalid conversation_ask arguments.');
+    } catch (err) {
+      failCollabImmediately(err);
       return;
     }
     if (parsedAskArgs.targetId === cid) {
-      failCallImmediately(entry, 'self-target-forbidden', 'A conversation cannot ask itself.');
+      failCollabImmediately(new ServiceError('self-target-forbidden', 400, { conversationId: cid }));
       return;
     }
     try {
       preAcquiredAskEdge = ctx.host.waitGraph.tryAcquireWaitEdge(cid, [parsedAskArgs.targetId]);
     } catch (err) {
-      const code = err instanceof ServiceError ? err.code : 'deadlock-detected';
-      failCallImmediately(entry, code, 'Cyclic cross-conversation ask/wait detected (deadlock-detected).');
+      failCollabImmediately(err);
       return;
     }
   }
@@ -455,6 +498,9 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
     mode: isAsk ? 'parallel' : 'control',
     start: async callSignal => {
       try {
+        if (callSignal.aborted || batchAbort.signal.aborted || ctx.pendingCancel !== null) {
+          throw new ServiceError('cancelled');
+        }
         let value: Record<string, unknown>;
         if (entry.name === 'conversation_spawn') {
           const parsed = parseSpawnArguments(rawParsed);
@@ -473,23 +519,32 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
           });
         } else if (entry.name === 'conversation_send') {
           const parsed = parseSendArguments(rawParsed);
-          value = await ctx.host.runWithCommitLock(async () =>
-            runConversationSend(parsed, {
+          value = await ctx.host.runWithCommitLock(async () => {
+            const liveCaller = ctx.host.getConversation(cid);
+            if (liveCaller === undefined || liveCaller.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+              throw new ServiceError('conversation-closed', 409, { conversationId: cid });
+            }
+            return runConversationSend(parsed, {
               callerId: cid,
               callRef: entry.callRef,
               records: ctx.host.records,
               getConversation: id => ctx.host.getConversation(id),
+              isClosing: id => ctx.host.isClosing(id),
               commitChanges: ch => ctx.host.commitChanges(ch),
               wakeTarget: (targetId, mode) => ctx.host.wakePeer(targetId, mode),
-            }),
-          );
+            });
+          });
         } else if (entry.name === 'conversation_cancel') {
           const parsed = parseCancelArguments(rawParsed);
           value = await runConversationCancel(parsed, {
             callerId: cid,
-            isDescendant: (anc, tgt) => ctx.host.isDescendant(anc, tgt),
-            hasConversation: id => ctx.host.getConversation(id) !== undefined,
-            cancelSubtree: targetId => ctx.host.cancelSubtree(targetId),
+            cancelSubtree: (targetId, requiredAncestor) => ctx.host.cancelSubtree(targetId, requiredAncestor),
+          });
+        } else if (entry.name === 'conversation_close') {
+          const parsed = parseCloseArguments(rawParsed);
+          value = await runConversationClose(parsed, {
+            callerId: cid,
+            closeSubtree: (targetId, requiredAncestor) => ctx.host.closeSubtree(targetId, requiredAncestor),
           });
         } else {
           ctx.activeToolCallRefs.add(entry.callRef);
@@ -509,13 +564,12 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
           dispatchStarted: true,
         });
       } catch (err) {
-        const code = err instanceof ServiceError ? err.code : 'tool-error';
-        const msg = err instanceof Error ? err.message : `${entry.name} failed`;
+        const outcome = collaborationErrorReceiptAndRecord(err, entry.name, callerCanSpawn);
         await commitCallTerminal(entry, {
           status: 'failed',
-          content: errorContent(code, msg),
+          content: outcome.content,
           isError: true,
-          error: { code, message: msg },
+          error: outcome.error,
           prepared: rawParsed,
           dispatchStarted: true,
         });
@@ -763,6 +817,10 @@ export async function executeBuiltinTool(
           let inFlightPending = false;
           try {
             await ctx.host.runWithCommitLock(async () => {
+              const liveConv = ctx.host.getConversation(cid);
+              if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+                throw new ServiceError('conversation-closed', 409, { conversationId: cid });
+              }
               if (attemptNumber === 1) {
                 ctx.host.commitChanges([
                   { id: `request:${reqRef}`, value: synthReq },
@@ -781,12 +839,22 @@ export async function executeBuiltinTool(
               streamIdleTimeoutMs,
               outbound: providerRequest,
             });
+            let closedBeforeCommit = false;
             await ctx.host.runWithCommitLock(async () => {
+              const liveConv = ctx.host.getConversation(cid);
+              if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+                closedBeforeCommit = true;
+                return;
+              }
               ctx.host.commitChanges([
                 { id: `attempt:${reqRef}:${attemptNumber}`, value: succeededAttempt(res, pending.startedAt, attemptNumber) },
               ]);
             });
             inFlightPending = false;
+            if (closedBeforeCommit) {
+              synthesisStatus = 'unavailable';
+              break;
+            }
             recallRequestRef = reqRef;
             const allowedRefs = new Set(baseFormatted.result.evidence.map(e => e.ref));
             const validated = validateSynthesisResult(res, allowedRefs);
@@ -806,8 +874,14 @@ export async function executeBuiltinTool(
                 : err instanceof ModelError || err instanceof ServiceError
                   ? err.code
                   : 'model-failed';
+              let closedBeforeCommit = false;
               try {
                 await ctx.host.runWithCommitLock(async () => {
+                  const liveConv = ctx.host.getConversation(cid);
+                  if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+                    closedBeforeCommit = true;
+                    return;
+                  }
                   failedCommitSeq = ctx.host.commitChanges([
                     {
                       id: `attempt:${reqRef}:${attemptNumber}`,
@@ -821,6 +895,10 @@ export async function executeBuiltinTool(
                 break;
               }
               inFlightPending = false;
+              if (closedBeforeCommit) {
+                synthesisStatus = 'unavailable';
+                break;
+              }
             }
             if (isRetryableModelError(err) && attemptNumber < retryPolicy.maxAttempts && !signal.aborted) {
               const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, err.retryAfterMs);
@@ -882,7 +960,10 @@ export async function executeBuiltinTool(
         throw new ServiceError('invalid-arguments', 400, { reason: 'task-board-disabled' });
       }
       const updated = await ctx.host.runWithCommitLock(async () => {
-        const conv = ctx.host.getConversation(cid)!;
+        const conv = ctx.host.getConversation(cid);
+        if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: cid });
+        }
         const existing = loadTaskBoard(ctx.host.records, cid);
         const stamp = now();
         const msgIndex = Math.max(0, conv.messageCount - 1);

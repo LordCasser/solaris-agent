@@ -34,6 +34,7 @@ const CONSUMER_ESM = `import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
   BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+  COLLABORATION_TOOL_NAMES,
   DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
@@ -47,6 +48,7 @@ import {
   MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
   MIN_TOOL_OUTPUT_BYTES,
   ModelError,
+  RESERVED_TOOL_NAMES,
   RETRYABLE_MODEL_CODES,
   SESSION_SCHEMA_VERSION,
   ServiceError,
@@ -74,6 +76,9 @@ assert.equal(INVALID_STREAM_REASONS.length, 16);
 assert.equal(INVALID_STREAM_REASONS.includes('invalid-delta'), true);
 assert.equal(MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES, 4096);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
+// v0.17.0: conversation_close reserved & ordered immediately after conversation_cancel
+assert.equal(RESERVED_TOOL_NAMES.includes('conversation_close'), true);
+assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_close'), COLLABORATION_TOOL_NAMES.indexOf('conversation_cancel') + 1);
 // v0.15.0: context-aware tool output limit constants & IEEE-754 resolvers
 assert.equal(TOOL_OUTPUT_BYTES_PER_TOKEN, 4);
 assert.equal(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, 0.10);
@@ -409,9 +414,18 @@ assert.equal(session.artifactSource('0'.repeat(64)), null);
 const srvSummaries = await server.listSessionSummaries();
 assert.ok(srvSummaries.some(s => s.sessionId === session.sessionId && s.status === 'ok' && s.isOpen === true));
 
-// Layer 1: child conversation create + forkSession + cold reopen + default neutral .lock & per-session-dir layout
+// Layer 1: child conversation create + v0.17.0 close() & 409 cannot-close-root + forkSession + cold reopen
 const child = await session.conversations.create({ conversationId: 'w1', parentId: 'main', profileId: 'worker' });
 assert.equal(child.record().depth, 1);
+await assert.rejects(
+  () => session.conversations.close('main'),
+  err => err instanceof ServiceError && err.code === 'cannot-close-root' && err.status === 409 && err.details?.conversationId === 'main',
+);
+const closedChild = await session.conversations.close('w1');
+assert.equal(closedChild.lifecycle, 'closed');
+assert.equal(typeof closedChild.closedAt, 'string');
+const closedAgain = await child.close();
+assert.equal(closedAgain.lifecycle, 'closed');
 const forked = await server.forkSession(session.sessionId, { metadata: { forkedFromPkg: true } });
 assert.notEqual(forked.sessionId, session.sessionId);
 assert.equal(forked.taskBoard('main')?.summary.done, 1);
@@ -539,6 +553,7 @@ const CONSUMER_TS = `import {
   type ConversationHandle,
   type ConversationMessagesPageOptions,
   type ConversationMessageSummariesOptions,
+  type ConversationRecord,
   type ConversationToolPool,
   type CustomProxyConfig,
   type DefaultProtocolOptions,
@@ -561,6 +576,7 @@ const CONSUMER_TS = `import {
   type MessageSummary,
   type MessageSummaryPage,
   type ModelErrorDetails,
+  type ModelMessage,
   type ModelRetryOptions,
   type NormalizedModelRetryPolicy,
   type OpenSessionOptions,
@@ -686,6 +702,12 @@ export async function typeCheck(server: AgentServer): Promise<void> {
     initialTasks: [{ id: 'init', title: 'Setup', status: 'pending' }],
   });
   const handle: ConversationHandle = session.conversations.foreground();
+  const closedRec: Promise<ConversationRecord> = session.conversations.close('w1');
+  const closedViaHandle: Promise<ConversationRecord> = handle.close();
+  const namedToolMsg: ModelMessage = { role: 'tool', callId: 'c1', name: 'runtime_event', content: 'ok', synthetic: true };
+  void closedRec;
+  void closedViaHandle;
+  void namedToolMsg;
   const board: TaskBoardRecord | null = handle.taskBoard();
   void board;
   const forkOpts: ForkSessionOptions = { metadata: { forked: true } };

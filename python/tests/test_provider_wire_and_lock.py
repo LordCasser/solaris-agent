@@ -47,10 +47,17 @@ def test_chat_completions_wire_synthetic_reasoning_and_tool_choice_and_response_
         "reasoningEffort": "medium",
     }
     wire = _wire_input(payload)
-    syn_assistant = wire["messages"][2]
-    assert syn_assistant["reasoning_content"] == ""
-    assert "synthetic" not in syn_assistant
-    assert "synthetic" not in wire["messages"][3]
+    # v0.17.0: synthetic tool pairs project to structured role='user' context (merged into adjacent user)
+    # with ZERO undeclared synthetic tool_calls and ZERO forged reasoning_content!
+    assert len(wire["messages"]) == 2
+    assert wire["messages"][0] == {"role": "system", "content": "sys"}
+    merged_user = wire["messages"][1]
+    assert merged_user["role"] == "user"
+    assert "hi" in merged_user["content"]
+    assert '<runtime_event name="conversation_consulted">{"ok":true}</runtime_event>' in merged_user["content"]
+    assert all("synthetic" not in m for m in wire["messages"])
+    assert all("tool_calls" not in m for m in wire["messages"])
+    assert all("reasoning_content" not in m for m in wire["messages"])
     assert wire["tool_choice"] == "none"
     assert wire["response_format"] == {"type": "json_object"}
     assert wire["reasoning_effort"] == "medium"

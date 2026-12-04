@@ -11,9 +11,12 @@ import { ServiceError } from '../../errors/serviceError.js';
 import { publicDiagnostics } from '../../llm/attempt.js';
 import {
   conversationChange,
+  maybeResetForegroundOnClose,
   messageChange,
+  sessionMetaChange,
   turnChange,
   type ConversationRecord,
+  type SessionMetaRecord,
   type TurnRecord,
 } from '../../records/conversation.js';
 import {
@@ -26,7 +29,7 @@ import { loadTaskBoard } from '../../records/taskBoard.js';
 import type { Change } from '../../storage/journal.js';
 import { canPersist, clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
-import { hasActiveWakeableInbox } from '../collaboration/inbox.js';
+import { cancelQueuedInboxChanges, hasActiveWakeableInbox } from '../collaboration/inbox.js';
 import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import { runConversationProbe, type SidebandPort } from '../sideband.js';
 import { checkTaskBoardCleanOnSettle } from '../taskboard.js';
@@ -90,7 +93,8 @@ export async function executeCompletionGate(
   const gateProfile = ctx.activeProfile();
   if (candidate.kind === 'reply' && gateProfile.completion.mode === 'strict') {
     await ctx.host.runWithCommitLock(async () => {
-      const conv = ctx.host.getConversation(cid)!;
+      const conv = ctx.host.getConversation(cid);
+      if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
       const stamp = now();
       const changes: Change[] = [];
       let cursor = conv.messageCount;
@@ -128,7 +132,8 @@ export async function executeCompletionGate(
     if (dirty !== null) {
       ctx.cleanBoardRemindedRev = dirty.rev;
       await ctx.host.runWithCommitLock(async () => {
-        const conv = ctx.host.getConversation(cid)!;
+        const conv = ctx.host.getConversation(cid);
+        if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
         const stamp = now();
         const changes: Change[] = [];
         let cursor = conv.messageCount;
@@ -299,7 +304,8 @@ export async function executeCompletionGate(
           ? decision.source.trim()
           : undefined;
         await ctx.host.runWithCommitLock(async () => {
-          const conv = ctx.host.getConversation(cid)!;
+          const conv = ctx.host.getConversation(cid);
+          if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
           const stamp = now();
           const changes: Change[] = [];
           let cursor = conv.messageCount;
@@ -345,7 +351,8 @@ export async function executeCompletionGate(
         ? decision.reason.trim()
         : undefined;
       await ctx.host.runWithCommitLock(async () => {
-        const conv = ctx.host.getConversation(cid)!;
+        const conv = ctx.host.getConversation(cid);
+        if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
         const stamp = now();
         const changes: Change[] = [];
         let cursor = conv.messageCount;
@@ -388,7 +395,17 @@ export async function executeCompletionGate(
 
   // 4. Commit terminal turn output + retention lifecycle transition atomically!
   await ctx.host.runWithCommitLock(async () => {
-    const conv = ctx.host.getConversation(cid)!;
+    const conv = ctx.host.getConversation(cid);
+    const rawTurn = ctx.host.records.get(`conv:${cid}:turn:${turnId}`);
+    if (
+      conv === undefined
+      || conv.lifecycle === 'closed'
+      || ctx.host.isClosing(cid)
+      || !isJsonObject(rawTurn)
+      || rawTurn.status !== 'running'
+    ) {
+      return;
+    }
     const stamp = now();
     const changes: Change[] = [];
     let msgCount = conv.messageCount;
@@ -425,14 +442,25 @@ export async function executeCompletionGate(
       output: resolvedOutput,
       outputKind,
       ...(candidate.kind === 'reply' && !hasCustomNormalizedOutput ? { responseRef: candidate.responseRef } : {}),
-      startedAt: isJsonObject(ctx.host.records.get(`conv:${cid}:turn:${turnId}`))
-        ? String((ctx.host.records.get(`conv:${cid}:turn:${turnId}`) as Record<string, unknown>).startedAt ?? stamp)
-        : stamp,
+      startedAt: typeof rawTurn.startedAt === 'string' ? rawTurn.startedAt : stamp,
       finishedAt: stamp,
     };
     changes.push(turnChange(turnRecord));
 
     const isEphemeral = conv.retention === 'ephemeral';
+    let nextMeta: SessionMetaRecord | null = null;
+    if (isEphemeral) {
+      changes.push(...reclaimDurableDirectivesChanges(ctx, true, stamp));
+      changes.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      ctx.followUpQueue.length = 0;
+      ctx.steerQueue.length = 0;
+      ctx.pendingInterrupt = null;
+      nextMeta = maybeResetForegroundOnClose(ctx.host.getSessionMeta(), new Set([cid]));
+      if (nextMeta !== null) {
+        changes.push(sessionMetaChange(nextMeta));
+      }
+    }
+
     const nextConv: ConversationRecord = {
       ...conv,
       lifecycle: isEphemeral ? 'closed' : 'idle',
@@ -440,11 +468,12 @@ export async function executeCompletionGate(
       pauseNote: undefined,
       activeTurnId: null,
       messageCount: msgCount,
-      ...(isEphemeral ? { closedAt: stamp } : {}),
+      ...(isEphemeral ? { stagedBackfills: [], closedAt: stamp } : {}),
     };
     changes.push(conversationChange(nextConv));
 
     ctx.host.commitChanges(changes, { safePoint: true });
+    if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
     ctx.activeTurnId = null;
     ctx.phaseValue = isEphemeral ? 'Closed' : 'Idle';
@@ -464,12 +493,18 @@ export async function finalizeCancelledTurn(
   const cid = ctx.host.conversationId;
   await ctx.host.runWithCommitLock(async () => {
     const conv = ctx.host.getConversation(cid);
-    if (conv === undefined) return;
-    const stamp = now();
     const existingTurn = ctx.host.records.get(`conv:${cid}:turn:${turnId}`);
-    const startedAt = isJsonObject(existingTurn) && typeof existingTurn.startedAt === 'string'
-      ? existingTurn.startedAt
-      : stamp;
+    if (
+      conv === undefined
+      || conv.lifecycle === 'closed'
+      || ctx.host.isClosing(cid)
+      || !isJsonObject(existingTurn)
+      || existingTurn.status !== 'running'
+    ) {
+      return;
+    }
+    const stamp = now();
+    const startedAt = typeof existingTurn.startedAt === 'string' ? existingTurn.startedAt : stamp;
     const shouldClose = ctx.pendingCancel?.closeConversation === true || conv.retention === 'ephemeral';
     const nextConv: ConversationRecord = {
       ...conv,
@@ -477,7 +512,7 @@ export async function finalizeCancelledTurn(
       pauseReason: undefined,
       pauseNote: undefined,
       activeTurnId: null,
-      ...(shouldClose ? { closedAt: stamp } : {}),
+      ...(shouldClose ? { stagedBackfills: [], closedAt: stamp } : {}),
     };
     const turnRecord: TurnRecord = {
       turnId,
@@ -495,13 +530,26 @@ export async function finalizeCancelledTurn(
     );
     const reclaimChanges = reclaimDurableDirectivesChanges(
       ctx,
-      ctx.pendingCancel?.reclaimQueuedInputs !== false,
+      shouldClose || ctx.pendingCancel?.reclaimQueuedInputs !== false,
       stamp,
     );
+    const closeExtra: Change[] = [];
+    let nextMeta: SessionMetaRecord | null = null;
+    if (shouldClose) {
+      closeExtra.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      ctx.followUpQueue.length = 0;
+      ctx.steerQueue.length = 0;
+      ctx.pendingInterrupt = null;
+      nextMeta = maybeResetForegroundOnClose(ctx.host.getSessionMeta(), new Set([cid]));
+      if (nextMeta !== null) {
+        closeExtra.push(sessionMetaChange(nextMeta));
+      }
+    }
     const extra = ctx.pendingCancel?.buildExtraChanges?.(nextConv) ?? [];
     ctx.host.commitChanges([
       ...preparedInteractions.changes,
       ...reclaimChanges,
+      ...closeExtra,
       turnChange(turnRecord),
       conversationChange(nextConv),
       ...extra,
@@ -513,6 +561,7 @@ export async function finalizeCancelledTurn(
       ctx.host.interactions.adoptCancelled(preparedInteractions.cancelled);
       ctx.lastCancelledInteractions += preparedInteractions.cancelled.length;
     }
+    if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
     ctx.activeTurnId = null;
     ctx.phaseValue = shouldClose ? 'Closed' : 'Idle';
@@ -539,20 +588,39 @@ export async function finalizeFailedTurn(
   }
   await ctx.host.runWithCommitLock(async () => {
     const conv = ctx.host.getConversation(cid);
-    if (conv === undefined) return;
-    const stamp = now();
     const existingTurn = ctx.host.records.get(`conv:${cid}:turn:${turnId}`);
-    const startedAt = isJsonObject(existingTurn) && typeof existingTurn.startedAt === 'string'
-      ? existingTurn.startedAt
-      : stamp;
+    if (
+      conv === undefined
+      || conv.lifecycle === 'closed'
+      || ctx.host.isClosing(cid)
+      || !isJsonObject(existingTurn)
+      || existingTurn.status !== 'running'
+    ) {
+      return;
+    }
+    const stamp = now();
+    const startedAt = typeof existingTurn.startedAt === 'string' ? existingTurn.startedAt : stamp;
     const shouldClose = conv.retention === 'ephemeral';
+    const changes: Change[] = [];
+    let nextMeta: SessionMetaRecord | null = null;
+    if (shouldClose) {
+      changes.push(...reclaimDurableDirectivesChanges(ctx, true, stamp));
+      changes.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      ctx.followUpQueue.length = 0;
+      ctx.steerQueue.length = 0;
+      ctx.pendingInterrupt = null;
+      nextMeta = maybeResetForegroundOnClose(ctx.host.getSessionMeta(), new Set([cid]));
+      if (nextMeta !== null) {
+        changes.push(sessionMetaChange(nextMeta));
+      }
+    }
     const nextConv: ConversationRecord = {
       ...conv,
       lifecycle: shouldClose ? 'closed' : 'idle',
       pauseReason: undefined,
       pauseNote: undefined,
       activeTurnId: null,
-      ...(shouldClose ? { closedAt: stamp } : {}),
+      ...(shouldClose ? { stagedBackfills: [], closedAt: stamp } : {}),
     };
     const turnRecord: TurnRecord = {
       turnId,
@@ -564,7 +632,9 @@ export async function finalizeFailedTurn(
       startedAt,
       finishedAt: stamp,
     };
-    ctx.host.commitChanges([turnChange(turnRecord), conversationChange(nextConv)]);
+    changes.push(turnChange(turnRecord), conversationChange(nextConv));
+    ctx.host.commitChanges(changes);
+    if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
     ctx.activeTurnId = null;
     ctx.phaseValue = shouldClose ? 'Closed' : 'Idle';

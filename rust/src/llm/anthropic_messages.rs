@@ -6,11 +6,15 @@
 //! `redacted_thinking` blocks while safely stripping unsigned cross-model reasoning history,
 //! and normalizes total-semantics 5-field `Usage` (`input = input_tokens + cache_read + cache_creation`).
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::projection::{
+    SyntheticCallsMap, SyntheticToolProjection, clear_real_tool_calls, extract_assistant_text,
+    has_live_image_part, live_image_part, record_synthetic_calls,
+    resolve_synthetic_tool_projection, strip_trailing_layer7_notices,
+};
 use super::proxy::TransportClient;
 use super::sse::SseEvent;
 use super::transport_diagnostics::invalid_stream_error;
@@ -21,7 +25,6 @@ use super::wire::{
     stream_limits,
 };
 use crate::{
-    definitions::LAYER7_NOTICE_NAMES,
     errors::{Error, Result},
     llm::ModelStream,
 };
@@ -83,18 +86,15 @@ fn anthropic_content_parts(content: &str, parts: Option<&Vec<Value>>) -> Vec<Val
         for p in arr {
             match p["type"].as_str() {
                 Some("text") => {
-                    saw_text = true;
                     if let Some(t) = p["text"].as_str()
                         && !t.is_empty()
                     {
+                        saw_text = true;
                         blocks.push(json!({"type": "text", "text": t}));
                     }
                 }
                 Some("image") => {
-                    if let (Some(mime), Some(data)) = (
-                        p["mediaType"].as_str().filter(|s| !s.is_empty()),
-                        p["data"].as_str().filter(|s| !s.is_empty()),
-                    ) {
+                    if let Some((mime, data)) = live_image_part(p) {
                         blocks.push(json!({
                             "type": "image",
                             "source": {
@@ -191,24 +191,6 @@ fn push_assistant_blocks(
     emitted_asst_signed.push(this_asst_signed);
 }
 
-fn extract_assistant_text<'a>(msg: &'a Value, fallback: &'a str) -> Cow<'a, str> {
-    let mut text_collected = String::new();
-    if let Some(blocks) = msg.get("blocks").and_then(Value::as_array) {
-        for b in blocks {
-            if b["type"].as_str() == Some("text")
-                && let Some(t) = b["text"].as_str()
-            {
-                text_collected.push_str(t);
-            }
-        }
-    }
-    if !text_collected.is_empty() {
-        Cow::Owned(text_collected)
-    } else {
-        Cow::Borrowed(fallback)
-    }
-}
-
 pub(crate) fn wire_body(
     payload: &Value,
     entry: &Value,
@@ -217,44 +199,15 @@ pub(crate) fn wire_body(
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut emitted_asst_signed: Vec<bool> = Vec::new();
-    let mut synthetic_calls: HashMap<String, (String, String)> = HashMap::new();
+    let mut synthetic_calls = SyntheticCallsMap::new();
 
-    // Strip ALL trailing transient Layer 7 synthetic notice pairs (`task_board_notice`,
-    // `tool_changes_notice`) in a `while` loop BEFORE building durable `messages`, placing
-    // Breakpoint 3, and evaluating Extended Thinking (`can_enable_thinking`).
+    // Unconditionally strip ALL trailing transient Layer 7 synthetic notice pairs BEFORE building
+    // durable `messages`, placing Breakpoint 3, and evaluating Extended Thinking (`last_pure_user_idx`).
     let raw_all = payload
         .get("messages")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let mut source_msgs = raw_all;
-    let mut trailing_layer7_notices: Vec<&str> = Vec::new();
-    while source_msgs.len() >= 2 {
-        let prev = &source_msgs[source_msgs.len() - 2];
-        let tail = &source_msgs[source_msgs.len() - 1];
-        if prev["role"].as_str() == Some("assistant")
-            && prev["synthetic"].as_bool() == Some(true)
-            && let Some(tcs) = prev["toolCalls"].as_array()
-            && tcs.len() == 1
-            && let Some(tname) = tcs[0]["name"].as_str()
-            && LAYER7_NOTICE_NAMES.contains(&tname)
-            && tail["role"].as_str() == Some("tool")
-            && tcs[0]["id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty() && tail["callId"].as_str() == Some(id))
-        {
-            source_msgs = &source_msgs[..source_msgs.len() - 2];
-            if let Some(txt) = tail
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                trailing_layer7_notices.push(txt);
-            }
-        } else {
-            break;
-        }
-    }
-    trailing_layer7_notices.reverse();
+    let (source_msgs, trailing_layer7_notices) = strip_trailing_layer7_notices(raw_all);
 
     for msg in source_msgs {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -275,56 +228,31 @@ pub(crate) fn wire_body(
                 push_user_blocks(&mut messages, &mut emitted_asst_signed, Vec::new(), ublocks);
             }
             "tool" => {
-                let call_id = msg.get("callId").and_then(Value::as_str).unwrap_or_default();
-                let is_synthetic_tool = msg.get("synthetic").and_then(Value::as_bool) == Some(true)
-                    || (!call_id.is_empty() && synthetic_calls.contains_key(call_id));
-                if is_synthetic_tool {
-                    let (recorded_name, recorded_args) = synthetic_calls
-                        .get(call_id)
-                        .map(|(n, a)| (n.as_str(), a.as_str()))
-                        .unwrap_or(("", ""));
-                    let tool_name = if !recorded_name.is_empty() {
-                        recorded_name
-                    } else {
-                        msg.get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("runtime_event")
-                    };
-                    let mut ublocks = if tool_name == "compacted_context_anchor" {
-                        anthropic_content_parts(content_str, parts)
-                    } else {
-                        let trimmed_args = recorded_args.trim();
-                        let event_text = if !trimmed_args.is_empty() && trimmed_args != "{}" {
-                            format!(
-                                "<runtime_event name=\"{tool_name}\">\n<arguments>{trimmed_args}</arguments>\n<result>{content_str}</result>\n</runtime_event>"
-                            )
-                        } else {
-                            format!(
-                                "<runtime_event name=\"{tool_name}\">{content_str}</runtime_event>"
-                            )
-                        };
-                        let mut blocks = vec![json!({"type": "text", "text": event_text})];
-                        if let Some(arr) = parts {
-                            for p in arr {
-                                if p["type"].as_str() == Some("image")
-                                    && let (Some(mime), Some(data)) = (
-                                        p["mediaType"].as_str().filter(|s| !s.is_empty()),
-                                        p["data"].as_str().filter(|s| !s.is_empty()),
-                                    )
-                                {
-                                    blocks.push(json!({
-                                        "type": "image",
-                                        "source": {
-                                            "type": "base64",
-                                            "media_type": mime,
-                                            "data": data,
-                                        }
-                                    }));
+                if let Some(proj) =
+                    resolve_synthetic_tool_projection(msg, content_str, &mut synthetic_calls)
+                {
+                    let mut ublocks = match proj {
+                        SyntheticToolProjection::RawAnchor { content } => {
+                            anthropic_content_parts(content, parts)
+                        }
+                        SyntheticToolProjection::RuntimeEvent { text } => {
+                            let mut blocks = vec![json!({"type": "text", "text": text})];
+                            if let Some(arr) = parts {
+                                for p in arr {
+                                    if let Some((mime, data)) = live_image_part(p) {
+                                        blocks.push(json!({
+                                            "type": "image",
+                                            "source": {
+                                                "type": "base64",
+                                                "media_type": mime,
+                                                "data": data,
+                                            }
+                                        }));
+                                    }
                                 }
                             }
+                            blocks
                         }
-                        blocks
                     };
                     if ublocks.is_empty() {
                         ublocks.push(json!({"type": "text", "text": " "}));
@@ -333,13 +261,7 @@ pub(crate) fn wire_body(
                     continue;
                 }
 
-                let has_img = parts.is_some_and(|arr| {
-                    arr.iter().any(|p| {
-                        p["type"].as_str() == Some("image")
-                            && p["mediaType"].as_str().is_some_and(|s| !s.is_empty())
-                            && p["data"].as_str().is_some_and(|s| !s.is_empty())
-                    })
-                });
+                let has_img = has_live_image_part(parts);
                 let tr_content = if has_img {
                     Value::Array(anthropic_content_parts(content_str, parts))
                 } else {
@@ -363,25 +285,7 @@ pub(crate) fn wire_body(
                     // Project synthetic runtime tool pairs onto `user` messages rather than
                     // emitting undeclared `tool_use` blocks or breaking Extended Thinking.
                     if let Some(calls) = tcs {
-                        for tc in calls {
-                            if let Some(cid) = tc
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                let name = tc
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned();
-                                let args = match tc.get("arguments") {
-                                    Some(Value::String(s)) => s.clone(),
-                                    Some(v) if !v.is_null() => v.to_string(),
-                                    _ => String::new(),
-                                };
-                                synthetic_calls.insert(cid.to_owned(), (name, args));
-                            }
-                        }
+                        record_synthetic_calls(calls, &mut synthetic_calls);
                     }
                     let final_text = extract_assistant_text(msg, content_str);
                     if !final_text.is_empty() {
@@ -429,10 +333,10 @@ pub(crate) fn wire_body(
                                 }
                             }
                             Some("text") => {
-                                saw_text_block = true;
                                 if let Some(t) = b["text"].as_str()
                                     && !t.is_empty()
                                 {
+                                    saw_text_block = true;
                                     ablocks.push(json!({"type": "text", "text": t}));
                                 }
                             }
@@ -444,6 +348,7 @@ pub(crate) fn wire_body(
                     ablocks.push(json!({"type": "text", "text": content_str}));
                 }
                 if let Some(calls) = tcs {
+                    clear_real_tool_calls(calls, &mut synthetic_calls);
                     for tc in calls {
                         let parsed_input = parse_tool_use_input(tc.get("arguments"));
                         ablocks.push(json!({

@@ -61,6 +61,7 @@ export type PostEventContext = {
   readonly inFlightPostEvents: Map<string, { fingerprint: string; promise: Promise<PostEventResult> }>;
   requireOpen(): void;
   requireCompatible(): void;
+  isClosing(conversationId: string): boolean;
   getBranchRecords(): ReadonlyMap<string, unknown>;
   currentSeq(): number;
   ensureDriver(conversationId: string): ConversationTurnDriver;
@@ -115,7 +116,7 @@ export async function executeSessionPostEvent(
     if (conv === undefined) {
       throw new ServiceError('conversation-not-found', 404, { conversationId });
     }
-    if (conv.lifecycle === 'closed') {
+    if (conv.lifecycle === 'closed' || ctx.isClosing(conversationId)) {
       throw new ServiceError('target-closed', 409, { conversationId });
     }
     ctx.requireCompatible();

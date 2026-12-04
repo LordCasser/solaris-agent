@@ -18,6 +18,7 @@ import type {
 } from '../../records/conversation.js';
 import type { HostSurfaceSnapshot, ModelBinding } from '../../surface/snapshot.js';
 import type { SessionOverridesPair } from '../../surface/toolPool.js';
+import type { CloseSubtreeResult } from '../collaboration/close.js';
 import type { ObserveItem } from '../collaboration/observe.js';
 import type { SpawnArguments } from '../collaboration/spawn.js';
 import type { DependencyWaitGraph } from '../collaboration/waitGraph.js';
@@ -128,7 +129,12 @@ export type BuiltinToolOutcome = {
 };
 
 export type CommitCallTerminalFn = (entry: BatchEntry, update: CallTerminalUpdate) => Promise<void>;
-export type FailCallImmediatelyFn = (entry: BatchEntry, code: string, message: string) => void;
+export type FailCallImmediatelyFn = (
+  entry: BatchEntry,
+  code: string,
+  message: string,
+  details?: Record<string, unknown>,
+) => void;
 export type MakeCancelQueuedFn = (
   entry: BatchEntry,
   prepared: unknown,
@@ -151,7 +157,8 @@ export type TurnDriverHost = {
   readonly getOverrides: () => SessionOverridesPair;
   readonly isCompatible: () => boolean;
   readonly acquireToolLease: (def: ToolDefinition) => () => void;
-  readonly hasTreePeers: () => boolean;
+  readonly hasAnyDescendants: () => boolean;
+  readonly isClosing: (cid?: string) => boolean;
   readonly getConversation: (cid?: string) => ConversationRecord | undefined;
   readonly currentSeq: () => number;
   readonly getSessionMeta: () => SessionMetaRecord;
@@ -174,7 +181,11 @@ export type TurnDriverHost = {
   ) => Promise<{ conversation: ConversationRecord; turnId: string }>;
   readonly runPeerSideband: (targetId: string, spec: SidebandSpec<string>) => Promise<SidebandOutcome<string>>;
   readonly wakePeer: (targetId: string, mode: 'auto-wake' | 'notify') => void;
-  readonly cancelSubtree: (targetId: string) => Promise<{ cancelledIds: readonly string[]; cancelledInteractions: number }>;
+  readonly cancelSubtree: (
+    targetId: string,
+    requiredAncestor: string,
+  ) => Promise<{ cancelledIds: readonly string[]; cancelledInteractions: number }>;
+  readonly closeSubtree: (targetId: string, requiredAncestor: string) => Promise<CloseSubtreeResult>;
   readonly resolveObserveTargets: (callerId: string, requested?: readonly string[]) => string[];
   readonly snapshotObserveItem: (callerId: string, cid: string) => ObserveItem | undefined;
   readonly modelRetry?: ModelRetryOptions;

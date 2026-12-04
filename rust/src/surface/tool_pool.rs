@@ -623,6 +623,7 @@ pub(crate) struct AssembledTools {
     pub has_submit_output: bool,
     pub has_search_tools: bool,
     pub can_spawn: bool,
+    pub can_manage_children: bool,
     pub can_comm: bool,
     pub has_ask_user: bool,
     pub scheduling_limit: Option<u64>,

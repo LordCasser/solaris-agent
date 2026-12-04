@@ -1,6 +1,6 @@
 [package]
 name = "solaris-agent"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Native cloud agent SDK for Rust"
@@ -29,7 +29,7 @@ async-stream = "0.3"
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3"
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "http2", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "http2"] }
 # server 与 transport-async-rw 只给内存双工测试用;生产路径是 client + stdio。
 # feature 默认关闭,这些代码不进入默认构建。dev-dependency 不能标 optional。
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "transport-child-process", "server", "transport-async-rw"], optional = true }
@@ -51,9 +51,11 @@ debug = 0
 [features]
 default = ["default-tls"]
 # Enable reqwest's default TLS crypto provider (aws-lc-rs) for standalone users.
-# Host applications that install their own rustls CryptoProvider (e.g. ring) can
-# depend on solaris-agent with `default-features = false` to avoid aws-lc-sys.
 default-tls = ["reqwest/default-tls"]
+# Opt-in rustls without a bundled crypto provider for host applications that install their own
+# rustls CryptoProvider (e.g. ring) and want to omit aws-lc-sys:
+# `default-features = false, features = ["rustls-no-provider"]`.
+rustls-no-provider = ["reqwest/rustls-no-provider"]
 # 可选 MCP 客户端。默认关闭:核心依赖不增,默认构建不编译 MCP 客户端。
 # server 只供内存 transport 测试;生产路径只用 client + stdio。
 mcp = ["dep:rmcp"]

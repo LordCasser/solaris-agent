@@ -8,6 +8,7 @@ pub(crate) mod anthropic_messages;
 pub(crate) mod attempt;
 pub(crate) mod chat_completions;
 pub(crate) mod openai_responses;
+pub(crate) mod projection;
 pub(crate) mod proxy;
 pub(crate) mod sse;
 pub(crate) mod transport_diagnostics;

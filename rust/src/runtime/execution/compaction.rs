@@ -91,13 +91,17 @@ impl ConversationCompactor {
             .and_then(|o| o.focus)
             .filter(|f| !f.trim().is_empty());
 
-        let (model_opt, resolved_tools_mode) =
-            session.with_state(|st| -> Result<(Option<String>, SidebandToolsMode)> {
+        let Some((model_opt, resolved_tools_mode)) =
+            session.with_state(|st| -> Result<Option<(Option<String>, SidebandToolsMode)>> {
                 let Some(conv) = st.get_conversation(conversation_id) else {
-                    return Ok((None, SidebandToolsMode::Inherit));
+                    return Ok(None);
                 };
-                if conv["lifecycle"].as_str() == Some("closed") {
-                    return Ok((None, SidebandToolsMode::Inherit));
+                if st.is_conv_record_closed_or_closing(conversation_id, &conv) {
+                    if trigger == "manual" {
+                        return Err(Error::new("conversation-closed", 409)
+                            .with_details(json!({"conversationId": conversation_id})));
+                    }
+                    return Ok(None);
                 }
                 let profile_key = conv["profileKey"].as_str().unwrap_or_default();
                 let profile = session.get_profile(profile_key)?;
@@ -107,8 +111,11 @@ impl ConversationCompactor {
                 let tm = manual_tools_mode
                     .or_else(|| comp_cfg.and_then(|c| c.tools_mode))
                     .unwrap_or(SidebandToolsMode::Inherit);
-                Ok((chosen_model, tm))
-            })?;
+                Ok(Some((chosen_model, tm)))
+            })?
+        else {
+            return Ok(None);
+        };
 
         let started_snap_seq: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
         let snap_seq_cb = Arc::clone(&started_snap_seq);
@@ -149,7 +156,7 @@ impl ConversationCompactor {
 
         // P1-6: Build units & compaction directive atomically inside run_sideband's SINGLE commit lock!
         let directive_builder = Arc::new(move |cap: &SidebandCaptureContext<'_>| -> Option<String> {
-            if cap.conv["lifecycle"].as_str() == Some("closed") {
+            if cap.target_closed || cap.conv["lifecycle"].as_str() == Some("closed") {
                 return None;
             }
             let (units, _, _) = build_logical_units(cap.closed_msgs, cap.comp_view);
@@ -357,7 +364,7 @@ impl ConversationCompactor {
                 let Some(conv) = st.get_conversation(conversation_id) else {
                     return Ok(false);
                 };
-                if conv["lifecycle"].as_str() == Some("closed") {
+                if st.is_conv_record_closed_or_closing(conversation_id, &conv) {
                     return Ok(false);
                 }
                 let comp_view = crate::records::conversation::load_compaction_view(

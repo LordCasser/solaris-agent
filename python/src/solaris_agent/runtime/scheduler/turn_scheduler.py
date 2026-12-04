@@ -44,7 +44,22 @@ class TurnScheduler:
         self._running_serial: _ActiveSlot | None = None
         self._running_nonpool: dict[str, _ActiveSlot] = {}
         self._awaiting_approval: dict[str, ScheduledCall] = {}
+        self._approval_monitors: dict[str, asyncio.Task[None]] = {}
         self._watchers: list[Callable[[], None]] = []
+
+    def track_approval_monitor(self, call_ref: str, task: asyncio.Task[None]) -> None:
+        """Track a detached approval monitor task so ``cancel()`` and ``stop()`` cancel and await it."""
+        if self._closed:
+            if not task.done():
+                task.cancel()
+            return
+        self._approval_monitors[call_ref] = task
+
+        def _cleanup(done_task: asyncio.Task[None]) -> None:
+            if self._approval_monitors.get(call_ref) is done_task:
+                self._approval_monitors.pop(call_ref, None)
+
+        task.add_done_callback(_cleanup)
 
     def subscribe(self, fn: Callable[[], None]) -> Callable[[], None]:
         self._watchers.append(fn)
@@ -221,9 +236,15 @@ class TurnScheduler:
                 self._pump()
                 self._notify()
                 return True
-        # 2. Check awaiting approval
+        # 2. Check awaiting approval (and any tracked detached approval monitor)
+        mon = self._approval_monitors.pop(call_ref, None)
+        if mon is not None and not mon.done():
+            mon.cancel()
         if call_ref in self._awaiting_approval:
             self._awaiting_approval.pop(call_ref, None)
+            self._notify()
+            return True
+        if mon is not None:
             self._notify()
             return True
         # 3. Check running slots (signal cancel_event + cancel task)
@@ -269,6 +290,12 @@ class TurnScheduler:
             if item.cancel_queued is not None:
                 item.cancel_queued()
         self._awaiting_approval.clear()
+        monitors = list(self._approval_monitors.values())
+        self._approval_monitors.clear()
+        for mon in monitors:
+            if not mon.done():
+                mon.cancel()
+                tasks.append(mon)
         for slot in list(self._running_pool.values()) + list(self._running_nonpool.values()):
             slot.cancel_event.set()
             if slot.task is not None and not slot.task.done():

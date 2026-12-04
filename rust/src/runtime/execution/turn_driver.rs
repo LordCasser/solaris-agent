@@ -58,6 +58,7 @@ pub(crate) trait ExecutionHost: Send + Sync {
     ) -> BoxFuture<Result<Value>>;
     fn cancel_conversation(
         &self,
+        caller_id: Option<String>,
         cid: String,
         cascade_children: bool,
         request_id: Option<String>,
@@ -446,14 +447,28 @@ impl ConversationTurnDriver {
                 let _ = h.await;
             }
         }
-        {
+        let late_sched = {
             let mut g = self.state.lock().unwrap();
             g.steer_queue.clear();
             g.interrupt_queue.clear();
+            g.active_pinned_core = None;
             g.phase = "Idle".to_owned();
+            g.scheduling_turn.take()
+        };
+        if let Some(ls) = late_sched {
+            ls.close().await;
         }
         self.running.store(false, Ordering::SeqCst);
         self.done_notify.notify_waiters();
+    }
+
+    /// Clear in-memory pending directive queues and reset `interrupt_tx` (used when permanently
+    /// closing a conversation so stale queued entries cannot leak across reuse or teardown).
+    pub(crate) fn clear_pending_queues_locked(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.steer_queue.clear();
+        g.interrupt_queue.clear();
+        let _ = self.interrupt_tx.send(false);
     }
 
     pub(crate) fn start_turn(
@@ -463,6 +478,44 @@ impl ConversationTurnDriver {
         fresh_turn: bool,
         recovered_pending_calls: Option<Vec<RecoveredPendingCall>>,
     ) {
+        let _ = self.core.with_state(|st| {
+            self.start_turn_locked(st, turn_id, request_id, fresh_turn, recovered_pending_calls);
+            Ok(())
+        });
+    }
+
+    /// Linearizable turn launch while `Session.state` is already held (`Session.state -> Driver.state`).
+    /// Atomically verifies the conversation is neither `closed` nor in `closing_conversations`,
+    /// remains `active`, and `turn_id` is still `running` before setting `running = true` and
+    /// spawning the turn task (fixes P0-1 close-vs-start_turn resurrection TOCTOU).
+    pub(crate) fn start_turn_locked(
+        self: &Arc<Self>,
+        st: &mut SessionState,
+        turn_id: String,
+        request_id: String,
+        fresh_turn: bool,
+        recovered_pending_calls: Option<Vec<RecoveredPendingCall>>,
+    ) -> bool {
+        if self.core.is_closing() || st.closed || self.is_running() {
+            return false;
+        }
+        let Some(conv) = st.get_conversation(&self.cid) else {
+            return false;
+        };
+        if st.is_conv_record_closed_or_closing(&self.cid, &conv)
+            || conv["lifecycle"].as_str() != Some("active")
+        {
+            return false;
+        }
+        let turn_running = st
+            .journal
+            .working_set()
+            .get(&turn_key(&self.cid, &turn_id))
+            .is_some_and(|t| t["status"].as_str() == Some("running"));
+        if !turn_running {
+            return false;
+        }
+
         let _ = self.cancel_tx.send(false);
         let _ = self.interrupt_tx.send(false);
         let rehydrated_candidate = if fresh_turn {
@@ -472,60 +525,48 @@ impl ConversationTurnDriver {
             // stored message of this turn is either a succeeded `submit_turn_output` receipt (`contract`)
             // OR an already-committed plain `assistant` reply (`reply`), rehydrate the candidate so the
             // turn re-enters `CompletionGate` directly without duplicate sampling!
-            self.core
-                .with_state(|st| {
-                    let Some(tail) = st.journal.load_last_conversation_message(&self.cid)? else {
-                        return Ok(None);
-                    };
-                    if tail["turnId"].as_str() != Some(turn_id.as_str()) {
-                        return Ok(None);
-                    }
-                    if tail["role"].as_str() == Some("tool")
-                        && tail["name"].as_str() == Some(SUBMIT_TURN_OUTPUT_NAME)
-                        && tail["isError"].as_bool() != Some(true)
-                        && let Some(cref) = tail["callRef"].as_str()
-                        && let Some(call_rec) = st
-                            .journal
-                            .get_record(&format!("call:{cref}"))?
-                            .filter(|v| v["status"].as_str() == Some("succeeded"))
-                        && let Some(ev) = call_rec.get("evidence")
-                    {
-                        return Ok(load_evidence_value(ev, self.core.artifacts_dir())?
-                            .map(|output| SettleCandidate::Contract { output }));
-                    }
-                    if tail["role"].as_str() == Some("assistant")
-                        && tail.get("toolCalls").is_none()
-                        && tail["synthetic"].as_bool() != Some(true)
-                    {
-                        return Ok(Some(SettleCandidate::Reply {
-                            text: tail["content"].as_str().unwrap_or_default().to_owned(),
-                            model: tail["model"].as_str().unwrap_or_default().to_owned(),
-                            response_ref: tail["responseRef"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        }));
-                    }
-                    Ok(None)
-                })
-                .ok()
-                .flatten()
+            (|| -> Result<Option<SettleCandidate>> {
+                let Some(tail) = st.journal.load_last_conversation_message(&self.cid)? else {
+                    return Ok(None);
+                };
+                if tail["turnId"].as_str() != Some(turn_id.as_str()) {
+                    return Ok(None);
+                }
+                if tail["role"].as_str() == Some("tool")
+                    && tail["name"].as_str() == Some(SUBMIT_TURN_OUTPUT_NAME)
+                    && tail["isError"].as_bool() != Some(true)
+                    && let Some(cref) = tail["callRef"].as_str()
+                    && let Some(call_rec) = st
+                        .journal
+                        .get_record(&format!("call:{cref}"))?
+                        .filter(|v| v["status"].as_str() == Some("succeeded"))
+                    && let Some(ev) = call_rec.get("evidence")
+                {
+                    return Ok(load_evidence_value(ev, self.core.artifacts_dir())?
+                        .map(|output| SettleCandidate::Contract { output }));
+                }
+                if tail["role"].as_str() == Some("assistant")
+                    && tail.get("toolCalls").is_none()
+                    && tail["synthetic"].as_bool() != Some(true)
+                {
+                    return Ok(Some(SettleCandidate::Reply {
+                        text: tail["content"].as_str().unwrap_or_default().to_owned(),
+                        model: tail["model"].as_str().unwrap_or_default().to_owned(),
+                        response_ref: tail["responseRef"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    }));
+                }
+                Ok(None)
+            })()
+            .ok()
+            .flatten()
         };
         // Pin immutable `HostSurfaceSnapshot` (including live in-memory `skills`) at Turn Start
         // BEFORE spawning the turn task so concurrent `update_surface` / `SkillLoader::reload`
         // NEVER mutates Layer 3 or `load_skill` mid-turn (KV-cache stability!).
         let pinned_core = self.core.surface_snapshot();
-        {
-            let mut g = self.state.lock().unwrap();
-            g.active_pinned_core = Some(Arc::clone(&pinned_core));
-            g.accepted_contract_output = None;
-            g.pending_settle_candidate = rehydrated_candidate;
-            g.seen_failed_call_refs.clear();
-            if fresh_turn {
-                g.settle_bounce_count = 0;
-                g.clean_board_reminded_rev = None;
-            }
-        }
         if fresh_turn {
             self.quota_tracker.reset_for_fresh_turn();
         } else {
@@ -538,6 +579,14 @@ impl ConversationTurnDriver {
         let req_run = request_id.clone();
         {
             let mut g = self.state.lock().unwrap();
+            g.active_pinned_core = Some(Arc::clone(&pinned_core));
+            g.accepted_contract_output = None;
+            g.pending_settle_candidate = rehydrated_candidate;
+            g.seen_failed_call_refs.clear();
+            if fresh_turn {
+                g.settle_bounce_count = 0;
+                g.clean_board_reminded_rev = None;
+            }
             self.running.store(true, Ordering::SeqCst);
             let handle = tokio::spawn(async move {
                 drv.run_turn_loop(
@@ -556,18 +605,33 @@ impl ConversationTurnDriver {
                 if let Some(st) = sched {
                     st.close().await;
                 }
-                drv.core
-                    .background_tasks()
-                    .stop_turn(&drv.cid, &tid_run)
-                    .await;
+                let conv_closed_or_closing = drv
+                    .core
+                    .with_state(|st| Ok(st.is_conversation_closed_or_closing(&drv.cid)))
+                    .unwrap_or(true);
+                if conv_closed_or_closing {
+                    // Ephemeral auto-close or explicit close: stop ALL background tasks including detached!
+                    drv.core.background_tasks().stop_conversation(&drv.cid).await;
+                } else {
+                    drv.core
+                        .background_tasks()
+                        .stop_turn(&drv.cid, &tid_run)
+                        .await;
+                }
                 drv.running.store(false, Ordering::SeqCst);
                 drv.done_notify.notify_waiters();
                 drv.core.notify_state_change();
-                // Drain queued followUp directives ONLY after Turn has cleanly reached Idle!
-                drv.host.schedule_post_turn_drain(&drv.cid);
+                // Drain queued followUp directives ONLY after Turn has cleanly reached Idle and was NOT cancelled/closed!
+                if !*drv.cancel_rx.borrow()
+                    && !drv.core.is_closed_or_closing()
+                    && !conv_closed_or_closing
+                {
+                    drv.host.schedule_post_turn_drain(&drv.cid);
+                }
             });
             g.turn_task = Some(handle);
         }
+        true
     }
 
     async fn run_turn_loop(
@@ -581,6 +645,11 @@ impl ConversationTurnDriver {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(None);
             };
+            if st.is_conv_record_closed_or_closing(&self.cid, &conv)
+                || conv["lifecycle"].as_str() != Some("active")
+            {
+                return Ok(None);
+            }
             let pk = conv["profileKey"].as_str().unwrap_or_default();
             let profile = pinned_core
                 .profiles
@@ -864,22 +933,18 @@ impl ConversationTurnDriver {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(());
             };
-            if conv["lifecycle"].as_str() == Some("closed") {
+            if st.is_conv_record_closed_or_closing(&self.cid, &conv) {
                 return Ok(());
             }
-            let stamp = now();
-            let existing = st
+            let Some(mut turn_rec) = st
                 .journal
                 .get_record(&turn_key(&self.cid, turn_id))?
-                .filter(|v| v.is_object());
-            let mut turn_rec = existing.unwrap_or_else(|| {
-                json!({
-                    "turnId": turn_id,
-                    "conversationId": self.cid,
-                    "requestId": request_id,
-                    "createdAt": stamp,
-                })
-            });
+                .filter(|v| v.is_object() && v["status"].as_str() == Some("running"))
+            else {
+                return Ok(());
+            };
+            let stamp = now();
+            let _ = request_id;
             turn_rec["status"] = json!("completed");
             turn_rec["output"] = output.clone();
             turn_rec["outputKind"] = json!(output_kind);
@@ -890,23 +955,40 @@ impl ConversationTurnDriver {
                 obj.remove("responseRef");
             }
 
+            let mut changes: Vec<Value> = Vec::new();
             let mut upd_conv = conv;
             if let Some(obj) = upd_conv.as_object_mut() {
                 obj.remove("pauseReason");
                 obj.remove("pauseNote");
             }
-            if upd_conv["retention"].as_str() == Some("ephemeral") {
+            let ephemeral_close = upd_conv["retention"].as_str() == Some("ephemeral");
+            if ephemeral_close {
+                let records_snap = st.journal.working_set().clone();
+                SessionCore::append_close_cleanup_locked(
+                    &records_snap,
+                    &self.cid,
+                    &stamp,
+                    &mut changes,
+                );
+                self.clear_pending_queues_locked();
                 upd_conv["lifecycle"] = json!("closed");
                 upd_conv["closedAt"] = json!(stamp);
+                upd_conv["stagedBackfills"] = json!([]);
+                let closed_set = HashSet::from([self.cid.clone()]);
+                SessionCore::maybe_reset_foreground_on_close_locked(
+                    st,
+                    &closed_set,
+                    &stamp,
+                    &mut changes,
+                );
             } else {
                 upd_conv["lifecycle"] = json!("idle");
             }
             upd_conv["updatedAt"] = json!(stamp);
 
-            st.commit_with_timeline_point(
-                &[turn_change(turn_rec), conversation_change(upd_conv)],
-                "conversation-turn",
-            )?;
+            changes.push(turn_change(turn_rec));
+            changes.push(conversation_change(upd_conv));
+            st.commit_with_timeline_point(&changes, "conversation-turn")?;
             Ok(())
         })?;
         self.core.notify_state_change();
@@ -927,9 +1009,16 @@ impl ConversationTurnDriver {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(());
             };
-            if conv["lifecycle"].as_str() == Some("closed") {
+            if st.is_conv_record_closed_or_closing(&self.cid, &conv) {
                 return Ok(());
             }
+            let Some(mut turn_rec) = st
+                .journal
+                .get_record(&turn_key(&self.cid, turn_id))?
+                .filter(|v| v.is_object() && v["status"].as_str() == Some("running"))
+            else {
+                return Ok(());
+            };
             let stamp = now();
             let mut changes: Vec<Value> = Vec::new();
             let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);
@@ -1039,18 +1128,6 @@ impl ConversationTurnDriver {
                 }
             }
 
-            let existing = st
-                .journal
-                .get_record(&turn_key(&self.cid, turn_id))?
-                .filter(|v| v.is_object());
-            let mut turn_rec = existing.unwrap_or_else(|| {
-                json!({
-                    "turnId": turn_id,
-                    "conversationId": self.cid,
-                    "requestId": request_id,
-                    "createdAt": stamp,
-                })
-            });
             turn_rec["status"] = json!("failed");
             turn_rec["code"] = json!(code);
             let mut turn_err = json!({"code": code, "message": message});
@@ -1067,8 +1144,24 @@ impl ConversationTurnDriver {
                 obj.remove("pauseNote");
             }
             if upd_conv["retention"].as_str() == Some("ephemeral") {
+                let records_snap = st.journal.working_set().clone();
+                SessionCore::append_close_cleanup_locked(
+                    &records_snap,
+                    &self.cid,
+                    &stamp,
+                    &mut changes,
+                );
+                self.clear_pending_queues_locked();
                 upd_conv["lifecycle"] = json!("closed");
                 upd_conv["closedAt"] = json!(stamp);
+                upd_conv["stagedBackfills"] = json!([]);
+                let closed_set = HashSet::from([self.cid.clone()]);
+                SessionCore::maybe_reset_foreground_on_close_locked(
+                    st,
+                    &closed_set,
+                    &stamp,
+                    &mut changes,
+                );
             } else {
                 upd_conv["lifecycle"] = json!("idle");
             }
@@ -1084,6 +1177,7 @@ impl ConversationTurnDriver {
                 .interactions()
                 .notify_settled_batch(&cancelled_interactions);
         }
+        self.core.notify_state_change();
     }
 }
 

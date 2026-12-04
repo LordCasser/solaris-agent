@@ -10,7 +10,7 @@ test('conversation_spawn + conversation_ask leaves paired synthetic conversation
     const last = request.payload.messages.at(-1)!;
 
     if (sys.includes('WORKER_ROLE')) {
-      if (request.payload.toolChoice === 'none' && last.content.includes('peer_consultation')) {
+      if (last.content.includes('peer_consultation')) {
         return { text: 'I found 3 critical bugs.', stop: 'stop' };
       }
       return { text: 'worker initial report ready', stop: 'stop' };
@@ -209,7 +209,8 @@ test('conversation_observe detects cyclic wait deadlocks synchronously (deadlock
   const peerBProfile = makeProfile({
     id: 'peerB',
     instructions: 'PEER_B',
-    delegation: { allowedProfiles: [], maxDepth: 0, maxActiveChildren: 0, allowCommunication: true },
+    // v0.17.0: pure leaves no longer mount `conversation_cancel`/`conversation_close`; give peerB `canManageChildren` to test strict descendant enforcement while asserting peerA omits them.
+    delegation: { allowedProfiles: ['peerA'], maxDepth: 1, maxActiveChildren: 1, allowCommunication: true },
   });
 
   const server = await makeTestServer(dataDir, protocol, { profiles: [mainProfile, peerAProfile, peerBProfile] });
@@ -218,6 +219,11 @@ test('conversation_observe detects cyclic wait deadlocks synchronously (deadlock
   const session = await server.createSession({ profileId: 'main' });
   const peerA = await session.conversations.create({ conversationId: 'peer-a', parentId: 'main', profileId: 'peerA' });
   const peerB = await session.conversations.create({ conversationId: 'peer-b', parentId: 'main', profileId: 'peerB' });
+
+  const peerAToolNames = peerA.listTools().map(t => t.name);
+  assert.equal(peerAToolNames.includes('conversation_cancel'), false, 'pure leaf must not mount conversation_cancel');
+  assert.equal(peerAToolNames.includes('conversation_close'), false, 'pure leaf must not mount conversation_close');
+  assert.equal(peerAToolNames.includes('conversation_observe'), true, 'comm-only leaf must still mount conversation_observe');
 
   // Kick off both peers; once A enters SuspendedWait on B, let B try waiting on A
   await peerB.followUp('start B');

@@ -69,12 +69,23 @@ class SidebandCommit:
     after ``seal()`` fail deterministically with ``409 sideband-sealed``.
     """
 
-    def __init__(self, *, target_closed: bool) -> None:
+    def __init__(
+        self,
+        *,
+        target_closed: bool,
+        is_target_blocked: Callable[[], bool] | None = None,
+    ) -> None:
         self._target_closed = target_closed
+        self._is_target_blocked = is_target_blocked
         self._sealed = False
         self.synthetic_exchanges: list[dict[str, Any]] = []
         self.compaction_view: dict[str, Any] | None = None
         self.meta_updates: dict[str, Any] = {}
+
+    def _is_blocked(self) -> bool:
+        if self._target_closed:
+            return True
+        return bool(self._is_target_blocked is not None and self._is_target_blocked())
 
     def seal(self) -> None:
         self._sealed = True
@@ -82,14 +93,14 @@ class SidebandCommit:
     def record_synthetic_exchange(self, exchange: dict[str, Any]) -> None:
         if self._sealed:
             raise ServiceError("sideband-sealed", 409)
-        if self._target_closed:
+        if self._is_blocked():
             return
         self.synthetic_exchanges.append(exchange)
 
     def commit_compaction_view(self, view: dict[str, Any]) -> None:
         if self._sealed:
             raise ServiceError("sideband-sealed", 409)
-        if self._target_closed:
+        if self._is_blocked():
             return
         self.compaction_view = view
 
@@ -98,7 +109,7 @@ class SidebandCommit:
             raise ServiceError("sideband-sealed", 409)
         if not isinstance(key, str) or not key:
             raise ServiceError("invalid-metadata", 400)
-        if self._target_closed:
+        if self._is_blocked():
             return
         self.meta_updates[key] = value
 
@@ -281,6 +292,7 @@ async def run_sideband(
                 skill_catalog_text=catalog_text,
                 has_delegation=assembled["flags"]["has_delegation"],
                 can_spawn=assembled["flags"]["can_spawn"],
+                can_manage_children=assembled["flags"]["can_manage_children"],
                 can_comm=assembled["flags"]["can_comm"],
                 has_submit_output=assembled["flags"]["has_submit_output"],
                 has_ask_user=assembled["flags"]["has_ask_user"],
@@ -339,7 +351,10 @@ async def run_sideband(
             "payload": payload,
             "snapshot_seq": host.journal.seq,
             "closed_end": closed_end,
-            "target_closed": conv["lifecycle"] == "closed",
+            "target_closed": (
+                conv["lifecycle"] == "closed"
+                or (hasattr(host, "is_closing") and host.is_closing(conversation_id))
+            ),
             "stream_idle_timeout_ms": eff_limits.get("streamIdleTimeoutMs"),
             "model_retry": resolve_model_retry(eff_limits),
         }
@@ -600,7 +615,16 @@ async def run_sideband(
         **({"output": parsed_output} if output_schema is not None else {}),
     }
 
-    commit = SidebandCommit(target_closed=snap["target_closed"])
+    def _is_target_blocked() -> bool:
+        if hasattr(host, "is_closing") and host.is_closing(conversation_id):
+            return True
+        live_c = host.get_conversation(conversation_id)
+        return live_c is None or live_c.get("lifecycle") == "closed"
+
+    commit = SidebandCommit(
+        target_closed=snap["target_closed"],
+        is_target_blocked=_is_target_blocked,
+    )
     if on_complete is not None:
         try:
             maybe = on_complete(result_obj, commit)
@@ -619,7 +643,11 @@ async def run_sideband(
             if live_branch != snap["branch_id"]:
                 return
             live = host.get_conversation(conversation_id)
-            if live is None or live["lifecycle"] == "closed":
+            if (
+                live is None
+                or live["lifecycle"] == "closed"
+                or (hasattr(host, "is_closing") and host.is_closing(conversation_id))
+            ):
                 return
             if live.get("activeBranchId") != snap["active_branch_id"]:
                 return

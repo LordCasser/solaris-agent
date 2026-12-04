@@ -1,10 +1,12 @@
-//! v0.16.1 strict post-compaction cross-protocol wire projection integration tests:
-//! Verifies that immediately after compaction commits across ALL 3 wire protocols
-//! (`chat-completions`, `anthropic-messages`, `openai-responses`), a strict upstream
-//! mock server rejecting undeclared tool names, synthetic `reasoning_content: ""`,
-//! missing `user` turns, consecutive `user` turns (`chat-completions`), or broken
-//! Extended Thinking turns (`anthropic-messages`) with SSE `{"error":{"type":"invalid_request"}}`
-//! accepts every post-compaction sampling step cleanly.
+//! v0.17.0 cross-protocol wire projection integration tests:
+//! Verifies across ALL 3 wire protocols (`chat-completions`, `anthropic-messages`,
+//! `openai-responses`) over real local HTTP (`--no-default-features` safe, zero TLS panic!)
+//! that:
+//! - Post-compaction continuation (with and without surviving raw `user` messages),
+//!   Layer 7 notice stripping, synthetic tool-pair projection, and consecutive `user` /
+//!   plain `assistant` normalization satisfy a strict upstream validator;
+//! - Synthetic call IDs never collide with or shadow real `role: "tool"` turns;
+//! - Anthropic Messages preserves Extended Thinking + BP3 after compaction and post-event wakes.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -96,6 +98,7 @@ fn validate_strict_wire_request(proto: &str, body: &Value) -> Result<(), String>
                 .ok_or("missing chat messages")?;
             let mut saw_user = false;
             let mut prev_role: Option<&str> = None;
+            let mut prev_asst_has_tools = false;
             for m in msgs {
                 let role = m["role"].as_str().unwrap_or_default();
                 if role == "user" {
@@ -110,6 +113,16 @@ fn validate_strict_wire_request(proto: &str, body: &Value) -> Result<(), String>
                     }
                 }
                 if role == "assistant" {
+                    let has_tools = m
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if prev_role == Some("assistant") && !prev_asst_has_tools && !has_tools {
+                        return Err("consecutive plain assistant messages".into());
+                    }
+                    if !has_tools && !m["content"].is_string() {
+                        return Err("plain assistant missing string content".into());
+                    }
                     if m.get("reasoning_content").and_then(Value::as_str) == Some("") {
                         return Err("synthetic empty reasoning_content".into());
                     }
@@ -121,6 +134,9 @@ fn validate_strict_wire_request(proto: &str, body: &Value) -> Result<(), String>
                             }
                         }
                     }
+                    prev_asst_has_tools = has_tools;
+                } else {
+                    prev_asst_has_tools = false;
                 }
                 prev_role = Some(role);
             }
@@ -161,11 +177,27 @@ fn validate_strict_wire_request(proto: &str, body: &Value) -> Result<(), String>
         "openai-responses" => {
             let items = body["input"].as_array().ok_or("missing responses input")?;
             let mut saw_user = false;
-            for item in items {
-                if item["type"].as_str() == Some("message")
-                    && item["role"].as_str() == Some("user")
-                {
+            let mut prev_was_user = false;
+            for (idx, item) in items.iter().enumerate() {
+                let is_user = item["type"].as_str() == Some("message")
+                    && item["role"].as_str() == Some("user");
+                if is_user {
                     saw_user = true;
+                    if prev_was_user {
+                        return Err("consecutive responses user message items".into());
+                    }
+                }
+                if item["type"].as_str() == Some("reasoning")
+                    && item.get("encrypted_content").is_some()
+                {
+                    let next_is_assistant_or_call = items.get(idx + 1).is_some_and(|nx| {
+                        (nx["type"].as_str() == Some("message")
+                            && nx["role"].as_str() == Some("assistant"))
+                            || nx["type"].as_str() == Some("function_call")
+                    });
+                    if !next_is_assistant_or_call {
+                        return Err("orphan encrypted reasoning item without following output".into());
+                    }
                 }
                 if item["type"].as_str() == Some("function_call") {
                     let name = item["name"].as_str().unwrap_or_default();
@@ -173,6 +205,7 @@ fn validate_strict_wire_request(proto: &str, body: &Value) -> Result<(), String>
                         return Err(format!("undeclared responses function_call: {name}"));
                     }
                 }
+                prev_was_user = is_user;
             }
             if !saw_user {
                 return Err("missing responses user input".into());
@@ -520,6 +553,112 @@ async fn strict_wire_validator_accepts_zero_raw_user_post_compaction_wake_across
         if proto == "anthropic-messages" {
             assert_eq!(reqs[3]["thinking"]["type"], json!("enabled"));
             assert!(!reqs[3]["messages"].to_string().contains("[Conversation context]"));
+        }
+
+        sess.close().await;
+        srv.close().await;
+    }
+}
+
+#[tokio::test]
+async fn strict_wire_validator_merges_multiple_post_events_and_real_tools_cleanly_across_protocols() {
+    for proto in ["chat-completions", "anthropic-messages", "openai-responses"] {
+        let proto_owned = proto.to_owned();
+        // Req 0: post_event 1 + post_event 2 -> real tool call `ping`
+        // Req 1: reply after real tool
+        // Req 2: user follow-up after synthetic + real tool -> reply
+        let (base_url, captured) = spawn_strict_sse_server(3, move |idx, body| {
+            if let Err(reason) = validate_strict_wire_request(&proto_owned, body) {
+                eprintln!("[{proto_owned} multi-ev] req {idx} rejected: {reason}");
+                return sse_invalid_request(&proto_owned);
+            }
+            match idx {
+                0 => sse_tool_reply(&proto_owned, "call_m1", "ping", "{}"),
+                1 => sse_text_reply(&proto_owned, "Handled batch of events"),
+                2 => sse_text_reply(&proto_owned, "Follow-up after events ok"),
+                _ => sse_text_reply(&proto_owned, "extra"),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = json!({
+            "id": "prov",
+            "type": proto,
+            "baseUrl": base_url,
+            "auth": {"scheme": "bearer", "credentialRef": "k"},
+            "models": [{
+                "id": "m1",
+                "contextTokens": 200_000,
+                "maxOutputTokens": 16_000,
+                "reasoningEfforts": ["low", "medium", "high"]
+            }]
+        });
+
+        let ping_tool = define_tool(ToolOptions::new(
+            "ping",
+            "Ping tool",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(|_, _| Box::pin(async { Ok(json!({"pong": true})) })),
+        ))
+        .unwrap();
+
+        let mut p = ProfileOptions::new("main", "Multi-event strict wire test", "prov/m1");
+        p.tools = vec!["ping".into()];
+        p.models.default_effort = Some("high".into());
+
+        let mut srv_opts =
+            AgentServerOptions::new(dir.path(), vec![define_profile(p).unwrap()], vec![provider]);
+        srv_opts.registered_tools = vec![ping_tool];
+        srv_opts.resolve_credential = Some(Arc::new(|_| Box::pin(async { Ok("sk-test".into()) })));
+        let srv = create_agent_server(srv_opts).unwrap();
+        let sess = srv
+            .create_session(CreateSessionOptions::new("main"))
+            .await
+            .unwrap();
+
+        // Queue one `wake: "never"` event followed by one `wake: "always"` event so two synthetic
+        // inbox deliveries land back-to-back in the same BoundaryCommit!
+        let mut ev1 = PostEventOptions::new("cron", "First synthetic signal");
+        ev1.wake = Some("never".into());
+        sess.post_event(ev1).await.unwrap();
+        sess.post_event(PostEventOptions::new("webhook", "Second synthetic signal"))
+            .await
+            .unwrap();
+        sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+
+        sess.submit("Confirm both signals", None, None).await.unwrap();
+        sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "proto={proto}");
+        // Verify consecutive synthetic events merged into a single `user` turn on ALL 3 protocols!
+        match proto {
+            "chat-completions" => {
+                let user_count = reqs[0]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["role"].as_str() == Some("user"))
+                    .count();
+                assert_eq!(user_count, 1, "two synthetic inbox pairs must merge into 1 chat user msg");
+            }
+            "openai-responses" => {
+                let user_count = reqs[0]["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|it| it["type"] == "message" && it["role"] == "user")
+                    .count();
+                assert_eq!(
+                    user_count, 1,
+                    "two synthetic inbox pairs must merge into 1 responses user item"
+                );
+            }
+            "anthropic-messages" => {
+                assert_eq!(reqs[0]["messages"].as_array().unwrap().len(), 1);
+                assert_eq!(reqs[0]["messages"][0]["role"], json!("user"));
+            }
+            _ => unreachable!(),
         }
 
         sess.close().await;

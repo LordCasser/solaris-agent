@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
+from ...errors import ServiceError
 from ...util.time import now
 from ..context.compaction_plan import (
     COMPACTION_PLAN_SCHEMA,
@@ -21,6 +22,7 @@ class _InFlightCompaction:
     focus: str | None
     model: str | None
     tools_mode: str | None = None
+    cancel_requested: bool = False
 
 
 class ConversationCompactor:
@@ -44,10 +46,10 @@ class ConversationCompactor:
         tools_mode: str | None = None,
     ) -> dict[str, Any] | None:
         # P1-6: Capture units and build compaction directive atomically inside run_sideband's SINGLE commit lock!
-        def _peek_config() -> tuple[str | None, str]:
+        def _peek_config() -> tuple[str | None, str, bool]:
             conv = host.get_conversation(conversation_id)
-            if conv is None or conv["lifecycle"] == "closed":
-                return model, (tools_mode if tools_mode is not None else "inherit")
+            if conv is None or conv["lifecycle"] == "closed" or host.is_closing(conversation_id):
+                return model, (tools_mode if tools_mode is not None else "inherit"), True
             profile = host.get_profile(conv["profileKey"])
             comp_cfg = (profile.context or {}).get("compaction") or {}
             eff_model = model if model is not None else comp_cfg.get("model")
@@ -56,15 +58,17 @@ class ConversationCompactor:
                 if tools_mode is not None
                 else comp_cfg.get("toolsMode", "inherit")
             )
-            return eff_model, eff_tools_mode
+            return eff_model, eff_tools_mode, False
 
-        captured_model, captured_tools_mode = await host.run_with_commit_lock(_peek_config)
+        captured_model, captured_tools_mode, blocked_before_start = await host.run_with_commit_lock(_peek_config)
+        if blocked_before_start:
+            return None
         started_emitted = False
 
         def _build_directive(snap_ctx: dict[str, Any]) -> str | None:
             nonlocal started_emitted
             conv = snap_ctx["conv"]
-            if conv["lifecycle"] == "closed":
+            if conv["lifecycle"] == "closed" or host.is_closing(conversation_id):
                 return None
             closed_msgs = snap_ctx["closed_msgs"]
             existing_view = snap_ctx["comp_view"]
@@ -228,6 +232,9 @@ class ConversationCompactor:
 
     def trigger_background(self, host: Any, conversation_id: str) -> None:
         """Launch detached soft-watermark compaction; failures are 100% fault-isolated."""
+        conv = host.get_conversation(conversation_id)
+        if conv is None or conv.get("lifecycle") == "closed" or host.is_closing(conversation_id):
+            return
         if self.is_running(conversation_id):
             return
         task = self._start_or_join(host, conversation_id, trigger="background")
@@ -280,6 +287,14 @@ class ConversationCompactor:
         tools_mode: str | None = None,
     ) -> dict[str, Any] | None:
         """Explicit host-triggered compaction; preempts unfocused background soft-watermark runs when focus/model is given."""
+        def _verify_not_closed() -> None:
+            conv = host.get_conversation(conversation_id)
+            if conv is None:
+                raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
+            if conv.get("lifecycle") == "closed" or host.is_closing(conversation_id):
+                raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
+
+        await host.run_with_commit_lock(_verify_not_closed)
         clean_focus = focus.strip() if isinstance(focus, str) and focus.strip() else None
         existing = self._in_flight.get(conversation_id)
         if existing is not None and not existing.task.done():
@@ -292,9 +307,16 @@ class ConversationCompactor:
                 )
             )
             if should_preempt:
-                self._in_flight.pop(conversation_id, None)
-                existing.task.cancel()
+                if not existing.cancel_requested:
+                    existing.cancel_requested = True
+                    existing.task.cancel()
                 await asyncio.gather(existing.task, return_exceptions=True)
+                if self._in_flight.get(conversation_id) is existing and existing.task.done():
+                    self._in_flight.pop(conversation_id, None)
+                await host.run_with_commit_lock(_verify_not_closed)
+                existing_after = self._in_flight.get(conversation_id)
+                if existing_after is not None and not existing_after.task.done():
+                    return await existing_after.task
             else:
                 return await existing.task
 
@@ -310,17 +332,25 @@ class ConversationCompactor:
 
     async def cancel_conversation(self, conversation_id: str) -> None:
         """Cancel and settle any in-flight compaction task for ``conversation_id`` (P2-8)."""
-        entry = self._in_flight.pop(conversation_id, None)
-        if entry is not None and not entry.task.done():
-            entry.task.cancel()
-            await asyncio.gather(entry.task, return_exceptions=True)
+        entry = self._in_flight.get(conversation_id)
+        if entry is not None:
+            if not entry.task.done():
+                if not entry.cancel_requested:
+                    entry.cancel_requested = True
+                    entry.task.cancel()
+                await asyncio.gather(entry.task, return_exceptions=True)
+            if self._in_flight.get(conversation_id) is entry and entry.task.done():
+                self._in_flight.pop(conversation_id, None)
 
     async def close(self) -> None:
-        entries = list(self._in_flight.values())
-        self._in_flight.clear()
-        tasks = [e.task for e in entries]
-        for t in tasks:
-            if not t.done():
-                t.cancel()
+        entries = list(self._in_flight.items())
+        tasks = [e.task for _, e in entries]
+        for _, entry in entries:
+            if not entry.task.done() and not entry.cancel_requested:
+                entry.cancel_requested = True
+                entry.task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for cid, entry in entries:
+            if self._in_flight.get(cid) is entry and entry.task.done():
+                self._in_flight.pop(cid, None)

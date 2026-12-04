@@ -207,7 +207,7 @@ export function listSessionTools(
           id => ctx.firstCommitSeq(id),
         ),
         hasCompactedHistory: ctx.activeCompactionViewOf(cid) !== null,
-        hasTreePeers: ctx.registry.hasTreePeers(cid),
+        hasAnyDescendants: ctx.registry.hasAnyDescendants(cid),
         hasActiveBackgroundTasks: ctx.backgroundTasks.hasActiveForConversation(cid),
         hasInboxArtifacts: hasConversationInboxArtifacts(branchRecords, cid),
         hasOwnPersistedArtifacts: hasConversationPersistedArtifacts(branchRecords, cid),

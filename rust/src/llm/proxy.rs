@@ -5,6 +5,12 @@
 //! or `hyper_util::client::proxy::matcher::Matcher::from_system`; both `Env` and `Custom`
 //! clients build via `.redirect(Policy::none()).no_proxy().proxy(reqwest::Proxy::custom(...))`
 //! backed by this module's exact cross-language matcher.
+//!
+//! TLS feature gating (`Cargo.toml`):
+//! - Default (`default = ["default-tls"]`): enables `reqwest/default-tls` for out-of-the-box HTTPS.
+//! - `--no-default-features`: zero TLS crates compiled; plain HTTP works without any rustls provider panic.
+//! - `default-features = false, features = ["rustls-no-provider"]`: enables `reqwest/rustls-no-provider`
+//!   so host applications installing their own `rustls::crypto::CryptoProvider` (e.g. `ring`) omit `aws-lc-sys`.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

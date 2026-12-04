@@ -31,6 +31,7 @@ RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "conversation_ask",
     "conversation_send",
     "conversation_cancel",
+    "conversation_close",
     "background_task",
     "ask_user",
     "task_board",
@@ -50,10 +51,11 @@ LAYER7_NOTICE_NAMES: frozenset[str] = frozenset({
 
 COLLABORATION_TOOL_NAMES: tuple[str, ...] = (
     "conversation_spawn",
+    "conversation_cancel",
+    "conversation_close",
     "conversation_observe",
     "conversation_ask",
     "conversation_send",
-    "conversation_cancel",
 )
 
 DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS = 15_000

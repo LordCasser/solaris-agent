@@ -22,6 +22,7 @@ import {
   BACKGROUND_TASK_TOOL,
   CONVERSATION_ASK_TOOL,
   CONVERSATION_CANCEL_TOOL,
+  CONVERSATION_CLOSE_TOOL,
   CONVERSATION_OBSERVE_TOOL,
   CONVERSATION_SEND_TOOL,
   CONVERSATION_SPAWN_TOOL,
@@ -43,6 +44,28 @@ import {
 } from './messages.js';
 import { schedulingGuidance } from '../scheduler/scheduleProjection.js';
 
+const MANAGE_AND_COMM_PROMPT = [
+  '<conversation_collaboration>',
+  'Coordinate with existing conversations using the mounted `conversation_*` tools:',
+  '- `conversation_cancel`: cancel active work on a strict descendant subtree without closing persistent descendants.',
+  '- `conversation_close`: permanently close a strict descendant subtree (cancelling any active work, freeing active child slots, and preserving read-only history).',
+  '- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).',
+  '- `conversation_ask`: ask a read-only question against another conversation\'s closed context without interrupting its active turn (works on closed targets too).',
+  '- `conversation_send`: deliver a message to another conversation\'s inbox (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).',
+  'Paired `conversation_consulted` and `conversation_inbox_delivery` runtime events in history record prior cross-conversation consultations and inbound messages.',
+  '</conversation_collaboration>',
+].join('\n');
+
+const COMMUNICATION_ONLY_PROMPT = [
+  '<conversation_collaboration>',
+  'Communicate with other conversations using the mounted `conversation_*` tools:',
+  '- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).',
+  '- `conversation_ask`: ask a read-only question against another conversation\'s closed context without interrupting its active turn (works on closed targets too).',
+  '- `conversation_send`: deliver a message to another conversation\'s inbox (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).',
+  'Paired `conversation_consulted` and `conversation_inbox_delivery` runtime events in history record prior cross-conversation consultations and inbound messages.',
+  '</conversation_collaboration>',
+].join('\n');
+
 export type AssembledCapabilities = {
   /** Exact active ToolDefinitions in 4-segment deterministic order:
    *  [1: eager static core] -> [2: built-in system] -> [3: eager dynamic groups] -> [4: admitted deferred]. */
@@ -63,6 +86,8 @@ export type AssembledCapabilities = {
   readonly serialTools: readonly string[];
   /** Whether `background_task` is mounted on demand. */
   readonly backgroundControlMounted: boolean;
+  /** Whether `conversation_spawn` is mounted on this conversation (drives capability-aware error receipts). */
+  readonly canSpawn: boolean;
 };
 
 export type AssemblyInputs = {
@@ -73,7 +98,8 @@ export type AssemblyInputs = {
   readonly workspaceInstructions?: string;
   readonly admittedDeferredTools: readonly string[];
   readonly hasCompactedHistory: boolean;
-  readonly hasTreePeers: boolean;
+  /** Whether the active branch has at least one direct child `conversation:*` with `parentId === self` (including `closed`). */
+  readonly hasAnyDescendants: boolean;
   readonly hasActiveBackgroundTasks?: boolean;
   readonly hasInboxArtifacts?: boolean;
   readonly hasOwnPersistedArtifacts?: boolean;
@@ -90,7 +116,7 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     workspaceInstructions,
     admittedDeferredTools,
     hasCompactedHistory,
-    hasTreePeers,
+    hasAnyDescendants,
     hasActiveBackgroundTasks = false,
     hasInboxArtifacts = false,
     hasOwnPersistedArtifacts = false,
@@ -142,32 +168,35 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     layer4aSections.push(loadTaskBoardGuidance());
   }
 
-  // 2.5 Delegation & cross-conversation collaboration
+  // 2.5 Delegation & cross-conversation collaboration (3-tier monotonic-sticky mounting & co-sourced Layer 4a)
   const delegation = profile.delegation;
-  const canSpawn = delegation !== undefined
+  const hasDelegation = delegation !== undefined;
+  const canSpawn = hasDelegation
     && (delegation.allowedProfiles === undefined || delegation.allowedProfiles.length > 0)
     && conversation.depth < conversation.maxDepthCeiling
     && conversation.remainingDepth > 0
     && delegation.maxActiveChildren > 0;
-  const canCommunicate = (delegation !== undefined && delegation.allowCommunication !== false) || hasTreePeers;
+  const canManageChildren = hasDelegation && (canSpawn || hasAnyDescendants);
+  const canCommunicate = hasDelegation && (delegation.allowCommunication === true || canManageChildren);
 
-  let mountedCollaboration = false;
   if (canSpawn) {
     systemTools.push(CONVERSATION_SPAWN_TOOL);
-    mountedCollaboration = true;
   }
-  if (delegation !== undefined) {
+  if (canManageChildren) {
     systemTools.push(CONVERSATION_CANCEL_TOOL);
-    mountedCollaboration = true;
+    systemTools.push(CONVERSATION_CLOSE_TOOL);
   }
   if (canCommunicate) {
     systemTools.push(CONVERSATION_OBSERVE_TOOL);
     systemTools.push(CONVERSATION_ASK_TOOL);
     systemTools.push(CONVERSATION_SEND_TOOL);
-    mountedCollaboration = true;
   }
-  if (mountedCollaboration) {
+  if (canSpawn) {
     layer4aSections.push(loadDelegationGuidance());
+  } else if (canManageChildren) {
+    layer4aSections.push(MANAGE_AND_COMM_PROMPT);
+  } else if (canCommunicate) {
+    layer4aSections.push(COMMUNICATION_ONLY_PROMPT);
   }
 
   // 2.6 On-demand `background_task`: mounted when `profile.background` declared, any reachable tool declares
@@ -298,6 +327,7 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     concurrencyLimit,
     serialTools,
     backgroundControlMounted,
+    canSpawn,
   };
 }
 

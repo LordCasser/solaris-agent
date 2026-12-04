@@ -17,7 +17,8 @@ use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::errors::{Error, Result};
 use crate::llm::chat_completions::estimate_input_tokens;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, load_compaction_view, load_conversation_turns,
+    CONVERSATION_PREFIX, SESSION_META_KEY, foreground_conversation_id_from_meta,
+    load_compaction_view, load_conversation_turns,
 };
 use crate::records::interaction::load_interactions;
 use crate::records::task_board::load_task_board;
@@ -71,7 +72,7 @@ pub(crate) fn project_session_view(
     let mut out = json!({
         "sessionId": session_id,
         "rootProfileId": meta["rootProfileId"],
-        "foregroundConversationId": meta["foregroundConversationId"].as_str().unwrap_or("main"),
+        "foregroundConversationId": foreground_conversation_id_from_meta(meta),
         "branch": branch,
         "conversations": convs,
         "pendingInteractionCount": pending_interactions.len(),
@@ -136,7 +137,7 @@ pub(crate) fn project_watch_snapshot(
     phase_lookup: impl Fn(&str) -> Option<String>,
 ) -> Value {
     let meta = records.get(SESSION_META_KEY).unwrap_or(&Value::Null);
-    let fg = meta["foregroundConversationId"].as_str().unwrap_or("main");
+    let fg = foreground_conversation_id_from_meta(meta);
 
     if let Some(cid) = conversation_id {
         let phase = phase_lookup(cid);
@@ -264,6 +265,7 @@ pub(crate) fn project_context_budget(
         &loaded_skills,
         skill_disc.catalog_text.as_deref(),
         assembled.can_spawn,
+        assembled.can_manage_children,
         assembled.can_comm,
         assembled.has_submit_output,
         assembled.has_ask_user,

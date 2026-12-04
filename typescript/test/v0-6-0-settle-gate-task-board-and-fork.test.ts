@@ -98,6 +98,7 @@ test('v0.6.0 SettleGate: open mode onBeforeSettle + ctx.probe() bounces in-turn 
     id: 'coordinator',
     instructions: 'Delegate to worker and observe until settled.',
     models: { default: 'prov/fast' },
+    tools: ['run_checks'],
     completion: { mode: 'open' },
     delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 2, allowCommunication: true },
   });

@@ -358,6 +358,28 @@ export class BackgroundTasks {
     }
   }
 
+  /** Stop and drop EVERY task owned by `conversationKey` across both `turn` and detached `session` retentions. */
+  stopConversation(conversationKey: string): void {
+    for (const task of [...this.tasks.values()]) {
+      if (task.origin.conversationKey !== conversationKey) continue;
+      task.confirmTimer?.cancel();
+      task.confirmTimer = undefined;
+      task.foregroundTimer?.cancel();
+      task.foregroundTimer = undefined;
+      task.lifetimeTimer?.cancel();
+      task.lifetimeTimer = undefined;
+      task.ownerTimer?.cancel();
+      task.ownerTimer = undefined;
+      this.unbindOwner(task);
+      if (task.settled) {
+        this.recycle(task);
+        continue;
+      }
+      task.dropWhenSettled = true;
+      this.adjudicate(task, 'cancelled');
+    }
+  }
+
   /** Pull an earlier owner deadline forward. A later instant, a bad instant, or a detached task is ignored. */
   tightenDeadline(requestId: string, deadlineAt: string): void {
     const next = absoluteDeadline(deadlineAt);

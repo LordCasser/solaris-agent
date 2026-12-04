@@ -604,12 +604,14 @@ def compute_summary_from_parts(
     """
     meta_dict = meta if isinstance(meta, dict) else {}
     created_at = meta_dict.get("createdAt") if isinstance(meta_dict.get("createdAt"), str) else ""
+    raw_root_cid = meta_dict.get("rootConversationId")
+    root_cid = raw_root_cid if isinstance(raw_root_cid, str) and raw_root_cid else "main"
     fg_cid = (
         meta_dict.get("foregroundConversationId")
         if isinstance(meta_dict.get("foregroundConversationId"), str) and meta_dict["foregroundConversationId"]
-        else "main"
+        else root_cid
     )
-    root_conv = conversations.get("main") or (next(iter(conversations.values()), None) if conversations else None)
+    root_conv = conversations.get(root_cid) or (next(iter(conversations.values()), None) if conversations else None)
     root_profile_id = extract_root_profile_id(meta_dict, root_conv)
 
     conv_msg_counts: dict[str, int] = {}

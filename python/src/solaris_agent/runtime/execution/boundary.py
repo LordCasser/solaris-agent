@@ -135,7 +135,7 @@ async def run_boundary_commit(
     cid = driver.cid
 
     def _commit() -> dict[str, Any]:
-        if driver._cancel_event.is_set():
+        if driver._cancel_event.is_set() or host.is_closing(cid):
             return {"action": "cancelled"}
         conv = host.get_conversation(cid)
         if conv is None or conv["lifecycle"] == "closed":

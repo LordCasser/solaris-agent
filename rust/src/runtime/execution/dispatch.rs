@@ -225,6 +225,9 @@ impl ConversationTurnDriver {
                       interaction_id: Option<&str>,
                       dispatch_started: Option<bool>| {
                     let _ = sess.with_state(|st| -> Result<()> {
+                        if st.is_conversation_closed_or_closing(&cid) {
+                            return Ok(());
+                        }
                         let existing = st
                             .journal
                             .get_record(&format!("call:{}", entry.call_ref))?
@@ -752,6 +755,9 @@ impl ConversationTurnDriver {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(());
             };
+            if st.is_conv_record_closed_or_closing(&self.cid, &conv) {
+                return Ok(());
+            }
             let mut ack_call_changes = Vec::new();
             let mut msg_and_conv_changes = Vec::new();
             let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);

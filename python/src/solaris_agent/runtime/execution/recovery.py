@@ -11,12 +11,15 @@ from ...records.attempt import attempt_change
 from ...records.conversation import (
     CONVERSATION_PREFIX,
     conversation_change,
+    inbox_change,
     load_conversation_messages,
     load_conversation_turns,
     load_pending_directives,
     load_session_overrides,
+    maybe_reset_foreground_on_close,
     message_change,
     message_key,
+    pending_directive_change,
     turn_change,
     turn_key,
 )
@@ -75,7 +78,11 @@ async def await_interaction_or_abort(
 def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: str) -> None:
     """Pair ALL unpaired assistant toolCalls in original declaration order using persisted CallRecords."""
     conv = host.get_conversation(cid)
-    if conv is None:
+    if (
+        not isinstance(conv, dict)
+        or conv.get("lifecycle") == "closed"
+        or (hasattr(host, "is_closing") and host.is_closing(cid))
+    ):
         return
     sec = getattr(host.journal, "secondary_meta", None)
     if sec is not None:
@@ -197,11 +204,17 @@ async def recover_session(host: Any) -> dict[str, Any]:
         stamp = now()
         changes: list[dict[str, Any]] = []
         live_running_cids = {cid for cid, d in host.drivers.items() if d.is_running}
+        closing_cids = {
+            cid
+            for cid, cnt in getattr(host, "_closing_conversations", {}).items()
+            if cnt > 0
+        }
+        skip_cids = live_running_cids | closing_cids
 
         pending_all = [
             rec
             for rec in load_interactions(host.journal.records, status="pending")
-            if rec["conversationId"] not in live_running_cids
+            if rec["conversationId"] not in skip_cids
         ]
         expired_ids: dict[str, dict[str, Any]] = {}
         unexpired_by_id: dict[str, dict[str, Any]] = {}
@@ -228,7 +241,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
             val = host.journal.records.get(key)
             if not isinstance(val, dict):
                 continue
-            if val.get("conversationId") in live_running_cids:
+            if val.get("conversationId") in skip_cids:
                 continue
             if val.get("status") != "running":
                 continue
@@ -276,12 +289,12 @@ async def recover_session(host: Any) -> dict[str, Any]:
             updated_calls[val["callRef"]] = upd_call
             changes.append(call_change(upd_call))
 
-        # Settle any orphaned pending attempt:* records (any number >= 1) on non-live conversations.
+        # Settle any orphaned pending attempt:* records (any number >= 1) on non-live, non-closing conversations.
         if sec is not None:
             for att_key, att_meta in list(sec.attempts_latest.items()):
                 if att_meta.get("status") != "pending":
                     continue
-                if att_meta.get("conversationId") in live_running_cids:
+                if att_meta.get("conversationId") in skip_cids:
                     continue
                 att_seq = sec.latest_non_null_seq.get(att_key)
                 if att_seq is None:
@@ -296,7 +309,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 if (
                     isinstance(full_att, dict)
                     and full_att.get("status") == "pending"
-                    and full_att.get("conversationId") not in live_running_cids
+                    and full_att.get("conversationId") not in skip_cids
                     and isinstance(full_att.get("requestRef"), str)
                     and type(full_att.get("number")) is int
                 ):
@@ -316,7 +329,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 if (
                     isinstance(full_att, dict)
                     and full_att.get("status") == "pending"
-                    and full_att.get("conversationId") not in live_running_cids
+                    and full_att.get("conversationId") not in skip_cids
                     and isinstance(full_att.get("requestRef"), str)
                     and type(full_att.get("number")) is int
                 ):
@@ -330,6 +343,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     )
 
         recovered_convs: list[str] = []
+        ephemeral_closed_ids: set[str] = set()
         compatible = host.implementation_info()["compatible"]
         conv_keys = (
             list(sec.active_conversation_keys)
@@ -341,7 +355,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
             if not isinstance(val, dict):
                 continue
             cid = val["conversationId"]
-            if cid in live_running_cids:
+            if cid in skip_cids:
                 continue
             live_pending = unexpired_by_cid.get(cid, [])
             live_call_refs = {p["callRef"] for p in live_pending}
@@ -387,6 +401,16 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 if compatible:
                     t_id = running_turn["turnId"] if running_turn else live_pending[0]["turnId"]
                     r_id = running_turn["requestId"] if running_turn else new_ref()
+                    if running_turn is None and not isinstance(host.journal.records.get(turn_key(cid, t_id)), dict):
+                        changes.append(
+                            turn_change({
+                                "turnId": t_id,
+                                "conversationId": cid,
+                                "requestId": r_id,
+                                "status": "running",
+                                "createdAt": stamp,
+                            })
+                        )
                     pending_items = []
                     for inter in live_pending:
                         c_obj = host.journal.records.get(f"call:{inter['callRef']}")
@@ -510,7 +534,21 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 upd["messageCount"] = cursor
                 upd.pop("pauseReason", None)
                 upd.pop("pauseNote", None)
-                upd["lifecycle"] = "closed" if upd.get("retention") == "ephemeral" else "idle"
+                if upd.get("retention") == "ephemeral":
+                    upd["lifecycle"] = "closed"
+                    upd["closedAt"] = stamp
+                    upd["stagedBackfills"] = []
+                    for pd in load_pending_directives(host.journal.records, cid, only_queued=True):
+                        changes.append(
+                            pending_directive_change({**pd, "status": "cancelled", "cancelledAt": stamp})
+                        )
+                    for im in load_queued_inbox(host.journal.records, cid):
+                        changes.append(
+                            inbox_change(cid, {**im, "status": "cancelled", "cancelledAt": stamp})
+                        )
+                    ephemeral_closed_ids.add(cid)
+                else:
+                    upd["lifecycle"] = "idle"
                 upd["updatedAt"] = stamp
                 changes.append(conversation_change(upd))
                 recovered_convs.append(cid)
@@ -535,8 +573,23 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 if has_queued_pd or has_wake_inbox:
                     idle_to_drain.append(cid)
 
+        if ephemeral_closed_ids:
+            fg_ch = maybe_reset_foreground_on_close(
+                host.journal.records, ephemeral_closed_ids, stamp=stamp
+            )
+            if fg_ch is not None:
+                changes.append(fg_ch)
+
         if changes:
             host.commit_with_timeline_point(changes, kind="conversation-turn")
+
+        for item in resume_launches:
+            host._driver_for(item["cid"]).start_turn(
+                turn_id=item["turn_id"],
+                request_id=item["request_id"],
+                fresh_turn=False,
+                recovered_pending_calls=item["pending_calls"],
+            )
 
         return {
             "recoveredConversations": recovered_convs,
@@ -547,13 +600,6 @@ async def recover_session(host: Any) -> dict[str, Any]:
     res = await host.run_with_commit_lock(_commit)
     if expired_hitl_recs:
         host.interactions.finalize_settled_records(expired_hitl_recs)
-    for item in resume_launches:
-        host._driver_for(item["cid"]).start_turn(
-            turn_id=item["turn_id"],
-            request_id=item["request_id"],
-            fresh_turn=False,
-            recovered_pending_calls=item["pending_calls"],
-        )
     if host.implementation_info()["compatible"]:
         for cid in idle_to_drain:
             await host._drain_one_follow_up(cid)
@@ -577,6 +623,9 @@ async def commit_recovered_call_terminal(
     host = driver.host
 
     def _write() -> None:
+        live_c = host.get_conversation(driver.cid)
+        if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(driver.cid):
+            return
         latest = host.records.get(f"call:{call_rec['callRef']}")
         upd = dict(latest) if isinstance(latest, dict) else dict(call_rec)
         upd["status"] = status
@@ -746,17 +795,7 @@ async def resume_recovered_interactions(
 
                             def _recheck_and_mark_recovered() -> tuple[Any | None, Callable[[], None] | None]:
                                 live_c = host.get_conversation(cid)
-                                if live_c is None:
-                                    bcode, bmsg = "tool-disabled", f"Tool '{_call['name']}' is no longer available."
-                                    latest = host.records.get(f"call:{_call['callRef']}")
-                                    upd = dict(latest) if isinstance(latest, dict) else dict(_call)
-                                    upd["status"] = "not-executed"
-                                    upd["dispatchStarted"] = False
-                                    upd["error"] = {"code": bcode, "message": bmsg}
-                                    upd["receiptContent"] = error_content(bcode, bmsg)
-                                    upd["receiptIsError"] = True
-                                    upd["finishedAt"] = now()
-                                    host.commit_changes([call_change(upd)])
+                                if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(cid):
                                     return None, None
                                 live_def, bcode, bmsg = recheck_domain_tool_dispatch(
                                     surface=host.surface,

@@ -402,6 +402,7 @@ export type SessionTimelineContext = {
   readonly commitMutex: CommitMutex;
   readonly registry: ConversationRegistry;
   requireOpen(): void;
+  hasClosingConversations(): boolean;
   computeOpenWork(): OpenWork;
   getBranchRecords(): ReadonlyMap<string, unknown>;
   getSurface(): HostSurfaceSnapshot;
@@ -439,6 +440,9 @@ export async function executeSessionRewind(
       }
     }
 
+    if (ctx.hasClosingConversations()) {
+      throw new ServiceError('rewind-busy', 409, { reason: 'conversation-closing' });
+    }
     const work = ctx.computeOpenWork();
     if (hasOpenWork(work)) {
       throw new ServiceError('session-busy', 409, { openWork: work });
@@ -637,8 +641,17 @@ export function computeSessionOpenWork(params: {
   readonly interactionChannel: InteractionChannelImpl;
   readonly inFlightSidebands: ReadonlySet<string>;
   readonly closed: boolean;
+  readonly hasClosingConversations?: boolean;
 }): OpenWork {
-  const { registry, drivers, branchRecords, interactionChannel, inFlightSidebands, closed } = params;
+  const {
+    registry,
+    drivers,
+    branchRecords,
+    interactionChannel,
+    inFlightSidebands,
+    closed,
+    hasClosingConversations = false,
+  } = params;
   let activeConversations = 0;
   let queuedInputs = 0;
   let pendingBackfills = 0;
@@ -674,6 +687,6 @@ export function computeSessionOpenWork(params: {
     pendingInteractions: interactionChannel.pendingCount(),
     inFlightSidebands: inFlightSidebands.size + inFlightCompactions,
     pendingBackfills,
-    closing: closed,
+    closing: closed || hasClosingConversations,
   };
 }

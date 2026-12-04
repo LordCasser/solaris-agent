@@ -82,6 +82,10 @@ export async function executeSamplingPhase(
     obs: AttemptObservation,
   ): Promise<void> => {
     await ctx.host.runWithCommitLock(async () => {
+      const liveConv = ctx.host.getConversation(cid);
+      if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+        return;
+      }
       const observed = obs.snapshot();
       ctx.host.commitChanges([
         {
@@ -110,7 +114,13 @@ export async function executeSamplingPhase(
       const observation = new AttemptObservation();
       ctx.host.onObservation?.(prepared.request.requestRef, attemptNumber, observation, turnId);
 
+      let abortedForClose = false;
       await ctx.host.runWithCommitLock(async () => {
+        const liveConv = ctx.host.getConversation(cid);
+        if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+          abortedForClose = true;
+          return;
+        }
         if (attemptNumber === 1) {
           ctx.host.commitChanges([
             { id: `request:${prepared.request.requestRef}`, value: prepared.request },
@@ -122,6 +132,9 @@ export async function executeSamplingPhase(
           ]);
         }
       });
+      if (abortedForClose) {
+        return { kind: 'cancelled' };
+      }
 
       try {
         const secret = await ctx.host.resolveSecret(prepared.binding.provider);
@@ -156,6 +169,10 @@ export async function executeSamplingPhase(
         // If cancel or interrupt landed right as the stream finished, discard this response.
         if (signal.aborted || ctx.pendingCancel !== null) {
           await ctx.host.runWithCommitLock(async () => {
+            const liveConv = ctx.host.getConversation(cid);
+            if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+              return;
+            }
             ctx.host.commitChanges([
               {
                 id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
@@ -177,6 +194,10 @@ export async function executeSamplingPhase(
         // Strict preemption precedence: external cancel > interrupt > turnDurationMs > retryable model error.
         if (signal.aborted || ctx.pendingCancel !== null) {
           await ctx.host.runWithCommitLock(async () => {
+            const liveConv = ctx.host.getConversation(cid);
+            if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+              return;
+            }
             ctx.host.commitChanges([
               {
                 id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
@@ -194,7 +215,13 @@ export async function executeSamplingPhase(
         }
 
         if (error instanceof AttemptAborted && error.reason === 'deadline') {
+          let closedBeforeCommit = false;
           await ctx.host.runWithCommitLock(async () => {
+            const liveConv = ctx.host.getConversation(cid);
+            if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+              closedBeforeCommit = true;
+              return;
+            }
             ctx.host.commitChanges([
               {
                 id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
@@ -202,6 +229,9 @@ export async function executeSamplingPhase(
               },
             ]);
           });
+          if (closedBeforeCommit) {
+            return { kind: 'cancelled' };
+          }
           const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
             ?? conv.activeBinding.turnDurationMs;
           throw new ServiceError(
@@ -215,7 +245,13 @@ export async function executeSamplingPhase(
 
         if (error instanceof ModelError && error.code === 'context-overflow' && !overflowRetried) {
           overflowRetried = true;
+          let closedBeforeCommit = false;
           await ctx.host.runWithCommitLock(async () => {
+            const liveConv = ctx.host.getConversation(cid);
+            if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+              closedBeforeCommit = true;
+              return;
+            }
             ctx.host.commitChanges([
               {
                 id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
@@ -223,6 +259,9 @@ export async function executeSamplingPhase(
               },
             ]);
           });
+          if (closedBeforeCommit) {
+            return { kind: 'cancelled' };
+          }
           ctx.phaseValue = 'BlockingCompact';
           const compactPort = ctx.host.createSidebandPort(cid);
           const outcome = await ctx.compaction.runBlocking(
@@ -244,7 +283,13 @@ export async function executeSamplingPhase(
 
         const code = error instanceof ModelError || error instanceof ServiceError ? error.code : 'model-failed';
         let failedCommitSeq = 0;
+        let closedBeforeCommit = false;
         await ctx.host.runWithCommitLock(async () => {
+          const liveConv = ctx.host.getConversation(cid);
+          if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+            closedBeforeCommit = true;
+            return;
+          }
           failedCommitSeq = ctx.host.commitChanges([
             {
               id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
@@ -252,6 +297,9 @@ export async function executeSamplingPhase(
             },
           ]);
         });
+        if (closedBeforeCommit) {
+          return { kind: 'cancelled' };
+        }
 
         // Closed-set automatic retry check.
         if (!isRetryableModelError(error)) {
@@ -356,7 +404,13 @@ export async function executeSamplingPhase(
     ...(schedulingEnabled ? { schedulingAccepted: true as const } : {}),
   };
 
+  let closedBeforeCommit = false;
   await ctx.host.runWithCommitLock(async () => {
+    const liveConv = ctx.host.getConversation(cid);
+    if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+      closedBeforeCommit = true;
+      return;
+    }
     const deliveredChanges = schedulingEnabled
       ? buildScheduleDeliveredChanges(ctx.host.records, turnId, completedRequest, sampleResult.stop)
       : [];
@@ -411,6 +465,9 @@ export async function executeSamplingPhase(
       ctx.host.commitChanges(chunk);
     }
   });
+  if (closedBeforeCommit) {
+    return { kind: 'cancelled' };
+  }
   schedulingTurn.accepted(completedRequest.requestRef, completedRequest);
 
   return {

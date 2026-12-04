@@ -20,13 +20,15 @@ use crate::llm::Protocol;
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change,
-    conversation_key, message_change,
+    conversation_key, foreground_conversation_id_from_meta, inbox_change, load_pending_directives,
+    message_change, pending_directive_change, root_conversation_id_from_meta, session_meta_change,
 };
 use crate::records::timeline::{
     BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, branch_record, checked_timeline,
     current_record, new_branch, new_current, new_node, new_point, node_record, point_record,
     with_head,
 };
+use crate::runtime::collaboration::inbox::load_queued_inbox;
 use crate::runtime::scheduler::background::BackgroundTaskManager;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::storage::Journal;
@@ -121,6 +123,10 @@ pub(crate) struct SessionState {
     /// In-flight `conversation_spawn` target profile reservations (`child_cid -> profile_id`)
     /// checked by `update_surface` to prevent deleting an in-flight spawn target profile.
     pub pending_spawn_profiles: HashMap<String, String>,
+    /// Ref-counted close barrier (`conversation_id -> active close_subtree_internal count`).
+    /// While `count > 0`, mutations / spawns / wakes / sideband backfills / rewinds targeting
+    /// or conflicting with the closing subtree are rejected or held until closure commits.
+    pub closing_conversations: HashMap<String, usize>,
     /// Layer 3 (highest) ephemeral process-memory override layer (never persisted, cleared on close).
     pub memory_overrides: OverridesLayer,
     /// Monotonically incremented on every `Session::set_overrides` call.
@@ -128,6 +134,25 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
+    pub(crate) fn is_conversation_closing(&self, cid: &str) -> bool {
+        self.closing_conversations.get(cid).copied().unwrap_or(0) > 0
+    }
+
+    pub(crate) fn has_any_closing_conversations(&self) -> bool {
+        self.closing_conversations.values().any(|&n| n > 0)
+    }
+
+    pub(crate) fn is_conv_record_closed_or_closing(&self, cid: &str, conv: &Value) -> bool {
+        conv["lifecycle"].as_str() == Some("closed") || self.is_conversation_closing(cid)
+    }
+
+    pub(crate) fn is_conversation_closed_or_closing(&self, cid: &str) -> bool {
+        self.is_conversation_closing(cid)
+            || self
+                .get_conversation(cid)
+                .is_some_and(|c| c["lifecycle"].as_str() == Some("closed"))
+    }
+
     pub(crate) fn session_overrides(&self) -> OverridesLayer {
         self.journal
             .working_set()
@@ -450,6 +475,7 @@ impl SessionCore {
                 pending_spawn_ids: HashSet::new(),
                 pending_spawn_counts_by_parent: HashMap::new(),
                 pending_spawn_profiles: HashMap::new(),
+                closing_conversations: HashMap::new(),
                 memory_overrides: OverridesLayer::default(),
                 overrides_rev: 0,
             }),
@@ -689,12 +715,87 @@ impl SessionCore {
         self.with_state(|st| self.ensure_compatible_locked(st))
     }
 
+    pub(crate) fn root_conversation_id_locked(st: &SessionState) -> String {
+        st.journal
+            .working_set()
+            .get(SESSION_META_KEY)
+            .map(root_conversation_id_from_meta)
+            .unwrap_or("main")
+            .to_owned()
+    }
+
     pub(crate) fn foreground_id_locked(st: &SessionState) -> String {
         st.journal
             .working_set()
             .get(SESSION_META_KEY)
-            .and_then(|m| m["foregroundConversationId"].as_str())
+            .map(foreground_conversation_id_from_meta)
             .unwrap_or("main")
             .to_owned()
+    }
+
+    pub(crate) fn needs_foreground_reset_on_close_locked(
+        st: &SessionState,
+        closed_ids: &HashSet<String>,
+    ) -> bool {
+        let ws = st.journal.working_set();
+        let Some(meta_val) = ws.get(SESSION_META_KEY).filter(|v| v.is_object()) else {
+            return false;
+        };
+        let root_id = root_conversation_id_from_meta(meta_val);
+        let fg = foreground_conversation_id_from_meta(meta_val);
+        closed_ids.contains(fg)
+            && !closed_ids.contains(root_id)
+            && st
+                .get_conversation(root_id)
+                .is_some_and(|m| m["lifecycle"].as_str() != Some("closed"))
+    }
+
+    /// Unified foreground reset helper across explicit close, `conversation_close`, and `ephemeral`
+    /// auto-close: resets `session:meta.foregroundConversationId` back to `rootConversationId` in
+    /// the same atomic commit batch whenever the closed set contains the current foreground.
+    pub(crate) fn maybe_reset_foreground_on_close_locked(
+        st: &SessionState,
+        closed_ids: &HashSet<String>,
+        stamp: &str,
+        changes: &mut Vec<Value>,
+    ) -> bool {
+        if !Self::needs_foreground_reset_on_close_locked(st, closed_ids) {
+            return false;
+        }
+        let ws = st.journal.working_set();
+        let Some(meta_val) = ws.get(SESSION_META_KEY).filter(|v| v.is_object()) else {
+            return false;
+        };
+        let root_id = root_conversation_id_from_meta(meta_val);
+        let mut next_meta = meta_val.clone();
+        next_meta["foregroundConversationId"] = json!(root_id);
+        next_meta["updatedAt"] = json!(stamp);
+        changes.push(session_meta_change(next_meta));
+        true
+    }
+
+    /// Cancel all queued `pending-directive` and queued `conv:<tid>:inbox:*` records for a
+    /// permanently closed conversation (explicit close or ephemeral auto-close) so no orphaned
+    /// queued records remain to poison `is_point_ready()` / `rewind`.
+    pub(crate) fn append_close_cleanup_locked(
+        records_snap: &BTreeMap<String, Value>,
+        tid: &str,
+        stamp: &str,
+        changes: &mut Vec<Value>,
+    ) -> bool {
+        let mut cleaned = false;
+        for mut pd in load_pending_directives(records_snap, Some(tid), true) {
+            pd["status"] = json!("cancelled");
+            pd["cancelledAt"] = json!(stamp);
+            changes.push(pending_directive_change(pd));
+            cleaned = true;
+        }
+        for mut msg in load_queued_inbox(records_snap, tid) {
+            msg["status"] = json!("cancelled");
+            msg["cancelledAt"] = json!(stamp);
+            changes.push(inbox_change(tid, msg));
+            cleaned = true;
+        }
+        cleaned
     }
 }

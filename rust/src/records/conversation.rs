@@ -14,6 +14,22 @@ pub(crate) const SESSION_OVERRIDES_KEY: &str = "session:overrides";
 pub(crate) const CONVERSATION_PREFIX: &str = "conversation:";
 pub(crate) const DIRECTIVE_PREFIX: &str = "directive:";
 
+/// Canonical session root conversation ID from `session:meta`, with pre-v0.17.0 v6 disk fallback `"main"`.
+pub(crate) fn root_conversation_id_from_meta(meta: &Value) -> &str {
+    meta.get("rootConversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+}
+
+/// Canonical foreground conversation ID from `session:meta`, falling back to `root_conversation_id_from_meta`.
+pub(crate) fn foreground_conversation_id_from_meta(meta: &Value) -> &str {
+    meta.get("foregroundConversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| root_conversation_id_from_meta(meta))
+}
+
 /// Per-conversation neutral tool pool boundary persisted on `ConversationRecord.toolPool`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConversationToolPool {

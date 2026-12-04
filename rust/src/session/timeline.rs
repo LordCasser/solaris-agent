@@ -211,6 +211,14 @@ where
                     obj.remove("limitOverrides");
                 }
             }
+            if obj.get("rootConversationId").and_then(Value::as_str).is_none_or(str::is_empty)
+                && let Some(rcid) = live_meta
+                    .get("rootConversationId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                obj.insert("rootConversationId".to_owned(), json!(rcid));
+            }
         }
         changes.push(json!({"id": SESSION_META_KEY, "value": restored_meta}));
         handled.insert(SESSION_META_KEY.to_owned());

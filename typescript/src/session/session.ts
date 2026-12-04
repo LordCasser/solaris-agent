@@ -72,6 +72,7 @@ import {
   type OpenWork,
   type TimelinePoint,
 } from '../records/timeline.js';
+import type { CloseSubtreeResult } from '../runtime/collaboration/close.js';
 import { hasIdleWakeableInbox, type PostEventOptions, type PostEventResult } from '../runtime/collaboration/inbox.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import { isSessionTokenWatermarkReached } from '../runtime/execution/quotas.js';
@@ -114,10 +115,12 @@ import { AttemptObservations, pendingAttemptChanges } from './attempts.js';
 import {
   buildObserveItem,
   cancelConversationSubtree,
+  closeConversationSubtree,
   createConversationHandle,
   createSidebandPort,
   spawnChildConversation,
   wakePeerConversation,
+  type CloseSubtreeOptions,
   type ConversationHandle,
   type ResolveSpawn,
   type SpawnResolution,
@@ -224,6 +227,7 @@ export type ConversationRegistryHandle = {
   create(options: CreateChildConversationInput): Promise<ConversationHandle>;
   setForeground(conversationId: string): Promise<void>;
   reparent(conversationId: string, newParentId: string): Promise<void>;
+  close(conversationId: string): Promise<ConversationRecord>;
 };
 
 export type SessionRuntimeDeps = {
@@ -293,6 +297,7 @@ export class Session {
   private readonly watchers = new Set<SessionWatchObserver>();
   private readonly lastPublishedConvState = new Map<string, string>();
   private readonly inFlightSidebands = new Set<string>();
+  private readonly closingConversations = new Map<string, number>();
   private readonly pendingSpawnIds = new Set<string>();
   private readonly pendingSpawnProfiles = new Map<string, string>();
   private readonly pendingSpawnCountsByParent = new Map<string, number>();
@@ -435,6 +440,7 @@ export class Session {
       create: options => this.createConversation(options),
       setForeground: cid => this.setForeground(cid),
       reparent: (cid, newParentId) => this.reparent(cid, newParentId),
+      close: cid => this.closeConversation(cid),
     };
   }
 
@@ -568,6 +574,9 @@ export class Session {
 
       const branchId = this.currentBranchId();
       const targetParentId = options.parentId ?? this.registry.meta.rootConversationId;
+      if (this.isClosing(targetParentId)) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: targetParentId });
+      }
       const prepared = this.registry.prepareCreate({
         ...options,
         loadedSkills,
@@ -589,6 +598,9 @@ export class Session {
     this.requireOpen();
     await this.commitMutex.run(async () => {
       this.requireOpen();
+      if (this.isClosing(conversationId)) {
+        throw new ServiceError('conversation-closed', 409, { conversationId });
+      }
       const prepared = this.registry.prepareSetForeground(conversationId);
       this.commitInternal(prepared.changes);
       this.registry.adoptMeta(prepared.meta);
@@ -599,6 +611,12 @@ export class Session {
     this.requireOpen();
     await this.commitMutex.run(async () => {
       this.requireOpen();
+      if (this.isClosing(conversationId)) {
+        throw new ServiceError('conversation-closed', 409, { conversationId });
+      }
+      if (this.isClosing(newParentId)) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: newParentId });
+      }
       const prepared = this.registry.prepareReparent(
         conversationId,
         newParentId,
@@ -617,6 +635,15 @@ export class Session {
       this.registry.waitGraph.notify(newParentId);
       this.registry.waitGraph.notify(conversationId);
     });
+  }
+
+  async closeConversation(conversationId: string): Promise<ConversationRecord> {
+    await this.closeConversationSubtreeInternal(conversationId);
+    const closed = this.registry.get(conversationId);
+    if (closed === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId });
+    }
+    return closed;
   }
 
   async directive(
@@ -921,7 +948,7 @@ export class Session {
       const targets = conversationId !== undefined
         ? [conversationId]
         : this.registry.all()
-            .filter(c => c.lifecycle === 'paused' || (c.lifecycle === 'idle' && hasIdleDrainableWork(c.conversationId)))
+            .filter(c => !this.isClosing(c.conversationId) && (c.lifecycle === 'paused' || (c.lifecycle === 'idle' && hasIdleDrainableWork(c.conversationId))))
             .map(c => c.conversationId);
 
       const meta = this.registry.meta;
@@ -930,6 +957,9 @@ export class Session {
       for (const cid of targets) {
         const conv = this.registry.peek(cid);
         if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId: cid });
+        if (this.isClosing(cid) || (conversationId !== undefined && conv.lifecycle === 'closed')) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: cid });
+        }
         if (conv.lifecycle === 'paused') {
           if (conv.pauseReason === 'quota_paused' && isSessionTokenWatermarkReached(totalTokens, meta.maxSessionTokens)) {
             throw new ServiceError('session-token-quota-reached', 429, {
@@ -972,6 +1002,8 @@ export class Session {
         allConversations: () => this.registry.all(),
         peekConversation: cid => this.registry.peek(cid),
         adoptConversation: conv => this.registry.adoptConversation(conv),
+        getSessionMeta: () => this.registry.meta,
+        adoptMeta: meta => this.registry.adoptMeta(meta),
         pendingAttemptChanges: () => pendingAttemptChanges(this.branchRecords),
         commitChanges: (changes, opts) => this.commitInternal(changes, opts),
         syncAllDrivers: () => {
@@ -1003,7 +1035,7 @@ export class Session {
           waited = true;
         }
       }
-      if (this.inFlightSidebands.size > 0) {
+      if (this.inFlightSidebands.size > 0 || this.closingConversations.size > 0) {
         await new Promise(resolve => setTimeout(resolve, 10));
         waited = true;
       }
@@ -1045,6 +1077,32 @@ export class Session {
 
   private requireOpen(): void {
     if (this.closed) throw new ServiceError('session-closed', 503);
+  }
+
+  private isClosing(cid: string): boolean {
+    return (this.closingConversations.get(cid) ?? 0) > 0;
+  }
+
+  private closeConversationSubtreeInternal(
+    targetId: string,
+    options?: CloseSubtreeOptions,
+  ): Promise<CloseSubtreeResult> {
+    return closeConversationSubtree(
+      {
+        commitMutex: this.commitMutex,
+        registry: this.registry,
+        drivers: this.drivers,
+        interactionChannel: this.interactionChannel,
+        backgroundTasks: this.backgroundTasks,
+        closingConversations: this.closingConversations,
+        requireOpen: () => this.requireOpen(),
+        requireCompatible: () => this.requireCompatible(),
+        getBranchRecords: () => this.branchRecords,
+        commitInternal: (changes, opts) => this.commitInternal(changes, opts),
+      },
+      targetId,
+      options,
+    );
   }
 
   private requireCompatible(): void {
@@ -1181,6 +1239,7 @@ export class Session {
       commitMutex: this.commitMutex,
       registry: this.registry,
       requireOpen: () => this.requireOpen(),
+      hasClosingConversations: () => this.closingConversations.size > 0,
       computeOpenWork: () => this.computeOpenWork(),
       getBranchRecords: () => this.branchRecords,
       getSurface: () => this.deps.getSurface(),
@@ -1223,6 +1282,7 @@ export class Session {
       interactionChannel: this.interactionChannel,
       inFlightSidebands: this.inFlightSidebands,
       closed: this.closed,
+      hasClosingConversations: this.closingConversations.size > 0,
     });
   }
 
@@ -1331,7 +1391,8 @@ export class Session {
       getOverrides: () => this.currentOverridesPair(),
       isCompatible: () => this.implementationStatus()?.compatible ?? true,
       acquireToolLease: def => this.deps.retirementTracker.acquire(def),
-      hasTreePeers: () => this.registry.hasTreePeers(conversationId),
+      hasAnyDescendants: () => this.registry.hasAnyDescendants(conversationId),
+      isClosing: cid => this.isClosing(cid ?? conversationId),
       getConversation: cid => this.registry.get(cid ?? conversationId),
       currentSeq: () => this.journal.seq,
       getSessionMeta: () => this.registry.meta,
@@ -1357,6 +1418,7 @@ export class Session {
             pendingSpawnCountsByParent: this.pendingSpawnCountsByParent,
             resolveSpawn: this.deps.resolveSpawn,
             requireOpen: () => this.requireOpen(),
+            isClosing: cid => this.isClosing(cid),
             getSurface: () => this.deps.getSurface(),
             currentBranchId: () => this.currentBranchId(),
             currentSeq: () => this.journal.seq,
@@ -1371,7 +1433,17 @@ export class Session {
         ),
       runPeerSideband: (targetId, spec) => this.runSidebandOn(targetId, spec),
       wakePeer: (targetId, mode) => wakePeerConversation(this.registry, cid => this.ensureDriver(cid), targetId, mode),
-      cancelSubtree: targetId => cancelConversationSubtree(this.registry, cid => this.ensureDriver(cid), targetId, true),
+      cancelSubtree: (targetId, requiredAncestor) =>
+        cancelConversationSubtree(
+          this.commitMutex,
+          this.registry,
+          cid => this.ensureDriver(cid),
+          cid => this.isClosing(cid),
+          targetId,
+          requiredAncestor,
+        ),
+      closeSubtree: (targetId, requiredAncestor) =>
+        this.closeConversationSubtreeInternal(targetId, { requiredAncestor }),
       resolveObserveTargets: (callerId, requested) =>
         requested !== undefined && requested.length > 0 ? [...requested] : this.registry.childIds(callerId),
       snapshotObserveItem: (callerId, cid) =>
@@ -1410,6 +1482,7 @@ export class Session {
       {
         registry: this.registry,
         requireOpen: () => this.requireOpen(),
+        isClosing: cid => this.isClosing(cid),
         getBranchRecords: () => this.branchRecords,
         ensureDriver: cid => this.ensureDriver(cid),
         executeDirective: (cid, control, behaviors, opts) => this.executeDirective(cid, control, behaviors, opts),
@@ -1455,6 +1528,7 @@ export class Session {
         listTools: (cid, filter) => this.listTools(cid, filter),
         activeCompactionViewOf: cid => this.activeCompactionViewOf(cid),
         resume: cid => this.resume(cid),
+        closeConversation: cid => this.closeConversation(cid),
       },
       conversationId,
     );
@@ -1478,6 +1552,8 @@ export class Session {
         requireOpen: () => this.requireOpen(),
         requireCompatible: () => this.requireCompatible(),
         isCompatible: () => this.implementationStatus()?.compatible ?? true,
+        isClosing: cid => this.isClosing(cid),
+        closeConversationSubtree: (cid, opts) => this.closeConversationSubtreeInternal(cid, opts),
         getBranchRecords: () => this.branchRecords,
         getSurface: () => this.deps.getSurface(),
         ensureDriver: cid => this.ensureDriver(cid),
@@ -1498,6 +1574,7 @@ export class Session {
         inFlightPostEvents: this.inFlightPostEvents,
         requireOpen: () => this.requireOpen(),
         requireCompatible: () => this.requireCompatible(),
+        isClosing: cid => this.isClosing(cid),
         getBranchRecords: () => this.branchRecords,
         currentSeq: () => this.journal.seq,
         ensureDriver: cid => this.ensureDriver(cid),
@@ -1518,6 +1595,7 @@ export class Session {
         registry: this.registry,
         drivers: this.drivers,
         inFlightSidebands: this.inFlightSidebands,
+        isClosing: cid => this.isClosing(cid),
         getSurface: () => this.deps.getSurface(),
         resolveCredential: ref => this.deps.resolveCredential(ref),
         ensureDriver: cid => this.ensureDriver(cid),

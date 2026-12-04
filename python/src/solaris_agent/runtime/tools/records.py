@@ -4,7 +4,14 @@ import json
 from typing import Any
 
 from ...definitions.profile import ERROR_CONTENT_MAX_BYTES
-from ...util.json_copy import sanitize_utf8, serialized_inner_json_bytes, serialized_prefix
+from ...util.json_copy import (
+    parse_strict_finite_json,
+    sanitize_utf8,
+    serialized_inner_json_bytes,
+    serialized_prefix,
+)
+
+ERROR_CODE_MAX_BYTES = 256
 
 
 def call_key(call_ref: str) -> str:
@@ -15,59 +22,131 @@ def call_change(record: dict[str, Any]) -> dict[str, Any]:
     return {"id": call_key(record["callRef"]), "value": record}
 
 
-def _fit_error_message(
+def _sanitize_details(details: Any) -> dict[str, Any] | None:
+    if not isinstance(details, dict) or not details:
+        return None
+    try:
+        raw = json.dumps(details, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+    ok, clean = parse_strict_finite_json(sanitize_utf8(raw))
+    if not ok or not isinstance(clean, dict) or not clean:
+        return None
+    return clean
+
+
+def _fit_error_message_with_record(
     base_err: dict[str, Any],
     message: str,
     max_bytes: int,
-) -> str | None:
+) -> tuple[str, dict[str, Any]] | None:
     clean_msg = sanitize_utf8(message)
-    empty_enc = json.dumps({"error": {**base_err, "message": ""}}, ensure_ascii=False, separators=(",", ":"))
+    empty_rec = {**base_err, "message": ""}
+    empty_enc = json.dumps({"error": empty_rec}, ensure_ascii=False, separators=(",", ":"))
     if serialized_inner_json_bytes(empty_enc) > max_bytes:
         return None
     lo = 0
     hi = min(len(clean_msg), max_bytes)
     best_enc = empty_enc
+    best_rec = empty_rec
     while lo <= hi:
         mid = (lo + hi) // 2
+        cand_rec = {**base_err, "message": clean_msg[:mid]}
         cand_enc = json.dumps(
-            {"error": {**base_err, "message": clean_msg[:mid]}},
+            {"error": cand_rec},
             ensure_ascii=False,
             separators=(",", ":"),
         )
         if serialized_inner_json_bytes(cand_enc) <= max_bytes:
             best_enc = cand_enc
+            best_rec = cand_rec
             lo = mid + 1
         else:
             hi = mid - 1
-    return best_enc
+    return best_enc, best_rec
+
+
+def bounded_error_receipt_and_record(
+    code: str,
+    message: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Return ``(receipt_json, error_record)`` strictly bounded to ``ERROR_CONTENT_MAX_BYTES``.
+
+    Caps ``code`` to ``<= 256`` serialized UTF-8 bytes even on the fast path. On overflow,
+    preserves structured ``details`` first by binary-searching ``message`` on UTF-8 code points
+    (and omitting ``message`` if needed) before ever dropping ``details``.
+    """
+    safe_code = sanitize_utf8(code) if isinstance(code, str) else sanitize_utf8(str(code))
+    bounded_code = serialized_prefix(safe_code, ERROR_CODE_MAX_BYTES)
+    clean_msg: str | None = None
+    if message is not None:
+        clean_msg = sanitize_utf8(message) if isinstance(message, str) else sanitize_utf8(str(message))
+    clean_details = _sanitize_details(details)
+
+    err: dict[str, Any] = {"code": bounded_code}
+    if clean_msg is not None:
+        err["message"] = clean_msg
+    if clean_details is not None:
+        err["details"] = clean_details
+    encoded = json.dumps({"error": err}, ensure_ascii=False, separators=(",", ":"))
+    if serialized_inner_json_bytes(encoded) <= ERROR_CONTENT_MAX_BYTES:
+        return encoded, err
+
+    # Preserve details first: shrink message on code-point boundaries, or drop message if details alone fits.
+    if clean_details is not None:
+        base_with_details: dict[str, Any] = {"code": bounded_code, "details": clean_details}
+        if clean_msg is not None:
+            fitted = _fit_error_message_with_record(base_with_details, clean_msg, ERROR_CONTENT_MAX_BYTES)
+            if fitted is not None:
+                return fitted
+        details_only_enc = json.dumps({"error": base_with_details}, ensure_ascii=False, separators=(",", ":"))
+        if serialized_inner_json_bytes(details_only_enc) <= ERROR_CONTENT_MAX_BYTES:
+            return details_only_enc, base_with_details
+
+    # Drop oversized details and bound code + message cleanly.
+    base_min: dict[str, Any] = {"code": bounded_code}
+    if clean_msg is not None:
+        fitted = _fit_error_message_with_record(base_min, clean_msg, ERROR_CONTENT_MAX_BYTES)
+        if fitted is not None:
+            return fitted
+    return json.dumps({"error": base_min}, ensure_ascii=False, separators=(",", ":")), base_min
 
 
 def error_content(code: str, message: str | None = None, extra: dict[str, Any] | None = None) -> str:
     """Serialize structured tool error receipt strictly bounded to ``ERROR_CONTENT_MAX_BYTES`` serialized inner bytes."""
-    safe_code = sanitize_utf8(code) if isinstance(code, str) else str(code)
-    err: dict[str, Any] = {"code": safe_code}
+    if not extra:
+        receipt, _ = bounded_error_receipt_and_record(code, message)
+        return receipt
+    safe_code = sanitize_utf8(code) if isinstance(code, str) else sanitize_utf8(str(code))
+    bounded_code = serialized_prefix(safe_code, ERROR_CODE_MAX_BYTES)
+    clean_msg: str | None = None
     if message is not None:
-        err["message"] = sanitize_utf8(message) if isinstance(message, str) else str(message)
-    if extra:
-        err.update(extra)
+        clean_msg = sanitize_utf8(message) if isinstance(message, str) else sanitize_utf8(str(message))
+    err: dict[str, Any] = {"code": bounded_code}
+    if clean_msg is not None:
+        err["message"] = clean_msg
+    err.update(extra)
     encoded = json.dumps({"error": err}, ensure_ascii=False, separators=(",", ":"))
     if serialized_inner_json_bytes(encoded) <= ERROR_CONTENT_MAX_BYTES:
         return encoded
 
-    # Try keeping code + extra while shrinking message to fit ERROR_CONTENT_MAX_BYTES.
+    # Try keeping code + extra while shrinking or omitting message to fit ERROR_CONTENT_MAX_BYTES.
     base_with_extra = {k: v for k, v in err.items() if k != "message"}
     if isinstance(err.get("message"), str):
-        fitted = _fit_error_message(base_with_extra, err["message"], ERROR_CONTENT_MAX_BYTES)
+        fitted = _fit_error_message_with_record(base_with_extra, err["message"], ERROR_CONTENT_MAX_BYTES)
         if fitted is not None:
-            return fitted
+            return fitted[0]
+    extra_only_enc = json.dumps({"error": base_with_extra}, ensure_ascii=False, separators=(",", ":"))
+    if serialized_inner_json_bytes(extra_only_enc) <= ERROR_CONTENT_MAX_BYTES:
+        return extra_only_enc
 
     # Drop oversized extra and bound code + message cleanly.
-    bounded_code = serialized_prefix(safe_code, 256)
     base_min: dict[str, Any] = {"code": bounded_code}
     if isinstance(err.get("message"), str):
-        fitted = _fit_error_message(base_min, err["message"], ERROR_CONTENT_MAX_BYTES)
+        fitted = _fit_error_message_with_record(base_min, err["message"], ERROR_CONTENT_MAX_BYTES)
         if fitted is not None:
-            return fitted
+            return fitted[0]
     return json.dumps({"error": base_min}, ensure_ascii=False, separators=(",", ":"))
 
 

@@ -56,15 +56,9 @@ impl ConversationRegistry {
     }
 
     pub fn foreground(&self) -> Result<ConversationHandle> {
-        let cid = self.session.with_state(|st| {
-            Ok(st
-                .journal
-                .working_set()
-                .get(SESSION_META_KEY)
-                .and_then(|m| m["foregroundConversationId"].as_str())
-                .unwrap_or("main")
-                .to_owned())
-        })?;
+        let cid = self
+            .session
+            .with_state(|st| Ok(crate::runtime::host::SessionCore::foreground_id_locked(st)))?;
         Ok(ConversationHandle::new(Arc::clone(&self.session), cid))
     }
 
@@ -117,7 +111,7 @@ impl ConversationRegistry {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": conversation_id}))
             })?;
-            if conv["lifecycle"].as_str() == Some("closed") {
+            if st.is_conv_record_closed_or_closing(conversation_id, &conv) {
                 return Err(Error::new("conversation-closed", 409)
                     .with_details(json!({"conversationId": conversation_id})));
             }
@@ -219,7 +213,7 @@ impl ConversationRegistry {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": parent_id}))
             })?;
-            if parent["lifecycle"].as_str() == Some("closed") {
+            if st.is_conv_record_closed_or_closing(parent_id, &parent) {
                 return Err(Error::new("conversation-closed", 409)
                     .with_details(json!({"conversationId": parent_id})));
             }
@@ -260,7 +254,6 @@ impl ConversationRegistry {
                     return Err(Error::new("max-active-children", 409).with_details(json!({
                         "parentId": parent_id,
                         "limit": deleg.max_active_children,
-                        "hint": "Call conversation_close(targetId) on finished persistent children to free active child slots.",
                     })));
                 }
             }
@@ -504,8 +497,10 @@ impl ConversationRegistry {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": conversation_id}))
             })?;
-            // P2-2: Root conversation (parentId == null) cannot be reparented!
-            if target["parentId"].is_null() {
+            // P2-2: Root conversation cannot be reparented!
+            if target["parentId"].is_null()
+                || conversation_id == crate::runtime::host::SessionCore::root_conversation_id_locked(st)
+            {
                 return Err(Error::new("invalid-reparent", 400).with_details(json!({
                     "conversationId": conversation_id,
                     "reason": "cannot-reparent-root",
@@ -515,10 +510,13 @@ impl ConversationRegistry {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": new_parent_id}))
             })?;
-            if target["lifecycle"].as_str() == Some("closed")
-                || new_parent["lifecycle"].as_str() == Some("closed")
-            {
-                return Err(Error::new("conversation-closed", 409));
+            if st.is_conv_record_closed_or_closing(conversation_id, &target) {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": conversation_id})));
+            }
+            if st.is_conv_record_closed_or_closing(new_parent_id, &new_parent) {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": new_parent_id})));
             }
             if new_parent_id == conversation_id
                 || is_descendant_in_records(records, conversation_id, new_parent_id)
@@ -752,6 +750,10 @@ impl Session {
                     Error::new("conversation-not-found", 404)
                         .with_details(json!({"conversationId": parent_cid}))
                 })?;
+                if st.is_conv_record_closed_or_closing(parent_cid, &parent) {
+                    return Err(Error::new("conversation-closed", 409)
+                        .with_details(json!({"conversationId": parent_cid})));
+                }
                 let active_tid = load_conversation_turns(st.journal.working_set(), parent_cid)
                     .into_iter()
                     .rev()
@@ -938,6 +940,10 @@ impl Session {
                 let parent = st
                     .get_conversation(parent_cid)
                     .ok_or_else(|| Error::new("cancelled", 499))?;
+                if st.is_conv_record_closed_or_closing(parent_cid, &parent) {
+                    return Err(Error::new("conversation-closed", 409)
+                        .with_details(json!({"conversationId": parent_cid})));
+                }
                 let active_tid = load_conversation_turns(st.journal.working_set(), parent_cid)
                     .into_iter()
                     .rev()
@@ -1229,6 +1235,9 @@ impl Session {
         let Some(conv) = st.get_conversation(target_id) else {
             return false;
         };
+        if st.is_conv_record_closed_or_closing(target_id, &conv) {
+            return false;
+        }
         let lc = conv["lifecycle"].as_str().unwrap_or_default();
         if matches!(lc, "closed" | "paused") {
             return false;
@@ -1254,8 +1263,7 @@ impl Session {
                 ])
                 .is_ok()
             {
-                drv.start_turn(turn_id, req_id, true, None);
-                return true;
+                return drv.start_turn_locked(st, turn_id, req_id, true, None);
             }
             return false;
         }

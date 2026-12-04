@@ -7,16 +7,16 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
+use crate::records::attempt::attempt_change;
 use crate::records::conversation::{
-    SESSION_META_KEY, conversation_change, directive_change, load_conversation_turns,
-    load_pending_directives, message_change, pending_directive_change, session_meta_change,
-    turn_change,
+    conversation_change, directive_change, is_descendant_in_records, load_conversation_turns,
+    load_pending_directives, message_change, pending_directive_change, turn_change,
 };
 use crate::runtime::collaboration::inbox::{
     has_always_wake_inbox, has_pending_ask_user, load_queued_inbox,
 };
 use crate::runtime::execution::turn_driver::apply_binding_behaviors;
-use crate::runtime::host::SessionState;
+use crate::runtime::host::{SessionCore, SessionState};
 use crate::runtime::interaction::InteractionChannel;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::session::Session;
@@ -41,9 +41,18 @@ impl Session {
     pub async fn resume(self: &Arc<Self>, conversation_id: Option<&str>) -> Result<Value> {
         self.ensure_compatible()?;
         let cid = self.with_state(|st| {
-            Ok(conversation_id
+            let id = conversation_id
                 .map(str::to_owned)
-                .unwrap_or_else(|| Self::foreground_id_locked(st)))
+                .unwrap_or_else(|| Self::foreground_id_locked(st));
+            let conv = st.get_conversation(&id).ok_or_else(|| {
+                Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": id}))
+            })?;
+            if st.is_conv_record_closed_or_closing(&id, &conv) {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": id})));
+            }
+            Ok(id)
         })?;
         // P0-6: Await any finishing post-pause cleanup on the existing driver BEFORE launching a resumed turn!
         // Bind outside `if let` so the `MutexGuard` is dropped BEFORE `.await` (keeps `resume()` `Send` and deadlock-free!).
@@ -59,6 +68,10 @@ impl Session {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": cid}))
             })?;
+            if st.is_conv_record_closed_or_closing(&cid, &conv) {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": cid})));
+            }
             let lc = conv["lifecycle"].as_str().unwrap_or_default();
             if lc == "idle" {
                 let has_queued_directives =
@@ -130,33 +143,53 @@ impl Session {
         cascade_children: bool,
         request_id: Option<&str>,
     ) -> Result<Value> {
-        self.cancel_conversation_internal(cid, cascade_children, true, request_id, None)
+        self.cancel_conversation_internal(cid, cascade_children, true, request_id, None, None)
             .await
     }
 
-    pub(super) async fn cancel_conversation_internal(
+    pub(crate) async fn cancel_conversation_internal(
         self: &Arc<Self>,
         cid: &str,
         cascade_children: bool,
         reclaim_queued_inputs: bool,
         request_id: Option<&str>,
         fingerprint: Option<&str>,
+        required_ancestor: Option<&str>,
     ) -> Result<Value> {
         let target_ids = self.with_state(|st| -> Result<Vec<String>> {
-            if st.get_conversation(cid).is_none() {
-                return Err(Error::new("conversation-not-found", 404)
+            let root = st.get_conversation(cid).ok_or_else(|| {
+                Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": cid}))
+            })?;
+            let ws = st.journal.working_set();
+            if let Some(anc) = required_ancestor
+                && !is_descendant_in_records(ws, anc, cid)
+            {
+                return Err(Error::new("not-descendant", 403)
+                    .with_details(json!({"callerId": anc, "targetId": cid})));
+            }
+            if st.is_conversation_closing(cid) {
+                return Err(Error::new("conversation-closed", 409)
                     .with_details(json!({"conversationId": cid})));
             }
-            let mut ids = vec![cid.to_owned()];
+            let mut ids: Vec<String> = Vec::new();
+            if !st.is_conv_record_closed_or_closing(cid, &root) {
+                ids.push(cid.to_owned());
+            }
             if cascade_children {
+                // Traverse with `include_closed = true` to penetrate closed intermediate nodes,
+                // collecting ONLY non-closed/non-closing descendants so already-closed nodes
+                // never receive redundant writes!
                 let mut q = VecDeque::from([cid.to_owned()]);
                 let mut seen = HashSet::from([cid.to_owned()]);
                 while let Some(cur) = q.pop_front() {
-                    for child in children_of_in_records(st.journal.working_set(), &cur, false) {
+                    for child in children_of_in_records(ws, &cur, true) {
                         if let Some(chid) = child["conversationId"].as_str()
                             && seen.insert(chid.to_owned())
                         {
-                            ids.push(chid.to_owned());
+                            if !st.is_conv_record_closed_or_closing(chid, &child) {
+                                ids.push(chid.to_owned());
+                            }
                             q.push_back(chid.to_owned());
                         }
                     }
@@ -178,17 +211,34 @@ impl Session {
 
         let mut cancelled_hitl: Vec<Value> = Vec::new();
         let mut drain_targets: Vec<String> = Vec::new();
+        let mut auto_closed_ephemeral: HashSet<String> = HashSet::new();
 
         // 2. Single atomic JSONL batch commits ALL cancellations + timeline point!
         let res = self.with_state(|st| -> Result<Value> {
+            let ws = st.journal.working_set();
+            if let Some(anc) = required_ancestor
+                && !is_descendant_in_records(ws, anc, cid)
+            {
+                return Err(Error::new("not-descendant", 403)
+                    .with_details(json!({"callerId": anc, "targetId": cid})));
+            }
+            if st.is_conversation_closing(cid) {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": cid})));
+            }
+
             let stamp = now();
             let mut changes: Vec<Value> = Vec::new();
             let records_snap = st.journal.working_set().clone();
+            let mut actually_cancelled: Vec<String> = Vec::new();
 
             for tid in &target_ids {
                 let Some(conv) = st.get_conversation(tid) else {
                     continue;
                 };
+                if st.is_conv_record_closed_or_closing(tid, &conv) {
+                    continue;
+                }
                 let summary = self.settle_conversation_for_stop_locked(
                     st,
                     &records_snap,
@@ -200,11 +250,23 @@ impl Session {
                     &mut changes,
                     &mut cancelled_hitl,
                 )?;
-                if summary.has_preserved_follow_up
+                actually_cancelled.push(tid.clone());
+                if summary.updated_conv["lifecycle"].as_str() == Some("closed") {
+                    auto_closed_ephemeral.insert(tid.clone());
+                } else if summary.has_preserved_follow_up
                     && summary.updated_conv["lifecycle"].as_str() == Some("idle")
                 {
                     drain_targets.push(tid.clone());
                 }
+            }
+
+            if !auto_closed_ephemeral.is_empty() {
+                SessionCore::maybe_reset_foreground_on_close_locked(
+                    st,
+                    &auto_closed_ephemeral,
+                    &stamp,
+                    &mut changes,
+                );
             }
 
             if let Some(rid) = request_id {
@@ -228,10 +290,14 @@ impl Session {
                 })));
             }
 
-            let seq = st.commit_with_timeline_point(&changes, "conversation-turn")?;
+            let seq = if changes.is_empty() {
+                st.journal.seq()
+            } else {
+                st.commit_with_timeline_point(&changes, "conversation-turn")?
+            };
             let mut out = json!({
                 "conversationId": cid,
-                "cancelledConversations": target_ids,
+                "cancelledConversations": actually_cancelled,
                 "commitSeq": seq,
             });
             if let Some(rid) = request_id {
@@ -240,10 +306,15 @@ impl Session {
             Ok(out)
         })?;
 
+        // Synchronously finalize HITL and notify waiters BEFORE any `.await` (cancel-safe!).
         if !cancelled_hitl.is_empty() {
             self.interactions.finalize_settled_records(&cancelled_hitl);
         }
         self.notify_state_change();
+        if !auto_closed_ephemeral.is_empty() {
+            let eph_ids: Vec<String> = auto_closed_ephemeral.into_iter().collect();
+            self.background_tasks().stop_conversations(&eph_ids).await;
+        }
         // R2-P1-2: Automatically drain preserved queued followUp directives when cancel did NOT reclaim them!
         for tid in drain_targets {
             self.schedule_post_turn_drain(&tid);
@@ -265,6 +336,9 @@ impl Session {
         cancelled_hitl: &mut Vec<Value>,
     ) -> Result<StopSettleSummary> {
         let mut settled_any_work = false;
+        let will_close =
+            close_permanently || conv["retention"].as_str() == Some("ephemeral");
+
         let (h_ch, h_recs) =
             InteractionChannel::build_cancel_changes_for_conversation_locked(records_snap, tid);
         if !h_ch.is_empty() {
@@ -273,15 +347,50 @@ impl Session {
         changes.extend(h_ch);
         cancelled_hitl.extend(h_recs);
 
-        let mut has_preserved_follow_up = false;
-        for mut pd in load_pending_directives(records_snap, Some(tid), true) {
-            if reclaim_queued_inputs || pd["control"].as_str() != Some("followUp") {
-                pd["status"] = json!("cancelled");
-                pd["cancelledAt"] = json!(stamp);
-                changes.push(pending_directive_change(pd));
+        // Settle orphaned `pending` `attempt:*` ONLY for `purpose ∈ {"turn", "compaction", "recall"}`
+        // (NEVER touch valid concurrent read-only `"sideband"` / `"probe"` attempts!).
+        let attempt_err_code = if close_permanently {
+            "conversation-closed"
+        } else {
+            "cancelled"
+        };
+        for (key, val) in records_snap {
+            if key.starts_with("attempt:")
+                && val.is_object()
+                && val["conversationId"].as_str() == Some(tid)
+                && val["status"].as_str() == Some("pending")
+                && matches!(
+                    val["purpose"].as_str(),
+                    Some("turn" | "compaction" | "recall")
+                )
+            {
+                let mut upd_att = val.clone();
+                upd_att["status"] = json!("cancelled");
+                upd_att["error"] = json!({"code": attempt_err_code});
+                upd_att["finishedAt"] = json!(stamp);
+                changes.push(attempt_change(upd_att));
                 settled_any_work = true;
-            } else {
-                has_preserved_follow_up = true;
+            }
+        }
+
+        let mut has_preserved_follow_up = false;
+        if will_close {
+            if SessionCore::append_close_cleanup_locked(records_snap, tid, stamp, changes) {
+                settled_any_work = true;
+            }
+            if let Some(drv) = self.drivers.lock().unwrap().get(tid) {
+                drv.clear_pending_queues_locked();
+            }
+        } else {
+            for mut pd in load_pending_directives(records_snap, Some(tid), true) {
+                if reclaim_queued_inputs || pd["control"].as_str() != Some("followUp") {
+                    pd["status"] = json!("cancelled");
+                    pd["cancelledAt"] = json!(stamp);
+                    changes.push(pending_directive_change(pd));
+                    settled_any_work = true;
+                } else {
+                    has_preserved_follow_up = true;
+                }
             }
         }
 
@@ -433,9 +542,10 @@ impl Session {
             obj.remove("pauseNote");
         }
         if upd["lifecycle"].as_str() != Some("closed") {
-            if close_permanently || upd["retention"].as_str() == Some("ephemeral") {
+            if will_close {
                 upd["lifecycle"] = json!("closed");
                 upd["closedAt"] = json!(stamp);
+                upd["stagedBackfills"] = json!([]);
             } else {
                 upd["lifecycle"] = json!("idle");
             }
@@ -449,28 +559,70 @@ impl Session {
         })
     }
 
-    /// Convergent abort-then-atomic-commit subtree closure:
-    /// 1. Under `with_state`, collect all non-closed nodes in `cid`'s subtree (traversing through
-    ///    all children so no live descendant can escape).
-    /// 2. If any node has a live driver or in-flight compaction, abort outside `with_state` and
-    ///    loop so concurrent re-activations or mid-cancel `spawn_child` grandchildren are caught.
-    /// 3. Once zero live drivers and zero live compactions hold under `with_state`, atomically
-    ///    settle pending HITL/directives/turns/calls/unpaired tool calls, close every node in the
-    ///    subtree, and reset `foregroundConversationId` back to `"main"` if closed.
-    /// 4. Outside `with_state`, finalize HITL waiters, stop all background tasks (including
-    ///    detached tasks) across closed nodes, and notify state listeners.
+    /// Convergent, race-free, cancel-safe subtree closure:
+    /// 1. Upfront `ensure_compatible()`.
+    /// 2. Under `with_state`, verify `cid` exists, reject `session:meta.rootConversationId`
+    ///    (`409 cannot-close-root`), atomically check `required_ancestor`, BFS full subtree
+    ///    (`include_closed = true`), and increment ref-counted `closing_conversations` barrier.
+    /// 3. BEFORE checking `target_ids.is_empty()` fast-return, quiesce ALL live drivers and
+    ///    compactions across `all_subtree_ids` outside `with_state`.
+    /// 4. Once quiescent, atomically settle pending HITL/attempts/directives/inbox/turns/calls/
+    ///    unpaired tool calls, clear `stagedBackfills`, close every node, and reset foreground to
+    ///    `rootConversationId` when closed.
+    /// 5. Synchronously finalize HITL and notify state waiters BEFORE any `.await`, then
+    ///    cancel-safely stop all background tasks (including `detached`) across `all_subtree_ids`.
     pub(crate) async fn close_subtree_internal(
         self: &Arc<Self>,
         cid: &str,
         required_ancestor: Option<&str>,
     ) -> Result<CloseSubtreeOutcome> {
-        const MAX_CONVERGE_ROUNDS: usize = 32;
+        self.ensure_compatible()?;
+
+        struct CloseBarrierGuard<'a> {
+            session: &'a Session,
+            registered: HashSet<String>,
+        }
+        impl<'a> CloseBarrierGuard<'a> {
+            fn new(session: &'a Session) -> Self {
+                Self {
+                    session,
+                    registered: HashSet::new(),
+                }
+            }
+            fn register_locked(&mut self, st: &mut SessionState, ids: &[String]) {
+                for id in ids {
+                    if self.registered.insert(id.clone()) {
+                        *st.closing_conversations.entry(id.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        impl Drop for CloseBarrierGuard<'_> {
+            fn drop(&mut self) {
+                if self.registered.is_empty() {
+                    return;
+                }
+                {
+                    let mut st = self.session.core.lock_state_raw();
+                    for id in &self.registered {
+                        if let Some(cnt) = st.closing_conversations.get_mut(id) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                st.closing_conversations.remove(id);
+                            }
+                        }
+                    }
+                }
+                self.session.notify_state_change();
+            }
+        }
+
+        let mut barrier = CloseBarrierGuard::new(self);
         let mut settled_hitl: Vec<Value> = Vec::new();
         let mut subtree_cleanup_ids: Vec<String> = Vec::new();
         let mut did_commit = false;
-        let mut outcome: Option<CloseSubtreeOutcome> = None;
 
-        for _ in 0..MAX_CONVERGE_ROUNDS {
+        let res = loop {
             let mut to_abort_drivers: Vec<String> = Vec::new();
             let mut to_cancel_compactions: Vec<String> = Vec::new();
 
@@ -482,10 +634,16 @@ impl Session {
 
                 let ws = st.journal.working_set();
                 if let Some(anc) = required_ancestor
-                    && !crate::records::conversation::is_descendant_in_records(ws, anc, cid)
+                    && !is_descendant_in_records(ws, anc, cid)
                 {
                     return Err(Error::new("not-descendant", 403)
                         .with_details(json!({"callerId": anc, "targetId": cid})));
+                }
+
+                let session_root_id = SessionCore::root_conversation_id_locked(st);
+                if cid == session_root_id {
+                    return Err(Error::new("cannot-close-root", 409)
+                        .with_details(json!({"conversationId": session_root_id})));
                 }
 
                 let mut all_subtree_ids: Vec<String> = vec![cid.to_owned()];
@@ -509,27 +667,12 @@ impl Session {
                     }
                 }
 
-                let needs_fg_reset = ws
-                    .get(SESSION_META_KEY)
-                    .and_then(|m| m["foregroundConversationId"].as_str())
-                    .is_some_and(|fg| {
-                        seen.contains(fg)
-                            && !seen.contains("main")
-                            && st
-                                .get_conversation("main")
-                                .is_some_and(|m| m["lifecycle"].as_str() != Some("closed"))
-                    });
+                // Register ref-counted barrier for the entire subtree BEFORE quiescing or returning!
+                barrier.register_locked(st, &all_subtree_ids);
 
-                if target_ids.is_empty() && !needs_fg_reset {
-                    subtree_cleanup_ids = all_subtree_ids;
-                    return Ok(Some(CloseSubtreeOutcome {
-                        record: root,
-                        closed_subtree_count: 0,
-                        already_closed: true,
-                    }));
-                }
-
-                for tid in &target_ids {
+                // Quiesce live drivers and compactions across ALL nodes in `all_subtree_ids`
+                // BEFORE checking the `already_closed` fast-return (fixes P1-1!).
+                for tid in &all_subtree_ids {
                     if self.is_driver_running(tid) {
                         to_abort_drivers.push(tid.clone());
                     }
@@ -539,6 +682,18 @@ impl Session {
                 }
                 if !to_abort_drivers.is_empty() || !to_cancel_compactions.is_empty() {
                     return Ok(None);
+                }
+
+                let needs_fg_reset =
+                    SessionCore::needs_foreground_reset_on_close_locked(st, &seen);
+
+                if target_ids.is_empty() && !needs_fg_reset {
+                    subtree_cleanup_ids = all_subtree_ids;
+                    return Ok(Some(CloseSubtreeOutcome {
+                        record: root,
+                        closed_subtree_count: 0,
+                        already_closed: true,
+                    }));
                 }
 
                 let stamp = now();
@@ -570,14 +725,12 @@ impl Session {
                     }
                 }
 
-                if needs_fg_reset
-                    && let Some(meta_val) = st.journal.working_set().get(SESSION_META_KEY)
-                {
-                    let mut next_meta = meta_val.clone();
-                    next_meta["foregroundConversationId"] = json!("main");
-                    next_meta["updatedAt"] = json!(stamp);
-                    changes.push(session_meta_change(next_meta));
-                }
+                SessionCore::maybe_reset_foreground_on_close_locked(
+                    st,
+                    &seen,
+                    &stamp,
+                    &mut changes,
+                );
 
                 if settled_any_work {
                     st.commit_with_timeline_point(&changes, "conversation-turn")?;
@@ -587,7 +740,7 @@ impl Session {
                 did_commit = true;
 
                 let closed_subtree_count = target_ids.len();
-                let already_closed = target_ids.is_empty();
+                let already_closed = closed_subtree_count == 0;
                 subtree_cleanup_ids = all_subtree_ids;
                 let record = updated_root.unwrap_or(root);
                 Ok(Some(CloseSubtreeOutcome {
@@ -597,9 +750,8 @@ impl Session {
                 }))
             })?;
 
-            if let Some(res) = attempt {
-                outcome = Some(res);
-                break;
+            if let Some(outcome) = attempt {
+                break outcome;
             }
 
             for tid in to_abort_drivers {
@@ -613,22 +765,19 @@ impl Session {
             for tid in to_cancel_compactions {
                 self.compactor.cancel_conversation(&tid).await;
             }
-        }
+        };
 
-        let res = outcome.ok_or_else(|| {
-            Error::new("close-convergence-exceeded", 409)
-                .with_details(json!({"conversationId": cid}))
-        })?;
-
+        // Synchronously finalize HITL and wake state listeners BEFORE any `.await` (cancel-safe!).
         if !settled_hitl.is_empty() {
             self.interactions.finalize_settled_records(&settled_hitl);
-        }
-        for tid in &subtree_cleanup_ids {
-            self.background_tasks().stop_conversation(tid).await;
         }
         if did_commit {
             self.notify_state_change();
         }
+        self.background_tasks()
+            .stop_conversations(&subtree_cleanup_ids)
+            .await;
+        drop(barrier);
         Ok(res)
     }
 
@@ -681,7 +830,10 @@ impl Session {
                 let Some(conv) = st.get_conversation(cid) else {
                     return Ok(DrainOutcome::None);
                 };
-                if conv["lifecycle"].as_str() != Some("idle") || self.is_driver_running(cid) {
+                if st.is_conv_record_closed_or_closing(cid, &conv)
+                    || conv["lifecycle"].as_str() != Some("idle")
+                    || self.is_driver_running(cid)
+                {
                     return Ok(DrainOutcome::None);
                 }
 
@@ -1069,6 +1221,440 @@ mod tests {
         assert_eq!(rec2["activeBinding"]["effort"], json!("low"));
         assert_eq!(sess.turns(Some("main")).unwrap().len(), 1);
         assert_eq!(sess.turns(Some("main")).unwrap()[0]["status"], json!("completed"));
+
+        sess.close().await;
+        srv.close().await;
+    }
+
+    #[tokio::test]
+    async fn v0_17_0_closing_conversations_ref_counted_barrier_enforces_all_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        struct OkProto;
+        #[async_trait]
+        impl Protocol for OkProto {
+            async fn stream(&self, _req: Value) -> crate::Result<ModelStream> {
+                let ev = json!({
+                    "type": "result",
+                    "text": "ok",
+                    "stop": "stop",
+                    "usage": {"input": 5, "output": 2}
+                });
+                Ok(Box::pin(futures_util::stream::once(async move { Ok(ev) })))
+            }
+        }
+        let prov = json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "https://example.invalid/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 2048}],
+        });
+        let mut p_main = ProfileOptions::new("main", "Main", "prov/fast");
+        p_main.delegation = Some(crate::definitions::DelegationOptions {
+            allowed_profiles: vec!["worker".into()],
+            max_depth: 2,
+            max_active_children: 4,
+            allow_communication: Some(true),
+            ..Default::default()
+        });
+        let p_worker = ProfileOptions::new("worker", "Worker", "prov/fast");
+        let mut s_opts = AgentServerOptions::new(
+            dir.path(),
+            vec![define_profile(p_main).unwrap(), define_profile(p_worker).unwrap()],
+            vec![prov],
+        );
+        s_opts.protocol = Some(Arc::new(OkProto) as Arc<dyn Protocol>);
+        let srv = create_agent_server(s_opts).unwrap();
+        let sess = srv
+            .create_session(CreateSessionOptions::new("main"))
+            .await
+            .unwrap();
+        let start_pt = sess.safe_points(None).unwrap()[0]["pointId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        for cid in ["target_c", "other_c"] {
+            let mut o = crate::session::CreateConversationOptions::new("worker");
+            o.parent_id = Some("main".into());
+            o.conversation_id = Some(cid.into());
+            sess.conversations().create(o).await.unwrap();
+        }
+
+        // Simulate ref-count = 2 (overlapping close(parent) + close(target_c)), then decrement once
+        // -> ref-count = 1 MUST keep barrier active!
+        sess.with_state(|st| {
+            st.closing_conversations.insert("target_c".to_owned(), 2);
+            if let Some(cnt) = st.closing_conversations.get_mut("target_c") {
+                *cnt -= 1;
+            }
+            assert!(st.is_conversation_closing("target_c"));
+            assert!(st.has_any_closing_conversations());
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. All mutation endpoints reject with exact codes while count == 1!
+        assert_eq!(
+            sess.submit("hi", Some("target_c"), None).await.unwrap_err().code,
+            "conversation-closed"
+        );
+        assert_eq!(
+            sess.resume(Some("target_c")).await.unwrap_err().code,
+            "conversation-closed"
+        );
+        assert_eq!(
+            sess.compact(Some("target_c"), None).await.unwrap_err().code,
+            "conversation-closed"
+        );
+        assert_eq!(
+            sess.conversations()
+                .set_foreground("target_c")
+                .await
+                .unwrap_err()
+                .code,
+            "conversation-closed"
+        );
+        let mut child_o = crate::session::CreateConversationOptions::new("worker");
+        child_o.parent_id = Some("target_c".into());
+        assert_eq!(
+            sess.conversations().create(child_o).await.unwrap_err().code,
+            "conversation-closed"
+        );
+        assert_eq!(
+            sess.conversations()
+                .reparent("target_c", "other_c")
+                .await
+                .unwrap_err()
+                .code,
+            "conversation-closed"
+        );
+        assert_eq!(
+            sess.conversations()
+                .reparent("other_c", "target_c")
+                .await
+                .unwrap_err()
+                .code,
+            "conversation-closed"
+        );
+        let mut ev_o = crate::session::PostEventOptions::new("src", "body");
+        ev_o.conversation_id = Some("target_c".into());
+        let ev_err = sess.post_event(ev_o).await.unwrap_err();
+        assert_eq!(ev_err.code, "target-closed");
+        assert_eq!(ev_err.details, Some(json!({"conversationId": "target_c"})));
+        assert_eq!(
+            sess.rewind(&start_pt, None, None).await.unwrap_err().code,
+            "rewind-busy"
+        );
+        assert_eq!(
+            sess.rebind(None, None).await.unwrap_err().code,
+            "session-busy"
+        );
+        // `conversation_send` -> `409 target-closed` with pure structured details (no hint)
+        sess.with_state(|st| {
+            let err = crate::runtime::collaboration::send::prepare_conversation_send_locked(
+                &json!({"targetId": "target_c", "content": "msg"}),
+                "main",
+                "cref1",
+                &st.journal,
+                st.is_conversation_closing("target_c"),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "target-closed");
+            assert_eq!(err.status, 409);
+            let d = err.details.unwrap();
+            assert_eq!(d["conversationId"], json!("target_c"));
+            assert_eq!(d["canAsk"], json!(true));
+            assert!(d.get("hint").is_none());
+            // `start_turn_locked` refuses to launch a driver while closing!
+            let drv = sess.driver_for("target_c");
+            assert!(!drv.start_turn_locked(st, "t1".into(), "r1".into(), true, None));
+            Ok(())
+        })
+        .unwrap();
+        // `when_idle` waits while closing barrier is held!
+        assert_eq!(
+            sess.when_idle(Some(Duration::from_millis(60)))
+                .await
+                .unwrap_err()
+                .code,
+            "timeout"
+        );
+        // Release last ref-count -> `when_idle` & `rewind` succeed immediately!
+        sess.with_state(|st| {
+            st.closing_conversations.remove("target_c");
+            Ok(())
+        })
+        .unwrap();
+        sess.notify_state_change();
+        sess.when_idle(Some(Duration::from_secs(2))).await.unwrap();
+        sess.rewind(&start_pt, None, None).await.unwrap();
+
+        sess.close().await;
+        srv.close().await;
+    }
+
+    /// Surgical deterministic verification of:
+    /// - P1-1: post-Commit-1 `conversation_send` in `collaboration.rs` MUST check
+    ///   `st.is_conversation_closed_or_closing(&drv_s.cid)` inside `with_state` even when
+    ///   `cancel_rx` has not yet been signalled, writing ZERO inbox records and waking ZERO peers.
+    /// - P1-2: `InteractionChannel::resolve()` rejects with `409 conversation-closed` and
+    ///   `expire_interaction()` is a no-op while the interaction's conversation is in
+    ///   `closing_conversations`.
+    #[tokio::test]
+    async fn v0_17_0_p1_1_post_commit1_conversation_send_and_p1_2_expire_blocked_by_closing_barrier()
+    {
+        use crate::Session;
+        use crate::definitions::{
+            DelegationOptions, HumanInteractionOptions, ProfileOptions, RetentionPolicy,
+            ToolOptions, define_profile, define_tool,
+        };
+        use crate::errors::Result as SolarisResult;
+        use crate::llm::{ModelStream, Protocol};
+        use crate::server::{AgentServerOptions, CreateSessionOptions, create_agent_server};
+        use crate::session::CreateConversationOptions;
+        use std::sync::{Arc, Mutex as StdMutex};
+        use std::time::Duration;
+
+        struct SendAndAskProto {
+            peer_called: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Protocol for SendAndAskProto {
+            async fn stream(&self, req: Value) -> SolarisResult<ModelStream> {
+                let msgs = req["payload"]["messages"].as_array().unwrap();
+                let last = msgs
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                let ev = if last == "batch-send" {
+                    json!({
+                        "type": "result",
+                        "text": "",
+                        "stop": "tools",
+                        "toolCalls": [
+                            {"id": "p1", "name": "barrier_trip_tool", "arguments": "{}"},
+                            {
+                                "id": "s1",
+                                "name": "conversation_send",
+                                "arguments": r#"{"targetId":"peer_u","content":"leaked-after-commit1","autoWake":true}"#
+                            }
+                        ],
+                        "usage": {"input": 5, "output": 3},
+                    })
+                } else if last == "ask-expire" {
+                    json!({
+                        "type": "result",
+                        "text": "",
+                        "stop": "tools",
+                        "toolCalls": [
+                            {"id": "a1", "name": "ask_user", "arguments": r#"{"question":"exp?","timeoutMs":50}"#}
+                        ],
+                        "usage": {"input": 5, "output": 3},
+                    })
+                } else {
+                    self.peer_called
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json!({
+                        "type": "result",
+                        "text": "ok",
+                        "stop": "stop",
+                        "usage": {"input": 4, "output": 2},
+                    })
+                };
+                Ok(Box::pin(futures_util::stream::once(async move { Ok(ev) })))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sess_slot: Arc<StdMutex<Option<Arc<Session>>>> = Arc::new(StdMutex::new(None));
+        let slot_parse = Arc::clone(&sess_slot);
+        let barrier_tripped = Arc::new(tokio::sync::Notify::new());
+        let bt_c = Arc::clone(&barrier_tripped);
+
+        // `parse` runs synchronously in `BatchAdmit` AFTER Commit 1 succeeds and BEFORE
+        // `schedule_batch` launches `conversation_send` — with `cancel_rx` still `false`!
+        let mut t_opts = ToolOptions::new(
+            "barrier_trip_tool",
+            "Trips closing_conversations on caller right after Commit 1",
+            json!({"type": "object"}),
+            Arc::new(|_, _| Box::pin(async { Ok(json!({"ok": true})) })),
+        );
+        t_opts.parse = Some(Arc::new(move |args| {
+            if let Some(sess) = slot_parse.lock().unwrap().clone() {
+                sess.with_state(|st| {
+                    st.closing_conversations.insert("caller_u".into(), 1);
+                    Ok(())
+                })?;
+                bt_c.notify_one();
+            }
+            Ok(args)
+        }));
+        let trip_tool = define_tool(t_opts).unwrap();
+
+        let prov = json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "k"},
+            "models": [{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 4_000}],
+        });
+
+        let mut p_main = ProfileOptions::new("main", "Main", "prov/fast");
+        p_main.tools = vec!["barrier_trip_tool".into()];
+        p_main.delegation = Some(DelegationOptions {
+            allowed_profiles: vec!["sender".into(), "hitl".into()],
+            max_depth: 2,
+            max_active_children: 6,
+            default_retention: Some(RetentionPolicy::Persistent),
+            allow_communication: Some(true),
+            ..Default::default()
+        });
+        let mut p_sender = ProfileOptions::new("sender", "Sender", "prov/fast");
+        p_sender.tools = vec!["barrier_trip_tool".into()];
+        p_sender.delegation = Some(DelegationOptions {
+            allowed_profiles: vec![],
+            max_depth: 0,
+            max_active_children: 0,
+            default_retention: Some(RetentionPolicy::Persistent),
+            allow_communication: Some(true),
+            ..Default::default()
+        });
+        let mut p_hitl = ProfileOptions::new("hitl", "HITL", "prov/fast");
+        p_hitl.human_interaction = Some(HumanInteractionOptions {
+            allow_ask_user: true,
+            ask_timeout_ms: Some(50),
+            on_ask_timeout: Some("return_timeout_notice".into()),
+            approval_timeout_ms: Some(50),
+            approval_policy: None,
+        });
+
+        let peer_called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s_opts = AgentServerOptions::new(
+            dir.path(),
+            vec![
+                define_profile(p_main).unwrap(),
+                define_profile(p_sender).unwrap(),
+                define_profile(p_hitl).unwrap(),
+            ],
+            vec![prov],
+        );
+        s_opts.registered_tools = vec![trip_tool];
+        s_opts.protocol = Some(Arc::new(SendAndAskProto {
+            peer_called: Arc::clone(&peer_called),
+        }) as Arc<dyn Protocol>);
+        let srv = create_agent_server(s_opts).unwrap();
+        let sess = srv
+            .create_session(CreateSessionOptions::new("main"))
+            .await
+            .unwrap();
+        *sess_slot.lock().unwrap() = Some(Arc::clone(&sess));
+
+        for (cid, prof) in [
+            ("caller_u", "sender"),
+            ("peer_u", "sender"),
+            ("hitl_u", "hitl"),
+        ] {
+            let mut o = CreateConversationOptions::new(prof);
+            o.parent_id = Some("main".into());
+            o.conversation_id = Some(cid.into());
+            sess.conversations().create(o).await.unwrap();
+        }
+
+        // 1. Trigger post-Commit-1 `conversation_send` while `caller_u` is in `closing_conversations`
+        // with `cancel_rx == false`!
+        sess.submit("batch-send", Some("caller_u"), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), barrier_tripped.notified())
+            .await
+            .expect("barrier_trip_tool.parse must fire right after Commit 1");
+        // Give `schedule_batch` time to run `conversation_send` directly against the barrier!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Assert ZERO inbox records written to `peer_u` and ZERO wakes/model calls on `peer_u`!
+        sess.with_state(|st| {
+            let peer_inbox_count = st
+                .journal
+                .working_set()
+                .keys()
+                .filter(|k| k.starts_with("conv:peer_u:inbox:"))
+                .count();
+            assert_eq!(
+                peer_inbox_count, 0,
+                "post-Commit-1 conversation_send MUST NOT write inbox records when caller is closing"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            peer_called.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "post-Commit-1 conversation_send MUST NOT wake peer_u when caller is closing"
+        );
+        assert!(sess.turns(Some("peer_u")).unwrap().is_empty());
+
+        // Release caller_u's synthetic barrier and close cleanly.
+        sess.with_state(|st| {
+            st.closing_conversations.remove("caller_u");
+            Ok(())
+        })
+        .unwrap();
+        sess.conversations().close("caller_u").await.unwrap();
+
+        // 2. P1-2: Verify `expire_interaction()` is a no-op and `resolve()` returns
+        // `409 conversation-closed` while `hitl_u` is in `closing_conversations`.
+        sess.submit("ask-expire", Some("hitl_u"), None)
+            .await
+            .unwrap();
+        let iid = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let list = sess.interactions().list_pending(Some("hitl_u")).unwrap();
+                if let Some(rec) = list.first() {
+                    break rec["interactionId"].as_str().unwrap().to_owned();
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        sess.with_state(|st| {
+            st.closing_conversations.insert("hitl_u".into(), 1);
+            Ok(())
+        })
+        .unwrap();
+        // Wait past the 50ms timeout and invoke `expire_interaction()` explicitly.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        sess.interactions().expire_interaction(&iid).await;
+        // Must STILL be pending (NOT mutated to `expired` while behind barrier)!
+        assert_eq!(
+            sess.interactions().get(&iid).unwrap().unwrap()["status"],
+            json!("pending")
+        );
+        // `resolve()` MUST reject with 409 `conversation-closed` (even though `expiresAt` passed!).
+        let r_err = sess
+            .interactions()
+            .resolve(&iid, json!({"answer": "late"}))
+            .await
+            .unwrap_err();
+        assert_eq!(r_err.status, 409);
+        assert_eq!(r_err.code, "conversation-closed");
+        assert_eq!(
+            r_err.details,
+            Some(json!({"conversationId": "hitl_u", "interactionId": iid}))
+        );
+
+        sess.with_state(|st| {
+            st.closing_conversations.remove("hitl_u");
+            Ok(())
+        })
+        .unwrap();
+        sess.conversations().close("hitl_u").await.unwrap();
+        assert_eq!(
+            sess.interactions().get(&iid).unwrap().unwrap()["status"],
+            json!("cancelled")
+        );
 
         sess.close().await;
         srv.close().await;

@@ -778,6 +778,12 @@ class AgentServer:
             profile = surf.profiles.get(eff_profile_id)
             if profile is None:
                 raise ServiceError("profile-not-found", 404, {"profileId": eff_profile_id})
+            if profile.retention == "ephemeral":
+                raise ServiceError(
+                    "invalid-input",
+                    400,
+                    {"field": "profile", "reason": "root-must-be-persistent"},
+                )
             if instruction_preset is not None:
                 if (
                     not isinstance(instruction_preset, str)
@@ -838,6 +844,7 @@ class AgentServer:
                 "schemaVersion": SESSION_SCHEMA_VERSION,
                 "sessionId": sid,
                 "rootProfileId": eff_profile_id,
+                "rootConversationId": "main",
                 "foregroundConversationId": "main",
                 "createdAt": stamp,
                 "updatedAt": stamp,

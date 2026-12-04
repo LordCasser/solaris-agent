@@ -76,6 +76,9 @@ impl ConversationTurnDriver {
         // Point 2 atomic pre-dispatch re-check + `dispatchStarted = true` + `InFlightCallGuard`
         // ALL inside ONE commit-lock critical section (design.md §4.1 & §6.3)!
         let dispatch_res = self.core.with_state(|st| {
+            if st.is_conversation_closed_or_closing(&self.cid) {
+                return Err(Error::new("cancelled", 499));
+            }
             match self.check_tool_dispatch_allowed_locked(
                 st,
                 pinned_core,

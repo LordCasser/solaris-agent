@@ -170,7 +170,7 @@ async def post_session_event(
                     raise ServiceError("request-id-conflict", 409, {"requestId": request_id})
                 return {**clone(prior["receipt"]), "replayed": True}
 
-        if conv.get("lifecycle") == "closed":
+        if conv.get("lifecycle") == "closed" or session.is_closing(cid):
             raise ServiceError("target-closed", 409, {"conversationId": cid})
 
         if norm_refs:
@@ -312,15 +312,16 @@ async def post_session_event(
 
         seq = session.commit_changes(changes)
         receipt["commitSeq"] = seq
+        if launch_turn is not None:
+            drv.start_turn(
+                turn_id=launch_turn["turn_id"],
+                request_id=launch_turn["request_id"],
+                fresh_turn=True,
+            )
         return receipt
 
     res = await session.run_with_commit_lock(_commit)
     if launch_turn is not None:
-        session._driver_for(cid).start_turn(
-            turn_id=launch_turn["turn_id"],
-            request_id=launch_turn["request_id"],
-            fresh_turn=True,
-        )
         session.notify_state_change()
     elif notify_active_driver:
         session._driver_for(cid)._notify_boundary()

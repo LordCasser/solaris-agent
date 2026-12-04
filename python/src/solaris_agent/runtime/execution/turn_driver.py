@@ -1,11 +1,12 @@
 """Lean eleven-phase ConversationTurnDriver orchestrating ReActLoop phases across execution submodules."""
 
 import asyncio
+import contextvars
 from typing import Any, Callable
 
 from ...errors import ServiceError
-from ...records.conversation import load_conversation_messages
-from ...surface.snapshot import HostSurfaceSnapshot
+from ...records.conversation import load_conversation_messages, turn_key
+from ...surface.snapshot import IN_COMMIT_LOCK_SESSIONS, HostSurfaceSnapshot
 from ...util.json_copy import clone
 from ..collaboration.inbox import load_queued_inbox
 from ..context.selection import resolve_context_budget, validate_model_for_profile
@@ -40,6 +41,7 @@ class ConversationTurnDriver:
         self._scheduling_turn: SchedulingTurn | None = None
         self._cancel_event = asyncio.Event()
         self._interrupt_event = asyncio.Event()
+        self._abort_lock = asyncio.Lock()
         self._batch_abort_event: asyncio.Event | None = None
         self._steer_queue: list[dict[str, Any]] = []
         self._interrupt_queue: list[dict[str, Any]] = []
@@ -150,25 +152,27 @@ class ConversationTurnDriver:
         self._notify_boundary()
 
     async def abort_for_cancel(self) -> None:
-        """Stop in-flight model attempt and scheduler for conversation ``cancel()``."""
-        self._cancel_event.set()
-        self._interrupt_event.set()
-        if self._batch_abort_event is not None:
-            self._batch_abort_event.set()
-        if self._active_model_task is not None and not self._active_model_task.done():
-            self._active_model_task.cancel()
-        if self._scheduling_turn is not None:
-            await self._scheduling_turn.close()
-        self._notify_boundary()
-        task = self._turn_task
-        if task is not None and not task.done():
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        self._steer_queue.clear()
-        self._interrupt_queue.clear()
-        self.phase = "Idle"
+        """Stop in-flight model attempt and scheduler for conversation ``cancel()`` / ``close()``."""
+        async with self._abort_lock:
+            self._cancel_event.set()
+            self._interrupt_event.set()
+            if self._batch_abort_event is not None:
+                self._batch_abort_event.set()
+            if self._active_model_task is not None and not self._active_model_task.done():
+                self._active_model_task.cancel()
+            if self._scheduling_turn is not None:
+                await self._scheduling_turn.close()
+            self._notify_boundary()
+            task = self._turn_task
+            if task is not None and not task.done():
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._steer_queue.clear()
+            self._interrupt_queue.clear()
+            self._inbox_wake_pending = False
+            self.phase = "Idle"
 
     def start_turn(
         self,
@@ -179,6 +183,9 @@ class ConversationTurnDriver:
         recovered_pending_calls: list[dict[str, Any]] | None = None,
     ) -> asyncio.Task[None]:
         """Launch the async Turn loop task on this conversation."""
+        conv0 = self.host.get_conversation(self.cid)
+        if conv0 is None or conv0.get("lifecycle") == "closed" or self.host.is_closing(self.cid):
+            raise ServiceError("conversation-closed", 409, {"conversationId": self.cid})
         self._cancel_event.clear()
         self._interrupt_event.clear()
         self._accepted_contract_output = None
@@ -235,14 +242,29 @@ class ConversationTurnDriver:
                     except Exception:
                         pass
                     self._scheduling_turn = None
-                await self.host.background_tasks.stop_turn(self.cid, turn_id)
+                live_conv_end = self.host.get_conversation(self.cid)
+                if live_conv_end is None or live_conv_end.get("lifecycle") == "closed":
+                    await self.host.background_tasks.stop_conversation(self.cid)
+                else:
+                    await self.host.background_tasks.stop_turn(self.cid, turn_id)
                 self._pinned_core = None
                 self._active_turn_id = None
                 self._active_request_id = None
                 self.host.notify_state_change()
-                self.host.schedule_post_turn_drain(self.cid)
+                live_conv_post = self.host.get_conversation(self.cid)
+                if (
+                    not self._cancel_event.is_set()
+                    and not self.host.is_closing(self.cid)
+                    and live_conv_post is not None
+                    and live_conv_post.get("lifecycle") != "closed"
+                ):
+                    self.host.schedule_post_turn_drain(self.cid)
 
-        self._turn_task = asyncio.create_task(_runner())
+        # Launch with a clean IN_COMMIT_LOCK_SESSIONS context so start_turn() can be called
+        # synchronously inside _commit_lock without leaking lock ownership into async callbacks.
+        task_ctx = contextvars.copy_context()
+        task_ctx.run(IN_COMMIT_LOCK_SESSIONS.set, frozenset())
+        self._turn_task = asyncio.create_task(_runner(), context=task_ctx)
         return self._turn_task
 
     async def wait_done(self) -> None:
@@ -259,7 +281,18 @@ class ConversationTurnDriver:
         request_id: str,
         recovered_pending_calls: list[dict[str, Any]] | None,
     ) -> None:
-        conv = self.host.get_conversation(self.cid)
+        def _verify_turn_live() -> dict[str, Any] | None:
+            if self._cancel_event.is_set() or self.host.is_closing(self.cid):
+                return None
+            live_c = self.host.get_conversation(self.cid)
+            if live_c is None or live_c.get("lifecycle") == "closed":
+                return None
+            live_t = self.host.records.get(turn_key(self.cid, turn_id))
+            if not isinstance(live_t, dict) or live_t.get("status") != "running":
+                return None
+            return live_c
+
+        conv = await self.host.run_with_commit_lock(_verify_turn_live)
         if conv is None:
             return
         pinned_core = self._pinned_core if self._pinned_core is not None else self.host.surface

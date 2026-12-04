@@ -17,10 +17,25 @@ from ..prompts import (
 from .units import project_effective_messages
 
 
+_MANAGE_AND_COMMUNICATE_PROMPT = (
+    "<conversation_collaboration>\n"
+    "Coordinate with other conversations and manage existing descendants using the mounted `conversation_*` tools:\n"
+    "- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt`) or suspend zero-slot waiting for settlement/messages (`wait: true`).\n"
+    "- `conversation_ask`: ask a read-only question against another conversation's closed context without interrupting its active turn (remains available even on closed conversations).\n"
+    "- `conversation_send`: deliver a message to another conversation's inbox (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).\n"
+    "- `conversation_cancel`: cancel a strict descendant conversation subtree (persistent descendants return to `idle` rather than closing).\n"
+    "- `conversation_close`: permanently close a strict descendant conversation subtree, releasing its active child slot while keeping its history readable via `conversation_ask`.\n"
+    "Paired `conversation_consulted` and `conversation_inbox_delivery` tool exchanges in history record prior cross-conversation consultations and inbound messages.\n"
+    "</conversation_collaboration>"
+)
+
 _COMMUNICATION_ONLY_PROMPT = (
-    "You have cross-conversation communication capabilities: use `conversation_observe` to inspect "
-    "or wait on peer conversations, `conversation_ask` for read-only consultation against another "
-    "conversation's closed context, and `conversation_send` to deliver durable inbox messages."
+    "<conversation_collaboration>\n"
+    "You have cross-conversation communication capabilities:\n"
+    "- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt`) or suspend zero-slot waiting (`wait: true`).\n"
+    "- `conversation_ask`: ask a read-only question against another conversation's closed context (remains available even on closed conversations).\n"
+    "- `conversation_send`: deliver durable inbox messages to open conversations (closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).\n"
+    "</conversation_collaboration>"
 )
 
 _DEFERRED_TOOLS_PROMPT = (
@@ -41,6 +56,7 @@ def assemble_system_prompt(
     skill_catalog_text: str | None = None,
     has_delegation: bool = False,
     can_spawn: bool | None = None,
+    can_manage_children: bool | None = None,
     can_comm: bool | None = None,
     has_submit_output: bool = False,
     has_ask_user: bool = False,
@@ -86,9 +102,12 @@ def assemble_system_prompt(
     if has_submit_output:
         parts.append(submit_output_prompt())
     eff_spawn = can_spawn if can_spawn is not None else has_delegation
-    eff_comm = can_comm if can_comm is not None else has_delegation
+    eff_manage = can_manage_children if can_manage_children is not None else eff_spawn
+    eff_comm = can_comm if can_comm is not None else (has_delegation or eff_manage)
     if eff_spawn:
         parts.append(delegation_prompt())
+    elif eff_manage:
+        parts.append(_MANAGE_AND_COMMUNICATE_PROMPT)
     elif eff_comm:
         parts.append(_COMMUNICATION_ONLY_PROMPT)
     if has_ask_user:

@@ -15,22 +15,14 @@ export function parseCancelArguments(value: unknown): CancelArguments {
 
 export type CancelPort = {
   readonly callerId: string;
-  isDescendant(ancestorId: string, targetId: string): boolean;
-  hasConversation(conversationId: string): boolean;
-  cancelSubtree(targetId: string): Promise<{ readonly cancelledIds: readonly string[]; readonly cancelledInteractions: number }>;
+  cancelSubtree(
+    targetId: string,
+    requiredAncestor: string,
+  ): Promise<{ readonly cancelledIds: readonly string[]; readonly cancelledInteractions: number }>;
 };
 
 export async function runConversationCancel(args: CancelArguments, port: CancelPort): Promise<Record<string, unknown>> {
-  if (!port.hasConversation(args.targetId)) {
-    throw new ServiceError('conversation-not-found', 404, { conversationId: args.targetId });
-  }
-  if (!port.isDescendant(port.callerId, args.targetId)) {
-    throw new ServiceError('not-descendant', 403, {
-      callerId: port.callerId,
-      targetId: args.targetId,
-    });
-  }
-  const result = await port.cancelSubtree(args.targetId);
+  const result = await port.cancelSubtree(args.targetId, port.callerId);
   return {
     targetId: args.targetId,
     cancelledIds: result.cancelledIds,

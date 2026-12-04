@@ -3,6 +3,7 @@
 from typing import Any
 
 from ...definitions.tool import ToolDefinition
+from ...records.conversation import CONVERSATION_PREFIX
 from ...surface.skills import resolve_skill_disclosure
 from ...surface.snapshot import HostSurfaceSnapshot
 from ...surface.tool_pool import resolve_conversation_tool_states
@@ -225,6 +226,45 @@ def build_conversation_cancel_tool() -> ToolDefinition:
     )
 
 
+def build_conversation_close_tool() -> ToolDefinition:
+    return ToolDefinition(
+        name="conversation_close",
+        description=(
+            "Permanently close a strict descendant conversation and its subtree, "
+            "releasing its active child slot while keeping its history readable via conversation_ask."
+        ),
+        parameters={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["targetId"],
+            "properties": {
+                "targetId": {"type": "string", "minLength": 1},
+            },
+        },
+        execute=lambda _a, _c: None,
+        replay="unsafe",
+        idempotent=False,
+        system="conversation",
+    )
+
+
+def _has_any_descendants_in_memory(journal: Any, conversation_id: str) -> bool:
+    """O(N_convs) zero-pread active-branch check for at least one child (including closed) of ``conversation_id``."""
+    if journal is None or not conversation_id:
+        return False
+    sec = getattr(journal, "secondary_meta", None)
+    keys = (
+        sec.active_conversation_keys
+        if sec is not None
+        else (k for k in journal.records if k.startswith(CONVERSATION_PREFIX))
+    )
+    for key in keys:
+        val = journal.records.get(key)
+        if isinstance(val, dict) and val.get("parentId") == conversation_id:
+            return True
+    return False
+
+
 def assemble_conversation_tools(
     *,
     profile: Any,
@@ -237,6 +277,7 @@ def assemble_conversation_tools(
     has_inbox_artifacts: bool = False,
     has_own_persisted_artifacts: bool = False,
     has_active_background_tasks: bool = False,
+    has_any_descendants: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble exact 4-segment capability-gated active ToolDefinitions and wire declarations.
 
@@ -272,16 +313,27 @@ def assemble_conversation_tools(
     if has_submit_output:
         builtin_defs.append(build_submit_turn_output_tool(comp_policy["outputSchema"]))
 
-    # Delegation / collaboration capability flags computed early so read_artifact can inspect can_comm
+    # Delegation / collaboration capability flags computed early so read_artifact can inspect can_comm.
+    # Monotonic sticky mounting: requires profile.delegation != None (never leaks onto non-delegated profiles).
     deleg = profile.delegation
+    has_delegation_cfg = deleg is not None
     can_spawn = (
-        deleg is not None
+        has_delegation_cfg
         and conv_record.get("remainingDepth", 0) > 0
         and deleg.get("maxActiveChildren", 0) > 0
         and bool(deleg.get("allowedProfiles"))
     )
-    can_comm = bool(deleg is not None and (deleg.get("allowCommunication") is True or can_spawn))
-    has_delegation = can_spawn or can_comm
+    if has_any_descendants is None:
+        eff_has_descendants = (
+            _has_any_descendants_in_memory(journal, conv_record.get("conversationId", ""))
+            if has_delegation_cfg
+            else False
+        )
+    else:
+        eff_has_descendants = bool(has_any_descendants)
+    can_manage_children = has_delegation_cfg and (can_spawn or eff_has_descendants)
+    can_comm = has_delegation_cfg and (deleg.get("allowCommunication") is True or can_manage_children)
+    has_delegation = can_spawn or can_manage_children or can_comm
 
     # search_tools gate: discovery='always' keeps tools & system[0] prefix constant across async MCP arrival!
     discovery_mode = (profile.tool_pool or {}).get("discovery", "auto")
@@ -323,10 +375,12 @@ def assemble_conversation_tools(
     if has_load_skill:
         builtin_defs.append(build_load_skill_tool())
 
-    # 6. Delegation / collaboration tools (only when enabled)
+    # 6. Delegation / collaboration tools (exact Segment 2 order: spawn -> cancel -> close -> observe -> ask -> send)
     if can_spawn:
         builtin_defs.append(build_conversation_spawn_tool())
+    if can_manage_children:
         builtin_defs.append(build_conversation_cancel_tool())
+        builtin_defs.append(build_conversation_close_tool())
     if can_comm:
         builtin_defs.append(build_conversation_observe_tool())
         builtin_defs.append(build_conversation_ask_tool())
@@ -389,6 +443,7 @@ def assemble_conversation_tools(
             "has_submit_output": has_submit_output,
             "has_delegation": has_delegation,
             "can_spawn": can_spawn,
+            "can_manage_children": can_manage_children,
             "can_comm": can_comm,
             "has_ask_user": has_ask_user,
             "has_background_task": has_bg_tool,

@@ -58,6 +58,7 @@ export type HistoryMessage = {
   readonly toolCalls?: readonly { readonly callRef: string; readonly id: string; readonly name: string; readonly arguments: string }[];
   readonly callRef?: string;
   readonly callId?: string;
+  readonly name?: string;
   readonly isError?: boolean;
 };
 
@@ -98,6 +99,7 @@ function projectMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
       role: 'tool',
       content: message.content,
       callId: message.callId ?? providerIds.get(callRef) ?? callRef,
+      ...(typeof message.name === 'string' && message.name !== '' ? { name: message.name } : {}),
       ...(message.parts === undefined ? {} : { parts: clone(message.parts) }),
       ...(message.synthetic === true ? { synthetic: true as const } : {}),
       ...(message.isError === true ? { isError: true as const } : {}),

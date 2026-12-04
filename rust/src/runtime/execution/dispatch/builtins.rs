@@ -100,7 +100,7 @@ impl ConversationTurnDriver {
                 );
                 let _susp = drv_start.enter_suspend_phase();
                 let _hitl = drv_start.quota_tracker.enter_hitl_wait();
-                if *call_cancel.borrow() || *babort_s.borrow() {
+                if *call_cancel.borrow() || *babort_s.borrow() || *drv_start.cancel_rx.borrow() {
                     if !*drv_start.cancel_rx.borrow() {
                         cct_start(
                             &e_start,
@@ -355,22 +355,24 @@ impl ConversationTurnDriver {
                 } else {
                     None
                 };
-                if *call_cancel.borrow() || *babort_s.borrow() {
-                    cct_s(
-                        &e_s,
-                        "not-executed",
-                        error_content("cancelled", Some("Cancelled before execution.")),
-                        true,
-                        Some(&rp_s),
-                        None,
-                        None,
-                        Some(json!({"code": "cancelled"})),
-                        None,
-                        Some(false),
-                    );
+                if *call_cancel.borrow() || *babort_s.borrow() || *drv_s.cancel_rx.borrow() {
+                    if !*drv_s.cancel_rx.borrow() {
+                        cct_s(
+                            &e_s,
+                            "not-executed",
+                            error_content("cancelled", Some("Cancelled before execution.")),
+                            true,
+                            Some(&rp_s),
+                            None,
+                            None,
+                            Some(json!({"code": "cancelled"})),
+                            None,
+                            Some(false),
+                        );
+                    }
                     return;
                 }
-                match drv_s
+                let builtin_res = drv_s
                     .execute_builtin(
                         &sys_role,
                         &e_s.call_ref,
@@ -382,8 +384,11 @@ impl ConversationTurnDriver {
                         &call_cancel,
                         &babort_s,
                     )
-                    .await
-                {
+                    .await;
+                if *drv_s.cancel_rx.borrow() {
+                    return;
+                }
+                match builtin_res {
                     Ok((content, ev, cont)) => cct_s(
                         &e_s,
                         "succeeded",
@@ -719,6 +724,10 @@ impl ConversationTurnDriver {
                             Error::new("conversation-not-found", 404)
                                 .with_details(json!({"conversationId": self.cid}))
                         })?;
+                        if st.is_conv_record_closed_or_closing(&self.cid, &conv) {
+                            return Err(Error::new("conversation-closed", 409)
+                                .with_details(json!({"conversationId": self.cid})));
+                        }
                         let existing = load_task_board(st.journal.working_set(), &self.cid);
                         let stamp = now();
                         let msg_count = conv["messageCount"].as_i64().unwrap_or(0);

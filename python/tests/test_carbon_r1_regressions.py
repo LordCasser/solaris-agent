@@ -1172,13 +1172,25 @@ def test_r2_p1_2_p1_3_p2_1_p2_3_p2_4_closed_subhandles_cancel_replay_and_compact
                 await sess.directive("cancel", [], cancel_running_tools=True, cascade_children=False, request_id="c1")
             assert exc_conf.value.code == "request-id-conflict"
 
-            # R2-P2-1 & R2-P2-4: Closing an IDLE conversation with in-flight compaction cancels compaction
+            # v0.17.0 root survival invariant: closing session root MUST fail with 409 cannot-close-root.
+            with pytest.raises(ServiceError) as exc_root_close:
+                await sess.conversations.close("main")
+            assert exc_root_close.value.code == "cannot-close-root" and exc_root_close.value.status == 409
+
+            # R2-P2-1 & R2-P2-4: Closing an IDLE non-root conversation with in-flight compaction cancels compaction
             # AND records cancelled attempt (zero stuck "pending" attempts)!
-            await sess.submit("u2")
+            child_comp = await sess.create_conversation(
+                profile_id="main",
+                parent_id="main",
+                conversation_id="child_idle_comp",
+            )
+            await child_comp.submit("u1")
             await sess.when_idle(timeout_s=5.0)
-            comp_task = asyncio.create_task(sess.compact("main"))
+            await child_comp.submit("u2")
+            await sess.when_idle(timeout_s=5.0)
+            comp_task = asyncio.create_task(sess.compact("child_idle_comp"))
             await asyncio.wait_for(comp_started.wait(), timeout=2.0)
-            await sess.conversations.close("main")
+            await sess.conversations.close("child_idle_comp")
             with pytest.raises((asyncio.CancelledError, Exception)):
                 await comp_task
             pending_attempts = [

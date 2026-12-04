@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.16.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v0.17.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-04 全三协议合成消息线层投影、内置 `conversation_close`、收敛式子树关闭、根存活不变量与 Rust `reqwest` TLS 特性门控（v0.17.0 三语言齐平归档）
+
+[v0-17-0-wire-projection-and-conversation-close](../openspec/changes/archive/2026-12-04-v0-17-0-wire-projection-and-conversation-close/tasks.md) 在正式编码前经独立 `software-architect` 3 轮对抗规格审查清零全部 `4 P0 / 5 P1 / 2 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，随后在 TypeScript、Python、Rust 三套原生 SDK 同步落地：（1）Pillar 1 共享 L2 `llm/projection` 模块与全三协议合成工具对/Layer 7 线层投影（无条件剥离 Layer 7、单次消费 `synthetic_calls` + 非合成助手清除防 ID 劫持、Chat `pushChatAssistant` 合并相邻无工具助手且绝不对合成消息发 `reasoning_content`、Anthropic `lastPureUserIdx` + `[Conversation context]` 垫片对齐、Responses 双分支孤立 `encrypted_content` 守卫与 `pushUserParts`、统一 `liveImagePart` 与 `estimateInputTokens`）；（2）Pillar 2 新增第 6 个内置委派工具 `conversation_close`（`RESERVED_TOOL_NAMES`/`COLLABORATION_TOOL_NAMES`、严格 `additionalProperties: false` 与不 `.trim()` 返回 `400 invalid-arguments`）、3 档单调粘性挂载（`delegation != None && (canSpawn || hasAnyDescendants)`，纯叶节点零泄露）与同源 Layer 4a 提示词、`acceptsSend`/`closedAt`、纯结构化 `target-closed` 与能力感知有界回执；建立根对话存活不变量（持久化 `session:meta.rootConversationId = "main"` + 兼容旧盘面 `?? "main"`、拒收 `ephemeral` 根返 `400 invalid-input`、`409 cannot-close-root`、全路径前台回归根对话）与三语言统一收敛式子树关闭（引用计数 `closingConversations` 屏障覆盖全写/协调/交互/侧带/恢复/时间线路径、全子树驱动与压缩静默、仅结算 `turn|compaction|recall` 孤儿 `pending` `attempt:*`、取消排队指令与 `inbox:*`、清空 `stagedBackfills`、停止 detached 后台任务、补齐 `ephemeral` 自动关闭终态与 TS `conversations.close()`/`cancel()` 语义）；（3）Pillar 3 修复 Rust `Cargo.toml` 将 `rustls-no-provider` 独立为 opt-in feature，保障 `--no-default-features` 零 panic 同时支持下游自行注入 `ring`。三语言实现各经独立架构师 2–3 轮深度对抗审查全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 独立审查结论 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**453/453 通过**（含 `v0-17-0-wire-projection.test.ts` 与 `v0-17-0-conversation-close-and-mounting.test.ts` 16 项对抗与竞态回归） | `npm run test:package`：**PASS**（`0.17.0`, 261 entries, 8 prompts，ESM + 严格 TS 校验 `conversations.close()`、`409 cannot-close-root` 与 `conversation_close`） | 3 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，Pillar 1 零缺陷，清零 Pillar 2 2 P0 / 4 P1 / 2 P2） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**330 passed, 249 subtests passed**（核心 `dependencies = []`；含 `test_v0_17_0_wire_projection.py` 与 `test_v0_17_0_conversation_close_and_governance.py` 全套对抗回归） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-0.17.0-py3-none-any.whl`, 136 entries, 8 prompts；`uv lock --check` 通过） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，Pillar 1 零缺陷，清零 Pillar 2 2 P1 / 3 P2，0 向上/0 SCC） |
+| **Rust** | `cargo test --no-default-features --lib`：**225 passed** + `--test v0_17_0_*`：**18 passed**（零 panic）；`RUSTFLAGS="-D warnings" cargo test --locked --all-targets`：**391 passed, 0 warnings**；`--all-features`：**393 passed, 0 warnings**（`rust/src/llm/` `0` `unsafe`，`0` 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-0.17.0.crate`, 200 entries, 8 prompts，`default + preserve_order` 双模式消费通过；已清理 `rust/target`） | 2 轮独立审查 **APPROVED**（`0 P0 / 0 P1 / 0 P2`，Pillar 1/3 零缺陷，清零 Pillar 2 3 P1 / 3 P2） |
 
 ## 2026-12-03 解耦式 L2 流式线协议架构、中转兼容 SSE 解码与封闭枚举 `invalid-stream` 诊断（v0.16.0 三语言齐平归档）
 

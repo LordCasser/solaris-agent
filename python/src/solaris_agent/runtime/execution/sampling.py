@@ -104,6 +104,7 @@ def build_step_payload(
         skill_catalog_text=catalog_text,
         has_delegation=step_assembled["flags"]["has_delegation"],
         can_spawn=step_assembled["flags"]["can_spawn"],
+        can_manage_children=step_assembled["flags"]["can_manage_children"],
         can_comm=step_assembled["flags"]["can_comm"],
         has_submit_output=step_assembled["flags"]["has_submit_output"],
         has_ask_user=step_assembled["flags"]["has_ask_user"],
@@ -357,7 +358,12 @@ async def execute_sampling_step(
         def _commit_req_pending(
             _num: int = attempt_number,
             _started: str = started_at,
-        ) -> None:
+        ) -> bool:
+            if hasattr(host, "is_closing") and host.is_closing(cid):
+                return False
+            live_conv = host.get_conversation(cid)
+            if live_conv is None or live_conv.get("lifecycle") == "closed":
+                return False
             att_rec = {
                 "requestRef": req_ref,
                 "number": _num,
@@ -389,8 +395,11 @@ async def execute_sampling_step(
                 host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
             else:
                 host.commit_accounting_changes([attempt_change(att_rec)])
+            return True
 
-        await host.run_with_commit_lock(_commit_req_pending)
+        committed_pending = await host.run_with_commit_lock(_commit_req_pending)
+        if not committed_pending:
+            return {"action": "return"}
         if driver._cancel_event.is_set():
             await record_attempt_terminal(
                 driver,
@@ -730,6 +739,11 @@ async def execute_sampling_step(
             driver.quota_tracker.check_tool_budget(limits, len(batch_entries))
         except ServiceError:
             def _commit_attempt_before_tool_limit() -> None:
+                if driver._cancel_event.is_set() or (hasattr(host, "is_closing") and host.is_closing(cid)):
+                    return
+                live_c = host.get_conversation(cid)
+                if live_c is None or live_c.get("lifecycle") == "closed":
+                    return
                 stamp = now()
                 existing_req = host.records.get(f"request:{req_ref}")
                 req_val = dict(existing_req) if isinstance(existing_req, dict) else {}
@@ -763,10 +777,12 @@ async def execute_sampling_step(
             raise
         driver.quota_tracker.tool_calls += len(batch_entries)
 
-    def _commit_assistant_step() -> None:
+    def _commit_assistant_step() -> bool:
+        if driver._cancel_event.is_set() or (hasattr(host, "is_closing") and host.is_closing(cid)):
+            return False
         live_conv = host.get_conversation(cid)
-        if live_conv is None:
-            return
+        if live_conv is None or live_conv.get("lifecycle") == "closed":
+            return False
         stamp = now()
         existing_req = host.records.get(f"request:{req_ref}")
         req_val = dict(existing_req) if isinstance(existing_req, dict) else {}
@@ -900,8 +916,11 @@ async def execute_sampling_step(
             *call_changes,
         ]
         host.commit_changes(changes)
+        return True
 
-    await host.run_with_commit_lock(_commit_assistant_step)
+    committed_step = await host.run_with_commit_lock(_commit_assistant_step)
+    if not committed_step:
+        return {"action": "return"}
 
     if batch_entries:
         return {"action": "batch", "response_ref": req_ref, "batch_entries": batch_entries}

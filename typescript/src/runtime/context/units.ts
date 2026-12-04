@@ -72,6 +72,7 @@ function toModelMessagePreview(message: StoredMessage): ModelMessage {
       role: 'tool',
       content: message.content,
       callId: message.callId ?? message.callRef ?? '',
+      ...(typeof message.name === 'string' && message.name !== '' ? { name: message.name } : {}),
       ...(message.parts === undefined ? {} : { parts: [...message.parts] }),
       ...(message.synthetic === true ? { synthetic: true as const } : {}),
     };

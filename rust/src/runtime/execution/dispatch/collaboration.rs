@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::definitions::BoxFuture;
+use crate::definitions::{BoxFuture, ProfileDefinition};
 use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
@@ -28,23 +28,73 @@ use crate::runtime::execution::turn_driver::{
     BatchEntry, CallDoneGuard, ConversationTurnDriver,
 };
 
-fn collaboration_error_receipt_and_record(err: &Error) -> (String, Value) {
+fn compute_caller_can_spawn(drv: &ConversationTurnDriver, profile: &ProfileDefinition) -> bool {
+    let Some(ref deleg) = profile.delegation else {
+        return false;
+    };
+    if deleg.max_active_children == 0 || deleg.allowed_profiles.is_empty() {
+        return false;
+    }
+    let rem_depth = drv
+        .core
+        .with_state(|st| {
+            Ok(st
+                .get_conversation(&drv.cid)
+                .and_then(|c| c["remainingDepth"].as_u64())
+                .unwrap_or(0))
+        })
+        .unwrap_or(0);
+    rem_depth > 0
+}
+
+fn collaboration_error_receipt_and_record(
+    err: &Error,
+    tool_name: &str,
+    caller_can_spawn: bool,
+) -> (String, Value) {
     let safe_details = if err.is_model_error {
         public_diagnostics(&err.code, err.details.as_ref())
     } else {
         err.details.clone()
     };
-    let msg = safe_details
-        .as_ref()
-        .and_then(|d| {
-            d.get("hint")
-                .or_else(|| d.get("message"))
+    let msg: String = match err.code.as_str() {
+        "target-closed" if tool_name == "conversation_send" => {
+            let target_id = safe_details
+                .as_ref()
+                .and_then(|d| d.get("conversationId"))
                 .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| err.to_string());
+                .unwrap_or("target");
+            let is_ephemeral = safe_details
+                .as_ref()
+                .and_then(|d| d.get("retention"))
+                .and_then(Value::as_str)
+                == Some("ephemeral");
+            match (is_ephemeral, caller_can_spawn) {
+                (true, true) => format!(
+                    "Conversation '{target_id}' used ephemeral retention and permanently closed; use conversation_ask for read-only questions or conversation_spawn (with retention=\"persistent\" for follow-ups) for new work."
+                ),
+                (true, false) => format!(
+                    "Conversation '{target_id}' used ephemeral retention and permanently closed; use conversation_ask for read-only questions against its closed context."
+                ),
+                (false, true) => format!(
+                    "Conversation '{target_id}' is permanently closed; use conversation_ask for read-only questions or conversation_spawn for new work."
+                ),
+                (false, false) => format!(
+                    "Conversation '{target_id}' is permanently closed; use conversation_ask for read-only questions against its closed context."
+                ),
+            }
+        }
+        "max-active-children" if tool_name == "conversation_spawn" => {
+            "Active child limit reached; call conversation_close on finished persistent children to free slots.".to_owned()
+        }
+        _ => safe_details
+            .as_ref()
+            .and_then(|d| d.get("message").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.to_string()),
+    };
     bounded_error_receipt_and_record(&err.code, Some(&msg), safe_details.as_ref())
 }
 
@@ -104,6 +154,9 @@ impl ConversationTurnDriver {
                             None,
                         )
                         .await;
+                        if *drv_s.cancel_rx.borrow() {
+                            return;
+                        }
                         match res {
                             Ok(v) => cct_s(
                                 &e_s,
@@ -118,7 +171,11 @@ impl ConversationTurnDriver {
                                 Some(true),
                             ),
                             Err(err) => {
-                                let (rc, err_rec) = collaboration_error_receipt_and_record(&err);
+                                let (rc, err_rec) = collaboration_error_receipt_and_record(
+                                    &err,
+                                    &e_s.name,
+                                    false,
+                                );
                                 cct_s(
                                     &e_s,
                                     "failed",
@@ -251,6 +308,9 @@ impl ConversationTurnDriver {
                         lease,
                     )
                     .await;
+                    if *drv_s.cancel_rx.borrow() {
+                        return;
+                    }
                     match res {
                         Ok(v) => cct_s(
                             &e_s,
@@ -265,7 +325,8 @@ impl ConversationTurnDriver {
                             Some(true),
                         ),
                         Err(err) => {
-                            let (rc, err_rec) = collaboration_error_receipt_and_record(&err);
+                            let (rc, err_rec) =
+                                collaboration_error_receipt_and_record(&err, &e_s.name, false);
                             cct_s(
                                 &e_s,
                                 "failed",
@@ -372,6 +433,7 @@ impl ConversationTurnDriver {
         let dtx_s = done_tx.clone();
         let cct_s = Arc::clone(&ctx.commit_call_terminal);
         let drv_s = Arc::clone(self);
+        let prof_s = ctx.profile.clone();
         let babort_s = ctx.batch_abort_rx.clone();
         let tid_s = ctx.turn_id.clone();
 
@@ -379,19 +441,21 @@ impl ConversationTurnDriver {
             Box::pin(async move {
                 let _guard = CallDoneGuard::new(e_s.call_ref.clone(), nar_s, dtx_s);
                 let _lease = lease_s.lock().unwrap().take();
-                if *call_cancel.borrow() || *babort_s.borrow() {
-                    cct_s(
-                        &e_s,
-                        "not-executed",
-                        error_content("cancelled", Some("Cancelled before execution.")),
-                        true,
-                        Some(&rp_s),
-                        None,
-                        None,
-                        Some(json!({"code": "cancelled"})),
-                        None,
-                        Some(false),
-                    );
+                if *call_cancel.borrow() || *babort_s.borrow() || *drv_s.cancel_rx.borrow() {
+                    if !*drv_s.cancel_rx.borrow() {
+                        cct_s(
+                            &e_s,
+                            "not-executed",
+                            error_content("cancelled", Some("Cancelled before execution.")),
+                            true,
+                            Some(&rp_s),
+                            None,
+                            None,
+                            Some(json!({"code": "cancelled"})),
+                            None,
+                            Some(false),
+                        );
+                    }
                     return;
                 }
                 let res: Result<Value> = match e_s.name.as_str() {
@@ -414,12 +478,19 @@ impl ConversationTurnDriver {
                     "conversation_send" => match parse_send_arguments(&rp_s) {
                         Ok(pa) => {
                             let r = drv_s.core.with_state(|st| {
+                                if st.is_conversation_closed_or_closing(&drv_s.cid) {
+                                    return Err(Error::new("cancelled", 499));
+                                }
+                                let target_closing = pa["targetId"]
+                                    .as_str()
+                                    .is_some_and(|tid| st.is_conversation_closing(tid));
                                 let (inbox_ch, tid, msg_id, wake_mode) =
                                     prepare_conversation_send_locked(
                                         &pa,
                                         &drv_s.cid,
                                         &e_s.call_ref,
                                         &st.journal,
+                                        target_closing,
                                     )?;
                                 st.commit_changes(&[inbox_ch])?;
                                 let woke = if let Some(ref mode) = wake_mode {
@@ -434,8 +505,10 @@ impl ConversationTurnDriver {
                                     "woke": woke,
                                 }))
                             });
-                            // P1-7: Always notify state listeners so observe(wait=True) wakes even with autoWake=False!
-                            drv_s.core.notify_state_change();
+                            if r.is_ok() {
+                                // P1-7: Always notify state listeners so observe(wait=True) wakes even with autoWake=False!
+                                drv_s.core.notify_state_change();
+                            }
                             r
                         }
                         Err(e) => Err(e),
@@ -443,29 +516,10 @@ impl ConversationTurnDriver {
                     "conversation_cancel" => match parse_cancel_arguments(&rp_s) {
                         Ok(pa) => {
                             let tid = pa["targetId"].as_str().unwrap_or_default().to_owned();
-                            let (exists, is_desc) = drv_s
-                                .core
-                                .with_state(|st| {
-                                    Ok((
-                                        st.get_conversation(&tid).is_some(),
-                                        crate::records::conversation::is_descendant_in_records(
-                                            st.journal.working_set(),
-                                            &drv_s.cid,
-                                            &tid,
-                                        ),
-                                    ))
-                                })
-                                .unwrap_or((false, false));
-                            if !exists {
-                                Err(Error::new("conversation-not-found", 404)
-                                    .with_details(json!({"conversationId": tid})))
-                            } else if !is_desc {
-                                Err(Error::new("not-descendant", 403).with_details(
-                                    json!({"callerId": drv_s.cid, "targetId": tid}),
-                                ))
-                            } else {
-                                drv_s.host.cancel_conversation(tid, true, None).await
-                            }
+                            drv_s
+                                .host
+                                .cancel_conversation(Some(drv_s.cid.clone()), tid, true, None)
+                                .await
                         }
                         Err(e) => Err(e),
                     },
@@ -493,6 +547,9 @@ impl ConversationTurnDriver {
                         "tool": other,
                     }))),
                 };
+                if *drv_s.cancel_rx.borrow() {
+                    return;
+                }
                 match res {
                     Ok(v) => cct_s(
                         &e_s,
@@ -507,7 +564,12 @@ impl ConversationTurnDriver {
                         Some(true),
                     ),
                     Err(err) => {
-                        let (rc, err_rec) = collaboration_error_receipt_and_record(&err);
+                        let can_spawn_now = compute_caller_can_spawn(&drv_s, &prof_s);
+                        let (rc, err_rec) = collaboration_error_receipt_and_record(
+                            &err,
+                            &e_s.name,
+                            can_spawn_now,
+                        );
                         cct_s(
                             &e_s,
                             "failed",

@@ -297,6 +297,13 @@ class InteractionChannel:
         settled_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
 
         def _commit() -> None:
+            conv = self._host.get_conversation(conversation_id)
+            if (
+                conv is None
+                or conv.get("lifecycle") == "closed"
+                or (hasattr(self._host, "is_closing") and self._host.is_closing(conversation_id))
+            ):
+                raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
             changes = [interaction_change(record)]
             if build_extra_changes is not None:
                 changes.extend(build_extra_changes(iid))

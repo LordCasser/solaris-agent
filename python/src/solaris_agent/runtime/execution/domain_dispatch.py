@@ -111,32 +111,23 @@ def schedule_domain_tool_call(
         _pprep: Any = persisted_prepared,
     ) -> None:
         if call_cancel.is_set() or batch_ctx.batch_abort.is_set() or driver._cancel_event.is_set():
-            await batch_ctx.commit_call_terminal(
-                _e,
-                status="not-executed",
-                content=error_content("cancelled", "Tool call cancelled before execution started."),
-                is_error=True,
-                error={"code": "cancelled"},
-                prepared=_pargs,
-                dispatch_started=False,
-            )
+            if not driver._cancel_event.is_set():
+                await batch_ctx.commit_call_terminal(
+                    _e,
+                    status="not-executed",
+                    content=error_content("cancelled", "Tool call cancelled before execution started."),
+                    is_error=True,
+                    error={"code": "cancelled"},
+                    prepared=_pargs,
+                    dispatch_started=False,
+                )
             return
 
         # Point 2 Atomic Pre-Dispatch Re-Check + dispatchStarted=True + lease inside ONE commit_lock!
         def _recheck_and_mark_dispatched() -> tuple[Any | None, Callable[[], None] | None, str | None, str | None]:
             live_c = host.get_conversation(cid)
-            if live_c is None:
-                bcode, bmsg = "tool-disabled", f"Tool '{_e['name']}' is no longer available."
-                batch_ctx.write_call_terminal_locked(
-                    _e,
-                    status="not-executed",
-                    content=error_content(bcode, bmsg),
-                    is_error=True,
-                    error={"code": bcode, "message": bmsg},
-                    prepared=_pargs,
-                    dispatch_started=False,
-                )
-                return None, None, bcode, bmsg
+            if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(cid):
+                return None, None, "conversation-closed", "Conversation is closed."
             recheck_surface = (
                 compose_turn_surface(batch_ctx.pinned_core, host.surface)
                 if batch_ctx.pinned_core is not None
@@ -187,10 +178,11 @@ def schedule_domain_tool_call(
         )
         if live_def is None:
             assert block_code is not None
-            batch_ctx.batch_terminal[_e["callRef"]] = {
-                "content": error_content(block_code, block_msg or f"Tool '{_e['name']}' blocked."),
-                "isError": True,
-            }
+            if block_code != "conversation-closed":
+                batch_ctx.batch_terminal[_e["callRef"]] = {
+                    "content": error_content(block_code, block_msg or f"Tool '{_e['name']}' blocked."),
+                    "isError": True,
+                }
             batch_ctx.scheduling_turn.notify()
             return
         assert tool_lease is not None
@@ -441,6 +433,8 @@ def schedule_domain_tool_call(
             )
         except Exception as exc:
             finished_std = True
+            if driver._cancel_event.is_set() or host.is_closing(cid):
+                return
             code = (
                 "tool-timeout"
                 if watchdog.timed_out
@@ -496,18 +490,8 @@ def schedule_domain_tool_call(
             # Point 1 Atomic Pre-Dispatch Re-Check BEFORE evaluate_tool_approval!
             def _recheck_before_approval() -> tuple[Any | None, str | None, str | None]:
                 live_c = host.get_conversation(cid)
-                if live_c is None:
-                    bcode, bmsg = "tool-disabled", f"Tool '{_e['name']}' is no longer available."
-                    batch_ctx.write_call_terminal_locked(
-                        _e,
-                        status="not-executed",
-                        content=error_content(bcode, bmsg),
-                        is_error=True,
-                        error={"code": bcode, "message": bmsg},
-                        prepared=_pargs,
-                        dispatch_started=False,
-                    )
-                    return None, bcode, bmsg
+                if live_c is None or live_c.get("lifecycle") == "closed" or host.is_closing(cid):
+                    return None, "conversation-closed", "Conversation is closed."
                 recheck_surface = (
                     compose_turn_surface(batch_ctx.pinned_core, host.surface)
                     if batch_ctx.pinned_core is not None
@@ -542,10 +526,11 @@ def schedule_domain_tool_call(
             if checked_def is None:
                 assert blk_code is not None
                 batch_ctx.non_ack_refs.discard(_e["callRef"])
-                batch_ctx.batch_terminal[_e["callRef"]] = {
-                    "content": error_content(blk_code, blk_msg or f"Tool '{_e['name']}' blocked."),
-                    "isError": True,
-                }
+                if blk_code != "conversation-closed":
+                    batch_ctx.batch_terminal[_e["callRef"]] = {
+                        "content": error_content(blk_code, blk_msg or f"Tool '{_e['name']}' blocked."),
+                        "isError": True,
+                    }
                 batch_ctx.scheduling_turn.notify()
                 return
 
@@ -699,16 +684,17 @@ def schedule_domain_tool_call(
                             return
                         if outcome["status"] == "expired":
                             batch_ctx.non_ack_refs.discard(_e["callRef"])
-                            await batch_ctx.commit_call_terminal(
-                                _e,
-                                status="failed",
-                                content=approval_timeout_receipt(),
-                                is_error=True,
-                                error={"code": "approval-timed-out"},
-                                interaction_id=inter_rec["interactionId"],
-                                prepared=_pargs,
-                                dispatch_started=False,
-                            )
+                            if not driver._cancel_event.is_set() and not host.is_closing(cid):
+                                await batch_ctx.commit_call_terminal(
+                                    _e,
+                                    status="failed",
+                                    content=approval_timeout_receipt(),
+                                    is_error=True,
+                                    error={"code": "approval-timed-out"},
+                                    interaction_id=inter_rec["interactionId"],
+                                    prepared=_pargs,
+                                    dispatch_started=False,
+                                )
                             batch_ctx.scheduling_turn.scheduler.finish_without_slot(_e["callRef"])
                             if not _fut.done():
                                 _fut.set_result(None)
@@ -717,16 +703,17 @@ def schedule_domain_tool_call(
                         if resolution.get("approved") is not True:
                             batch_ctx.non_ack_refs.discard(_e["callRef"])
                             reason = resolution.get("reason") if isinstance(resolution.get("reason"), str) else None
-                            await batch_ctx.commit_call_terminal(
-                                _e,
-                                status="failed",
-                                content=approval_denied_receipt(reason),
-                                is_error=True,
-                                error={"code": "approval-denied", **({"message": reason} if reason else {})},
-                                interaction_id=inter_rec["interactionId"],
-                                prepared=_pargs,
-                                dispatch_started=False,
-                            )
+                            if not driver._cancel_event.is_set() and not host.is_closing(cid):
+                                await batch_ctx.commit_call_terminal(
+                                    _e,
+                                    status="failed",
+                                    content=approval_denied_receipt(reason),
+                                    is_error=True,
+                                    error={"code": "approval-denied", **({"message": reason} if reason else {})},
+                                    interaction_id=inter_rec["interactionId"],
+                                    prepared=_pargs,
+                                    dispatch_started=False,
+                                )
                             batch_ctx.scheduling_turn.scheduler.finish_without_slot(_e["callRef"])
                             if not _fut.done():
                                 _fut.set_result(None)
@@ -786,7 +773,8 @@ def schedule_domain_tool_call(
                         if not _fut.done():
                             _fut.set_result(None)
 
-                asyncio.create_task(_monitor_approval())
+                monitor_task = asyncio.create_task(_monitor_approval())
+                batch_ctx.scheduling_turn.scheduler.track_approval_monitor(_e["callRef"], monitor_task)
                 return
 
             if _e["callRef"] in batch_ctx.non_ack_refs and _mode != "serial":

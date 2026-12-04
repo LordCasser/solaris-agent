@@ -21,6 +21,15 @@ from ..definitions.provider import (
 )
 from ..errors import ModelError
 from ..records.media import estimate_image_tokens, image_ref_prefix
+from .projection import (
+    clear_real_tool_calls,
+    extract_assistant_text,
+    has_live_image_part,
+    live_image_part,
+    record_synthetic_calls,
+    resolve_synthetic_tool_projection,
+    strip_trailing_layer7_notices,
+)
 from .proxy import ProxyConfig, normalize_proxy_config
 from .sse import SseEvent
 from .transport_diagnostics import invalid_stream_error
@@ -67,7 +76,8 @@ __compat_exports__ = (
 
 def _encode_chat_completions_tool_content(message: dict[str, Any]) -> str:
     """Render ``role: 'tool'`` content in-place without ever fabricating ``role: 'user'``."""
-    base_content = message.get("content", "")
+    raw_base = message.get("content")
+    base_content = raw_base if isinstance(raw_base, str) else ""
     parts = message.get("parts")
     if not parts or "[Image omitted" in base_content:
         return base_content
@@ -107,34 +117,179 @@ def _encode_chat_completions_tool_content(message: dict[str, Any]) -> str:
     return f"{prefix}\n{suffix}" if prefix else suffix
 
 
-def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
-    messages: list[dict[str, Any]] = []
-    for message in payload["messages"]:
-        role = message["role"]
-        reasoning = "".join(
-            block["text"]
-            for block in message.get("blocks", [])
-            if block.get("type") == "reasoning"
-        )
-        if role == "assistant" and reasoning:
-            reasoning_field: dict[str, Any] = {"reasoning_content": reasoning}
-        elif role == "assistant" and message.get("synthetic") is True and message.get("toolCalls"):
-            # Reasoning models (e.g. DeepSeek Reasoner) require reasoning_content on tool_calls assistants.
-            reasoning_field = {"reasoning_content": ""}
+def _encode_chat_user_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
+    parts = message.get("parts")
+    blocks: list[dict[str, Any]] = []
+    saw_text = False
+    if isinstance(parts, (list, tuple)):
+        for p in parts:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "text":
+                t = p.get("text")
+                if isinstance(t, str) and t:
+                    saw_text = True
+                    blocks.append({"type": "text", "text": t})
+            else:
+                img = live_image_part(p)
+                if img is not None:
+                    media_type, data = img
+                    blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{media_type};base64,{data}"},
+                    })
+    if not saw_text:
+        raw_c = message.get("content")
+        if isinstance(raw_c, str) and raw_c:
+            blocks.insert(0, {"type": "text", "text": raw_c})
+    return blocks
+
+
+def _push_user_text(messages: list[dict[str, Any]], text: str) -> None:
+    if messages and messages[-1].get("role") == "user":
+        prev = messages[-1]["content"]
+        if isinstance(prev, str):
+            if prev and text:
+                messages[-1]["content"] = f"{prev}\n\n{text}"
+            elif text:
+                messages[-1]["content"] = text
+        elif isinstance(prev, list):
+            if text:
+                prev.append({"type": "text", "text": text})
+    else:
+        messages.append({"role": "user", "content": text})
+
+
+def _push_user_blocks(
+    messages: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+) -> None:
+    if not blocks:
+        return
+    if messages and messages[-1].get("role") == "user":
+        prev = messages[-1]["content"]
+        if isinstance(prev, str):
+            merged: list[dict[str, Any]] = []
+            if prev:
+                merged.append({"type": "text", "text": prev})
+            merged.extend(blocks)
+            messages[-1]["content"] = merged
+        elif isinstance(prev, list):
+            prev.extend(blocks)
+    else:
+        messages.append({"role": "user", "content": list(blocks)})
+
+
+def _push_chat_assistant(
+    messages: list[dict[str, Any]],
+    *,
+    content: str,
+    reasoning: str | None,
+    tool_calls: list[dict[str, Any]] | None,
+) -> None:
+    if (
+        not tool_calls
+        and messages
+        and messages[-1].get("role") == "assistant"
+        and "tool_calls" not in messages[-1]
+    ):
+        prev = messages[-1]
+        prev_content = prev.get("content") if isinstance(prev.get("content"), str) else ""
+        if prev_content and content:
+            prev["content"] = f"{prev_content}\n\n{content}"
+        elif content:
+            prev["content"] = content
         else:
-            reasoning_field = {}
-        if role == "tool":
+            prev["content"] = prev_content
+        if reasoning:
+            prev_reasoning = prev.get("reasoning_content")
+            if isinstance(prev_reasoning, str) and prev_reasoning:
+                prev["reasoning_content"] = f"{prev_reasoning}\n\n{reasoning}"
+            else:
+                prev["reasoning_content"] = reasoning
+        return
+
+    entry: dict[str, Any] = {"role": "assistant", "content": content}
+    if reasoning:
+        entry["reasoning_content"] = reasoning
+    if tool_calls:
+        entry["tool_calls"] = tool_calls
+    messages.append(entry)
+
+
+def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
+    durable_messages, trailing_notices = strip_trailing_layer7_notices(payload["messages"])
+    messages: list[dict[str, Any]] = []
+    synthetic_calls: dict[str, tuple[str, str]] = {}
+
+    for message in durable_messages:
+        role = message["role"]
+        if role == "system":
+            raw_c = message.get("content")
             messages.append({
-                "role": "tool",
-                "tool_call_id": message["callId"],
-                "content": _encode_chat_completions_tool_content(message),
+                "role": "system",
+                "content": raw_c if isinstance(raw_c, str) else "",
             })
-        elif role == "assistant" and message.get("toolCalls"):
-            messages.append({
-                "role": "assistant",
-                "content": message["content"],
-                **reasoning_field,
-                "tool_calls": [
+            continue
+
+        if role == "user":
+            if has_live_image_part(message.get("parts")):
+                blocks = _encode_chat_user_blocks(message)
+                if blocks:
+                    _push_user_blocks(messages, blocks)
+                else:
+                    raw_c = message.get("content")
+                    _push_user_text(messages, raw_c if isinstance(raw_c, str) else "")
+            else:
+                raw_c = message.get("content")
+                text = raw_c if isinstance(raw_c, str) else ""
+                if not text and isinstance(message.get("parts"), (list, tuple)):
+                    t_chunks = [
+                        p["text"]
+                        for p in message["parts"]
+                        if isinstance(p, dict)
+                        and p.get("type") == "text"
+                        and isinstance(p.get("text"), str)
+                        and p["text"]
+                    ]
+                    if t_chunks:
+                        text = "\n".join(t_chunks)
+                _push_user_text(messages, text)
+            continue
+
+        if role == "assistant":
+            is_synthetic = message.get("synthetic") is True
+            tool_calls = message.get("toolCalls") or ()
+            if is_synthetic and tool_calls:
+                record_synthetic_calls(tool_calls, synthetic_calls)
+                syn_text = extract_assistant_text(message)
+                if syn_text:
+                    _push_chat_assistant(
+                        messages,
+                        content=syn_text,
+                        reasoning=None,
+                        tool_calls=None,
+                    )
+                continue
+
+            if not is_synthetic and tool_calls:
+                clear_real_tool_calls(tool_calls, synthetic_calls)
+
+            reasoning_val: str | None = None
+            if not is_synthetic:
+                reasoning = "".join(
+                    block["text"]
+                    for block in (message.get("blocks") or ())
+                    if isinstance(block, dict)
+                    and block.get("type") == "reasoning"
+                    and isinstance(block.get("text"), str)
+                )
+                if reasoning:
+                    reasoning_val = reasoning
+
+            content = extract_assistant_text(message)
+            if tool_calls:
+                wire_tcs = [
                     {
                         "id": call["id"],
                         "type": "function",
@@ -143,25 +298,62 @@ def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
                             "arguments": call["arguments"],
                         },
                     }
-                    for call in message["toolCalls"]
-                ],
+                    for call in tool_calls
+                ]
+                _push_chat_assistant(
+                    messages,
+                    content=content,
+                    reasoning=reasoning_val,
+                    tool_calls=wire_tcs,
+                )
+            else:
+                _push_chat_assistant(
+                    messages,
+                    content=content,
+                    reasoning=reasoning_val,
+                    tool_calls=None,
+                )
+            continue
+
+        if role == "tool":
+            proj = resolve_synthetic_tool_projection(message, synthetic_calls)
+            if proj is not None:
+                if proj.kind == "raw_anchor" and has_live_image_part(message.get("parts")):
+                    blocks = _encode_chat_user_blocks(message)
+                    if blocks:
+                        _push_user_blocks(messages, blocks)
+                    else:
+                        _push_user_text(messages, proj.text)
+                elif proj.live_images:
+                    blocks = []
+                    if proj.text:
+                        blocks.append({"type": "text", "text": proj.text})
+                    for media_type, data in proj.live_images:
+                        blocks.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{media_type};base64,{data}"},
+                        })
+                    _push_user_blocks(messages, blocks)
+                else:
+                    _push_user_text(messages, proj.text)
+                continue
+
+            messages.append({
+                "role": "tool",
+                "tool_call_id": message["callId"],
+                "content": _encode_chat_completions_tool_content(message),
             })
-        elif role == "user" and any(
-            isinstance(p, dict) and p.get("type") == "image" and isinstance(p.get("data"), str)
-            for p in (message.get("parts") or ())
-        ):
-            user_blocks: list[dict[str, Any]] = []
-            for p in message["parts"]:
-                if p.get("type") == "text":
-                    user_blocks.append({"type": "text", "text": p.get("text", "")})
-                elif p.get("type") == "image" and isinstance(p.get("data"), str):
-                    user_blocks.append({
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{p['mediaType']};base64,{p['data']}"},
-                    })
-            messages.append({"role": "user", "content": user_blocks})
-        else:
-            messages.append({"role": role, "content": message["content"], **reasoning_field})
+            continue
+
+        raw_c = message.get("content")
+        messages.append({
+            "role": role,
+            "content": raw_c if isinstance(raw_c, str) else "",
+        })
+
+    for notice in trailing_notices:
+        _push_user_text(messages, notice)
+
     result: dict[str, Any] = {"messages": messages}
     tools = payload.get("tools")
     if tools is not None:
@@ -186,20 +378,23 @@ def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def estimate_input_tokens(payload: dict[str, Any]) -> int:
-    has_parts = any(isinstance(m, dict) and m.get("parts") for m in payload.get("messages", ()))
-    if not has_parts:
+    has_live_images = any(
+        isinstance(m, dict) and has_live_image_part(m.get("parts"))
+        for m in payload.get("messages", ())
+    )
+    if not has_live_images:
         wire = json.dumps(_wire_input(payload), ensure_ascii=False, separators=(",", ":"))
         return math.ceil(len(wire.encode("utf-8")) / 3)
 
     image_tokens = 0
     stripped_messages: list[dict[str, Any]] = []
     for m in payload["messages"]:
-        parts = m.get("parts")
-        if not parts:
+        parts = m.get("parts") if isinstance(m, dict) else None
+        if not has_live_image_part(parts):
             stripped_messages.append(m)
             continue
         for p in parts:
-            if isinstance(p, dict) and p.get("type") == "image":
+            if live_image_part(p) is not None:
                 image_tokens += estimate_image_tokens(p)
         stripped_messages.append({k: v for k, v in m.items() if k != "parts"})
 

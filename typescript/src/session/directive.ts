@@ -495,6 +495,14 @@ export type DirectiveExecutionContext = {
   requireOpen(): void;
   requireCompatible(): void;
   isCompatible(): boolean;
+  isClosing(conversationId: string): boolean;
+  closeConversationSubtree(
+    conversationId: string,
+    options?: {
+      readonly skipCompatibleCheck?: boolean;
+      readonly buildExtraChanges?: (conv: ConversationRecord) => readonly Change[];
+    },
+  ): Promise<{ readonly conversationId: string; readonly lifecycle: 'closed'; readonly closedAt: string; readonly closedSubtreeCount: number; readonly alreadyClosed: boolean }>;
   getBranchRecords(): ReadonlyMap<string, unknown>;
   getSurface(): HostSurfaceSnapshot;
   ensureDriver(conversationId: string): ConversationTurnDriver;
@@ -558,7 +566,12 @@ export async function executeSessionDirective(
         // so drifted sessions with active HITL can always be cancelled and then rebound.
         const conv = ctx.registry.peek(conversationId);
         if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
-        if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409, { conversationId });
+        if (conv.lifecycle === 'closed' || ctx.isClosing(conversationId)) {
+          throw new ServiceError('conversation-closed', 409, { conversationId });
+        }
+        if (closeConv && conversationId === ctx.registry.rootConversationId) {
+          throw new ServiceError('cannot-close-root', 409, { conversationId });
+        }
         if (options?.branchId !== undefined && options.branchId !== conv.activeBranchId) {
           throw new ServiceError('stale-branch', 409, {
             expected: conv.activeBranchId,
@@ -571,11 +584,47 @@ export async function executeSessionDirective(
         return { ...cancelPre.result, replayed: true };
       }
 
-      // Cancel strict descendants bottom-up when `cascadeChildren` is enabled (default true).
+      if (closeConv) {
+        let capturedOutcome: DirectiveResult | null = null;
+        await ctx.closeConversationSubtree(conversationId, {
+          skipCompatibleCheck: true,
+          buildExtraChanges: closedConv => {
+            const res: DirectiveResult = {
+              control,
+              conversationId,
+              requestId,
+              branchId: closedConv.activeBranchId,
+              accepted: true,
+              lifecycle: closedConv.lifecycle,
+              binding: closedConv.activeBinding,
+            };
+            capturedOutcome = res;
+            return [{
+              id: idemKey,
+              value: { requestId, control, fingerprint, result: res, createdAt: now() },
+            }];
+          },
+        });
+        if (capturedOutcome !== null) return capturedOutcome;
+        const latest = ctx.registry.get(conversationId)!;
+        return {
+          control,
+          conversationId,
+          requestId,
+          branchId: latest.activeBranchId,
+          accepted: true,
+          lifecycle: latest.lifecycle,
+          binding: latest.activeBinding,
+        };
+      }
+
+      // Cancel strict descendants bottom-up when `cascadeChildren` is enabled (default true) without closing persistent descendants.
       if (cascadeChildren) {
         const descendants = ctx.registry.subtreeIds(conversationId).filter(id => id !== conversationId).reverse();
         for (const cid of descendants) {
-          await ctx.ensureDriver(cid).submitCancel(newRef(), true, undefined, true);
+          const rec = ctx.registry.peek(cid);
+          if (rec === undefined || rec.lifecycle === 'closed' || ctx.isClosing(cid)) continue;
+          await ctx.ensureDriver(cid).submitCancel(newRef(), false, undefined, true);
         }
       }
 
@@ -583,7 +632,7 @@ export async function executeSessionDirective(
       let capturedOutcome: DirectiveResult | null = null;
       await ctx.ensureDriver(conversationId).submitCancel(
         requestId,
-        closeConv,
+        false,
         nextConv => {
           const res: DirectiveResult = {
             control,
@@ -638,7 +687,9 @@ export async function executeSessionDirective(
 
       const conv = ctx.registry.peek(conversationId);
       if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
-      if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409, { conversationId });
+      if (conv.lifecycle === 'closed' || ctx.isClosing(conversationId)) {
+        throw new ServiceError('conversation-closed', 409, { conversationId });
+      }
       if (options?.branchId !== undefined && options.branchId !== conv.activeBranchId) {
         throw new ServiceError('stale-branch', 409, {
           expected: conv.activeBranchId,

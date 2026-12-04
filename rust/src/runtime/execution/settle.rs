@@ -306,10 +306,13 @@ impl ConversationTurnDriver {
         if matches!(&candidate, SettleCandidate::Reply { .. })
             && matches!(profile.completion, CompletionPolicy::Strict { .. })
         {
-            self.core.with_state(|st| -> Result<()> {
+            let committed = self.core.with_state(|st| -> Result<bool> {
                 let Some(live_conv) = st.get_conversation(&self.cid) else {
-                    return Ok(());
+                    return Ok(false);
                 };
+                if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
+                    return Ok(false);
+                }
                 let ex = build_synthetic_exchange(
                     SYNTHETIC_COMPLETION_REMINDER_TOOL,
                     json!({"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME}),
@@ -336,9 +339,13 @@ impl ConversationTurnDriver {
                     message_change(&self.cid, t_msg),
                     conversation_change(upd),
                 ])?;
-                Ok(())
+                Ok(true)
             })?;
-            return Ok(GateOutcome::ContinueSampling);
+            return Ok(if committed {
+                GateOutcome::ContinueSampling
+            } else {
+                GateOutcome::SettledOrPaused
+            });
         }
 
         // 3. Enforce optional TaskBoard clean-settle guard (`require_clean_on_settle`, max once per board `rev`)
@@ -372,6 +379,9 @@ impl ConversationTurnDriver {
                 let Some(live_conv) = st.get_conversation(&self.cid) else {
                     return Ok(false);
                 };
+                if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
+                    return Ok(false);
+                }
                 let msg = format!(
                     "Task board still has in_progress item(s) ({}). Update task_board to mark completed/blocked/skipped items before finishing this turn, or finish the remaining work.",
                     in_progress_ids.join(", ")
@@ -398,7 +408,9 @@ impl ConversationTurnDriver {
         // 4. Evaluate optional host settle policy (`settle_presets[activeBinding.settlePreset]` or `on_before_settle`)
         let (conv_snap, eff_turn_dur_ms, task_board_snap) =
             self.core.with_state(|st| -> Result<(Option<Value>, Option<u64>, Option<Value>)> {
-                let conv = st.get_conversation(&self.cid);
+                let conv = st
+                    .get_conversation(&self.cid)
+                    .filter(|c| !st.is_conv_record_closed_or_closing(&self.cid, c));
                 let eff = st.effective_limits(profile);
                 let dur = conv
                     .as_ref()
@@ -567,10 +579,13 @@ impl ConversationTurnDriver {
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
-                        self.core.with_state(|st| -> Result<()> {
+                        let committed = self.core.with_state(|st| -> Result<bool> {
                             let Some(live_conv) = st.get_conversation(&self.cid) else {
-                                return Ok(());
+                                return Ok(false);
                             };
+                            if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
+                                return Ok(false);
+                            }
                             let ex = build_settle_feedback_exchange(
                                 fb,
                                 next_bounce,
@@ -593,9 +608,13 @@ impl ConversationTurnDriver {
                                 message_change(&self.cid, t_msg),
                                 conversation_change(upd),
                             ])?;
-                            Ok(())
+                            Ok(true)
                         })?;
-                        return Ok(GateOutcome::ContinueSampling);
+                        return Ok(if committed {
+                            GateOutcome::ContinueSampling
+                        } else {
+                            GateOutcome::SettledOrPaused
+                        });
                     }
                 }
                 SettleDecision::Pause { reason } => {
@@ -604,10 +623,13 @@ impl ConversationTurnDriver {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    self.core.with_state(|st| -> Result<()> {
+                    let committed = self.core.with_state(|st| -> Result<bool> {
                         let Some(live_conv) = st.get_conversation(&self.cid) else {
-                            return Ok(());
+                            return Ok(false);
                         };
+                        if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
+                            return Ok(false);
+                        }
                         let mut upd = live_conv;
                         upd["lifecycle"] = json!("paused");
                         upd["pauseReason"] = json!("host_pause");
@@ -618,10 +640,12 @@ impl ConversationTurnDriver {
                         }
                         upd["updatedAt"] = json!(now());
                         st.commit_changes(&[conversation_change(upd)])?;
-                        Ok(())
+                        Ok(true)
                     })?;
-                    self.set_phase("Paused");
-                    self.core.notify_state_change();
+                    if committed {
+                        self.set_phase("Paused");
+                        self.core.notify_state_change();
+                    }
                     return Ok(GateOutcome::SettledOrPaused);
                 }
                 SettleDecision::Settle { normalized_output } => {

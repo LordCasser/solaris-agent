@@ -390,6 +390,10 @@ impl InteractionChannel {
         let (tx, rx) = watch::channel(None);
 
         core.with_state(|st| -> Result<()> {
+            if st.is_conversation_closed_or_closing(conversation_id) {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": conversation_id})));
+            }
             let mut changes = vec![interaction_change(record.clone())];
             changes.extend(build_extra_changes(&iid, st));
             st.commit_changes(&changes)?;
@@ -441,6 +445,12 @@ impl InteractionChannel {
                 return Err(Error::new("interaction-already-settled", 409).with_details(
                     json!({"interactionId": interaction_id, "status": status}),
                 ));
+            }
+            if let Some(cid) = existing["conversationId"].as_str()
+                && st.is_conversation_closed_or_closing(cid)
+            {
+                return Err(Error::new("conversation-closed", 409)
+                    .with_details(json!({"conversationId": cid, "interactionId": interaction_id})));
             }
 
             // Check offline/clock expiry before accepting a late resolve!
@@ -501,6 +511,12 @@ impl InteractionChannel {
                     return Ok(None);
                 };
                 if existing["status"].as_str() != Some("pending") {
+                    return Ok(None);
+                }
+                if existing["conversationId"]
+                    .as_str()
+                    .is_some_and(|cid| st.is_conversation_closed_or_closing(cid))
+                {
                     return Ok(None);
                 }
                 if !expired(existing["expiresAt"].as_str()) {

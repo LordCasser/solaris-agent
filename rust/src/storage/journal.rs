@@ -17,8 +17,8 @@ use crate::errors::{Error, Result};
 use crate::records::attempt::project_usage_from_attempts;
 use crate::records::binding::BINDING_KEY;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, parse_message_key, parse_pending_directive_key,
-    parse_turn_key,
+    CONVERSATION_PREFIX, SESSION_META_KEY, conversation_key, foreground_conversation_id_from_meta,
+    parse_message_key, parse_pending_directive_key, parse_turn_key, root_conversation_id_from_meta,
 };
 use crate::records::summary::{
     ATTEMPT_PREFIX, AttemptMeta, CALL_PREFIX, CallMeta, INTERACTION_PREFIX, MessageMeta,
@@ -1270,18 +1270,15 @@ impl Journal {
     pub(crate) fn compute_summary(&self) -> ManifestSummary {
         let meta = self.working_set.get(SESSION_META_KEY).unwrap_or(&Value::Null);
         let created_at = meta["createdAt"].as_str().unwrap_or_default().to_owned();
-        let foreground_conversation_id = meta["foregroundConversationId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("main")
-            .to_owned();
+        let root_conversation_id = root_conversation_id_from_meta(meta);
+        let foreground_conversation_id = foreground_conversation_id_from_meta(meta).to_owned();
         let root_profile_id = meta["rootProfileId"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| {
                 self.working_set
-                    .get("conversation:main")
+                    .get(&conversation_key(root_conversation_id))
                     .and_then(|c| c["profileKey"].as_str())
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)

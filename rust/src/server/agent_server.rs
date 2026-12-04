@@ -369,6 +369,12 @@ impl AgentServer {
             Error::new("profile-not-found", 404)
                 .with_details(json!({"profileId": resolved_profile_id}))
         })?;
+        if profile.retention.as_str() == "ephemeral" {
+            return Err(Error::new("invalid-input", 400).with_details(json!({
+                "field": "profile",
+                "reason": "root-must-be-persistent",
+            })));
+        }
         if profile.task_board.is_none()
             && opts.initial_tasks.as_ref().is_some_and(|t| !t.is_empty())
         {
@@ -443,6 +449,7 @@ impl AgentServer {
             "schemaVersion": SESSION_SCHEMA_VERSION,
             "sessionId": sid,
             "rootProfileId": resolved_profile_id,
+            "rootConversationId": "main",
             "foregroundConversationId": "main",
             "createdAt": stamp,
             "updatedAt": stamp,

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_SCHEMA_VERSION, conversation_key,
+    foreground_conversation_id_from_meta,
 };
 use crate::records::interaction::load_interactions;
 use crate::records::summary::{DEFAULT_PREVIEW_CHARS, MAX_PREVIEW_CHARS, truncate_unicode_scalars};
@@ -799,7 +800,7 @@ fn resolve_conversation_in_branch(
                 Some(seqs) => journal.get_record_in_branch(SESSION_META_KEY, Some(seqs))?,
             };
             meta.as_ref()
-                .and_then(|m| m["foregroundConversationId"].as_str())
+                .map(foreground_conversation_id_from_meta)
                 .unwrap_or("main")
                 .to_owned()
         }

@@ -92,6 +92,7 @@ def run_conversation_send_locked(
     get_conversation: Callable[[str], dict[str, Any] | None],
     commit_changes: Callable[[list[dict[str, Any]]], int],
     wake_target: Callable[[str, str], bool],
+    is_target_closing: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Persist inbox delivery & trigger peer wake atomically inside ``commit_lock`` (P0-7, P0-9)."""
     target_id = args["targetId"]
@@ -100,8 +101,18 @@ def run_conversation_send_locked(
     target = get_conversation(target_id)
     if target is None:
         raise ServiceError("conversation-not-found", 404, {"conversationId": target_id})
-    if target.get("lifecycle") == "closed":
-        raise ServiceError("target-closed", 409, {"conversationId": target_id})
+    if target.get("lifecycle") == "closed" or (
+        is_target_closing is not None and is_target_closing(target_id)
+    ):
+        details: dict[str, Any] = {
+            "conversationId": target_id,
+            "retention": target.get("retention", "persistent"),
+            "canAsk": True,
+        }
+        closed_at = target.get("closedAt")
+        if isinstance(closed_at, str) and closed_at:
+            details["closedAt"] = closed_at
+        raise ServiceError("target-closed", 409, details)
 
     # Sender MUST hold access to EVERY handed-off artifactRef (p1.<sha256> or <sha256>).
     artifact_refs = args.get("artifactRefs") or []

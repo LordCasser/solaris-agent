@@ -42,6 +42,9 @@ impl ConversationTurnDriver {
             let Some(conv) = st.get_conversation(&self.cid) else {
                 return Ok(None);
             };
+            if st.is_conv_record_closed_or_closing(&self.cid, &conv) {
+                return Ok(None);
+            }
             let pk = conv["profileKey"].as_str().unwrap_or_default();
             let prof = pinned_core
                 .profiles
@@ -296,6 +299,9 @@ impl ConversationTurnDriver {
                             .and_then(Value::as_str)
                             .map(str::to_owned);
                         let rec_dispatch = drv_run.core.with_state(|st| {
+                            if st.is_conversation_closed_or_closing(&drv_run.cid) {
+                                return Err(Error::new("cancelled", 499));
+                            }
                             match drv_run.check_tool_dispatch_allowed_locked(
                                 st,
                                 &pinned_core_run,
@@ -526,6 +532,9 @@ impl ConversationTurnDriver {
 
         if !*self.cancel_rx.borrow() {
             self.core.with_state(|st| {
+                if st.is_conversation_closed_or_closing(&self.cid) {
+                    return Ok(());
+                }
                 st.pair_unpaired_calls_locked(&self.cid, turn_id, request_id)
             })?;
         }
@@ -571,6 +580,9 @@ impl ConversationTurnDriver {
     ) {
         let cref = call_rec["callRef"].as_str().unwrap_or_default();
         let _ = self.core.with_state(|st| -> Result<()> {
+            if st.is_conversation_closed_or_closing(&self.cid) {
+                return Ok(());
+            }
             let mut upd = st
                 .journal
                 .get_record(&format!("call:{cref}"))?

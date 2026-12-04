@@ -16,10 +16,23 @@ use crate::errors::Result;
 
 use super::units::project_effective_messages;
 
-const COMMUNICATION_ONLY_PROMPT: &str = "You have cross-conversation communication capabilities: \
-use `conversation_observe` to inspect or wait on peer conversations, `conversation_ask` for \
-read-only consultation against another conversation's closed context, and `conversation_send` to \
-deliver durable inbox messages.";
+const MANAGE_AND_COMMUNICATE_PROMPT: &str = "<conversation_collaboration>\n\
+Coordinate with existing child and peer conversations using the mounted `conversation_*` tools:\n\
+- `conversation_observe`: inspect target conversation status (`wait: false`, returning `lifecycle`, `retention`, `acceptsSend`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).\n\
+- `conversation_ask`: ask a read-only question against another conversation's closed context without interrupting its active turn (also works on permanently `closed` conversations).\n\
+- `conversation_send`: deliver a durable message to a non-closed conversation's inbox (wakes `idle` persistent targets unless `autoWake: false`; queues durably on `paused` targets without auto-waking). Never retry `conversation_send` against a `closed` conversation (`acceptsSend: false`): use `conversation_ask` for read-only follow-up.\n\
+- `conversation_cancel`: cancel a strict descendant conversation's active turn and subtree (persistent targets return to `idle`).\n\
+- `conversation_close`: permanently close a strict descendant conversation and its non-closed descendant subtree to free slots in `maxActiveChildren`.\n\
+Paired `conversation_consulted` and `conversation_inbox_delivery` tool exchanges in history record prior cross-conversation consultations and inbound messages.\n\
+</conversation_collaboration>";
+
+const COMMUNICATION_ONLY_PROMPT: &str = "<conversation_collaboration>\n\
+Coordinate with peer conversations using the mounted `conversation_*` tools:\n\
+- `conversation_observe`: inspect target conversation status (`wait: false`, returning `lifecycle`, `retention`, `acceptsSend`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).\n\
+- `conversation_ask`: ask a read-only question against another conversation's closed context without interrupting its active turn (also works on permanently `closed` conversations).\n\
+- `conversation_send`: deliver a durable message to a non-closed conversation's inbox (wakes `idle` persistent targets unless `autoWake: false`; queues durably on `paused` targets without auto-waking). Never retry `conversation_send` against a `closed` conversation (`acceptsSend: false`, `target-closed`): use `conversation_ask` for read-only follow-up.\n\
+Paired `conversation_consulted` and `conversation_inbox_delivery` tool exchanges in history record prior cross-conversation consultations and inbound messages.\n\
+</conversation_collaboration>";
 
 const DEFERRED_TOOLS_PROMPT: &str = "<deferred_tools>\n\
 Additional domain tools may be available on demand. Call `search_tools` with a concise query to \
@@ -35,6 +48,7 @@ pub(crate) fn assemble_system_prompt(
     loaded_skills: &[(String, String)],
     skill_catalog_text: Option<&str>,
     can_spawn: bool,
+    can_manage_children: bool,
     can_comm: bool,
     has_submit_output: bool,
     has_ask_user: bool,
@@ -106,6 +120,8 @@ pub(crate) fn assemble_system_prompt(
     }
     if can_spawn {
         parts.push(delegation_prompt().to_owned());
+    } else if can_manage_children {
+        parts.push(MANAGE_AND_COMMUNICATE_PROMPT.to_owned());
     } else if can_comm {
         parts.push(COMMUNICATION_ONLY_PROMPT.to_owned());
     }
@@ -163,10 +179,10 @@ fn project_parts_for_wire(
         for p in parts {
             match p["type"].as_str() {
                 Some("text") => {
-                    saw_text = true;
                     if let Some(t) = p["text"].as_str()
                         && !t.is_empty()
                     {
+                        saw_text = true;
                         segments.push(t.to_owned());
                     }
                 }

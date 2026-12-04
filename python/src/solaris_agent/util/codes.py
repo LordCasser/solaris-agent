@@ -17,6 +17,7 @@ ERROR_STATUS: dict[str, int] = {
     "board-access-denied": 403,
     "branch-not-found": 404,
     "cancelled": 499,
+    "cannot-close-root": 409,
     "conflicting-behaviors": 400,
     "conversation-already-exists": 409,
     "conversation-closed": 409,

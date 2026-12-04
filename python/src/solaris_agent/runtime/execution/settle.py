@@ -9,8 +9,12 @@ from ...definitions.profile import DEFAULT_MAX_SETTLE_BOUNCES
 from ...errors import ServiceError
 from ...records.conversation import (
     conversation_change,
+    inbox_change,
     load_conversation_turns,
+    load_pending_directives,
+    maybe_reset_foreground_on_close,
     message_change,
+    pending_directive_change,
     turn_change,
     turn_key,
 )
@@ -23,6 +27,7 @@ from ...records.synthetic import (
 from ...records.task_board import load_task_board
 from ...util.json_copy import clone
 from ...util.time import now
+from ..collaboration.inbox import load_queued_inbox
 from ..context.schedule_projection import collect_undelivered_late_settled
 from ..sideband import run_sideband
 from ..taskboard import check_task_board_clean_on_settle
@@ -233,7 +238,7 @@ async def execute_completion_gate(
         return False
 
     live_conv = host.get_conversation(cid)
-    if live_conv is None or live_conv["lifecycle"] == "closed":
+    if live_conv is None or live_conv["lifecycle"] == "closed" or host.is_closing(cid):
         _clear_candidates()
         return True
     profile = pinned_profile if pinned_profile is not None else host.get_profile(live_conv["profileKey"])
@@ -248,17 +253,17 @@ async def execute_completion_gate(
         return False
 
     live_conv = host.get_conversation(cid)
-    if live_conv is None or live_conv["lifecycle"] == "closed":
+    if live_conv is None or live_conv["lifecycle"] == "closed" or host.is_closing(cid):
         _clear_candidates()
         return True
     profile = pinned_profile if pinned_profile is not None else host.get_profile(live_conv["profileKey"])
 
     # 3. Strict mode plain-reply rejection -> paired synthetic reminder
     if candidate["kind"] == "reply" and profile.completion.get("mode") == "strict":
-        def _append_strict_reminder() -> None:
+        def _append_strict_reminder() -> bool:
             cur = host.get_conversation(cid)
-            if cur is None:
-                return
+            if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(cid):
+                return False
             ex = build_synthetic_exchange(
                 tool_name=SYNTHETIC_COMPLETION_REMINDER_TOOL,
                 arguments={"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME},
@@ -286,10 +291,11 @@ async def execute_completion_gate(
                 message_change(cid, t_msg),
                 conversation_change(upd),
             ])
+            return True
 
-        await host.run_with_commit_lock(_append_strict_reminder)
+        wrote_reminder = await host.run_with_commit_lock(_append_strict_reminder)
         _clear_candidates()
-        return False
+        return not wrote_reminder
 
     # 4. TaskBoard requireCleanOnSettle check (bounded once per board rev)
     reminded, next_rev = await check_task_board_clean_on_settle(
@@ -510,10 +516,10 @@ async def execute_completion_gate(
                 driver._settle_bounce_count += 1
                 bounce_num = driver._settle_bounce_count
 
-                def _commit_bounce() -> None:
+                def _commit_bounce() -> bool:
                     cur = host.get_conversation(cid)
-                    if cur is None:
-                        return
+                    if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(cid):
+                        return False
                     ex = build_settle_feedback_exchange(
                         feedback=feedback,
                         bounce_number=bounce_num,
@@ -531,10 +537,11 @@ async def execute_completion_gate(
                         message_change(cid, t_msg),
                         conversation_change(upd),
                     ])
+                    return True
 
-                await host.run_with_commit_lock(_commit_bounce)
+                wrote_bounce = await host.run_with_commit_lock(_commit_bounce)
                 _clear_candidates()
-                return False
+                return not wrote_bounce
 
         elif act == "pause":
             reason = decision.get("reason")
@@ -543,10 +550,10 @@ async def execute_completion_gate(
                 raise ServiceError("invalid-settle-decision", 500, {"field": "reason"})
             note = reason.strip() if isinstance(reason, str) and reason.strip() else None
 
-            def _commit_host_pause() -> None:
+            def _commit_host_pause() -> bool:
                 cur = host.get_conversation(cid)
-                if cur is None:
-                    return
+                if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(cid):
+                    return False
                 upd = clone(cur)
                 upd["lifecycle"] = "paused"
                 upd["pauseReason"] = "host_pause"
@@ -556,10 +563,12 @@ async def execute_completion_gate(
                     upd.pop("pauseNote", None)
                 upd["updatedAt"] = now()
                 host.commit_changes([conversation_change(upd)])
+                return True
 
-            await host.run_with_commit_lock(_commit_host_pause)
+            paused_ok = await host.run_with_commit_lock(_commit_host_pause)
             _clear_candidates()
-            driver.phase = "Paused"
+            if paused_ok:
+                driver.phase = "Paused"
             return True
 
         else:
@@ -598,6 +607,34 @@ async def execute_completion_gate(
     return True
 
 
+def _apply_ephemeral_auto_close_locked(
+    host: Any,
+    driver: Any,
+    cid: str,
+    upd_conv: dict[str, Any],
+    *,
+    stamp: str,
+) -> list[dict[str, Any]]:
+    """Apply complete ephemeral auto-close state transitions and return extra atomic changes."""
+    upd_conv["lifecycle"] = "closed"
+    upd_conv["closedAt"] = stamp
+    upd_conv["stagedBackfills"] = []
+    driver._steer_queue.clear()
+    driver._interrupt_queue.clear()
+    driver._interrupt_event.clear()
+    driver._inbox_wake_pending = False
+
+    extra: list[dict[str, Any]] = []
+    for pd in load_pending_directives(host.records, cid, only_queued=True):
+        extra.append(pending_directive_change({**pd, "status": "cancelled", "cancelledAt": stamp}))
+    for im in load_queued_inbox(host.records, cid):
+        extra.append(inbox_change(cid, {**im, "status": "cancelled", "cancelledAt": stamp}))
+    fg_ch = maybe_reset_foreground_on_close(host.records, {cid}, stamp=stamp)
+    if fg_ch is not None:
+        extra.append(fg_ch)
+    return extra
+
+
 async def complete_turn(
     driver: Any,
     *,
@@ -610,20 +647,17 @@ async def complete_turn(
     host = driver.host
     cid = driver.cid
 
-    def _write() -> None:
+    def _write() -> bool:
         conv = host.get_conversation(cid)
-        if conv is None:
-            return
-        stamp = now()
+        if conv is None or conv.get("lifecycle") == "closed" or host.is_closing(cid):
+            return False
         raw_turn = host.records.get(turn_key(cid, turn_id))
         existing_turn = raw_turn if isinstance(raw_turn, dict) else None
+        if existing_turn is None or existing_turn.get("status") != "running":
+            return False
+        stamp = now()
         turn_rec: dict[str, Any] = {
-            **(existing_turn or {
-                "turnId": turn_id,
-                "conversationId": cid,
-                "requestId": request_id,
-                "createdAt": stamp,
-            }),
+            **existing_turn,
             "status": "completed",
             "output": output,
             **({"outputKind": output_kind} if output_kind is not None else {}),
@@ -637,18 +671,22 @@ async def complete_turn(
         upd_conv = clone(conv)
         upd_conv.pop("pauseReason", None)
         upd_conv.pop("pauseNote", None)
+        extra_changes: list[dict[str, Any]] = []
         if upd_conv.get("retention") == "ephemeral":
-            upd_conv["lifecycle"] = "closed"
-            upd_conv["closedAt"] = stamp
+            extra_changes = _apply_ephemeral_auto_close_locked(
+                host, driver, cid, upd_conv, stamp=stamp
+            )
         else:
             upd_conv["lifecycle"] = "idle"
         upd_conv["updatedAt"] = stamp
 
-        changes = [turn_change(turn_rec), conversation_change(upd_conv)]
+        changes = [turn_change(turn_rec), conversation_change(upd_conv), *extra_changes]
         host.commit_with_timeline_point(changes, kind="conversation-turn")
+        return True
 
-    await host.run_with_commit_lock(_write)
-    driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
+    wrote = await host.run_with_commit_lock(_write)
+    if wrote:
+        driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
 
 
 async def fail_turn(
@@ -662,23 +700,20 @@ async def fail_turn(
     host = driver.host
     cid = driver.cid
 
-    def _write() -> None:
+    def _write() -> bool:
         conv = host.get_conversation(cid)
-        if conv is None:
-            return
-        stamp = now()
+        if conv is None or conv.get("lifecycle") == "closed" or host.is_closing(cid):
+            return False
         raw_turn = host.records.get(turn_key(cid, turn_id))
         existing_turn = raw_turn if isinstance(raw_turn, dict) else None
+        if existing_turn is None or existing_turn.get("status") != "running":
+            return False
+        stamp = now()
         err_obj: dict[str, Any] = {"code": code, "message": message}
         if isinstance(details, dict) and details:
             err_obj["details"] = clone(details)
         turn_rec: dict[str, Any] = {
-            **(existing_turn or {
-                "turnId": turn_id,
-                "conversationId": cid,
-                "requestId": request_id,
-                "createdAt": stamp,
-            }),
+            **existing_turn,
             "status": "failed",
             "code": code,
             "error": err_obj,
@@ -687,15 +722,19 @@ async def fail_turn(
         upd_conv = clone(conv)
         upd_conv.pop("pauseReason", None)
         upd_conv.pop("pauseNote", None)
+        extra_changes: list[dict[str, Any]] = []
         if upd_conv.get("retention") == "ephemeral":
-            upd_conv["lifecycle"] = "closed"
-            upd_conv["closedAt"] = stamp
+            extra_changes = _apply_ephemeral_auto_close_locked(
+                host, driver, cid, upd_conv, stamp=stamp
+            )
         else:
             upd_conv["lifecycle"] = "idle"
         upd_conv["updatedAt"] = stamp
 
-        changes = [turn_change(turn_rec), conversation_change(upd_conv)]
+        changes = [turn_change(turn_rec), conversation_change(upd_conv), *extra_changes]
         host.commit_with_timeline_point(changes, kind="conversation-turn")
+        return True
 
-    await host.run_with_commit_lock(_write)
-    driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
+    wrote = await host.run_with_commit_lock(_write)
+    if wrote:
+        driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"

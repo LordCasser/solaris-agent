@@ -48,6 +48,8 @@ export type ObserveItem = {
   readonly parentId: string | null;
   readonly profileKey: string;
   readonly lifecycle: ConversationRecord['lifecycle'];
+  readonly acceptsSend: boolean;
+  readonly closedAt?: string;
   readonly pauseReason?: ConversationRecord['pauseReason'];
   readonly pauseNote?: string;
   readonly activeTurnId: string | null;

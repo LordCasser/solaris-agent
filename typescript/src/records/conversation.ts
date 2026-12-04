@@ -165,10 +165,11 @@ export type InboxMessageRecord = {
   readonly coalesceKey?: string;
   readonly coalesceCount?: number;
   readonly wake?: PostEventWakeMode;
-  readonly status: 'queued' | 'delivered';
+  readonly status: 'queued' | 'delivered' | 'cancelled';
   readonly createdAt: string;
   readonly updatedAt?: string;
   readonly deliveredAt?: string;
+  readonly cancelledAt?: string;
 };
 
 /** Exact physical message index range of one immutable ContextUnit preserved inside a CompactionView. */
@@ -386,6 +387,21 @@ export function conversationChange(record: ConversationRecord): Change {
   return { id: conversationKey(record.conversationId), value: record };
 }
 
+/** Return an updated `SessionMetaRecord` resetting `foregroundConversationId` to `rootConversationId`
+ *  when the current foreground falls inside `closedIds`, or `null` if unaffected. */
+export function maybeResetForegroundOnClose(
+  meta: SessionMetaRecord,
+  closedIds: ReadonlySet<string>,
+): SessionMetaRecord | null {
+  if (!closedIds.has(meta.foregroundConversationId) || meta.foregroundConversationId === meta.rootConversationId) {
+    return null;
+  }
+  return {
+    ...meta,
+    foregroundConversationId: meta.rootConversationId,
+  };
+}
+
 export function messageChange(cid: string, message: StoredMessage): Change {
   return { id: messageKey(cid, message.index), value: message };
 }
@@ -410,7 +426,9 @@ export function parseSessionMeta(value: unknown): SessionMetaRecord {
   if (!isJsonObject(value)) throw corrupt();
   if (typeof value.sessionId !== 'string' || value.sessionId === '') throw corrupt();
   if (!Number.isSafeInteger(value.schemaVersion) || (value.schemaVersion as number) < 1) throw corrupt();
-  if (typeof value.rootConversationId !== 'string' || value.rootConversationId === '') throw corrupt();
+  if (value.rootConversationId !== undefined && (typeof value.rootConversationId !== 'string' || value.rootConversationId === '')) {
+    throw corrupt();
+  }
   if (typeof value.foregroundConversationId !== 'string' || value.foregroundConversationId === '') throw corrupt();
   if (typeof value.createdAt !== 'string' || value.createdAt === '') throw corrupt();
   if (value.updatedAt !== undefined && (typeof value.updatedAt !== 'string' || value.updatedAt === '')) throw corrupt();
@@ -418,6 +436,12 @@ export function parseSessionMeta(value: unknown): SessionMetaRecord {
   if (value.maxSessionTokens !== undefined && value.maxSessionTokens !== null
     && (typeof value.maxSessionTokens !== 'number' || !Number.isSafeInteger(value.maxSessionTokens) || value.maxSessionTokens < 1)) {
     throw corrupt();
+  }
+  if (value.rootConversationId === undefined) {
+    return {
+      ...(value as unknown as SessionMetaRecord),
+      rootConversationId: ROOT_CONVERSATION_ID,
+    };
   }
   return value as unknown as SessionMetaRecord;
 }

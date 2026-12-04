@@ -334,6 +334,26 @@ class BackgroundTaskManager:
                 except (asyncio.CancelledError, Exception):
                     pass
 
+    async def stop_conversation(self, conversation_id: str) -> None:
+        """Cancel, await, and remove ALL background tasks (including detached) owned by ``conversation_id``."""
+        to_stop = [
+            (tid, t)
+            for tid, t in list(self._tasks.items())
+            if t.conversation_id == conversation_id
+        ]
+        for tid, t in to_stop:
+            self._tasks.pop(tid, None)
+            if t.runner_task and not t.runner_task.done():
+                t.runner_task.cancel()
+        for _tid, t in to_stop:
+            if t.runner_task:
+                try:
+                    await t.runner_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        if to_stop:
+            self._notify()
+
     async def close(self) -> None:
         for t in list(self._tasks.values()):
             if t.runner_task and not t.runner_task.done():

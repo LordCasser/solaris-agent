@@ -95,6 +95,7 @@ export async function runConversationSpawn(args: SpawnArguments, port: SpawnPort
     remainingDepth: created.conversation.remainingDepth,
     retention: created.conversation.retention,
     lifecycle: created.conversation.lifecycle,
+    acceptsSend: true,
     turnId: created.turnId,
     ...(created.conversation.metadata === undefined ? {} : { metadata: clone(created.conversation.metadata) }),
   };

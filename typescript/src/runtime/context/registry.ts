@@ -222,16 +222,41 @@ export const CONVERSATION_SEND_TOOL: ToolDefinition = {
   idempotent: false,
 };
 
-/** Built-in `conversation_cancel`: cascade-cancel a strict descendant conversation subtree. */
+/** Built-in `conversation_cancel`: cascade-cancel active work on a strict descendant conversation subtree. */
 export const CONVERSATION_CANCEL_TOOL: ToolDefinition = {
   name: 'conversation_cancel',
-  description: 'Cancel and close a strict descendant conversation subtree. Fails with not-descendant for non-descendants.',
+  description:
+    'Cancel active work on a strict descendant conversation subtree without permanently closing persistent descendants. '
+    + 'Fails with not-descendant for non-descendants.',
   parameters: {
     type: 'object',
     properties: {
       targetId: { type: 'string' },
     },
     required: ['targetId'],
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Built-in `conversation_close`: permanently close a strict descendant conversation subtree and reclaim active child slots. */
+export const CONVERSATION_CLOSE_TOOL: ToolDefinition = {
+  name: 'conversation_close',
+  description:
+    'Permanently close a strict descendant conversation subtree (cancelling any active work and releasing active child slots). '
+    + 'Idempotent on already-closed descendant subtrees; fails with not-descendant for non-descendants. '
+    + 'Closed conversations remain readable via conversation_ask and conversation_observe.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string', minLength: 1 },
+    },
+    required: ['targetId'],
+    additionalProperties: false,
   },
   system: 'conversation',
   execute: () => {

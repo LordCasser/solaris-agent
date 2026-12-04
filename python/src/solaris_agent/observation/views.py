@@ -11,11 +11,13 @@ from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
     SESSION_SCHEMA_VERSION,
+    conversation_key,
     load_active_window_messages,
     load_compaction_view,
     load_conversation_messages,
     load_conversation_turns,
     load_session_overrides,
+    resolve_root_conversation_id,
     turn_key,
 )
 from ..records.interaction import load_interactions
@@ -200,10 +202,11 @@ def project_session_view(
         if journal is not None and hasattr(journal, "compute_active_summary")
         else meta.get("updatedAt")
     )
+    root_cid = resolve_root_conversation_id(records)
     return {
         "sessionId": session_id,
         "rootProfileId": meta.get("rootProfileId"),
-        "foregroundConversationId": meta.get("foregroundConversationId", "main"),
+        "foregroundConversationId": meta.get("foregroundConversationId") or root_cid,
         **({"metadata": clone(meta["metadata"])} if isinstance(meta.get("metadata"), dict) else {}),
         "updatedAt": updated_at,
         "maxSessionTokens": (meta.get("limitOverrides") or {}).get("maxSessionTokens")
@@ -229,7 +232,8 @@ def project_inspector_session_view(
     summary = journal.compute_active_summary()
     convs = _project_conversation_summaries(records)
     pending_interactions = load_interactions(records, status="pending")
-    root_conv = records.get("conversation:main")
+    root_cid = resolve_root_conversation_id(records)
+    root_conv = records.get(conversation_key(root_cid))
     root_profile_id = extract_root_profile_id(
         meta if isinstance(meta, dict) else None,
         root_conv if isinstance(root_conv, dict) else None,
@@ -414,6 +418,7 @@ def project_live_conversation_budget_and_context(
         skill_catalog_text=catalog_text,
         has_delegation=assembled["flags"]["has_delegation"],
         can_spawn=assembled["flags"]["can_spawn"],
+        can_manage_children=assembled["flags"]["can_manage_children"],
         can_comm=assembled["flags"]["can_comm"],
         has_submit_output=assembled["flags"]["has_submit_output"],
         has_ask_user=assembled["flags"]["has_ask_user"],

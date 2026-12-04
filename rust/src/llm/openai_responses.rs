@@ -12,6 +12,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
+use super::projection::{
+    SyntheticCallsMap, SyntheticToolProjection, clear_real_tool_calls, extract_assistant_text,
+    has_live_image_part, live_image_part, record_synthetic_calls,
+    resolve_synthetic_tool_projection, strip_trailing_layer7_notices,
+};
 use super::proxy::TransportClient;
 use super::sse::SseEvent;
 use super::transport_diagnostics::invalid_stream_error;
@@ -22,7 +27,6 @@ use super::wire::{
     parse_json_object_frame, run_sse_stream, safe_non_negative_u64, stream_limits,
 };
 use crate::{
-    definitions::LAYER7_NOTICE_NAMES,
     errors::{Error, Result},
     llm::ModelStream,
 };
@@ -34,18 +38,15 @@ fn build_user_or_tool_parts(content: &str, parts: Option<&Vec<Value>>) -> Vec<Va
         for p in arr {
             match p["type"].as_str() {
                 Some("text") => {
-                    saw_text = true;
                     if let Some(t) = p["text"].as_str()
                         && !t.is_empty()
                     {
+                        saw_text = true;
                         out.push(json!({"type": "input_text", "text": t}));
                     }
                 }
                 Some("image") => {
-                    if let (Some(mime), Some(data)) = (
-                        p["mediaType"].as_str().filter(|s| !s.is_empty()),
-                        p["data"].as_str().filter(|s| !s.is_empty()),
-                    ) {
+                    if let Some((mime, data)) = live_image_part(p) {
                         out.push(json!({
                             "type": "input_image",
                             "image_url": format!("data:{mime};base64,{data}"),
@@ -87,43 +88,15 @@ fn push_user_parts(input_items: &mut Vec<Value>, parts: Vec<Value>) {
 pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Value {
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut input_items: Vec<Value> = Vec::new();
-    let mut synthetic_calls: HashMap<String, (String, String)> = HashMap::new();
+    let mut synthetic_calls = SyntheticCallsMap::new();
 
-    // Strip ALL trailing transient Layer 7 synthetic notice pairs (`task_board_notice`,
-    // `tool_changes_notice`) in a `while` loop so they fold onto `user` input items at the tail.
+    // Unconditionally strip ALL trailing transient Layer 7 synthetic notice pairs so they fold
+    // onto `user` input items at the tail.
     let raw_all = payload
         .get("messages")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let mut source_msgs = raw_all;
-    let mut trailing_layer7_notices: Vec<&str> = Vec::new();
-    while source_msgs.len() >= 2 {
-        let prev = &source_msgs[source_msgs.len() - 2];
-        let tail = &source_msgs[source_msgs.len() - 1];
-        if prev["role"].as_str() == Some("assistant")
-            && prev["synthetic"].as_bool() == Some(true)
-            && let Some(tcs) = prev["toolCalls"].as_array()
-            && tcs.len() == 1
-            && let Some(tname) = tcs[0]["name"].as_str()
-            && LAYER7_NOTICE_NAMES.contains(&tname)
-            && tail["role"].as_str() == Some("tool")
-            && tcs[0]["id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty() && tail["callId"].as_str() == Some(id))
-        {
-            source_msgs = &source_msgs[..source_msgs.len() - 2];
-            if let Some(txt) = tail
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                trailing_layer7_notices.push(txt);
-            }
-        } else {
-            break;
-        }
-    }
-    trailing_layer7_notices.reverse();
+    let (source_msgs, trailing_layer7_notices) = strip_trailing_layer7_notices(raw_all);
 
     for msg in source_msgs {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -137,56 +110,22 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                 }
             }
             "user" => {
-                input_items.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": build_user_or_tool_parts(content_str, parts),
-                }));
+                push_user_parts(
+                    &mut input_items,
+                    build_user_or_tool_parts(content_str, parts),
+                );
             }
             "assistant" => {
                 let is_synthetic = msg.get("synthetic").and_then(Value::as_bool) == Some(true);
                 let tcs = msg.get("toolCalls").and_then(Value::as_array);
                 let has_tool_calls = tcs.is_some_and(|calls| !calls.is_empty());
-
-                let mut text_collected = String::new();
-                if let Some(blocks) = msg.get("blocks").and_then(Value::as_array) {
-                    for b in blocks {
-                        if b["type"].as_str() == Some("text")
-                            && let Some(t) = b["text"].as_str()
-                        {
-                            text_collected.push_str(t);
-                        }
-                    }
-                }
-                let final_text = if !text_collected.is_empty() {
-                    text_collected.as_str()
-                } else {
-                    content_str
-                };
+                let final_text = extract_assistant_text(msg, content_str);
 
                 if is_synthetic && has_tool_calls {
                     // Project synthetic runtime tool pairs onto user input items rather than
                     // emitting unreasoned assistant `function_call` items on wire.
                     if let Some(calls) = tcs {
-                        for tc in calls {
-                            if let Some(cid) = tc
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty())
-                            {
-                                let name = tc
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned();
-                                let args = match tc.get("arguments") {
-                                    Some(Value::String(s)) => s.clone(),
-                                    Some(v) if !v.is_null() => v.to_string(),
-                                    _ => String::new(),
-                                };
-                                synthetic_calls.insert(cid.to_owned(), (name, args));
-                            }
-                        }
+                        record_synthetic_calls(calls, &mut synthetic_calls);
                     }
                     if !final_text.is_empty() {
                         input_items.push(json!({
@@ -198,6 +137,7 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                     continue;
                 }
 
+                let has_following_output = !final_text.is_empty() || has_tool_calls;
                 let same_origin_model = crate::llm::is_same_origin_model(msg, active_model_key);
                 if same_origin_model
                     && let Some(blocks) = msg.get("blocks").and_then(Value::as_array)
@@ -216,6 +156,12 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty());
                         if b.get("reasoningFormat").and_then(Value::as_str) == Some("content") {
+                            // Never emit an orphaned `encrypted_content` reasoning item without a
+                            // following `message` or `function_call` item; unencrypted DeepSeek
+                            // `content` reasoning replay remains unaffected.
+                            if enc.is_some() && !has_following_output {
+                                continue;
+                            }
                             if !rtext.is_empty() || enc.is_some() {
                                 let rsum = b
                                     .get("reasoningSummary")
@@ -245,7 +191,7 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                                 input_items.push(Value::Object(item));
                             }
                         } else if let Some(e) = enc
-                            && (!final_text.is_empty() || has_tool_calls)
+                            && has_following_output
                         {
                             // Stateless official OpenAI Responses (`store: false`) replays
                             // summary reasoning ONLY when `encrypted_content` is present AND a
@@ -276,6 +222,7 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                     }));
                 }
                 if let Some(calls) = tcs {
+                    clear_real_tool_calls(calls, &mut synthetic_calls);
                     for tc in calls {
                         input_items.push(json!({
                             "type": "function_call",
@@ -287,62 +234,34 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                 }
             }
             "tool" => {
-                let call_id = msg.get("callId").and_then(Value::as_str).unwrap_or_default();
-                let is_synthetic_tool = msg.get("synthetic").and_then(Value::as_bool) == Some(true)
-                    || (!call_id.is_empty() && synthetic_calls.contains_key(call_id));
-                if is_synthetic_tool {
-                    let (recorded_name, recorded_args) = synthetic_calls
-                        .get(call_id)
-                        .map(|(n, a)| (n.as_str(), a.as_str()))
-                        .unwrap_or(("", ""));
-                    let tool_name = if !recorded_name.is_empty() {
-                        recorded_name
-                    } else {
-                        msg.get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("runtime_event")
-                    };
-                    if tool_name == "compacted_context_anchor" {
-                        push_user_parts(
-                            &mut input_items,
-                            build_user_or_tool_parts(content_str, parts),
-                        );
-                    } else {
-                        let trimmed_args = recorded_args.trim();
-                        let event_text = if !trimmed_args.is_empty() && trimmed_args != "{}" {
-                            format!(
-                                "<runtime_event name=\"{tool_name}\">\n<arguments>{trimmed_args}</arguments>\n<result>{content_str}</result>\n</runtime_event>"
-                            )
-                        } else {
-                            format!(
-                                "<runtime_event name=\"{tool_name}\">{content_str}</runtime_event>"
-                            )
-                        };
-                        let mut event_parts =
-                            vec![json!({"type": "input_text", "text": event_text})];
-                        if let Some(arr) = parts {
-                            for p in arr {
-                                if p["type"].as_str() == Some("image")
-                                    && let (Some(mime), Some(data)) = (
-                                        p["mediaType"].as_str().filter(|s| !s.is_empty()),
-                                        p["data"].as_str().filter(|s| !s.is_empty()),
-                                    )
-                                {
-                                    event_parts.push(json!({
-                                        "type": "input_image",
-                                        "image_url": format!("data:{mime};base64,{data}"),
-                                    }));
+                if let Some(proj) =
+                    resolve_synthetic_tool_projection(msg, content_str, &mut synthetic_calls)
+                {
+                    match proj {
+                        SyntheticToolProjection::RawAnchor { content } => {
+                            push_user_parts(
+                                &mut input_items,
+                                build_user_or_tool_parts(content, parts),
+                            );
+                        }
+                        SyntheticToolProjection::RuntimeEvent { text } => {
+                            let mut event_parts =
+                                vec![json!({"type": "input_text", "text": text})];
+                            if let Some(arr) = parts {
+                                for p in arr {
+                                    if let Some((mime, data)) = live_image_part(p) {
+                                        event_parts.push(json!({
+                                            "type": "input_image",
+                                            "image_url": format!("data:{mime};base64,{data}"),
+                                        }));
+                                    }
                                 }
                             }
+                            push_user_parts(&mut input_items, event_parts);
                         }
-                        push_user_parts(&mut input_items, event_parts);
                     }
                 } else {
-                    let has_img = parts.is_some_and(|arr| {
-                        arr.iter()
-                            .any(|p| p["type"].as_str() == Some("image") && p["data"].is_string())
-                    });
+                    let has_img = has_live_image_part(parts);
                     let output_val = if has_img {
                         Value::Array(build_user_or_tool_parts(content_str, parts))
                     } else {
@@ -1703,18 +1622,34 @@ mod tests {
                     "toolCalls": [{"id": "c1", "name": "ping", "arguments": "{}"}],
                 },
                 {"role": "tool", "callId": "c1", "content": "pong"},
-                // Same-origin hybrid content-format WITH encrypted_content + summary + id
+                // Same-origin hybrid content-format WITH encrypted_content + summary + id + following output
+                {
+                    "role": "assistant",
+                    "model": "ds/deepseek-reasoner",
+                    "content": "hybrid answer",
+                    "blocks": [
+                        {
+                            "type": "reasoning",
+                            "text": "Detailed chain",
+                            "reasoningFormat": "content",
+                            "reasoningSummary": "Short summary",
+                            "encryptedContent": "ENC_HYB",
+                            "reasoningId": "rs_hyb_1",
+                        },
+                        {"type": "text", "text": "hybrid answer"},
+                    ],
+                },
+                // Orphaned content-format reasoning WITH encrypted_content and NO following text/toolCalls MUST be omitted (P1-2)!
                 {
                     "role": "assistant",
                     "model": "ds/deepseek-reasoner",
                     "content": "",
                     "blocks": [{
                         "type": "reasoning",
-                        "text": "Detailed chain",
+                        "text": "Orphaned encrypted chain",
                         "reasoningFormat": "content",
-                        "reasoningSummary": "Short summary",
-                        "encryptedContent": "ENC_HYB",
-                        "reasoningId": "rs_hyb_1",
+                        "encryptedContent": "ENC_HYB_ORPHAN",
+                        "reasoningId": "rs_hyb_orphan",
                     }],
                 },
                 // Foreign-origin reasoning MUST be stripped at L2 even if payload was not L4-filtered!
@@ -1761,7 +1696,7 @@ mod tests {
         // Item 2: function_call, Item 3: function_call_output
         assert_eq!(items[2]["type"], json!("function_call"));
         assert_eq!(items[3]["type"], json!("function_call_output"));
-        // Item 4: Hybrid content reasoning WITH encrypted_content -> includes id, summary, content, encrypted_content
+        // Item 4: Hybrid content reasoning WITH encrypted_content and following text -> includes id, summary, content, encrypted_content
         assert_eq!(
             items[4],
             json!({
@@ -1772,17 +1707,26 @@ mod tests {
                 "encrypted_content": "ENC_HYB",
             })
         );
-        // D7: no empty assistant `output_text: ""` emitted after item 4 or for missing-origin empty assistant!
-        // Item 5: only the foreign assistant's text (its reasoning was stripped at L2)
+        // Item 5: hybrid answer text (orphaned ENC_HYB_ORPHAN & missing-origin empty assistants omitted!)
         assert_eq!(
             items[5],
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "hybrid answer"}],
+            })
+        );
+        // Item 6: only the foreign assistant's text (its reasoning was stripped at L2)
+        assert_eq!(
+            items[6],
             json!({
                 "type": "message",
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": "foreign answer"}],
             })
         );
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 7);
+        assert!(!body["input"].to_string().contains("ENC_HYB_ORPHAN"));
 
         // Official OpenAI summary format (omitted or "summary"): replays ONLY with encryptedContent and NEVER emits "content".
         let oai_payload = json!({
@@ -1911,46 +1855,46 @@ mod tests {
         let serialized = body["input"].to_string();
         assert!(!serialized.contains("\"function_call\""));
         assert!(!serialized.contains("\"function_call_output\""));
-        // Item 0: compacted_context_anchor as raw input_text
+        // Consecutive `user` items (compacted_context_anchor + User prompt + inbox event +
+        // multimodal scheduling event + Layer 7 notices) merge via `push_user_parts` into a
+        // single `role: "user"` input item.
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["type"], json!("message"));
+        assert_eq!(items[0]["role"], json!("user"));
+        let u0 = items[0]["content"].as_array().unwrap();
+        assert_eq!(u0.len(), 7);
         assert_eq!(
-            items[0],
-            json!({
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "{\"summary\":\"earlier facts\"}"}],
-            })
+            u0[0],
+            json!({"type": "input_text", "text": "{\"summary\":\"earlier facts\"}"})
         );
-        // Item 1: User prompt + merged inbox event + merged multimodal scheduling event + merged Layer 7 notices
-        let u1 = items[1]["content"].as_array().unwrap();
-        assert_eq!(u1.len(), 6);
-        assert_eq!(u1[0], json!({"type": "input_text", "text": "User prompt"}));
+        assert_eq!(u0[1], json!({"type": "input_text", "text": "User prompt"}));
         assert_eq!(
-            u1[1],
+            u0[2],
             json!({
                 "type": "input_text",
                 "text": "<runtime_event name=\"conversation_inbox_delivery\">\n<arguments>{\"source\":\"ci\"}</arguments>\n<result>{\"status\":\"green\"}</result>\n</runtime_event>",
             })
         );
         assert_eq!(
-            u1[2],
+            u0[3],
             json!({
                 "type": "input_text",
                 "text": "<runtime_event name=\"tool_scheduling_results\">{\"settled\":[{\"name\":\"snap\"}]}</runtime_event>",
             })
         );
         assert_eq!(
-            u1[3],
+            u0[4],
             json!({
                 "type": "input_image",
                 "image_url": "data:image/png;base64,iVBORw0KGgo=",
             })
         );
         assert_eq!(
-            u1[4],
+            u0[5],
             json!({"type": "input_text", "text": "<task_board>\n[pending] #1 Ship\n</task_board>"})
         );
         assert_eq!(
-            u1[5],
+            u0[6],
             json!({"type": "input_text", "text": "<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>"})
         );
 
@@ -2407,6 +2351,8 @@ mod tests {
 
     #[test]
     fn official_encrypted_reasoning_without_following_item_is_omitted() {
+        // Both official `summary` AND `reasoningFormat == "content"` branches MUST omit orphaned
+        // `encrypted_content` reasoning items; consecutive user items merge via `push_user_parts`.
         let payload = json!({
             "model": "gpt-5",
             "maxOutputTokens": 2048,
@@ -2420,8 +2366,22 @@ mod tests {
                         {
                             "type": "reasoning",
                             "text": "truncated thought",
-                            "encryptedContent": "enc_orphan",
-                            "reasoningId": "rs_orphan",
+                            "encryptedContent": "enc_orphan_summary",
+                            "reasoningId": "rs_orphan_s",
+                        }
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "model": "oai/gpt-5",
+                    "content": "",
+                    "blocks": [
+                        {
+                            "type": "reasoning",
+                            "text": "truncated content chain",
+                            "reasoningFormat": "content",
+                            "encryptedContent": "enc_orphan_content",
+                            "reasoningId": "rs_orphan_c",
                         }
                     ],
                 },
@@ -2430,7 +2390,20 @@ mod tests {
         });
         let body = wire_body(&payload, Some("oai/gpt-5"));
         let items = body["input"].as_array().unwrap();
-        assert_eq!(items.len(), 2, "orphaned encrypted reasoning item must be omitted");
-        assert!(!body["input"].to_string().contains("enc_orphan"));
+        assert_eq!(
+            items.len(),
+            1,
+            "orphaned encrypted reasoning items must be omitted and adjacent users merged"
+        );
+        assert_eq!(
+            items[0]["content"],
+            json!([
+                {"type": "input_text", "text": "Think hard"},
+                {"type": "input_text", "text": "Try again"},
+            ])
+        );
+        let wire = body["input"].to_string();
+        assert!(!wire.contains("enc_orphan_summary"));
+        assert!(!wire.contains("enc_orphan_content"));
     }
 }

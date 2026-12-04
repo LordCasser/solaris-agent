@@ -9,6 +9,16 @@ import {
   type ProviderModel,
 } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
+import {
+  clearRealToolCalls,
+  extractAssistantText,
+  hasLiveImagePart,
+  liveImagePart,
+  recordSyntheticCalls,
+  resolveSyntheticToolProjection,
+  stripTrailingLayer7Notices,
+  type SyntheticCallEntry,
+} from './projection.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import type { SseEvent } from './sse.js';
 import {
@@ -81,24 +91,96 @@ export {
 
 type PartialToolCall = { id: string; name: string; arguments: string };
 
-function hasImagePart(parts: readonly ModelMessagePart[] | undefined): boolean {
-  return parts !== undefined && parts.some(part => part.type === 'image' && typeof part.data === 'string' && part.data !== '');
-}
-
 function chatUserContentParts(message: Extract<ModelMessage, { role: 'user' }>): string | Array<Record<string, unknown>> {
-  if (!hasImagePart(message.parts)) return message.content;
+  if (!hasLiveImagePart(message.parts)) return message.content;
   const out: Array<Record<string, unknown>> = [];
+  let sawText = false;
   for (const part of message.parts!) {
     if (part.type === 'text') {
-      if (part.text.length > 0) out.push({ type: 'text', text: part.text });
-    } else if (part.type === 'image' && typeof part.data === 'string' && part.data !== '') {
-      out.push({
-        type: 'image_url',
-        image_url: { url: `data:${part.mediaType};base64,${part.data}` },
-      });
+      if (part.text.length > 0) {
+        sawText = true;
+        out.push({ type: 'text', text: part.text });
+      }
+    } else {
+      const img = liveImagePart(part);
+      if (img !== null) {
+        out.push({
+          type: 'image_url',
+          image_url: { url: `data:${img.mediaType};base64,${img.data}` },
+        });
+      }
     }
   }
+  if (!sawText && message.content.length > 0) {
+    out.unshift({ type: 'text', text: message.content });
+  }
   return out.length > 0 ? out : message.content;
+}
+
+function pushUserText(messages: Array<Record<string, unknown>>, text: string): void {
+  const last = messages.at(-1);
+  if (last !== undefined && last.role === 'user') {
+    if (typeof last.content === 'string') {
+      if (last.content.length > 0 && text.length > 0) {
+        last.content = `${last.content}\n\n${text}`;
+      } else if (text.length > 0) {
+        last.content = text;
+      }
+    } else if (Array.isArray(last.content)) {
+      if (text.length > 0) {
+        last.content.push({ type: 'text', text });
+      }
+    }
+    return;
+  }
+  messages.push({ role: 'user', content: text });
+}
+
+function pushUserBlocks(messages: Array<Record<string, unknown>>, blocks: readonly Record<string, unknown>[]): void {
+  if (blocks.length === 0) return;
+  const last = messages.at(-1);
+  if (last !== undefined && last.role === 'user') {
+    if (typeof last.content === 'string') {
+      const upgraded: Array<Record<string, unknown>> = [];
+      if (last.content.length > 0) upgraded.push({ type: 'text', text: last.content });
+      upgraded.push(...blocks);
+      last.content = upgraded;
+    } else if (Array.isArray(last.content)) {
+      last.content.push(...blocks);
+    }
+    return;
+  }
+  messages.push({ role: 'user', content: [...blocks] });
+}
+
+function pushChatAssistant(
+  messages: Array<Record<string, unknown>>,
+  content: string,
+  reasoningContent?: string,
+): void {
+  const last = messages.at(-1);
+  if (last !== undefined && last.role === 'assistant' && last.tool_calls === undefined) {
+    const prevContent = typeof last.content === 'string' ? last.content : '';
+    last.content = prevContent.length > 0 && content.length > 0
+      ? `${prevContent}\n\n${content}`
+      : prevContent.length > 0
+        ? prevContent
+        : content;
+    if (reasoningContent !== undefined) {
+      const prevReasoning = typeof last.reasoning_content === 'string' ? last.reasoning_content : undefined;
+      if (prevReasoning !== undefined && prevReasoning.length > 0 && reasoningContent.length > 0) {
+        last.reasoning_content = `${prevReasoning}\n\n${reasoningContent}`;
+      } else if ((prevReasoning === undefined || prevReasoning.length === 0) && reasoningContent.length > 0) {
+        last.reasoning_content = reasoningContent;
+      }
+    }
+    return;
+  }
+  messages.push({
+    role: 'assistant',
+    content,
+    ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
+  });
 }
 
 function formatChatToolOmittedImages(message: Extract<ModelMessage, { role: 'tool' }>): string {
@@ -121,9 +203,50 @@ function formatChatToolOmittedImages(message: Extract<ModelMessage, { role: 'too
 
 export function wireInput(payload: ModelPayload) {
   const messages: Array<Record<string, unknown>> = [];
+  const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
+  const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
-  for (const message of payload.messages) {
+  for (const message of durableMessages) {
+    if (message.role === 'system') {
+      messages.push({ role: 'system', content: message.content });
+      continue;
+    }
+
+    if (message.role === 'user') {
+      const encoded = chatUserContentParts(message);
+      if (typeof encoded === 'string') {
+        pushUserText(messages, encoded);
+      } else {
+        pushUserBlocks(messages, encoded);
+      }
+      continue;
+    }
+
     if (message.role === 'tool') {
+      const projected = resolveSyntheticToolProjection(message, syntheticCalls);
+      if (projected !== null) {
+        if (projected.liveImages.length === 0) {
+          pushUserText(messages, projected.text);
+        } else {
+          const blocks: Array<Record<string, unknown>> = [];
+          for (const part of projected.parts) {
+            if (part.type === 'text') {
+              if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
+            } else {
+              blocks.push({
+                type: 'image_url',
+                image_url: { url: `data:${part.image.mediaType};base64,${part.image.data}` },
+              });
+            }
+          }
+          if (blocks.length > 0) {
+            pushUserBlocks(messages, blocks);
+          } else {
+            pushUserText(messages, projected.text);
+          }
+        }
+        continue;
+      }
       messages.push({
         role: 'tool',
         tool_call_id: message.callId,
@@ -132,38 +255,46 @@ export function wireInput(payload: ModelPayload) {
       continue;
     }
 
-    if (message.role === 'assistant' && message.toolCalls?.length) {
+    if (message.role === 'assistant') {
+      if (message.synthetic === true) {
+        if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
+          recordSyntheticCalls(message.toolCalls, syntheticCalls);
+          const text = extractAssistantText(message);
+          if (text.length > 0) {
+            pushChatAssistant(messages, text, undefined);
+          }
+          continue;
+        }
+        pushChatAssistant(messages, extractAssistantText(message), undefined);
+        continue;
+      }
+
+      clearRealToolCalls(message.toolCalls, syntheticCalls);
+      const text = extractAssistantText(message);
       const hasReasoning = message.blocks?.some(block => block.type === 'reasoning') === true;
       const reasoningContent = hasReasoning
         ? message.blocks!.filter(block => block.type === 'reasoning').map(block => block.text).join('')
-        : message.synthetic === true
-          ? ''
-          : undefined;
-      messages.push({
-        role: 'assistant',
-        content: message.content,
-        ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
-        tool_calls: message.toolCalls.map(call => ({
-          id: call.id,
-          type: 'function',
-          function: { name: call.name, arguments: call.arguments },
-        })),
-      });
-      continue;
+        : undefined;
+
+      if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
+        messages.push({
+          role: 'assistant',
+          content: text,
+          ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
+          tool_calls: message.toolCalls.map(call => ({
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+          })),
+        });
+        continue;
+      }
+      pushChatAssistant(messages, text, reasoningContent);
     }
-    if (message.role === 'assistant' && message.blocks?.some(block => block.type === 'reasoning')) {
-      messages.push({
-        role: 'assistant',
-        content: message.content,
-        reasoning_content: message.blocks.filter(block => block.type === 'reasoning').map(block => block.text).join(''),
-      });
-      continue;
-    }
-    if (message.role === 'user') {
-      messages.push({ role: 'user', content: chatUserContentParts(message) });
-      continue;
-    }
-    messages.push({ role: message.role, content: message.content });
+  }
+
+  for (const notice of trailingNotices) {
+    pushUserText(messages, notice);
   }
 
   const tools = payload.tools?.map(tool => ({
@@ -208,22 +339,23 @@ export function estimateImagePartTokens(width?: number, height?: number): number
 
 export function estimateInputTokens(payload: ModelPayload): number {
   let imageTokens = 0;
-  let sawParts = false;
+  let sawLiveImage = false;
   for (const msg of payload.messages) {
-    if ((msg.role === 'user' || msg.role === 'tool') && msg.parts !== undefined) {
-      sawParts = true;
-      for (const part of msg.parts) {
-        if (part.type === 'image') {
-          imageTokens += estimateImagePartTokens(part.width, part.height);
+    if ((msg.role === 'user' || msg.role === 'tool') && hasLiveImagePart(msg.parts)) {
+      sawLiveImage = true;
+      for (const part of msg.parts!) {
+        const img = liveImagePart(part);
+        if (img !== null) {
+          imageTokens += estimateImagePartTokens(img.width, img.height);
         }
       }
     }
   }
-  if (!sawParts) {
+  if (!sawLiveImage) {
     return Math.ceil(Buffer.byteLength(JSON.stringify(wireInput(payload)), 'utf8') / 3);
   }
   const strippedMessages: ModelMessage[] = payload.messages.map(msg => {
-    if ((msg.role === 'user' || msg.role === 'tool') && msg.parts !== undefined) {
+    if ((msg.role === 'user' || msg.role === 'tool') && hasLiveImagePart(msg.parts)) {
       const { parts: _parts, ...rest } = msg;
       return rest as ModelMessage;
     }

@@ -114,6 +114,7 @@ export const RESERVED_TOOL_NAMES: readonly string[] = [
   'conversation_ask',
   'conversation_send',
   'conversation_cancel',
+  'conversation_close',
   'background_task',
   'ask_user',
   'task_board',
@@ -128,10 +129,11 @@ export const RESERVED_TOOL_NAMES: readonly string[] = [
 /** Built-in cross-conversation collaboration tool names. */
 export const COLLABORATION_TOOL_NAMES: readonly string[] = [
   'conversation_spawn',
+  'conversation_cancel',
+  'conversation_close',
   'conversation_observe',
   'conversation_ask',
   'conversation_send',
-  'conversation_cancel',
 ];
 
 const TOOL_KEYS = [

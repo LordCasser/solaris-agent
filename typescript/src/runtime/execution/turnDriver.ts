@@ -8,10 +8,12 @@ import {
   conversationChange,
   loadConversationMessages,
   loadQueuedPendingDirectives,
+  maybeResetForegroundOnClose,
   messageChange,
   messageKey,
   parseStoredMessage,
   pendingDirectiveChange,
+  sessionMetaChange,
   turnChange,
   type ActiveBinding,
   type ConversationRecord,
@@ -28,7 +30,7 @@ import {
 import { newRef } from '../../util/ids.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { deadlineAfter, now } from '../../util/time.js';
-import { hasActiveWakeableInbox, hasIdleWakeableInbox } from '../collaboration/inbox.js';
+import { cancelQueuedInboxChanges, hasActiveWakeableInbox, hasIdleWakeableInbox } from '../collaboration/inbox.js';
 import {
   CompactionCoordinator,
   type CompactionOutcome,
@@ -352,7 +354,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   ): { turnId?: string; lifecycle: ConversationRecord['lifecycle']; binding?: ActiveBinding } {
     const conv = this.host.getConversation(this.host.conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404);
-    if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409);
+    if (conv.lifecycle === 'closed' || this.host.isClosing(this.host.conversationId)) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: this.host.conversationId });
+    }
 
     const maxQueued = this.activeProfile().limits.maxQueuedInputs;
     if (this.loopPromise !== null) {
@@ -435,7 +439,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   ): { turnId?: string; lifecycle: ConversationRecord['lifecycle']; binding?: ActiveBinding } {
     const conv = this.host.getConversation(this.host.conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404);
-    if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409);
+    if (conv.lifecycle === 'closed' || this.host.isClosing(this.host.conversationId)) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: this.host.conversationId });
+    }
 
     if (this.loopPromise === null) {
       if (conv.lifecycle === 'idle' && !hasDirectiveMessage(item.reduced)) {
@@ -482,7 +488,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   ): { turnId?: string; lifecycle: ConversationRecord['lifecycle']; pauseReason?: PauseReason; binding?: ActiveBinding } {
     const conv = this.host.getConversation(this.host.conversationId);
     if (conv === undefined) throw new ServiceError('conversation-not-found', 404);
-    if (conv.lifecycle === 'closed') throw new ServiceError('conversation-closed', 409);
+    if (conv.lifecycle === 'closed' || this.host.isClosing(this.host.conversationId)) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: this.host.conversationId });
+    }
 
     const stamp = now();
     const reclaimChanges: Change[] = item.reclaimQueuedInputs === true
@@ -586,7 +594,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     reclaimQueuedInputs = true,
   ): Promise<{ cancelledInteractions: number }> {
     const conv = this.host.getConversation(this.host.conversationId);
-    if (conv === undefined) return { cancelledInteractions: 0 };
+    if (conv === undefined || this.host.isClosing(this.host.conversationId)) {
+      return { cancelledInteractions: 0 };
+    }
 
     const cancelState: PendingCancelState = {
       requestId,
@@ -614,8 +624,11 @@ export class ConversationTurnDriver implements DriverExecutionContext {
 
     if (!cancelState.extraCommitted) {
       await this.host.runWithCommitLock(async () => {
-        const stamp = now();
         const latest = this.host.getConversation(this.host.conversationId);
+        if (latest === undefined || this.host.isClosing(this.host.conversationId)) {
+          return;
+        }
+        const stamp = now();
         const prepared = this.host.interactions.prepareCancelForConversations(
           new Set([this.host.conversationId]),
           'conversation-cancelled',
@@ -727,6 +740,20 @@ export class ConversationTurnDriver implements DriverExecutionContext {
             }
           }
           const shouldClose = closeConversation || latest.retention === 'ephemeral';
+          let nextMeta: SessionMetaRecord | null = null;
+          if (shouldClose) {
+            if (!reclaimQueuedInputs) {
+              changes.push(...reclaimDurableDirectivesChanges(this, true, stamp));
+            }
+            changes.push(...cancelQueuedInboxChanges(this.host.records, this.host.conversationId, stamp));
+            this.followUpQueue.length = 0;
+            this.steerQueue.length = 0;
+            this.pendingInterrupt = null;
+            nextMeta = maybeResetForegroundOnClose(this.host.getSessionMeta(), new Set([this.host.conversationId]));
+            if (nextMeta !== null) {
+              changes.push(sessionMetaChange(nextMeta));
+            }
+          }
           const needsLifecycleUpdate =
             shouldClose
             || latest.lifecycle !== 'idle'
@@ -742,29 +769,49 @@ export class ConversationTurnDriver implements DriverExecutionContext {
               pauseNote: undefined,
               activeTurnId: null,
               messageCount: msgCursor,
-              ...(shouldClose ? { closedAt: stamp } : {}),
+              ...(shouldClose ? { stagedBackfills: [], closedAt: stamp } : {}),
             };
             changes.push(conversationChange(nextConv));
           }
-        }
-        if (nextConv !== undefined && buildExtraChanges !== undefined) {
-          changes.push(...buildExtraChanges(nextConv));
-        }
-        if (changes.length > 0) {
-          this.host.commitChanges(changes);
-        }
-        cancelState.extraCommitted = true;
-        if (prepared.cancelled.length > 0) {
-          this.host.interactions.adoptCancelled(prepared.cancelled);
-          this.lastCancelledInteractions += prepared.cancelled.length;
-        }
-        if (nextConv !== undefined && nextConv !== latest) {
-          this.host.adoptConversation(nextConv);
-          this.activeTurnId = null;
-          this.phaseValue = nextConv.lifecycle === 'closed' ? 'Closed' : 'Idle';
-          if (nextConv.lifecycle === 'idle') this.quotaTracker.reset();
+          if (nextConv !== undefined && buildExtraChanges !== undefined) {
+            changes.push(...buildExtraChanges(nextConv));
+          }
+          if (changes.length > 0) {
+            this.host.commitChanges(changes);
+          }
+          cancelState.extraCommitted = true;
+          if (prepared.cancelled.length > 0) {
+            this.host.interactions.adoptCancelled(prepared.cancelled);
+            this.lastCancelledInteractions += prepared.cancelled.length;
+          }
+          if (nextMeta !== null) {
+            this.host.adoptMeta(nextMeta);
+          }
+          if (nextConv !== undefined && nextConv !== latest) {
+            this.host.adoptConversation(nextConv);
+            this.activeTurnId = null;
+            this.phaseValue = nextConv.lifecycle === 'closed' ? 'Closed' : 'Idle';
+            if (nextConv.lifecycle === 'idle') this.quotaTracker.reset();
+          }
+        } else {
+          if (nextConv !== undefined && buildExtraChanges !== undefined) {
+            changes.push(...buildExtraChanges(nextConv));
+          }
+          if (changes.length > 0) {
+            this.host.commitChanges(changes);
+          }
+          cancelState.extraCommitted = true;
+          if (prepared.cancelled.length > 0) {
+            this.host.interactions.adoptCancelled(prepared.cancelled);
+            this.lastCancelledInteractions += prepared.cancelled.length;
+          }
         }
       });
+    }
+
+    if (this.host.getConversation(this.host.conversationId)?.lifecycle === 'closed') {
+      this.host.backgroundTasks.stopConversation(this.host.conversationId);
+      void this.compaction.close();
     }
 
     const cancelledInteractions = this.lastCancelledInteractions;
@@ -814,7 +861,12 @@ export class ConversationTurnDriver implements DriverExecutionContext {
    *  - Else if a `wake: 'always'` queued inbox exists (and no pending `ask_user`): opens ONE inbox Turn with merged bindings.
    *  - Else if `absorbedCount > 0`: stays `idle`, commits with `{ safePoint: true }` (`pointReady`-gated), zero turn events. */
   drainFollowUpsLocked(): string | null {
-    if (this.loopPromise !== null || this.host.sessionSignal.aborted || this.pendingCancel !== null) {
+    if (
+      this.loopPromise !== null
+      || this.host.sessionSignal.aborted
+      || this.pendingCancel !== null
+      || this.host.isClosing(this.host.conversationId)
+    ) {
       return null;
     }
     if (!this.host.isCompatible()) {
@@ -930,7 +982,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     },
   ): string | null {
     const conv = this.host.getConversation(this.host.conversationId);
-    if (conv === undefined || conv.lifecycle === 'closed') return null;
+    if (conv === undefined || conv.lifecycle === 'closed' || this.host.isClosing(this.host.conversationId)) return null;
     if (this.loopPromise !== null) {
       this.notifyBoundary();
       return this.activeTurnId;
@@ -959,6 +1011,13 @@ export class ConversationTurnDriver implements DriverExecutionContext {
   }
 
   async compactNow(options: CompactionRunOptions = {}): Promise<CompactionOutcome> {
+    const conv = this.host.getConversation(this.host.conversationId);
+    if (conv === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: this.host.conversationId });
+    }
+    if (conv.lifecycle === 'closed' || this.host.isClosing(this.host.conversationId)) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: this.host.conversationId });
+    }
     const port = this.host.createSidebandPort(this.host.conversationId);
     const cfg = this.activeProfile().context?.compaction;
     return await this.compaction.compactNow(port, {
@@ -981,6 +1040,47 @@ export class ConversationTurnDriver implements DriverExecutionContext {
         await this.compaction.waitForInFlight();
       }
     }
+  }
+
+  private abortForClosePromise: Promise<void> | null = null;
+
+  /** Serialized quiesce for convergent subtree close: aborts in-flight turn/stream/tools/compaction and clears memory queues. */
+  async abortForClose(): Promise<void> {
+    if (this.abortForClosePromise !== null) {
+      await this.abortForClosePromise;
+      return;
+    }
+    const p = (async () => {
+      const err = new ServiceError('cancelled');
+      this.followUpQueue.length = 0;
+      this.steerQueue.length = 0;
+      this.pendingInterrupt = null;
+      this.streamAbort?.abort(err);
+      this.batchToolsAbort?.abort(err);
+      this.turnAbort?.abort(err);
+      this.schedulingTurn?.stop();
+      this.notifyBoundary();
+      await this.compaction.close();
+      await this.whenIdle().catch(() => undefined);
+    })();
+    this.abortForClosePromise = p;
+    try {
+      await p;
+    } finally {
+      if (this.abortForClosePromise === p) {
+        this.abortForClosePromise = null;
+      }
+    }
+  }
+
+  /** Clear in-memory directive queues & reset idle phase after convergent subtree close commits. */
+  markClosedSynchronized(): void {
+    this.followUpQueue.length = 0;
+    this.steerQueue.length = 0;
+    this.pendingInterrupt = null;
+    this.activeTurnId = null;
+    this.phaseValue = 'Closed';
+    this.wakeIdleWaiters();
   }
 
   async stopForClose(): Promise<void> {
@@ -1019,6 +1119,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       && latest.lifecycle === 'idle'
       && !this.host.sessionSignal.aborted
       && this.pendingCancel === null
+      && !this.host.isClosing(this.host.conversationId)
       && this.host.isCompatible()
       && (
         this.followUpQueue.length > 0
@@ -1048,6 +1149,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     },
   ): string {
     const conv = options?.preAppliedConv ?? this.host.getConversation(this.host.conversationId)!;
+    if (conv.lifecycle === 'closed' || this.host.isClosing(this.host.conversationId)) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: this.host.conversationId });
+    }
     const isResuming = options?.resumeExistingTurn === true || conv.lifecycle === 'paused';
     const turnId = (isResuming && conv.activeTurnId !== null) ? conv.activeTurnId : newRef();
     this.pinnedCoreSurface = this.host.getSurface();
@@ -1348,7 +1452,12 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     } finally {
       offHitlQuota();
       this.host.sessionSignal.removeEventListener('abort', onSessionAbort);
-      this.host.backgroundTasks.stopTurn(cid, turnId);
+      if (this.host.getConversation(cid)?.lifecycle === 'closed') {
+        this.host.backgroundTasks.stopConversation(cid);
+        void this.compaction.close();
+      } else {
+        this.host.backgroundTasks.stopTurn(cid, turnId);
+      }
     }
   }
 }

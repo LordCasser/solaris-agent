@@ -29,6 +29,7 @@ REQUIRED_ENTRIES = (
     "README.md",
     "LICENSE",
     "src/lib.rs",
+    "src/llm/projection.rs",
     "src/llm/proxy.rs",
     "src/llm/sse.rs",
     "src/llm/usage.rs",
@@ -65,6 +66,8 @@ REQUIRED_ENTRIES = (
     "tests/v0_14_0_multi_protocol_provider_overrides.rs",
     "tests/v0_15_0_tool_args_and_context_output_limits.rs",
     "tests/v0_16_0_tolerant_sse_streaming_and_diagnostics.rs",
+    "tests/v0_17_0_wire_projection.rs",
+    "tests/v0_17_0_conversation_close_and_collaboration.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -115,9 +118,10 @@ use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind,
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BranchSummary, CompletionPolicy, ContextOptions,
-    CreateSessionOptions, CustomProxyConfig, DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
-    DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR,
-    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, DefaultProtocol, DirectiveBehavior, DirectiveOptions,
+    CreateConversationOptions, CreateSessionOptions, CustomProxyConfig,
+    DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
+    DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    DefaultProtocol, DelegationOptions, DirectiveBehavior, DirectiveOptions,
     DiscoverSkillsOptions, ERROR_CONTENT_MAX_BYTES, EffectiveOverrideScope, Error,
     ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, InspectorSessionView,
     KnowledgeOptions, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_CONTEXT_RATIO,
@@ -125,7 +129,7 @@ use solaris_agent::{
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
     MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelRetryOptions, ModelStream,
     OverrideScope, ParseSkillOptions, PostEventOptions, ProbeOptions, ProfileOptions, Protocol,
-    ProxyConfig, ReadArtifactOptions, ResolveSpawnFn, SESSION_SCHEMA_VERSION,
+    ProxyConfig, ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, SESSION_SCHEMA_VERSION,
     SKILL_INLINE_RECEIPT_BYTES, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
     SessionSummaryStatus, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
     SkillDefinition, SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
@@ -926,6 +930,63 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         .with_tool_output_context_ratio(0.20)
         .with_max_tool_output_bytes(131_072);
     assert_eq!(resolve_single_tool_output_limit(Some(200_000), Some(&custom_ctx)), 131_072);
+
+    // v0.17.0 root survival + conversations().close() + 409 cannot-close-root smoke check
+    let v17_dir = tempfile::tempdir().unwrap();
+    let mut v17_root = ProfileOptions::new("root", "Root coordinator", "prov/fast");
+    v17_root.delegation = Some(DelegationOptions {
+        allowed_profiles: vec!["worker".into()],
+        max_depth: 2,
+        max_active_children: 4,
+        allow_communication: Some(true),
+        default_retention: None,
+        inherit_skills: InheritSkillsMode::None,
+    });
+    let mut v17_worker = ProfileOptions::new("worker", "Worker", "prov/fast");
+    v17_worker.retention = RetentionPolicy::Persistent;
+    let mut v17_ephemeral = ProfileOptions::new("ephem", "Ephemeral", "prov/fast");
+    v17_ephemeral.retention = RetentionPolicy::Ephemeral;
+    let v17_srv = create_agent_server(AgentServerOptions::new(
+        v17_dir.path(),
+        vec![
+            define_profile(v17_root).unwrap(),
+            define_profile(v17_worker).unwrap(),
+            define_profile(v17_ephemeral).unwrap(),
+        ],
+        vec![provider()],
+    ))
+    .unwrap();
+    let ephem_root_err = v17_srv
+        .create_session(CreateSessionOptions::new("ephem"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(ephem_root_err.status, 400);
+    assert_eq!(ephem_root_err.code, "invalid-input");
+    let v17_sess = v17_srv
+        .create_session(CreateSessionOptions::new("root"))
+        .await
+        .unwrap();
+    let root_close_err = v17_sess
+        .conversations()
+        .close("main")
+        .await
+        .unwrap_err();
+    assert_eq!(root_close_err.status, 409);
+    assert_eq!(root_close_err.code, "cannot-close-root");
+    assert_eq!(root_close_err.details, Some(json!({"conversationId": "main"})));
+    let mut child_opts = CreateConversationOptions::new("worker");
+    child_opts.parent_id = Some("main".into());
+    let child = v17_sess.conversations().create(child_opts).await.unwrap();
+    let child_id = child.id().to_owned();
+    v17_sess.conversations().set_foreground(&child_id).await.unwrap();
+    assert_eq!(v17_sess.conversations().foreground().unwrap().id(), child_id);
+    let closed_rec = v17_sess.conversations().close(&child_id).await.unwrap();
+    assert_eq!(closed_rec["lifecycle"], json!("closed"));
+    assert!(closed_rec["closedAt"].as_str().is_some());
+    assert_eq!(v17_sess.conversations().foreground().unwrap().id(), "main");
+    v17_sess.close().await;
+    v17_srv.close().await;
 
     println!("CONSUMER_OK calls={calls_before_reopen} replay_calls=0");
 }

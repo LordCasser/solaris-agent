@@ -145,6 +145,7 @@ pub(crate) struct SidebandCaptureContext<'a> {
     pub closed_msgs: &'a [Value],
     pub comp_view: Option<&'a Value>,
     pub snapshot_seq: u64,
+    pub target_closed: bool,
 }
 
 pub(crate) type DirectiveBuilderFn =
@@ -338,6 +339,7 @@ pub(crate) async fn run_sideband(
             .cloned()
             .unwrap_or_default();
 
+        let target_closed = st.is_conv_record_closed_or_closing(conversation_id, &conv);
         let prompt_text = if let Some(ref builder) = opts.directive_builder {
             let cap = SidebandCaptureContext {
                 conv: &conv,
@@ -345,6 +347,7 @@ pub(crate) async fn run_sideband(
                 closed_msgs: &closed_msgs,
                 comp_view: comp_view.as_ref(),
                 snapshot_seq: st.journal.seq(),
+                target_closed,
             };
             let Some(built) = builder(&cap) else {
                 return Ok(None);
@@ -396,6 +399,7 @@ pub(crate) async fn run_sideband(
             &loaded_skills,
             catalog_text.as_deref(),
             assembled.can_spawn,
+            assembled.can_manage_children,
             assembled.can_comm,
             assembled.has_submit_output,
             assembled.has_ask_user,
@@ -476,7 +480,7 @@ pub(crate) async fn run_sideband(
             closed_end,
             closed_msgs,
             comp_view,
-            target_closed: conv["lifecycle"].as_str() == Some("closed"),
+            target_closed,
             branch_id,
             active_branch_id,
             stream_idle_timeout_ms: eff_limits.stream_idle_timeout_ms,
@@ -887,7 +891,7 @@ pub(crate) async fn run_sideband(
             let Some(live) = st.get_conversation(conversation_id) else {
                 return Ok(());
             };
-            if live["lifecycle"].as_str() == Some("closed") {
+            if st.is_conv_record_closed_or_closing(conversation_id, &live) {
                 return Ok(());
             }
             if live["activeBranchId"].as_str().unwrap_or_default() != snap.active_branch_id {

@@ -755,17 +755,14 @@ test('v0.11.1 Layer 7 & synthetic: true projection in wireOpenaiResponsesInput, 
   assert.equal(items1.some(i => i.type === 'function_call' || i.type === 'function_call_output'), false, 'zero undeclared function_calls');
   assert.equal(items1.some(i => i.type === 'reasoning'), false, 'zero fake reasoning items for synthetic assistants');
 
-  // items1[0] is compacted_context_anchor user message; items1[1] is 'Continue task' with all synthetic events & Layer 7 notices merged!
-  assert.equal(items1.length, 2);
+  // v0.17.0: consecutive user messages (compacted_context_anchor + 'Continue task' + synthetic events + Layer 7 notices)
+  // are unified into a single `user` item via `pushUserParts`!
+  assert.equal(items1.length, 1);
   assert.deepEqual(items1[0], {
     type: 'message',
     role: 'user',
-    content: [{ type: 'input_text', text: '[Compacted summary of turns 1-5]' }],
-  });
-  assert.deepEqual(items1[1], {
-    type: 'message',
-    role: 'user',
     content: [
+      { type: 'input_text', text: '[Compacted summary of turns 1-5]' },
       { type: 'input_text', text: 'Continue task' },
       {
         type: 'input_text',

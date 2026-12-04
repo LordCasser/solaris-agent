@@ -501,6 +501,21 @@ pub(crate) async fn recover_session(host: &Arc<dyn ExecutionHost>) -> Result<Val
                     obj.remove("pauseNote");
                 }
                 let next_lc = if upd["retention"].as_str() == Some("ephemeral") {
+                    crate::runtime::host::SessionCore::append_close_cleanup_locked(
+                        &records_snap,
+                        &cid,
+                        &stamp,
+                        &mut changes,
+                    );
+                    upd["closedAt"] = json!(stamp);
+                    upd["stagedBackfills"] = json!([]);
+                    let closed_set = HashSet::from([cid.clone()]);
+                    crate::runtime::host::SessionCore::maybe_reset_foreground_on_close_locked(
+                        st,
+                        &closed_set,
+                        &stamp,
+                        &mut changes,
+                    );
                     "closed"
                 } else {
                     "idle"

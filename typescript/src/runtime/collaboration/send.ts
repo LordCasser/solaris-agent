@@ -39,12 +39,13 @@ export type SendPort = {
   readonly callRef: string;
   readonly records: ReadonlyMap<string, unknown>;
   getConversation(conversationId: string): ConversationRecord | undefined;
+  isClosing?(conversationId: string): boolean;
   commitChanges(changes: readonly Change[]): number;
   wakeTarget(targetId: string, mode: 'auto-wake' | 'notify'): void;
 };
 
 /** Execute 4-state inbox routing for `conversation_send`:
- *  1. `closed` -> reject with `ServiceError('target-closed', 409)`
+ *  1. `closed` (or closing) -> reject with `ServiceError('target-closed', 409)` carrying pure structured details
  *  2. `idle` + `persistent` + `autoWake !== false` -> persist inbox & auto-wake target driver in same turn
  *  3. `active` -> persist inbox & notify active target (wakes Coalescing/SuspendedWait/CompletionGate)
  *  4. `paused` (or `idle` with `autoWake === false`) -> persist inbox safely without auto-waking */
@@ -56,8 +57,13 @@ export function runConversationSend(args: SendArguments, port: SendPort): Record
   if (target === undefined) {
     throw new ServiceError('conversation-not-found', 404, { conversationId: args.targetId });
   }
-  if (target.lifecycle === 'closed') {
-    throw new ServiceError('target-closed', 409, { conversationId: args.targetId });
+  if (target.lifecycle === 'closed' || port.isClosing?.(args.targetId) === true) {
+    throw new ServiceError('target-closed', 409, {
+      conversationId: args.targetId,
+      retention: target.retention,
+      canAsk: true,
+      ...(target.closedAt === undefined ? {} : { closedAt: target.closedAt }),
+    });
   }
 
   let producerCallRef: string | undefined;

@@ -147,11 +147,12 @@ export class SidebandCommitController {
     conversation: ConversationRecord | undefined,
     liveBranchId: string,
     liveCompactionView: CompactionViewRecord | null,
+    isClosing = false,
   ): { changes: Change[]; updatedConversation: ConversationRecord | null; committedView: CompactionViewRecord | null } | null {
     if (!this.hasStagedChanges()) {
       return { changes: [], updatedConversation: null, committedView: null };
     }
-    if (conversation === undefined || conversation.lifecycle === 'closed') {
+    if (conversation === undefined || conversation.lifecycle === 'closed' || isClosing) {
       return null;
     }
     if (liveBranchId !== this.snapshot.branchId) {
@@ -271,6 +272,8 @@ export type SidebandPort = {
   resolveSecret(provider: Provider): Promise<string>;
   runWithCommitLock<T>(fn: () => Promise<T>): Promise<T>;
   currentConversation(): ConversationRecord | undefined;
+  isClosing?(): boolean;
+  isClosed?(): boolean;
   currentBranchId(): string;
   currentCompactionView(): CompactionViewRecord | null;
   commitChanges(changes: readonly Change[]): number;
@@ -432,6 +435,13 @@ export async function runConversationSideband<TOutput = string>(
 
     const retryPolicy = resolveModelRetryPolicy(port.modelRetry);
     const supportsImage = (modelChoice.entry.inputModalities ?? ['text']).includes('image');
+    const isCompactionAlreadyClosed = (): boolean =>
+      purpose === 'compaction'
+      && (port.isClosed?.() === true || port.currentConversation()?.lifecycle === 'closed');
+    const isCompactionDeferredToCloseBarrier = (): boolean =>
+      purpose === 'compaction'
+      && port.isClosing?.() === true
+      && !isCompactionAlreadyClosed();
     let attemptNumber = 1;
     let lastPendingStartedAt = '';
     let result!: ModelResult;
@@ -441,6 +451,17 @@ export async function runConversationSideband<TOutput = string>(
       lastPendingStartedAt = pending.startedAt;
       let inFlightPending = false;
       await port.runWithCommitLock(async () => {
+        if (isCompactionDeferredToCloseBarrier()) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+        }
+        if (isCompactionAlreadyClosed()) {
+          if (attemptNumber > 1) {
+            port.commitChanges([
+              sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }),
+            ]);
+          }
+          throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+        }
         if (attemptNumber === 1) {
           port.commitChanges([
             sidebandChange(runningRun),
@@ -479,7 +500,9 @@ export async function runConversationSideband<TOutput = string>(
 
         const canRetry = isRetryableModelError(error)
           && attemptNumber < retryPolicy.maxAttempts
-          && !signal.aborted;
+          && !signal.aborted
+          && !isCompactionDeferredToCloseBarrier()
+          && !isCompactionAlreadyClosed();
 
         if (!canRetry) {
           const failedRun: SidebandRunRecord = {
@@ -487,13 +510,22 @@ export async function runConversationSideband<TOutput = string>(
             status: code === 'cancelled' ? 'cancelled' : 'failed',
             finishedAt: now(),
           };
+          let deferredToCloseBarrier = false;
+          let alreadyClosed = false;
           try {
             await port.runWithCommitLock(async () => {
-              const terminalChanges: Change[] = [sidebandChange(failedRun)];
+              if (isCompactionDeferredToCloseBarrier()) {
+                deferredToCloseBarrier = true;
+                return;
+              }
+              alreadyClosed = isCompactionAlreadyClosed();
+              const terminalChanges: Change[] = [
+                sidebandChange(alreadyClosed ? { ...runningRun, status: 'cancelled', finishedAt: now() } : failedRun),
+              ];
               if (inFlightPending) {
                 terminalChanges.push({
                   id: `attempt:${requestRef}:${attemptNumber}`,
-                  value: failedAttempt(code, pending.startedAt, error, attemptNumber),
+                  value: failedAttempt(alreadyClosed ? 'cancelled' : code, pending.startedAt, error, attemptNumber),
                 });
               }
               port.commitChanges(terminalChanges);
@@ -502,6 +534,9 @@ export async function runConversationSideband<TOutput = string>(
             // Best effort attempt persistence if session is closing.
           }
           inFlightPending = false;
+          if (deferredToCloseBarrier || alreadyClosed) {
+            throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+          }
           if (error instanceof AttemptAborted) {
             throw new ServiceError(error.reason === 'deadline' ? 'deadline' : 'cancelled');
           }
@@ -510,14 +545,28 @@ export async function runConversationSideband<TOutput = string>(
 
         const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, error.retryAfterMs);
         let failedCommitSeq = 0;
+        let deferredToCloseBarrier = false;
+        let alreadyClosed = false;
         await port.runWithCommitLock(async () => {
-          failedCommitSeq = port.commitChanges([
+          if (isCompactionDeferredToCloseBarrier()) {
+            deferredToCloseBarrier = true;
+            return;
+          }
+          alreadyClosed = isCompactionAlreadyClosed();
+          const retryChanges: Change[] = [
             {
               id: `attempt:${requestRef}:${attemptNumber}`,
               value: failedAttempt(error.code, pending.startedAt, error, attemptNumber),
             },
-          ]);
+          ];
+          if (alreadyClosed) {
+            retryChanges.unshift(sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }));
+          }
+          failedCommitSeq = port.commitChanges(retryChanges);
         });
+        if (deferredToCloseBarrier || alreadyClosed) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+        }
         // Attempt `:k` is now settled; cancellation during backoff sleep MUST NOT overwrite `:k` or write phantom `:(k+1)`.
         inFlightPending = false;
 
@@ -544,12 +593,22 @@ export async function runConversationSideband<TOutput = string>(
             status: 'cancelled',
             finishedAt: now(),
           };
+          let deferredToCloseBarrier = false;
+          let alreadyClosed = false;
           try {
             await port.runWithCommitLock(async () => {
+              if (isCompactionDeferredToCloseBarrier()) {
+                deferredToCloseBarrier = true;
+                return;
+              }
+              alreadyClosed = isCompactionAlreadyClosed();
               port.commitChanges([sidebandChange(cancelledRun)]);
             });
           } catch {
             // Best effort when session is closing.
+          }
+          if (deferredToCloseBarrier || alreadyClosed) {
+            throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
           }
           throw new ServiceError('cancelled');
         }
@@ -575,13 +634,23 @@ export async function runConversationSideband<TOutput = string>(
           : parseStructuredOutput(result.text, spec.outputSchema)
       ) as TOutput;
     } catch (error) {
+      let deferredToCloseBarrier = false;
+      let alreadyClosed = false;
       await port.runWithCommitLock(async () => {
+        if (isCompactionDeferredToCloseBarrier()) {
+          deferredToCloseBarrier = true;
+          return;
+        }
+        alreadyClosed = isCompactionAlreadyClosed();
         port.commitChanges([
-          sidebandChange({ ...runningRun, status: 'failed', finishedAt: now() }),
+          sidebandChange({ ...runningRun, status: alreadyClosed ? 'cancelled' : 'failed', finishedAt: now() }),
           { id: `request:${requestRef}`, value: completedRequest },
           { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
         ]);
       });
+      if (deferredToCloseBarrier || alreadyClosed) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+      }
       throw error;
     }
 
@@ -601,11 +670,24 @@ export async function runConversationSideband<TOutput = string>(
 
     let committed = false;
     let commitSeq = 0;
+    let closedBeforeStage3Commit = false;
     await port.runWithCommitLock(async () => {
+      if (isCompactionDeferredToCloseBarrier()) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+      }
+      if (isCompactionAlreadyClosed()) {
+        commitSeq = port.commitChanges([
+          sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }),
+          { id: `request:${requestRef}`, value: completedRequest },
+          { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
+        ]);
+        closedBeforeStage3Commit = true;
+        return;
+      }
       const liveConv = port.currentConversation();
       const liveBranch = port.currentBranchId();
       const liveView = port.currentCompactionView();
-      const staged = controller.buildChanges(liveConv, liveBranch, liveView);
+      const staged = controller.buildChanges(liveConv, liveBranch, liveView, port.isClosing?.() === true);
 
       const baseChanges: Change[] = [
         sidebandChange({ ...runningRun, status: 'completed', finishedAt: now() }),
@@ -620,6 +702,9 @@ export async function runConversationSideband<TOutput = string>(
         commitSeq = port.commitChanges(baseChanges);
       }
     });
+    if (closedBeforeStage3Commit) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+    }
 
     return {
       runId,

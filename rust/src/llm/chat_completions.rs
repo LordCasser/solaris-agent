@@ -8,13 +8,17 @@
 //!
 //! Zero `unsafe`.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[cfg(test)]
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
+use super::projection::{
+    SyntheticCallsMap, SyntheticToolProjection, clear_real_tool_calls, extract_assistant_text,
+    has_live_image_part, live_image_part, record_synthetic_calls,
+    resolve_synthetic_tool_projection, strip_trailing_layer7_notices,
+};
 use super::proxy::TransportClient;
 use super::sse::SseEvent;
 use super::transport_diagnostics::invalid_stream_error;
@@ -39,7 +43,6 @@ use crate::definitions::provider::{resolve_effective_provider, strip_model_trans
 #[cfg(test)]
 use crate::llm::Protocol;
 use crate::{
-    definitions::LAYER7_NOTICE_NAMES,
     errors::{Error, Result},
     llm::ModelStream,
 };
@@ -50,34 +53,21 @@ pub struct ChatCompletions;
 
 // ==================== 1. Outbound Request Encoding & Token Estimation ====================
 
-fn has_live_image_part(parts: Option<&Vec<Value>>) -> bool {
-    parts.is_some_and(|arr| {
-        arr.iter().any(|p| {
-            p["type"].as_str() == Some("image")
-                && p["mediaType"].as_str().is_some_and(|s| !s.is_empty())
-                && p["data"].as_str().is_some_and(|s| !s.is_empty())
-        })
-    })
-}
-
 fn chat_user_multimodal_content_blocks(content: &str, parts: &[Value]) -> Vec<Value> {
     let mut blocks = Vec::new();
     let mut saw_text_part = false;
     for part in parts {
         match part["type"].as_str() {
             Some("text") => {
-                saw_text_part = true;
                 if let Some(t) = part["text"].as_str()
                     && !t.is_empty()
                 {
+                    saw_text_part = true;
                     blocks.push(json!({"type": "text", "text": t}));
                 }
             }
             Some("image") => {
-                if let (Some(mime), Some(data)) = (
-                    part["mediaType"].as_str().filter(|s| !s.is_empty()),
-                    part["data"].as_str().filter(|s| !s.is_empty()),
-                ) {
+                if let Some((mime, data)) = live_image_part(part) {
                     blocks.push(json!({
                         "type": "image_url",
                         "image_url": {"url": format!("data:{mime};base64,{data}")}
@@ -152,22 +142,50 @@ fn push_chat_user_blocks(messages: &mut Vec<Value>, blocks: Vec<Value>) {
     }));
 }
 
-fn extract_assistant_text<'a>(message: &'a Value, fallback: &'a str) -> Cow<'a, str> {
-    let mut text_collected = String::new();
-    if let Some(blocks) = message.get("blocks").and_then(Value::as_array) {
-        for b in blocks {
-            if b["type"].as_str() == Some("text")
-                && let Some(t) = b["text"].as_str()
-            {
-                text_collected.push_str(t);
+fn push_chat_assistant(messages: &mut Vec<Value>, content: &str, reasoning_content: Option<&str>) {
+    let incoming_rc = reasoning_content.filter(|s| !s.is_empty());
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|m| m["role"] == "assistant" && m.get("tool_calls").is_none())
+    {
+        if !content.is_empty() {
+            match last.get_mut("content") {
+                Some(Value::String(prev)) => {
+                    if prev.is_empty() {
+                        *prev = content.to_owned();
+                    } else {
+                        prev.push_str("\n\n");
+                        prev.push_str(content);
+                    }
+                }
+                _ => {
+                    last["content"] = json!(content);
+                }
+            }
+        } else if !last.get("content").is_some_and(Value::is_string) {
+            last["content"] = json!("");
+        }
+        if let Some(rc) = incoming_rc {
+            match last.get_mut("reasoning_content") {
+                Some(Value::String(prev_rc)) if !prev_rc.is_empty() => {
+                    prev_rc.push_str("\n\n");
+                    prev_rc.push_str(rc);
+                }
+                _ => {
+                    last["reasoning_content"] = json!(rc);
+                }
             }
         }
+        return;
     }
-    if !text_collected.is_empty() {
-        Cow::Owned(text_collected)
-    } else {
-        Cow::Borrowed(fallback)
+    let mut wire = json!({
+        "role": "assistant",
+        "content": content,
+    });
+    if let Some(rc) = incoming_rc {
+        wire["reasoning_content"] = json!(rc);
     }
+    messages.push(wire);
 }
 
 pub(crate) fn wire_input(payload: &Value) -> Value {
@@ -175,38 +193,10 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
         .get("messages")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let mut source_msgs = raw_all;
-    let mut trailing_layer7_notices: Vec<&str> = Vec::new();
-    while source_msgs.len() >= 2 {
-        let prev = &source_msgs[source_msgs.len() - 2];
-        let tail = &source_msgs[source_msgs.len() - 1];
-        if prev["role"].as_str() == Some("assistant")
-            && prev["synthetic"].as_bool() == Some(true)
-            && let Some(tcs) = prev["toolCalls"].as_array()
-            && tcs.len() == 1
-            && let Some(tname) = tcs[0]["name"].as_str()
-            && LAYER7_NOTICE_NAMES.contains(&tname)
-            && tail["role"].as_str() == Some("tool")
-            && tcs[0]["id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty() && tail["callId"].as_str() == Some(id))
-        {
-            source_msgs = &source_msgs[..source_msgs.len() - 2];
-            if let Some(txt) = tail
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                trailing_layer7_notices.push(txt);
-            }
-        } else {
-            break;
-        }
-    }
-    trailing_layer7_notices.reverse();
+    let (source_msgs, trailing_layer7_notices) = strip_trailing_layer7_notices(raw_all);
 
     let mut messages: Vec<Value> = Vec::with_capacity(source_msgs.len() + 1);
-    let mut synthetic_calls: HashMap<String, (String, String)> = HashMap::new();
+    let mut synthetic_calls = SyntheticCallsMap::new();
 
     for message in source_msgs {
         let role = message.get("role").and_then(Value::as_str);
@@ -226,70 +216,40 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
 
         match role {
             Some("tool") => {
-                let call_id = message
-                    .get("callId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let is_synthetic_tool =
-                    is_synthetic || (!call_id.is_empty() && synthetic_calls.contains_key(call_id));
-                if is_synthetic_tool {
-                    let (recorded_name, recorded_args) = synthetic_calls
-                        .get(call_id)
-                        .map(|(n, a)| (n.as_str(), a.as_str()))
-                        .unwrap_or(("", ""));
-                    let tool_name = if !recorded_name.is_empty() {
-                        recorded_name
-                    } else {
-                        message
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("runtime_event")
-                    };
-                    if tool_name == "compacted_context_anchor" {
-                        if has_live_image_part(parts_arr) {
-                            push_chat_user_blocks(
-                                &mut messages,
-                                chat_user_multimodal_content_blocks(
-                                    content_str,
-                                    parts_arr.unwrap(),
-                                ),
-                            );
-                        } else {
-                            push_chat_user_text(&mut messages, content_str);
-                        }
-                    } else {
-                        let trimmed_args = recorded_args.trim();
-                        let event_text = if !trimmed_args.is_empty() && trimmed_args != "{}" {
-                            format!(
-                                "<runtime_event name=\"{tool_name}\">\n<arguments>{trimmed_args}</arguments>\n<result>{content_str}</result>\n</runtime_event>"
-                            )
-                        } else {
-                            format!(
-                                "<runtime_event name=\"{tool_name}\">{content_str}</runtime_event>"
-                            )
-                        };
-                        if has_live_image_part(parts_arr)
-                            && let Some(parts) = parts_arr
-                        {
-                            let mut event_blocks =
-                                vec![json!({"type": "text", "text": event_text})];
-                            for p in parts {
-                                if p["type"].as_str() == Some("image")
-                                    && let (Some(mime), Some(data)) = (
-                                        p["mediaType"].as_str().filter(|s| !s.is_empty()),
-                                        p["data"].as_str().filter(|s| !s.is_empty()),
-                                    )
-                                {
-                                    event_blocks.push(json!({
-                                        "type": "image_url",
-                                        "image_url": {"url": format!("data:{mime};base64,{data}")}
-                                    }));
-                                }
+                if let Some(proj) =
+                    resolve_synthetic_tool_projection(message, content_str, &mut synthetic_calls)
+                {
+                    match proj {
+                        SyntheticToolProjection::RawAnchor { content } => {
+                            if has_live_image_part(parts_arr) {
+                                push_chat_user_blocks(
+                                    &mut messages,
+                                    chat_user_multimodal_content_blocks(
+                                        content,
+                                        parts_arr.unwrap(),
+                                    ),
+                                );
+                            } else {
+                                push_chat_user_text(&mut messages, content);
                             }
-                            push_chat_user_blocks(&mut messages, event_blocks);
-                        } else {
-                            push_chat_user_text(&mut messages, &event_text);
+                        }
+                        SyntheticToolProjection::RuntimeEvent { text } => {
+                            if has_live_image_part(parts_arr)
+                                && let Some(parts) = parts_arr
+                            {
+                                let mut event_blocks = vec![json!({"type": "text", "text": text})];
+                                for p in parts {
+                                    if let Some((mime, data)) = live_image_part(p) {
+                                        event_blocks.push(json!({
+                                            "type": "image_url",
+                                            "image_url": {"url": format!("data:{mime};base64,{data}")}
+                                        }));
+                                    }
+                                }
+                                push_chat_user_blocks(&mut messages, event_blocks);
+                            } else {
+                                push_chat_user_text(&mut messages, &text);
+                            }
                         }
                     }
                     continue;
@@ -302,12 +262,7 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
                     && let Some(parts) = parts_arr
                 {
                     for p in parts {
-                        if p["type"].as_str() == Some("image")
-                            && let (Some(mime), Some(_)) = (
-                                p["mediaType"].as_str().filter(|s| !s.is_empty()),
-                                p["data"].as_str().filter(|s| !s.is_empty()),
-                            )
-                        {
+                        if let Some((mime, _)) = live_image_part(p) {
                             let bytes = p["bytes"].as_u64().unwrap_or(0);
                             let ref_str = p
                                 .get("ref")
@@ -340,49 +295,15 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
                 if is_synthetic {
                     // Project synthetic runtime tool pairs onto `role: "user"` messages rather
                     // than emitting undeclared `tool_calls` or synthetic `reasoning_content: ""`.
-                    for tc in tcs {
-                        if let Some(cid) = tc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let name = tc
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
-                            let args = match tc.get("arguments") {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(v) if !v.is_null() => v.to_string(),
-                                _ => String::new(),
-                            };
-                            synthetic_calls.insert(cid.to_owned(), (name, args));
-                        }
-                    }
+                    record_synthetic_calls(tcs, &mut synthetic_calls);
                     let final_text = extract_assistant_text(message, content_str);
                     if !final_text.is_empty() {
-                        if let Some(last) = messages.last_mut().filter(|m| {
-                            m["role"] == "assistant"
-                                && m.get("tool_calls").is_none()
-                                && m.get("reasoning_content").is_none()
-                        }) && let Some(Value::String(prev)) = last.get_mut("content")
-                        {
-                            if prev.is_empty() {
-                                *prev = final_text.into_owned();
-                            } else {
-                                prev.push_str("\n\n");
-                                prev.push_str(&final_text);
-                            }
-                        } else {
-                            messages.push(json!({
-                                "role": "assistant",
-                                "content": final_text,
-                            }));
-                        }
+                        push_chat_assistant(&mut messages, &final_text, None);
                     }
                     continue;
                 }
 
+                clear_real_tool_calls(tcs, &mut synthetic_calls);
                 let calls: Vec<Value> = tcs
                     .iter()
                     .map(|call| {
@@ -398,7 +319,7 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
                     .collect();
                 let mut wire = json!({
                     "role": "assistant",
-                    "content": message.get("content"),
+                    "content": content_str,
                     "tool_calls": calls
                 });
                 if !reasoning_content.is_empty() {
@@ -407,11 +328,15 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
                 messages.push(wire);
             }
             Some("assistant") => {
-                let mut wire = json!({"role": "assistant", "content": message.get("content")});
-                if !reasoning_content.is_empty() {
-                    wire["reasoning_content"] = json!(reasoning_content);
+                if is_synthetic {
+                    let final_text = extract_assistant_text(message, content_str);
+                    if !final_text.is_empty() {
+                        push_chat_assistant(&mut messages, &final_text, None);
+                    }
+                    continue;
                 }
-                messages.push(wire);
+                let rc = (!reasoning_content.is_empty()).then_some(reasoning_content.as_str());
+                push_chat_assistant(&mut messages, content_str, rc);
             }
             Some("user") => {
                 if has_live_image_part(parts_arr) {
@@ -491,10 +416,7 @@ pub(crate) fn estimate_input_tokens(payload: &Value) -> usize {
         for m in msgs {
             if let Some(parts) = m.get("parts").and_then(Value::as_array) {
                 for p in parts {
-                    if p["type"].as_str() == Some("image")
-                        && p["mediaType"].as_str().is_some_and(|s| !s.is_empty())
-                        && p["data"].as_str().is_some_and(|s| !s.is_empty())
-                    {
+                    if live_image_part(p).is_some() {
                         has_images = true;
                         vision_tokens =
                             vision_tokens.saturating_add(estimate_image_part_tokens(p));
@@ -509,7 +431,9 @@ pub(crate) fn estimate_input_tokens(payload: &Value) -> usize {
     let mut stripped = payload.clone();
     if let Some(msgs) = stripped.get_mut("messages").and_then(Value::as_array_mut) {
         for m in msgs {
-            if let Some(obj) = m.as_object_mut() {
+            if has_live_image_part(m.get("parts").and_then(Value::as_array))
+                && let Some(obj) = m.as_object_mut()
+            {
                 obj.remove("parts");
             }
         }

@@ -1,6 +1,6 @@
 # `runtime/collaboration/` — 跨对话协作、收件箱与防死锁等待图（L4）
 
-本目录位于 L4 执行内核（父模块 [../collaboration.rs](../collaboration.rs)，crate 私有），严格位于 [../host.rs](../host.rs) 与 [../sideband.rs](../sideband.rs) 之上、`execution/` 之下，零依赖 L5 `session/`。实现多对话树间持久化消息投递、同步 DFS 防死锁等待图及 5 个 `conversation_*` 协作协议。
+本目录位于 L4 执行内核（父模块 [../collaboration.rs](../collaboration.rs)，crate 私有），严格位于 [../host.rs](../host.rs) 与 [../sideband.rs](../sideband.rs) 之上、`execution/` 之下，零依赖 L5 `session/`。实现多对话树间持久化消息投递、同步 DFS 防死锁等待图及 6 个 `conversation_*` 协作协议。
 
 ## 文件说明
 
@@ -12,5 +12,5 @@
 | [spawn.rs](spawn.rs) | `conversation_spawn` 参数解析与校验（含可选 `skills` 上限 64 项与严禁 `metadata`） |
 | [observe.rs](observe.rs) | `conversation_observe` 参数解析、即时快照与阻塞等待变化（集成 `WaitLease`） |
 | [ask.rs](ask.rs) | `conversation_ask` 参数解析与基于 `&Arc<SessionCore>` + `run_sideband` 的目标对话非侵入只读咨询 `run_conversation_ask` |
-| [send.rs](send.rs) | `conversation_send` 参数解析与短锁收件箱投递预备 `prepare_conversation_send_locked`（校验 `p1.`/`<sha256>` 拒绝裸 UUID、覆盖 `continuation.p1`/`digest` 与 `backgrounded` 生产者、多跳保留原 `callRef`，对 `closed` 目标返回带 `retention`/`closedAt`/`canAsk`/`hint` 的 `409 target-closed`） |
-| [cancel.rs](cancel.rs) | `conversation_cancel` 与严格 `additionalProperties: false` 的 `conversation_close` 参数解析 |
+| [send.rs](send.rs) | `conversation_send` 参数解析与短锁收件箱投递预备 `prepare_conversation_send_locked`（校验 `p1.`/`<sha256>` 拒绝裸 UUID、覆盖 `continuation.p1`/`digest` 与 `backgrounded` 生产者、多跳保留原 `callRef`，对 `closed` 或 `closing` 目标返回纯结构 `409 target-closed` 含 `{ conversationId, retention, canAsk: true, closedAt? }` 且零 `details.hint`） |
+| [cancel.rs](cancel.rs) | `conversation_cancel` 与严格 `additionalProperties: false`（禁止 `.trim()`、违规返回 `400 invalid-arguments`）的 `conversation_close` 参数解析 |

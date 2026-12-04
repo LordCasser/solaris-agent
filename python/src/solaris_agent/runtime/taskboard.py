@@ -196,10 +196,10 @@ async def check_task_board_clean_on_settle(
 
     new_reminded_rev = board["rev"]
 
-    def _append_board_reminder() -> None:
+    def _append_board_reminder() -> bool:
         cur = host.get_conversation(conversation_id)
-        if cur is None:
-            return
+        if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(conversation_id):
+            return False
         ex = build_task_board_clean_reminder_exchange(
             rev=board["rev"],
             in_progress_ids=in_progress_ids,
@@ -216,9 +216,10 @@ async def check_task_board_clean_on_settle(
             message_change(conversation_id, t_msg),
             conversation_change(upd),
         ])
+        return True
 
-    await host.run_with_commit_lock(_append_board_reminder)
-    return True, new_reminded_rev
+    wrote = await host.run_with_commit_lock(_append_board_reminder)
+    return wrote, (new_reminded_rev if wrote else last_reminded_rev)
 
 
 async def execute_task_board_tool(
@@ -244,6 +245,8 @@ async def execute_task_board_tool(
             tb_cfg = profile.task_board
             if live_conv is None or tb_cfg is None:
                 raise ServiceError("unknown-tool", 400)
+            if live_conv.get("lifecycle") == "closed" or host.is_closing(conversation_id):
+                raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
             existing = load_task_board(host.records, conversation_id)
             next_board = apply_task_board_update(
                 conversation_id=conversation_id,

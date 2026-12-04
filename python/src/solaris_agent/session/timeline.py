@@ -236,6 +236,8 @@ def rewind_to_safe_point(
                 restored_meta["limitOverrides"] = clone(live_meta["limitOverrides"])
             else:
                 restored_meta.pop("limitOverrides", None)
+            if "rootConversationId" not in restored_meta and isinstance(live_meta.get("rootConversationId"), str) and live_meta["rootConversationId"]:
+                restored_meta["rootConversationId"] = live_meta["rootConversationId"]
         # Always write session:meta inside the forkNode batch so branch-scoped reads and head forks
         # on the new branch observe preserved live session globals + restored foregroundConversationId.
         changes.append({"id": SESSION_META_KEY, "value": restored_meta})

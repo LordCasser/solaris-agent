@@ -177,7 +177,7 @@ impl ConversationTurnDriver {
                     conv: Value::Null,
                 });
             };
-            if conv["lifecycle"].as_str() == Some("closed") {
+            if st.is_conv_record_closed_or_closing(&self.cid, &conv) {
                 return Ok(BoundaryResult {
                     action: BoundaryAction::Cancelled,
                     conv: Value::Null,

@@ -38,7 +38,7 @@ import {
   selectMessageToolArguments,
 } from '../tools/arguments.js';
 import { storeEvidence } from '../tools/evidence.js';
-import { errorContent, projectedToolReceipt } from '../tools/projection.js';
+import { boundedErrorReceiptAndRecord, errorContent, projectedToolReceipt } from '../tools/projection.js';
 import { callChange, newCallRef, parseCall, type CallRecord } from '../tools/records.js';
 import { argumentViolation, type Schema } from '../tools/schema.js';
 import { SUBMIT_TURN_OUTPUT_NAME } from '../tools/submitTurnOutput.js';
@@ -124,8 +124,13 @@ export async function executeToolBatch(
       };
     });
 
+    let abortedBeforeAdmit = false;
     await ctx.host.runWithCommitLock(async () => {
-      const conv = ctx.host.getConversation(cid)!;
+      const conv = ctx.host.getConversation(cid);
+      if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+        abortedBeforeAdmit = true;
+        return;
+      }
       const stamp = now();
       const nextConv: ConversationRecord = { ...conv, messageCount: conv.messageCount + 1 };
       const callChanges: Change[] = batchEntries.map(entry =>
@@ -213,6 +218,7 @@ export async function executeToolBatch(
       ctx.host.commitChanges(changes);
       ctx.host.adoptConversation(nextConv);
     });
+    if (abortedBeforeAdmit) return;
 
     const batchTerminal = new Map<string, BatchTerminalEntry>();
     const nonAckRefs = new Set<string>();
@@ -222,6 +228,8 @@ export async function executeToolBatch(
 
     const commitCallTerminal = async (entry: BatchEntry, update: CallTerminalUpdate): Promise<void> => {
       await ctx.host.runWithCommitLock(async () => {
+        const liveConv = ctx.host.getConversation(cid);
+        if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
         const existingRaw = ctx.host.records.get(`call:${entry.callRef}`);
         const existing = isJsonObject(existingRaw) ? parseCall(entry.callRef, existingRaw) : undefined;
         const order = schedulingEnabled ? nextScheduleTerminalOrder(ctx.host.records, turnId) : undefined;
@@ -272,13 +280,18 @@ export async function executeToolBatch(
       schedulingTurn.notify();
     };
 
-    const failCallImmediately = (entry: BatchEntry, code: string, message: string): void => {
-      const content = errorContent(code, message);
+    const failCallImmediately = (
+      entry: BatchEntry,
+      code: string,
+      message: string,
+      details?: Record<string, unknown>,
+    ): void => {
+      const bounded = boundedErrorReceiptAndRecord(code, message, details);
       const p = commitCallTerminal(entry, {
         status: 'failed',
-        content,
+        content: bounded.content,
         isError: true,
-        error: { code, message },
+        error: bounded.error,
         dispatchStarted: false,
       });
       allCallPromises.push(p);
@@ -428,20 +441,20 @@ export async function executeToolBatch(
         let blockedResult: { code: 'tool-disabled' | 'tool-changed' | 'cancelled'; message: string } | null = null;
 
         await ctx.host.runWithCommitLock(async () => {
+          conv = ctx.host.getConversation(cid);
+          if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+            blockedResult = { code: 'cancelled', message: 'Conversation closed.' };
+            return;
+          }
           if (callSignal.aborted) {
             blockedResult = { code: 'cancelled', message: 'Tool call cancelled before execution started.' };
           } else {
-            conv = ctx.host.getConversation(cid);
-            if (conv === undefined) {
-              blockedResult = { code: 'tool-disabled', message: `Conversation "${cid}" no longer exists.` };
+            const checked = recheckDomainToolBeforeDispatch(ctx, conv, entry.name, entry.expectedFingerprint);
+            if (!checked.ok) {
+              blockedResult = { code: checked.code, message: checked.message };
             } else {
-              const checked = recheckDomainToolBeforeDispatch(ctx, conv, entry.name, entry.expectedFingerprint);
-              if (!checked.ok) {
-                blockedResult = { code: checked.code, message: checked.message };
-              } else {
-                liveDef = checked.def;
-                execLeaseBox.release = ctx.host.acquireToolLease(liveDef);
-              }
+              liveDef = checked.def;
+              execLeaseBox.release = ctx.host.acquireToolLease(liveDef);
             }
           }
 
@@ -724,7 +737,12 @@ export async function executeToolBatch(
         callRef: entry.callRef,
         mode,
         start: async callSignal => {
-          const conv = ctx.host.getConversation(cid)!;
+          const conv = ctx.host.getConversation(cid);
+          if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+            nonAckRefs.delete(entry.callRef);
+            resolve();
+            return;
+          }
           // Point 1 atomic pre-dispatch re-check BEFORE `parse` / `referencePrepared` / `evaluateToolApproval`
           const preApprovalCheck = recheckDomainToolBeforeDispatch(ctx, conv, entry.name, entry.expectedFingerprint);
           if (!preApprovalCheck.ok) {
@@ -781,23 +799,43 @@ export async function executeToolBatch(
           }
           const persistedPrepared = referencePrepared(preparedArgs, ctx.host.artifactsDir);
           const approvalMeta = ctx.frozenConversationMetadata(conv);
-          const approval = await evaluateToolApproval(
-            approvalDef,
-            preparedArgs,
-            {
-              sessionId: ctx.host.sessionId,
-              conversationId: cid,
-              parentConversationId: conv.parentId,
-              depth: conv.depth,
-              profileKey: conv.profileKey,
-              turnId,
-              callId: entry.callId,
-              callRef: entry.callRef,
-              name: approvalDef.name,
-              ...(approvalMeta === undefined ? {} : { conversationMetadata: approvalMeta }),
-            },
-            batchProfile.humanInteraction?.approvalPolicy,
+          const approvalOrAborted = await raceWithAbort(
+            evaluateToolApproval(
+              approvalDef,
+              preparedArgs,
+              {
+                sessionId: ctx.host.sessionId,
+                conversationId: cid,
+                parentConversationId: conv.parentId,
+                depth: conv.depth,
+                profileKey: conv.profileKey,
+                turnId,
+                callId: entry.callId,
+                callRef: entry.callRef,
+                name: approvalDef.name,
+                ...(approvalMeta === undefined ? {} : { conversationMetadata: approvalMeta }),
+              },
+              batchProfile.humanInteraction?.approvalPolicy,
+            ),
+            AbortSignal.any([callSignal, effectiveBatchSignal]),
           );
+          if (approvalOrAborted === 'aborted') {
+            nonAckRefs.delete(entry.callRef);
+            try {
+              await commitCallTerminal(entry, {
+                status: 'not-executed',
+                content: errorContent('cancelled', 'Tool approval cancelled.'),
+                isError: true,
+                error: { code: 'cancelled' },
+                prepared: preparedArgs,
+                dispatchStarted: false,
+              });
+            } finally {
+              resolve();
+            }
+            return;
+          }
+          const approval = approvalOrAborted;
 
           if (approval.action === 'deny') {
             nonAckRefs.delete(entry.callRef);
@@ -836,6 +874,10 @@ export async function executeToolBatch(
                 timeoutMs,
                 timeoutBehavior: 'deny_and_fail',
                 buildExtraChanges: interactionId => {
+                  const liveConv = ctx.host.getConversation(cid);
+                  if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+                    throw new ServiceError('conversation-closed', 409, { conversationId: cid });
+                  }
                   const rawCall = ctx.host.records.get(`call:${entry.callRef}`);
                   const base = isJsonObject(rawCall)
                     ? parseCall(entry.callRef, rawCall)
@@ -867,15 +909,17 @@ export async function executeToolBatch(
               exitHitl();
               exitSuspend();
               nonAckRefs.delete(entry.callRef);
-              const code = err instanceof ServiceError ? err.code : 'tool-error';
-              await commitCallTerminal(entry, {
-                status: 'failed',
-                content: errorContent(code, 'Failed to create tool approval request.'),
-                isError: true,
-                error: { code },
-                prepared: preparedArgs,
-                dispatchStarted: false,
-              }).catch(() => undefined);
+              if (!(err instanceof ServiceError && (err.code === 'conversation-closed' || err.code === 'session-closed'))) {
+                const code = err instanceof ServiceError ? err.code : 'tool-error';
+                await commitCallTerminal(entry, {
+                  status: 'failed',
+                  content: errorContent(code, 'Failed to create tool approval request.'),
+                  isError: true,
+                  error: { code },
+                  prepared: preparedArgs,
+                  dispatchStarted: false,
+                }).catch(() => undefined);
+              }
               resolve();
               return;
             }
@@ -942,6 +986,18 @@ export async function executeToolBatch(
                     prepared: preparedArgs,
                     dispatchStarted: false,
                   });
+                  schedulingTurn.scheduler.finishWithoutSlot(entry.callRef);
+                  resolve();
+                  return;
+                }
+
+                const liveConvAfterApproval = ctx.host.getConversation(cid);
+                if (
+                  liveConvAfterApproval === undefined
+                  || liveConvAfterApproval.lifecycle === 'closed'
+                  || ctx.host.isClosing(cid)
+                ) {
+                  nonAckRefs.delete(entry.callRef);
                   schedulingTurn.scheduler.finishWithoutSlot(entry.callRef);
                   resolve();
                   return;
@@ -1051,7 +1107,8 @@ export async function commitBatchReceipts(
   schedulingEnabled: boolean,
 ): Promise<void> {
   await ctx.host.runWithCommitLock(async () => {
-    const conv = ctx.host.getConversation(cid)!;
+    const conv = ctx.host.getConversation(cid);
+    if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
     const ackCallChanges: Change[] = [];
     const messageChanges: Change[] = [];
     let cursor = conv.messageCount;

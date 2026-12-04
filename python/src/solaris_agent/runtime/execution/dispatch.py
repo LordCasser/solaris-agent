@@ -13,7 +13,12 @@ from ..context.selection import resolve_conversation_context_tokens
 from ..interaction import ASK_USER_TOOL_NAME
 from ..scheduler.turn_scheduler import ScheduledCall
 from ..tools.arguments import reference_prepared
-from ..tools.records import call_change, error_content, next_schedule_terminal_order
+from ..tools.records import (
+    bounded_error_receipt_and_record,
+    call_change,
+    error_content,
+    next_schedule_terminal_order,
+)
 from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME
 from .builtins import (
     schedule_ask_user_call,
@@ -69,6 +74,14 @@ class BatchContext:
         self.batch_size = max(1, batch_size)
         providers = pinned_core.providers if pinned_core is not None else driver.host.providers
         conv = driver.host.get_conversation(driver.cid)
+        deleg = getattr(profile, "delegation", None)
+        self.caller_can_spawn = bool(
+            deleg is not None
+            and isinstance(conv, dict)
+            and conv.get("remainingDepth", 0) > 0
+            and deleg.get("maxActiveChildren", 0) > 0
+            and bool(deleg.get("allowedProfiles"))
+        )
         self.context_tokens = resolve_conversation_context_tokens(providers, profile, conv)
         self.effective_output_limit = resolve_tool_output_limit(
             self.context_tokens,
@@ -99,6 +112,13 @@ class BatchContext:
         dispatch_started: bool | None = None,
     ) -> None:
         host = self.driver.host
+        live_conv = host.get_conversation(self.driver.cid)
+        if (
+            not isinstance(live_conv, dict)
+            or live_conv.get("lifecycle") == "closed"
+            or (hasattr(host, "is_closing") and host.is_closing(self.driver.cid))
+        ):
+            return
         existing = host.records.get(f"call:{entry['callRef']}")
         existing_dict = dict(existing) if isinstance(existing, dict) else {}
         order = next_schedule_terminal_order(host.records, self.turn_id) if self.scheduling_enabled else None
@@ -199,20 +219,40 @@ class BatchContext:
         }
         self.scheduling_turn.notify()
 
-    def fail_immediately(self, entry: dict[str, Any], code: str, message: str) -> None:
+    def fail_immediately(
+        self,
+        entry: dict[str, Any],
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        receipt_content, err_record = bounded_error_receipt_and_record(code, message, details)
+        self.fail_immediately_bounded(entry, receipt_content, err_record)
+
+    def fail_immediately_bounded(
+        self,
+        entry: dict[str, Any],
+        receipt_content: str,
+        error_record: dict[str, Any],
+    ) -> None:
         fut: asyncio.Future[None] = self.loop.create_future()
         self.all_call_futures.append(fut)
 
         async def _run() -> None:
             try:
-                await self.commit_call_terminal(
-                    entry,
-                    status="failed",
-                    content=error_content(code, message),
-                    is_error=True,
-                    error={"code": code, "message": message},
-                    dispatch_started=False,
-                )
+                if not getattr(self.driver.host, "_closed", False):
+                    await self.commit_call_terminal(
+                        entry,
+                        status="failed",
+                        content=receipt_content,
+                        is_error=True,
+                        error=error_record,
+                        dispatch_started=False,
+                    )
+            except Exception as exc:
+                if getattr(exc, "code", None) != "session-closed":
+                    raise
             finally:
                 if not fut.done():
                     fut.set_result(None)
@@ -232,15 +272,16 @@ class BatchContext:
 
             async def _settle() -> None:
                 try:
-                    await self.commit_call_terminal(
-                        entry,
-                        status="not-executed",
-                        content=error_content("cancelled", "Queued tool call was cancelled."),
-                        is_error=True,
-                        error={"code": "cancelled"},
-                        prepared=prepared,
-                        dispatch_started=False,
-                    )
+                    if not self.driver._cancel_event.is_set():
+                        await self.commit_call_terminal(
+                            entry,
+                            status="not-executed",
+                            content=error_content("cancelled", "Queued tool call was cancelled."),
+                            is_error=True,
+                            error={"code": "cancelled"},
+                            prepared=prepared,
+                            dispatch_started=False,
+                        )
                 finally:
                     self.non_ack_refs.discard(entry["callRef"])
                     if not fut.done():
@@ -265,7 +306,9 @@ async def commit_batch_receipts(
 
     def _write() -> None:
         conv = host.get_conversation(cid)
-        if conv is None:
+        if conv is None or conv.get("lifecycle") == "closed" or (
+            hasattr(host, "is_closing") and host.is_closing(cid)
+        ):
             return
         ack_call_changes: list[dict[str, Any]] = []
         receipt_changes: list[dict[str, Any]] = []

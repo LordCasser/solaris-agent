@@ -10,7 +10,7 @@ import {
 } from '../src/records/synthetic.js';
 import { buildConversationMessages } from '../src/runtime/context/messages.js';
 
-test('synthetic exchanges materialize as 1 assistant(toolCalls) + k tool receipts, NEVER role=user, with reasoning_content="" on wire', () => {
+test('synthetic exchanges materialize as 1 assistant(toolCalls) + k tool receipts in history, NEVER role=user, and project to user <runtime_event> on chat-completions wire', () => {
   const consult = buildConsultedExchange({
     fromConversationId: 'main',
     question: 'What is the ETA?',
@@ -35,7 +35,7 @@ test('synthetic exchanges materialize as 1 assistant(toolCalls) + k tool receipt
   assert.equal(materialized[1]!.synthetic, true);
   assert.equal(materialized[2]!.role, 'tool');
   assert.equal(materialized[2]!.synthetic, true);
-  // Zero `role: 'user'` messages generated!
+  // Zero `role: 'user'` messages generated in durable history!
   assert.equal(materialized.some(m => m.role === 'user'), false);
 
   const logical = buildConversationMessages(materialized);
@@ -46,16 +46,18 @@ test('synthetic exchanges materialize as 1 assistant(toolCalls) + k tool receipt
   };
   const wire = wireInput(payload) as { messages: Record<string, unknown>[] };
 
-  const assistantWire = wire.messages[1]!;
-  assert.equal(assistantWire.role, 'assistant');
-  assert.equal(assistantWire.reasoning_content, '');
-  assert.equal('synthetic' in assistantWire, false, 'internal synthetic flag must not leak to provider JSON');
-  assert.ok(Array.isArray(assistantWire.tool_calls) && assistantWire.tool_calls.length === 2);
-
-  const toolWire1 = wire.messages[2]!;
-  const toolWire2 = wire.messages[3]!;
-  assert.equal(toolWire1.role, 'tool');
-  assert.equal(toolWire2.role, 'tool');
-  assert.equal('synthetic' in toolWire1, false);
-  assert.equal('synthetic' in toolWire2, false);
+  // v0.17.0: chat-completions projects synthetic tool pairs into a merged `role: 'user'` message
+  // with ZERO undeclared synthetic `tool_calls` and ZERO synthetic `reasoning_content: ''`.
+  assert.equal(wire.messages.length, 2);
+  assert.equal(wire.messages[0]!.role, 'system');
+  const projectedUser = wire.messages[1]!;
+  assert.equal(projectedUser.role, 'user');
+  assert.equal('synthetic' in projectedUser, false, 'internal synthetic flag must not leak to provider JSON');
+  assert.equal(wire.messages.some(m => 'tool_calls' in m), false);
+  assert.equal(wire.messages.some(m => 'reasoning_content' in m), false);
+  assert.equal(typeof projectedUser.content, 'string');
+  assert.ok((projectedUser.content as string).includes('<runtime_event name="conversation_consulted">'));
+  assert.ok((projectedUser.content as string).includes('5 minutes'));
+  assert.ok((projectedUser.content as string).includes('<runtime_event name="conversation_inbox_delivery">'));
+  assert.ok((projectedUser.content as string).includes('Build finished.'));
 });

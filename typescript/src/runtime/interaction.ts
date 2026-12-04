@@ -573,7 +573,7 @@ export class InteractionChannelImpl implements InteractionChannel {
       status: 'pending',
     };
 
-    const settled = this.ensureWaiter(record.interactionId).promise;
+    let settled!: Promise<InteractionRecord>;
 
     await this.port.runWithLock(async () => {
       if (this.closed) throw new ServiceError('session-closed', 503);
@@ -586,6 +586,7 @@ export class InteractionChannelImpl implements InteractionChannel {
       ];
       this.port.commitChanges(changes);
       this.records.set(record.interactionId, clone(record));
+      settled = this.ensureWaiter(record.interactionId).promise;
     });
 
     this.armTimer(record);

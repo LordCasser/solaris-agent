@@ -200,7 +200,7 @@ pub(crate) fn build_conversation_ask_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_send_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_send",
-        "Deliver a durable message to a non-closed conversation's inbox and optionally auto-wake idle persistent targets (paused targets queue durably without auto-waking; closed targets reject with target-closed—use conversation_ask for read-only questions or conversation_spawn for new work).",
+        "Deliver a durable message to a non-closed conversation's inbox and optionally auto-wake idle persistent targets (paused targets queue durably without auto-waking; closed targets reject with target-closed—use conversation_ask for read-only questions).",
         json!({
             "type": "object",
             "required": ["targetId", "content"],

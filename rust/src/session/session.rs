@@ -297,7 +297,7 @@ impl Session {
     }
 
     pub(crate) fn is_busy_locked(&self, st: &SessionState) -> bool {
-        if self.any_driver_running() {
+        if self.any_driver_running() || st.has_any_closing_conversations() {
             return true;
         }
         !st.journal.is_point_ready()
@@ -592,8 +592,12 @@ impl Session {
             let id = conversation_id
                 .map(str::to_owned)
                 .unwrap_or_else(|| Self::foreground_id_locked(st));
-            if st.get_conversation(&id).is_none() {
-                return Err(Error::new("conversation-not-found", 404)
+            let conv = st.get_conversation(&id).ok_or_else(|| {
+                Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": id}))
+            })?;
+            if st.is_conv_record_closed_or_closing(&id, &conv) {
+                return Err(Error::new("conversation-closed", 409)
                     .with_details(json!({"conversationId": id})));
             }
             Ok(id)
@@ -637,44 +641,53 @@ impl Session {
             if running_notifiers.is_empty() {
                 tokio::task::yield_now().await;
                 if !self.any_driver_running() {
-                    let (has_active_conv, pending_idle, seq_before) = self.with_state(|st| {
-                        let compatible = self.implementation_info_locked(st)["compatible"]
-                            .as_bool()
-                            == Some(true);
-                        let seq_now = st.journal.seq();
-                        let records = st.journal.working_set();
-                        let mut any_active = false;
-                        let mut cids = Vec::new();
-                        for (k, v) in records {
-                            if k.starts_with(CONVERSATION_PREFIX) && v.is_object() {
-                                let lc = v["lifecycle"].as_str();
-                                if lc == Some("active") {
-                                    any_active = true;
-                                } else if compatible
-                                    && lc == Some("idle")
-                                    && let Some(cid) = v["conversationId"].as_str()
-                                    && (!load_pending_directives(records, Some(cid), true)
-                                        .is_empty()
-                                        || (has_always_wake_inbox(records, cid)
-                                            && !has_pending_ask_user(records, cid)))
-                                {
-                                    cids.push(cid.to_owned());
+                    let (has_active_conv, has_closing, pending_idle, seq_before) =
+                        self.with_state(|st| {
+                            let compatible = self.implementation_info_locked(st)["compatible"]
+                                .as_bool()
+                                == Some(true);
+                            let has_closing = st.has_any_closing_conversations();
+                            let seq_now = st.journal.seq();
+                            let records = st.journal.working_set();
+                            let mut any_active = false;
+                            let mut cids = Vec::new();
+                            for (k, v) in records {
+                                if k.starts_with(CONVERSATION_PREFIX) && v.is_object() {
+                                    let lc = v["lifecycle"].as_str();
+                                    if lc == Some("active") {
+                                        any_active = true;
+                                    } else if compatible
+                                        && lc == Some("idle")
+                                        && let Some(cid) = v["conversationId"].as_str()
+                                        && !st.is_conversation_closing(cid)
+                                        && (!load_pending_directives(records, Some(cid), true)
+                                            .is_empty()
+                                            || (has_always_wake_inbox(records, cid)
+                                                && !has_pending_ask_user(records, cid)))
+                                    {
+                                        cids.push(cid.to_owned());
+                                    }
                                 }
                             }
-                        }
-                        Ok((any_active, cids, seq_now))
-                    })?;
-                    if !has_active_conv && pending_idle.is_empty() && !self.any_driver_running() {
+                            Ok((any_active, has_closing, cids, seq_now))
+                        })?;
+                    if !has_active_conv
+                        && !has_closing
+                        && pending_idle.is_empty()
+                        && !self.any_driver_running()
+                    {
                         return Ok(());
                     }
                     let drained_any = !pending_idle.is_empty();
                     for cid in pending_idle {
                         self.drain_one_follow_up(&cid).await;
                     }
-                    if !has_active_conv {
+                    if !has_active_conv && !has_closing {
                         if drained_any && !self.any_driver_running() {
-                            let seq_after = self.with_state(|st| Ok(st.journal.seq()))?;
-                            if seq_after == seq_before {
+                            let (seq_after, closing_after) = self.with_state(|st| {
+                                Ok((st.journal.seq(), st.has_any_closing_conversations()))
+                            })?;
+                            if seq_after == seq_before && !closing_after {
                                 return Ok(());
                             }
                         }
@@ -836,6 +849,7 @@ impl Session {
                     }
                 }
 
+                let mut auto_closed_ephemeral: HashSet<String> = HashSet::new();
                 for (key, val) in &records_snap {
                     if !key.starts_with(CONVERSATION_PREFIX) || !val.is_object() {
                         continue;
@@ -948,8 +962,16 @@ impl Session {
                         upd["messageCount"] = json!(cursor);
                         if upd["lifecycle"].as_str() == Some("active") {
                             if upd["retention"].as_str() == Some("ephemeral") {
+                                SessionCore::append_close_cleanup_locked(
+                                    &records_snap,
+                                    cid,
+                                    &stamp,
+                                    &mut changes,
+                                );
                                 upd["lifecycle"] = json!("closed");
                                 upd["closedAt"] = json!(stamp);
+                                upd["stagedBackfills"] = json!([]);
+                                auto_closed_ephemeral.insert(cid.to_owned());
                             } else {
                                 upd["lifecycle"] = json!("idle");
                             }
@@ -957,6 +979,14 @@ impl Session {
                         upd["updatedAt"] = json!(stamp);
                         changes.push(conversation_change(upd));
                     }
+                }
+                if !auto_closed_ephemeral.is_empty() {
+                    SessionCore::maybe_reset_foreground_on_close_locked(
+                        &st,
+                        &auto_closed_ephemeral,
+                        &stamp,
+                        &mut changes,
+                    );
                 }
 
                 if !changes.is_empty() {
@@ -1039,14 +1069,22 @@ impl ExecutionHost for Session {
 
     fn cancel_conversation(
         &self,
+        caller_id: Option<String>,
         cid: String,
         cascade_children: bool,
         request_id: Option<String>,
     ) -> BoxFuture<Result<Value>> {
         let sess = self.arc_self();
         Box::pin(async move {
-            sess.cancel_conversation(&cid, cascade_children, request_id.as_deref())
-                .await
+            sess.cancel_conversation_internal(
+                &cid,
+                cascade_children,
+                true,
+                request_id.as_deref(),
+                None,
+                caller_id.as_deref(),
+            )
+            .await
         })
     }
 

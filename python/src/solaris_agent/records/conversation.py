@@ -12,6 +12,7 @@ All keys follow the cross-language orthogonal namespace:
   - ``directive:<cid>:<requestId>``
 """
 
+from collections.abc import Mapping
 import json
 import math
 import re
@@ -150,6 +151,39 @@ def parse_pending_directive_key(key: str) -> tuple[str, str] | None:
 
 def session_meta_change(record: dict[str, Any]) -> dict[str, Any]:
     return {"id": SESSION_META_KEY, "value": record}
+
+
+def resolve_root_conversation_id(records: Mapping[str, Any]) -> str:
+    """Return persisted ``session:meta.rootConversationId`` with legacy v6 fallback ``'main'``."""
+    meta = records.get(SESSION_META_KEY)
+    if isinstance(meta, dict):
+        rcid = meta.get("rootConversationId")
+        if isinstance(rcid, str) and rcid:
+            return rcid
+    return "main"
+
+
+def maybe_reset_foreground_on_close(
+    records: Mapping[str, Any],
+    closed_ids: set[str],
+    *,
+    stamp: str,
+) -> dict[str, Any] | None:
+    """Reset ``session:meta.foregroundConversationId`` to ``rootConversationId`` if it fell into ``closed_ids``."""
+    if not closed_ids:
+        return None
+    meta = records.get(SESSION_META_KEY)
+    if not isinstance(meta, dict):
+        return None
+    root_id = resolve_root_conversation_id(records)
+    fg_id = meta.get("foregroundConversationId")
+    effective_fg = fg_id if isinstance(fg_id, str) and fg_id else root_id
+    if effective_fg in closed_ids and effective_fg != root_id:
+        upd_meta = clone(meta)
+        upd_meta["foregroundConversationId"] = root_id
+        upd_meta["updatedAt"] = stamp
+        return session_meta_change(upd_meta)
+    return None
 
 
 def session_overrides_change(record: dict[str, Any]) -> dict[str, Any]:
