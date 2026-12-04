@@ -36,7 +36,7 @@ import {
 import {
   DEFAULT_TOOL_GROUP,
   DEFAULT_TOOL_KIND,
-  RESERVED_TOOL_NAMES,
+  isReservedToolName,
   TOOL_GROUP,
   TOOL_KIND,
   TOOL_NAME,
@@ -290,7 +290,7 @@ function validateDomainToolBasics(raw: unknown): ToolDefinition {
   if (typeof raw.name !== 'string' || !TOOL_NAME.test(raw.name)) {
     throw new ServiceError('invalid-tool', 400, { field: 'name' });
   }
-  if (RESERVED_TOOL_NAMES.includes(raw.name)) {
+  if (isReservedToolName(raw.name)) {
     throw new ServiceError('reserved-tool-name', 400, { tool: raw.name });
   }
   if (typeof raw.description !== 'string' || raw.description.length === 0) {
@@ -544,13 +544,13 @@ export function buildHostSurfaceSnapshot(params: {
   for (const profile of profileMap.values()) {
     for (const targetId of profile.delegation?.allowedProfiles ?? []) {
       if (!profileMap.has(targetId)) {
-        throw new ServiceError('profile-not-found', 400, { profileId: targetId });
+        throw new ServiceError('profile-not-found', 404, { profileId: targetId });
       }
     }
   }
   const defaultProfileId = params.defaultProfileId ?? params.profiles[0]!.id;
   if (!profileMap.has(defaultProfileId)) {
-    throw new ServiceError('profile-not-found', 400, { profileId: defaultProfileId });
+    throw new ServiceError('profile-not-found', 404, { profileId: defaultProfileId });
   }
 
   // 3. Validate & build core tools (`startupMcpTools ∪ staticRegisteredTools`, strictly group === 'default')

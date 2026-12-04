@@ -216,6 +216,7 @@ pub(crate) fn derive_commit_watch_events(
     prev_records: &BTreeMap<String, Value>,
     prev_attempt_statuses: &HashMap<String, String>,
     profiles: Option<&BTreeMap<String, ProfileDefinition>>,
+    fallback_reasons: &HashMap<String, &'static str>,
     changes: &[Value],
     commit_seq: u64,
 ) -> Vec<Value> {
@@ -363,6 +364,9 @@ pub(crate) fn derive_commit_watch_events(
                     if let Some(mo) = next_max_out {
                         bev["maxOutputTokens"] = json!(mo);
                     }
+                    if let Some(&reason) = fallback_reasons.get(cid) {
+                        bev["fallbackReason"] = json!(reason);
+                    }
                     conv_state_events.push(bev);
                 }
             }
@@ -423,7 +427,7 @@ pub(crate) fn derive_commit_watch_events(
                 let transitioned = prev_status != Some(status);
                 seen_attempt_statuses.insert(id.to_owned(), status.to_owned());
                 if transitioned
-                    && matches!(status, "succeeded" | "failed" | "cancelled" | "interrupted")
+                    && matches!(status, "succeeded" | "failed" | "cancelled")
                     && let Some(valid_usage) = extract_valid_usage(val)
                     && let Some(cid) = val
                         .get("conversationId")
@@ -514,6 +518,7 @@ impl WatchEventSink for WatchHub {
         prev_records: &BTreeMap<String, Value>,
         prev_attempt_statuses: &HashMap<String, String>,
         profiles: Option<&BTreeMap<String, ProfileDefinition>>,
+        fallback_reasons: &HashMap<String, &'static str>,
         changes: &[Value],
         commit_seq: u64,
     ) -> Vec<Value> {
@@ -521,6 +526,7 @@ impl WatchEventSink for WatchHub {
             prev_records,
             prev_attempt_statuses,
             profiles,
+            fallback_reasons,
             changes,
             commit_seq,
         )

@@ -6,4 +6,4 @@
 
 | 文件 | 用途 |
 |---|---|
-| [selective-plan.md](selective-plan.md) | 指导压缩 `sideband` 基于不可分割的闭合单元列表 `[u_1..u_N]` 输出严格连续完整的 `keep` / `compact` 分区 JSON 计划，并保留关键引用便于后续 `recall_context` 坐标召回 |
+| [selective-plan.md](selective-plan.md) | 指导压缩 `sideband` 基于不可分割的闭合单元列表 `[u_1..u_N]` 输出符合 OpenAI `strict: true` Schema（全部 5 字段显式提供，`keep` 时 `summary`/`preservedRefs` 可为 `null`）的严格连续完整 `keep` / `compact` 分区 JSON 计划，并保留关键引用便于后续 `recall_context` 坐标召回 |

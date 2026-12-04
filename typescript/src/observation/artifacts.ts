@@ -79,7 +79,7 @@ export type ArtifactSource =
       readonly conversationId: string;
       readonly turnId?: string;
       readonly messageIndex: number;
-      readonly role: 'system' | 'user' | 'assistant' | 'tool';
+      readonly role: 'system' | 'user' | 'assistant' | 'tool' | 'event';
       readonly callRef?: string;
       readonly toolName?: string;
     };
@@ -658,7 +658,7 @@ function resolveOwnedArtifactTarget(params: {
     for (const part of entry.val.parts) {
       if (isJsonObject(part) && part.type === 'image' && part.artifactRef === artifactRef) {
         const role = entry.val.role;
-        const safeRole = role === 'system' || role === 'user' || role === 'assistant' || role === 'tool' ? role : 'user';
+        const safeRole = role === 'system' || role === 'user' || role === 'assistant' || role === 'tool' || role === 'event' ? role : 'user';
         const turnId = typeof entry.val.turnId === 'string' && entry.val.turnId.length > 0 ? entry.val.turnId : undefined;
         const callRef = typeof entry.val.callRef === 'string' && entry.val.callRef.length > 0 ? entry.val.callRef : undefined;
         const toolName = typeof entry.val.name === 'string' && entry.val.name.length > 0 ? entry.val.name : undefined;

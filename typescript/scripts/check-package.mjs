@@ -68,7 +68,7 @@ import {
   validateProvider,
 } from 'solaris-agent';
 
-assert.equal(SESSION_SCHEMA_VERSION, 6);
+assert.equal(SESSION_SCHEMA_VERSION, 7);
 assert.equal(DEFAULT_MODEL_RETRY_MAX_ATTEMPTS, 4);
 assert.equal(RETRYABLE_MODEL_CODES.has('stream-idle-timeout'), true);
 assert.equal(TRANSPORT_SOURCES.includes('send-exception'), true);
@@ -83,6 +83,11 @@ assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_close'), COLLABORATI
 assert.equal(RESERVED_TOOL_NAMES.includes('conversation_configure'), true);
 assert.equal(RESERVED_TOOL_NAMES.includes('route_handoff'), true);
 assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_configure'), COLLABORATION_TOOL_NAMES.indexOf('conversation_spawn') + 1);
+// v0.19.0: conversation_delegate reserved & ordered immediately before conversation_send; runtime event names reserved
+assert.equal(RESERVED_TOOL_NAMES.includes('conversation_delegate'), true);
+assert.equal(RESERVED_TOOL_NAMES.includes('delegation_assigned'), true);
+assert.equal(RESERVED_TOOL_NAMES.includes('delegation_settled'), true);
+assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_delegate'), COLLABORATION_TOOL_NAMES.indexOf('conversation_send') - 1);
 // v0.15.0: context-aware tool output limit constants & IEEE-754 resolvers
 assert.equal(TOOL_OUTPUT_BYTES_PER_TOKEN, 4);
 assert.equal(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, 0.10);
@@ -217,7 +222,7 @@ const protocol = {
       yield {
         type: 'result',
         text: JSON.stringify({
-          spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Pkg compacted summary.' }],
+          spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Pkg compacted summary.', preservedRefs: null }],
         }),
         stop: 'stop',
       };
@@ -290,6 +295,14 @@ const server = await createAgentServer({
   protocol,
 });
 assert.deepEqual(server.listSkills({ prefix: 'ops/' }).map(s => s.id), ['ops/smoke']);
+const modelDefaultsSnap = server.modelDefaults();
+assert.equal(server.modelDefaults(), modelDefaultsSnap, 'server.modelDefaults() MUST return cached O(1) snapshot');
+assert.equal(Object.isFrozen(modelDefaultsSnap), true);
+assert.equal(modelDefaultsSnap.defaultProfileId, 'coordinator');
+assert.equal(modelDefaultsSnap.profiles.coordinator.defaultModel, 'prov/fast');
+assert.equal(modelDefaultsSnap.profiles.coordinator.fallbackEffort, 'low');
+assert.equal('effectiveDefaultEffort' in modelDefaultsSnap.profiles.coordinator, false);
+assert.equal(modelDefaultsSnap.models['prov/fast'].protocol, 'chat-completions');
 
 const session = await server.createSession({
   sessionId: randomUUID(),
@@ -452,7 +465,7 @@ assert.ok(session.toolFacts({ branchId: branches[0].branchId, includeValues: fal
 const inspector = await server.inspectSession(session.sessionId);
 const inspView = inspector.view();
 assert.equal(inspView.sessionId, session.sessionId);
-assert.equal(inspView.schemaVersion, 6);
+assert.equal(inspView.schemaVersion, 7);
 assert.deepEqual(inspView.metadata, { title: 'Pkg Smoke', nested: { keepNull: null } });
 assert.equal(inspector.branches().length, 2);
 assert.equal(inspector.turns({ branchId: branches[0].branchId }).length, 1);
@@ -557,6 +570,11 @@ const CONSUMER_TS = `import {
   type ArtifactSource,
   type ArtifactSourceOptions,
   type AttemptRetryWatchEvent,
+  type BindingFallbackContext,
+  type BindingFallbackDecision,
+  type BindingFallbackPhase,
+  type BindingFallbackPolicy,
+  type BindingFallbackReason,
   type BranchSummary,
   type CompactionOutcome,
   type ConfigureConversationPatch,
@@ -587,6 +605,8 @@ const CONSUMER_TS = `import {
   type MessageSummariesOptions,
   type MessageSummary,
   type MessageSummaryPage,
+  type ModelCapabilitySummary,
+  type ModelDefaultsSnapshot,
   type ModelErrorDetails,
   type ModelMessage,
   type ModelRetryOptions,
@@ -596,6 +616,7 @@ const CONSUMER_TS = `import {
   type PostEventOptions,
   type PostEventResult,
   type ProbeResult,
+  type ProfileModelDefaults,
   type Provider,
   type ProviderAuth,
   type ProviderEndpoint,
@@ -603,6 +624,7 @@ const CONSUMER_TS = `import {
   type ProxyConfig,
   type ReadArtifactOptions,
   type RequestPurpose,
+  type ResolveBindingFallback,
   type ResolveSpawn,
   type RetryableModelCode,
   type ServerToolView,
@@ -709,10 +731,46 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void anthropicMessages;
   void ServiceError;
   void ModelError;
+  const defaultsSnap: ModelDefaultsSnapshot = server.modelDefaults();
+  const profDef: ProfileModelDefaults | undefined = defaultsSnap.profiles.coordinator;
+  const modelCap: ModelCapabilitySummary | undefined = defaultsSnap.models['prov/fast'];
+  const fbReason: BindingFallbackReason = 'model-unavailable';
+  const fbPhase: BindingFallbackPhase = 'execution';
+  const fbFn: ResolveBindingFallback = (ctx: BindingFallbackContext): BindingFallbackDecision => {
+    void ctx.liveDefaults;
+    return { action: 'fallback', effort: null };
+  };
+  const fbPolicy: BindingFallbackPolicy = fbFn;
+  void profDef?.fallbackEffort;
+  // @ts-expect-error legacy effectiveDefaultEffort was renamed to fallbackEffort with zero alias
+  void profDef?.effectiveDefaultEffort;
+  void modelCap;
+  void fbReason;
+  void fbPhase;
+  void fbPolicy;
   const session = await server.createSession({
     metadata: { worktree: '/tmp/wt' },
     initialTasks: [{ id: 'init', title: 'Setup', status: 'pending' }],
   });
+  void session.view().implementation?.invalidFallbackBindings;
+  // @ts-expect-error legacy invalidFallbacks was renamed to invalidFallbackBindings
+  void session.view().implementation?.invalidFallbacks;
+  // @ts-expect-error Session.journal is private internal storage and MUST NOT be public API
+  void session.journal;
+  const _badSideband1: SidebandSpec<string> = {
+    kind: 'inspect',
+    directivePrompt: 'check',
+    // @ts-expect-error snapshotOverride is internal-only and stripped from public SidebandSpec
+    snapshotOverride: undefined,
+  };
+  const _badSideband2: SidebandSpec<string> = {
+    kind: 'inspect',
+    directivePrompt: 'check',
+    // @ts-expect-error explicitFlags is internal-only and stripped from public SidebandSpec
+    explicitFlags: undefined,
+  };
+  void _badSideband1;
+  void _badSideband2;
   const handle: ConversationHandle = session.conversations.foreground();
   const closedRec: Promise<ConversationRecord> = session.conversations.close('w1');
   const closedViaHandle: Promise<ConversationRecord> = handle.close();
@@ -725,10 +783,10 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void configuredViaHandle;
   void changedField;
   void _bindEv;
-  const namedToolMsg: ModelMessage = { role: 'tool', callId: 'c1', name: 'runtime_event', content: 'ok', synthetic: true };
+  const eventMsg: ModelMessage = { role: 'event', event: 'delegation_settled', content: '{}' };
   void closedRec;
   void closedViaHandle;
-  void namedToolMsg;
+  void eventMsg;
   const board: TaskBoardRecord | null = handle.taskBoard();
   void board;
   const forkOpts: ForkSessionOptions = { metadata: { forked: true } };
@@ -805,7 +863,7 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const cmpOpts: ConversationMessagesPageOptions = { mode: 'before', index: 5, limit: 5 };
   const mp: MessagesPage = opened.messagesPage(mpOpts);
   const cmp: MessagesPage = handle.messagesPage(cmpOpts);
-  const roleFilter: MessageRole[] = ['user', 'assistant', 'tool'];
+  const roleFilter: MessageRole[] = ['user', 'assistant', 'tool', 'event'];
   const msOpts: MessageSummariesOptions = { roles: roleFilter, cursor: 0, limit: 20, maxPreviewChars: 80 };
   const cmsOpts: ConversationMessageSummariesOptions = { roles: roleFilter, limit: 20 };
   const ms: MessageSummaryPage = opened.messageSummaries(msOpts);
@@ -1007,6 +1065,11 @@ try {
 
   const tscBin = join(packageDir, 'node_modules', '.bin', 'tsc');
   run(tscBin, ['-p', join(consumerDir, 'tsconfig.json'), '--noEmit'], consumerDir);
+
+  const indexDts = readFileSync(join(consumerDir, 'node_modules', 'solaris-agent', 'dist', 'src', 'index.d.ts'), 'utf8');
+  for (const forbiddenExport of ['CreateConversationOptions', 'getSessionJournalForInternal', 'InternalSidebandOptions', 'effectiveDefaultEffort', 'invalidFallbacks']) {
+    assert.equal(indexDts.includes(forbiddenExport), false, `index.d.ts MUST NOT export internal/legacy symbol: ${forbiddenExport}`);
+  }
 
   console.log(`package-check passed (${entries.length} tarball entries, ${REQUIRED_PROMPT_ASSETS.length} prompt assets, ESM + strict TS consumer verified)`);
 } finally {

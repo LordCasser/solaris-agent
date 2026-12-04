@@ -95,13 +95,13 @@ export function intersectGroupPatterns(left: readonly string[], right: readonly 
   return canonicalizeGroupPatterns(raw);
 }
 
-/** Synthetic Layer 7 notice tool names stripped & folded by protocol adapters. */
+/** Built-in Layer 7 ephemeral notice event names folded by protocol adapters. */
 export const LAYER7_NOTICE_NAMES: ReadonlySet<string> = new Set([
   'task_board_notice',
   'tool_changes_notice',
 ]);
 
-/** Names reserved for SDK built-in runtime tools and synthetic history symbols. */
+/** Names reserved for SDK built-in runtime tools and native runtime event symbols (aligned cross-language superset). */
 export const RESERVED_TOOL_NAMES: readonly string[] = [
   'submit_turn_output',
   'read_artifact',
@@ -109,26 +109,35 @@ export const RESERVED_TOOL_NAMES: readonly string[] = [
   'search_tools',
   'search_skills',
   'load_skill',
+  'read_skill_resource',
   'conversation_spawn',
   'conversation_configure',
-  'conversation_observe',
-  'conversation_ask',
-  'conversation_send',
   'conversation_cancel',
   'conversation_close',
-  'route_handoff',
+  'conversation_observe',
+  'conversation_ask',
+  'conversation_delegate',
+  'conversation_send',
   'background_task',
   'ask_user',
   'task_board',
-  'task_board_notice',
-  'tool_changes_notice',
   'conversation_consulted',
   'conversation_inbox_delivery',
-  'completion_gate_reminder',
+  'delegation_assigned',
+  'delegation_settled',
+  'compacted_context_anchor',
+  'route_handoff',
+  'tool_scheduling_results',
+  'strict_mode_nudge',
+  'task_board_settle_reminder',
   'completion_settle_feedback',
+  'task_board_notice',
+  'tool_changes_notice',
+  'completion_gate_reminder',
+  'completion_output_required',
 ];
 
-/** Built-in cross-conversation collaboration tool names. */
+/** Built-in cross-conversation collaboration tool names (canonical Segment 2 order). */
 export const COLLABORATION_TOOL_NAMES: readonly string[] = [
   'conversation_spawn',
   'conversation_configure',
@@ -136,6 +145,7 @@ export const COLLABORATION_TOOL_NAMES: readonly string[] = [
   'conversation_close',
   'conversation_observe',
   'conversation_ask',
+  'conversation_delegate',
   'conversation_send',
 ];
 
@@ -282,6 +292,11 @@ export type ToolInput<Args = unknown, Result = unknown> = {
 };
 
 /** Validate and freeze a `deferredTools` name list. */
+/** Whether a tool name is reserved by the SDK (exact built-in / runtime event symbol OR the `conversation_*` namespace). */
+export function isReservedToolName(name: string): boolean {
+  return RESERVED_TOOL_NAMES.includes(name) || name.startsWith('conversation_');
+}
+
 export function readDeferredNames(value: unknown, code = 'invalid-profile'): readonly string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !TOOL_NAME.test(item))) {
@@ -290,7 +305,7 @@ export function readDeferredNames(value: unknown, code = 'invalid-profile'): rea
   if (value.length === 0) return undefined;
   if (new Set(value).size !== value.length) throw new ServiceError(code);
   for (const name of value) {
-    if (RESERVED_TOOL_NAMES.includes(name)) throw new ServiceError(code);
+    if (isReservedToolName(name)) throw new ServiceError(code);
   }
   return clone(value);
 }
@@ -301,7 +316,7 @@ export function defineTool<Args = unknown, Result = unknown>(input: ToolInput<Ar
   if (!isJsonObject(raw)) throw new ServiceError('invalid-tool');
   onlyKeys(raw, TOOL_KEYS, 'invalid-tool');
   if (typeof raw.name !== 'string' || !TOOL_NAME.test(raw.name)) throw new ServiceError('invalid-tool');
-  if (RESERVED_TOOL_NAMES.includes(raw.name)) throw new ServiceError('reserved-tool-name');
+  if (isReservedToolName(raw.name)) throw new ServiceError('reserved-tool-name', 400, { tool: raw.name });
   if (typeof raw.description !== 'string' || !raw.description) throw new ServiceError('invalid-tool');
   if (!isJsonObject(raw.parameters) || raw.parameters.type !== 'object') throw new ServiceError('invalid-tool');
   if (raw.usagePrompt !== undefined && (typeof raw.usagePrompt !== 'string' || raw.usagePrompt.trim().length === 0)) {

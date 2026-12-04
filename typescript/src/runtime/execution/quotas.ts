@@ -2,7 +2,7 @@
  *
  *  - Tier 1 (Per-Turn Soft Autonomy Budgets): `maxTurnSteps`, `maxTurnModelCalls`,
  *    `maxTurnToolCalls`, `turnDurationMs`. Reset automatically to zero whenever a
- *    Conversation returns to `'idle'`. Synthetic exchanges and sideband/compaction
+ *    Conversation returns to `'idle'`. Runtime events and sideband/compaction
  *    calls never consume Tier 1 budgets; HITL pending wait pauses `turnDurationMs`.
  *  - Tier 2 (Step Liveness Watchdogs): `streamIdleTimeoutMs` (reset on every SSE chunk)
  *    and `toolExecutionTimeoutMs` (isolated per tool call, resettable via `heartbeat()`).
@@ -158,7 +158,7 @@ export class TurnQuotaTracker {
     return this.activeComputeMs + Math.max(0, epochMs(now()) - this.computeStartedAt);
   }
 
-  /** Record one foreground reasoning step (exempts synthetic exchanges and sidebands). */
+  /** Record one foreground reasoning step (exempts native runtime events and sidebands). */
   recordStep(limits: ProfileLimits): void {
     this.steps += 1;
     if (limits.maxTurnSteps !== undefined && this.steps > limits.maxTurnSteps) {
@@ -180,13 +180,13 @@ export class TurnQuotaTracker {
     this.modelCalls += 1;
   }
 
-  /** Check whether a new foreground tool call fits within `maxTurnToolCalls` (synthetic calls exempt). */
+  /** Check whether a new foreground tool call fits within `maxTurnToolCalls` (native runtime events exempt). */
   canAdmitToolCalls(count: number, limits: ProfileLimits): boolean {
     if (limits.maxTurnToolCalls === undefined) return true;
     return this.toolCalls + count <= limits.maxTurnToolCalls;
   }
 
-  /** Record dispatched foreground tool calls (synthetic exchanges never call this). */
+  /** Record dispatched foreground tool calls (native runtime events never call this). */
   recordToolCalls(count: number, limits: ProfileLimits): void {
     this.toolCalls += count;
     if (limits.maxTurnToolCalls !== undefined && this.toolCalls > limits.maxTurnToolCalls) {

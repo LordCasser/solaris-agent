@@ -1,9 +1,9 @@
-"""Durable cross-conversation inbox storage and paired synthetic delivery helpers (Layer 3)."""
+"""Durable cross-conversation inbox storage and native runtime event delivery helpers (Layer 4)."""
 
 from typing import Any
 
 from ...records.conversation import inbox_change, parse_inbox_key
-from ...records.synthetic import SYNTHETIC_INBOX_TOOL, build_synthetic_exchange
+from ...records.runtime_event import EVENT_CONVERSATION_INBOX_DELIVERY, build_staged_event
 from ...util.ids import new_ref
 from ...util.time import now
 
@@ -46,6 +46,7 @@ def build_inbox_record(
     sender_id: str,
     target_id: str,
     content: str,
+    auto_wake: bool = True,
     artifact_refs: list[str] | None = None,
     artifact_producers: dict[str, str] | None = None,
     call_ref: str | None = None,
@@ -56,6 +57,7 @@ def build_inbox_record(
         "senderId": sender_id,
         "targetId": target_id,
         "content": content,
+        "wake": "if_active" if auto_wake is False else "always",
         "status": "queued",
         "createdAt": now(),
     }
@@ -68,66 +70,61 @@ def build_inbox_record(
     return rec
 
 
-def claim_inbox_changes_and_exchanges(
+def claim_inbox_changes_and_events(
     records: dict[str, Any],
     cid: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Mark all queued inbox messages as ``delivered`` and produce paired synthetic exchanges."""
+    """Mark all queued inbox messages as ``delivered`` and produce native ``conversation_inbox_delivery`` events."""
     queued = load_queued_inbox(records, cid)
     if not queued:
         return [], []
     changes: list[dict[str, Any]] = []
-    exchanges: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
     stamp = now()
     for item in queued:
         delivered = {**item, "status": "delivered", "deliveredAt": stamp}
         changes.append(inbox_change(cid, delivered))
         coalesce_count = int(item.get("coalesceCount", 1))
         if item.get("kind") == "event" or ("source" in item and "senderId" not in item):
-            args: dict[str, Any] = {
-                "messageId": item["messageId"],
-                "source": item["source"],
-                "coalesceCount": coalesce_count,
-            }
-            if "coalesceKey" in item:
-                args["coalesceKey"] = item["coalesceKey"]
-            if item.get("artifactRefs"):
-                args["artifactRefs"] = list(item["artifactRefs"])
-            res_payload: dict[str, Any] = {
+            payload: dict[str, Any] = {
                 "messageId": item["messageId"],
                 "source": item["source"],
                 "content": item["content"],
                 "coalesceCount": coalesce_count,
             }
             if "data" in item:
-                res_payload["data"] = item["data"]
+                payload["data"] = item["data"]
             if "coalesceKey" in item:
-                res_payload["coalesceKey"] = item["coalesceKey"]
+                payload["coalesceKey"] = item["coalesceKey"]
             if item.get("artifactRefs"):
-                res_payload["artifactRefs"] = list(item["artifactRefs"])
-        else:
-            args = {
+                payload["artifactRefs"] = list(item["artifactRefs"])
+            meta: dict[str, Any] = {
                 "messageId": item["messageId"],
-                "source": item.get("source", "conversation"),
-                "fromConversationId": item["senderId"],
-                "coalesceCount": coalesce_count,
+                "source": item["source"],
             }
-            if item.get("artifactRefs"):
-                args["artifactRefs"] = list(item["artifactRefs"])
-            res_payload = {
+            if "coalesceKey" in item:
+                meta["coalesceKey"] = item["coalesceKey"]
+        else:
+            payload = {
                 "fromConversationId": item["senderId"],
                 "source": item.get("source", "conversation"),
                 "messageId": item["messageId"],
                 "content": item["content"],
                 "coalesceCount": coalesce_count,
-                **({"artifactRefs": list(item["artifactRefs"])} if item.get("artifactRefs") else {}),
             }
-        exchanges.append(
-            build_synthetic_exchange(
-                tool_name=SYNTHETIC_INBOX_TOOL,
-                arguments=args,
-                result=res_payload,
+            if item.get("artifactRefs"):
+                payload["artifactRefs"] = list(item["artifactRefs"])
+            meta = {
+                "messageId": item["messageId"],
+                "fromConversationId": item["senderId"],
+                "source": item.get("source", "conversation"),
+            }
+        events.append(
+            build_staged_event(
+                event=EVENT_CONVERSATION_INBOX_DELIVERY,
+                content=payload,
+                meta=meta,
                 created_at=stamp,
             )
         )
-    return changes, exchanges
+    return changes, events

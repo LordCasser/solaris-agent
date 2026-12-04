@@ -49,7 +49,7 @@ from ..tools.arguments import (
     persist_raw_arguments,
     select_message_tool_arguments,
 )
-from ..tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
+from ..tools.evidence import has_own_persisted_artifacts, has_transferred_artifacts
 from ..tools.records import call_change
 
 _INLINE_RESPONSE_BODY_BYTES = 8192
@@ -88,7 +88,7 @@ def build_step_payload(
         session_overrides=load_session_overrides(host.records),
         journal=host.journal,
         has_compaction_view=has_compacted_span,
-        has_inbox_artifacts=has_delivered_inbox_artifacts(host.records, cid),
+        has_inbox_artifacts=has_transferred_artifacts(host.records, cid),
         has_own_persisted_artifacts=has_own_persisted_artifacts(host.records, cid),
         has_active_background_tasks=host.background_tasks.has_active_for_conversation(cid),
     )
@@ -783,8 +783,8 @@ async def execute_sampling_step(
             turn_id,
             model_key,
             started_at,
-            "interrupted",
-            "interrupted",
+            "cancelled",
+            "cancelled",
             attempt_number=attempt_number,
             usage=outcome.get("usage"),
             final_fields=outcome.get("finalFields"),

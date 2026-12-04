@@ -1,6 +1,6 @@
 # async-execution-engine Specification
 
-共同 Schema：`async-execution-engine@0.6.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`async-execution-engine@0.7.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 ## Purpose
 
@@ -12,19 +12,19 @@
 每个活跃 `Conversation` 的推理驱动器（`ReActLoop`）SHALL 按显式定义的 11 个命名相位演进：`Idle`、`BoundaryCommit`、`BlockingCompact`、`Sampling`、`BatchAdmit`、`Coalescing`、`SuspendedWait`、`PairReceipts`、`CompletionGate`、`Paused` 与 `Closed`。
 
 `BoundaryCommit` SHALL 作为跨步状态变更汇入对话历史的唯一串行提交边界：
-1. 在 `Sampling`、工具并发执行或挂起等待期间到达的宿主 `steer` 指令与后台已终结工具结果，MUST 先驻留待交付缓冲，SHALL NOT 原地回改或插入已冻结的历史消息前缀；
-2. 每次进入 `BoundaryCommit` 时，运行时按固定确定性顺序原子落盘已认领的 `Directive`（含 `activeBinding` 更新与新增用户消息）与已到达的后台工具终态交付块；当本步无新增输入、无迟到结果且无在途任务状态跃迁时，SHALL NOT 注入空动态状态消息（零变动零注入）；
-3. **同轮工具循环中途实际换路由的单次 `route_handoff` 边界**：在活跃轮次 `BoundaryCommit` 完成指令、收件箱与调度回执合并、**且确认未进入 `Paused`（在暂停/配额检查之后）**、即将进入下一步 `Sampling` 前（即使本步无新 `steer`/`inbox`，例如 `paused` 态经 `configure` 换模型后恢复），若同时满足：① 当前有效上下文窗口的最后一条持久消息为非合成 `role: 'tool'` 回执（天然保证一旦已有新 `user`、压缩锚点、收件箱、调度交付或已追加过 `route_handoff` 时绝不重复插入）；② 仅沿尾部连续真实 `role: 'tool'` 消息回溯其直接归属的非合成 `assistant(toolCalls)` 消息（不跨越 `user` 或压缩锚点），且与当前生效目标发生**实际路由变化**（`lastAsst.model !== activeModelKey`，或两者均具非空 `modelBindingHash` 且不等；**仅变更 `effort` 或 `maxOutputTokens` 绝不触发**），运行时 MUST 在同一事务中原子追加恰好一对非授权 `synthetic: true` `route_handoff` 合成记录（线层经 `llm/projection` 投影为 `user` 上下文块），以在严格思考模式上游安全闭合旧路由工具往返；
+1. 在 `Sampling`、工具并发执行或挂起等待期间到达的宿主 `steer` 指令、待交付 `stagedEvents`、可吸收 `inbox`、迟到后台工具终态与已结案未见 `delegation_settled`，MUST 先驻留待交付缓冲，SHALL NOT 原地回改或插入已冻结的历史消息前缀；
+2. 每次进入 `BoundaryCommit` 时，运行时按固定确定性顺序原子落盘已认领的 `Directive`（含 `activeBinding` 更新与新增用户消息）、**在叠加完既有持久化排队 `steer`/`interrupt` 增量后立即对结果绑定执行服务器 `bindingFallback` 策略解析（若存在因配置变更失效的持久化 `(model, effort)`，原子落盘回落绑定、同步对账 `BINDING_KEY` 并在提交后发射携带 `fallbackReason` 的 `conversation_binding` 事件；策略为 `'strict'` 或回调返回 `{ action: 'reject' }` 时以 `409 implementation-incompatible` 终止，回调非法报 `400 invalid-fallback-binding`）**、`stagedEvents`、`conversation_inbox_delivery`、迟到 `tool_scheduling_results` 与归属当前活跃轮次 `(conversationId, activeTurnId)` 的未见已结案 `delegation_settled`（全数以原生 `role: 'event'` 记录落盘，同步将对应 `delegation:<callRef>.deliveredToDelegator` 置 `true`）；当本步无新增输入、无迟到结果、无新运行事件且无在途任务状态跃迁时，SHALL NOT 注入空动态状态消息（零变动零注入）；
+3. **同轮工具循环中途实际换路由的单次 `route_handoff` 边界**：在活跃轮次 `BoundaryCommit` 完成指令、回落绑定、事件、收件箱与调度回执合并、**且确认未进入 `Paused`（在暂停/配额检查之后）**、即将进入下一步 `Sampling` 前（即使本步无新 `steer`/`inbox`，例如 `paused` 态经 `configure` 换模型后恢复或 `bindingFallback` 将失效模型回落至新默认模型），若同时满足：① 当前有效上下文窗口的最后一条持久消息为 `role: 'tool'` 回执（天然保证一旦已有新 `user`、`role: 'event'` 或压缩锚点时绝不重复插入）；② 仅沿尾部连续 `role: 'tool'` 消息回溯其直接归属的 `assistant(toolCalls)` 消息（不跨越 `user`、`role: 'event'` 或压缩锚点），且与当前生效目标发生**实际路由变化**（`lastAsst.model !== activeModelKey`，或两者均具非空 `modelBindingHash` 且不等；**仅变更 `effort` 或 `maxOutputTokens` 绝不触发**），运行时 MUST 在同一事务中原子追加恰好一条原生 `role: 'event'`（`event: 'route_handoff'`）记录（线层经 `llm/projection` 投影为 `user` 上下文块），以在严格思考模式上游安全闭合旧路由工具往返；
 4. 当单次模型尝试在 `Sampling` 相位（以及 `compaction` / `sideband` / `probe` / `recall` 辅助采样）因可重试模型错误失败时，受控退避重试循环 MUST 在同一冻结 `request:<requestRef>` 内原地执行（不引入第 12 相位），依次创建递增编号的 `attempt:<requestRef>:1, 2, ...`，并在采样与退避睡眠期间严格按 `cancel > interrupt > turnDurationMs > stream-idle-timeout` 优先级保持 `0ms` 即时抢占响应；
-5. **三语言统一上游 `context-overflow` 单次阻塞压缩恢复闭环**：在主轮次 `Sampling` 收到上游 `ModelError('context-overflow')` 且满足前置条件（本步尚未执行过溢出重试、目标 `Profile.context.compaction` 已启用、`modelCalls < maxTurnModelCalls`、且若配置 `turnDurationMs` 则剩余时长 `> 0`）时，三语言运行时 MUST 在提交该次失败 `attempt` 后进入至多一次 `BlockingCompact` 恢复尝试（严密包裹异常处理，确保压缩自身失败或被取消绝不掩盖原始 `context-overflow` 错误）；`BlockingCompact` 返回后 MUST **先**按 `cancel > interrupt > turnDurationMs` 判定抢占，未被抢占且实际提交了有净缩减的新 `CompactionView`（`compacted === true`）时，在当前逻辑步内重装更小载荷并**创建全新冻结 `request:<newRef>`（`attempt:<newRef>:1`）重发一次**（消耗 `maxTurnModelCalls` 但**绝不重复扣减 `maxTurnSteps`**）；否则立即以原始 `context-overflow` 结束该步。
+5. **三语言统一上游 `context-overflow` 单次阻塞压缩恢复闭环**：在主轮次 `Sampling` 收到上游 `ModelError('context-overflow')` 且满足前置条件（本步尚未执行过溢出重试、目标 `Profile.context.compaction` 已启用、`modelCalls < maxTurnModelCalls`、且若配置 `turnDurationMs` 则剩余时长 `> 0`）时，三语言运行时 MUST 在提交该次失败 `attempt` 后进入至多一次 `BlockingCompact` 恢复尝试（严密包裹异常处理，确保压缩自身失败或被取消绝不掩盖原始 `context-overflow` 错误；等待 `turnDurationMs` 截止计时器时 MUST 采用显式 `deadlineFired` 标志与提前唤醒重设机制，杜绝定时器提前触发引发的虚假超期竞态）；`BlockingCompact` 返回后 MUST **先**按 `cancel > interrupt > turnDurationMs` 判定抢占，未被抢占且实际提交了有净缩减的新 `CompactionView`（`compacted === true`）时，在当前逻辑步内重装更小载荷并**创建全新冻结 `request:<newRef>`（`attempt:<newRef>:1`）重发一次**（消耗 `maxTurnModelCalls` 但**绝不重复扣减 `maxTurnSteps`**）；否则立即以原始 `context-overflow` 结束该步。
 
 #### Scenario: 采样期间后台慢工具完成不污染当前在途前缀并在下一步 BoundaryCommit 交付
 - **WHEN** 第 2 轮模型正在 `Sampling` 流式输出时，第 1 轮转入后台的慢查询完成并返回结果
-- **THEN** 第 2 轮流式采样不受干扰直至当前批次闭合，该慢查询终态在随后进入第 3 轮前的 `BoundaryCommit` 相位一次性原子追加交付
+- **THEN** 第 2 轮流式采样不受干扰直至当前批次闭合，该慢查询终态在随后进入第 3 轮前的 `BoundaryCommit` 相位一次性原子追加为原生 `role: 'event'`（`event: 'tool_scheduling_results'`）记录交付（三语言统一，不再动态插 `role: 'system'`/`role: 'user'`）
 
 #### Scenario: 同 Turn 工具循环中途实际切换模型路由注入单次 route_handoff 而纯 effort 切换不注入
 - **WHEN** 用例 A：对话在模型 `m1` 上完成一轮工具调用后，通过 `configure` / `steer` 在安全边界切换至 `m2`（或同键但 `modelBindingHash` 变化的新网关）并继续同轮采样；用例 B：同一场景仅将 `effort` 由 `high` 改为 `low`
-- **THEN** 用例 A 在 `BoundaryCommit` 原子追加恰好一对 `synthetic: true` `route_handoff` 记录并投影为线层 `<runtime_event name="route_handoff">` `user` 上下文块（不重复追加）；用例 B 不产生任何 `route_handoff` 记录
+- **THEN** 用例 A 在 `BoundaryCommit` 原子追加恰好一条原生 `role: 'event'` `route_handoff` 记录并投影为线层 `<runtime_event name="route_handoff">` `user` 上下文块（不重复追加）；用例 B 不产生任何 `route_handoff` 记录
 
 #### Scenario: 三语言主采样收到上游 context-overflow 自动触发单次阻塞压缩并在有净缩减时重试成功
 - **WHEN** 启用了 `Profile.context.compaction` 的对话在主采样时估算未达阻塞水位但上游仍返回 `context-overflow`（覆盖 TS、Python、Rust）；另测 `BlockingCompact` 自身失败或无净缩减场景
@@ -55,12 +55,19 @@
 - **THEN** 该 `wait` 调用走 `SuspendWait` 车道立即注册等待而不因池满排队为 `queued`，挂起期间模型新增请求数为 `0`，待目标任务终结后一次性写入真实终态 `role: 'tool'` 回执
 
 ### Requirement: 唯一原序回执配对与 CompletionGate 迟到失败即时抢占
-在 `PairReceipts` 相位，运行时 SHALL 按模型原始 `tool_calls` 声明顺序为每个调用持久写入唯一一条 `role: 'tool'` 回执（已终结项写入终态结果或产物摘要，仍在后台排队/运行项写入极简 `{"status":"queued"}` / `{"status":"running"}` 受理回执）；后续迟到终态仅更新 `call:<callRef>` 并经 `BoundaryCommit` 结果块投递，SHALL NOT 产生第二条同 `tool_call_id` 的 `role: 'tool'` 消息。
+在 `PairReceipts` 相位，运行时 SHALL 按模型原始 `tool_calls` 声明顺序为每个调用持久写入唯一一条 `role: 'tool'` 回执（已终结项写入终态结果或产物摘要，仍在后台排队/运行项写入极简 `{"status":"queued"}` / `{"status":"running"}` 受理回执）；后续迟到终态仅更新 `call:<callRef>` 并经 `BoundaryCommit` 原生 `tool_scheduling_results` 事件投递，SHALL NOT 产生第二条同 `tool_call_id` 的 `role: 'tool'` 消息。
 
 当模型给出最终回复或通过 `submit_turn_output` 候选进入 `CompletionGate` 时：
-- 若当前轮次仍有未收敛的排队/运行任务（显式跨轮 `detach` 的服务除外）或直接活跃子对话，运行时 SHALL 零采样等待其全部排空；等待期间一旦任意后台任务报错失败，运行时 MUST 立即作废当前完成候选（不再等待其余在途慢任务完成）并回流 `BoundaryCommit -> Sampling`；若全部排空后存在模型尚未见过的迟到工具结果，同样回流 `BoundaryCommit`（附带单次 `<tasks view="settled"/>` 标记）由模型重新决策；
-- 若对话开启了任务黑板（`TaskBoard`）且 `requireCleanOnSettle !== false`，当黑板仍存在 `status: 'in_progress'` 的未收口悬空事务（且本轮尚未对该黑板修订版提醒过）时，`CompletionGate` MUST 自动注入一次成对 `synthetic: true` 收口提示回执并回流 `BoundaryCommit -> Sampling`；
-- 若对话生效了宿主结算裁决策略（来自 `activeBinding.settlePreset` 选中的 `settlePresets` 项或默认 `onBeforeSettle`），`CompletionGate` SHALL 传入只读 `TurnSettleContext`（含候选产出、`bounceCount`、`conversationMetadata`、`taskBoard` 快照及零污染 `probe()` 入口）执行裁决：返回 `settle` 时原子完成本轮；返回 `continue(feedback)` 且 `bounceCount < maxSettleBounces` 时写入成对 `synthetic: true`（`completion_settle_feedback`）记录并留在当前 `Turn` 内无缝回流 `BoundaryCommit -> Sampling`（**严禁伪造 `role: 'user'`，严禁提前落入 `Idle` 或误唤醒正在 `conversation_observe(wait=true)` 等待本对话的观察者**）；返回 `pause` 时安全转入 `Paused`。
+- **Step ①（在途后台工具排空）**：若当前轮次仍有未收敛的排队/运行任务（显式跨轮 `detach` 的服务除外），运行时 SHALL 零采样等待其全部排空；等待期间一旦任意后台任务报错失败，运行时 MUST 立即作废当前完成候选（不再等待其余在途慢任务完成）并回流 `BoundaryCommit -> Sampling`；若全部排空后存在模型尚未见过的迟到工具结果，同样回流 `BoundaryCommit`（附带单次 `<tasks view="settled"/>` 标记）由模型重新决策；
+- **Step ②（本轮未结案正式委派排空，进门与每次唤醒共用唯一四级判定序）**：运行时 SHALL **仅检查归属本对话当前活跃轮次 `(conversationId, currentTurnId)` 的 `delegation:*` 记录**（绝不扫描对话树下非本轮委派的活跃子对话）：
+  1. 若存在未见**异常/暂停**已结案委派（`status ∈ { 'failed', 'cancelled', 'closed', 'paused' } && !deliveredToDelegator && !observedByDelegator`，POSIX `WUNTRACED` / OTP `DOWN`），立即抢占返回 `BoundaryCommit`（作废 `pendingReplyCandidate` 与 `acceptedContractOutput`）交付其 `delegation_settled`；
+  2. 否则若存在未结案委派（`status ∈ { 'queued', 'running' }`），三语言 MUST 统一进入/保持 `SuspendedWait`（调用 `enterSuspendPhase()`、置位 `inDelegationGateWait` 并双向发出 `stateChange` 通知；正常 `completed` 的兄弟委派绝不提前抢占其余仍在运行的委派），在全部未结案委派均满足严格非空传递 HITL 阻塞谓词期间按 POSIX `SIGTTIN` 冻结本轮 `turnDurationMs` 活跃计时时钟（1:1 配对保障），并按 `cancel > interruptive externalBoundary > stateChange > turnDurationMs`（超期三语言统一报 `408 turn-duration-exceeded`）零轮询等待；
+  3. 否则（本轮全部委派均已结案）若存在任意未见已结案委派（`!deliveredToDelegator && !observedByDelegator`），返回 `BoundaryCommit`（作废旧候选）单批整合交付全部正常完成的 `delegation_settled`；
+  4. 否则（无未结案且全部已见）直通 Step ③（零额外采样）；
+- **Step ③（完成模式、黑板与宿主结算裁决）**：
+  - 在 `mode: 'strict'` 下模型未调用 `submit_turn_output` 时，在剩余单轮预算内写入原生 `role: 'event'`（`event: 'strict_mode_nudge'`）并回流 `BoundaryCommit -> Sampling`；
+  - 若对话开启了任务黑板（`TaskBoard`）且 `requireCleanOnSettle !== false`，当黑板仍存在 `status: 'in_progress'` 的未收口悬空事务（且本轮尚未对该黑板修订版提醒过）时，`CompletionGate` MUST 自动注入一条原生 `role: 'event'`（`event: 'task_board_settle_reminder'`，`meta: { rev }`）并回流 `BoundaryCommit -> Sampling`；
+  - 若对话生效了宿主结算裁决策略（来自 `activeBinding.settlePreset` 选中的 `settlePresets` 项或默认 `onBeforeSettle`），`CompletionGate` SHALL 传入只读 `TurnSettleContext`（含候选产出、`bounceCount`、`conversationMetadata`、`taskBoard` 快照及零污染 `probe()` 入口）执行裁决：返回 `settle` 时原子完成本轮；返回 `continue(feedback)` 且 `bounceCount < maxSettleBounces` 时写入三语言统一 JSON 格式的原生 `role: 'event'`（`event: 'completion_settle_feedback'`，`content: JSON.stringify({ action: 'continue', feedback, bounceCount, maxBounces, preset? })`）记录并留在当前 `Turn` 内无缝回流 `BoundaryCommit -> Sampling`（**严禁伪造 `role: 'user'`，严禁提前落入 `Idle` 或误唤醒正在 `conversation_observe(wait=true)` 等待本对话的观察者**）；返回 `pause` 时安全转入 `Paused`。
 
 #### Scenario: 后台慢工具在模型拟结束轮次时失败触发 CompletionGate 即时抢占重采
 - **WHEN** 模型在 2 个后台任务仍在运行时先行输出“操作已提交”进入 `CompletionGate`，随后其中 1 个后台任务率先报错失败而另 1 个仍在运行
@@ -71,20 +78,20 @@
 - **THEN** `worker` 在被打回续跑期间始终维持 `'active'`，父对话 `conversation_observe` 不会在半途被提前唤醒，仅在 `worker` 最终通过 `settle` 后一次性获得完整终态结果
 
 ### Requirement: 面向任意 Conversation 的正交 Directive 事务引擎
-SDK SHALL 提供面向 `ConversationRegistry` 内任意 `conversationId` 的统一指令提交接口 `directive(input)`，将控制切入边界 `Control`（`followUp | steer | interrupt | cancel`）与无序正交行为集 `BehaviorSet`（`message`［支持纯文本或多模态图文内容块数组］、`model`、`effort`、`maxOutputTokens`、`instructions`、`tools`、`allowAskUser`、`settlePolicy`、`skills`、`timeout`）组合，并通过 `requestId` 保证幂等。（若宿主需在 `paused` 态静默修改 `model`/`effort`/`maxOutputTokens` 而不唤醒对话，请使用专用正交原语 `conversations.configure()` / `handle.configure()`；既有 `directive()` 在 `paused` 态恢复轮次的语义保持不变。）
+SDK SHALL 提供面向 `ConversationRegistry` 内任意 `conversationId` 的统一指令提交接口 `directive(input)`，将控制切入边界 `Control`（`followUp | steer | interrupt | cancel`）与无序正交行为集 `BehaviorSet`（`message`［支持纯文本或多模态图文内容块数组］、`model`、`effort`、`maxOutputTokens`、`instructions`、`tools`、`allowAskUser`、`settlePolicy`、`skills`、`timeout`）组合，并通过 `requestId` 保证幂等。（若宿主需在 `paused` 态静默修改 `model`/`effort`/`maxOutputTokens` 而不唤醒对话，请使用专用正交原语 `conversations.configure()` / `handle.configure()`；既有 `directive()` 在 `paused` 态恢复轮次的语义保持不变，但在 `paused(quota_paused)` 且确认下界仍 `>= effectiveMaxSessionTokens` 时，除 `cancel` 与空 `interrupt([])` 外任何唤醒性 `directive()` 均在联合预检零副作用返回 **`429 session-token-quota-reached { limit, actual }`**；`resume()` 目标为 `closed`/关闭屏障报 `409 conversation-closed`，`idle` 且存在待排空 `pending-directive` 或无挂起 `ask_user` 的 `wake: 'always'` 收件箱时执行排空，其余 `idle`/`active` 三语言统一报 **`409 not-paused`**，`paused(quota_paused)` 未提额报 **`429 session-token-quota-reached { limit, actual }`**。）
 
 每条 `Directive` MUST 严格经历三阶段事务处理：
-1. **无序槽归约（Commutative Reduction）**：将 `behaviors` 数组归约为顺序无关的正交属性槽，同槽出现冲突值时立即以 `400 conflicting-behaviors` 拒绝；
-2. **中断前联合预检（Joint Preflight）**：在掐断任何在途流或写入日志前，按控制类型投影合成目标绑定 `B_next = merge(B_effective, delta)`（其中 `steer`/`interrupt` 基于当前有效绑定叠加待消费 `interrupt`/`steer` 增量，且活跃态对模型/推理强度/输出上限同时校验本轮锁定 `pinnedCoreSurface` 与实时 `liveSurface` 防退役模型污染；`followUp` 在此基础上继续按 FIFO 叠加目标对话尚未消费的排队 `followUp` 增量；凡切换 `model` 而未显式指定 `effort` 或 `maxOutputTokens` 时，三语言统一清除新模型不兼容的继承/默认 `effort` 为 `null` 并将继承 `maxOutputTokens` 钳位至新模型上限）并联合校验目标对话状态、模型/推理强度兼容性（返回 `400 model-not-allowed` 时附带 `allowedModels`，返回 `400 effort-not-allowed` 时附带 `supportedEfforts`）、多模态输入块与目标模型 `inputModalities` 兼容性、工具白名单子集、`allowAskUser` 单调性上限（当对话所属 `Profile.humanInteraction.allowAskUser` 未开启为 `true` 时，尝试通过 `Directive` 将 `allowAskUser` 设为 `true` MUST 以 `400 invalid-directive` 拒绝）、`settlePolicy` 预设合法性（非 `null` 的 `preset` MUST 已在目标 `Profile.completion.settlePresets` 中注册，否则以 `400 invalid-directive` 拒绝）及输出限额，预检失败保持零副作用；
+1. **无序槽归约（Commutative Reduction）**：将 `behaviors` 数组归约为顺序无关的正交属性槽，同槽出现冲突值时三语言统一以 **`400 conflicting-behaviors`** 拒绝；
+2. **中断前联合预检（Joint Preflight）**：在掐断任何在途流或写入日志前，按控制类型投影合成目标绑定 `B_next = merge(B_effective, delta)`（其中 `steer`/`interrupt` 基于当前有效绑定叠加待消费 `interrupt`/`steer` 增量，`followUp` 在此基础上继续按 FIFO 叠加目标对话尚未消费的排队 `followUp` 增量；重放既有持久化 `activeBinding` 与既有排队 `pending-directive` 增量时，若其中某已持久化 `(model, effort)` 因配置变更失效，先经 `bindingFallback` 解析出有效基线再叠加本次新 `delta`，而当次新提交的显式 `model`/`effort`/`maxOutputTokens` 增量绝不回落，活跃态仍须同时通过本轮锁定 `pinnedCoreSurface` 与实时 `liveSurface` 校验；凡切换 `model` 而未显式指定 `effort` 或 `maxOutputTokens` 时，三语言统一清除新模型不兼容的继承/默认 `effort` 为 `null` 并将继承 `maxOutputTokens` 钳位至新模型上限）并联合校验目标对话状态（含上述 `paused(quota_paused)` 唤醒性指令 `429 session-token-quota-reached` 门控）、模型/推理强度兼容性（返回 `400 model-not-allowed` 时附带 `allowedModels`，返回 `400 effort-not-allowed` 时附带 `supportedEfforts`）、多模态输入块与目标模型 `inputModalities` 兼容性、工具白名单子集、`allowAskUser` 单调性上限（当对话所属 `Profile.humanInteraction.allowAskUser` 未开启为 `true` 时，尝试通过 `Directive` 将 `allowAskUser` 设为 `true` MUST 以 `400 invalid-directive` 拒绝）、`settlePolicy` 预设合法性（非 `null` 的 `preset` MUST 已在目标 `Profile.completion.settlePresets` 中注册，否则以 **`400 invalid-settle-preset`** 拒绝）及输出限额，预检失败保持零副作用；
 3. **切入边界原子提交（Atomic Boundary Commit）**：
-   - **`followUp`**：当目标对话处于 `Idle` 且不存在更早的未消费持久化排队指令时立即生效；若当前活跃或已存在未消费排队指令，MUST 按 FIFO 顺序写入持久化待消费队列（严禁插队；若处于 `Idle` 且兼容，追加后立即触发排空防止队列滞留），待前序轮次结束后排空生效；
+   - **`followUp`**：当目标对话处于 `Idle` 且不存在更早的未消费持久化排队指令或排队正式委派时立即生效；若当前活跃或已存在未消费排队项，MUST 按 FIFO 顺序写入持久化待消费队列（严禁插队；若处于 `Idle` 且兼容，追加后立即触发排空防止队列滞留），待前序轮次结束后排空生效；
    - **`Idle` 态无 `message` 纯绑定指令（binding-only）**：当目标对话处于 `Idle`（且无需入队等待）时，提交不含 `message` 槽的 `followUp`、`steer` 或非空 `interrupt` 指令 MUST 仅原位合并更新 `activeBinding`（含上述跨模型 `effort`/输出上限归一与 `model` 变化时原子对账 `BINDING_KEY`），保持 `lifecycle: "idle"`，**SHALL NOT 分配 `turnId`、创建 `turn:*` 记录或发起模型采样轮次**；仅当包含 `message` 或目标处于 `Paused`（非空指令用于解除暂停并续行原轮次）时才启动或恢复 `Turn`；
-   - **活跃态排空纯绑定 `followUp`（零幽灵轮次与增量合并）**：轮次完成回归 `Idle` 后，或宿主在 `compatible === true` 状态下调用 `resume()` / `recover()` 触发 `Idle` 队列排空时，运行时 MUST 按 FIFO 顺序连续吸收队首全部不含 `message` 的纯绑定排队指令，逐条增量合并至最新 `activeBinding`（严禁以提交期旧快照覆盖前序排队修改，并同步执行跨模型 `effort`/输出上限归一）并统一对账 `BINDING_KEY`：
-     - 若后续存在含 `message` 的排队指令，将已吸收的前序绑定变更与该 `message` 指令合并开启**唯一**新 `Turn`；
+   - **活跃态排空纯绑定 `followUp` 与排队正式委派（严格 FIFO 与 `1 delegation = 1 dedicated Turn`）**：轮次完成回归 `Idle` 后，或宿主在 `compatible === true` 状态下调用 `resume()` / `recover()` 触发 `Idle` 队列排空时，运行时 MUST 按 FIFO 顺序连续吸收队首全部不含 `message` 且非委派的纯绑定排队指令，逐条增量合并至最新 `activeBinding`（每条既有持久化排队增量应用后均经 `bindingFallback` 校验回落，绝不把已退役模型写回 `activeBinding` 或楔死队列，严禁以提交期旧快照覆盖前序排队修改，并同步执行跨模型 `effort`/输出上限归一）并统一对账 `BINDING_KEY`：
+     - 若队首下一项为含 `message` 的排队 `followUp` 或一条排队正式委派（`delegation`），弹出该**唯一**项并合并前序绑定变更开启单个独立 `Turn`（若为委派项，写入 `role: 'event'` `delegation_assigned` 并将对应 `delegation:<callRef>` 原子更新为 `status: 'running', targetTurnId`；其余后续排队委派或 `followUp` 留待本轮结束后继续 FIFO 排空）；
      - 若队列全部为纯绑定指令且目标对话存在 `wake: "always"` 的持久化排队收件箱事件（且无挂起 `ask_user`，不限于 `persistent` 留存模式），MUST 在应用全部绑定更新后开启单次收件箱唤醒 `Turn`；
      - 若队列全部为纯绑定指令且无可唤醒收件箱事件，运行时 MUST 在同一原子提交中保持 `lifecycle: "idle"`、标记排队指令已吸收/已纳入、在全会话满足 `pointReady` 时落盘时间线安全点并确保 `whenIdle()` 等待该排空提交完成后再返回，**SHALL NOT 启动空幽灵轮次**或发射 `turn_started`/`conversation_state(active)` 事件；
      - 处于 `implementationIncompatible` 漂移状态的会话在 `whenIdle()`（扫描边界与排空入口双守卫，绝不忙等死循环）、`recover()` 与 `resume()` 中均 MUST NOT 绕过兼容性守卫执行排队排空；
-   - **`interrupt` / `steer` / `cancel`**：`interrupt` 立即掐断目标对话在途采样/摘要流（保留本对话已派发后台工具及子对话运行；空行为集 `interrupt([])` 在活跃态使对话驻留于 `Paused`，在 `Paused` 态保持驻留且不分配虚假新 `turnId`），`steer` 保全当前采样流并在下一 `BoundaryCommit` 按增量原子生效（纯配置 `steer` 不打断运行中工具批合并等待；同源切换 `allowAskUser` 时同步增删内置 `ask_user` 工具与提示词，切换 `settlePolicy` 时持久化更新 `activeBinding.settlePreset`），`cancel` 级联清场目标对话及其后代子树。
+   - **`interrupt` / `steer` / `cancel`**：`interrupt` 立即掐断目标对话在途采样/摘要流（保留本对话已派发后台工具及子对话运行；空行为集 `interrupt([])` 在活跃态使对话驻留于 `Paused` 并按 `WUNTRACED` 结案目标所承接的在途/排队委派，在 `Paused` 态保持驻留且不分配虚假新 `turnId`），`steer` 保全当前采样流并在下一 `BoundaryCommit` 按增量原子生效（纯配置 `steer` 不打断运行中工具批合并等待；同源切换 `allowAskUser` 时同步增删内置 `ask_user` 工具与提示词，切换 `settlePolicy` 时持久化更新 `activeBinding.settlePreset`），`cancel` 级联清场目标对话及其后代子树（全部取消错误在三语言统一 HTTP `499 cancelled`）。
 
 #### Scenario: 对正在流式采样且有后台工具的对话执行同轮 interrupt 热切配置并重采
 - **WHEN** 宿主提交 `interrupt` 指令并组合 `[effort('high'), allowAskUser(true), message('修正方向')]`（或反序排列，且 `Profile` 允许 `allowAskUser`）
@@ -96,7 +103,7 @@ SDK SHALL 提供面向 `ConversationRegistry` 内任意 `conversationId` 的统�
 
 #### Scenario: 运行期通过 Directive 动态开启与关闭命名 settlePolicy 预设并跨恢复保持
 - **WHEN** `Profile` 注册 `settlePresets: { goal: fn }`，宿主通过 `directive('steer', [{ type: 'settlePolicy', preset: 'goal' }, { type: 'message', content: '推进目标' }])` 激活预设，而尝试传入未注册预设 `'unknown'`
-- **THEN** 未注册预设以 `400 invalid-directive` 拒绝；合法预设 `'goal'` 持久化于 `activeBinding.settlePreset` 并在 `CompletionGate` 生效，后续传入 `{ type: 'settlePolicy', preset: null }` 可随时关闭该门控
+- **THEN** 未注册预设以 `400 invalid-settle-preset` 拒绝；合法预设 `'goal'` 持久化于 `activeBinding.settlePreset` 并在 `CompletionGate` 生效，后续传入 `{ type: 'settlePolicy', preset: null }` 可随时关闭该门控
 
 #### Scenario: 空行为集 interrupt 使对话驻留于 Paused 直至后续 steer 唤醒
 - **WHEN** 宿主对正在采样的对话提交空行为集 `interrupt([])`
@@ -108,7 +115,7 @@ SDK SHALL 提供面向 `ConversationRegistry` 内任意 `conversationId` 的统�
 
 #### Scenario: 纯绑定 followUp 后紧跟含 message 的 followUp 或 wake=always 收件箱事件时按新绑定启动单轮
 - **WHEN** 用例 A 在活跃 Turn 1 期间依次排队 `followUp([{ type: 'model', model: 'm2' }])` 与 `followUp([{ type: 'message', content: '继续' }])`；用例 B 在活跃 Turn 1 期间依次排队 `followUp([{ type: 'model', model: 'm2' }])` 与 `postEvent({ source: 'timer', content: 'tick', wake: 'always' })`
-- **THEN** Turn 1 结束后，用例 A 与用例 B 均先应用 `model: 'm2'` 再分别仅启动 1 个 Turn 2（用例 A 携带 `'继续'`，用例 B 携带 `conversation_inbox_delivery`），Turn 2 首步采样即使用 `m2`，全程无中间空轮次
+- **THEN** Turn 1 结束后，用例 A 与用例 B 均先应用 `model: 'm2'` 再分别仅启动 1 个 Turn 2（用例 A 携带 `'继续'`，用例 B 携带原生 `role: 'event'` `conversation_inbox_delivery`），Turn 2 首步采样即使用 `m2`，全程无中间空轮次
 
 #### Scenario: 空闲态提交纯绑定 followUp 或 steer 原位更新绑定且不起轮次
 - **WHEN** 对话处于 `idle` 且无排队指令，宿主提交 `followUp([{ type: 'effort', effort: 'high' }])` 或 `steer([{ type: 'model', model: 'm2' }])`（无 `message`）
@@ -120,7 +127,7 @@ SDK SHALL 提供面向 `ConversationRegistry` 内任意 `conversationId` 的统�
 
 ### Requirement: 宿主非人类异步事件投递（post_event）与排队合并及唤醒安全边界
 `Session` 与 `ConversationHandle` SHALL 提供宿主侧异步外部事件投递原语 `postEvent` / `post_event({ source, content, data?, artifactRefs?, coalesceKey?, requestId?, wake? })`，用于承载后台监听流、常驻服务退出通知、外部定时触发等非人类事件：
-- 事件 MUST 写入目标对话的持久化收件箱 `Inbox` 并在 `BoundaryCommit` 统一物化为带来源标识的 `synthetic: true` 成对 `conversation_inbox_delivery` 工具记录，**严禁伪造 `role: "user"` 人类消息**；
+- 事件 MUST 写入目标对话的持久化收件箱 `Inbox` 并在 `BoundaryCommit` 统一物化为带来源标识的原生 `role: "event"`（`event: "conversation_inbox_delivery"`）记录，**严禁伪造 `role: "user"` 人类消息或旧版 `synthetic: true` 工具对**；
 - 目标对话处于 `closed` 终态时 MUST 立即以 `409 target-closed` 拒绝；提供 `requestId` 时保证同载荷幂等重放（返回 `replayed: true`）、异载荷 `409 request-id-conflict`；
 - 若传入 `artifactRefs`，运行时 MUST 校验每项引用的合法格式（`<sha256>` 或 `p1.<sha256>`，非法格式以 `400 invalid-input` 拒绝）及在当前 `Session` 活动分支上的真实存在性与可达性（不存在或不可达引用以 `404 artifact-not-found` 拒绝且零日志写入）；
 - 当提供非空 `coalesceKey` 且目标对话收件箱中已存在同 `coalesceKey` 且仍处于 `queued` 未交付状态的记录时，MUST 原地更新合并该记录、递增 `coalesceCount`、对 `artifactRefs` 取保序去重并集，并按 `"always" > "if_active" > "never"` 单调合并 `wake` 级别（严禁后到的低级别事件覆盖降级已排队的唤醒级别）；
@@ -132,7 +139,7 @@ SDK SHALL 提供面向 `ConversationRegistry` 内任意 `conversationId` 的统�
 
 #### Scenario: 高频周期触发按 coalesceKey 单调合并且不打断在途 ask_user
 - **WHEN** 对话正在等待人类回复 `ask_user`，宿主先后以 `wake: 'always'` 与 `wake: 'if_active'` 调用同 `coalesceKey: 'loop:check'` 的 `postEvent`，随后人类提交 `ask_user` 答案
-- **THEN** `ask_user` 交互单保持 `pending` 不被取消，收件箱中同 `coalesceKey` 事件合并为单条记录（`coalesceCount = 2`，`wake` 保持 `'always'`），人类回答后进入下一 `BoundaryCommit` 时一并作为单对 `synthetic: true` 记录汇入上下文
+- **THEN** `ask_user` 交互单保持 `pending` 不被取消，收件箱中同 `coalesceKey` 事件合并为单条记录（`coalesceCount = 2`，`wake` 保持 `'always'`），人类回答后进入下一 `BoundaryCommit` 时一并作为单条原生 `role: "event"`（`event: "conversation_inbox_delivery"`）记录汇入上下文
 
 #### Scenario: wake 为 never 的事件不误唤醒挂起中的 conversation_observe(wait=true) 且非法 artifactRefs 被拦截
 - **WHEN** 父对话正在 `conversation_observe(wait=true)` 挂起等待子对话，宿主对父对话调用 `postEvent({ source: 'monitor', content: 'bg note', wake: 'never' })`，并另一次调用传入不存在的 `artifactRefs: ['0'.repeat(64)]`

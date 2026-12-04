@@ -328,7 +328,7 @@ export function writeImageBinaryArtifact(artifactsDir: string, sha256: string, b
 /** Read and SHA-256 verify `<artifactsDir>/<artifactRef>.bin`. */
 export function readImageBinaryArtifact(artifactsDir: string, artifactRef: string, expectedBytes?: number): Buffer {
   if (!SHA256_HEX.test(artifactRef)) {
-    throw new ServiceError('artifact-not-found', 503);
+    throw new ServiceError('artifact-not-found', 404);
   }
   let data: Buffer;
   try {
@@ -400,7 +400,7 @@ export function resolveModelMessagesModalities(
 ): ModelMessage[] {
   let changed = false;
   const out = messages.map((msg): ModelMessage => {
-    if ((msg.role !== 'user' && msg.role !== 'tool') || msg.parts === undefined || msg.parts.length === 0) {
+    if ((msg.role !== 'user' && msg.role !== 'tool' && msg.role !== 'event') || msg.parts === undefined || msg.parts.length === 0) {
       return msg;
     }
     const hasAnyImage = msg.parts.some(p => p.type === 'image');
@@ -412,8 +412,10 @@ export function resolveModelMessagesModalities(
       let sawTextPart = false;
       for (const part of msg.parts) {
         if (part.type === 'text') {
-          sawTextPart = true;
-          if (part.text.length > 0) segments.push(part.text);
+          if (part.text.length > 0) {
+            sawTextPart = true;
+            segments.push(part.text);
+          }
         } else {
           segments.push(formatOmittedImagePlaceholder(part));
         }

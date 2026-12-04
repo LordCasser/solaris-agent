@@ -55,8 +55,8 @@ async fn layer_4_selective_compaction_recall_context_and_rewind_inheritance() {
             return Ok(text_reply(
                 &json!({
                     "spans": [
-                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Short summary ALPHA-99."},
-                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"}
+                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Short summary ALPHA-99.", "preservedRefs": null},
+                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": null, "preservedRefs": null}
                     ]
                 })
                 .to_string(),

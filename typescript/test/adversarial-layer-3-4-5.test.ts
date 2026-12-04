@@ -1,5 +1,6 @@
 /** Adversarial regression suite for Layers 3–5 covering every Carbon review P0/P1/P2 & Section 3 gap. */
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -205,7 +206,7 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
   assert.equal(sawSelfSendErr, true);
   assert.equal(sawClosedAskOk, true);
   assert.equal(s1.conversations.get('eph1')?.record().lifecycle, 'closed');
-  assert.equal(s1.conversations.get('eph1')?.record().stagedBackfills.length, 0, 'read-only ask on closed target MUST NOT mutate stagedBackfills');
+  assert.equal(s1.conversations.get('eph1')?.record().stagedEvents.length, 0, 'read-only ask on closed target MUST NOT mutate stagedEvents');
 
   // P1-9a: sideband `onComplete` calling `directive()` MUST NOT deadlock!
   const sbOutcome = await s1.conversations.foreground().sideband({
@@ -234,12 +235,13 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
   const proto2 = new MockProtocol(req => {
     const lastUser = [...req.payload.messages].reverse().find(m => m.role === 'user')?.content ?? '';
     const tools = req.payload.messages.filter(m => m.role === 'tool');
-    // peerB auto-woken via inbox with legit artifactRef -> reads artifact via read_artifact!
+    const events = req.payload.messages.filter(m => m.role === 'event');
+    // peerB auto-woken via inbox with legit artifactRefs -> reads artifact via read_artifact!
     if (tools.some(m => m.callId === 'rd1')) {
       sawLegitArtifactRead = tools.some(m => m.callId === 'rd1' && m.content.includes('C_SECRET'));
       return { text: 'b-read-ok', stop: 'stop' };
     }
-    if (tools.some(m => m.content.includes('legit share'))) {
+    if (events.some(m => m.event === 'conversation_inbox_delivery' && m.content.includes('legit share'))) {
       return { text: '', stop: 'tools', toolCalls: [{ id: 'rd1', name: 'read_artifact', arguments: JSON.stringify({ artifactRef: producedArtifactRef, offset: 0, limit: 200 }) }] };
     }
     if (lastUser === 'c-produce') {
@@ -251,7 +253,7 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
     if (lastUser.startsWith('b-hijack:')) {
       const ref = lastUser.slice('b-hijack:'.length);
       if (tools.length === 0) {
-        return { text: '', stop: 'tools', toolCalls: [{ id: 'hj1', name: 'conversation_send', arguments: JSON.stringify({ targetId: 'main', content: 'stolen', artifactRef: ref }) }] };
+        return { text: '', stop: 'tools', toolCalls: [{ id: 'hj1', name: 'conversation_send', arguments: JSON.stringify({ targetId: 'main', content: 'stolen', artifactRefs: [ref] }) }] };
       }
       sawForeignArtifactErr = tools.some(m => m.callId === 'hj1' && m.content.includes('artifact-not-found'));
       return { text: 'b-done', stop: 'stop' };
@@ -259,7 +261,7 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
     if (lastUser.startsWith('c-legit-send:')) {
       const ref = lastUser.slice('c-legit-send:'.length);
       if (!tools.some(m => m.callId === 'lg1')) {
-        return { text: '', stop: 'tools', toolCalls: [{ id: 'lg1', name: 'conversation_send', arguments: JSON.stringify({ targetId: 'peerB', content: 'legit share', artifactRef: ref }) }] };
+        return { text: '', stop: 'tools', toolCalls: [{ id: 'lg1', name: 'conversation_send', arguments: JSON.stringify({ targetId: 'peerB', content: 'legit share', artifactRefs: [ref] }) }] };
       }
       return { text: 'c-sent', stop: 'stop' };
     }
@@ -283,7 +285,7 @@ test('P0-9 & P1-9: self-target ask/send rejected, read-only ask on closed epheme
   await pc.whenIdle();
 
   const cFact = s2.toolFacts('peerC').find(f => f.name === 'make_big')!;
-  const rawCall = s2.journal.records.get(`call:${cFact.callRef}`) as { continuation?: { p1?: string }; evidence?: { artifactRef?: string } };
+  const rawCall = getSessionJournalForInternal(s2).records.get(`call:${cFact.callRef}`) as { continuation?: { p1?: string }; evidence?: { artifactRef?: string } };
   producedArtifactRef = rawCall?.continuation?.p1 ?? rawCall?.evidence?.artifactRef ?? '';
   assert.ok(producedArtifactRef.length > 0, 'large tool output should offload to artifactRef');
 
@@ -380,8 +382,8 @@ test('P0-10, P1-10, P2-1: 2-generation progressive compaction keeps monotonic ID
       return {
         text: JSON.stringify({
           spans: [
-            { action: 'compact', startUnitId: ids[0], endUnitId: ids[ids.length - 2], summary: `Gen${compactionCalls} summary of ${ids[0]}..${ids[ids.length - 2]}` },
-            { action: 'keep', startUnitId: ids[ids.length - 1], endUnitId: ids[ids.length - 1] },
+            { action: 'compact', startUnitId: ids[0], endUnitId: ids[ids.length - 2], summary: `Gen${compactionCalls} summary of ${ids[0]}..${ids[ids.length - 2]}`, preservedRefs: null },
+            { action: 'keep', startUnitId: ids[ids.length - 1], endUnitId: ids[ids.length - 1], summary: null, preservedRefs: null },
           ],
         }),
         stop: 'stop',
@@ -642,8 +644,8 @@ test('P0-11, P1-11, P1-12: synchronous onInteraction resolve, toolScheduling + t
   await sub3P;
 
   assert.deepEqual(cancelStatuses, ['pending', 'cancelled']);
-  const interSeqs = commitSeqsOf(s3.journal.path, id => id === `interaction:${cancelInterId}`);
-  const turnSeqs = commitSeqsOf(s3.journal.path, id => id === `conv:main:turn:${subRes.turnId}`);
+  const interSeqs = commitSeqsOf(getSessionJournalForInternal(s3).path, id => id === `interaction:${cancelInterId}`);
+  const turnSeqs = commitSeqsOf(getSessionJournalForInternal(s3).path, id => id === `conv:main:turn:${subRes.turnId}`);
   // Final seq of interaction cancellation MUST equal final seq of turn cancellation!
   assert.equal(interSeqs.at(-1), turnSeqs.at(-1), 'interaction cancellation and turn cancellation MUST share one atomic commitSeq');
   await s3.close();

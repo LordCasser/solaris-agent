@@ -4,13 +4,12 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::definitions::ProfileDefinition;
 use crate::errors::Result;
 use crate::llm::chat_completions::estimate_input_tokens;
-use crate::records::synthetic::{
-    SYNTHETIC_TASK_BOARD_NOTICE_TOOL, SYNTHETIC_TOOL_CHANGES_NOTICE_TOOL,
+use crate::records::runtime_event::{
+    EVENT_TASK_BOARD_NOTICE, EVENT_TOOL_CHANGES_NOTICE, build_runtime_event_message,
 };
 use crate::records::task_board::load_task_board;
 use crate::runtime::taskboard::compute_task_board_notice_from_meta;
@@ -27,19 +26,21 @@ const TOOL_CHANGES_SEARCH_HINT: &str =
 /// Unified transient Layer 7 tail notice (fixed order: `[task_board_notice, tool_changes_notice]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Layer7Notice {
-    pub name: &'static str,
-    pub call_id: String,
-    pub arguments: String,
+    pub event: &'static str,
     pub content: String,
+    pub meta: Option<Value>,
 }
 
 impl Layer7Notice {
     pub(crate) fn to_record_json(&self) -> Value {
-        json!({
-            "name": self.name,
-            "callId": self.call_id,
+        let mut out = json!({
+            "event": self.event,
             "content": self.content,
-        })
+        });
+        if let Some(ref m) = self.meta {
+            out["meta"] = m.clone();
+        }
+        out
     }
 }
 
@@ -321,12 +322,10 @@ pub(crate) fn compute_tool_changes_notice(
         return None;
     }
 
-    let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
     Some(Layer7Notice {
-        name: SYNTHETIC_TOOL_CHANGES_NOTICE_TOOL,
-        call_id: format!("syn_tc_{}", &digest[..12]),
-        arguments: "{}".to_owned(),
+        event: EVENT_TOOL_CHANGES_NOTICE,
         content,
+        meta: None,
     })
 }
 
@@ -351,10 +350,9 @@ pub(crate) fn build_layer7_notices(
             tb_cfg.stale_steps_reminder,
         ) {
             notices.push(Layer7Notice {
-                name: SYNTHETIC_TASK_BOARD_NOTICE_TOOL,
-                call_id: tb.call_id,
-                arguments: json!({"reason": tb.reason, "rev": tb.rev}).to_string(),
+                event: EVENT_TASK_BOARD_NOTICE,
                 content: tb.content,
+                meta: Some(json!({"reason": tb.reason, "rev": tb.rev})),
             });
         }
     }
@@ -367,26 +365,19 @@ pub(crate) fn build_layer7_notices(
     Ok(notices)
 }
 
-/// Single shared projection appending all Layer 7 transient notices as trailing synthetic tool pairs.
+/// Single shared projection appending all Layer 7 transient notices as trailing native `role: "event"` messages.
 pub(crate) fn append_layer7_notices(wire_msgs: &mut Vec<Value>, notices: &[Layer7Notice]) {
     for notice in notices {
-        wire_msgs.push(json!({
-            "role": "assistant",
-            "content": "",
-            "blocks": [],
-            "synthetic": true,
-            "toolCalls": [{
-                "id": notice.call_id,
-                "name": notice.name,
-                "arguments": notice.arguments,
-            }],
-        }));
-        wire_msgs.push(json!({
-            "role": "tool",
-            "callId": notice.call_id,
-            "content": notice.content,
-            "synthetic": true,
-        }));
+        wire_msgs.push(build_runtime_event_message(
+            None,
+            notice.event,
+            notice.content.clone(),
+            notice.meta.clone(),
+            None,
+            None,
+            None,
+            None,
+        ));
     }
 }
 

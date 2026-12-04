@@ -242,13 +242,15 @@ class SessionInspector:
         *,
         conversation_id: str | None = None,
         turn_id: str | None = None,
+        purpose: str | None = None,
     ) -> dict[str, Any]:
-        """Aggregate committed 5-dim token usage across all physical branches."""
+        """Aggregate committed 5-dim token usage across all physical branches (usage-statistics@0.4.0)."""
         self._ensure_open()
         return project_usage(
             self._journal.records,
             conversation_id=conversation_id,
             turn_id=turn_id,
+            purpose=purpose,
             commit_seq=self._journal.seq,
         )
 

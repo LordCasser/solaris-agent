@@ -37,9 +37,10 @@ async def run_conversation_observe(
     has_queued_inbox: Callable[[str], bool],
     has_interruptive_boundary: Callable[[], bool],
     subscribe_events: Callable[[Callable[[], None]], Callable[[], None]],
+    has_unseen_settled_delegation: Callable[[list[str]], bool] | None = None,
     pre_acquired_release: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Snapshot targets immediately (wait=False) or suspend until any 4-source wake triggers."""
+    """Snapshot targets immediately (wait=False) or suspend until any wake condition triggers."""
     try:
         target_ids = resolve_target_ids(args.get("conversationIds"))
 
@@ -68,6 +69,8 @@ async def run_conversation_observe(
                 return "external_boundary"
             if has_queued_inbox(caller_id):
                 return "inbox_message"
+            if has_unseen_settled_delegation is not None and has_unseen_settled_delegation(target_ids):
+                return "target_settled"
             for tid in target_ids:
                 snap = snapshot_item(tid)
                 if snap is None:

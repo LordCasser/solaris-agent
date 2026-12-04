@@ -43,6 +43,7 @@ import type {
 } from '../session/inspector.js';
 import type { TopologyPolicy } from '../session/registry.js';
 import {
+  getSessionJournalForInternal,
   getSessionServerControl,
   Session,
   type ResolveCredential,
@@ -72,6 +73,19 @@ import {
   type StorageOptions,
 } from '../storage/layout.js';
 import { cleanupLockArtifacts, VolumeLock } from '../storage/lock.js';
+import {
+  projectModelDefaults,
+  validateBindingFallbackPolicy,
+  type BindingFallbackContext,
+  type BindingFallbackDecision,
+  type BindingFallbackPhase,
+  type BindingFallbackPolicy,
+  type BindingFallbackReason,
+  type ModelCapabilitySummary,
+  type ModelDefaultsSnapshot,
+  type ProfileModelDefaults,
+  type ResolveBindingFallback,
+} from '../surface/bindingFallback.js';
 import {
   extractActiveBranchImplementationSeeds,
   implementationHash,
@@ -110,12 +124,21 @@ import { openPinnedInspectorAsync, scanClosedSessionSummaryAsync } from './sessi
 import { executeSurfaceUpdate, SurfaceReadWriteGate } from './surfaceUpdate.js';
 
 export type {
+  BindingFallbackContext,
+  BindingFallbackDecision,
+  BindingFallbackPhase,
+  BindingFallbackPolicy,
+  BindingFallbackReason,
   InspectorConversationSummary,
   InspectorSessionView,
   InspectorToolFactsOptions,
   InspectorToolValueOptions,
   ListSkillsFilter,
   ListToolsFilter,
+  ModelCapabilitySummary,
+  ModelDefaultsSnapshot,
+  ProfileModelDefaults,
+  ResolveBindingFallback,
   ResolveSpawn,
   ServerToolView,
   SessionInspector,
@@ -156,6 +179,7 @@ export type AgentServerOptions = {
   readonly resolveSpawn?: ResolveSpawn;
   readonly topologyPolicy?: TopologyPolicy;
   readonly defaultProfileId?: string;
+  readonly bindingFallback?: BindingFallbackPolicy;
 };
 
 export type CreateSessionOptions = {
@@ -190,6 +214,7 @@ export type AgentServer = {
   listSessionSummaries(): Promise<SessionSummary[]>;
   inspectSession(sessionId: string): Promise<SessionInspector>;
   profiles(): readonly ProfileDefinition[];
+  modelDefaults(): ModelDefaultsSnapshot;
   listTools(filter?: ListToolsFilter): ServerToolView[];
   listSkills(filter?: ListSkillsFilter): SkillSummary[];
   updateSurface(patch: UpdateSurfacePatch): Promise<UpdateSurfaceResult>;
@@ -250,6 +275,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
   if (options.resolveSpawn !== undefined && typeof options.resolveSpawn !== 'function') {
     throw new ServiceError('invalid-server-config', 400, { field: 'resolveSpawn' });
   }
+  const bindingFallback = validateBindingFallbackPolicy(options.bindingFallback);
   if (options.toolGroups !== undefined && !isJsonObject(options.toolGroups)) {
     throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
   }
@@ -428,6 +454,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     openSessions,
     inFlightUpdates,
     hasSkillLoader: skillLoaderCtrl !== null,
+    bindingFallback,
     assertOpen,
     getCurrentSurface: () => currentSurface,
     setCurrentSurface: (next: HostSurfaceSnapshot) => {
@@ -708,7 +735,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     releaseLockOnError = true,
     signal?: AbortSignal,
     publishEntry?: OpeningSessionEntry,
+    attachOpts?: { readonly openedFromDisk?: boolean },
   ): Promise<Session> => {
+    const openedFromDisk = attachOpts?.openedFromDisk ?? true;
     let journal: Journal | null = null;
     try {
       if (signal?.aborted) throw new ServiceError('cancelled');
@@ -743,13 +772,19 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
       const timeline = checkedTimeline(journal.records);
       const range = visible(timeline);
       const branchView = journal.branchView(range?.seqs ?? null);
-      const seeds = extractActiveBranchImplementationSeeds(branchView, currentSurface.defaultProfileId);
+      const seeds = extractActiveBranchImplementationSeeds(branchView, currentSurface.defaultProfileId, {
+        surface: currentSurface,
+        policy: bindingFallback,
+        sessionId,
+        phase: openedFromDisk ? 'open' : 'execution',
+      });
       const availableHash = availableHashFor(seeds);
       const session = new Session({
         sessionId,
         dataDir: options.dataDir,
         journal,
         getSurface: () => currentSurface,
+        bindingFallback,
         serverToken,
         retirementTracker,
         protocol: options.protocol ?? defaultProtocol,
@@ -761,6 +796,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         topologyPolicy: options.topologyPolicy,
         artifactsDir: paths.artifactsDir,
         responseArtifactsDir: paths.responseArtifactsDir,
+        openedFromDisk,
         onClose: () => {
           openSessions.delete(sessionId);
           untrackOpenIdentity(sessionId);
@@ -911,6 +947,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
               dataDir: options.dataDir,
               journal,
               getSurface: () => currentSurface,
+              bindingFallback,
               serverToken,
               retirementTracker,
               protocol: options.protocol ?? defaultProtocol,
@@ -1232,6 +1269,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
 
           try {
             let preResolvedCut: ForkCut | undefined;
+            let destOpenedFromDisk = true;
             if (existingSource !== undefined) {
               // Resolve cut inside a short commitMutex (0 disk reads); copy `[0..snapshotOffset]` outside lock!
               const ctrl = getSessionServerControl(existingSource);
@@ -1239,8 +1277,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
                 if (existingSource.isClosed) {
                   throw new ServiceError('session-busy', 409, { sessionId: sourceSessionId });
                 }
+                destOpenedFromDisk = ctrl.isColdOpenDrifted();
                 return resolveForkCutFromJournal({
-                  journal: existingSource.journal,
+                  journal: getSessionJournalForInternal(existingSource),
                   sourceSessionId,
                   pointId: forkOpts.pointId,
                   hasActiveWork: () => existingSource.hasActiveWork(),
@@ -1278,7 +1317,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
                 tempPath,
                 payload,
               });
-              return await attachOpenedSessionAsync(newSessionId, destPaths, destLock, false);
+              return await attachOpenedSessionAsync(newSessionId, destPaths, destLock, false, undefined, undefined, {
+                openedFromDisk: destOpenedFromDisk,
+              });
             } catch (error) {
               cleanupSessionLocked(destPaths, destLock, {
                 removeWholeSessionDir: destDirCreated,
@@ -1479,6 +1520,11 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
 
     profiles(): readonly ProfileDefinition[] {
       return [...currentSurface.profiles.values()];
+    },
+
+    modelDefaults(): ModelDefaultsSnapshot {
+      assertOpen();
+      return projectModelDefaults(currentSurface);
     },
 
     listTools(filter?: ListToolsFilter): ServerToolView[] {

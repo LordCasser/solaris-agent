@@ -6,17 +6,23 @@ import { ServiceError } from '../../errors/serviceError.js';
 import type { StoredMessagePart } from '../../llm/types.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
+  CLOSE_CHUNK_BUDGET_BYTES,
+  compactReclaimedPendingDirective,
   conversationChange,
+  estimateChangesBytes,
+  loadActiveSubtreeCloseIntents,
   loadConversationMessages,
   loadQueuedPendingDirectives,
   maybeResetForegroundOnClose,
   messageChange,
   messageKey,
+  packChangeGroupsIntoChunks,
   parseStoredMessage,
   pendingDirectiveChange,
   sessionMetaChange,
   SIDEBAND_PREFIX,
   sidebandChange,
+  subtreeCloseChange,
   turnChange,
   type ConversationRecord,
   type SessionMetaRecord,
@@ -24,11 +30,26 @@ import {
   type StoredMessage,
   type TurnRecord,
 } from '../../records/conversation.js';
-import { type InteractionRecord } from '../../records/interaction.js';
+import {
+  buildDelegationOutcome,
+  delegationChange,
+  loadDelegations,
+} from '../../records/delegation.js';
+import { interactionChange, type InteractionRecord } from '../../records/interaction.js';
+import { materializeRuntimeEvents } from '../../records/runtimeEvent.js';
 import type { Change } from '../../storage/journal.js';
+import {
+  DEFAULT_BINDING_FALLBACK,
+  resolveBindingWithFallback,
+} from '../../surface/bindingFallback.js';
 import { runDetachedFromCommitLock, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
 import { clone, isJsonObject } from '../../util/json.js';
-import { now } from '../../util/time.js';
+import { expired, now } from '../../util/time.js';
+import {
+  settleClosedSubtreeDelegationsChanges,
+  settleTargetPausedDelegationsChanges,
+  settleTargetRunningDelegationChanges,
+} from '../collaboration/delegationLifecycle.js';
 import { cancelQueuedInboxChanges, hasIdleWakeableInbox } from '../collaboration/inbox.js';
 import {
   approvalDeniedReceipt,
@@ -74,6 +95,7 @@ export type SessionRecoveryContext = {
   readonly pendingAttemptChanges: () => Change[];
   readonly commitChanges: (changes: readonly Change[], options?: { readonly safePoint?: boolean }) => number;
   readonly syncAllDrivers: () => void;
+  readonly syncWaitGraphDelegations?: () => void;
   readonly isCompatible: () => boolean;
   readonly resumeConversationPendingInteractions: (cid: string, items: readonly RecoveredPendingInteraction[]) => void;
   readonly drainIdleConversation?: (cid: string) => void;
@@ -86,17 +108,303 @@ function markScheduleDeliveredIfAcked(call: CallRecord): Pick<CallRecord, 'sched
   return {};
 }
 
+/** Collect all unpaired `running` HITL calls (`ask_user` / `tool_approval`) for one conversation
+ *  whose `interaction:<id>` still needs settlement or receipt emission before the turn can call the model. */
+export function collectUnpairedHitlCallsForConversation(
+  records: ReadonlyMap<string, unknown>,
+  interactionChannel: InteractionChannelImpl,
+  cid: string,
+): RecoveredPendingInteraction[] {
+  const paired = new Set<string>();
+  const unpaired: Array<{ readonly callRef: string; readonly callId: string }> = [];
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    const slots = metaView.messagesForConversation(cid);
+    for (const slot of slots) {
+      if (slot.meta.role === 'tool' && typeof slot.meta.callRef === 'string' && slot.meta.callRef.length > 0) {
+        paired.add(slot.meta.callRef);
+      }
+    }
+    for (const slot of slots) {
+      const refs = slot.meta.assistantToolCallRefs;
+      if (slot.meta.role !== 'assistant' || refs === undefined || refs.length === 0) continue;
+      if (!refs.some(ref => !paired.has(ref))) continue;
+      const key = messageKey(cid, slot.meta.index);
+      const raw = records.get(key);
+      if (raw === undefined) continue;
+      const msg = parseStoredMessage(key, cid, raw);
+      for (const tc of msg.toolCalls ?? []) {
+        if (!paired.has(tc.callRef)) {
+          unpaired.push({ callRef: tc.callRef, callId: tc.id });
+        }
+      }
+    }
+  } else {
+    const msgs = loadConversationMessages(records, cid);
+    for (const msg of msgs) {
+      if (msg.role === 'tool' && msg.callRef) paired.add(msg.callRef);
+    }
+    for (const msg of msgs) {
+      if (msg.role !== 'assistant') continue;
+      for (const tc of msg.toolCalls ?? []) {
+        if (!paired.has(tc.callRef)) {
+          unpaired.push({ callRef: tc.callRef, callId: tc.id });
+        }
+      }
+    }
+  }
+  if (unpaired.length === 0) return [];
+  const items: RecoveredPendingInteraction[] = [];
+  for (const decl of unpaired) {
+    const rawCall = records.get(`call:${decl.callRef}`);
+    if (!isJsonObject(rawCall)) continue;
+    const call = parseCall(decl.callRef, rawCall);
+    if (call.status !== 'running' || call.interactionId === undefined) continue;
+    const interaction = interactionChannel.get(call.interactionId);
+    if (interaction === undefined) continue;
+    items.push({ call, callId: decl.callId, interaction });
+  }
+  return items;
+}
+
+export type PausedUnpairedHitlPlan =
+  | { readonly kind: 'none' }
+  | {
+      readonly kind: 'settled';
+      readonly changes: Change[];
+      readonly cancelledInteractions: readonly InteractionRecord[];
+      readonly expiredInteractions: readonly InteractionRecord[];
+      readonly nextMessageCount: number;
+    }
+  | {
+      readonly kind: 'waiting';
+      readonly preChanges: Change[];
+      readonly waitingItems: readonly RecoveredPendingInteraction[];
+      readonly expiredInteractions: readonly InteractionRecord[];
+      readonly nextMessageCount: number;
+    };
+
+/** Inspect unpaired `running` HITL calls on a `paused` conversation before waking via `resume()` or `directive()`:
+ *  - `cancelRunningTools: true` synchronously cancels pending interactions and emits paired `role: 'tool'` receipts BEFORE any new `user` message.
+ *  - Offline-expired / already-resolved (`ask_user` / denied `tool_approval`) / already-cancelled calls are synchronously settled into paired `role: 'tool'` receipts BEFORE any new `user` message.
+ *  - Surviving unexpired `pending` (or approved `tool_approval`) calls return `'waiting'` so callers queue directives and resume HITL without ever appending `role: 'user'` after an unpaired `assistant(toolCalls)`. */
+export function preparePausedUnpairedHitlForResume(params: {
+  readonly records: ReadonlyMap<string, unknown>;
+  readonly interactionChannel: InteractionChannelImpl;
+  readonly conv: ConversationRecord;
+  readonly cancelRunningTools: boolean;
+  readonly stamp: string;
+}): PausedUnpairedHitlPlan {
+  const { records, interactionChannel, conv, cancelRunningTools, stamp } = params;
+  const cid = conv.conversationId;
+  const unpaired = collectUnpairedHitlCallsForConversation(records, interactionChannel, cid);
+  if (unpaired.length === 0) return { kind: 'none' };
+
+  const changes: Change[] = [];
+  let msgCursor = conv.messageCount;
+
+  const appendPaired = (
+    call: CallRecord,
+    callId: string,
+    status: CallRecord['status'],
+    content: string,
+    isError: boolean,
+    extra?: { readonly error?: CallRecord['error']; readonly evidence?: CallRecord['evidence']; readonly dispatchStarted?: boolean },
+  ): void => {
+    changes.push(
+      callChange({
+        ...call,
+        ...markScheduleDeliveredIfAcked(call),
+        status,
+        receiptContent: content,
+        receiptIsError: isError,
+        ...(extra?.dispatchStarted === undefined ? {} : { dispatchStarted: extra.dispatchStarted }),
+        ...(extra?.evidence === undefined ? {} : { evidence: extra.evidence }),
+        ...(extra?.error === undefined ? {} : { error: extra.error }),
+      }),
+    );
+    changes.push(
+      messageChange(cid, {
+        index: msgCursor,
+        role: 'tool',
+        content,
+        callRef: call.callRef,
+        callId,
+        name: call.name,
+        isError,
+        turnId: call.turnId,
+        requestId: call.requestId,
+        createdAt: stamp,
+      }),
+    );
+    msgCursor += 1;
+  };
+
+  if (cancelRunningTools) {
+    const preparedCancel = interactionChannel.prepareCancelForConversations(new Set([cid]), 'directive-interrupted');
+    changes.push(...preparedCancel.changes);
+    for (const { call, callId } of unpaired) {
+      const content = errorContent('cancelled', 'Interaction was cancelled.');
+      appendPaired(call, callId, 'failed', content, true, {
+        error: { code: 'cancelled' },
+        dispatchStarted: call.dispatchStarted ?? false,
+      });
+    }
+    return {
+      kind: 'settled',
+      changes,
+      cancelledInteractions: preparedCancel.cancelled,
+      expiredInteractions: [],
+      nextMessageCount: msgCursor,
+    };
+  }
+
+  const expiredInteractions: InteractionRecord[] = [];
+  const waitingItems: RecoveredPendingInteraction[] = [];
+  for (const item of unpaired) {
+    const { call, callId, interaction } = item;
+    if (interaction.status === 'pending' && expired(interaction.expiresAt)) {
+      const settledInter: InteractionRecord = { ...interaction, status: 'expired', settledAt: stamp };
+      changes.push(interactionChange(settledInter));
+      expiredInteractions.push(settledInter);
+      if (interaction.kind === 'ask_user') {
+        const r = interaction.timeoutBehavior === 'fail_tool' ? askUserFailTimeoutReceipt() : askUserTimeoutReceipt();
+        appendPaired(
+          call,
+          callId,
+          r.isError ? 'failed' : 'succeeded',
+          r.content,
+          r.isError,
+          r.isError
+            ? { error: { code: 'ask-user-timed-out' }, dispatchStarted: true }
+            : { evidence: { value: JSON.parse(r.content) }, dispatchStarted: true },
+        );
+      } else {
+        appendPaired(call, callId, 'failed', approvalTimeoutReceipt(), true, {
+          error: { code: 'approval-timed-out' },
+          dispatchStarted: false,
+        });
+      }
+      continue;
+    }
+    if (interaction.status === 'expired') {
+      if (interaction.kind === 'ask_user') {
+        const r = interaction.timeoutBehavior === 'fail_tool' ? askUserFailTimeoutReceipt() : askUserTimeoutReceipt();
+        appendPaired(
+          call,
+          callId,
+          r.isError ? 'failed' : 'succeeded',
+          r.content,
+          r.isError,
+          r.isError
+            ? { error: { code: 'ask-user-timed-out' }, dispatchStarted: true }
+            : { evidence: { value: JSON.parse(r.content) }, dispatchStarted: true },
+        );
+      } else {
+        appendPaired(call, callId, 'failed', approvalTimeoutReceipt(), true, {
+          error: { code: 'approval-timed-out' },
+          dispatchStarted: false,
+        });
+      }
+      continue;
+    }
+    if (interaction.status === 'cancelled') {
+      appendPaired(call, callId, 'failed', errorContent('cancelled', 'Interaction was cancelled.'), true, {
+        error: { code: 'cancelled' },
+        dispatchStarted: call.dispatchStarted ?? false,
+      });
+      continue;
+    }
+    if (interaction.status === 'resolved') {
+      if (interaction.kind === 'ask_user') {
+        const payload = {
+          status: 'answered',
+          interactionId: interaction.interactionId,
+          ...(interaction.resolution ?? {}),
+        };
+        appendPaired(call, callId, 'succeeded', JSON.stringify(payload), false, {
+          evidence: { value: payload },
+          dispatchStarted: true,
+        });
+        continue;
+      }
+      if (interaction.resolution?.approved !== true) {
+        const reason = typeof interaction.resolution?.reason === 'string' ? interaction.resolution.reason : undefined;
+        appendPaired(call, callId, 'failed', approvalDeniedReceipt(reason), true, {
+          error: { code: 'approval-denied', ...(reason === undefined ? {} : { message: reason }) },
+          dispatchStarted: false,
+        });
+        continue;
+      }
+    }
+    waitingItems.push(item);
+  }
+
+  if (waitingItems.length === 0) {
+    return {
+      kind: 'settled',
+      changes,
+      cancelledInteractions: [],
+      expiredInteractions,
+      nextMessageCount: msgCursor,
+    };
+  }
+  return {
+    kind: 'waiting',
+    preChanges: changes,
+    waitingItems,
+    expiredInteractions,
+    nextMessageCount: msgCursor,
+  };
+}
+
 /** Phase 1+2 explicit `Session.recover()` convergence (caller MUST hold `commitMutex`):
  *  - Settles offline-expired pending HITL interactions & re-arms unexpired timers
  *  - Settles interrupted pending attempts, running sidebands, and unpaired/running tool calls
  *  - Preserves `Paused` conversations untouched and resumes surviving unexpired pending HITL when compatible. */
 export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport {
   const changes: Change[] = [];
+  const receiptGroups: Change[][] = [];
+  const receiptGroupChangeIds = new Set<string>();
   const stamp = now();
 
   const metaView = getBranchMetaView(ctx.branchRecords);
+  const allConvs = ctx.allConversations();
 
-  // 1. Offline-expired HITL interactions (lazy lookup avoids scanning historical settled interactions)
+  // Discover interrupted multi-chunk `subtree-close:<root>` intents (strictly explicit closes;
+  // NEVER sweeps `persistent` children left behind by an auto-closed `ephemeral` parent!).
+  const activeCloseIntents = loadActiveSubtreeCloseIntents(ctx.branchRecords);
+  const intentClosedIds = new Set<string>();
+  if (activeCloseIntents.length > 0) {
+    const childrenByParent = new Map<string, string[]>();
+    const existingIds = new Set<string>();
+    for (const conv of allConvs) {
+      existingIds.add(conv.conversationId);
+      if (conv.parentId !== null) {
+        const list = childrenByParent.get(conv.parentId) ?? [];
+        list.push(conv.conversationId);
+        childrenByParent.set(conv.parentId, list);
+      }
+    }
+    for (const intent of activeCloseIntents) {
+      const queue: string[] = [intent.targetConversationId];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (intentClosedIds.has(cur)) continue;
+        if (existingIds.has(cur)) intentClosedIds.add(cur);
+        for (const childId of childrenByParent.get(cur) ?? []) {
+          queue.push(childId);
+        }
+      }
+    }
+  }
+
+  const alreadyClosedIds = new Set<string>(intentClosedIds);
+  for (const conv of allConvs) {
+    if (conv.lifecycle === 'closed') alreadyClosedIds.add(conv.conversationId);
+  }
+
+  // 1. Offline-expired HITL interactions + any pending HITL left behind on already-`closed` conversations
   const expiry = ctx.interactionChannel.buildRecoveryExpiryChanges();
   changes.push(...expiry.changes);
 
@@ -104,11 +412,24 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
   for (const exp of expiry.expiredRecords) {
     expiredById.set(exp.interactionId, exp);
   }
+  const closedHitlCancel = alreadyClosedIds.size > 0
+    ? ctx.interactionChannel.prepareCancelForConversations(alreadyClosedIds, 'conversation-closed')
+    : { changes: [], cancelled: [] };
+  const closedHitlConvs = new Set<string>();
+  for (const ch of closedHitlCancel.changes) {
+    if (expiredById.has(ch.id.slice('interaction:'.length))) continue;
+    changes.push(ch);
+  }
+  for (const item of closedHitlCancel.cancelled) {
+    if (!expiredById.has(item.interactionId)) {
+      closedHitlConvs.add(item.conversationId);
+    }
+  }
   const lookupInteraction = (interactionId: string): InteractionRecord | undefined => {
     return expiredById.get(interactionId) ?? ctx.interactionChannel.get(interactionId);
   };
 
-  // 2. Pending model attempts -> stop-unknown
+  // 2. Pending model attempts -> interrupted-by-crash
   const attemptChanges = ctx.pendingAttemptChanges();
   changes.push(...attemptChanges);
 
@@ -136,8 +457,24 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
   const pendingInteractionConvs = new Set<string>();
   const pendingRecoveryByConv = new Map<string, RecoveredPendingInteraction[]>();
   const convUpdates = new Map<string, ConversationRecord>();
-  for (const conv of ctx.allConversations()) {
-    convUpdates.set(conv.conversationId, conv);
+  const originalActiveTurnIds = new Map<string, string>();
+  for (const conv of allConvs) {
+    if (intentClosedIds.has(conv.conversationId) && conv.lifecycle !== 'closed') {
+      if (conv.activeTurnId !== null) {
+        originalActiveTurnIds.set(conv.conversationId, conv.activeTurnId);
+      }
+      convUpdates.set(conv.conversationId, {
+        ...conv,
+        lifecycle: 'closed',
+        activeTurnId: null,
+        pauseReason: undefined,
+        pauseNote: undefined,
+        stagedEvents: [],
+        closedAt: conv.closedAt ?? stamp,
+      });
+    } else {
+      convUpdates.set(conv.conversationId, conv);
+    }
   }
 
   const pairedByConv = new Map<string, Set<string>>();
@@ -213,27 +550,36 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     turnId: string | undefined,
     requestId: string | undefined,
     parts?: readonly StoredMessagePart[],
+    pairedCallChange?: Change,
   ): void => {
     const paired = pairedByConv.get(cid);
     const latestConv = convUpdates.get(cid);
     if (latestConv === undefined || paired?.has(callRef)) return;
-    changes.push(
-      messageChange(cid, {
-        index: latestConv.messageCount,
-        role: 'tool',
-        content,
-        ...(parts === undefined ? {} : { parts }),
-        callRef,
-        callId,
-        name,
-        isError,
-        ...(turnId === undefined ? {} : { turnId }),
-        ...(requestId === undefined ? {} : { requestId }),
-        createdAt: stamp,
-      }),
-    );
-    convUpdates.set(cid, { ...latestConv, messageCount: latestConv.messageCount + 1 });
+    const msgCh = messageChange(cid, {
+      index: latestConv.messageCount,
+      role: 'tool',
+      content,
+      ...(parts === undefined ? {} : { parts }),
+      callRef,
+      callId,
+      name,
+      isError,
+      ...(turnId === undefined ? {} : { turnId }),
+      ...(requestId === undefined ? {} : { requestId }),
+      createdAt: stamp,
+    });
+    const nextConv: ConversationRecord = { ...latestConv, messageCount: latestConv.messageCount + 1 };
+    changes.push(msgCh);
+    convUpdates.set(cid, nextConv);
     paired?.add(callRef);
+    const group: Change[] = [];
+    if (pairedCallChange !== undefined) {
+      group.push(pairedCallChange);
+      receiptGroupChangeIds.add(pairedCallChange.id);
+    }
+    group.push(msgCh, conversationChange(nextConv));
+    receiptGroupChangeIds.add(msgCh.id);
+    receiptGroups.push(group);
   };
 
   const reconstructTerminalReceipt = (call: CallRecord): {
@@ -278,10 +624,11 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     // emit a synchronous `role: 'tool'` receipt for this call. Pass 4b calls that were
     // already paired with an interim `{"status":"running"}` ACK in an earlier step MUST
     // keep `schedule.delivered` unset so a resumed turn (kept alive by a sibling pending
-    // HITL interaction) delivers their `interrupted-unknown`/`recovered-interrupted` error
+    // HITL interaction) delivers their `interrupted-unknown`/`interrupted-by-crash` error
     // via `tool_scheduling_results`.
     const willSynchronouslyPair = convUpdates.has(cid) && !pairedByConv.get(cid)?.has(call.callRef);
-    if (call.interactionId !== undefined) {
+    const isClosedConv = convUpdates.get(cid)?.lifecycle === 'closed';
+    if (!isClosedConv && call.interactionId !== undefined) {
       const inter = lookupInteraction(call.interactionId);
       if (inter !== undefined && inter.status === 'pending') {
         pendingInteractionConvs.add(cid);
@@ -303,23 +650,24 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
           receiptContent = approvalTimeoutReceipt();
           isError = true;
         }
-        changes.push(
-          callChange({
-            ...call,
-            ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
-            status: isError ? 'failed' : 'succeeded',
-            receiptContent,
-            receiptIsError: isError,
-            ...(isError ? { error: { code: inter.kind === 'ask_user' ? 'ask-user-timed-out' : 'approval-timed-out' } } : {}),
-          }),
-        );
-        appendRecoveredReceipt(cid, call.callRef, callId, call.name, receiptContent, isError, call.turnId, call.requestId);
+        const cCh = callChange({
+          ...call,
+          ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
+          status: isError ? 'failed' : 'succeeded',
+          receiptContent,
+          receiptIsError: isError,
+          ...(isError ? { error: { code: inter.kind === 'ask_user' ? 'ask-user-timed-out' : 'approval-timed-out' } } : {}),
+        });
+        changes.push(cCh);
+        appendRecoveredReceipt(cid, call.callRef, callId, call.name, receiptContent, isError, call.turnId, call.requestId, undefined, cCh);
         settledCalls += 1;
         return;
       }
       if (inter !== undefined && inter.status === 'resolved') {
         let receiptContent: string;
         let isError: boolean;
+        let isInterruptedUnknown = false;
+        const unknownMsg = 'Tool approval resolved before process crash; external effect is uncertain.';
         if (inter.kind === 'ask_user') {
           receiptContent = JSON.stringify({
             status: 'answered',
@@ -332,20 +680,27 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
           receiptContent = approvalDeniedReceipt(reason);
           isError = true;
         } else {
-          receiptContent = errorContent('interrupted-unknown', 'Tool approval resolved before process crash; call was not executed.');
+          receiptContent = errorContent('interrupted-unknown', unknownMsg);
           isError = true;
+          isInterruptedUnknown = true;
         }
-        changes.push(
-          callChange({
-            ...call,
-            ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
-            status: isError ? 'failed' : 'succeeded',
-            receiptContent,
-            receiptIsError: isError,
-            ...(isError ? { error: { code: inter.resolution?.approved === false ? 'approval-denied' : 'interrupted-unknown' } } : {}),
-          }),
-        );
-        appendRecoveredReceipt(cid, call.callRef, callId, call.name, receiptContent, isError, call.turnId, call.requestId);
+        const cCh = callChange({
+          ...call,
+          ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
+          status: isError ? 'failed' : 'succeeded',
+          ...(isInterruptedUnknown ? { effectUncertain: true } : {}),
+          receiptContent,
+          receiptIsError: isError,
+          ...(isError
+            ? {
+                error: isInterruptedUnknown
+                  ? { code: 'interrupted-unknown', message: unknownMsg, effectUncertain: true }
+                  : { code: 'approval-denied' },
+              }
+            : {}),
+        });
+        changes.push(cCh);
+        appendRecoveredReceipt(cid, call.callRef, callId, call.name, receiptContent, isError, call.turnId, call.requestId, undefined, cCh);
         settledCalls += 1;
         return;
       }
@@ -356,22 +711,26 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     const code = notStarted
       ? 'not-executed'
       : def?.idempotent === true
-        ? 'recovered-interrupted'
+        ? 'interrupted-by-crash'
         : 'interrupted-unknown';
     const status: CallRecord['status'] = notStarted ? 'not-executed' : 'failed';
-    const receipt = errorContent(code, `Tool "${call.name}" interrupted by process restart.`);
-    changes.push(
-      callChange({
-        ...call,
-        ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
-        status,
+    const errMsg = `Tool "${call.name}" interrupted by process restart.`;
+    const receipt = errorContent(code, errMsg);
+    const cCh = callChange({
+      ...call,
+      ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
+      status,
+      ...(code === 'interrupted-unknown' ? { effectUncertain: true } : {}),
+      receiptContent: receipt,
+      receiptIsError: true,
+      error: {
+        code,
+        message: errMsg,
         ...(code === 'interrupted-unknown' ? { effectUncertain: true } : {}),
-        receiptContent: receipt,
-        receiptIsError: true,
-        error: { code },
-      }),
-    );
-    appendRecoveredReceipt(cid, call.callRef, callId, call.name, receipt, true, call.turnId, call.requestId);
+      },
+    });
+    changes.push(cCh);
+    appendRecoveredReceipt(cid, call.callRef, callId, call.name, receipt, true, call.turnId, call.requestId, undefined, cCh);
     settledCalls += 1;
   };
 
@@ -389,9 +748,10 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       const call = parseCall(decl.callRef, raw);
       if (call.status !== 'running') {
         const reconstructed = reconstructTerminalReceipt(call);
-        if (call.schedule?.ack !== undefined && call.schedule.delivered !== true) {
-          changes.push(callChange({ ...call, schedule: { ...call.schedule, delivered: true } }));
-        }
+        const cCh = call.schedule?.ack !== undefined && call.schedule.delivered !== true
+          ? callChange({ ...call, schedule: { ...call.schedule, delivered: true } })
+          : undefined;
+        if (cCh !== undefined) changes.push(cCh);
         appendRecoveredReceipt(
           cid,
           decl.callRef,
@@ -402,6 +762,7 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
           call.turnId,
           call.requestId,
           reconstructed.parts,
+          cCh,
         );
         settledCalls += 1;
         continue;
@@ -437,30 +798,67 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     }
   }
 
-  // 5. Conversations left `active` (preserving `paused` untouched!)
+  // 5. Conversations left `active` (preserving `paused` untouched; parking incompatible pending HITL as `paused(implementation-drift)`).
+  const compatible = ctx.isCompatible();
   const recoveredConversations: string[] = [];
   const closedByRecovery = new Set<string>();
+  const driftedPausedConvs = new Set<string>();
+  const failedTargetTurns: Array<{ readonly cid: string; readonly turnId: string }> = [];
+  const reclaimedDirectiveKeys = new Set<string>();
+
+  const rootConvId = ctx.getSessionMeta().rootConversationId;
+  const stagedMatGroups: Change[][] = [];
+  const stagedMatIds = new Set<string>();
+
   for (const [cid, conv] of convUpdates) {
     if (conv.lifecycle === 'active' && !pendingInteractionConvs.has(cid)) {
-      const isEphemeral = conv.retention === 'ephemeral';
+      const isEphemeral = conv.retention === 'ephemeral' && cid !== rootConvId;
+      let msgCursor = conv.messageCount;
+      const matMsgs: Change[] = [];
       if (isEphemeral) {
         closedByRecovery.add(cid);
         for (const rec of loadQueuedPendingDirectives(ctx.branchRecords, cid)) {
-          changes.push(pendingDirectiveChange({ ...rec, status: 'reclaimed', settledAt: stamp }));
+          const ch = pendingDirectiveChange(compactReclaimedPendingDirective(rec, stamp));
+          if (!reclaimedDirectiveKeys.has(ch.id)) {
+            reclaimedDirectiveKeys.add(ch.id);
+            changes.push(ch);
+          }
         }
         changes.push(...cancelQueuedInboxChanges(ctx.branchRecords, cid, stamp));
+      } else if (conv.stagedEvents.length > 0) {
+        // Enforce global invariant `lifecycle === 'idle' => stagedEvents.length === 0`.
+        const materialized = materializeRuntimeEvents({
+          events: conv.stagedEvents,
+          startIndex: msgCursor,
+          ...(conv.activeTurnId === null ? {} : { turnId: conv.activeTurnId }),
+        });
+        for (const msg of materialized) {
+          const mCh = messageChange(cid, msg);
+          changes.push(mCh);
+          matMsgs.push(mCh);
+          stagedMatIds.add(mCh.id);
+        }
+        msgCursor += materialized.length;
       }
       const nextConv: ConversationRecord = {
         ...conv,
         lifecycle: isEphemeral ? 'closed' : 'idle',
         activeTurnId: null,
-        ...(isEphemeral ? { stagedBackfills: [], closedAt: stamp } : {}),
+        messageCount: msgCursor,
+        stagedEvents: [],
+        ...(isEphemeral ? { closedAt: stamp } : {}),
       };
       convUpdates.set(cid, nextConv);
-      changes.push(conversationChange(nextConv));
+      const convCh = conversationChange(nextConv);
+      changes.push(convCh);
+      if (matMsgs.length > 0) {
+        stagedMatGroups.push([...matMsgs, convCh]);
+        stagedMatIds.add(convCh.id);
+      }
       recoveredConversations.push(cid);
 
       if (conv.activeTurnId !== null) {
+        failedTargetTurns.push({ cid, turnId: conv.activeTurnId });
         const turnKeyId = `conv:${cid}:turn:${conv.activeTurnId}`;
         const rawTurn = ctx.branchRecords.get(turnKeyId);
         if (isJsonObject(rawTurn) && rawTurn.status === 'running') {
@@ -469,14 +867,213 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
             turnChange({
               ...turn,
               status: 'failed',
-              error: { code: 'recovered-interrupted' },
+              error: { code: 'interrupted-by-crash' },
               finishedAt: stamp,
             }),
           );
         }
       }
+    } else if (conv.lifecycle === 'active' && pendingInteractionConvs.has(cid) && !compatible) {
+      // Drifted session with surviving pending HITL: park safely in `paused(implementation-drift)`.
+      const pausedConv: ConversationRecord = {
+        ...conv,
+        lifecycle: 'paused',
+        pauseReason: 'implementation-drift',
+        pauseNote: undefined,
+      };
+      convUpdates.set(cid, pausedConv);
+      changes.push(conversationChange(pausedConv));
+      driftedPausedConvs.add(cid);
+      recoveredConversations.push(cid);
+    } else if (
+      conv.lifecycle === 'paused'
+      && conv.pauseReason === 'implementation-drift'
+      && pendingInteractionConvs.has(cid)
+      && compatible
+    ) {
+      // Compatible surface restored for a conversation parked in `paused(implementation-drift)` with surviving pending HITL:
+      // transition back to `active` (clearing `pauseReason`) so outbound mirror edges & pending HITL resume cleanly.
+      const resumedConv: ConversationRecord = {
+        ...conv,
+        lifecycle: 'active',
+        pauseReason: undefined,
+        pauseNote: undefined,
+      };
+      convUpdates.set(cid, resumedConv);
+      changes.push(conversationChange(resumedConv));
+      recoveredConversations.push(cid);
+    } else if (conv.lifecycle === 'idle' && conv.stagedEvents.length > 0) {
+      let msgCursor = conv.messageCount;
+      const matMsgs: Change[] = [];
+      const materialized = materializeRuntimeEvents({
+        events: conv.stagedEvents,
+        startIndex: msgCursor,
+      });
+      for (const msg of materialized) {
+        const mCh = messageChange(cid, msg);
+        changes.push(mCh);
+        matMsgs.push(mCh);
+        stagedMatIds.add(mCh.id);
+      }
+      msgCursor += materialized.length;
+      const cleanIdle: ConversationRecord = {
+        ...conv,
+        messageCount: msgCursor,
+        stagedEvents: [],
+      };
+      convUpdates.set(cid, cleanIdle);
+      const convCh = conversationChange(cleanIdle);
+      changes.push(convCh);
+      stagedMatGroups.push([...matMsgs, convCh]);
+      stagedMatIds.add(convCh.id);
+    } else if (conv.lifecycle === 'closed') {
+      // Crash recovery for already-`closed` conversations (e.g., interrupted mid-way through chunked close):
+      // drain leftover queued directives/inboxes (compact tombstones), running turns, stagedEvents, & open delegations.
+      let cleanedClosed = closedHitlConvs.has(cid);
+      for (const rec of loadQueuedPendingDirectives(ctx.branchRecords, cid)) {
+        const ch = pendingDirectiveChange(compactReclaimedPendingDirective(rec, stamp));
+        if (!reclaimedDirectiveKeys.has(ch.id)) {
+          reclaimedDirectiveKeys.add(ch.id);
+          changes.push(ch);
+          cleanedClosed = true;
+        }
+      }
+      const inboxCancels = cancelQueuedInboxChanges(ctx.branchRecords, cid, stamp);
+      if (inboxCancels.length > 0) {
+        changes.push(...inboxCancels);
+        cleanedClosed = true;
+      }
+      const settledClosedTurnIds = new Set<string>();
+      const settleClosedTurn = (rawTurn: unknown): void => {
+        if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') return;
+        const turn = rawTurn as unknown as TurnRecord;
+        if (settledClosedTurnIds.has(turn.turnId)) return;
+        settledClosedTurnIds.add(turn.turnId);
+        changes.push(
+          turnChange({
+            ...turn,
+            status: 'failed',
+            error: { code: 'interrupted-by-crash' },
+            finishedAt: stamp,
+          }),
+        );
+        cleanedClosed = true;
+      };
+      const origTurnId = conv.activeTurnId ?? originalActiveTurnIds.get(cid) ?? null;
+      if (origTurnId !== null) {
+        settleClosedTurn(ctx.branchRecords.get(`conv:${cid}:turn:${origTurnId}`));
+      }
+      if (metaView !== undefined) {
+        for (const slot of metaView.lifecycleByKind('turn', cid)) {
+          if (slot.meta.status === 'running') {
+            settleClosedTurn(ctx.branchRecords.get(slot.meta.id));
+          }
+        }
+      } else {
+        const turnPrefix = `conv:${cid}:turn:`;
+        for (const key of ctx.branchRecords.keys()) {
+          if (key.startsWith(turnPrefix)) settleClosedTurn(ctx.branchRecords.get(key));
+        }
+      }
+
+      const cleanClosed: ConversationRecord = {
+        ...conv,
+        activeTurnId: null,
+        pauseReason: undefined,
+        pauseNote: undefined,
+        stagedEvents: [],
+      };
+      if (!isDeepStrictEqual(cleanClosed, ctx.peekConversation(cid))) {
+        convUpdates.set(cid, cleanClosed);
+        changes.push(conversationChange(cleanClosed));
+        cleanedClosed = true;
+      }
+      closedByRecovery.add(cid);
+      if (cleanedClosed) {
+        recoveredConversations.push(cid);
+      }
     } else if (!isDeepStrictEqual(conv, ctx.peekConversation(cid))) {
       changes.push(conversationChange(conv));
+    }
+  }
+
+  // 6. Settle all 4 categories of orphaned durable `delegation:*` records atomically:
+  //    (a) running delegations on crashed/failed target turns -> `failed(interrupted-by-crash)`
+  //    (b) remaining queued/running delegations on recovery-closed `ephemeral` targets -> `closed` (OTP DOWN)
+  //    (c) running & queued delegations on `paused(implementation-drift)` targets -> `paused(implementation-drift)` (WUNTRACED)
+  //    (d) remaining `queued` delegations whose delegator turn is no longer running -> `cancelled` + reclaim queued directive
+  const settledDelegationRefs = new Set<string>();
+
+  for (const { cid, turnId } of failedTargetTurns) {
+    const res = settleTargetRunningDelegationChanges(
+      ctx.branchRecords,
+      cid,
+      turnId,
+      'failed',
+      buildDelegationOutcome({ status: 'failed', error: { code: 'interrupted-by-crash' } }),
+      stamp,
+    );
+    for (const ch of res.changes) changes.push(ch);
+    for (const ref of res.settledCallRefs) settledDelegationRefs.add(ref);
+  }
+
+  if (closedByRecovery.size > 0) {
+    const res = settleClosedSubtreeDelegationsChanges(
+      ctx.branchRecords,
+      closedByRecovery,
+      settledDelegationRefs,
+      stamp,
+    );
+    for (const ch of res.changes) changes.push(ch);
+    for (const ref of res.settledCallRefs) settledDelegationRefs.add(ref);
+  }
+
+  for (const cid of driftedPausedConvs) {
+    const res = settleTargetPausedDelegationsChanges(ctx.branchRecords, cid, 'implementation-drift', stamp);
+    for (const ch of res.changes) {
+      if (ch.id.startsWith('delegation:')) {
+        const ref = ch.id.slice('delegation:'.length);
+        if (settledDelegationRefs.has(ref)) continue;
+        settledDelegationRefs.add(ref);
+        changes.push(ch);
+      } else if (!reclaimedDirectiveKeys.has(ch.id)) {
+        reclaimedDirectiveKeys.add(ch.id);
+        changes.push(ch);
+      }
+    }
+  }
+
+  for (const d of loadDelegations(ctx.branchRecords)) {
+    if (d.status !== 'queued' || settledDelegationRefs.has(d.delegationRef)) continue;
+    const delegator = convUpdates.get(d.delegatorConversationId);
+    const delegatorTurnRaw = delegator !== undefined && delegator.activeTurnId === d.delegatorTurnId
+      ? ctx.branchRecords.get(`conv:${d.delegatorConversationId}:turn:${d.delegatorTurnId}`)
+      : undefined;
+    const delegatorTurnNonTerminal = !isJsonObject(delegatorTurnRaw) || delegatorTurnRaw.status === 'running';
+    const delegatorTurnStillAlive =
+      delegator !== undefined
+      && (delegator.lifecycle === 'active' || delegator.lifecycle === 'paused')
+      && delegator.activeTurnId === d.delegatorTurnId
+      && delegatorTurnNonTerminal;
+    if (delegatorTurnStillAlive) continue;
+
+    settledDelegationRefs.add(d.delegationRef);
+    changes.push(
+      delegationChange({
+        ...d,
+        status: 'cancelled',
+        settledAt: stamp,
+        pauseReason: null,
+        outcome: buildDelegationOutcome({ status: 'cancelled', error: { code: 'cancelled' } }),
+      }),
+    );
+    for (const rec of loadQueuedPendingDirectives(ctx.branchRecords, d.targetConversationId)) {
+      if (rec.delegation?.delegationRef !== d.delegationRef) continue;
+      const ch = pendingDirectiveChange(compactReclaimedPendingDirective(rec, stamp));
+      if (!reclaimedDirectiveKeys.has(ch.id)) {
+        reclaimedDirectiveKeys.add(ch.id);
+        changes.push(ch);
+      }
     }
   }
 
@@ -488,20 +1085,56 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     }
   }
 
-  if (changes.length > 0) {
-    ctx.commitChanges(changes, { safePoint: true });
+  const intentDoneChanges: Change[] = activeCloseIntents.map(intent =>
+    subtreeCloseChange({
+      ...intent,
+      status: 'completed',
+      completedAt: stamp,
+    }),
+  );
+
+  const allSingleBatch: Change[] = [...changes, ...intentDoneChanges];
+  if (allSingleBatch.length > 0) {
+    if (estimateChangesBytes(allSingleBatch) <= CLOSE_CHUNK_BUDGET_BYTES) {
+      ctx.commitChanges(allSingleBatch, { safePoint: true });
+    } else {
+      const remainingChanges = changes.filter(
+        ch => !receiptGroupChangeIds.has(ch.id) && !stagedMatIds.has(ch.id),
+      );
+      const chunks: Change[][] = [
+        ...packChangeGroupsIntoChunks(receiptGroups),
+        ...packChangeGroupsIntoChunks(stagedMatGroups),
+        ...packChangeGroupsIntoChunks(remainingChanges.map(ch => [ch])),
+      ];
+      if (intentDoneChanges.length > 0) {
+        const last = chunks[chunks.length - 1];
+        if (last !== undefined && estimateChangesBytes([...last, ...intentDoneChanges]) <= CLOSE_CHUNK_BUDGET_BYTES) {
+          chunks[chunks.length - 1] = [...last, ...intentDoneChanges];
+        } else {
+          chunks.push(...packChangeGroupsIntoChunks(intentDoneChanges.map(ch => [ch])));
+        }
+      }
+      for (let i = 0; i < chunks.length; i += 1) {
+        const isFinal = i === chunks.length - 1;
+        ctx.commitChanges(chunks[i]!, { safePoint: isFinal });
+      }
+    }
     if (nextMeta !== null) ctx.adoptMeta(nextMeta);
     for (const conv of convUpdates.values()) {
       ctx.adoptConversation(conv);
     }
   }
 
+  if (closedHitlCancel.cancelled.length > 0) {
+    ctx.interactionChannel.adoptCancelled(closedHitlCancel.cancelled);
+  }
   ctx.interactionChannel.adoptRecovered(expiry.expiredRecords);
+  ctx.syncWaitGraphDelegations?.();
   ctx.syncAllDrivers();
 
-  const compatible = ctx.isCompatible();
   if (compatible && pendingRecoveryByConv.size > 0) {
     for (const [cid, items] of pendingRecoveryByConv) {
+      if (convUpdates.get(cid)?.lifecycle !== 'active') continue;
       ctx.resumeConversationPendingInteractions(cid, items);
     }
   }
@@ -539,7 +1172,7 @@ export function resumeDriverRecoveredPendingInteractions(
   if (items.length === 0 || ctx.loopPromise !== null) return;
   const cid = ctx.host.conversationId;
   const conv = ctx.host.getConversation(cid);
-  if (conv === undefined || conv.lifecycle === 'closed' || ctx.host.isClosing(cid)) return;
+  if (conv === undefined || conv.lifecycle !== 'active' || ctx.host.isClosing(cid)) return;
 
   const firstCall = items[0]!.call;
   const turnId = conv.activeTurnId ?? firstCall.turnId;
@@ -796,7 +1429,19 @@ export function resumeDriverRecoveredPendingInteractions(
               const evidence = storeEvidence(rawValue, ctx.host.artifactsDir);
               const recoverySurface = ctx.effectiveTurnSurface();
               const recoveryProfile = ctx.activeProfile(recoverySurface);
-              const recoveryContextTokens = recoverySurface.modelCatalog.get(liveConv.activeBinding.model)?.entry.contextTokens;
+              const resolvedRecBinding = resolveBindingWithFallback({
+                surface: recoverySurface,
+                policy: ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
+                phase: 'execution',
+                sessionId: ctx.host.sessionId,
+                conversationId: cid,
+                profileId: liveConv.profileKey,
+                currentBinding: liveConv.activeBinding,
+              });
+              const recoveryContextTokens =
+                resolvedRecBinding.kind === 'valid' || resolvedRecBinding.kind === 'fallback'
+                  ? resolvedRecBinding.catalogBinding.entry.contextTokens
+                  : recoverySurface.modelCatalog.get(liveConv.activeBinding.model)?.entry.contextTokens;
               const effectiveOutputLimit = resolveToolOutputLimit(
                 recoveryContextTokens,
                 recoveryProfile.context,
@@ -813,21 +1458,25 @@ export function resumeDriverRecoveredPendingInteractions(
                 dispatchStarted: true,
               });
             } catch (err) {
+              const isUncertainCancel = !watchdog.timedOut() && signal.aborted && liveDef.idempotent !== true;
               const code = watchdog.timedOut()
                 ? 'tool-timeout'
                 : signal.aborted
-                  ? 'cancelled'
+                  ? (isUncertainCancel ? 'result-unknown' : 'cancelled')
                   : err instanceof ServiceError
                     ? err.code
                     : 'tool-error';
               const msg = watchdog.timedOut()
                 ? `Tool "${liveDef.name}" exceeded toolExecutionTimeoutMs.`
-                : err instanceof Error && err.message
-                  ? err.message
-                  : `Tool "${liveDef.name}" failed.`;
+                : isUncertainCancel
+                  ? `Tool "${liveDef.name}" was cancelled after dispatch started; external effect is uncertain.`
+                  : err instanceof Error && err.message
+                    ? err.message
+                    : `Tool "${liveDef.name}" failed.`;
               await commitSettled('failed', errorContent(code, msg), true, {
-                error: { code, message: msg },
+                error: { code, message: msg, ...(isUncertainCancel ? { effectUncertain: true } : {}) },
                 dispatchStarted: true,
+                ...(isUncertainCancel ? { effectUncertain: true } : {}),
               });
             } finally {
               watchdog.dispose();

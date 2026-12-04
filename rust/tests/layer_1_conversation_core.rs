@@ -117,7 +117,7 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
     );
     assert_eq!(
         sess.conversations().reparent("c1", "c1").await.unwrap_err().code,
-        "conversation-cycle"
+        "reparent-cycle"
     );
     let rep = sess.conversations().reparent("c3", "c1").await.unwrap();
     assert_eq!(rep["parentId"], json!("c1"));
@@ -125,7 +125,7 @@ async fn layer_1_conversation_tree_birth_tools_reparent_and_retention() {
     assert_eq!(rep["remainingDepth"], json!(0));
     assert_eq!(
         sess.conversations().reparent("c1", "c3").await.unwrap_err().code,
-        "conversation-cycle"
+        "reparent-cycle"
     );
 
     sess.close().await;
@@ -325,19 +325,24 @@ async fn layer_1_deferred_tools_skills_read_artifact_and_rewind_cas() {
         .unwrap_err();
     assert_eq!(stale_err.code, "stale-branch");
 
+    let exp_head = (
+        cur_branch["branchId"].as_str().unwrap(),
+        cur_branch["head"].as_str().unwrap(),
+    );
     let r1 = sess
-        .rewind(
-            &p0,
-            Some((
-                cur_branch["branchId"].as_str().unwrap(),
-                cur_branch["head"].as_str().unwrap(),
-            )),
-            Some("op-1"),
-        )
+        .rewind(&p0, Some(exp_head), Some("op-1"))
         .await
         .unwrap();
-    let r2 = sess
+    // Different expectedHead with same operationId MUST fail with 409 request-id-conflict!
+    let conflict_err = sess
         .rewind(&p0, Some(("wrong", "head")), Some("op-1"))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict_err.code, "request-id-conflict");
+    assert_eq!(conflict_err.status, 409);
+    // Same (pointId, expectedHead) with same operationId replays idempotently!
+    let r2 = sess
+        .rewind(&p0, Some(exp_head), Some("op-1"))
         .await
         .unwrap();
     assert_eq!(r2["replayed"], json!(true));

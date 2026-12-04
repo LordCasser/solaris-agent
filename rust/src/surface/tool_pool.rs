@@ -6,12 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde_json::{Value, json};
 
 use crate::definitions::{
-    DEFAULT_TOOL_GROUP, ProfileDefinition, RESERVED_TOOL_NAMES, ToolDefinition, ToolDelivery,
-    ToolOwner, ToolStatus, tool_fingerprint, valid_tool_group, valid_tool_name,
+    DEFAULT_TOOL_GROUP, ProfileDefinition, ToolDefinition, ToolDelivery, ToolOwner, ToolStatus,
+    is_reserved_tool_name, tool_fingerprint, valid_tool_group, valid_tool_name,
 };
 use crate::errors::{Error, Result};
 use crate::records::conversation::ConversationToolPool;
-use crate::storage::Journal;
 
 use super::snapshot::{EffectiveSurface, HostSurfaceSnapshot};
 
@@ -224,7 +223,7 @@ impl OverridesLayer {
         }
         if let Some(tools_obj) = obj.get("tools").and_then(Value::as_object) {
             for (k, v) in tools_obj {
-                if !valid_tool_name(k) || RESERVED_TOOL_NAMES.contains(&k.as_str()) {
+                if !valid_tool_name(k) || is_reserved_tool_name(k) {
                     return Err(Error::new("corrupt-session", 503));
                 }
                 let Some(s) = v.as_str().and_then(ToolOverrideState::from_str_checked) else {
@@ -284,7 +283,7 @@ pub(crate) fn validate_overrides_patch(patch: &SessionOverridesPatch) -> Result<
         }
     }
     for tool_name in patch.tools.keys() {
-        if !valid_tool_name(tool_name) || RESERVED_TOOL_NAMES.contains(&tool_name.as_str()) {
+        if !valid_tool_name(tool_name) || is_reserved_tool_name(tool_name) {
             return Err(Error::new("invalid-override", 400).with_details(json!({
                 "field": "tools",
                 "tool": tool_name,
@@ -654,17 +653,6 @@ pub(crate) fn effective_delivery(
         return profile.effective_tool_pool().dynamic_delivery;
     }
     ToolDelivery::Eager
-}
-
-/// Derive admitted deferred tool names strictly in Journal physical `(commit_seq, change_idx)`
-/// order from live `status == "succeeded"` `search_tools` calls on the current branch!
-/// NEVER uses alphabetical `BTreeMap` key (`call:<random_ref>`) order.
-pub(crate) fn derive_admitted_deferred_order(
-    journal: &Journal,
-    cid: &str,
-    effective_deferred_names: &HashSet<String>,
-) -> Vec<String> {
-    journal.derive_admitted_deferred_order(cid, effective_deferred_names)
 }
 
 pub(crate) fn resolve_group_switch(

@@ -328,15 +328,15 @@ async def _start_local_http_router(responder: Any) -> tuple[Any, str, list[dict[
 
 
 def test_v0_14_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "0.18.0"
-    assert SESSION_SCHEMA_VERSION == 6
-    assert INDEX_VERSION == 8
+    assert __version__ == "0.19.0"
+    assert SESSION_SCHEMA_VERSION == 7
+    assert INDEX_VERSION == 9
     assert resolve_effective_provider is def_resolve_effective_provider
     assert "resolve_effective_provider" in solaris_agent.__all__
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.18.0"' in pyproject
+    assert 'version = "0.19.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)
@@ -992,6 +992,7 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                             "startUnitId": unit_ids[0],
                             "endUnitId": unit_ids[0],
                             "summary": "Archived unit summary",
+                            "preservedRefs": None,
                         }
                     ]
                     if len(unit_ids) > 1:
@@ -999,6 +1000,8 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                             "action": "keep",
                             "startUnitId": unit_ids[1],
                             "endUnitId": unit_ids[-1],
+                            "summary": None,
+                            "preservedRefs": None,
                         })
                     plan = {"spans": spans}
                     return _anthropic_sse(text=json.dumps(plan))
@@ -1047,7 +1050,7 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                                 "arguments": json.dumps({
                                     "profileId": "child_default",
                                     "conversationId": "c_default",
-                                    "initialMessage": "CHILD_DEFAULT_PROMPT",
+                                    "prompt": "CHILD_DEFAULT_PROMPT",
                                 }),
                             },
                             {
@@ -1057,7 +1060,7 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                                     "profileId": "child_multi",
                                     "conversationId": "c_explicit",
                                     "model": "router/claude-msg",
-                                    "initialMessage": "CHILD_EXPLICIT_MODEL_PROMPT",
+                                    "prompt": "CHILD_EXPLICIT_MODEL_PROMPT",
                                 }),
                             },
                         ],

@@ -121,7 +121,7 @@ async def test_settle_gate_open_mode_probe_bounce_observe_and_normalized_output(
                             "arguments": json.dumps({
                                 "profileId": "worker",
                                 "conversationId": "worker_1",
-                                "initialMessage": "Draft report",
+                                "prompt": "Draft report",
                             }),
                         }],
                     }
@@ -150,7 +150,9 @@ async def test_settle_gate_open_mode_probe_bounce_observe_and_normalized_output(
 
             # Child worker turn: first draft incomplete, second draft complete after settle bounce!
             has_bounce_fb = any(
-                m["role"] == "tool" and "FINAL_VERIFIED" in m.get("content", "")
+                m.get("role") == "event"
+                and m.get("event") == "completion_settle_feedback"
+                and "FINAL_VERIFIED" in m.get("content", "")
                 for m in msgs
             )
             txt = "Complete report: FINAL_VERIFIED" if has_bounce_fb else "Incomplete draft v1"
@@ -259,7 +261,7 @@ async def test_settle_gate_open_mode_probe_bounce_observe_and_normalized_output(
     user_msgs = [m for m in worker_msgs if m["role"] == "user"]
     assert len(user_msgs) == 1
     assert user_msgs[0]["content"] == "Draft report"
-    syn_fb = [m for m in worker_msgs if m.get("synthetic") is True and m.get("name") == "completion_settle_feedback"]
+    syn_fb = [m for m in worker_msgs if m.get("role") == "event" and m.get("event") == "completion_settle_feedback"]
     assert len(syn_fb) == 1
 
     # Exactly ONE turn_completed event for worker_1, and parent observe(wait=True) saw final settled output!
@@ -598,6 +600,7 @@ async def test_task_board_lifecycle_kv_cache_compaction_visibility_and_rewind(tm
                         "startUnitId": m_range.group(1),
                         "endUnitId": m_range.group(2),
                         "summary": "Short.",
+                        "preservedRefs": None,
                     }]
                 })
                 yield {"type": "result", "text": plan, "blocks": [{"type": "text", "text": plan}], "stop": "stop"}
@@ -736,11 +739,11 @@ async def test_task_board_lifecycle_kv_cache_compaction_visibility_and_rewind(tm
     # Step 1 had initial notice; Step 3 had [P2-2] COMBINED initial + stale notice!
     step1_tail = captured_payloads[0]["messages"][-1]["content"]
     assert '<task_board rev="1"' in step1_tail
-    assert "<task_board_stale_notice" not in step1_tail
+    assert '<task_board_notice reason="stale"' not in step1_tail
 
     step3_tail = captured_payloads[2]["messages"][-1]["content"]
     assert '<task_board rev="1"' in step3_tail
-    assert '<task_board_stale_notice rev="1" steps_since_update="2">' in step3_tail
+    assert '<task_board_notice reason="stale" rev="1" steps_since_update="2">' in step3_tail
 
     # Final settled board has rev == 3, all done, activeHeadline is None
     final_board = sess.conversations.foreground().task_board()
@@ -1017,7 +1020,7 @@ async def test_resolve_spawn_metadata_four_callbacks_and_p1_1_guards(tmp_path: P
                                 "arguments": json.dumps({
                                     "profileId": "child_cb",
                                     "conversationId": "c_custom",
-                                    "initialMessage": "RUN_CHILD",
+                                    "prompt": "RUN_CHILD",
                                 }),
                             },
                             {
@@ -1312,7 +1315,7 @@ async def test_p0_1_anthropic_extended_thinking_and_breakpoint_3_with_task_board
         assert step3_tail_user["content"][0]["type"] == "tool_result"
         assert step3_tail_user["content"][0].get("cache_control") == {"type": "ephemeral"}
         assert step3_tail_user["content"][-1]["type"] == "text"
-        assert "<task_board_stale_notice" in step3_tail_user["content"][-1]["text"]
+        assert '<task_board_notice reason="stale"' in step3_tail_user["content"][-1]["text"]
         assert "cache_control" not in step3_tail_user["content"][-1]
 
         await srv.close()
@@ -2042,6 +2045,7 @@ async def test_carbon_r2_p1_3_fork_session_preserves_rebind_and_post_rewind_limi
                     "blocks": [{"type": "text", "text": "probe_ok"}],
                     "stop": "stop",
                     "usage": {"input": tok_in, "output": 3},
+                    "finalFields": ["input", "output"],
                 }
                 return
             yield {
@@ -2050,6 +2054,7 @@ async def test_carbon_r2_p1_3_fork_session_preserves_rebind_and_post_rewind_limi
                 "blocks": [{"type": "text", "text": "turn_ok"}],
                 "stop": "stop",
                 "usage": {"input": 10, "output": 5},
+                "finalFields": ["input", "output"],
             }
 
     prof_v1 = define_profile(id="rb_prof", instructions="v1 instructions", models={"default": "prov/fast"})

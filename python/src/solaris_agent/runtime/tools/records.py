@@ -13,6 +13,32 @@ from ...util.json_copy import (
 
 ERROR_CODE_MAX_BYTES = 256
 
+SAFE_BUILTIN_TOOL_NAMES: frozenset[str] = frozenset({
+    "read_artifact",
+    "recall_context",
+    "search_tools",
+    "search_skills",
+    "load_skill",
+    "conversation_observe",
+    "conversation_ask",
+})
+
+
+def is_call_idempotent(surface: Any, call_name: str) -> bool:
+    """Return True iff ``call_name`` is known replay-safe / idempotent for crash/cancel settlement."""
+    if not isinstance(call_name, str) or not call_name:
+        return False
+    if call_name in SAFE_BUILTIN_TOOL_NAMES:
+        return True
+    tools = getattr(surface, "all_tools", None)
+    if not isinstance(tools, dict):
+        tools = getattr(surface, "tools", None)
+    if isinstance(tools, dict):
+        tdef = tools.get(call_name)
+        if tdef is not None:
+            return getattr(tdef, "replay", None) == "safe" or getattr(tdef, "idempotent", False) is True
+    return False
+
 
 def call_key(call_ref: str) -> str:
     return f"call:{call_ref}"

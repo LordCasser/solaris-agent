@@ -1,15 +1,13 @@
-//! Durable per-conversation Inbox (`conv:<cid>:inbox:<msgId>`) and synthetic delivery draining (Layer 3).
+//! Durable per-conversation Inbox (`conv:<cid>:inbox:<msgId>`) and native `conversation_inbox_delivery` event draining (Layer 3).
 //! Supports both peer-to-peer `conversation_send` and host-side `post_event` (with `coalesceKey` & `wake`).
 
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::records::conversation::{inbox_change, parse_inbox_key};
+use crate::records::conversation::{inbox_change, load_queued_inbox};
 use crate::records::interaction::load_interactions;
-use crate::records::synthetic::{
-    SYNTHETIC_INBOX_TOOL, build_synthetic_exchange, materialize_synthetic_pair,
-};
+use crate::records::runtime_event::{EVENT_CONVERSATION_INBOX_DELIVERY, build_runtime_event_message};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
@@ -20,6 +18,7 @@ pub(crate) fn build_inbox_record(
     artifact_refs: Option<&[String]>,
     call_ref: Option<&str>,
     artifact_origins: Option<&BTreeMap<String, String>>,
+    wake: &str,
 ) -> Value {
     let mut rec = json!({
         "messageId": new_ref(),
@@ -27,7 +26,7 @@ pub(crate) fn build_inbox_record(
         "toConversationId": target_id,
         "content": content,
         "status": "queued",
-        "wake": "always",
+        "wake": wake,
         "createdAt": now(),
     });
     if let Some(refs) = artifact_refs
@@ -180,37 +179,6 @@ pub(crate) fn build_or_coalesce_external_inbox_record(
     (rec, false, 1, wake.to_owned())
 }
 
-pub(crate) fn load_queued_inbox(records: &BTreeMap<String, Value>, cid: &str) -> Vec<Value> {
-    let prefix = format!("conv:{cid}:inbox:");
-    let mut items: Vec<Value> = records
-        .iter()
-        .filter_map(|(k, v)| {
-            if !k.starts_with(&prefix) || !v.is_object() {
-                return None;
-            }
-            if parse_inbox_key(k)?.0 != cid {
-                return None;
-            }
-            if v["status"].as_str() == Some("queued") {
-                Some(v.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    items.sort_by(|a, b| {
-        (
-            a["createdAt"].as_str().unwrap_or_default(),
-            a["messageId"].as_str().unwrap_or_default(),
-        )
-            .cmp(&(
-                b["createdAt"].as_str().unwrap_or_default(),
-                b["messageId"].as_str().unwrap_or_default(),
-            ))
-    });
-    items
-}
-
 pub(crate) fn has_wakeable_inbox(records: &BTreeMap<String, Value>, cid: &str) -> bool {
     load_queued_inbox(records, cid)
         .into_iter()
@@ -229,8 +197,9 @@ pub(crate) fn has_pending_ask_user(records: &BTreeMap<String, Value>, cid: &str)
         .any(|i| i["kind"].as_str() == Some("ask_user"))
 }
 
-/// Drain queued inbox messages into `delivered` inbox changes + paired `synthetic: true` messages.
-pub(crate) fn drain_inbox_to_synthetic_changes(
+/// Drain queued inbox messages into `delivered` inbox changes + native `role: "event"`
+/// (`event: "conversation_inbox_delivery"`) messages.
+pub(crate) fn drain_inbox_to_event_changes(
     records: &BTreeMap<String, Value>,
     cid: &str,
     mut next_msg_index: u64,
@@ -250,52 +219,56 @@ pub(crate) fn drain_inbox_to_synthetic_changes(
         updated["deliveredAt"] = json!(delivered_at);
         inbox_changes.push(inbox_change(cid, updated));
 
-        let ex = if let Some(source) = item.get("source").and_then(Value::as_str) {
-            let mut args = json!({
+        let (meta, content_obj) = if let Some(source) = item.get("source").and_then(Value::as_str) {
+            let mut m = json!({
                 "messageId": item["messageId"],
                 "source": source,
             });
-            if let Some(ck) = item.get("coalesceKey") {
-                args["coalesceKey"] = ck.clone();
+            if let Some(ck) = item.get("coalesceKey").filter(|v| !v.is_null()) {
+                m["coalesceKey"] = ck.clone();
             }
-            if let Some(refs) = item.get("artifactRefs") {
-                args["artifactRefs"] = refs.clone();
+            if let Some(refs) = item.get("artifactRefs").filter(|v| !v.is_null()) {
+                m["artifactRefs"] = refs.clone();
             }
-            let mut result_obj = json!({
+            let mut body = json!({
                 "source": source,
                 "content": item["content"],
                 "artifactRefs": item.get("artifactRefs").cloned().unwrap_or_else(|| json!([])),
             });
             if let Some(d) = item.get("data").filter(|v| !v.is_null()) {
-                result_obj["data"] = d.clone();
+                body["data"] = d.clone();
             }
             if let Some(cc) = item.get("coalesceCount").and_then(Value::as_u64) {
-                result_obj["coalesceCount"] = json!(cc);
+                body["coalesceCount"] = json!(cc);
             }
-            build_synthetic_exchange(SYNTHETIC_INBOX_TOOL, args, result_obj, false)
+            (m, body)
         } else {
-            let mut args = json!({
+            let mut m = json!({
                 "messageId": item["messageId"],
                 "fromConversationId": item["fromConversationId"],
             });
-            if let Some(refs) = item.get("artifactRefs") {
-                args["artifactRefs"] = refs.clone();
+            if let Some(refs) = item.get("artifactRefs").filter(|v| !v.is_null()) {
+                m["artifactRefs"] = refs.clone();
             }
-            build_synthetic_exchange(
-                SYNTHETIC_INBOX_TOOL,
-                args,
-                json!({
-                    "fromConversationId": item["fromConversationId"],
-                    "content": item["content"],
-                    "artifactRefs": item.get("artifactRefs").cloned().unwrap_or_else(|| json!([])),
-                }),
-                false,
-            )
+            let body = json!({
+                "fromConversationId": item["fromConversationId"],
+                "content": item["content"],
+                "artifactRefs": item.get("artifactRefs").cloned().unwrap_or_else(|| json!([])),
+            });
+            (m, body)
         };
-        let (a_msg, t_msg) = materialize_synthetic_pair(&ex, next_msg_index, turn_id, request_id);
-        next_msg_index += 2;
-        msg_records.push(a_msg);
-        msg_records.push(t_msg);
+        let ev_msg = build_runtime_event_message(
+            Some(next_msg_index),
+            EVENT_CONVERSATION_INBOX_DELIVERY,
+            content_obj.to_string(),
+            Some(meta),
+            None,
+            turn_id,
+            request_id,
+            Some(&delivered_at),
+        );
+        next_msg_index += 1;
+        msg_records.push(ev_msg);
     }
     (inbox_changes, msg_records, next_msg_index)
 }

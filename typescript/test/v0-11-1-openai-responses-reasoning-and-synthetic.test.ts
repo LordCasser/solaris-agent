@@ -65,8 +65,8 @@ function writeSse(res: ServerResponse, events: readonly { event?: string; data: 
   res.end();
 }
 
-test('v0.11.1 reasoning block allowlist in storage/response and llm/attempt (SESSION_SCHEMA_VERSION = 6 unchanged)', t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 6);
+test('v0.11.1 reasoning block allowlist in storage/response and llm/attempt (SESSION_SCHEMA_VERSION = 7)', t => {
+  assert.equal(SESSION_SCHEMA_VERSION, 7);
   const dir = tempDataDir(t, 'solaris-v0111-allowlist-');
   const journalPath = join(dir, 's1', 'journal.jsonl');
   const artifactsDir = join(dir, 's1', 'artifacts');
@@ -657,8 +657,8 @@ test('v0.11.1 openai-responses official summary_text + encrypted_content unchang
   );
 });
 
-test('v0.11.1 Layer 7 & synthetic: true projection in wireOpenaiResponsesInput, L4 cross-model stripping, and D8 folded history', () => {
-  // 1) Non-Layer-7 synthetic pairs + trailing Layer 7 notices merged cleanly onto user message
+test('v0.11.1 Layer 7 & native role=event projection in wireOpenaiResponsesInput, L4 cross-model stripping, and D8 folded history', () => {
+  // 1) Non-Layer-7 native events + trailing Layer 7 notices merged cleanly onto user message
   const payloadMerged: ModelPayload = {
     model: 'deepseek-reasoner',
     maxOutputTokens: 2048,
@@ -666,56 +666,27 @@ test('v0.11.1 Layer 7 & synthetic: true projection in wireOpenaiResponsesInput, 
       { role: 'system', content: 'System prefix' },
       // compacted_context_anchor -> direct input_text (no <runtime_event> wrapper)
       {
-        role: 'assistant',
-        synthetic: true,
-        content: '',
-        blocks: [{ type: 'reasoning', text: 'fake-syn-thought', reasoningFormat: 'content' }],
-        toolCalls: [{ id: 'syn_anchor', name: 'compacted_context_anchor', arguments: '{"scope":"replaced_history_only"}' }],
-      },
-      {
-        role: 'tool',
-        synthetic: true,
-        callId: 'syn_anchor',
+        role: 'event',
+        event: 'compacted_context_anchor',
         content: '[Compacted summary of turns 1-5]',
       },
       { role: 'user', content: 'Continue task' },
-      // conversation_inbox_delivery (non-empty args)
+      // conversation_inbox_delivery
       {
-        role: 'assistant',
-        synthetic: true,
-        content: '',
-        toolCalls: [{ id: 'syn_inbox', name: 'conversation_inbox_delivery', arguments: '{"source":"ci"}' }],
+        role: 'event',
+        event: 'conversation_inbox_delivery',
+        content: '{"source":"ci","status":"green"}',
       },
+      // completion_settle_feedback
       {
-        role: 'tool',
-        synthetic: true,
-        callId: 'syn_inbox',
-        content: '{"status":"green"}',
-      },
-      // completion_settle_feedback ({} args)
-      {
-        role: 'assistant',
-        synthetic: true,
-        content: '',
-        toolCalls: [{ id: 'syn_settle', name: 'completion_settle_feedback', arguments: '{}' }],
-      },
-      {
-        role: 'tool',
-        synthetic: true,
-        callId: 'syn_settle',
+        role: 'event',
+        event: 'completion_settle_feedback',
         content: 'Please verify edge cases.',
       },
       // tool_scheduling_results WITH image part
       {
-        role: 'assistant',
-        synthetic: true,
-        content: '',
-        toolCalls: [{ id: 'syn_sched', name: 'tool_scheduling_results', arguments: '{}' }],
-      },
-      {
-        role: 'tool',
-        synthetic: true,
-        callId: 'syn_sched',
+        role: 'event',
+        event: 'tool_scheduling_results',
         content: '{"settled":[{"name":"snap"}]}',
         parts: [
           { type: 'text', text: '{"settled":[{"name":"snap"}]}' },
@@ -724,27 +695,13 @@ test('v0.11.1 Layer 7 & synthetic: true projection in wireOpenaiResponsesInput, 
       },
       // Trailing Layer 7 notices: task_board_notice + tool_changes_notice
       {
-        role: 'assistant',
-        synthetic: true,
-        content: '',
-        toolCalls: [{ id: 'syn_tb', name: 'task_board_notice', arguments: '{"rev":2}' }],
-      },
-      {
-        role: 'tool',
-        synthetic: true,
-        callId: 'syn_tb',
+        role: 'event',
+        event: 'task_board_notice',
         content: '<task_board>\n[pending] #1 Ship\n</task_board>',
       },
       {
-        role: 'assistant',
-        synthetic: true,
-        content: '',
-        toolCalls: [{ id: 'syn_tc', name: 'tool_changes_notice', arguments: '{}' }],
-      },
-      {
-        role: 'tool',
-        synthetic: true,
-        callId: 'syn_tc',
+        role: 'event',
+        event: 'tool_changes_notice',
         content: '<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>',
       },
     ],
@@ -753,9 +710,9 @@ test('v0.11.1 Layer 7 & synthetic: true projection in wireOpenaiResponsesInput, 
   const wire1 = wireOpenaiResponsesInput(payloadMerged, 'ds/deepseek-reasoner');
   const items1 = wire1.input as Array<Record<string, unknown>>;
   assert.equal(items1.some(i => i.type === 'function_call' || i.type === 'function_call_output'), false, 'zero undeclared function_calls');
-  assert.equal(items1.some(i => i.type === 'reasoning'), false, 'zero fake reasoning items for synthetic assistants');
+  assert.equal(items1.some(i => i.type === 'reasoning'), false, 'zero fake reasoning items for runtime events');
 
-  // v0.17.0: consecutive user messages (compacted_context_anchor + 'Continue task' + synthetic events + Layer 7 notices)
+  // Consecutive user messages (compacted_context_anchor + 'Continue task' + runtime events + Layer 7 notices)
   // are unified into a single `user` item via `pushUserParts`!
   assert.equal(items1.length, 1);
   assert.deepEqual(items1[0], {
@@ -766,7 +723,7 @@ test('v0.11.1 Layer 7 & synthetic: true projection in wireOpenaiResponsesInput, 
       { type: 'input_text', text: 'Continue task' },
       {
         type: 'input_text',
-        text: '<runtime_event name="conversation_inbox_delivery">\n<arguments>{"source":"ci"}</arguments>\n<result>{"status":"green"}</result>\n</runtime_event>',
+        text: '<runtime_event name="conversation_inbox_delivery">{"source":"ci","status":"green"}</runtime_event>',
       },
       {
         type: 'input_text',
@@ -806,15 +763,8 @@ test('v0.11.1 Layer 7 & synthetic: true projection in wireOpenaiResponsesInput, 
       },
       { role: 'tool', callId: 'c_real', content: '{"ok":true}' },
       {
-        role: 'assistant',
-        synthetic: true,
-        content: '',
-        toolCalls: [{ id: 'syn_tb2', name: 'task_board_notice', arguments: '{}' }],
-      },
-      {
-        role: 'tool',
-        synthetic: true,
-        callId: 'syn_tb2',
+        role: 'event',
+        event: 'task_board_notice',
         content: '<task_board>\n#1\n</task_board>',
       },
     ],
@@ -1096,15 +1046,15 @@ test('v0.11.1 E2E openai-responses with Layer 7 (task_board + dynamic MCP tool_c
   );
   assert.equal(input3.some(i => i.type === 'function_call'), false);
 
-  // Verify persistent journal STILL stores the original synthetic tool pairs unchanged!
+  // Verify persistent journal stores native `role: 'event'` records!
   const persistedMessages = main.messagesPage({ mode: 'latest', limit: 50 }).items;
   assert.ok(
-    persistedMessages.some(m => m.role === 'assistant' && m.synthetic === true && m.toolCalls?.some(tc => tc.name === 'completion_settle_feedback')),
-    'persistent journal must keep original completion_settle_feedback synthetic pair intact',
+    persistedMessages.some(m => m.role === 'event' && m.event === 'completion_settle_feedback'),
+    'persistent journal must keep completion_settle_feedback native event intact',
   );
   assert.ok(
-    persistedMessages.some(m => m.role === 'assistant' && m.synthetic === true && m.toolCalls?.some(tc => tc.name === 'conversation_inbox_delivery')),
-    'persistent journal must keep original conversation_inbox_delivery synthetic pair intact',
+    persistedMessages.some(m => m.role === 'event' && m.event === 'conversation_inbox_delivery'),
+    'persistent journal must keep conversation_inbox_delivery native event intact',
   );
 
   await session.close();

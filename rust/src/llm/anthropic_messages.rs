@@ -11,10 +11,9 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Map, Value, json};
 
 use super::projection::{
-    SyntheticCallsMap, SyntheticToolProjection, WIRE_RAW_ARGUMENTS_FALLBACK_BYTES, WireProtocol,
-    build_protocol_tool_id_map, clear_real_tool_calls, extract_assistant_text,
-    has_live_image_part, live_image_part, map_wire_tool_id, record_synthetic_calls,
-    resolve_synthetic_tool_projection, strip_trailing_layer7_notices, utf8_codepoint_prefix,
+    RuntimeEventProjection, WIRE_RAW_ARGUMENTS_FALLBACK_BYTES, WireProtocol,
+    build_protocol_tool_id_map, has_live_image_part, live_image_part, map_wire_tool_id,
+    project_runtime_event, strip_trailing_layer7_notices, utf8_codepoint_prefix,
 };
 use super::proxy::TransportClient;
 use super::sse::SseEvent;
@@ -190,7 +189,6 @@ pub(crate) fn wire_body(
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut emitted_asst_signed: Vec<bool> = Vec::new();
-    let mut synthetic_calls = SyntheticCallsMap::new();
 
     let effective_active_key = active_model_key.or_else(|| {
         payload
@@ -201,7 +199,7 @@ pub(crate) fn wire_body(
     let active_binding_hash = crate::llm::active_model_binding_hash(payload);
 
     // Fixed 4-step L2 pipeline:
-    // 1. Unconditionally strip ALL trailing transient Layer 7 synthetic notice pairs BEFORE building
+    // 1. Unconditionally strip ALL trailing transient Layer 7 notice events BEFORE building
     //    durable `messages`, placing Breakpoint 3, and evaluating Extended Thinking (`last_pure_user_idx`).
     let raw_all = payload
         .get("messages")
@@ -229,40 +227,40 @@ pub(crate) fn wire_body(
                 }
                 push_user_blocks(&mut messages, &mut emitted_asst_signed, Vec::new(), ublocks);
             }
-            "tool" => {
-                if let Some(proj) =
-                    resolve_synthetic_tool_projection(msg, content_str, &mut synthetic_calls)
-                {
-                    let mut ublocks = match proj {
-                        SyntheticToolProjection::RawAnchor { content } => {
-                            anthropic_content_parts(content, parts)
-                        }
-                        SyntheticToolProjection::RuntimeEvent { text } => {
-                            let mut blocks = vec![json!({"type": "text", "text": text})];
-                            if let Some(arr) = parts {
-                                for p in arr {
-                                    if let Some((mime, data)) = live_image_part(p) {
-                                        blocks.push(json!({
-                                            "type": "image",
-                                            "source": {
-                                                "type": "base64",
-                                                "media_type": mime,
-                                                "data": data,
-                                            }
-                                        }));
-                                    }
+            "event" => {
+                // If preceded by `role: "tool"`, `push_user_blocks` merges this event into that
+                // `tool_result`-bearing `user` message (preserving `last_pure_user_idx` semantics so
+                // unsigned foreign `assistant(tool_use)` + `tool` + `route_handoff` never falsely
+                // re-enables Extended Thinking). Otherwise it forms a standalone pure `user` turn.
+                let mut ublocks = match project_runtime_event(msg, content_str) {
+                    RuntimeEventProjection::RawAnchor { content } => {
+                        anthropic_content_parts(content, parts)
+                    }
+                    RuntimeEventProjection::Wrapped { text } => {
+                        let mut blocks = vec![json!({"type": "text", "text": text})];
+                        if let Some(arr) = parts {
+                            for p in arr {
+                                if let Some((mime, data)) = live_image_part(p) {
+                                    blocks.push(json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": mime,
+                                            "data": data,
+                                        }
+                                    }));
                                 }
                             }
-                            blocks
                         }
-                    };
-                    if ublocks.is_empty() {
-                        ublocks.push(json!({"type": "text", "text": " "}));
+                        blocks
                     }
-                    push_user_blocks(&mut messages, &mut emitted_asst_signed, Vec::new(), ublocks);
-                    continue;
+                };
+                if ublocks.is_empty() {
+                    ublocks.push(json!({"type": "text", "text": " "}));
                 }
-
+                push_user_blocks(&mut messages, &mut emitted_asst_signed, Vec::new(), ublocks);
+            }
+            "tool" => {
                 let has_img = has_live_image_part(parts);
                 let tr_content = if has_img {
                     Value::Array(anthropic_content_parts(content_str, parts))
@@ -285,27 +283,7 @@ pub(crate) fn wire_body(
                 push_user_blocks(&mut messages, &mut emitted_asst_signed, vec![tr], Vec::new());
             }
             "assistant" => {
-                let is_synthetic = msg.get("synthetic").and_then(Value::as_bool) == Some(true);
                 let tcs = msg.get("toolCalls").and_then(Value::as_array);
-                let has_tool_calls = tcs.is_some_and(|calls| !calls.is_empty());
-                if is_synthetic && has_tool_calls {
-                    // Project synthetic runtime tool pairs onto `user` messages rather than
-                    // emitting undeclared `tool_use` blocks or breaking Extended Thinking.
-                    if let Some(calls) = tcs {
-                        record_synthetic_calls(calls, &mut synthetic_calls);
-                    }
-                    let final_text = extract_assistant_text(msg, content_str);
-                    if !final_text.is_empty() {
-                        push_assistant_blocks(
-                            &mut messages,
-                            &mut emitted_asst_signed,
-                            vec![json!({"type": "text", "text": final_text})],
-                            false,
-                        );
-                    }
-                    continue;
-                }
-
                 let mut ablocks: Vec<Value> = Vec::new();
                 let mut saw_text_block = false;
                 let same_origin_model = crate::llm::is_same_origin_model(
@@ -318,7 +296,7 @@ pub(crate) fn wire_body(
                         match b["type"].as_str() {
                             Some("reasoning") => {
                                 // Strictly replay ONLY same-origin signed `thinking` or `redacted_thinking` blocks;
-                                // foreign, unsigned, or synthetic reasoning history is safely omitted!
+                                // foreign or unsigned reasoning history is safely omitted!
                                 if !same_origin_model {
                                     continue;
                                 }
@@ -359,7 +337,6 @@ pub(crate) fn wire_body(
                     ablocks.push(json!({"type": "text", "text": content_str}));
                 }
                 if let Some(calls) = tcs {
-                    clear_real_tool_calls(calls, &mut synthetic_calls);
                     for tc in calls {
                         let parsed_input = parse_tool_use_input(tc.get("arguments"));
                         let mapped_id = tc
@@ -1247,41 +1224,25 @@ mod tests {
                 },
                 {"role": "user", "content": "Continue please"},
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "toolCalls": [{"id": "syn_tb", "callRef": "syn_tb", "name": "task_board_notice", "arguments": {}}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_tb",
-                    "callRef": "syn_tb",
-                    "name": "task_board_notice",
+                    "role": "event",
+                    "event": "task_board_notice",
                     "content": "<task_board>\n[in_progress] #1 Build\n</task_board>",
                 },
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "toolCalls": [{"id": "syn_tc", "callRef": "syn_tc", "name": "tool_changes_notice", "arguments": {}}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_tc",
-                    "callRef": "syn_tc",
-                    "name": "tool_changes_notice",
+                    "role": "event",
+                    "event": "tool_changes_notice",
                     "content": "<tool_changes>\nAdded groups: mcp:github [mcp]\n</tool_changes>",
                 },
             ],
         });
 
         let body = wire_body(&payload, &entry, Some("anth/claude-sonnet-4-5"));
-        // Extended Thinking MUST remain enabled (unsigned synthetic assistant pairs were stripped first!).
+        // Extended Thinking MUST remain enabled (trailing Layer 7 event notices were stripped first!).
         assert_eq!(body["thinking"]["type"], json!("enabled"));
 
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3, "only durable user/assistant/user messages remain");
-        // BP3 cache_control sits on the durable second-to-last message (`msgs[1]`), NOT polluted by synthetic notices!
+        // BP3 cache_control sits on the durable second-to-last message (`msgs[1]`), NOT polluted by Layer 7 notices!
         assert_eq!(
             msgs[1]["content"][1]["cache_control"],
             json!({"type": "ephemeral"})
@@ -1364,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn d3_l2_same_origin_check_strips_foreign_missing_and_synthetic_thinking() {
+    fn d3_l2_same_origin_check_strips_foreign_and_missing_model_thinking() {
         let entry = json!({
             "id": "claude-sonnet-4-5",
             "contextWindow": 200_000,
@@ -1389,16 +1350,6 @@ mod tests {
                     {"type": "text", "text": "missing model"},
                 ],
             }),
-            json!({
-                "role": "assistant",
-                "model": "anth/claude-sonnet-4-5",
-                "synthetic": true,
-                "content": "synthetic",
-                "blocks": [
-                    {"type": "reasoning", "text": "syn", "signature": "sig_syn"},
-                    {"type": "text", "text": "synthetic"},
-                ],
-            }),
         ] {
             let payload = json!({
                 "model": "claude-sonnet-4-5",
@@ -1412,7 +1363,7 @@ mod tests {
             let body = wire_body(&payload, &entry, Some("anth/claude-sonnet-4-5"));
             assert!(
                 body.get("thinking").is_none(),
-                "L2 must disable thinking when tail assistant is foreign/missing/synthetic"
+                "L2 must disable thinking when tail assistant is foreign or missing model"
             );
             let serialized = body["messages"].to_string();
             assert!(!serialized.contains("\"thinking\""));
@@ -1629,7 +1580,7 @@ mod tests {
     }
 
     #[test]
-    fn post_compaction_synthetic_projection_preserves_thinking_and_guards_tool_result_boundary() {
+    fn post_compaction_runtime_event_projection_preserves_thinking_and_guards_tool_result_boundary() {
         let entry = json!({
             "id": "claude-sonnet-4-5",
             "contextWindow": 200_000,
@@ -1637,8 +1588,7 @@ mod tests {
             "reasoningEfforts": ["low", "medium", "high"],
         });
 
-        // 1. Compaction anchor (tool message omits `"name"`, matching `provider_tool_receipt_messages_for_model`)
-        //    + signed real tool turn + trailing `task_board_notice`:
+        // 1. Native `compacted_context_anchor` event + signed real tool turn + trailing `task_board_notice`:
         //    - zero undeclared `tool_use`
         //    - zero `[Conversation context]` shim
         //    - Breakpoint 3 stays on `messages[1]` (second-to-last durable message)
@@ -1651,17 +1601,10 @@ mod tests {
             "messages": [
                 {"role": "system", "content": "Sys"},
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "cmp_c_1", "name": "compacted_context_anchor", "arguments": "{\"summaryId\":\"c_1\"}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "cmp_c_1",
-                    "content": "{\"summary\":\"earlier facts\"}",
+                    "role": "event",
+                    "event": "compacted_context_anchor",
+                    "content": "{\"summary\":\"earlier facts\",\"scope\":\"replaced_history_only\"}",
+                    "meta": {"summaryId": "c_1", "scope": "replaced_history_only"},
                 },
                 {
                     "role": "assistant",
@@ -1676,14 +1619,8 @@ mod tests {
                     "content": "{\"ok\":true}",
                 },
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "toolCalls": [{"id": "syn_tb", "name": "task_board_notice", "arguments": {"reason": "compacted"}}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_tb",
+                    "role": "event",
+                    "event": "task_board_notice",
                     "content": "<task_board>\n[in_progress] #1 Ship\n</task_board>",
                 },
             ],
@@ -1693,8 +1630,12 @@ mod tests {
         let m1 = b1["messages"].as_array().unwrap();
         assert_eq!(m1.len(), 3);
         assert_eq!(m1[0]["role"], json!("user"));
-        assert_eq!(m1[0]["content"][0]["text"], json!("{\"summary\":\"earlier facts\"}"));
+        assert_eq!(
+            m1[0]["content"][0]["text"],
+            json!("{\"summary\":\"earlier facts\",\"scope\":\"replaced_history_only\"}")
+        );
         assert!(!b1["messages"].to_string().contains("compacted_context_anchor"));
+        assert!(!b1["messages"].to_string().contains("summaryId"));
         assert!(!b1["messages"].to_string().contains("[Conversation context]"));
         assert_eq!(m1[1]["content"][1]["cache_control"], json!({"type": "ephemeral"}));
         assert_eq!(m1[2]["content"][0]["type"], json!("tool_result"));
@@ -1703,7 +1644,7 @@ mod tests {
             json!("<task_board>\n[in_progress] #1 Ship\n</task_board>")
         );
 
-        // 2. Single durable compacted anchor (zero kept assistant/tool turns -> `messages.len() == 1`):
+        // 2. Single compacted anchor (zero kept assistant/tool turns -> `messages.len() == 1`):
         //    no Breakpoint 3, no `[Conversation context]`, `thinking` enabled.
         let compact_only = json!({
             "model": "claude-sonnet-4-5",
@@ -1711,14 +1652,8 @@ mod tests {
             "maxOutputTokens": 16_000,
             "messages": [
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "toolCalls": [{"id": "cmp_c_2", "name": "compacted_context_anchor", "arguments": "{}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "cmp_c_2",
+                    "role": "event",
+                    "event": "compacted_context_anchor",
                     "content": "{\"summary\":\"only summary\"}",
                 },
             ],
@@ -1728,9 +1663,9 @@ mod tests {
         assert_eq!(b2["messages"].as_array().unwrap().len(), 1);
         assert!(b2["messages"][0]["content"][0].get("cache_control").is_none());
 
-        // 3. Unsigned real `assistant(tool_use)` + real `tool_result` + mid-history synthetic event
-        //    merged onto the SAME `user` message MUST NOT reset thinking requirement!
-        let unsigned_tool_then_synthetic = json!({
+        // 3. Unsigned real `assistant(tool_use)` + real `tool_result` + mid-history `role: "event"`
+        //    merged onto the SAME `user` message MUST NOT refresh `last_pure_user_idx` or enable thinking!
+        let unsigned_tool_then_event = json!({
             "model": "claude-sonnet-4-5",
             "reasoningEffort": "high",
             "maxOutputTokens": 16_000,
@@ -1749,34 +1684,64 @@ mod tests {
                     "content": "{\"ok\":true}",
                 },
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "toolCalls": [{"id": "syn_in", "name": "conversation_inbox_delivery", "arguments": "{\"from\":\"parent\"}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_in",
-                    "content": "update",
+                    "role": "event",
+                    "event": "route_handoff",
+                    "content": "Model route changed.",
+                    "meta": {"fromModel": "anth/claude-opus-4-1", "toModel": "anth/claude-sonnet-4-5"},
                 },
             ],
         });
-        let b3 = wire_body(&unsigned_tool_then_synthetic, &entry, Some("anth/claude-sonnet-4-5"));
+        let b3 = wire_body(&unsigned_tool_then_event, &entry, Some("anth/claude-sonnet-4-5"));
         assert!(
             b3.get("thinking").is_none(),
-            "merged synthetic text inside a tool_result user message must not falsely enable thinking"
+            "merged runtime_event inside a tool_result user message must not falsely enable thinking"
         );
         let m3 = b3["messages"].as_array().unwrap();
         assert_eq!(m3.len(), 3);
         assert_eq!(m3[2]["content"][0]["type"], json!("tool_result"));
         assert_eq!(
             m3[2]["content"][1]["text"],
-            json!("<runtime_event name=\"conversation_inbox_delivery\">\n<arguments>{\"from\":\"parent\"}</arguments>\n<result>update</result>\n</runtime_event>")
+            json!("<runtime_event name=\"route_handoff\">Model route changed.</runtime_event>")
+        );
+        assert!(!b3["messages"].to_string().contains("fromModel"));
+
+        // 4. Standalone `role: "event"` AFTER plain-text foreign assistant DOES refresh `last_pure_user_idx`
+        //    and allows thinking to stay enabled!
+        let plain_asst_then_standalone_event = json!({
+            "model": "claude-sonnet-4-5",
+            "reasoningEffort": "high",
+            "maxOutputTokens": 16_000,
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {
+                    "role": "assistant",
+                    "model": "anth/claude-opus-4-1",
+                    "content": "Done",
+                    "blocks": [
+                        {"type": "reasoning", "text": "foreign", "signature": "sig_foreign"},
+                        {"type": "text", "text": "Done"},
+                    ],
+                },
+                {
+                    "role": "event",
+                    "event": "delegation_settled",
+                    "content": "{\"delegationRef\":\"d1\",\"status\":\"completed\"}",
+                },
+            ],
+        });
+        let b4 = wire_body(
+            &plain_asst_then_standalone_event,
+            &entry,
+            Some("anth/claude-sonnet-4-5"),
+        );
+        assert_eq!(
+            b4["thinking"]["type"],
+            json!("enabled"),
+            "standalone runtime_event user message after plain assistant refreshes last_pure_user_idx"
         );
 
-        // 4. Consecutive assistants merging (including synthetic assistant with non-empty text, or
-        //    two signed assistants) never emit adjacent assistant roles or mid-message `thinking` blocks,
-        //    and safely disable `thinking`.
+        // 5. Consecutive assistants merging never emit adjacent assistant roles or mid-message
+        //    `thinking` blocks, and safely disable `thinking`.
         let merged_assts = json!({
             "model": "claude-sonnet-4-5",
             "reasoningEffort": "high",
@@ -1801,23 +1766,16 @@ mod tests {
                         {"type": "text", "text": "B"},
                     ],
                 },
-                {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "SynText",
-                    "toolCalls": [{"id": "syn_m", "name": "conversation_consulted", "arguments": "{}"}],
-                },
             ],
         });
-        let b4 = wire_body(&merged_assts, &entry, Some("anth/claude-sonnet-4-5"));
-        assert!(b4.get("thinking").is_none());
-        let m4 = b4["messages"].as_array().unwrap();
-        assert_eq!(m4.len(), 2);
-        let c4 = m4[1]["content"].as_array().unwrap();
-        assert_eq!(c4[0]["type"], json!("thinking"));
-        assert!(c4[1..].iter().all(|b| b["type"] != "thinking"));
-        assert_eq!(c4[1]["text"], json!("A"));
-        assert_eq!(c4[2]["text"], json!("B"));
-        assert_eq!(c4[3]["text"], json!("SynText"));
+        let b5 = wire_body(&merged_assts, &entry, Some("anth/claude-sonnet-4-5"));
+        assert!(b5.get("thinking").is_none());
+        let m5 = b5["messages"].as_array().unwrap();
+        assert_eq!(m5.len(), 2);
+        let c5 = m5[1]["content"].as_array().unwrap();
+        assert_eq!(c5[0]["type"], json!("thinking"));
+        assert!(c5[1..].iter().all(|b| b["type"] != "thinking"));
+        assert_eq!(c5[1]["text"], json!("A"));
+        assert_eq!(c5[2]["text"], json!("B"));
     }
 }

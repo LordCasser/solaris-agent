@@ -15,6 +15,14 @@ from ..records.conversation import (
     load_session_overrides,
     parse_pending_directive_key,
 )
+from ..surface.binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    BindingFallbackPolicy,
+    project_model_defaults,
+    raise_for_binding_fallback_failure,
+    resolve_binding_with_fallback,
+)
+from ..surface.implementation import _apply_pd_binding_delta
 from ..surface.skills import diff_skills_changed_event
 from ..surface.snapshot import (
     IN_COMMIT_LOCK_SESSIONS,
@@ -97,22 +105,28 @@ def validate_open_sessions_referential_integrity(
     old: HostSurfaceSnapshot,
     candidate: HostSurfaceSnapshot,
     open_sessions: list[tuple[str, Any]],
+    *,
+    binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
 ) -> None:
     """Active-branch, queued pending-directive, and pending-spawn zero-pread referential check.
 
     Allows retiring profiles/models/presets referenced ONLY on historical frozen branches
-    (those frozen branches are validated lazily at ``rewind()`` time with ``409 implementation-incompatible``).
+    (those frozen branches are validated lazily at ``rewind()`` time).
+    In-flight ``pending_spawn`` reservations NEVER invoke ``binding_fallback`` and ALWAYS fail
+    closed with ``409 model-in-use`` / ``409 effort-in-use`` when shrunk.
     """
-    old_models = {
-        f"{pid}/{m['id']}"
+    old_model_efforts: dict[str, list[str]] = {
+        f"{pid}/{m['id']}": list(m.get("reasoningEfforts") or ())
         for pid, prov in old.providers.items()
         for m in prov["models"]
     }
-    candidate_models = {
-        f"{pid}/{m['id']}"
+    candidate_model_efforts: dict[str, list[str]] = {
+        f"{pid}/{m['id']}": list(m.get("reasoningEfforts") or ())
         for pid, prov in candidate.providers.items()
         for m in prov["models"]
     }
+    old_models = set(old_model_efforts)
+    candidate_models = set(candidate_model_efforts)
 
     def _model_allowed_in_profile(prof: ProfileDefinition, mkey: str) -> bool:
         allowed = prof.models.get("allowed")
@@ -126,9 +140,15 @@ def validate_open_sessions_referential_integrity(
             return set(allowed)
         return {prof.models["default"]}
 
-    # Fast O(1) check: if no profile, provider model, allowed-model set, instruction preset,
-    # or settle preset was removed/narrowed, no open session can fail referential integrity.
+    # Fast O(1) check: if no profile, provider model, model reasoningEfforts, allowed-model set,
+    # instruction preset, or settle preset was removed/narrowed, no open session can fail.
     surface_shrunk = bool(set(old.profiles) - set(candidate.profiles)) or bool(old_models - candidate_models)
+    if not surface_shrunk:
+        for mkey, old_effs in old_model_efforts.items():
+            if mkey in candidate_model_efforts:
+                if not set(old_effs).issubset(set(candidate_model_efforts[mkey])):
+                    surface_shrunk = True
+                    break
     if not surface_shrunk:
         for pid, old_prof in old.profiles.items():
             new_prof = candidate.profiles[pid]
@@ -148,19 +168,54 @@ def validate_open_sessions_referential_integrity(
     if not surface_shrunk:
         return
 
+    candidate_defaults = project_model_defaults(candidate) if callable(binding_fallback) else None
+    old_defaults = project_model_defaults(old) if callable(binding_fallback) else None
+
+    def _should_reject_binding_failure(
+        *,
+        sid: str,
+        cid: str,
+        pid: str,
+        old_binding: dict[str, Any],
+        cand_res: dict[str, Any],
+        old_phase: str,
+    ) -> bool:
+        if cand_res["ok"]:
+            return False
+        if cand_res.get("errorKind") == "invalid-fallback":
+            return True
+        if pid not in old.profiles:
+            return False
+        old_res = resolve_binding_with_fallback(
+            surface=old,
+            policy=binding_fallback,
+            phase=old_phase,  # type: ignore[arg-type]
+            session_id=sid,
+            conversation_id=cid,
+            profile_id=pid,
+            current_binding=old_binding,
+            live_defaults_cache=old_defaults,
+        )
+        if old_res["ok"]:
+            return True
+        if cand_res.get("reason") == "model-unavailable" and old_res.get("reason") == "effort-unsupported":
+            return True
+        return False
+
     for sid, sess in open_sessions:
+        sess_old_phase = "open" if getattr(sess, "_cold_open_drifted", False) else "execution"
         used_profiles: set[str] = set()
-        used_profile_models: set[tuple[str, str]] = set()
         used_profile_inst_presets: set[tuple[str, str]] = set()
         used_profile_settle_presets: set[tuple[str, str]] = set()
-        conv_profiles: dict[str, set[str]] = {}
+        conv_profiles: dict[str, str] = {}
+        conv_records: list[tuple[str, str, dict[str, Any]]] = []
 
         journal = sess.journal
         meta = journal.records.get(SESSION_META_KEY)
         if isinstance(meta, dict) and isinstance(meta.get("rootProfileId"), str) and meta["rootProfileId"]:
             used_profiles.add(meta["rootProfileId"])
 
-        conv_keys = (
+        conv_keys = sorted(
             journal.iter_keys_with_prefix(CONVERSATION_PREFIX)
             if hasattr(journal, "iter_keys_with_prefix")
             else [k for k in journal.records if k.startswith(CONVERSATION_PREFIX)]
@@ -169,17 +224,15 @@ def validate_open_sessions_referential_integrity(
             val = journal.records.get(key)
             if not isinstance(val, dict):
                 continue
-            cid = val.get("conversationId")
+            cid = val.get("conversationId") or key[len(CONVERSATION_PREFIX):]
             pid = val.get("profileKey")
             if isinstance(pid, str) and pid:
                 used_profiles.add(pid)
                 if isinstance(cid, str) and cid:
-                    conv_profiles.setdefault(cid, set()).add(pid)
+                    conv_profiles[cid] = pid
             binding = val.get("activeBinding")
             if isinstance(binding, dict) and isinstance(pid, str) and pid:
-                mkey = binding.get("model")
-                if isinstance(mkey, str) and mkey:
-                    used_profile_models.add((pid, mkey))
+                conv_records.append((cid, pid, binding))
                 ipreset = binding.get("instructionPreset")
                 if isinstance(ipreset, str) and ipreset:
                     used_profile_inst_presets.add((pid, ipreset))
@@ -190,15 +243,13 @@ def validate_open_sessions_referential_integrity(
         for _cid, target_pid in getattr(sess, "_pending_spawn_profiles", {}).items():
             if isinstance(target_pid, str) and target_pid:
                 used_profiles.add(target_pid)
-        for _cid, (target_pid, target_model) in getattr(sess, "_pending_spawn_models", {}).items():
-            if isinstance(target_pid, str) and target_pid and isinstance(target_model, str) and target_model:
-                used_profile_models.add((target_pid, target_model))
 
         queued_pd_keys = (
             journal.iter_queued_pending_directive_keys()
             if hasattr(journal, "iter_queued_pending_directive_keys")
             else [k for k in journal.records if parse_pending_directive_key(k) is not None]
         )
+        queued_by_conv: dict[str, list[dict[str, Any]]] = {}
         for key in queued_pd_keys:
             parsed_pd = parse_pending_directive_key(key)
             if parsed_pd is None:
@@ -207,60 +258,33 @@ def validate_open_sessions_referential_integrity(
             live_pd = journal.records.get(key)
             if not isinstance(live_pd, dict) or live_pd.get("status") != "queued":
                 continue
-            pd_models: list[str] = []
-            pd_inst_presets: list[str] = []
-            pd_settle_presets: list[str] = []
-            next_b = live_pd.get("nextBinding")
-            if isinstance(next_b, dict):
-                if isinstance(next_b.get("model"), str):
-                    pd_models.append(next_b["model"])
-                if isinstance(next_b.get("instructionPreset"), str) and next_b["instructionPreset"]:
-                    pd_inst_presets.append(next_b["instructionPreset"])
-                if isinstance(next_b.get("settlePreset"), str) and next_b["settlePreset"]:
-                    pd_settle_presets.append(next_b["settlePreset"])
-            for beh in live_pd.get("behaviors") or ():
-                if not isinstance(beh, dict):
-                    continue
-                btype = beh.get("type")
-                if btype == "model" and isinstance(beh.get("model"), str):
-                    pd_models.append(beh["model"])
-                elif btype == "instructions" and isinstance(beh.get("preset"), str) and beh["preset"]:
-                    pd_inst_presets.append(beh["preset"])
-                elif btype == "settlePolicy" and isinstance(beh.get("preset"), str) and beh["preset"]:
-                    pd_settle_presets.append(beh["preset"])
-            if pd_models or pd_inst_presets or pd_settle_presets:
+            queued_by_conv.setdefault(cid, []).append(live_pd)
+            pid = conv_profiles.get(cid)
+            if pid is None:
                 live_conv = journal.records.get(f"{CONVERSATION_PREFIX}{cid}")
-                pids = set(conv_profiles.get(cid, ()))
                 if isinstance(live_conv, dict) and isinstance(live_conv.get("profileKey"), str):
-                    pids.add(live_conv["profileKey"])
-                for mkey in pd_models:
-                    if not pids:
-                        if mkey in old_models and mkey not in candidate_models:
-                            raise ServiceError("model-in-use", 409, {"sessionId": sid, "model": mkey})
-                    else:
-                        for pid in pids:
-                            used_profile_models.add((pid, mkey))
-                for ipreset in pd_inst_presets:
-                    for pid in pids:
-                        used_profile_inst_presets.add((pid, ipreset))
-                for spreset in pd_settle_presets:
-                    for pid in pids:
-                        used_profile_settle_presets.add((pid, spreset))
+                    pid = live_conv["profileKey"]
+                    conv_profiles[cid] = pid
+            if isinstance(pid, str) and pid:
+                next_b = live_pd.get("nextBinding")
+                if isinstance(next_b, dict):
+                    if isinstance(next_b.get("instructionPreset"), str) and next_b["instructionPreset"]:
+                        used_profile_inst_presets.add((pid, next_b["instructionPreset"]))
+                    if isinstance(next_b.get("settlePreset"), str) and next_b["settlePreset"]:
+                        used_profile_settle_presets.add((pid, next_b["settlePreset"]))
+                for beh in live_pd.get("behaviors") or ():
+                    if not isinstance(beh, dict):
+                        continue
+                    btype = beh.get("type")
+                    if btype == "instructions" and isinstance(beh.get("preset"), str) and beh["preset"]:
+                        used_profile_inst_presets.add((pid, beh["preset"]))
+                    elif btype == "settlePolicy" and isinstance(beh.get("preset"), str) and beh["preset"]:
+                        used_profile_settle_presets.add((pid, beh["preset"]))
 
+        # 1. Profile, instructionPreset, and settlePreset removals ALWAYS fail with 409 surface-in-use.
         for pid in sorted(used_profiles):
             if pid in old.profiles and pid not in candidate.profiles:
                 raise ServiceError("surface-in-use", 409, {"sessionId": sid, "profileId": pid})
-
-        for pid, mkey in sorted(used_profile_models):
-            if mkey in old_models and mkey not in candidate_models:
-                raise ServiceError("model-in-use", 409, {"sessionId": sid, "profileId": pid, "model": mkey})
-            old_prof = old.profiles.get(pid)
-            new_prof = candidate.profiles.get(pid)
-            if old_prof is not None and new_prof is None:
-                raise ServiceError("surface-in-use", 409, {"sessionId": sid, "profileId": pid})
-            if old_prof is not None and new_prof is not None:
-                if _model_allowed_in_profile(old_prof, mkey) and not _model_allowed_in_profile(new_prof, mkey):
-                    raise ServiceError("model-in-use", 409, {"sessionId": sid, "profileId": pid, "model": mkey})
 
         for pid, ipreset in sorted(used_profile_inst_presets):
             old_prof = old.profiles.get(pid)
@@ -287,6 +311,194 @@ def validate_open_sessions_referential_integrity(
                         409,
                         {"sessionId": sid, "profileId": pid, "settlePreset": spreset},
                     )
+
+        # 2. In-flight pending_spawn reservations NEVER invoke binding_fallback.
+        pending_spawn_bindings = getattr(sess, "_pending_spawn_bindings", {})
+        for spawn_cid, (target_pid, target_model, target_effort) in sorted(pending_spawn_bindings.items()):
+            if target_pid in old.profiles and target_pid not in candidate.profiles:
+                raise ServiceError("surface-in-use", 409, {"sessionId": sid, "profileId": target_pid})
+            if target_model in old_models and target_model not in candidate_models:
+                raise ServiceError(
+                    "model-in-use",
+                    409,
+                    {
+                        "sessionId": sid,
+                        "conversationId": spawn_cid,
+                        "profileId": target_pid,
+                        "model": target_model,
+                    },
+                )
+            old_prof = old.profiles.get(target_pid)
+            new_prof = candidate.profiles.get(target_pid)
+            if old_prof is not None and new_prof is not None:
+                if _model_allowed_in_profile(old_prof, target_model) and not _model_allowed_in_profile(
+                    new_prof, target_model
+                ):
+                    raise ServiceError(
+                        "model-in-use",
+                        409,
+                        {
+                            "sessionId": sid,
+                            "conversationId": spawn_cid,
+                            "profileId": target_pid,
+                            "model": target_model,
+                        },
+                    )
+            if isinstance(target_effort, str) and target_effort:
+                cand_effs = candidate_model_efforts.get(target_model, [])
+                if target_effort not in cand_effs:
+                    raise ServiceError(
+                        "effort-in-use",
+                        409,
+                        {
+                            "sessionId": sid,
+                            "conversationId": spawn_cid,
+                            "profileId": target_pid,
+                            "model": target_model,
+                            "effort": target_effort,
+                            "supportedEfforts": list(cand_effs),
+                        },
+                    )
+
+        # 3. Persisted active-branch conversation bindings via unified resolve_binding_with_fallback.
+        conv_resolved_binding: dict[str, dict[str, Any]] = {}
+        conv_raw_binding: dict[str, dict[str, Any]] = {}
+        for cid, pid, binding in conv_records:
+            conv_raw_binding[cid] = dict(binding)
+            if pid not in candidate.profiles:
+                continue
+            res = resolve_binding_with_fallback(
+                surface=candidate,
+                policy=binding_fallback,
+                phase="surface_update",
+                session_id=sid,
+                conversation_id=cid,
+                profile_id=pid,
+                current_binding=binding,
+                live_defaults_cache=candidate_defaults,
+            )
+            if not res["ok"]:
+                if _should_reject_binding_failure(
+                    sid=sid,
+                    cid=cid,
+                    pid=pid,
+                    old_binding=binding,
+                    cand_res=res,
+                    old_phase=sess_old_phase,
+                ):
+                    raise_for_binding_fallback_failure(
+                        res,
+                        phase="surface_update",
+                        session_id=sid,
+                        conversation_id=cid,
+                        profile_id=pid,
+                    )
+                conv_resolved_binding[cid] = dict(binding)
+                continue
+            conv_resolved_binding[cid] = {
+                "model": res["model"],
+                "effort": res["effort"],
+                **({"maxOutputTokens": res["maxOutputTokens"]} if res["maxOutputTokens"] is not None else {}),
+            }
+
+        # 4. Queued pending-directive bindings via unified resolve_binding_with_fallback.
+        for cid in sorted(queued_by_conv):
+            pds = sorted(
+                queued_by_conv[cid],
+                key=lambda d: (d.get("sequence", 0), d.get("createdAt", ""), d.get("requestId", "")),
+            )
+            pid = conv_profiles.get(cid)
+            if pid is None or pid not in candidate.profiles:
+                # Fallback for orphaned queued PD with missing conversation record
+                for pd in pds:
+                    for beh in pd.get("behaviors") or ():
+                        if isinstance(beh, dict) and beh.get("type") == "model" and isinstance(beh.get("model"), str):
+                            mkey = beh["model"]
+                            if mkey in old_models and mkey not in candidate_models:
+                                raise ServiceError("model-in-use", 409, {"sessionId": sid, "model": mkey})
+                continue
+
+            prof = candidate.profiles[pid]
+            old_prof_for_pd = old.profiles.get(pid)
+            proj = dict(conv_resolved_binding.get(cid) or {"model": prof.models["default"]})
+            old_proj = dict(
+                conv_raw_binding.get(cid)
+                or ({"model": old_prof_for_pd.models["default"]} if old_prof_for_pd is not None else {"model": prof.models["default"]})
+            )
+            for pd in pds:
+                next_b = pd.get("nextBinding")
+                if isinstance(next_b, dict):
+                    nb_res = resolve_binding_with_fallback(
+                        surface=candidate,
+                        policy=binding_fallback,
+                        phase="surface_update",
+                        session_id=sid,
+                        conversation_id=cid,
+                        profile_id=pid,
+                        current_binding=next_b,
+                        live_defaults_cache=candidate_defaults,
+                    )
+                    if not nb_res["ok"]:
+                        if _should_reject_binding_failure(
+                            sid=sid,
+                            cid=cid,
+                            pid=pid,
+                            old_binding=next_b,
+                            cand_res=nb_res,
+                            old_phase=sess_old_phase,
+                        ):
+                            raise_for_binding_fallback_failure(
+                                nb_res,
+                                phase="surface_update",
+                                session_id=sid,
+                                conversation_id=cid,
+                                profile_id=pid,
+                            )
+                        proj = dict(next_b)
+                    else:
+                        proj = {
+                            "model": nb_res["model"],
+                            "effort": nb_res["effort"],
+                            **({"maxOutputTokens": nb_res["maxOutputTokens"]} if nb_res["maxOutputTokens"] is not None else {}),
+                        }
+                    old_proj = dict(next_b)
+
+                behaviors = [b for b in (pd.get("behaviors") or ()) if isinstance(b, dict)]
+                if any(b.get("type") in ("model", "effort", "maxOutputTokens") for b in behaviors):
+                    proj = _apply_pd_binding_delta(proj, behaviors, candidate.providers)
+                    old_proj = _apply_pd_binding_delta(old_proj, behaviors, old.providers)
+                    pd_res = resolve_binding_with_fallback(
+                        surface=candidate,
+                        policy=binding_fallback,
+                        phase="surface_update",
+                        session_id=sid,
+                        conversation_id=cid,
+                        profile_id=pid,
+                        current_binding=proj,
+                        live_defaults_cache=candidate_defaults,
+                    )
+                    if not pd_res["ok"]:
+                        if _should_reject_binding_failure(
+                            sid=sid,
+                            cid=cid,
+                            pid=pid,
+                            old_binding=old_proj,
+                            cand_res=pd_res,
+                            old_phase=sess_old_phase,
+                        ):
+                            raise_for_binding_fallback_failure(
+                                pd_res,
+                                phase="surface_update",
+                                session_id=sid,
+                                conversation_id=cid,
+                                profile_id=pid,
+                            )
+                    else:
+                        proj = {
+                            "model": pd_res["model"],
+                            "effort": pd_res["effort"],
+                            **({"maxOutputTokens": pd_res["maxOutputTokens"]} if pd_res["maxOutputTokens"] is not None else {}),
+                        }
 
 
 async def execute_update_surface(
@@ -410,7 +622,12 @@ async def execute_update_surface(
                 allow_group_deletion=True,
             )
 
-            validate_open_sessions_referential_integrity(old, candidate, active_sessions)
+            validate_open_sessions_referential_integrity(
+                old,
+                candidate,
+                active_sessions,
+                binding_fallback=getattr(server, "_binding_fallback", DEFAULT_BINDING_FALLBACK),
+            )
 
             descriptors_eq = surface_descriptors_equal(old, candidate)
             callables_eq = surface_callables_equal(old, candidate) if descriptors_eq else False
@@ -424,7 +641,11 @@ async def execute_update_surface(
                 }
 
             if descriptors_eq and not callables_eq:
-                final_snap = replace(candidate, generation=old.generation)
+                final_snap = replace(
+                    candidate,
+                    generation=old.generation,
+                    model_defaults=old.model_defaults,
+                )
                 retired_fut = server._create_retired_future(retired_tool_definitions(old, final_snap))
                 server._surface = final_snap
                 if _on_surface_commit is not None:
@@ -471,7 +692,7 @@ async def execute_update_surface(
             for sid, sess in active_sessions:
                 was_compat, old_hash = pre_session_info[sid]
                 if was_compat:
-                    new_impl = sess.implementation_info()
+                    new_impl = sess.implementation_info(phase="surface_update")
                     new_hash = str(new_impl["availableHash"])
                     if new_hash != old_hash:
                         try:
@@ -480,6 +701,9 @@ async def execute_update_surface(
                             ])
                         except Exception as exc:
                             binding_failures[sid] = str(exc)
+                elif getattr(sess, "_cold_open_drifted", False):
+                    if sess.implementation_info(phase="open")["compatible"]:
+                        sess._cold_open_drifted = False
 
                 sess_ov = load_session_overrides(sess.journal.records)
                 mem_ov = sess._memory_overrides

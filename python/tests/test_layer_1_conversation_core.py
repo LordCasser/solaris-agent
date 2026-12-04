@@ -182,7 +182,7 @@ def test_p0_3_strict_completion_synthetic_reminder_and_validator_feedback(tmp_pa
             user_msgs = [m for m in sess.messages("main") if m["role"] == "user"]
             assert len(user_msgs) == 1
             assert user_msgs[0]["content"] == "produce answer"
-            assert any(m.get("synthetic") is True and m.get("name") == "completion_output_required" for m in sess.messages("main"))
+            assert any(m.get("role") == "event" and m.get("event") == "strict_mode_nudge" for m in sess.messages("main"))
             await sess.close()
         finally:
             await srv.close()
@@ -256,12 +256,12 @@ def test_p1_1_reparent_monotonic_depth_and_cycle_and_descendant_cancel(tmp_path:
             # Self-parenting and cycle rejected!
             with pytest.raises(ServiceError) as exc_self:
                 await sess.conversations.reparent("c1", "c1")
-            assert exc_self.value.code == "conversation-cycle"
+            assert exc_self.value.code == "reparent-cycle" and exc_self.value.status == 409
 
             # Reparent c1 under gc rejected because gc.remainingDepth == 0!
             with pytest.raises(ServiceError) as exc_depth:
                 await sess.conversations.reparent("c1", "gc")
-            assert exc_depth.value.code == "conversation-depth-exceeded"
+            assert exc_depth.value.code == "max-depth-exceeded" and exc_depth.value.status == 409
 
             # Strict descendant isolation check
             assert sess.conversations.is_descendant("main", "c1") is True

@@ -15,6 +15,6 @@
 |---|---|
 | [../util.rs](../util.rs) | 父模块声明，连接 `base64`、`ids`、`json` 与 `time` |
 | [base64.rs](base64.rs) | 零外部依赖的严格 RFC 4648 标准 Base64 编码器（`encode`）与填充/尾位校验解码器（`decode_strict`） |
-| [ids.rs](ids.rs) | 提供 `new_ref()`（生成小写 UUID v4 字符串） |
+| [ids.rs](ids.rs) | 提供 `new_ref()`（生成小写 UUID v4 字符串）与 `is_valid_request_id()`（严格校验 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`，供 `directive`/`rewind` 请求与操作标识校验） |
 | [json.rs](json.rs) | 零克隆递归按键排序的规范 JSON 序列化（`canonical_json_bytes`，测试辅助 `canonical_json_string`），确保即使下游工作区经 Cargo 特性统一启用 `serde_json/preserve_order` 时哈希与摘要仍完全确定 |
 | [time.rs](time.rs) | 定义并导出 `Clock`、`Timer` 与 `use_clock`，提供 `now()`、`iso_at`、`epoch_ms`、`deadline_after`、`remaining`、`expired` 及可撤销延时唤醒 `call_later` |

@@ -9,4 +9,4 @@
 | [../scheduler.rs](../scheduler.rs) | 父模块声明 |
 | [turn_scheduler.rs](turn_scheduler.rs) | 5 泳道 `TurnScheduler`（`Control` / `Suspend` / `Parallel` / `Serial` / 独占 `submit_turn_output`）并发上限控制、排队取消 `cancel_all_live`、分离审批监视器句柄追踪 `track_approval_monitor`（随 `stop()` 一并中止）与完成通知 |
 | [scheduling_turn.rs](scheduling_turn.rs) | 单轮 `SchedulingTurn` 协调器：管理静默/最大/错误自适应合并窗口、`wait_for_round` 与 `drain_for_completion_gate` |
-| [background.rs](background.rs) | `BackgroundTaskManager`：管理有界后台/服务任务槽位、前台超时分离（关闭/已取消时立即 `.abort()` 晚到任务句柄防泄漏）、最大生命周期看门狗及取消/取消安全按对话清理 `stop_conversations`（含 detached 任务与 `draining` 排空队列）/关闭排空 |
+| [background.rs](background.rs) | `BackgroundTaskManager`：管理有界后台/服务任务槽位（未知任务 ID 返回 `404 background-task-not-found`）、前台超时分离（关闭/已取消时立即 `.abort()` 晚到任务句柄防泄漏）、最大生命周期看门狗及取消/取消安全按对话清理 `stop_conversations`（含 detached 任务与 `draining` 排空队列）/关闭排空 |

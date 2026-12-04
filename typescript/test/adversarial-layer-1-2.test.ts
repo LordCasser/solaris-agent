@@ -1,5 +1,6 @@
 /** Adversarial regression suite for Layers 1–2 covering every Carbon review P0/P1 & Section 3 gap. */
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -200,7 +201,11 @@ test('P0-3: strict completion mode uses synthetic reminder exchange with ZERO fa
 
   const secondReqUserMsgs = seenRequests[1]!.payload.messages.filter(m => m.role === 'user');
   assert.equal(secondReqUserMsgs.length, 1);
-  assert.ok(seenRequests[1]!.payload.messages.some(m => m.role === 'tool' && m.synthetic === true && m.content.includes('submit_turn_output')));
+  assert.ok(
+    seenRequests[1]!.payload.messages.some(
+      m => m.role === 'event' && m.event === 'strict_mode_nudge' && m.content.includes('submit_turn_output'),
+    ),
+  );
   await session.close();
 });
 
@@ -377,7 +382,7 @@ test('P1-2: per-session implementationHash ignores unrelated profiles, catches t
   );
 
   // Valid CAS rebind unlocks execution
-  const rebound = await s3.rebind({ expectedCommitSeq: s3.journal.seq, expectedHash: impl.availableHash });
+  const rebound = await s3.rebind({ expectedCommitSeq: getSessionJournalForInternal(s3).seq, expectedHash: impl.availableHash });
   assert.equal(rebound.compatible, true);
   await s3.submit('now allowed');
   await s3.whenIdle();

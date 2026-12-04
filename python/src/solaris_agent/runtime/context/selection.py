@@ -6,10 +6,10 @@ from ...definitions.config_options import is_reasoning_effort
 from ...definitions.provider import split_model
 from ...errors import ServiceError
 from ...records.conversation import compaction_key
-from ...records.timeline import (
-    checked_timeline,
-    is_seq_visible_in_branch,
-    visible as timeline_visible,
+from ...surface.binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    BindingFallbackPolicy,
+    resolve_binding_with_fallback,
 )
 
 UNSET_BINDING_FIELD: Any = object()
@@ -205,11 +205,28 @@ def resolve_conversation_context_tokens(
     providers: dict[str, dict[str, Any]] | None,
     profile: Any,
     conv: dict[str, Any] | None,
+    *,
+    surface: Any = None,
+    binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+    session_id: str = "",
 ) -> int | None:
-    """Look up ``contextTokens`` for the conversation's active model binding (or ``None`` if unavailable)."""
+    """Look up ``contextTokens`` for the conversation's effective model binding (applying ``binding_fallback`` in memory)."""
+    active_binding = conv.get("activeBinding") if isinstance(conv, dict) else None
+    if surface is not None and isinstance(conv, dict) and isinstance(conv.get("profileKey"), str):
+        res_b = resolve_binding_with_fallback(
+            surface=surface,
+            policy=binding_fallback,
+            phase="execution",
+            session_id=session_id,
+            conversation_id=conv.get("conversationId", ""),
+            profile_id=conv["profileKey"],
+            current_binding=active_binding,
+        )
+        if res_b["ok"]:
+            ct = res_b["entry"].get("contextTokens")
+            return ct if type(ct) is int and ct > 0 else None
     if not isinstance(providers, dict):
         return None
-    active_binding = conv.get("activeBinding") if isinstance(conv, dict) else None
     model_key = (
         active_binding.get("model")
         if isinstance(active_binding, dict) and isinstance(active_binding.get("model"), str)
@@ -242,38 +259,12 @@ def resolve_input_token_calibration_ratio(
     active_model_binding_hash: str | None,
     compaction_view: dict[str, Any] | None,
 ) -> float:
-    """O(1) zero-pread same-branch/same-route/same-compaction-view upward token calibration ratio in ``[1.0, 2.5]``."""
+    """Strict O(1) zero-pread same-branch/same-route/same-compaction-view confirmed upward calibration ratio in ``[1.0, 2.5]``."""
     if journal is None or not hasattr(journal, "secondary_meta"):
         return 1.0
     sec = journal.secondary_meta
-    entries = sec.turn_attempts_by_conv.get(conversation_id)
-    if not entries:
-        return 1.0
-
-    tl_idx = checked_timeline(journal.records)
-    vis = timeline_visible(tl_idx)
-    target_branch_id = vis["branchId"] if isinstance(vis, dict) else None
-    visible_node_seqs = (
-        {int(tl_idx["nodes"][nid]["seq"]) for nid in vis["nodes"]}
-        if isinstance(vis, dict) and target_branch_id is not None
-        else None
-    )
-
-    latest_seq: int | None = None
-    latest_att: dict[str, Any] | None = None
-    for att_seq, att_key in reversed(entries):
-        if not is_seq_visible_in_branch(tl_idx, target_branch_id, visible_node_seqs, att_seq):
-            continue
-        att = sec.attempts_latest.get(att_key)
-        if att is None:
-            continue
-        if sec.attempt_commit_seq.get(att_key) != att_seq:
-            continue
-        latest_seq = att_seq
-        latest_att = att
-        break
-
-    if latest_seq is None or latest_att is None:
+    slot = sec.active_calibration_slot.get(conversation_id)
+    if slot is None:
         return 1.0
 
     covered_through_seq = 0
@@ -282,27 +273,24 @@ def resolve_input_token_calibration_ratio(
         raw_cov = compaction_view.get("coveredThroughSeq", compaction_view.get("snapshotSeq", 0))
         if type(raw_cov) is int and raw_cov > 0:
             covered_through_seq = raw_cov
-        ck = compaction_key(conversation_id)
-        lseq = sec.latest_seq.get(ck)
-        if lseq is not None and sec.is_non_null_at(ck, lseq):
-            comp_view_commit_seq = lseq
+        c_seq = sec.active_compaction_commit_seq.get(conversation_id)
+        if c_seq is None:
+            ck = compaction_key(conversation_id)
+            lseq = sec.latest_seq.get(ck)
+            if lseq is not None and sec.is_non_null_at(ck, lseq):
+                c_seq = lseq
+        if type(c_seq) is int and c_seq > 0:
+            comp_view_commit_seq = c_seq
     floor_seq = max(covered_through_seq, comp_view_commit_seq)
 
-    # 1. Must be strictly after both coveredThroughSeq and compactionViewCommitSeq
-    if latest_seq <= floor_seq:
+    # 1. Frozen request MUST have been committed strictly after both coveredThroughSeq and compactionViewCommitSeq
+    if slot["requestCommitSeq"] <= floor_seq:
         return 1.0
 
     # 2. Must match current (model, modelBindingHash)
-    if latest_att.get("model") != active_model:
+    if slot["model"] != active_model:
         return 1.0
-    req_ref = latest_att.get("requestRef")
-    if not isinstance(req_ref, str) or not req_ref:
-        return 1.0
-    req_entry = sec.requests_latest.get(req_ref)
-    if req_entry is None:
-        return 1.0
-    _req_seq, req_meta = req_entry
-    req_hash = req_meta.get("modelBindingHash")
+    req_hash = slot.get("modelBindingHash")
     if (
         isinstance(req_hash, str)
         and req_hash
@@ -312,15 +300,15 @@ def resolve_input_token_calibration_ratio(
     ):
         return 1.0
 
-    # 3. Minimum raw static estimate floor (>= 4096 tokens)
-    raw_est = req_meta.get("estimatedInputTokens")
-    if type(raw_est) is not int or raw_est < 4_096:
-        return 1.0
-
-    # 4. Upward-only calibration when actualInput > rawEst
-    usage = latest_att.get("usage")
-    actual_input = usage.get("input") if isinstance(usage, dict) else None
-    if type(actual_input) is not int or actual_input <= raw_est:
+    # 3. Minimum raw static estimate floor (>= 4096 tokens) & upward-only ratio
+    raw_est = slot["rawEst"]
+    actual_input = slot["actualInput"]
+    if (
+        type(raw_est) is not int
+        or raw_est < 4_096
+        or type(actual_input) is not int
+        or actual_input <= raw_est
+    ):
         return 1.0
 
     return min(2.5, max(1.0, actual_input / raw_est))

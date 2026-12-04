@@ -19,16 +19,18 @@ use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, conversation_change,
-    conversation_key, foreground_conversation_id_from_meta, inbox_change, load_pending_directives,
-    message_change, pending_directive_change, root_conversation_id_from_meta, session_meta_change,
+    CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, active_subtree_close_roots,
+    compact_cancelled_inbox, compact_cancelled_pending_directive, conversation_change,
+    conversation_key, foreground_conversation_id_from_meta, inbox_change,
+    is_under_active_subtree_close, load_pending_directives, load_queued_inbox, message_change,
+    pending_directive_change, root_conversation_id_from_meta, session_meta_change,
+    subtree_close_completed_change, subtree_close_intent_change, subtree_close_key,
 };
 use crate::records::timeline::{
     BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, branch_record, checked_timeline,
     current_record, new_branch, new_current, new_node, new_point, node_record, point_record,
     with_head,
 };
-use crate::runtime::collaboration::inbox::load_queued_inbox;
 use crate::runtime::scheduler::background::BackgroundTaskManager;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::storage::Journal;
@@ -37,7 +39,8 @@ use crate::surface::implementation::{
     extract_active_branch_seeds,
 };
 use crate::surface::{
-    CommitReentrancyGuard, HostSurfaceSnapshot, InFlightToolTracker, OverridesLayer,
+    BindingFallbackPhase, BindingFallbackPolicy, CommitReentrancyGuard, HostSurfaceSnapshot,
+    InFlightToolTracker, OverridesLayer,
 };
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -50,11 +53,110 @@ pub(crate) trait WatchEventSink: Send + Sync {
         prev_records: &BTreeMap<String, Value>,
         prev_attempt_statuses: &HashMap<String, String>,
         profiles: Option<&BTreeMap<String, ProfileDefinition>>,
+        fallback_reasons: &HashMap<String, &'static str>,
         changes: &[Value],
         commit_seq: u64,
     ) -> Vec<Value>;
     fn emit(&self, event: Value);
     fn emit_many(&self, events: Vec<Value>);
+}
+
+/// Target serialized byte threshold (`512 KiB`) for bounded single-batch vs recoverable chunked
+/// close, cancel, ephemeral auto-close, and crash-recovery commits (well below the 1 MiB JSONL
+/// single-row cap, leaving headroom for timeline node/branch/point records).
+pub(crate) const BOUNDED_SETTLEMENT_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Reserved byte headroom for the JSONL row wrapper + `timeline:node:*`/`timeline:branch:*`/
+/// `timeline:point:*` records appended by `commit_with_timeline` so every emitted JSONL row
+/// stays strictly `<= BOUNDED_SETTLEMENT_CHUNK_BYTES` (`524_288` B) (P1-6).
+const TIMELINE_ENVELOPE_OVERHEAD_BYTES: usize = 4096;
+
+/// Structured settlement plan enforcing the 3 chunked atomic invariants whenever total serialized
+/// bytes exceed [`BOUNDED_SETTLEMENT_CHUNK_BYTES`]:
+/// 1. `phase1_close_seals` commits first (with target root & foreground reset in Batch 1).
+/// 2. Each `(receipt_changes, conv_template)` in `phase2_paired_receipt_groups` keeps every
+///    `conv:<tid>:msg:<idx>` in the exact same atomic batch as its matching
+///    `conversation:<tid>.messageCount` increment.
+/// 3. `final_only_changes` (e.g. `directive:` idempotency receipt) and optional `safePoint: true`
+///    are committed ONLY in the final batch.
+pub(crate) struct BoundedSettlementPlan {
+    pub phase1_close_seals: Vec<Value>,
+    pub phase2_paired_receipt_groups: Vec<(Vec<Value>, Value)>,
+    pub phase3_settlements: Vec<Value>,
+    pub final_only_changes: Vec<Value>,
+    /// Optional `(target_conversation_id, started_at)` for explicit subtree closure:
+    /// when serialized size exceeds `payload_budget` (multi-chunk path), Batch 1 atomically writes
+    /// `subtree-close:<targetId>` (`status: "closing"`) alongside the target root seal and
+    /// foreground reset, and the FINAL batch clears it (`status: "completed"`).
+    pub chunked_subtree_close_intent: Option<(String, String)>,
+    /// Optional `directive:<cid>:<reqId>` idempotency record whose `commitSeq` is stamped with
+    /// the exact sequence number of the FINAL batch.
+    pub final_directive_receipt: Option<Value>,
+    pub emit_safe_point: bool,
+    pub point_kind: &'static str,
+}
+
+impl BoundedSettlementPlan {
+    pub(crate) fn new(emit_safe_point: bool, point_kind: &'static str) -> Self {
+        Self {
+            phase1_close_seals: Vec::new(),
+            phase2_paired_receipt_groups: Vec::new(),
+            phase3_settlements: Vec::new(),
+            final_only_changes: Vec::new(),
+            chunked_subtree_close_intent: None,
+            final_directive_receipt: None,
+            emit_safe_point,
+            point_kind,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.phase1_close_seals.is_empty()
+            && self.phase2_paired_receipt_groups.is_empty()
+            && self.phase3_settlements.is_empty()
+            && self.final_only_changes.is_empty()
+            && self.final_directive_receipt.is_none()
+    }
+}
+
+fn serialized_change_bytes(ch: &Value) -> usize {
+    serde_json::to_vec(ch).map_or(0, |b| b.len() + 1)
+}
+
+fn pack_into_chunks(items: Vec<Value>, max_bytes: usize, out: &mut Vec<Vec<Value>>) {
+    let mut cur: Vec<Value> = Vec::new();
+    let mut cur_bytes: usize = 0;
+    for ch in items {
+        let sz = serialized_change_bytes(&ch);
+        if !cur.is_empty() && cur_bytes.saturating_add(sz) > max_bytes {
+            out.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(sz);
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+}
+
+fn dedup_changes_keep_last(changes: Vec<Value>) -> Vec<Value> {
+    let mut last_idx_by_id: HashMap<String, usize> = HashMap::with_capacity(changes.len());
+    for (idx, ch) in changes.iter().enumerate() {
+        if let Some(id) = ch.get("id").and_then(Value::as_str) {
+            last_idx_by_id.insert(id.to_owned(), idx);
+        }
+    }
+    changes
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, ch)| {
+            ch.get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| last_idx_by_id.get(id) == Some(idx))
+        })
+        .map(|(_, ch)| ch)
+        .collect()
 }
 
 /// Append changes alongside timeline node, branch advance, current marker, and optional safePoint (P0-1).
@@ -118,16 +220,26 @@ pub(crate) struct SessionState {
     pub surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     pub event_sink: Arc<dyn WatchEventSink>,
     pub closed: bool,
-    pub limit_overrides: BTreeMap<String, u64>,
+    /// `true` iff this session was cold-opened (`open_session` / `fork_session`) and failed
+    /// `BindingFallbackPhase::Open` compatibility; remains `true` until `Session::rebind()`.
+    /// Live compatible sessions (`false`) evaluate `implementation_info` with `Execution` (and
+    /// `update_surface` `BINDING_KEY` advancement with `SurfaceUpdate`).
+    pub cold_open_drifted: bool,
+    pub limit_overrides: BTreeMap<String, Option<u64>>,
     pub pending_directive_seq: u64,
     pub pending_spawn_ids: HashSet<String>,
     pub pending_spawn_counts_by_parent: HashMap<String, usize>,
     /// In-flight `conversation_spawn` target profile reservations (`child_cid -> profile_id`)
     /// checked by `update_surface` to prevent deleting an in-flight spawn target profile.
     pub pending_spawn_profiles: HashMap<String, String>,
-    /// In-flight `conversation_spawn` target model reservations (`child_cid -> (profile_id, model_key)`)
-    /// checked by `update_surface` to prevent retiring an in-flight spawn target model.
-    pub pending_spawn_models: HashMap<String, (String, String)>,
+    /// In-flight `conversation_spawn` target binding reservations
+    /// (`child_cid -> (profile_id, model_key, Option<effort>)`) checked by `update_surface`
+    /// to prevent retiring an in-flight spawn target model or narrowing its effort regardless
+    /// of `binding_fallback`.
+    pub pending_spawn_bindings: HashMap<String, (String, String, Option<String>)>,
+    /// Transient per-commit `conversationId -> fallbackReason` tags consumed by the next
+    /// commit's `conversation_binding` watch event derivation (never persisted to disk).
+    pub pending_binding_fallback_reasons: HashMap<String, &'static str>,
     /// Ref-counted close barrier (`conversation_id -> active close_subtree_internal count`).
     /// While `count > 0`, mutations / spawns / wakes / sideband backfills / rewinds targeting
     /// or conflicting with the closing subtree are rejected or held until closure commits.
@@ -139,12 +251,22 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
-    pub(crate) fn is_conversation_closing(&self, cid: &str) -> bool {
+    pub(crate) fn is_in_memory_conversation_closing(&self, cid: &str) -> bool {
         self.closing_conversations.get(cid).copied().unwrap_or(0) > 0
     }
 
-    pub(crate) fn has_any_closing_conversations(&self) -> bool {
+    pub(crate) fn has_in_memory_closing_conversations(&self) -> bool {
         self.closing_conversations.values().any(|&n| n > 0)
+    }
+
+    pub(crate) fn is_conversation_closing(&self, cid: &str) -> bool {
+        self.is_in_memory_conversation_closing(cid)
+            || is_under_active_subtree_close(self.journal.working_set(), cid)
+    }
+
+    pub(crate) fn has_any_closing_conversations(&self) -> bool {
+        self.has_in_memory_closing_conversations()
+            || !active_subtree_close_roots(self.journal.working_set()).is_empty()
     }
 
     pub(crate) fn is_conv_record_closed_or_closing(&self, cid: &str, conv: &Value) -> bool {
@@ -184,39 +306,41 @@ impl SessionState {
             .and_then(|m| m["limitOverrides"].as_object())
         {
             for (k, v) in obj {
-                if let Some(n) = v.as_u64() {
-                    merged.insert(k.clone(), n);
+                if v.is_null() && k == "maxSessionTokens" {
+                    merged.insert(k.clone(), None);
+                } else if let Some(n) = v.as_u64() {
+                    merged.insert(k.clone(), Some(n));
                 }
             }
         }
-        if let Some(&v) = merged.get("maxTurnSteps") {
-            lim.max_turn_steps = Some(v);
+        if let Some(Some(v)) = merged.get("maxTurnSteps") {
+            lim.max_turn_steps = Some(*v);
         }
-        if let Some(&v) = merged.get("maxTurnModelCalls") {
-            lim.max_turn_model_calls = Some(v);
+        if let Some(Some(v)) = merged.get("maxTurnModelCalls") {
+            lim.max_turn_model_calls = Some(*v);
         }
-        if let Some(&v) = merged.get("maxTurnToolCalls") {
-            lim.max_turn_tool_calls = Some(v);
+        if let Some(Some(v)) = merged.get("maxTurnToolCalls") {
+            lim.max_turn_tool_calls = Some(*v);
         }
-        if let Some(&v) = merged.get("turnDurationMs") {
-            lim.turn_duration_ms = Some(v);
+        if let Some(Some(v)) = merged.get("turnDurationMs") {
+            lim.turn_duration_ms = Some(*v);
         }
-        if let Some(&v) = merged.get("maxQueuedInputs") {
-            lim.max_queued_inputs = Some(v as usize);
+        if let Some(Some(v)) = merged.get("maxQueuedInputs") {
+            lim.max_queued_inputs = Some(*v as usize);
         }
-        if let Some(&v) = merged.get("streamIdleTimeoutMs") {
-            lim.stream_idle_timeout_ms = Some(v);
+        if let Some(Some(v)) = merged.get("streamIdleTimeoutMs") {
+            lim.stream_idle_timeout_ms = Some(*v);
         }
-        if let Some(&v) = merged.get("toolExecutionTimeoutMs") {
-            lim.tool_execution_timeout_ms = Some(v);
+        if let Some(Some(v)) = merged.get("toolExecutionTimeoutMs") {
+            lim.tool_execution_timeout_ms = Some(*v);
         }
-        if let Some(&v) = merged.get("maxSessionTokens") {
-            lim.max_session_tokens = Some(v);
+        if let Some(opt_v) = merged.get("maxSessionTokens") {
+            lim.max_session_tokens = *opt_v;
         }
         lim
     }
 
-    fn derive_commit_events_locked(&self, changes: &[Value], next_seq: u64) -> Vec<Value> {
+    fn derive_commit_events_locked(&mut self, changes: &[Value], next_seq: u64) -> Vec<Value> {
         let mut prev_attempt_statuses: HashMap<String, String> = HashMap::new();
         for ch in changes {
             if let Some(id) = ch.get("id").and_then(Value::as_str)
@@ -232,11 +356,13 @@ impl SessionState {
                 prev_attempt_statuses.insert(id.to_owned(), prev_st.to_owned());
             }
         }
+        let fallback_reasons = std::mem::take(&mut self.pending_binding_fallback_reasons);
         let snap = Arc::clone(&self.surface.read().unwrap_or_else(|e| e.into_inner()));
         self.event_sink.derive_commit_events(
             self.journal.working_set(),
             &prev_attempt_statuses,
             Some(&snap.profiles),
+            &fallback_reasons,
             changes,
             next_seq,
         )
@@ -277,6 +403,145 @@ impl SessionState {
             self.event_sink.emit_many(watch_events);
         }
         Ok(seq)
+    }
+
+    /// Commit a [`BoundedSettlementPlan`] as ONE atomic batch whenever its deduplicated serialized
+    /// size is `<= 512 KiB` ([`BOUNDED_SETTLEMENT_CHUNK_BYTES`]), or otherwise as deterministic
+    /// `<= 512 KiB` recoverable chunks obeying all 3 close/recovery atomicity invariants.
+    pub(crate) fn commit_bounded_settlement(
+        &mut self,
+        mut plan: BoundedSettlementPlan,
+    ) -> Result<u64> {
+        if plan.is_empty() {
+            return Ok(self.journal.seq());
+        }
+
+        // 1. Assemble deduplicated single-batch candidate and measure serialized bytes.
+        let mut combined: Vec<Value> = Vec::new();
+        combined.extend(plan.phase1_close_seals.iter().cloned());
+        for (receipts, conv_rec) in &plan.phase2_paired_receipt_groups {
+            combined.extend(receipts.iter().cloned());
+            combined.push(conversation_change(conv_rec.clone()));
+        }
+        combined.extend(plan.phase3_settlements.iter().cloned());
+        combined.extend(plan.final_only_changes.iter().cloned());
+        if let Some(ref mut drec) = plan.final_directive_receipt {
+            let next_seq = self.journal.seq() + 1;
+            drec["commitSeq"] = json!(next_seq);
+            combined.push(crate::records::conversation::directive_change(drec.clone()));
+        }
+        let dedup_single = dedup_changes_keep_last(combined);
+        let total_bytes: usize = dedup_single.iter().map(serialized_change_bytes).sum();
+        let payload_budget =
+            BOUNDED_SETTLEMENT_CHUNK_BYTES.saturating_sub(TIMELINE_ENVELOPE_OVERHEAD_BYTES);
+
+        if total_bytes <= payload_budget {
+            return if plan.emit_safe_point {
+                self.commit_with_timeline_point(&dedup_single, plan.point_kind)
+            } else {
+                self.commit_changes(&dedup_single)
+            };
+        }
+
+        // 2. Chunked recoverable path (> 512 KiB incl. timeline envelope): strictly enforce all 3 atomic invariants!
+        let mut chunks: Vec<Vec<Value>> = Vec::new();
+
+        // Invariant 1 (P1-1): For explicit subtree closures crossing multiple batches, Batch 1
+        // atomically persists `subtree-close:<targetId>` (`status: "closing"`) alongside the
+        // target root close seal and foreground reset; the FINAL batch clears it to `"completed"`.
+        if let Some((ref target_id, ref started_at)) = plan.chunked_subtree_close_intent {
+            plan.phase1_close_seals
+                .insert(0, subtree_close_intent_change(target_id, started_at));
+            let done_key = subtree_close_key(target_id);
+            if !plan
+                .final_only_changes
+                .iter()
+                .any(|ch| ch["id"].as_str() == Some(done_key.as_str()))
+            {
+                plan.final_only_changes
+                    .push(subtree_close_completed_change(target_id, started_at));
+            }
+        }
+
+        // Invariant 1: Phase 1 close seals first (intent + target root + foreground reset in Batch 1).
+        pack_into_chunks(plan.phase1_close_seals, payload_budget, &mut chunks);
+
+        // Invariant 2: Each unpaired tool cancel receipt MUST share an atomic batch with its
+        // matching `conversation:<tid>.messageCount` increment.
+        for (receipts, conv_template) in plan.phase2_paired_receipt_groups {
+            if receipts.is_empty() {
+                continue;
+            }
+            let conv_overhead =
+                serialized_change_bytes(&conversation_change(conv_template.clone())).saturating_add(64);
+            let receipt_budget = payload_budget.saturating_sub(conv_overhead).max(4096);
+            let mut cur_msgs: Vec<Value> = Vec::new();
+            let mut cur_bytes: usize = 0;
+            let mut max_idx_in_chunk: u64 = 0;
+            for r in receipts {
+                let sz = serialized_change_bytes(&r);
+                if !cur_msgs.is_empty() && cur_bytes.saturating_add(sz) > receipt_budget {
+                    let mut conv_sub = conv_template.clone();
+                    conv_sub["messageCount"] = json!(max_idx_in_chunk + 1);
+                    cur_msgs.push(conversation_change(conv_sub));
+                    chunks.push(std::mem::take(&mut cur_msgs));
+                    cur_bytes = 0;
+                }
+                if let Some(idx) = r.pointer("/value/index").and_then(Value::as_u64) {
+                    max_idx_in_chunk = max_idx_in_chunk.max(idx);
+                }
+                cur_bytes = cur_bytes.saturating_add(sz);
+                cur_msgs.push(r);
+            }
+            if !cur_msgs.is_empty() {
+                let mut conv_sub = conv_template;
+                conv_sub["messageCount"] = json!(max_idx_in_chunk + 1);
+                cur_msgs.push(conversation_change(conv_sub));
+                chunks.push(cur_msgs);
+            }
+        }
+
+        // Phase 3: Remaining settlements (turns, calls, attempts, delegations, HITL, compact tombstones).
+        pack_into_chunks(plan.phase3_settlements, payload_budget, &mut chunks);
+
+        // Invariant 3: `final_only_changes` + `final_directive_receipt` + optional `safePoint`
+        // MUST live in the FINAL batch only.
+        if !plan.final_only_changes.is_empty() {
+            pack_into_chunks(plan.final_only_changes, payload_budget, &mut chunks);
+        }
+        if let Some(mut drec) = plan.final_directive_receipt {
+            let d_est = serialized_change_bytes(&crate::records::conversation::directive_change(
+                drec.clone(),
+            )) + 32;
+            let fits_last = chunks.last().is_some_and(|last| {
+                let last_bytes: usize = last.iter().map(serialized_change_bytes).sum();
+                last_bytes.saturating_add(d_est) <= payload_budget
+            });
+            let final_seq = self.journal.seq()
+                + (chunks.len() as u64)
+                + if fits_last { 0 } else { 1 };
+            drec["commitSeq"] = json!(final_seq);
+            let d_change = crate::records::conversation::directive_change(drec);
+            if fits_last {
+                if let Some(last) = chunks.last_mut() {
+                    last.push(d_change);
+                }
+            } else {
+                chunks.push(vec![d_change]);
+            }
+        }
+
+        let mut last_seq = self.journal.seq();
+        let total_chunks = chunks.len();
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let is_final = i + 1 == total_chunks;
+            last_seq = if is_final && plan.emit_safe_point {
+                self.commit_with_timeline_point(&chunk, plan.point_kind)?
+            } else {
+                self.commit_changes(&chunk)?
+            };
+        }
+        Ok(last_seq)
     }
 
     pub(crate) fn pair_unpaired_calls_locked(
@@ -351,7 +616,7 @@ impl SessionState {
                     paired_refs.insert(cref.to_owned());
                     // Crash-recovery double-delivery guard: if this paired call already had
                     // `schedule.ack`, mark `schedule.delivered = true` so resumed turns never
-                    // re-deliver it as a synthetic late scheduling result.
+                    // re-deliver it as a native `tool_scheduling_results` runtime event.
                     if let Some(co) = call_obj.as_ref()
                         && co
                             .get("schedule")
@@ -439,6 +704,7 @@ pub(crate) struct SessionCore {
     session_id: String,
     artifacts_dir: PathBuf,
     surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+    binding_fallback: Arc<BindingFallbackPolicy>,
     in_flight_tools: Arc<InFlightToolTracker>,
     resolve_credential_fn: CredentialResolverFn,
     resolve_spawn: Option<ResolveSpawnFn>,
@@ -457,6 +723,7 @@ impl SessionCore {
         journal: Journal,
         artifacts_dir: PathBuf,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+        binding_fallback: Arc<BindingFallbackPolicy>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
         resolve_spawn: Option<ResolveSpawnFn>,
@@ -464,11 +731,27 @@ impl SessionCore {
         event_sink: Arc<dyn WatchEventSink>,
         initial_pd_seq: u64,
         max_bg: usize,
+        is_cold_open: bool,
     ) -> Arc<Self> {
+        let cold_open_drifted = if is_cold_open {
+            let initial_snap = Arc::clone(&surface.read().unwrap_or_else(|e| e.into_inner()));
+            Self::compute_implementation_info(
+                journal.working_set(),
+                &initial_snap,
+                &binding_fallback,
+                &session_id,
+                BindingFallbackPhase::Open,
+            )["compatible"]
+                .as_bool()
+                != Some(true)
+        } else {
+            false
+        };
         Arc::new(Self {
             session_id,
             artifacts_dir,
             surface: Arc::clone(&surface),
+            binding_fallback,
             in_flight_tools,
             resolve_credential_fn,
             resolve_spawn,
@@ -478,12 +761,14 @@ impl SessionCore {
                 surface,
                 event_sink: Arc::clone(&event_sink),
                 closed: false,
+                cold_open_drifted,
                 limit_overrides: BTreeMap::new(),
                 pending_directive_seq: initial_pd_seq,
                 pending_spawn_ids: HashSet::new(),
                 pending_spawn_counts_by_parent: HashMap::new(),
                 pending_spawn_profiles: HashMap::new(),
-                pending_spawn_models: HashMap::new(),
+                pending_spawn_bindings: HashMap::new(),
+                pending_binding_fallback_reasons: HashMap::new(),
                 closing_conversations: HashMap::new(),
                 memory_overrides: OverridesLayer::default(),
                 overrides_rev: 0,
@@ -497,6 +782,10 @@ impl SessionCore {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub(crate) fn binding_fallback(&self) -> &BindingFallbackPolicy {
+        &self.binding_fallback
     }
 
     pub(crate) fn is_closing(&self) -> bool {
@@ -605,17 +894,26 @@ impl SessionCore {
         f(&mut st)
     }
 
-    pub(crate) fn implementation_info_for_surface_locked(
-        &self,
-        st: &SessionState,
+    pub(crate) fn compute_implementation_info(
+        records: &BTreeMap<String, Value>,
         snap: &HostSurfaceSnapshot,
+        binding_fallback: &BindingFallbackPolicy,
+        session_id: &str,
+        phase: BindingFallbackPhase,
     ) -> Value {
-        let records = st.journal.working_set();
         let root_pid = records
             .get(SESSION_META_KEY)
             .and_then(|m| m["rootProfileId"].as_str())
             .unwrap_or_default();
-        let (seed_profiles, active_models) = extract_active_branch_seeds(records, root_pid);
+        let integrity = check_active_branch_referential_integrity(
+            records,
+            snap,
+            binding_fallback,
+            session_id,
+            phase,
+        );
+        let (seed_profiles, active_models) =
+            extract_active_branch_seeds(records, root_pid, Some(&integrity.effective_models));
         let available_hash = compute_session_implementation_hash(
             root_pid,
             &snap.profiles,
@@ -629,8 +927,6 @@ impl SessionCore {
             .and_then(|b| b["boundHash"].as_str())
             .unwrap_or(&available_hash)
             .to_owned();
-        let integrity =
-            check_active_branch_referential_integrity(records, &snap.profiles, &snap.providers);
         let compatible = (bound_hash == available_hash) && integrity.is_ok();
         let mut info = json!({
             "boundHash": bound_hash,
@@ -643,6 +939,12 @@ impl SessionCore {
         if !integrity.invalid_models.is_empty() {
             info["invalidModels"] = Value::Array(integrity.invalid_models);
         }
+        if !integrity.invalid_efforts.is_empty() {
+            info["invalidEfforts"] = Value::Array(integrity.invalid_efforts);
+        }
+        if !integrity.invalid_fallback_bindings.is_empty() {
+            info["invalidFallbackBindings"] = Value::Array(integrity.invalid_fallback_bindings);
+        }
         if !integrity.missing_instruction_presets.is_empty() {
             info["missingInstructionPresets"] = Value::Array(integrity.missing_instruction_presets);
         }
@@ -650,6 +952,34 @@ impl SessionCore {
             info["missingSettlePresets"] = Value::Array(integrity.missing_settle_presets);
         }
         info
+    }
+
+    pub(crate) fn implementation_info_with_phase_locked(
+        &self,
+        st: &SessionState,
+        snap: &HostSurfaceSnapshot,
+        phase: BindingFallbackPhase,
+    ) -> Value {
+        Self::compute_implementation_info(
+            st.journal.working_set(),
+            snap,
+            &self.binding_fallback,
+            &self.session_id,
+            phase,
+        )
+    }
+
+    pub(crate) fn implementation_info_for_surface_locked(
+        &self,
+        st: &SessionState,
+        snap: &HostSurfaceSnapshot,
+    ) -> Value {
+        let phase = if st.cold_open_drifted {
+            BindingFallbackPhase::Open
+        } else {
+            BindingFallbackPhase::Execution
+        };
+        self.implementation_info_with_phase_locked(st, snap, phase)
     }
 
     /// Reconcile `BINDING_KEY` atomically inside `out_changes` whenever a compatible session's
@@ -685,7 +1015,18 @@ impl SessionCore {
             .and_then(|m| m["rootProfileId"].as_str())
             .unwrap_or_default()
             .to_owned();
-        let (seed_profiles, active_models) = extract_active_branch_seeds(&candidate, &root_pid);
+        let cand_integrity = check_active_branch_referential_integrity(
+            &candidate,
+            &snap,
+            &self.binding_fallback,
+            &self.session_id,
+            BindingFallbackPhase::Execution,
+        );
+        let (seed_profiles, active_models) = extract_active_branch_seeds(
+            &candidate,
+            &root_pid,
+            Some(&cand_integrity.effective_models),
+        );
         let next_hash = compute_session_implementation_hash(
             &root_pid,
             &snap.profiles,
@@ -784,8 +1125,8 @@ impl SessionCore {
     }
 
     /// Cancel all queued `pending-directive` and queued `conv:<tid>:inbox:*` records for a
-    /// permanently closed conversation (explicit close or ephemeral auto-close) so no orphaned
-    /// queued records remain to poison `is_point_ready()` / `rewind`.
+    /// permanently closed conversation using zero-payload-copy compact cancellation tombstones
+    /// so no orphaned queued records remain to poison `is_point_ready()` / `rewind`.
     pub(crate) fn append_close_cleanup_locked(
         records_snap: &BTreeMap<String, Value>,
         tid: &str,
@@ -793,16 +1134,14 @@ impl SessionCore {
         changes: &mut Vec<Value>,
     ) -> bool {
         let mut cleaned = false;
-        for mut pd in load_pending_directives(records_snap, Some(tid), true) {
-            pd["status"] = json!("cancelled");
-            pd["cancelledAt"] = json!(stamp);
-            changes.push(pending_directive_change(pd));
+        for pd in load_pending_directives(records_snap, Some(tid), true) {
+            let compact = compact_cancelled_pending_directive(&pd, stamp, None);
+            changes.push(pending_directive_change(compact));
             cleaned = true;
         }
-        for mut msg in load_queued_inbox(records_snap, tid) {
-            msg["status"] = json!("cancelled");
-            msg["cancelledAt"] = json!(stamp);
-            changes.push(inbox_change(tid, msg));
+        for msg in load_queued_inbox(records_snap, tid) {
+            let compact = compact_cancelled_inbox(&msg, stamp);
+            changes.push(inbox_change(tid, compact));
             cleaned = true;
         }
         cleaned

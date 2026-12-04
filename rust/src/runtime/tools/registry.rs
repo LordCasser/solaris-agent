@@ -13,10 +13,10 @@ use crate::records::conversation::ConversationToolPool;
 use crate::runtime::tools::builtin_catalog::{
     build_ask_user_tool, build_background_task_tool, build_conversation_ask_tool,
     build_conversation_cancel_tool, build_conversation_close_tool,
-    build_conversation_configure_tool, build_conversation_observe_tool,
-    build_conversation_send_tool, build_conversation_spawn_tool, build_load_skill_tool,
-    build_read_artifact_tool, build_recall_context_tool, build_search_skills_tool,
-    build_search_tools_tool, build_task_board_tool,
+    build_conversation_configure_tool, build_conversation_delegate_tool,
+    build_conversation_observe_tool, build_conversation_send_tool, build_conversation_spawn_tool,
+    build_load_skill_tool, build_read_artifact_tool, build_recall_context_tool,
+    build_search_skills_tool, build_search_tools_tool, build_task_board_tool,
 };
 use crate::runtime::tools::evidence::conversation_has_artifact_access_sources;
 use crate::runtime::tools::submit_turn_output::build_submit_turn_output_tool;
@@ -26,10 +26,9 @@ use crate::surface::snapshot::EffectiveSurface;
 pub(crate) use crate::surface::tool_pool::{
     AnnouncedToolGroup, AnnouncedToolPool, AssembledTools, ConversationToolsSnapshot,
     EffectiveOverrideScope, OverridesLayer, SessionToolEntry, ToolOverrideState, child_cap_tools,
-    compute_tools_changed_event, conversation_pool_boundary_tools, derive_admitted_deferred_order,
-    effective_delivery, filter_session_tool_entries, match_any_group_pattern,
-    parent_group_patterns, parent_static_boundary, parse_conversation_tool_pool,
-    resolve_group_switch,
+    compute_tools_changed_event, conversation_pool_boundary_tools, effective_delivery,
+    filter_session_tool_entries, match_any_group_pattern, parent_group_patterns,
+    parent_static_boundary, parse_conversation_tool_pool, resolve_group_switch,
 };
 
 /// Evaluate the full 3-layer tool pool, 6-state statuses, 4-segment outbound order,
@@ -235,7 +234,7 @@ pub(crate) fn evaluate_conversation_tools(
     }
 
     // Pass 2: Pure Journal physical commit_seq derivation of admitted deferred tools!
-    let admitted_order = derive_admitted_deferred_order(journal, cid, &effective_deferred_names);
+    let admitted_order = journal.derive_admitted_deferred_order(cid, &effective_deferred_names);
     let admitted_set: HashSet<&str> = admitted_order.iter().map(String::as_str).collect();
 
     // Build deterministic effective_deferred_pool list (Profile.tools order for core, then (group, name) ASCII).
@@ -414,6 +413,7 @@ pub(crate) fn evaluate_conversation_tools(
     if can_comm {
         seg2_builtins.push(build_conversation_observe_tool());
         seg2_builtins.push(build_conversation_ask_tool());
+        seg2_builtins.push(build_conversation_delegate_tool());
         seg2_builtins.push(build_conversation_send_tool());
     }
 

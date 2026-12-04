@@ -605,8 +605,8 @@ async fn v0130_pillar2_main_turn_retry_credentials_midstream_watch_and_usage() {
 
     // Verify aggregated usage includes BOTH attempt 1 partial usage (100/7) AND attempt 3 (100/13)
     let usage = sess.usage(None, None).unwrap();
-    assert_eq!(usage["totals"]["tokens"]["input"], json!(200));
-    assert_eq!(usage["totals"]["tokens"]["output"], json!(20));
+    assert_eq!(usage["totals"]["tokens"]["input"]["observed"], json!(200));
+    assert_eq!(usage["totals"]["tokens"]["output"]["observed"], json!(20));
 
     // Verify single frozen request:<ref> and 3 distinct attempt:<ref>:{1,2,3} in journal.jsonl
     let sid = sess.session_id().to_owned();
@@ -1139,8 +1139,8 @@ async fn v0130_pillar2_sideband_retry_cancel_guard_and_compaction_recall() {
         assert_eq!(ar["nextAttempt"], json!(2));
 
         let usage = sess.usage(None, None).unwrap();
-        assert_eq!(usage["totals"]["tokens"]["input"], json!(80));
-        assert_eq!(usage["totals"]["tokens"]["output"], json!(12));
+        assert_eq!(usage["totals"]["tokens"]["input"]["observed"], json!(80));
+        assert_eq!(usage["totals"]["tokens"]["output"]["observed"], json!(12));
 
         sess.close().await;
         srv.close().await;
@@ -2261,8 +2261,8 @@ async fn v0130_pillar2_recall_context_sideband_retry() {
         2 => Ok(Box::pin(futures_util::stream::once(async {
             let plan = json!({
                 "spans": [
-                    {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Archived fact summary."},
-                    {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"}
+                    {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Archived fact summary.", "preservedRefs": null},
+                    {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": null, "preservedRefs": null}
                 ]
             })
             .to_string();
@@ -2448,7 +2448,7 @@ fn v0130_subprocess_orphan_attempt2_sigkill_recovery() {
             .find(|(k, _)| k.ends_with(":2"))
             .expect("attempt:2 must exist");
         assert_eq!(a1.1, "failed", "attempt:1 must stay failed");
-        assert_eq!(a2.1, "interrupted", "orphaned pending attempt:2 must be recovered as interrupted");
+        assert_eq!(a2.1, "failed", "orphaned pending attempt:2 must be recovered as failed");
 
         sess.close().await;
         srv.close().await;

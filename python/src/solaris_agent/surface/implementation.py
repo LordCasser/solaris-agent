@@ -1,4 +1,4 @@
-"""Structural per-session active-branch implementationHash (descriptor v6) and referential integrity checks."""
+"""Structural per-session active-branch implementationHash (descriptor v7) and referential integrity checks."""
 
 import hashlib
 import json
@@ -12,8 +12,16 @@ from ..records.conversation import (
     SESSION_META_KEY,
     load_pending_directives,
 )
+from .binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    BindingFallbackPhase,
+    BindingFallbackPolicy,
+    project_model_defaults,
+    raise_for_binding_fallback_failure,
+    resolve_binding_with_fallback,
+)
 
-IMPLEMENTATION_DESCRIPTOR_VERSION = 6
+IMPLEMENTATION_DESCRIPTOR_VERSION = 7
 
 
 def _structural_tool_descriptor(tdef: Any) -> dict[str, Any]:
@@ -92,18 +100,80 @@ def _structural_profile_snapshot(profile: Any, core_tools: dict[str, Any]) -> di
     }
 
 
-def extract_active_branch_seeds(records: dict[str, Any]) -> tuple[str, list[str], list[str]]:
+def _apply_pd_binding_delta(
+    base: dict[str, Any],
+    behaviors: list[dict[str, Any]],
+    providers: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Minimal L3 binding delta projector for queued ``pending-directive`` model/effort/maxOutputTokens checks."""
+    out = dict(base)
+    prev_model = out.get("model")
+    has_model = False
+    has_effort = False
+    for beh in behaviors:
+        if not isinstance(beh, dict):
+            continue
+        btype = beh.get("type")
+        if btype == "model" and isinstance(beh.get("model"), str):
+            out["model"] = beh["model"]
+            has_model = True
+        elif btype == "effort":
+            out["effort"] = beh.get("effort")
+            has_effort = True
+        elif btype == "maxOutputTokens":
+            val = beh.get("maxOutputTokens")
+            if val is None:
+                out.pop("maxOutputTokens", None)
+            elif type(val) is int:
+                out["maxOutputTokens"] = val
+    if has_model and not has_effort and out.get("model") != prev_model:
+        eff = out.get("effort")
+        if isinstance(eff, str) and eff:
+            mkey = out.get("model")
+            supported: list[str] = []
+            if isinstance(mkey, str) and "/" in mkey:
+                try:
+                    pid, mid = split_model(mkey)
+                    prov = providers.get(pid)
+                    if prov is not None:
+                        entry = next((e for e in prov["models"] if e["id"] == mid), None)
+                        if entry is not None:
+                            supported = list(entry.get("reasoningEfforts") or ())
+                except ServiceError:
+                    supported = []
+            if eff not in supported:
+                out["effort"] = None
+    return out
+
+
+def extract_active_branch_seeds(
+    records: dict[str, Any],
+    *,
+    surface: Any = None,
+    binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+    session_id: str = "",
+    phase: BindingFallbackPhase = "open",
+) -> tuple[str, list[str], list[str]]:
     """Extract ``(root_profile_id, seed_profile_ids, active_conv_models)`` strictly from the active branch.
 
+    When ``surface`` is supplied, resolves each active-branch conversation's effective model
+    through ``resolve_binding_with_fallback`` so ``update_surface`` (under ``'fallback'`` /
+    custom callback), cold reopen, and ``rewind`` share identical post-fallback seeds.
     Includes closed conversations on the active branch; excludes frozen rewind branches
     and excludes not-yet-applied queued ``PendingDirective`` models.
     """
     meta = records.get(SESSION_META_KEY) or {}
     root_pid = meta.get("rootProfileId", "") if isinstance(meta, dict) else ""
+    eff_sid = session_id or (meta.get("sessionId", "") if isinstance(meta, dict) else "")
     seed_profiles: set[str] = set()
     if isinstance(root_pid, str) and root_pid:
         seed_profiles.add(root_pid)
     active_models: set[str] = set()
+    defaults_cache = (
+        project_model_defaults(surface)
+        if (surface is not None and callable(binding_fallback))
+        else None
+    )
 
     for key in records:
         if not key.startswith(CONVERSATION_PREFIX):
@@ -111,11 +181,26 @@ def extract_active_branch_seeds(records: dict[str, Any]) -> tuple[str, list[str]
         val = records.get(key)
         if not isinstance(val, dict):
             continue
+        cid = val.get("conversationId") or key[len(CONVERSATION_PREFIX):]
         pid = val.get("profileKey")
         if isinstance(pid, str) and pid:
             seed_profiles.add(pid)
         binding = val.get("activeBinding")
         if isinstance(binding, dict):
+            if surface is not None and isinstance(pid, str) and pid in surface.profiles:
+                res = resolve_binding_with_fallback(
+                    surface=surface,
+                    policy=binding_fallback,
+                    phase=phase,
+                    session_id=eff_sid,
+                    conversation_id=cid,
+                    profile_id=pid,
+                    current_binding=binding,
+                    live_defaults_cache=defaults_cache,
+                )
+                if res["ok"]:
+                    active_models.add(res["model"])
+                    continue
             mkey = binding.get("model")
             if isinstance(mkey, str) and mkey:
                 active_models.add(mkey)
@@ -132,7 +217,7 @@ def compute_session_implementation_hash(
     extra_profile_ids: Iterable[str] = (),
     active_models: Iterable[str] = (),
 ) -> str:
-    """Compute structural implementationHash (descriptor v6) over active-branch ``seedProfileIds`` & ``boundModels``.
+    """Compute structural implementationHash (descriptor v7) over active-branch ``seedProfileIds`` & ``boundModels``.
 
     Strips soft text (``workspaceInstructions``, ``instructions``, ``instructionPresets``,
     ``knowledge``, ``limits``, ``context``, tool ``description``/``usagePrompt``, HITL timeouts),
@@ -196,40 +281,73 @@ def compute_session_implementation_hash(
 def check_active_branch_referential_integrity(
     records: dict[str, Any],
     surface: Any,
+    *,
+    binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+    session_id: str = "",
+    phase: BindingFallbackPhase = "open",
 ) -> dict[str, Any]:
-    """Verify active-branch conversations & queued directives reference existing profiles, allowed models, and presets."""
-    catalog_models = {
-        f"{pid}/{m['id']}"
-        for pid, prov in surface.providers.items()
-        for m in prov["models"]
-    }
+    """Verify active-branch conversations & queued directives using ``binding_fallback`` consistently.
 
-    def _model_ok(prof: Any, mkey: str) -> bool:
-        if mkey not in catalog_models:
-            return False
-        allowed = prof.models.get("allowed")
-        if allowed is not None:
-            return mkey in allowed
-        return mkey == prof.models["default"]
-
+    In ``phase == 'open'``, invalid callback decisions / exceptions never raise; instead they
+    mark ``ok = False`` and populate ``invalidFallbackBindings`` so read-only inspection and
+    universal ``cancel()`` remain accessible. In write/validation phases (``rewind``, ``rebind``),
+    invalid custom callback decisions fail closed with ``400 invalid-fallback-binding``.
+    """
     missing_profiles: set[str] = set()
     invalid_models: set[str] = set()
+    invalid_efforts: list[dict[str, Any]] = []
+    invalid_efforts_seen: set[tuple[str, str, str]] = set()
+    invalid_fallback_bindings: list[dict[str, Any]] = []
     missing_inst_presets: set[str] = set()
     missing_settle_presets: set[str] = set()
 
     meta = records.get(SESSION_META_KEY) or {}
     root_pid = meta.get("rootProfileId", "") if isinstance(meta, dict) else ""
+    eff_sid = session_id or (meta.get("sessionId", "") if isinstance(meta, dict) else "")
     if isinstance(root_pid, str) and root_pid and root_pid not in surface.profiles:
         missing_profiles.add(root_pid)
 
+    defaults_cache = project_model_defaults(surface) if callable(binding_fallback) else None
+
+    def _record_binding_result(cid: str, pid: str, res: dict[str, Any]) -> None:
+        if res["ok"]:
+            return
+        if res.get("errorKind") == "invalid-fallback":
+            if phase != "open":
+                raise_for_binding_fallback_failure(
+                    res,
+                    phase=phase,
+                    session_id=eff_sid,
+                    conversation_id=cid,
+                    profile_id=pid,
+                )
+            invalid_fallback_bindings.append(dict(res.get("details") or {}))
+            return
+        if res.get("reason") == "effort-unsupported":
+            m = str(res.get("model") or "")
+            e = str(res.get("effort") or "")
+            sig = (pid, m, e)
+            if sig not in invalid_efforts_seen:
+                invalid_efforts_seen.add(sig)
+                invalid_efforts.append({
+                    "conversationId": cid,
+                    "profileId": pid,
+                    "model": m,
+                    "effort": e,
+                    "supportedEfforts": list(res.get("supportedEfforts") or ()),
+                })
+        else:
+            m = res.get("model")
+            if isinstance(m, str) and m:
+                invalid_models.add(m)
+
     conv_profile_map: dict[str, str] = {}
-    for key in records:
-        if not key.startswith(CONVERSATION_PREFIX):
-            continue
+    conv_resolved_binding: dict[str, dict[str, Any]] = {}
+    for key in sorted(k for k in records if k.startswith(CONVERSATION_PREFIX)):
         val = records.get(key)
         if not isinstance(val, dict):
             continue
-        cid = val.get("conversationId")
+        cid = val.get("conversationId") or key[len(CONVERSATION_PREFIX):]
         pid = val.get("profileKey")
         if isinstance(cid, str) and isinstance(pid, str):
             conv_profile_map[cid] = pid
@@ -241,9 +359,25 @@ def check_active_branch_referential_integrity(
         binding = val.get("activeBinding")
         if not isinstance(binding, dict):
             continue
-        mkey = binding.get("model")
-        if isinstance(mkey, str) and mkey and not _model_ok(prof, mkey):
-            invalid_models.add(mkey)
+        res = resolve_binding_with_fallback(
+            surface=surface,
+            policy=binding_fallback,
+            phase=phase,
+            session_id=eff_sid,
+            conversation_id=cid,
+            profile_id=pid,
+            current_binding=binding,
+            live_defaults_cache=defaults_cache,
+        )
+        if res["ok"]:
+            conv_resolved_binding[cid] = {
+                "model": res["model"],
+                "effort": res["effort"],
+                **({"maxOutputTokens": res["maxOutputTokens"]} if res["maxOutputTokens"] is not None else {}),
+            }
+        else:
+            conv_resolved_binding[cid] = dict(binding)
+            _record_binding_result(cid, pid, res)
         inst_preset = binding.get("instructionPreset")
         if isinstance(inst_preset, str) and inst_preset:
             if inst_preset not in (prof.instruction_presets or {}):
@@ -253,36 +387,101 @@ def check_active_branch_referential_integrity(
             if settle_preset not in ((prof.completion or {}).get("settlePresets") or {}):
                 missing_settle_presets.add(settle_preset)
 
+    queued_by_conv: dict[str, list[dict[str, Any]]] = {}
     for pd in load_pending_directives(records, only_queued=True):
         cid = pd.get("conversationId")
-        pid = conv_profile_map.get(cid) if isinstance(cid, str) else None
-        prof = surface.profiles.get(pid) if isinstance(pid, str) else None
-        if prof is None:
-            continue
-        for beh in pd.get("behaviors") or ():
-            if not isinstance(beh, dict):
-                continue
-            btype = beh.get("type")
-            if btype == "model":
-                mkey = beh.get("model")
-                if isinstance(mkey, str) and mkey and not _model_ok(prof, mkey):
-                    invalid_models.add(mkey)
-            elif btype == "instructions":
-                preset = beh.get("preset")
-                if isinstance(preset, str) and preset:
-                    if preset not in (prof.instruction_presets or {}):
-                        missing_inst_presets.add(preset)
-            elif btype == "settlePolicy":
-                preset = beh.get("preset")
-                if isinstance(preset, str) and preset:
-                    if preset not in ((prof.completion or {}).get("settlePresets") or {}):
-                        missing_settle_presets.add(preset)
+        if isinstance(cid, str) and cid:
+            queued_by_conv.setdefault(cid, []).append(pd)
 
-    ok = not (missing_profiles or invalid_models or missing_inst_presets or missing_settle_presets)
-    return {
+    for cid, pds in queued_by_conv.items():
+        pid = conv_profile_map.get(cid)
+        prof = surface.profiles.get(pid) if isinstance(pid, str) else None
+        if prof is None or not isinstance(pid, str):
+            continue
+        proj = dict(conv_resolved_binding.get(cid) or {"model": prof.models["default"]})
+        for pd in pds:
+            next_b = pd.get("nextBinding")
+            if isinstance(next_b, dict):
+                nb_res = resolve_binding_with_fallback(
+                    surface=surface,
+                    policy=binding_fallback,
+                    phase=phase,
+                    session_id=eff_sid,
+                    conversation_id=cid,
+                    profile_id=pid,
+                    current_binding=next_b,
+                    live_defaults_cache=defaults_cache,
+                )
+                if nb_res["ok"]:
+                    proj = {
+                        "model": nb_res["model"],
+                        "effort": nb_res["effort"],
+                        **({"maxOutputTokens": nb_res["maxOutputTokens"]} if nb_res["maxOutputTokens"] is not None else {}),
+                    }
+                else:
+                    _record_binding_result(cid, pid, nb_res)
+                nb_ip = next_b.get("instructionPreset")
+                if isinstance(nb_ip, str) and nb_ip and nb_ip not in (prof.instruction_presets or {}):
+                    missing_inst_presets.add(nb_ip)
+                nb_sp = next_b.get("settlePreset")
+                if isinstance(nb_sp, str) and nb_sp and nb_sp not in ((prof.completion or {}).get("settlePresets") or {}):
+                    missing_settle_presets.add(nb_sp)
+
+            behaviors = [b for b in (pd.get("behaviors") or ()) if isinstance(b, dict)]
+            has_binding_delta = any(
+                b.get("type") in ("model", "effort", "maxOutputTokens") for b in behaviors
+            )
+            if has_binding_delta:
+                proj = _apply_pd_binding_delta(proj, behaviors, surface.providers)
+                pd_res = resolve_binding_with_fallback(
+                    surface=surface,
+                    policy=binding_fallback,
+                    phase=phase,
+                    session_id=eff_sid,
+                    conversation_id=cid,
+                    profile_id=pid,
+                    current_binding=proj,
+                    live_defaults_cache=defaults_cache,
+                )
+                if pd_res["ok"]:
+                    proj = {
+                        "model": pd_res["model"],
+                        "effort": pd_res["effort"],
+                        **({"maxOutputTokens": pd_res["maxOutputTokens"]} if pd_res["maxOutputTokens"] is not None else {}),
+                    }
+                else:
+                    _record_binding_result(cid, pid, pd_res)
+
+            for beh in behaviors:
+                btype = beh.get("type")
+                if btype == "instructions":
+                    preset = beh.get("preset")
+                    if isinstance(preset, str) and preset:
+                        if preset not in (prof.instruction_presets or {}):
+                            missing_inst_presets.add(preset)
+                elif btype == "settlePolicy":
+                    preset = beh.get("preset")
+                    if isinstance(preset, str) and preset:
+                        if preset not in ((prof.completion or {}).get("settlePresets") or {}):
+                            missing_settle_presets.add(preset)
+
+    ok = not (
+        missing_profiles
+        or invalid_models
+        or invalid_efforts
+        or invalid_fallback_bindings
+        or missing_inst_presets
+        or missing_settle_presets
+    )
+    out: dict[str, Any] = {
         "ok": ok,
         "missingProfiles": sorted(missing_profiles),
         "invalidModels": sorted(invalid_models),
         "missingInstructionPresets": sorted(missing_inst_presets),
         "missingSettlePresets": sorted(missing_settle_presets),
     }
+    if invalid_efforts:
+        out["invalidEfforts"] = invalid_efforts
+    if invalid_fallback_bindings:
+        out["invalidFallbackBindings"] = invalid_fallback_bindings
+    return out

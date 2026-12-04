@@ -4,9 +4,13 @@ Strictly Layer 1: depends ONLY on stdlib, Layer 0 (errors/util), and sibling ``r
 """
 
 from collections.abc import Iterator, Mapping
+import hashlib
+import json
+import math
 import re
 from typing import Any
 
+from .attempt import ATTEMPT_PREFIX, MAX_SAFE_INT, parse_attempt_key
 from .binding import BINDING_KEY
 from .conversation import (
     CONVERSATION_PREFIX,
@@ -16,6 +20,7 @@ from .conversation import (
     parse_pending_directive_key,
     parse_turn_key,
 )
+from .delegation import DELEGATION_PREFIX
 from .interaction import INTERACTION_PREFIX
 from . import timeline as timeline_rec
 
@@ -24,13 +29,15 @@ DEFAULT_PREVIEW_CHARS = 160
 
 CALL_PREFIX = "call:"
 REQUEST_PREFIX = "request:"
-ATTEMPT_PREFIX = "attempt:"
 REWIND_PREFIX = "rewind:"
 REWIND_OP_PREFIX = "rewind-op:"
 SIDEBAND_PREFIX = "sideband:"
 SESSION_PREFIX = "session:"
 
-VALID_MESSAGE_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool", "system"})
+VALID_MESSAGE_ROLES: frozenset[str] = frozenset({"user", "assistant", "tool", "event", "system"})
+VALID_ATTEMPT_STATUSES: frozenset[str] = frozenset({"pending", "succeeded", "failed", "cancelled"})
+USAGE_FIELDS: tuple[str, ...] = ("input", "output", "cacheRead", "cacheWrite", "reasoning")
+_USAGE_FIELD_SET: frozenset[str] = frozenset(USAGE_FIELDS)
 READABLE_CALL_STATUSES: frozenset[str] = frozenset({"succeeded", "backgrounded"})
 TERMINAL_SIDEBAND_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -228,17 +235,25 @@ def extract_message_text_and_preview(
     return content_bytes, preview, image_refs
 
 
-def _extract_usage_copy(raw: Any) -> dict[str, int] | None:
-    if not isinstance(raw, dict) or not raw:
+def _safe_nonneg_int(val: Any) -> int | None:
+    """Validate one JSON non-negative safe integer (accepting whole floats, rejecting bool/None/NaN/Inf)."""
+    if isinstance(val, bool) or val is None:
         return None
-    out: dict[str, int] = {}
-    for field in ("input", "output", "cacheRead", "cacheWrite", "reasoning"):
-        val = raw.get(field)
-        if type(val) is int:
-            out[field] = val
-        elif isinstance(val, (int, float)) and not isinstance(val, bool):
-            out[field] = int(val)
-    return out if out else None
+    if isinstance(val, int):
+        return val if 0 <= val <= MAX_SAFE_INT else None
+    if isinstance(val, float):
+        if math.isfinite(val) and 0 <= val <= MAX_SAFE_INT and val == math.floor(val):
+            return int(val)
+        return None
+    return None
+
+
+def _attempt_digest(val: dict[str, Any]) -> str:
+    try:
+        raw = json.dumps(val, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raw = repr(val)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
 
 
 def extract_message_meta(cid: str, index: int, val: dict[str, Any]) -> dict[str, Any]:
@@ -260,8 +275,11 @@ def extract_message_meta(cid: str, index: int, val: dict[str, Any]) -> dict[str,
         "toolCallCount": len(tool_calls),
         "contentBytes": content_bytes,
         "preview": preview,
-        "synthetic": bool(val.get("synthetic") is True),
     }
+    if role == "event":
+        ev_name = val.get("event")
+        if isinstance(ev_name, str) and ev_name:
+            entry["event"] = ev_name
     if stored_created is not None and stored_created != public_created:
         entry["storedCreatedAt"] = stored_created
     if image_refs:
@@ -293,25 +311,150 @@ def extract_message_meta(cid: str, index: int, val: dict[str, Any]) -> dict[str,
 
 
 def extract_attempt_meta(key: str, val: dict[str, Any]) -> dict[str, Any]:
-    """Extract logical secondary metadata for one ``attempt:<ref>`` record."""
-    ref = key[len(ATTEMPT_PREFIX):]
-    usage = _extract_usage_copy(val.get("usage"))
-    final_fields: dict[str, Any] = {}
-    if isinstance(val.get("finishedAt"), str):
-        final_fields["finishedAt"] = val["finishedAt"]
-    if isinstance(val.get("stop"), str):
-        final_fields["stop"] = val["stop"]
+    """Extract logical secondary metadata for one ``attempt:<ref>[:<n>]`` record."""
+    malformed = False
+    parsed = parse_attempt_key(key)
+    if parsed is None:
+        malformed = True
+        key_req_ref = key[len(ATTEMPT_PREFIX):]
+        key_num = None
+    else:
+        key_req_ref, key_num = parsed
+
+    raw_req_ref = val.get("requestRef")
+    if raw_req_ref is not None and (not isinstance(raw_req_ref, str) or raw_req_ref != key_req_ref):
+        malformed = True
+    req_ref = key_req_ref
+
+    raw_num = val.get("number")
+    num_int = _safe_nonneg_int(raw_num)
+    if num_int is None or num_int < 1:
+        malformed = True
+        number = key_num if key_num is not None else 0
+    else:
+        number = num_int
+        if key_num is not None and key_num != number:
+            malformed = True
+
+    status = val.get("status")
+    if not isinstance(status, str) or status not in VALID_ATTEMPT_STATUSES:
+        malformed = True
+        status_str = status if isinstance(status, str) else ""
+    else:
+        status_str = status
+
+    usage_out: dict[str, int] | None = None
+    if "usage" in val and val["usage"] is not None:
+        raw_usage = val["usage"]
+        if not isinstance(raw_usage, dict):
+            malformed = True
+        else:
+            parsed_usage: dict[str, int] = {}
+            for field in USAGE_FIELDS:
+                if field not in raw_usage:
+                    continue
+                iv = _safe_nonneg_int(raw_usage[field])
+                if iv is None:
+                    malformed = True
+                else:
+                    parsed_usage[field] = iv
+            if parsed_usage:
+                usage_out = parsed_usage
+
+    final_out: list[str] | None = None
+    if "finalFields" in val and val["finalFields"] is not None:
+        raw_ff = val["finalFields"]
+        if not isinstance(raw_ff, list):
+            malformed = True
+        else:
+            seen_ff: set[str] = set()
+            ff_list: list[str] = []
+            for item in raw_ff:
+                if (
+                    not isinstance(item, str)
+                    or item not in _USAGE_FIELD_SET
+                    or usage_out is None
+                    or item not in usage_out
+                ):
+                    malformed = True
+                elif item not in seen_ff:
+                    seen_ff.add(item)
+                    ff_list.append(item)
+            if ff_list:
+                final_out = ff_list
+
+    if usage_out is not None and final_out is not None:
+        ff_set = set(final_out)
+        if "input" in ff_set and "cacheRead" in ff_set and usage_out["cacheRead"] > usage_out["input"]:
+            malformed = True
+        if "input" in ff_set and "cacheWrite" in ff_set and usage_out["cacheWrite"] > usage_out["input"]:
+            malformed = True
+        if (
+            "input" in ff_set
+            and "cacheRead" in ff_set
+            and "cacheWrite" in ff_set
+            and usage_out["cacheRead"] + usage_out["cacheWrite"] > usage_out["input"]
+        ):
+            malformed = True
+        if "output" in ff_set and "reasoning" in ff_set and usage_out["reasoning"] > usage_out["output"]:
+            malformed = True
+
     return {
-        "ref": ref,
-        "requestRef": val.get("requestRef") if isinstance(val.get("requestRef"), str) else None,
+        "key": key,
+        "ref": req_ref,
+        "requestRef": req_ref,
+        "number": number,
         "conversationId": val.get("conversationId") if isinstance(val.get("conversationId"), str) else None,
         "turnId": val.get("turnId") if isinstance(val.get("turnId"), str) else None,
-        "model": val.get("model") if isinstance(val.get("model"), str) else None,
-        "purpose": val.get("purpose") if isinstance(val.get("purpose"), str) and val["purpose"] else "turn",
-        "status": val.get("status") if isinstance(val.get("status"), str) else None,
-        "usage": usage,
-        "finalFields": final_fields,
+        "model": val.get("model") if isinstance(val.get("model"), str) and val["model"] else None,
+        "purpose": val.get("purpose") if isinstance(val.get("purpose"), str) and val["purpose"] else None,
+        "status": status_str,
+        "usage": usage_out,
+        "finalFields": final_out,
+        "malformed": malformed,
+        "digest": _attempt_digest(val),
     }
+
+
+def extract_delegation_meta(key: str, val: dict[str, Any]) -> dict[str, Any]:
+    """Extract logical secondary metadata for one ``delegation:<callRef>`` record."""
+    dref = (
+        val.get("delegationRef")
+        if isinstance(val.get("delegationRef"), str) and val["delegationRef"]
+        else key[len(DELEGATION_PREFIX):]
+    )
+    entry: dict[str, Any] = {
+        "key": key,
+        "delegationRef": dref,
+        "delegatorConversationId": (
+            val.get("delegatorConversationId")
+            if isinstance(val.get("delegatorConversationId"), str)
+            else None
+        ),
+        "delegatorTurnId": val.get("delegatorTurnId") if isinstance(val.get("delegatorTurnId"), str) else None,
+        "targetConversationId": (
+            val.get("targetConversationId")
+            if isinstance(val.get("targetConversationId"), str)
+            else None
+        ),
+        "targetTurnId": val.get("targetTurnId") if isinstance(val.get("targetTurnId"), str) else None,
+        "kind": val.get("kind") if isinstance(val.get("kind"), str) else None,
+        "status": val.get("status") if isinstance(val.get("status"), str) else None,
+        "deliveredToDelegator": bool(val.get("deliveredToDelegator", False)),
+        "observedByDelegator": bool(val.get("observedByDelegator", False)),
+        "hasArtifactRefs": bool(val.get("artifactRefs")),
+    }
+    raw_refs = val.get("artifactRefs")
+    if isinstance(raw_refs, list):
+        refs = [r for r in raw_refs if isinstance(r, str) and r]
+        if refs:
+            entry["artifactRefs"] = refs
+    raw_prods = val.get("producerCallRefs")
+    if isinstance(raw_prods, dict):
+        prods = {k: v for k, v in raw_prods.items() if isinstance(k, str) and isinstance(v, str)}
+        if prods:
+            entry["producerCallRefs"] = prods
+    return entry
 
 
 def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[str, Any]:
@@ -457,6 +600,7 @@ def extract_batch_meta(
     interactions: list[dict[str, Any]] = []
     inboxes: list[dict[str, Any]] = []
     pending_directives: list[dict[str, Any]] = []
+    delegations: list[dict[str, Any]] = []
     sidebands: list[dict[str, Any]] = []
     timeline_entries: list[list[Any]] = []
     rewinds: list[dict[str, Any]] = []
@@ -483,6 +627,10 @@ def extract_batch_meta(
             rref = key[len(REQUEST_PREFIX):]
             rb_ref = request_result_body_refs.get(rref) if request_result_body_refs else None
             requests.append(extract_request_meta(key, val, result_body_artifact_ref=rb_ref))
+            continue
+
+        if key.startswith(DELEGATION_PREFIX):
+            delegations.append(extract_delegation_meta(key, val))
             continue
 
         if key.startswith(INTERACTION_PREFIX):
@@ -562,6 +710,8 @@ def extract_batch_meta(
         meta["inboxes"] = inboxes
     if pending_directives:
         meta["pendingDirectives"] = pending_directives
+    if delegations:
+        meta["delegations"] = delegations
     if sidebands:
         meta["sidebands"] = sidebands
     if timeline_entries:
@@ -684,6 +834,7 @@ __all__ = [
     "CALL_PREFIX",
     "CONVERSATION_PREFIX",
     "DEFAULT_PREVIEW_CHARS",
+    "DELEGATION_PREFIX",
     "MAX_PREVIEW_CHARS",
     "MutableOverlay",
     "OverlayRecords",
@@ -695,11 +846,14 @@ __all__ = [
     "SESSION_PREFIX",
     "SIDEBAND_PREFIX",
     "TERMINAL_SIDEBAND_STATUSES",
+    "USAGE_FIELDS",
+    "VALID_ATTEMPT_STATUSES",
     "VALID_MESSAGE_ROLES",
     "compute_summary_from_parts",
     "extract_attempt_meta",
     "extract_batch_meta",
     "extract_call_meta",
+    "extract_delegation_meta",
     "extract_message_meta",
     "extract_message_text_and_preview",
     "extract_physical_request_result_body_refs",

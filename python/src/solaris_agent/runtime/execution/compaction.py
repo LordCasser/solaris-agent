@@ -6,10 +6,17 @@ from typing import Any
 
 from ...definitions.config_options import is_reasoning_effort
 from ...errors import ModelError, ServiceError
+from ...records.conversation import message_key
+from ...surface.binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    raise_for_binding_fallback_failure,
+    resolve_binding_with_fallback,
+)
 from ...util.time import now
 from ..context.compaction_plan import (
     COMPACTION_PLAN_SCHEMA,
     format_compaction_directive,
+    slice_compaction_view_for_prefix,
     validate_and_materialize_compaction_plan,
 )
 from ..context.selection import (
@@ -52,6 +59,12 @@ class ConversationCompactor:
         entry = self._in_flight.get(conversation_id)
         return entry is not None and not entry.task.done()
 
+    def running_task(self, conversation_id: str) -> asyncio.Task[Any] | None:
+        entry = self._in_flight.get(conversation_id)
+        if entry is not None and not entry.task.done():
+            return entry.task
+        return None
+
     async def _execute_once(
         self,
         host: Any,
@@ -87,9 +100,13 @@ class ConversationCompactor:
         settle_status = "noop"
         settle_reason = "no-units"
         observed_stop_reason: str | None = None
+        selected_covered_seq: int | None = None
+        selected_suffix_entries: list[dict[str, Any]] = []
+        original_view_snapshot: dict[str, Any] | None = None
 
-        def _build_directive(snap_ctx: dict[str, Any]) -> str | None:
+        def _build_directive(snap_ctx: dict[str, Any]) -> str | dict[str, Any] | None:
             nonlocal started_emitted, settle_status, settle_reason
+            nonlocal selected_covered_seq, selected_suffix_entries, original_view_snapshot
             conv = snap_ctx["conv"]
             if conv["lifecycle"] == "closed" or host.is_closing(conversation_id):
                 return None
@@ -111,11 +128,76 @@ class ConversationCompactor:
             profile = snap_ctx["profile"]
             comp_cfg = (profile.context or {}).get("compaction") or {}
             effective_prompt = prompt if prompt is not None else comp_cfg.get("prompt")
-            return format_compaction_directive(
+            available_budget = int(snap_ctx["budget"]["availableInputTokens"])
+            estimate_tokens = snap_ctx["estimate_tokens"]
+
+            full_directive = format_compaction_directive(
                 units,
                 custom_prompt=effective_prompt,
                 focus=focus,
             )
+            full_est = estimate_tokens(
+                closed_msgs, full_directive, existing_view, use_default_view=False
+            )
+            if full_est <= available_budget:
+                selected_covered_seq = snap_ctx["snapshot_seq"]
+                selected_suffix_entries = []
+                original_view_snapshot = existing_view
+                return full_directive
+
+            def _slice_k(k: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]], str]:
+                p_units = units[:k]
+                end_idx = p_units[-1]["endMsgIndex"]
+                p_msgs = [m for m in closed_msgs if m["index"] <= end_idx]
+                p_view, s_entries = slice_compaction_view_for_prefix(existing_view, end_idx)
+                p_dir = format_compaction_directive(
+                    p_units,
+                    custom_prompt=effective_prompt,
+                    focus=focus,
+                )
+                return p_units, p_msgs, p_view, s_entries, p_dir
+
+            u1_units, u1_msgs, u1_view, u1_suffix, u1_dir = _slice_k(1)
+            u1_est = estimate_tokens(u1_msgs, u1_dir, u1_view, use_default_view=False)
+            if u1_est > available_budget:
+                settle_status = "failed"
+                settle_reason = "compaction-input-too-large"
+                return None
+
+            best_k = 1
+            best_tuple = (u1_units, u1_msgs, u1_view, u1_suffix, u1_dir)
+            lo, hi = 2, len(units) - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = _slice_k(mid)
+                cand_est = estimate_tokens(cand[1], cand[4], cand[2], use_default_view=False)
+                if cand_est <= available_budget:
+                    best_k = mid
+                    best_tuple = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+
+            prefix_units, prefix_msgs, prefix_view, suffix_entries, prefix_dir = best_tuple
+            end_idx = prefix_units[-1]["endMsgIndex"]
+            sec = getattr(host.journal, "secondary_meta", None)
+            end_seq = (
+                sec.latest_non_null_seq.get(message_key(conversation_id, end_idx))
+                if sec is not None
+                else None
+            )
+            selected_covered_seq = (
+                int(end_seq)
+                if type(end_seq) is int and end_seq > 0
+                else int(snap_ctx["snapshot_seq"])
+            )
+            selected_suffix_entries = suffix_entries
+            original_view_snapshot = existing_view
+            return {
+                "prompt": prefix_dir,
+                "closed_msgs": prefix_msgs,
+                "comp_view": prefix_view,
+            }
 
         committed_view: dict[str, Any] | None = None
 
@@ -131,6 +213,9 @@ class ConversationCompactor:
                 existing_view=result["existingCompactionView"],
                 snapshot_seq=result["snapshotSeq"],
                 created_at=now(),
+                covered_through_seq=selected_covered_seq,
+                preserved_suffix_entries=selected_suffix_entries or None,
+                original_existing_view=original_view_snapshot,
             )
             if view is not None:
                 committed_view = view
@@ -404,26 +489,46 @@ class ConversationCompactor:
             comp_cfg = (profile.context or {}).get("compaction") or {}
             comp_override_model = comp_cfg.get("model")
             active_binding = conv["activeBinding"]
-            eff_model = (
-                model
-                if model is not None
-                else (
-                    comp_override_model
-                    if isinstance(comp_override_model, str) and comp_override_model
-                    else active_binding.get("model", profile.models["default"])
+            policy = getattr(host, "binding_fallback", DEFAULT_BINDING_FALLBACK)
+
+            def _resolve_inherited_model() -> tuple[str, dict[str, Any]]:
+                res_b = resolve_binding_with_fallback(
+                    surface=host.surface,
+                    policy=policy,
+                    phase="execution",
+                    session_id=host.session_id,
+                    conversation_id=conversation_id,
+                    profile_id=conv["profileKey"],
+                    current_binding=active_binding,
                 )
-            )
-            if isinstance(comp_override_model, str) and eff_model == comp_override_model:
+                if not res_b["ok"]:
+                    raise_for_binding_fallback_failure(
+                        res_b,
+                        phase="execution",
+                        session_id=host.session_id,
+                        conversation_id=conversation_id,
+                        profile_id=conv["profileKey"],
+                    )
+                return res_b["model"], res_b["entry"]
+
+            if model is not None:
+                eff_model = model
+                if isinstance(comp_override_model, str) and eff_model == comp_override_model:
+                    _prov, entry = lookup_catalog_model(host.providers, eff_model)
+                else:
+                    allowed_models = allowed_models_for_profile(profile)
+                    if eff_model not in allowed_models:
+                        raise ServiceError(
+                            "model-not-allowed",
+                            400,
+                            {"model": eff_model, "allowedModels": allowed_models},
+                        )
+                    _prov, entry = lookup_catalog_model(host.providers, eff_model)
+            elif isinstance(comp_override_model, str) and comp_override_model:
+                eff_model = comp_override_model
                 _prov, entry = lookup_catalog_model(host.providers, eff_model)
             else:
-                allowed_models = allowed_models_for_profile(profile)
-                if eff_model not in allowed_models:
-                    raise ServiceError(
-                        "model-not-allowed",
-                        400,
-                        {"model": eff_model, "allowedModels": allowed_models},
-                    )
-                _prov, entry = lookup_catalog_model(host.providers, eff_model)
+                eff_model, entry = _resolve_inherited_model()
 
             supported_efforts = list(entry.get("reasoningEfforts") or ())
             if effort is not None:
@@ -448,14 +553,16 @@ class ConversationCompactor:
                     )
 
             # Compute default background values so we preempt whenever ANY explicit override differs.
-            bg_model = (
-                comp_override_model
-                if isinstance(comp_override_model, str) and comp_override_model
-                else active_binding.get("model", profile.models["default"])
-            )
+            if isinstance(comp_override_model, str) and comp_override_model:
+                bg_model = comp_override_model
+                bg_eff_model_entry = entry if bg_model == eff_model else lookup_catalog_model(host.providers, bg_model)[1]
+            elif model is None:
+                bg_model = eff_model
+                bg_eff_model_entry = entry
+            else:
+                bg_model, bg_eff_model_entry = _resolve_inherited_model()
             bg_tools_mode = comp_cfg.get("toolsMode", "inherit")
             bg_prompt = comp_cfg.get("prompt")
-            bg_eff_model_entry = entry if bg_model == eff_model else lookup_catalog_model(host.providers, bg_model)[1]
             bg_entry_max = int(bg_eff_model_entry["maxOutputTokens"])
             bg_max_out = (
                 min(int(comp_cfg["maxOutputTokens"]), bg_entry_max)

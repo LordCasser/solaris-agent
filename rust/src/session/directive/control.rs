@@ -9,19 +9,31 @@ use serde_json::{Value, json};
 use crate::errors::{Error, Result};
 use crate::records::attempt::attempt_change;
 use crate::records::conversation::{
-    conversation_change, directive_change, is_descendant_in_records, load_conversation_turns,
-    load_pending_directives, message_change, pending_directive_change, turn_change,
+    active_subtree_close_roots, compact_cancelled_pending_directive, conversation_change,
+    is_descendant_in_records, load_conversation_turns, load_pending_directives, load_queued_inbox,
+    message_change, pending_directive_change, subtree_close_completed_change, turn_change,
 };
-use crate::runtime::collaboration::inbox::{
-    has_always_wake_inbox, has_pending_ask_user, load_queued_inbox,
+use crate::records::delegation::{
+    build_terminal_delegation_outcome, cancel_delegation_by_ref_locked,
+    collect_active_delegation_edges, collect_outbound_unsettled_delegation_refs, delegation_change,
+    delegation_key, settle_delegations_for_target_turn_locked, settle_delegations_on_close_locked,
 };
-use crate::runtime::execution::turn_driver::apply_binding_behaviors;
-use crate::runtime::host::{SessionCore, SessionState};
+use crate::records::runtime_event::{
+    build_delegation_assigned_event_message, materialize_staged_events_into_changes,
+};
+use crate::records::summary::DELEGATION_PREFIX;
+use crate::runtime::collaboration::inbox::{has_always_wake_inbox, has_pending_ask_user};
+use crate::runtime::execution::recovery::prepare_paused_hitl_before_resume_locked;
+use crate::runtime::execution::turn_driver::{RecoveredPendingCall, apply_binding_behaviors};
+use crate::runtime::host::{BoundedSettlementPlan, SessionCore, SessionState};
 use crate::runtime::interaction::InteractionChannel;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::session::Session;
 use crate::session::directive::canonical_directive_fingerprint;
 use crate::session::registry::children_of_in_records;
+use crate::surface::{
+    BindingFallbackPhase, BindingFallbackReason, resolve_binding_with_fallback,
+};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
@@ -33,8 +45,12 @@ pub(crate) struct CloseSubtreeOutcome {
 
 struct StopSettleSummary {
     updated_conv: Value,
+    phase1_close_seal: Option<Value>,
+    phase2_receipt_group: Option<(Vec<Value>, Value)>,
+    phase3_settlements: Vec<Value>,
     settled_any_work: bool,
     has_preserved_follow_up: bool,
+    removed_delegation_edges: Vec<String>,
 }
 
 impl Session {
@@ -60,7 +76,9 @@ impl Session {
         if let Some(existing_drv) = existing_drv {
             existing_drv.wait_until_stopped().await;
         }
-        let mut launch_info: Option<(String, String, bool)> = None;
+        let mut launch_info: Option<(String, String, bool, Option<Vec<RecoveredPendingCall>>)> =
+            None;
+        let mut settled_hitl: Vec<Value> = Vec::new();
         let mut should_drain = false;
 
         let res = self.with_state(|st| -> Result<Value> {
@@ -89,6 +107,18 @@ impl Session {
                 return Err(Error::new("not-paused", 409)
                     .with_details(json!({"conversationId": cid, "lifecycle": lc})));
             }
+            if conv["pauseReason"].as_str() == Some("quota_paused") {
+                let pk = conv["profileKey"].as_str().unwrap_or_default();
+                let profile = self.get_profile(pk)?;
+                let eff_lim = st.effective_limits(&profile);
+                if let Some(limit) = eff_lim.max_session_tokens {
+                    let actual = st.journal.confirmed_session_tokens_lower_bound()?;
+                    if actual >= limit {
+                        return Err(Error::new("session-token-quota-reached", 429)
+                            .with_details(json!({"limit": limit, "actual": actual})));
+                    }
+                }
+            }
             let stamp = now();
             let turns = load_conversation_turns(st.journal.working_set(), &cid);
             let running_turn = turns
@@ -103,14 +133,36 @@ impl Session {
                 ),
                 None => (new_ref(), new_ref(), true),
             };
+            let mut changes: Vec<Value> = Vec::new();
+            let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);
+            let snap = self.surface_snapshot();
+            // P0-4: Before transitioning `paused -> active`, atomically settle any offline-expired
+            // pending HITL & unpaired tool calls, and attach any surviving live HITL waiters so
+            // `resume_recovered_interactions` pairs them cleanly.
+            let pending_items = prepare_paused_hitl_before_resume_locked(
+                st,
+                &self.interactions,
+                &snap,
+                &cid,
+                &turn_id,
+                &req_id,
+                &stamp,
+                false,
+                true,
+                &mut cursor,
+                &mut changes,
+                &mut settled_hitl,
+            )?;
             let mut upd = conv;
+            upd["messageCount"] = json!(cursor);
             upd["lifecycle"] = json!("active");
+            upd["activeTurnId"] = json!(turn_id);
             if let Some(obj) = upd.as_object_mut() {
                 obj.remove("pauseReason");
                 obj.remove("pauseNote");
             }
             upd["updatedAt"] = json!(stamp);
-            let mut changes = vec![conversation_change(upd)];
+            changes.push(conversation_change(upd));
             if fresh {
                 changes.push(turn_change(json!({
                     "turnId": turn_id,
@@ -121,13 +173,20 @@ impl Session {
                 })));
             }
             st.commit_changes(&changes)?;
-            launch_info = Some((turn_id.clone(), req_id, fresh));
+            // P0-2: Re-inject active outbound delegation edges under strict lock order `commitMutex -> waitGraph`.
+            self.wait_graph
+                .sync_delegation_edges(collect_active_delegation_edges(st.journal.working_set()));
+            launch_info = Some((turn_id.clone(), req_id, fresh, pending_items));
             Ok(json!({"conversationId": cid, "turnId": turn_id, "status": "resumed"}))
         })?;
 
+        if !settled_hitl.is_empty() {
+            self.interactions.finalize_settled_records(&settled_hitl);
+        }
         if !self.is_closing() {
-            if let Some((tid, rid, fresh)) = launch_info {
-                self.driver_for(&cid).start_turn(tid, rid, fresh, None);
+            if let Some((tid, rid, fresh, pending_items)) = launch_info {
+                self.driver_for(&cid)
+                    .start_turn(tid, rid, fresh, pending_items);
             }
             if should_drain {
                 self.drain_one_follow_up(&cid).await;
@@ -228,9 +287,10 @@ impl Session {
             }
 
             let stamp = now();
-            let mut changes: Vec<Value> = Vec::new();
+            let mut plan = BoundedSettlementPlan::new(true, "conversation-turn");
             let records_snap = st.journal.working_set().clone();
             let mut actually_cancelled: Vec<String> = Vec::new();
+            let mut removed_delegation_edges: Vec<String> = Vec::new();
 
             for tid in &target_ids {
                 let Some(conv) = st.get_conversation(tid) else {
@@ -247,10 +307,17 @@ impl Session {
                     reclaim_queued_inputs,
                     false,
                     &stamp,
-                    &mut changes,
                     &mut cancelled_hitl,
                 )?;
+                removed_delegation_edges.extend(summary.removed_delegation_edges);
                 actually_cancelled.push(tid.clone());
+                if let Some(seal) = summary.phase1_close_seal {
+                    plan.phase1_close_seals.push(seal);
+                }
+                if let Some(rg) = summary.phase2_receipt_group {
+                    plan.phase2_paired_receipt_groups.push(rg);
+                }
+                plan.phase3_settlements.extend(summary.phase3_settlements);
                 if summary.updated_conv["lifecycle"].as_str() == Some("closed") {
                     auto_closed_ephemeral.insert(tid.clone());
                 } else if summary.has_preserved_follow_up
@@ -261,12 +328,20 @@ impl Session {
             }
 
             if !auto_closed_ephemeral.is_empty() {
+                let mut fg_ch = Vec::new();
                 SessionCore::maybe_reset_foreground_on_close_locked(
                     st,
                     &auto_closed_ephemeral,
                     &stamp,
-                    &mut changes,
+                    &mut fg_ch,
                 );
+                // Place foreground reset right after target seal in Batch 1!
+                if !fg_ch.is_empty() {
+                    let insert_at = usize::from(!plan.phase1_close_seals.is_empty());
+                    for (offset, ch) in fg_ch.into_iter().enumerate() {
+                        plan.phase1_close_seals.insert(insert_at + offset, ch);
+                    }
+                }
             }
 
             if let Some(rid) = request_id {
@@ -279,22 +354,24 @@ impl Session {
                         reclaim_queued_inputs,
                     )
                 });
-                let next_seq = st.journal.seq() + 1;
-                changes.push(directive_change(json!({
+                plan.final_directive_receipt = Some(json!({
                     "conversationId": cid,
                     "requestId": rid,
                     "control": "cancel",
                     "fingerprint": fp,
-                    "commitSeq": next_seq,
                     "createdAt": stamp,
-                })));
+                }));
             }
 
-            let seq = if changes.is_empty() {
+            let seq = if plan.is_empty() {
                 st.journal.seq()
             } else {
-                st.commit_with_timeline_point(&changes, "conversation-turn")?
+                st.commit_bounded_settlement(plan)?
             };
+            if !removed_delegation_edges.is_empty() {
+                self.wait_graph
+                    .remove_delegation_edges(&removed_delegation_edges);
+            }
             let mut out = json!({
                 "conversationId": cid,
                 "cancelledConversations": actually_cancelled,
@@ -332,19 +409,20 @@ impl Session {
         reclaim_queued_inputs: bool,
         close_permanently: bool,
         stamp: &str,
-        changes: &mut Vec<Value>,
         cancelled_hitl: &mut Vec<Value>,
     ) -> Result<StopSettleSummary> {
         let mut settled_any_work = false;
-        let will_close =
-            close_permanently || conv["retention"].as_str() == Some("ephemeral");
+        let mut phase3_settlements: Vec<Value> = Vec::new();
+        let root_cid = SessionCore::root_conversation_id_locked(st);
+        let will_close = close_permanently
+            || (conv["retention"].as_str() == Some("ephemeral") && tid != root_cid);
 
         let (h_ch, h_recs) =
             InteractionChannel::build_cancel_changes_for_conversation_locked(records_snap, tid);
         if !h_ch.is_empty() {
             settled_any_work = true;
         }
-        changes.extend(h_ch);
+        phase3_settlements.extend(h_ch);
         cancelled_hitl.extend(h_recs);
 
         // Settle orphaned `pending` `attempt:*` ONLY for `purpose ∈ {"turn", "compaction", "recall"}`
@@ -368,29 +446,43 @@ impl Session {
                 upd_att["status"] = json!("cancelled");
                 upd_att["error"] = json!({"code": attempt_err_code});
                 upd_att["finishedAt"] = json!(stamp);
-                changes.push(attempt_change(upd_att));
+                phase3_settlements.push(attempt_change(upd_att));
                 settled_any_work = true;
             }
         }
 
         let mut has_preserved_follow_up = false;
+        let mut reclaimed_delegation_refs: Vec<String> = Vec::new();
         if will_close {
-            if SessionCore::append_close_cleanup_locked(records_snap, tid, stamp, changes) {
+            if SessionCore::append_close_cleanup_locked(
+                records_snap,
+                tid,
+                stamp,
+                &mut phase3_settlements,
+            ) {
                 settled_any_work = true;
             }
             if let Some(drv) = self.drivers.lock().unwrap().get(tid) {
                 drv.clear_pending_queues_locked();
             }
         } else {
-            for mut pd in load_pending_directives(records_snap, Some(tid), true) {
+            for pd in load_pending_directives(records_snap, Some(tid), true) {
                 if reclaim_queued_inputs || pd["control"].as_str() != Some("followUp") {
-                    pd["status"] = json!("cancelled");
-                    pd["cancelledAt"] = json!(stamp);
-                    changes.push(pending_directive_change(pd));
+                    if let Some(dref) = pd["delegationRef"].as_str() {
+                        reclaimed_delegation_refs.push(dref.to_owned());
+                    }
+                    phase3_settlements.push(pending_directive_change(
+                        compact_cancelled_pending_directive(&pd, stamp, None),
+                    ));
                     settled_any_work = true;
                 } else {
                     has_preserved_follow_up = true;
                 }
+            }
+            // P2-2: Clear in-memory driver `steer_queue` / `interrupt_queue` even when
+            // `!drv.is_running()` (`paused`/`idle`) so cancelled directives cannot linger in RAM.
+            if let Some(drv) = self.drivers.lock().unwrap().get(tid) {
+                drv.clear_pending_queues_locked();
             }
         }
 
@@ -402,9 +494,105 @@ impl Session {
                 active_req_id = t["requestId"].as_str().map(str::to_owned);
                 t["status"] = json!("cancelled");
                 t["finishedAt"] = json!(stamp);
-                changes.push(turn_change(t));
+                phase3_settlements.push(turn_change(t));
                 settled_any_work = true;
             }
+        }
+
+        // Schema v7: Atomically settle delegations targeting `tid` + collect mirror edges to remove.
+        let mut removed_delegation_edges: Vec<String> = Vec::new();
+        let mut settled_drefs: HashSet<String> = HashSet::new();
+        if close_permanently {
+            let closing_set = HashSet::from([tid.to_owned()]);
+            let closed_refs = settle_delegations_on_close_locked(
+                records_snap,
+                &closing_set,
+                &settled_drefs,
+                stamp,
+                &mut phase3_settlements,
+            );
+            if !closed_refs.is_empty() {
+                settled_any_work = true;
+            }
+            for r in closed_refs {
+                settled_drefs.insert(r.clone());
+                removed_delegation_edges.push(r);
+            }
+        } else {
+            // 1. Real terminal status (`cancelled`) of cancelled running turn takes priority over `ephemeral` close!
+            if let Some(ref atid) = active_turn_id {
+                let err_obj =
+                    json!({"code": "cancelled", "message": "Delegated turn was cancelled."});
+                let outcome = build_terminal_delegation_outcome("cancelled", Some(&err_obj), None);
+                let refs = settle_delegations_for_target_turn_locked(
+                    records_snap,
+                    tid,
+                    atid,
+                    "cancelled",
+                    outcome,
+                    None,
+                    stamp,
+                    &mut phase3_settlements,
+                );
+                if !refs.is_empty() {
+                    settled_any_work = true;
+                }
+                for r in refs {
+                    settled_drefs.insert(r.clone());
+                    removed_delegation_edges.push(r);
+                }
+            }
+            // 2. Reclaimed queued delegation directives settle to `cancelled`.
+            for dref in &reclaimed_delegation_refs {
+                if !settled_drefs.contains(dref)
+                    && cancel_delegation_by_ref_locked(
+                        records_snap,
+                        dref,
+                        stamp,
+                        &mut phase3_settlements,
+                    )
+                {
+                    settled_drefs.insert(dref.clone());
+                    removed_delegation_edges.push(dref.clone());
+                    settled_any_work = true;
+                }
+            }
+            // 3. If `ephemeral` auto-close, settle any remaining unsettled delegations targeting `tid` as `closed`.
+            if will_close {
+                let closed_outcome = build_terminal_delegation_outcome("closed", None, None);
+                for (k, v) in records_snap {
+                    if !k.starts_with(DELEGATION_PREFIX) || !v.is_object() {
+                        continue;
+                    }
+                    if v["targetConversationId"].as_str() != Some(tid) {
+                        continue;
+                    }
+                    if !matches!(v["status"].as_str(), Some("queued" | "running")) {
+                        continue;
+                    }
+                    let Some(dref) = v["delegationRef"].as_str() else {
+                        continue;
+                    };
+                    if !settled_drefs.insert(dref.to_owned()) {
+                        continue;
+                    }
+                    let mut upd_d = v.clone();
+                    upd_d["status"] = json!("closed");
+                    upd_d["settledAt"] = json!(stamp);
+                    upd_d["outcome"] = closed_outcome.clone();
+                    phase3_settlements.push(delegation_change(upd_d));
+                    removed_delegation_edges.push(dref.to_owned());
+                    settled_any_work = true;
+                }
+            }
+        }
+        // QNX isolation: remove outbound mirror wait-graph edges owned by `tid`'s stopped turn.
+        if let Some(ref atid) = active_turn_id {
+            removed_delegation_edges.extend(collect_outbound_unsettled_delegation_refs(
+                records_snap,
+                tid,
+                atid,
+            ));
         }
 
         // R2-P1-1: Track freshly finalized running calls so paired tool receipts below
@@ -426,11 +614,7 @@ impl Session {
                 let uncertain = dispatched && !replay_safe;
                 let code = if uncertain { "result-unknown" } else { "cancelled" };
                 let msg = if uncertain {
-                    if close_permanently {
-                        "Non-idempotent tool call was cancelled because the conversation was closed after dispatch started; external side effect is uncertain."
-                    } else {
-                        "Non-idempotent tool call was cancelled after dispatch started; external side effect is uncertain."
-                    }
+                    "Non-idempotent tool call was cancelled after dispatch started; external side effect is uncertain."
                 } else if close_permanently {
                     "Conversation was closed."
                 } else {
@@ -449,13 +633,15 @@ impl Session {
                 if let Some(cr) = upd_call["callRef"].as_str() {
                     updated_calls.insert(cr.to_owned(), upd_call.clone());
                 }
-                changes.push(call_change(upd_call));
+                phase3_settlements.push(call_change(upd_call));
                 settled_any_work = true;
             }
         }
 
+        let orig_cursor = conv["messageCount"].as_u64().unwrap_or(0);
         let mut upd = conv;
-        let mut cursor = upd["messageCount"].as_u64().unwrap_or(0);
+        let mut cursor = orig_cursor;
+        let mut paired_msg_changes: Vec<Value> = Vec::new();
         let unpaired = st.journal.unpaired_assistant_msg_indices(tid);
         if !unpaired.is_empty() {
             let mut paired_refs: HashSet<String> = st
@@ -515,7 +701,7 @@ impl Session {
                                 true,
                             ),
                         };
-                        changes.push(message_change(
+                        paired_msg_changes.push(message_change(
                             tid,
                             json!({
                                 "index": cursor,
@@ -536,26 +722,79 @@ impl Session {
                 }
             }
         }
+        let was_already_closed = upd["lifecycle"].as_str() == Some("closed");
+        let had_active_or_pause = upd.get("activeTurnId").is_some_and(|v| !v.is_null())
+            || upd.get("pauseReason").is_some_and(|v| !v.is_null())
+            || upd.get("pauseNote").is_some_and(|v| !v.is_null());
+        let had_staged_events = upd
+            .get("stagedEvents")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+
         upd["messageCount"] = json!(cursor);
         if let Some(obj) = upd.as_object_mut() {
+            obj.remove("activeTurnId");
             obj.remove("pauseReason");
             obj.remove("pauseNote");
         }
-        if upd["lifecycle"].as_str() != Some("closed") {
+        let mut phase1_close_seal: Option<Value> = None;
+        let mut already_closed_conv_changed = false;
+        if !was_already_closed {
             if will_close {
                 upd["lifecycle"] = json!("closed");
                 upd["closedAt"] = json!(stamp);
-                upd["stagedBackfills"] = json!([]);
+                upd["stagedEvents"] = json!([]);
+                upd["updatedAt"] = json!(stamp);
+                let mut seal = upd.clone();
+                seal["messageCount"] = json!(orig_cursor);
+                phase1_close_seal = Some(conversation_change(seal));
             } else {
+                if materialize_staged_events_into_changes(
+                    tid,
+                    &mut upd,
+                    None,
+                    None,
+                    stamp,
+                    &mut paired_msg_changes,
+                ) > 0
+                {
+                    settled_any_work = true;
+                }
                 upd["lifecycle"] = json!("idle");
+                upd["updatedAt"] = json!(stamp);
+            }
+        } else {
+            // P0-1: Already-closed node (e.g. sealed in Batch 1 before a crash) keeps its
+            // original `closedAt`, emits NO redundant `phase1_close_seal`, and only emits an
+            // updated `conversation:<tid>` record when `messageCount`/`stagedEvents`/active-pause
+            // fields actually changed.
+            if had_staged_events {
+                upd["stagedEvents"] = json!([]);
+            }
+            if cursor != orig_cursor || had_active_or_pause || had_staged_events {
+                already_closed_conv_changed = true;
+                settled_any_work = true;
+                upd["updatedAt"] = json!(stamp);
             }
         }
-        upd["updatedAt"] = json!(stamp);
-        changes.push(conversation_change(upd.clone()));
+
+        let phase2_receipt_group = if !paired_msg_changes.is_empty() {
+            Some((paired_msg_changes, upd.clone()))
+        } else {
+            if phase1_close_seal.is_none() && (!was_already_closed || already_closed_conv_changed) {
+                phase3_settlements.push(conversation_change(upd.clone()));
+            }
+            None
+        };
+
         Ok(StopSettleSummary {
             updated_conv: upd,
+            phase1_close_seal,
+            phase2_receipt_group,
+            phase3_settlements,
             settled_any_work,
             has_preserved_follow_up,
+            removed_delegation_edges,
         })
     }
 
@@ -567,7 +806,7 @@ impl Session {
     /// 3. BEFORE checking `target_ids.is_empty()` fast-return, quiesce ALL live drivers and
     ///    compactions across `all_subtree_ids` outside `with_state`.
     /// 4. Once quiescent, atomically settle pending HITL/attempts/directives/inbox/turns/calls/
-    ///    unpaired tool calls, clear `stagedBackfills`, close every node, and reset foreground to
+    ///    delegations/unpaired tool calls, clear `stagedEvents`, close every node, and reset foreground to
     ///    `rootConversationId` when closed.
     /// 5. Synchronously finalize HITL and notify state waiters BEFORE any `.await`, then
     ///    cancel-safely stop all background tasks (including `detached`) across `all_subtree_ids`.
@@ -686,8 +925,17 @@ impl Session {
 
                 let needs_fg_reset =
                     SessionCore::needs_foreground_reset_on_close_locked(st, &seen);
+                let lingering_intent_roots: Vec<String> = {
+                    let mut roots: Vec<String> =
+                        active_subtree_close_roots(st.journal.working_set())
+                            .into_iter()
+                            .filter(|r| seen.contains(r))
+                            .collect();
+                    roots.sort();
+                    roots
+                };
 
-                if target_ids.is_empty() && !needs_fg_reset {
+                if target_ids.is_empty() && !needs_fg_reset && lingering_intent_roots.is_empty() {
                     subtree_cleanup_ids = all_subtree_ids;
                     return Ok(Some(CloseSubtreeOutcome {
                         record: root,
@@ -697,12 +945,51 @@ impl Session {
                 }
 
                 let stamp = now();
-                let mut changes: Vec<Value> = Vec::new();
+                let mut plan = BoundedSettlementPlan::new(false, "conversation-turn");
+                plan.chunked_subtree_close_intent = Some((cid.to_owned(), stamp.clone()));
+                for r in &lingering_intent_roots {
+                    plan.final_only_changes
+                        .push(subtree_close_completed_change(r, &stamp));
+                }
                 let records_snap = st.journal.working_set().clone();
+
+                // P0-1: Include EVERY already-closed node reachable under any crashed
+                // `subtree-close:<r>` root in `lingering_intent_roots` so Batch-1-sealed nodes'
+                // Phase 2/3 residuals (running turns, unpaired calls, HITL, inbox/directives,
+                // delegations) are completely settled before any intent is marked `"completed"`.
+                let mut lingering_reachable: HashSet<String> = HashSet::new();
+                if !lingering_intent_roots.is_empty() {
+                    let mut lq: VecDeque<String> = VecDeque::new();
+                    for r in &lingering_intent_roots {
+                        if lingering_reachable.insert(r.clone()) {
+                            lq.push_back(r.clone());
+                        }
+                    }
+                    while let Some(cur) = lq.pop_front() {
+                        for child in children_of_in_records(&records_snap, &cur, true) {
+                            if let Some(chid) = child["conversationId"].as_str()
+                                && lingering_reachable.insert(chid.to_owned())
+                            {
+                                lq.push_back(chid.to_owned());
+                            }
+                        }
+                    }
+                }
+                let target_set: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+                let settle_ids: Vec<&String> = all_subtree_ids
+                    .iter()
+                    .filter(|tid| {
+                        target_set.contains(tid.as_str())
+                            || lingering_reachable.contains(tid.as_str())
+                    })
+                    .collect();
+
                 let mut settled_any_work = false;
                 let mut updated_root: Option<Value> = None;
+                let mut root_has_phase1_seal = false;
+                let mut removed_delegation_edges: Vec<String> = Vec::new();
 
-                for tid in &target_ids {
+                for tid in settle_ids {
                     let Some(conv) = st.get_conversation(tid) else {
                         continue;
                     };
@@ -714,28 +1001,51 @@ impl Session {
                         true,
                         true,
                         &stamp,
-                        &mut changes,
                         &mut settled_hitl,
                     )?;
+                    removed_delegation_edges.extend(summary.removed_delegation_edges);
                     if summary.settled_any_work {
                         settled_any_work = true;
+                    }
+                    if let Some(seal) = summary.phase1_close_seal {
+                        if tid == cid {
+                            root_has_phase1_seal = true;
+                        }
+                        plan.phase1_close_seals.push(seal);
                     }
                     if tid == cid {
                         updated_root = Some(summary.updated_conv);
                     }
+                    if let Some(rg) = summary.phase2_receipt_group {
+                        plan.phase2_paired_receipt_groups.push(rg);
+                    }
+                    plan.phase3_settlements.extend(summary.phase3_settlements);
                 }
 
+                // Invariant 1 (P1-6): Always insert foreground reset at the front of
+                // `phase1_close_seals` (index 0 when root was already closed, or index 1 right
+                // after the target root close seal) so even very wide subtrees (`> 512 KiB` of
+                // close seals) ALWAYS commit target root seal + foreground reset in Batch 1!
+                let mut fg_reset_changes = Vec::new();
                 SessionCore::maybe_reset_foreground_on_close_locked(
                     st,
                     &seen,
                     &stamp,
-                    &mut changes,
+                    &mut fg_reset_changes,
                 );
+                if !fg_reset_changes.is_empty() {
+                    let insert_at =
+                        usize::from(root_has_phase1_seal && !plan.phase1_close_seals.is_empty());
+                    for (offset, ch) in fg_reset_changes.into_iter().enumerate() {
+                        plan.phase1_close_seals.insert(insert_at + offset, ch);
+                    }
+                }
 
-                if settled_any_work {
-                    st.commit_with_timeline_point(&changes, "conversation-turn")?;
-                } else {
-                    st.commit_changes(&changes)?;
+                plan.emit_safe_point = settled_any_work || !lingering_intent_roots.is_empty();
+                st.commit_bounded_settlement(plan)?;
+                if !removed_delegation_edges.is_empty() {
+                    self.wait_graph
+                        .remove_delegation_edges(&removed_delegation_edges);
                 }
                 did_commit = true;
 
@@ -864,18 +1174,39 @@ impl Session {
                 let stamp = now();
                 let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                 let mut upd_conv = conv;
+                let mut fallback_reason: Option<BindingFallbackReason> = None;
                 let mut changes: Vec<Value> = Vec::new();
                 let mut absorbed_count: usize = 0;
                 let mut absorbed_req_ids: HashSet<String> = HashSet::new();
                 let mut msg_directive: Option<Value> = None;
 
+                if let Some(prof) = profile {
+                    let base_fb = resolve_binding_with_fallback(
+                        &snap,
+                        self.binding_fallback(),
+                        BindingFallbackPhase::Execution,
+                        self.session_id(),
+                        cid,
+                        prof,
+                        &upd_conv["activeBinding"],
+                    )?;
+                    if let (Some(upd_ab), Some(reason)) =
+                        (base_fb.updated_active_binding, base_fb.fallback_reason)
+                    {
+                        upd_conv["activeBinding"] = upd_ab;
+                        fallback_reason = Some(reason);
+                    }
+                }
+
                 for pd in queued {
+                    let is_delegation = pd.get("delegationRef").and_then(Value::as_str).is_some();
                     let behaviors = pd["behaviors"].as_array().cloned().unwrap_or_default();
-                    let has_msg = pd["hasMessage"].as_bool().unwrap_or_else(|| {
-                        behaviors
-                            .iter()
-                            .any(|b| b["type"].as_str() == Some("message"))
-                    });
+                    let has_msg = is_delegation
+                        || pd["hasMessage"].as_bool().unwrap_or_else(|| {
+                            behaviors
+                                .iter()
+                                .any(|b| b["type"].as_str() == Some("message"))
+                        });
                     if !has_msg {
                         if !behaviors.is_empty() {
                             upd_conv["activeBinding"] = apply_binding_behaviors(
@@ -884,6 +1215,23 @@ impl Session {
                                 profile,
                                 Some(&snap.providers),
                             );
+                            if let Some(prof) = profile {
+                                let fb = resolve_binding_with_fallback(
+                                    &snap,
+                                    self.binding_fallback(),
+                                    BindingFallbackPhase::Execution,
+                                    self.session_id(),
+                                    cid,
+                                    prof,
+                                    &upd_conv["activeBinding"],
+                                )?;
+                                if let (Some(upd_ab), Some(reason)) =
+                                    (fb.updated_active_binding, fb.fallback_reason)
+                                {
+                                    upd_conv["activeBinding"] = upd_ab;
+                                    fallback_reason = Some(reason);
+                                }
+                            }
                         }
                         if let Some(rid) = pd["requestId"].as_str().filter(|s| !s.is_empty()) {
                             absorbed_req_ids.insert(rid.to_owned());
@@ -908,6 +1256,122 @@ impl Session {
                 };
 
                 if let Some(nxt) = msg_directive {
+                    // Schema v7: Formal `1 delegation = 1 dedicated Turn` FIFO drain!
+                    if let Some(dref) = nxt.get("delegationRef").and_then(Value::as_str) {
+                        let req_id = nxt["requestId"].as_str().unwrap_or_default().to_owned();
+                        if !req_id.is_empty() {
+                            absorbed_req_ids.insert(req_id.clone());
+                        }
+                        let existing_del = st
+                            .journal
+                            .working_set()
+                            .get(&delegation_key(dref))
+                            .filter(|v| v.is_object())
+                            .cloned();
+                        if let Some(mut del_rec) = existing_del
+                            && del_rec["status"].as_str() == Some("queued")
+                        {
+                            let model_changed =
+                                upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                            let turn_id = new_ref();
+                            let short_ref: String = dref.chars().take(12).collect();
+                            let turn_req_id = format!("deleg_{short_ref}");
+                            let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
+                            let from_cid = nxt["fromConversationId"]
+                                .as_str()
+                                .or_else(|| del_rec["delegatorConversationId"].as_str())
+                                .unwrap_or_default();
+                            let from_tid = nxt["fromTurnId"]
+                                .as_str()
+                                .or_else(|| del_rec["delegatorTurnId"].as_str())
+                                .unwrap_or_default();
+                            let prompt = nxt["prompt"].as_str().unwrap_or_default();
+                            let artifact_refs: Vec<String> = nxt
+                                .get("artifactRefs")
+                                .or_else(|| del_rec.get("artifactRefs"))
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let refs_opt =
+                                (!artifact_refs.is_empty()).then_some(artifact_refs.as_slice());
+
+                            let mut absorbed_pd = nxt.clone();
+                            absorbed_pd["status"] = json!("absorbed");
+                            absorbed_pd["absorbedAt"] = json!(stamp);
+                            changes.push(pending_directive_change(absorbed_pd));
+
+                            let assigned_msg = build_delegation_assigned_event_message(
+                                cursor,
+                                dref,
+                                from_cid,
+                                from_tid,
+                                prompt,
+                                refs_opt,
+                                &turn_id,
+                                &turn_req_id,
+                                &stamp,
+                            );
+                            changes.push(message_change(cid, assigned_msg));
+                            cursor += 1;
+
+                            del_rec["status"] = json!("running");
+                            del_rec["targetTurnId"] = json!(turn_id);
+                            changes.push(delegation_change(del_rec));
+
+                            upd_conv["messageCount"] = json!(cursor);
+                            upd_conv["lifecycle"] = json!("active");
+                            upd_conv["activeTurnId"] = json!(turn_id);
+                            if let Some(obj) = upd_conv.as_object_mut() {
+                                obj.remove("pauseReason");
+                                obj.remove("pauseNote");
+                            }
+                            upd_conv["updatedAt"] = json!(stamp);
+                            changes.push(turn_change(json!({
+                                "turnId": turn_id,
+                                "conversationId": cid,
+                                "requestId": turn_req_id,
+                                "status": "running",
+                                "createdAt": stamp,
+                            })));
+                            changes.push(conversation_change(upd_conv));
+                            if model_changed {
+                                self.core
+                                    .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                            }
+                            if let Some(reason) = fallback_reason {
+                                st.pending_binding_fallback_reasons
+                                    .insert(cid.to_owned(), reason.as_str());
+                            }
+                            st.commit_changes(&changes)?;
+                            prune_driver_queues(&absorbed_req_ids);
+                            return Ok(DrainOutcome::LaunchTurn(turn_id, turn_req_id));
+                        } else {
+                            // Already settled delegation queue item -> compact cancel tombstone!
+                            changes.push(pending_directive_change(
+                                compact_cancelled_pending_directive(&nxt, &stamp, None),
+                            ));
+                            let model_changed =
+                                upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                            upd_conv["updatedAt"] = json!(stamp);
+                            changes.push(conversation_change(upd_conv));
+                            if model_changed {
+                                self.core
+                                    .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                            }
+                            if let Some(reason) = fallback_reason {
+                                st.pending_binding_fallback_reasons
+                                    .insert(cid.to_owned(), reason.as_str());
+                            }
+                            st.commit_with_timeline_point(&changes, "conversation-turn")?;
+                            prune_driver_queues(&absorbed_req_ids);
+                            return Ok(DrainOutcome::AbsorbedIdle);
+                        }
+                    }
+
                     let behaviors = nxt["behaviors"].as_array().cloned().unwrap_or_default();
                     upd_conv["activeBinding"] = apply_binding_behaviors(
                         &upd_conv["activeBinding"],
@@ -915,6 +1379,23 @@ impl Session {
                         profile,
                         Some(&snap.providers),
                     );
+                    if let Some(prof) = profile {
+                        let fb = resolve_binding_with_fallback(
+                            &snap,
+                            self.binding_fallback(),
+                            BindingFallbackPhase::Execution,
+                            self.session_id(),
+                            cid,
+                            prof,
+                            &upd_conv["activeBinding"],
+                        )?;
+                        if let (Some(upd_ab), Some(reason)) =
+                            (fb.updated_active_binding, fb.fallback_reason)
+                        {
+                            upd_conv["activeBinding"] = upd_ab;
+                            fallback_reason = Some(reason);
+                        }
+                    }
                     let model_changed =
                         upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
                     let req_id = nxt["requestId"].as_str().unwrap_or_default().to_owned();
@@ -946,6 +1427,7 @@ impl Session {
                     }
                     upd_conv["messageCount"] = json!(cursor);
                     upd_conv["lifecycle"] = json!("active");
+                    upd_conv["activeTurnId"] = json!(turn_id);
                     if let Some(obj) = upd_conv.as_object_mut() {
                         obj.remove("pauseReason");
                         obj.remove("pauseNote");
@@ -962,6 +1444,10 @@ impl Session {
                     if model_changed {
                         self.core
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
+                    if let Some(reason) = fallback_reason {
+                        st.pending_binding_fallback_reasons
+                            .insert(cid.to_owned(), reason.as_str());
                     }
                     st.commit_changes(&changes)?;
                     prune_driver_queues(&absorbed_req_ids);
@@ -988,6 +1474,7 @@ impl Session {
                     };
                     let req_id = format!("event_{short_id}");
                     upd_conv["lifecycle"] = json!("active");
+                    upd_conv["activeTurnId"] = json!(turn_id);
                     if let Some(obj) = upd_conv.as_object_mut() {
                         obj.remove("pauseReason");
                         obj.remove("pauseNote");
@@ -1005,6 +1492,10 @@ impl Session {
                         self.core
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                     }
+                    if let Some(reason) = fallback_reason {
+                        st.pending_binding_fallback_reasons
+                            .insert(cid.to_owned(), reason.as_str());
+                    }
                     st.commit_changes(&changes)?;
                     prune_driver_queues(&absorbed_req_ids);
                     return Ok(DrainOutcome::LaunchTurn(turn_id, req_id));
@@ -1018,6 +1509,10 @@ impl Session {
                     if model_changed {
                         self.core
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
+                    if let Some(reason) = fallback_reason {
+                        st.pending_binding_fallback_reasons
+                            .insert(cid.to_owned(), reason.as_str());
                     }
                     st.commit_with_timeline_point(&changes, "conversation-turn")?;
                     prune_driver_queues(&absorbed_req_ids);

@@ -9,9 +9,12 @@ mod surface_update;
 /// Backwards-compatible public re-export of surface option & view types moved to `crate::surface`.
 pub mod surface {
     pub use crate::surface::{
-        EffectiveOverrideScope, OverrideScope, OverridesLayer, ServerToolEntry,
-        SessionOverridesPatch, SessionOverridesView, SessionToolEntry, ToolGroupUpdate,
-        ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
+        BindingFallbackContext, BindingFallbackDecision, BindingFallbackFn, BindingFallbackPhase,
+        BindingFallbackPolicy, BindingFallbackReason, EffectiveOverrideScope,
+        ModelCapabilitySummary, ModelDefaultsSnapshot, OverrideScope, OverridesLayer,
+        ProfileModelDefaults, ServerToolEntry, SessionOverridesPatch, SessionOverridesView,
+        SessionToolEntry, ToolGroupUpdate, ToolListFilter, ToolOverrideState, UpdateSurfacePatch,
+        UpdateSurfaceResult,
     };
 }
 
@@ -28,7 +31,9 @@ pub use agent_server::{
     ResolveSpawnFn, SpawnResolution, SpawnResolveContext, create_agent_server,
 };
 pub use surface::{
-    EffectiveOverrideScope, OverrideScope, OverridesLayer, ServerToolEntry,
-    SessionOverridesPatch, SessionOverridesView, SessionToolEntry, ToolGroupUpdate,
-    ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
+    BindingFallbackContext, BindingFallbackDecision, BindingFallbackFn, BindingFallbackPhase,
+    BindingFallbackPolicy, BindingFallbackReason, EffectiveOverrideScope, ModelCapabilitySummary,
+    ModelDefaultsSnapshot, OverrideScope, OverridesLayer, ProfileModelDefaults, ServerToolEntry,
+    SessionOverridesPatch, SessionOverridesView, SessionToolEntry, ToolGroupUpdate, ToolListFilter,
+    ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
 };

@@ -1,16 +1,18 @@
-/** Cross-conversation inbox queueing, host `postEvent` coalescing, synthetic draining, and same-session artifact handoff (Layer 3 & v0.5.0). */
+/** Cross-conversation inbox queueing, host `postEvent` coalescing, native `role: 'event'` draining, and same-session artifact handoff (Layer 3). */
 import { ServiceError } from '../../errors/serviceError.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import {
+  compactCancelledInboxRecord,
   inboxChange,
   inboxPrefixFor,
   type InboxMessageRecord,
   type PostEventWakeMode,
 } from '../../records/conversation.js';
 import {
-  buildInboxDeliveryExchange,
-  type SyntheticExchangeRecord,
-} from '../../records/synthetic.js';
+  buildInboxDeliveryEvent,
+  type StagedRuntimeEventRecord,
+} from '../../records/runtimeEvent.js';
+import { DELEGATION_PREFIX } from '../../records/delegation.js';
 import type { Change } from '../../storage/journal.js';
 import { canPersist, clone, isJsonObject } from '../../util/json.js';
 import { newRef } from '../../util/ids.js';
@@ -127,25 +129,46 @@ export function validatePostEventInput(options: unknown): ValidatedPostEventInpu
   };
 }
 
-/** Whether `conversationId` has any inbox message (queued or delivered) carrying artifact references. */
-export function hasConversationInboxArtifacts(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
+function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Whether `conversationId` has any transferred artifact references via `inbox:* ∪ delegation:*`. */
+export function hasTransferredArtifacts(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     for (const slot of metaView.lifecycleByKind('inbox', conversationId)) {
+      if (slot.meta.hasArtifacts === true) return true;
+    }
+    for (const slot of metaView.lifecycleByKind('delegation', conversationId)) {
       if (slot.meta.hasArtifacts === true) return true;
     }
     return false;
   }
   const prefix = inboxPrefixFor(conversationId);
   for (const key of records.keys()) {
-    if (!key.startsWith(prefix)) continue;
-    const value = records.get(key);
-    if (!isJsonObject(value)) continue;
-    if (typeof value.artifactRef === 'string' && value.artifactRef.length > 0) return true;
-    if (Array.isArray(value.artifactRefs) && value.artifactRefs.length > 0) return true;
+    if (key.startsWith(prefix)) {
+      const value = records.get(key);
+      if (isJsonObject(value) && Array.isArray(value.artifactRefs) && value.artifactRefs.length > 0) return true;
+      continue;
+    }
+    if (key.startsWith(DELEGATION_PREFIX)) {
+      const value = records.get(key);
+      if (
+        isJsonObject(value)
+        && value.targetConversationId === conversationId
+        && Array.isArray(value.artifactRefs)
+        && value.artifactRefs.length > 0
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }
+
+/** Alias kept for internal readability; scans `inbox:* ∪ delegation:*`. */
+export const hasConversationInboxArtifacts = hasTransferredArtifacts;
 
 /** Whether `conversationId` owns any committed call record with a persisted evidence artifact or `p1.` continuation. */
 export function hasConversationPersistedArtifacts(records: ReadonlyMap<string, unknown>, conversationId: string): boolean {
@@ -178,7 +201,7 @@ export function loadQueuedInbox(records: ReadonlyMap<string, unknown>, conversat
       if (!isJsonObject(value) || value.status !== 'queued') continue;
       queued.push(value as unknown as InboxMessageRecord);
     }
-    queued.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.messageId.localeCompare(b.messageId));
+    queued.sort((a, b) => asciiCompare(a.createdAt, b.createdAt) || asciiCompare(a.messageId, b.messageId));
     return queued;
   }
   const prefix = inboxPrefixFor(conversationId);
@@ -188,7 +211,7 @@ export function loadQueuedInbox(records: ReadonlyMap<string, unknown>, conversat
     if (!isJsonObject(value) || value.status !== 'queued') continue;
     queued.push(value as unknown as InboxMessageRecord);
   }
-  queued.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.messageId.localeCompare(b.messageId));
+  queued.sort((a, b) => asciiCompare(a.createdAt, b.createdAt) || asciiCompare(a.messageId, b.messageId));
   return queued;
 }
 
@@ -297,20 +320,14 @@ export function prepareHostPostEvent(
   return { record, coalesced: false, coalesceCount: 1 };
 }
 
-/** Build durable cancellation changes for every `status === 'queued'` inbox record of `conversationId`. */
+/** Build durable compact cancellation tombstones for every `status === 'queued'` inbox record of `conversationId`. */
 export function cancelQueuedInboxChanges(
   records: ReadonlyMap<string, unknown>,
   conversationId: string,
   stamp = now(),
 ): Change[] {
   const queued = loadQueuedInbox(records, conversationId);
-  return queued.map(item =>
-    inboxChange({
-      ...item,
-      status: 'cancelled',
-      cancelledAt: stamp,
-    }),
-  );
+  return queued.map(item => inboxChange(compactCancelledInboxRecord(item, stamp)));
 }
 
 function findAnySessionProducer(records: ReadonlyMap<string, unknown>, artifactRef: string): string | undefined {
@@ -381,9 +398,9 @@ export function assertSessionArtifactRefsReachable(
   }
 }
 
-/** Resolve and validate an `artifactRef` handed off via `conversation_send` or `postEvent` in the same session.
+/** Resolve and validate an `artifactRef` handed off via `conversation_send`, `conversation_delegate`, or `postEvent` in the same session.
  *  Enforces sender reachability: `senderConversationId` may hand off an artifact ONLY if it
- *  produced the artifact itself OR legitimately received it via an earlier inbox delivery. */
+ *  produced the artifact itself OR legitimately received it via an earlier `inbox:*` or `delegation:*` delivery. */
 export function resolveSessionArtifactProducer(
   records: ReadonlyMap<string, unknown>,
   artifactRef: string,
@@ -392,6 +409,19 @@ export function resolveSessionArtifactProducer(
   if (!ARTIFACT_REF.test(artifactRef) && !CONTINUATION_REF.test(artifactRef)) {
     throw new ServiceError('artifact-not-found', 404, { artifactRef });
   }
+  const extractTransferredProducer = (value: Record<string, unknown>): string | undefined => {
+    if (isJsonObject(value.producerCallRefs)) {
+      const mapped = value.producerCallRefs[artifactRef];
+      if (typeof mapped === 'string' && mapped.length > 0) return mapped;
+    }
+    if (Array.isArray(value.artifactRefs) && value.artifactRefs.includes(artifactRef)) {
+      if (typeof value.producerCallRef === 'string' && value.producerCallRef.length > 0) {
+        return value.producerCallRef;
+      }
+      return findAnySessionProducer(records, artifactRef);
+    }
+    return undefined;
+  };
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     // 1. Direct producer lookup owned by `senderConversationId` (zero preads).
@@ -405,18 +435,21 @@ export function resolveSessionArtifactProducer(
         return slot.meta.callRef;
       }
     }
-    // 2. Multi-hop / host-posted handoff: only pread delivered inbox entries that carry artifacts.
+    // 2. Multi-hop / host-posted handoff via delivered `inbox:*`
     for (const slot of metaView.lifecycleByKind('inbox', senderConversationId)) {
       if (slot.meta.status !== 'delivered' || slot.meta.hasArtifacts !== true) continue;
       const value = records.get(slot.meta.id);
       if (!isJsonObject(value) || value.status !== 'delivered') continue;
-      if (value.artifactRef === artifactRef && typeof value.producerCallRef === 'string' && value.producerCallRef !== '') {
-        return value.producerCallRef;
-      }
-      if (Array.isArray(value.artifactRefs) && value.artifactRefs.includes(artifactRef)) {
-        const producer = findAnySessionProducer(records, artifactRef);
-        if (producer !== undefined) return producer;
-      }
+      const producer = extractTransferredProducer(value);
+      if (producer !== undefined) return producer;
+    }
+    // 3. Multi-hop handoff via `delegation:*` targeting `senderConversationId`
+    for (const slot of metaView.lifecycleByKind('delegation', senderConversationId)) {
+      if (slot.meta.status === 'queued' || slot.meta.hasArtifacts !== true) continue;
+      const value = records.get(slot.meta.id);
+      if (!isJsonObject(value) || value.status === 'queued') continue;
+      const producer = extractTransferredProducer(value);
+      if (producer !== undefined) return producer;
     }
     throw new ServiceError('artifact-not-found', 404, { artifactRef });
   }
@@ -434,17 +467,20 @@ export function resolveSessionArtifactProducer(
       return call.callRef;
     }
   }
-  // 2. Multi-hop / host-posted handoff: previously delivered to `senderConversationId` via inbox.
+  // 2. Multi-hop / host-posted handoff via delivered `inbox:*` or `delegation:*`.
   const senderInboxPrefix = inboxPrefixFor(senderConversationId);
   for (const key of records.keys()) {
-    if (!key.startsWith(senderInboxPrefix)) continue;
-    const value = records.get(key);
-    if (!isJsonObject(value) || value.status !== 'delivered') continue;
-    if (value.artifactRef === artifactRef && typeof value.producerCallRef === 'string' && value.producerCallRef !== '') {
-      return value.producerCallRef;
+    if (key.startsWith(senderInboxPrefix)) {
+      const value = records.get(key);
+      if (!isJsonObject(value) || value.status !== 'delivered') continue;
+      const producer = extractTransferredProducer(value);
+      if (producer !== undefined) return producer;
+      continue;
     }
-    if (Array.isArray(value.artifactRefs) && value.artifactRefs.includes(artifactRef)) {
-      const producer = findAnySessionProducer(records, artifactRef);
+    if (key.startsWith(DELEGATION_PREFIX)) {
+      const value = records.get(key);
+      if (!isJsonObject(value) || value.targetConversationId !== senderConversationId || value.status === 'queued') continue;
+      const producer = extractTransferredProducer(value);
       if (producer !== undefined) return producer;
     }
   }
@@ -458,9 +494,15 @@ export function createInboxMessage(params: {
   readonly senderCallRef: string;
   readonly content: string;
   readonly wake?: PostEventWakeMode;
-  readonly artifactRef?: string;
-  readonly producerCallRef?: string;
+  readonly artifactRefs?: readonly string[];
+  readonly producerCallRefs?: Readonly<Record<string, string>>;
 }): InboxMessageRecord {
+  const cleanRefs = params.artifactRefs !== undefined && params.artifactRefs.length > 0
+    ? [...params.artifactRefs]
+    : undefined;
+  const cleanProducers = params.producerCallRefs !== undefined && Object.keys(params.producerCallRefs).length > 0
+    ? { ...params.producerCallRefs }
+    : undefined;
   return {
     messageId: newRef(),
     fromConversationId: params.fromConversationId,
@@ -468,35 +510,21 @@ export function createInboxMessage(params: {
     senderCallRef: params.senderCallRef,
     content: params.content,
     ...(params.wake === undefined ? {} : { wake: params.wake }),
-    ...(params.artifactRef === undefined ? {} : { artifactRef: params.artifactRef }),
-    ...(params.producerCallRef === undefined ? {} : { producerCallRef: params.producerCallRef }),
+    ...(cleanRefs === undefined ? {} : { artifactRefs: cleanRefs }),
+    ...(cleanProducers === undefined ? {} : { producerCallRefs: cleanProducers }),
     status: 'queued',
     createdAt: now(),
   };
 }
 
-/** Drain queued inbox messages into `conversation_inbox_delivery` synthetic exchanges + delivered status updates. */
-export function drainInboxToSynthetic(
+/** Drain queued inbox messages into ONE native `conversation_inbox_delivery` runtime event + delivered status updates. */
+export function drainInboxToEvents(
   queued: readonly InboxMessageRecord[],
   deliveredAt = now(),
-): { readonly exchanges: SyntheticExchangeRecord[]; readonly changes: Change[] } {
-  const exchanges: SyntheticExchangeRecord[] = [];
+): { readonly events: StagedRuntimeEventRecord[]; readonly changes: Change[] } {
+  if (queued.length === 0) return { events: [], changes: [] };
   const changes: Change[] = [];
-  for (const item of queued) {
-    exchanges.push(
-      buildInboxDeliveryExchange({
-        messageId: item.messageId,
-        ...(item.fromConversationId === undefined ? {} : { fromConversationId: item.fromConversationId }),
-        ...(item.source === undefined ? {} : { source: item.source }),
-        content: item.content,
-        ...(item.data === undefined ? {} : { data: clone(item.data) }),
-        ...(item.artifactRef === undefined ? {} : { artifactRef: item.artifactRef }),
-        ...(item.artifactRefs === undefined ? {} : { artifactRefs: [...item.artifactRefs] }),
-        ...(item.coalesceKey === undefined ? {} : { coalesceKey: item.coalesceKey }),
-        ...(item.coalesceCount === undefined ? {} : { coalesceCount: item.coalesceCount }),
-        createdAt: deliveredAt,
-      }),
-    );
+  const items = queued.map(item => {
     changes.push(
       inboxChange({
         ...item,
@@ -504,6 +532,20 @@ export function drainInboxToSynthetic(
         deliveredAt,
       }),
     );
-  }
-  return { exchanges, changes };
+    return {
+      messageId: item.messageId,
+      fromConversationId: item.fromConversationId ?? item.source ?? 'host',
+      ...(item.source === undefined ? {} : { source: item.source }),
+      content: item.content ?? '',
+      ...(item.data === undefined ? {} : { data: clone(item.data) }),
+      ...(item.artifactRefs === undefined ? {} : { artifactRefs: [...item.artifactRefs] }),
+      ...(item.coalesceKey === undefined ? {} : { coalesceKey: item.coalesceKey }),
+      ...(item.coalesceCount === undefined ? {} : { coalesceCount: item.coalesceCount }),
+      createdAt: item.createdAt,
+    };
+  });
+  return {
+    events: [buildInboxDeliveryEvent({ messages: items, createdAt: deliveredAt })],
+    changes,
+  };
 }

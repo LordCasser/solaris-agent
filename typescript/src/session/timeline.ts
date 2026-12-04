@@ -7,15 +7,19 @@ import {
   compactionViewPrefixFor,
   CONVERSATION_PREFIX,
   conversationChange,
+  hasActiveSubtreeCloseIntent,
   loadQueuedPendingDirectives,
   parseConversationRecord,
   parseSessionMeta,
   SESSION_META_KEY,
   sessionMetaChange,
+  type ActiveBinding,
   type CompactionViewRecord,
+  type ConversationRecord,
   type PendingDirectiveRecord,
   type SessionMetaRecord,
 } from '../records/conversation.js';
+import { DELEGATION_PREFIX, isOpenDelegationStatus } from '../records/delegation.js';
 import { OverlayRecords } from '../records/metaIndex.js';
 import {
   BRANCH_PREFIX,
@@ -45,10 +49,17 @@ import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js'
 import type { InteractionChannelImpl } from '../runtime/interaction.js';
 import type { Change, Journal } from '../storage/journal.js';
 import {
+  DEFAULT_BINDING_FALLBACK,
+  type BindingFallbackPolicy,
+  type BindingFallbackReason,
+} from '../surface/bindingFallback.js';
+import {
   checkSessionReferentialIntegrity,
   extractActiveBranchImplementationSeeds,
   type ActiveBranchImplementationSeeds,
 } from '../surface/implementation.js';
+import { resolveEffectiveEffort } from '../runtime/context/selection.js';
+import type { ConversationBindingChangedField, ConversationBindingWatchEvent } from '../observation/watch.js';
 import type { CommitMutex, HostSurfaceSnapshot } from '../surface/snapshot.js';
 import { newRef } from '../util/ids.js';
 import { canonicalJson, clone, isJsonObject } from '../util/json.js';
@@ -206,26 +217,26 @@ export function collectActiveBranchProfileIds(
   return profileIds;
 }
 
-/** Collect every `(conversationId, profileKey, model)` pair referenced on the current active branch
+/** Collect every `(conversationId, profileKey, binding)` referenced on the current active branch
  *  (all visible conversations including `closed` + queued `pending-directive`s). Does NOT scan frozen branches. */
-export function collectActiveBranchReferencedModels(
+export function collectActiveBranchReferencedBindings(
   branchRecords: ReadonlyMap<string, unknown>,
   registry: ConversationRegistry,
-): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }> {
+): Array<{ readonly conversationId: string; readonly profileKey: string; readonly binding: ActiveBinding }> {
   const seen = new Set<string>();
-  const out: Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }> = [];
+  const out: Array<{ readonly conversationId: string; readonly profileKey: string; readonly binding: ActiveBinding }> = [];
   const profileByCid = new Map<string, string>();
-  const add = (conversationId: string, profileKey: string, model: string): void => {
-    const k = `${conversationId}\0${profileKey}\0${model}`;
+  const add = (conversationId: string, profileKey: string, binding: ActiveBinding): void => {
+    const k = `${conversationId}\0${profileKey}\0${binding.model}\0${binding.effort ?? ''}\0${binding.maxOutputTokens ?? ''}`;
     if (!seen.has(k)) {
       seen.add(k);
-      out.push({ conversationId, profileKey, model });
+      out.push({ conversationId, profileKey, binding });
     }
   };
 
   for (const conv of registry.all()) {
     profileByCid.set(conv.conversationId, conv.profileKey);
-    add(conv.conversationId, conv.profileKey, conv.activeBinding.model);
+    add(conv.conversationId, conv.profileKey, conv.activeBinding);
   }
 
   const metaView = getBranchMetaView(branchRecords);
@@ -233,8 +244,12 @@ export function collectActiveBranchReferencedModels(
     for (const slot of metaView.lifecycleByKind('conversation')) {
       if (slot.meta.profileKey !== undefined) {
         profileByCid.set(slot.meta.cid, slot.meta.profileKey);
-        if (slot.meta.model !== undefined) {
-          add(slot.meta.cid, slot.meta.profileKey, slot.meta.model);
+        if (!registry.peek(slot.meta.cid)) {
+          const raw = branchRecords.get(slot.meta.id);
+          if (isJsonObject(raw)) {
+            const rec = parseConversationRecord(slot.meta.cid, raw);
+            add(slot.meta.cid, rec.profileKey, rec.activeBinding);
+          }
         }
       }
     }
@@ -244,8 +259,8 @@ export function collectActiveBranchReferencedModels(
       if (!isJsonObject(raw) || raw.status !== 'queued') continue;
       const rec = raw as unknown as PendingDirectiveRecord;
       const profileKey = profileByCid.get(rec.conversationId) ?? registry.peek(rec.conversationId)?.profileKey;
-      if (profileKey !== undefined && typeof rec.nextBinding?.model === 'string') {
-        add(rec.conversationId, profileKey, rec.nextBinding.model);
+      if (profileKey !== undefined && rec.nextBinding !== undefined && typeof rec.nextBinding.model === 'string') {
+        add(rec.conversationId, profileKey, rec.nextBinding);
       }
     }
     return out;
@@ -258,7 +273,7 @@ export function collectActiveBranchReferencedModels(
     const cid = key.slice(CONVERSATION_PREFIX.length);
     const rec = parseConversationRecord(cid, raw);
     profileByCid.set(cid, rec.profileKey);
-    add(cid, rec.profileKey, rec.activeBinding.model);
+    add(cid, rec.profileKey, rec.activeBinding);
   }
   for (const key of branchRecords.keys()) {
     if (!key.includes(':pending-directive:')) continue;
@@ -266,8 +281,26 @@ export function collectActiveBranchReferencedModels(
     if (!isJsonObject(raw) || raw.status !== 'queued') continue;
     const rec = raw as unknown as PendingDirectiveRecord;
     const profileKey = profileByCid.get(rec.conversationId) ?? registry.peek(rec.conversationId)?.profileKey;
-    if (profileKey !== undefined && typeof rec.nextBinding?.model === 'string') {
-      add(rec.conversationId, profileKey, rec.nextBinding.model);
+    if (profileKey !== undefined && rec.nextBinding !== undefined && typeof rec.nextBinding.model === 'string') {
+      add(rec.conversationId, profileKey, rec.nextBinding);
+    }
+  }
+  return out;
+}
+
+/** Collect every `(conversationId, profileKey, model)` pair referenced on the current active branch
+ *  (all visible conversations including `closed` + queued `pending-directive`s). Does NOT scan frozen branches. */
+export function collectActiveBranchReferencedModels(
+  branchRecords: ReadonlyMap<string, unknown>,
+  registry: ConversationRegistry,
+): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }> = [];
+  for (const ref of collectActiveBranchReferencedBindings(branchRecords, registry)) {
+    const k = `${ref.conversationId}\0${ref.profileKey}\0${ref.binding.model}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push({ conversationId: ref.conversationId, profileKey: ref.profileKey, model: ref.binding.model });
     }
   }
   return out;
@@ -374,9 +407,11 @@ export function collectActiveBranchReferencedPresets(
 }
 
 export type SessionTimelineContext = {
+  readonly sessionId: string;
   readonly journal: Journal;
   readonly commitMutex: CommitMutex;
   readonly registry: ConversationRegistry;
+  readonly bindingFallback: BindingFallbackPolicy;
   requireOpen(): void;
   hasClosingConversations(): boolean;
   computeOpenWork(): OpenWork;
@@ -384,11 +419,21 @@ export type SessionTimelineContext = {
   getSurface(): HostSurfaceSnapshot;
   getAvailableHash(): string;
   setAvailableHash(hash: string): void;
+  clearColdOpenDrifted(): void;
   computeAvailableHash(seeds: ActiveBranchImplementationSeeds): string;
   implementationStatus(): ImplementationView | null;
-  commitInternal(changes: readonly Change[]): number;
+  commitInternal(
+    changes: readonly Change[],
+    options?: {
+      readonly safePoint?: boolean;
+      readonly fallbackReasons?: ReadonlyMap<string, BindingFallbackReason>;
+    },
+  ): number;
+  emitBindingEvents(events: readonly ConversationBindingWatchEvent[]): void;
   resetAndHydrateBranch(): void;
 };
+
+const REQUEST_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 
 /** Rewind the Session to a quiescent `pointId`, forking a new branch with optional CAS & `operationId` idempotency. */
 export async function executeSessionRewind(
@@ -400,6 +445,9 @@ export async function executeSessionRewind(
     ? { pointId: pointIdOrOptions }
     : pointIdOrOptions;
   const { pointId, operationId, expectedHead } = opts;
+  if (operationId !== undefined && (typeof operationId !== 'string' || !REQUEST_ID_SHAPE.test(operationId))) {
+    throw new ServiceError('invalid-request-id', 400, { field: 'operationId' });
+  }
   const opKey = operationId !== undefined ? `rewind-op:${operationId}` : undefined;
   const fingerprint = canonicalJson({ pointId, expectedHead: expectedHead ?? null });
 
@@ -427,7 +475,7 @@ export async function executeSessionRewind(
     }
     const work = ctx.computeOpenWork();
     if (hasOpenWork(work)) {
-      throw new ServiceError('session-busy', 409, { openWork: work });
+      throw new ServiceError('rewind-busy', 409, { openWork: work });
     }
     const timeline = checkedTimeline(ctx.journal.records);
     const current = timeline.current;
@@ -439,7 +487,7 @@ export async function executeSessionRewind(
       });
     }
     const point = timeline.points.get(pointId);
-    if (point === undefined) throw new ServiceError('point-not-found', 404, { pointId });
+    if (point === undefined) throw new ServiceError('rewind-point-not-found', 404, { pointId });
     const targetNode = timeline.nodes.get(point.nodeId);
     if (targetNode === undefined) throw new ServiceError('corrupt-session', 503);
     const oldBranch = timeline.branches.get(current.branchId);
@@ -448,14 +496,30 @@ export async function executeSessionRewind(
     const cutRange = visible(timeline, current.branchId, point.nodeId)
       ?? visibleForAnyBranch(timeline, point.nodeId);
     if (cutRange === null || cutRange.seqs === null) {
-      throw new ServiceError('point-not-found', 404, { pointId });
+      throw new ServiceError('rewind-point-not-found', 404, { pointId });
     }
     const cutRecords = ctx.journal.branchView(cutRange.seqs);
 
-    // Target branch referential integrity + v6 single-hash structural drift gate BEFORE committing `forkNode`.
+    // Target branch referential integrity + v7 single-hash structural drift gate BEFORE committing `forkNode`.
     const surface = ctx.getSurface();
-    const liveSeeds = extractActiveBranchImplementationSeeds(ctx.getBranchRecords(), surface.defaultProfileId);
-    const targetSeeds = extractActiveBranchImplementationSeeds(cutRecords, surface.defaultProfileId);
+    const policy = ctx.bindingFallback ?? DEFAULT_BINDING_FALLBACK;
+    const targetIntegrity = checkSessionReferentialIntegrity(cutRecords, surface, {
+      policy,
+      sessionId: ctx.sessionId,
+      phase: 'rewind',
+    });
+    const liveSeeds = extractActiveBranchImplementationSeeds(ctx.getBranchRecords(), surface.defaultProfileId, {
+      surface,
+      policy,
+      sessionId: ctx.sessionId,
+      phase: 'rewind',
+    });
+    const targetSeeds = extractActiveBranchImplementationSeeds(cutRecords, surface.defaultProfileId, {
+      surface,
+      policy,
+      sessionId: ctx.sessionId,
+      phase: 'rewind',
+    });
 
     const liveProfiles = new Set<string>([liveSeeds.rootProfileId, ...liveSeeds.seedProfileIds]);
     const liveModels = new Set<string>(liveSeeds.boundModelKeys);
@@ -487,7 +551,6 @@ export async function executeSessionRewind(
       }
     }
 
-    const targetIntegrity = checkSessionReferentialIntegrity(cutRecords, surface);
     const targetHash = ctx.computeAvailableHash(targetSeeds);
     const cutBindingRaw = cutRecords.get(BINDING_KEY);
     const cutBinding = cutBindingRaw !== undefined ? checkedBinding(cutBindingRaw) : undefined;
@@ -504,6 +567,8 @@ export async function executeSessionRewind(
         compatible: false,
         ...(targetIntegrity.missingProfiles.length === 0 ? {} : { missingProfiles: targetIntegrity.missingProfiles }),
         ...(targetIntegrity.invalidModels.length === 0 ? {} : { invalidModels: targetIntegrity.invalidModels }),
+        ...(targetIntegrity.invalidEfforts.length === 0 ? {} : { invalidEfforts: targetIntegrity.invalidEfforts }),
+        ...(targetIntegrity.invalidFallbackBindings.length === 0 ? {} : { invalidFallbackBindings: targetIntegrity.invalidFallbackBindings }),
         ...(targetIntegrity.missingInstructionPresets.length === 0
           ? {}
           : { missingInstructionPresets: targetIntegrity.missingInstructionPresets }),
@@ -544,11 +609,38 @@ export async function executeSessionRewind(
       });
     }
 
+    const rewindFallbackEvents: ConversationBindingWatchEvent[] = [];
     for (const key of cutRecords.keys()) {
       if (!key.startsWith(CONVERSATION_PREFIX)) continue;
       const cid = key.slice(CONVERSATION_PREFIX.length);
       const rec = parseConversationRecord(cid, cutRecords.get(key));
-      changes.push(conversationChange({ ...rec, activeBranchId: newBranchId }));
+      // Materialize `bindingFallback` ONLY on `lifecycle !== 'closed'` conversations (closed remain immutable).
+      const fb = rec.lifecycle !== 'closed' ? targetIntegrity.conversationFallbacks.get(cid) : undefined;
+      if (fb !== undefined) {
+        const prevEff = resolveEffectiveEffort(rec.activeBinding);
+        const currEff = resolveEffectiveEffort(fb.binding);
+        const prevMax = rec.activeBinding.maxOutputTokens ?? undefined;
+        const currMax = fb.binding.maxOutputTokens ?? undefined;
+        const changedFields: ConversationBindingChangedField[] = [];
+        if (prevEff !== currEff) changedFields.push('effort');
+        if (prevMax !== currMax) changedFields.push('maxOutputTokens');
+        if (rec.activeBinding.model !== fb.binding.model) changedFields.push('model');
+        if (changedFields.length > 0) {
+          rewindFallbackEvents.push({
+            type: 'conversation_binding',
+            commitSeq: nextSeq,
+            conversationId: cid,
+            model: fb.binding.model,
+            ...(currEff === null ? {} : { effort: currEff }),
+            ...(currMax === undefined ? {} : { maxOutputTokens: currMax }),
+            changedFields,
+            fallbackReason: fb.reason,
+          });
+        }
+        changes.push(conversationChange({ ...rec, activeBinding: fb.binding, activeBranchId: newBranchId }));
+      } else {
+        changes.push(conversationChange({ ...rec, activeBranchId: newBranchId }));
+      }
     }
 
     // Preserve session-global mutable `session:meta.{metadata, updatedAt, maxSessionTokens}` in the `forkNode`
@@ -580,7 +672,11 @@ export async function executeSessionRewind(
     ctx.journal.requestForcedPublication();
     ctx.journal.append(changes);
     ctx.setAvailableHash(targetHash);
+    ctx.clearColdOpenDrifted();
     ctx.resetAndHydrateBranch();
+    if (rewindFallbackEvents.length > 0) {
+      ctx.emitBindingEvents(rewindFallbackEvents);
+    }
 
     return result;
   });
@@ -594,18 +690,29 @@ export async function executeSessionRebind(
   ctx.requireOpen();
   await ctx.commitMutex.run(async () => {
     ctx.requireOpen();
+    if (ctx.hasClosingConversations()) {
+      throw new ServiceError('session-busy', 409, { reason: 'conversation-closing' });
+    }
     const work = ctx.computeOpenWork();
     if (hasOpenWork(work)) {
       throw new ServiceError('session-busy', 409, { openWork: work });
     }
     const surface = ctx.getSurface();
+    const policy = ctx.bindingFallback ?? DEFAULT_BINDING_FALLBACK;
     const branchRecords = ctx.getBranchRecords();
-    const integrity = checkSessionReferentialIntegrity(branchRecords, surface);
+    const integrity = checkSessionReferentialIntegrity(branchRecords, surface, {
+      policy,
+      sessionId: ctx.sessionId,
+      phase: 'rebind',
+    });
     if (integrity.missingProfiles.length > 0) {
       throw new ServiceError('profile-not-found', 404, { profileId: integrity.missingProfiles[0] });
     }
     if (integrity.invalidModels.length > 0) {
       throw new ServiceError('invalid-model', 400, integrity.invalidModels[0]);
+    }
+    if (integrity.invalidEfforts.length > 0) {
+      throw new ServiceError('effort-not-allowed', 400, integrity.invalidEfforts[0]);
     }
     if (integrity.missingInstructionPresets.length > 0) {
       throw new ServiceError('invalid-instruction-preset', 400, integrity.missingInstructionPresets[0]);
@@ -619,7 +726,12 @@ export async function executeSessionRebind(
         actualCommitSeq: ctx.journal.seq,
       });
     }
-    const seeds = extractActiveBranchImplementationSeeds(branchRecords, surface.defaultProfileId);
+    const seeds = extractActiveBranchImplementationSeeds(branchRecords, surface.defaultProfileId, {
+      surface,
+      policy,
+      sessionId: ctx.sessionId,
+      phase: 'rebind',
+    });
     const availableHash = ctx.computeAvailableHash(seeds);
     if (options.expectedHash !== undefined && options.expectedHash !== availableHash) {
       throw new ServiceError('implementation-mismatch', 409, {
@@ -627,8 +739,23 @@ export async function executeSessionRebind(
         availableHash,
       });
     }
+    const changes: Change[] = [{ id: BINDING_KEY, value: bindingRecord(availableHash, now()) }];
+    const updatedConvs: ConversationRecord[] = [];
+    const fallbackReasons = new Map<string, BindingFallbackReason>();
+    for (const [cid, fb] of integrity.conversationFallbacks) {
+      const conv = ctx.registry.peek(cid);
+      if (conv === undefined || conv.lifecycle === 'closed') continue;
+      const updated: ConversationRecord = { ...conv, activeBinding: fb.binding };
+      changes.push(conversationChange(updated));
+      updatedConvs.push(updated);
+      fallbackReasons.set(cid, fb.reason);
+    }
     ctx.setAvailableHash(availableHash);
-    ctx.commitInternal([{ id: BINDING_KEY, value: bindingRecord(availableHash, now()) }]);
+    ctx.clearColdOpenDrifted();
+    ctx.commitInternal(changes, fallbackReasons.size > 0 ? { fallbackReasons } : undefined);
+    for (const updated of updatedConvs) {
+      ctx.registry.adoptConversation(updated);
+    }
   });
   return ctx.implementationStatus()!;
 }
@@ -686,26 +813,36 @@ export function computeSessionOpenWork(params: {
   } = params;
   let activeConversations = 0;
   let queuedInputs = 0;
-  let pendingBackfills = 0;
+  let pendingEvents = 0;
   for (const conv of registry.all()) {
     if (conv.lifecycle === 'active') activeConversations += 1;
-    pendingBackfills += conv.stagedBackfills.length;
+    pendingEvents += conv.stagedEvents.length;
     const driverQueued = drivers.get(conv.conversationId)?.queuedCount ?? 0;
     const durableQueued = loadQueuedPendingDirectives(branchRecords, conv.conversationId).length;
     queuedInputs += Math.max(driverQueued, durableQueued);
   }
   queuedInputs += countQueuedInbox(branchRecords);
   let unpairedCalls = 0;
+  let openDelegations = 0;
   const metaView = getBranchMetaView(branchRecords);
   if (metaView !== undefined) {
     for (const slot of metaView.calls()) {
       if (slot.meta.status === 'running') unpairedCalls += 1;
     }
+    for (const slot of metaView.lifecycleByKind('delegation')) {
+      if (isOpenDelegationStatus(slot.meta.status)) openDelegations += 1;
+    }
   } else {
     for (const key of branchRecords.keys()) {
-      if (!key.startsWith('call:')) continue;
-      const value = branchRecords.get(key);
-      if (isJsonObject(value) && value.status === 'running') unpairedCalls += 1;
+      if (key.startsWith('call:')) {
+        const value = branchRecords.get(key);
+        if (isJsonObject(value) && value.status === 'running') unpairedCalls += 1;
+      } else if (key.startsWith(DELEGATION_PREFIX)) {
+        const value = branchRecords.get(key);
+        if (isJsonObject(value) && typeof value.status === 'string' && isOpenDelegationStatus(value.status)) {
+          openDelegations += 1;
+        }
+      }
     }
   }
   let inFlightCompactions = 0;
@@ -718,7 +855,8 @@ export function computeSessionOpenWork(params: {
     queuedInputs,
     pendingInteractions: interactionChannel.pendingCount(),
     inFlightSidebands: inFlightSidebands.size + inFlightCompactions,
-    pendingBackfills,
-    closing: closed || hasClosingConversations,
+    pendingEvents,
+    openDelegations,
+    closing: closed || hasClosingConversations || hasActiveSubtreeCloseIntent(branchRecords),
   };
 }

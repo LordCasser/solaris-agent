@@ -17,7 +17,6 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
             "profileId"
                 | "conversationId"
                 | "retention"
-                | "initialMessage"
                 | "prompt"
                 | "remainingDepth"
                 | "allowAskUser"
@@ -25,7 +24,6 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
                 | "skills"
                 | "model"
                 | "effort"
-                | "instructions"
         ) {
             return Err(Error::new("invalid-arguments", 400).with_details(json!({"field": k})));
         }
@@ -50,17 +48,14 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
             .ok_or_else(|| Error::new("invalid-arguments", 400))?;
         out["retention"] = json!(s);
     }
-    if let Some(init) = obj.get("initialMessage").filter(|v| !v.is_null()) {
-        let s = init
-            .as_str()
-            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-        out["initialMessage"] = json!(s);
-    } else if let Some(prompt) = obj.get("prompt").filter(|v| !v.is_null()) {
+    if let Some(prompt) = obj.get("prompt").filter(|v| !v.is_null()) {
         let s = prompt
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-        out["initialMessage"] = json!(s);
+            .ok_or_else(|| {
+                Error::new("invalid-arguments", 400).with_details(json!({"field": "prompt"}))
+            })?;
+        out["prompt"] = json!(s);
     }
     if let Some(rem) = obj.get("remainingDepth").filter(|v| !v.is_null()) {
         let n = rem
@@ -122,12 +117,6 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
                 );
             }
         }
-    }
-    if let Some(inst) = obj.get("instructions").filter(|v| !v.is_null()) {
-        let s = inst
-            .as_str()
-            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-        out["instructions"] = json!(s);
     }
     Ok(out)
 }

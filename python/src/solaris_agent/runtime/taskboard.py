@@ -8,9 +8,9 @@ from ..definitions.profile import ProfileDefinition
 from ..definitions.tool import ToolDefinition
 from ..errors import ServiceError
 from ..records.conversation import conversation_change, message_change
-from ..records.synthetic import (
-    build_task_board_clean_reminder_exchange,
-    materialize_synthetic_pair,
+from ..records.runtime_event import (
+    build_task_board_settle_reminder_event,
+    materialize_runtime_event,
 )
 from ..records.task_board import (
     TASK_BOARD_STATUSES,
@@ -200,20 +200,19 @@ async def check_task_board_clean_on_settle(
         cur = host.get_conversation(conversation_id)
         if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(conversation_id):
             return False
-        ex = build_task_board_clean_reminder_exchange(
+        ev = build_task_board_settle_reminder_event(
             rev=board["rev"],
             in_progress_ids=in_progress_ids,
         )
         idx = cur["messageCount"]
-        a_msg, t_msg = materialize_synthetic_pair(
-            ex, start_index=idx, turn_id=turn_id, request_id=request_id
+        ev_msg = materialize_runtime_event(
+            ev, index=idx, turn_id=turn_id, request_id=request_id
         )
         upd = clone(cur)
-        upd["messageCount"] = idx + 2
+        upd["messageCount"] = idx + 1
         upd["updatedAt"] = now()
         host.commit_changes([
-            message_change(conversation_id, a_msg),
-            message_change(conversation_id, t_msg),
+            message_change(conversation_id, ev_msg),
             conversation_change(upd),
         ])
         return True

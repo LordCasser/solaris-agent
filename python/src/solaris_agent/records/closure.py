@@ -5,12 +5,14 @@ from typing import Any
 
 from .conversation import (
     CONVERSATION_PREFIX,
+    SUBTREE_CLOSE_PREFIX,
     load_conversation_messages,
     load_pending_directives,
     parse_message_key,
     parse_pending_directive_key,
     parse_turn_key,
 )
+from .delegation import DELEGATION_PREFIX, OPEN_DELEGATION_STATUSES
 from .interaction import INTERACTION_PREFIX, load_interactions
 
 
@@ -27,10 +29,12 @@ def point_ready(
 
     Checked invariants:
     - Zero active conversations (or paused conversations with running turns).
+    - Zero non-empty ``stagedEvents`` on any conversation.
     - Zero running ``conv:*:turn:*`` records.
     - Zero running ``call:*`` records.
     - Zero pending ``interaction:*`` records.
     - Zero queued ``conv:*:pending-directive:*`` records.
+    - Zero open (``queued`` or ``running``) ``delegation:*`` records.
     - Zero unpaired ``assistant.toolCalls`` across all conversations.
     """
     eff_journal = journal if journal is not None else getattr(records, "_journal", None)
@@ -59,6 +63,8 @@ def point_ready(
                 continue
             if val.get("lifecycle") == "active":
                 return False
+            if val.get("stagedEvents"):
+                return False
             conv_ids.append(val["conversationId"])
         elif ":turn:" in key and parse_turn_key(key) is not None:
             val = _get(key)
@@ -75,6 +81,14 @@ def point_ready(
         elif ":pending-directive:" in key and parse_pending_directive_key(key) is not None:
             val = _get(key)
             if isinstance(val, dict) and val.get("status") == "queued":
+                return False
+        elif key.startswith(DELEGATION_PREFIX):
+            val = _get(key)
+            if isinstance(val, dict) and val.get("status") in OPEN_DELEGATION_STATUSES:
+                return False
+        elif key.startswith(SUBTREE_CLOSE_PREFIX):
+            val = _get(key)
+            if isinstance(val, dict) and val.get("status") == "closing":
                 return False
 
     for cid in conv_ids:

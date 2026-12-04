@@ -1187,8 +1187,8 @@ test('v0.9.0 T7: terminal read_artifact (multibyte limit=1..3 advance, <=8192 es
 // 7. Structural `implementation_hash` v6, `BINDING_KEY` Reconciliation, `rewind` Drift Guard & Diagnostics
 // ============================================================================
 
-test('v0.9.0 T8: structural implementation_hash v6 (soft edits zero 409, M1<->M2 & rewind+spawn reconciliation, offline frozen-branch drift guard, diagnostics & exact rebind errors)', async t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 6);
+test('v0.9.0 T8: structural implementation_hash v7 (soft edits zero 409, M1<->M2 & rewind+spawn reconciliation, offline frozen-branch drift guard, diagnostics & exact rebind errors)', async t => {
+  assert.equal(SESSION_SCHEMA_VERSION, 7);
   const dataDir = tempDataDir(t, 'solaris-v090-impl-v6-');
 
   const coreToolV1 = defineTool({

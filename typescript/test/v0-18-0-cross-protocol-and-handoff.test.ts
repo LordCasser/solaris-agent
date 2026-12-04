@@ -28,7 +28,6 @@ test('v0.18.0 Pillar 2.1: isSameOriginModel, chat-completions foreign reasoning 
   assert.equal(isSameOriginModel({ model: 'p/m1', modelBindingHash: hashA }, 'p/m1', hashB), false, 'same key with different gateway hash MUST be foreign');
   assert.equal(isSameOriginModel({ model: 'p/m1', modelBindingHash: hashA }, 'p/m2', hashA), false);
   assert.equal(isSameOriginModel({ model: 'p/m1' }, 'p/m1', hashA), true, 'legacy message without hash falls back to model key');
-  assert.equal(isSameOriginModel({ model: 'p/m1', synthetic: true }, 'p/m1', hashA), false, 'synthetic messages are NEVER same-origin');
 
   const mixedPayload: ModelPayload = {
     model: 'ds-r1',
@@ -161,18 +160,11 @@ test('v0.18.0 Pillar 2.1: isSameOriginModel, chat-completions foreign reasoning 
   assert.ok(estSameOrigin - estForeign >= 9_000, `same-origin (${estSameOrigin}) must exceed foreign (${estForeign}) by reasoning footprint`);
 });
 
-test('v0.18.0 Pillar 2.2: buildProtocolToolIdMap fast/slow paths (ignoring synthetic IDs) & sanitizeWireToolArguments across all 3 protocols', () => {
-  // 1) Fast path: compliant real IDs + long synthetic ID -> returns empty map (zero KV cache perturbation!)
-  const longSynId = 'syn_compacted_anchor_' + 'x'.repeat(80) + ':special/chars';
+test('v0.18.0 Pillar 2.2: buildProtocolToolIdMap fast/slow paths (ignoring native events) & sanitizeWireToolArguments across all 3 protocols', () => {
+  // 1) Fast path: compliant real IDs + native runtime event -> returns empty map (zero KV cache perturbation!)
   const compliantMessages: ModelPayload['messages'] = [
     { role: 'user', content: 'go' },
-    {
-      role: 'assistant',
-      synthetic: true,
-      content: '',
-      toolCalls: [{ id: longSynId, name: 'compacted_context_anchor', arguments: '{}' }],
-    },
-    { role: 'tool', synthetic: true, callId: longSynId, name: 'compacted_context_anchor', content: 'summary' },
+    { role: 'event', event: 'compacted_context_anchor', content: 'summary' },
     {
       role: 'assistant',
       content: '',
@@ -321,10 +313,10 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   await session.whenIdle();
 
   const msgsA = main.rawMessages();
-  const handoffToolsA = msgsA.filter(m => m.role === 'tool' && m.synthetic === true && m.name === 'route_handoff');
-  assert.equal(handoffToolsA.length, 1, 'mid-turn route switch MUST append exactly 1 route_handoff');
-  assert.ok(handoffToolsA[0]!.content.includes('not a new user request or permission'));
-  const realAsstsA = msgsA.filter(m => m.role === 'assistant' && m.synthetic !== true);
+  const handoffEventsA = msgsA.filter(m => m.role === 'event' && m.event === 'route_handoff');
+  assert.equal(handoffEventsA.length, 1, 'mid-turn route switch MUST append exactly 1 route_handoff');
+  assert.ok(handoffEventsA[0]!.content.includes('not a new user request or permission'));
+  const realAsstsA = msgsA.filter(m => m.role === 'assistant');
   assert.ok(realAsstsA.every(a => typeof a.modelBindingHash === 'string' && a.modelBindingHash.length === 64));
 
   // Verify wire projection of step 2 has `<runtime_event name="route_handoff">` as user message & strips m1 reasoning!
@@ -341,8 +333,8 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   release.resolve();
   await session.whenIdle();
 
-  const handoffToolsB = main.rawMessages().filter(m => m.role === 'tool' && m.synthetic === true && m.name === 'route_handoff');
-  assert.equal(handoffToolsB.length, 1, 'pure effort switch MUST NOT append route_handoff');
+  const handoffEventsB = main.rawMessages().filter(m => m.role === 'event' && m.event === 'route_handoff');
+  assert.equal(handoffEventsB.length, 1, 'pure effort switch MUST NOT append route_handoff');
 
   // Case C: `paused` after tool receipt -> silent `configure({ model: 'prov/m1' })` -> `resume()` (0 new steer/inbox) -> appends 1 route_handoff!
   entered = Promise.withResolvers<void>();
@@ -359,8 +351,8 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   await main.resume();
   await session.whenIdle();
 
-  const handoffToolsC = main.rawMessages().filter(m => m.role === 'tool' && m.synthetic === true && m.name === 'route_handoff');
-  assert.equal(handoffToolsC.length, 2, 'paused -> configure(new model) -> resume() MUST emit single route_handoff even with zero steer/inbox');
+  const handoffEventsC = main.rawMessages().filter(m => m.role === 'event' && m.event === 'route_handoff');
+  assert.equal(handoffEventsC.length, 2, 'paused -> configure(new model) -> resume() MUST emit single route_handoff even with zero steer/inbox');
 
   // Case D: Same-key gateway hot-switch (`baseUrl` changed on `prov/m1` while paused -> resume) -> appends 1 route_handoff!
   entered = Promise.withResolvers<void>();
@@ -379,6 +371,6 @@ test('v0.18.0 Pillar 2.3: single atomic route_handoff on mid-turn route switch &
   await main.resume();
   await session.whenIdle();
 
-  const handoffToolsD = main.rawMessages().filter(m => m.role === 'tool' && m.synthetic === true && m.name === 'route_handoff');
-  assert.equal(handoffToolsD.length, 3, 'same-key gateway hot-switch MUST trigger route_handoff via modelBindingHash mismatch');
+  const handoffEventsD = main.rawMessages().filter(m => m.role === 'event' && m.event === 'route_handoff');
+  assert.equal(handoffEventsD.length, 3, 'same-key gateway hot-switch MUST trigger route_handoff via modelBindingHash mismatch');
 });

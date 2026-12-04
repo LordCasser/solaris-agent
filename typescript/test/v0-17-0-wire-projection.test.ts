@@ -1,15 +1,13 @@
-/** v0.17.0 Pillar 1: Shared L2 wire projection across chat-completions, anthropic-messages, and openai-responses. */
+/** v0.17.0 / v0.19.0 Pillar 1: Shared L2 wire projection across chat-completions, anthropic-messages, and openai-responses. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { wireAnthropicMessagesInput } from '../src/llm/anthropicMessages.js';
 import { wireOpenaiResponsesInput } from '../src/llm/openaiResponses.js';
 import {
-  clearRealToolCalls,
   extractAssistantText,
   hasLiveImagePart,
   liveImagePart,
-  recordSyntheticCalls,
-  resolveSyntheticToolProjection,
+  projectRuntimeEvent,
   stripTrailingLayer7Notices,
 } from '../src/llm/projection.js';
 import { estimateImagePartTokens, estimateInputTokens, wireInput } from '../src/llm/protocol.js';
@@ -17,21 +15,13 @@ import type { ImageMediaType, ModelMessage, ModelPayload } from '../src/llm/type
 
 const TINY_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
-test('v0.17.0 L2 projection: Layer 7 stripping, synthetic->user projection, orphan ID anti-hijack, and orphan fallback name across all 3 protocols', () => {
+test('v0.17.0 L2 projection: Layer 7 stripping and native role=event -> user projection across all 3 protocols', () => {
   const messages: ModelMessage[] = [
     { role: 'system', content: 'sys' },
     // Compaction anchor with interleaved [text, image, text]
     {
-      role: 'assistant',
-      synthetic: true,
-      content: '',
-      toolCalls: [{ id: 'syn_cmp', name: 'compacted_context_anchor', arguments: '{"units":"u_1..u_2"}' }],
-    },
-    {
-      role: 'tool',
-      synthetic: true,
-      callId: 'syn_cmp',
-      name: 'compacted_context_anchor',
+      role: 'event',
+      event: 'compacted_context_anchor',
       content: 'FALLBACK_UNUSED',
       parts: [
         { type: 'text', text: 'Anchor part A' },
@@ -40,14 +30,7 @@ test('v0.17.0 L2 projection: Layer 7 stripping, synthetic->user projection, orph
       ],
     },
     { role: 'user', content: 'Proceed now' },
-    // Orphan synthetic assistant declaring id 'collide_1' (no paired synthetic tool follows!)
-    {
-      role: 'assistant',
-      synthetic: true,
-      content: '',
-      toolCalls: [{ id: 'collide_1', name: 'conversation_inbox_delivery', arguments: '{"k":1}' }],
-    },
-    // Real assistant reuses 'collide_1' -> clearRealToolCalls MUST evict 'collide_1' from syntheticCalls!
+    // Real tool exchange 1
     {
       role: 'assistant',
       model: 'prov/m1',
@@ -60,19 +43,11 @@ test('v0.17.0 L2 projection: Layer 7 stripping, synthetic->user projection, orph
       name: 'real_lookup',
       content: '{"hit":true}',
     },
-    // Synthetic pair with id 'reused_2' consumed & deleted, then real tool reuses 'reused_2'
+    // Native runtime event between two real tool exchanges
     {
-      role: 'assistant',
-      synthetic: true,
-      content: '',
-      toolCalls: [{ id: 'reused_2', name: 'conversation_inbox_delivery', arguments: '{"from":"w1"}' }],
-    },
-    {
-      role: 'tool',
-      synthetic: true,
-      callId: 'reused_2',
-      name: 'conversation_inbox_delivery',
-      content: '{"msg":"hi"}',
+      role: 'event',
+      event: 'conversation_inbox_delivery',
+      content: '{"from":"w1","msg":"hi"}',
     },
     {
       role: 'assistant',
@@ -86,63 +61,45 @@ test('v0.17.0 L2 projection: Layer 7 stripping, synthetic->user projection, orph
       name: 'real_lookup',
       content: '{"hit":2}',
     },
-    // Orphan synthetic tool WITH name and WITHOUT name
+    // Named runtime event and empty-name fallback
     {
-      role: 'tool',
-      synthetic: true,
-      callId: 'orphan_named',
-      name: 'completion_settle_feedback',
+      role: 'event',
+      event: 'completion_settle_feedback',
       content: 'Check edge cases',
     },
     {
-      role: 'tool',
-      synthetic: true,
-      callId: 'orphan_unnamed',
+      role: 'event',
+      event: '',
       content: 'Generic event payload',
     },
     // Trailing Layer 7 notices (2 consecutive)
     {
-      role: 'assistant',
-      synthetic: true,
-      content: '',
-      toolCalls: [{ id: 'l7_1', name: 'task_board_notice', arguments: '{}' }],
-    },
-    {
-      role: 'tool',
-      synthetic: true,
-      callId: 'l7_1',
+      role: 'event',
+      event: 'task_board_notice',
       content: '<task_board>item 1</task_board>',
     },
     {
-      role: 'assistant',
-      synthetic: true,
-      content: '',
-      toolCalls: [{ id: 'l7_2', name: 'tool_changes_notice', arguments: '{}' }],
-    },
-    {
-      role: 'tool',
-      synthetic: true,
-      callId: 'l7_2',
+      role: 'event',
+      event: 'tool_changes_notice',
       content: '<tool_changes>added x</tool_changes>',
     },
   ];
 
-  // Verify stripTrailingLayer7Notices order preservation & non-empty callId requirement
+  // Verify stripTrailingLayer7Notices order preservation
   const stripped = stripTrailingLayer7Notices(messages);
   assert.deepEqual(stripped.trailingNotices, [
     '<task_board>item 1</task_board>',
     '<tool_changes>added x</tool_changes>',
   ]);
-  assert.equal(stripped.durableMessages.length, messages.length - 4);
+  assert.equal(stripped.durableMessages.length, messages.length - 2);
 
-  // Empty callId Layer 7 pair MUST NOT be stripped
-  const emptyIdStripped = stripTrailingLayer7Notices([
+  // Non-Layer-7 trailing event MUST NOT be stripped
+  const nonLayer7Stripped = stripTrailingLayer7Notices([
     { role: 'user', content: 'hi' },
-    { role: 'assistant', synthetic: true, content: '', toolCalls: [{ id: '', name: 'task_board_notice', arguments: '{}' }] },
-    { role: 'tool', synthetic: true, callId: '', content: 'nope' },
+    { role: 'event', event: 'completion_settle_feedback', content: 'keep me' },
   ]);
-  assert.equal(emptyIdStripped.trailingNotices.length, 0);
-  assert.equal(emptyIdStripped.durableMessages.length, 3);
+  assert.equal(nonLayer7Stripped.trailingNotices.length, 0);
+  assert.equal(nonLayer7Stripped.durableMessages.length, 2);
 
   const payload: ModelPayload = { model: 'm1', messages, maxOutputTokens: 2048 };
 
@@ -164,7 +121,7 @@ test('v0.17.0 L2 projection: Layer 7 stripping, synthetic->user projection, orph
   assert.equal(firstBlocks[1]!.type, 'image_url');
   assert.equal(firstBlocks[2]!.text, 'Anchor part B');
   assert.equal(firstBlocks[3]!.text, 'Proceed now');
-  // Tail user has orphan named, orphan unnamed, and trailing Layer 7 notices in order
+  // Tail user has named event, fallback unnamed event, and trailing Layer 7 notices in order
   const chatTailUser = chatWire.messages.at(-1)!;
   assert.equal(chatTailUser.role, 'user');
   const tailText = String(chatTailUser.content);
@@ -217,16 +174,20 @@ test('v0.17.0 L2 projection: Layer 7 stripping, synthetic->user projection, orph
   assert.equal(respTailTexts.at(-1), '<tool_changes>added x</tool_changes>');
 
   // Direct unit check of helper primitives
-  const synMap = new Map();
-  recordSyntheticCalls([{ id: 'x1', name: 'ev', arguments: '{}' }], synMap);
-  clearRealToolCalls([{ id: 'x1', name: 'real', arguments: '{}' }], synMap);
-  assert.equal(resolveSyntheticToolProjection({ role: 'tool', callId: 'x1', content: 'real' }, synMap), null);
+  const projEvent = projectRuntimeEvent({ role: 'event', event: 'delegation_settled', content: '{"status":"completed"}' });
+  assert.deepEqual(projEvent, {
+    kind: 'runtime_event',
+    event: 'delegation_settled',
+    text: '<runtime_event name="delegation_settled">{"status":"completed"}</runtime_event>',
+    liveImages: [],
+    parts: [{ type: 'text', text: '<runtime_event name="delegation_settled">{"status":"completed"}</runtime_event>' }],
+  });
   assert.equal(extractAssistantText({ role: 'assistant', content: 'fallback', blocks: [{ type: 'text', text: '' }] }), 'fallback');
   assert.equal(extractAssistantText({ role: 'assistant', content: 'ignored', blocks: [{ type: 'text', text: 'A' }, { type: 'text', text: 'B' }] }), 'AB');
 });
 
-test('v0.17.0 chat-completions: consecutive assistant merging, synthetic reasoning suppression, P0-1 real tool image degradation, empty text fallback, and hasLiveImagePart token estimation', () => {
-  // 1) Consecutive no-tool_calls assistant merging & synthetic reasoning suppression
+test('v0.17.0 chat-completions: consecutive assistant merging, foreign reasoning suppression, P0-1 real tool image degradation, empty text fallback, and hasLiveImagePart token estimation', () => {
+  // 1) Consecutive no-tool_calls assistant merging & foreign reasoning suppression
   const payload: ModelPayload = {
     model: 'ds-r1',
     activeModelKey: 'ds/ds-r1',
@@ -239,14 +200,14 @@ test('v0.17.0 chat-completions: consecutive assistant merging, synthetic reasoni
         content: 'First reply',
         blocks: [{ type: 'reasoning', text: 'Thought 1' }, { type: 'text', text: 'First reply' }],
       },
-      // Synthetic assistant with non-empty text + reasoning block -> MUST NOT emit/merge reasoning_content, merges text cleanly
+      // Foreign-model assistant with non-empty text + reasoning block -> MUST NOT emit/merge reasoning_content, merges text cleanly
       {
         role: 'assistant',
-        synthetic: true,
-        content: 'Synthetic note',
+        model: 'other/foreign',
+        content: 'Foreign note',
         blocks: [{ type: 'reasoning', text: 'SHOULD_NEVER_EMIT' }],
       },
-      // Another real assistant with reasoning -> merges content & reasoning with '\n\n'
+      // Another same-origin assistant with reasoning -> merges content & reasoning with '\n\n'
       {
         role: 'assistant',
         model: 'ds/ds-r1',
@@ -285,7 +246,7 @@ test('v0.17.0 chat-completions: consecutive assistant merging, synthetic reasoni
   assert.equal(wire.messages.length, 5);
   assert.equal(wire.messages[0]!.role, 'user');
   assert.equal(wire.messages[1]!.role, 'assistant');
-  assert.equal(wire.messages[1]!.content, 'First reply\n\nSynthetic note\n\nSecond reply');
+  assert.equal(wire.messages[1]!.content, 'First reply\n\nForeign note\n\nSecond reply');
   assert.equal(wire.messages[1]!.reasoning_content, 'Thought 1\n\nThought 2');
   assert.equal(wire.messages[2]!.role, 'assistant');
   assert.ok(Array.isArray(wire.messages[2]!.tool_calls));
@@ -297,16 +258,17 @@ test('v0.17.0 chat-completions: consecutive assistant merging, synthetic reasoni
   assert.equal(userBlocks[0]!.text, 'Inspect this fallback text');
   assert.equal(userBlocks[1]!.type, 'image_url');
 
-  // Standalone synthetic assistant NEVER emits reasoning_content
-  const synthOnly = wireInput({
+  // Foreign-origin assistant NEVER emits reasoning_content
+  const foreignOnly = wireInput({
     model: 'ds-r1',
+    activeModelKey: 'ds/ds-r1',
     maxOutputTokens: 128,
     messages: [
       { role: 'user', content: 'hi' },
-      { role: 'assistant', synthetic: true, content: 'note', blocks: [{ type: 'reasoning', text: 'hidden' }] },
+      { role: 'assistant', model: 'other/foreign', content: 'note', blocks: [{ type: 'reasoning', text: 'hidden' }] },
     ],
   }) as { messages: Array<Record<string, unknown>> };
-  assert.equal('reasoning_content' in synthOnly.messages[1]!, false);
+  assert.equal('reasoning_content' in foreignOnly.messages[1]!, false);
 
   // 2) Unified liveImagePart / hasLiveImagePart + estimateInputTokens accuracy
   assert.equal(liveImagePart({ type: 'image', mediaType: '' as ImageMediaType, data: TINY_PNG_B64 }), null);
@@ -427,15 +389,8 @@ test('v0.17.0 anthropic-messages: [Conversation context] shim alignment, merged-
           ],
         },
         {
-          role: 'assistant',
-          synthetic: true,
-          content: '',
-          toolCalls: [{ id: 'l7_tb', name: 'task_board_notice', arguments: '{}' }],
-        },
-        {
-          role: 'tool',
-          synthetic: true,
-          callId: 'l7_tb',
+          role: 'event',
+          event: 'task_board_notice',
           content: '<task_board>pending</task_board>',
         },
       ],

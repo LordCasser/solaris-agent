@@ -182,10 +182,10 @@ def test_sigkill_mid_tool_recovery_repairs_and_pairs_receipt(tmp_path: Path):
             rec = await sess.recover()
             assert "main" in rec["recoveredConversations"]
             assert sess.conversations.foreground().record()["lifecycle"] == "idle"
-            # Paired tool receipt exists for crashed hang_tool!
+            # Paired tool receipt exists for crashed non-idempotent hang_tool (interrupted-unknown)!
             tool_msgs = [m for m in sess.messages("main") if m["role"] == "tool"]
             assert len(tool_msgs) == 1
-            assert "interrupted-by-crash" in tool_msgs[0]["content"]
+            assert "interrupted-unknown" in tool_msgs[0]["content"]
             assert len(sess.safe_points()) >= 2
 
             await sess.submit("continue after crash")
@@ -222,7 +222,7 @@ def test_sigkill_p0_c_mixed_batch_commit2_preserved_before_commit3(tmp_path: Pat
             assert "SAVED_AT_COMMIT_2" in tool_msgs[0]["content"]
             assert tool_msgs[0]["isError"] is False
             assert tool_msgs[1]["callId"] == "s1"
-            assert "interrupted-by-crash" in tool_msgs[1]["content"]
+            assert "interrupted-unknown" in tool_msgs[1]["content"]
             await sess.close()
         finally:
             await srv.close()

@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ...llm.projection import is_same_origin_model
-from ...records.media import project_parts_for_model
+from ...llm.projection import is_same_origin_model, merge_event_text
+from ...records.media import format_omitted_image_placeholder, project_parts_for_model
 from ..prompts import (
     ask_user_prompt,
     baseline_prompt,
@@ -21,21 +21,23 @@ from .units import project_effective_messages
 _MANAGE_AND_COMMUNICATE_PROMPT = (
     "<conversation_collaboration>\n"
     "Coordinate with other conversations and manage existing descendants using the mounted `conversation_*` tools:\n"
-    "- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt`) or suspend zero-slot waiting for settlement/messages (`wait: true`).\n"
+    "- `conversation_observe`: inspect target conversation status (`wait: false`, including `lastTurnId`, `acceptsSend`, and `closedAt`) or suspend zero-slot waiting for settlement/messages (`wait: true`).\n"
     "- `conversation_ask`: ask a read-only question against another conversation's closed context without interrupting its active turn (remains available even on closed conversations).\n"
-    "- `conversation_send`: deliver a message to another conversation's inbox (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).\n"
+    "- `conversation_delegate`: formally assign a dedicated delegated turn to an open conversation (returns a `delegationRef`, queues if busy without colliding with `inbox`, and automatically reports completion back to your turn via `delegation_settled`). Rejects `closed` (`target-closed`) and `paused` (`target-paused`) targets.\n"
+    "- `conversation_send`: deliver an informational message to another conversation's inbox without creating a delegation contract (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).\n"
     "- `conversation_cancel`: cancel a strict descendant conversation subtree (persistent descendants return to `idle` rather than closing).\n"
     "- `conversation_close`: permanently close a strict descendant conversation subtree, releasing its active child slot while keeping its history readable via `conversation_ask`.\n"
-    "Paired `conversation_consulted` and `conversation_inbox_delivery` tool exchanges in history record prior cross-conversation consultations and inbound messages.\n"
+    "Runtime event messages (`conversation_consulted`, `conversation_inbox_delivery`, `delegation_assigned`, `delegation_settled`) in history record cross-conversation consultations, inbound inbox messages, and formal delegation lifecycle events.\n"
     "</conversation_collaboration>"
 )
 
 _COMMUNICATION_ONLY_PROMPT = (
     "<conversation_collaboration>\n"
     "You have cross-conversation communication capabilities:\n"
-    "- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt`) or suspend zero-slot waiting (`wait: true`).\n"
+    "- `conversation_observe`: inspect target conversation status (`wait: false`, including `lastTurnId`, `acceptsSend`, and `closedAt`) or suspend zero-slot waiting (`wait: true`).\n"
     "- `conversation_ask`: ask a read-only question against another conversation's closed context (remains available even on closed conversations).\n"
-    "- `conversation_send`: deliver durable inbox messages to open conversations (closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).\n"
+    "- `conversation_delegate`: formally assign a dedicated delegated turn to an open conversation (tracked via `delegationRef` and auto-reported back upon settlement; rejects `closed` and `paused` targets).\n"
+    "- `conversation_send`: deliver informational durable inbox messages to open conversations without delegation tracking (closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).\n"
     "</conversation_collaboration>"
 )
 
@@ -191,21 +193,14 @@ def provider_tool_receipt_messages(
                 t_entry["parts"] = projected_parts
             if m.get("isError") is True:
                 t_entry["isError"] = True
-            if m.get("synthetic") is True:
-                t_entry["synthetic"] = True
             wire.append(t_entry)
         elif role == "assistant":
-            is_synthetic = m.get("synthetic") is True
             origin_model = m.get("model")
             origin_hash = m.get("modelBindingHash")
             if target_model_key is not None:
                 same_origin = is_same_origin_model(m, target_model_key, target_model_binding_hash)
             else:
-                same_origin = (
-                    (not is_synthetic)
-                    and isinstance(origin_model, str)
-                    and origin_model != ""
-                )
+                same_origin = isinstance(origin_model, str) and origin_model != ""
             projected_blocks: list[dict[str, Any]] = []
             for b in m.get("blocks") or ():
                 if same_origin:
@@ -236,9 +231,48 @@ def provider_tool_receipt_messages(
                     }
                     for tc in m["toolCalls"]
                 ]
-            if m.get("synthetic") is True:
-                entry["synthetic"] = True
             wire.append(entry)
+        elif role == "event":
+            raw_content = m.get("content", "")
+            raw_parts = m.get("parts")
+            base_text = merge_event_text(raw_content, raw_parts)
+            projected_parts = None
+            if isinstance(raw_parts, list) and raw_parts:
+                if supports_image:
+                    _, proj_parts = project_parts_for_model(
+                        raw_parts,
+                        supports_image=True,
+                        artifacts_dir=artifacts_dir,
+                        hydrate_artifacts=hydrate_artifacts,
+                    )
+                    img_parts = (
+                        [p for p in proj_parts if isinstance(p, dict) and p.get("type") == "image"]
+                        if proj_parts
+                        else []
+                    )
+                    projected_parts = img_parts or None
+                    content = base_text
+                else:
+                    img_placeholders = [
+                        format_omitted_image_placeholder(p)
+                        for p in raw_parts
+                        if isinstance(p, dict) and p.get("type") == "image"
+                    ]
+                    if img_placeholders:
+                        placeholder_str = "\n".join(img_placeholders)
+                        content = f"{base_text}\n{placeholder_str}" if base_text else placeholder_str
+                    else:
+                        content = base_text
+            else:
+                content = base_text
+            ev_entry: dict[str, Any] = {
+                "role": "event",
+                "event": m.get("event", "runtime_event"),
+                "content": content,
+            }
+            if projected_parts is not None:
+                ev_entry["parts"] = projected_parts
+            wire.append(ev_entry)
         else:
             content = m.get("content", "")
             projected_parts = None
@@ -268,7 +302,7 @@ def build_model_messages(
     system_prompt: str,
     raw_messages: list[dict[str, Any]],
     compaction_view: dict[str, Any] | None = None,
-    staged_backfills: list[dict[str, Any]] | None = None,
+    staged_events: list[dict[str, Any]] | None = None,
     scheduling_messages: list[dict[str, Any]] | None = None,
     supports_image: bool = True,
     artifacts_dir: Path | None = None,
@@ -277,7 +311,7 @@ def build_model_messages(
     target_model_binding_hash: str | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble full wire message list ``[system, ...effective_history, ...scheduling_deliveries]``."""
-    projected = project_effective_messages(raw_messages, compaction_view, staged_backfills)
+    projected = project_effective_messages(raw_messages, compaction_view, staged_events)
     wire = [{"role": "system", "content": system_prompt}]
     wire.extend(
         provider_tool_receipt_messages(

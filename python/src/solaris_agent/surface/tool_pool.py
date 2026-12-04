@@ -12,6 +12,7 @@ from ..definitions.tool import (
     TOOL_NAME,
     ToolDefinition,
     ToolDelivery,
+    is_reserved_tool_name,
 )
 from ..errors import ServiceError
 from ..records import timeline
@@ -251,7 +252,7 @@ def validate_overrides_patch(patch: Any) -> tuple[dict[str, str], dict[str, str]
             if (
                 not isinstance(tname, str)
                 or TOOL_NAME.fullmatch(tname) is None
-                or tname in RESERVED_TOOL_NAMES
+                or is_reserved_tool_name(tname)
             ):
                 raise ServiceError("invalid-override", 400, {"tool": tname})
             if not isinstance(state, str) or state not in VALID_OVERRIDE_STATES:
@@ -762,7 +763,7 @@ def find_last_announced_tool_pool(
             return None
         for m_idx in reversed(sec.active_sorted_message_indices(conversation_id)):
             m_meta = conv_map[m_idx][1]
-            if m_meta.get("role") != "assistant" or m_meta.get("synthetic") is True:
+            if m_meta.get("role") != "assistant":
                 continue
             resp_ref = m_meta.get("responseRef")
             if not isinstance(resp_ref, str) or not resp_ref:
@@ -783,7 +784,7 @@ def find_last_announced_tool_pool(
 
     msgs = load_conversation_messages(records, conversation_id)
     for msg in reversed(msgs):
-        if msg.get("role") != "assistant" or msg.get("synthetic") is True:
+        if msg.get("role") != "assistant":
             continue
         resp_ref = msg.get("responseRef")
         if not isinstance(resp_ref, str) or not resp_ref:

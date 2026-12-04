@@ -36,10 +36,14 @@ REQUIRED_ENTRIES = (
     "src/llm/wire.rs",
     "src/util/json.rs",
     "src/definitions/skill.rs",
+    "src/records/delegation.rs",
+    "src/records/runtime_event.rs",
     "src/records/summary.rs",
+    "src/runtime/collaboration/delegate.rs",
     "src/observation/indexed.rs",
     "src/server/readonly.rs",
     "src/session/inspector.rs",
+    "src/surface/binding_fallback.rs",
     "src/surface/skill_loader.rs",
     "src/surface/skill_parser.rs",
     "src/surface/snapshot.rs",
@@ -71,6 +75,9 @@ REQUIRED_ENTRIES = (
     "tests/v0_18_0_model_lifecycle_and_configure.rs",
     "tests/v0_18_0_cross_protocol_and_route_handoff.rs",
     "tests/v0_18_0_compaction_calibration_and_surface_gate.rs",
+    "tests/v0_19_0_schema_v7_events_and_delegated_turns.rs",
+    "tests/v0_19_0_pillar4_model_defaults_fallback_and_hardening.rs",
+    "tests/v0_19_0_review_fixes.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -120,9 +127,10 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind,
-    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BranchSummary, CompactOptions, CompactionOptions,
-    CompletionPolicy, ContextOptions, ConversationConfigurePatch, EffortOverride,
-    MaxOutputTokensOverride,
+    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BindingFallbackContext, BindingFallbackDecision,
+    BindingFallbackFn, BindingFallbackPhase, BindingFallbackPolicy, BindingFallbackReason,
+    BranchSummary, CompactOptions, CompactionOptions, CompletionPolicy, ContextOptions,
+    ConversationConfigurePatch, EffortOverride, MaxOutputTokensOverride,
     CreateConversationOptions, CreateSessionOptions, CustomProxyConfig,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
     DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
@@ -132,21 +140,23 @@ use solaris_agent::{
     KnowledgeOptions, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_CONTEXT_RATIO,
     MIN_BATCH_PER_CALL_OUTPUT_BYTES, MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, MIN_TOOL_OUTPUT_BYTES,
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
-    MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelRetryOptions, ModelStream,
-    OverrideScope, ParseSkillOptions, PostEventOptions, ProbeOptions, ProfileOptions, Protocol,
-    ProxyConfig, ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, SESSION_SCHEMA_VERSION,
+    MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelCapabilitySummary,
+    ModelDefaultsSnapshot, ModelRetryOptions, ModelStream, OverrideScope,
+    PERSISTENT_RUNTIME_EVENT_KINDS, ParseSkillOptions, PostEventOptions, ProbeOptions,
+    ProfileModelDefaults, ProfileOptions, Protocol, ProxyConfig, RUNTIME_EVENT_KINDS,
+    ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, RuntimeEventSpec, SESSION_SCHEMA_VERSION,
     SKILL_INLINE_RECEIPT_BYTES, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
     SessionSummaryStatus, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
     SkillDefinition, SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
     SkillReloadEvent, SkillReloadResult, SkillTransformFn, SkillWatchOptions, SpawnResolution,
     SpawnResolveContext, StorageLayout, StorageLockScope, StorageOptions,
-    TOOL_OUTPUT_BYTES_PER_TOKEN, TaskBoardConfig, TaskBoardVisibility, ToolDelivery,
-    ToolDiscoveryMode, ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolFactsOptions,
-    ToolGroupUpdate, ToolListFilter, ToolOptions, ToolOverrideState, ToolOwner, ToolPoolConfig,
-    ToolPoolMode, ToolSchedulingOptions, ToolStatus, TurnSettleContext, UpdateMetadataOptions,
-    UpdateSurfacePatch, create_agent_server, define_profile, define_tool, discover_skills,
-    parse_skill_dir, parse_skill_markdown, resolve_single_tool_output_limit,
-    resolve_tool_output_limit,
+    TOOL_OUTPUT_BYTES_PER_TOKEN, TRANSIENT_RUNTIME_EVENT_KINDS, TaskBoardConfig,
+    TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions,
+    ToolFactsByRefsResult, ToolFactsOptions, ToolGroupUpdate, ToolListFilter, ToolOptions,
+    ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
+    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, UsageQuery, create_agent_server,
+    define_profile, define_tool, discover_skills, is_reserved_tool_name, parse_skill_dir,
+    parse_skill_markdown, resolve_single_tool_output_limit, resolve_tool_output_limit,
 };
 
 struct ScriptedProtocol {
@@ -499,8 +509,8 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     srv_a.close().await;
     srv_b.close().await;
 
-    // v0.8.0 + v0.9.0 dynamic host surface, ToolPool, skills, 3-layer overrides, list_tools, and sideband toolsMode
-    assert_eq!(SESSION_SCHEMA_VERSION, 6);
+    // v0.8.0 + v0.9.0 + v0.19.0 dynamic host surface, ToolPool, skills, 3-layer overrides, list_tools, and sideband toolsMode
+    assert_eq!(SESSION_SCHEMA_VERSION, 7);
     let dyn_dir = tempfile::tempdir().unwrap();
     let mut p_dyn = ProfileOptions::new("dyn", "Dynamic consumer", "prov/fast");
     let mut kn = KnowledgeOptions::new();
@@ -1008,6 +1018,64 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         .await
         .unwrap();
     assert_eq!(handle_cfg["lifecycle"], json!("idle"));
+    // v0.19.0 root exports: Schema v7 native event constants + UsageQuery (`usage-statistics@0.4.0`) + is_reserved_tool_name
+    assert_eq!(RUNTIME_EVENT_KINDS.len(), 12);
+    assert_eq!(PERSISTENT_RUNTIME_EVENT_KINDS.len(), 9);
+    assert_eq!(TRANSIENT_RUNTIME_EVENT_KINDS.len(), 3);
+    assert!(is_reserved_tool_name("conversation_delegate"));
+    assert!(is_reserved_tool_name("conversation_custom"));
+    let _ev_spec = RuntimeEventSpec::new("conversation_consulted", r#"{"ok":true}"#);
+    let v19_usage = v17_sess
+        .usage_query(UsageQuery::new().with_purpose("turn"))
+        .unwrap();
+    assert_eq!(v19_usage["scope"], json!({"purpose": "turn"}));
+    assert!(v19_usage["totals"]["incompleteAttempts"].is_u64());
+    assert!(v19_usage["totals"]["tokens"]["input"]["observed"].is_u64());
+    assert!(v19_usage["totals"]["cache"]["attemptCoverage"].is_number() || v19_usage["totals"]["cache"]["attemptCoverage"].is_null());
+    let _conv_usage = v17_sess
+        .conversation("main")
+        .unwrap()
+        .usage_query(UsageQuery::new())
+        .unwrap();
+    v17_sess
+        .conversation("main")
+        .unwrap()
+        .when_idle(Some(std::time::Duration::from_secs(2)))
+        .await
+        .unwrap();
+    // v0.19.0 Pillar 4 root exports: cached true-O(1) model_defaults() + fallback_effort + open BindingFallbackPolicy
+    let md: Arc<ModelDefaultsSnapshot> = v17_srv.model_defaults();
+    assert!(Arc::ptr_eq(&md, &v17_srv.model_defaults()));
+    assert_eq!(md.generation, 1);
+    assert_eq!(md.default_profile_id, "root");
+    let root_defaults: &ProfileModelDefaults = md.profiles.get("root").unwrap();
+    assert_eq!(root_defaults.default_model, "prov/fast");
+    let _fe = &root_defaults.fallback_effort;
+    let cap: &ModelCapabilitySummary = md.models.get("prov/fast").unwrap();
+    assert_eq!(cap.provider_id, "prov");
+    let md_json = md.to_json();
+    assert_eq!(md_json["defaultProfileId"], json!("root"));
+    assert!(md_json["profiles"]["root"].get("fallbackEffort").is_some());
+    assert!(md_json["profiles"]["root"].get("effectiveDefaultEffort").is_none());
+    let _cb: BindingFallbackFn = Arc::new(|ctx: &BindingFallbackContext| {
+        let _ = (ctx.reason, ctx.phase);
+        if ctx.reason == BindingFallbackReason::ModelUnavailable
+            && ctx.phase == BindingFallbackPhase::SurfaceUpdate
+        {
+            BindingFallbackDecision::fallback()
+                .clear_effort()
+                .clear_max_output_tokens()
+        } else {
+            BindingFallbackDecision::reject()
+        }
+    });
+    let _fb_policies = (
+        BindingFallbackPolicy::Fallback,
+        BindingFallbackPolicy::Strict,
+        BindingFallbackPolicy::custom(|_| BindingFallbackDecision::fallback()),
+    );
+    let _opts_with_fb = AgentServerOptions::new(v17_dir.path(), vec![], vec![])
+        .with_binding_fallback(BindingFallbackPolicy::Strict);
     v17_sess.close().await;
     v17_srv.close().await;
 

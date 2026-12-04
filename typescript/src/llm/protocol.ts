@@ -11,17 +11,14 @@ import {
 import { ModelError } from '../errors/modelError.js';
 import {
   buildProtocolToolIdMap,
-  clearRealToolCalls,
   extractAssistantText,
   hasLiveImagePart,
   isSameOriginModel,
   liveImagePart,
   mapToolCallId,
-  recordSyntheticCalls,
-  resolveSyntheticToolProjection,
+  projectRuntimeEvent,
   sanitizeWireToolArguments,
   stripTrailingLayer7Notices,
-  type SyntheticCallEntry,
 } from './projection.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import type { SseEvent } from './sse.js';
@@ -215,7 +212,6 @@ export function wireInput(
   const messages: Array<Record<string, unknown>> = [];
   const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
   const toolIdMap = buildProtocolToolIdMap(durableMessages, 'chat-completions');
-  const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
   for (const message of durableMessages) {
     if (message.role === 'system') {
@@ -233,31 +229,32 @@ export function wireInput(
       continue;
     }
 
-    if (message.role === 'tool') {
-      const projected = resolveSyntheticToolProjection(message, syntheticCalls);
-      if (projected !== null) {
-        if (projected.liveImages.length === 0) {
-          pushUserText(messages, projected.text);
-        } else {
-          const blocks: Array<Record<string, unknown>> = [];
-          for (const part of projected.parts) {
-            if (part.type === 'text') {
-              if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
-            } else {
-              blocks.push({
-                type: 'image_url',
-                image_url: { url: `data:${part.image.mediaType};base64,${part.image.data}` },
-              });
-            }
-          }
-          if (blocks.length > 0) {
-            pushUserBlocks(messages, blocks);
+    if (message.role === 'event') {
+      const projected = projectRuntimeEvent(message);
+      if (projected.liveImages.length === 0) {
+        pushUserText(messages, projected.text);
+      } else {
+        const blocks: Array<Record<string, unknown>> = [];
+        for (const part of projected.parts) {
+          if (part.type === 'text') {
+            if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
           } else {
-            pushUserText(messages, projected.text);
+            blocks.push({
+              type: 'image_url',
+              image_url: { url: `data:${part.image.mediaType};base64,${part.image.data}` },
+            });
           }
         }
-        continue;
+        if (blocks.length > 0) {
+          pushUserBlocks(messages, blocks);
+        } else {
+          pushUserText(messages, projected.text);
+        }
       }
+      continue;
+    }
+
+    if (message.role === 'tool') {
       messages.push({
         role: 'tool',
         tool_call_id: mapToolCallId(message.callId, toolIdMap),
@@ -267,23 +264,6 @@ export function wireInput(
     }
 
     if (message.role === 'assistant') {
-      if (message.synthetic === true) {
-        if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
-          recordSyntheticCalls(message.toolCalls, syntheticCalls);
-          const text = extractAssistantText(message);
-          if (text.length > 0) {
-            pushChatAssistant(messages, text, undefined);
-          }
-          continue;
-        }
-        const synthText = extractAssistantText(message);
-        if (synthText.length > 0) {
-          pushChatAssistant(messages, synthText, undefined);
-        }
-        continue;
-      }
-
-      clearRealToolCalls(message.toolCalls, syntheticCalls);
       const text = extractAssistantText(message);
       const sameOrigin = isSameOriginModel(message, resolvedModelKey, resolvedBindingHash);
       const hasReasoning = sameOrigin && message.blocks?.some(block => block.type === 'reasoning') === true;
@@ -360,7 +340,7 @@ export function estimateInputTokens(payload: ModelPayload): number {
   let imageTokens = 0;
   let sawLiveImage = false;
   for (const msg of payload.messages) {
-    if ((msg.role === 'user' || msg.role === 'tool') && hasLiveImagePart(msg.parts)) {
+    if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasLiveImagePart(msg.parts)) {
       sawLiveImage = true;
       for (const part of msg.parts!) {
         const img = liveImagePart(part);
@@ -374,7 +354,7 @@ export function estimateInputTokens(payload: ModelPayload): number {
     return Math.ceil(Buffer.byteLength(JSON.stringify(wireInput(payload)), 'utf8') / 3);
   }
   const strippedMessages: ModelMessage[] = payload.messages.map(msg => {
-    if ((msg.role === 'user' || msg.role === 'tool') && hasLiveImagePart(msg.parts)) {
+    if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasLiveImagePart(msg.parts)) {
       const { parts: _parts, ...rest } = msg;
       return rest as ModelMessage;
     }

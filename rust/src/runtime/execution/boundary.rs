@@ -1,5 +1,6 @@
-//! Phase 1 `BoundaryCommit` funnel: applies pending steers, interrupts, inbox messages,
-//! late scheduling results, staged backfills, dynamic tool pool updates, and `activeBinding` mutations.
+//! Phase 1 `BoundaryCommit` funnel: applies staged events, inbox messages, QNX-isolated
+//! `delegation_settled` events, late scheduling results, pending steers/interrupts,
+//! `maxSessionTokens` confirmed-lower-bound pausing (`WUNTRACED`), and single `route_handoff` events.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,14 +13,19 @@ use crate::errors::{Error, Result};
 use crate::records::conversation::{
     conversation_change, load_compaction_view, message_change, pending_directive_change,
 };
-use crate::records::synthetic::{
-    ROUTE_HANDOFF_MESSAGE, SYNTHETIC_ROUTE_HANDOFF_TOOL, build_synthetic_exchange,
-    materialize_synthetic_pair,
+use crate::records::delegation::{
+    delegation_change, load_unseen_settled_delegations_for_turn, settle_delegations_on_pause_locked,
 };
-use crate::runtime::collaboration::inbox::drain_inbox_to_synthetic_changes;
+use crate::records::runtime_event::{
+    build_delegation_settled_event_message, build_route_handoff_event_message,
+    materialize_staged_event,
+};
+use crate::runtime::collaboration::inbox::drain_inbox_to_event_changes;
 use crate::runtime::context::schedule_projection::materialize_late_scheduling_results;
 use crate::runtime::context::selection::resolve_effective_effort;
-use crate::surface::HostSurfaceSnapshot;
+use crate::surface::{
+    BindingFallbackPhase, BindingFallbackReason, HostSurfaceSnapshot, resolve_binding_with_fallback,
+};
 use crate::util::time::now;
 
 use super::turn_driver::ConversationTurnDriver;
@@ -178,7 +184,8 @@ impl ConversationTurnDriver {
         request_id: &str,
         pinned_core: &Arc<HostSurfaceSnapshot>,
     ) -> Result<BoundaryResult> {
-        self.core.with_state(|st| -> Result<BoundaryResult> {
+        let mut paused_notify = false;
+        let res = self.core.with_state(|st| -> Result<BoundaryResult> {
             if *self.cancel_rx.borrow() {
                 return Ok(BoundaryResult {
                     action: BoundaryAction::Cancelled,
@@ -204,30 +211,51 @@ impl ConversationTurnDriver {
                 .ok_or_else(|| Error::new("profile-not-found", 404).with_details(json!({"profileId": pk})))?;
             let limits = st.effective_limits(profile);
             let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
+            let orig_active_binding = conv["activeBinding"].clone();
             let mut updated = conv;
+            let mut fallback_reason: Option<BindingFallbackReason> = None;
             let mut changes: Vec<Value> = Vec::new();
             let initial_cursor = updated["messageCount"].as_u64().unwrap_or(0);
             let mut cursor = initial_cursor;
             let stamp = now();
 
-            // 1. Drain stagedBackfills
-            if let Some(staged) = updated["stagedBackfills"]
+            // Resolve persisted `activeBinding` under `binding_fallback` (in case surface shrank
+            // before this turn resumed/started).
+            let base_fb = resolve_binding_with_fallback(
+                pinned_core,
+                self.core.binding_fallback(),
+                BindingFallbackPhase::Execution,
+                self.core.session_id(),
+                &self.cid,
+                profile,
+                &updated["activeBinding"],
+            )?;
+            if let (Some(upd_ab), Some(reason)) = (base_fb.updated_active_binding, base_fb.fallback_reason)
+            {
+                updated["activeBinding"] = upd_ab;
+                fallback_reason = Some(reason);
+            }
+
+            // 1. Drain stagedEvents into durable `role: "event"` messages
+            if let Some(staged) = updated["stagedEvents"]
                 .as_array()
                 .filter(|a| !a.is_empty())
                 .cloned()
             {
-                for ex in staged {
-                    let (a_msg, t_msg) =
-                        materialize_synthetic_pair(&ex, cursor, Some(turn_id), Some(request_id));
-                    changes.push(message_change(&self.cid, a_msg));
-                    changes.push(message_change(&self.cid, t_msg));
-                    cursor += 2;
+                for ev in staged {
+                    if !ev.is_object() {
+                        continue;
+                    }
+                    let msg =
+                        materialize_staged_event(&ev, cursor, Some(turn_id), Some(request_id), &stamp);
+                    changes.push(message_change(&self.cid, msg));
+                    cursor += 1;
                 }
-                updated["stagedBackfills"] = json!([]);
+                updated["stagedEvents"] = json!([]);
             }
 
-            // 2. Claim queued inbox messages as paired synthetic exchanges
-            let (inbox_ch, inbox_msgs, next_cursor_inbox) = drain_inbox_to_synthetic_changes(
+            // 2. Claim queued inbox messages as native `conversation_inbox_delivery` events
+            let (inbox_ch, inbox_msgs, next_cursor_inbox) = drain_inbox_to_event_changes(
                 st.journal.working_set(),
                 &self.cid,
                 cursor,
@@ -242,7 +270,23 @@ impl ConversationTurnDriver {
                 }
             }
 
-            // 2.5. P0-4 / P1-3: Durably materialize undelivered late-settled scheduled tool results!
+            // 2.2. QNX-isolated `delegation_settled` delivery for `(self.cid, turn_id)` ONLY!
+            let unseen_delegations = load_unseen_settled_delegations_for_turn(
+                st.journal.working_set(),
+                &self.cid,
+                turn_id,
+            );
+            for d in unseen_delegations {
+                let ev_msg =
+                    build_delegation_settled_event_message(cursor, &d, turn_id, request_id, &stamp);
+                changes.push(message_change(&self.cid, ev_msg));
+                cursor += 1;
+                let mut upd_d = d;
+                upd_d["deliveredToDelegator"] = json!(true);
+                changes.push(delegation_change(upd_d));
+            }
+
+            // 2.5. Durably materialize undelivered late-settled scheduled tool results as single `role: "event"`!
             let (sched_call_ch, sched_msgs, next_cursor) = materialize_late_scheduling_results(
                 st.journal.working_set(),
                 &self.cid,
@@ -299,6 +343,21 @@ impl ConversationTurnDriver {
                         Some(profile),
                         Some(&pinned_core.providers),
                     );
+                    let fb = resolve_binding_with_fallback(
+                        pinned_core,
+                        self.core.binding_fallback(),
+                        BindingFallbackPhase::Execution,
+                        self.core.session_id(),
+                        &self.cid,
+                        profile,
+                        &updated["activeBinding"],
+                    )?;
+                    if let (Some(upd_ab), Some(reason)) =
+                        (fb.updated_active_binding, fb.fallback_reason)
+                    {
+                        updated["activeBinding"] = upd_ab;
+                        fallback_reason = Some(reason);
+                    }
                     for b in &item.behaviors {
                         if b["type"].as_str() == Some("message") {
                             let mut mrec = json!({
@@ -346,6 +405,21 @@ impl ConversationTurnDriver {
                         Some(profile),
                         Some(&pinned_core.providers),
                     );
+                    let fb = resolve_binding_with_fallback(
+                        pinned_core,
+                        self.core.binding_fallback(),
+                        BindingFallbackPhase::Execution,
+                        self.core.session_id(),
+                        &self.cid,
+                        profile,
+                        &updated["activeBinding"],
+                    )?;
+                    if let (Some(upd_ab), Some(reason)) =
+                        (fb.updated_active_binding, fb.fallback_reason)
+                    {
+                        updated["activeBinding"] = upd_ab;
+                        fallback_reason = Some(reason);
+                    }
                     for b in &item.behaviors {
                         if b["type"].as_str() == Some("message") {
                             let mut mrec = json!({
@@ -377,8 +451,23 @@ impl ConversationTurnDriver {
                 g.pending_settle_candidate = None;
             }
 
-            // 5. Check pause from empty interrupt([])
+            // 5. Check pause from empty interrupt([]) (POSIX WUNTRACED settles target delegations!)
             if should_pause_interrupt {
+                let records_snap = st.journal.working_set().clone();
+                let mut removed_del_refs = settle_delegations_on_pause_locked(
+                    &records_snap,
+                    &self.cid,
+                    "user_interrupt",
+                    &stamp,
+                    &mut changes,
+                );
+                removed_del_refs.extend(
+                    crate::records::delegation::collect_outbound_unsettled_delegation_refs(
+                        &records_snap,
+                        &self.cid,
+                        turn_id,
+                    ),
+                );
                 updated["messageCount"] = json!(cursor);
                 updated["lifecycle"] = json!("paused");
                 updated["pauseReason"] = json!("user_interrupt");
@@ -391,19 +480,40 @@ impl ConversationTurnDriver {
                     self.core
                         .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                 }
+                if let Some(reason) = fallback_reason {
+                    st.pending_binding_fallback_reasons
+                        .insert(self.cid.clone(), reason.as_str());
+                }
                 st.commit_changes(&changes)?;
+                self.host
+                    .wait_graph()
+                    .remove_delegation_edges(&removed_del_refs);
+                paused_notify = true;
                 return Ok(BoundaryResult {
                     action: BoundaryAction::Pause,
                     conv: updated,
                 });
             }
 
-            // 6. Check Tier 3 cumulative maxSessionTokens watermark -> Paused(quota_paused)
+            // 6. Check Tier 3 cumulative maxSessionTokens confirmed lower bound -> Paused(quota_paused)
             if let Some(max_sess_tok) = limits.max_session_tokens {
-                let usage_now = st.journal.project_usage(None, None)["totals"]["tokens"]["total"]
-                    .as_u64()
-                    .unwrap_or(0);
+                let usage_now = st.journal.confirmed_session_tokens_lower_bound()?;
                 if usage_now >= max_sess_tok {
+                    let records_snap = st.journal.working_set().clone();
+                    let mut removed_del_refs = settle_delegations_on_pause_locked(
+                        &records_snap,
+                        &self.cid,
+                        "quota_paused",
+                        &stamp,
+                        &mut changes,
+                    );
+                    removed_del_refs.extend(
+                        crate::records::delegation::collect_outbound_unsettled_delegation_refs(
+                            &records_snap,
+                            &self.cid,
+                            turn_id,
+                        ),
+                    );
                     updated["messageCount"] = json!(cursor);
                     updated["lifecycle"] = json!("paused");
                     updated["pauseReason"] = json!("quota_paused");
@@ -416,7 +526,15 @@ impl ConversationTurnDriver {
                         self.core
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                     }
+                    if let Some(reason) = fallback_reason {
+                        st.pending_binding_fallback_reasons
+                            .insert(self.cid.clone(), reason.as_str());
+                    }
                     st.commit_changes(&changes)?;
+                    self.host
+                        .wait_graph()
+                        .remove_delegation_edges(&removed_del_refs);
+                    paused_notify = true;
                     return Ok(BoundaryResult {
                         action: BoundaryAction::Pause,
                         conv: updated,
@@ -424,7 +542,7 @@ impl ConversationTurnDriver {
                 }
             }
 
-            // 7. v0.18.0: Single-pair `route_handoff` when mid-turn tool loop switched actual route
+            // 7. Single native `route_handoff` event when mid-turn tool loop switched actual route
             // (evaluated strictly AFTER pause/quota checks, even when no new steer/inbox arrived).
             if cursor == initial_cursor {
                 let comp_view = load_compaction_view(st.journal.working_set(), &self.cid);
@@ -446,9 +564,7 @@ impl ConversationTurnDriver {
                     .and_then(|slots| {
                         let mut rev = slots.iter().rev();
                         let tail_is_real_tool = rev.next().is_some_and(|(&idx, slot)| {
-                            !is_compacted(idx)
-                                && slot.meta.role == "tool"
-                                && !slot.meta.synthetic
+                            !is_compacted(idx) && slot.meta.role == "tool"
                         });
                         if !tail_is_real_tool {
                             return None;
@@ -457,13 +573,10 @@ impl ConversationTurnDriver {
                             if is_compacted(idx) {
                                 break;
                             }
-                            if slot.meta.role == "tool" && !slot.meta.synthetic {
+                            if slot.meta.role == "tool" {
                                 continue;
                             }
-                            if slot.meta.role == "assistant"
-                                && !slot.meta.synthetic
-                                && slot.meta.has_tool_calls
-                            {
+                            if slot.meta.role == "assistant" && slot.meta.has_tool_calls {
                                 return Some((idx, slot.seq));
                             }
                             break;
@@ -491,32 +604,32 @@ impl ConversationTurnDriver {
                         _ => false,
                     };
                     if model_changed || hash_changed {
-                        let ex = build_synthetic_exchange(
-                            SYNTHETIC_ROUTE_HANDOFF_TOOL,
-                            json!({"fromModel": from_model, "toModel": active_model_key}),
-                            json!(ROUTE_HANDOFF_MESSAGE),
-                            false,
-                        );
-                        let (a_msg, t_msg) = materialize_synthetic_pair(
-                            &ex,
+                        let handoff_msg = build_route_handoff_event_message(
                             cursor,
+                            from_model,
+                            active_model_key,
                             Some(turn_id),
                             Some(request_id),
+                            &stamp,
                         );
-                        changes.push(message_change(&self.cid, a_msg));
-                        changes.push(message_change(&self.cid, t_msg));
-                        cursor += 2;
+                        changes.push(message_change(&self.cid, handoff_msg));
+                        cursor += 1;
                     }
                 }
             }
 
-            if !changes.is_empty() {
+            let binding_changed = updated["activeBinding"] != orig_active_binding;
+            if !changes.is_empty() || binding_changed {
                 updated["messageCount"] = json!(cursor);
                 updated["updatedAt"] = json!(stamp);
                 changes.push(conversation_change(updated.clone()));
                 if updated["activeBinding"]["model"].as_str() != orig_model.as_deref() {
                     self.core
                         .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                }
+                if let Some(reason) = fallback_reason {
+                    st.pending_binding_fallback_reasons
+                        .insert(self.cid.clone(), reason.as_str());
                 }
                 st.commit_changes(&changes)?;
             }
@@ -525,6 +638,10 @@ impl ConversationTurnDriver {
                 action: BoundaryAction::Continue,
                 conv: updated,
             })
-        })
+        })?;
+        if paused_notify {
+            self.core.notify_state_change();
+        }
+        Ok(res)
     }
 }

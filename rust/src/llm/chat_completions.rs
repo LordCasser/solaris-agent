@@ -15,10 +15,9 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::projection::{
-    SyntheticCallsMap, SyntheticToolProjection, WireProtocol, build_protocol_tool_id_map,
-    clear_real_tool_calls, extract_assistant_text, has_live_image_part, live_image_part,
-    map_wire_tool_id, record_synthetic_calls, resolve_synthetic_tool_projection,
-    sanitize_wire_tool_arguments, strip_trailing_layer7_notices,
+    RuntimeEventProjection, WireProtocol, build_protocol_tool_id_map, has_live_image_part,
+    live_image_part, map_wire_tool_id, project_runtime_event, sanitize_wire_tool_arguments,
+    strip_trailing_layer7_notices,
 };
 use super::proxy::TransportClient;
 use super::sse::SseEvent;
@@ -214,7 +213,6 @@ pub(crate) fn wire_input_with_origin(
     let tool_id_map = build_protocol_tool_id_map(source_msgs, WireProtocol::ChatCompletions);
 
     let mut messages: Vec<Value> = Vec::with_capacity(source_msgs.len() + 1);
-    let mut synthetic_calls = SyntheticCallsMap::new();
 
     for message in source_msgs {
         let role = message.get("role").and_then(Value::as_str);
@@ -229,50 +227,42 @@ pub(crate) fn wire_input_with_origin(
             .filter(|block| block["type"] == "reasoning")
             .map(|block| block["text"].as_str().unwrap_or_default())
             .collect::<String>();
-        let is_synthetic = message.get("synthetic").and_then(Value::as_bool) == Some(true);
         let parts_arr = message.get("parts").and_then(Value::as_array);
 
         match role {
-            Some("tool") => {
-                if let Some(proj) =
-                    resolve_synthetic_tool_projection(message, content_str, &mut synthetic_calls)
-                {
-                    match proj {
-                        SyntheticToolProjection::RawAnchor { content } => {
-                            if has_live_image_part(parts_arr) {
-                                push_chat_user_blocks(
-                                    &mut messages,
-                                    chat_user_multimodal_content_blocks(
-                                        content,
-                                        parts_arr.unwrap(),
-                                    ),
-                                );
-                            } else {
-                                push_chat_user_text(&mut messages, content);
-                            }
-                        }
-                        SyntheticToolProjection::RuntimeEvent { text } => {
-                            if has_live_image_part(parts_arr)
-                                && let Some(parts) = parts_arr
-                            {
-                                let mut event_blocks = vec![json!({"type": "text", "text": text})];
-                                for p in parts {
-                                    if let Some((mime, data)) = live_image_part(p) {
-                                        event_blocks.push(json!({
-                                            "type": "image_url",
-                                            "image_url": {"url": format!("data:{mime};base64,{data}")}
-                                        }));
-                                    }
-                                }
-                                push_chat_user_blocks(&mut messages, event_blocks);
-                            } else {
-                                push_chat_user_text(&mut messages, &text);
-                            }
+            Some("event") => {
+                match project_runtime_event(message, content_str) {
+                    RuntimeEventProjection::RawAnchor { content } => {
+                        if has_live_image_part(parts_arr) {
+                            push_chat_user_blocks(
+                                &mut messages,
+                                chat_user_multimodal_content_blocks(content, parts_arr.unwrap()),
+                            );
+                        } else {
+                            push_chat_user_text(&mut messages, content);
                         }
                     }
-                    continue;
+                    RuntimeEventProjection::Wrapped { text } => {
+                        if has_live_image_part(parts_arr)
+                            && let Some(parts) = parts_arr
+                        {
+                            let mut event_blocks = vec![json!({"type": "text", "text": text})];
+                            for p in parts {
+                                if let Some((mime, data)) = live_image_part(p) {
+                                    event_blocks.push(json!({
+                                        "type": "image_url",
+                                        "image_url": {"url": format!("data:{mime};base64,{data}")}
+                                    }));
+                                }
+                            }
+                            push_chat_user_blocks(&mut messages, event_blocks);
+                        } else {
+                            push_chat_user_text(&mut messages, &text);
+                        }
+                    }
                 }
-
+            }
+            Some("tool") => {
                 let mut text_content = content_str.to_owned();
                 // P0-1: NEVER fabricate a `role: "user"` message to carry tool images in chat-completions!
                 // Deterministically degrade tool result images in-place inside `role: "tool"` string content.
@@ -314,18 +304,6 @@ pub(crate) fn wire_input_with_origin(
                     .is_some_and(|calls| !calls.is_empty()) =>
             {
                 let tcs = message["toolCalls"].as_array().unwrap();
-                if is_synthetic {
-                    // Project synthetic runtime tool pairs onto `role: "user"` messages rather
-                    // than emitting undeclared `tool_calls` or synthetic `reasoning_content: ""`.
-                    record_synthetic_calls(tcs, &mut synthetic_calls);
-                    let final_text = extract_assistant_text(message, content_str);
-                    if !final_text.is_empty() {
-                        push_chat_assistant(&mut messages, &final_text, None);
-                    }
-                    continue;
-                }
-
-                clear_real_tool_calls(tcs, &mut synthetic_calls);
                 let calls: Vec<Value> = tcs
                     .iter()
                     .map(|call| {
@@ -361,13 +339,6 @@ pub(crate) fn wire_input_with_origin(
                 messages.push(wire);
             }
             Some("assistant") => {
-                if is_synthetic {
-                    let final_text = extract_assistant_text(message, content_str);
-                    if !final_text.is_empty() {
-                        push_chat_assistant(&mut messages, &final_text, None);
-                    }
-                    continue;
-                }
                 let same_origin = crate::llm::is_same_origin_model(
                     message,
                     active_model_key,

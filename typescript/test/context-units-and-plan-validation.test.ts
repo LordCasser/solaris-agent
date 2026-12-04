@@ -154,22 +154,21 @@ test('validateAndMaterializePlan enforces exact contiguous partition, >=1 compac
   assert.equal(valid.view.coveredThroughMsgIndex, 6);
 
   // Lock-free tail splicing: new messages appended after coveredThroughMsgIndex appear verbatim at tail!
-  // Compacted summary projects as a paired `synthetic: true` tool exchange (zero mid-history `role: 'system'`!).
+  // Compacted summary projects as a single native `role: 'event'` (`compacted_context_anchor`, zero mid-history `role: 'system'`!).
   const extended: StoredMessage[] = [
     ...raw,
     { index: 7, role: 'user', content: 'Concurrent tail user msg', createdAt: '2026-11-29T00:00:05.000Z' },
   ];
   const projected = projectEffectiveMessages(extended, valid.view);
-  assert.equal(projected.length, 5); // [synthetic assistant, synthetic tool(u_1..u_3), msg5, msg6, msg7]
+  assert.equal(projected.length, 4); // [event(compacted_context_anchor u_1..u_3), msg5, msg6, msg7]
   assert.equal(projected.some(m => m.role === 'system'), false, 'MUST NOT emit mid-history role: system');
-  assert.equal(projected[0]!.role, 'assistant');
-  assert.equal(projected[0]!.synthetic, true);
-  assert.equal(projected[1]!.role, 'tool');
-  assert.equal(projected[1]!.synthetic, true);
-  assert.ok(projected[1]!.content.includes('<compacted_context unit="c_1" units="u_1..u_3"'));
-  assert.equal(projected[2]!.content, 'Follow-up question');
-  assert.equal(projected[3]!.content, 'Recent answer to keep verbatim');
-  assert.equal(projected[4]!.content, 'Concurrent tail user msg');
+  assert.equal(projected[0]!.role, 'event');
+  assert.equal(projected[0]!.event, 'compacted_context_anchor');
+  assert.ok(projected[0]!.content.includes('<compacted_context unit="c_1" units="u_1..u_3"'));
+  assert.ok(projected[0]!.content.includes('scope="replaced_history_only"'));
+  assert.equal(projected[1]!.content, 'Follow-up question');
+  assert.equal(projected[2]!.content, 'Recent answer to keep verbatim');
+  assert.equal(projected[3]!.content, 'Concurrent tail user msg');
 
   // Exact coordinate recall (`u_1..u_3`) and sub-unit recall (`u_2..u_2`) restore exact underlying verbatim messages without any model call
   const recalled = readCompactedUnitRange({

@@ -209,12 +209,12 @@ async fn v0180_compaction_validation_1m_budget_preflight_preemption_and_settled_
                     0 => ("{\"spans\":[{\"action\":\"compact\"".to_owned(), "length"),
                     // 1: valid JSON matching schema but non-contiguous span -> `failed` / `non-contiguous-or-overlapping-span`
                     1 => (
-                        json!({"spans": [{"action": "compact", "startUnitId": "u_2", "endUnitId": "u_2", "summary": "skip u1"}]}).to_string(),
+                        json!({"spans": [{"action": "compact", "startUnitId": "u_2", "endUnitId": "u_2", "summary": "skip u1", "preservedRefs": null}]}).to_string(),
                         "stop",
                     ),
                     // 2: valid 1-unit/2-unit compact plan -> `committed`
                     _ => (
-                        json!({"spans": [{"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "concise"}]}).to_string(),
+                        json!({"spans": [{"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "concise", "preservedRefs": null}]}).to_string(),
                         "stop",
                     ),
                 };
@@ -383,8 +383,8 @@ async fn v0180_context_overflow_phrase_classification_zero_prose_and_single_bloc
     let dir = tempfile::tempdir().unwrap();
     let comp_plan = json!({
         "spans": [
-            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "brief"},
-            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_3"}
+            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "brief", "preservedRefs": null},
+            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_3", "summary": null, "preservedRefs": null}
         ]
     })
     .to_string();
@@ -585,7 +585,7 @@ async fn v0180_o1_upward_calibration_warm_cold_equivalence_rewind_compaction_and
         async fn stream(&self, req: Value) -> Result<ModelStream, Error> {
             if req["payload"].get("responseFormat").is_some() {
                 let txt = json!({
-                    "spans": [{"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "tiny"}]
+                    "spans": [{"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "tiny", "preservedRefs": null}]
                 })
                 .to_string();
                 let ev = json!({
@@ -594,6 +594,7 @@ async fn v0180_o1_upward_calibration_warm_cold_equivalence_rewind_compaction_and
                     "blocks": [{"type": "text", "text": txt}],
                     "stop": "stop",
                     "usage": {"input": 100, "output": 10},
+                    "finalFields": ["input", "output"],
                 });
                 return Ok(Box::pin(futures_util::stream::once(async move { Ok(ev) })));
             }
@@ -605,6 +606,7 @@ async fn v0180_o1_upward_calibration_warm_cold_equivalence_rewind_compaction_and
                 "blocks": [{"type": "text", "text": "ok"}],
                 "stop": "stop",
                 "usage": {"input": input_toks, "output": 20},
+                "finalFields": ["input", "output"],
             });
             Ok(Box::pin(futures_util::stream::once(async move { Ok(ev) })))
         }
@@ -846,7 +848,7 @@ async fn v0180_review_p2_2_compaction_stop_length_truncated_plan_prioritizes_sto
                 "type": "result",
                 "text": json!({
                     "spans": [
-                        {"action": "keep", "startUnitId": "u_1", "endUnitId": "u_1"}
+                        {"action": "keep", "startUnitId": "u_1", "endUnitId": "u_1", "summary": null, "preservedRefs": null}
                     ]
                 })
                 .to_string(),

@@ -48,8 +48,9 @@ use crate::surface::skills::{
     effective_allowed_skill_ids, effective_default_skill_ids, validate_explicit_skill_ids,
 };
 use crate::surface::{
-    EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker, ServerToolEntry, SkillLoader,
-    ToolGroupUpdate, ToolListFilter, build_surface_snapshot, server_list_skills, server_list_tools,
+    BindingFallbackPhase, BindingFallbackPolicy, EffectiveSurface, HostSurfaceSnapshot,
+    InFlightToolTracker, ModelDefaultsSnapshot, ServerToolEntry, SkillLoader, ToolGroupUpdate,
+    ToolListFilter, build_surface_snapshot, server_list_skills, server_list_tools,
 };
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -95,6 +96,9 @@ pub struct AgentServerOptions {
     pub resolve_spawn: Option<ResolveSpawnFn>,
     pub protocol: Option<Arc<dyn Protocol>>,
     pub on_interaction: Option<InteractionCallbackFn>,
+    /// Open policy governing persisted `(model, effort)` bindings invalidated by `update_surface`,
+    /// cold restart, or `rewind` (default: [`BindingFallbackPolicy::Fallback`]).
+    pub binding_fallback: BindingFallbackPolicy,
 }
 
 impl AgentServerOptions {
@@ -120,7 +124,13 @@ impl AgentServerOptions {
             resolve_spawn: None,
             protocol: None,
             on_interaction: None,
+            binding_fallback: BindingFallbackPolicy::Fallback,
         }
+    }
+
+    pub fn with_binding_fallback(mut self, policy: BindingFallbackPolicy) -> Self {
+        self.binding_fallback = policy;
+        self
     }
 
     pub fn with_skills(mut self, skills: Vec<SkillDefinition>) -> Self {
@@ -266,6 +276,7 @@ pub struct AgentServer {
     pub(super) lock: Mutex<Option<VolumeLock>>,
     pub(super) session_locks: Arc<Mutex<HashMap<String, VolumeLock>>>,
     pub(super) surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+    pub(super) binding_fallback: Arc<BindingFallbackPolicy>,
     pub(super) coordinator: Arc<SurfaceCoordinator>,
     pub(super) skill_loader: Option<Arc<SkillLoader>>,
     pub(super) in_flight_tools: Arc<InFlightToolTracker>,
@@ -288,6 +299,13 @@ impl AgentServer {
 
     pub fn generation(&self) -> u64 {
         self.surface_snapshot().generation
+    }
+
+    /// Zero-side-effect true O(1) cached memory snapshot of current live default models, built-in
+    /// 3-tier `fallback_effort` values, allowed model lists, and model capability summaries
+    /// (zero disk I/O, zero credentials, cached per `HostSurfaceSnapshot` generation).
+    pub fn model_defaults(&self) -> Arc<ModelDefaultsSnapshot> {
+        Arc::clone(&self.surface_snapshot().cached_model_defaults)
     }
 
     /// Read-only enumeration of currently registered tools on this server.
@@ -557,7 +575,7 @@ impl AgentServer {
             "activeBranchId": initial_branch_id,
             "toolPool": root_pool.to_json(),
             "activeBinding": active_binding,
-            "stagedBackfills": [],
+            "stagedEvents": [],
             "messageCount": 0,
             "createdAt": stamp,
             "updatedAt": stamp,
@@ -593,6 +611,7 @@ impl AgentServer {
             journal,
             paths.artifacts_dir.clone(),
             Arc::clone(&self.surface),
+            Arc::clone(&self.binding_fallback),
             Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
             self.resolve_spawn.clone(),
@@ -600,6 +619,7 @@ impl AgentServer {
             self.on_interaction.clone(),
             Some(on_closing),
             Some(on_close),
+            false,
         );
         let journal_ident = file_identity(&paths.journal_path);
         if let Err((err, returned_lock)) =
@@ -718,8 +738,12 @@ impl AgentServer {
             verify_readonly_meta_from_path(&paths.journal_path, &sid)?;
             check_cancelled()?;
 
-            let (session, registered) =
-                ctx.open_journal_and_build_session(&sid, &paths, Some(Arc::clone(&cancel_flag)))?;
+            let (session, registered) = ctx.open_journal_and_build_session(
+                &sid,
+                &paths,
+                Some(Arc::clone(&cancel_flag)),
+                true,
+            )?;
             if cancel_flag.load(Ordering::SeqCst) {
                 session.close_unregistered_sync();
                 return Err(Error::new("cancelled", 499));
@@ -842,6 +866,7 @@ impl AgentServer {
         };
 
         let surface_for_fork = self.surface_snapshot();
+        let binding_fallback_for_fork = Arc::clone(&self.binding_fallback);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
         let ctx = self.build_context();
@@ -867,13 +892,25 @@ impl AgentServer {
             check_cancelled()?;
 
             let src_compat_and_coverage =
-                |records: &BTreeMap<String, Value>| -> (bool, HashSet<String>, HashSet<String>) {
+                |records: &BTreeMap<String, Value>,
+                 phase: BindingFallbackPhase|
+                 -> (bool, HashSet<String>, HashSet<String>) {
                     let src_root_pid = records
                         .get(SESSION_META_KEY)
                         .and_then(|m| m["rootProfileId"].as_str())
                         .unwrap_or_default();
-                    let (src_seeds, src_models) =
-                        extract_active_branch_seeds(records, src_root_pid);
+                    let integrity = check_active_branch_referential_integrity(
+                        records,
+                        &surface_for_fork,
+                        &binding_fallback_for_fork,
+                        &src_sid,
+                        phase,
+                    );
+                    let (src_seeds, src_models) = extract_active_branch_seeds(
+                        records,
+                        src_root_pid,
+                        Some(&integrity.effective_models),
+                    );
                     let src_avail_hash = compute_session_implementation_hash(
                         src_root_pid,
                         &surface_for_fork.profiles,
@@ -886,11 +923,6 @@ impl AgentServer {
                         .get(BINDING_KEY)
                         .and_then(|b| b["boundHash"].as_str())
                         .unwrap_or(&src_avail_hash);
-                    let integrity = check_active_branch_referential_integrity(
-                        records,
-                        &surface_for_fork.profiles,
-                        &surface_for_fork.providers,
-                    );
                     let mut covered_seeds: HashSet<String> = src_seeds.into_iter().collect();
                     if !src_root_pid.is_empty() {
                         covered_seeds.insert(src_root_pid.to_owned());
@@ -909,18 +941,24 @@ impl AgentServer {
                 };
 
             let mut source_lock = HeldSessionLockGuard::new(None);
-            let (cut, raw_bytes) = if let Some(sess) = existing_source {
+            let (cut, raw_bytes, fork_phase, dest_is_cold_open) = if let Some(sess) = existing_source {
                 if dest_paths.journal_path.exists() {
                     return Err(Error::new("session-already-exists", 409)
                         .with_details(json!({"sessionId": new_sid_bg})));
                 }
                 let comp_busy = sess.compactor().has_in_flight();
                 // ZERO disk I/O inside `with_state`: resolve cut + snapshot offset purely from `working_set`.
-                let (cut, snapshot_offset) = sess.with_state(|st| {
+                let (cut, snapshot_offset, src_phase, src_cold_drifted) = sess.with_state(|st| {
                     let live_busy =
                         comp_busy || sess.is_busy_locked(st) || !st.pending_spawn_ids.is_empty();
                     let ws = st.journal.working_set();
-                    let (src_ok, src_seeds, src_models) = src_compat_and_coverage(ws);
+                    let src_cold_drifted = st.cold_open_drifted;
+                    let src_phase = if src_cold_drifted {
+                        BindingFallbackPhase::Open
+                    } else {
+                        BindingFallbackPhase::Execution
+                    };
+                    let (src_ok, src_seeds, src_models) = src_compat_and_coverage(ws, src_phase);
                     let cut = resolve_fork_cut(
                         &src_sid,
                         point_id.as_deref(),
@@ -936,7 +974,7 @@ impl AgentServer {
                         .journal
                         .row_end_offset(cut.upper_seq)
                         .ok_or_else(|| Error::new("corrupt-session", 503))?;
-                    Ok((cut, snapshot_offset))
+                    Ok((cut, snapshot_offset, src_phase, src_cold_drifted))
                 })?;
                 check_cancelled()?;
                 let file = match open_readonly_shared(&source_paths.journal_path) {
@@ -949,7 +987,7 @@ impl AgentServer {
                 };
                 let bytes = read_file_prefix(&file, snapshot_offset)
                     .map_err(|_| Error::new("storage-failed", 503))?;
-                (cut, bytes)
+                (cut, bytes, src_phase, src_cold_drifted)
             } else {
                 if !source_paths.journal_path.is_file() {
                     return Err(Error::new("session-not-found", 404)
@@ -1019,7 +1057,8 @@ impl AgentServer {
                         .with_details(json!({"sessionId": src_sid})));
                 }
                 validate_session_schema_version(ws)?;
-                let (src_ok, src_seeds, src_models) = src_compat_and_coverage(ws);
+                let (src_ok, src_seeds, src_models) =
+                    src_compat_and_coverage(ws, BindingFallbackPhase::Open);
                 let cut = resolve_fork_cut(
                     &src_sid,
                     point_id.as_deref(),
@@ -1038,7 +1077,7 @@ impl AgentServer {
                 check_cancelled()?;
                 let bytes = read_file_prefix(&file, snapshot_offset)
                     .map_err(|_| Error::new("storage-failed", 503))?;
-                (cut, bytes)
+                (cut, bytes, BindingFallbackPhase::Open, true)
             };
 
             check_cancelled()?;
@@ -1059,6 +1098,21 @@ impl AgentServer {
                     let mut f_models: Vec<String> = f_convs
                         .values()
                         .filter_map(|v| {
+                            let cid = v["conversationId"].as_str().unwrap_or_default();
+                            let pk = v["profileKey"].as_str().unwrap_or_default();
+                            if let Some(prof) = surface_for_fork.profiles.get(pk)
+                                && let Ok(res) = crate::surface::resolve_binding_with_fallback(
+                                    &surface_for_fork,
+                                    &binding_fallback_for_fork,
+                                    fork_phase,
+                                    &new_sid_bg,
+                                    cid,
+                                    prof,
+                                    &v["activeBinding"],
+                                )
+                            {
+                                return Some(res.model);
+                            }
                             v.pointer("/activeBinding/model")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
@@ -1154,6 +1208,7 @@ impl AgentServer {
                 &new_sid_bg,
                 &dest_paths,
                 Some(Arc::clone(&cancel_flag)),
+                dest_is_cold_open,
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -1296,6 +1351,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
     });
 
     let surface = Arc::new(RwLock::new(Arc::new(initial_surface)));
+    let binding_fallback = Arc::new(opts.binding_fallback);
     let in_flight_tools = Arc::new(InFlightToolTracker::new());
     let open_sessions = Arc::new(Mutex::new(HashMap::new()));
     let lifecycle = Arc::new(Mutex::new(ServerLifecycle {
@@ -1313,6 +1369,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
     let lifecycle_notify = Arc::new(Notify::new());
     let coordinator = Arc::new(SurfaceCoordinator {
         surface: Arc::clone(&surface),
+        binding_fallback: Arc::clone(&binding_fallback),
         update_mutex: tokio::sync::Mutex::new(()),
         in_flight_tools: Arc::clone(&in_flight_tools),
         open_sessions: Arc::clone(&open_sessions),
@@ -1370,6 +1427,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         lock: Mutex::new(volume_lock),
         session_locks: Arc::new(Mutex::new(HashMap::new())),
         surface,
+        binding_fallback,
         coordinator,
         skill_loader: opts.skill_loader,
         in_flight_tools,

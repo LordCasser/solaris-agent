@@ -77,6 +77,7 @@ class MockProtocol:
             "stop": item.get("stop", "stop"),
             **({"toolCalls": item["toolCalls"]} if item.get("toolCalls") else {}),
             "usage": item.get("usage", {"input": 10, "output": 5}),
+            **({"finalFields": item["finalFields"]} if "finalFields" in item else {}),
         }
 
 
@@ -98,7 +99,7 @@ def _write_skill(root: Path, rel_dir: str, content: str, extra_files: dict[str, 
 
 def test_skill_id_pattern_and_markdown_parser_edge_cases():
     assert tuple(int(part) for part in __version__.split(".")[:3]) >= (0, 9, 0)
-    assert SESSION_SCHEMA_VERSION == 6
+    assert SESSION_SCHEMA_VERSION == 7
     assert DEFAULT_SKILL_CATALOG_BUDGET_TOKENS == 2048
     assert SKILL_INLINE_RECEIPT_BYTES == 32_768
     assert MAX_SKILL_BODY_BYTES == 2 * 1024 * 1024
@@ -1527,11 +1528,13 @@ def test_p1_1_boundary_pause_exits_reconcile_binding_key(tmp_path: Path):
                     "stop": "tools",
                     "toolCalls": [{"id": "tq1", "name": "gate_q", "arguments": "{}"}],
                     "usage": {"input": 80, "output": 50},
+                    "finalFields": ["input", "output"],
                 }
             return {
                 "text": f"resumed-on-{req['payload']['model']}",
                 "stop": "stop",
                 "usage": {"input": 10, "output": 10},
+                "finalFields": ["input", "output"],
             }
 
         srv_q = create_agent_server(

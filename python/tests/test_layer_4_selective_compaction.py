@@ -39,6 +39,8 @@ def test_p0_10_p0_b_p2_1_two_generation_compaction_zero_system_and_exact_recall(
                             "action": "keep",
                             "startUnitId": ids[-1],
                             "endUnitId": ids[-1],
+                            "summary": None,
+                            "preservedRefs": None,
                         },
                     ]
                 }
@@ -97,9 +99,11 @@ def test_p0_10_p0_b_p2_1_two_generation_compaction_zero_system_and_exact_recall(
             await sess.when_idle()
             sent_msgs = proto.requests[reqs_before_recall]["payload"]["messages"]
             mid_systems = [m for m in sent_msgs[1:] if m["role"] == "system"]
-            assert mid_systems == [], "Compaction anchors MUST be synthetic tool pairs, NEVER mid-history role:system!"
+            assert mid_systems == [], "Compaction anchors MUST be native role:event, NEVER mid-history role:system!"
             assert any(
-                m.get("synthetic") is True and m.get("role") == "tool" and "c_2" in m.get("content", "")
+                m.get("role") == "event"
+                and m.get("event") == "compacted_context_anchor"
+                and "c_2" in m.get("content", "")
                 for m in sent_msgs
             )
 

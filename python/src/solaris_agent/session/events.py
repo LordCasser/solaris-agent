@@ -250,6 +250,7 @@ async def post_session_event(
                     turn_req_id = request_id or f"event_{inbox_rec['messageId'][:12]}"
                     upd_conv = clone(conv)
                     upd_conv["lifecycle"] = "active"
+                    upd_conv["activeTurnId"] = turn_id
                     upd_conv["updatedAt"] = stamp
                     changes.append(
                         turn_change({

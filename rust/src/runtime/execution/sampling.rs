@@ -29,7 +29,7 @@ use crate::runtime::context::request::{
 };
 use crate::runtime::context::schedule_projection::build_scheduling_delivery_messages;
 use crate::runtime::context::selection::{
-    resolve_context_budget, resolve_effective_effort, validate_model_for_profile,
+    lookup_catalog_model, resolve_context_budget,
 };
 use crate::runtime::execution::quotas::resolve_turn_duration_ms;
 use crate::runtime::tools::arguments::{
@@ -40,7 +40,9 @@ use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::records::call_change;
 use crate::runtime::tools::registry::{AnnouncedToolPool, evaluate_conversation_tools};
 use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
-use crate::surface::{EffectiveSurface, HostSurfaceSnapshot};
+use crate::surface::{
+    BindingFallbackPhase, EffectiveSurface, HostSurfaceSnapshot, resolve_binding_with_fallback,
+};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
 
@@ -116,25 +118,24 @@ impl ConversationTurnDriver {
         self.quota_tracker
             .check_before_step(&limits, &active_binding)?;
 
-        let model_key = active_binding["model"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| profile.models.default.clone());
-        let effort: Option<String> =
-            resolve_effective_effort(&active_binding).map(str::to_owned);
-        let max_out_opt = active_binding["maxOutputTokens"].as_u64();
-        let (provider, model_entry, resolved_max_out, active_binding_hash) = {
-            let (p, e, rm) = validate_model_for_profile(
-                &profile,
-                &pinned_core.providers,
-                &model_key,
-                effort.as_deref(),
-                max_out_opt,
-            )?;
+        let resolved_binding = resolve_binding_with_fallback(
+            pinned_core,
+            self.core.binding_fallback(),
+            BindingFallbackPhase::Execution,
+            self.core.session_id(),
+            &self.cid,
+            profile,
+            &active_binding,
+        )?;
+        let model_key = resolved_binding.model;
+        let effort: Option<String> = resolved_binding.effort;
+        let resolved_max_out = resolved_binding.effective_max_output_tokens;
+        let (provider, model_entry, active_binding_hash) = {
+            let (p, e) = lookup_catalog_model(&pinned_core.providers, &model_key)?;
             let binding_hash = model_binding_hash(&model_key, p, e);
             let eff_provider = resolve_effective_provider(p, e);
             let stripped_entry = strip_model_transport_overrides(e);
-            (eff_provider, stripped_entry, rm, binding_hash)
+            (eff_provider, stripped_entry, binding_hash)
         };
         let budget = resolve_context_budget(&profile, &model_entry, resolved_max_out);
 
@@ -215,7 +216,7 @@ impl ConversationTurnDriver {
                 } else {
                     Vec::new()
                 };
-                let staged_backfills = live_conv["stagedBackfills"]
+                let staged_events = live_conv["stagedEvents"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
@@ -223,7 +224,7 @@ impl ConversationTurnDriver {
                     &sys_prompt,
                     &raw_msgs,
                     live_comp.as_ref(),
-                    &staged_backfills,
+                    &staged_events,
                     &sched_msgs,
                     Some(self.core.artifacts_dir()),
                     model_supports_image(&model_entry),
@@ -656,7 +657,7 @@ impl ConversationTurnDriver {
                                     turn_id,
                                     &model_key,
                                     &started_at,
-                                    "interrupted",
+                                    "cancelled",
                                     "interrupted",
                                     None,
                                     Some(&o.usage),
@@ -721,7 +722,7 @@ impl ConversationTurnDriver {
                                     turn_id,
                                     &model_key,
                                     &started_at,
-                                    "interrupted",
+                                    "cancelled",
                                     "interrupted",
                                     None,
                                     p_usage.as_ref(),
@@ -988,7 +989,7 @@ impl ConversationTurnDriver {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .snapshot();
-                            let status =
+                            let err_code =
                                 if *self.interrupt_rx.borrow() && !*self.cancel_rx.borrow() {
                                     "interrupted"
                                 } else {
@@ -1000,8 +1001,8 @@ impl ConversationTurnDriver {
                                 turn_id,
                                 &model_key,
                                 &started_at,
-                                status,
-                                status,
+                                "cancelled",
+                                err_code,
                                 None,
                                 p_usage.as_ref(),
                                 Some(&p_ff),
@@ -1023,10 +1024,8 @@ impl ConversationTurnDriver {
                                 || quota_or_cancel_err.code == "cancelled";
                             let is_int =
                                 !is_cancel && quota_or_cancel_err.code == "interrupted";
-                            let status = if is_cancel {
+                            let status = if is_cancel || is_int {
                                 "cancelled"
-                            } else if is_int {
-                                "interrupted"
                             } else {
                                 "failed"
                             };

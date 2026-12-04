@@ -10,7 +10,11 @@ from ...errors import ServiceError
 from ...records.attempt import attempt_change
 from ...records.conversation import (
     CONVERSATION_PREFIX,
+    build_cancelled_inbox_tombstone,
+    build_cancelled_pending_directive_tombstone,
     conversation_change,
+    conversation_key,
+    find_open_subtree_close_targets,
     inbox_change,
     load_conversation_messages,
     load_conversation_turns,
@@ -19,9 +23,19 @@ from ...records.conversation import (
     maybe_reset_foreground_on_close,
     message_change,
     message_key,
+    parse_pending_directive_key,
     pending_directive_change,
+    pending_directive_key,
+    subtree_close_clear_change,
     turn_change,
     turn_key,
+)
+from ...records.delegation import (
+    build_cancelled_delegation_outcome,
+    build_failed_delegation_outcome,
+    delegation_change,
+    load_all_delegations,
+    settle_delegation_record,
 )
 from ...records.interaction import interaction_change, load_interactions
 from ...surface.tool_pool import recheck_domain_tool_dispatch
@@ -29,6 +43,13 @@ from ...util.ids import new_ref
 from ...util.json_copy import clone
 from ...util.time import expired, now
 from ..collaboration.inbox import load_queued_inbox
+from ..collaboration.settlement import (
+    build_close_delegation_settlements,
+    build_pause_delegation_settlements,
+    build_turn_terminal_delegation_settlements,
+    commit_bounded_settlement_batches,
+    materialize_staged_events_locked,
+)
 from ..context.selection import resolve_conversation_context_tokens
 from ..interaction import (
     approval_denied_receipt,
@@ -40,7 +61,7 @@ from ..scheduler.turn_scheduler import ScheduledCall
 from ..tools.arguments import resolve_prepared_reference
 from ..tools.evidence import store_evidence
 from ..tools.projection import projected_content
-from ..tools.records import call_change, error_content
+from ..tools.records import call_change, error_content, is_call_idempotent
 from .boundary import CallbackContext, conv_meta_pair
 from .quotas import ToolWatchdog
 
@@ -52,6 +73,8 @@ async def await_interaction_or_abort(
     turn_cancel: asyncio.Event,
 ) -> dict[str, Any] | None:
     if settled_fut.done():
+        if settled_fut.cancelled():
+            return None
         return settled_fut.result()
     if call_cancel.is_set() or batch_abort.is_set() or turn_cancel.is_set():
         return None
@@ -67,6 +90,8 @@ async def await_interaction_or_abort(
             if p is not settled_fut:
                 p.cancel()
         if settled_fut in done:
+            if settled_fut.cancelled():
+                return None
             return settled_fut.result()
         return None
     finally:
@@ -202,7 +227,10 @@ async def recover_session(host: Any) -> dict[str, Any]:
 
     def _commit() -> dict[str, Any]:
         stamp = now()
-        changes: list[dict[str, Any]] = []
+        phase1_priority: list[dict[str, Any]] = []
+        phase1_rest: list[dict[str, Any]] = []
+        phase2_per_conv_messages: list[tuple[dict[str, Any], list[dict[str, Any]], int, str]] = []
+        phase3_settlements: list[dict[str, Any]] = []
         live_running_cids = {cid for cid, d in host.drivers.items() if d.is_running}
         closing_cids = {
             cid
@@ -210,6 +238,46 @@ async def recover_session(host: Any) -> dict[str, Any]:
             if cnt > 0
         }
         skip_cids = live_running_cids | closing_cids
+        root_cid = host.root_conversation_id() if hasattr(host, "root_conversation_id") else None
+
+        sec = getattr(host.journal, "secondary_meta", None)
+        conv_keys = (
+            list(sec.active_conversation_keys)
+            if sec is not None
+            else [k for k in host.journal.records if k.startswith(CONVERSATION_PREFIX)]
+        )
+        open_subtree_targets = find_open_subtree_close_targets(host.journal.records)
+        subtree_close_cids: set[str] = set()
+        subtree_members_by_target: dict[str, set[str]] = {t: {t} for t in open_subtree_targets}
+        if open_subtree_targets:
+            for key in conv_keys:
+                val = host.journal.records.get(key)
+                if not isinstance(val, dict):
+                    continue
+                cid_i = val["conversationId"]
+                cur_id: str | None = cid_i
+                seen_anc: set[str] = set()
+                while isinstance(cur_id, str) and cur_id and cur_id not in seen_anc:
+                    if cur_id in open_subtree_targets:
+                        subtree_members_by_target[cur_id].add(cid_i)
+                        if cid_i not in skip_cids:
+                            subtree_close_cids.add(cid_i)
+                    seen_anc.add(cur_id)
+                    c_rec = host.journal.records.get(conversation_key(cur_id))
+                    if not isinstance(c_rec, dict):
+                        break
+                    p_id = c_rec.get("parentId")
+                    cur_id = p_id if isinstance(p_id, str) and p_id else None
+
+        closed_cids_on_disk: set[str] = set()
+        for key in conv_keys:
+            val = host.journal.records.get(key)
+            if isinstance(val, dict):
+                cid = val["conversationId"]
+                if cid not in skip_cids and (
+                    val.get("lifecycle") == "closed" or cid in subtree_close_cids
+                ):
+                    closed_cids_on_disk.add(cid)
 
         pending_all = [
             rec
@@ -217,21 +285,29 @@ async def recover_session(host: Any) -> dict[str, Any]:
             if rec["conversationId"] not in skip_cids
         ]
         expired_ids: dict[str, dict[str, Any]] = {}
+        cancelled_closed_inter_ids: dict[str, dict[str, Any]] = {}
         unexpired_by_id: dict[str, dict[str, Any]] = {}
         unexpired_by_cid: dict[str, list[dict[str, Any]]] = {}
+        closed_swept_cids: set[str] = set()
 
         for rec in pending_all:
-            if expired(rec["expiresAt"]):
+            rec_cid = rec["conversationId"]
+            if rec_cid in closed_cids_on_disk:
+                cancel_rec = {**rec, "status": "cancelled", "settledAt": stamp}
+                phase3_settlements.append(interaction_change(cancel_rec))
+                cancelled_closed_inter_ids[rec["interactionId"]] = cancel_rec
+                expired_hitl_recs.append(cancel_rec)
+                closed_swept_cids.add(rec_cid)
+            elif expired(rec["expiresAt"]):
                 exp_rec = {**rec, "status": "expired", "settledAt": stamp}
-                changes.append(interaction_change(exp_rec))
+                phase3_settlements.append(interaction_change(exp_rec))
                 expired_ids[rec["interactionId"]] = exp_rec
                 expired_hitl_recs.append(exp_rec)
             else:
                 unexpired_by_id[rec["interactionId"]] = rec
-                unexpired_by_cid.setdefault(rec["conversationId"], []).append(rec)
+                unexpired_by_cid.setdefault(rec_cid, []).append(rec)
 
         updated_calls: dict[str, dict[str, Any]] = {}
-        sec = getattr(host.journal, "secondary_meta", None)
         running_call_keys = (
             [f"call:{cref}" for cref in list(sec.active_running_calls)]
             if sec is not None
@@ -241,14 +317,45 @@ async def recover_session(host: Any) -> dict[str, Any]:
             val = host.journal.records.get(key)
             if not isinstance(val, dict):
                 continue
-            if val.get("conversationId") in skip_cids:
+            call_cid = val.get("conversationId")
+            if call_cid in skip_cids:
                 continue
             if val.get("status") != "running":
                 continue
             iid = val.get("interactionId")
             if iid and iid in unexpired_by_id:
                 continue
-            if iid and iid in expired_ids:
+            if iid and call_cid not in closed_cids_on_disk:
+                call_conv = host.journal.records.get(f"conversation:{call_cid}") if isinstance(call_cid, str) else None
+                if isinstance(call_conv, dict) and call_conv.get("lifecycle") == "paused":
+                    settled_inter = host.journal.records.get(f"interaction:{iid}")
+                    if isinstance(settled_inter, dict) and settled_inter.get("status") == "resolved":
+                        continue
+            if iid and iid in cancelled_closed_inter_ids:
+                c_inter = cancelled_closed_inter_ids[iid]
+                if c_inter.get("kind") == "tool_approval":
+                    upd_call = {
+                        **val,
+                        "status": "not-executed",
+                        "error": {"code": "cancelled"},
+                        "receiptContent": error_content(
+                            "cancelled", "Tool approval cancelled because conversation closed."
+                        ),
+                        "receiptIsError": True,
+                        "finishedAt": stamp,
+                    }
+                else:
+                    upd_call = {
+                        **val,
+                        "status": "failed",
+                        "error": {"code": "cancelled"},
+                        "receiptContent": error_content(
+                            "cancelled", "ask_user cancelled because conversation closed."
+                        ),
+                        "receiptIsError": True,
+                        "finishedAt": stamp,
+                    }
+            elif iid and iid in expired_ids:
                 exp_inter = expired_ids[iid]
                 if exp_inter["kind"] == "tool_approval":
                     upd_call = {
@@ -276,25 +383,58 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     }
             else:
                 dispatched = bool(val.get("dispatchStarted", False))
-                status = "failed" if dispatched else "not-executed"
-                code = "interrupted-by-crash"
-                upd_call = {
-                    **val,
-                    "status": status,
-                    "error": {"code": code},
-                    "receiptContent": error_content(code, "Tool call interrupted by process crash."),
-                    "receiptIsError": True,
-                    "finishedAt": stamp,
-                }
+                if not dispatched:
+                    upd_call = {
+                        **val,
+                        "status": "not-executed",
+                        "error": {"code": "not-executed"},
+                        "receiptContent": error_content(
+                            "not-executed", "Tool call was interrupted before execution started."
+                        ),
+                        "receiptIsError": True,
+                        "finishedAt": stamp,
+                    }
+                elif is_call_idempotent(host.surface, val.get("name", "")):
+                    upd_call = {
+                        **val,
+                        "status": "failed",
+                        "error": {"code": "interrupted-by-crash"},
+                        "receiptContent": error_content(
+                            "interrupted-by-crash", "Tool call interrupted by process crash."
+                        ),
+                        "receiptIsError": True,
+                        "finishedAt": stamp,
+                    }
+                else:
+                    uncertain_msg = (
+                        "Tool call was interrupted by process crash after dispatch started; "
+                        "external side effect is uncertain."
+                    )
+                    upd_call = {
+                        **val,
+                        "status": "failed",
+                        "effectUncertain": True,
+                        "error": {
+                            "code": "interrupted-unknown",
+                            "message": uncertain_msg,
+                            "effectUncertain": True,
+                        },
+                        "receiptContent": error_content("interrupted-unknown", uncertain_msg),
+                        "receiptIsError": True,
+                        "finishedAt": stamp,
+                    }
             updated_calls[val["callRef"]] = upd_call
-            changes.append(call_change(upd_call))
+            phase3_settlements.append(call_change(upd_call))
+            if call_cid in closed_cids_on_disk:
+                closed_swept_cids.add(call_cid)
 
         # Settle any orphaned pending attempt:* records (any number >= 1) on non-live, non-closing conversations.
         if sec is not None:
             for att_key, att_meta in list(sec.attempts_latest.items()):
                 if att_meta.get("status") != "pending":
                     continue
-                if att_meta.get("conversationId") in skip_cids:
+                att_cid = att_meta.get("conversationId")
+                if att_cid in skip_cids:
                     continue
                 att_seq = sec.latest_non_null_seq.get(att_key)
                 if att_seq is None:
@@ -313,14 +453,16 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     and isinstance(full_att.get("requestRef"), str)
                     and type(full_att.get("number")) is int
                 ):
-                    changes.append(
+                    phase3_settlements.append(
                         attempt_change({
                             **full_att,
-                            "status": "interrupted",
+                            "status": "failed",
                             "error": {"code": "interrupted-by-crash"},
                             "finishedAt": stamp,
                         })
                     )
+                    if att_cid in closed_cids_on_disk:
+                        closed_swept_cids.add(att_cid)
         else:
             for att_key in list(host.journal.records):
                 if not att_key.startswith("attempt:"):
@@ -333,23 +475,24 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     and isinstance(full_att.get("requestRef"), str)
                     and type(full_att.get("number")) is int
                 ):
-                    changes.append(
+                    phase3_settlements.append(
                         attempt_change({
                             **full_att,
-                            "status": "interrupted",
+                            "status": "failed",
                             "error": {"code": "interrupted-by-crash"},
                             "finishedAt": stamp,
                         })
                     )
+                    if full_att.get("conversationId") in closed_cids_on_disk:
+                        closed_swept_cids.add(full_att["conversationId"])
 
         recovered_convs: list[str] = []
         ephemeral_closed_ids: set[str] = set()
+        settled_delegation_refs: set[str] = set()
+        cancelled_pd_keys: set[str] = set()
+        paused_surviving_turns: set[tuple[str, str]] = set()
+        skipped_paused_inter_ids: set[str] = set()
         compatible = host.implementation_info()["compatible"]
-        conv_keys = (
-            list(sec.active_conversation_keys)
-            if sec is not None
-            else [k for k in host.journal.records if k.startswith(CONVERSATION_PREFIX)]
-        )
         for key in conv_keys:
             val = host.journal.records.get(key)
             if not isinstance(val, dict):
@@ -397,12 +540,39 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 turns = load_conversation_turns(host.journal.records, cid)
                 running_turn = next((t for t in reversed(turns) if t.get("status") == "running"), None)
 
-            if has_live_unpaired and live_pending:
+            resolved_unpaired_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            if has_unpaired and val.get("lifecycle") == "paused" and cid not in subtree_close_cids:
+                for cref in sorted(unpaired_refs):
+                    if cref in live_call_refs:
+                        continue
+                    c_chk = host.journal.records.get(f"call:{cref}")
+                    if (
+                        isinstance(c_chk, dict)
+                        and c_chk.get("status") == "running"
+                        and isinstance(c_chk.get("interactionId"), str)
+                    ):
+                        i_chk = host.journal.records.get(f"interaction:{c_chk['interactionId']}")
+                        if isinstance(i_chk, dict) and i_chk.get("status") == "resolved":
+                            resolved_unpaired_items.append((c_chk, i_chk))
+
+            if (has_live_unpaired and live_pending) or resolved_unpaired_items:
+                if val.get("lifecycle") == "paused" and val.get("pauseReason") != "implementation-drift":
+                    # Preserve explicit user_interrupt / quota_paused / host_pause — NEVER silently wake!
+                    for inter in live_pending:
+                        skipped_paused_inter_ids.add(inter["interactionId"])
+                    if running_turn is not None and val.get("activeTurnId") in (None, running_turn["turnId"]):
+                        paused_surviving_turns.add((cid, running_turn["turnId"]))
+                    continue
                 if compatible:
-                    t_id = running_turn["turnId"] if running_turn else live_pending[0]["turnId"]
+                    first_inter_tid = (
+                        live_pending[0]["turnId"]
+                        if (has_live_unpaired and live_pending)
+                        else resolved_unpaired_items[0][1]["turnId"]
+                    )
+                    t_id = running_turn["turnId"] if running_turn else first_inter_tid
                     r_id = running_turn["requestId"] if running_turn else new_ref()
                     if running_turn is None and not isinstance(host.journal.records.get(turn_key(cid, t_id)), dict):
-                        changes.append(
+                        phase3_settlements.append(
                             turn_change({
                                 "turnId": t_id,
                                 "conversationId": cid,
@@ -411,12 +581,33 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                 "createdAt": stamp,
                             })
                         )
+                    if (
+                        val.get("lifecycle") != "active"
+                        or val.get("activeTurnId") != t_id
+                        or "pauseReason" in val
+                        or "pauseNote" in val
+                    ):
+                        upd = clone(val)
+                        upd["lifecycle"] = "active"
+                        upd["activeTurnId"] = t_id
+                        upd.pop("pauseReason", None)
+                        upd.pop("pauseNote", None)
+                        upd["updatedAt"] = stamp
+                        phase1_rest.append(conversation_change(upd))
                     pending_items = []
                     for inter in live_pending:
                         c_obj = host.journal.records.get(f"call:{inter['callRef']}")
                         if isinstance(c_obj, dict):
                             fut = host.interactions.attach_recovered_pending(inter)
                             pending_items.append({"call": clone(c_obj), "interaction": clone(inter), "settled": fut})
+                    if resolved_unpaired_items:
+                        loop_now = asyncio.get_running_loop()
+                        for c_obj, settled_inter in resolved_unpaired_items:
+                            done_fut: asyncio.Future[dict[str, Any]] = loop_now.create_future()
+                            done_fut.set_result(clone(settled_inter))
+                            pending_items.append(
+                                {"call": clone(c_obj), "interaction": clone(settled_inter), "settled": done_fut}
+                            )
                     resume_launches.append({
                         "cid": cid,
                         "turn_id": t_id,
@@ -431,12 +622,34 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     upd["pauseReason"] = "implementation-drift"
                     upd.pop("pauseNote", None)
                     upd["updatedAt"] = stamp
-                    changes.append(conversation_change(upd))
+                    phase1_rest.append(conversation_change(upd))
+                # Recovery delegation case (3): WUNTRACED pause settles running & queued delegations.
+                p_del_changes, _ = build_pause_delegation_settlements(
+                    host.journal.records,
+                    target_cid=cid,
+                    pause_reason="implementation-drift",
+                    stamp=stamp,
+                )
+                for ch in p_del_changes:
+                    ch_id = ch["id"]
+                    if ch_id.startswith("delegation:"):
+                        dref = ch_id[len("delegation:"):]
+                        if dref in settled_delegation_refs:
+                            continue
+                        settled_delegation_refs.add(dref)
+                    elif parse_pending_directive_key(ch_id) is not None:
+                        if ch_id in cancelled_pd_keys:
+                            continue
+                        cancelled_pd_keys.add(ch_id)
+                    phase3_settlements.append(ch)
+                if running_turn is not None and val.get("activeTurnId") in (None, running_turn["turnId"]):
+                    paused_surviving_turns.add((cid, running_turn["turnId"]))
                 recovered_convs.append(cid)
                 continue
 
-            cursor = val["messageCount"]
-            added_receipts = False
+            start_cursor = int(val["messageCount"])
+            cursor = start_cursor
+            conv_msg_changes: list[dict[str, Any]] = []
             if has_unpaired:
                 for m in unpaired_assistant_msgs:
                     if m.get("role") == "assistant" and m.get("toolCalls"):
@@ -467,7 +680,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                         upd_sched_call["schedule"].pop("parts", None)
                                         upd_sched_call["schedule"]["delivered"] = True
                                         updated_calls[cref] = upd_sched_call
-                                        changes.append(call_change(upd_sched_call))
+                                        phase3_settlements.append(call_change(upd_sched_call))
                             rc_parts: list[dict[str, Any]] | None = None
                             if isinstance(c_obj, dict) and isinstance(c_obj.get("receiptContent"), str):
                                 rc = c_obj["receiptContent"]
@@ -482,7 +695,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                             else:
                                 rc = error_content("interrupted-by-crash", "Tool call interrupted by process crash.")
                                 is_err = True
-                            changes.append(
+                            conv_msg_changes.append(
                                 message_change(
                                     cid,
                                     {
@@ -501,16 +714,94 @@ async def recover_session(host: Any) -> dict[str, Any]:
                                 )
                             )
                             cursor += 1
-                            added_receipts = True
+
+            added_receipts = bool(conv_msg_changes)
+
+            # Resumable batched close recovery: sweep any leftover work on an already-'closed'
+            # conversation OR seal & sweep any descendant covered by an open durable subtree-close intent.
+            if val["lifecycle"] == "closed" or cid in subtree_close_cids:
+                becoming_closed = val.get("lifecycle") != "closed"
+                closed_dirty = becoming_closed or added_receipts or (cid in closed_swept_cids)
+                if sec is not None:
+                    running_tids = list(sec.active_running_turns.get(cid, ()))
+                    closed_running_turns = [
+                        t
+                        for tid in running_tids
+                        if isinstance((t := host.journal.records.get(turn_key(cid, tid))), dict)
+                        and t.get("status") == "running"
+                    ]
+                else:
+                    closed_running_turns = [
+                        t for t in load_conversation_turns(host.journal.records, cid) if t.get("status") == "running"
+                    ]
+                for rt in closed_running_turns:
+                    phase3_settlements.append(
+                        turn_change({
+                            **rt,
+                            "status": "cancelled",
+                            "code": "cancelled",
+                            "error": {"code": "cancelled", "message": "Conversation closed."},
+                            "finishedAt": stamp,
+                        })
+                    )
+                    closed_dirty = True
+                for pd in load_pending_directives(host.journal.records, cid, only_queued=True):
+                    pd_k = pending_directive_key(cid, pd["requestId"])
+                    if pd_k not in cancelled_pd_keys:
+                        phase3_settlements.append(
+                            pending_directive_change(
+                                build_cancelled_pending_directive_tombstone(pd, cancelled_at=stamp)
+                            )
+                        )
+                        cancelled_pd_keys.add(pd_k)
+                        closed_dirty = True
+                for im in load_queued_inbox(host.journal.records, cid):
+                    phase3_settlements.append(
+                        inbox_change(cid, build_cancelled_inbox_tombstone(im, cancelled_at=stamp))
+                    )
+                    closed_dirty = True
+                needs_conv_cleanup = becoming_closed or bool(
+                    val.get("stagedEvents")
+                    or val.get("activeTurnId") is not None
+                    or val.get("pauseReason") is not None
+                    or val.get("pauseNote") is not None
+                )
+                if added_receipts or needs_conv_cleanup:
+                    upd = clone(val)
+                    if becoming_closed:
+                        upd["lifecycle"] = "closed"
+                        upd["closedAt"] = val.get("closedAt") or stamp
+                    upd.pop("activeTurnId", None)
+                    upd.pop("pauseReason", None)
+                    upd.pop("pauseNote", None)
+                    upd["stagedEvents"] = []
+                    upd["updatedAt"] = stamp
+                    if added_receipts:
+                        if becoming_closed:
+                            p1_conv = clone(upd)
+                            p1_conv["messageCount"] = start_cursor
+                            phase1_rest.append(conversation_change(p1_conv))
+                        phase2_per_conv_messages.append((upd, conv_msg_changes, start_cursor, stamp))
+                    elif becoming_closed:
+                        phase1_rest.append(conversation_change(upd))
+                    else:
+                        phase1_priority.append(conversation_change(upd))
+                    closed_dirty = True
+                if closed_dirty:
+                    recovered_convs.append(cid)
+                continue
 
             if val["lifecycle"] == "active":
                 had_offline_expired = any(r["conversationId"] == cid for r in expired_hitl_recs)
                 if had_offline_expired and running_turn is not None and host.implementation_info()["compatible"]:
-                    if added_receipts:
+                    if added_receipts or val.get("activeTurnId") != running_turn["turnId"]:
                         upd = clone(val)
-                        upd["messageCount"] = cursor
+                        upd["activeTurnId"] = running_turn["turnId"]
                         upd["updatedAt"] = stamp
-                        changes.append(conversation_change(upd))
+                        if added_receipts:
+                            phase2_per_conv_messages.append((upd, conv_msg_changes, start_cursor, stamp))
+                        else:
+                            phase1_rest.append(conversation_change(upd))
                     resume_launches.append({
                         "cid": cid,
                         "turn_id": running_turn["turnId"],
@@ -520,8 +811,9 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     recovered_convs.append(cid)
                     continue
 
+                is_ephemeral = (val.get("retention") == "ephemeral") and (cid != root_cid)
                 if running_turn is not None:
-                    changes.append(
+                    phase3_settlements.append(
                         turn_change({
                             **running_turn,
                             "status": "failed",
@@ -530,36 +822,117 @@ async def recover_session(host: Any) -> dict[str, Any]:
                             "finishedAt": stamp,
                         })
                     )
+                    # Recovery delegation cases (1) & (2): running delegation -> failed;
+                    # if ephemeral auto-closing, other queued delegations -> closed.
+                    t_del_changes, _ = build_turn_terminal_delegation_settlements(
+                        host.journal.records,
+                        target_cid=cid,
+                        target_turn_id=running_turn["turnId"],
+                        status="failed",
+                        outcome=build_failed_delegation_outcome(
+                            "interrupted-by-crash", "Turn interrupted by crash."
+                        ),
+                        also_closing_target=is_ephemeral,
+                        stamp=stamp,
+                    )
+                    for ch in t_del_changes:
+                        dref = ch["id"][len("delegation:"):]
+                        if dref in settled_delegation_refs:
+                            continue
+                        settled_delegation_refs.add(dref)
+                        phase3_settlements.append(ch)
+                elif is_ephemeral:
+                    c_del_changes, _ = build_close_delegation_settlements(
+                        host.journal.records,
+                        closing_cids={cid},
+                        stamp=stamp,
+                        already_settled_refs=settled_delegation_refs,
+                    )
+                    for ch in c_del_changes:
+                        dref = ch["id"][len("delegation:"):]
+                        settled_delegation_refs.add(dref)
+                        phase3_settlements.append(ch)
+
                 upd = clone(val)
-                upd["messageCount"] = cursor
                 upd.pop("pauseReason", None)
                 upd.pop("pauseNote", None)
-                if upd.get("retention") == "ephemeral":
+                upd.pop("activeTurnId", None)
+                if is_ephemeral:
                     upd["lifecycle"] = "closed"
                     upd["closedAt"] = stamp
-                    upd["stagedBackfills"] = []
+                    upd["stagedEvents"] = []
+                    upd["updatedAt"] = stamp
                     for pd in load_pending_directives(host.journal.records, cid, only_queued=True):
-                        changes.append(
-                            pending_directive_change({**pd, "status": "cancelled", "cancelledAt": stamp})
-                        )
+                        pd_k = pending_directive_key(cid, pd["requestId"])
+                        if pd_k not in cancelled_pd_keys:
+                            phase3_settlements.append(
+                                pending_directive_change(
+                                    build_cancelled_pending_directive_tombstone(pd, cancelled_at=stamp)
+                                )
+                            )
+                            cancelled_pd_keys.add(pd_k)
                     for im in load_queued_inbox(host.journal.records, cid):
-                        changes.append(
-                            inbox_change(cid, {**im, "status": "cancelled", "cancelledAt": stamp})
+                        phase3_settlements.append(
+                            inbox_change(cid, build_cancelled_inbox_tombstone(im, cancelled_at=stamp))
                         )
                     ephemeral_closed_ids.add(cid)
+                    if conv_msg_changes:
+                        p1_conv = clone(upd)
+                        p1_conv["messageCount"] = start_cursor
+                        phase1_priority.append(conversation_change(p1_conv))
+                        phase2_per_conv_messages.append((upd, conv_msg_changes, start_cursor, stamp))
+                    else:
+                        upd["messageCount"] = start_cursor
+                        phase1_priority.append(conversation_change(upd))
                 else:
+                    # Global invariant: lifecycle == "idle" => stagedEvents == [].
+                    staged = list(upd.get("stagedEvents") or [])
+                    if staged:
+                        se_ch, cursor = materialize_staged_events_locked(
+                            cid,
+                            staged,
+                            start_index=cursor,
+                            turn_id=running_turn["turnId"] if running_turn else "recovered",
+                            request_id=running_turn.get("requestId", "recovered") if running_turn else "recovered",
+                        )
+                        conv_msg_changes.extend(se_ch)
                     upd["lifecycle"] = "idle"
-                upd["updatedAt"] = stamp
-                changes.append(conversation_change(upd))
+                    upd["stagedEvents"] = []
+                    upd["updatedAt"] = stamp
+                    if conv_msg_changes:
+                        phase2_per_conv_messages.append((upd, conv_msg_changes, start_cursor, stamp))
+                    else:
+                        upd["messageCount"] = start_cursor
+                        phase1_rest.append(conversation_change(upd))
                 recovered_convs.append(cid)
                 if upd["lifecycle"] == "idle":
                     idle_to_drain.append(cid)
-            elif added_receipts:
+            elif added_receipts or (val.get("lifecycle") == "idle" and val.get("stagedEvents")):
                 upd = clone(val)
-                upd["messageCount"] = cursor
+                if val.get("lifecycle") == "idle" and upd.get("stagedEvents"):
+                    se_ch, cursor = materialize_staged_events_locked(
+                        cid,
+                        list(upd.get("stagedEvents") or []),
+                        start_index=cursor,
+                        turn_id="recovered",
+                        request_id="recovered",
+                    )
+                    conv_msg_changes.extend(se_ch)
+                    upd["stagedEvents"] = []
                 upd["updatedAt"] = stamp
-                changes.append(conversation_change(upd))
+                if conv_msg_changes:
+                    phase2_per_conv_messages.append((upd, conv_msg_changes, start_cursor, stamp))
+                else:
+                    upd["messageCount"] = start_cursor
+                    phase1_rest.append(conversation_change(upd))
                 recovered_convs.append(cid)
+
+            if (
+                val.get("lifecycle") == "paused"
+                and running_turn is not None
+                and val.get("activeTurnId") == running_turn["turnId"]
+            ):
+                paused_surviving_turns.add((cid, running_turn["turnId"]))
 
             if val["lifecycle"] == "idle" and cid not in idle_to_drain:
                 has_queued_pd = bool(load_pending_directives(host.journal.records, cid, only_queued=True))
@@ -573,15 +946,102 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 if has_queued_pd or has_wake_inbox:
                     idle_to_drain.append(cid)
 
-        if ephemeral_closed_ids:
+        # Sweep any open delegations still targeting already-'closed' conversations (mid-close crash recovery).
+        if closed_cids_on_disk:
+            closed_del_changes, _ = build_close_delegation_settlements(
+                host.journal.records,
+                closing_cids=closed_cids_on_disk,
+                stamp=stamp,
+                already_settled_refs=settled_delegation_refs,
+            )
+            for ch in closed_del_changes:
+                dref = ch["id"][len("delegation:"):]
+                settled_delegation_refs.add(dref)
+                phase3_settlements.append(ch)
+                t_cid = ch["value"].get("targetConversationId")
+                if isinstance(t_cid, str) and t_cid in closed_cids_on_disk and t_cid not in recovered_convs:
+                    recovered_convs.append(t_cid)
+
+        # Recovery delegation case (4): any still-queued delegation whose delegator turn
+        # is no longer actively running (or paused mid-turn with a non-terminal running turn)
+        # after recovery -> cancelled + reclaim its queued PD.
+        surviving_turns: set[tuple[str, str]] = {
+            (item["cid"], item["turn_id"]) for item in resume_launches
+        } | paused_surviving_turns
+        for lcid in live_running_cids:
+            ltid = host.journal.active_running_turn_id(lcid) if sec is not None else None
+            if not ltid:
+                lconv = host.get_conversation(lcid)
+                if isinstance(lconv, dict):
+                    ltid = lconv.get("activeTurnId")
+            if isinstance(ltid, str) and ltid:
+                surviving_turns.add((lcid, ltid))
+
+        dead_del_outcome = build_cancelled_delegation_outcome(
+            "Delegator turn is no longer active after crash recovery."
+        )
+        for d in load_all_delegations(host.journal.records):
+            dref = d["delegationRef"]
+            if dref in settled_delegation_refs:
+                continue
+            if d.get("status") != "queued":
+                continue
+            d_pair = (d.get("delegatorConversationId"), d.get("delegatorTurnId"))
+            if d_pair in surviving_turns:
+                continue
+            upd_d = settle_delegation_record(
+                d, status="cancelled", outcome=dead_del_outcome, settled_at=stamp
+            )
+            phase3_settlements.append(delegation_change(upd_d))
+            settled_delegation_refs.add(dref)
+            t_cid = d.get("targetConversationId")
+            if isinstance(t_cid, str) and t_cid:
+                for pd in load_pending_directives(host.journal.records, t_cid, only_queued=True):
+                    if pd.get("delegationRef") == dref:
+                        pd_k = pending_directive_key(t_cid, pd["requestId"])
+                        if pd_k not in cancelled_pd_keys:
+                            phase3_settlements.append(
+                                pending_directive_change(
+                                    build_cancelled_pending_directive_tombstone(pd, cancelled_at=stamp)
+                                )
+                            )
+                            cancelled_pd_keys.add(pd_k)
+
+        closed_for_fg = ephemeral_closed_ids | closed_cids_on_disk
+        if closed_for_fg:
             fg_ch = maybe_reset_foreground_on_close(
-                host.journal.records, ephemeral_closed_ids, stamp=stamp
+                host.journal.records, closed_for_fg, stamp=stamp
             )
             if fg_ch is not None:
-                changes.append(fg_ch)
+                phase1_priority.append(fg_ch)
 
-        if changes:
-            host.commit_with_timeline_point(changes, kind="conversation-turn")
+        clear_subtree_targets = [
+            t
+            for t in sorted(open_subtree_targets)
+            if not (subtree_members_by_target.get(t, {t}) & skip_cids)
+        ]
+        final_subtree_clears = [subtree_close_clear_change(t) for t in clear_subtree_targets]
+
+        if (
+            phase1_priority
+            or phase1_rest
+            or phase2_per_conv_messages
+            or phase3_settlements
+            or final_subtree_clears
+        ):
+            commit_bounded_settlement_batches(
+                host,
+                phase1_priority=phase1_priority,
+                phase1_rest=phase1_rest,
+                phase2_per_conv_messages=phase2_per_conv_messages,
+                phase3_settlements=phase3_settlements,
+                final_receipt_changes=final_subtree_clears or None,
+                emit_safe_point=True,
+                kind="conversation-turn",
+            )
+
+        # Rebuild in-memory wait_graph activeDelegation mirror edges from post-recovery truth.
+        host.wait_graph.rebuild_delegation_edges(host.journal.records)
 
         for item in resume_launches:
             host._driver_for(item["cid"]).start_turn(
@@ -594,7 +1054,11 @@ async def recover_session(host: Any) -> dict[str, Any]:
         return {
             "recoveredConversations": recovered_convs,
             "expiredInteractions": [r["interactionId"] for r in expired_hitl_recs],
-            "resumedInteractions": [r["interactionId"] for r in unexpired_by_id.values()],
+            "resumedInteractions": [
+                r["interactionId"]
+                for r in unexpired_by_id.values()
+                if r["interactionId"] not in skipped_paused_inter_ids
+            ],
         }
 
     res = await host.run_with_commit_lock(_commit)
@@ -665,12 +1129,20 @@ async def resume_recovered_interactions(
     profile = pinned_profile if pinned_profile is not None else host.get_profile(conv["profileKey"])
     limits = host.effective_limits(profile)
     serial_set = set((profile.tool_scheduling or {}).get("serialTools") or [])
-    providers_map = (
-        driver._pinned_core.providers
+    rec_surface = (
+        driver._pinned_core
         if getattr(driver, "_pinned_core", None) is not None
-        else host.providers
+        else getattr(host, "surface", None)
     )
-    recovered_context_tokens = resolve_conversation_context_tokens(providers_map, profile, conv)
+    providers_map = rec_surface.providers if rec_surface is not None else host.providers
+    recovered_context_tokens = resolve_conversation_context_tokens(
+        providers_map,
+        profile,
+        conv,
+        surface=rec_surface,
+        binding_fallback=getattr(host, "binding_fallback", "fallback"),
+        session_id=getattr(host, "session_id", ""),
+    )
     tail_msg = host.journal.get_last_conversation_message(cid)
     recovered_batch_size = max(1, len(pending_calls))
     if (
@@ -713,13 +1185,17 @@ async def resume_recovered_interactions(
                         cfg = profile.human_interaction or {}
                         tb = cfg.get("onAskTimeout", "return_timeout_notice")
                         if outcome is None or outcome["status"] == "cancelled":
-                            status, content, is_err, err_obj, ev_obj = (
-                                "failed",
-                                error_content("cancelled", "ask_user cancelled."),
-                                True,
-                                {"code": "cancelled"},
-                                None,
-                            )
+                            if not driver._cancel_event.is_set():
+                                await commit_recovered_call_terminal(
+                                    driver,
+                                    _call,
+                                    status="failed",
+                                    content=error_content("cancelled", "ask_user cancelled."),
+                                    is_error=True,
+                                    error={"code": "cancelled"},
+                                    evidence=None,
+                                )
+                            return
                         elif outcome["status"] == "expired":
                             rc = ask_user_fail_timeout_receipt() if tb == "fail_tool" else ask_user_timeout_receipt()
                             status = "failed" if rc["isError"] else "succeeded"
@@ -741,14 +1217,15 @@ async def resume_recovered_interactions(
                         return
 
                     if outcome is None or outcome["status"] == "cancelled":
-                        await commit_recovered_call_terminal(
-                            driver,
-                            _call,
-                            status="failed",
-                            content=error_content("cancelled", "Tool approval cancelled."),
-                            is_error=True,
-                            error={"code": "cancelled"},
-                        )
+                        if not driver._cancel_event.is_set():
+                            await commit_recovered_call_terminal(
+                                driver,
+                                _call,
+                                status="failed",
+                                content=error_content("cancelled", "Tool approval cancelled."),
+                                is_error=True,
+                                error={"code": "cancelled"},
+                            )
                         return
                     if outcome["status"] == "expired":
                         await commit_recovered_call_terminal(

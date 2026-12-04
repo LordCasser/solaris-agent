@@ -1,8 +1,11 @@
-//! Phase 8 `CompletionGate`: drains async scheduled tools and active child conversations,
-//! enforces `strict` / `collaborative` / `task_board` clean guards, evaluates host settle policies
-//! (`settle_presets` / `on_before_settle` + `SettleProbeFn`), and settles or pauses the turn.
+//! Phase 8 `CompletionGate`: drains async scheduled tools and turn-owned formal delegations
+//! (with 4-level priority and strict non-empty transitive `SIGTTIN` HITL clock freeze),
+//! enforces `strict` / `task_board` clean guards, evaluates host settle policies
+//! (`settle_presets` / `on_before_settle` + `SettleProbeFn`), and settles or pauses (`WUNTRACED`).
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -13,22 +16,117 @@ use crate::definitions::{
 };
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
-    children_of_in_records, conversation_change, message_change,
+    conversation_change, conversation_key, load_conversation_turns, message_change,
 };
-use crate::records::synthetic::{
-    SYNTHETIC_COMPLETION_REMINDER_TOOL, build_settle_feedback_exchange, build_synthetic_exchange,
-    build_task_board_clean_reminder_exchange, materialize_synthetic_pair,
+use crate::records::delegation::{
+    is_delegation_abnormal_or_paused, is_delegation_unsettled, load_turn_delegations,
+    settle_delegations_on_pause_locked,
+};
+use crate::records::interaction::load_interactions;
+use crate::records::runtime_event::{
+    build_completion_settle_feedback_event_message, build_strict_mode_nudge_event_message,
+    build_task_board_settle_reminder_event_message,
 };
 use crate::records::task_board::load_task_board;
-use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::context::schedule_projection::collect_undelivered_late_settled;
 use crate::runtime::scheduler::scheduling_turn::SchedulingTurn;
 use crate::runtime::sideband::{SidebandOptions, run_sideband};
-use crate::runtime::tools::submit_turn_output::SUBMIT_TURN_OUTPUT_NAME;
 use crate::util::time::now;
 
-use super::quotas::resolve_turn_duration_ms;
-use super::turn_driver::{ConversationTurnDriver, GateOutcome, SuspendPhaseGuard, wait_true};
+use super::quotas::{HitlWaitGuard, resolve_turn_duration_ms};
+use super::turn_driver::{
+    ConversationTurnDriver, ExecutionHost, GateOutcome, SuspendPhaseGuard, wait_true,
+};
+
+struct DelegationGateWaitGuard {
+    driver: Arc<ConversationTurnDriver>,
+}
+
+impl DelegationGateWaitGuard {
+    fn enter(driver: &Arc<ConversationTurnDriver>) -> Self {
+        driver.in_delegation_gate_wait.store(true, Ordering::SeqCst);
+        driver.core.notify_state_change();
+        Self {
+            driver: Arc::clone(driver),
+        }
+    }
+}
+
+impl Drop for DelegationGateWaitGuard {
+    fn drop(&mut self) {
+        self.driver
+            .in_delegation_gate_wait
+            .store(false, Ordering::SeqCst);
+        self.driver.core.notify_state_change();
+    }
+}
+
+/// Strict non-empty transitive POSIX `SIGTTIN` HITL-blocked predicate:
+/// Returns `true` iff `delegation`'s target conversation `C` is `active` AND either:
+/// 1. `C` directly has >= 1 pending `interaction:*`, OR
+/// 2. `C`'s driver is in `CompletionGate` Step ② wait (`in_delegation_gate_wait == true`),
+///    `(C, C.activeTurnId)` owns a NON-EMPTY set of unsettled delegations, and EVERY ONE
+///    recursively satisfies this predicate (cycle-guarded by `visited`).
+fn is_delegation_hitl_blocked(
+    ws: &BTreeMap<String, Value>,
+    host: &Arc<dyn ExecutionHost>,
+    delegation: &Value,
+    visited: &mut HashSet<String>,
+) -> bool {
+    let Some(target_cid) = delegation["targetConversationId"].as_str() else {
+        return false;
+    };
+    if !visited.insert(target_cid.to_owned()) {
+        return false;
+    }
+    let blocked = (|| {
+        let Some(target_conv) = ws
+            .get(&conversation_key(target_cid))
+            .filter(|v| v.is_object())
+        else {
+            return false;
+        };
+        if target_conv["lifecycle"].as_str() != Some("active") {
+            return false;
+        }
+        if !load_interactions(ws, Some(target_cid), Some("pending")).is_empty() {
+            return true;
+        }
+        let in_gate_wait = host
+            .driver_if_exists(target_cid)
+            .is_some_and(|d| d.is_in_delegation_gate_wait());
+        if !in_gate_wait {
+            return false;
+        }
+        let target_active_tid = target_conv
+            .get("activeTurnId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                load_conversation_turns(ws, target_cid)
+                    .into_iter()
+                    .rev()
+                    .find(|t| t["status"].as_str() == Some("running"))
+                    .and_then(|t| t["turnId"].as_str().map(str::to_owned))
+            });
+        let Some(t_tid) = target_active_tid else {
+            return false;
+        };
+        let sub_unsettled: Vec<Value> = load_turn_delegations(ws, target_cid, &t_tid)
+            .into_iter()
+            .filter(|d| is_delegation_unsettled(d["status"].as_str().unwrap_or_default()))
+            .collect();
+        if sub_unsettled.is_empty() {
+            return false;
+        }
+        sub_unsettled
+            .iter()
+            .all(|sub_d| is_delegation_hitl_blocked(ws, host, sub_d, visited))
+    })();
+    visited.remove(target_cid);
+    blocked
+}
 
 impl ConversationTurnDriver {
     async fn run_completion_gate(
@@ -162,14 +260,17 @@ impl ConversationTurnDriver {
         Ok(gate)
     }
 
-    async fn drain_active_children_for_gate(
+    async fn drain_delegations_for_gate(
         self: &Arc<Self>,
+        turn_id: &str,
         profile: &ProfileDefinition,
     ) -> Result<&'static str> {
         let state_notify = self.core.state_notifier();
         let mut c_rx = self.cancel_rx.clone();
         let mut i_rx = self.interrupt_rx.clone();
         let mut _susp: Option<SuspendPhaseGuard> = None;
+        let mut _gate_wait: Option<DelegationGateWaitGuard> = None;
+        let mut hitl_guard: Option<HitlWaitGuard> = None;
 
         loop {
             let notified = state_notify.notified();
@@ -179,63 +280,111 @@ impl ConversationTurnDriver {
             if *c_rx.borrow() {
                 return Ok("cancelled");
             }
-            if *i_rx.borrow() {
+            // Interruptive boundary (interrupt / message-bearing steer / wakeable inbox),
+            // explicitly excluding config-only steer!
+            if *i_rx.borrow() || self.has_interruptive_boundary_or_inbox() {
                 return Ok("boundary-preempted");
             }
-            {
-                let g = self.state.lock().unwrap();
-                if !g.steer_queue.is_empty() || !g.interrupt_queue.is_empty() {
-                    return Ok("boundary-preempted");
-                }
+
+            enum Step2Decision {
+                PreemptAbnormalOrPaused,
+                Wait { all_hitl_blocked: bool, eff_dur: Option<u64> },
+                DeliverAllSettled,
+                ProceedToStep3,
             }
 
-            let (wakeable_inbox, has_active_children, eff_turn_dur_ms) =
-                self.core.with_state(|st| {
-                    let records = st.journal.working_set();
-                    let wakeable = has_wakeable_inbox(records, &self.cid);
-                    let active_child = children_of_in_records(records, &self.cid, false)
-                        .iter()
-                        .any(|c| c["lifecycle"].as_str() == Some("active"))
-                        || st
-                            .pending_spawn_counts_by_parent
-                            .get(&self.cid)
-                            .copied()
-                            .unwrap_or(0)
-                            > 0;
+            let decision = self.core.with_state(|st| -> Result<Step2Decision> {
+                let ws = st.journal.working_set();
+                let delegations = load_turn_delegations(ws, &self.cid, turn_id);
+
+                // Priority ①: Any unseen abnormal/paused settled delegation -> immediate preemption!
+                let has_unseen_abnormal = delegations.iter().any(|d| {
+                    let s = d["status"].as_str().unwrap_or_default();
+                    is_delegation_abnormal_or_paused(s)
+                        && d["deliveredToDelegator"].as_bool() != Some(true)
+                        && d["observedByDelegator"].as_bool() != Some(true)
+                });
+                if has_unseen_abnormal {
+                    return Ok(Step2Decision::PreemptAbnormalOrPaused);
+                }
+
+                // Priority ②: Any unsettled (`queued | running`) delegation -> SuspendedWait!
+                let unsettled: Vec<&Value> = delegations
+                    .iter()
+                    .filter(|d| is_delegation_unsettled(d["status"].as_str().unwrap_or_default()))
+                    .collect();
+                if !unsettled.is_empty() {
+                    let all_hitl_blocked = unsettled.iter().all(|d| {
+                        let mut visited = HashSet::from([self.cid.clone()]);
+                        is_delegation_hitl_blocked(ws, &self.host, d, &mut visited)
+                    });
                     let eff = st.effective_limits(profile);
                     let dur = st
                         .get_conversation(&self.cid)
                         .map(|c| resolve_turn_duration_ms(&c["activeBinding"], &eff))
                         .unwrap_or(eff.turn_duration_ms);
-                    Ok((wakeable, active_child, dur))
-                })?;
+                    return Ok(Step2Decision::Wait {
+                        all_hitl_blocked,
+                        eff_dur: dur,
+                    });
+                }
 
-            if wakeable_inbox {
-                return Ok("boundary-preempted");
-            }
-            if !has_active_children {
-                return Ok("drained");
-            }
+                // Priority ③: All settled, any unseen -> single-batch delivery via BoundaryCommit!
+                let has_any_unseen = delegations.iter().any(|d| {
+                    d["deliveredToDelegator"].as_bool() != Some(true)
+                        && d["observedByDelegator"].as_bool() != Some(true)
+                });
+                if has_any_unseen {
+                    return Ok(Step2Decision::DeliverAllSettled);
+                }
 
-            if _susp.is_none() {
-                _susp = Some(self.enter_suspend_phase());
-            }
+                // Priority ④: Zero unsettled & zero unseen -> proceed straight to Step ③!
+                Ok(Step2Decision::ProceedToStep3)
+            })?;
 
-            let rem_dur = self.quota_tracker.remaining_duration(eff_turn_dur_ms);
-            if matches!(rem_dur, Some(d) if d.is_zero()) {
-                return Err(Error::new("turn-duration-exceeded", 408));
-            }
-
-            tokio::select! {
-                _ = &mut notified => {}
-                _ = wait_true(&mut c_rx) => return Ok("cancelled"),
-                _ = wait_true(&mut i_rx) => return Ok("boundary-preempted"),
-                _ = async {
-                    match rem_dur {
-                        Some(d) => tokio::time::sleep(d).await,
-                        None => std::future::pending::<()>().await,
+            match decision {
+                Step2Decision::PreemptAbnormalOrPaused | Step2Decision::DeliverAllSettled => {
+                    return Ok("delegation-settled");
+                }
+                Step2Decision::ProceedToStep3 => {
+                    return Ok("drained");
+                }
+                Step2Decision::Wait {
+                    all_hitl_blocked,
+                    eff_dur,
+                } => {
+                    if _susp.is_none() {
+                        _susp = Some(self.enter_suspend_phase());
                     }
-                } => return Err(Error::new("turn-duration-exceeded", 408)),
+                    if _gate_wait.is_none() {
+                        _gate_wait = Some(DelegationGateWaitGuard::enter(self));
+                    }
+                    if all_hitl_blocked {
+                        if hitl_guard.is_none() {
+                            hitl_guard = Some(self.quota_tracker.enter_hitl_wait());
+                        }
+                    } else if hitl_guard.is_some() {
+                        hitl_guard = None;
+                    }
+
+                    let rem_dur = self.quota_tracker.remaining_duration(eff_dur);
+                    if matches!(rem_dur, Some(d) if d.is_zero()) {
+                        return Err(Error::new("turn-duration-exceeded", 408));
+                    }
+
+                    tokio::select! {
+                        biased;
+                        _ = wait_true(&mut c_rx) => return Ok("cancelled"),
+                        _ = wait_true(&mut i_rx) => return Ok("boundary-preempted"),
+                        _ = &mut notified => {}
+                        _ = async {
+                            match rem_dur {
+                                Some(d) => tokio::time::sleep(d).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => return Err(Error::new("turn-duration-exceeded", 408)),
+                    }
+                }
             }
         }
     }
@@ -270,13 +419,16 @@ impl ConversationTurnDriver {
             return Ok(GateOutcome::BoundaryPreempted(candidate));
         }
 
-        // 2. Drain direct active child conversations & in-flight spawn reservations (Step ②)
-        let child_gate = self.drain_active_children_for_gate(profile).await?;
-        if child_gate == "cancelled" {
+        // 2. Drain turn-owned formal delegations (`delegation:*`, Step ②)
+        let del_gate = self.drain_delegations_for_gate(turn_id, profile).await?;
+        if del_gate == "cancelled" {
             return Ok(GateOutcome::SettledOrPaused);
         }
-        if child_gate == "boundary-preempted" {
+        if del_gate == "boundary-preempted" {
             return Ok(GateOutcome::BoundaryPreempted(candidate));
+        }
+        if del_gate == "delegation-settled" {
+            return Ok(GateOutcome::ContinueSampling);
         }
         self.set_phase("CompletionGate");
         if scheduling_enabled {
@@ -313,30 +465,19 @@ impl ConversationTurnDriver {
                 if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
                     return Ok(false);
                 }
-                let ex = build_synthetic_exchange(
-                    SYNTHETIC_COMPLETION_REMINDER_TOOL,
-                    json!({"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME}),
-                    json!({
-                        "error": {
-                            "code": "completion-output-required",
-                            "message": format!(
-                                "This conversation uses strict completion mode. \
-                                 Call `{SUBMIT_TURN_OUTPUT_NAME}` alone in its own tool batch \
-                                 with JSON matching the output schema to complete the turn."
-                            )
-                        }
-                    }),
-                    true,
-                );
+                let stamp = now();
                 let idx = live_conv["messageCount"].as_u64().unwrap_or(0);
-                let (a_msg, t_msg) =
-                    materialize_synthetic_pair(&ex, idx, Some(turn_id), Some(request_id));
+                let ev_msg = build_strict_mode_nudge_event_message(
+                    idx,
+                    Some(turn_id),
+                    Some(request_id),
+                    &stamp,
+                );
                 let mut upd = live_conv;
-                upd["messageCount"] = json!(idx + 2);
-                upd["updatedAt"] = json!(now());
+                upd["messageCount"] = json!(idx + 1);
+                upd["updatedAt"] = json!(stamp);
                 st.commit_changes(&[
-                    message_change(&self.cid, a_msg),
-                    message_change(&self.cid, t_msg),
+                    message_change(&self.cid, ev_msg),
                     conversation_change(upd),
                 ])?;
                 Ok(true)
@@ -348,7 +489,7 @@ impl ConversationTurnDriver {
             });
         }
 
-        // 3. Enforce optional TaskBoard clean-settle guard (`require_clean_on_settle`, max once per board `rev`)
+        // 3b. Enforce optional TaskBoard clean-settle guard (`require_clean_on_settle`, max once per board `rev`)
         if profile
             .task_board
             .as_ref()
@@ -382,20 +523,21 @@ impl ConversationTurnDriver {
                 if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
                     return Ok(false);
                 }
-                let msg = format!(
-                    "Task board still has in_progress item(s) ({}). Update task_board to mark completed/blocked/skipped items before finishing this turn, or finish the remaining work.",
-                    in_progress_ids.join(", ")
-                );
-                let ex = build_task_board_clean_reminder_exchange(rev, &in_progress_ids, &msg);
+                let stamp = now();
                 let idx = live_conv["messageCount"].as_u64().unwrap_or(0);
-                let (a_msg, t_msg) =
-                    materialize_synthetic_pair(&ex, idx, Some(turn_id), Some(request_id));
+                let ev_msg = build_task_board_settle_reminder_event_message(
+                    idx,
+                    rev,
+                    &in_progress_ids,
+                    Some(turn_id),
+                    Some(request_id),
+                    &stamp,
+                );
                 let mut upd = live_conv;
-                upd["messageCount"] = json!(idx + 2);
-                upd["updatedAt"] = json!(now());
+                upd["messageCount"] = json!(idx + 1);
+                upd["updatedAt"] = json!(stamp);
                 st.commit_changes(&[
-                    message_change(&self.cid, a_msg),
-                    message_change(&self.cid, t_msg),
+                    message_change(&self.cid, ev_msg),
                     conversation_change(upd),
                 ])?;
                 Ok(true)
@@ -586,26 +728,24 @@ impl ConversationTurnDriver {
                             if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
                                 return Ok(false);
                             }
-                            let ex = build_settle_feedback_exchange(
-                                fb,
-                                next_bounce,
-                                max_bounces,
-                                src,
-                                effective_preset.as_deref(),
-                            );
+                            let stamp = now();
                             let idx = live_conv["messageCount"].as_u64().unwrap_or(0);
-                            let (a_msg, t_msg) = materialize_synthetic_pair(
-                                &ex,
+                            let ev_msg = build_completion_settle_feedback_event_message(
                                 idx,
+                                fb,
+                                next_bounce as u64,
+                                max_bounces as u64,
+                                effective_preset.as_deref(),
+                                src,
                                 Some(turn_id),
                                 Some(request_id),
+                                &stamp,
                             );
                             let mut upd = live_conv;
-                            upd["messageCount"] = json!(idx + 2);
-                            upd["updatedAt"] = json!(now());
+                            upd["messageCount"] = json!(idx + 1);
+                            upd["updatedAt"] = json!(stamp);
                             st.commit_changes(&[
-                                message_change(&self.cid, a_msg),
-                                message_change(&self.cid, t_msg),
+                                message_change(&self.cid, ev_msg),
                                 conversation_change(upd),
                             ])?;
                             Ok(true)
@@ -630,6 +770,23 @@ impl ConversationTurnDriver {
                         if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
                             return Ok(false);
                         }
+                        let stamp = now();
+                        let records_snap = st.journal.working_set().clone();
+                        let mut changes = Vec::new();
+                        let mut removed_del_refs = settle_delegations_on_pause_locked(
+                            &records_snap,
+                            &self.cid,
+                            "host_pause",
+                            &stamp,
+                            &mut changes,
+                        );
+                        removed_del_refs.extend(
+                            crate::records::delegation::collect_outbound_unsettled_delegation_refs(
+                                &records_snap,
+                                &self.cid,
+                                turn_id,
+                            ),
+                        );
                         let mut upd = live_conv;
                         upd["lifecycle"] = json!("paused");
                         upd["pauseReason"] = json!("host_pause");
@@ -638,8 +795,12 @@ impl ConversationTurnDriver {
                         } else if let Some(obj) = upd.as_object_mut() {
                             obj.remove("pauseNote");
                         }
-                        upd["updatedAt"] = json!(now());
-                        st.commit_changes(&[conversation_change(upd)])?;
+                        upd["updatedAt"] = json!(stamp);
+                        changes.push(conversation_change(upd));
+                        st.commit_changes(&changes)?;
+                        self.host
+                            .wait_graph()
+                            .remove_delegation_edges(&removed_del_refs);
                         Ok(true)
                     })?;
                     if committed {

@@ -28,10 +28,12 @@ use crate::runtime::tools::registry::{
 use crate::session::Session;
 use crate::surface::skills::{diff_skill_descriptor_maps, visible_skill_descriptors};
 use crate::surface::{
-    EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker, SkillSurfaceApplyResult,
-    SkillSurfaceSink, ToolGroupUpdate, UpdateSurfacePatch, UpdateSurfaceResult,
-    build_surface_snapshot, canonical_surface_descriptor, check_not_reentrant,
-    collect_retired_tool_targets, surface_handlers_equal,
+    BindingFallbackPhase, BindingFallbackPolicy, EffectiveSurface, HostSurfaceSnapshot,
+    InFlightToolTracker, SkillSurfaceApplyResult, SkillSurfaceSink, ToolGroupUpdate,
+    UpdateSurfacePatch, UpdateSurfaceResult, build_surface_snapshot, canonical_surface_descriptor,
+    check_not_reentrant, collect_retired_tool_targets, entry_reasoning_efforts,
+    profile_allows_model, project_binding_delta_l3, resolve_binding_with_fallback,
+    surface_handlers_equal,
 };
 use crate::util::time::now;
 
@@ -80,7 +82,13 @@ fn surface_shrunk(old_snap: &HostSurfaceSnapshot, candidate: &HostSurfaceSnapsho
                     && !mid.is_empty()
                 {
                     let mkey = format!("{prov_id}/{mid}");
-                    if lookup_catalog_model(&candidate.providers, &mkey).is_err() {
+                    let Ok((_, new_entry)) = lookup_catalog_model(&candidate.providers, &mkey)
+                    else {
+                        return true;
+                    };
+                    let old_efforts = entry_reasoning_efforts(m);
+                    let new_efforts = entry_reasoning_efforts(new_entry);
+                    if old_efforts.iter().any(|e| !new_efforts.contains(e)) {
                         return true;
                     }
                 }
@@ -94,6 +102,7 @@ fn surface_shrunk(old_snap: &HostSurfaceSnapshot, candidate: &HostSurfaceSnapsho
 /// [`ServerSkillSink`] registered on a bound [`crate::SkillLoader`].
 pub(super) struct SurfaceCoordinator {
     pub(super) surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+    pub(super) binding_fallback: Arc<BindingFallbackPolicy>,
     pub(super) update_mutex: tokio::sync::Mutex<()>,
     pub(super) in_flight_tools: Arc<InFlightToolTracker>,
     pub(super) open_sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
@@ -228,6 +237,7 @@ impl SurfaceCoordinator {
             Some(p) => p,
             None => old_snap.providers.values().cloned().collect(),
         };
+        let preserve_first_profile_id = patch.profiles.is_none();
         let next_profiles: Vec<ProfileDefinition> = match patch.profiles {
             Some(p) => p,
             None => old_snap.profiles.values().cloned().collect(),
@@ -294,19 +304,26 @@ impl SurfaceCoordinator {
             next_skills,
             next_workspace_instructions,
         )?;
+        if preserve_first_profile_id
+            && !old_snap.first_profile_id.is_empty()
+            && candidate.profiles.contains_key(&old_snap.first_profile_id)
+        {
+            candidate.set_first_profile_id(old_snap.first_profile_id.clone());
+        }
 
-        // v0.18.0: O(1) fast path when surface did not shrink; otherwise zero-pread active-branch
-        // referential integrity check across EVERY open session's active branch (`session:meta` +
-        // active `conversation:*` including closed conversations on the active branch), queued
-        // `pending-directive`, and live in-flight `pending_spawn_{profiles,models}` reservations.
+        // O(1) fast path when surface did not shrink; otherwise zero-pread active-branch
+        // referential integrity & `binding_fallback` check across EVERY open session's active
+        // branch (`session:meta` + active `conversation:*` including closed conversations on the
+        // active branch), queued `pending-directive`s, and live in-flight `pending_spawn`
+        // reservations (which NEVER fall back).
         // Frozen-branch entities are NOT scanned here and are gated atomically at `rewind()`.
         // Removing skills from the live memory catalog NEVER blocks update_surface!
         if surface_shrunk(&old_snap, &candidate) {
             for (sid, _, st) in &mut locked_sessions {
                 let mut ref_profiles: BTreeSet<String> = BTreeSet::new();
-                let mut ref_models: BTreeSet<(String, String)> = BTreeSet::new();
                 let mut ref_inst_presets: BTreeSet<(String, String)> = BTreeSet::new();
                 let mut ref_settle_presets: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut conv_records: Vec<(String, String, Value)> = Vec::new();
                 let mut conv_profile_by_id: HashMap<String, String> = HashMap::new();
 
                 let ws = st.journal.working_set();
@@ -320,17 +337,18 @@ impl SurfaceCoordinator {
                     if !id.starts_with(CONVERSATION_PREFIX) || !val.is_object() {
                         continue;
                     }
+                    let cid = val["conversationId"].as_str().unwrap_or_default();
                     let pk = val["profileKey"].as_str().unwrap_or_default();
                     if !pk.is_empty() {
                         ref_profiles.insert(pk.to_owned());
-                        if let Some(cid) = val["conversationId"].as_str() {
+                        if !cid.is_empty() {
                             conv_profile_by_id.insert(cid.to_owned(), pk.to_owned());
+                            conv_records.push((
+                                cid.to_owned(),
+                                pk.to_owned(),
+                                val["activeBinding"].clone(),
+                            ));
                         }
-                    }
-                    if let Some(m) = val.pointer("/activeBinding/model").and_then(Value::as_str)
-                        && !m.is_empty()
-                    {
-                        ref_models.insert((pk.to_owned(), m.to_owned()));
                     }
                     if let Some(ip) = val
                         .pointer("/activeBinding/instructionPreset")
@@ -348,43 +366,76 @@ impl SurfaceCoordinator {
                     }
                 }
 
-                // Include live in-flight `conversation_spawn` target profile & model reservations!
+                // 1. Live in-flight `pending_spawn` reservations: NEVER fall back regardless of
+                // `binding_fallback`! Any retired profile/model or narrowed effort rejects strictly.
                 for pid in st.pending_spawn_profiles.values() {
                     if !pid.is_empty() {
                         ref_profiles.insert(pid.clone());
                     }
                 }
-                for (pk, mkey) in st.pending_spawn_models.values() {
-                    if !pk.is_empty() {
-                        ref_profiles.insert(pk.clone());
+                for (child_cid, (pk, mkey, eff_opt)) in &st.pending_spawn_bindings {
+                    if !pk.is_empty() && old_snap.profiles.contains_key(pk) && !candidate.profiles.contains_key(pk) {
+                        return Err(Error::new("surface-in-use", 409).with_details(json!({
+                            "sessionId": sid,
+                            "conversationId": child_cid,
+                            "profileId": pk,
+                        })));
                     }
                     if !mkey.is_empty() {
-                        ref_models.insert((pk.clone(), mkey.clone()));
+                        if lookup_catalog_model(&old_snap.providers, mkey).is_ok()
+                            && lookup_catalog_model(&candidate.providers, mkey).is_err()
+                        {
+                            return Err(Error::new("model-in-use", 409).with_details(json!({
+                                "sessionId": sid,
+                                "conversationId": child_cid,
+                                "profileId": pk,
+                                "model": mkey,
+                            })));
+                        }
+                        if let (Some(old_prof), Some(new_prof)) =
+                            (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                            && profile_allows_model(old_prof, mkey)
+                            && !profile_allows_model(new_prof, mkey)
+                        {
+                            return Err(Error::new("model-in-use", 409).with_details(json!({
+                                "sessionId": sid,
+                                "conversationId": child_cid,
+                                "profileId": pk,
+                                "model": mkey,
+                                "reason": "outside-profile-allowed-models",
+                            })));
+                        }
+                        if let Some(eff) = eff_opt
+                            && let Ok((_, old_entry)) = lookup_catalog_model(&old_snap.providers, mkey)
+                            && let Ok((_, cand_entry)) = lookup_catalog_model(&candidate.providers, mkey)
+                        {
+                            let old_effs = entry_reasoning_efforts(old_entry);
+                            let cand_effs = entry_reasoning_efforts(cand_entry);
+                            if old_effs.iter().any(|e| e == eff) && !cand_effs.iter().any(|e| e == eff) {
+                                return Err(Error::new("effort-in-use", 409).with_details(json!({
+                                    "sessionId": sid,
+                                    "conversationId": child_cid,
+                                    "profileId": pk,
+                                    "model": mkey,
+                                    "effort": eff,
+                                    "supportedEfforts": cand_effs,
+                                })));
+                            }
+                        }
                     }
                 }
 
-                // Include all queued `PendingDirective` target models and presets from working_set!
+                // Collect queued `PendingDirective` presets and group directives per conversation.
+                let mut queued_by_conv: BTreeMap<String, Vec<Value>> = BTreeMap::new();
                 for (id, val) in ws {
                     if let Some((cid, _)) = parse_pending_directive_key(id)
                         && val.is_object()
                         && val["status"].as_str() == Some("queued")
                     {
                         let pk = conv_profile_by_id.get(cid).cloned().unwrap_or_default();
-                        if let Some(m) = val.pointer("/nextBinding/model").and_then(Value::as_str)
-                            && !m.is_empty()
-                        {
-                            ref_models.insert((pk.clone(), m.to_owned()));
-                        }
                         if let Some(behaviors) = val["behaviors"].as_array() {
                             for b in behaviors {
                                 match b["type"].as_str() {
-                                    Some("model") => {
-                                        if let Some(m) = b["model"].as_str()
-                                            && !m.is_empty()
-                                        {
-                                            ref_models.insert((pk.clone(), m.to_owned()));
-                                        }
-                                    }
                                     Some("instructions") => {
                                         if let Some(ip) = b["preset"].as_str()
                                             && !ip.is_empty()
@@ -403,9 +454,14 @@ impl SurfaceCoordinator {
                                 }
                             }
                         }
+                        queued_by_conv
+                            .entry(cid.to_owned())
+                            .or_default()
+                            .push(val.clone());
                     }
                 }
 
+                // 2. Profiles, instructionPresets, and settlePresets NEVER fall back (`409 surface-in-use`).
                 for pid in &ref_profiles {
                     if old_snap.profiles.contains_key(pid) && !candidate.profiles.contains_key(pid)
                     {
@@ -415,38 +471,6 @@ impl SurfaceCoordinator {
                         })));
                     }
                 }
-
-                for (pk, mkey) in &ref_models {
-                    if lookup_catalog_model(&old_snap.providers, mkey).is_ok()
-                        && lookup_catalog_model(&candidate.providers, mkey).is_err()
-                    {
-                        return Err(Error::new("model-in-use", 409).with_details(json!({
-                            "sessionId": sid,
-                            "model": mkey,
-                        })));
-                    }
-                    if let (Some(old_prof), Some(new_prof)) =
-                        (old_snap.profiles.get(pk), candidate.profiles.get(pk))
-                    {
-                        let old_allowed = match &old_prof.models.allowed {
-                            Some(list) => list.iter().any(|m| m == mkey),
-                            None => mkey == &old_prof.models.default,
-                        };
-                        let new_allowed = match &new_prof.models.allowed {
-                            Some(list) => list.iter().any(|m| m == mkey),
-                            None => mkey == &new_prof.models.default,
-                        };
-                        if old_allowed && !new_allowed {
-                            return Err(Error::new("model-in-use", 409).with_details(json!({
-                                "sessionId": sid,
-                                "profileId": pk,
-                                "model": mkey,
-                                "reason": "outside-profile-allowed-models",
-                            })));
-                        }
-                    }
-                }
-
                 for (pk, ip) in &ref_inst_presets {
                     if let (Some(old_prof), Some(new_prof)) =
                         (old_snap.profiles.get(pk), candidate.profiles.get(pk))
@@ -460,7 +484,6 @@ impl SurfaceCoordinator {
                         })));
                     }
                 }
-
                 for (pk, sp) in &ref_settle_presets {
                     if let (Some(old_prof), Some(new_prof)) =
                         (old_snap.profiles.get(pk), candidate.profiles.get(pk))
@@ -472,6 +495,144 @@ impl SurfaceCoordinator {
                             "profileId": pk,
                             "settlePreset": sp,
                         })));
+                    }
+                }
+
+                // 3. Active-branch persisted `conversation:<cid>.activeBinding` and queued
+                // `pending-directive`s governed by `self.binding_fallback`.
+                // P1-3: Always evaluate `candidate` under `SurfaceUpdate`; propagate any
+                // `400 invalid-fallback-binding` fail-closed unconditionally (even on
+                // pre-existing cold-drifted sessions!). Only allow a cold-drifted binding
+                // through when `old_snap` legitimately rejected it (`err.code != "invalid-fallback-binding"`)
+                // AND `candidate` returned a normal strict `409 model-in-use` / `409 effort-in-use`.
+                let old_phase = if st.cold_open_drifted {
+                    BindingFallbackPhase::Open
+                } else {
+                    BindingFallbackPhase::Execution
+                };
+                let eval_surface_binding = |cid: &str,
+                                            old_prof: &crate::definitions::ProfileDefinition,
+                                            new_prof: &crate::definitions::ProfileDefinition,
+                                            old_b: &Value,
+                                            cand_b: &Value|
+                 -> Result<(Option<Value>, Option<Value>)> {
+                    let old_res = resolve_binding_with_fallback(
+                        &old_snap,
+                        &self.binding_fallback,
+                        old_phase,
+                        sid,
+                        cid,
+                        old_prof,
+                        old_b,
+                    );
+                    let cand_res = resolve_binding_with_fallback(
+                        &candidate,
+                        &self.binding_fallback,
+                        BindingFallbackPhase::SurfaceUpdate,
+                        sid,
+                        cid,
+                        new_prof,
+                        cand_b,
+                    );
+                    let cand_upd = match cand_res {
+                        Ok(r) => r.updated_active_binding,
+                        Err(err) => {
+                            if err.code == "invalid-fallback-binding" {
+                                return Err(err);
+                            }
+                            let old_legit_drifted = match &old_res {
+                                Err(old_err) => old_err.code != "invalid-fallback-binding",
+                                Ok(_) => false,
+                            };
+                            if old_legit_drifted
+                                && matches!(err.code.as_str(), "model-in-use" | "effort-in-use")
+                            {
+                                None
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
+                    let old_upd = old_res.ok().and_then(|r| r.updated_active_binding);
+                    Ok((old_upd, cand_upd))
+                };
+
+                for (cid, pk, active_binding) in &conv_records {
+                    let (Some(old_prof), Some(new_prof)) =
+                        (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                    else {
+                        continue;
+                    };
+
+                    let (old_upd, cand_upd) = eval_surface_binding(
+                        cid,
+                        old_prof,
+                        new_prof,
+                        active_binding,
+                        active_binding,
+                    )?;
+                    let mut old_proj = old_upd.unwrap_or_else(|| active_binding.clone());
+                    let mut cand_proj = cand_upd.unwrap_or_else(|| active_binding.clone());
+
+                    if let Some(pds) = queued_by_conv.get_mut(cid) {
+                        pds.sort_by(|a, b| {
+                            let rank = |v: &Value| match v["control"].as_str() {
+                                Some("interrupt") => 0u8,
+                                Some("steer") => 1u8,
+                                Some("followUp") => 2u8,
+                                _ => 3u8,
+                            };
+                            (
+                                rank(a),
+                                a["sequence"].as_u64().unwrap_or(0),
+                                a["requestId"].as_str().unwrap_or_default(),
+                            )
+                                .cmp(&(
+                                    rank(b),
+                                    b["sequence"].as_u64().unwrap_or(0),
+                                    b["requestId"].as_str().unwrap_or_default(),
+                                ))
+                        });
+                        for pd in pds.iter() {
+                            if let Some(nb) = pd.get("nextBinding").filter(|v| v.is_object()) {
+                                let _ =
+                                    eval_surface_binding(cid, old_prof, new_prof, nb, nb)?;
+                            }
+                            if let Some(behaviors) = pd["behaviors"].as_array()
+                                && behaviors.iter().any(|b| {
+                                    matches!(
+                                        b["type"].as_str(),
+                                        Some("model" | "effort" | "maxOutputTokens")
+                                    )
+                                })
+                            {
+                                old_proj = project_binding_delta_l3(
+                                    &old_proj,
+                                    behaviors,
+                                    old_prof,
+                                    &old_snap.providers,
+                                );
+                                cand_proj = project_binding_delta_l3(
+                                    &cand_proj,
+                                    behaviors,
+                                    new_prof,
+                                    &candidate.providers,
+                                );
+                                let (o_u, c_u) = eval_surface_binding(
+                                    cid,
+                                    old_prof,
+                                    new_prof,
+                                    &old_proj,
+                                    &cand_proj,
+                                )?;
+                                if let Some(u) = o_u {
+                                    old_proj = u;
+                                }
+                                if let Some(u) = c_u {
+                                    cand_proj = u;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -497,7 +658,7 @@ impl SurfaceCoordinator {
         } else {
             old_snap.generation
         };
-        candidate.generation = next_generation;
+        candidate.set_generation(next_generation);
         let new_snap = Arc::new(candidate);
 
         // Capture pre-update compatibility, per-conversation tool snapshots, and per-conversation
@@ -576,7 +737,11 @@ impl SurfaceCoordinator {
 
         for (idx, (sid, sess, st)) in locked_sessions.iter_mut().enumerate() {
             if pre_compatible[idx] {
-                let info_after = sess.implementation_info_for_surface_locked(st, &new_snap);
+                let info_after = sess.implementation_info_with_phase_locked(
+                    st,
+                    &new_snap,
+                    BindingFallbackPhase::SurfaceUpdate,
+                );
                 let bound_after = info_after["boundHash"].as_str();
                 let avail_after = info_after["availableHash"].as_str();
                 if bound_after != avail_after

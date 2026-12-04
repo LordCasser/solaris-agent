@@ -23,13 +23,11 @@ from ..errors import ModelError
 from ..records.media import estimate_image_tokens, image_ref_prefix
 from .projection import (
     build_protocol_tool_id_map,
-    clear_real_tool_calls,
     extract_assistant_text,
     has_live_image_part,
     is_same_origin_model,
     live_image_part,
-    record_synthetic_calls,
-    resolve_synthetic_tool_projection,
+    project_runtime_event,
     sanitize_wire_tool_arguments,
     strip_trailing_layer7_notices,
 )
@@ -240,7 +238,6 @@ def _wire_input(
         else target_model_binding_hash
     )
     messages: list[dict[str, Any]] = []
-    synthetic_calls: dict[str, tuple[str, str]] = {}
 
     for message in durable_messages:
         role = message["role"]
@@ -277,24 +274,24 @@ def _wire_input(
                 _push_user_text(messages, text)
             continue
 
+        if role == "event":
+            proj = project_runtime_event(message)
+            if proj.live_images:
+                blocks = []
+                if proj.text:
+                    blocks.append({"type": "text", "text": proj.text})
+                for media_type, data in proj.live_images:
+                    blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{media_type};base64,{data}"},
+                    })
+                _push_user_blocks(messages, blocks)
+            else:
+                _push_user_text(messages, proj.text)
+            continue
+
         if role == "assistant":
-            is_synthetic = message.get("synthetic") is True
             tool_calls = message.get("toolCalls") or ()
-            if is_synthetic and tool_calls:
-                record_synthetic_calls(tool_calls, synthetic_calls)
-                syn_text = extract_assistant_text(message)
-                if syn_text:
-                    _push_chat_assistant(
-                        messages,
-                        content=syn_text,
-                        reasoning=None,
-                        tool_calls=None,
-                    )
-                continue
-
-            if not is_synthetic and tool_calls:
-                clear_real_tool_calls(tool_calls, synthetic_calls)
-
             reasoning_val: str | None = None
             if is_same_origin_model(message, active_model_key, active_binding_hash):
                 reasoning = "".join(
@@ -336,28 +333,6 @@ def _wire_input(
             continue
 
         if role == "tool":
-            proj = resolve_synthetic_tool_projection(message, synthetic_calls)
-            if proj is not None:
-                if proj.kind == "raw_anchor" and has_live_image_part(message.get("parts")):
-                    blocks = _encode_chat_user_blocks(message)
-                    if blocks:
-                        _push_user_blocks(messages, blocks)
-                    else:
-                        _push_user_text(messages, proj.text)
-                elif proj.live_images:
-                    blocks = []
-                    if proj.text:
-                        blocks.append({"type": "text", "text": proj.text})
-                    for media_type, data in proj.live_images:
-                        blocks.append({
-                            "type": "image_url",
-                            "image_url": {"url": f"data:{media_type};base64,{data}"},
-                        })
-                    _push_user_blocks(messages, blocks)
-                else:
-                    _push_user_text(messages, proj.text)
-                continue
-
             raw_cid = message["callId"]
             messages.append({
                 "role": "tool",

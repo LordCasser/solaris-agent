@@ -5,6 +5,11 @@ export { createAgentServer } from './server/agentServer.js';
 export type {
   AgentServer,
   AgentServerOptions,
+  BindingFallbackContext,
+  BindingFallbackDecision,
+  BindingFallbackPhase,
+  BindingFallbackPolicy,
+  BindingFallbackReason,
   CreateSessionOptions,
   ForkSessionOptions,
   InspectorConversationSummary,
@@ -13,7 +18,11 @@ export type {
   InspectorToolValueOptions,
   ListSkillsFilter,
   ListToolsFilter,
+  ModelCapabilitySummary,
+  ModelDefaultsSnapshot,
   OpenSessionOptions,
+  ProfileModelDefaults,
+  ResolveBindingFallback,
   ResolveSpawn,
   ServerToolView,
   SessionSummary,
@@ -183,6 +192,7 @@ export {
   TOOL_GROUP,
   TOOL_KIND,
   intersectGroupPatterns,
+  isReservedToolName,
   isValidGroupPattern,
 } from './definitions/tool.js';
 export type {
@@ -306,7 +316,7 @@ export type {
 } from './records/interaction.js';
 
 // Topology, Records, Timeline & Observation Projections
-export type { ConversationListFilter, CreateConversationOptions, TopologyPolicy } from './session/registry.js';
+export type { ConversationListFilter, TopologyPolicy } from './session/registry.js';
 export { SESSION_SCHEMA_VERSION } from './records/conversation.js';
 export type {
   ActiveBinding,
@@ -332,7 +342,25 @@ export type {
   ToolOverrideState,
   TurnRecord,
 } from './records/conversation.js';
-export type { SyntheticExchangeKind, SyntheticExchangeRecord, SyntheticExchangeSpec } from './records/synthetic.js';
+export {
+  PERSISTENT_RUNTIME_EVENT_KINDS,
+  RUNTIME_EVENT_KINDS,
+  TRANSIENT_RUNTIME_EVENT_KINDS,
+} from './records/runtimeEvent.js';
+export type {
+  PersistentRuntimeEventKind,
+  RuntimeEventKind,
+  RuntimeEventSpec,
+  StagedRuntimeEventRecord,
+  TransientRuntimeEventKind,
+} from './records/runtimeEvent.js';
+export type {
+  DelegationKind,
+  DelegationOutcome,
+  DelegationRecord,
+  DelegationSettledStatus,
+  DelegationStatus,
+} from './records/delegation.js';
 export type {
   TaskBoardItem,
   TaskBoardItemInput,

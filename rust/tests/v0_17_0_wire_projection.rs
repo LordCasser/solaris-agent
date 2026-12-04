@@ -338,7 +338,7 @@ async fn strict_wire_validator_accepts_post_compaction_continuation_across_all_t
         let compaction_plan = json!({
             "spans": [
                 {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Earlier inspection done.", "preservedRefs": []},
-                {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_3"}
+                {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_3", "summary": null, "preservedRefs": null}
             ]
         })
         .to_string();

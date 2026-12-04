@@ -14,16 +14,18 @@ use std::sync::atomic::Ordering;
 use serde_json::Value;
 
 use crate::errors::{Error, Result};
-use crate::records::attempt::project_usage_from_attempts;
+use crate::records::attempt::{
+    UsageQuery, confirmed_session_tokens_lower_bound, project_usage_from_attempts,
+};
 use crate::records::binding::BINDING_KEY;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, compaction_key, conversation_key,
-    foreground_conversation_id_from_meta, parse_message_key, parse_pending_directive_key,
-    parse_turn_key, root_conversation_id_from_meta,
+    CONVERSATION_PREFIX, SESSION_META_KEY, SUBTREE_CLOSE_PREFIX, compaction_key, conversation_key,
+    foreground_conversation_id_from_meta, parse_compaction_key, parse_message_key,
+    parse_pending_directive_key, parse_turn_key, root_conversation_id_from_meta,
 };
 use crate::records::summary::{
-    ATTEMPT_PREFIX, AttemptMeta, CALL_PREFIX, CallMeta, INTERACTION_PREFIX, MessageMeta,
-    REQUEST_PREFIX, REWIND_OP_PREFIX, REWIND_PREFIX, RequestMeta, RowMeta, TurnMeta,
+    ATTEMPT_PREFIX, AttemptMeta, CALL_PREFIX, CallMeta, DELEGATION_PREFIX, INTERACTION_PREFIX,
+    MessageMeta, REQUEST_PREFIX, REWIND_OP_PREFIX, REWIND_PREFIX, RequestMeta, RowMeta, TurnMeta,
     extract_physical_request_result_body_refs, max_iso_timestamp, should_keep_in_working_set,
 };
 use crate::records::timeline::{BRANCH_PREFIX, CURRENT_KEY, TimelineIndex, checked_timeline, visible};
@@ -41,6 +43,28 @@ mod tests;
 use codec::{Sink, collect_codec_refs, encode_line, storage_failed, validate_changes, write_batch};
 #[cfg(test)]
 use codec::{MAX_RECORD_BYTES, decode, valid_id};
+
+/// Minimum uncalibrated static request estimate eligible for upward calibration (`4_096`).
+pub(crate) const MIN_CALIBRATION_RAW_TOKENS: u64 = 4_096;
+
+/// Strictly O(1) cached calibration sample for a single `(branch_id, conversation_id)`,
+/// monotonically advanced by `(request_commit_seq, attempt_number)` only for confirmed
+/// (`"input" ∈ finalFields`) positive `usage.input` `purpose == "turn"` attempts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CalibrationSlot {
+    /// Freeze commit seq of the linked `request:<requestRef>` (NOT the later attempt commit seq).
+    pub request_commit_seq: u64,
+    /// Attempt number within that frozen request (`>= 1`).
+    pub attempt_number: u64,
+    /// Confirmed actual input tokens (`usage.input > 0`).
+    pub actual_input: u64,
+    /// Uncalibrated static input token estimate recorded on the frozen request.
+    pub raw_est: u64,
+    /// Model key from the attempt/request.
+    pub model: String,
+    /// Model binding hash from the frozen request, if recorded.
+    pub model_binding_hash: Option<String>,
+}
 
 /// Per-conversation message slot anchored to its committing `seq` and post-hydration `MessageMeta`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +85,8 @@ pub(crate) struct SecondaryMetaIndex {
     pub version_seqs: HashMap<String, Vec<(u64, usize)>>,
     /// Latest live (non-null) `seq` per key at the current physical head.
     pub latest_live_seq: HashMap<String, u64>,
+    /// Earliest non-null (freeze) commit `seq` for `request:<ref>` (O(1) lookup).
+    pub request_freeze_seq: HashMap<String, u64>,
     /// Global latest non-null `seq` for `request:<ref>` (NEVER filtered by `branch_seqs`).
     pub latest_request_seq: HashMap<String, u64>,
     /// Global latest non-null `RequestMeta` keyed by `request:<ref>`.
@@ -81,10 +107,14 @@ pub(crate) struct SecondaryMetaIndex {
     pub active_calls: HashMap<String, (u64, CallMeta)>,
     /// Session-global latest non-null `AttemptMeta` keyed by `attempt:...` across all physical branches.
     pub latest_attempts: HashMap<String, AttemptMeta>,
-    /// All historical `AttemptMeta` keyed by `(attempt_key, commit_seq)` for branch-scoped O(1) calibration.
+    /// All historical `AttemptMeta` keyed by `(attempt_key, commit_seq)` for branch-scoped recovery/rewind.
     pub attempt_meta_by_seq: HashMap<(String, u64), AttemptMeta>,
     /// All attempt keys ever seen per conversation `cid -> set<attempt_key>`.
     pub attempt_keys_by_conv: HashMap<String, BTreeSet<String>>,
+    /// Effective commit `seq` of the live `conv:<cid>:compaction` record on the current active branch.
+    pub active_compaction_commit_seq: HashMap<String, u64>,
+    /// Strictly O(1) calibration slot per `(branch_id, conversation_id)`.
+    pub calibration_slots: HashMap<(String, String), CalibrationSlot>,
     /// All historical `TurnMeta` keyed by `(turn_key, seq)`.
     pub turn_meta_by_seq: HashMap<(String, u64), TurnMeta>,
     /// All turn keys ever seen per conversation `cid -> set<turn_key>`.
@@ -187,6 +217,7 @@ impl SecondaryMetaIndex {
 
         for r in &row.meta.requests {
             let key = format!("{REQUEST_PREFIX}{}", r.request_ref);
+            self.request_freeze_seq.entry(key.clone()).or_insert(seq);
             self.latest_request_seq.insert(key.clone(), seq);
             self.latest_requests.insert(key.clone(), r.clone());
             self.request_keys.insert(key.clone());
@@ -956,18 +987,17 @@ impl Journal {
         out
     }
 
-    /// O(1)-pread (strictly zero disk reads) upward dynamic input token calibration ratio
-    /// for `cid` on the current active branch (`design.md` §4.4):
+    /// Strictly O(1) (zero loops, zero disk reads) upward dynamic input token calibration ratio
+    /// for `cid` on the current active branch (`design.md` §4.3):
     ///
-    /// Finds the latest (max `attemptCommitSeq`) branch-visible terminal `purpose == "turn"`
-    /// attempt for `cid` carrying confirmed positive `usage.input`, using timeline branch-interval
-    /// visibility so non-timeline accounting commits are covered while rewound future branches
-    /// are strictly excluded. Returns `clamp(actual / rawEst, 1.0, 2.5)` when:
-    /// 1. `attemptCommitSeq > max(compactionView.coveredThroughSeq, compactionViewCommitSeq)`,
-    /// 2. `attempt.model == active_model`,
-    /// 3. linked `RequestMeta.estimated_input_tokens >= 4_096`,
-    /// 4. linked `RequestMeta.model_binding_hash` matches `active_model_binding_hash` when both non-empty,
-    /// 5. `actual_input > raw_est`;
+    /// Reads the single per-`(branchId, conversationId)` [`CalibrationSlot`] maintained
+    /// incrementally in O(1) on append and restored once on warm open or `rewind`.
+    /// Returns `clamp(actual / rawEst, 1.0, 2.5)` when:
+    /// 1. `slot.request_commit_seq > max(compactionView.coveredThroughSeq, compactionViewCommitSeq)`,
+    /// 2. `slot.model == active_model`,
+    /// 3. `slot.raw_est >= 4_096`,
+    /// 4. `slot.model_binding_hash` matches `active_model_binding_hash` when both non-empty,
+    /// 5. `slot.actual_input > slot.raw_est`;
     /// otherwise falls back to `1.0`.
     pub(crate) fn resolve_input_token_calibration_ratio(
         &self,
@@ -976,16 +1006,155 @@ impl Journal {
         active_model_binding_hash: Option<&str>,
         comp_view: Option<&Value>,
     ) -> f64 {
-        const MIN_CALIBRATION_RAW_TOKENS: u64 = 4_096;
-        let Some(att_keys) = self.secondary.attempt_keys_by_conv.get(cid) else {
+        let branch_id = self
+            .working_set
+            .get(CURRENT_KEY)
+            .and_then(|c| c["branchId"].as_str())
+            .unwrap_or("");
+        let Some(slot) = self
+            .secondary
+            .calibration_slots
+            .get(&(branch_id.to_owned(), cid.to_owned()))
+        else {
             return 1.0;
         };
-        if att_keys.is_empty() {
+
+        // Condition 1: frozen request commit seq strictly newer than current compaction barrier.
+        let covered_through_seq = comp_view
+            .and_then(|v| v["coveredThroughSeq"].as_u64())
+            .unwrap_or(0);
+        let comp_view_commit_seq = self
+            .secondary
+            .active_compaction_commit_seq
+            .get(cid)
+            .copied()
+            .unwrap_or(0);
+        let barrier = covered_through_seq.max(comp_view_commit_seq);
+        if slot.request_commit_seq <= barrier {
             return 1.0;
         }
 
-        // Build exact branch-interval visibility predicate for the current active branch.
+        // Condition 2: exact active model key match.
+        if slot.model != active_model {
+            return 1.0;
+        }
+
+        // Condition 3 & 4: rawEst >= 4_096 and matching modelBindingHash.
+        if slot.raw_est < MIN_CALIBRATION_RAW_TOKENS {
+            return 1.0;
+        }
+        if let (Some(req_h), Some(act_h)) = (
+            slot.model_binding_hash
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+            active_model_binding_hash.filter(|s| !s.is_empty()),
+        ) && req_h != act_h
+        {
+            return 1.0;
+        }
+
+        // Condition 5: strictly upward calibration `actual > raw_est`, clamped to `[1.0, 2.5]`.
+        if slot.actual_input <= slot.raw_est {
+            return 1.0;
+        }
+        ((slot.actual_input as f64) / (slot.raw_est as f64)).clamp(1.0, 2.5)
+    }
+
+    fn compaction_barrier_for_conv(&self, cid: &str) -> u64 {
+        let covered_through_seq = self
+            .working_set
+            .get(&compaction_key(cid))
+            .and_then(|v| v["coveredThroughSeq"].as_u64())
+            .unwrap_or(0);
+        let comp_commit_seq = self
+            .secondary
+            .active_compaction_commit_seq
+            .get(cid)
+            .copied()
+            .unwrap_or(0);
+        covered_through_seq.max(comp_commit_seq)
+    }
+
+    /// Strictly O(1) incremental slot update for one newly committed `AttemptMeta` on `branch_id`.
+    /// Skips unconfirmed `input`, malformed attempts, pre-compaction stale late requests, and
+    /// out-of-order older `(requestCommitSeq, attemptNumber)` samples.
+    fn update_calibration_slot_for_attempt_o1(&mut self, branch_id: &str, att: &AttemptMeta) {
+        if att.purpose.as_deref() != Some("turn")
+            || att.malformed
+            || !matches!(att.status.as_str(), "succeeded" | "failed" | "cancelled")
+        {
+            return;
+        }
+        if !att.final_fields.iter().any(|f| f == "input") {
+            return;
+        }
+        let Some(actual_input) = att.usage.input.filter(|&v| v > 0) else {
+            return;
+        };
+        let Some(cid) = att.conversation_id.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(model) = att.model.as_deref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+
+        let req_key = format!("{REQUEST_PREFIX}{}", att.request_ref);
+        let Some(&req_commit_seq) = self.secondary.request_freeze_seq.get(&req_key) else {
+            return;
+        };
+        let req_meta = self
+            .secondary
+            .request_meta_by_seq
+            .get(&(req_key.clone(), req_commit_seq))
+            .or_else(|| self.secondary.latest_requests.get(&req_key));
+        let Some(req_meta) = req_meta else {
+            return;
+        };
+        let Some(raw_est) = req_meta
+            .estimated_input_tokens
+            .filter(|&e| e >= MIN_CALIBRATION_RAW_TOKENS)
+        else {
+            return;
+        };
+
+        // Pre-compaction late arrival guard: compare frozen `request_commit_seq` against barrier.
+        let barrier = self.compaction_barrier_for_conv(cid);
+        if req_commit_seq <= barrier {
+            return;
+        }
+
+        let slot_key = (branch_id.to_owned(), cid.to_owned());
+        if let Some(existing) = self.secondary.calibration_slots.get(&slot_key)
+            && (req_commit_seq, att.number)
+                <= (existing.request_commit_seq, existing.attempt_number)
+        {
+            return;
+        }
+        self.secondary.calibration_slots.insert(
+            slot_key,
+            CalibrationSlot {
+                request_commit_seq: req_commit_seq,
+                attempt_number: att.number,
+                actual_input,
+                raw_est,
+                model: model.to_owned(),
+                model_binding_hash: req_meta.model_binding_hash.clone(),
+            },
+        );
+    }
+
+    /// One-shot zero-`pread` rebuild of `active_compaction_commit_seq` and `calibration_slots`
+    /// for the current active branch (invoked once on warm prefix load or `rewind` branch switch,
+    /// guaranteeing warm open, cold open, and post-rewind state are byte-identical).
+    pub(super) fn rebuild_calibration_slots_for_active_branch(&mut self) {
         let timeline_opt = checked_timeline(&self.working_set).ok();
+        let active_branch_id = self
+            .working_set
+            .get(CURRENT_KEY)
+            .and_then(|c| c["branchId"].as_str())
+            .unwrap_or("")
+            .to_owned();
+
         let active_vis = timeline_opt.as_ref().and_then(|tl| {
             if tl.branches.is_empty() {
                 return None;
@@ -1067,99 +1236,157 @@ impl Journal {
             }
         };
 
-        // Locate the SINGLE latest (max commitSeq) branch-visible terminal `purpose == "turn"`
-        // attempt for `cid` with confirmed positive `usage.input`.
-        let mut latest: Option<(u64, &str, &AttemptMeta)> = None;
-        for att_key in att_keys {
-            let Some(slots) = self.secondary.version_seqs.get(att_key) else {
-                continue;
-            };
-            let Some(&(seq, _)) = slots.iter().rev().find(|&&(s, _)| is_seq_visible(s)) else {
-                continue;
-            };
-            let Some(meta) = self.secondary.attempt_meta_by_seq.get(&(att_key.clone(), seq)) else {
-                continue;
-            };
-            if meta.purpose.as_deref() != Some("turn") {
-                continue;
-            }
-            if !matches!(
-                meta.status.as_str(),
-                "succeeded" | "failed" | "cancelled" | "interrupted"
-            ) {
-                continue;
-            }
-            if !meta.has_usage || meta.usage.input == 0 {
-                continue;
-            }
-            let replace = match latest {
-                None => true,
-                Some((best_seq, best_key, _)) => (seq, att_key.as_str()) > (best_seq, best_key),
-            };
-            if replace {
-                latest = Some((seq, att_key.as_str(), meta));
+        // 1. Reconstruct effective compactionViewCommitSeq for every live `conv:<cid>:compaction`
+        //    (finding the earliest visible commit carrying the live compaction view's digest so
+        //    rewind-restored views retain their true original commit seq).
+        self.secondary.active_compaction_commit_seq.clear();
+        for (key, val) in &self.working_set {
+            if let Some(cid) = parse_compaction_key(key)
+                && val.is_object()
+            {
+                let live_digest = self
+                    .secondary
+                    .latest_live_seq
+                    .get(key)
+                    .and_then(|&lseq| self.rows.get((lseq as usize).saturating_sub(1)))
+                    .and_then(|r| r.id_digest(key));
+                let orig_seq = self
+                    .secondary
+                    .version_seqs
+                    .get(key)
+                    .and_then(|slots| {
+                        if let Some(ld) = live_digest {
+                            slots.iter().find_map(|&(s, _)| {
+                                if !is_seq_visible(s) {
+                                    return None;
+                                }
+                                let r = self.rows.get((s as usize).saturating_sub(1))?;
+                                (r.id_digest(key) == Some(ld)).then_some(s)
+                            })
+                        } else {
+                            slots.iter().rev().find(|&&(s, _)| is_seq_visible(s)).map(|&(s, _)| s)
+                        }
+                    })
+                    .or_else(|| self.secondary.latest_live_seq.get(key).copied())
+                    .unwrap_or(0);
+                if orig_seq > 0 {
+                    self.secondary
+                        .active_compaction_commit_seq
+                        .insert(cid.to_owned(), orig_seq);
+                }
             }
         }
 
-        let Some((att_seq, _, att_meta)) = latest else {
-            return 1.0;
-        };
+        // 2. Rebuild calibration_slots for `active_branch_id` across all conversations with attempts.
+        self.secondary
+            .calibration_slots
+            .retain(|(bid, _), _| bid != &active_branch_id);
 
-        // Condition 1: strictly newer than BOTH `coveredThroughSeq` and `compactionViewCommitSeq`.
-        let covered_through_seq = comp_view
-            .and_then(|v| v["coveredThroughSeq"].as_u64())
-            .unwrap_or(0);
-        let comp_view_commit_seq = self
+        let conv_ids: Vec<String> = self
             .secondary
-            .latest_live_seq
-            .get(&compaction_key(cid))
-            .copied()
-            .unwrap_or(0);
-        let min_seq = covered_through_seq.max(comp_view_commit_seq);
-        if att_seq <= min_seq {
-            return 1.0;
-        }
+            .attempt_keys_by_conv
+            .keys()
+            .cloned()
+            .collect();
+        for cid in conv_ids {
+            let barrier = self.compaction_barrier_for_conv(&cid);
+            let Some(att_keys) = self.secondary.attempt_keys_by_conv.get(&cid) else {
+                continue;
+            };
+            let mut best: Option<CalibrationSlot> = None;
+            for att_key in att_keys {
+                let Some(slots) = self.secondary.version_seqs.get(att_key) else {
+                    continue;
+                };
+                let Some(&(att_seq, _)) = slots.iter().rev().find(|&&(s, _)| is_seq_visible(s))
+                else {
+                    continue;
+                };
+                let Some(att_meta) = self
+                    .secondary
+                    .attempt_meta_by_seq
+                    .get(&(att_key.clone(), att_seq))
+                else {
+                    continue;
+                };
+                if att_meta.purpose.as_deref() != Some("turn")
+                    || att_meta.malformed
+                    || !matches!(
+                        att_meta.status.as_str(),
+                        "succeeded" | "failed" | "cancelled"
+                    )
+                    || !att_meta.final_fields.iter().any(|f| f == "input")
+                {
+                    continue;
+                }
+                let Some(actual_input) = att_meta.usage.input.filter(|&v| v > 0) else {
+                    continue;
+                };
+                let Some(model) = att_meta.model.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
 
-        // Condition 2: exact active model key match.
-        if att_meta.model.as_deref() != Some(active_model) {
-            return 1.0;
+                let req_key = format!("{REQUEST_PREFIX}{}", att_meta.request_ref);
+                let Some(req_slots) = self.secondary.version_seqs.get(&req_key) else {
+                    continue;
+                };
+                let Some(&(req_freeze_seq, _)) =
+                    req_slots.iter().find(|&&(s, _)| is_seq_visible(s))
+                else {
+                    continue;
+                };
+                if req_freeze_seq <= barrier {
+                    continue;
+                }
+                let req_meta = self
+                    .secondary
+                    .request_meta_by_seq
+                    .get(&(req_key.clone(), req_freeze_seq))
+                    .or_else(|| {
+                        req_slots
+                            .iter()
+                            .rev()
+                            .find(|&&(s, _)| is_seq_visible(s))
+                            .and_then(|&(rs, _)| {
+                                self.secondary
+                                    .request_meta_by_seq
+                                    .get(&(req_key.clone(), rs))
+                            })
+                    })
+                    .or_else(|| self.secondary.latest_requests.get(&req_key));
+                let Some(req_meta) = req_meta else {
+                    continue;
+                };
+                let Some(raw_est) = req_meta
+                    .estimated_input_tokens
+                    .filter(|&e| e >= MIN_CALIBRATION_RAW_TOKENS)
+                else {
+                    continue;
+                };
+                let replace = match best.as_ref() {
+                    None => true,
+                    Some(prev) => {
+                        (req_freeze_seq, att_meta.number)
+                            > (prev.request_commit_seq, prev.attempt_number)
+                    }
+                };
+                if replace {
+                    best = Some(CalibrationSlot {
+                        request_commit_seq: req_freeze_seq,
+                        attempt_number: att_meta.number,
+                        actual_input,
+                        raw_est,
+                        model: model.to_owned(),
+                        model_binding_hash: req_meta.model_binding_hash.clone(),
+                    });
+                }
+            }
+            if let Some(slot) = best {
+                self.secondary
+                    .calibration_slots
+                    .insert((active_branch_id.clone(), cid), slot);
+            }
         }
-
-        // Condition 3 & 4: linked RequestMeta rawEst >= 4_096 and matching modelBindingHash.
-        let req_key = format!("{REQUEST_PREFIX}{}", att_meta.request_ref);
-        let req_meta = self
-            .secondary
-            .version_seqs
-            .get(&req_key)
-            .and_then(|slots| slots.iter().rev().find(|&&(s, _)| is_seq_visible(s)))
-            .and_then(|&(rseq, _)| self.secondary.request_meta_by_seq.get(&(req_key.clone(), rseq)))
-            .or_else(|| self.secondary.latest_requests.get(&req_key));
-        let Some(req_meta) = req_meta else {
-            return 1.0;
-        };
-        let Some(raw_est) = req_meta
-            .estimated_input_tokens
-            .filter(|&e| e >= MIN_CALIBRATION_RAW_TOKENS)
-        else {
-            return 1.0;
-        };
-        if let (Some(req_h), Some(act_h)) = (
-            req_meta
-                .model_binding_hash
-                .as_deref()
-                .filter(|s| !s.is_empty()),
-            active_model_binding_hash.filter(|s| !s.is_empty()),
-        ) && req_h != act_h
-        {
-            return 1.0;
-        }
-
-        // Condition 5: strictly upward calibration `actual > raw_est`, clamped to `[1.0, 2.5]`.
-        let actual = att_meta.usage.input;
-        if actual <= raw_est {
-            return 1.0;
-        }
-        ((actual as f64) / (raw_est as f64)).clamp(1.0, 2.5)
     }
 
     /// Return the latest committed status for `attempt:<ref>:<num>` from `SecondaryMetaIndex`
@@ -1197,13 +1424,35 @@ impl Journal {
             .map(|(_, _, key, seq, meta)| ((*key).to_owned(), *seq, *meta))
     }
 
-    /// Zero-pread 5-dimensional usage aggregation across all physical branches.
-    pub(crate) fn project_usage(&self, conversation_id: Option<&str>, turn_id: Option<&str>) -> Value {
+    /// Zero-pread `usage-statistics@0.4.0` aggregation across all physical branches.
+    pub(crate) fn project_usage_query(&self, query: &UsageQuery) -> Result<Value> {
         project_usage_from_attempts(
             self.secondary.latest_attempts.values(),
-            conversation_id,
-            turn_id,
+            &self.secondary.latest_requests,
+            query,
             self.seq,
+        )
+    }
+
+    /// Zero-pread `usage-statistics@0.4.0` aggregation filtered by optional `conversation_id` / `turn_id`.
+    pub(crate) fn project_usage(
+        &self,
+        conversation_id: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> Result<Value> {
+        let query = UsageQuery {
+            conversation_id: conversation_id.map(str::to_owned),
+            turn_id: turn_id.map(str::to_owned),
+            purpose: None,
+        };
+        self.project_usage_query(&query)
+    }
+
+    /// Independent `maxSessionTokens` confirmed lower-bound calculation across all physical attempts.
+    pub(crate) fn confirmed_session_tokens_lower_bound(&self) -> Result<u64> {
+        confirmed_session_tokens_lower_bound(
+            self.secondary.latest_attempts.values(),
+            &self.secondary.latest_requests,
         )
     }
 
@@ -1763,7 +2012,7 @@ impl Journal {
         for (id, val) in batch {
             ids.push((id.clone(), journal_index::value_digest(val)?));
         }
-        let meta = RowMeta::from_logical_batch(batch, request_result_body_refs);
+        let meta = RowMeta::from_logical_batch(batch, &ids, request_result_body_refs);
         Ok(IndexRow {
             seq,
             offset,
@@ -1775,7 +2024,13 @@ impl Journal {
     }
 
     pub(super) fn commit_row_in_memory(&mut self, row: IndexRow, batch: &[(String, Value)]) {
+        let prev_branch_id = self
+            .working_set
+            .get(CURRENT_KEY)
+            .and_then(|c| c["branchId"].as_str())
+            .map(str::to_owned);
         self.secondary.apply_row(&row, &mut self.order);
+        let mut touched_compactions: Vec<(String, Option<u64>)> = Vec::new();
         for (id, value) in batch {
             if parse_pending_directive_key(id).is_some()
                 && let Some(pd_seq) = value.get("sequence").and_then(Value::as_u64)
@@ -1783,14 +2038,61 @@ impl Journal {
             {
                 self.secondary.max_pending_directive_seq = pd_seq;
             }
+            if let Some(cid) = parse_compaction_key(id) {
+                if value.is_object() {
+                    touched_compactions.push((
+                        cid.to_owned(),
+                        Some(value["coveredThroughSeq"].as_u64().unwrap_or(0).max(row.seq)),
+                    ));
+                } else {
+                    touched_compactions.push((cid.to_owned(), None));
+                }
+            }
             if should_keep_in_working_set(id, value) {
                 self.working_set.insert(id.clone(), value.clone());
             } else {
                 self.working_set.remove(id);
             }
         }
-        self.seq = row.seq;
+        let new_branch_id = self
+            .working_set
+            .get(CURRENT_KEY)
+            .and_then(|c| c["branchId"].as_str())
+            .map(str::to_owned);
+        let row_seq = row.seq;
+        let attempts_in_row = row.meta.attempts.clone();
+        self.seq = row_seq;
         self.rows.push(row);
+
+        let branch_switched = prev_branch_id.is_some() && prev_branch_id != new_branch_id;
+        if branch_switched {
+            // Rewind switched active branch: rebuild active branch's calibration slots once.
+            self.rebuild_calibration_slots_for_active_branch();
+        } else {
+            let active_branch = new_branch_id.as_deref().unwrap_or("");
+            // Strict O(1) incremental compaction barrier & calibration slot maintenance.
+            for (cid, new_barrier_opt) in touched_compactions {
+                if let Some(new_barrier) = new_barrier_opt {
+                    self.secondary
+                        .active_compaction_commit_seq
+                        .insert(cid.clone(), row_seq);
+                    let slot_key = (active_branch.to_owned(), cid);
+                    if self
+                        .secondary
+                        .calibration_slots
+                        .get(&slot_key)
+                        .is_some_and(|s| s.request_commit_seq <= new_barrier)
+                    {
+                        self.secondary.calibration_slots.remove(&slot_key);
+                    }
+                } else {
+                    self.secondary.active_compaction_commit_seq.remove(&cid);
+                }
+            }
+            for att in &attempts_in_row {
+                self.update_calibration_slot_for_attempt_o1(active_branch, att);
+            }
+        }
     }
 
     pub(super) fn current_generation_working_set(&self) -> GenerationWorkingSet {
@@ -1853,8 +2155,19 @@ fn check_point_ready_non_msg_entry(
         if val["lifecycle"].as_str() == Some("active") {
             return false;
         }
+        if val
+            .get("stagedEvents")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            return false;
+        }
         if let Some(cid) = val["conversationId"].as_str() {
             conv_ids.insert(cid.to_owned());
+        }
+    } else if key.starts_with(DELEGATION_PREFIX) {
+        if matches!(val["status"].as_str(), Some("queued" | "running")) {
+            return false;
         }
     } else if parse_turn_key(key).is_some() {
         if val["status"].as_str() == Some("running") {
@@ -1866,6 +2179,10 @@ fn check_point_ready_non_msg_entry(
         }
     } else if key.starts_with(INTERACTION_PREFIX) {
         if val["status"].as_str() == Some("pending") {
+            return false;
+        }
+    } else if key.starts_with(SUBTREE_CLOSE_PREFIX) {
+        if val["status"].as_str() == Some("closing") {
             return false;
         }
     } else if parse_pending_directive_key(key).is_some()

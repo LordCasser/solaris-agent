@@ -129,14 +129,16 @@ export const LOAD_SKILL_TOOL: ToolDefinition = {
 export const CONVERSATION_SPAWN_TOOL: ToolDefinition = {
   name: 'conversation_spawn',
   description:
-    'Spawn a supervised child conversation bound to an allowed profile and immediately start its first turn. '
+    'Spawn a supervised child conversation bound to an allowed profile. '
+    + 'When prompt is provided, immediately starts its first delegated turn and binds a formal delegation; '
+    + 'when prompt is omitted, creates an idle child conversation without starting a turn. '
     + 'Retention defaults to the profile setting ("persistent" or "ephemeral").',
   parameters: {
     type: 'object',
     properties: {
       conversationId: { type: 'string', description: 'Optional stable identifier for the child conversation.' },
       profileId: { type: 'string', description: 'Profile id allowed by the parent delegation policy.' },
-      prompt: { type: 'string', description: 'Initial task prompt for the child conversation.' },
+      prompt: { type: 'string', description: 'Optional initial task prompt for the child conversation (non-whitespace when provided).' },
       retention: { type: 'string', enum: ['persistent', 'ephemeral'] },
       remainingDepth: { type: 'integer', description: 'Optional remaining subtree depth cap (>= 0).' },
       tools: { type: 'array', items: { type: 'string' }, description: 'Optional subset of allowed business tools.' },
@@ -145,7 +147,7 @@ export const CONVERSATION_SPAWN_TOOL: ToolDefinition = {
       model: { type: 'string', minLength: 1, description: 'Optional model key allowed by the child profile.' },
       effort: { type: ['string', 'null'], description: 'Optional reasoning effort tier or null to clear.' },
     },
-    required: ['profileId', 'prompt'],
+    required: ['profileId'],
     additionalProperties: false,
   },
   system: 'conversation',
@@ -202,12 +204,12 @@ export const CONVERSATION_OBSERVE_TOOL: ToolDefinition = {
   idempotent: true,
 };
 
-/** Built-in `conversation_ask`: non-intrusive read-only sideband consultation with double-ended trace. */
+/** Built-in `conversation_ask`: non-intrusive read-only sideband consultation with native event trace. */
 export const CONVERSATION_ASK_TOOL: ToolDefinition = {
   name: 'conversation_ask',
   description:
     'Ask another conversation in the same tree a read-only question using its non-intrusive sideband snapshot without interrupting its work. '
-    + 'Leaves a synthetic conversation_consulted trace on the target.',
+    + 'Records a native conversation_consulted runtime event on the target.',
   parameters: {
     type: 'object',
     properties: {
@@ -224,21 +226,47 @@ export const CONVERSATION_ASK_TOOL: ToolDefinition = {
   idempotent: true,
 };
 
-/** Built-in `conversation_send`: reliable 4-state inbox message delivery with auto-wake for idle persistent targets. */
-export const CONVERSATION_SEND_TOOL: ToolDefinition = {
-  name: 'conversation_send',
+/** Built-in `conversation_delegate`: formal result-bearing task delegation (`1 delegation = 1 dedicated Turn`). */
+export const CONVERSATION_DELEGATE_TOOL: ToolDefinition = {
+  name: 'conversation_delegate',
   description:
-    'Send a message to another conversation inbox in the same tree. '
-    + 'Wakes idle persistent targets by default (`autoWake !== false`), queues for active/paused targets, and rejects closed targets.',
+    'Delegate a formal, result-bearing task to an existing non-closed, non-paused conversation in the same session. '
+    + 'Each delegation executes as its own dedicated turn on the target (queued FIFO if the target is busy), participates in this turn\'s CompletionGate, '
+    + 'and delivers its settled outcome via a delegation_settled runtime event.',
   parameters: {
     type: 'object',
     properties: {
-      targetId: { type: 'string' },
-      content: { type: 'string' },
+      targetId: { type: 'string', minLength: 1 },
+      prompt: { type: 'string', minLength: 1 },
+      artifactRefs: { type: 'array', items: { type: 'string' } },
+    },
+    required: ['targetId', 'prompt'],
+    additionalProperties: false,
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Built-in `conversation_send`: fire-and-forget 4-state inbox message delivery (OTP cast). */
+export const CONVERSATION_SEND_TOOL: ToolDefinition = {
+  name: 'conversation_send',
+  description:
+    'Send a fire-and-forget asynchronous message to another conversation inbox in the same session (does not block CompletionGate). '
+    + 'Wakes idle targets by default (`autoWake !== false`), queues for active/paused targets, and rejects closed targets.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string', minLength: 1 },
+      content: { type: 'string', minLength: 1 },
       autoWake: { type: 'boolean' },
-      artifactRef: { type: 'string' },
+      artifactRefs: { type: 'array', items: { type: 'string' } },
     },
     required: ['targetId', 'content'],
+    additionalProperties: false,
   },
   system: 'conversation',
   execute: () => {

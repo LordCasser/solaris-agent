@@ -29,11 +29,17 @@ use crate::observation::views::{
     project_session_view,
 };
 use crate::observation::watch::WatchHub;
-use crate::records::attempt::attempt_change;
+use crate::records::attempt::{UsageQuery, attempt_change};
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, conversation_change, conversation_key,
     load_conversation_turns, load_pending_directives, message_change, turn_change,
 };
+use crate::records::delegation::{
+    build_terminal_delegation_outcome, collect_active_delegation_edges, delegation_change,
+    settle_delegations_for_target_turn_locked,
+};
+use crate::records::runtime_event::materialize_staged_events_into_changes;
+use crate::records::summary::DELEGATION_PREFIX;
 use crate::records::task_board::load_task_board;
 use crate::runtime::collaboration::inbox::{has_always_wake_inbox, has_pending_ask_user};
 use crate::runtime::collaboration::wait_graph::DependencyWaitGraph;
@@ -48,7 +54,10 @@ use crate::runtime::tools::records::{call_change, error_content};
 use crate::session::conversation::ConversationHandle;
 use crate::session::registry::ConversationRegistry;
 use crate::storage::Journal;
-use crate::surface::{EffectiveSurface, HostSurfaceSnapshot, InFlightToolTracker};
+use crate::surface::{
+    BindingFallbackPhase, BindingFallbackPolicy, EffectiveSurface, HostSurfaceSnapshot,
+    InFlightToolTracker,
+};
 use crate::util::time::now;
 
 pub use crate::definitions::CredentialResolverFn;
@@ -88,6 +97,7 @@ impl Session {
         journal: Journal,
         artifacts_dir: std::path::PathBuf,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
+        binding_fallback: Arc<BindingFallbackPolicy>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
         resolve_spawn: Option<ResolveSpawnFn>,
@@ -95,6 +105,7 @@ impl Session {
         on_interaction: Option<InteractionCallbackFn>,
         on_closing: Option<Arc<dyn Fn(&str) + Send + Sync>>,
         on_close: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+        is_cold_open: bool,
     ) -> Arc<Self> {
         let initial_surface = Arc::clone(&surface.read().unwrap_or_else(|e| e.into_inner()));
         let max_bg = journal
@@ -108,6 +119,7 @@ impl Session {
 
         // P1-7: Restore pending_directive_seq monotonic watermark from SecondaryMetaIndex (0 preads)!
         let initial_pd_seq = journal.max_pending_directive_seq();
+        let initial_delegation_edges = collect_active_delegation_edges(journal.working_set());
 
         let watch_hub = Arc::new(WatchHub::new(128));
         let event_sink: Arc<dyn WatchEventSink> = Arc::clone(&watch_hub) as Arc<dyn WatchEventSink>;
@@ -116,6 +128,7 @@ impl Session {
             journal,
             artifacts_dir,
             surface,
+            binding_fallback,
             in_flight_tools,
             resolve_credential_fn,
             resolve_spawn,
@@ -123,9 +136,13 @@ impl Session {
             event_sink,
             initial_pd_seq,
             max_bg,
+            is_cold_open,
         );
         let interactions = InteractionChannel::new(on_interaction);
         interactions.bind_core(Arc::downgrade(&core));
+
+        let wait_graph = DependencyWaitGraph::new();
+        wait_graph.sync_delegation_edges(initial_delegation_edges);
 
         let (close_done_tx, _) = watch::channel(false);
         let session = Arc::new(Self {
@@ -138,7 +155,7 @@ impl Session {
             in_flight_directives: Mutex::new(HashMap::new()),
             drivers: Mutex::new(HashMap::new()),
             watch_hub,
-            wait_graph: DependencyWaitGraph::new(),
+            wait_graph,
             compactor: ConversationCompactor::new(),
             interactions,
         });
@@ -167,6 +184,10 @@ impl Session {
 
     pub(crate) fn surface_snapshot(&self) -> Arc<HostSurfaceSnapshot> {
         self.core.surface_snapshot()
+    }
+
+    pub(crate) fn binding_fallback(&self) -> &BindingFallbackPolicy {
+        self.core.binding_fallback()
     }
 
     /// Acquire the raw session commit mutex (used exclusively by `AgentServer::update_surface`
@@ -211,6 +232,16 @@ impl Session {
     /// fails fast with `409 reentrant-surface-update` instead of deadlocking.
     pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut SessionState) -> Result<R>) -> Result<R> {
         self.core.with_state(f)
+    }
+
+    pub(crate) fn implementation_info_with_phase_locked(
+        &self,
+        st: &SessionState,
+        snap: &HostSurfaceSnapshot,
+        phase: BindingFallbackPhase,
+    ) -> Value {
+        self.core
+            .implementation_info_with_phase_locked(st, snap, phase)
     }
 
     pub(crate) fn implementation_info_for_surface_locked(
@@ -537,7 +568,12 @@ impl Session {
     }
 
     pub fn usage(&self, conversation_id: Option<&str>, turn_id: Option<&str>) -> Result<Value> {
-        self.with_state(|st| Ok(st.journal.project_usage(conversation_id, turn_id)))
+        self.with_state(|st| st.journal.project_usage(conversation_id, turn_id))
+    }
+
+    /// Zero-pread `usage-statistics@0.4.0` aggregation with full scope filter (`conversationId` / `turnId` / `purpose`).
+    pub fn usage_query(&self, query: UsageQuery) -> Result<Value> {
+        self.with_state(|st| st.journal.project_usage_query(&query))
     }
 
     pub fn context(&self, conversation_id: Option<&str>) -> Result<Value> {
@@ -550,8 +586,10 @@ impl Session {
             let has_bg = self.background_tasks().has_active_for_conversation(&cid);
             project_conversation_context_full(
                 &mut st.journal,
+                self.session_id(),
                 &cid,
                 &surface,
+                self.binding_fallback(),
                 &sess_ov,
                 &st.memory_overrides,
                 has_bg,
@@ -570,8 +608,10 @@ impl Session {
             let has_bg = self.background_tasks().has_active_for_conversation(&cid);
             project_context_budget(
                 &mut st.journal,
+                self.session_id(),
                 &cid,
                 &surface,
+                self.binding_fallback(),
                 &sess_ov,
                 &st.memory_overrides,
                 has_bg,
@@ -650,7 +690,7 @@ impl Session {
                             let compatible = self.implementation_info_locked(st)["compatible"]
                                 .as_bool()
                                 == Some(true);
-                            let has_closing = st.has_any_closing_conversations();
+                            let has_closing = st.has_in_memory_closing_conversations();
                             let seq_now = st.journal.seq();
                             let records = st.journal.working_set();
                             let mut any_active = false;
@@ -689,7 +729,7 @@ impl Session {
                     if !has_active_conv && !has_closing {
                         if drained_any && !self.any_driver_running() {
                             let (seq_after, closing_after) = self.with_state(|st| {
-                                Ok((st.journal.seq(), st.has_any_closing_conversations()))
+                                Ok((st.journal.seq(), st.has_in_memory_closing_conversations()))
                             })?;
                             if seq_after == seq_before && !closing_after {
                                 return Ok(());
@@ -701,6 +741,91 @@ impl Session {
             }
 
             // P0-3: Check raw remaining deadline BEFORE awaiting so timeout ALWAYS fires!
+            if let Some(dl) = deadline {
+                let now_i = tokio::time::Instant::now();
+                if now_i >= dl {
+                    return Err(Error::new("timeout", 408));
+                }
+                let rem = dl - now_i;
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(rem) => {}
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
+    /// Wait until a single conversation `cid` is no longer active, running, closing, or holding
+    /// drainable queued directives / `wake == "always"` inbox entries (unaffected by busy siblings).
+    pub(crate) async fn when_conversation_idle(
+        self: &Arc<Self>,
+        cid: &str,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        self.with_state(|st| {
+            if st.get_conversation(cid).is_none() {
+                return Err(Error::new("conversation-not-found", 404)
+                    .with_details(json!({"conversationId": cid})));
+            }
+            Ok(())
+        })?;
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        let state_notify = self.core.state_notifier();
+
+        loop {
+            let notified = state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            self.with_state(|_| Ok(()))?;
+
+            if !self.is_driver_running(cid) {
+                tokio::task::yield_now().await;
+                if !self.is_driver_running(cid) {
+                    let (is_active, is_closing, should_drain, seq_before) =
+                        self.with_state(|st| {
+                            let conv = st.get_conversation(cid).ok_or_else(|| {
+                                Error::new("conversation-not-found", 404)
+                                    .with_details(json!({"conversationId": cid}))
+                            })?;
+                            let compatible = self.implementation_info_locked(st)["compatible"]
+                                .as_bool()
+                                == Some(true);
+                            let is_closing = st.is_in_memory_conversation_closing(cid);
+                            let seq_now = st.journal.seq();
+                            let records = st.journal.working_set();
+                            let lc = conv["lifecycle"].as_str();
+                            let is_active = lc == Some("active");
+                            let should_drain = compatible
+                                && lc == Some("idle")
+                                && !st.is_conversation_closing(cid)
+                                && (!load_pending_directives(records, Some(cid), true).is_empty()
+                                    || (has_always_wake_inbox(records, cid)
+                                        && !has_pending_ask_user(records, cid)));
+                            Ok((is_active, is_closing, should_drain, seq_now))
+                        })?;
+                    if !is_active && !is_closing && !should_drain && !self.is_driver_running(cid) {
+                        return Ok(());
+                    }
+                    if should_drain {
+                        self.drain_one_follow_up(cid).await;
+                    }
+                    if !is_active && !is_closing {
+                        if should_drain && !self.is_driver_running(cid) {
+                            let (seq_after, closing_after) = self.with_state(|st| {
+                                Ok((st.journal.seq(), st.is_in_memory_conversation_closing(cid)))
+                            })?;
+                            if seq_after == seq_before && !closing_after {
+                                return Ok(());
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
             if let Some(dl) = deadline {
                 let now_i = tokio::time::Instant::now();
                 if now_i >= dl {
@@ -749,6 +874,7 @@ impl Session {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
+                self.session.wait_graph.sync_delegation_edges(Vec::new());
                 self.session.notify_state_change();
                 self.session.interactions.close();
                 self.session.watch_hub.close();
@@ -885,6 +1011,27 @@ impl Session {
                         }
                     }
 
+                    // Settle any running delegation targeting this cancelled turn BEFORE ephemeral close.
+                    let mut settled_drefs: HashSet<String> = HashSet::new();
+                    if let Some(ref atid) = active_tid {
+                        let err_obj = json!({
+                            "code": "session-closed",
+                            "message": "Session closed before delegated turn completed.",
+                        });
+                        let outcome =
+                            build_terminal_delegation_outcome("cancelled", Some(&err_obj), None);
+                        settled_drefs.extend(settle_delegations_for_target_turn_locked(
+                            &records_snap,
+                            cid,
+                            atid,
+                            "cancelled",
+                            outcome,
+                            None,
+                            &stamp,
+                            &mut changes,
+                        ));
+                    }
+
                     let unpaired = st.journal.unpaired_assistant_msg_indices(cid);
                     let mut cursor = val["messageCount"].as_u64().unwrap_or(0);
                     let mut added_msg = false;
@@ -964,19 +1111,49 @@ impl Session {
                     if added_msg || val["lifecycle"].as_str() == Some("active") {
                         let mut upd = val.clone();
                         upd["messageCount"] = json!(cursor);
+                        if let Some(obj) = upd.as_object_mut() {
+                            obj.remove("activeTurnId");
+                        }
                         if upd["lifecycle"].as_str() == Some("active") {
-                            if upd["retention"].as_str() == Some("ephemeral") {
+                            let root_cid = SessionCore::root_conversation_id_locked(&st);
+                            if upd["retention"].as_str() == Some("ephemeral") && cid != root_cid {
                                 SessionCore::append_close_cleanup_locked(
                                     &records_snap,
                                     cid,
                                     &stamp,
                                     &mut changes,
                                 );
+                                // Settle remaining unsettled delegations targeting closing ephemeral conversation.
+                                let closed_outcome =
+                                    build_terminal_delegation_outcome("closed", None, None);
+                                for (dk, dv) in &records_snap {
+                                    if dk.starts_with(DELEGATION_PREFIX)
+                                        && dv.is_object()
+                                        && dv["targetConversationId"].as_str() == Some(cid)
+                                        && matches!(dv["status"].as_str(), Some("queued" | "running"))
+                                        && let Some(dref) = dv["delegationRef"].as_str()
+                                        && settled_drefs.insert(dref.to_owned())
+                                    {
+                                        let mut upd_d = dv.clone();
+                                        upd_d["status"] = json!("closed");
+                                        upd_d["settledAt"] = json!(stamp);
+                                        upd_d["outcome"] = closed_outcome.clone();
+                                        changes.push(delegation_change(upd_d));
+                                    }
+                                }
                                 upd["lifecycle"] = json!("closed");
                                 upd["closedAt"] = json!(stamp);
-                                upd["stagedBackfills"] = json!([]);
+                                upd["stagedEvents"] = json!([]);
                                 auto_closed_ephemeral.insert(cid.to_owned());
                             } else {
+                                materialize_staged_events_into_changes(
+                                    cid,
+                                    &mut upd,
+                                    None,
+                                    None,
+                                    &stamp,
+                                    &mut changes,
+                                );
                                 upd["lifecycle"] = json!("idle");
                             }
                         }
@@ -1033,6 +1210,10 @@ impl ExecutionHost for Session {
         Session::driver_for(&self.arc_self(), cid)
     }
 
+    fn driver_if_exists(&self, cid: &str) -> Option<Arc<ConversationTurnDriver>> {
+        self.drivers.lock().unwrap().get(cid).cloned()
+    }
+
     fn live_running_cids(&self) -> HashSet<String> {
         Session::live_running_cids(self)
     }
@@ -1068,6 +1249,20 @@ impl ExecutionHost for Session {
                 &batch_abort,
             )
             .await
+        })
+    }
+
+    fn delegate_conversation(
+        &self,
+        caller_cid: String,
+        caller_turn_id: String,
+        call_ref: String,
+        args: Value,
+    ) -> BoxFuture<Result<Value>> {
+        let sess = self.arc_self();
+        Box::pin(async move {
+            sess.delegate_conversation(&caller_cid, &caller_turn_id, &call_ref, &args)
+                .await
         })
     }
 

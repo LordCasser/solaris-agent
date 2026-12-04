@@ -1,5 +1,20 @@
-"""Dynamic HostSurface layer: immutable snapshots, ToolPool evaluation, in-memory SkillLoader, and v6 hashing."""
+"""Dynamic HostSurface layer: immutable snapshots, ToolPool evaluation, in-memory SkillLoader, and v7 hashing."""
 
+from .binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    BindingFallbackContext,
+    BindingFallbackDecision,
+    BindingFallbackPhase,
+    BindingFallbackPolicy,
+    BindingFallbackReason,
+    BindingFallbackResolver,
+    materialize_resolved_binding,
+    normalize_binding_fallback,
+    project_model_defaults,
+    raise_for_binding_fallback_failure,
+    resolve_binding_with_fallback,
+    resolve_fallback_effort,
+)
 from .implementation import (
     IMPLEMENTATION_DESCRIPTOR_VERSION,
     check_active_branch_referential_integrity,
@@ -71,6 +86,13 @@ from .tool_pool import (
 )
 
 __all__ = [
+    "BindingFallbackContext",
+    "BindingFallbackDecision",
+    "BindingFallbackPhase",
+    "BindingFallbackPolicy",
+    "BindingFallbackReason",
+    "BindingFallbackResolver",
+    "DEFAULT_BINDING_FALLBACK",
     "DEFAULT_CATALOG_BUDGET_TOKENS",
     "DEFAULT_DISCOVER_MAX_DEPTH",
     "DEFAULT_DISCOVER_MAX_DIRECTORIES",
@@ -112,14 +134,20 @@ __all__ = [
     "lookup_catalog_model",
     "match_any_group_pattern",
     "match_group_pattern",
+    "materialize_resolved_binding",
+    "normalize_binding_fallback",
     "parent_group_patterns",
     "parent_static_boundary",
     "parse_skill_dir",
     "parse_skill_markdown",
     "pool_boundary_tool_names",
     "profile_cap_tools",
+    "project_model_defaults",
+    "raise_for_binding_fallback_failure",
     "recheck_domain_tool_dispatch",
+    "resolve_binding_with_fallback",
     "resolve_conversation_tool_states",
+    "resolve_fallback_effort",
     "resolve_profile_allowed_skill_ids",
     "resolve_profile_default_skill_ids",
     "resolve_skill_disclosure",

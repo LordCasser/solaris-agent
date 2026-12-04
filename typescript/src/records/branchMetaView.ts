@@ -4,7 +4,7 @@ import type { ContentBlock } from '../definitions/content.js';
 export type MessageMeta = {
   readonly cid: string;
   readonly index: number;
-  readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  readonly role: 'system' | 'user' | 'assistant' | 'tool' | 'event';
   readonly turnId: string | null;
   readonly createdAt: string | null;
   readonly recordedAt?: string;
@@ -12,8 +12,7 @@ export type MessageMeta = {
   readonly toolCallCount: number;
   readonly contentBytes: number;
   readonly preview: string;
-  readonly synthetic: boolean;
-  readonly kind?: 'interrupt';
+  readonly event?: string;
   readonly imageArtifactRefs?: readonly string[];
   readonly callRef?: string;
   readonly name?: string;
@@ -72,7 +71,15 @@ export type RequestMeta = {
   readonly modelBindingHash?: string;
 };
 
-export type LifecycleMetaKind = 'turn' | 'sideband' | 'interaction' | 'inbox' | 'pending-directive' | 'conversation';
+export type LifecycleMetaKind =
+  | 'turn'
+  | 'sideband'
+  | 'interaction'
+  | 'inbox'
+  | 'pending-directive'
+  | 'conversation'
+  | 'delegation'
+  | 'subtree-close';
 
 export type LifecycleMeta = {
   readonly id: string;
@@ -87,6 +94,7 @@ export type LifecycleMeta = {
   readonly instructionPreset?: string;
   readonly settlePreset?: string;
   readonly loadedSkills?: readonly string[];
+  readonly delegatorCid?: string;
 };
 
 export type TimelineRowMeta = {
@@ -154,6 +162,14 @@ export type ShallowRequestResponse = {
   };
 };
 
+export type CalibrationSampleSlot = {
+  readonly requestCommitSeq: number;
+  readonly attemptNumber: number;
+  readonly requestRef: string;
+  readonly model: string;
+  readonly input: number;
+};
+
 /** Neutral read-only metadata view attached to `LazyBranchView` and `OverlayRecords` for O(working_set) queries. */
 export interface BranchMetaView {
   messagesForConversation(cid: string): readonly IndexedMessageSlot[];
@@ -163,6 +179,9 @@ export interface BranchMetaView {
   firstCallChangeIndex?(callRef: string): number | undefined;
   attempts(): readonly IndexedAttemptSlot[];
   attemptByKey?(key: string): IndexedAttemptSlot | undefined;
+  /** Strict O(1) lookup of the latest branch-visible confirmed `purpose === 'turn'` calibration sample for `cid`
+   *  ordered monotonically by `(requestCommitSeq, attemptNumber)`. Zero disk reads. */
+  latestCalibrationSample?(cid: string): CalibrationSampleSlot | undefined;
   allPhysicalAttempts(): readonly IndexedAttemptSlot[];
   requests(cid?: string): readonly IndexedRequestSlot[];
   allPhysicalRequests?(): readonly IndexedRequestSlot[];

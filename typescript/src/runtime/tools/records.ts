@@ -68,7 +68,7 @@ export type CallRecord = {
   receiptContent?: string;
   receiptParts?: readonly StoredMessagePart[];
   receiptIsError?: boolean;
-  error?: { code: string; message?: string; details?: Record<string, unknown> };
+  error?: { code: string; message?: string; details?: Record<string, unknown>; effectUncertain?: boolean };
   discovery?: { requestRef: string; candidates: readonly { name: string; fingerprint: string }[] };
   backgroundOriginRefs?: readonly string[];
   turnId: string;

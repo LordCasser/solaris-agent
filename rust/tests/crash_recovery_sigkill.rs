@@ -239,7 +239,8 @@ async fn sigkill_mid_tool_recovers_cleanly_and_pairs_crash_receipt() {
     assert_eq!(conv["lifecycle"], json!("idle"));
     let facts = sess.tool_facts(Some("main"), None, None, 0).unwrap();
     assert_eq!(facts[0]["status"], json!("failed"));
-    assert_eq!(facts[0]["error"]["code"], json!("interrupted-by-crash"));
+    assert_eq!(facts[0]["error"]["code"], json!("interrupted-unknown"));
+    assert_eq!(facts[0]["effectUncertain"], json!(true));
     let turns = sess.turns(Some("main")).unwrap();
     assert_eq!(turns[0]["status"], json!("failed"));
     assert_eq!(turns[0]["code"], json!("interrupted-by-crash"));

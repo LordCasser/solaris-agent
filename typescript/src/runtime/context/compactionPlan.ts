@@ -23,22 +23,29 @@ export function loadSelectivePlanPrompt(): string {
   return cachedPrompt;
 }
 
-/** Canonical JSON Schema for selective span compaction (`spans` covering all listed closed units). */
+/** Canonical JSON Schema for selective span compaction strictly conforming to OpenAI Structured Outputs (`strict: true`). */
 export const COMPACTION_PLAN_SCHEMA: Record<string, unknown> = {
   type: 'object',
+  additionalProperties: false,
   properties: {
     spans: {
       type: 'array',
       items: {
         type: 'object',
+        additionalProperties: false,
         properties: {
           action: { type: 'string', enum: ['keep', 'compact'] },
           startUnitId: { type: 'string' },
           endUnitId: { type: 'string' },
-          summary: { type: 'string' },
-          preservedRefs: { type: 'array', items: { type: 'string' } },
+          summary: { type: ['string', 'null'] },
+          preservedRefs: {
+            anyOf: [
+              { type: 'array', items: { type: 'string' } },
+              { type: 'null' },
+            ],
+          },
         },
-        required: ['action', 'startUnitId', 'endUnitId'],
+        required: ['action', 'startUnitId', 'endUnitId', 'summary', 'preservedRefs'],
       },
     },
   },
@@ -87,7 +94,7 @@ export function buildCompactionDirectivePrompt(
     `${base}\n\n`
     + `Closed context units (${units[0]?.unitId ?? 'none'} .. ${units.at(-1)?.unitId ?? 'none'}):\n`
     + `${catalog}\n\n`
-    + `Return strictly valid JSON: {"spans":[{"action":"keep"|"compact","startUnitId":"u_...","endUnitId":"u_...","summary":"...","preservedRefs":[...]}]}.${focusSuffix}`
+    + `Return strictly valid JSON: {"spans":[{"action":"keep"|"compact","startUnitId":"u_...","endUnitId":"u_...","summary":"..."|null,"preservedRefs":[...]|null}]}.${focusSuffix}`
   );
 }
 
@@ -213,6 +220,16 @@ export function validateAndMaterializePlan(params: {
     const endMsgIndex = spanUnits[spanUnits.length - 1]!.endMsgIndex;
 
     if (action === 'keep') {
+      if (raw.summary !== undefined && raw.summary !== null && typeof raw.summary !== 'string') {
+        return { ok: false, reason: 'invalid-spans' };
+      }
+      if (
+        raw.preservedRefs !== undefined
+        && raw.preservedRefs !== null
+        && (!Array.isArray(raw.preservedRefs) || raw.preservedRefs.some(r => typeof r !== 'string' || r === ''))
+      ) {
+        return { ok: false, reason: 'invalid-spans' };
+      }
       // Preserve any nested previously-compacted summary entries intact AND preserve exact original unitRanges.
       let run: ContextUnit[] = [];
       const flushRun = (): void => {
@@ -249,11 +266,13 @@ export function validateAndMaterializePlan(params: {
         return { ok: false, reason: 'empty-compact-summary' };
       }
       let preservedRefs: readonly string[] | undefined;
-      if (raw.preservedRefs !== undefined) {
+      if (raw.preservedRefs !== undefined && raw.preservedRefs !== null) {
         if (!Array.isArray(raw.preservedRefs) || raw.preservedRefs.some(r => typeof r !== 'string' || r === '')) {
           return { ok: false, reason: 'invalid-spans' };
         }
-        preservedRefs = [...raw.preservedRefs];
+        if (raw.preservedRefs.length > 0) {
+          preservedRefs = [...raw.preservedRefs];
+        }
       }
       compactCount += 1;
       const summaryUnitId = `c_${nextSumOrd}`;

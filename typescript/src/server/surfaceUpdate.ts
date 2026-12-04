@@ -9,6 +9,11 @@ import {
 } from '../session/session.js';
 import type { ActiveBranchImplementationSeeds } from '../surface/implementation.js';
 import {
+  resolveBindingWithFallback,
+  type BindingFallbackPhase,
+  type BindingFallbackPolicy,
+} from '../surface/bindingFallback.js';
+import {
   assertNotReentrantForServer,
   buildHostSurfaceSnapshot,
   CommitMutex,
@@ -35,13 +40,21 @@ function asciiCompare(a: string, b: string): number {
 }
 
 /** O(1) surface-shrink detector: returns `true` iff any profile, model, profile allowed-model,
- *  instructionPreset, or settlePreset present in `prev` was removed in `next`. */
+ *  model `reasoningEfforts`, instructionPreset, or settlePreset present in `prev` was removed in `next`. */
 function isSurfaceShrunk(prev: HostSurfaceSnapshot, next: HostSurfaceSnapshot): boolean {
   for (const pid of prev.profiles.keys()) {
     if (!next.profiles.has(pid)) return true;
   }
-  for (const modelKey of prev.modelCatalog.keys()) {
-    if (!next.modelCatalog.has(modelKey)) return true;
+  for (const [modelKey, prevBinding] of prev.modelCatalog) {
+    const nextBinding = next.modelCatalog.get(modelKey);
+    if (nextBinding === undefined) return true;
+    const prevEfforts = prevBinding.entry.reasoningEfforts ?? [];
+    if (prevEfforts.length > 0) {
+      const nextEfforts = new Set(nextBinding.entry.reasoningEfforts ?? []);
+      for (const e of prevEfforts) {
+        if (!nextEfforts.has(e)) return true;
+      }
+    }
   }
   for (const [pid, prevProfile] of prev.profiles) {
     const nextProfile = next.profiles.get(pid);
@@ -140,6 +153,7 @@ export type SurfaceUpdateContext = {
   readonly openSessions: ReadonlyMap<string, Session>;
   readonly inFlightUpdates: Set<Promise<unknown>>;
   readonly hasSkillLoader: boolean;
+  readonly bindingFallback: BindingFallbackPolicy;
   assertOpen(): void;
   getCurrentSurface(): HostSurfaceSnapshot;
   setCurrentSurface(next: HostSurfaceSnapshot): void;
@@ -252,44 +266,21 @@ export async function executeSurfaceUpdate(
                 throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: pid });
               }
             }
-            for (const ref of ctrl.activeBranchReferencedModels()) {
-              if (prevSurface.modelCatalog.has(ref.model) && !candidate.modelCatalog.has(ref.model)) {
-                throw new ServiceError('model-in-use', 409, {
-                  sessionId: sid,
-                  conversationId: ref.conversationId,
-                  model: ref.model,
-                });
-              }
-              const prevProfile = prevSurface.profiles.get(ref.profileKey);
-              const nextProfile = candidate.profiles.get(ref.profileKey);
-              if (prevProfile !== undefined && nextProfile === undefined) {
-                throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: ref.profileKey });
-              }
-              if (prevProfile !== undefined && nextProfile !== undefined) {
-                const prevAllowed = new Set(prevProfile.models.allowed ?? [prevProfile.models.default]);
-                const nextAllowed = new Set(nextProfile.models.allowed ?? [nextProfile.models.default]);
-                if (prevAllowed.has(ref.model) && !nextAllowed.has(ref.model)) {
-                  throw new ServiceError('model-in-use', 409, {
-                    sessionId: sid,
-                    conversationId: ref.conversationId,
-                    profileId: ref.profileKey,
-                    model: ref.model,
-                  });
-                }
-              }
-            }
+            // In-flight `pendingSpawn` reservations are explicit creations, NEVER persisted bindings:
+            // shrinking their reserved model or effort MUST reject with `409 model-in-use` / `409 effort-in-use`
+            // regardless of `bindingFallback` policy.
             for (const pending of ctrl.pendingSpawnModels()) {
+              const prevProfile = prevSurface.profiles.get(pending.profileKey);
+              const nextProfile = candidate.profiles.get(pending.profileKey);
+              if (prevProfile !== undefined && nextProfile === undefined) {
+                throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: pending.profileKey });
+              }
               if (prevSurface.modelCatalog.has(pending.model) && !candidate.modelCatalog.has(pending.model)) {
                 throw new ServiceError('model-in-use', 409, {
                   sessionId: sid,
                   profileId: pending.profileKey,
                   model: pending.model,
                 });
-              }
-              const prevProfile = prevSurface.profiles.get(pending.profileKey);
-              const nextProfile = candidate.profiles.get(pending.profileKey);
-              if (prevProfile !== undefined && nextProfile === undefined) {
-                throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: pending.profileKey });
               }
               if (prevProfile !== undefined && nextProfile !== undefined) {
                 const prevAllowed = new Set(prevProfile.models.allowed ?? [prevProfile.models.default]);
@@ -299,6 +290,84 @@ export async function executeSurfaceUpdate(
                     sessionId: sid,
                     profileId: pending.profileKey,
                     model: pending.model,
+                  });
+                }
+              }
+              if (pending.effort !== undefined && pending.effort !== null) {
+                const prevEntry = prevSurface.modelCatalog.get(pending.model)?.entry;
+                const nextEntry = candidate.modelCatalog.get(pending.model)?.entry;
+                if (prevEntry !== undefined && nextEntry !== undefined) {
+                  const prevSupported = prevEntry.reasoningEfforts ?? [];
+                  const nextSupported = nextEntry.reasoningEfforts ?? [];
+                  if (prevSupported.includes(pending.effort) && !nextSupported.includes(pending.effort)) {
+                    throw new ServiceError('effort-in-use', 409, {
+                      sessionId: sid,
+                      profileId: pending.profileKey,
+                      model: pending.model,
+                      effort: pending.effort,
+                      supportedEfforts: [...nextSupported],
+                    });
+                  }
+                }
+              }
+            }
+            // Persisted active-branch bindings (conversations + queued pending-directives):
+            // govern via `bindingFallback` ONLY when `prevSurface` supported the binding and `candidate` broke it.
+            for (const ref of ctrl.activeBranchReferencedBindings()) {
+              const prevProfile = prevSurface.profiles.get(ref.profileKey);
+              const nextProfile = candidate.profiles.get(ref.profileKey);
+              if (prevProfile !== undefined && nextProfile === undefined) {
+                throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: ref.profileKey });
+              }
+              if (prevProfile === undefined || nextProfile === undefined) continue;
+
+              // Always evaluate `candidate` first so an invalid or throwing custom `bindingFallback` callback
+              // fails closed with `400 invalid-fallback-binding` even if the session was already cold-drifted on `prevSurface`.
+              const resolved = resolveBindingWithFallback({
+                surface: candidate,
+                policy: ctx.bindingFallback,
+                phase: 'surface_update',
+                sessionId: sid,
+                conversationId: ref.conversationId,
+                profileId: ref.profileKey,
+                currentBinding: ref.binding,
+              });
+              if (resolved.kind === 'valid' || resolved.kind === 'fallback') {
+                continue;
+              }
+              if (resolved.kind === 'invalid-fallback') {
+                throw resolved.error;
+              }
+              if (resolved.kind === 'reject') {
+                const prevPhase: BindingFallbackPhase = ctrl.isColdOpenDrifted() ? 'open' : 'execution';
+                const prevResolved = resolveBindingWithFallback({
+                  surface: prevSurface,
+                  policy: ctx.bindingFallback,
+                  phase: prevPhase,
+                  sessionId: sid,
+                  conversationId: ref.conversationId,
+                  profileId: ref.profileKey,
+                  currentBinding: ref.binding,
+                });
+                // Do not deadlock unrelated `updateSurface` calls over a cold-drifted binding already unresolvable on `prevSurface`.
+                if (prevResolved.kind !== 'valid' && prevResolved.kind !== 'fallback') continue;
+
+                if (resolved.reason === 'model-unavailable') {
+                  throw new ServiceError('model-in-use', 409, {
+                    sessionId: sid,
+                    conversationId: ref.conversationId,
+                    profileId: ref.profileKey,
+                    model: ref.binding.model,
+                  });
+                }
+                if (resolved.reason === 'effort-unsupported' && resolved.effort !== null) {
+                  throw new ServiceError('effort-in-use', 409, {
+                    sessionId: sid,
+                    conversationId: ref.conversationId,
+                    profileId: ref.profileKey,
+                    model: ref.binding.model,
+                    effort: resolved.effort,
+                    supportedEfforts: [...resolved.supportedEfforts],
                   });
                 }
               }
@@ -373,10 +442,14 @@ export async function executeSurfaceUpdate(
         const bindingFailures: Record<string, string> = {};
         for (const { sid, session, ctrl } of lockedSessions) {
           if (session.isClosed) continue;
-          const seeds = ctrl.activeBranchImplementationSeeds();
-          const prevHash = ctx.availableHashForSurface(prevSurface, seeds);
-          const nextHash = ctx.availableHashForSurface(activeSurface, seeds);
-          if (wasCompatible.get(sid) === true && nextHash !== prevHash) {
+          const sessionWasCompatible = wasCompatible.get(sid) === true;
+          const prevPhase: BindingFallbackPhase = ctrl.isColdOpenDrifted() ? 'open' : 'execution';
+          const nextPhase: BindingFallbackPhase = sessionWasCompatible ? 'surface_update' : 'open';
+          const prevSeeds = ctrl.activeBranchImplementationSeeds(prevSurface, prevPhase);
+          const nextSeeds = ctrl.activeBranchImplementationSeeds(activeSurface, nextPhase);
+          const prevHash = ctx.availableHashForSurface(prevSurface, prevSeeds);
+          const nextHash = ctx.availableHashForSurface(activeSurface, nextSeeds);
+          if (sessionWasCompatible && nextHash !== prevHash) {
             try {
               ctrl.advanceBindingRecordLocked(nextHash);
             } catch (err) {
@@ -385,6 +458,9 @@ export async function executeSurfaceUpdate(
             }
           } else {
             ctrl.updateAvailableHash(nextHash);
+            if (!sessionWasCompatible && ctrl.isCompatible()) {
+              ctrl.clearColdOpenDrifted();
+            }
           }
         }
 

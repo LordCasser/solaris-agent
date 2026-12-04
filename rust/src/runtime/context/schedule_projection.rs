@@ -4,9 +4,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::records::synthetic::{build_synthetic_exchange, materialize_synthetic_pair};
+use crate::records::runtime_event::{
+    EVENT_TOOL_SCHEDULING_RESULTS, build_runtime_event_message,
+};
 use crate::runtime::tools::arguments::serialized_inner_json_bytes;
 use crate::runtime::tools::records::call_change;
+use crate::util::time::now;
 
 /// Target upper bound on total physical Journal row bytes for late scheduling materialization
 /// (`a_msg + t_msg [incl. double-escaping & parts] + selected call_updates + envelope <= 768 KiB`).
@@ -183,20 +186,26 @@ pub(crate) fn materialize_late_scheduling_results(
     if settled_items.is_empty() {
         return (Vec::new(), Vec::new(), next_msg_index);
     }
-    let ex = build_synthetic_exchange(
-        "tool_scheduling_results",
-        json!({"settledCount": settled_items.len(), "view": "settled"}),
-        json!({"settled": settled_items}),
-        false,
-    );
-    let (a_msg, mut t_msg) =
-        materialize_synthetic_pair(&ex, next_msg_index, Some(turn_id), Some(request_id));
-    if !extra_images.is_empty() {
-        let mut combined = vec![json!({"type": "text", "text": t_msg["content"]})];
+    let content = json!({"settled": settled_items}).to_string();
+    let parts = if !extra_images.is_empty() {
+        let mut combined = vec![json!({"type": "text", "text": content})];
         combined.extend(extra_images);
-        t_msg["parts"] = Value::Array(combined);
-    }
-    (call_updates, vec![a_msg, t_msg], next_msg_index + 2)
+        Some(combined)
+    } else {
+        None
+    };
+    let stamp = now();
+    let ev_msg = build_runtime_event_message(
+        Some(next_msg_index),
+        EVENT_TOOL_SCHEDULING_RESULTS,
+        content,
+        Some(json!({"settledCount": settled_items.len(), "view": "settled"})),
+        parts,
+        Some(turn_id),
+        Some(request_id),
+        Some(&stamp),
+    );
+    (call_updates, vec![ev_msg], next_msg_index + 1)
 }
 
 pub(crate) fn build_scheduling_delivery_messages(
@@ -242,9 +251,6 @@ pub(crate) fn build_scheduling_delivery_messages(
         return Vec::new();
     }
 
-    let short_turn = &turn_id[..turn_id.len().min(8)];
-    let call_id = format!("sched_{short_turn}_{}_{}", settled_items.len(), still_active.len());
-
     let mut payload = serde_json::Map::new();
     if !settled_items.is_empty() {
         payload.insert("settled".into(), Value::Array(settled_items.clone()));
@@ -254,30 +260,27 @@ pub(crate) fn build_scheduling_delivery_messages(
     }
     let payload_str = Value::Object(payload).to_string();
 
-    let a_msg = json!({
-        "role": "assistant",
-        "content": "",
-        "blocks": [],
-        "synthetic": true,
-        "toolCalls": [{
-            "id": call_id,
-            "name": "tool_scheduling_results",
-            "arguments": json!({"settledCount": settled_items.len(), "activeCount": still_active.len()}).to_string(),
-        }],
-    });
-    let mut t_msg = json!({
-        "role": "tool",
-        "callId": call_id,
-        "name": "tool_scheduling_results",
-        "synthetic": true,
-        "content": payload_str,
-    });
-    if !extra_images.is_empty() {
-        let mut combined = vec![json!({"type": "text", "text": t_msg["content"]})];
+    let parts = if !extra_images.is_empty() {
+        let mut combined = vec![json!({"type": "text", "text": payload_str})];
         combined.extend(extra_images);
-        t_msg["parts"] = Value::Array(combined);
-    }
-    vec![a_msg, t_msg]
+        Some(combined)
+    } else {
+        None
+    };
+    let ev_msg = build_runtime_event_message(
+        None,
+        EVENT_TOOL_SCHEDULING_RESULTS,
+        payload_str,
+        Some(json!({
+            "settledCount": settled_items.len(),
+            "activeCount": still_active.len(),
+        })),
+        parts,
+        None,
+        None,
+        None,
+    );
+    vec![ev_msg]
 }
 
 #[cfg(test)]
@@ -334,8 +337,10 @@ mod tests {
         }
         let (call_updates, msgs, next_idx) =
             materialize_late_scheduling_results(&records, "main", "t1", "r1", 10);
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(next_idx, 12);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "event");
+        assert_eq!(msgs[0]["event"], "tool_scheduling_results");
+        assert_eq!(next_idx, 11);
         assert!(
             !call_updates.is_empty() && call_updates.len() < 4,
             "expected budgeted split, got {} items",
@@ -350,7 +355,9 @@ mod tests {
         );
         // Delivery preview MUST select the exact same subset count.
         let preview = build_scheduling_delivery_messages(&records, "main", "t1");
-        let parsed: Value = serde_json::from_str(preview[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0]["role"], "event");
+        let parsed: Value = serde_json::from_str(preview[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(
             parsed["settled"].as_array().unwrap().len(),
             call_updates.len()
@@ -375,6 +382,6 @@ mod tests {
         let (huge_updates, huge_msgs, _) =
             materialize_late_scheduling_results(&oversized, "main", "t1", "r1", 20);
         assert_eq!(huge_updates.len(), 1);
-        assert_eq!(huge_msgs.len(), 2);
+        assert_eq!(huge_msgs.len(), 1);
     }
 }

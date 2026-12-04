@@ -733,7 +733,7 @@ export function stoppedUnknownAttempt(attempt: AttemptRecord): AttemptRecord {
     number: base.number,
     status: 'failed',
     ...(base.startedAt === undefined ? {} : { startedAt: base.startedAt }),
-    error: { code: 'stop-unknown' },
+    error: { code: 'interrupted-by-crash' },
     finishedAt: now(),
     ...metricKeys(base.usage, base.finalFields),
   };

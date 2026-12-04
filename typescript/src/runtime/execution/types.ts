@@ -13,13 +13,16 @@ import type {
   ActiveBinding,
   CompactionViewRecord,
   ConversationRecord,
+  PendingDelegationPayload,
   ReActPhase,
   SessionMetaRecord,
 } from '../../records/conversation.js';
 import type { HostSurfaceSnapshot, ModelBinding } from '../../surface/snapshot.js';
+import type { BindingFallbackPolicy, BindingFallbackReason } from '../../surface/bindingFallback.js';
 import type { SessionOverridesPair } from '../../surface/toolPool.js';
 import type { CloseSubtreeResult } from '../collaboration/close.js';
 import type { ConfigureToolResult } from '../collaboration/configure.js';
+import type { DelegateArguments, DelegateResult } from '../collaboration/delegate.js';
 import type { ObserveItem } from '../collaboration/observe.js';
 import type { SpawnArguments } from '../collaboration/spawn.js';
 import type { DependencyWaitGraph } from '../collaboration/waitGraph.js';
@@ -60,6 +63,7 @@ export type PendingDirectiveItem = {
   readonly reduced: ReducedBehaviorSet;
   readonly nextBinding: ActiveBinding;
   readonly nextMaxSessionTokens?: number | null;
+  readonly delegation?: PendingDelegationPayload;
   readonly closeConversation?: boolean;
   readonly reclaimQueuedInputs?: boolean;
   readonly cancelRunningTools?: boolean;
@@ -119,6 +123,7 @@ export type CallTerminalUpdate = {
   readonly recallRequestRef?: string;
   readonly interactionId?: string;
   readonly dispatchStarted?: boolean;
+  readonly effectUncertain?: boolean;
 };
 
 export type BuiltinToolOutcome = {
@@ -156,6 +161,7 @@ export type TurnDriverHost = {
   readonly records: ReadonlyMap<string, unknown>;
   readonly firstCommitSeq: (recordId: string) => number | undefined;
   readonly getSurface: () => HostSurfaceSnapshot;
+  readonly bindingFallback: BindingFallbackPolicy;
   readonly getOverrides: () => SessionOverridesPair;
   readonly isCompatible: () => boolean;
   readonly acquireToolLease: (def: ToolDefinition) => () => void;
@@ -166,13 +172,16 @@ export type TurnDriverHost = {
   readonly getSessionMeta: () => SessionMetaRecord;
   readonly getActiveCompactionView: (cid: string) => CompactionViewRecord | null;
   readonly getAllCompactionViews: (cid: string) => readonly CompactionViewRecord[];
-  readonly getSessionTotalTokens: () => number;
+  readonly getConfirmedSessionTokensLowerBound: () => number;
   readonly resolveSecret: (provider: ModelBinding['provider']) => Promise<string>;
-  readonly commitChanges: (changes: readonly Change[], options?: { safePoint?: boolean }) => number;
+  readonly commitChanges: (
+    changes: readonly Change[],
+    options?: { readonly safePoint?: boolean; readonly fallbackReasons?: ReadonlyMap<string, BindingFallbackReason> },
+  ) => number;
   readonly runWithCommitLock: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly adoptConversation: (record: ConversationRecord) => void;
   readonly adoptMeta: (meta: SessionMetaRecord) => void;
-  readonly activeChildIds: (cid: string) => string[];
+  readonly hasPendingAskUser: (cid: string) => boolean;
   readonly isDescendant: (ancestorId: string, targetId: string) => boolean;
   readonly spawnChild: (
     parentId: string,
@@ -180,7 +189,13 @@ export type TurnDriverHost = {
     callRef: string,
     args: SpawnArguments,
     signal: AbortSignal,
-  ) => Promise<{ conversation: ConversationRecord; turnId: string }>;
+  ) => Promise<{ conversation: ConversationRecord; turnId?: string; delegationRef?: string }>;
+  readonly delegateTask: (
+    callerId: string,
+    turnId: string,
+    callRef: string,
+    args: DelegateArguments,
+  ) => Promise<DelegateResult>;
   readonly runPeerSideband: (targetId: string, spec: SidebandSpec<string>) => Promise<SidebandOutcome<string>>;
   readonly wakePeer: (targetId: string, mode: 'auto-wake' | 'notify') => void;
   readonly cancelSubtree: (

@@ -1204,7 +1204,7 @@ async fn v0110_session_update_metadata_view_rewind_fork_node_and_fork_isolation(
 
 #[tokio::test]
 async fn v0110_complete_trajectory_reads_branches_turns_tool_facts_read_artifact_and_v7_index() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 6);
+    assert_eq!(SESSION_SCHEMA_VERSION, 7);
     let dir = tempfile::tempdir().unwrap();
 
     // Domain tool returning > 16 KiB JSON -> creates BOTH `evidence` (.json) AND `continuation.{p1, digest}` (.json)!
@@ -1748,14 +1748,14 @@ async fn v0110_complete_trajectory_reads_branches_turns_tool_facts_read_artifact
     );
     insp_live.close();
 
-    // Close session -> writes v8 `index/manifest.json` (`indexVersion: 8`, `verification.family: "journal-v8"`)!
+    // Close session -> writes v9 `index/manifest.json` (`indexVersion: 9`, `verification.family: "journal-v9"`)!
     sess.close().await;
     let manifest_path = dir.path().join("sessions/s-traj/index/manifest.json");
     let manifest: Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    assert_eq!(manifest["indexVersion"], json!(8));
-    assert_eq!(manifest["verification"]["family"], json!("journal-v8"));
+    assert_eq!(manifest["indexVersion"], json!(9));
+    assert_eq!(manifest["verification"]["family"], json!("journal-v9"));
 
-    // Warm reopen using v8 index -> full matrix still passes identically!
+    // Warm reopen using v9 index -> full matrix still passes identically!
     let s_warm = srv.open_session("s-traj").await.unwrap();
     verify_all_reads(
         s_warm.branches().unwrap(),
@@ -1765,11 +1765,11 @@ async fn v0110_complete_trajectory_reads_branches_turns_tool_facts_read_artifact
     );
     s_warm.close().await;
 
-    // Cold v7 index upgrade: downgrade `manifest.json` to v7 -> reopen invalidates & rebuilds v8 cleanly!
-    let mut fake_v7 = manifest.clone();
-    fake_v7["indexVersion"] = json!(7);
-    fake_v7["verification"]["family"] = json!("journal-v7");
-    fs::write(&manifest_path, serde_json::to_vec(&fake_v7).unwrap()).unwrap();
+    // Cold v8 index upgrade: downgrade `manifest.json` to v8 -> reopen invalidates & rebuilds v9 cleanly!
+    let mut fake_v8 = manifest.clone();
+    fake_v8["indexVersion"] = json!(8);
+    fake_v8["verification"]["family"] = json!("journal-v8");
+    fs::write(&manifest_path, serde_json::to_vec(&fake_v8).unwrap()).unwrap();
 
     let s_upgraded = srv.open_session("s-traj").await.unwrap();
     verify_all_reads(
@@ -1781,8 +1781,8 @@ async fn v0110_complete_trajectory_reads_branches_turns_tool_facts_read_artifact
     s_upgraded.close().await;
     let rebuilt_manifest: Value =
         serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    assert_eq!(rebuilt_manifest["indexVersion"], json!(8));
-    assert_eq!(rebuilt_manifest["verification"]["family"], json!("journal-v8"));
+    assert_eq!(rebuilt_manifest["indexVersion"], json!(9));
+    assert_eq!(rebuilt_manifest["verification"]["family"], json!("journal-v9"));
 
     // Queued `pending-directive` > 8 KiB image MUST NOT be readable via `read_artifact` (`404 artifact-not-found`)!
     {

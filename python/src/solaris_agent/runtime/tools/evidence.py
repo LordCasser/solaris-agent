@@ -252,26 +252,38 @@ def encode_artifact_page(
     return best_page, best_enc
 
 
-def has_delivered_inbox_artifacts(records: dict[str, Any], cid: str) -> bool:
-    """True when ``cid`` has at least one delivered inbox item carrying ``artifactRefs``."""
+def has_transferred_artifacts(records: dict[str, Any], cid: str) -> bool:
+    """True when ``cid`` has at least one delivered inbox item OR delegation carrying ``artifactRefs``."""
     journal = getattr(records, "_journal", None)
     sec = getattr(journal, "secondary_meta", None) if journal is not None else None
     if sec is not None:
         imap = sec.active_inboxes.get(cid)
-        if not imap:
-            return False
-        return any(
+        if imap and any(
             meta.get("status") == "delivered" and meta.get("hasArtifactRefs") is True
             for _seq, meta in imap.values()
-        )
+        ):
+            return True
+        if any(
+            d_meta.get("targetConversationId") == cid and d_meta.get("hasArtifactRefs") is True
+            for _seq, d_meta in sec.active_delegations.values()
+        ):
+            return True
+        return False
+
     prefix = f"conv:{cid}:inbox:"
     for key in records:
-        if not key.startswith(prefix):
-            continue
-        val = records.get(key)
-        if isinstance(val, dict) and val.get("status") == "delivered" and val.get("artifactRefs"):
-            return True
+        if key.startswith(prefix):
+            val = records.get(key)
+            if isinstance(val, dict) and val.get("status") == "delivered" and val.get("artifactRefs"):
+                return True
+        elif key.startswith("delegation:"):
+            val = records.get(key)
+            if isinstance(val, dict) and val.get("targetConversationId") == cid and val.get("artifactRefs"):
+                return True
     return False
+
+
+has_delivered_inbox_artifacts = has_transferred_artifacts
 
 
 def has_own_persisted_artifacts(records: dict[str, Any], cid: str) -> bool:
@@ -307,7 +319,7 @@ def can_conversation_access_artifact(
     caller_cid: str,
     call_record: dict[str, Any],
 ) -> bool:
-    """Strictly scope artifact access to producer conversation OR delivered inbox recipient."""
+    """Strictly scope artifact access to producer conversation OR delivered inbox / delegation recipient."""
     if call_record.get("conversationId") == caller_cid:
         return True
     evidence = call_record.get("evidence") or {}
@@ -323,29 +335,112 @@ def can_conversation_access_artifact(
     sec = getattr(journal, "secondary_meta", None) if journal is not None else None
     if sec is not None:
         imap = sec.active_inboxes.get(caller_cid)
-        if not imap:
-            return False
-        for key, (_seq, meta) in imap.items():
-            if meta.get("status") != "delivered" or not meta.get("hasArtifactRefs"):
+        if imap:
+            for key, (_seq, meta) in imap.items():
+                if meta.get("status") != "delivered" or not meta.get("hasArtifactRefs"):
+                    continue
+                val = records.get(key)
+                if isinstance(val, dict) and val.get("status") == "delivered":
+                    if any(r in candidate_refs for r in (val.get("artifactRefs") or ())):
+                        return True
+        for dkey, (_seq, d_meta) in sec.active_delegations.items():
+            if d_meta.get("targetConversationId") != caller_cid or not d_meta.get("hasArtifactRefs"):
                 continue
+            d_refs = d_meta.get("artifactRefs")
+            if isinstance(d_refs, list):
+                if any(r in candidate_refs for r in d_refs):
+                    return True
+            else:
+                d_val = records.get(dkey)
+                if isinstance(d_val, dict) and any(
+                    r in candidate_refs for r in (d_val.get("artifactRefs") or ())
+                ):
+                    return True
+        return False
+
+    prefix = f"conv:{caller_cid}:inbox:"
+    for key in records:
+        if key.startswith(prefix):
             val = records.get(key)
             if isinstance(val, dict) and val.get("status") == "delivered":
                 if any(r in candidate_refs for r in (val.get("artifactRefs") or ())):
                     return True
-        return False
-    prefix = f"conv:{caller_cid}:inbox:"
-    for key in records:
-        if not key.startswith(prefix):
-            continue
-        val = records.get(key)
-        if not isinstance(val, dict):
-            continue
-        if val.get("status") != "delivered":
-            continue
-        refs = val.get("artifactRefs") or []
-        if any(r in candidate_refs for r in refs):
-            return True
+        elif key.startswith("delegation:"):
+            val = records.get(key)
+            if isinstance(val, dict) and val.get("targetConversationId") == caller_cid:
+                if any(r in candidate_refs for r in (val.get("artifactRefs") or ())):
+                    return True
     return False
+
+
+def resolve_session_artifact_producer(
+    records: dict[str, Any],
+    caller_id: str,
+    ref: str,
+    matched_call: dict[str, Any],
+) -> str:
+    """Preserve original producer's ``callRef`` across multi-hop ``inbox:* ∪ delegation:*`` forwarding."""
+    if matched_call.get("conversationId") != caller_id:
+        journal = getattr(records, "_journal", None)
+        sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+        if sec is not None:
+            imap = sec.active_inboxes.get(caller_id) or {}
+            for key, (_seq, meta) in imap.items():
+                if meta.get("status") != "delivered" or not meta.get("hasArtifactRefs"):
+                    continue
+                val = records.get(key)
+                if not isinstance(val, dict) or val.get("status") != "delivered":
+                    continue
+                producers = val.get("artifactProducers")
+                if isinstance(producers, dict) and isinstance(producers.get(ref), str) and producers[ref]:
+                    return producers[ref]
+            for dkey, (_seq, d_meta) in sec.active_delegations.items():
+                if d_meta.get("targetConversationId") != caller_id or not d_meta.get("hasArtifactRefs"):
+                    continue
+                prods = d_meta.get("producerCallRefs")
+                if isinstance(prods, dict) and isinstance(prods.get(ref), str) and prods[ref]:
+                    return prods[ref]
+                d_val = records.get(dkey)
+                if isinstance(d_val, dict):
+                    d_prods = d_val.get("producerCallRefs")
+                    if isinstance(d_prods, dict) and isinstance(d_prods.get(ref), str) and d_prods[ref]:
+                        return d_prods[ref]
+            return str(matched_call.get("callRef") or "")
+
+        prefix = f"conv:{caller_id}:inbox:"
+        for key in records:
+            if key.startswith(prefix):
+                val = records.get(key)
+                if isinstance(val, dict) and val.get("status") == "delivered":
+                    producers = val.get("artifactProducers")
+                    if isinstance(producers, dict) and isinstance(producers.get(ref), str) and producers[ref]:
+                        return producers[ref]
+            elif key.startswith("delegation:"):
+                val = records.get(key)
+                if isinstance(val, dict) and val.get("targetConversationId") == caller_id:
+                    prods = val.get("producerCallRefs")
+                    if isinstance(prods, dict) and isinstance(prods.get(ref), str) and prods[ref]:
+                        return prods[ref]
+    return str(matched_call.get("callRef") or "")
+
+
+def validate_and_resolve_transferred_artifacts(
+    records: dict[str, Any],
+    caller_id: str,
+    artifact_refs: list[str] | tuple[str, ...],
+) -> dict[str, str]:
+    """Validate caller access to each handed-off ``artifactRef`` and resolve its original producer ``callRef``."""
+    producers: dict[str, str] = {}
+    for ref in artifact_refs:
+        if not isinstance(ref, str) or ARTIFACT_REF_RE.fullmatch(ref) is None:
+            raise ServiceError("invalid-input", 400, {"field": "artifactRefs", "artifactRef": ref})
+        call_rec, _digest = find_accessible_call_for_artifact_ref(records, caller_id, ref)
+        if call_rec is None:
+            raise ServiceError("artifact-not-found", 404, {"artifactRef": ref})
+        prod_ref = resolve_session_artifact_producer(records, caller_id, ref, call_rec)
+        if prod_ref:
+            producers[ref] = prod_ref
+    return producers
 
 
 def find_accessible_call_for_artifact_ref(

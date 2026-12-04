@@ -112,6 +112,7 @@ fn compile_time_assert_all_46_public_async_fns_send(
     assert_send(&handle.sideband(SidebandOptions::new("check")));
     assert_send(&handle.probe("q", None, None, None));
     assert_send(&handle.probe_with(ProbeOptions::new("q")));
+    assert_send(&handle.when_idle(None));
     assert_send(&handle.close());
 
     // SkillLoader (2)

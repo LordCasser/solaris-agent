@@ -196,7 +196,9 @@ impl ConversationTurnDriver {
             let lim = st.effective_limits(profile);
             let conv = st.get_conversation(&self.cid);
             let eff_lim = resolve_conversation_tool_output_limit(
-                &pinned_core.providers,
+                pinned_core,
+                self.core.binding_fallback(),
+                self.core.session_id(),
                 profile,
                 conv.as_ref(),
                 batch_size,
@@ -760,6 +762,8 @@ impl ConversationTurnDriver {
             }
             let mut ack_call_changes = Vec::new();
             let mut msg_and_conv_changes = Vec::new();
+            let mut observed_delegation_refs: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut cursor = conv["messageCount"].as_u64().unwrap_or(0);
             let stamp = now();
 
@@ -784,6 +788,67 @@ impl ConversationTurnDriver {
                     }
                     msg_and_conv_changes.push(message_change(&self.cid, mrec));
                     cursor += 1;
+
+                    // Deduplicate `delegation_settled` strictly on durable `PairReceipts` commit
+                    // for succeeded, non-timed-out/non-cancelled `conversation_observe` receipts
+                    // whose snapshot item matches a settled delegation's `targetTurnId`!
+                    if entry.name == "conversation_observe"
+                        && !term.is_error
+                        && let Ok(parsed) = serde_json::from_str::<Value>(&term.content)
+                        && !matches!(
+                            parsed.get("status").and_then(Value::as_str),
+                            Some("timed_out" | "cancelled")
+                        )
+                        && let Some(items) = parsed.get("conversations").and_then(Value::as_array)
+                    {
+                        let turn_delegations = crate::records::delegation::load_turn_delegations(
+                            st.journal.working_set(),
+                            &self.cid,
+                            turn_id,
+                        );
+                        for item in items {
+                            let Some(obs_cid) = item["conversationId"].as_str() else {
+                                continue;
+                            };
+                            let Some(obs_last_tid) = item
+                                .get("lastTurnId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let obs_last_status = item.get("lastTurnStatus").and_then(Value::as_str);
+                            let obs_lc = item.get("lifecycle").and_then(Value::as_str);
+                            let item_shows_settled =
+                                obs_last_status != Some("running") || obs_lc == Some("paused");
+                            if !item_shows_settled {
+                                continue;
+                            }
+                            for d in &turn_delegations {
+                                if d["targetConversationId"].as_str() != Some(obs_cid) {
+                                    continue;
+                                }
+                                let dst = d["status"].as_str().unwrap_or_default();
+                                if crate::records::delegation::is_delegation_unsettled(dst) {
+                                    continue;
+                                }
+                                if d["observedByDelegator"].as_bool() == Some(true) {
+                                    continue;
+                                }
+                                if d["targetTurnId"].as_str() != Some(obs_last_tid) {
+                                    continue;
+                                }
+                                if let Some(dref) = d["delegationRef"].as_str()
+                                    && observed_delegation_refs.insert(dref.to_owned())
+                                {
+                                    let mut upd_d = d.clone();
+                                    upd_d["observedByDelegator"] = json!(true);
+                                    msg_and_conv_changes
+                                        .push(crate::records::delegation::delegation_change(upd_d));
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 // Still running under async scheduling: emit compact ACK!

@@ -1,14 +1,15 @@
 /** Coordinates one conversation Turn's tool events with its model sampling loop. */
 import { isDeepStrictEqual } from 'node:util';
 import { ServiceError } from '../../errors/serviceError.js';
-import type { ModelMessage } from '../../llm/types.js';
+import type { ModelMessage, StoredMessagePart } from '../../llm/types.js';
 import { parseAttemptKey, requestAttempts } from '../../records/attempt.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import type { Change } from '../../records/change.js';
+import { buildToolSchedulingResultsEvent, type StagedRuntimeEventRecord } from '../../records/runtimeEvent.js';
 import { isJsonObject } from '../../util/json.js';
 import { callLater, epochMs, now, type Timer } from '../../util/time.js';
 import {
-  buildScheduleProjection, lastVisibleScheduleProjection, readScheduleProjection,
+  buildScheduleProjection, formatScheduleResultsContent, lastVisibleScheduleProjection, readScheduleProjection,
   type SchedulableRequest, type ScheduleProjection, type ScheduleView,
 } from './scheduleProjection.js';
 import {
@@ -208,7 +209,89 @@ export function isAttemptInterrupted(records: ReadonlyMap<string, unknown>, requ
   return records.has(`interrupt:${requestRef}:${attempt}`) || records.has(`directive-interrupt:${requestRef}:${attempt}`);
 }
 
-/** Material covered by an adopted Turn request's precise frozen payload (or recovery-paired `delivered: true`) at this Journal cut. */
+/** Collect undelivered late settled scheduled calls for `(turnId)` at `BoundaryCommit` and build a single
+ *  persistent `role: 'event'` (`tool_scheduling_results`) record (preserving any multimodal `receiptParts` images)
+ *  plus atomic `call.schedule.delivered = true` updates. */
+export function collectPendingLateSchedulingResults(
+  records: ReadonlyMap<string, unknown>,
+  turnId: string,
+  limit: number,
+  stamp = now(),
+): {
+  readonly event: StagedRuntimeEventRecord;
+  readonly callChanges: readonly Change[];
+  readonly deliveredRefs: readonly string[];
+} | null {
+  const calls = callsByRef(records, turnId);
+  if (calls.size === 0) return null;
+  const delivered = scheduleDeliveredAt(records, turnId);
+  const views: ScheduleView[] = [];
+  for (const call of calls.values()) {
+    const view = viewOf(call);
+    if (view.ack !== undefined && view.state !== 'queued' && view.state !== 'running' && view.content !== undefined && !delivered.has(view.callRef)) {
+      views.push(view);
+    }
+  }
+  if (views.length === 0) return null;
+  const projection = buildScheduleProjection(Math.max(1, limit), views, delivered);
+  if (projection.results.length === 0) return null;
+
+  const content = formatScheduleResultsContent(projection.results);
+  const deliveredRefs: string[] = [];
+  const callChanges: Change[] = [];
+  const imageParts: StoredMessagePart[] = [];
+  const marked = new Set<string>();
+
+  const markCallDelivered = (callRef: string): void => {
+    if (marked.has(callRef)) return;
+    marked.add(callRef);
+    deliveredRefs.push(callRef);
+    const existing = calls.get(callRef);
+    if (existing !== undefined && existing.status !== 'running' && existing.schedule.delivered !== true) {
+      callChanges.push(callChange({
+        ...existing,
+        schedule: { ...existing.schedule, delivered: true },
+      }));
+    }
+  };
+
+  for (const item of projection.results) {
+    markCallDelivered(item.callRef);
+    const call = calls.get(item.callRef);
+    if (call !== undefined) {
+      if (call.schedule.deliveredRef !== undefined) {
+        const origin = calls.get(call.schedule.deliveredRef);
+        if (origin !== undefined && origin.status !== 'running') {
+          markCallDelivered(origin.callRef);
+        }
+      }
+      if (call.receiptParts !== undefined) {
+        for (const part of call.receiptParts) {
+          if (part.type === 'image') {
+            imageParts.push(part);
+          }
+        }
+      }
+    }
+  }
+
+  const parts: StoredMessagePart[] | undefined = imageParts.length > 0
+    ? [{ type: 'text', text: content }, ...imageParts]
+    : undefined;
+
+  return {
+    event: buildToolSchedulingResultsEvent({
+      content,
+      callRefs: deliveredRefs,
+      ...(parts === undefined ? {} : { parts }),
+      createdAt: stamp,
+    }),
+    callChanges,
+    deliveredRefs,
+  };
+}
+
+/** Material covered by an adopted Turn request's precise frozen payload (or BoundaryCommit/recovery `delivered: true`) at this Journal cut. */
 export function scheduleDeliveredAt(records: ReadonlyMap<string, unknown>, turnId: string): ReadonlySet<string> {
   const calls = callsByRef(records, turnId);
   const delivered = new Set<string>();
@@ -551,6 +634,13 @@ export class SchedulingTurn {
     return true;
   }
 
+  /** Mark callRefs already durably persisted as `tool_scheduling_results` events in `BoundaryCommit`. */
+  markDelivered(callRefs: readonly string[]): void {
+    for (const ref of callRefs) {
+      this.delivered.add(ref);
+    }
+  }
+
   /** Record in memory only the material the adopted response durably covered. */
   accepted(requestRef: string, record: SchedulableRequest): void {
     const answer = this.matchAnswer(requestRef, record);
@@ -595,8 +685,8 @@ export class SchedulingTurn {
   private hasUnseen(): boolean {
     const records = this.port.records;
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
-      if (call.status === 'running' || call.schedule.ack === undefined || resolveScheduledCallContent(call) === undefined
-        || this.delivered.has(call.callRef)) continue;
+      if (call.status === 'running' || call.schedule.ack === undefined || call.schedule.delivered === true
+        || resolveScheduledCallContent(call) === undefined || this.delivered.has(call.callRef)) continue;
       return true;
     }
     return false;
@@ -605,8 +695,8 @@ export class SchedulingTurn {
   private hasUnseenFailure(): boolean {
     const records = this.port.records;
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
-      if (call.status !== 'failed' || call.schedule.ack === undefined || resolveScheduledCallContent(call) === undefined
-        || this.delivered.has(call.callRef)) continue;
+      if (call.status !== 'failed' || call.schedule.ack === undefined || call.schedule.delivered === true
+        || resolveScheduledCallContent(call) === undefined || this.delivered.has(call.callRef)) continue;
       return true;
     }
     return false;
@@ -617,7 +707,8 @@ export class SchedulingTurn {
     let count = 0;
     for (const call of scheduledCallsAt(records, this.port.turnId)) {
       if (exclude.has(call.callRef) || call.status === 'running' || call.schedule.ack === undefined
-        || resolveScheduledCallContent(call) === undefined || this.delivered.has(call.callRef)) continue;
+        || call.schedule.delivered === true || resolveScheduledCallContent(call) === undefined
+        || this.delivered.has(call.callRef)) continue;
       count += 1;
     }
     return count;

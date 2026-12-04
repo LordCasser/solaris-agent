@@ -44,7 +44,7 @@ import { wireAnthropicMessagesInput } from '../src/llm/anthropicMessages.js';
 import { wireOpenaiResponsesInput } from '../src/llm/openaiResponses.js';
 import { wireInput } from '../src/llm/protocol.js';
 import { CommitMutex, assertNotReentrantForServer } from '../src/surface/snapshot.js';
-import { getSessionServerControl } from '../src/session/session.js';
+import { getSessionServerControl, getSessionJournalForInternal } from '../src/session/session.js';
 import { DEFAULT_PROVIDER, makeProfile, MockProtocol, tempDataDir } from './fakes.js';
 
 function makeSimpleTool(
@@ -97,7 +97,7 @@ function countNonSyntheticToolReceiptsSinceLastUser(messages: ModelPayload['mess
   let count = 0;
   for (let i = lastUserIdx + 1; i < messages.length; i += 1) {
     const m = messages[i]!;
-    if (m.role === 'tool' && m.synthetic !== true) count += 1;
+    if (m.role === 'tool') count += 1;
   }
   return count;
 }
@@ -291,8 +291,8 @@ test('v0.8.0 P0-1: tool taxonomy, core/dynamic strict partition, kind inference,
 // 2. Schema v5 & 409 session-schema-unsupported (NEVER 503 corrupt-session)
 // ============================================================================
 
-test('v0.8.0 P0-2: schema v6 rejects v4, v5, and v7 journals with 409 session-schema-unsupported on openSession, cold forkSession, and unopened deleteSession', async t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 6);
+test('v0.8.0 / v0.19.0 P0-2: schema v7 rejects v4, v5, v6, and v8 journals with 409 session-schema-unsupported on openSession, cold forkSession, and unopened deleteSession', async t => {
+  assert.equal(SESSION_SCHEMA_VERSION, 7);
   const dataDir = tempDataDir(t, 'solaris-v080-schema-');
   const server = await createAgentServer({
     dataDir,
@@ -303,11 +303,11 @@ test('v0.8.0 P0-2: schema v6 rejects v4, v5, and v7 journals with 409 session-sc
   });
   t.after(() => server.close());
 
-  const session = await server.createSession({ sessionId: 'v6-seed' });
-  assert.equal(session.view().schemaVersion, 6);
+  const session = await server.createSession({ sessionId: 'v7-seed' });
+  assert.equal(session.view().schemaVersion, 7);
   await session.close();
 
-  const seedJournalPath = join(dataDir, 'sessions', 'v6-seed', 'journal.jsonl');
+  const seedJournalPath = join(dataDir, 'sessions', 'v7-seed', 'journal.jsonl');
   const seedRaw = readFileSync(seedJournalPath, 'utf8');
 
   const writeMutatedJournal = (sid: string, targetVersion: number, useLegacyBirthTools: boolean): void => {
@@ -332,15 +332,16 @@ test('v0.8.0 P0-2: schema v6 rejects v4, v5, and v7 journals with 409 session-sc
 
   writeMutatedJournal('legacy-v4', 4, true);
   writeMutatedJournal('legacy-v5', 5, false);
-  writeMutatedJournal('future-v7', 7, false);
+  writeMutatedJournal('legacy-v6', 6, false);
+  writeMutatedJournal('future-v8', 8, false);
 
-  for (const [sid, expectedFound] of [['legacy-v4', 4], ['legacy-v5', 5], ['future-v7', 7]] as const) {
+  for (const [sid, expectedFound] of [['legacy-v4', 4], ['legacy-v5', 5], ['legacy-v6', 6], ['future-v8', 8]] as const) {
     const checkErr = (e: unknown): boolean =>
       e instanceof ServiceError
       && e.code === 'session-schema-unsupported'
       && e.status === 409
       && (e.details as Record<string, unknown>)?.found === expectedFound
-      && (e.details as Record<string, unknown>)?.supported === 6;
+      && (e.details as Record<string, unknown>)?.supported === 7;
 
     await assert.rejects(() => server.openSession(sid), checkErr);
     await assert.rejects(() => server.forkSession(sid, { newSessionId: `${sid}-fork` }), checkErr);
@@ -600,6 +601,7 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
     profiles: [mainProf, workerProf],
     providers: [DEFAULT_PROVIDER],
     registeredTools: [coreA],
+    bindingFallback: 'strict',
     resolveSpawn: async () => {
       if (blockSpawnHook) {
         spawnHookEntered.resolve();
@@ -1218,8 +1220,8 @@ test('v0.8.0 P0-7: <tool_changes> format/truncation/502-retry/offline-restart, A
       ratio: 0.001,
     },
     layer7Notices: [
-      { name: 'task_board_notice', callId: 'syn_tb_1', arguments: '{}', content: '<task_board>TB_BODY</task_board>' },
-      { name: 'tool_changes_notice', callId: 'syn_tc_1', arguments: '{}', content: '<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>' },
+      { event: 'task_board_notice', content: '<task_board>TB_BODY</task_board>' },
+      { event: 'tool_changes_notice', content: '<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>' },
     ],
     createdAt: new Date().toISOString(),
   };
@@ -1634,7 +1636,7 @@ test('v0.8.0 P0-8: 3-point atomic pre-dispatch re-check (pre-approval, post-appr
   const ordTurn = crashedSession.turns('main').at(-1)!;
   assert.equal(ordTurn.status, 'failed');
   if (ordTurn.status === 'failed') {
-    assert.equal(ordTurn.code, 'recovered-interrupted');
+    assert.equal(ordTurn.code, 'interrupted-by-crash');
   }
   await crashedSession.close();
   await recovered.close();
@@ -1680,7 +1682,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
       const units = [...lastContent.matchAll(/- (u_\d+) \[/g)].map(m => m[1]!);
       return {
         text: JSON.stringify({
-          spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted without tools.' }],
+          spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted without tools.', preservedRefs: null }],
         }),
         stop: 'stop',
       };
@@ -1752,8 +1754,8 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
   // Disabled omits tools & toolChoice AND has strictly smaller budget `estimatedInputTokens`!
   assert.equal(disabledPayload.tools, undefined);
   assert.equal(disabledPayload.toolChoice, undefined);
-  const inheritReqRec = session.journal.records.get(`request:${inheritRes.requestRef}`) as FrozenRequest;
-  const disabledReqRec = session.journal.records.get(`request:${disabledRes.requestRef}`) as FrozenRequest;
+  const inheritReqRec = getSessionJournalForInternal(session).records.get(`request:${inheritRes.requestRef}`) as FrozenRequest;
+  const disabledReqRec = getSessionJournalForInternal(session).records.get(`request:${disabledRes.requestRef}`) as FrozenRequest;
   assert.ok(
     disabledReqRec.budget.estimatedInputTokens < inheritReqRec.budget.estimatedInputTokens,
     'toolsMode=disabled MUST exclude tools schema from budget estimation',
@@ -2030,18 +2032,18 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
 
   await assert.rejects(
     () => server.openSession('S_ZERO_SIDE_EFFECT_V4'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 4 && e.details?.supported === 6,
+    (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 4 && e.details?.supported === 7,
   );
   // Zero disk side effects: `index/manifest.json` MUST NOT have been created!
   assert.equal(existsSync(manifestPath), false);
 
-  // 2) Synthetic v7 journal with an extended future `request.result` record shape (which Journal's
+  // 2) Synthetic v8 journal with an extended future `request.result` record shape (which Journal's
   //    `response.ts` codec would otherwise reject as `503 corrupt-session`!).
-  const v7Dir = join(dataDir, 'sessions', 'S_FUTURE_V7_EXT');
-  mkdirSync(v7Dir, { recursive: true });
-  const v7JournalPath = join(v7Dir, 'journal.jsonl');
-  const v7ManifestPath = join(v7Dir, 'index', 'manifest.json');
-  const v7Lines = [
+  const v8Dir = join(dataDir, 'sessions', 'S_FUTURE_V8_EXT');
+  mkdirSync(v8Dir, { recursive: true });
+  const v8JournalPath = join(v8Dir, 'journal.jsonl');
+  const v8ManifestPath = join(v8Dir, 'index', 'manifest.json');
+  const v8Lines = [
     JSON.stringify({
       version: 1,
       seq: 1,
@@ -2049,8 +2051,8 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
         {
           id: 'session:meta',
           value: {
-            sessionId: 'S_FUTURE_V7_EXT',
-            schemaVersion: 7,
+            sessionId: 'S_FUTURE_V8_EXT',
+            schemaVersion: 8,
             rootConversationId: 'main',
             foregroundConversationId: 'main',
             createdAt: new Date().toISOString(),
@@ -2067,8 +2069,8 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
           value: {
             id: 'req_future_1',
             result: {
-              // Future v7 responseRef format unrecognized by v6 `response.ts` codec
-              responseRef: 'future_v7_non_hex_codec_ref',
+              // Future v8 responseRef format unrecognized by v7 `response.ts` codec
+              responseRef: 'future_v8_non_hex_codec_ref',
               futureExtraField: { nested: true },
             },
           },
@@ -2076,19 +2078,19 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
       ],
     }),
   ];
-  writeFileSync(v7JournalPath, `${v7Lines.join('\n')}\n`, 'utf8');
+  writeFileSync(v8JournalPath, `${v8Lines.join('\n')}\n`, 'utf8');
 
   for (const op of [
-    () => server.openSession('S_FUTURE_V7_EXT'),
-    () => server.forkSession('S_FUTURE_V7_EXT'),
-    () => server.deleteSession('S_FUTURE_V7_EXT'),
+    () => server.openSession('S_FUTURE_V8_EXT'),
+    () => server.forkSession('S_FUTURE_V8_EXT'),
+    () => server.deleteSession('S_FUTURE_V8_EXT'),
   ]) {
     await assert.rejects(
       op,
-      (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 7 && e.details?.supported === 6,
+      (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 8 && e.details?.supported === 7,
     );
   }
-  assert.equal(existsSync(v7ManifestPath), false);
+  assert.equal(existsSync(v8ManifestPath), false);
 });
 
 test('v0.8.0 Review R1-5 (P2-3, P2-5c, streaming schema-change): sideband.onComplete allows updateSurface/setOverrides without deadlock, mid-stream schema change fails tool-changed with zero parse execution, and hot-swapped parse closure runs after Point 1', async t => {
@@ -2244,7 +2246,7 @@ test('v0.8.0 Review R1-5 (P2-3, P2-5c, streaming schema-change): sideband.onComp
   await session.submit('trigger-mid-stream-change');
   await session.whenIdle();
 
-  const streamCalls = [...session.journal.records.entries()]
+  const streamCalls = [...getSessionJournalForInternal(session).records.entries()]
     .filter(([k]) => k.startsWith('call:'))
     .map(([, v]) => v as Record<string, unknown>)
     .filter(c => c.name === 'stream_op');

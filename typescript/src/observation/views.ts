@@ -45,9 +45,9 @@ export const DEFAULT_MESSAGES_PAGE_LIMIT = 50;
 export const MAX_MESSAGE_SUMMARIES_LIMIT = 1000;
 export const DEFAULT_MESSAGE_SUMMARIES_LIMIT = 200;
 
-const VALID_MESSAGE_ROLES: ReadonlySet<string> = new Set(['user', 'assistant', 'tool', 'system']);
+const VALID_MESSAGE_ROLES: ReadonlySet<string> = new Set(['user', 'assistant', 'tool', 'event', 'system']);
 
-export type MessageRole = 'user' | 'assistant' | 'tool' | 'system';
+export type MessageRole = 'user' | 'assistant' | 'tool' | 'event' | 'system';
 
 export function modelRetryable(code: string): boolean | undefined {
   if (RETRYABLE_FAILURES.has(code)) return true;
@@ -64,6 +64,19 @@ export type ImplementationView = {
     readonly conversationId: string;
     readonly profileId: string;
     readonly model: string;
+  }[];
+  readonly invalidEfforts?: readonly {
+    readonly conversationId: string;
+    readonly profileId: string;
+    readonly model: string;
+    readonly effort: string;
+    readonly supportedEfforts: readonly string[];
+  }[];
+  readonly invalidFallbackBindings?: readonly {
+    readonly conversationId: string;
+    readonly profileId: string;
+    readonly reason: string;
+    readonly code: 'invalid-fallback-binding';
   }[];
   readonly missingInstructionPresets?: readonly {
     readonly conversationId: string;
@@ -106,8 +119,9 @@ export type BranchSummary = {
 export type MessageView = {
   readonly index: number;
   readonly role: MessageRole;
-  readonly kind?: 'interrupt';
+  readonly event?: string;
   readonly content: string;
+  readonly meta?: Record<string, unknown>;
   readonly model?: string;
   readonly parts?: StoredMessagePart[];
   readonly blocks?: ContentBlock[];
@@ -120,7 +134,6 @@ export type MessageView = {
   readonly callRef?: string;
   readonly callId?: string;
   readonly isError?: boolean;
-  readonly synthetic?: true;
 };
 
 export type MessagePage = {
@@ -171,7 +184,7 @@ export type MessageSummary = {
   readonly toolCallCount: number;
   readonly contentBytes: number;
   readonly preview: string;
-  readonly synthetic: boolean;
+  readonly event?: string;
   readonly callRef?: string;
   readonly name?: string;
   readonly isError?: boolean;
@@ -321,7 +334,7 @@ export function projectMessageView(
   message: StoredMessage,
   providerIds: ReadonlyMap<string, string>,
 ): MessageView | null {
-  if (message.role === 'system' && message.kind !== 'interrupt') return null;
+  if (message.role === 'system') return null;
   if (message.role === 'tool') {
     const callRef = message.callRef ?? '';
     const callId = message.callId ?? providerIds.get(callRef);
@@ -336,7 +349,19 @@ export function projectMessageView(
       name: message.name ?? '',
       isError: message.isError ?? false,
       ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
-      ...(message.synthetic === true ? { synthetic: true as const } : {}),
+    };
+  }
+  if (message.role === 'event') {
+    return {
+      index: message.index,
+      role: 'event',
+      ...(message.event === undefined ? {} : { event: message.event }),
+      content: message.content,
+      ...(message.meta === undefined ? {} : { meta: clone(message.meta) as Record<string, unknown> }),
+      ...(message.parts === undefined ? {} : { parts: clone(message.parts) as StoredMessagePart[] }),
+      ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
+      ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
+      createdAt: message.createdAt,
     };
   }
   return {
@@ -346,19 +371,17 @@ export function projectMessageView(
     ...(message.model === undefined ? {} : { model: message.model }),
     ...(message.parts === undefined ? {} : { parts: clone(message.parts) as StoredMessagePart[] }),
     createdAt: message.createdAt,
-    ...(message.kind === undefined ? {} : { kind: message.kind }),
     ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
     ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
     ...(message.blocks === undefined ? {} : { blocks: clone(message.blocks) as ContentBlock[] }),
     ...(message.responseRef === undefined ? {} : { responseRef: message.responseRef }),
     ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls.map(c => ({ ...c })) }),
-    ...(message.synthetic === true ? { synthetic: true as const } : {}),
   };
 }
 
 /** Direct single-message projection using persisted `tool.callId` (zero cross-page `providerIds` scan). */
 export function projectMessageViewDirect(message: StoredMessage): MessageView | null {
-  if (message.role === 'system' && message.kind !== 'interrupt') return null;
+  if (message.role === 'system') return null;
   if (message.role === 'tool') {
     const callRef = message.callRef ?? '';
     const callId = message.callId;
@@ -373,7 +396,19 @@ export function projectMessageViewDirect(message: StoredMessage): MessageView | 
       name: message.name ?? '',
       isError: message.isError ?? false,
       ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
-      ...(message.synthetic === true ? { synthetic: true as const } : {}),
+    };
+  }
+  if (message.role === 'event') {
+    return {
+      index: message.index,
+      role: 'event',
+      ...(message.event === undefined ? {} : { event: message.event }),
+      content: message.content,
+      ...(message.meta === undefined ? {} : { meta: clone(message.meta) as Record<string, unknown> }),
+      ...(message.parts === undefined ? {} : { parts: clone(message.parts) as StoredMessagePart[] }),
+      ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
+      ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
+      createdAt: message.createdAt,
     };
   }
   return {
@@ -383,13 +418,11 @@ export function projectMessageViewDirect(message: StoredMessage): MessageView | 
     ...(message.model === undefined ? {} : { model: message.model }),
     ...(message.parts === undefined ? {} : { parts: clone(message.parts) as StoredMessagePart[] }),
     createdAt: message.createdAt,
-    ...(message.kind === undefined ? {} : { kind: message.kind }),
     ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
     ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
     ...(message.blocks === undefined ? {} : { blocks: clone(message.blocks) as ContentBlock[] }),
     ...(message.responseRef === undefined ? {} : { responseRef: message.responseRef }),
     ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls.map(c => ({ ...c })) }),
-    ...(message.synthetic === true ? { synthetic: true as const } : {}),
   };
 }
 
@@ -527,7 +560,7 @@ export function projectMessagesPage(params: {
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     for (const slot of metaView.messagesForConversation(cid)) {
-      if (slot.meta.role === 'system' && slot.meta.kind !== 'interrupt') continue;
+      if (slot.meta.role === 'system') continue;
       visibleIndices.push(slot.meta.index);
     }
   } else {
@@ -542,7 +575,7 @@ export function projectMessagesPage(params: {
     for (const idx of rawIndices) {
       const raw = records.get(messageKey(cid, idx));
       if (!isJsonObject(raw)) continue;
-      if (raw.role === 'system' && raw.kind !== 'interrupt') continue;
+      if (raw.role === 'system') continue;
       visibleIndices.push(idx);
     }
   }
@@ -712,7 +745,7 @@ export function projectMessageSummaries(params: {
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     const visible = metaView.messagesForConversation(cid).filter(
-      slot => !(slot.meta.role === 'system' && slot.meta.kind !== 'interrupt'),
+      slot => slot.meta.role !== 'system',
     );
     const totalMessages = visible.length;
     const matching = roleSet === null
@@ -743,7 +776,7 @@ export function projectMessageSummaries(params: {
         toolCallCount: m.toolCallCount,
         contentBytes: m.contentBytes,
         preview,
-        synthetic: m.synthetic,
+        ...(m.role === 'event' && m.event !== undefined ? { event: m.event } : {}),
         ...(m.role === 'tool'
           ? {
               callRef: m.callRef ?? '',
@@ -773,7 +806,7 @@ export function projectMessageSummaries(params: {
     const raw = records.get(key);
     if (raw === undefined) continue;
     const parsed = parseStoredMessage(key, cid, raw);
-    if (parsed.role === 'system' && parsed.kind !== 'interrupt') continue;
+    if (parsed.role === 'system') continue;
     rawMsgs.push(parsed);
   }
   rawMsgs.sort((a, b) => a.index - b.index);
@@ -807,7 +840,7 @@ export function projectMessageSummaries(params: {
       toolCallCount: toolCalls.length,
       contentBytes,
       preview,
-      synthetic: msg.synthetic === true,
+      ...(msg.role === 'event' && msg.event !== undefined ? { event: msg.event } : {}),
       ...(msg.role === 'tool'
         ? {
             callRef: msg.callRef ?? '',

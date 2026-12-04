@@ -1,5 +1,6 @@
 /** v0.17.0 Pillar 2: `conversation_close`, convergent subtree close, root invariant, 3-tier mounting, and bounded receipts. */
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -136,7 +137,7 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   const leafReq = seenByRole.get('leaf_comm')![0]!;
   assert.deepEqual(
     leafReq.tools.filter(n => n.startsWith('conversation_')),
-    ['conversation_observe', 'conversation_ask', 'conversation_send'],
+    ['conversation_observe', 'conversation_ask', 'conversation_delegate', 'conversation_send'],
   );
   assert.equal(leafReq.system.includes('conversation_spawn'), false, 'comm-only prompt must never mention conversation_spawn');
   assert.equal(leafReq.system.includes('conversation_cancel'), false, 'comm-only prompt must never mention conversation_cancel');
@@ -150,9 +151,10 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   await session.whenIdle();
 
   const stickyBefore = seenByRole.get('sticky')![0]!;
+  const stickyBeforeCount = seenByRole.get('sticky')!.length;
   assert.deepEqual(
     stickyBefore.tools.filter(n => n.startsWith('conversation_')),
-    ['conversation_spawn', 'conversation_cancel', 'conversation_close', 'conversation_observe', 'conversation_ask', 'conversation_send'],
+    ['conversation_spawn', 'conversation_cancel', 'conversation_close', 'conversation_observe', 'conversation_ask', 'conversation_delegate', 'conversation_send'],
   );
   assert.ok(stickyBefore.system.includes('conversation_spawn'));
 
@@ -174,12 +176,12 @@ test('v0.17.0 Pillar 2: reserved names, 4-segment order, non-delegation isolatio
   await sticky.followUp('close child after demotion');
   await session.whenIdle();
 
-  const stickyAfterReqs = seenByRole.get('sticky')!.slice(2);
+  const stickyAfterReqs = seenByRole.get('sticky')!.slice(stickyBeforeCount);
   const demotedStep1 = stickyAfterReqs[0]!;
   const demotedStep2 = stickyAfterReqs[1]!;
   assert.deepEqual(
     demotedStep1.tools.filter(n => n.startsWith('conversation_')),
-    ['conversation_cancel', 'conversation_close', 'conversation_observe', 'conversation_ask', 'conversation_send'],
+    ['conversation_cancel', 'conversation_close', 'conversation_observe', 'conversation_ask', 'conversation_delegate', 'conversation_send'],
   );
   assert.equal(demotedStep1.system.includes('conversation_spawn'), false, 'Tier 2 manage+comm prompt must NEVER mention conversation_spawn');
   assert.ok(demotedStep1.system.includes('conversation_close'));
@@ -556,15 +558,19 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
   await G.followUp('run G');
   await childToolEntered.promise;
 
-  // Launch concurrent read-only sideband on P that stages a synthetic exchange on complete!
+  // Launch concurrent read-only sideband on P that stages a runtime event on complete!
   const sidebandPromise = P.sideband({
     kind: 'peer_consultation',
     directivePrompt: 'READONLY_ASK: status?',
     onComplete: (_out, commit) => {
-      commit.recordSyntheticExchange({
-        kind: 'conversation_consulted',
-        arguments: { fromConversationId: 'main', question: 'status?' },
-        result: { answer: 'readonly answer ok', snapshotSeq: 1 },
+      commit.recordEvent({
+        event: 'conversation_consulted',
+        content: JSON.stringify({
+          fromConversationId: 'main',
+          question: 'status?',
+          answer: 'readonly answer ok',
+          snapshotSeq: 1,
+        }),
       });
     },
   });
@@ -621,16 +627,16 @@ test('v0.17.0 Pillar 2: convergent subtree close under active work, HITL, detach
   const [closedP, closedG] = await Promise.all([closePPromise, closeGPromise]);
   assert.equal(closedP.lifecycle, 'closed');
   assert.equal(closedG.lifecycle, 'closed');
-  assert.equal(closedP.stagedBackfills.length, 0);
+  assert.equal(closedP.stagedEvents.length, 0);
   assert.equal(session.interactions.listPending({ conversationId: 'node-p' }).length, 0);
   assert.equal(detachedTaskAborted, true, 'detached session-retention background task must be aborted on conversation close');
 
-  // Now release concurrent read-only sideband -> MUST succeed without touching closed P's stagedBackfills!
+  // Now release concurrent read-only sideband -> MUST succeed without touching closed P's stagedEvents!
   sidebandGate.resolve();
   const sbOutcome = await sidebandPromise;
   assert.equal(sbOutcome.output, 'readonly answer ok');
   assert.equal(sbOutcome.committed, false, 'SidebandCommit must skip mutating closed/closing target');
-  assert.equal(P.record().stagedBackfills.length, 0, 'closed P must never receive orphan stagedBackfills');
+  assert.equal(P.record().stagedEvents.length, 0, 'closed P must never receive orphan stagedEvents');
 
   // Verify business-settlement close WITHOUT concurrent sideband emits a new safe point
   await session.whenIdle();
@@ -973,9 +979,9 @@ test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomical
   // then run a legitimate read-only `sideband` (`purpose: 'sideband'`) concurrently on `conv-c`!
   const branchId = session.view().branch!.branchId;
   const decoratedOrphans = decorateTimeline(
-    session.journal.records,
-    session.journal.records,
-    session.journal.seq + 1,
+    getSessionJournalForInternal(session).records,
+    getSessionJournalForInternal(session).records,
+    getSessionJournalForInternal(session).seq + 1,
     [
       {
         id: 'request:orphan_turn_req',
@@ -1022,7 +1028,7 @@ test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomical
       },
     ],
   );
-  session.journal.append(decoratedOrphans.changes);
+  getSessionJournalForInternal(session).append(decoratedOrphans.changes);
   const sid = session.sessionId;
   await session.close();
 
@@ -1043,22 +1049,22 @@ test('v0.17.0 Pillar 2: reparent transfers conversation_close ownership atomical
   assert.equal((bCloseFact.value as Record<string, unknown>).alreadyClosed, false);
   assert.equal(C2.record().lifecycle, 'closed');
 
-  const settledTurnAttempt = reopened.journal.records.get('attempt:orphan_turn_req:1') as Record<string, unknown>;
+  const settledTurnAttempt = getSessionJournalForInternal(reopened).records.get('attempt:orphan_turn_req:1') as Record<string, unknown>;
   assert.equal(settledTurnAttempt.status, 'failed');
   assert.deepEqual(settledTurnAttempt.error, { code: 'cancelled' });
 
-  const settledCmpAttempt = reopened.journal.records.get('attempt:orphan_cmp_req:1') as Record<string, unknown>;
+  const settledCmpAttempt = getSessionJournalForInternal(reopened).records.get('attempt:orphan_cmp_req:1') as Record<string, unknown>;
   assert.equal(settledCmpAttempt.status, 'failed');
   assert.deepEqual(settledCmpAttempt.error, { code: 'cancelled' });
 
-  const settledCmpSideband = reopened.journal.records.get('sideband:conv-c:sb_cmp_orphan') as Record<string, unknown>;
+  const settledCmpSideband = getSessionJournalForInternal(reopened).records.get('sideband:conv-c:sb_cmp_orphan') as Record<string, unknown>;
   assert.equal(settledCmpSideband.status, 'cancelled');
 
   // Legitimate concurrent read-only sideband was NOT corrupted and finishes cleanly!
   sbRelease.resolve();
   const sbOutcome = await sbPromise;
   assert.equal(sbOutcome.output, 'sideband survived');
-  const sbAttempt = reopened.journal.records.get(`attempt:${sbOutcome.requestRef}:1`) as Record<string, unknown>;
+  const sbAttempt = getSessionJournalForInternal(reopened).records.get(`attempt:${sbOutcome.requestRef}:1`) as Record<string, unknown>;
   assert.equal(sbAttempt.status, 'succeeded');
 
   await reopened.close();
@@ -1302,7 +1308,7 @@ test('v0.17.0 Pillar 2 (P0-2 & P2-2): closing while async approvalPolicy is pend
   const c2CallAfterClose = session.toolFacts('c-gated');
   assert.equal(c2CallAfterClose.length, 1);
   assert.notEqual(c2CallAfterClose[0]!.status, 'running');
-  const closedSnapshotSeq = session.journal.seq;
+  const closedSnapshotSeq = getSessionJournalForInternal(session).seq;
 
   // Release the abandoned async approvalPolicy callback AFTER close completed -> MUST write ZERO interactions & NEVER overwrite closed call!
   approvalRelease.resolve();
@@ -1310,11 +1316,11 @@ test('v0.17.0 Pillar 2 (P0-2 & P2-2): closing while async approvalPolicy is pend
 
   assert.equal(gatedExecuted, false, 'gated domain tool must NEVER execute after close');
   assert.equal(session.interactions.listPending({ conversationId: 'c-gated' }).length, 0);
-  const c2Interactions = [...session.journal.records.entries()].filter(
+  const c2Interactions = [...getSessionJournalForInternal(session).records.entries()].filter(
     ([k, v]) => k.startsWith('interaction:') && (v as Record<string, unknown>).conversationId === 'c-gated',
   );
   assert.equal(c2Interactions.length, 0, 'zero interaction records persisted for closed conversation');
-  assert.equal(session.journal.seq, closedSnapshotSeq, 'closed call record must NOT be overwritten by late approvalPolicy resolution');
+  assert.equal(getSessionJournalForInternal(session).seq, closedSnapshotSeq, 'closed call record must NOT be overwritten by late approvalPolicy resolution');
 
   // P2-2: boundedErrorReceiptAndRecord sanitizes unpaired surrogates in `code`
   const surrogateOutcome = boundedErrorReceiptAndRecord('bad\uD800code', 'msg');
@@ -1472,7 +1478,7 @@ test('v0.17.0 Pillar 2 (P1-2): compactNow({ focus }) preempting background compa
     await new Promise(resolve => setTimeout(resolve, 5));
   }
 
-  const sidebandKeysBefore = [...session.journal.records.keys()].filter(k => k.startsWith('sideband:w-compact:'));
+  const sidebandKeysBefore = [...getSessionJournalForInternal(session).records.keys()].filter(k => k.startsWith('sideband:w-compact:'));
   assert.equal(sidebandKeysBefore.length, 1, 'exactly 1 background compaction sideband should be in flight');
 
   // Race: manual `compact({ focus })` preempts the background compaction, then `close()` raises `closingConversations` before bg exits!
@@ -1495,7 +1501,7 @@ test('v0.17.0 Pillar 2 (P1-2): compactNow({ focus }) preempting background compa
   await closeP;
   assert.equal(worker.record().lifecycle, 'closed');
 
-  const sidebandKeysAfter = [...session.journal.records.keys()].filter(k => k.startsWith('sideband:w-compact:'));
+  const sidebandKeysAfter = [...getSessionJournalForInternal(session).records.keys()].filter(k => k.startsWith('sideband:w-compact:'));
   assert.equal(
     sidebandKeysAfter.length,
     sidebandKeysBefore.length,
@@ -1504,9 +1510,9 @@ test('v0.17.0 Pillar 2 (P1-2): compactNow({ focus }) preempting background compa
   assert.equal(compactionCalls, 0, 'rejected compactNow({ focus }) must NOT invoke model for a second compaction pass');
 
   // The original background compaction sideband & its attempt must be cleanly settled (not left running/pending).
-  const bgRun = session.journal.records.get(sidebandKeysBefore[0]!) as Record<string, unknown>;
+  const bgRun = getSessionJournalForInternal(session).records.get(sidebandKeysBefore[0]!) as Record<string, unknown>;
   assert.equal(bgRun.status, 'cancelled');
-  const bgAttempt = session.journal.records.get(`attempt:${String(bgRun.requestRef)}:1`) as Record<string, unknown>;
+  const bgAttempt = getSessionJournalForInternal(session).records.get(`attempt:${String(bgRun.requestRef)}:1`) as Record<string, unknown>;
   assert.equal(bgAttempt.status, 'failed');
   assert.deepEqual(bgAttempt.error, { code: 'cancelled' });
 
@@ -1532,7 +1538,7 @@ test('v0.17.0 Pillar 2 (P1-R2-1): ephemeral auto-close while background compacti
     if (req.payload.responseFormat !== undefined) {
       return {
         text: JSON.stringify({
-          spans: [{ action: 'compact', startUnitId: 'u_1', endUnitId: 'u_1', summary: 'should not commit' }],
+          spans: [{ action: 'compact', startUnitId: 'u_1', endUnitId: 'u_1', summary: 'should not commit', preservedRefs: null }],
         }),
         stop: 'stop',
       };
@@ -1599,22 +1605,22 @@ test('v0.17.0 Pillar 2 (P1-R2-1): ephemeral auto-close while background compacti
 
   // (a) Zero CompactionView committed
   assert.equal(ephem.activeCompactionView(), null);
-  const compactionViewKeys = [...session.journal.records.keys()].filter(k => k.startsWith('conv:e-bg-compact:compaction:'));
+  const compactionViewKeys = [...getSessionJournalForInternal(session).records.keys()].filter(k => k.startsWith('conv:e-bg-compact:compaction:'));
   assert.equal(compactionViewKeys.length, 0, 'closed ephemeral must have zero CompactionView records');
 
   // (b) sideband:* settled (NOT orphaned as 'running')
-  const sidebandKeys = [...session.journal.records.keys()].filter(k => k.startsWith('sideband:e-bg-compact:'));
+  const sidebandKeys = [...getSessionJournalForInternal(session).records.keys()].filter(k => k.startsWith('sideband:e-bg-compact:'));
   assert.equal(sidebandKeys.length, 1);
-  const run = session.journal.records.get(sidebandKeys[0]!) as Record<string, unknown>;
+  const run = getSessionJournalForInternal(session).records.get(sidebandKeys[0]!) as Record<string, unknown>;
   assert.notEqual(run.status, 'running', 'compaction sideband must be settled, not orphaned running');
   assert.equal(run.status, 'cancelled');
 
   // (c) attempt:* settled (NOT orphaned as 'pending')
-  const attempt = session.journal.records.get(`attempt:${String(run.requestRef)}:1`) as Record<string, unknown>;
+  const attempt = getSessionJournalForInternal(session).records.get(`attempt:${String(run.requestRef)}:1`) as Record<string, unknown>;
   assert.notEqual(attempt.status, 'pending', 'compaction attempt must be settled, not orphaned pending');
 
   // (d) pointReady is true & session.rewind() works cleanly
-  assert.equal(pointReady(session.journal.records), true, 'session must be pointReady with zero orphaned running sidebands/pending attempts');
+  assert.equal(pointReady(getSessionJournalForInternal(session).records), true, 'session must be pointReady with zero orphaned running sidebands/pending attempts');
   assert.equal(session.hasActiveWork(), false);
   const rewound = await session.rewind(sp0.pointId);
   assert.ok(rewound.branchId.length > 0);

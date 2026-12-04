@@ -97,7 +97,7 @@ test('SidebandCommit is single-use sealed after onComplete and discards all stag
   await main.followUp('seed');
   await main.whenIdle();
 
-  // 1. Escaped commit handle throws `sideband-commit-closed` after onComplete returns
+  // 1. Escaped commit handle throws `sideband-sealed` (409) after onComplete returns
   let leakedCommit: SidebandCommit | null = null;
   const out = await main.sideband({
     kind: 'custom',
@@ -112,7 +112,7 @@ test('SidebandCommit is single-use sealed after onComplete and discards all stag
   assert.ok(leakedCommit !== null);
   assert.throws(
     () => leakedCommit!.setConversationMeta('notes', { tag: 'escaped' }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'sideband-commit-closed',
+    (e: unknown) => e instanceof ServiceError && e.code === 'sideband-sealed' && e.status === 409,
   );
 
   // 2. If onComplete throws, staged changes are discarded completely

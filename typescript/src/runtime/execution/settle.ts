@@ -10,9 +10,12 @@ import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import { publicDiagnostics } from '../../llm/attempt.js';
 import {
+  CLOSE_CHUNK_BUDGET_BYTES,
   conversationChange,
+  estimateChangesBytes,
   maybeResetForegroundOnClose,
   messageChange,
+  packChangeGroupsIntoChunks,
   sessionMetaChange,
   turnChange,
   type ConversationRecord,
@@ -20,25 +23,69 @@ import {
   type TurnRecord,
 } from '../../records/conversation.js';
 import {
-  buildCompletionReminderExchange,
-  buildSettleFeedbackExchange,
-  buildTaskBoardCleanReminderExchange,
-  materializeSyntheticMessages,
-} from '../../records/synthetic.js';
+  buildDelegationOutcome,
+  isAbnormalOrPausedDelegationStatus,
+  isOpenDelegationStatus,
+  loadDelegationsForTurn,
+} from '../../records/delegation.js';
+import {
+  buildCompletionSettleFeedbackEvent,
+  buildStrictModeNudgeEvent,
+  buildTaskBoardSettleReminderEvent,
+  materializeRuntimeEvents,
+} from '../../records/runtimeEvent.js';
 import { loadTaskBoard } from '../../records/taskBoard.js';
 import type { Change } from '../../storage/journal.js';
 import { canPersist, clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
+import {
+  collectDelegatorTurnOpenCallRefs,
+  isDelegationHitlBlocked,
+  settleClosedSubtreeDelegationsChanges,
+  settleReclaimedDelegationDirectivesChanges,
+  settleTargetPausedDelegationsChanges,
+  settleTargetRunningDelegationChanges,
+} from '../collaboration/delegationLifecycle.js';
 import { cancelQueuedInboxChanges, hasActiveWakeableInbox } from '../collaboration/inbox.js';
 import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import { runConversationProbe, type SidebandPort } from '../sideband.js';
 import { checkTaskBoardCleanOnSettle } from '../taskboard.js';
-import { reclaimDurableDirectivesChanges } from './boundary.js';
+import { reclaimDurableDirectives } from './boundary.js';
 import type { CompletionCandidate, DriverExecutionContext } from './types.js';
 
 const STRICT_REMINDER =
   'Strict completion mode is enabled: you must call `submit_turn_output` alone in a tool call '
   + 'with JSON matching the required output schema before finishing this turn.';
+
+function commitTerminalWithOptionalChunking(
+  ctx: DriverExecutionContext,
+  primaryGroup: readonly Change[],
+  tailChanges: readonly Change[],
+  finalExtraChanges: readonly Change[],
+  safePointOnFinal: boolean,
+): void {
+  const combined = [...primaryGroup, ...tailChanges, ...finalExtraChanges];
+  if (estimateChangesBytes(combined) <= CLOSE_CHUNK_BUDGET_BYTES) {
+    ctx.host.commitChanges(combined, safePointOnFinal ? { safePoint: true } : undefined);
+    return;
+  }
+  const chunks: Change[][] = [
+    ...packChangeGroupsIntoChunks([primaryGroup]),
+    ...packChangeGroupsIntoChunks(tailChanges.map(ch => [ch])),
+  ];
+  if (finalExtraChanges.length > 0) {
+    const last = chunks[chunks.length - 1];
+    if (last !== undefined && estimateChangesBytes([...last, ...finalExtraChanges]) <= CLOSE_CHUNK_BUDGET_BYTES) {
+      chunks[chunks.length - 1] = [...last, ...finalExtraChanges];
+    } else {
+      chunks.push([...finalExtraChanges]);
+    }
+  }
+  for (let i = 0; i < chunks.length; i += 1) {
+    const isFinal = i === chunks.length - 1;
+    ctx.host.commitChanges(chunks[i]!, isFinal && safePointOnFinal ? { safePoint: true } : undefined);
+  }
+}
 
 /** CompletionGate:
  *  1. Drain active scheduled tools & direct active child conversations;
@@ -62,25 +109,124 @@ export async function executeCompletionGate(
     if (!ready) return 'clear-candidate';
   }
 
-  // 2. Drain any active direct child conversations (implicit parent->child dependency).
-  while (true) {
-    if (signal.aborted || ctx.pendingCancel !== null) return 'clear-candidate';
-    if (ctx.hasExternalBoundary() || hasActiveWakeableInbox(ctx.host.records, cid)) {
-      return 'keep-candidate';
+  // 2. Drain formal delegations owned by `(cid, turnId)` via the unique 4-level priority order
+  //    (POSIX WUNTRACED / OTP DOWN preemption, SIGTTIN strict non-empty transitive HITL clock freeze,
+  //     SuspendedWait phase, and turnDurationMs timeout racing).
+  let exitSuspend: (() => void) | null = null;
+  let inGateWait = false;
+  let releaseHitlFreeze: (() => void) | null = null;
+  const syncHitlFreeze = (shouldFreeze: boolean): void => {
+    if (shouldFreeze && releaseHitlFreeze === null) {
+      releaseHitlFreeze = ctx.quotaTracker.enterHitlWait();
+    } else if (!shouldFreeze && releaseHitlFreeze !== null) {
+      releaseHitlFreeze();
+      releaseHitlFreeze = null;
     }
-    const activeChildren = ctx.host.activeChildIds(cid);
-    if (activeChildren.length === 0) break;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const wake = (): void => resolve();
-    const offGraph = ctx.host.waitGraph.subscribe(wake);
-    const offBoundary = ctx.onBoundary(wake);
-    signal.addEventListener('abort', wake, { once: true });
-    try {
-      await promise;
-    } finally {
-      offGraph();
-      offBoundary();
-      signal.removeEventListener('abort', wake);
+  };
+  try {
+    while (true) {
+      if (signal.aborted || ctx.pendingCancel !== null) return 'clear-candidate';
+
+      const owned = loadDelegationsForTurn(ctx.host.records, cid, turnId);
+      // Level 1: Unseen abnormal or paused settled delegation -> immediate preemption to BoundaryCommit
+      if (
+        owned.some(
+          d => isAbnormalOrPausedDelegationStatus(d.status) && !d.deliveredToDelegator && !d.observedByDelegator,
+        )
+      ) {
+        return 'clear-candidate';
+      }
+
+      // Level 2: Open (`queued` | `running`) delegations -> suspend and wait
+      const openDelegations = owned.filter(d => isOpenDelegationStatus(d.status));
+      if (openDelegations.length > 0) {
+        if (ctx.hasInterruptiveBoundary() || hasActiveWakeableInbox(ctx.host.records, cid)) {
+          return 'keep-candidate';
+        }
+        if (exitSuspend === null) {
+          exitSuspend = ctx.enterSuspendPhase();
+        }
+        if (!inGateWait) {
+          inGateWait = true;
+          ctx.host.waitGraph.enterDelegationGateWait(cid);
+        }
+
+        const { promise, resolve } = Promise.withResolvers<void>();
+        let woke = false;
+        const wake = (): void => {
+          if (woke) return;
+          woke = true;
+          resolve();
+        };
+        const offGraph = ctx.host.waitGraph.subscribe(wake);
+        const offBoundary = ctx.onBoundary(wake);
+        try {
+          if (
+            signal.aborted
+            || ctx.pendingCancel !== null
+            || ctx.hasInterruptiveBoundary()
+            || hasActiveWakeableInbox(ctx.host.records, cid)
+          ) {
+            continue;
+          }
+          const freshOwned = loadDelegationsForTurn(ctx.host.records, cid, turnId);
+          if (
+            freshOwned.some(
+              d => isAbnormalOrPausedDelegationStatus(d.status) && !d.deliveredToDelegator && !d.observedByDelegator,
+            )
+          ) {
+            return 'clear-candidate';
+          }
+          const freshOpen = freshOwned.filter(d => isOpenDelegationStatus(d.status));
+          if (freshOpen.length === 0) {
+            continue;
+          }
+          const allHitlBlocked = freshOpen.every(d =>
+            isDelegationHitlBlocked({
+              records: ctx.host.records,
+              delegation: d,
+              getConversation: id => ctx.host.getConversation(id),
+              hasPendingInteraction: id => ctx.host.interactions.listPending({ conversationId: id }).length > 0,
+              isInDelegationGateWait: id => ctx.host.waitGraph.isInDelegationGateWait(id),
+              visited: new Set([cid]),
+            }),
+          );
+          syncHitlFreeze(allHitlBlocked);
+          if (!woke) {
+            await ctx.quotaTracker.raceWithTurnDuration(
+              promise,
+              () => ctx.host.getConversation(cid)?.activeBinding.turnDurationMs,
+              signal,
+            );
+          }
+        } finally {
+          offGraph();
+          offBoundary();
+        }
+        continue;
+      }
+
+      // Level 3: All owned delegations settled; any unseen settled delegation -> single-batch delivery in BoundaryCommit
+      if (owned.some(d => !isOpenDelegationStatus(d.status) && !d.deliveredToDelegator && !d.observedByDelegator)) {
+        return 'clear-candidate';
+      }
+
+      // Level 4: Zero open delegations and all settled delegations already seen -> straight to Step ③
+      break;
+    }
+  } finally {
+    syncHitlFreeze(false);
+    if (inGateWait) {
+      inGateWait = false;
+      ctx.host.waitGraph.leaveDelegationGateWait(cid);
+    }
+    if (exitSuspend !== null) {
+      exitSuspend();
+      exitSuspend = null;
+      const currentPhase: string = ctx.phaseValue;
+      if (currentPhase !== 'Paused' && currentPhase !== 'Closed' && currentPhase !== 'Idle') {
+        ctx.phaseValue = 'CompletionGate';
+      }
     }
   }
 
@@ -115,10 +261,15 @@ export async function executeCompletionGate(
         );
         cursor += 1;
       }
-      const reminderExchange = buildCompletionReminderExchange({ message: STRICT_REMINDER, createdAt: stamp });
-      const syntheticMsgs = materializeSyntheticMessages([reminderExchange], cursor, stamp, turnId, requestId);
-      for (const m of syntheticMsgs) changes.push(messageChange(cid, m));
-      cursor += syntheticMsgs.length;
+      const reminderEvent = buildStrictModeNudgeEvent({ message: STRICT_REMINDER, createdAt: stamp });
+      const eventMsgs = materializeRuntimeEvents({
+        events: [reminderEvent],
+        startIndex: cursor,
+        turnId,
+        requestId,
+      });
+      for (const m of eventMsgs) changes.push(messageChange(cid, m));
+      cursor += eventMsgs.length;
       const nextConv: ConversationRecord = { ...conv, messageCount: cursor };
       changes.push(conversationChange(nextConv));
       ctx.host.commitChanges(changes);
@@ -155,15 +306,20 @@ export async function executeCompletionGate(
           );
           cursor += 1;
         }
-        const reminderExchange = buildTaskBoardCleanReminderExchange({
+        const reminderEvent = buildTaskBoardSettleReminderEvent({
           rev: dirty.rev,
           inProgressIds: dirty.inProgressIds,
           message: dirty.message,
           createdAt: stamp,
         });
-        const syntheticMsgs = materializeSyntheticMessages([reminderExchange], cursor, stamp, turnId, requestId);
-        for (const msg of syntheticMsgs) changes.push(messageChange(cid, msg));
-        cursor += syntheticMsgs.length;
+        const eventMsgs = materializeRuntimeEvents({
+          events: [reminderEvent],
+          startIndex: cursor,
+          turnId,
+          requestId,
+        });
+        for (const msg of eventMsgs) changes.push(messageChange(cid, msg));
+        cursor += eventMsgs.length;
         const nextConv: ConversationRecord = { ...conv, messageCount: cursor };
         changes.push(conversationChange(nextConv));
         ctx.host.commitChanges(changes);
@@ -329,17 +485,22 @@ export async function executeCompletionGate(
             );
             cursor += 1;
           }
-          const feedbackExchange = buildSettleFeedbackExchange({
+          const feedbackEvent = buildCompletionSettleFeedbackEvent({
             feedback,
-            bounce: ctx.settleBounceCount,
+            bounceCount: ctx.settleBounceCount,
             maxBounces,
             ...(source === undefined ? {} : { source }),
             preset: effectivePreset,
             createdAt: stamp,
           });
-          const syntheticMsgs = materializeSyntheticMessages([feedbackExchange], cursor, stamp, turnId, requestId);
-          for (const msg of syntheticMsgs) changes.push(messageChange(cid, msg));
-          cursor += syntheticMsgs.length;
+          const eventMsgs = materializeRuntimeEvents({
+            events: [feedbackEvent],
+            startIndex: cursor,
+            turnId,
+            requestId,
+          });
+          for (const msg of eventMsgs) changes.push(messageChange(cid, msg));
+          cursor += eventMsgs.length;
           const nextConv: ConversationRecord = { ...conv, messageCount: cursor };
           changes.push(conversationChange(nextConv));
           ctx.host.commitChanges(changes);
@@ -377,6 +538,8 @@ export async function executeCompletionGate(
           );
           cursor += 1;
         }
+        const pausedDels = settleTargetPausedDelegationsChanges(ctx.host.records, cid, 'host_pause', stamp);
+        const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
         const pausedConv: ConversationRecord = {
           ...conv,
           lifecycle: 'paused',
@@ -384,9 +547,20 @@ export async function executeCompletionGate(
           pauseNote,
           messageCount: cursor,
         };
-        changes.push(conversationChange(pausedConv));
+        changes.push(...pausedDels.changes, conversationChange(pausedConv));
         ctx.host.commitChanges(changes);
+        ctx.host.waitGraph.removeDelegationEdges([...pausedDels.settledCallRefs, ...ownedOpenRefs]);
+        if (pausedDels.reclaimedDirectiveIds.size > 0) {
+          for (let i = ctx.followUpQueue.length - 1; i >= 0; i -= 1) {
+            if (pausedDels.reclaimedDirectiveIds.has(ctx.followUpQueue[i]!.requestId)) {
+              ctx.followUpQueue.splice(i, 1);
+            }
+          }
+        }
         ctx.host.adoptConversation(pausedConv);
+        for (const delegatorId of pausedDels.affectedDelegatorIds) {
+          ctx.host.waitGraph.notify(delegatorId);
+        }
         ctx.phaseValue = 'Paused';
       });
       return 'finished';
@@ -398,7 +572,7 @@ export async function executeCompletionGate(
     }
   }
 
-  // 4. Commit terminal turn output + retention lifecycle transition atomically!
+  // 4. Commit terminal turn output + stagedEvents materialization + delegation settlement + retention lifecycle atomically!
   await ctx.host.runWithCommitLock(async () => {
     const conv = ctx.host.getConversation(cid);
     const rawTurn = ctx.host.records.get(`conv:${cid}:turn:${turnId}`);
@@ -433,6 +607,21 @@ export async function executeCompletionGate(
       msgCount += 1;
     }
 
+    const isEphemeral = conv.retention === 'ephemeral' && cid !== ctx.host.getSessionMeta().rootConversationId;
+    // Enforce global invariant `lifecycle === 'idle' => stagedEvents.length === 0`.
+    if (!isEphemeral && conv.stagedEvents.length > 0) {
+      const materialized = materializeRuntimeEvents({
+        events: conv.stagedEvents,
+        startIndex: msgCount,
+        turnId,
+        requestId,
+      });
+      for (const msg of materialized) {
+        changes.push(messageChange(cid, msg));
+      }
+      msgCount += materialized.length;
+    }
+
     const hasCustomNormalizedOutput = candidate.kind === 'reply' && resolvedOutput !== candidate.text;
     const outputKind: 'reply' | 'contract' = candidate.kind === 'contract'
       ? 'contract'
@@ -453,11 +642,39 @@ export async function executeCompletionGate(
     };
     changes.push(turnChange(turnRecord));
 
-    const isEphemeral = conv.retention === 'ephemeral';
+    const targetOutcome = buildDelegationOutcome({
+      status: 'completed',
+      outputKind,
+      output: resolvedOutput,
+      ...(candidate.kind === 'reply' ? { assistantSummary: candidate.text } : {}),
+    });
+    const runningDelSettled = settleTargetRunningDelegationChanges(
+      ctx.host.records,
+      cid,
+      turnId,
+      'completed',
+      targetOutcome,
+      stamp,
+    );
+
+    const settledRefs = new Set<string>(runningDelSettled.settledCallRefs);
+    const affectedDelegators = new Set<string>(runningDelSettled.affectedDelegatorIds);
+
+    const tailChanges: Change[] = [...runningDelSettled.changes];
     let nextMeta: SessionMetaRecord | null = null;
     if (isEphemeral) {
-      changes.push(...reclaimDurableDirectivesChanges(ctx, true, stamp));
-      changes.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      const reclaimed = reclaimDurableDirectives(ctx, true, stamp);
+      tailChanges.push(...reclaimed.changes);
+      tailChanges.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      const closedDels = settleClosedSubtreeDelegationsChanges(
+        ctx.host.records,
+        new Set([cid]),
+        settledRefs,
+        stamp,
+      );
+      tailChanges.push(...closedDels.changes);
+      for (const ref of closedDels.settledCallRefs) settledRefs.add(ref);
+      for (const id of closedDels.affectedDelegatorIds) affectedDelegators.add(id);
       ctx.followUpQueue.length = 0;
       ctx.steerQueue.length = 0;
       ctx.pendingInterrupt = null;
@@ -467,6 +684,8 @@ export async function executeCompletionGate(
       }
     }
 
+    const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
+
     const nextConv: ConversationRecord = {
       ...conv,
       lifecycle: isEphemeral ? 'closed' : 'idle',
@@ -474,13 +693,18 @@ export async function executeCompletionGate(
       pauseNote: undefined,
       activeTurnId: null,
       messageCount: msgCount,
-      ...(isEphemeral ? { stagedBackfills: [], closedAt: stamp } : {}),
+      stagedEvents: [],
+      ...(isEphemeral ? { closedAt: stamp } : {}),
     };
     changes.push(conversationChange(nextConv));
 
-    ctx.host.commitChanges(changes, { safePoint: true });
+    commitTerminalWithOptionalChunking(ctx, changes, tailChanges, [], true);
+    ctx.host.waitGraph.removeDelegationEdges([...settledRefs, ...ownedOpenRefs]);
     if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
+    for (const delegatorId of affectedDelegators) {
+      ctx.host.waitGraph.notify(delegatorId);
+    }
     ctx.activeTurnId = null;
     ctx.phaseValue = isEphemeral ? 'Closed' : 'Idle';
     if (!isEphemeral) {
@@ -511,14 +735,33 @@ export async function finalizeCancelledTurn(
     }
     const stamp = now();
     const startedAt = typeof existingTurn.startedAt === 'string' ? existingTurn.startedAt : stamp;
-    const shouldClose = ctx.pendingCancel?.closeConversation === true || conv.retention === 'ephemeral';
+    const shouldClose =
+      (ctx.pendingCancel?.closeConversation === true || conv.retention === 'ephemeral')
+      && cid !== ctx.host.getSessionMeta().rootConversationId;
+    const extraChanges: Change[] = [];
+    let msgCount = conv.messageCount;
+    if (!shouldClose && conv.stagedEvents.length > 0) {
+      const materialized = materializeRuntimeEvents({
+        events: conv.stagedEvents,
+        startIndex: msgCount,
+        turnId,
+        requestId,
+      });
+      for (const msg of materialized) {
+        extraChanges.push(messageChange(cid, msg));
+      }
+      msgCount += materialized.length;
+    }
+
     const nextConv: ConversationRecord = {
       ...conv,
       lifecycle: shouldClose ? 'closed' : 'idle',
       pauseReason: undefined,
       pauseNote: undefined,
       activeTurnId: null,
-      ...(shouldClose ? { stagedBackfills: [], closedAt: stamp } : {}),
+      messageCount: msgCount,
+      stagedEvents: [],
+      ...(shouldClose ? { closedAt: stamp } : {}),
     };
     const turnRecord: TurnRecord = {
       turnId,
@@ -534,15 +777,37 @@ export async function finalizeCancelledTurn(
       new Set([cid]),
       'conversation-cancelled',
     );
-    const reclaimChanges = reclaimDurableDirectivesChanges(
+    const reclaimed = reclaimDurableDirectives(
       ctx,
       shouldClose || ctx.pendingCancel?.reclaimQueuedInputs !== false,
       stamp,
     );
+
+    const runningDelSettled = settleTargetRunningDelegationChanges(
+      ctx.host.records,
+      cid,
+      turnId,
+      'cancelled',
+      buildDelegationOutcome({ status: 'cancelled', error: { code: 'cancelled' } }),
+      stamp,
+    );
+    const settledRefs = new Set<string>(runningDelSettled.settledCallRefs);
+    const affectedDelegators = new Set<string>(runningDelSettled.affectedDelegatorIds);
+    const delegationChanges: Change[] = [...runningDelSettled.changes];
+
     const closeExtra: Change[] = [];
     let nextMeta: SessionMetaRecord | null = null;
     if (shouldClose) {
       closeExtra.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      const closedDels = settleClosedSubtreeDelegationsChanges(
+        ctx.host.records,
+        new Set([cid]),
+        settledRefs,
+        stamp,
+      );
+      delegationChanges.push(...closedDels.changes);
+      for (const ref of closedDels.settledCallRefs) settledRefs.add(ref);
+      for (const id of closedDels.affectedDelegatorIds) affectedDelegators.add(id);
       ctx.followUpQueue.length = 0;
       ctx.steerQueue.length = 0;
       ctx.pendingInterrupt = null;
@@ -550,16 +815,34 @@ export async function finalizeCancelledTurn(
       if (nextMeta !== null) {
         closeExtra.push(sessionMetaChange(nextMeta));
       }
+    } else if (reclaimed.reclaimed.length > 0) {
+      const reclaimedDels = settleReclaimedDelegationDirectivesChanges(
+        ctx.host.records,
+        reclaimed.reclaimed,
+        settledRefs,
+        stamp,
+      );
+      delegationChanges.push(...reclaimedDels.changes);
+      for (const ref of reclaimedDels.settledCallRefs) settledRefs.add(ref);
+      for (const id of reclaimedDels.affectedDelegatorIds) affectedDelegators.add(id);
     }
+
+    const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
     const extra = ctx.pendingCancel?.buildExtraChanges?.(nextConv) ?? [];
-    ctx.host.commitChanges([
-      ...preparedInteractions.changes,
-      ...reclaimChanges,
-      ...closeExtra,
+    const primaryChanges: Change[] = [
+      ...extraChanges,
+      ...(nextMeta === null ? [] : [sessionMetaChange(nextMeta)]),
       turnChange(turnRecord),
       conversationChange(nextConv),
-      ...extra,
-    ]);
+    ];
+    const tailChanges: Change[] = [
+      ...preparedInteractions.changes,
+      ...reclaimed.changes,
+      ...delegationChanges,
+      ...closeExtra.filter(ch => ch.id !== 'session:meta'),
+    ];
+    commitTerminalWithOptionalChunking(ctx, primaryChanges, tailChanges, extra, false);
+    ctx.host.waitGraph.removeDelegationEdges([...settledRefs, ...ownedOpenRefs]);
     if (ctx.pendingCancel !== null) {
       ctx.pendingCancel.extraCommitted = true;
     }
@@ -569,6 +852,9 @@ export async function finalizeCancelledTurn(
     }
     if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
+    for (const delegatorId of affectedDelegators) {
+      ctx.host.waitGraph.notify(delegatorId);
+    }
     ctx.activeTurnId = null;
     ctx.phaseValue = shouldClose ? 'Closed' : 'Idle';
     if (!shouldClose) ctx.quotaTracker.reset();
@@ -583,6 +869,7 @@ export async function finalizeFailedTurn(
 ): Promise<void> {
   const cid = ctx.host.conversationId;
   const code = error instanceof ServiceError || error instanceof ModelError ? error.code : 'internal-error';
+  const errMessage = error instanceof Error && error.message.length > 0 ? error.message : undefined;
   let details: Record<string, unknown> | undefined;
   if (error instanceof ModelError) {
     const diag = publicDiagnostics(error.code, error.details);
@@ -606,27 +893,71 @@ export async function finalizeFailedTurn(
     }
     const stamp = now();
     const startedAt = typeof existingTurn.startedAt === 'string' ? existingTurn.startedAt : stamp;
-    const shouldClose = conv.retention === 'ephemeral';
-    const changes: Change[] = [];
+    const shouldClose = conv.retention === 'ephemeral' && cid !== ctx.host.getSessionMeta().rootConversationId;
+    const primaryChanges: Change[] = [];
+    let msgCount = conv.messageCount;
+    if (!shouldClose && conv.stagedEvents.length > 0) {
+      const materialized = materializeRuntimeEvents({
+        events: conv.stagedEvents,
+        startIndex: msgCount,
+        turnId,
+        requestId,
+      });
+      for (const msg of materialized) {
+        primaryChanges.push(messageChange(cid, msg));
+      }
+      msgCount += materialized.length;
+    }
+
+    const runningDelSettled = settleTargetRunningDelegationChanges(
+      ctx.host.records,
+      cid,
+      turnId,
+      'failed',
+      buildDelegationOutcome({
+        status: 'failed',
+        error: { code, ...(errMessage === undefined ? {} : { message: errMessage }) },
+      }),
+      stamp,
+    );
+    const tailChanges: Change[] = [...runningDelSettled.changes];
+    const settledRefs = new Set<string>(runningDelSettled.settledCallRefs);
+    const affectedDelegators = new Set<string>(runningDelSettled.affectedDelegatorIds);
+
     let nextMeta: SessionMetaRecord | null = null;
     if (shouldClose) {
-      changes.push(...reclaimDurableDirectivesChanges(ctx, true, stamp));
-      changes.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      const reclaimed = reclaimDurableDirectives(ctx, true, stamp);
+      tailChanges.push(...reclaimed.changes);
+      tailChanges.push(...cancelQueuedInboxChanges(ctx.host.records, cid, stamp));
+      const closedDels = settleClosedSubtreeDelegationsChanges(
+        ctx.host.records,
+        new Set([cid]),
+        settledRefs,
+        stamp,
+      );
+      tailChanges.push(...closedDels.changes);
+      for (const ref of closedDels.settledCallRefs) settledRefs.add(ref);
+      for (const id of closedDels.affectedDelegatorIds) affectedDelegators.add(id);
       ctx.followUpQueue.length = 0;
       ctx.steerQueue.length = 0;
       ctx.pendingInterrupt = null;
       nextMeta = maybeResetForegroundOnClose(ctx.host.getSessionMeta(), new Set([cid]));
       if (nextMeta !== null) {
-        changes.push(sessionMetaChange(nextMeta));
+        primaryChanges.push(sessionMetaChange(nextMeta));
       }
     }
+
+    const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
+
     const nextConv: ConversationRecord = {
       ...conv,
       lifecycle: shouldClose ? 'closed' : 'idle',
       pauseReason: undefined,
       pauseNote: undefined,
       activeTurnId: null,
-      ...(shouldClose ? { stagedBackfills: [], closedAt: stamp } : {}),
+      messageCount: msgCount,
+      stagedEvents: [],
+      ...(shouldClose ? { closedAt: stamp } : {}),
     };
     const turnRecord: TurnRecord = {
       turnId,
@@ -638,10 +969,14 @@ export async function finalizeFailedTurn(
       startedAt,
       finishedAt: stamp,
     };
-    changes.push(turnChange(turnRecord), conversationChange(nextConv));
-    ctx.host.commitChanges(changes);
+    primaryChanges.push(turnChange(turnRecord), conversationChange(nextConv));
+    commitTerminalWithOptionalChunking(ctx, primaryChanges, tailChanges, [], false);
+    ctx.host.waitGraph.removeDelegationEdges([...settledRefs, ...ownedOpenRefs]);
     if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
+    for (const delegatorId of affectedDelegators) {
+      ctx.host.waitGraph.notify(delegatorId);
+    }
     ctx.activeTurnId = null;
     ctx.phaseValue = shouldClose ? 'Closed' : 'Idle';
     if (!shouldClose) ctx.quotaTracker.reset();

@@ -334,7 +334,10 @@ impl BackgroundTaskManager {
                 let t = g
                     .get(tid)
                     .filter(|t| t.published && t.conversation_id == conversation_id)
-                    .ok_or_else(|| Error::new("invalid-arguments", 404))?;
+                    .ok_or_else(|| {
+                        Error::new("background-task-not-found", 404)
+                            .with_details(json!({"taskId": tid}))
+                    })?;
                 Ok(t.view())
             }
             "detach" => {
@@ -346,7 +349,10 @@ impl BackgroundTaskManager {
                 let t = g
                     .get_mut(tid)
                     .filter(|t| t.published && t.conversation_id == conversation_id)
-                    .ok_or_else(|| Error::new("invalid-arguments", 404))?;
+                    .ok_or_else(|| {
+                        Error::new("background-task-not-found", 404)
+                            .with_details(json!({"taskId": tid}))
+                    })?;
                 if !t.allow_detach {
                     return Err(Error::new("invalid-arguments", 400));
                 }
@@ -365,7 +371,10 @@ impl BackgroundTaskManager {
                     let t = g
                         .get_mut(tid)
                         .filter(|t| t.published && t.conversation_id == conversation_id)
-                        .ok_or_else(|| Error::new("invalid-arguments", 404))?;
+                        .ok_or_else(|| {
+                            Error::new("background-task-not-found", 404)
+                                .with_details(json!({"taskId": tid}))
+                        })?;
                     let _ = t.cancel_tx.send(true);
                     t.handle.take()
                 };
@@ -374,9 +383,10 @@ impl BackgroundTaskManager {
                     let _ = h.await;
                 }
                 let mut g = self.tasks.lock().unwrap();
-                let t = g
-                    .get_mut(tid)
-                    .ok_or_else(|| Error::new("invalid-arguments", 404))?;
+                let t = g.get_mut(tid).ok_or_else(|| {
+                    Error::new("background-task-not-found", 404)
+                        .with_details(json!({"taskId": tid}))
+                })?;
                 if !t.done {
                     t.status = "cancelled".to_owned();
                     t.error_code = Some("cancelled".to_owned());
@@ -432,7 +442,10 @@ impl BackgroundTaskManager {
                             let t = g
                                 .get(tid)
                                 .filter(|t| t.published && t.conversation_id == conversation_id)
-                                .ok_or_else(|| Error::new("invalid-arguments", 404))?;
+                                .ok_or_else(|| {
+                                    Error::new("background-task-not-found", 404)
+                                        .with_details(json!({"taskId": tid}))
+                                })?;
                             if t.status != "running" {
                                 any_done = true;
                             }

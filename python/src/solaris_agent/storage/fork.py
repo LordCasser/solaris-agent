@@ -312,7 +312,7 @@ def collect_required_artifacts(
                             _walk_parts(behavior.get("parts"))
                 continue
 
-            if parse_inbox_key(key) is not None:
+            if parse_inbox_key(key) is not None or key.startswith("delegation:"):
                 artifact_refs = val.get("artifactRefs")
                 if isinstance(artifact_refs, list):
                     for ref in artifact_refs:
@@ -320,6 +320,12 @@ def collect_required_artifacts(
                             clean = ref[3:] if ref.startswith("p1.") else ref
                             if _is_hex64(clean):
                                 optional_digests.add(clean)
+                continue
+
+            if key.startswith(CONVERSATION_PREFIX):
+                for ev in val.get("stagedEvents") or ():
+                    if isinstance(ev, dict):
+                        _walk_parts(ev.get("parts"))
                 continue
 
     return required_artifacts, required_responses, optional_digests
@@ -333,6 +339,7 @@ def extract_fork_plan(
     live_is_busy: bool,
     profiles: dict[str, Any],
     compute_hash: Callable[[str, list[str], list[str]], str],
+    resolve_conv_model: Callable[[str, str, dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
     """Validate schema/quiescence and compute lazy fork cut metadata + ``snapshot_offset`` without full file read."""
     check_session_schema_version(src_journal.records)
@@ -410,11 +417,21 @@ def extract_fork_plan(
         v = src_journal.records.get(k)
         if not isinstance(v, dict):
             continue
-        if isinstance(v.get("profileKey"), str):
-            src_profiles_set.add(v["profileKey"])
+        cid_k = v.get("conversationId") or k[len(CONVERSATION_PREFIX):]
+        pid_k = v.get("profileKey")
+        if isinstance(pid_k, str):
+            src_profiles_set.add(pid_k)
         ab = v.get("activeBinding")
-        if isinstance(ab, dict) and isinstance(ab.get("model"), str):
-            src_models_set.add(ab["model"])
+        if isinstance(ab, dict):
+            eff_m = (
+                resolve_conv_model(cid_k, pid_k, ab)
+                if (resolve_conv_model is not None and isinstance(pid_k, str))
+                else None
+            )
+            if isinstance(eff_m, str) and eff_m:
+                src_models_set.add(eff_m)
+            elif isinstance(ab.get("model"), str):
+                src_models_set.add(ab["model"])
     src_profiles = sorted(src_profiles_set)
     src_models = sorted(src_models_set)
     src_bind = src_journal.records.get(binding_rec.BINDING_KEY)
@@ -438,11 +455,21 @@ def extract_fork_plan(
         v = src_journal.read_record_in_branch(k, visible_node_seqs)
         if not isinstance(v, dict):
             continue
-        if isinstance(v.get("profileKey"), str):
-            fork_profiles_set.add(v["profileKey"])
+        cid_k = v.get("conversationId") or k[len(CONVERSATION_PREFIX):]
+        pid_k = v.get("profileKey")
+        if isinstance(pid_k, str):
+            fork_profiles_set.add(pid_k)
         ab = v.get("activeBinding")
-        if isinstance(ab, dict) and isinstance(ab.get("model"), str):
-            fork_models_set.add(ab["model"])
+        if isinstance(ab, dict):
+            eff_m = (
+                resolve_conv_model(cid_k, pid_k, ab)
+                if (resolve_conv_model is not None and isinstance(pid_k, str))
+                else None
+            )
+            if isinstance(eff_m, str) and eff_m:
+                fork_models_set.add(eff_m)
+            elif isinstance(ab.get("model"), str):
+                fork_models_set.add(ab["model"])
     fork_profiles = sorted(fork_profiles_set)
     fork_models = sorted(fork_models_set)
 
@@ -494,6 +521,7 @@ def extract_fork_cut(
     live_is_busy: bool,
     profiles: dict[str, Any],
     compute_hash: Callable[[str, list[str], list[str]], str],
+    resolve_conv_model: Callable[[str, str, dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
     """Validate schema/quiescence and extract the visible branch cut from ``src_journal``."""
     plan = extract_fork_plan(
@@ -503,6 +531,7 @@ def extract_fork_cut(
         live_is_busy=live_is_busy,
         profiles=profiles,
         compute_hash=compute_hash,
+        resolve_conv_model=resolve_conv_model,
     )
     raw_rows = parse_raw_rows(raw_bytes, plan["read_until_seq"])
     return {
@@ -542,6 +571,7 @@ def read_cold_fork_cut(
     profiles: dict[str, Any],
     compute_hash: Callable[[str, list[str], list[str]], str],
     cancel_event: Any = None,
+    resolve_conv_model: Callable[[str, str, dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
     """Read-only zero-side-effect pinned-fd snapshot read and fork cut extraction for a closed/external session."""
     try:
@@ -578,6 +608,7 @@ def read_cold_fork_cut(
             live_is_busy=False,
             profiles=profiles,
             compute_hash=compute_hash,
+            resolve_conv_model=resolve_conv_model,
         )
         # Read [0..complete] through the SAME pinned fd owned by temp_journal!
         raw_bytes = read_region_fd(

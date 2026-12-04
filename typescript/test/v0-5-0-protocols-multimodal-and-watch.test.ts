@@ -896,7 +896,7 @@ test('v0.5.0 WatchStream full event family, conversation-scoped isolation, 512-c
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0]!, endUnitId: units.at(-1)!, summary: 'Short summary.' }],
+            spans: [{ action: 'compact', startUnitId: units[0]!, endUnitId: units.at(-1)!, summary: 'Short summary.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -1103,10 +1103,11 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
       return { text: 'child env inspected', stop: 'stop' };
     }
 
-    // Record any conversation_inbox_delivery synthetic receipts visible in history
+    // Record any conversation_inbox_delivery native runtime events visible in history
     for (const m of msgs) {
-      if (m.role === 'tool' && m.synthetic === true && m.content.includes('"coalesceCount"')) {
-        deliveredInboxes.push(JSON.parse(m.content) as Record<string, unknown>);
+      if (m.role === 'event' && m.event === 'conversation_inbox_delivery' && m.content.includes('"coalesceCount"')) {
+        const parsed = JSON.parse(m.content) as { delivered: Array<Record<string, unknown>> };
+        deliveredInboxes.push(...parsed.delivered);
       }
     }
 
@@ -1307,12 +1308,10 @@ test('v0.5.0 Conversation.metadata + ToolContext.conversationMetadata & host pos
   await session.whenIdle();
 
   assert.equal(deliveredInboxes.length >= 1, true);
-  assert.deepEqual(deliveredInboxes[0], {
-    source: 'schedule',
-    content: 'tick-3',
-    data: { n: 3 },
-    coalesceCount: 3,
-  });
+  assert.equal(deliveredInboxes[0]!.source, 'schedule');
+  assert.equal(deliveredInboxes[0]!.content, 'tick-3');
+  assert.deepEqual(deliveredInboxes[0]!.data, { n: 3 });
+  assert.equal(deliveredInboxes[0]!.coalesceCount, 3);
   // Verify ZERO fake role: 'user' messages were created for postEvent!
   const userContents = main.rawMessages().filter(m => m.role === 'user').map(m => m.content);
   assert.deepEqual(userContents, ['spawn and ask human']);
@@ -1409,6 +1408,7 @@ test('v0.5.0 compact({ focus }) preempts background compaction with maxOutputTok
               startUnitId: units[0]!,
               endUnitId: units.at(-1)!,
               summary: 'Preserved deadlock stack trace and fix.',
+              preservedRefs: null,
             }],
           }),
           stop: 'stop',
@@ -1653,6 +1653,7 @@ test('v0.5.0 Round 2 P0-2: anthropic-messages thinking budget clamping & auto-om
           startUnitId: units[0]!,
           endUnitId: units.at(-1)!,
           summary: 'Compacted earlier Anthropic turns.',
+          preservedRefs: null,
         }],
       });
       writeSse(res, [
@@ -1854,11 +1855,11 @@ test('v0.5.0 Round 2 P0-4, P0-5, & P1-2: postEvent artifactRefs (400/404/read_ar
 
     if (sys.includes('ARTIFACT_READER')) {
       // Triggered by postEvent with `artifactRefs: [ref]`!
-      const inboxReceipt = msgs.find(m => m.role === 'tool' && m.synthetic === true && m.content.includes('artifactRefs'));
+      const inboxReceipt = msgs.find(m => m.role === 'event' && m.event === 'conversation_inbox_delivery' && m.content.includes('artifactRefs'));
       assert.ok(inboxReceipt !== undefined);
-      const parsedInbox = JSON.parse(inboxReceipt!.content) as { artifactRefs: string[] };
-      const ref = parsedInbox.artifactRefs[0]!;
-      const readRes = msgs.find(m => m.role === 'tool' && !m.synthetic && m.content.includes('ARTIFACT_PAYLOAD_'));
+      const parsedInbox = JSON.parse(inboxReceipt!.content) as { delivered: Array<{ artifactRefs?: string[] }> };
+      const ref = parsedInbox.delivered[0]!.artifactRefs![0]!;
+      const readRes = msgs.find(m => m.role === 'tool' && m.content.includes('ARTIFACT_PAYLOAD_'));
       if (readRes === undefined) {
         return {
           text: '',
@@ -2050,7 +2051,7 @@ test('v0.5.0 Round 2 P0-4, P0-5, & P1-2: postEvent artifactRefs (400/404/read_ar
   const obsReceipt = main.rawMessages().find(m => m.role === 'tool' && m.name === 'conversation_observe')!;
   assert.equal((JSON.parse(obsReceipt.content) as { reason: string }).reason, 'settled');
   assert.equal(
-    main.rawMessages().some(m => m.role === 'tool' && m.synthetic === true && m.content.includes('quiet-background-note')),
+    main.rawMessages().some(m => m.role === 'event' && m.event === 'conversation_inbox_delivery' && m.content.includes('quiet-background-note')),
     true,
     'queued wake=never postEvent must drain cleanly on the next natural BoundaryCommit',
   );

@@ -11,19 +11,26 @@ use tokio::sync::watch;
 use crate::definitions::ContentPart;
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
-    conversation_change, directive_change, directive_key, load_conversation_turns, load_pending_directives, message_change,
-    pending_directive_change, turn_change,
+    compact_cancelled_pending_directive, conversation_change, directive_change, directive_key,
+    load_conversation_turns, load_pending_directives, message_change, pending_directive_change,
+    turn_change,
 };
+use crate::records::delegation::{
+    cancel_delegation_by_ref_locked, collect_active_delegation_edges,
+};
+use crate::runtime::execution::recovery::prepare_paused_hitl_before_resume_locked;
 use crate::runtime::execution::turn_driver::{
-    ConversationTurnDriver, InterruptEntry, StagedInterrupt, SteerEntry, apply_binding_behaviors,
+    ConversationTurnDriver, InterruptEntry, RecoveredPendingCall, StagedInterrupt, SteerEntry,
+    apply_binding_behaviors,
 };
 use crate::runtime::interaction::InteractionChannel;
 use crate::session::Session;
 use crate::session::directive::{
-    DirectiveOptions, apply_persisted_images,
-    normalize_and_validate_directive, persist_directive_images,
+    DirectiveOptions, apply_persisted_images, normalize_and_validate_directive,
+    persist_directive_images,
 };
-use crate::util::ids::new_ref;
+use crate::surface::{BindingFallbackPhase, resolve_baseline_before_explicit_behaviors};
+use crate::util::ids::{is_valid_request_id, new_ref};
 use crate::util::time::now;
 
 impl Session {
@@ -41,7 +48,7 @@ impl Session {
                 .unwrap_or_else(|| Self::foreground_id_locked(st)))
         })?;
         let req_id = options.request_id.clone().unwrap_or_else(new_ref);
-        if req_id.is_empty() {
+        if !is_valid_request_id(&req_id) {
             return Err(Error::new("invalid-request-id", 400));
         }
 
@@ -63,27 +70,42 @@ impl Session {
             })?;
             let pending_q = load_pending_directives(st.journal.working_set(), Some(&cid), true);
             let parsed = normalize_and_validate_directive(
+                self.session_id(),
                 control,
                 &behaviors,
                 &conv,
                 &prof,
                 &eff_surface,
+                self.binding_fallback(),
                 &pending_q,
                 Some(&req_id),
                 options.cancel_running_tools,
                 options.cascade_children,
                 reclaim,
             )?;
-            if control != "cancel"
-                && st.is_conv_record_closed_or_closing(&cid, &conv)
-                && st
-                    .journal
-                    .get_record(&directive_key(&cid, &req_id))?
-                    .filter(|v| v.is_object())
-                    .is_none()
-            {
-                return Err(Error::new("conversation-closed", 409)
-                    .with_details(json!({"conversationId": cid})));
+            let is_replay = st
+                .journal
+                .get_record(&directive_key(&cid, &req_id))?
+                .filter(|v| v.is_object())
+                .is_some();
+            if control != "cancel" && !is_replay {
+                if st.is_conv_record_closed_or_closing(&cid, &conv) {
+                    return Err(Error::new("conversation-closed", 409)
+                        .with_details(json!({"conversationId": cid})));
+                }
+                if !(control == "interrupt" && parsed.behaviors.is_empty())
+                    && conv["lifecycle"].as_str() == Some("paused")
+                    && conv["pauseReason"].as_str() == Some("quota_paused")
+                {
+                    let eff_lim = st.effective_limits(&prof);
+                    if let Some(limit) = eff_lim.max_session_tokens {
+                        let actual = st.journal.confirmed_session_tokens_lower_bound()?;
+                        if actual >= limit {
+                            return Err(Error::new("session-token-quota-reached", 429)
+                                .with_details(json!({"limit": limit, "actual": actual})));
+                        }
+                    }
+                }
             }
             Ok(parsed)
         })?;
@@ -237,7 +259,8 @@ impl Session {
         reclaim_queued_inputs: bool,
     ) -> Result<(Value, String)> {
         let mut cancelled_hitl: Vec<Value> = Vec::new();
-        let mut launch_info: Option<(String, String, bool)> = None;
+        let mut launch_info: Option<(String, String, bool, Option<Vec<RecoveredPendingCall>>)> =
+            None;
         let mut should_drain_replay = false;
         let mut notify_steer_boundary = false;
         let mut staged_interrupt: Option<StagedInterrupt> = None;
@@ -257,11 +280,13 @@ impl Session {
                 let pending_q =
                     load_pending_directives(st.journal.working_set(), Some(cid), true);
                 let mut parsed = normalize_and_validate_directive(
+                    self.session_id(),
                     control,
                     behaviors,
                     &conv,
                     &profile,
                     &eff_surface,
+                    self.binding_fallback(),
                     &pending_q,
                     Some(req_id),
                     cancel_running_tools,
@@ -317,6 +342,21 @@ impl Session {
                     return Ok(None);
                 }
 
+                // Schema v7: `quota_paused` Joint Preflight gate for waking directives!
+                if lc == Some("paused")
+                    && conv["pauseReason"].as_str() == Some("quota_paused")
+                    && !(control == "interrupt" && parsed.behaviors.is_empty())
+                {
+                    let eff_lim = st.effective_limits(&profile);
+                    if let Some(limit) = eff_lim.max_session_tokens {
+                        let actual = st.journal.confirmed_session_tokens_lower_bound()?;
+                        if actual >= limit {
+                            return Err(Error::new("session-token-quota-reached", 429)
+                                .with_details(json!({"limit": limit, "actual": actual})));
+                        }
+                    }
+                }
+
                 let has_queued =
                     !load_pending_directives(st.journal.working_set(), Some(cid), true).is_empty();
 
@@ -336,18 +376,32 @@ impl Session {
                             "createdAt": stamp,
                         });
                         let mut changes = vec![directive_change(d_rec)];
+                        let mut reclaimed_drefs: Vec<String> = Vec::new();
                         if reclaim_queued_inputs {
-                            for mut pd in
-                                load_pending_directives(st.journal.working_set(), Some(cid), true)
-                            {
-                                if pd["control"].as_str() == Some("followUp") {
-                                    pd["status"] = json!("cancelled");
-                                    pd["cancelledAt"] = json!(stamp);
-                                    changes.push(pending_directive_change(pd));
+                            let ws_snap = st.journal.working_set().clone();
+                            for pd in load_pending_directives(&ws_snap, Some(cid), true) {
+                                if let Some(dref) = pd["delegationRef"].as_str()
+                                    && cancel_delegation_by_ref_locked(
+                                        &ws_snap,
+                                        dref,
+                                        &stamp,
+                                        &mut changes,
+                                    )
+                                {
+                                    reclaimed_drefs.push(dref.to_owned());
                                 }
+                                changes.push(pending_directive_change(
+                                    compact_cancelled_pending_directive(&pd, &stamp, None),
+                                ));
+                            }
+                            if let Some(drv) = self.drivers.lock().unwrap().get(cid) {
+                                drv.clear_steer_queue_locked();
                             }
                         }
                         let seq = st.commit_changes(&changes)?;
+                        if !reclaimed_drefs.is_empty() {
+                            self.wait_graph.remove_delegation_edges(&reclaimed_drefs);
+                        }
                         return Ok(Some((
                             json!({
                                 "requestId": req_id,
@@ -361,8 +415,18 @@ impl Session {
 
                     let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                     let mut upd_conv = conv.clone();
-                    upd_conv["activeBinding"] = apply_binding_behaviors(
+                    let (base_binding, fallback_reason) = resolve_baseline_before_explicit_behaviors(
+                        &eff_surface.core,
+                        self.binding_fallback(),
+                        BindingFallbackPhase::Execution,
+                        self.session_id(),
+                        cid,
+                        &profile,
                         &upd_conv["activeBinding"],
+                        &parsed.behaviors,
+                    )?;
+                    upd_conv["activeBinding"] = apply_binding_behaviors(
+                        &base_binding,
                         &parsed.behaviors,
                         Some(&profile),
                         Some(eff_surface.providers()),
@@ -404,6 +468,7 @@ impl Session {
                     });
                     if let Some(ref tid) = turn_id {
                         upd_conv["lifecycle"] = json!("active");
+                        upd_conv["activeTurnId"] = json!(tid);
                         if let Some(obj) = upd_conv.as_object_mut() {
                             obj.remove("pauseReason");
                             obj.remove("pauseNote");
@@ -416,16 +481,28 @@ impl Session {
                             "status": "running",
                             "createdAt": stamp,
                         })));
-                        launch_info = Some((tid.clone(), req_id.to_owned(), true));
+                        launch_info = Some((tid.clone(), req_id.to_owned(), true, None));
                     }
+                    let mut reclaimed_drefs: Vec<String> = Vec::new();
                     if control == "interrupt" && reclaim_queued_inputs {
-                        for mut pd in load_pending_directives(st.journal.working_set(), Some(cid), true)
-                        {
-                            if pd["control"].as_str() == Some("followUp") {
-                                pd["status"] = json!("cancelled");
-                                pd["cancelledAt"] = json!(stamp);
-                                changes.push(pending_directive_change(pd));
+                        let ws_snap = st.journal.working_set().clone();
+                        for pd in load_pending_directives(&ws_snap, Some(cid), true) {
+                            if let Some(dref) = pd["delegationRef"].as_str()
+                                && cancel_delegation_by_ref_locked(
+                                    &ws_snap,
+                                    dref,
+                                    &stamp,
+                                    &mut changes,
+                                )
+                            {
+                                reclaimed_drefs.push(dref.to_owned());
                             }
+                            changes.push(pending_directive_change(
+                                compact_cancelled_pending_directive(&pd, &stamp, None),
+                            ));
+                        }
+                        if let Some(drv) = self.drivers.lock().unwrap().get(cid) {
+                            drv.clear_steer_queue_locked();
                         }
                     }
                     changes.push(conversation_change(upd_conv));
@@ -434,11 +511,18 @@ impl Session {
                         self.core
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                     }
+                    if let Some(reason) = fallback_reason {
+                        st.pending_binding_fallback_reasons
+                            .insert(cid.to_owned(), reason.as_str());
+                    }
                     let seq = if turn_id.is_none() {
                         st.commit_with_timeline_point(&changes, "conversation-turn")?
                     } else {
                         st.commit_changes(&changes)?
                     };
+                    if !reclaimed_drefs.is_empty() {
+                        self.wait_graph.remove_delegation_edges(&reclaimed_drefs);
+                    }
                     let mut out = json!({
                         "requestId": req_id,
                         "conversationId": cid,
@@ -451,51 +535,164 @@ impl Session {
                     return Ok(Some((out, parsed.fingerprint)));
                 }
 
-                // Case 2: PAUSED -> resume with new behaviors/message in ONE atomic batch!
+                // Case 2: PAUSED -> settle expired/cancelled HITL, pair unpaired tool calls,
+                // and resume with new behaviors/message in ONE atomic batch (P0-2, P0-4, P1-1)!
                 if lc == Some("paused") && !drv_running {
                     let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
                     let mut upd_conv = conv.clone();
-                    upd_conv["activeBinding"] = apply_binding_behaviors(
+                    let (base_binding, fallback_reason) = resolve_baseline_before_explicit_behaviors(
+                        &eff_surface.core,
+                        self.binding_fallback(),
+                        BindingFallbackPhase::Execution,
+                        self.session_id(),
+                        cid,
+                        &profile,
                         &upd_conv["activeBinding"],
                         &parsed.behaviors,
-                        Some(&profile),
-                        Some(eff_surface.providers()),
-                    );
-                    let model_changed =
-                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                    )?;
                     let mut changes = Vec::new();
                     let mut cursor = upd_conv["messageCount"].as_u64().unwrap_or(0);
                     let mut resumed_turn_id: Option<String> = None;
 
+                    let turns = load_conversation_turns(st.journal.working_set(), cid);
+                    let running_turn = turns
+                        .iter()
+                        .rev()
+                        .find(|t| t["status"].as_str() == Some("running"))
+                        .cloned();
+                    let existing_tid = running_turn
+                        .as_ref()
+                        .and_then(|t| t["turnId"].as_str())
+                        .unwrap_or("recovered");
+                    let existing_rid = running_turn
+                        .as_ref()
+                        .and_then(|t| t["requestId"].as_str())
+                        .unwrap_or(req_id);
+
+                    // P0-4: Inspect pending HITL & unpaired assistant toolCalls BEFORE writing
+                    // any `role: "user"` message or transitioning `paused -> active`!
+                    // - Offline-expired HITL & calls are atomically settled and paired first.
+                    // - `interrupt(cancel_running_tools=true)` cancels ALL pending HITL & calls
+                    //   and pairs every unpaired toolCall regardless of whether `behaviors` is empty!
+                    // - If live unexpired HITL still survives when resuming, attach recovered
+                    //   waiters and queue message-bearing directives as `pending-directive` instead
+                    //   of writing `role: "user"` after an unpaired `assistant(toolCalls)`.
+                    let cancel_running_hitl =
+                        control == "interrupt" && parsed.cancel_running_tools;
+                    let pending_items = prepare_paused_hitl_before_resume_locked(
+                        st,
+                        &self.interactions,
+                        &eff_surface.core,
+                        cid,
+                        existing_tid,
+                        existing_rid,
+                        &stamp,
+                        cancel_running_hitl,
+                        !parsed.behaviors.is_empty(),
+                        &mut cursor,
+                        &mut changes,
+                        &mut cancelled_hitl,
+                    )?;
+
+                    // Reclaim ALL previously queued `pending-directive`s (including `steer`!) BEFORE
+                    // possibly queuing a new `pending-directive` for this directive (P1-1).
+                    let mut reclaimed_drefs: Vec<String> = Vec::new();
+                    if control == "interrupt" && reclaim_queued_inputs {
+                        let ws_snap = st.journal.working_set().clone();
+                        for pd in load_pending_directives(&ws_snap, Some(cid), true) {
+                            if let Some(dref) = pd["delegationRef"].as_str()
+                                && cancel_delegation_by_ref_locked(
+                                    &ws_snap,
+                                    dref,
+                                    &stamp,
+                                    &mut changes,
+                                )
+                            {
+                                reclaimed_drefs.push(dref.to_owned());
+                            }
+                            changes.push(pending_directive_change(
+                                compact_cancelled_pending_directive(&pd, &stamp, None),
+                            ));
+                        }
+                        if let Some(drv) = self.drivers.lock().unwrap().get(cid) {
+                            drv.clear_steer_queue_locked();
+                        }
+                    }
+
+                    let mut queued_live_hitl_directive = false;
+                    let mut launch_now_in_lock: Option<(
+                        String,
+                        String,
+                        bool,
+                        Option<Vec<RecoveredPendingCall>>,
+                    )> = None;
+
                     if !parsed.behaviors.is_empty() {
-                        let turns = load_conversation_turns(st.journal.working_set(), cid);
-                        let running_turn = turns
-                            .iter()
-                            .rev()
-                            .find(|t| t["status"].as_str() == Some("running"));
-                        let (turn_id, fresh) = match running_turn {
-                            Some(t) => (t["turnId"].as_str().unwrap_or_default().to_owned(), false),
-                            None => (new_ref(), true),
+                        let (turn_id, turn_req_id, fresh) = match running_turn.as_ref() {
+                            Some(t) => (
+                                t["turnId"].as_str().unwrap_or_default().to_owned(),
+                                t["requestId"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(req_id)
+                                    .to_owned(),
+                                false,
+                            ),
+                            None => (new_ref(), req_id.to_owned(), true),
                         };
 
-                        for b in &parsed.behaviors {
-                            if b["type"].as_str() == Some("message") {
-                                let mut mrec = json!({
-                                    "index": cursor,
-                                    "role": "user",
-                                    "content": b["content"],
-                                    "turnId": turn_id,
-                                    "requestId": req_id,
-                                    "createdAt": stamp,
-                                });
-                                if let Some(parts) = b.get("parts") {
-                                    mrec["parts"] = parts.clone();
+                        if pending_items.is_some() && parsed.has_message {
+                            // Live unexpired HITL survives + message-bearing directive:
+                            // NEVER append `role: "user"` directly after unpaired `assistant(toolCalls)`!
+                            // Queue as durable `pending-directive` so `resume_recovered_interactions`
+                            // pairs all tool calls first, then `BoundaryCommit` / `drain_one_follow_up`
+                            // absorbs the directive cleanly!
+                            queued_live_hitl_directive = true;
+                            upd_conv["activeBinding"] = base_binding;
+                            st.pending_directive_seq += 1;
+                            let pd_rec = json!({
+                                "conversationId": cid,
+                                "requestId": req_id,
+                                "control": control,
+                                "behaviors": parsed.behaviors,
+                                "options": {
+                                    "cancelRunningTools": parsed.cancel_running_tools,
+                                    "cascadeChildren": parsed.cascade_children,
+                                },
+                                "hasMessage": parsed.has_message,
+                                "status": "queued",
+                                "sequence": st.pending_directive_seq,
+                                "createdAt": stamp,
+                            });
+                            changes.push(pending_directive_change(pd_rec));
+                        } else {
+                            upd_conv["activeBinding"] = apply_binding_behaviors(
+                                &base_binding,
+                                &parsed.behaviors,
+                                Some(&profile),
+                                Some(eff_surface.providers()),
+                            );
+                            for b in &parsed.behaviors {
+                                if b["type"].as_str() == Some("message") {
+                                    let mut mrec = json!({
+                                        "index": cursor,
+                                        "role": "user",
+                                        "content": b["content"],
+                                        "turnId": turn_id,
+                                        "requestId": req_id,
+                                        "createdAt": stamp,
+                                    });
+                                    if let Some(parts) = b.get("parts") {
+                                        mrec["parts"] = parts.clone();
+                                    }
+                                    changes.push(message_change(cid, mrec));
+                                    cursor += 1;
                                 }
-                                changes.push(message_change(cid, mrec));
-                                cursor += 1;
                             }
                         }
+
                         upd_conv["lifecycle"] = json!("active");
+                        upd_conv["activeTurnId"] = json!(turn_id);
                         if let Some(obj) = upd_conv.as_object_mut() {
                             obj.remove("pauseReason");
                             obj.remove("pauseNote");
@@ -504,26 +701,49 @@ impl Session {
                             changes.push(turn_change(json!({
                                 "turnId": turn_id,
                                 "conversationId": cid,
-                                "requestId": req_id,
+                                "requestId": turn_req_id,
                                 "status": "running",
                                 "createdAt": stamp,
                             })));
                         }
-                        launch_info = Some((turn_id.clone(), req_id.to_owned(), fresh));
+                        if queued_live_hitl_directive && matches!(control, "steer" | "interrupt") {
+                            launch_now_in_lock = Some((
+                                turn_id.clone(),
+                                turn_req_id,
+                                fresh,
+                                pending_items,
+                            ));
+                        } else {
+                            launch_info = Some((
+                                turn_id.clone(),
+                                turn_req_id,
+                                fresh,
+                                pending_items,
+                            ));
+                        }
                         resumed_turn_id = Some(turn_id);
-                    }
-                    upd_conv["messageCount"] = json!(cursor);
-                    upd_conv["updatedAt"] = json!(stamp);
-                    if control == "interrupt" && reclaim_queued_inputs {
-                        for mut pd in load_pending_directives(st.journal.working_set(), Some(cid), true)
+                    } else {
+                        upd_conv["activeBinding"] = apply_binding_behaviors(
+                            &base_binding,
+                            &parsed.behaviors,
+                            Some(&profile),
+                            Some(eff_surface.providers()),
+                        );
+                        // R2-P1-1: Empty `interrupt([])` on `paused(implementation-drift)` converts
+                        // `pauseReason` to `"user_interrupt"` and clears `pauseNote` (aligned with TS/Python).
+                        if control == "interrupt"
+                            && upd_conv["pauseReason"].as_str() == Some("implementation-drift")
                         {
-                            if pd["control"].as_str() == Some("followUp") {
-                                pd["status"] = json!("cancelled");
-                                pd["cancelledAt"] = json!(stamp);
-                                changes.push(pending_directive_change(pd));
+                            upd_conv["pauseReason"] = json!("user_interrupt");
+                            if let Some(obj) = upd_conv.as_object_mut() {
+                                obj.remove("pauseNote");
                             }
                         }
                     }
+                    let model_changed =
+                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                    upd_conv["messageCount"] = json!(cursor);
+                    upd_conv["updatedAt"] = json!(stamp);
 
                     let next_seq = st.journal.seq() + 1;
                     let mut d_rec = json!({
@@ -543,7 +763,41 @@ impl Session {
                         self.core
                             .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
                     }
+                    if let Some(reason) = fallback_reason {
+                        st.pending_binding_fallback_reasons
+                            .insert(cid.to_owned(), reason.as_str());
+                    }
                     let seq = st.commit_changes(&changes)?;
+                    // P0-2: Sync active delegation edges under `commitMutex -> waitGraph` lock order
+                    // (re-injects resumed outbound edges and removes any reclaimed edges).
+                    if resumed_turn_id.is_some() || !reclaimed_drefs.is_empty() {
+                        self.wait_graph.sync_delegation_edges(
+                            collect_active_delegation_edges(st.journal.working_set()),
+                        );
+                    }
+                    // P0-4: For message-bearing `steer`/`interrupt` queued behind live recovered HITL,
+                    // launch the driver FIRST inside the lock (`start_turn_locked` resets `interrupt_tx`),
+                    // THEN stage the steer/interrupt entry into driver queues before releasing `Session.state`!
+                    if let Some((tid, rid, fresh, items)) = launch_now_in_lock
+                        && !self.is_closing()
+                    {
+                        let drv = self.driver_for(cid);
+                        drv.start_turn_locked(st, tid, rid, fresh, items);
+                        if control == "steer" {
+                            drv.stage_steer_locked(SteerEntry {
+                                request_id: req_id.to_owned(),
+                                behaviors: parsed.behaviors,
+                                has_message: parsed.has_message,
+                            });
+                            notify_steer_boundary = true;
+                        } else if control == "interrupt" {
+                            staged_interrupt = Some(drv.stage_interrupt_locked(InterruptEntry {
+                                request_id: req_id.to_owned(),
+                                behaviors: parsed.behaviors,
+                                cancel_running_tools: parsed.cancel_running_tools,
+                            }));
+                        }
+                    }
                     let mut out = json!({
                         "requestId": req_id,
                         "conversationId": cid,
@@ -605,19 +859,33 @@ impl Session {
                     changes.extend(h_ch);
                     cancelled_hitl.extend(h_cancelled);
                 }
+                let mut reclaimed_drefs: Vec<String> = Vec::new();
                 if control == "interrupt" && reclaim_queued_inputs {
-                    for mut pd in
-                        load_pending_directives(st.journal.working_set(), Some(cid), true)
-                    {
-                        if pd["control"].as_str() == Some("followUp") {
-                            pd["status"] = json!("cancelled");
-                            pd["cancelledAt"] = json!(stamp);
-                            changes.push(pending_directive_change(pd));
+                    let ws_snap = st.journal.working_set().clone();
+                    for pd in load_pending_directives(&ws_snap, Some(cid), true) {
+                        if let Some(dref) = pd["delegationRef"].as_str()
+                            && cancel_delegation_by_ref_locked(
+                                &ws_snap,
+                                dref,
+                                &stamp,
+                                &mut changes,
+                            )
+                        {
+                            reclaimed_drefs.push(dref.to_owned());
                         }
+                        changes.push(pending_directive_change(
+                            compact_cancelled_pending_directive(&pd, &stamp, None),
+                        ));
+                    }
+                    if let Some(drv) = self.drivers.lock().unwrap().get(cid) {
+                        drv.clear_steer_queue_locked();
                     }
                 }
 
                 let seq = st.commit_changes(&changes)?;
+                if !reclaimed_drefs.is_empty() {
+                    self.wait_graph.remove_delegation_edges(&reclaimed_drefs);
+                }
                 if lc == Some("idle") && !drv_running && control == "followUp" {
                     should_drain_replay = true;
                 }
@@ -670,8 +938,9 @@ impl Session {
             self.driver_for(cid).fire_interrupt_signal(sig);
         }
         if !self.is_closing() {
-            if let Some((tid, rid, fresh)) = launch_info {
-                self.driver_for(cid).start_turn(tid, rid, fresh, None);
+            if let Some((tid, rid, fresh, pending_items)) = launch_info {
+                self.driver_for(cid)
+                    .start_turn(tid, rid, fresh, pending_items);
             }
             if should_drain_replay {
                 self.drain_one_follow_up(cid).await;

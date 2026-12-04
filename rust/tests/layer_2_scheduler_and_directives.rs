@@ -93,7 +93,8 @@ async fn layer_2_async_scheduling_coalescing_late_results_and_completion_gate() 
     let msgs = sess.messages(Some("main")).unwrap();
     assert!(
         msgs.iter()
-            .any(|m| m["name"] == "tool_scheduling_results"
+            .any(|m| m["role"] == "event"
+                && m["event"] == "tool_scheduling_results"
                 && m["content"].as_str().unwrap_or("").contains("LATE_SUCCEEDED_VALUE"))
     );
 

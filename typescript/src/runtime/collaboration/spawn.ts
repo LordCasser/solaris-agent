@@ -24,7 +24,7 @@ export const MAX_SPAWN_SKILLS = 64;
 export type SpawnArguments = {
   readonly conversationId?: string;
   readonly profileId: string;
-  readonly prompt: string;
+  readonly prompt?: string;
   readonly retention?: RetentionPolicy;
   readonly remainingDepth?: number;
   readonly tools?: readonly string[];
@@ -41,8 +41,8 @@ export function parseSpawnArguments(value: unknown): SpawnArguments {
   if (typeof value.profileId !== 'string' || value.profileId.trim().length === 0) {
     throw new ServiceError('invalid-arguments');
   }
-  if (typeof value.prompt !== 'string' || value.prompt.trim().length === 0) {
-    throw new ServiceError('invalid-arguments');
+  if (value.prompt !== undefined && (typeof value.prompt !== 'string' || value.prompt.trim().length === 0)) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'prompt' });
   }
   if (value.conversationId !== undefined && (typeof value.conversationId !== 'string' || value.conversationId.trim().length === 0)) {
     throw new ServiceError('invalid-arguments');
@@ -90,7 +90,7 @@ export function parseSpawnArguments(value: unknown): SpawnArguments {
   return {
     ...(value.conversationId === undefined ? {} : { conversationId: value.conversationId.trim() }),
     profileId: value.profileId.trim(),
-    prompt: value.prompt,
+    ...(value.prompt === undefined ? {} : { prompt: value.prompt }),
     ...(value.retention === undefined ? {} : { retention: value.retention as RetentionPolicy }),
     ...(value.remainingDepth === undefined ? {} : { remainingDepth: value.remainingDepth }),
     ...(value.tools === undefined ? {} : { tools: [...(value.tools as string[])] }),
@@ -107,7 +107,8 @@ export type SpawnPort = {
   readonly callRef: string;
   spawnChild(args: SpawnArguments): Promise<{
     readonly conversation: ConversationRecord;
-    readonly turnId: string;
+    readonly turnId?: string;
+    readonly delegationRef?: string;
   }>;
 };
 
@@ -125,7 +126,8 @@ export async function runConversationSpawn(args: SpawnArguments, port: SpawnPort
     acceptsSend: true,
     model: binding.model,
     ...(binding.effort == null ? {} : { effort: binding.effort }),
-    turnId: created.turnId,
+    ...(created.turnId === undefined ? {} : { turnId: created.turnId }),
+    ...(created.delegationRef === undefined ? {} : { delegationRef: created.delegationRef }),
     ...(created.conversation.metadata === undefined ? {} : { metadata: clone(created.conversation.metadata) }),
   };
 }

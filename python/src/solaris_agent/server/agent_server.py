@@ -58,6 +58,13 @@ from ..storage.lock import (
     file_identity as _file_identity,
     release_and_remove_lock as _release_and_remove_lock,
 )
+from ..surface.binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    BindingFallbackPolicy,
+    normalize_binding_fallback,
+    project_model_defaults,
+    resolve_binding_with_fallback,
+)
 from ..surface.implementation import compute_session_implementation_hash
 from ..surface.skill_loader import SkillLoader
 from ..surface.skills import (
@@ -131,6 +138,7 @@ class AgentServer:
         on_interaction: Callable[[dict[str, Any]], Any] | None = None,
         resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
         skill_loader: SkillLoader | None = None,
+        binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
     ) -> None:
         self.data_dir = data_dir
         self.storage = storage
@@ -139,6 +147,7 @@ class AgentServer:
         self._lock = lock
         self._surface = surface
         self._skill_loader = skill_loader
+        self._binding_fallback: BindingFallbackPolicy = binding_fallback
 
         # Fine-grained async lifecycle coordination (replaces coarse _update_lock across disk I/O)
         self._state_cond = asyncio.Condition()
@@ -197,6 +206,17 @@ class AgentServer:
     @property
     def workspace_instructions(self) -> str | None:
         return self._surface.workspace_instructions
+
+    @property
+    def binding_fallback(self) -> BindingFallbackPolicy:
+        return self._binding_fallback
+
+    def model_defaults(self) -> dict[str, Any]:
+        """Zero-side-effect, per-generation cached O(1), zero-secret live snapshot of default models & catalog capabilities."""
+        self._ensure_open()
+        return project_model_defaults(self._surface)
+
+    modelDefaults = model_defaults
 
     def acquire_tool_lease(self, tdef: ToolDefinition) -> Callable[[], None]:
         """Track one in-flight execution of ``tdef`` so ``update_surface().retired`` drains cleanly."""
@@ -363,6 +383,7 @@ class AgentServer:
         paths: SessionPaths,
         journal: Journal,
         acquired_lock: VolumeLock | None = None,
+        cold_open: bool = False,
     ) -> Session:
         session = Session(
             session_id=paths.session_id,
@@ -376,6 +397,8 @@ class AgentServer:
             resolve_spawn=self._resolve_spawn,
             artifacts_dir=paths.artifacts_dir,
             on_close=self._on_session_close,
+            binding_fallback=self._binding_fallback,
+            cold_open=cold_open,
         )
         self._register_open_session(paths.session_id, session, paths.journal_path)
         if acquired_lock is not None:
@@ -757,7 +780,7 @@ class AgentServer:
         effort: Any = UNSET_BINDING_FIELD,
         max_output_tokens: Any = UNSET_BINDING_FIELD,
     ) -> Session:
-        """Create a new durable Session initialized with root ``main`` Conversation, schema v6, and start safePoint."""
+        """Create a new durable Session initialized with root ``main`` Conversation, schema v7, and start safePoint."""
         self._ensure_open()
         self._ensure_skill_watcher()
         sid = session_id if session_id is not None else new_ref()
@@ -886,7 +909,7 @@ class AgentServer:
                 "activeBranchId": initial_branch_id,
                 "toolPool": initial_root_tool_pool(profile, surf),
                 "activeBinding": active_binding,
-                "stagedBackfills": [],
+                "stagedEvents": [],
                 "messageCount": 0,
                 "createdAt": stamp,
                 "updatedAt": stamp,
@@ -1120,6 +1143,7 @@ class AgentServer:
                     paths=paths,
                     journal=journal,
                     acquired_lock=acquired_lock,
+                    cold_open=True,
                 )
                 attached = True
                 self._exclusive_ops.pop(session_id, None)
@@ -1207,11 +1231,37 @@ class AgentServer:
                 self._exclusive_ops[source_session_id] = "fork_source"
                 source_exclusive_held = True
 
+        def _make_fork_model_resolver(
+            surf_snap: HostSurfaceSnapshot,
+            sid_val: str,
+            *,
+            phase: str = "open",
+        ) -> Callable[[str, str, dict[str, Any]], str | None]:
+            defaults_cache = (
+                project_model_defaults(surf_snap) if callable(self._binding_fallback) else None
+            )
+
+            def _resolve(cid_k: str, pid_k: str, binding_k: dict[str, Any]) -> str | None:
+                res = resolve_binding_with_fallback(
+                    surface=surf_snap,
+                    policy=self._binding_fallback,
+                    phase=phase,  # type: ignore[arg-type]
+                    session_id=sid_val,
+                    conversation_id=cid_k,
+                    profile_id=pid_k,
+                    current_binding=binding_k,
+                    live_defaults_cache=defaults_cache,
+                )
+                return res["model"] if res["ok"] else None
+
+            return _resolve
+
         phase1_excl: tuple[str, ...] = (source_session_id,) if source_exclusive_held else ()
         open_plan: dict[str, Any] | None = None
         if opened_source is not None and not opened_source._closed:
             try:
                 def _extract_plan_locked() -> dict[str, Any]:
+                    live_phase = "open" if opened_source._cold_open_drifted else "execution"
                     return extract_fork_plan(
                         src_journal=opened_source.journal,
                         source_session_id=source_session_id,
@@ -1219,6 +1269,9 @@ class AgentServer:
                         live_is_busy=opened_source.is_busy(),
                         profiles=self.profiles,
                         compute_hash=self._compute_hash,
+                        resolve_conv_model=_make_fork_model_resolver(
+                            self._surface, source_session_id, phase=live_phase
+                        ),
                     )
 
                 open_plan = await opened_source.run_with_commit_lock(_extract_plan_locked)
@@ -1273,6 +1326,7 @@ class AgentServer:
         }
         result_box: dict[str, Any] = {}
         profiles_snap = self.profiles
+        fork_model_resolver = _make_fork_model_resolver(self._surface, source_session_id)
 
         def _fork_worker() -> None:
             source_lock: VolumeLock | None = None
@@ -1315,6 +1369,7 @@ class AgentServer:
                         profiles=profiles_snap,
                         compute_hash=self._compute_hash,
                         cancel_event=cancel_event,
+                        resolve_conv_model=fork_model_resolver,
                     )
 
                 if cancel_event.is_set():
@@ -1472,10 +1527,16 @@ class AgentServer:
 
             async with self._state_cond:
                 self._ensure_open()
+                dest_cold_open = (
+                    True
+                    if opened_source is None
+                    else bool(getattr(opened_source, "_cold_open_drifted", False))
+                )
                 session = self._attach_opened_session(
                     paths=dest_paths,
                     journal=dest_journal,
                     acquired_lock=dest_lock,
+                    cold_open=dest_cold_open,
                 )
                 attached = True
                 for ex_sid in all_excl:
@@ -1774,9 +1835,14 @@ def create_agent_server(
     protocol: Any = None,
     on_interaction: Callable[[dict[str, Any]], Any] | None = None,
     resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
+    binding_fallback: Any = _UNSET,
     **_removed_or_unknown: Any,
 ) -> AgentServer:
     """Validate storage, Profiles, Providers, Tools, ToolGroups, Skills/SkillLoader, and optional MCP sources, acquire ownership lock, and return AgentServer."""
+    if "bindingFallback" in _removed_or_unknown:
+        if binding_fallback is not _UNSET:
+            raise ServiceError("invalid-server-config", 400, {"field": "bindingFallback"})
+        binding_fallback = _removed_or_unknown.pop("bindingFallback")
     if _removed_or_unknown:
         if "resolve_spawn_metadata" in _removed_or_unknown or "resolveSpawnMetadata" in _removed_or_unknown:
             raise ServiceError(
@@ -1786,6 +1852,12 @@ def create_agent_server(
             )
         unknown_key = next(iter(_removed_or_unknown))
         raise TypeError(f"create_agent_server() got an unexpected keyword argument {unknown_key!r}")
+
+    eff_binding_fallback: BindingFallbackPolicy = (
+        DEFAULT_BINDING_FALLBACK
+        if binding_fallback is _UNSET
+        else normalize_binding_fallback(binding_fallback)
+    )
 
     if skills is not _UNSET and skill_loader is not None:
         raise ServiceError(
@@ -1888,6 +1960,7 @@ def create_agent_server(
             on_interaction=on_interaction,
             resolve_spawn=resolve_spawn,
             skill_loader=skill_loader,
+            binding_fallback=eff_binding_fallback,
         )
         if skill_loader is not None:
             sink = _ServerSkillSurfaceSink(server)

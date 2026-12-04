@@ -26,7 +26,7 @@ import {
 } from '../observation/facts.js';
 import { projectTurns, type TurnListEntry, type TurnsQueryOptions } from '../observation/inputs.js';
 import { projectResponseView, type ResponseView } from '../observation/response.js';
-import { cumulativeSessionTokens, projectUsageView, type UsageQuery, type UsageView } from '../observation/usage.js';
+import { confirmedSessionTokensLowerBound, projectUsageView, type UsageQuery, type UsageView } from '../observation/usage.js';
 import {
   projectBranches,
   projectMessagePage,
@@ -48,8 +48,11 @@ import { ATTEMPT_PREFIX } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '../records/binding.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
+  activeSubtreeCloseTargetIds,
   assertStrictMetadataPatch,
   CONVERSATION_PREFIX,
+  conversationChange,
+  hasActiveSubtreeCloseIntent,
   loadConversationMessages,
   loadQueuedPendingDirectives,
   loadSessionOverrides,
@@ -77,11 +80,16 @@ import {
 } from '../records/timeline.js';
 import type { CloseSubtreeResult } from '../runtime/collaboration/close.js';
 import type { ConfigureToolResult } from '../runtime/collaboration/configure.js';
+import { collectActiveDelegationMirrorEdges } from '../runtime/collaboration/delegationLifecycle.js';
 import { hasIdleWakeableInbox, type PostEventOptions, type PostEventResult } from '../runtime/collaboration/inbox.js';
 import { resolveEffectiveEffort } from '../runtime/context/selection.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import { isSessionTokenWatermarkReached } from '../runtime/execution/quotas.js';
-import { recoverSessionState, type RecoveryReport } from '../runtime/execution/recovery.js';
+import {
+  preparePausedUnpairedHitlForResume,
+  recoverSessionState,
+  type RecoveryReport,
+} from '../runtime/execution/recovery.js';
 import { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import {
   InteractionChannelImpl,
@@ -93,6 +101,13 @@ import { runConversationSideband, type SidebandOutcome, type SidebandPort, type 
 import { artifactsDirOf } from '../runtime/tools/evidence.js';
 import { Journal, type Change } from '../storage/journal.js';
 import type { LazyBranchView } from '../storage/secondaryIndex.js';
+import {
+  DEFAULT_BINDING_FALLBACK,
+  resolveExecutionBindingOrThrow,
+  type BindingFallbackPhase,
+  type BindingFallbackPolicy,
+  type BindingFallbackReason,
+} from '../surface/bindingFallback.js';
 import {
   checkSessionReferentialIntegrity,
   extractActiveBranchImplementationSeeds,
@@ -123,6 +138,7 @@ import {
   closeConversationSubtree,
   createConversationHandle,
   createSidebandPort,
+  delegateTaskToConversation,
   spawnChildConversation,
   wakePeerConversation,
   type CloseSubtreeOptions,
@@ -143,6 +159,7 @@ import {
 import {
   emitAttemptRetryWatchEvent,
   emitCompactionWatchEvent,
+  emitConversationBindingEvents,
   emitDeltaWatchEvent,
   emitToolProgressWatchEvent,
   executeSessionPostEvent,
@@ -172,6 +189,7 @@ import {
   activeCompactionViewOnBranch,
   allCompactionViewsOnBranch,
   collectActiveBranchProfileIds,
+  collectActiveBranchReferencedBindings,
   collectActiveBranchReferencedModels,
   collectActiveBranchReferencedPresets,
   computeSessionOpenWork,
@@ -246,6 +264,7 @@ export type SessionRuntimeDeps = {
   readonly dataDir: string;
   readonly journal: Journal;
   readonly getSurface: () => HostSurfaceSnapshot;
+  readonly bindingFallback?: BindingFallbackPolicy;
   readonly serverToken: object;
   readonly retirementTracker: ToolRetirementTracker;
   readonly protocol: ProviderProtocol;
@@ -257,6 +276,7 @@ export type SessionRuntimeDeps = {
   readonly topologyPolicy?: TopologyPolicy;
   readonly artifactsDir?: string;
   readonly responseArtifactsDir?: string;
+  readonly openedFromDisk?: boolean;
   readonly onClose?: () => void;
 };
 
@@ -264,18 +284,24 @@ export type SessionRuntimeDeps = {
 export type SessionServerControl = {
   readonly commitMutex: CommitMutex;
   isCompatible(): boolean;
+  isColdOpenDrifted(): boolean;
+  clearColdOpenDrifted(): void;
   updateAvailableHash(hash: string): void;
   advanceBindingRecordLocked(newHash: string): void;
-  activeBranchImplementationSeeds(): ActiveBranchImplementationSeeds;
+  activeBranchImplementationSeeds(
+    surfaceOverride?: HostSurfaceSnapshot,
+    phase?: BindingFallbackPhase,
+  ): ActiveBranchImplementationSeeds;
   rootProfileId(): string;
   activeBranchProfileIds(): Set<string>;
   activeBranchReferencedModels(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }>;
+  activeBranchReferencedBindings(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly binding: ActiveBinding }>;
   activeBranchReferencedPresets(): {
     readonly instructionPresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
     readonly settlePresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
   };
   pendingSpawnProfileIds(): Set<string>;
-  pendingSpawnModels(): Array<{ readonly profileKey: string; readonly model: string }>;
+  pendingSpawnModels(): Array<{ readonly profileKey: string; readonly model: string; readonly effort?: ReasoningEffort | null }>;
   captureToolWatchStates(): Map<string, ConversationToolWatchSnapshot>;
   emitToolsChangedDiff(before: ReadonlyMap<string, ConversationToolWatchSnapshot>, generation: number): void;
   captureSkillWatchStates(): Map<string, ConversationSkillWatchSnapshot>;
@@ -285,6 +311,7 @@ export type SessionServerControl = {
 };
 
 const sessionServerControls = new WeakMap<Session, SessionServerControl>();
+const sessionJournals = new WeakMap<Session, Journal>();
 
 /** Obtain the internal `AgentServer` control bridge for a `Session` instance. */
 export function getSessionServerControl(session: Session): SessionServerControl {
@@ -295,9 +322,19 @@ export function getSessionServerControl(session: Session): SessionServerControl 
   return ctrl;
 }
 
+/** Obtain the underlying `Journal` of a `Session` for internal server operations (e.g. live fork cut) and white-box tests.
+ *  NOT exported from package entry `src/index.ts`. */
+export function getSessionJournalForInternal(session: Session): Journal {
+  const journal = sessionJournals.get(session);
+  if (journal === undefined) {
+    throw new ServiceError('internal-error', 500, { reason: 'missing-session-journal' });
+  }
+  return journal;
+}
+
 export class Session {
   readonly sessionId: string;
-  readonly journal: Journal;
+  private readonly journal: Journal;
   private readonly artifactsDir: string;
   private readonly responseArtifactsDir: string;
   private readonly registry: ConversationRegistry;
@@ -312,7 +349,7 @@ export class Session {
   private readonly closingConversations = new Map<string, number>();
   private readonly pendingSpawnIds = new Set<string>();
   private readonly pendingSpawnProfiles = new Map<string, string>();
-  private readonly pendingSpawnModels = new Map<string, { readonly profileKey: string; readonly model: string }>();
+  private readonly pendingSpawnModels = new Map<string, { readonly profileKey: string; readonly model: string; readonly effort?: ReasoningEffort | null }>();
   private readonly pendingSpawnCountsByParent = new Map<string, number>();
   private readonly inFlightDirectives = new Map<string, { fingerprint: string; promise: Promise<DirectiveResult> }>();
   private readonly inFlightPostEvents = new Map<string, { fingerprint: string; promise: Promise<PostEventResult> }>();
@@ -323,12 +360,14 @@ export class Session {
   private overridesRev = 0;
   private branchRecords!: LazyBranchView;
   private currentAvailableHash: string;
+  private coldOpenDrifted = false;
   private closed = false;
   private closePromise: Promise<void> | null = null;
 
   constructor(private readonly deps: SessionRuntimeDeps) {
     this.sessionId = deps.sessionId;
     this.journal = deps.journal;
+    sessionJournals.set(this, deps.journal);
     this.artifactsDir = deps.artifactsDir ?? artifactsDirOf(deps.journal.path);
     this.responseArtifactsDir = deps.responseArtifactsDir ?? this.artifactsDir;
     this.currentAvailableHash = deps.availableHash;
@@ -346,24 +385,38 @@ export class Session {
       onInteraction: deps.onInteraction,
       commitChanges: changes => this.commitInternal(changes),
       runWithLock: fn => this.commitMutex.run(fn),
+      onChanged: cid => this.registry.waitGraph.notify(cid),
     });
 
     sessionServerControls.set(this, {
       commitMutex: this.commitMutex,
       isCompatible: () => this.implementationStatus()?.compatible ?? true,
+      isColdOpenDrifted: () => this.coldOpenDrifted,
+      clearColdOpenDrifted: () => {
+        this.coldOpenDrifted = false;
+      },
       updateAvailableHash: hash => {
         this.currentAvailableHash = hash;
       },
       advanceBindingRecordLocked: newHash => {
         this.currentAvailableHash = newHash;
+        this.coldOpenDrifted = false;
         this.commitInternal([{ id: BINDING_KEY, value: bindingRecord(newHash, now()) }]);
       },
-      activeBranchImplementationSeeds: () =>
-        extractActiveBranchImplementationSeeds(this.branchRecords, this.deps.getSurface().defaultProfileId),
+      activeBranchImplementationSeeds: (surfaceOverride, phase) => {
+        const targetSurface = surfaceOverride ?? this.deps.getSurface();
+        return extractActiveBranchImplementationSeeds(this.branchRecords, targetSurface.defaultProfileId, {
+          surface: targetSurface,
+          policy: this.bindingFallbackPolicy(),
+          sessionId: this.sessionId,
+          phase: phase ?? (this.coldOpenDrifted ? 'open' : 'surface_update'),
+        });
+      },
       rootProfileId: () =>
         this.registry.peek(this.registry.rootConversationId)?.profileKey ?? this.deps.getSurface().defaultProfileId,
       activeBranchProfileIds: () => collectActiveBranchProfileIds(this.branchRecords, this.registry),
       activeBranchReferencedModels: () => collectActiveBranchReferencedModels(this.branchRecords, this.registry),
+      activeBranchReferencedBindings: () => collectActiveBranchReferencedBindings(this.branchRecords, this.registry),
       activeBranchReferencedPresets: () => collectActiveBranchReferencedPresets(this.branchRecords, this.registry),
       pendingSpawnProfileIds: () => new Set(this.pendingSpawnProfiles.values()),
       pendingSpawnModels: () => [...this.pendingSpawnModels.values()],
@@ -382,6 +435,10 @@ export class Session {
     });
 
     this.hydrateCurrentBranch();
+    if (deps.openedFromDisk === true) {
+      const openStatus = this.implementationStatus('open');
+      this.coldOpenDrifted = openStatus !== null && !openStatus.compatible;
+    }
   }
 
   /** Initialize a brand-new Session journal atomically with root conversation, binding, and session-start safe point. */
@@ -621,6 +678,8 @@ export class Session {
   ): Promise<ConversationRecord> {
     const outcome = await executeSessionConfigure(
       {
+        sessionId: this.sessionId,
+        bindingFallback: this.bindingFallbackPolicy(),
         commitMutex: this.commitMutex,
         registry: this.registry,
         drivers: this.drivers,
@@ -660,6 +719,11 @@ export class Session {
       }
       if (this.isClosing(newParentId)) {
         throw new ServiceError('conversation-closed', 409, { conversationId: newParentId });
+      }
+      for (const id of this.registry.subtreeIds(conversationId)) {
+        if (this.isClosing(id)) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: id });
+        }
       }
       const prepared = this.registry.prepareReparent(
         conversationId,
@@ -989,29 +1053,109 @@ export class Session {
       const hasIdleDrainableWork = (cid: string): boolean =>
         loadQueuedPendingDirectives(this.branchRecords, cid).length > 0
         || (hasIdleWakeableInbox(this.branchRecords, cid) && !hasPendingAskUser(cid));
-      const targets = conversationId !== undefined
-        ? [conversationId]
-        : this.registry.all()
-            .filter(c => !this.isClosing(c.conversationId) && (c.lifecycle === 'paused' || (c.lifecycle === 'idle' && hasIdleDrainableWork(c.conversationId))))
-            .map(c => c.conversationId);
 
       const meta = this.registry.meta;
-      const totalTokens = cumulativeSessionTokens(this.branchRecords);
+      const actual = confirmedSessionTokensLowerBound(this.branchRecords);
+      const limit = meta.maxSessionTokens ?? null;
+
+      const resumePausedConv = (cid: string, conv: ConversationRecord): void => {
+        const hitlPlan = preparePausedUnpairedHitlForResume({
+          records: this.branchRecords,
+          interactionChannel: this.interactionChannel,
+          conv,
+          cancelRunningTools: false,
+          stamp: now(),
+        });
+        if (hitlPlan.kind === 'settled') {
+          const updatedConv: ConversationRecord = { ...conv, messageCount: hitlPlan.nextMessageCount };
+          this.commitInternal([...hitlPlan.changes, conversationChange(updatedConv)]);
+          this.interactionChannel.adoptRecovered(hitlPlan.expiredInteractions);
+          this.registry.adoptConversation(updatedConv);
+          this.ensureDriver(cid).wakeForPendingWork('resume');
+          return;
+        }
+        if (hitlPlan.kind === 'waiting') {
+          const surface = this.deps.getSurface();
+          const fb = resolveExecutionBindingOrThrow({
+            surface,
+            policy: this.bindingFallbackPolicy(),
+            sessionId: this.sessionId,
+            conversationId: cid,
+            profileId: conv.profileKey,
+            currentBinding: conv.activeBinding,
+          });
+          const activeConv: ConversationRecord = {
+            ...conv,
+            lifecycle: 'active',
+            pauseReason: undefined,
+            pauseNote: undefined,
+            activeBinding: fb.binding,
+            messageCount: hitlPlan.nextMessageCount,
+          };
+          const fallbackReasons = fb.fallbackReason === undefined
+            ? undefined
+            : new Map<string, BindingFallbackReason>([[cid, fb.fallbackReason]]);
+          this.commitInternal(
+            [...hitlPlan.preChanges, conversationChange(activeConv)],
+            fallbackReasons === undefined ? undefined : { fallbackReasons },
+          );
+          this.interactionChannel.adoptRecovered(hitlPlan.expiredInteractions);
+          this.registry.adoptConversation(activeConv);
+          this.registry.waitGraph.syncDelegations(collectActiveDelegationMirrorEdges(this.branchRecords));
+          this.ensureDriver(cid).resumeRecoveredPendingInteractions(hitlPlan.waitingItems);
+          return;
+        }
+        this.ensureDriver(cid).wakeForPendingWork('resume');
+      };
+
+      if (conversationId !== undefined) {
+        const conv = this.registry.peek(conversationId);
+        if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId });
+        if (this.isClosing(conversationId) || conv.lifecycle === 'closed') {
+          throw new ServiceError('conversation-closed', 409, { conversationId });
+        }
+        if (conv.lifecycle === 'idle' && hasIdleDrainableWork(conversationId)) {
+          const driver = this.ensureDriver(conversationId);
+          driver.syncFromRecord();
+          driver.wakeForPendingWork('queued');
+          return;
+        }
+        if (conv.lifecycle !== 'paused') {
+          throw new ServiceError('not-paused', 409, { conversationId, lifecycle: conv.lifecycle });
+        }
+        if (conv.pauseReason === 'quota_paused' && isSessionTokenWatermarkReached(actual, limit)) {
+          throw new ServiceError('session-token-quota-reached', 429, { limit, actual });
+        }
+        resumePausedConv(conversationId, conv);
+        return;
+      }
+
+      const targets = this.registry.all()
+        .filter(c => !this.isClosing(c.conversationId) && (c.lifecycle === 'paused' || (c.lifecycle === 'idle' && hasIdleDrainableWork(c.conversationId))))
+        .map(c => c.conversationId);
+
+      if (targets.length === 0) {
+        const fgId = this.registry.foregroundConversationId;
+        const fg = this.registry.peek(fgId);
+        if (fg === undefined || fg.lifecycle === 'closed' || this.isClosing(fgId)) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: fgId });
+        }
+        throw new ServiceError('not-paused', 409, { conversationId: fgId, lifecycle: fg.lifecycle });
+      }
+
+      // Atomic preflight across ALL targets BEFORE waking any conversation (zero partial wake/commit on 429).
+      for (const cid of targets) {
+        const conv = this.registry.peek(cid);
+        if (conv !== undefined && conv.lifecycle === 'paused' && conv.pauseReason === 'quota_paused' && isSessionTokenWatermarkReached(actual, limit)) {
+          throw new ServiceError('session-token-quota-reached', 429, { limit, actual });
+        }
+      }
 
       for (const cid of targets) {
         const conv = this.registry.peek(cid);
-        if (conv === undefined) throw new ServiceError('conversation-not-found', 404, { conversationId: cid });
-        if (this.isClosing(cid) || (conversationId !== undefined && conv.lifecycle === 'closed')) {
-          throw new ServiceError('conversation-closed', 409, { conversationId: cid });
-        }
+        if (conv === undefined) continue;
         if (conv.lifecycle === 'paused') {
-          if (conv.pauseReason === 'quota_paused' && isSessionTokenWatermarkReached(totalTokens, meta.maxSessionTokens)) {
-            throw new ServiceError('session-token-quota-reached', 429, {
-              totalTokens,
-              maxSessionTokens: meta.maxSessionTokens,
-            });
-          }
-          this.ensureDriver(cid).wakeForPendingWork('resume');
+          resumePausedConv(cid, conv);
         } else if (conv.lifecycle === 'idle' && hasIdleDrainableWork(cid)) {
           const driver = this.ensureDriver(cid);
           driver.syncFromRecord();
@@ -1052,6 +1196,9 @@ export class Session {
         commitChanges: (changes, opts) => this.commitInternal(changes, opts),
         syncAllDrivers: () => {
           for (const driver of this.drivers.values()) driver.syncFromRecord();
+        },
+        syncWaitGraphDelegations: () => {
+          this.registry.waitGraph.syncDelegations(collectActiveDelegationMirrorEdges(this.branchRecords));
         },
         isCompatible: () => this.implementationStatus()?.compatible ?? true,
         resumeConversationPendingInteractions: (cid, items) => {
@@ -1123,8 +1270,23 @@ export class Session {
     if (this.closed) throw new ServiceError('session-closed', 503);
   }
 
+  private isCoveredByDurableSubtreeClose(cid: string): boolean {
+    const targets = activeSubtreeCloseTargetIds(this.branchRecords);
+    if (targets.size === 0) return false;
+    for (const rootId of targets) {
+      if (rootId === cid || this.registry.isDescendant(rootId, cid)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasClosingBarrier(): boolean {
+    return this.closingConversations.size > 0 || hasActiveSubtreeCloseIntent(this.branchRecords);
+  }
+
   private isClosing(cid: string): boolean {
-    return (this.closingConversations.get(cid) ?? 0) > 0;
+    return (this.closingConversations.get(cid) ?? 0) > 0 || this.isCoveredByDurableSubtreeClose(cid);
   }
 
   private closeConversationSubtreeInternal(
@@ -1141,6 +1303,7 @@ export class Session {
         closingConversations: this.closingConversations,
         requireOpen: () => this.requireOpen(),
         requireCompatible: () => this.requireCompatible(),
+        getSurface: () => this.deps.getSurface(),
         getBranchRecords: () => this.branchRecords,
         commitInternal: (changes, opts) => this.commitInternal(changes, opts),
       },
@@ -1277,13 +1440,19 @@ export class Session {
     };
   }
 
+  private bindingFallbackPolicy(): BindingFallbackPolicy {
+    return this.deps.bindingFallback ?? DEFAULT_BINDING_FALLBACK;
+  }
+
   private timelineContext(): SessionTimelineContext {
     return {
+      sessionId: this.sessionId,
       journal: this.journal,
       commitMutex: this.commitMutex,
       registry: this.registry,
+      bindingFallback: this.bindingFallbackPolicy(),
       requireOpen: () => this.requireOpen(),
-      hasClosingConversations: () => this.closingConversations.size > 0,
+      hasClosingConversations: () => this.hasClosingBarrier(),
       computeOpenWork: () => this.computeOpenWork(),
       getBranchRecords: () => this.branchRecords,
       getSurface: () => this.deps.getSurface(),
@@ -1291,9 +1460,15 @@ export class Session {
       setAvailableHash: hash => {
         this.currentAvailableHash = hash;
       },
+      clearColdOpenDrifted: () => {
+        this.coldOpenDrifted = false;
+      },
       computeAvailableHash: seeds => this.deps.computeAvailableHash(seeds),
       implementationStatus: () => this.implementationStatus(),
-      commitInternal: changes => this.commitInternal(changes),
+      commitInternal: (changes, opts) => this.commitInternal(changes, opts),
+      emitBindingEvents: events => {
+        emitConversationBindingEvents(this.watchers, events);
+      },
       resetAndHydrateBranch: () => {
         this.drivers.clear();
         this.handles.clear();
@@ -1302,17 +1477,26 @@ export class Session {
     };
   }
 
-  private implementationStatus(): ImplementationView | null {
+  private implementationStatus(phaseOverride?: BindingFallbackPhase): ImplementationView | null {
     const raw = this.journal.records.get(BINDING_KEY);
     if (raw === undefined) return null;
     const binding: BindingRecord = checkedBinding(raw);
-    const integrity = checkSessionReferentialIntegrity(this.branchRecords, this.deps.getSurface());
+    const surface = this.deps.getSurface();
+    const phase: BindingFallbackPhase = phaseOverride ?? (this.coldOpenDrifted ? 'open' : 'execution');
+    const integrity = checkSessionReferentialIntegrity(this.branchRecords, surface, {
+      policy: this.bindingFallbackPolicy(),
+      sessionId: this.sessionId,
+      phase,
+      throwOnInvalidFallback: false,
+    });
     return {
       boundHash: binding.boundHash,
       availableHash: this.currentAvailableHash,
       compatible: binding.boundHash === this.currentAvailableHash && integrity.ok,
       ...(integrity.missingProfiles.length === 0 ? {} : { missingProfiles: integrity.missingProfiles }),
       ...(integrity.invalidModels.length === 0 ? {} : { invalidModels: integrity.invalidModels }),
+      ...(integrity.invalidEfforts.length === 0 ? {} : { invalidEfforts: integrity.invalidEfforts }),
+      ...(integrity.invalidFallbackBindings.length === 0 ? {} : { invalidFallbackBindings: integrity.invalidFallbackBindings }),
       ...(integrity.missingInstructionPresets.length === 0 ? {} : { missingInstructionPresets: integrity.missingInstructionPresets }),
       ...(integrity.missingSettlePresets.length === 0 ? {} : { missingSettlePresets: integrity.missingSettlePresets }),
     };
@@ -1326,7 +1510,7 @@ export class Session {
       interactionChannel: this.interactionChannel,
       inFlightSidebands: this.inFlightSidebands,
       closed: this.closed,
-      hasClosingConversations: this.closingConversations.size > 0,
+      hasClosingConversations: this.hasClosingBarrier(),
     });
   }
 
@@ -1340,7 +1524,11 @@ export class Session {
 
   private commitInternal(
     changes: readonly Change[],
-    options?: { readonly safePoint?: boolean; readonly emitWatch?: boolean },
+    options?: {
+      readonly safePoint?: boolean;
+      readonly emitWatch?: boolean;
+      readonly fallbackReasons?: ReadonlyMap<string, BindingFallbackReason>;
+    },
   ): number {
     if (this.closed) throw new ServiceError('session-closed', 503);
     let effectiveChanges: readonly Change[] = changes;
@@ -1349,7 +1537,13 @@ export class Session {
     const hasExplicitBinding = changes.some(c => c.id === BINDING_KEY);
     if (touchesConversation && !hasExplicitBinding && this.implementationStatus()?.compatible === true) {
       const candRecords = new OverlayRecords(this.branchRecords, changes);
-      const seeds = extractActiveBranchImplementationSeeds(candRecords, this.deps.getSurface().defaultProfileId);
+      const surface = this.deps.getSurface();
+      const seeds = extractActiveBranchImplementationSeeds(candRecords, surface.defaultProfileId, {
+        surface,
+        policy: this.bindingFallbackPolicy(),
+        sessionId: this.sessionId,
+        phase: 'execution',
+      });
       const nextHash = this.deps.computeAvailableHash(seeds);
       if (nextHash !== this.currentAvailableHash) {
         effectiveChanges = [...changes, { id: BINDING_KEY, value: bindingRecord(nextHash, now()) }];
@@ -1418,6 +1612,7 @@ export class Session {
         appendedBatch,
         prevAttemptStatuses,
         prevConvBindings,
+        options?.fallbackReasons,
       );
     }
     return seq;
@@ -1445,6 +1640,7 @@ export class Session {
       records: this.branchRecords,
       firstCommitSeq: id => this.journal.firstCommitSeq(id),
       getSurface: () => this.deps.getSurface(),
+      bindingFallback: this.bindingFallbackPolicy(),
       getOverrides: () => this.currentOverridesPair(),
       isCompatible: () => this.implementationStatus()?.compatible ?? true,
       acquireToolLease: def => this.deps.retirementTracker.acquire(def),
@@ -1455,13 +1651,14 @@ export class Session {
       getSessionMeta: () => this.registry.meta,
       getActiveCompactionView: cid => this.activeCompactionViewOf(cid),
       getAllCompactionViews: cid => this.allCompactionViewsOf(cid),
-      getSessionTotalTokens: () => cumulativeSessionTokens(this.branchRecords),
+      getConfirmedSessionTokensLowerBound: () => confirmedSessionTokensLowerBound(this.branchRecords),
       resolveSecret: async provider => await this.deps.resolveCredential(provider.auth.credentialRef),
       commitChanges: (changes, opts) => this.commitInternal(changes, opts),
       runWithCommitLock: fn => this.commitMutex.run(fn),
       adoptConversation: rec => this.registry.adoptConversation(rec),
       adoptMeta: meta => this.registry.adoptMeta(meta),
-      activeChildIds: cid => this.registry.activeChildIds(cid),
+      hasPendingAskUser: cid =>
+        this.interactionChannel.listPending({ conversationId: cid }).some(item => item.kind === 'ask_user'),
       isDescendant: (anc, tgt) => this.registry.isDescendant(anc, tgt),
       spawnChild: (parentId, turnId, callRef, args, signal) =>
         spawnChildConversation(
@@ -1489,6 +1686,24 @@ export class Session {
           args,
           signal,
         ),
+      delegateTask: (callerId, turnId, callRef, args) =>
+        delegateTaskToConversation(
+          {
+            commitMutex: this.commitMutex,
+            registry: this.registry,
+            drivers: this.drivers,
+            interactionChannel: this.interactionChannel,
+            requireOpen: () => this.requireOpen(),
+            isClosing: cid => this.isClosing(cid),
+            getBranchRecords: () => this.branchRecords,
+            commitInternal: changes => this.commitInternal(changes),
+            ensureDriver: cid => this.ensureDriver(cid),
+          },
+          callerId,
+          turnId,
+          callRef,
+          args,
+        ),
       runPeerSideband: (targetId, spec) => this.runSidebandOn(targetId, spec),
       wakePeer: (targetId, mode) => wakePeerConversation(this.registry, cid => this.ensureDriver(cid), targetId, mode),
       cancelSubtree: (targetId, requiredAncestor) =>
@@ -1505,6 +1720,8 @@ export class Session {
       configureDescendant: async (targetId, requiredAncestor, patch): Promise<ConfigureToolResult> => {
         const outcome = await executeSessionConfigure(
           {
+            sessionId: this.sessionId,
+            bindingFallback: this.bindingFallbackPolicy(),
             commitMutex: this.commitMutex,
             registry: this.registry,
             drivers: this.drivers,
@@ -1539,7 +1756,12 @@ export class Session {
         requested !== undefined && requested.length > 0 ? [...requested] : this.registry.childIds(callerId),
       snapshotObserveItem: (callerId, cid) =>
         buildObserveItem(
-          { registry: this.registry, branchRecords: this.branchRecords, surface: this.deps.getSurface() },
+          {
+            registry: this.registry,
+            branchRecords: this.branchRecords,
+            surface: this.deps.getSurface(),
+            isClosing: id => this.isClosing(id),
+          },
           callerId,
           cid,
         ),
@@ -1573,7 +1795,7 @@ export class Session {
       {
         registry: this.registry,
         requireOpen: () => this.requireOpen(),
-        isClosing: cid => this.isClosing(cid),
+        isClosing: cid => (this.closingConversations.get(cid) ?? 0) > 0,
         getBranchRecords: () => this.branchRecords,
         ensureDriver: cid => this.ensureDriver(cid),
         executeDirective: (cid, control, behaviors, opts) => this.executeDirective(cid, control, behaviors, opts),
@@ -1636,6 +1858,8 @@ export class Session {
   ): Promise<DirectiveResult> {
     return executeSessionDirective(
       {
+        sessionId: this.sessionId,
+        bindingFallback: this.bindingFallbackPolicy(),
         artifactsDir: this.artifactsDir,
         commitMutex: this.commitMutex,
         registry: this.registry,
@@ -1680,6 +1904,8 @@ export class Session {
   private createSidebandPort(conversationId: string): SidebandPort {
     return createSidebandPort(
       {
+        sessionId: this.sessionId,
+        bindingFallback: this.bindingFallbackPolicy(),
         protocol: this.deps.protocol,
         sessionSignal: this.sessionAbort.signal,
         artifactsDir: this.artifactsDir,

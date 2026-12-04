@@ -10,17 +10,19 @@ use tokio::sync::watch;
 use crate::definitions::SidebandToolsMode;
 use crate::errors::{Error, Result};
 use crate::runtime::context::compaction_plan::{
-    compaction_plan_schema, format_compaction_directive, validate_and_materialize_compaction_plan,
+    compaction_plan_schema, format_compaction_directive,
+    validate_and_materialize_compaction_plan_for_prefix,
 };
 use crate::runtime::context::selection::{
     entry_supported_efforts, lookup_catalog_model, validate_model_for_profile,
 };
-use crate::runtime::context::units::build_logical_units;
+use crate::runtime::context::units::{LogicalUnit, build_logical_units, project_effective_messages};
 use crate::runtime::host::SessionCore;
 use crate::runtime::sideband::{
-    SidebandCaptureContext, SidebandCommit, SidebandOptions, default_compaction_max_output_tokens,
-    run_sideband,
+    SidebandBuiltDirective, SidebandCaptureContext, SidebandCommit, SidebandOptions,
+    default_compaction_max_output_tokens, run_sideband,
 };
+use crate::surface::{BindingFallbackPhase, resolve_binding_with_fallback};
 use crate::util::time::now;
 
 /// Optional host parameters for manual `Session::compact` / `ConversationHandle::compact`.
@@ -188,17 +190,25 @@ impl ConversationCompactor {
                 Error::new("profile-not-found", 404).with_details(json!({"profileId": profile_key}))
             })?;
             let comp_cfg = profile.context.as_ref().and_then(|c| c.compaction.as_ref());
-            let active_model = conv["activeBinding"]["model"]
-                .as_str()
-                .unwrap_or(profile.models.default.as_str());
-            let bg_model = comp_cfg
-                .and_then(|c| c.model.as_deref())
-                .unwrap_or(active_model);
+            let bg_model = if let Some(cm) = comp_cfg.and_then(|c| c.model.as_deref()) {
+                cm.to_owned()
+            } else {
+                resolve_binding_with_fallback(
+                    &surface_snap,
+                    session.binding_fallback(),
+                    BindingFallbackPhase::Execution,
+                    session.session_id(),
+                    conversation_id,
+                    profile,
+                    &conv["activeBinding"],
+                )?
+                .model
+            };
             let bg_prompt = comp_cfg.and_then(|c| c.prompt.as_deref()).map(str::trim);
             let bg_tools_mode = comp_cfg
                 .and_then(|c| c.tools_mode)
                 .unwrap_or(SidebandToolsMode::Inherit);
-            let (_, bg_entry) = lookup_catalog_model(&surface_snap.providers, bg_model)?;
+            let (_, bg_entry) = lookup_catalog_model(&surface_snap.providers, &bg_model)?;
             let bg_entry_max = bg_entry["maxOutputTokens"].as_u64().unwrap_or(4096);
             let bg_supported = entry_supported_efforts(bg_entry);
             let bg_effort: Option<&str> = comp_cfg
@@ -213,7 +223,7 @@ impl ConversationCompactor {
                 return Ok(false);
             };
 
-            let chosen_model = opts.model.as_deref().unwrap_or(bg_model);
+            let chosen_model = opts.model.as_deref().unwrap_or(bg_model.as_str());
             let chosen_entry = if let Some(ref explicit_m) = opts.model {
                 if comp_cfg.and_then(|c| c.model.as_deref()) == Some(explicit_m.as_str()) {
                     lookup_catalog_model(&surface_snap.providers, explicit_m)?.1
@@ -258,7 +268,7 @@ impl ConversationCompactor {
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|p| Some(p) != bg_prompt)
-                || opts.model.as_deref().is_some_and(|m| m != bg_model)
+                || opts.model.as_deref().is_some_and(|m| m != bg_model.as_str())
                 || opts.tools_mode.is_some_and(|tm| tm != bg_tools_mode)
                 || opts.effort.as_deref().is_some_and(|e| Some(e) != bg_effort)
                 || opts.max_output_tokens.is_some_and(|m| m != bg_max_out);
@@ -316,13 +326,23 @@ impl ConversationCompactor {
         };
 
         let started_snap_seq: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
-        let early_noop_reason: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let early_exit_outcome: Arc<Mutex<Option<(&'static str, &'static str)>>> =
+            Arc::new(Mutex::new(None));
+        let selected_prefix: Arc<Mutex<Option<(usize, u64)>>> = Arc::new(Mutex::new(None));
         let snap_seq_cb = Arc::clone(&started_snap_seq);
-        let early_noop_cb = Arc::clone(&early_noop_reason);
+        let early_exit_cb = Arc::clone(&early_exit_outcome);
+        let selected_prefix_cb = Arc::clone(&selected_prefix);
         let sess_ev = Arc::clone(session);
         let cid_ev = conversation_id.to_owned();
         let focus_for_builder = manual_focus;
         let prompt_for_builder = manual_prompt;
+
+        fn collect_unit_messages(units: &[LogicalUnit]) -> Vec<Value> {
+            units
+                .iter()
+                .flat_map(|u| u.messages.iter().cloned())
+                .collect()
+        }
 
         // P1-2③: RAII guard ensuring ANY task that emitted `compaction_started` ALWAYS emits a paired
         // `compaction_settled` even if aborted mid-flight via `JoinHandle::abort()` (e.g. focused preemption)!
@@ -355,48 +375,115 @@ impl ConversationCompactor {
             disarmed: false,
         };
 
-        // P1-6: Build units & compaction directive atomically inside run_sideband's SINGLE commit lock!
-        let directive_builder = Arc::new(move |cap: &SidebandCaptureContext<'_>| -> Option<String> {
-            if cap.target_closed || cap.conv["lifecycle"].as_str() == Some("closed") {
-                return None;
-            }
-            let (units, _, _) = build_logical_units(cap.closed_msgs, cap.comp_view);
-            *snap_seq_cb.lock().unwrap() = Some(cap.snapshot_seq);
-            let mut started_ev = json!({
-                "type": "compaction_started",
-                "conversationId": cid_ev,
-                "trigger": trigger,
-                "snapshotSeq": cap.snapshot_seq,
-            });
-            if let Some(ref f) = focus_for_builder {
-                started_ev["focus"] = json!(f);
-            }
-            sess_ev.emit_watch(started_ev);
-            if units.is_empty() {
-                *early_noop_cb.lock().unwrap() = Some("no-units");
-                return None;
-            }
-            let custom = prompt_for_builder.as_deref().or_else(|| {
-                cap.profile
-                    .context
-                    .as_ref()
-                    .and_then(|c| c.compaction.as_ref())
-                    .and_then(|c| c.prompt.as_deref())
-            });
-            Some(format_compaction_directive(
-                &units,
-                custom,
-                focus_for_builder.as_deref(),
-            ))
-        });
+        // P1-6: Build units, fit longest prefix `[u_1..u_k]` into the compaction model's
+        // `available_input_tokens`, and construct the directive atomically inside `run_sideband`'s
+        // SINGLE commit lock!
+        let directive_builder = Arc::new(
+            move |cap: &SidebandCaptureContext<'_>| -> Option<SidebandBuiltDirective> {
+                if cap.target_closed || cap.conv["lifecycle"].as_str() == Some("closed") {
+                    return None;
+                }
+                let (units, _, _) = build_logical_units(cap.closed_msgs, cap.comp_view);
+                *snap_seq_cb.lock().unwrap() = Some(cap.snapshot_seq);
+                let mut started_ev = json!({
+                    "type": "compaction_started",
+                    "conversationId": cid_ev,
+                    "trigger": trigger,
+                    "snapshotSeq": cap.snapshot_seq,
+                });
+                if let Some(ref f) = focus_for_builder {
+                    started_ev["focus"] = json!(f);
+                }
+                sess_ev.emit_watch(started_ev);
+                if units.is_empty() {
+                    *early_exit_cb.lock().unwrap() = Some(("noop", "no-units"));
+                    return None;
+                }
+                let custom = prompt_for_builder.as_deref().or_else(|| {
+                    cap.profile
+                        .context
+                        .as_ref()
+                        .and_then(|c| c.compaction.as_ref())
+                        .and_then(|c| c.prompt.as_deref())
+                });
+                let full_directive =
+                    format_compaction_directive(&units, custom, focus_for_builder.as_deref());
+                let full_projected = project_effective_messages(
+                    cap.closed_msgs,
+                    cap.comp_view,
+                    cap.staged_events,
+                );
+                let full_est = (cap.estimate_wire_tokens)(&full_projected, &full_directive)
+                    .unwrap_or(u64::MAX);
+                if full_est <= cap.available_input_tokens {
+                    *selected_prefix_cb.lock().unwrap() = Some((units.len(), cap.snapshot_seq));
+                    return Some(SidebandBuiltDirective {
+                        prompt: full_directive,
+                        projected_override: None,
+                    });
+                }
+
+                // Full closed history overflows the compaction model's available input budget:
+                // check whether even `[u_1]` fits, then binary-search the longest fitting prefix
+                // `[u_1..u_k]` (`1 <= k <= N`).
+                let first_proj = collect_unit_messages(&units[..1]);
+                let first_dir =
+                    format_compaction_directive(&units[..1], custom, focus_for_builder.as_deref());
+                let first_est =
+                    (cap.estimate_wire_tokens)(&first_proj, &first_dir).unwrap_or(u64::MAX);
+                if first_est > cap.available_input_tokens {
+                    *early_exit_cb.lock().unwrap() =
+                        Some(("failed", "compaction-input-too-large"));
+                    return None;
+                }
+
+                let mut best_k = 1usize;
+                let mut best_proj = first_proj;
+                let mut best_dir = first_dir;
+                let mut lo = 2usize;
+                let mut hi = units.len();
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let cand_proj = collect_unit_messages(&units[..mid]);
+                    let cand_dir = format_compaction_directive(
+                        &units[..mid],
+                        custom,
+                        focus_for_builder.as_deref(),
+                    );
+                    let cand_est =
+                        (cap.estimate_wire_tokens)(&cand_proj, &cand_dir).unwrap_or(u64::MAX);
+                    if cand_est <= cap.available_input_tokens {
+                        best_k = mid;
+                        best_proj = cand_proj;
+                        best_dir = cand_dir;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let covered_seq = if best_k == units.len() {
+                    cap.snapshot_seq
+                } else {
+                    (cap.msg_commit_seq)(units[best_k - 1].end_msg_index)
+                        .unwrap_or(cap.snapshot_seq)
+                };
+                *selected_prefix_cb.lock().unwrap() = Some((best_k, covered_seq));
+                Some(SidebandBuiltDirective {
+                    prompt: best_dir,
+                    projected_override: Some(best_proj),
+                })
+            },
+        );
 
         let plan_outcome_slot: Arc<Mutex<Option<PlanOutcome>>> = Arc::new(Mutex::new(None));
         let stop_reason_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let outcome_cb = Arc::clone(&plan_outcome_slot);
         let stop_cb = Arc::clone(&stop_reason_slot);
+        let selected_prefix_complete = Arc::clone(&selected_prefix);
         let on_complete = Arc::new(move |result: Value, commit: Arc<SidebandCommit>| {
             let outcome_inner = Arc::clone(&outcome_cb);
             let stop_inner = Arc::clone(&stop_cb);
+            let prefix_meta = *selected_prefix_complete.lock().unwrap();
             Box::pin(async move {
                 if let Some(sr) = result["stop"].as_str() {
                     *stop_inner.lock().unwrap() = Some(sr.to_owned());
@@ -410,12 +497,14 @@ impl ConversationCompactor {
                 let existing = result
                     .get("existingCompactionView")
                     .filter(|v| v.is_object());
-                match validate_and_materialize_compaction_plan(
+                match validate_and_materialize_compaction_plan_for_prefix(
                     plan,
                     &closed_msgs,
                     existing,
                     snap_seq,
                     &now(),
+                    prefix_meta.map(|(k, _)| k),
+                    prefix_meta.map(|(_, seq)| seq),
                 ) {
                     Ok(view) => {
                         *outcome_inner.lock().unwrap() =
@@ -573,17 +662,17 @@ impl ConversationCompactor {
             }
             Ok(None) => {
                 if was_started {
-                    let reason = early_noop_reason
+                    let (status, reason) = early_exit_outcome
                         .lock()
                         .unwrap()
                         .take()
-                        .unwrap_or("no-units");
+                        .unwrap_or(("noop", "no-units"));
                     session.emit_watch(json!({
                         "type": "compaction_settled",
                         "conversationId": conversation_id,
                         "trigger": trigger,
                         "compacted": false,
-                        "status": "noop",
+                        "status": status,
                         "reason": reason,
                     }));
                 }

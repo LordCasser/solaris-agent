@@ -87,6 +87,9 @@ impl Protocol for MockProtocol {
         }
         if ev.get("usage").is_none() {
             ev["usage"] = json!({"input": 10, "output": 5});
+            if ev.get("finalFields").is_none() {
+                ev["finalFields"] = json!(["input", "output"]);
+            }
         }
         let text_delta = ev["text"].as_str().unwrap_or("").to_owned();
         let mut events = Vec::new();
@@ -99,11 +102,11 @@ impl Protocol for MockProtocol {
 }
 
 pub fn text_reply(text: &str) -> Value {
-    json!({"text": text, "stop": "stop", "usage": {"input": 10, "output": 5}})
+    json!({"text": text, "stop": "stop", "usage": {"input": 10, "output": 5}, "finalFields": ["input", "output"]})
 }
 
 pub fn tool_reply(calls: Vec<Value>) -> Value {
-    json!({"text": "", "stop": "tools", "toolCalls": calls, "usage": {"input": 10, "output": 5}})
+    json!({"text": "", "stop": "tools", "toolCalls": calls, "usage": {"input": 10, "output": 5}, "finalFields": ["input", "output"]})
 }
 
 pub fn err_code(err: Error) -> String {

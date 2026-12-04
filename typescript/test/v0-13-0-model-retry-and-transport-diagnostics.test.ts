@@ -6,6 +6,7 @@
  *  - Code-keyed publicDiagnostics(code, details) & L2 runAttempt empty-stream + strict preemption precedence
  *  - Multi-attempt in-step retry loop across turn/sideband/probe/compaction/recall, 17th Watch event attempt_retry, mid-stream hadDelta & retryOnMidStream, credential rotation, 0ms sleep preemption, maxTurnModelCalls non-masking/non-leak, turnDurationMs bounds, sideband sleep-cancel guard, multi-attempt recovery, and 15-code protocol-vs-table parity. */
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { execFileSync, spawn } from 'node:child_process';
 import http from 'node:http';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -1282,7 +1283,7 @@ test('v0.13.0 P6: stream-idle-timeout retries and recovers, and context-overflow
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0]!, endUnitId: units.at(-1)!, summary: 'Compacted after overflow.' }],
+            spans: [{ action: 'compact', startUnitId: units[0]!, endUnitId: units.at(-1)!, summary: 'Compacted after overflow.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -1404,7 +1405,7 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0]!, endUnitId: units.at(-1)!, summary: 'Aux compacted.' }],
+            spans: [{ action: 'compact', startUnitId: units[0]!, endUnitId: units.at(-1)!, summary: 'Aux compacted.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -1612,9 +1613,9 @@ test('v0.13.0 P7: recover() settles orphaned pending attempt:2 without touching 
   // Simulate crash leaving attempt:<ref>:1 failed and attempt:<ref>:2 pending on the active branch!
   const orphanReqRef = 'req-orphan-multi';
   const decorated = decorateTimeline(
-    s.journal.records,
-    s.journal.records,
-    s.journal.seq + 1,
+    getSessionJournalForInternal(s).records,
+    getSessionJournalForInternal(s).records,
+    getSessionJournalForInternal(s).seq + 1,
     [
       {
         id: `request:${orphanReqRef}`,
@@ -1636,19 +1637,19 @@ test('v0.13.0 P7: recover() settles orphaned pending attempt:2 without touching 
       },
     ],
   );
-  s.journal.append(decorated.changes);
+  getSessionJournalForInternal(s).append(decorated.changes);
   await s.close();
 
   const reopened = await srv.openSession('rec-multi');
   const report = await reopened.recover();
   assert.equal(report.settledAttempts, 1);
-  const att1 = reopened.journal.records.get(`attempt:${orphanReqRef}:1`) as Record<string, unknown>;
-  const att2 = reopened.journal.records.get(`attempt:${orphanReqRef}:2`) as Record<string, unknown>;
+  const att1 = getSessionJournalForInternal(reopened).records.get(`attempt:${orphanReqRef}:1`) as Record<string, unknown>;
+  const att2 = getSessionJournalForInternal(reopened).records.get(`attempt:${orphanReqRef}:2`) as Record<string, unknown>;
   assert.equal((att1.error as Record<string, unknown>).code, 'transport');
   assert.equal(att1.number, 1);
   assert.equal(att2.status, 'failed');
   assert.equal(att2.number, 2);
-  assert.equal((att2.error as Record<string, unknown>).code, 'stop-unknown');
+  assert.equal((att2.error as Record<string, unknown>).code, 'interrupted-by-crash');
   await reopened.close();
   await srv.close();
 

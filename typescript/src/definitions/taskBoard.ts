@@ -40,7 +40,6 @@ export type TaskBoardRecord = {
 };
 
 export type TaskBoardNoticeProjection = {
-  readonly callId: string;
   readonly reason: 'initial' | 'compacted' | 'stale';
   readonly rev: number;
   readonly content: string;

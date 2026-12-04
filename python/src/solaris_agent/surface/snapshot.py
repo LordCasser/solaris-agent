@@ -39,6 +39,7 @@ from ..definitions.tool import (
     ToolDelivery,
     ToolGroupUpdate,
     VALID_TOOL_DELIVERIES,
+    is_reserved_tool_name,
     is_valid_group_pattern,
     tool_descriptor,
     tool_fingerprint,
@@ -82,6 +83,118 @@ class ToolGroupState:
     tool_names: tuple[str, ...]
 
 
+def resolve_fallback_effort(profile: Any, target_entry: dict[str, Any]) -> str | None:
+    """3-tier built-in fallback effort rule (used ONLY for ``binding_fallback`` and ``model_defaults().profiles[*].fallbackEffort``):
+
+    1. ``profile.models.defaultEffort`` if configured and supported by ``target_entry``;
+    2. else the sole entry ``supported[0]`` if ``len(supported) == 1``;
+    3. else ``None`` (omit ``effort`` on the wire and defer to the upstream LLM service default).
+    """
+    supported = list(target_entry.get("reasoningEfforts") or ())
+    def_effort = profile.models.get("defaultEffort") if profile is not None else None
+    if isinstance(def_effort, str) and def_effort in supported:
+        return def_effort
+    if len(supported) == 1:
+        return supported[0]
+    return None
+
+
+def _build_model_defaults_snapshot(
+    *,
+    generation: int,
+    default_profile_id: str,
+    providers: dict[str, dict[str, Any]],
+    profiles: dict[str, ProfileDefinition],
+) -> dict[str, Any]:
+    """Precompute O(providers + models + profiles) zero-secret ``model_defaults`` snapshot for one generation."""
+    models_out: dict[str, dict[str, Any]] = {}
+    catalog_entries: dict[str, dict[str, Any]] = {}
+    for prov_id in sorted(providers):
+        prov = providers[prov_id]
+        prov_type = prov["type"]
+        for entry in sorted(prov["models"], key=lambda e: e["id"]):
+            mkey = f"{prov_id}/{entry['id']}"
+            catalog_entries[mkey] = entry
+            raw_override_type = entry.get("type")
+            protocol = (
+                raw_override_type
+                if isinstance(raw_override_type, str) and raw_override_type
+                else prov_type
+            )
+            models_out[mkey] = {
+                "model": mkey,
+                "providerId": prov_id,
+                "protocol": protocol,
+                "contextTokens": int(entry["contextTokens"]),
+                "maxOutputTokens": int(entry["maxOutputTokens"]),
+                "reasoningEfforts": list(entry.get("reasoningEfforts") or ()),
+                "inputModalities": list(entry.get("inputModalities") or ("text",)),
+            }
+
+    profiles_out: dict[str, dict[str, Any]] = {}
+    for prof_id in sorted(profiles):
+        prof = profiles[prof_id]
+        default_model = prof.models["default"]
+        raw_allowed = prof.models.get("allowed")
+        allowed_models = list(raw_allowed) if raw_allowed is not None else [default_model]
+        raw_def_eff = prof.models.get("defaultEffort")
+        default_effort = raw_def_eff if isinstance(raw_def_eff, str) and raw_def_eff else None
+        raw_def_max = prof.models.get("maxOutputTokens")
+        default_max_out = int(raw_def_max) if type(raw_def_max) is int else None
+        default_entry = catalog_entries.get(default_model)
+        fb_effort = (
+            resolve_fallback_effort(prof, default_entry)
+            if default_entry is not None
+            else None
+        )
+        profiles_out[prof_id] = {
+            "profileId": prof_id,
+            "defaultModel": default_model,
+            "defaultEffort": default_effort,
+            "fallbackEffort": fb_effort,
+            "defaultMaxOutputTokens": default_max_out,
+            "allowedModels": allowed_models,
+        }
+
+    return {
+        "generation": int(generation),
+        "defaultProfileId": default_profile_id,
+        "profiles": profiles_out,
+        "models": models_out,
+    }
+
+
+def clone_model_defaults_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+    """Return a fast mutation-isolated copy of a precomputed ``model_defaults`` snapshot."""
+    return {
+        "generation": snap["generation"],
+        "defaultProfileId": snap["defaultProfileId"],
+        "profiles": {
+            pid: {
+                "profileId": p["profileId"],
+                "defaultModel": p["defaultModel"],
+                "defaultEffort": p["defaultEffort"],
+                "fallbackEffort": p["fallbackEffort"],
+                "defaultMaxOutputTokens": p["defaultMaxOutputTokens"],
+                "allowedModels": list(p["allowedModels"]),
+            }
+            for pid, p in snap["profiles"].items()
+        },
+        "models": {
+            mkey: {
+                "model": m["model"],
+                "providerId": m["providerId"],
+                "protocol": m["protocol"],
+                "contextTokens": m["contextTokens"],
+                "maxOutputTokens": m["maxOutputTokens"],
+                "reasoningEfforts": list(m["reasoningEfforts"]),
+                "inputModalities": list(m["inputModalities"]),
+            }
+            for mkey, m in snap["models"].items()
+        },
+    }
+
+
 @dataclass(frozen=True)
 class HostSurfaceSnapshot:
     """Immutable versioned catalog snapshot owned by AgentServer."""
@@ -100,6 +213,7 @@ class HostSurfaceSnapshot:
     skill_digests: dict[str, tuple[str, int]]
     workspace_instructions: str | None
     canonical_descriptor: dict[str, Any]
+    model_defaults: dict[str, Any]
 
 
 def _normalize_group_update(group_id: str, raw: Any) -> ToolGroupState:
@@ -140,7 +254,7 @@ def _normalize_group_update(group_id: str, raw: Any) -> ToolGroupState:
     for tdef in raw_tools:
         if not isinstance(tdef, ToolDefinition):
             raise ServiceError("invalid-tool", 400, {"group": group_id})
-        if tdef.name in RESERVED_TOOL_NAMES:
+        if is_reserved_tool_name(tdef.name):
             raise ServiceError("reserved-tool-name", 400, {"tool": tdef.name})
         if tdef.group is not None and tdef.group != group_id:
             raise ServiceError(
@@ -380,7 +494,7 @@ def build_surface_snapshot(
 
     mcp_core: dict[str, ToolDefinition] = {}
     for name, tdef in (startup_mcp_tools or {}).items():
-        if name in RESERVED_TOOL_NAMES:
+        if is_reserved_tool_name(name):
             raise ServiceError("reserved-tool-name", 400, {"tool": name})
         if name in mcp_core:
             raise ServiceError(
@@ -401,7 +515,7 @@ def build_surface_snapshot(
     for tdef in registered_tools:
         if not isinstance(tdef, ToolDefinition):
             raise ServiceError("invalid-tool", 400)
-        if tdef.name in RESERVED_TOOL_NAMES:
+        if is_reserved_tool_name(tdef.name):
             raise ServiceError("reserved-tool-name", 400, {"tool": tdef.name})
         if tdef.group is not None and tdef.group != DEFAULT_TOOL_GROUP:
             raise ServiceError(
@@ -607,6 +721,13 @@ def build_surface_snapshot(
         skill_digests=skill_digests,
     )
 
+    model_defaults_snap = _build_model_defaults_snapshot(
+        generation=generation,
+        default_profile_id=eff_default_profile_id,
+        providers=provider_map,
+        profiles=profile_map,
+    )
+
     return HostSurfaceSnapshot(
         generation=generation,
         providers=provider_map,
@@ -622,6 +743,7 @@ def build_surface_snapshot(
         skill_digests=skill_digests,
         workspace_instructions=workspace_instructions,
         canonical_descriptor=canonical_desc,
+        model_defaults=model_defaults_snap,
     )
 
 
@@ -737,6 +859,11 @@ def compose_turn_surface(
             all_tools[t.name] = t
             fingerprints[t.name] = live_surface.tool_fingerprints[t.name]
 
+    composed_model_defaults = (
+        pinned_core.model_defaults
+        if live_surface.generation == pinned_core.generation
+        else {**pinned_core.model_defaults, "generation": int(live_surface.generation)}
+    )
     return HostSurfaceSnapshot(
         generation=live_surface.generation,
         providers=pinned_core.providers,
@@ -752,6 +879,7 @@ def compose_turn_surface(
         skill_digests=pinned_core.skill_digests,
         workspace_instructions=pinned_core.workspace_instructions,
         canonical_descriptor=pinned_core.canonical_descriptor,
+        model_defaults=composed_model_defaults,
     )
 
 

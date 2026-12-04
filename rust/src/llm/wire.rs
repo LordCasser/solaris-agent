@@ -55,7 +55,7 @@ const GENERIC_OVERFLOW_ERROR_TYPES: [&str; 4] = [
     "api_error",
 ];
 
-const HIGH_CONFIDENCE_OVERFLOW_PHRASES: [&str; 10] = [
+const HIGH_CONFIDENCE_OVERFLOW_PHRASES: [&str; 8] = [
     "context length exceeded",
     "maximum context length",
     "prompt is too long",
@@ -64,8 +64,6 @@ const HIGH_CONFIDENCE_OVERFLOW_PHRASES: [&str; 10] = [
     "exceed context limit",
     "context window exceeded",
     "input is too long",
-    "request exceeds the maximum size",
-    "request size exceeds",
 ];
 
 const GUARDED_OVERFLOW_PHRASES: [&str; 3] = [
@@ -73,6 +71,13 @@ const GUARDED_OVERFLOW_PHRASES: [&str; 3] = [
     "token limit exceeded",
     "request too large",
 ];
+
+const SIZE_GUARDED_OVERFLOW_PHRASES: [&str; 2] = [
+    "request exceeds the maximum size",
+    "request size exceeds",
+];
+
+const CONTEXT_EVIDENCE_WORDS: [&str; 3] = ["token", "context", "prompt"];
 
 const OVERFLOW_EXCLUSION_GUARDS: [&str; 8] = [
     "per minute",
@@ -94,6 +99,15 @@ pub(crate) fn is_context_overflow_message(msg: &str) -> bool {
         return false;
     }
     let lower = msg.to_ascii_lowercase();
+    // 1. Global upfront exclusion guard prevents rate-limit, quota, and max-output-token errors
+    //    from being misclassified as `context-overflow` even if they share generic phrasing.
+    if OVERFLOW_EXCLUSION_GUARDS
+        .iter()
+        .any(|guard| lower.contains(guard))
+    {
+        return false;
+    }
+    // 2. High-confidence context-window overflow phrases & explicit token comparison patterns.
     if HIGH_CONFIDENCE_OVERFLOW_PHRASES
         .iter()
         .any(|phrase| lower.contains(phrase))
@@ -103,12 +117,19 @@ pub(crate) fn is_context_overflow_message(msg: &str) -> bool {
     if lower.contains(" tokens >") && (lower.contains("maximum") || lower.contains("limit")) {
         return true;
     }
+    // 3. Guarded generic overflow phrases and byte/size phrases requiring explicit token/context/prompt evidence.
     if GUARDED_OVERFLOW_PHRASES
         .iter()
         .any(|phrase| lower.contains(phrase))
-        && !OVERFLOW_EXCLUSION_GUARDS
+    {
+        return true;
+    }
+    if SIZE_GUARDED_OVERFLOW_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+        && CONTEXT_EVIDENCE_WORDS
             .iter()
-            .any(|guard| lower.contains(guard))
+            .any(|word| lower.contains(word))
     {
         return true;
     }

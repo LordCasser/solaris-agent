@@ -316,13 +316,13 @@ impl MessageSummariesOptions {
 pub struct MessageSummary {
     pub index: u64,
     pub role: String,
+    pub event: Option<String>,
     pub turn_id: Option<String>,
     pub created_at: Option<String>,
     pub has_tool_calls: bool,
     pub tool_call_count: usize,
     pub content_bytes: usize,
     pub preview: String,
-    pub synthetic: bool,
     pub call_ref: Option<String>,
     pub name: Option<String>,
     pub is_error: Option<bool>,
@@ -339,8 +339,12 @@ impl MessageSummary {
             "toolCallCount": self.tool_call_count,
             "contentBytes": self.content_bytes,
             "preview": self.preview,
-            "synthetic": self.synthetic,
         });
+        if self.role == "event"
+            && let Some(ref ev) = self.event
+        {
+            obj["event"] = json!(ev);
+        }
         if self.role == "tool" {
             if let Some(ref cr) = self.call_ref {
                 obj["callRef"] = json!(cr);
@@ -1759,7 +1763,7 @@ fn validate_summaries_options(opts: &MessageSummariesOptions) -> Result<Option<H
     if let Some(ref roles) = opts.roles {
         let mut set = HashSet::with_capacity(roles.len());
         for r in roles {
-            if !matches!(r.as_str(), "user" | "assistant" | "tool" | "system") {
+            if !matches!(r.as_str(), "user" | "assistant" | "tool" | "event" | "system") {
                 return Err(Error::new("invalid-arguments", 400)
                     .with_details(json!({"field": "roles", "role": r})));
             }
@@ -1835,16 +1839,17 @@ pub(crate) fn project_message_summaries(
         .map(|slot| {
             let m = &slot.meta;
             let is_tool = m.role == "tool";
+            let is_event = m.role == "event";
             MessageSummary {
                 index: m.index,
                 role: m.role.clone(),
+                event: if is_event { m.event.clone() } else { None },
                 turn_id: m.turn_id.clone(),
                 created_at: if is_tool { None } else { m.created_at.clone() },
                 has_tool_calls: m.has_tool_calls,
                 tool_call_count: m.tool_call_count as usize,
                 content_bytes: m.content_bytes as usize,
                 preview: truncate_unicode_scalars(&m.preview, opts.max_preview_chars),
-                synthetic: m.synthetic,
                 call_ref: if is_tool { m.call_ref.clone() } else { None },
                 name: if is_tool { m.name.clone() } else { None },
                 is_error: if is_tool { m.is_error } else { None },

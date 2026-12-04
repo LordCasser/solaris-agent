@@ -9,6 +9,7 @@ import {
   CALL_PREFIX,
   REQUEST_PREFIX,
   type BranchMetaView,
+  type CalibrationSampleSlot,
   type IndexedAttemptSlot,
   type IndexedCallSlot,
   type IndexedLifecycleSlot,
@@ -40,6 +41,7 @@ export class SecondaryMetaIndex {
   private readonly callSlotsByRef = new Map<string, IndexedCallSlot[]>();
   private readonly callRefsByCid = new Map<string, Set<string>>();
   private readonly attemptSlotsByKey = new Map<string, IndexedAttemptSlot[]>();
+  private readonly attemptsBySeq = new Map<number, IndexedAttemptSlot[]>();
   private readonly requestSlotsByRef = new Map<string, IndexedRequestSlot[]>();
   private readonly requestRefsByCid = new Map<string, Set<string>>();
   private readonly lifecycleSlotsById = new Map<string, IndexedLifecycleSlot[]>();
@@ -61,6 +63,7 @@ export class SecondaryMetaIndex {
     this.callSlotsByRef.clear();
     this.callRefsByCid.clear();
     this.attemptSlotsByKey.clear();
+    this.attemptsBySeq.clear();
     this.requestSlotsByRef.clear();
     this.requestRefsByCid.clear();
     this.lifecycleSlotsById.clear();
@@ -153,13 +156,19 @@ export class SecondaryMetaIndex {
     }
 
     if (meta.attempts !== undefined) {
+      const rowAttemptSlots: IndexedAttemptSlot[] = [];
       for (const att of meta.attempts) {
         let slots = this.attemptSlotsByKey.get(att.key);
         if (slots === undefined) {
           slots = [];
           this.attemptSlotsByKey.set(att.key, slots);
         }
-        slots.push({ seq, digest: digestById.get(att.key) ?? '', meta: att });
+        const indexedSlot: IndexedAttemptSlot = { seq, digest: digestById.get(att.key) ?? '', meta: att };
+        slots.push(indexedSlot);
+        rowAttemptSlots.push(indexedSlot);
+      }
+      if (rowAttemptSlots.length > 0) {
+        this.attemptsBySeq.set(seq, rowAttemptSlots);
       }
     }
 
@@ -198,6 +207,26 @@ export class SecondaryMetaIndex {
     const first = this.versionSeqs.get(id)?.[0];
     if (first === undefined || !(first <= untilSeq)) return undefined;
     return first;
+  }
+
+  /** Earliest commit seq of `id` visible on `branchSeqs` (`O(1)` for unique-birth records like `request:<ref>`). */
+  firstVisibleSeq(id: string, branchSeqs: ReadonlySet<number> | null): number | undefined {
+    const seqs = this.versionSeqs.get(id);
+    if (seqs === undefined || seqs.length === 0) return undefined;
+    if (branchSeqs === null) return seqs[0];
+    for (let i = 0; i < seqs.length; i += 1) {
+      if (branchSeqs.has(seqs[i]!)) return seqs[i]!;
+    }
+    return undefined;
+  }
+
+  /** Attempt metadata slots committed in exact row `seq` (`O(1)` for incremental calibration slot updates). */
+  attemptsAtSeq(seq: number): readonly IndexedAttemptSlot[] | undefined {
+    return this.attemptsBySeq.get(seq);
+  }
+
+  get currentRevision(): number {
+    return this.revision;
   }
 
   /** Latest physical `RequestMeta` for `requestRef` across all branches (immutable UUID). */
@@ -404,6 +433,8 @@ export class SecondaryMetaIndex {
  *  Automatically attaches a `BranchMetaView` so hot paths hit `SecondaryMetaIndex` with zero `pread`s. */
 export class LazyBranchView implements ReadonlyMap<string, unknown> {
   private branchSeqs: Set<number> | null;
+  private calibrationByCid: Map<string, CalibrationSampleSlot> | null = null;
+  private calibrationLinearRevision = -1;
 
   constructor(
     private readonly host: LazyBranchHost,
@@ -419,6 +450,7 @@ export class LazyBranchView implements ReadonlyMap<string, unknown> {
       firstCallChangeIndex: callRef => self.host.secondaryIndex.firstCallChangeIndex(callRef),
       attempts: () => self.host.secondaryIndex.attempts(self.branchSeqs),
       attemptByKey: key => self.host.secondaryIndex.attemptByKey(key, self.branchSeqs),
+      latestCalibrationSample: cid => self.latestCalibrationSample(cid),
       allPhysicalAttempts: () => self.host.secondaryIndex.allPhysicalAttempts(),
       requests: cid => self.host.secondaryIndex.requests(self.branchSeqs, cid),
       allPhysicalRequests: () => self.host.secondaryIndex.allPhysicalRequests(),
@@ -431,16 +463,78 @@ export class LazyBranchView implements ReadonlyMap<string, unknown> {
     attachBranchMetaView(this, metaView);
   }
 
+  private considerCalibrationSlot(
+    map: Map<string, CalibrationSampleSlot>,
+    slot: IndexedAttemptSlot,
+  ): void {
+    const m = slot.meta;
+    if (m.conversationId === null || m.purpose !== 'turn' || m.status === 'pending') return;
+    if (!m.finalFields?.includes('input')) return;
+    const input = m.usage?.input;
+    if (typeof input !== 'number' || !Number.isSafeInteger(input) || input <= 0) return;
+    const reqCommitSeq = this.host.secondaryIndex.firstVisibleSeq(`${REQUEST_PREFIX}${m.ref}`, this.branchSeqs);
+    if (reqCommitSeq === undefined) return;
+    const existing = map.get(m.conversationId);
+    if (
+      existing === undefined
+      || reqCommitSeq > existing.requestCommitSeq
+      || (reqCommitSeq === existing.requestCommitSeq && m.number > existing.attemptNumber)
+    ) {
+      map.set(m.conversationId, {
+        requestCommitSeq: reqCommitSeq,
+        attemptNumber: m.number,
+        requestRef: m.ref,
+        model: m.model,
+        input,
+      });
+    }
+  }
+
+  private latestCalibrationSample(cid: string): CalibrationSampleSlot | undefined {
+    if (this.branchSeqs === null) {
+      if (this.calibrationByCid === null || this.calibrationLinearRevision !== this.host.secondaryIndex.currentRevision) {
+        const rebuilt = new Map<string, CalibrationSampleSlot>();
+        for (const slot of this.host.secondaryIndex.attempts(null)) {
+          this.considerCalibrationSlot(rebuilt, slot);
+        }
+        this.calibrationByCid = rebuilt;
+        this.calibrationLinearRevision = this.host.secondaryIndex.currentRevision;
+      }
+      return this.calibrationByCid.get(cid);
+    }
+    if (this.calibrationByCid === null) {
+      const rebuilt = new Map<string, CalibrationSampleSlot>();
+      for (const slot of this.host.secondaryIndex.attempts(this.branchSeqs)) {
+        this.considerCalibrationSlot(rebuilt, slot);
+      }
+      this.calibrationByCid = rebuilt;
+    }
+    return this.calibrationByCid.get(cid);
+  }
+
   /** Replace the visible commit-seq set in place (used on `Session.rewind` / branch switch). */
   setBranchSeqs(seqs: ReadonlySet<number> | null): void {
     this.branchSeqs = seqs === null ? null : new Set(seqs);
+    this.calibrationByCid = null;
+    this.calibrationLinearRevision = -1;
     this.host.secondaryIndex.invalidateBranchCache();
   }
 
-  /** Advance the active branch's visible commit-seq set by one newly appended commit seq. */
+  /** Advance the active branch's visible commit-seq set by one newly appended commit seq (`O(1)` calibration update). */
   addCommitSeq(seq: number): void {
     if (this.branchSeqs !== null) {
       this.branchSeqs.add(seq);
+    }
+    if (this.calibrationByCid !== null) {
+      const rowAttempts = this.host.secondaryIndex.attemptsAtSeq(seq);
+      if (rowAttempts !== undefined) {
+        for (const slot of rowAttempts) {
+          this.considerCalibrationSlot(this.calibrationByCid, slot);
+        }
+      }
+      if (this.branchSeqs === null) {
+        this.calibrationLinearRevision = this.host.secondaryIndex.currentRevision;
+      }
     }
     this.host.secondaryIndex.invalidateBranchCache();
   }

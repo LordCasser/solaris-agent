@@ -31,6 +31,7 @@ pub use crate::observation::indexed::{
     MessagesPageOptions, MessagesPageQuery, ReadArtifactOptions, SessionSummary,
     SessionSummaryStatus, ToolFactsByRefsOptions, ToolFactsByRefsResult, ToolFactsOptions,
 };
+pub use crate::records::attempt::UsageQuery;
 pub use conversation::{ConversationHandle, CreateConversationOptions, ProbeOptions};
 pub use directive::{DirectiveBehavior, DirectiveOptions};
 pub use events::PostEventOptions;

@@ -146,7 +146,7 @@ async fn layer_3_sideband_kv_parity_meta_and_closed_ask() {
         .unwrap();
     assert_eq!(ask_val["answer"], json!("consulted-answer"));
     assert_eq!(ask_val["targetClosed"], json!(true));
-    assert!(p1.record().unwrap()["stagedBackfills"].as_array().unwrap().is_empty());
+    assert!(p1.record().unwrap()["stagedEvents"].as_array().unwrap().is_empty());
 
     sess.close().await;
     srv.close().await;

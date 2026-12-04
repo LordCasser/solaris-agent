@@ -181,7 +181,7 @@ function extractRows(records: ReadonlyMap<string, unknown>): UsageRow[] {
     if (typeof raw.status !== 'string' || !ATTEMPT_STATUSES.includes(raw.status)) throw corrupt();
 
     const values = new Map<UsageField, number>();
-    if (raw.usage !== undefined) {
+    if (raw.usage !== undefined && raw.usage !== null) {
       if (!isJsonObject(raw.usage)) throw corrupt();
       for (const field of usageFields) {
         const v = raw.usage[field];
@@ -191,7 +191,7 @@ function extractRows(records: ReadonlyMap<string, unknown>): UsageRow[] {
       }
     }
     const final = new Set<UsageField>();
-    if (raw.finalFields !== undefined) {
+    if (raw.finalFields !== undefined && raw.finalFields !== null) {
       if (!Array.isArray(raw.finalFields)) throw corrupt();
       for (const field of raw.finalFields) {
         if (typeof field !== 'string' || !usageFields.includes(field as UsageField) || !values.has(field as UsageField)) {
@@ -276,14 +276,52 @@ function aggregate(rows: readonly UsageRow[]): UsageTotals {
   };
 }
 
+/** Compute deterministic true Unicode scalar code-point ascending comparator (locale-independent,
+ *  matching Python `str` and Rust UTF-8 byte order so e.g. `U+E000 < U+10000`). */
+function compareCodePointAsc(a: string, b: string): number {
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const ca = a.codePointAt(ia)!;
+    const cb = b.codePointAt(ib)!;
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    ia += ca > 0xffff ? 2 : 1;
+    ib += cb > 0xffff ? 2 : 1;
+  }
+  return ia < a.length ? 1 : ib < b.length ? -1 : 0;
+}
+
+/** Independent confirmed lower-bound token accumulator for `maxSessionTokens` watermark protection:
+ *  traverses ALL unique physical attempts across all branches and sums ONLY `finalFields`-confirmed
+ *  `input` and `output` tokens (never reads `totals.tokens.total`; unconfirmed snapshots contribute `0`;
+ *  throws `503 usage-overflow` if the running sum exceeds `Number.MAX_SAFE_INTEGER`). */
+export function confirmedSessionTokensLowerBound(records: ReadonlyMap<string, unknown>): number {
+  const rows = extractRows(records);
+  const confirmed: number[] = [];
+  for (const row of rows) {
+    if (row.final.has('input')) {
+      const v = row.values.get('input');
+      if (v !== undefined) confirmed.push(v);
+    }
+    if (row.final.has('output')) {
+      const v = row.values.get('output');
+      if (v !== undefined) confirmed.push(v);
+    }
+  }
+  return add(confirmed);
+}
+
 /** Compute observed cumulative session tokens (input + output across ALL attempts including sideband & compaction). */
 export function cumulativeSessionTokens(records: ReadonlyMap<string, unknown>): number {
   const rows = extractRows(records);
-  let total = 0;
+  const terms: number[] = [];
   for (const row of rows) {
-    total += (row.values.get('input') ?? 0) + (row.values.get('output') ?? 0);
+    const inp = row.values.get('input');
+    const out = row.values.get('output');
+    if (inp !== undefined) terms.push(inp);
+    if (out !== undefined) terms.push(out);
   }
-  return total;
+  return add(terms);
 }
 
 /** Project usage statistics over one fixed journal snapshot. */
@@ -321,13 +359,13 @@ export function projectUsageView(
     snapshot: { commitSeq },
     totals: aggregate(rows),
     byModel: [...byModelMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => compareCodePointAsc(a, b))
       .map(([model, group]) => ({ model, usage: aggregate(group) })),
     byPurpose: [...byPurposeMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => compareCodePointAsc(a, b))
       .map(([purpose, group]) => ({ purpose, usage: aggregate(group) })),
     byConversation: [...byConversationMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => compareCodePointAsc(a, b))
       .map(([conversationId, group]) => ({ conversationId, usage: aggregate(group) })),
   };
 }

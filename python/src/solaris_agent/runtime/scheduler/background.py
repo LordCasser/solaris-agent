@@ -251,13 +251,13 @@ class BackgroundTaskManager:
     def status_of(self, conversation_id: str, task_id: str) -> dict[str, Any]:
         t = self._tasks.get(task_id)
         if t is None or not t.published or t.conversation_id != conversation_id:
-            raise ServiceError("invalid-arguments", 404, {"taskId": task_id})
+            raise ServiceError("background-task-not-found", 404, {"taskId": task_id})
         return self._view(t)
 
     def detach(self, conversation_id: str, task_id: str) -> dict[str, Any]:
         t = self._tasks.get(task_id)
         if t is None or not t.published or t.conversation_id != conversation_id:
-            raise ServiceError("invalid-arguments", 404, {"taskId": task_id})
+            raise ServiceError("background-task-not-found", 404, {"taskId": task_id})
         if not t.allow_detach:
             raise ServiceError("invalid-arguments", 400, {"reason": "detach-not-allowed"})
         t.detached = True
@@ -267,7 +267,7 @@ class BackgroundTaskManager:
     async def cancel_task(self, conversation_id: str, task_id: str) -> dict[str, Any]:
         t = self._tasks.get(task_id)
         if t is None or not t.published or t.conversation_id != conversation_id:
-            raise ServiceError("invalid-arguments", 404, {"taskId": task_id})
+            raise ServiceError("background-task-not-found", 404, {"taskId": task_id})
         if t.runner_task and not t.runner_task.done():
             t.runner_task.cancel()
             try:
@@ -288,7 +288,7 @@ class BackgroundTaskManager:
             for tid in task_ids:
                 t = self._tasks.get(tid)
                 if t is None or not t.published or t.conversation_id != conversation_id:
-                    raise ServiceError("invalid-arguments", 404, {"taskId": tid})
+                    raise ServiceError("background-task-not-found", 404, {"taskId": tid})
                 targets.append(t)
         else:
             targets = [

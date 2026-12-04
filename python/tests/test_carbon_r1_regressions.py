@@ -45,8 +45,8 @@ def test_p0_1_rewind_preserves_messages_and_compaction_view(tmp_path: Path):
             {
                 "text": json.dumps({
                     "spans": [
-                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "S1"},
-                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"},
+                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "S1", "preservedRefs": None},
+                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": None, "preservedRefs": None},
                     ]
                 }),
                 "stop": "stop",
@@ -336,8 +336,8 @@ def test_p0_5_stale_compaction_cannot_contaminate_rewound_branch(tmp_path: Path)
                 return {
                     "text": json.dumps({
                         "spans": [
-                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "STALE"},
-                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"},
+                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "STALE", "preservedRefs": None},
+                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": None, "preservedRefs": None},
                         ]
                     }),
                     "stop": "stop",
@@ -705,8 +705,8 @@ def test_p1_4_p1_5_p1_8_p1_11_directives_compaction_model_hash_and_usage(tmp_pat
             {
                 "text": json.dumps({
                     "spans": [
-                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "S"},
-                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_3"},
+                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "S", "preservedRefs": None},
+                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_3", "summary": None, "preservedRefs": None},
                     ]
                 }),
                 "stop": "stop",
@@ -791,8 +791,8 @@ def test_p1_4_p1_5_p1_8_p1_11_directives_compaction_model_hash_and_usage(tmp_pat
 
             usage = sess.usage()
             # Total input = 10 + 20 + 30 + 40 + 50 = 150!
-            assert usage["totals"]["tokens"]["input"] == 150
-            assert usage["totals"]["tokens"]["output"] == 75
+            assert usage["totals"]["tokens"]["input"]["observed"] == 150
+            assert usage["totals"]["tokens"]["output"]["observed"] == 75
             assert len(usage["byModel"]) >= 2
             assert len(usage["byPurpose"]) >= 2
             assert usage["snapshot"]["commitSeq"] > 0

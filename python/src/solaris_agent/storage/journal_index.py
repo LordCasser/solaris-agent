@@ -16,8 +16,8 @@ from typing import Any
 
 from ..records.conversation import SESSION_SCHEMA_VERSION
 
-INDEX_VERSION = 8
-VALIDATION_FAMILY = "journal-v6-meta"
+INDEX_VERSION = 9
+VALIDATION_FAMILY = "journal-v7-meta"
 PUBLISH_PENDING_BYTES = 1024 * 1024
 PUBLISH_PENDING_BATCHES = 128
 RETAIN_GENERATIONS = 2
@@ -191,7 +191,7 @@ def _valid_meta_section(meta: Any) -> dict[str, Any] | None:
         for item in val:
             if not isinstance(item, dict):
                 return None
-    for opt_list in ("turns", "interactions", "inboxes", "pendingDirectives", "sidebands", "rewinds"):
+    for opt_list in ("turns", "interactions", "inboxes", "pendingDirectives", "delegations", "sidebands", "rewinds"):
         if opt_list in meta:
             val = meta[opt_list]
             if not isinstance(val, list) or any(not isinstance(item, dict) for item in val):

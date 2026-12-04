@@ -25,6 +25,7 @@ from .skill import (
 from .tool import (
     RESERVED_TOOL_NAMES,
     TOOL_NAME,
+    is_reserved_tool_name,
     is_valid_group_pattern,
     read_deferred_names,
 )
@@ -372,7 +373,7 @@ def _read_tool_scheduling(value: Any) -> dict[str, Any] | None:
     if serial is not None:
         names = _read_unique_names(serial, allow_empty=True)
         for name in names:
-            if name in RESERVED_TOOL_NAMES:
+            if is_reserved_tool_name(name):
                 raise _invalid_profile({"field": "toolScheduling.serialTools"})
         serial_list = list(names)
     out: dict[str, Any] = {}
@@ -1040,7 +1041,7 @@ def define_profile(
     parsed_models = _read_models(models)
     parsed_tools = _read_unique_names(tools if tools is not None else [], allow_empty=True)
     for name in parsed_tools:
-        if name in RESERVED_TOOL_NAMES:
+        if is_reserved_tool_name(name):
             raise _invalid_profile({"field": "tools", "tool": name})
 
     parsed_deferred = read_deferred_names(deferred_tools, "invalid-profile")

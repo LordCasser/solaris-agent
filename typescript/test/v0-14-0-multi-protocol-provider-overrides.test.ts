@@ -1023,7 +1023,7 @@ test('v0.14.0 live multi-protocol HTTP router: 3 protocols, steer switching + re
         writeAnthropicTextSse(
           res,
           JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: first, endUnitId: last, summary: 'Compacted earlier turns.' }],
+            spans: [{ action: 'compact', startUnitId: first, endUnitId: last, summary: 'Compacted earlier turns.', preservedRefs: null }],
           }),
         );
         return;

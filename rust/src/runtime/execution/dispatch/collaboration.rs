@@ -1,6 +1,6 @@
 //! Cross-conversation collaboration tool admission (`conversation_observe`, `conversation_spawn`,
-//! `conversation_send`, `conversation_cancel`, `conversation_close`, `conversation_ask`) with
-//! `DependencyWaitGraph` checks.
+//! `conversation_delegate`, `conversation_send`, `conversation_cancel`, `conversation_close`,
+//! `conversation_configure`, `conversation_ask`) with unified `DependencyWaitGraph` checks.
 
 use std::sync::{Arc, Mutex};
 
@@ -10,11 +10,13 @@ use tokio::sync::watch;
 use crate::definitions::{BoxFuture, ProfileDefinition};
 use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::public_diagnostics;
-use crate::runtime::collaboration::inbox::has_wakeable_inbox;
+use crate::records::delegation::load_unseen_settled_delegations_for_turn;
 use crate::runtime::collaboration::ask::{parse_ask_arguments, run_conversation_ask};
 use crate::runtime::collaboration::cancel::{
     parse_cancel_arguments, parse_close_arguments, parse_configure_arguments,
 };
+use crate::runtime::collaboration::delegate::parse_delegate_arguments;
+use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::collaboration::observe::{
     parse_observe_arguments, run_conversation_observe,
 };
@@ -60,7 +62,7 @@ fn collaboration_error_receipt_and_record(
         err.details.clone()
     };
     let msg: String = match err.code.as_str() {
-        "target-closed" if tool_name == "conversation_send" => {
+        "target-closed" if matches!(tool_name, "conversation_send" | "conversation_delegate") => {
             let target_id = safe_details
                 .as_ref()
                 .and_then(|d| d.get("conversationId"))
@@ -152,6 +154,7 @@ impl ConversationTurnDriver {
                                     .unwrap_or(false)
                             },
                             || drv_s.has_interruptive_boundary(),
+                            |_| false,
                             wake,
                             None,
                         )
@@ -255,7 +258,7 @@ impl ConversationTurnDriver {
                 match self
                     .host
                     .wait_graph()
-                    .try_acquire_wait_edge(&self.cid, &target_ids)
+                    .acquire_observe(&self.cid, &target_ids)
                 {
                     Ok(lease) => Some(lease),
                     Err(err) => {
@@ -282,6 +285,7 @@ impl ConversationTurnDriver {
             let dtx_s = done_tx.clone();
             let cct_s = Arc::clone(&ctx.commit_call_terminal);
             let drv_s = Arc::clone(self);
+            let tid_obs = ctx.turn_id.clone();
             let shared_lease = Arc::new(Mutex::new(pre_lease));
             let lease_start = Arc::clone(&shared_lease);
 
@@ -306,6 +310,23 @@ impl ConversationTurnDriver {
                                 .unwrap_or(false)
                         },
                         || drv_s.has_interruptive_boundary(),
+                        |targets| {
+                            drv_s
+                                .core
+                                .with_state(|st| {
+                                    let unseen = load_unseen_settled_delegations_for_turn(
+                                        st.journal.working_set(),
+                                        &drv_s.cid,
+                                        &tid_obs,
+                                    );
+                                    Ok(unseen.iter().any(|d| {
+                                        d["targetConversationId"]
+                                            .as_str()
+                                            .is_some_and(|tc| targets.iter().any(|t| t == tc))
+                                    }))
+                                })
+                                .unwrap_or(false)
+                        },
                         wake,
                         lease,
                     )
@@ -406,7 +427,7 @@ impl ConversationTurnDriver {
             match self
                 .host
                 .wait_graph()
-                .try_acquire_wait_edge(&self.cid, &[target_id])
+                .acquire_ask(&self.cid, &[target_id])
             {
                 Ok(l) => pre_ask_lease = Some(l),
                 Err(err) => {
@@ -477,6 +498,20 @@ impl ConversationTurnDriver {
                         }
                         Err(e) => Err(e),
                     },
+                    "conversation_delegate" => match parse_delegate_arguments(&rp_s) {
+                        Ok(pa) => {
+                            drv_s
+                                .host
+                                .delegate_conversation(
+                                    drv_s.cid.clone(),
+                                    tid_s.clone(),
+                                    e_s.call_ref.clone(),
+                                    pa,
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    },
                     "conversation_send" => match parse_send_arguments(&rp_s) {
                         Ok(pa) => {
                             let r = drv_s.core.with_state(|st| {
@@ -495,11 +530,7 @@ impl ConversationTurnDriver {
                                         target_closing,
                                     )?;
                                 st.commit_changes(&[inbox_ch])?;
-                                let woke = if let Some(ref mode) = wake_mode {
-                                    drv_s.host.wake_peer_locked(st, &tid, mode)
-                                } else {
-                                    false
-                                };
+                                let woke = drv_s.host.wake_peer_locked(st, &tid, &wake_mode);
                                 Ok(json!({
                                     "targetId": tid,
                                     "messageId": msg_id,

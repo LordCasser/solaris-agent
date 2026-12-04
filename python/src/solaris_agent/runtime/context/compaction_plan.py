@@ -6,32 +6,104 @@ from typing import Any
 
 from ..prompts import selective_compaction_prompt
 from ...records.media import estimate_image_tokens
-from ...records.synthetic import build_compaction_anchor_pair
+from ...records.runtime_event import build_compaction_anchor_event
 from .units import build_logical_units
 
 COMPACTION_PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
+    "additionalProperties": False,
     "required": ["spans"],
     "properties": {
         "spans": {
             "type": "array",
             "items": {
                 "type": "object",
-                "required": ["action", "startUnitId", "endUnitId"],
+                "additionalProperties": False,
+                "required": ["action", "startUnitId", "endUnitId", "summary", "preservedRefs"],
                 "properties": {
                     "action": {"type": "string", "enum": ["keep", "compact"]},
                     "startUnitId": {"type": "string"},
                     "endUnitId": {"type": "string"},
-                    "summary": {"type": "string"},
+                    "summary": {"type": ["string", "null"]},
                     "preservedRefs": {
-                        "type": "array",
-                        "items": {"type": "string"},
+                        "anyOf": [
+                            {"type": "array", "items": {"type": "string"}},
+                            {"type": "null"},
+                        ],
                     },
                 },
             },
         }
     },
 }
+
+
+def slice_compaction_view_for_prefix(
+    existing_view: dict[str, Any] | None,
+    prefix_end_idx: int,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Split ``existing_view`` at unit boundary ``prefix_end_idx`` into ``(prefix_view, preserved_suffix_entries)``."""
+    if not isinstance(existing_view, dict):
+        return None, []
+    covered_through = int(existing_view.get("coveredThroughMsgIndex", -1))
+    if prefix_end_idx >= covered_through:
+        return existing_view, []
+
+    prefix_entries: list[dict[str, Any]] = []
+    suffix_entries: list[dict[str, Any]] = []
+    for entry in existing_view.get("entries") or ():
+        s_idx = int(entry.get("startMsgIndex", 0))
+        e_idx = int(entry.get("endMsgIndex", -1))
+        if e_idx <= prefix_end_idx:
+            prefix_entries.append(entry)
+        elif s_idx > prefix_end_idx:
+            suffix_entries.append(entry)
+        elif entry.get("kind") == "keep":
+            unit_ids = list(entry.get("unitIds") or ())
+            unit_ranges = dict(entry.get("unitRanges") or {})
+            left_ids: list[str] = []
+            left_ranges: dict[str, dict[str, int]] = {}
+            right_ids: list[str] = []
+            right_ranges: dict[str, dict[str, int]] = {}
+            for uid in unit_ids:
+                r = unit_ranges.get(uid)
+                if not isinstance(r, dict):
+                    continue
+                if int(r["endMsgIndex"]) <= prefix_end_idx:
+                    left_ids.append(uid)
+                    left_ranges[uid] = dict(r)
+                else:
+                    right_ids.append(uid)
+                    right_ranges[uid] = dict(r)
+            if left_ids:
+                prefix_entries.append({
+                    "kind": "keep",
+                    "unitIds": left_ids,
+                    "startMsgIndex": left_ranges[left_ids[0]]["startMsgIndex"],
+                    "endMsgIndex": left_ranges[left_ids[-1]]["endMsgIndex"],
+                    "unitRanges": left_ranges,
+                })
+            if right_ids:
+                suffix_entries.append({
+                    "kind": "keep",
+                    "unitIds": right_ids,
+                    "startMsgIndex": right_ranges[right_ids[0]]["startMsgIndex"],
+                    "endMsgIndex": right_ranges[right_ids[-1]]["endMsgIndex"],
+                    "unitRanges": right_ranges,
+                })
+        else:
+            suffix_entries.append(entry)
+
+    prefix_view = (
+        {
+            **existing_view,
+            "coveredThroughMsgIndex": prefix_end_idx,
+            "entries": prefix_entries,
+        }
+        if prefix_entries
+        else None
+    )
+    return prefix_view, suffix_entries
 
 
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
@@ -105,11 +177,18 @@ def validate_and_materialize_compaction_plan(
     existing_view: dict[str, Any] | None,
     snapshot_seq: int,
     created_at: str,
+    covered_through_seq: int | None = None,
+    preserved_suffix_entries: list[dict[str, Any]] | None = None,
+    original_existing_view: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Validate partition completeness & net token reduction, returning ``(CompactionView, None)`` or ``(None, reason)``."""
     units, next_u, next_c = build_logical_units(messages, existing_view)
     if not units:
         return None, "no-units"
+
+    base_view = original_existing_view if isinstance(original_existing_view, dict) else existing_view
+    if isinstance(base_view, dict):
+        next_c = max(next_c, int(base_view.get("nextSummaryOrdinal", 1)))
 
     if not isinstance(plan, dict) or not isinstance(plan.get("spans"), list) or not plan["spans"]:
         return None, "invalid-spans"
@@ -141,6 +220,14 @@ def validate_and_materialize_compaction_plan(
         e_msg = slice_units[-1]["endMsgIndex"]
 
         if action == "keep":
+            keep_summary = span.get("summary")
+            if keep_summary is not None and not isinstance(keep_summary, str):
+                return None, "invalid-spans"
+            keep_preserved = span.get("preservedRefs")
+            if keep_preserved is not None and not (
+                isinstance(keep_preserved, list) and all(isinstance(r, str) for r in keep_preserved)
+            ):
+                return None, "invalid-spans"
             unit_ids: list[str] = []
             unit_ranges: dict[str, dict[str, int]] = {}
             for u in slice_units:
@@ -226,7 +313,7 @@ def validate_and_materialize_compaction_plan(
                 "summary": summary.strip(),
                 "preservedRefs": preserved_list,
             })
-            a_msg, t_msg = build_compaction_anchor_pair(
+            anchor_msg = build_compaction_anchor_event(
                 summary_id=summary_id,
                 start_unit_id=slice_units[0]["unitId"],
                 end_unit_id=slice_units[-1]["unitId"],
@@ -234,8 +321,7 @@ def validate_and_materialize_compaction_plan(
                 preserved_refs=preserved_list,
                 covered_unit_ids=covered_ids,
             )
-            projected_messages.append(a_msg)
-            projected_messages.append(t_msg)
+            projected_messages.append(anchor_msg)
 
         cursor = e_pos + 1
 
@@ -250,14 +336,40 @@ def validate_and_materialize_compaction_plan(
     if after_tokens >= before_tokens:
         return None, "no-net-token-reduction"
 
-    generation = int(existing_view.get("generation", 0)) + 1 if existing_view else 1
+    generation = int(base_view.get("generation", 0)) + 1 if isinstance(base_view, dict) else 1
+    eff_cov_seq = (
+        covered_through_seq
+        if type(covered_through_seq) is int and covered_through_seq > 0
+        else snapshot_seq
+    )
+    if preserved_suffix_entries:
+        entries.extend(preserved_suffix_entries)
+        covered_through_msg_index = max(
+            units[-1]["endMsgIndex"],
+            int(base_view.get("coveredThroughMsgIndex", -1)) if isinstance(base_view, dict) else -1,
+        )
+        final_next_u = max(
+            next_u,
+            int(base_view.get("nextUnitOrdinal", 1)) if isinstance(base_view, dict) else 1,
+        )
+        base_cov_seq = (
+            int(base_view.get("coveredThroughSeq", base_view.get("snapshotSeq", 0)))
+            if isinstance(base_view, dict)
+            else 0
+        )
+        final_cov_seq = max(eff_cov_seq, base_cov_seq)
+    else:
+        covered_through_msg_index = units[-1]["endMsgIndex"]
+        final_next_u = next_u
+        final_cov_seq = eff_cov_seq
+
     view = {
         "viewId": f"cv_{generation}",
         "generation": generation,
         "snapshotSeq": snapshot_seq,
-        "coveredThroughSeq": snapshot_seq,
-        "coveredThroughMsgIndex": units[-1]["endMsgIndex"],
-        "nextUnitOrdinal": next_u,
+        "coveredThroughSeq": final_cov_seq,
+        "coveredThroughMsgIndex": covered_through_msg_index,
+        "nextUnitOrdinal": final_next_u,
         "nextSummaryOrdinal": next_c,
         "beforeTokens": before_tokens,
         "afterTokens": after_tokens,

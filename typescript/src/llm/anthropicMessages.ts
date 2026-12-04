@@ -12,16 +12,12 @@ import { ModelError } from '../errors/modelError.js';
 import { hasOnlyFiniteNumbers, parseStrictFiniteJson, utf8CodepointPrefix } from '../util/json.js';
 import {
   buildProtocolToolIdMap,
-  clearRealToolCalls,
-  extractAssistantText,
   hasLiveImagePart,
   isSameOriginModel,
   liveImagePart,
   mapToolCallId,
-  recordSyntheticCalls,
-  resolveSyntheticToolProjection,
+  projectRuntimeEvent,
   stripTrailingLayer7Notices,
-  type SyntheticCallEntry,
 } from './projection.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import type { SseEvent } from './sse.js';
@@ -286,7 +282,6 @@ export function wireAnthropicMessagesInput(
 
   const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
   const toolIdMap = buildProtocolToolIdMap(durableMessages, 'anthropic-messages');
-  const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
   const pushUserBlocks = (blocks: readonly Record<string, unknown>[]): void => {
     if (blocks.length === 0) return;
@@ -323,46 +318,35 @@ export function wireAnthropicMessagesInput(
       pushUserBlocks(encodeUserBlocks(message));
       continue;
     }
-    if (message.role === 'tool') {
-      const projected = resolveSyntheticToolProjection(message, syntheticCalls);
-      if (projected !== null) {
-        const blocks: Array<Record<string, unknown>> = [];
-        for (const part of projected.parts) {
-          if (part.type === 'text') {
-            if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
-          } else {
-            blocks.push({
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: part.image.mediaType,
-                data: part.image.data,
-              },
-            });
-          }
+    if (message.role === 'event') {
+      const projected = projectRuntimeEvent(message);
+      const blocks: Array<Record<string, unknown>> = [];
+      for (const part of projected.parts) {
+        if (part.type === 'text') {
+          if (part.text.length > 0) blocks.push({ type: 'text', text: part.text });
+        } else {
+          blocks.push({
+            type: 'image',
+            source: {
+              type: 'base64',
+              media_type: part.image.mediaType,
+              data: part.image.data,
+            },
+          });
         }
-        if (blocks.length > 0) {
-          pushUserBlocks(blocks);
-        } else if (projected.text.length > 0) {
-          pushUserBlocks([{ type: 'text', text: projected.text }]);
-        }
-        continue;
       }
+      if (blocks.length > 0) {
+        pushUserBlocks(blocks);
+      } else if (projected.text.length > 0) {
+        pushUserBlocks([{ type: 'text', text: projected.text }]);
+      }
+      continue;
+    }
+    if (message.role === 'tool') {
       pushUserBlocks([encodeToolResultBlock(message, toolIdMap)]);
       continue;
     }
     if (message.role === 'assistant') {
-      if (message.synthetic === true && message.toolCalls !== undefined && message.toolCalls.length > 0) {
-        recordSyntheticCalls(message.toolCalls, syntheticCalls);
-        const text = extractAssistantText(message);
-        if (text.length > 0) {
-          pushAssistantBlocks([{ type: 'text', text }]);
-        }
-        continue;
-      }
-      if (message.synthetic !== true) {
-        clearRealToolCalls(message.toolCalls, syntheticCalls);
-      }
       const blocks = encodeAssistantBlocks(message, toolIdMap, resolvedModelKey, resolvedBindingHash);
       pushAssistantBlocks(blocks);
     }

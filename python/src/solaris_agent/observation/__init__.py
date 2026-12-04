@@ -13,7 +13,7 @@ from .indexed_reads import (
     query_tool_facts_by_refs,
     query_turns,
 )
-from .usage import project_usage
+from .usage import confirmed_session_tokens_lower_bound, project_usage
 from .views import (
     project_conversation_activity,
     project_conversation_context,
@@ -41,6 +41,7 @@ __all__ = [
     "MODEL_RETRYABLE_MAP",
     "WatchHub",
     "WatchStream",
+    "confirmed_session_tokens_lower_bound",
     "emit_commit_watch_events",
     "format_tool_fact",
     "model_retryable",

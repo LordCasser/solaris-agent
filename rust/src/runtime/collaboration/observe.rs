@@ -58,6 +58,7 @@ pub(crate) async fn run_conversation_observe(
     snapshot_item: impl Fn(&str) -> Option<Value>,
     has_queued_inbox: impl Fn(&str) -> bool,
     has_interruptive_boundary: impl Fn() -> bool,
+    has_unseen_settled_delegation: impl Fn(&[String]) -> bool,
     wake_notify: Arc<Notify>,
     _pre_acquired_lease: Option<WaitLease>,
 ) -> Result<Value> {
@@ -109,6 +110,9 @@ pub(crate) async fn run_conversation_observe(
         }
         if has_queued_inbox(caller_id) {
             return Some("inbox_message");
+        }
+        if has_unseen_settled_delegation(&target_ids) {
+            return Some("target_settled");
         }
         for tid in &target_ids {
             let Some(snap) = snapshot_item(tid) else {

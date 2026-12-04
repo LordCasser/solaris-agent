@@ -2,17 +2,18 @@
  *
  *  Guarantees:
  *  - Every `assistant(tool_calls)` and ALL of its paired `role: 'tool'` receipts stay bound in one `ToolStepUnit`;
+ *  - Every persisted `role: 'event'` message forms its own standalone atomic `event` unit;
  *  - Unit IDs are strictly monotonic across compaction generations (zero ID reuse or cross-generation range collision);
- *  - Compacted summary anchors project as paired `synthetic: true` tool exchanges (zero mid-history `role: 'system'` and zero fake `role: 'user'`). */
+ *  - Compacted summary anchors project as a single transient `role: 'event'` (`compacted_context_anchor`) message. */
 import type { CompactionViewEntry, CompactionViewRecord, StoredMessage } from '../../records/conversation.js';
 import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ModelMessage } from '../../llm/types.js';
-import { isInterruptNote } from './messages.js';
 
 export type ContextUnitKind =
   | 'user_input'
   | 'tool_step'
   | 'assistant_reply'
+  | 'event'
   | 'compacted_summary';
 
 export type ContextUnit = {
@@ -74,7 +75,6 @@ function toModelMessagePreview(message: StoredMessage): ModelMessage {
       callId: message.callId ?? message.callRef ?? '',
       ...(typeof message.name === 'string' && message.name !== '' ? { name: message.name } : {}),
       ...(message.parts === undefined ? {} : { parts: [...message.parts] }),
-      ...(message.synthetic === true ? { synthetic: true as const } : {}),
     };
   }
   if (message.role === 'assistant') {
@@ -87,7 +87,15 @@ function toModelMessagePreview(message: StoredMessage): ModelMessage {
         ? {}
         : { toolCalls: message.toolCalls.map(c => ({ id: c.id, name: c.name, arguments: c.arguments })) }),
       ...(message.blocks === undefined ? {} : { blocks: [...message.blocks] }),
-      ...(message.synthetic === true ? { synthetic: true as const } : {}),
+    };
+  }
+  if (message.role === 'event') {
+    return {
+      role: 'event',
+      event: message.event ?? 'runtime_event',
+      content: message.content,
+      ...(message.meta === undefined ? {} : { meta: message.meta }),
+      ...(message.parts === undefined ? {} : { parts: [...message.parts] }),
     };
   }
   if (message.role === 'user') {
@@ -101,12 +109,12 @@ function toModelMessagePreview(message: StoredMessage): ModelMessage {
 }
 
 function makePreview(messages: readonly StoredMessage[], summary?: string): string {
-  const source = summary ?? messages.map(m => `${m.role}: ${m.content || (m.toolCalls?.map(c => c.name).join(',') ?? '')}`).join(' | ');
+  const source = summary ?? messages.map(m => `${m.role}${m.role === 'event' && m.event ? `(${m.event})` : ''}: ${m.content || (m.toolCalls?.map(c => c.name).join(',') ?? '')}`).join(' | ');
   const singleLine = source.replace(/\s+/g, ' ').trim();
   return singleLine.length <= 160 ? singleLine : `${singleLine.slice(0, 157)}...`;
 }
 
-/** Format a compacted summary entry as a paired `synthetic: true` tool exchange (no mid-history `role: 'system'`, no fake `role: 'user'`). */
+/** Format a compacted summary entry as a single transient `role: 'event'` (`compacted_context_anchor`) message. */
 export function formatCompactedSummaryMessages(
   entry: Extract<CompactionViewEntry, { action: 'compact' }>,
 ): readonly StoredMessage[] {
@@ -114,8 +122,6 @@ export function formatCompactedSummaryMessages(
     ? `\npreservedRefs: ${JSON.stringify(entry.preservedRefs)}`
     : '';
   const anchorUnitId = entry.summaryUnitId ?? `${entry.fromUnitId}..${entry.toUnitId}`;
-  const callId = `syn_compact_${entry.fromUnitId}_${entry.toUnitId}_${entry.startMsgIndex}`;
-  const callRef = callId;
   const summaryContent =
     `{"scope":"replaced_history_only"}\n`
     + `<compacted_context unit="${anchorUnitId}" units="${entry.fromUnitId}..${entry.toUnitId}" messages="${entry.startMsgIndex}..${entry.endMsgIndex}" scope="replaced_history_only">\n`
@@ -124,33 +130,16 @@ export function formatCompactedSummaryMessages(
     + `</compacted_context>`;
   return [
     {
-      index: entry.startMsgIndex,
-      role: 'assistant',
-      content: '',
-      synthetic: true,
-      toolCalls: [
-        {
-          callRef,
-          id: callId,
-          name: 'compacted_context_anchor',
-          arguments: JSON.stringify({
-            units: `${entry.fromUnitId}..${entry.toUnitId}`,
-            messages: `${entry.startMsgIndex}..${entry.endMsgIndex}`,
-            scope: 'replaced_history_only',
-          }),
-        },
-      ],
-      createdAt: '',
-    },
-    {
       index: entry.endMsgIndex,
-      role: 'tool',
+      role: 'event',
+      event: 'compacted_context_anchor',
       content: summaryContent,
-      callRef,
-      callId,
-      name: 'compacted_context_anchor',
-      isError: false,
-      synthetic: true,
+      meta: {
+        scope: 'replaced_history_only',
+        unit: anchorUnitId,
+        units: `${entry.fromUnitId}..${entry.toUnitId}`,
+        messages: `${entry.startMsgIndex}..${entry.endMsgIndex}`,
+      },
       createdAt: '',
     },
   ];
@@ -201,12 +190,11 @@ function groupRawMessages(
   commitSeqOfMessage: (msgIndex: number) => number,
   nextId: () => { unitId: string; ordinal: number },
 ): ContextUnit[] {
-  const visible = rawMessages.filter(m => !isInterruptNote(m));
   const units: ContextUnit[] = [];
   let i = 0;
 
-  while (i < visible.length) {
-    const msg = visible[i]!;
+  while (i < rawMessages.length) {
+    const msg = rawMessages[i]!;
     if (msg.role === 'system') {
       i += 1;
       continue;
@@ -229,12 +217,30 @@ function groupRawMessages(
       i += 1;
       continue;
     }
+    if (msg.role === 'event') {
+      const seq = commitSeqOfMessage(msg.index);
+      const { unitId, ordinal } = nextId();
+      units.push({
+        unitId,
+        ordinal,
+        kind: 'event',
+        startMsgIndex: msg.index,
+        endMsgIndex: msg.index,
+        startCommitSeq: seq,
+        endCommitSeq: seq,
+        messages: [msg],
+        estimatedTokens: estimateMessagesTokens([msg]),
+        preview: makePreview([msg]),
+      });
+      i += 1;
+      continue;
+    }
     if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
       const expected = new Set(msg.toolCalls.map(c => c.callRef));
       const group: StoredMessage[] = [msg];
       let j = i + 1;
-      while (j < visible.length && expected.size > 0) {
-        const next = visible[j]!;
+      while (j < rawMessages.length && expected.size > 0) {
+        const next = rawMessages[j]!;
         if (next.role !== 'tool' || next.callRef === undefined || !expected.has(next.callRef)) break;
         group.push(next);
         expected.delete(next.callRef);
@@ -390,16 +396,15 @@ export function projectEffectiveMessages(
   rawMessages: readonly StoredMessage[],
   activeView: CompactionViewRecord | null,
 ): StoredMessage[] {
-  const visible = rawMessages.filter(m => !isInterruptNote(m));
   if (activeView === null) {
-    return visible.filter(m => m.role !== 'system');
+    return rawMessages.filter(m => m.role !== 'system');
   }
   const projected: StoredMessage[] = [];
   for (const entry of activeView.entries) {
     if (entry.action === 'compact') {
       projected.push(...formatCompactedSummaryMessages(entry));
     } else {
-      for (const msg of visible) {
+      for (const msg of rawMessages) {
         if (msg.role === 'system') continue;
         if (msg.index >= entry.startMsgIndex && msg.index <= entry.endMsgIndex) {
           projected.push(msg);
@@ -407,7 +412,7 @@ export function projectEffectiveMessages(
       }
     }
   }
-  for (const msg of visible) {
+  for (const msg of rawMessages) {
     if (msg.role === 'system') continue;
     if (msg.index > activeView.coveredThroughMsgIndex) {
       projected.push(msg);

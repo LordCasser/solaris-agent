@@ -351,9 +351,9 @@ def _chat_sse(*, text: str = "", tool_calls: list[dict[str, Any]] | None = None)
 
 
 def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "0.18.0"
-    assert SESSION_SCHEMA_VERSION == 6
-    assert INDEX_VERSION == 8
+    assert __version__ == "0.19.0"
+    assert SESSION_SCHEMA_VERSION == 7
+    assert INDEX_VERSION == 9
 
     assert TOOL_OUTPUT_BYTES_PER_TOKEN == DEF_BPT == 4
     assert DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO == DEF_RATIO == 0.10
@@ -386,7 +386,7 @@ def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.18.0"' in pyproject
+    assert 'version = "0.19.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward imports, 0 SCCs)
@@ -1639,8 +1639,8 @@ def test_v0_15_0_load_skill_32k_vs_200k_and_recall_context_large_verbatim_overfl
                 return {
                     "text": json.dumps({
                         "spans": [
-                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Archived big turn 0"},
-                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"},
+                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Archived big turn 0", "preservedRefs": None},
+                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": None, "preservedRefs": None},
                         ]
                     }),
                     "stop": "stop",
@@ -1793,12 +1793,14 @@ def test_v0_15_0_scheduling_row_budget_ack_chunking_and_recovery_delivered_guard
         turn_id="t1",
     )
     assert len(call_upds_1) >= 1 and len(call_upds_1) < 5
-    mat_settled = json.loads(msgs_1[1]["content"])["settled"]
-    proj_payload = json.loads(proj_msgs_1[1]["content"])
+    assert len(msgs_1) == 1 and msgs_1[0]["role"] == "event" and msgs_1[0]["event"] == "tool_scheduling_results"
+    assert len(proj_msgs_1) == 1 and proj_msgs_1[0]["role"] == "event" and proj_msgs_1[0]["event"] == "tool_scheduling_results"
+    mat_settled = json.loads(msgs_1[0]["content"])["settled"]
+    proj_payload = json.loads(proj_msgs_1[0]["content"])
     assert [it["callRef"] for it in mat_settled] == [it["callRef"] for it in proj_payload["settled"]]
     assert [it["callRef"] for it in proj_payload["active"]] == ["c_still_running"]
 
-    row_changes_1 = [*call_upds_1, message_change("main", msgs_1[0]), message_change("main", msgs_1[1])]
+    row_changes_1 = [*call_upds_1, message_change("main", msgs_1[0])]
     row_1_bytes = len(json.dumps({"version": 1, "seq": 1, "changes": row_changes_1}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
     assert row_1_bytes <= LATE_SCHEDULING_ROW_CAP_BYTES or len(call_upds_1) == 1
 
@@ -1820,7 +1822,7 @@ def test_v0_15_0_scheduling_row_budget_ack_chunking_and_recovery_delivered_guard
             assert ch["value"]["schedule"]["delivered"] is True
             assert "content" not in ch["value"]["schedule"]
             assert "parts" not in ch["value"]["schedule"]
-        for it in json.loads(msgs_out[1]["content"])["settled"]:
+        for it in json.loads(msgs_out[0]["content"])["settled"]:
             delivered_order.append(it["callRef"])
     assert delivered_order == [f"c_late_{i}" for i in range(5)]
 
@@ -1845,7 +1847,7 @@ def test_v0_15_0_scheduling_row_budget_ack_chunking_and_recovery_delivered_guard
         next_msg_index=0,
         max_row_bytes=1_024,
     )
-    assert len(upds_sp) == 1 and len(msgs_sp) == 2
+    assert len(upds_sp) == 1 and len(msgs_sp) == 1 and msgs_sp[0]["role"] == "event"
 
     # 9b. commit_batch_receipts ACK chunking safety (> 768 KiB combined -> <= 512 KiB ACK chunks + receipts < 1 MiB)
     async def _run_ack_chunking_and_recovery_guard() -> None:
@@ -2314,12 +2316,13 @@ def test_v0_15_0_review_regressions_surrogates_nullish_schedule_and_ack_paired_r
             rec_out = await sa2.recover()
             assert len(rec_out["resumedInteractions"]) == 1
 
-            # Right after recover(), slow_s1 MUST be settled to failed (interrupted-by-crash),
-            # MUST NOT have schedule.delivered == True yet (since it was ALREADY ACK-paired!),
-            # and MUST still be picked up by collect_undelivered_late_settled!
+            # Right after recover(), non-idempotent dispatched slow_s1 MUST be settled to failed
+            # (interrupted-unknown, effectUncertain=True), MUST NOT have schedule.delivered == True yet
+            # (since it was ALREADY ACK-paired!), and MUST still be picked up by collect_undelivered_late_settled!
             s1_post_recover = sa2.journal.records.get(s1_call_key)
             assert s1_post_recover["status"] == "failed"
-            assert s1_post_recover["error"]["code"] == "interrupted-by-crash"
+            assert s1_post_recover["error"]["code"] == "interrupted-unknown"
+            assert s1_post_recover.get("effectUncertain") is True
             assert s1_post_recover["schedule"].get("ack") == "running"
             assert s1_post_recover["schedule"].get("delivered") is not True
             undel = collect_undelivered_late_settled(
@@ -2337,17 +2340,18 @@ def test_v0_15_0_review_regressions_surrogates_nullish_schedule_and_ack_paired_r
             persisted_msgs = sa2.messages("main")
             sched_results = [
                 m for m in persisted_msgs
-                if m.get("role") == "tool" and m.get("name") == "tool_scheduling_results"
+                if m.get("role") == "event" and m.get("event") == "tool_scheduling_results"
             ]
             assert len(sched_results) == 1
             settled_items = json.loads(sched_results[0]["content"])["settled"]
             assert any(
-                it["callRef"] == s1_post_recover["callRef"] and "interrupted-by-crash" in it["content"]
+                it["callRef"] == s1_post_recover["callRef"] and "interrupted-unknown" in it["content"]
                 for it in settled_items
             )
-            # Also verify the wire messages delivered to the model included the tool_scheduling_results payload
+            # Also verify the wire messages delivered to the model included the tool_scheduling_results event payload
             assert any(
-                m.get("role") == "tool" and s1_post_recover["callRef"] in str(m.get("content", ""))
+                m.get("role") == "event" and m.get("event") == "tool_scheduling_results"
+                and s1_post_recover["callRef"] in str(m.get("content", ""))
                 for m in rec_step_msgs[-1]
             )
             assert sa2.journal.records.get(s1_call_key)["schedule"]["delivered"] is True

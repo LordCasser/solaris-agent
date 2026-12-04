@@ -25,6 +25,7 @@ import {
   CONVERSATION_CANCEL_TOOL,
   CONVERSATION_CLOSE_TOOL,
   CONVERSATION_CONFIGURE_TOOL,
+  CONVERSATION_DELEGATE_TOOL,
   CONVERSATION_OBSERVE_TOOL,
   CONVERSATION_SEND_TOOL,
   CONVERSATION_SPAWN_TOOL,
@@ -170,20 +171,22 @@ const MANAGE_AND_COMM_PROMPT = [
   'Coordinate with existing conversations using the mounted `conversation_*` tools:',
   '- `conversation_cancel`: cancel active work on a strict descendant subtree without closing persistent descendants.',
   '- `conversation_close`: permanently close a strict descendant subtree (cancelling any active work, freeing active child slots, and preserving read-only history).',
-  '- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).',
+  '- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend`, `lastTurnId`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).',
   '- `conversation_ask`: ask a read-only question against another conversation\'s closed context without interrupting its active turn (works on closed targets too).',
-  '- `conversation_send`: deliver a message to another conversation\'s inbox (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).',
-  'Paired `conversation_consulted` and `conversation_inbox_delivery` runtime events in history record prior cross-conversation consultations and inbound messages.',
+  '- `conversation_delegate`: formally delegate a result-bearing task to an existing conversation (`1 delegation = 1 dedicated Turn`, queued FIFO if busy; tracked by this turn\'s CompletionGate and delivered via `delegation_settled`).',
+  '- `conversation_send`: fire-and-forget asynchronous inbox delivery (wakes idle targets unless `autoWake: false`; does not block CompletionGate; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).',
+  'Native `delegation_assigned`, `delegation_settled`, `conversation_consulted`, and `conversation_inbox_delivery` runtime events in history record delegated turns, consultations, and inbound messages.',
   '</conversation_collaboration>',
 ].join('\n');
 
 const COMMUNICATION_ONLY_PROMPT = [
   '<conversation_collaboration>',
   'Communicate with other conversations using the mounted `conversation_*` tools:',
-  '- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend` and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).',
+  '- `conversation_observe`: inspect target conversation status (`wait: false`, including `acceptsSend`, `lastTurnId`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).',
   '- `conversation_ask`: ask a read-only question against another conversation\'s closed context without interrupting its active turn (works on closed targets too).',
-  '- `conversation_send`: deliver a message to another conversation\'s inbox (wakes idle persistent targets unless `autoWake: false`; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).',
-  'Paired `conversation_consulted` and `conversation_inbox_delivery` runtime events in history record prior cross-conversation consultations and inbound messages.',
+  '- `conversation_delegate`: formally delegate a result-bearing task to an existing conversation (`1 delegation = 1 dedicated Turn`, queued FIFO if busy; tracked by this turn\'s CompletionGate and delivered via `delegation_settled`).',
+  '- `conversation_send`: fire-and-forget asynchronous inbox delivery (wakes idle targets unless `autoWake: false`; does not block CompletionGate; closed targets reject with `target-closed` — use `conversation_ask` for read-only questions).',
+  'Native `delegation_assigned`, `delegation_settled`, `conversation_consulted`, and `conversation_inbox_delivery` runtime events in history record delegated turns, consultations, and inbound messages.',
   '</conversation_collaboration>',
 ].join('\n');
 
@@ -314,6 +317,7 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
   if (canCommunicate) {
     systemTools.push(CONVERSATION_OBSERVE_TOOL);
     systemTools.push(CONVERSATION_ASK_TOOL);
+    systemTools.push(CONVERSATION_DELEGATE_TOOL);
     systemTools.push(CONVERSATION_SEND_TOOL);
   }
   if (canSpawn) {

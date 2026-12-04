@@ -1,4 +1,5 @@
 /** Tool batch execution: BatchAdmit, 5-lane scheduling, Point 1 & 2 atomic pre-dispatch re-checks, ApprovalGate slot release, and PairReceipts. */
+import { DEFAULT_BINDING_FALLBACK, resolveBindingWithFallback } from '../../surface/bindingFallback.js';
 import { DEFAULT_APPROVAL_TIMEOUT_MS, resolveToolOutputLimit } from '../../definitions/profile.js';
 import {
   DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS,
@@ -15,6 +16,11 @@ import {
   type StoredMessage,
   type StoredToolCallEntry,
 } from '../../records/conversation.js';
+import {
+  delegationChange,
+  isOpenDelegationStatus,
+  loadDelegationsForTurn,
+} from '../../records/delegation.js';
 import type { Change } from '../../storage/journal.js';
 import { runDetachedFromCommitLock } from '../../surface/snapshot.js';
 import { clone, isJsonObject } from '../../util/json.js';
@@ -97,8 +103,21 @@ export async function executeToolBatch(
   const batchSurface = ctx.effectiveTurnSurface();
   const batchProfile = ctx.activeProfile(batchSurface);
   const initialConv = ctx.host.getConversation(cid);
-  const activeModelKey = initialConv?.activeBinding.model ?? batchProfile.models.default;
-  const activeContextTokens = batchSurface.modelCatalog.get(activeModelKey)?.entry.contextTokens;
+  const resolvedBatchBinding = initialConv === undefined
+    ? undefined
+    : resolveBindingWithFallback({
+        surface: batchSurface,
+        policy: ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
+        phase: 'execution',
+        sessionId: ctx.host.sessionId,
+        conversationId: cid,
+        profileId: initialConv.profileKey,
+        currentBinding: initialConv.activeBinding,
+      });
+  const activeContextTokens =
+    resolvedBatchBinding !== undefined && (resolvedBatchBinding.kind === 'valid' || resolvedBatchBinding.kind === 'fallback')
+      ? resolvedBatchBinding.catalogBinding.entry.contextTokens
+      : batchSurface.modelCatalog.get(initialConv?.activeBinding.model ?? batchProfile.models.default)?.entry.contextTokens;
   const effectiveOutputLimit = resolveToolOutputLimit(activeContextTokens, batchProfile.context, toolCalls.length);
 
   ctx.phaseValue = 'BatchAdmit';
@@ -249,6 +268,7 @@ export async function executeToolBatch(
             : (existing?.prepared ?? null),
           status: update.status,
           dispatchStarted: update.dispatchStarted !== undefined ? update.dispatchStarted : existing?.dispatchStarted,
+          ...(update.effectUncertain === true ? { effectUncertain: true } : {}),
           ...(fp === undefined ? {} : { toolFingerprint: fp }),
           turnId,
           requestId,
@@ -655,13 +675,25 @@ export async function executeToolBatch(
             });
             return;
           }
+          const isUncertainCancel = fg.reason !== 'timed_out' && execDef.idempotent !== true;
+          const failCode = fg.reason === 'timed_out'
+            ? 'tool-timeout'
+            : isUncertainCancel
+              ? 'result-unknown'
+              : 'cancelled';
+          const failMsg = fg.reason === 'timed_out'
+            ? `Tool ${fg.reason}`
+            : isUncertainCancel
+              ? `Tool "${execDef.name}" was cancelled after dispatch started; external effect is uncertain.`
+              : `Tool ${fg.reason}`;
           await commitCallTerminal(entry, {
             status: 'failed',
-            content: errorContent(fg.reason === 'timed_out' ? 'tool-timeout' : 'cancelled', `Tool ${fg.reason}`),
+            content: errorContent(failCode, failMsg),
             isError: true,
-            error: { code: fg.reason === 'timed_out' ? 'tool-timeout' : 'cancelled' },
+            error: { code: failCode, message: failMsg, ...(isUncertainCancel ? { effectUncertain: true } : {}) },
             prepared: preparedArgs,
             dispatchStarted: true,
+            ...(isUncertainCancel ? { effectUncertain: true } : {}),
           });
           return;
         }
@@ -711,25 +743,29 @@ export async function executeToolBatch(
             dispatchStarted: true,
           });
         } catch (err) {
+          const isUncertainCancel = !watchdog.timedOut() && callSignal.aborted && execDef.idempotent !== true;
           const code = watchdog.timedOut()
             ? 'tool-timeout'
             : callSignal.aborted
-              ? 'cancelled'
+              ? (isUncertainCancel ? 'result-unknown' : 'cancelled')
               : err instanceof ServiceError
                 ? err.code
                 : 'tool-error';
           const msg = watchdog.timedOut()
             ? `Tool "${execDef.name}" exceeded toolExecutionTimeoutMs.`
-            : err instanceof Error && err.message
-              ? err.message
-              : `Tool "${execDef.name}" failed.`;
+            : isUncertainCancel
+              ? `Tool "${execDef.name}" was cancelled after dispatch started; external effect is uncertain.`
+              : err instanceof Error && err.message
+                ? err.message
+                : `Tool "${execDef.name}" failed.`;
           await commitCallTerminal(entry, {
             status: 'failed',
             content: errorContent(code, msg),
             isError: true,
-            error: { code, message: msg },
+            error: { code, message: msg, ...(isUncertainCancel ? { effectUncertain: true } : {}) },
             prepared: preparedArgs,
             dispatchStarted: true,
+            ...(isUncertainCancel ? { effectUncertain: true } : {}),
           });
         } finally {
           watchdog.dispose();
@@ -1168,8 +1204,51 @@ export async function commitBatchReceipts(
       cursor += 1;
     }
 
+    // Strict `observedByDelegator` dedup at PairReceipts: ONLY when `conversation_observe` succeeded
+    // (`reason !== 'timeout'`) and its returned `ObserveItem` matches `delegation.targetTurnId !== null &&
+    // item.lastTurnId === delegation.targetTurnId && (item.lastTurnStatus !== 'running' || item.lifecycle === 'paused')`.
+    const observedDelegationChanges: Change[] = [];
+    const markedObservedRefs = new Set<string>();
+    const observeEntries = batchEntries.filter(e => e.name === 'conversation_observe');
+    if (observeEntries.length > 0) {
+      const candidates = loadDelegationsForTurn(ctx.host.records, cid, turnId).filter(
+        d => !isOpenDelegationStatus(d.status) && !d.deliveredToDelegator && !d.observedByDelegator && d.targetTurnId !== null,
+      );
+      if (candidates.length > 0) {
+        for (const entry of observeEntries) {
+          const terminal = batchTerminal.get(entry.callRef);
+          if (terminal === undefined || terminal.isError) continue;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(terminal.content);
+          } catch {
+            continue;
+          }
+          if (!isJsonObject(parsed) || parsed.reason === 'timeout' || !Array.isArray(parsed.conversations)) continue;
+          const itemsByCid = new Map<string, Record<string, unknown>>();
+          for (const rawItem of parsed.conversations) {
+            if (isJsonObject(rawItem) && typeof rawItem.conversationId === 'string') {
+              itemsByCid.set(rawItem.conversationId, rawItem);
+            }
+          }
+          for (const d of candidates) {
+            if (markedObservedRefs.has(d.delegationRef)) continue;
+            const item = itemsByCid.get(d.targetConversationId);
+            if (item === undefined) continue;
+            if (
+              item.lastTurnId === d.targetTurnId
+              && (item.lastTurnStatus !== 'running' || item.lifecycle === 'paused')
+            ) {
+              markedObservedRefs.add(d.delegationRef);
+              observedDelegationChanges.push(delegationChange({ ...d, observedByDelegator: true }));
+            }
+          }
+        }
+      }
+    }
+
     const updatedConv: ConversationRecord = { ...conv, messageCount: cursor };
-    const finalChanges: Change[] = [...messageChanges, conversationChange(updatedConv)];
+    const finalChanges: Change[] = [...messageChanges, ...observedDelegationChanges, conversationChange(updatedConv)];
     const combined: Change[] = [...ackCallChanges, ...finalChanges];
     const combinedBytes =
       Buffer.byteLength(

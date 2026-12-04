@@ -145,9 +145,9 @@ export function formatTaskBoardStaleNoticeXml(board: TaskBoardRecord, stepsSince
 /** Minimal message header needed by `computeTaskBoardNotice` (satisfied by both `StoredMessage` and `MessageMeta`). */
 export type TaskBoardMessageSummary = {
   readonly index: number;
-  readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  readonly role: 'system' | 'user' | 'assistant' | 'tool' | 'event';
+  readonly event?: string;
   readonly name?: string;
-  readonly synthetic?: boolean;
   readonly toolCalls?: readonly unknown[];
   readonly hasToolCalls?: boolean;
 };
@@ -166,12 +166,13 @@ export function computeTaskBoardNotice(params: {
   let stepsSinceUpdate = 0;
   if (staleStepsReminder > 0 && board.summary.inProgress > 0) {
     const tailRaw = rawMessages.at(-1);
-    const justReminded = tailRaw?.role === 'tool' && tailRaw.name === 'completion_gate_reminder';
+    const justReminded = tailRaw?.role === 'event'
+      && (tailRaw.event === 'task_board_settle_reminder' || tailRaw.event === 'strict_mode_nudge');
     if (!justReminded) {
       for (const msg of rawMessages) {
         if (msg.index <= board.lastUpdatedMsgIndex) continue;
         const hasTools = msg.hasToolCalls ?? ((msg.toolCalls?.length ?? 0) > 0);
-        if (msg.role === 'assistant' && msg.synthetic !== true && hasTools) {
+        if (msg.role === 'assistant' && hasTools) {
           stepsSinceUpdate += 1;
         }
       }
@@ -184,9 +185,6 @@ export function computeTaskBoardNotice(params: {
   if (board.lastUpdatedMsgIndex < 0) {
     const base = formatTaskBoardXml(board);
     return {
-      callId: staleNotice === undefined
-        ? `syn_board_init_r${board.rev}`
-        : `syn_board_init_r${board.rev}_s${stepsSinceUpdate}`,
       reason: 'initial',
       rev: board.rev,
       content: staleNotice === undefined ? base : `${base}\n${staleNotice}`,
@@ -202,9 +200,6 @@ export function computeTaskBoardNotice(params: {
   ) {
     const base = formatTaskBoardXml(board);
     return {
-      callId: staleNotice === undefined
-        ? `syn_board_cmp_r${board.rev}_${activeCompactionView.viewId.slice(0, 8)}`
-        : `syn_board_cmp_r${board.rev}_${activeCompactionView.viewId.slice(0, 8)}_s${stepsSinceUpdate}`,
       reason: 'compacted',
       rev: board.rev,
       content: staleNotice === undefined ? base : `${base}\n${staleNotice}`,
@@ -213,7 +208,6 @@ export function computeTaskBoardNotice(params: {
 
   if (staleNotice !== undefined) {
     return {
-      callId: `syn_board_stale_r${board.rev}_s${stepsSinceUpdate}`,
       reason: 'stale',
       rev: board.rev,
       content: staleNotice,

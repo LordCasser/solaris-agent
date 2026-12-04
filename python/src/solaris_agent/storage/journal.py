@@ -21,11 +21,13 @@ from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
     SESSION_SCHEMA_VERSION,
+    SUBTREE_CLOSE_PREFIX,
     message_key,
     parse_message_key,
     parse_pending_directive_key,
     parse_turn_key,
 )
+from ..records.delegation import DELEGATION_PREFIX, OPEN_DELEGATION_STATUSES
 from ..records.interaction import INTERACTION_PREFIX
 from ..records.summary import (
     ATTEMPT_PREFIX,
@@ -1356,6 +1358,8 @@ class Journal:
                 continue
             if val.get("lifecycle") == "active":
                 return False
+            if val.get("stagedEvents"):
+                return False
             cid = val.get("conversationId")
             if isinstance(cid, str):
                 conv_ids.append(cid)
@@ -1413,6 +1417,34 @@ class Journal:
         for k, oval in overlay.items():
             if ":pending-directive:" in k and parse_pending_directive_key(k) is not None:
                 if isinstance(oval, dict) and oval.get("status") == "queued":
+                    return False
+
+        # 5b. Open delegations (queued / running)
+        for dkey in sec.active_open_delegations:
+            if dkey in overlay:
+                oval = overlay[dkey]
+                if isinstance(oval, dict) and oval.get("status") in OPEN_DELEGATION_STATUSES:
+                    return False
+            else:
+                return False
+        for k, oval in overlay.items():
+            if k.startswith(DELEGATION_PREFIX):
+                if isinstance(oval, dict) and oval.get("status") in OPEN_DELEGATION_STATUSES:
+                    return False
+
+        # 5c. Open durable subtree-close intents (mid-close crash barrier)
+        for sckey in sec.active_subtree_close_keys:
+            if sckey in overlay:
+                oval = overlay[sckey]
+                if isinstance(oval, dict) and oval.get("status") == "closing":
+                    return False
+            else:
+                val = self.records.get(sckey)
+                if isinstance(val, dict) and val.get("status") == "closing":
+                    return False
+        for k, oval in overlay.items():
+            if k.startswith(SUBTREE_CLOSE_PREFIX):
+                if isinstance(oval, dict) and oval.get("status") == "closing":
                     return False
 
         # 6. Unpaired assistant toolCalls per conversation (0 historical preads!)

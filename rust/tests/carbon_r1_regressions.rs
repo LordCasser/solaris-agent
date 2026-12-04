@@ -733,7 +733,7 @@ async fn r1_p1_4_p1_10_p1_12_compaction_overflow_cas_discard_and_model_ceiling()
         "auth": {"scheme": "bearer", "credentialRef": "k"},
         "models": [
             {"id": "big", "contextTokens": 400, "maxOutputTokens": 200},
-            {"id": "tiny-compact", "contextTokens": 400, "maxOutputTokens": 64},
+            {"id": "tiny-compact", "contextTokens": 2000, "maxOutputTokens": 64},
         ],
     });
 
@@ -780,8 +780,8 @@ async fn r1_p1_4_p1_10_p1_12_compaction_overflow_cas_discard_and_model_ceiling()
                     // Return a valid-looking plan for u_1..u_4
                     let txt = json!({
                         "spans": [
-                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "S"},
-                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"}
+                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "S", "preservedRefs": null},
+                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": null, "preservedRefs": null}
                         ]
                     })
                     .to_string();

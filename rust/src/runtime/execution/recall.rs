@@ -51,6 +51,12 @@ fn render_verbatim(slice_msgs: &[Value]) -> Vec<Value> {
                 "role": m["role"],
                 "content": m.get("content").and_then(Value::as_str).unwrap_or(""),
             });
+            if m["role"].as_str() == Some("event")
+                && let Some(ev) = m.get("event").and_then(Value::as_str)
+                && !ev.is_empty()
+            {
+                item["event"] = json!(ev);
+            }
             if let Some(name) = m.get("name").and_then(Value::as_str)
                 && !name.is_empty()
             {
@@ -158,18 +164,29 @@ pub(crate) async fn run_recall_context(
     let mut opts = SidebandOptions::new(directive);
     opts.purpose = "recall".to_owned();
     opts.cancel = cancel;
-    let res = run_sideband(session, conversation_id, opts)
-        .await?
-        .unwrap_or_else(|| json!({}));
+    opts.abort_if_over_budget = true;
+    if let Some(res) = run_sideband(session, conversation_id, opts).await? {
+        return Ok(json!({
+            "mode": "synthesized",
+            "startUnitId": start_uid,
+            "endUnitId": end_uid,
+            "startMsgIndex": start_idx,
+            "endMsgIndex": end_idx,
+            "answer": res["text"],
+            "synthesized": true,
+            "requestRef": res["requestRef"],
+        }));
+    }
+    // Preflight exceeded availableInputBudget: graceful 0-call fallback to verbatim (which
+    // `format_recall_receipt` seamlessly externalizes via `p1.` if oversized).
     Ok(json!({
-        "mode": "synthesized",
+        "mode": "verbatim",
         "startUnitId": start_uid,
         "endUnitId": end_uid,
         "startMsgIndex": start_idx,
         "endMsgIndex": end_idx,
-        "answer": res["text"],
-        "synthesized": true,
-        "requestRef": res["requestRef"],
+        "messages": verbatim,
+        "synthesized": false,
     }))
 }
 

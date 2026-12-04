@@ -259,6 +259,9 @@ impl Journal {
         self.secondary.max_schedule_terminal_order_by_turn =
             ws.max_schedule_terminal_order_by_turn.clone();
         self.warm_prefix_installed = true;
+        // Restore active branch's O(1) calibration slots from the verified prefix index
+        // (zero disk `pread`s; tail lines below advance them incrementally in O(1)).
+        self.rebuild_calibration_slots_for_active_branch();
 
         // Stream ONLY `[frontier_offset .. complete_offset]` tail!
         // If tail hydration hits `DigestDrift` on a prefix row whose line digest matches
@@ -955,7 +958,7 @@ impl Journal {
         self.publish_derived();
     }
 
-    fn is_v6_indexable(&self) -> bool {
+    fn is_current_schema_indexable(&self) -> bool {
         self.working_set
             .get(SESSION_META_KEY)
             .and_then(|m| m["schemaVersion"].as_u64())
@@ -966,7 +969,7 @@ impl Journal {
         if self.read_only || self.faulted || self.handle.is_none() || self.rows.is_empty() {
             return;
         }
-        if !self.is_v6_indexable() {
+        if !self.is_current_schema_indexable() {
             self.derived.force = false;
             return;
         }

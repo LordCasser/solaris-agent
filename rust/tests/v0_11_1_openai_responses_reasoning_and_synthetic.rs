@@ -125,7 +125,7 @@ fn make_minimal_png_base64() -> String {
 
 #[tokio::test]
 async fn deepseek_reasoning_text_multi_step_tool_loop_watch_non_dup_and_cold_reopen() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 6);
+    assert_eq!(SESSION_SCHEMA_VERSION, 7);
 
     // Step 1: DeepSeek-style `reasoning_text` deltas + `.done` + `output_item.done` + `response.completed`
     // (NO `encrypted_content`, HAS `id: "rs_ds_1"` which MUST NOT be replayed without encrypted_content!).
@@ -793,17 +793,17 @@ async fn layer7_notices_synthetic_pairs_and_d8_sideband_disabled_over_live_sse()
         "D8: sideband(tools_mode=Disabled) MUST NOT emit orphaned reasoning items"
     );
 
-    // Confirm persistent journal was NOT mutated: `synthetic: true` tool pairs remain verbatim in journal!
+    // Confirm persistent journal holds native `role: "event"` records verbatim!
     let persisted = sess.messages_page(MessagesPageOptions::latest(50)).unwrap().items;
     assert!(
         persisted
             .iter()
-            .any(|m| m["synthetic"] == json!(true) && m["name"] == json!("completion_settle_feedback"))
+            .any(|m| m["role"] == json!("event") && m["event"] == json!("completion_settle_feedback"))
     );
     assert!(
         persisted
             .iter()
-            .any(|m| m["synthetic"] == json!(true) && m["name"] == json!("conversation_inbox_delivery"))
+            .any(|m| m["role"] == json!("event") && m["event"] == json!("conversation_inbox_delivery"))
     );
 
     *srv_slot.lock().unwrap() = None;
@@ -864,12 +864,15 @@ async fn multimodal_tool_scheduling_results_and_compacted_context_anchor_wire_pr
                         "action": "compact",
                         "startUnitId": "u_1",
                         "endUnitId": "u_2",
-                        "summary": "Earlier turn captured late image cleanly."
+                        "summary": "Earlier turn captured late image cleanly.",
+                        "preservedRefs": null
                     },
                     {
                         "action": "keep",
                         "startUnitId": "u_3",
-                        "endUnitId": format!("u_{max_u}")
+                        "endUnitId": format!("u_{max_u}"),
+                        "summary": null,
+                        "preservedRefs": null
                     }
                 ]
             }))

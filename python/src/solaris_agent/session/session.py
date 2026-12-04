@@ -17,7 +17,7 @@ from ..observation.indexed_reads import (
     query_tool_facts_by_refs,
     query_turns,
 )
-from ..observation.usage import project_usage
+from ..observation.usage import confirmed_session_tokens_lower_bound, project_usage
 from ..observation.views import (
     project_conversation_activity,
     project_live_conversation_budget_and_context,
@@ -36,6 +36,8 @@ from ..records.conversation import (
     check_conversation_record,
     conversation_change,
     conversation_key,
+    find_open_subtree_close_targets,
+    is_in_open_subtree_close,
     load_conversation_messages,
     load_conversation_turns,
     load_pending_directives,
@@ -59,6 +61,11 @@ from ..runtime.scheduler.background import BackgroundTaskManager
 from ..runtime.sideband import run_sideband
 from ..runtime.taskboard import can_read_conversation_task_board
 from ..storage.journal import Journal
+from ..surface.binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    BindingFallbackPhase,
+    BindingFallbackPolicy,
+)
 from ..surface.implementation import (
     check_active_branch_referential_integrity,
     extract_active_branch_seeds,
@@ -108,6 +115,8 @@ class Session:
         resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
         artifacts_dir: str | Path | None = None,
         on_close: Callable[[str], None] | None = None,
+        binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+        cold_open: bool = False,
     ) -> None:
         self.session_id = session_id
         self.journal = journal
@@ -118,6 +127,8 @@ class Session:
         self._compute_impl_hash = compute_impl_hash
         self._resolve_spawn = resolve_spawn
         self._on_close = on_close
+        self._binding_fallback: BindingFallbackPolicy = binding_fallback
+        self._cold_open_drifted: bool = False
         self._closed = False
         self._resources_closed = False
         self._close_task: asyncio.Task[None] | None = None
@@ -142,10 +153,11 @@ class Session:
         self._pending_spawn_ids: set[str] = set()
         self._pending_spawn_counts_by_parent: dict[str, int] = {}
         self._pending_spawn_profiles: dict[str, str] = {}
-        self._pending_spawn_models: dict[str, tuple[str, str]] = {}
+        self._pending_spawn_bindings: dict[str, tuple[str, str, str | None]] = {}
 
         self.watch_hub = WatchHub()
         self.wait_graph = DependencyWaitGraph()
+        self.wait_graph.rebuild_delegation_edges(self.journal.records)
         self.compactor = ConversationCompactor()
         max_bg = 8
         root_meta = self.journal.records.get(SESSION_META_KEY)
@@ -158,8 +170,11 @@ class Session:
         self.conversations = ConversationRegistry(self)
         self.drivers: dict[str, ConversationTurnDriver] = {}
         self._drain_tasks: set[asyncio.Task[None]] = set()
+        self._drain_tasks_by_conv: dict[str, set[asyncio.Task[None]]] = {}
         self._closing_conversations: dict[str, int] = {}
         self._bg_cleanup_tasks: set[asyncio.Task[None]] = set()
+        if cold_open:
+            self._cold_open_drifted = not bool(self.implementation_info(phase="open")["compatible"])
 
     @property
     def surface(self) -> HostSurfaceSnapshot:
@@ -189,6 +204,10 @@ class Session:
     def overrides_rev(self) -> int:
         return self._overrides_rev
 
+    @property
+    def binding_fallback(self) -> BindingFallbackPolicy:
+        return self._binding_fallback
+
     def acquire_tool_lease(self, tdef: ToolDefinition) -> Callable[[], None]:
         return self._acquire_tool_lease(tdef)
 
@@ -214,10 +233,14 @@ class Session:
         return resolve_root_conversation_id(self.journal.records)
 
     def is_closing(self, cid: str) -> bool:
-        return self._closing_conversations.get(cid, 0) > 0
+        if self._closing_conversations.get(cid, 0) > 0:
+            return True
+        return is_in_open_subtree_close(self.journal.records, cid)
 
     def has_any_closing(self) -> bool:
-        return bool(self._closing_conversations)
+        return bool(self._closing_conversations) or bool(
+            find_open_subtree_close_targets(self.journal.records)
+        )
 
     async def _stop_background_tasks_shielded(self, cids: list[str]) -> None:
         async def _do_stop() -> None:
@@ -237,13 +260,33 @@ class Session:
             out.update(meta["limitOverrides"])
         return out
 
-    def total_session_tokens(self) -> int:
-        """Total cumulative session tokens projected from durable attempts (used by L4 boundary quota check)."""
-        return int(project_usage(self.journal.records)["totals"]["tokens"]["total"])
+    def confirmed_session_tokens_lower_bound(self) -> int:
+        """Exact confirmed session token lower bound (sum of finalFields-confirmed input + output)."""
+        return confirmed_session_tokens_lower_bound(self.journal.records)
 
-    def implementation_info(self) -> dict[str, Any]:
-        root_pid, seed_profiles, active_models = extract_active_branch_seeds(self.journal.records)
-        ref_check = check_active_branch_referential_integrity(self.journal.records, self.surface)
+    def implementation_info(
+        self,
+        *,
+        phase: BindingFallbackPhase | None = None,
+    ) -> dict[str, Any]:
+        surf = self.surface
+        eff_phase: BindingFallbackPhase = (
+            phase if phase is not None else ("open" if self._cold_open_drifted else "execution")
+        )
+        root_pid, seed_profiles, active_models = extract_active_branch_seeds(
+            self.journal.records,
+            surface=surf,
+            binding_fallback=self._binding_fallback,
+            session_id=self.session_id,
+            phase=eff_phase,
+        )
+        ref_check = check_active_branch_referential_integrity(
+            self.journal.records,
+            surf,
+            binding_fallback=self._binding_fallback,
+            session_id=self.session_id,
+            phase=eff_phase,
+        )
         bind = self.journal.records.get(binding_rec.BINDING_KEY)
         available_hash = self._compute_impl_hash(root_pid, seed_profiles, active_models)
         bound_hash = bind["boundHash"] if isinstance(bind, dict) else available_hash
@@ -252,7 +295,14 @@ class Session:
             "availableHash": available_hash,
             "compatible": (bound_hash == available_hash) and bool(ref_check["ok"]),
         }
-        for diag_key in ("missingProfiles", "invalidModels", "missingInstructionPresets", "missingSettlePresets"):
+        for diag_key in (
+            "missingProfiles",
+            "invalidModels",
+            "invalidEfforts",
+            "invalidFallbackBindings",
+            "missingInstructionPresets",
+            "missingSettlePresets",
+        ):
             vals = ref_check.get(diag_key)
             if vals:
                 out[diag_key] = vals
@@ -265,7 +315,15 @@ class Session:
         stamp: str,
     ) -> dict[str, Any] | None:
         """Atomically reconcile ``BINDING_KEY`` when a compatible session changes active-branch profiles or bound models."""
-        pre_root, pre_profiles, pre_models = extract_active_branch_seeds(self.journal.records)
+        surf = self.surface
+        eff_phase: BindingFallbackPhase = "open" if self._cold_open_drifted else "execution"
+        pre_root, pre_profiles, pre_models = extract_active_branch_seeds(
+            self.journal.records,
+            surface=surf,
+            binding_fallback=self._binding_fallback,
+            session_id=self.session_id,
+            phase=eff_phase,
+        )
         pre_hash = self._compute_impl_hash(pre_root, pre_profiles, pre_models)
         cur_bind = self.journal.records.get(binding_rec.BINDING_KEY)
         if isinstance(cur_bind, dict) and cur_bind.get("boundHash") != pre_hash:
@@ -276,7 +334,13 @@ class Session:
             if isinstance(ch, dict) and isinstance(ch.get("id"), str):
                 overlay[ch["id"]] = ch.get("value")
         post_records = OverlayRecords(self.journal.records, overlay)
-        post_root, post_profiles, post_models = extract_active_branch_seeds(post_records)
+        post_root, post_profiles, post_models = extract_active_branch_seeds(
+            post_records,
+            surface=surf,
+            binding_fallback=self._binding_fallback,
+            session_id=self.session_id,
+            phase=eff_phase,
+        )
         post_hash = self._compute_impl_hash(post_root, post_profiles, post_models)
         if post_hash == pre_hash:
             return None
@@ -290,7 +354,14 @@ class Session:
                 "boundHash": info["boundHash"],
                 "availableHash": info["availableHash"],
             }
-            for diag_key in ("missingProfiles", "invalidModels", "missingInstructionPresets", "missingSettlePresets"):
+            for diag_key in (
+                "missingProfiles",
+                "invalidModels",
+                "invalidEfforts",
+                "invalidFallbackBindings",
+                "missingInstructionPresets",
+                "missingSettlePresets",
+            ):
                 if diag_key in info:
                     details[diag_key] = info[diag_key]
             raise ServiceError("implementation-incompatible", 409, details)
@@ -322,6 +393,7 @@ class Session:
         *,
         kind: str = "conversation-turn",
         emit_safe_point: bool = False,
+        fallback_reasons: dict[str, str] | None = None,
     ) -> int:
         prev_map: dict[str, Any] = {}
         for ch in changes:
@@ -345,13 +417,28 @@ class Session:
             prev_map=prev_map,
             profiles=self.profiles,
             providers=self.providers,
+            fallback_reasons=fallback_reasons,
         )
         return seq
 
-    def commit_changes(self, changes: list[dict[str, Any]]) -> int:
-        return self._commit_and_emit(changes, emit_safe_point=False)
+    def commit_changes(
+        self,
+        changes: list[dict[str, Any]],
+        *,
+        fallback_reasons: dict[str, str] | None = None,
+    ) -> int:
+        return self._commit_and_emit(
+            changes,
+            emit_safe_point=False,
+            fallback_reasons=fallback_reasons,
+        )
 
-    def commit_accounting_changes(self, changes: list[dict[str, Any]]) -> int:
+    def commit_accounting_changes(
+        self,
+        changes: list[dict[str, Any]],
+        *,
+        fallback_reasons: dict[str, str] | None = None,
+    ) -> int:
         prev_map: dict[str, Any] = {}
         for ch in changes:
             if isinstance(ch, dict) and isinstance(ch.get("id"), str):
@@ -369,11 +456,23 @@ class Session:
             prev_map=prev_map,
             profiles=self.profiles,
             providers=self.providers,
+            fallback_reasons=fallback_reasons,
         )
         return seq
 
-    def commit_with_timeline_point(self, changes: list[dict[str, Any]], *, kind: str = "conversation-turn") -> int:
-        return self._commit_and_emit(changes, kind=kind, emit_safe_point=True)
+    def commit_with_timeline_point(
+        self,
+        changes: list[dict[str, Any]],
+        *,
+        kind: str = "conversation-turn",
+        fallback_reasons: dict[str, str] | None = None,
+    ) -> int:
+        return self._commit_and_emit(
+            changes,
+            kind=kind,
+            emit_safe_point=True,
+            fallback_reasons=fallback_reasons,
+        )
 
     async def resolve_credential_value(self, cred_ref: str) -> str:
         val = self._resolve_credential(cred_ref)
@@ -620,12 +719,14 @@ class Session:
         *,
         conversation_id: str | None = None,
         turn_id: str | None = None,
+        purpose: str | None = None,
     ) -> dict[str, Any]:
         self._ensure_open()
         return project_usage(
             self.journal.records,
             conversation_id=conversation_id,
             turn_id=turn_id,
+            purpose=purpose,
             commit_seq=self.journal.seq,
         )
 
@@ -739,6 +840,7 @@ class Session:
         request_id: str | None = None,
         cancel_running_tools: bool = False,
         cascade_children: bool = True,
+        reclaim_queued_inputs: bool | None = None,
     ) -> dict[str, Any]:
         return await execute_directive_entry(
             self,
@@ -748,6 +850,7 @@ class Session:
             request_id=request_id,
             cancel_running_tools=cancel_running_tools,
             cascade_children=cascade_children,
+            reclaim_queued_inputs=reclaim_queued_inputs,
         )
 
     async def resume(self, *, conversation_id: str | None = None) -> dict[str, Any]:
@@ -780,7 +883,18 @@ class Session:
             return
         task = asyncio.create_task(self._drain_one_follow_up(cid))
         self._drain_tasks.add(task)
-        task.add_done_callback(self._drain_tasks.discard)
+        per_conv = self._drain_tasks_by_conv.setdefault(cid, set())
+        per_conv.add(task)
+
+        def _cleanup(t: asyncio.Task[None], _cid: str = cid) -> None:
+            self._drain_tasks.discard(t)
+            bucket = self._drain_tasks_by_conv.get(_cid)
+            if bucket is not None:
+                bucket.discard(t)
+                if not bucket:
+                    self._drain_tasks_by_conv.pop(_cid, None)
+
+        task.add_done_callback(_cleanup)
 
     async def _drain_one_follow_up(self, cid: str) -> None:
         await drain_one_follow_up(self, cid)
@@ -923,15 +1037,18 @@ class Session:
         extra = set(limits) - allowed
         if extra:
             raise ServiceError("invalid-limits", 400, {"unknownFields": sorted(extra)})
-        parsed: dict[str, int] = {}
+        parsed: dict[str, int | None] = {}
         for canonical, (camel, snake) in key_map.items():
             if camel in limits and snake in limits:
                 raise ServiceError("invalid-limits", 400, {"field": canonical})
             if camel in limits or snake in limits:
                 val = limits[camel] if camel in limits else limits[snake]
-                if type(val) is not int or val < 1 or val > 9007199254740991:
+                if val is None and canonical == "maxSessionTokens":
+                    parsed[canonical] = None
+                elif type(val) is not int or val < 1 or val > 9007199254740991:
                     raise ServiceError("invalid-limits", 400, {"field": canonical})
-                parsed[canonical] = val
+                else:
+                    parsed[canonical] = val
 
         def _commit() -> dict[str, int]:
             self._limit_overrides.update(parsed)
@@ -1125,7 +1242,7 @@ class Session:
             "lifecycle": conv["lifecycle"],
             "model": eff_model,
             **({"effort": eff_effort} if eff_effort is not None else {}),
-            "acceptsSend": conv["lifecycle"] != "closed",
+            "acceptsSend": conv["lifecycle"] != "closed" and not self.is_closing(cid),
             "messageCount": conv["messageCount"],
         }
         closed_at = conv.get("closedAt")
@@ -1138,10 +1255,13 @@ class Session:
         if "metadata" in conv:
             out["metadata"] = clone(conv["metadata"])
         if last_turn is not None:
+            out["lastTurnId"] = last_turn["turnId"]
             out["lastTurnStatus"] = last_turn.get("status")
             if last_turn.get("status") == "completed":
                 out["lastOutput"] = last_turn.get("output")
                 out["lastTurnOutput"] = last_turn.get("output")
+            elif last_turn.get("status") == "failed" and isinstance(last_turn.get("error"), dict):
+                out["lastTurnError"] = clone(last_turn["error"])
 
         if caller_id is not None:
             caller_conv = self.get_conversation(caller_id)
@@ -1240,6 +1360,7 @@ class Session:
             req_id = f"inbox_{new_ref()[:12]}"
             upd = clone(conv)
             upd["lifecycle"] = "active"
+            upd["activeTurnId"] = turn_id
             upd["updatedAt"] = stamp
             self.commit_changes([
                 turn_change({
@@ -1260,6 +1381,106 @@ class Session:
         return False
 
     # ==================== Idle & Close ====================
+
+    async def when_conversation_idle(
+        self,
+        cid: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> None:
+        """Await until ONLY target conversation ``cid`` settles (driver, drains, compaction, close barrier, wake-always inbox)."""
+        self._ensure_open()
+        loop = asyncio.get_running_loop()
+        deadline = (loop.time() + timeout_s) if timeout_s is not None else None
+
+        def _conv_running_tasks() -> list[asyncio.Task[Any]]:
+            tasks: list[asyncio.Task[Any]] = []
+            drv = self.drivers.get(cid)
+            if drv is not None and drv._turn_task is not None and not drv._turn_task.done():
+                tasks.append(drv._turn_task)
+            comp_t = self.compactor.running_task(cid)
+            if comp_t is not None and not comp_t.done():
+                tasks.append(comp_t)
+            for dt in list(self._drain_tasks_by_conv.get(cid, ())):
+                if not dt.done():
+                    tasks.append(dt)
+            return tasks
+
+        while True:
+            if self._closing_conversations.get(cid, 0) > 0:
+                ev = asyncio.Event()
+                unsub = self.subscribe_state_events(ev.set)
+                try:
+                    if self._closing_conversations.get(cid, 0) > 0:
+                        wait_t = asyncio.create_task(ev.wait())
+                        try:
+                            if deadline is not None:
+                                raw_rem = deadline - loop.time()
+                                if raw_rem <= 0:
+                                    raise TimeoutError("when_idle timed out")
+                                await asyncio.wait_for(wait_t, timeout=max(0.001, raw_rem))
+                            else:
+                                await wait_t
+                        except TimeoutError:
+                            raise TimeoutError("when_idle timed out") from None
+                        finally:
+                            if not wait_t.done():
+                                wait_t.cancel()
+                                await asyncio.gather(wait_t, return_exceptions=True)
+                finally:
+                    unsub()
+                continue
+
+            running_tasks = _conv_running_tasks()
+            if not running_tasks:
+                await asyncio.sleep(0)
+                if self._closing_conversations.get(cid, 0) > 0:
+                    continue
+                running_tasks = _conv_running_tasks()
+                if not running_tasks:
+                    if not self.implementation_info()["compatible"]:
+                        return
+                    conv = self.get_conversation(cid)
+                    if not isinstance(conv, dict) or conv.get("lifecycle") != "idle" or self.is_closing(cid):
+                        if self._closing_conversations.get(cid, 0) > 0:
+                            continue
+                        return
+                    needs_drain = bool(load_pending_directives(self.journal.records, cid, only_queued=True)) or (
+                        any(
+                            m.get("wake") == "always"
+                            for m in load_queued_inbox(self.journal.records, cid)
+                        )
+                        and not any(
+                            r.get("kind") == "ask_user"
+                            for r in load_interactions(
+                                self.journal.records,
+                                conversation_id=cid,
+                                status="pending",
+                            )
+                        )
+                    )
+                    if not needs_drain:
+                        if self._closing_conversations.get(cid, 0) > 0:
+                            continue
+                        return
+                    seq_before = self.journal.seq
+                    await self._drain_one_follow_up(cid)
+                    if (
+                        self.journal.seq == seq_before
+                        and self._closing_conversations.get(cid, 0) <= 0
+                        and not _conv_running_tasks()
+                    ):
+                        return
+                    continue
+
+            if deadline is not None:
+                raw_rem = deadline - loop.time()
+                if raw_rem <= 0:
+                    raise TimeoutError("when_idle timed out")
+                rem: float | None = max(0.001, raw_rem)
+            else:
+                rem = None
+            await asyncio.wait(running_tasks, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
 
     async def when_idle(self, *, timeout_s: float | None = None) -> None:
         """Await until all active TurnDrivers and queued follow-up drains settle."""
@@ -1381,6 +1602,7 @@ class Session:
                 if pending_drains:
                     await asyncio.gather(*pending_drains, return_exceptions=True)
                 self._drain_tasks.clear()
+                self._drain_tasks_by_conv.clear()
                 pending_bg_cleanups = [t for t in list(self._bg_cleanup_tasks) if not t.done()]
                 if pending_bg_cleanups:
                     await asyncio.gather(*pending_bg_cleanups, return_exceptions=True)

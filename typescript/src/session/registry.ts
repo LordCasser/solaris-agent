@@ -8,7 +8,7 @@ import {
 import {
   canonicalizeGroupPatterns,
   intersectGroupPatterns,
-  RESERVED_TOOL_NAMES,
+  isReservedToolName,
   TOOL_NAME,
 } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
@@ -41,6 +41,7 @@ import {
   intersectTools,
   profileCapTools,
 } from '../surface/toolPool.js';
+import { collectActiveDelegationMirrorEdges } from '../runtime/collaboration/delegationLifecycle.js';
 import { DependencyWaitGraph } from '../runtime/collaboration/waitGraph.js';
 import { resolveInitialBinding } from '../runtime/context/selection.js';
 import type { Change } from '../storage/journal.js';
@@ -90,7 +91,7 @@ function validateHostCustomToolPool(raw: unknown): ConversationToolPool {
     const seen = new Set<string>();
     const tools: string[] = [];
     for (const name of parsed.tools) {
-      if (!TOOL_NAME.test(name) || RESERVED_TOOL_NAMES.includes(name)) throw invalid();
+      if (!TOOL_NAME.test(name) || isReservedToolName(name)) throw invalid();
       if (!seen.has(name)) {
         seen.add(name);
         tools.push(name);
@@ -103,7 +104,7 @@ function validateHostCustomToolPool(raw: unknown): ConversationToolPool {
     const seen = new Set<string>();
     allowedTools = [];
     for (const name of parsed.allowedTools) {
-      if (!TOOL_NAME.test(name) || RESERVED_TOOL_NAMES.includes(name)) throw invalid();
+      if (!TOOL_NAME.test(name) || isReservedToolName(name)) throw invalid();
       if (!seen.has(name)) {
         seen.add(name);
         allowedTools.push(name);
@@ -130,7 +131,7 @@ export class ConversationRegistry {
     private readonly getSurface: () => HostSurfaceSnapshot,
     private readonly topologyPolicy: TopologyPolicy = {},
   ) {
-    this.waitGraph = new DependencyWaitGraph(cid => this.activeChildIds(cid));
+    this.waitGraph = new DependencyWaitGraph();
   }
 
   /** Rebuild the entire in-memory topology synchronously from journal records (checks schemaVersion === SESSION_SCHEMA_VERSION FIRST). */
@@ -147,6 +148,7 @@ export class ConversationRegistry {
     if (!this.map.has(this.metaRecord.rootConversationId)) {
       throw new ServiceError('corrupt-session', 503);
     }
+    this.waitGraph.syncDelegations(collectActiveDelegationMirrorEdges(records));
   }
 
   private insertInMemory(record: ConversationRecord): void {
@@ -218,7 +220,7 @@ export class ConversationRegistry {
     return [...(this.children.get(parentId) ?? [])];
   }
 
-  /** Direct children currently `lifecycle === 'active'` (used for implicit WaitGraph edges & CompletionGate). */
+  /** Direct children currently `lifecycle === 'active'`. */
   activeChildIds(parentId: string): string[] {
     const out: string[] = [];
     for (const cid of this.children.get(parentId) ?? []) {
@@ -351,7 +353,7 @@ export class ConversationRegistry {
       activeTurnId: null,
       activeBranchId: params.branchId,
       messageCount: 0,
-      stagedBackfills: [],
+      stagedEvents: [],
       ...(cleanMetadata === undefined ? {} : { metadata: clone(cleanMetadata) }),
       createdAt,
     };
@@ -548,7 +550,7 @@ export class ConversationRegistry {
       activeTurnId: null,
       activeBranchId: options.branchId,
       messageCount: 0,
-      stagedBackfills: [],
+      stagedEvents: [],
       ...(cleanMetadata === undefined ? {} : { metadata: cleanMetadata }),
       createdAt,
     };
@@ -592,11 +594,10 @@ export class ConversationRegistry {
   /** Zero-await synchronous precheck and atomic changes for `reparent(cid, newParentId)`.
    *
    *  Enforces all 4 mandatory invariants:
-   *  1. Target is non-root and neither target nor newParent is `'closed'`;
+   *  1. Target is non-root and neither target nor newParent is `'closed'` (`409 invalid-reparent`);
    *  2. Acyclicity (`newParentId` is neither `cid` nor in `cid`'s subtree -> `reparent-cycle`);
-   *  3. DependencyWaitGraph acyclicity (`deadlock-detected`);
-   *  4. Subtree depth bound (`max-depth-exceeded`) and `newParent` `maxActiveChildren`;
-   *  5. `toolPool` NEVER widened or mutated (nor changed from `locked` to `dynamic`). */
+   *  3. Subtree depth bound (`max-depth-exceeded`) and `newParent` `maxActiveChildren`;
+   *  4. `toolPool` NEVER widened or mutated (nor changed from `locked` to `dynamic`). */
   prepareReparent(
     conversationId: string,
     newParentId: string,
@@ -617,14 +618,14 @@ export class ConversationRegistry {
       throw new ServiceError('invalid-reparent', 409, { reason: 'cannot-reparent-root', conversationId });
     }
     if (target.lifecycle === 'closed') {
-      throw new ServiceError('conversation-closed', 409, { conversationId });
+      throw new ServiceError('invalid-reparent', 409, { reason: 'conversation-closed', conversationId });
     }
     const newParent = this.map.get(newParentId);
     if (newParent === undefined) {
       throw new ServiceError('conversation-not-found', 404, { conversationId: newParentId });
     }
     if (newParent.lifecycle === 'closed') {
-      throw new ServiceError('conversation-closed', 409, { conversationId: newParentId });
+      throw new ServiceError('invalid-reparent', 409, { reason: 'conversation-closed', conversationId: newParentId });
     }
     if (newParentId === conversationId || this.isDescendant(conversationId, newParentId)) {
       throw new ServiceError('reparent-cycle', 409, { conversationId, newParentId });
@@ -635,13 +636,8 @@ export class ConversationRegistry {
       return { oldParentId: target.parentId, updatedRecords: [], changes: [] };
     }
 
-    // Invariant 3: DependencyWaitGraph acyclicity.
-    const childIsActive = target.lifecycle === 'active';
-    if (this.waitGraph.wouldCycleOnReparent(conversationId, target.parentId, newParentId, childIsActive)) {
-      throw new ServiceError('deadlock-detected', 409, { conversationId, newParentId });
-    }
-
-    // Invariant 4: Depth bound & maxActiveChildren.
+    // Invariant 3: Depth bound & maxActiveChildren (reparent never checks implicit parent->child wait edges
+    // and never alters in-flight delegation delegatorConversationId/delegatorTurnId ownership).
     const subtree = this.subtreeIds(conversationId);
     let maxRelativeDepth = 0;
     for (const id of subtree) {

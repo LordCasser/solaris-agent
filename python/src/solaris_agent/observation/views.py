@@ -36,11 +36,16 @@ from ..runtime.context.selection import (
 )
 from ..runtime.context.units import build_logical_units
 from ..runtime.tools.evidence import (
-    has_delivered_inbox_artifacts,
     has_own_persisted_artifacts,
+    has_transferred_artifacts,
     load_evidence_value,
 )
 from ..runtime.context.tool_assembly import assemble_conversation_tools
+from ..surface.binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    raise_for_binding_fallback_failure,
+    resolve_binding_with_fallback,
+)
 from ..surface.skills import load_active_skills
 from ..util.json_copy import clone
 from .indexed_reads import format_tool_fact
@@ -389,15 +394,28 @@ def project_live_conversation_budget_and_context(
     profile = session.get_profile(conv["profileKey"])
     active_binding = conv["activeBinding"]
 
-    model_key = active_binding.get("model", profile.models["default"])
-    effort = resolve_effective_effort(active_binding)
-    max_out_opt = active_binding.get("maxOutputTokens")
-    _provider, model_entry = lookup_catalog_model(session.providers, model_key)
-    entry_max = int(model_entry["maxOutputTokens"])
-    resolved_max_out = min(
-        int(max_out_opt if max_out_opt is not None else profile.models.get("maxOutputTokens", entry_max)),
-        entry_max,
+    res_b = resolve_binding_with_fallback(
+        surface=session.surface,
+        policy=getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK),
+        phase="execution",
+        session_id=session.session_id,
+        conversation_id=conversation_id,
+        profile_id=conv["profileKey"],
+        current_binding=active_binding,
     )
+    if not res_b["ok"]:
+        raise_for_binding_fallback_failure(
+            res_b,
+            phase="execution",
+            session_id=session.session_id,
+            conversation_id=conversation_id,
+            profile_id=conv["profileKey"],
+        )
+    model_key = res_b["model"]
+    effort = res_b["effort"]
+    _provider = res_b["provider"]
+    model_entry = res_b["entry"]
+    resolved_max_out = res_b["resolvedMaxOutputTokens"]
     raw_budget = resolve_context_budget(profile, model_entry, resolved_max_out)
 
     comp_view = load_compaction_view(session.records, conversation_id)
@@ -414,7 +432,7 @@ def project_live_conversation_budget_and_context(
         session_overrides=load_session_overrides(session.records),
         journal=session.journal,
         has_compaction_view=has_compacted_span,
-        has_inbox_artifacts=has_delivered_inbox_artifacts(session.records, conversation_id),
+        has_inbox_artifacts=has_transferred_artifacts(session.records, conversation_id),
         has_own_persisted_artifacts=has_own_persisted_artifacts(session.records, conversation_id),
         has_active_background_tasks=session.background_tasks.has_active_for_conversation(conversation_id),
     )
@@ -447,7 +465,7 @@ def project_live_conversation_budget_and_context(
         system_prompt=sys_prompt,
         raw_messages=raw_msgs,
         compaction_view=comp_view,
-        staged_backfills=list(conv.get("stagedBackfills") or []),
+        staged_events=list(conv.get("stagedEvents") or []),
         supports_image=model_supports_image(model_entry),
         artifacts_dir=session.artifacts_dir,
         hydrate_artifacts=False,

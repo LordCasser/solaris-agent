@@ -20,13 +20,31 @@ use crate::llm::{self, Protocol};
 
 const VALID_USAGE_FIELDS: [&str; 5] = ["input", "output", "cacheRead", "cacheWrite", "reasoning"];
 
-fn merge_final_fields(dest: &mut Vec<String>, raw: Option<&Value>) {
+fn merge_valid_usage_fields(dest: &mut Map<String, Value>, raw: Option<&Value>) {
+    let Some(u) = raw.and_then(Value::as_object) else {
+        return;
+    };
+    for &field in &VALID_USAGE_FIELDS {
+        if let Some(v) = u.get(field)
+            && let Some(n) = crate::records::summary::parse_safe_nonneg_u64(v)
+        {
+            dest.insert(field.to_owned(), json!(n));
+        }
+    }
+}
+
+fn merge_final_fields(
+    dest: &mut Vec<String>,
+    raw: Option<&Value>,
+    observed_usage: &Map<String, Value>,
+) {
     let Some(arr) = raw.and_then(Value::as_array) else {
         return;
     };
     for v in arr {
         if let Some(s) = v.as_str()
             && VALID_USAGE_FIELDS.contains(&s)
+            && observed_usage.contains_key(s)
             && !dest.iter().any(|x| x == s)
         {
             dest.push(s.to_owned());
@@ -47,12 +65,8 @@ impl PartialUsage {
         if event["type"].as_str() != Some("usage") {
             return;
         }
-        if let Some(u) = event.get("usage").and_then(Value::as_object) {
-            for (k, v) in u {
-                self.usage.insert(k.clone(), v.clone());
-            }
-        }
-        merge_final_fields(&mut self.final_fields, event.get("finalFields"));
+        merge_valid_usage_fields(&mut self.usage, event.get("usage"));
+        merge_final_fields(&mut self.final_fields, event.get("finalFields"), &self.usage);
     }
 
     pub(crate) fn snapshot(&self) -> (Option<Value>, Vec<String>) {
@@ -273,12 +287,8 @@ pub(crate) async fn run_model_attempt(
             }
         }
         if event["type"] == "usage" {
-            if let Some(u) = event["usage"].as_object() {
-                for (k, v) in u {
-                    last_usage.insert(k.clone(), v.clone());
-                }
-            }
-            merge_final_fields(&mut final_fields, event.get("finalFields"));
+            merge_valid_usage_fields(&mut last_usage, event.get("usage"));
+            merge_final_fields(&mut final_fields, event.get("finalFields"), &last_usage);
         }
         if let Some(cb) = on_event {
             cb(&event);
@@ -328,12 +338,8 @@ pub(crate) async fn run_model_attempt(
         }
         Some(_) => return Err(invalid_stream_error("invalid-content-block")),
     };
-    if let Some(u) = res.get("usage").and_then(Value::as_object) {
-        for (k, v) in u {
-            last_usage.insert(k.clone(), v.clone());
-        }
-    }
-    merge_final_fields(&mut final_fields, res.get("finalFields"));
+    merge_valid_usage_fields(&mut last_usage, res.get("usage"));
+    merge_final_fields(&mut final_fields, res.get("finalFields"), &last_usage);
 
     Ok(AttemptOutcome {
         text,

@@ -385,7 +385,7 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
         // 7. `compaction` on `router/claude-msg` (compaction.model catalog override)
         //    Units: u_1 (u), u_2 (tc+tr), u_3 (route_handoff), u_4 (a), u_5 (u), u_6 (a), u_7 (u), u_8 (a)
         anthropic_sse_text(
-            r#"{"spans":[{"action":"compact","startUnitId":"u_1","endUnitId":"u_4","summary":"Short summary of turn 1."},{"action":"keep","startUnitId":"u_5","endUnitId":"u_8"}]}"#,
+            r#"{"spans":[{"action":"compact","startUnitId":"u_1","endUnitId":"u_4","summary":"Short summary of turn 1.","preservedRefs":null},{"action":"keep","startUnitId":"u_5","endUnitId":"u_8","summary":null,"preservedRefs":null}]}"#,
             None,
         ),
         // 8. Turn 4 on `router/gpt-resp` (overridden openai-responses): invokes `recall_context` with `question`
@@ -696,7 +696,7 @@ async fn conversation_spawn_child_default_and_explicit_model_override_on_multi_p
                             "profileId": "child-default",
                             "conversationId": "c_default",
                             "retention": "persistent",
-                            "initialMessage": "work via default model"
+                            "prompt": "work via default model"
                         }).to_string()
                     });
                     let c2 = json!({
@@ -709,7 +709,7 @@ async fn conversation_spawn_child_default_and_explicit_model_override_on_multi_p
                             "conversationId": "c_explicit",
                             "retention": "persistent",
                             "model": "router/claude-msg",
-                            "initialMessage": "work via explicit model"
+                            "prompt": "work via explicit model"
                         }).to_string()
                     });
                     let completed = json!({

@@ -1,13 +1,26 @@
 //! Layer 3: Unified dynamic HostSurface — immutable versioned snapshots, ToolPool & 3-layer
-//! override algebra, independent `agentskills.io` parser/discovery, unified in-memory
-//! `SkillLoader`, and structural `implementationHash` v6.
+//! override algebra, live model defaults & open `binding_fallback` policy, independent
+//! `agentskills.io` parser/discovery, unified in-memory `SkillLoader`, and structural
+//! `implementationHash` v7.
 
+pub mod binding_fallback;
 pub(crate) mod implementation;
 pub mod skill_loader;
 pub mod skill_parser;
 pub(crate) mod skills;
 pub(crate) mod snapshot;
 pub(crate) mod tool_pool;
+
+pub use binding_fallback::{
+    BindingFallbackContext, BindingFallbackDecision, BindingFallbackFn, BindingFallbackPhase,
+    BindingFallbackPolicy, BindingFallbackReason, ModelCapabilitySummary, ModelDefaultsSnapshot,
+    ProfileModelDefaults,
+};
+pub(crate) use binding_fallback::{
+    diagnose_binding_invalidation, entry_reasoning_efforts, profile_allows_model,
+    project_binding_delta_l3, resolve_baseline_before_explicit_behaviors,
+    resolve_binding_with_fallback,
+};
 
 pub use skill_loader::{
     MIN_SKILL_WATCH_POLL_INTERVAL_MS, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,

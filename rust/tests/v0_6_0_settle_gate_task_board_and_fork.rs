@@ -454,15 +454,13 @@ async fn completion_gate_settle_policy_probe_timeout_abort_host_pause_rehydrate_
                 be_c.notify_waiters();
                 return Ok(text_reply("draft v1 missing ref"));
             }
-            // Must contain paired `synthetic: true` `completion_settle_feedback` and ZERO fake `role: "user"` after initial prompt!
+            // Must contain native `role: "event"` `completion_settle_feedback` and ZERO fake `role: "user"` after initial prompt!
             let user_count = msgs.iter().filter(|m| m["role"] == "user").count();
             assert_eq!(user_count, 1, "NEVER inject fake role: user on settle Continue!");
-            let has_syn = msgs.iter().any(|m| {
-                m["role"] == "assistant"
-                    && m["synthetic"] == json!(true)
-                    && m["toolCalls"][0]["name"] == "completion_settle_feedback"
-            });
-            assert!(has_syn);
+            let has_event = msgs
+                .iter()
+                .any(|m| m["role"] == "event" && m["event"] == "completion_settle_feedback");
+            assert!(has_event);
             return Ok(text_reply("draft v2 [1]"));
         }
         let rn = rs_c.fetch_add(1, Ordering::SeqCst);
@@ -1995,7 +1993,7 @@ async fn carbon_r1_rust_p1_2_child_drain_and_p1_3_multigen_fork_probe_accounting
             return Ok(tool_reply(vec![json!({
                 "id": "sp_c1",
                 "name": "conversation_spawn",
-                "arguments": "{\"profileId\":\"child_p\",\"conversationId\":\"c_bg\",\"initialMessage\":\"do slow work\"}"
+                "arguments": "{\"profileId\":\"child_p\",\"conversationId\":\"c_bg\",\"prompt\":\"do slow work\"}"
             })]));
         }
         pr_c.notify_one();

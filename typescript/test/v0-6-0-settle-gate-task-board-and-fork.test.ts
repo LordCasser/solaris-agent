@@ -178,8 +178,8 @@ test('v0.6.0 SettleGate: open mode onBeforeSettle + ctx.probe() bounces in-turn 
       if (workerStep === 2) {
         const userMsgs = req.payload.messages.filter(m => m.role === 'user');
         assert.equal(userMsgs.length, 1, 'must NEVER inject fake role:user for settle feedback');
-        const toolMsgs = req.payload.messages.filter(m => m.role === 'tool');
-        assert.ok(toolMsgs.some(m => m.content.includes('run_checks')));
+        const eventMsgs = req.payload.messages.filter(m => m.role === 'event' && m.event === 'completion_settle_feedback');
+        assert.ok(eventMsgs.some(m => m.content.includes('run_checks')));
         yield {
           type: 'result',
           text: '',
@@ -241,7 +241,7 @@ test('v0.6.0 SettleGate: open mode onBeforeSettle + ctx.probe() bounces in-turn 
 
   const rawWorkerMsgs = worker.rawMessages();
   assert.equal(rawWorkerMsgs.filter(m => m.role === 'user').length, 1);
-  assert.ok(rawWorkerMsgs.some(m => m.role === 'tool' && m.name === 'completion_settle_feedback' && m.synthetic === true));
+  assert.ok(rawWorkerMsgs.some(m => m.role === 'event' && m.event === 'completion_settle_feedback'));
 
   await server.close();
 });
@@ -408,7 +408,7 @@ test('v0.6.0 TaskBoard: default tree config, initialTasks, ImmediateControl co-b
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted earlier board setup.' }],
+            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted earlier board setup.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -426,11 +426,7 @@ test('v0.6.0 TaskBoard: default tree config, initialTasks, ImmediateControl co-b
       seenSystems.push(sys);
       seenToolSets.push((req.payload.tools ?? []).map(t => t.name));
       const tailMsg = req.payload.messages.at(-1)!;
-      const prevMsg = req.payload.messages.at(-2);
-      const isBoardNotice =
-        tailMsg.role === 'tool'
-        && prevMsg?.role === 'assistant'
-        && prevMsg.toolCalls?.[0]?.name === 'task_board_notice';
+      const isBoardNotice = tailMsg.role === 'event' && tailMsg.event === 'task_board_notice';
       seenNotices.push(isBoardNotice ? tailMsg.content : null);
 
       turnStep += 1;
@@ -474,8 +470,8 @@ test('v0.6.0 TaskBoard: default tree config, initialTasks, ImmediateControl co-b
         return;
       }
       if (turnStep === 7) {
-        const lastTool = req.payload.messages.filter(m => m.role === 'tool').at(-1);
-        assert.ok(lastTool?.content.includes('task-board-in-progress'));
+        const lastReminder = req.payload.messages.filter(m => m.role === 'event' && m.event === 'task_board_settle_reminder').at(-1);
+        assert.ok(lastReminder !== undefined && lastReminder.content.includes('in_progress'));
         yield {
           type: 'result',
           text: '',

@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { CompactionViewRecord, StoredMessage } from '../../records/conversation.js';
 import { isJsonObject } from '../../util/json.js';
-import { isInterruptNote } from './messages.js';
 
 export const RECALL_RECEIPT_BYTES = 4096;
 export const RECALL_PAGE_UNITS = 128;
@@ -28,7 +27,8 @@ export type RecallArguments = RecallQueryArgs | RecallReadRefArgs | RecallUnitRa
 export type RecallItem = {
   readonly ref: string;
   readonly unitRange: string;
-  readonly role: 'user' | 'assistant' | 'tool';
+  readonly role: 'user' | 'assistant' | 'tool' | 'event';
+  readonly event?: string;
   readonly index: number;
   readonly text: string;
   readonly message: StoredMessage;
@@ -36,7 +36,8 @@ export type RecallItem = {
 
 export type RecallPage = {
   readonly ref: string;
-  readonly role: 'user' | 'assistant' | 'tool';
+  readonly role: 'user' | 'assistant' | 'tool' | 'event';
+  readonly event?: string;
   readonly offset: number;
   readonly text: string;
   readonly nextOffset: number;
@@ -122,7 +123,7 @@ export function collectCompactedRecallItems(
   activeView: CompactionViewRecord | null,
 ): RecallItem[] {
   if (activeView === null) return [];
-  const visible = rawMessages.filter(m => !isInterruptNote(m) && m.role !== 'system');
+  const visible = rawMessages.filter(m => m.role !== 'system');
   const items: RecallItem[] = [];
   for (const entry of activeView.entries) {
     if (entry.action !== 'compact') continue;
@@ -136,7 +137,8 @@ export function collectCompactedRecallItems(
       items.push({
         ref: makeRef(conversationId, activeView.viewId, msg.index),
         unitRange,
-        role: msg.role as 'user' | 'assistant' | 'tool',
+        role: msg.role as 'user' | 'assistant' | 'tool' | 'event',
+        ...(msg.role === 'event' && msg.event !== undefined ? { event: msg.event } : {}),
         index: msg.index,
         text,
         message: msg,
@@ -157,7 +159,7 @@ export function readCompactedUnitRange(params: {
   readonly endUnitId?: string;
   readonly unitIds?: readonly string[];
   readonly maxJsonBytes?: number;
-}): { readonly messages: readonly { index: number; role: string; content: string; name?: string }[]; readonly content: string } {
+}): { readonly messages: readonly { index: number; role: string; content: string; name?: string; event?: string }[]; readonly content: string } {
   const { rawMessages, activeView, allViews, startUnitId, endUnitId, unitIds } = params;
   if (activeView === null) throw notFound();
 
@@ -262,9 +264,9 @@ export function readCompactedUnitRange(params: {
 
   if (matchedRanges.length === 0) throw notFound();
 
-  const visible = rawMessages.filter(m => !isInterruptNote(m) && m.role !== 'system');
+  const visible = rawMessages.filter(m => m.role !== 'system');
   const seen = new Set<number>();
-  const picked: { index: number; role: string; content: string; name?: string }[] = [];
+  const picked: { index: number; role: string; content: string; name?: string; event?: string }[] = [];
   for (const msg of visible) {
     if (seen.has(msg.index)) continue;
     if (matchedRanges.some(r => msg.index >= r.startMsgIndex && msg.index <= r.endMsgIndex)) {
@@ -274,6 +276,7 @@ export function readCompactedUnitRange(params: {
         role: msg.role,
         content: msg.content,
         ...(msg.name === undefined ? {} : { name: msg.name }),
+        ...(msg.role === 'event' && msg.event !== undefined ? { event: msg.event } : {}),
       });
     }
   }
@@ -301,7 +304,15 @@ export function recallPage(item: RecallItem, offset: number, limit: number, maxJ
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > data.length) throw invalidArguments();
   if (offset < data.length && (data[offset]! & 0xc0) === 0x80) throw invalidArguments();
   if (offset === data.length) {
-    const page: RecallPage = { ref: item.ref, role: item.role, offset, text: '', nextOffset: offset, done: true };
+    const page: RecallPage = {
+      ref: item.ref,
+      role: item.role,
+      ...(item.event === undefined ? {} : { event: item.event }),
+      offset,
+      text: '',
+      nextOffset: offset,
+      done: true,
+    };
     const content = JSON.stringify(page);
     if (Buffer.byteLength(content, 'utf8') > maxJsonBytes) throw new ServiceError('context-budget');
     return { page, content };
@@ -311,7 +322,15 @@ export function recallPage(item: RecallItem, offset: number, limit: number, maxJ
   if (end === offset) throw invalidArguments();
   const build = (to: number) => {
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data.subarray(offset, to));
-    const page: RecallPage = { ref: item.ref, role: item.role, offset, text, nextOffset: to, done: to >= data.length };
+    const page: RecallPage = {
+      ref: item.ref,
+      role: item.role,
+      ...(item.event === undefined ? {} : { event: item.event }),
+      offset,
+      text,
+      nextOffset: to,
+      done: to >= data.length,
+    };
     const content = JSON.stringify(page);
     return { page, content, bytes: Buffer.byteLength(content, 'utf8') };
   };

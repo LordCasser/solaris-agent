@@ -167,7 +167,8 @@ pub(crate) fn load_evidence_value(evidence: &Value, artifacts_dir: &Path) -> Res
     Ok(None)
 }
 
-/// Scope artifact access strictly to producer conversation OR already-delivered inbox recipient
+/// Scope artifact access strictly to producer conversation, already-delivered inbox recipient,
+/// OR target of a non-queued formal delegation (`delegation:*` with `status != "queued"`)
 /// using `SecondaryMetaIndex` (`CallMeta`) + `working_set` (0 `pread`s).
 pub(crate) fn can_conversation_access_artifact_meta(
     working_set: &BTreeMap<String, Value>,
@@ -180,20 +181,33 @@ pub(crate) fn can_conversation_access_artifact_meta(
     let target_p1 = call_meta.p1.as_deref();
     let target_cont_digest = call_meta.continuation_digest.as_deref();
     let target_ev_ref = call_meta.evidence_artifact_ref.as_deref();
-    let prefix = format!("conv:{caller_cid}:inbox:");
-    for (k, v) in working_set {
-        if !k.starts_with(&prefix) || v["status"].as_str() != Some("delivered") {
-            continue;
-        }
-        if let Some(refs) = v["artifactRefs"].as_array() {
-            for r in refs.iter().filter_map(Value::as_str) {
-                if (target_p1.is_some() && target_p1 == Some(r))
-                    || (target_cont_digest.is_some() && target_cont_digest == Some(r))
-                    || (target_ev_ref.is_some() && target_ev_ref == Some(r))
-                {
-                    return true;
-                }
+    let matches_any = |refs: &[Value]| -> bool {
+        for r in refs.iter().filter_map(Value::as_str) {
+            if (target_p1.is_some() && target_p1 == Some(r))
+                || (target_cont_digest.is_some() && target_cont_digest == Some(r))
+                || (target_ev_ref.is_some() && target_ev_ref == Some(r))
+            {
+                return true;
             }
+        }
+        false
+    };
+    let inbox_prefix = format!("conv:{caller_cid}:inbox:");
+    for (k, v) in working_set {
+        if k.starts_with(&inbox_prefix)
+            && v["status"].as_str() == Some("delivered")
+            && let Some(refs) = v["artifactRefs"].as_array()
+            && matches_any(refs)
+        {
+            return true;
+        }
+        if k.starts_with(crate::records::delegation::DELEGATION_PREFIX)
+            && v["targetConversationId"].as_str() == Some(caller_cid)
+            && v["status"].as_str() != Some("queued")
+            && let Some(refs) = v["artifactRefs"].as_array()
+            && matches_any(refs)
+        {
+            return true;
         }
     }
     false
@@ -218,27 +232,31 @@ pub(crate) fn find_accessible_artifact_producer_in_journal(
     None
 }
 
-/// Zero-pread check whether `cid` has delivered inbox artifacts or its own persisted call artifacts
-/// (used by the unified `read_artifact` mount predicate).
+/// Zero-pread check whether `cid` has transferred artifacts (`inbox:*` delivered OR `delegation:*`
+/// non-queued) or its own persisted call artifacts (used by the unified `read_artifact` mount predicate).
 pub(crate) fn conversation_has_artifact_access_sources(
     journal: &Journal,
     cid: &str,
 ) -> (bool, bool) {
-    let mut has_inbox = false;
+    let mut has_transferred = false;
     let inbox_prefix = format!("conv:{cid}:inbox:");
     for (k, v) in journal.working_set() {
-        if k.starts_with(&inbox_prefix)
-            && v["status"].as_str() == Some("delivered")
+        let is_delivered_inbox =
+            k.starts_with(&inbox_prefix) && v["status"].as_str() == Some("delivered");
+        let is_assigned_delegation = k.starts_with(crate::records::delegation::DELEGATION_PREFIX)
+            && v["targetConversationId"].as_str() == Some(cid)
+            && v["status"].as_str() != Some("queued");
+        if (is_delivered_inbox || is_assigned_delegation)
             && v["artifactRefs"]
                 .as_array()
                 .is_some_and(|arr| !arr.is_empty())
         {
-            has_inbox = true;
+            has_transferred = true;
             break;
         }
     }
     let has_own = journal.has_own_persisted_artifacts(cid);
-    (has_inbox, has_own)
+    (has_transferred, has_own)
 }
 
 /// Align a byte offset forward to the next valid UTF-8 code-point boundary in `data`.

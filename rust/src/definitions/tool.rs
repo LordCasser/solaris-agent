@@ -78,7 +78,7 @@ impl ToolStatus {
     }
 }
 
-/// Layer 7 transient synthetic tail notice names stripped before Anthropic BP3 & Thinking checks.
+/// Layer 7 trailing transient runtime event notice names stripped before Anthropic BP3 & Thinking checks.
 pub const LAYER7_NOTICE_NAMES: &[&str] = &["task_board_notice", "tool_changes_notice"];
 
 /// Typed multimodal content part usable in `Directive` messages and `ToolOptions::to_model_parts`.
@@ -126,6 +126,7 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "conversation_configure",
     "conversation_observe",
     "conversation_ask",
+    "conversation_delegate",
     "conversation_send",
     "conversation_cancel",
     "conversation_close",
@@ -134,7 +135,11 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "task_board",
     "conversation_consulted",
     "conversation_inbox_delivery",
+    "delegation_assigned",
+    "delegation_settled",
     "compacted_context_anchor",
+    "strict_mode_nudge",
+    "task_board_settle_reminder",
     "completion_output_required",
     "completion_gate_reminder",
     "completion_settle_feedback",
@@ -146,6 +151,12 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
 
 pub const DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_TOOL_MAX_LIFETIME_MS: u64 = 1_800_000;
+
+/// Single source of truth for reserved system tool names and the reserved `conversation_*`
+/// collaboration namespace (P1-7).
+pub fn is_reserved_tool_name(name: &str) -> bool {
+    RESERVED_TOOL_NAMES.contains(&name) || name.starts_with("conversation_")
+}
 
 pub(crate) fn valid_tool_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -408,7 +419,7 @@ pub fn define_tool(opts: ToolOptions) -> Result<ToolDefinition> {
     if !valid_tool_name(&opts.name) {
         return Err(Error::new("invalid-tool", 400));
     }
-    if RESERVED_TOOL_NAMES.contains(&opts.name.as_str()) {
+    if is_reserved_tool_name(&opts.name) {
         return Err(Error::new("reserved-tool-name", 400));
     }
     if opts.description.is_empty() {

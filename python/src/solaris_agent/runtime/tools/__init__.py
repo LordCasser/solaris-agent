@@ -42,10 +42,13 @@ from .evidence import (
     find_accessible_call_for_artifact_ref,
     has_delivered_inbox_artifacts,
     has_own_persisted_artifacts,
+    has_transferred_artifacts,
     load_evidence_value,
     read_artifact_page,
+    resolve_session_artifact_producer,
     store_evidence,
     utf8_char_end,
+    validate_and_resolve_transferred_artifacts,
 )
 from .projection import build_skill_overflow_preview, projected_content
 from .records import call_change, error_content, next_schedule_terminal_order
@@ -92,6 +95,7 @@ __all__ = [
     "find_accessible_call_for_artifact_ref",
     "has_delivered_inbox_artifacts",
     "has_own_persisted_artifacts",
+    "has_transferred_artifacts",
     "is_oversized_raw_arguments",
     "load_evidence_value",
     "minimal_argument_summary",
@@ -102,6 +106,7 @@ __all__ = [
     "read_artifact_page",
     "reference_prepared",
     "resolve_prepared_reference",
+    "resolve_session_artifact_producer",
     "select_message_tool_arguments",
     "serialized_inner_json_bytes",
     "serialized_prefix",
@@ -109,4 +114,5 @@ __all__ = [
     "summarize_tool_arguments",
     "utf8_char_end",
     "utf8_codepoint_prefix",
+    "validate_and_resolve_transferred_artifacts",
 ]

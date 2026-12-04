@@ -1,9 +1,9 @@
-"""Built-in ``conversation_ask`` tool built atop ``conversation.sideband`` with synthetic dual-end trail."""
+"""Built-in ``conversation_ask`` tool built atop ``conversation.sideband`` with native event trail."""
 
 from typing import Any, Callable, Coroutine
 
 from ...errors import ServiceError
-from ...records.synthetic import SYNTHETIC_CONSULTED_TOOL, build_synthetic_exchange
+from ...records.runtime_event import build_conversation_consulted_event
 
 
 def parse_ask_arguments(raw: Any) -> dict[str, Any]:
@@ -53,13 +53,14 @@ async def run_conversation_ask(
         if target_is_closed:
             # P0-9: Closed target allows read-only ask with ZERO writeback!
             return
-        commit.record_synthetic_exchange(
-            build_synthetic_exchange(
-                tool_name=SYNTHETIC_CONSULTED_TOOL,
-                arguments={"fromConversationId": caller_id, "question": question},
-                result={"answer": result["text"], "answeredBy": target_id},
-            )
+        ev = build_conversation_consulted_event(
+            from_conversation_id=caller_id,
+            answered_by=target_id,
+            question=question,
+            answer=result["text"],
         )
+        ev.pop("createdAt", None)
+        commit.record_event(ev)
 
     spec: dict[str, Any] = {
         "directivePrompt": directive_prompt,

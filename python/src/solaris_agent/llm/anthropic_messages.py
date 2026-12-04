@@ -25,13 +25,11 @@ from ..util.json_copy import (
 )
 from .projection import (
     build_protocol_tool_id_map,
-    clear_real_tool_calls,
     extract_assistant_text,
     has_live_image_part,
     is_same_origin_model,
     live_image_part,
-    record_synthetic_calls,
-    resolve_synthetic_tool_projection,
+    project_runtime_event,
     strip_trailing_layer7_notices,
 )
 from .proxy import ProxyConfig, normalize_proxy_config
@@ -262,7 +260,7 @@ def _wire_input(
         result["system"] = system_blocks
 
     # 3. Conversation messages: unconditionally strip trailing Layer 7 notices, build deterministic
-    #    protocol tool ID map, project synthetic pairs to user, coalesce tool_results, and keep
+    #    protocol tool ID map, project role:"event" blocks to user, coalesce tool_results, and keep
     #    emitted_asst_signed 1-to-1.
     raw_non_sys = [m for m in payload["messages"] if m["role"] != "system"]
     non_sys, trailing_notices = strip_trailing_layer7_notices(raw_non_sys)
@@ -281,7 +279,6 @@ def _wire_input(
 
     anth_messages: list[dict[str, Any]] = []
     emitted_asst_signed: list[bool] = []
-    synthetic_calls: dict[str, tuple[str, str]] = {}
     sideband_closed_anchor: tuple[int, int] | None = None
 
     def _push_user_blocks(blocks: list[dict[str, Any]]) -> None:
@@ -317,28 +314,6 @@ def _wire_input(
 
         role = msg["role"]
         if role == "tool":
-            proj = resolve_synthetic_tool_projection(msg, synthetic_calls)
-            if proj is not None:
-                if proj.kind == "raw_anchor":
-                    _push_user_blocks(_encode_user_blocks(msg))
-                else:
-                    u_blocks: list[dict[str, Any]] = []
-                    if proj.text:
-                        u_blocks.append({"type": "text", "text": proj.text})
-                    for media_type, data in proj.live_images:
-                        u_blocks.append({
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": data,
-                            },
-                        })
-                    if not u_blocks:
-                        u_blocks.append({"type": "text", "text": " "})
-                    _push_user_blocks(u_blocks)
-                continue
-
             raw_cid = msg["callId"]
             tr_block = _encode_tool_result_block(msg, tool_use_id=id_map.get(raw_cid, raw_cid))
             if anth_messages and anth_messages[-1]["role"] == "user" and all(
@@ -362,19 +337,27 @@ def _wire_input(
             _push_user_blocks(_encode_user_blocks(msg))
             continue
 
+        if role == "event":
+            proj = project_runtime_event(msg)
+            u_blocks: list[dict[str, Any]] = []
+            if proj.text:
+                u_blocks.append({"type": "text", "text": proj.text})
+            for media_type, data in proj.live_images:
+                u_blocks.append({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data,
+                    },
+                })
+            if not u_blocks:
+                u_blocks.append({"type": "text", "text": " "})
+            _push_user_blocks(u_blocks)
+            continue
+
         if role == "assistant":
-            is_synthetic = msg.get("synthetic") is True
             tool_calls = msg.get("toolCalls") or ()
-            if is_synthetic and tool_calls:
-                record_synthetic_calls(tool_calls, synthetic_calls)
-                syn_text = extract_assistant_text(msg)
-                if syn_text:
-                    _push_assistant_blocks([{"type": "text", "text": syn_text}], starts_signed=False)
-                continue
-
-            if not is_synthetic and tool_calls:
-                clear_real_tool_calls(tool_calls, synthetic_calls)
-
             a_blocks: list[dict[str, Any]] = []
             emitted_text = False
             origin_ok = is_same_origin_model(msg, active_model_key, active_binding_hash)

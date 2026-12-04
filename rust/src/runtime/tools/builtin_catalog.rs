@@ -133,7 +133,7 @@ pub(crate) fn build_load_skill_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_spawn",
-        "Spawn a supervised child conversation under an allowed profile. Check `retention`: \"persistent\" stays idle for follow-up `conversation_send` turns until explicitly retired with `conversation_close`; \"ephemeral\" permanently auto-closes when its turn finishes.",
+        "Spawn a supervised child conversation under an allowed profile. Provide optional `prompt` to start a tracked delegated turn immediately (returns `turnId` and `delegationRef`); omit `prompt` to create an `idle` child ready for later `conversation_delegate` or `conversation_send`. Check `retention`: \"persistent\" stays idle until retired with `conversation_close`; \"ephemeral\" permanently auto-closes when its turn finishes.",
         json!({
             "type": "object",
             "required": ["profileId"],
@@ -142,7 +142,6 @@ pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
                 "profileId": {"type": "string", "minLength": 1},
                 "conversationId": {"type": "string", "minLength": 1},
                 "retention": {"type": "string", "enum": ["persistent", "ephemeral"]},
-                "initialMessage": {"type": "string"},
                 "prompt": {"type": "string", "minLength": 1},
                 "remainingDepth": {"type": "integer", "minimum": 0},
                 "allowAskUser": {"type": "boolean"},
@@ -154,7 +153,6 @@ pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
                 },
                 "model": {"type": "string", "minLength": 1},
                 "effort": {"type": ["string", "null"]},
-                "instructions": {"type": "string"},
             }
         }),
         "conversation",
@@ -184,7 +182,7 @@ pub(crate) fn build_conversation_configure_tool() -> ToolDefinition {
 pub(crate) fn build_conversation_observe_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_observe",
-        "Inspect target conversations immediately (wait=false, returning lifecycle, retention, acceptsSend, and optional closedAt) or suspend zero-slot waiting for settlement/messages (wait=true).",
+        "Inspect target conversations immediately (wait=false, returning lifecycle, retention, acceptsSend, optional lastTurnId, and optional closedAt) or suspend zero-slot waiting for settlement/delegation/messages (wait=true).",
         json!({
             "type": "object",
             "properties": {
@@ -217,18 +215,37 @@ pub(crate) fn build_conversation_ask_tool() -> ToolDefinition {
     )
 }
 
+pub(crate) fn build_conversation_delegate_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_delegate",
+        "Formally delegate a tracked sub-task to an existing non-closed, non-paused conversation (`1 delegation = 1 dedicated Turn`). Starts immediately if the target is idle with no queued inputs or pending ask_user; otherwise queues in FIFO order. Your current turn will track this delegation and receive its bounded `delegation_settled` result automatically unless observed first.",
+        json!({
+            "type": "object",
+            "required": ["targetId", "prompt"],
+            "additionalProperties": false,
+            "properties": {
+                "targetId": {"type": "string", "minLength": 1},
+                "prompt": {"type": "string", "minLength": 1},
+                "artifactRefs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            }
+        }),
+        "conversation",
+        false,
+    )
+}
+
 pub(crate) fn build_conversation_send_tool() -> ToolDefinition {
     builtin_stub(
         "conversation_send",
-        "Deliver a durable message to a non-closed conversation's inbox and optionally auto-wake idle persistent targets (paused targets queue durably without auto-waking; closed targets reject with target-closed—use conversation_ask for read-only questions).",
+        "Deliver a durable non-blocking message to a non-closed conversation's inbox and optionally auto-wake idle persistent targets (paused targets queue durably without auto-waking; closed targets reject with target-closed—use conversation_ask for read-only questions). Does not block your current turn's completion gate.",
         json!({
             "type": "object",
             "required": ["targetId", "content"],
+            "additionalProperties": false,
             "properties": {
                 "targetId": {"type": "string", "minLength": 1},
                 "content": {"type": "string", "minLength": 1},
                 "autoWake": {"type": "boolean"},
-                "wakeMode": {"type": "string", "enum": ["followUp", "steer"]},
                 "artifactRefs": {"type": "array", "items": {"type": "string"}},
             }
         }),

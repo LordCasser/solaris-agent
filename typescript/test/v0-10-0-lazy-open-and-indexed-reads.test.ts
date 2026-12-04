@@ -19,6 +19,7 @@
  *      v5 409, corrupt 503, 11-field `InspectorSessionView`, full sync API + `toolValue` 503, `server.close()` independence, idempotent `close()` -> 503
  *  T10: Windows-safe `statSignals` (`ctimeNs: null` acceptance + `mtimeNs` mismatch rejection) and `verifyFirstLineSessionMeta` bounded read. */
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -123,11 +124,11 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
         // Partition ALL units: compact everything except the last 2 units, keep the last 2 units
         const spans = units.length > 3
           ? [
-              { action: 'compact', startUnitId: units[0]!, endUnitId: units[units.length - 3]!, summary: 'Compacted 100+ turns.' },
-              { action: 'keep', startUnitId: units[units.length - 2]!, endUnitId: units[units.length - 1]! },
+              { action: 'compact', startUnitId: units[0]!, endUnitId: units[units.length - 3]!, summary: 'Compacted 100+ turns.', preservedRefs: null },
+              { action: 'keep', startUnitId: units[units.length - 2]!, endUnitId: units[units.length - 1]!, summary: null, preservedRefs: null },
             ]
           : [
-              { action: 'compact', startUnitId: units[0]!, endUnitId: units[units.length - 1]!, summary: 'Compacted all turns.' },
+              { action: 'compact', startUnitId: units[0]!, endUnitId: units[units.length - 1]!, summary: 'Compacted all turns.', preservedRefs: null },
             ];
         yield {
           type: 'result',
@@ -211,12 +212,12 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
 
   // Warm reopen and verify bounded O(working_set) pread count during open
   const warm = await server.openSession('big-105');
-  assert.equal(warm.journal.getReadStats().warmIndexUsed, true, 'must use warm index v3');
-  const openPreads = warm.journal.getReadStats().preadCount;
+  assert.equal(getSessionJournalForInternal(warm).getReadStats().warmIndexUsed, true, 'must use warm index v3');
+  const openPreads = getSessionJournalForInternal(warm).getReadStats().preadCount;
   assert.ok(openPreads < 25, `warm open must only materialize bounded working set, got ${openPreads} preads across 105 turns`);
 
   // Reset pread counter and verify ZERO full-history preads across hot paths
-  warm.journal.resetReadStats();
+  getSessionJournalForInternal(warm).resetReadStats();
   const viewRes = warm.view();
   assert.equal(viewRes.sessionId, 'big-105');
   const usageRes = warm.usage();
@@ -241,22 +242,22 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
   assert.equal(postEv.status, 'queued');
   await server.updateSurface({ workspaceInstructions: 'updated-soft-v010' });
   assert.equal(
-    warm.journal.getReadStats().preadCount,
+    getSessionJournalForInternal(warm).getReadStats().preadCount,
     0,
-    `view/usage/activity/messageSummaries/recover/listTools/postEvent/updateSurface MUST do 0 prefix preads, got ${warm.journal.getReadStats().preadCount}`,
+    `view/usage/activity/messageSummaries/recover/listTools/postEvent/updateSurface MUST do 0 prefix preads, got ${getSessionJournalForInternal(warm).getReadStats().preadCount}`,
   );
 
   // Shallow announcedToolPool read: <= 1 pread
   const lastPool = findLastCommittedTurnAnnouncedPool(
-    warm.journal.branchView(null),
+    getSessionJournalForInternal(warm).branchView(null),
     'main',
-    id => warm.journal.firstCommitSeq(id),
+    id => getSessionJournalForInternal(warm).firstCommitSeq(id),
   );
   assert.ok(lastPool !== null);
-  assert.ok(warm.journal.getReadStats().preadCount <= 1, 'findLastCommittedTurnAnnouncedPool must do <= 1 pread');
+  assert.ok(getSessionJournalForInternal(warm).getReadStats().preadCount <= 1, 'findLastCommittedTurnAnnouncedPool must do <= 1 pread');
 
   // messagesPage({ mode: 'latest', limit: 1 }): <= 2 journal line preads (NO request.messages cascade!)
-  warm.journal.resetReadStats();
+  getSessionJournalForInternal(warm).resetReadStats();
   const latest1 = warm.messagesPage({ mode: 'latest', limit: 1 });
   assert.equal(latest1.items.length, 1);
   assert.equal(latest1.totalMessages, 212);
@@ -266,15 +267,15 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
   assert.equal(lastMsg.role, 'assistant');
   assert.ok(lastMsg.responseRef && lastMsg.content.includes(BIG_TEXT_UNIT));
   assert.ok(
-    warm.journal.getReadStats().preadCount <= 2,
-    `messagesPage(latest, limit=1) with responseRef MUST do <= 2 journal preads, got ${warm.journal.getReadStats().preadCount}`,
+    getSessionJournalForInternal(warm).getReadStats().preadCount <= 2,
+    `messagesPage(latest, limit=1) with responseRef MUST do <= 2 journal preads, got ${getSessionJournalForInternal(warm).getReadStats().preadCount}`,
   );
 
   // Shallow response(requestRef): <= 1 pread (already cached from shallow read above, so 0 or 1!)
-  warm.journal.resetReadStats();
+  getSessionJournalForInternal(warm).resetReadStats();
   const respView = warm.response(lastMsg.responseRef!);
   assert.ok(respView.text.includes(BIG_TEXT_UNIT));
-  assert.ok(warm.journal.getReadStats().preadCount <= 1);
+  assert.ok(getSessionJournalForInternal(warm).getReadStats().preadCount <= 1);
 
   // Compact the 105-turn session, close, warm reopen, then run Turn 106 -> MUST NOT pread compacted turns!
   const warmMain = warm.conversations.get('main')!;
@@ -283,11 +284,11 @@ test('v0.10.0 T1: 105-turn responseRef session warm open, O(1) messagesPage prea
   await warm.close();
 
   const warm2 = await server.openSession('big-105');
-  assert.equal(warm2.journal.getReadStats().warmIndexUsed, true);
-  warm2.journal.resetReadStats();
+  assert.equal(getSessionJournalForInternal(warm2).getReadStats().warmIndexUsed, true);
+  getSessionJournalForInternal(warm2).resetReadStats();
   await warm2.conversations.get('main')!.followUp('turn-106-after-compaction');
   await warm2.conversations.get('main')!.whenIdle();
-  const nextTurnPreads = warm2.journal.getReadStats().preadCount;
+  const nextTurnPreads = getSessionJournalForInternal(warm2).getReadStats().preadCount;
   assert.ok(
     nextTurnPreads < 25,
     `next-turn sampling after compaction MUST only read active window, got ${nextTurnPreads} preads across 105 compacted turns`,
@@ -356,7 +357,7 @@ test('v0.10.0 T2: deleted/corrupt index falls back identically; mid-file journal
 
   // 1. Warm open baseline
   const warm = await server.openSession('heal-1');
-  assert.equal(warm.journal.getReadStats().warmIndexUsed, true);
+  assert.equal(getSessionJournalForInternal(warm).getReadStats().warmIndexUsed, true);
   const warmSnap = captureAll(warm);
   await warm.close();
 
@@ -366,7 +367,7 @@ test('v0.10.0 T2: deleted/corrupt index falls back identically; mid-file journal
   // 2. Physically delete index/ -> cold fallback MUST match warm byte-for-byte
   rmSync(indexDir, { recursive: true, force: true });
   const cold = await server.openSession('heal-1');
-  assert.equal(cold.journal.getReadStats().warmIndexUsed, false);
+  assert.equal(getSessionJournalForInternal(cold).getReadStats().warmIndexUsed, false);
   const coldSnap = captureAll(cold);
   assert.deepStrictEqual(coldSnap, warmSnap);
   await cold.close();
@@ -377,14 +378,14 @@ test('v0.10.0 T2: deleted/corrupt index falls back identically; mid-file journal
   assert.ok(genFiles.length >= 1);
   writeFileSync(join(indexDir, 'g', genFiles[0]!), 'corrupted-idx-garbage\n');
   const afterBadGen = await server.openSession('heal-1');
-  assert.equal(afterBadGen.journal.getReadStats().warmIndexUsed, false);
+  assert.equal(getSessionJournalForInternal(afterBadGen).getReadStats().warmIndexUsed, false);
   assert.deepStrictEqual(captureAll(afterBadGen), warmSnap);
   await afterBadGen.close();
 
   // 4. Corrupt index/manifest.json -> graceful fallback
   writeFileSync(join(indexDir, 'manifest.json'), '{broken-json');
   const afterBadManifest = await server.openSession('heal-1');
-  assert.equal(afterBadManifest.journal.getReadStats().warmIndexUsed, false);
+  assert.equal(getSessionJournalForInternal(afterBadManifest).getReadStats().warmIndexUsed, false);
   assert.deepStrictEqual(captureAll(afterBadManifest), warmSnap);
   await afterBadManifest.close();
 
@@ -422,7 +423,7 @@ test('v0.10.0 T2: deleted/corrupt index falls back identically; mid-file journal
   writeFileSync(journalPath, tampered);
 
   const tamperedSess = await server.openSession('heal-1');
-  assert.equal(tamperedSess.journal.getReadStats().warmIndexUsed, true, 'prefix index accepted before lazy pread');
+  assert.equal(getSessionJournalForInternal(tamperedSess).getReadStats().warmIndexUsed, true, 'prefix index accepted before lazy pread');
   assert.throws(
     () => tamperedSess.messagesPage({ mode: 'around', index: 0, before: 0, after: 0 }),
     (err: unknown) => err instanceof ServiceError && err.code === 'corrupt-session' && err.status === 503,
@@ -632,14 +633,14 @@ test('v0.10.0 T3: messagesPage 4 modes, compact UTF-8 maxBytes, gapless around, 
 
   // Warm reopen check
   const warmReopen = await server.openSession('mp-1');
-  assert.equal(warmReopen.journal.getReadStats().warmIndexUsed, true);
+  assert.equal(getSessionJournalForInternal(warmReopen).getReadStats().warmIndexUsed, true);
   checkDualBranches(warmReopen);
   await warmReopen.close();
 
   // Cold reopen (index deleted) MUST produce identical frozen-branch results!
   rmSync(join(dataDir, 'sessions', 'mp-1', 'index'), { recursive: true, force: true });
   const coldReopen = await server.openSession('mp-1');
-  assert.equal(coldReopen.journal.getReadStats().warmIndexUsed, false);
+  assert.equal(getSessionJournalForInternal(coldReopen).getReadStats().warmIndexUsed, false);
   checkDualBranches(coldReopen);
   await coldReopen.close();
 });
@@ -835,12 +836,12 @@ test('v0.10.0 T5: messageSummaries 0 body preads, pure-image contentBytes=0 & [i
   await s.close();
 
   const warm = await server.openSession('ms-1');
-  assert.equal(warm.journal.getReadStats().warmIndexUsed, true);
-  warm.journal.resetReadStats();
+  assert.equal(getSessionJournalForInternal(warm).getReadStats().warmIndexUsed, true);
+  getSessionJournalForInternal(warm).resetReadStats();
 
   // Full summary page with maxPreviewChars: 6
   const all = warm.messageSummaries({ limit: 50, maxPreviewChars: 6 });
-  assert.equal(warm.journal.getReadStats().preadCount, 0, 'messageSummaries MUST do 0 journal body preads on warm index');
+  assert.equal(getSessionJournalForInternal(warm).getReadStats().preadCount, 0, 'messageSummaries MUST do 0 journal body preads on warm index');
   assert.equal(all.totalMessages, 6);
   assert.equal(all.totalMatching, 6);
   assert.equal(all.nextCursor, null);
@@ -891,7 +892,7 @@ test('v0.10.0 T5: messageSummaries 0 body preads, pure-image contentBytes=0 & [i
   assert.equal(pastEnd.nextCursor, null);
 
   // Still 0 preads after ALL messageSummaries calls!
-  assert.equal(warm.journal.getReadStats().preadCount, 0);
+  assert.equal(getSessionJournalForInternal(warm).getReadStats().preadCount, 0);
 
   // Validation errors
   for (const bad of [
@@ -949,10 +950,10 @@ test('v0.10.0 T6: usage() across rewind aggregates all physical branches with 0 
   await s.close();
 
   const warm = await server.openSession('usage-rw');
-  assert.equal(warm.journal.getReadStats().warmIndexUsed, true);
-  warm.journal.resetReadStats();
+  assert.equal(getSessionJournalForInternal(warm).getReadStats().warmIndexUsed, true);
+  getSessionJournalForInternal(warm).resetReadStats();
   const warmUsage = warm.usage();
-  assert.equal(warm.journal.getReadStats().preadCount, 0, 'usage() MUST do 0 preads');
+  assert.equal(getSessionJournalForInternal(warm).getReadStats().preadCount, 0, 'usage() MUST do 0 preads');
   assert.equal(warmUsage.totals.attempts, 3);
   assert.equal(warmUsage.totals.tokens.input.observed, 450);
   assert.equal(warmUsage.totals.tokens.output.observed, 190);
@@ -960,7 +961,7 @@ test('v0.10.0 T6: usage() across rewind aggregates all physical branches with 0 
 
   rmSync(join(dataDir, 'sessions', 'usage-rw', 'index'), { recursive: true, force: true });
   const cold = await server.openSession('usage-rw');
-  assert.equal(cold.journal.getReadStats().warmIndexUsed, false);
+  assert.equal(getSessionJournalForInternal(cold).getReadStats().warmIndexUsed, false);
   assert.deepStrictEqual(cold.usage(), warmUsage);
   await cold.close();
 });
@@ -1389,7 +1390,7 @@ test('v0.10.0 T9: inspectSession lock-free under live writer, torn tail, 2-gen r
     () => srvB.inspectSession('LIVE_S1'),
     (err: unknown) => err instanceof ServiceError && err.code === 'session-not-found' && err.status === 404,
   );
-  // v5 session -> 409 session-schema-unsupported { found: 5, supported: 6 }
+  // v5 session -> 409 session-schema-unsupported { found: 5, supported: 7 }
   const v5Dir = join(dataDir, 'sessions', 'insp_v5');
   mkdirSync(v5Dir, { recursive: true });
   writeFileSync(
@@ -1407,7 +1408,7 @@ test('v0.10.0 T9: inspectSession lock-free under live writer, torn tail, 2-gen r
       && err.code === 'session-schema-unsupported'
       && err.status === 409
       && err.details?.found === 5
-      && err.details?.supported === 6,
+      && err.details?.supported === 7,
   );
   // Corrupt prefix -> 503 corrupt-session
   const badDir = join(dataDir, 'sessions', 'insp_bad');
@@ -1544,14 +1545,14 @@ test('v0.10.0 T11: recovered non-idempotent call sets effectUncertain=true in to
   const convId = 'main';
   const turnId = 't-crash-1';
   const callRef = 'c-nonidem-1';
-  const convRec = s.journal.branchView(null).get('conversation:main') as Record<string, unknown>;
+  const convRec = getSessionJournalForInternal(s).branchView(null).get('conversation:main') as Record<string, unknown>;
   // Commit a crashed running turn + running dispatched non-idempotent call directly on the journal
-  const current = s.journal.records.get('current') as { branchId: string; head: string };
-  const branch = s.journal.records.get(`branch:${current.branchId}`) as { branchId: string; head: string; baseHead: string | null; createdSeq: number };
-  const parentNode = s.journal.records.get(`node:${branch.head}`) as { nodeId: string; parent: string | null; seq: number; depth: number };
+  const current = getSessionJournalForInternal(s).records.get('current') as { branchId: string; head: string };
+  const branch = getSessionJournalForInternal(s).records.get(`branch:${current.branchId}`) as { branchId: string; head: string; baseHead: string | null; createdSeq: number };
+  const parentNode = getSessionJournalForInternal(s).records.get(`node:${branch.head}`) as { nodeId: string; parent: string | null; seq: number; depth: number };
   const newNodeId = 'node-crash-1';
-  const nextSeq = s.journal.seq + 1;
-  s.journal.append([
+  const nextSeq = getSessionJournalForInternal(s).seq + 1;
+  getSessionJournalForInternal(s).append([
     {
       id: `conv:${convId}:turn:${turnId}`,
       value: {
@@ -1947,15 +1948,15 @@ test('v0.10.0 Review R4 (P1-4): session.response(requestRef) rejects with 404 on
 
   const s = await server.createSession({ sessionId: 'r4_cross', profileId: 'main' });
   const reqRef = 'req-cross-branch-1';
-  const cur = s.journal.records.get('current') as { branchId: string; head: string };
-  const branchA = s.journal.records.get(`branch:${cur.branchId}`) as { branchId: string; head: string; baseHead: string | null; createdSeq: number };
-  const rootNode = s.journal.records.get(`node:${branchA.head}`) as { nodeId: string; parent: string | null; seq: number; depth: number };
+  const cur = getSessionJournalForInternal(s).records.get('current') as { branchId: string; head: string };
+  const branchA = getSessionJournalForInternal(s).records.get(`branch:${cur.branchId}`) as { branchId: string; head: string; baseHead: string | null; createdSeq: number };
+  const rootNode = getSessionJournalForInternal(s).records.get(`node:${branchA.head}`) as { nodeId: string; parent: string | null; seq: number; depth: number };
 
   // Seq 2: pending request (result: null -> hasResult === false) + safe point sp_before_res
   const n2 = 'node-r4-pending';
   const spId = 'point-r4-before-res';
-  const seq2 = s.journal.seq + 1;
-  s.journal.append([
+  const seq2 = getSessionJournalForInternal(s).seq + 1;
+  getSessionJournalForInternal(s).append([
     {
       id: `request:${reqRef}`,
       value: {
@@ -1975,8 +1976,8 @@ test('v0.10.0 Review R4 (P1-4): session.response(requestRef) rejects with 404 on
 
   // Seq 3: completed request (result populated -> hasResult === true) on Branch A
   const n3 = 'node-r4-done';
-  const seq3 = s.journal.seq + 1;
-  s.journal.append([
+  const seq3 = getSessionJournalForInternal(s).seq + 1;
+  getSessionJournalForInternal(s).append([
     {
       id: `request:${reqRef}`,
       value: {
@@ -2008,7 +2009,7 @@ test('v0.10.0 Review R4 (P1-4): session.response(requestRef) rejects with 404 on
 
   // Verify warm reopen on Branch B also throws 404 (never leaks Branch A's result via global latestPhysicalRequestMeta!)
   const warmB = await server.openSession('r4_cross');
-  assert.equal(warmB.journal.getReadStats().warmIndexUsed, true);
+  assert.equal(getSessionJournalForInternal(warmB).getReadStats().warmIndexUsed, true);
   assert.throws(
     () => warmB.response(reqRef),
     (err: unknown) => err instanceof ServiceError && err.code === 'response-not-found' && err.status === 404,
@@ -2242,8 +2243,8 @@ test('v0.10.0 Review R2-2 (P2-R2-1): deleteSession on open session skips Journal
 
   // Wrap openPer.journal.close to assert index/ was NOT created during close() before directory removal!
   let perIndexExistedAfterClose = true;
-  const origPerClose = openPer.journal.close.bind(openPer.journal);
-  openPer.journal.close = () => {
+  const origPerClose = getSessionJournalForInternal(openPer).close.bind(getSessionJournalForInternal(openPer));
+  getSessionJournalForInternal(openPer).close = () => {
     origPerClose();
     perIndexExistedAfterClose = existsSync(perIndexDir);
   };
@@ -2272,8 +2273,8 @@ test('v0.10.0 Review R2-2 (P2-R2-1): deleteSession on open session skips Journal
   assert.equal(existsSync(flatIndexDir), false, 'flat .index/ must not exist yet before close');
 
   let flatIndexExistedAfterClose = true;
-  const origFlatClose = openFlat.journal.close.bind(openFlat.journal);
-  openFlat.journal.close = () => {
+  const origFlatClose = getSessionJournalForInternal(openFlat).close.bind(getSessionJournalForInternal(openFlat));
+  getSessionJournalForInternal(openFlat).close = () => {
     origFlatClose();
     flatIndexExistedAfterClose = existsSync(flatIndexDir);
   };

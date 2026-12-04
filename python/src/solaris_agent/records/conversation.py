@@ -1,7 +1,7 @@
 """Orthogonal Conversation, Turn, Message, PendingDirective, Inbox, Overrides, and SessionMeta records.
 
 All keys follow the cross-language orthogonal namespace:
-  - ``session:meta`` (``schemaVersion = 6``)
+  - ``session:meta`` (``schemaVersion = 7``)
   - ``session:overrides`` (Layer 2 branch-scoped durable session overrides)
   - ``conversation:<cid>`` (with neutral ``toolPool``)
   - ``conv:<cid>:msg:<index>``
@@ -18,17 +18,24 @@ import math
 import re
 from typing import Any
 
-from ..definitions.tool import RESERVED_TOOL_NAMES, TOOL_NAME, is_valid_group_pattern
+from ..definitions.tool import TOOL_NAME, is_reserved_tool_name, is_valid_group_pattern
 from ..errors import ServiceError
 from ..util.json_copy import clone
 
-SESSION_SCHEMA_VERSION = 6
+SESSION_SCHEMA_VERSION = 7
 SESSION_META_KEY = "session:meta"
 SESSION_OVERRIDES_KEY = "session:overrides"
 CONVERSATION_PREFIX = "conversation:"
+SUBTREE_CLOSE_PREFIX = "subtree-close:"
 DIRECTIVE_PREFIX = "directive:"
 POST_EVENT_PREFIX = "post-event:"
 MAX_CONVERSATION_METADATA_BYTES = 16_384
+VALID_PAUSE_REASONS: frozenset[str] = frozenset({
+    "user_interrupt",
+    "quota_paused",
+    "host_pause",
+    "implementation-drift",
+})
 
 _MSG_KEY_RE = re.compile(r"^conv:([^:]+):msg:(\d+)$")
 _TURN_KEY_RE = re.compile(r"^conv:([^:]+):turn:([^:]+)$")
@@ -39,6 +46,77 @@ _PENDING_DIRECTIVE_KEY_RE = re.compile(r"^conv:([^:]+):pending-directive:(.+)$")
 
 def conversation_key(cid: str) -> str:
     return f"{CONVERSATION_PREFIX}{cid}"
+
+
+def subtree_close_key(target_cid: str) -> str:
+    return f"{SUBTREE_CLOSE_PREFIX}{target_cid}"
+
+
+def subtree_close_change(target_cid: str, *, started_at: str) -> dict[str, Any]:
+    return {
+        "id": subtree_close_key(target_cid),
+        "value": {
+            "targetConversationId": target_cid,
+            "status": "closing",
+            "startedAt": started_at,
+        },
+    }
+
+
+def subtree_close_clear_change(target_cid: str) -> dict[str, Any]:
+    return {"id": subtree_close_key(target_cid), "value": None}
+
+
+def find_open_subtree_close_targets(records: Mapping[str, Any]) -> set[str]:
+    """Return all ``targetConversationId`` values with an active ``status == 'closing'`` ``subtree-close:*`` intent."""
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None and hasattr(sec, "active_subtree_close_keys"):
+        keys = sec.active_subtree_close_keys
+        if not keys:
+            return set()
+        targets: set[str] = set()
+        for key in list(keys):
+            val = records.get(key)
+            if isinstance(val, dict) and val.get("status") == "closing":
+                tid = val.get("targetConversationId")
+                if isinstance(tid, str) and tid:
+                    targets.add(tid)
+                else:
+                    targets.add(key[len(SUBTREE_CLOSE_PREFIX):])
+        return targets
+
+    targets = set()
+    for key in records:
+        if not key.startswith(SUBTREE_CLOSE_PREFIX):
+            continue
+        val = records.get(key)
+        if isinstance(val, dict) and val.get("status") == "closing":
+            tid = val.get("targetConversationId")
+            if isinstance(tid, str) and tid:
+                targets.add(tid)
+            else:
+                targets.add(key[len(SUBTREE_CLOSE_PREFIX):])
+    return targets
+
+
+def is_in_open_subtree_close(records: Mapping[str, Any], cid: str) -> bool:
+    """Return True if ``cid`` or any ancestor via ``parentId`` has an open ``subtree-close:*`` intent."""
+    targets = find_open_subtree_close_targets(records)
+    if not targets:
+        return False
+    cur: str | None = cid
+    seen: set[str] = set()
+    while isinstance(cur, str) and cur and cur not in seen:
+        if cur in targets:
+            return True
+        seen.add(cur)
+        conv = records.get(conversation_key(cur))
+        if not isinstance(conv, dict):
+            break
+        parent = conv.get("parentId")
+        cur = parent if isinstance(parent, str) and parent else None
+    return False
 
 
 def message_key(cid: str, index: int) -> str:
@@ -244,11 +322,48 @@ def inbox_change(cid: str, record: dict[str, Any]) -> dict[str, Any]:
     return {"id": inbox_key(cid, record["messageId"]), "value": record}
 
 
+def build_cancelled_inbox_tombstone(
+    im: dict[str, Any],
+    *,
+    cancelled_at: str,
+) -> dict[str, Any]:
+    """Compact cancel tombstone for ``conv:<cid>:inbox:*`` stripping large payload fields (``content``, ``data``, ``artifactRefs``, etc.)."""
+    out: dict[str, Any] = {
+        "messageId": im["messageId"],
+        "toConversationId": im.get("toConversationId") or im.get("targetId") or "",
+        "status": "cancelled",
+        "cancelledAt": cancelled_at,
+    }
+    for key in ("targetId", "fromConversationId", "senderId", "source", "requestId", "coalesceKey", "createdAt"):
+        if key in im and im[key] is not None:
+            out[key] = im[key]
+    return out
+
+
 def pending_directive_change(record: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": pending_directive_key(record["conversationId"], record["requestId"]),
         "value": record,
     }
+
+
+def build_cancelled_pending_directive_tombstone(
+    pd: dict[str, Any],
+    *,
+    cancelled_at: str,
+) -> dict[str, Any]:
+    """Compact cancel tombstone for ``conv:<cid>:pending-directive:*`` stripping ``behaviors``/``message``/``parts``/``prompt`` while keeping idempotency & delegation identity."""
+    out: dict[str, Any] = {
+        "requestId": pd["requestId"],
+        "conversationId": pd["conversationId"],
+        "control": pd.get("control", "followUp"),
+        "status": "cancelled",
+        "cancelledAt": cancelled_at,
+    }
+    for key in ("kind", "fingerprint", "payloadHash", "delegationRef", "sequence", "createdAt"):
+        if key in pd and pd[key] is not None:
+            out[key] = pd[key]
+    return out
 
 
 def directive_change(record: dict[str, Any]) -> dict[str, Any]:
@@ -408,7 +523,7 @@ def validate_tool_pool_record(value: Any, *, code: str = "corrupt-session", stat
             raise ServiceError(code, status, {"field": "toolPool"})
         tools = value.get("tools")
         if not isinstance(tools, list) or any(
-            not isinstance(t, str) or TOOL_NAME.fullmatch(t) is None or t in RESERVED_TOOL_NAMES
+            not isinstance(t, str) or TOOL_NAME.fullmatch(t) is None or is_reserved_tool_name(t)
             for t in tools
         ):
             raise ServiceError(code, status, {"field": "toolPool.tools"})
@@ -421,7 +536,7 @@ def validate_tool_pool_record(value: Any, *, code: str = "corrupt-session", stat
         if "allowedTools" in value and value["allowedTools"] is not None:
             allowed_tools = value["allowedTools"]
             if not isinstance(allowed_tools, list) or any(
-                not isinstance(t, str) or TOOL_NAME.fullmatch(t) is None or t in RESERVED_TOOL_NAMES
+                not isinstance(t, str) or TOOL_NAME.fullmatch(t) is None or is_reserved_tool_name(t)
                 for t in allowed_tools
             ):
                 raise ServiceError(code, status, {"field": "toolPool.allowedTools"})
@@ -451,7 +566,9 @@ def check_conversation_record(value: Any) -> dict[str, Any]:
         raise ServiceError("corrupt-session", 503)
     if type(value.get("messageCount")) is not int or value["messageCount"] < 0:
         raise ServiceError("corrupt-session", 503)
-    if "birthTools" in value:
+    if "birthTools" in value or "stagedBackfills" in value:
+        raise ServiceError("corrupt-session", 503)
+    if "stagedEvents" in value and not isinstance(value["stagedEvents"], list):
         raise ServiceError("corrupt-session", 503)
     validate_tool_pool_record(value.get("toolPool"), code="corrupt-session", status=503)
     if not isinstance(value.get("activeBinding"), dict):

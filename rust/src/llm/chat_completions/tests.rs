@@ -1112,9 +1112,8 @@ mod pure_decoder {
 }
 
 #[test]
-fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_merging() {
-    // 1. Post-compaction payload where tool messages omit `"name"` (matching
-    //    `provider_tool_receipt_messages_for_model`), with kept real tool turn,
+fn post_compaction_and_runtime_events_project_to_user_with_multimodal_and_merging() {
+    // 1. Post-compaction payload with native `role: "event"` anchor, kept real tool turn,
     //    mid-history multimodal `tool_scheduling_results`, and trailing Layer 7 notices.
     let payload = json!({
         "model": "deepseek-reasoner",
@@ -1126,17 +1125,10 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
         "messages": [
             {"role": "system", "content": "Sys"},
             {
-                "role": "assistant",
-                "synthetic": true,
-                "content": "",
-                "blocks": [],
-                "toolCalls": [{"id": "cmp_c_1", "name": "compacted_context_anchor", "arguments": "{\"summaryId\":\"c_1\"}"}],
-            },
-            {
-                "role": "tool",
-                "synthetic": true,
-                "callId": "cmp_c_1",
+                "role": "event",
+                "event": "compacted_context_anchor",
                 "content": "{\"summary\":\"earlier facts\"}",
+                "meta": {"summaryId": "c_1", "secretMeta": "must_not_appear_on_wire"},
             },
             {
                 "role": "assistant",
@@ -1151,29 +1143,14 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
                 "content": "fn main() {}",
             },
             {
-                "role": "assistant",
-                "synthetic": true,
-                "content": "",
-                "blocks": [],
-                "toolCalls": [{"id": "syn_in", "name": "conversation_inbox_delivery", "arguments": {"source": "ci"}}],
+                "role": "event",
+                "event": "conversation_inbox_delivery",
+                "content": "{\"source\":\"ci\",\"status\":\"green\"}",
+                "meta": {"internalAuditId": "audit_1"},
             },
             {
-                "role": "tool",
-                "synthetic": true,
-                "callId": "syn_in",
-                "content": "{\"status\":\"green\"}",
-            },
-            {
-                "role": "assistant",
-                "synthetic": true,
-                "content": "",
-                "blocks": [],
-                "toolCalls": [{"id": "sched_1", "name": "tool_scheduling_results", "arguments": "{}"}],
-            },
-            {
-                "role": "tool",
-                "synthetic": true,
-                "callId": "sched_1",
+                "role": "event",
+                "event": "tool_scheduling_results",
                 "content": "{\"settled\":[{\"name\":\"snap\"}]}",
                 "parts": [
                     {"type": "text", "text": "{\"settled\":[{\"name\":\"snap\"}]}"},
@@ -1181,29 +1158,13 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
                 ],
             },
             {
-                "role": "assistant",
-                "synthetic": true,
-                "content": "",
-                "blocks": [],
-                "toolCalls": [{"id": "syn_tb", "name": "task_board_notice", "arguments": "{\"reason\":\"compacted\"}"}],
-            },
-            {
-                "role": "tool",
-                "synthetic": true,
-                "callId": "syn_tb",
+                "role": "event",
+                "event": "task_board_notice",
                 "content": "<task_board>\n[in_progress] #1 Ship\n</task_board>",
             },
             {
-                "role": "assistant",
-                "synthetic": true,
-                "content": "",
-                "blocks": [],
-                "toolCalls": [{"id": "syn_tc", "name": "tool_changes_notice", "arguments": "{}"}],
-            },
-            {
-                "role": "tool",
-                "synthetic": true,
-                "callId": "syn_tc",
+                "role": "event",
+                "event": "tool_changes_notice",
                 "content": "<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>",
             },
         ]
@@ -1216,6 +1177,8 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
 
     let serialized = wire["messages"].to_string();
     assert!(!serialized.contains("compacted_context_anchor"));
+    assert!(!serialized.contains("must_not_appear_on_wire"));
+    assert!(!serialized.contains("audit_1"));
     assert!(!serialized.contains("\"task_board_notice\""));
     assert!(!serialized.contains("\"tool_changes_notice\""));
     assert!(!serialized.contains("\"reasoning_content\":\"\""));
@@ -1234,7 +1197,7 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
         tail_blocks[0],
         json!({
             "type": "text",
-            "text": "<runtime_event name=\"conversation_inbox_delivery\">\n<arguments>{\"source\":\"ci\"}</arguments>\n<result>{\"status\":\"green\"}</result>\n</runtime_event>"
+            "text": "<runtime_event name=\"conversation_inbox_delivery\">{\"source\":\"ci\",\"status\":\"green\"}</runtime_event>"
         })
     );
     assert_eq!(
@@ -1263,14 +1226,8 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
         "messages": [
             {"role": "system", "content": "Sys"},
             {
-                "role": "assistant",
-                "synthetic": true,
-                "toolCalls": [{"id": "cmp_c_2", "name": "compacted_context_anchor", "arguments": "{}"}],
-            },
-            {
-                "role": "tool",
-                "synthetic": true,
-                "callId": "cmp_c_2",
+                "role": "event",
+                "event": "compacted_context_anchor",
                 "content": "Compacted prefix",
             },
             {
@@ -1314,29 +1271,22 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
     assert_eq!(w3["messages"][0], json!({"role": "user", "content": ""}));
     assert!(estimate_input_tokens(&broken_img) < 50);
 
-    // Synthetic assistant with non-empty text merges onto preceding plain assistant cleanly.
-    let syn_text = json!({
+    // Native `role: "event"` after plain assistant projects as a separate `user` message.
+    let after_asst = json!({
         "messages": [
             {"role": "user", "content": "Hi"},
             {"role": "assistant", "content": "First"},
             {
-                "role": "assistant",
-                "synthetic": true,
-                "content": "Second",
-                "toolCalls": [{"id": "syn_x", "name": "conversation_inbox_delivery", "arguments": "{}"}],
-            },
-            {
-                "role": "tool",
-                "synthetic": true,
-                "callId": "syn_x",
+                "role": "event",
+                "event": "conversation_inbox_delivery",
                 "content": "Done",
             },
         ]
     });
-    let w4 = wire_input(&syn_text);
+    let w4 = wire_input(&after_asst);
     let m4 = w4["messages"].as_array().unwrap();
     assert_eq!(m4.len(), 3);
-    assert_eq!(m4[1], json!({"role": "assistant", "content": "First\n\nSecond"}));
+    assert_eq!(m4[1], json!({"role": "assistant", "content": "First"}));
     assert_eq!(
         m4[2],
         json!({"role": "user", "content": "<runtime_event name=\"conversation_inbox_delivery\">Done</runtime_event>"})

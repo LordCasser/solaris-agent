@@ -32,14 +32,7 @@ def test_chat_completions_wire_synthetic_reasoning_and_tool_choice_and_response_
         "messages": [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "hi"},
-            {
-                "role": "assistant",
-                "content": "",
-                "blocks": [],
-                "synthetic": True,
-                "toolCalls": [{"id": "c1", "name": "conversation_consulted", "arguments": "{}"}],
-            },
-            {"role": "tool", "callId": "c1", "content": '{"ok":true}', "synthetic": True},
+            {"role": "event", "event": "conversation_consulted", "content": '{"ok":true}'},
         ],
         "tools": [{"name": "ping", "description": "Ping", "parameters": {"type": "object"}}],
         "toolChoice": "none",

@@ -260,6 +260,7 @@ impl Session {
                             .unwrap_or_else(|| format!("event_{}", &new_ref()[..12]));
                         let mut upd = conv;
                         upd["lifecycle"] = json!("active");
+                        upd["activeTurnId"] = json!(tid);
                         upd["updatedAt"] = json!(stamp);
                         changes.push(turn_change(json!({
                             "turnId": tid,

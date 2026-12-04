@@ -5,7 +5,7 @@
 //! 1. 100% Prefix KV Cache parity: reuses exact system prompt, `provider_tool_receipt_messages`
 //!    projection, and `lockedTools` + `toolChoice: "none"` (omitting `toolChoice` when empty).
 //! 2. Captures closed boundary `snapshotSeq`, `branchId`, `activeBranchId`, `closed_msgs`, and
-//!    `stagedBackfills` in ONE atomic commit-lock acquisition (zero compaction TOCTOU race).
+//!    `stagedEvents` in ONE atomic commit-lock acquisition (zero compaction TOCTOU race).
 //! 3. Enforces `profile.models.allowed` & `reasoningEfforts` on optional overrides while allowing
 //!    `profile.context.compaction.model` from catalog without inheriting incompatible effort.
 //! 4. Persists attempt usage BEFORE `output_schema` validation so schema errors never lose usage.
@@ -30,14 +30,19 @@ use crate::llm::attempt::{
     PartialUsage, build_attempt_retry_event, compute_retry_delay_ms, is_retryable_model_error,
     run_model_attempt,
 };
+use crate::llm::chat_completions::estimate_input_tokens;
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::conversation::{
-    compaction_change, conversation_change, load_compaction_view,
+    compaction_change, conversation_change, load_compaction_view, message_change,
+};
+use crate::records::runtime_event::{
+    materialize_staged_event, validate_durable_runtime_event_spec,
 };
 use crate::runtime::context::messages::{
-    assemble_system_prompt, build_model_messages_for_model, fold_tool_history_to_text,
+    assemble_system_prompt, fold_tool_history_to_text, provider_tool_receipt_messages_for_model,
 };
+use crate::runtime::context::units::project_effective_messages;
 use crate::runtime::context::request::{build_request_record, build_wire_payload};
 use crate::runtime::context::selection::{
     ContextBudget, entry_supported_efforts, lookup_catalog_model, resolve_context_budget,
@@ -47,7 +52,10 @@ use crate::runtime::host::SessionCore;
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::runtime::tools::schema::argument_violation;
-use crate::surface::EffectiveSurface;
+use crate::surface::{
+    BindingFallbackPhase, BindingFallbackReason, EffectiveSurface, diagnose_binding_invalidation,
+    resolve_binding_with_fallback,
+};
 use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
 use crate::util::ids::new_ref;
 use crate::util::time::now;
@@ -55,7 +63,7 @@ use crate::util::time::now;
 // ==================== SidebandCommit ====================
 
 struct CommitInner {
-    synthetic_exchanges: Vec<Value>,
+    events: Vec<Value>,
     compaction_view: Option<Value>,
     meta_updates: BTreeMap<String, Value>,
 }
@@ -75,7 +83,7 @@ impl SidebandCommit {
             target_closed,
             sealed: AtomicBool::new(false),
             inner: Mutex::new(CommitInner {
-                synthetic_exchanges: Vec::new(),
+                events: Vec::new(),
                 compaction_view: None,
                 meta_updates: BTreeMap::new(),
             }),
@@ -86,19 +94,23 @@ impl SidebandCommit {
         self.sealed.store(true, Ordering::SeqCst);
     }
 
-    pub fn record_synthetic_exchange(&self, exchange: Value) -> Result<()> {
+    /// Record a durable native runtime event (`role: "event"`).
+    ///
+    /// Strictly validates `spec.event` against the 9-kind durable whitelist (rejecting
+    /// transient-only or unknown kinds with `400 invalid-input`). On `idle` targets the event
+    /// is materialized directly into durable main history (`stagedEvents` stays empty); on
+    /// `active`/`paused` targets it is appended to `stagedEvents` for boundary/idle materialization.
+    pub fn record_event(&self, spec: impl Into<Value>) -> Result<()> {
         if self.sealed.load(Ordering::SeqCst) {
             return Err(Error::new("sideband-sealed", 409));
         }
+        let spec_val = spec.into();
+        let validated = validate_durable_runtime_event_spec(&spec_val)?;
         if self.target_closed {
             // Read-only sideband on closed conversations performs zero writeback!
             return Ok(());
         }
-        self.inner
-            .lock()
-            .unwrap()
-            .synthetic_exchanges
-            .push(exchange);
+        self.inner.lock().unwrap().events.push(validated);
         Ok(())
     }
 
@@ -130,10 +142,10 @@ impl SidebandCommit {
 
     pub(crate) fn take_mutations(&self) -> (Vec<Value>, Option<Value>, BTreeMap<String, Value>) {
         let mut g = self.inner.lock().unwrap();
-        let ex = std::mem::take(&mut g.synthetic_exchanges);
+        let evs = std::mem::take(&mut g.events);
         let cv = g.compaction_view.take();
         let meta = std::mem::take(&mut g.meta_updates);
-        (ex, cv, meta)
+        (evs, cv, meta)
     }
 }
 
@@ -142,17 +154,28 @@ impl SidebandCommit {
 pub type SidebandCompleteFn =
     Arc<dyn Fn(Value, Arc<SidebandCommit>) -> BoxFuture<Result<()>> + Send + Sync>;
 
+pub(crate) struct SidebandBuiltDirective {
+    pub prompt: String,
+    /// Optional projected message sequence replacing `(closed_msgs, comp_view, staged)` for the
+    /// outbound sideband payload (used when compaction fits a prefix `[u_1..u_k]` into budget).
+    pub projected_override: Option<Vec<Value>>,
+}
+
 pub(crate) struct SidebandCaptureContext<'a> {
     pub conv: &'a Value,
     pub profile: &'a ProfileDefinition,
     pub closed_msgs: &'a [Value],
     pub comp_view: Option<&'a Value>,
+    pub staged_events: &'a [Value],
     pub snapshot_seq: u64,
     pub target_closed: bool,
+    pub available_input_tokens: u64,
+    pub msg_commit_seq: &'a dyn Fn(u64) -> Option<u64>,
+    pub estimate_wire_tokens: &'a dyn Fn(&[Value], &str) -> Result<u64>,
 }
 
 pub(crate) type DirectiveBuilderFn =
-    Arc<dyn Fn(&SidebandCaptureContext<'_>) -> Option<String> + Send + Sync>;
+    Arc<dyn Fn(&SidebandCaptureContext<'_>) -> Option<SidebandBuiltDirective> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct SidebandOptions {
@@ -168,6 +191,9 @@ pub struct SidebandOptions {
     pub on_complete: Option<SidebandCompleteFn>,
     pub(crate) directive_builder: Option<DirectiveBuilderFn>,
     pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// When `true`, returns `Ok(None)` with zero journal writes / model calls if the estimated
+    /// outbound wire payload exceeds the target model's `available_input_tokens`.
+    pub(crate) abort_if_over_budget: bool,
 }
 
 impl SidebandOptions {
@@ -183,6 +209,7 @@ impl SidebandOptions {
             on_complete: None,
             directive_builder: None,
             cancel: None,
+            abort_if_over_budget: false,
         }
     }
 
@@ -270,14 +297,24 @@ pub(crate) async fn run_sideband(
         let comp_cfg = profile.context.as_ref().and_then(|c| c.compaction.as_ref());
         let comp_override_model = comp_cfg.and_then(|c| c.model.as_deref());
 
-        let chosen_model = opts
-            .model
-            .clone()
-            .or_else(|| active_binding["model"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| profile.models.default.clone());
-
-        let (provider, entry, resolved_max_out, chosen_effort, active_binding_hash) =
+        let (chosen_model, provider, entry, resolved_max_out, chosen_effort, active_binding_hash) =
             if purpose == "compaction" {
+                let chosen_model = if let Some(ref explicit_m) = opts.model {
+                    explicit_m.clone()
+                } else if let Some(cm) = comp_override_model {
+                    cm.to_owned()
+                } else {
+                    resolve_binding_with_fallback(
+                        &surface_snap,
+                        core.binding_fallback(),
+                        BindingFallbackPhase::Execution,
+                        core.session_id(),
+                        conversation_id,
+                        profile,
+                        active_binding,
+                    )?
+                    .model
+                };
                 let is_profile_comp_model = comp_override_model == Some(chosen_model.as_str());
                 let (p, e) = if is_profile_comp_model {
                     lookup_catalog_model(&surface_snap.providers, &chosen_model)?
@@ -327,30 +364,124 @@ pub(crate) async fn run_sideband(
                     default_compaction_max_output_tokens(e)
                 };
                 (
+                    chosen_model,
                     resolve_effective_provider(p, e),
                     strip_model_transport_overrides(e),
                     resolved_max,
                     resolved_effort,
                     bh,
                 )
-            } else {
-                let chosen_effort = if let Some(ref e) = opts.effort {
-                    Some(e.clone())
-                } else {
-                    resolve_effective_effort(active_binding).map(str::to_owned)
+            } else if let Some(ref explicit_model) = opts.model {
+                // P1-2: Explicit `opts.model` skips `resolve_binding_with_fallback` on the old
+                // persisted model entirely, validates explicit overrides strictly, and silently
+                // clears an inherited `effort` not supported by the target model (`opts.effort == None`).
+                let (p, e, _) = validate_model_for_profile(
+                    profile,
+                    &surface_snap.providers,
+                    explicit_model,
+                    opts.effort.as_deref(),
+                    opts.max_output_tokens,
+                )?;
+                let chosen_effort = match opts.effort {
+                    Some(ref eff) => Some(eff.clone()),
+                    None => resolve_effective_effort(active_binding)
+                        .filter(|eff| entry_supported_efforts(e).iter().any(|s| s == eff))
+                        .map(str::to_owned),
                 };
-                let chosen_max_out = opts
-                    .max_output_tokens
-                    .or_else(|| active_binding["maxOutputTokens"].as_u64());
-                let (p, e, rm) = validate_model_for_profile(
+                let entry_max = e["maxOutputTokens"].as_u64().unwrap_or(4096).max(1);
+                let rm = match opts.max_output_tokens {
+                    Some(m) => m,
+                    None => active_binding["maxOutputTokens"]
+                        .as_u64()
+                        .map(|m| m.min(entry_max).max(1))
+                        .or_else(|| {
+                            profile
+                                .models
+                                .max_output_tokens
+                                .map(|pm| pm.min(entry_max).max(1))
+                        })
+                        .unwrap_or(entry_max),
+                };
+                let bh = model_binding_hash(explicit_model, p, e);
+                (
+                    explicit_model.clone(),
+                    resolve_effective_provider(p, e),
+                    strip_model_transport_overrides(e),
+                    rm,
+                    chosen_effort,
+                    bh,
+                )
+            } else {
+                // P1-2: When `opts.model` is omitted:
+                // - If `opts.effort` is explicitly provided, only fall back when the persisted
+                //   model itself is unavailable (never let an overridden stale persisted `effort`
+                //   trigger `EffortUnsupported`), then strictly validate explicit `opts.effort`.
+                // - If `opts.effort` is also omitted, apply full `resolve_binding_with_fallback`.
+                let base_resolved = if opts.effort.is_some() {
+                    if diagnose_binding_invalidation(&surface_snap, profile, active_binding)
+                        == Some(BindingFallbackReason::ModelUnavailable)
+                    {
+                        Some(resolve_binding_with_fallback(
+                            &surface_snap,
+                            core.binding_fallback(),
+                            BindingFallbackPhase::Execution,
+                            core.session_id(),
+                            conversation_id,
+                            profile,
+                            active_binding,
+                        )?)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(resolve_binding_with_fallback(
+                        &surface_snap,
+                        core.binding_fallback(),
+                        BindingFallbackPhase::Execution,
+                        core.session_id(),
+                        conversation_id,
+                        profile,
+                        active_binding,
+                    )?)
+                };
+                let chosen_model = base_resolved
+                    .as_ref()
+                    .map(|r| r.model.clone())
+                    .or_else(|| active_binding["model"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| profile.models.default.clone());
+                let chosen_effort = match opts.effort {
+                    Some(ref e) => Some(e.clone()),
+                    None => match base_resolved.as_ref() {
+                        Some(r) => r.effort.clone(),
+                        None => resolve_effective_effort(active_binding).map(str::to_owned),
+                    },
+                };
+                let (p, e, _) = validate_model_for_profile(
                     profile,
                     &surface_snap.providers,
                     &chosen_model,
                     chosen_effort.as_deref(),
-                    chosen_max_out,
+                    opts.max_output_tokens,
                 )?;
+                let entry_max = e["maxOutputTokens"].as_u64().unwrap_or(4096).max(1);
+                let rm = match opts.max_output_tokens {
+                    Some(m) => m,
+                    None => base_resolved
+                        .as_ref()
+                        .and_then(|r| r.stored_max_output_tokens)
+                        .or_else(|| active_binding["maxOutputTokens"].as_u64())
+                        .map(|m| m.min(entry_max).max(1))
+                        .or_else(|| {
+                            profile
+                                .models
+                                .max_output_tokens
+                                .map(|pm| pm.min(entry_max).max(1))
+                        })
+                        .unwrap_or(entry_max),
+                };
                 let bh = model_binding_hash(&chosen_model, p, e);
                 (
+                    chosen_model,
                     resolve_effective_provider(p, e),
                     strip_model_transport_overrides(e),
                     rm,
@@ -370,33 +501,12 @@ pub(crate) async fn run_sideband(
             .into_iter()
             .filter(|m| m["index"].as_u64().unwrap_or(u64::MAX) < closed_end)
             .collect();
-        let staged: Vec<Value> = conv["stagedBackfills"]
+        let staged: Vec<Value> = conv["stagedEvents"]
             .as_array()
             .cloned()
             .unwrap_or_default();
 
         let target_closed = st.is_conv_record_closed_or_closing(conversation_id, &conv);
-        let prompt_text = if let Some(ref builder) = opts.directive_builder {
-            let cap = SidebandCaptureContext {
-                conv: &conv,
-                profile,
-                closed_msgs: &closed_msgs,
-                comp_view: comp_view.as_ref(),
-                snapshot_seq: st.journal.seq(),
-                target_closed,
-            };
-            let Some(built) = builder(&cap) else {
-                return Ok(None);
-            };
-            if built.trim().is_empty() {
-                return Err(Error::new("invalid-sideband", 400)
-                    .with_details(json!({"field": "directivePrompt"})));
-            }
-            built
-        } else {
-            opts.directive_prompt.clone()
-        };
-
         let sess_ov = st.session_overrides();
         let has_bg = core.background_tasks().has_active_for_conversation(conversation_id);
         let assembled = evaluate_conversation_tools(
@@ -444,22 +554,6 @@ pub(crate) async fn run_sideband(
             assembled.scheduling_limit,
         );
 
-        let mut wire_messages = build_model_messages_for_model(
-            &system_prompt,
-            &closed_msgs,
-            comp_view.as_ref(),
-            &staged,
-            &[],
-            Some(core.artifacts_dir()),
-            model_supports_image(&entry),
-            Some(&chosen_model),
-            Some(&active_binding_hash),
-        )?;
-        if opts.tools_mode == SidebandToolsMode::Disabled {
-            wire_messages = fold_tool_history_to_text(wire_messages);
-        }
-        wire_messages.push(json!({"role": "user", "content": prompt_text}));
-
         let response_format = opts.output_schema.as_ref().map(|schema| {
             json!({
                 "type": "json_schema",
@@ -485,17 +579,85 @@ pub(crate) async fn run_sideband(
                 )
             }
         };
-        let payload = build_wire_payload(
-            &entry,
-            wire_messages,
-            payload_tools,
-            resolved_max_out,
-            chosen_effort.as_deref(),
-            payload_tool_choice,
-            response_format,
-            Some(&chosen_model),
-            Some(&active_binding_hash),
-        );
+
+        let supports_image = model_supports_image(&entry);
+        let build_candidate_payload = |projected_msgs: &[Value], prompt: &str| -> Result<Value> {
+            let mut wm = vec![json!({"role": "system", "content": system_prompt})];
+            wm.extend(provider_tool_receipt_messages_for_model(
+                projected_msgs,
+                Some(core.artifacts_dir()),
+                supports_image,
+                Some(&chosen_model),
+                Some(&active_binding_hash),
+            )?);
+            if opts.tools_mode == SidebandToolsMode::Disabled {
+                wm = fold_tool_history_to_text(wm);
+            }
+            wm.push(json!({"role": "user", "content": prompt}));
+            Ok(build_wire_payload(
+                &entry,
+                wm,
+                payload_tools.clone(),
+                resolved_max_out,
+                chosen_effort.as_deref(),
+                payload_tool_choice,
+                response_format.clone(),
+                Some(&chosen_model),
+                Some(&active_binding_hash),
+            ))
+        };
+
+        let (prompt_text, projected_override) = if let Some(ref builder) = opts.directive_builder {
+            let msg_commit_seq = |idx: u64| -> Option<u64> {
+                st.journal
+                    .secondary()
+                    .active_msgs_by_conv
+                    .get(conversation_id)
+                    .and_then(|m| m.get(&idx))
+                    .map(|slot| slot.seq)
+            };
+            let estimate_wire_tokens = |projected_msgs: &[Value], prompt: &str| -> Result<u64> {
+                let candidate = build_candidate_payload(projected_msgs, prompt)?;
+                Ok(estimate_input_tokens(&candidate) as u64)
+            };
+            let cap = SidebandCaptureContext {
+                conv: &conv,
+                profile,
+                closed_msgs: &closed_msgs,
+                comp_view: comp_view.as_ref(),
+                staged_events: &staged,
+                snapshot_seq: st.journal.seq(),
+                target_closed,
+                available_input_tokens: budget.available_input_tokens,
+                msg_commit_seq: &msg_commit_seq,
+                estimate_wire_tokens: &estimate_wire_tokens,
+            };
+            let Some(built) = builder(&cap) else {
+                return Ok(None);
+            };
+            if built.prompt.trim().is_empty() {
+                return Err(Error::new("invalid-sideband", 400)
+                    .with_details(json!({"field": "directivePrompt"})));
+            }
+            (built.prompt, built.projected_override)
+        } else {
+            (opts.directive_prompt.clone(), None)
+        };
+
+        let payload = match projected_override {
+            Some(ref proj) => build_candidate_payload(proj, &prompt_text)?,
+            None => {
+                let full_projected =
+                    project_effective_messages(&closed_msgs, comp_view.as_ref(), &staged);
+                build_candidate_payload(&full_projected, &prompt_text)?
+            }
+        };
+
+        if opts.abort_if_over_budget
+            && (estimate_input_tokens(&payload) as u64) > budget.available_input_tokens
+        {
+            return Ok(None);
+        }
 
         let branch_id = st
             .journal
@@ -922,9 +1084,9 @@ pub(crate) async fn run_sideband(
         commit.seal();
     }
 
-    let (exchanges, comp_view_opt, meta_updates) = commit.take_mutations();
+    let (events, comp_view_opt, meta_updates) = commit.take_mutations();
     let mut compaction_committed = false;
-    if !exchanges.is_empty() || comp_view_opt.is_some() || !meta_updates.is_empty() {
+    if !events.is_empty() || comp_view_opt.is_some() || !meta_updates.is_empty() {
         core.with_state(|st| -> Result<()> {
             let live_branch = st
                 .journal
@@ -945,15 +1107,29 @@ pub(crate) async fn run_sideband(
                 return Ok(());
             }
             let mut changes = Vec::new();
-            if !exchanges.is_empty() || !meta_updates.is_empty() {
+            let stamp = now();
+            if !events.is_empty() || !meta_updates.is_empty() {
                 let mut updated = live.clone();
-                if !exchanges.is_empty() {
-                    let mut staged = updated["stagedBackfills"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default();
-                    staged.extend(exchanges);
-                    updated["stagedBackfills"] = Value::Array(staged);
+                if !events.is_empty() {
+                    if updated["lifecycle"].as_str() == Some("idle") {
+                        // Global Schema v7 invariant: `lifecycle == "idle" => stagedEvents.is_empty()`.
+                        // Materialize recorded events directly into durable main history.
+                        let mut cursor = updated["messageCount"].as_u64().unwrap_or(0);
+                        for ev in events {
+                            let msg = materialize_staged_event(&ev, cursor, None, None, &stamp);
+                            changes.push(message_change(conversation_id, msg));
+                            cursor += 1;
+                        }
+                        updated["messageCount"] = json!(cursor);
+                        updated["stagedEvents"] = json!([]);
+                    } else {
+                        let mut staged = updated["stagedEvents"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        staged.extend(events);
+                        updated["stagedEvents"] = Value::Array(staged);
+                    }
                 }
                 if !meta_updates.is_empty() {
                     let mut meta_map = updated
@@ -966,7 +1142,7 @@ pub(crate) async fn run_sideband(
                     }
                     updated["meta"] = Value::Object(meta_map);
                 }
-                updated["updatedAt"] = json!(now());
+                updated["updatedAt"] = json!(stamp);
                 changes.push(conversation_change(updated));
             }
             let mut did_compact = false;

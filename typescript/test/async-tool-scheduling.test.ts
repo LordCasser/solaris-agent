@@ -52,8 +52,9 @@ test('unified single-mode async scheduling overlaps parallel calls, keeps host q
 
     const msgs = request.payload.messages;
     if (callIndex === 1) {
-      // Clean first turn carries zero <tasks> notices
+      // Clean first turn carries zero <tasks> notices (neither system nor event)
       assert.equal(msgs.some(m => m.role === 'system' && m.content.startsWith('<tasks ')), false);
+      assert.equal(msgs.some(m => m.role === 'event' && m.event === 'tool_scheduling_results'), false);
       return {
         text: '',
         stop: 'tools',
@@ -64,8 +65,12 @@ test('unified single-mode async scheduling overlaps parallel calls, keeps host q
       };
     }
 
-    const hasActiveTasks = msgs.some(m => m.role === 'system' && m.content.startsWith('<tasks view="active"'));
-    const lateResultMsg = msgs.find(m => m.role === 'user' && m.content.includes('"tool_scheduling_results"'));
+    const hasActiveTasks = msgs.some(
+      m => m.role === 'event' && m.event === 'tool_scheduling_results' && m.content.startsWith('<tasks view="active"'),
+    );
+    const lateResultMsg = msgs.find(
+      m => m.role === 'event' && m.event === 'tool_scheduling_results' && m.content.includes('"tool_scheduling_results"'),
+    );
     const hasLateResults = lateResultMsg !== undefined;
     if (hasActiveTasks || hasLateResults) sawActiveOrLate = true;
     if (hasActiveTasks) releaseSlow.resolve();

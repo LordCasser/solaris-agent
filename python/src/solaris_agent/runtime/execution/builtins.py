@@ -15,6 +15,7 @@ from ...definitions.tool import DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND
 from ...errors import ModelError, ServiceError
 from ...llm.transport_diagnostics import public_diagnostics
 from ...records.conversation import load_session_overrides
+from ...records.delegation import load_unseen_settled_delegations_for_turn
 from ...surface.skills import (
     DEFAULT_SEARCH_SKILLS_LIMIT,
     resolve_profile_allowed_skill_ids,
@@ -27,6 +28,7 @@ from ..collaboration.ask import parse_ask_arguments, run_conversation_ask
 from ..collaboration.cancel import parse_cancel_arguments, run_conversation_cancel
 from ..collaboration.close import parse_close_arguments, run_conversation_close
 from ..collaboration.configure import parse_configure_arguments, run_conversation_configure
+from ..collaboration.delegate import parse_delegate_arguments, run_conversation_delegate_locked
 from ..collaboration.inbox import load_queued_inbox
 from ..collaboration.observe import parse_observe_arguments, run_conversation_observe
 from ..collaboration.send import parse_send_arguments, run_conversation_send_locked
@@ -97,6 +99,8 @@ def collaboration_error_receipt_and_record(
                 if tool_name
                 else "A conversation cannot target itself."
             )
+        elif code == "target-paused":
+            message = "Target conversation is paused and cannot accept delegated turns until resumed."
         elif code == "deadlock-detected":
             message = "Cyclic cross-conversation wait detected (deadlock-detected)."
         elif code == "invalid-arguments" and tool_name:
@@ -445,6 +449,7 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                             evidence={"value": res},
                             prepared=_oa,
                             dispatch_started=True,
+                            observe_result=res,
                         )
                 except asyncio.CancelledError:
                     if not driver._cancel_event.is_set():
@@ -557,6 +562,12 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     ),
                     has_interruptive_boundary=driver.has_interruptive_boundary,
                     subscribe_events=host.subscribe_state_events,
+                    has_unseen_settled_delegation=lambda tids: any(
+                        d.get("targetConversationId") in set(tids)
+                        for d in load_unseen_settled_delegations_for_turn(
+                            host.records, cid, batch_ctx.turn_id
+                        )
+                    ),
                     pre_acquired_release=_rel,
                 )
                 if not driver._cancel_event.is_set():
@@ -568,6 +579,7 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                         evidence={"value": res},
                         prepared=_oa,
                         dispatch_started=True,
+                        observe_result=res,
                     )
             except asyncio.CancelledError:
                 if _rel is not None:
@@ -641,7 +653,9 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
             batch_ctx.fail_immediately_bounded(entry, rc, err_rec)
             return
         try:
-            pre_ask_rel = host.wait_graph.try_acquire_wait_edge(cid, [parsed_ask["targetId"]])
+            pre_ask_rel = host.wait_graph.try_acquire_wait_edge(
+                cid, [parsed_ask["targetId"]], include_delegations=False
+            )
         except ServiceError as exc:
             rc, err_rec = collaboration_error_receipt_and_record(
                 exc,
@@ -690,6 +704,18 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     parsed,
                     configure_target=lambda a: host.configure_descendant(cid, a),
                 )
+            elif _e["name"] == "conversation_delegate":
+                parsed = parse_delegate_arguments(_rp)
+                val = await host.run_with_commit_lock(
+                    lambda: run_conversation_delegate_locked(
+                        parsed,
+                        session=host,
+                        caller_id=cid,
+                        caller_turn_id=batch_ctx.turn_id,
+                        call_ref=_e["callRef"],
+                    )
+                )
+                host.notify_state_change()
             elif _e["name"] == "conversation_send":
                 parsed = parse_send_arguments(_rp)
                 val = await host.run_with_commit_lock(

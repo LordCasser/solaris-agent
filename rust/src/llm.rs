@@ -165,19 +165,16 @@ pub(crate) fn active_model_binding_hash(payload: &Value) -> Option<&str> {
 
 /// L2 defense-in-depth same-origin check for opaque reasoning replay across all three protocols.
 ///
-/// - Rejects `synthetic: true`, empty/missing `active_model_key`, empty/missing `msg.model`, or
+/// - Rejects empty/missing `active_model_key`, empty/missing `msg.model`, or
 ///   `msg.model != active_model_key`.
 /// - When both `msg.modelBindingHash` and `active_model_binding_hash` are non-empty, requires
 ///   exact equality (catching same-key gateway/upstream hot-swaps); when either is absent,
-///   falls back to `msg.model == active_model_key` for legacy v6 compatibility.
+///   falls back to `msg.model == active_model_key`.
 pub(crate) fn is_same_origin_model(
     msg: &Value,
     active_model_key: Option<&str>,
     active_model_binding_hash: Option<&str>,
 ) -> bool {
-    if msg.get("synthetic").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
     let Some(target) = active_model_key.filter(|s| !s.is_empty()) else {
         return false;
     };

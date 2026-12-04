@@ -153,7 +153,11 @@ test('reparent enforces acyclicity, depth ceiling, non-root, non-closed, and nev
   );
   await assert.rejects(
     session.conversations.reparent('b', 'a'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'conversation-closed',
+    (e: unknown) =>
+      e instanceof ServiceError
+      && e.code === 'invalid-reparent'
+      && e.status === 409
+      && (e.details as Record<string, unknown> | undefined)?.reason === 'conversation-closed',
   );
   await session.close();
 });

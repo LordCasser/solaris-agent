@@ -1,6 +1,7 @@
 //! Per-conversation handle and options (`ConversationHandle`, `CreateConversationOptions`, `ProbeOptions`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -15,6 +16,7 @@ use crate::observation::indexed::{
     project_tool_facts_by_refs,
 };
 use crate::observation::views::project_conversation_activity;
+use crate::records::attempt::UsageQuery;
 use crate::records::conversation::ConversationToolPool;
 use crate::runtime::execution::compaction::CompactOptions;
 use crate::runtime::sideband::SidebandOptions;
@@ -230,6 +232,15 @@ impl ConversationHandle {
         self.session.task_board(Some(&self.id))
     }
 
+    pub fn usage(&self, turn_id: Option<&str>) -> Result<Value> {
+        self.session.usage(Some(&self.id), turn_id)
+    }
+
+    pub fn usage_query(&self, mut query: UsageQuery) -> Result<Value> {
+        query.conversation_id = Some(self.id.clone());
+        self.session.usage_query(query)
+    }
+
     pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<SessionToolEntry>> {
         self.session.list_tools(Some(&self.id), filter)
     }
@@ -324,6 +335,12 @@ impl ConversationHandle {
             .conversations()
             .configure(&self.id, patch)
             .await
+    }
+
+    /// Wait until this conversation alone has settled (not active, not closing, and no
+    /// drainable queued directives or `wake == "always"` inbox entries), unaffected by busy siblings.
+    pub async fn when_idle(&self, timeout: Option<Duration>) -> Result<()> {
+        self.session.when_conversation_idle(&self.id, timeout).await
     }
 
     pub async fn close(&self) -> Result<Value> {

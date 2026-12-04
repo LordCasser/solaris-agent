@@ -6,6 +6,11 @@ from typing import Any, Callable
 
 from ...errors import ServiceError
 from ...records.conversation import load_conversation_messages, turn_key
+from ...surface.binding_fallback import (
+    DEFAULT_BINDING_FALLBACK,
+    raise_for_binding_fallback_failure,
+    resolve_binding_with_fallback,
+)
 from ...surface.snapshot import IN_COMMIT_LOCK_SESSIONS, HostSurfaceSnapshot
 from ...util.json_copy import clone
 from ..collaboration.inbox import load_queued_inbox
@@ -60,6 +65,7 @@ class ConversationTurnDriver:
         self._pinned_core: HostSurfaceSnapshot | None = None
         self._seen_failed_call_refs: set[str] = set()
         self._inbox_wake_pending = False
+        self.in_delegation_gate_wait = False
 
     @property
     def phase(self) -> str:
@@ -229,7 +235,6 @@ class ConversationTurnDriver:
                         tail.get("turnId") == turn_id
                         and tail.get("role") == "assistant"
                         and not tail.get("toolCalls")
-                        and tail.get("synthetic") is not True
                     ):
                         self._pending_reply_candidate = {
                             "kind": "reply",
@@ -390,16 +395,28 @@ class ConversationTurnDriver:
                 limits = self.host.effective_limits(profile)
                 self.quota_tracker.check_before_step(limits, active_binding)
 
-                model_key = active_binding.get("model", profile.models["default"])
-                effort = resolve_effective_effort(active_binding)
-                max_out_opt = active_binding.get("maxOutputTokens")
-                provider, model_entry, resolved_max_out = validate_model_for_profile(
-                    profile,
-                    pinned_core.providers,
-                    model_key,
-                    effort=effort,
-                    max_output_tokens=max_out_opt,
+                res_b = resolve_binding_with_fallback(
+                    surface=pinned_core,
+                    policy=getattr(self.host, "binding_fallback", DEFAULT_BINDING_FALLBACK),
+                    phase="execution",
+                    session_id=self.host.session_id,
+                    conversation_id=self.cid,
+                    profile_id=conv["profileKey"],
+                    current_binding=active_binding,
                 )
+                if not res_b["ok"]:
+                    raise_for_binding_fallback_failure(
+                        res_b,
+                        phase="execution",
+                        session_id=self.host.session_id,
+                        conversation_id=self.cid,
+                        profile_id=conv["profileKey"],
+                    )
+                model_key = res_b["model"]
+                effort = res_b["effort"]
+                provider = res_b["provider"]
+                model_entry = res_b["entry"]
+                resolved_max_out = res_b["resolvedMaxOutputTokens"]
                 budget = resolve_context_budget(profile, model_entry, resolved_max_out)
 
                 def _rebuild() -> tuple[dict[str, Any], int, int, dict[str, Any], list[dict[str, Any]]]:

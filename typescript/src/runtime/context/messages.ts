@@ -1,4 +1,4 @@
-/** Prompt fence assets and logical-to-provider message projection (preserves `synthetic: true`). */
+/** Prompt fence assets and logical-to-provider message projection (native `role: 'event'`). */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isSameOriginModel } from '../../llm/projection.js';
@@ -44,33 +44,25 @@ export function loadAskUserGuidance(): string {
 }
 
 export type HistoryMessage = {
-  readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  readonly role: 'system' | 'user' | 'assistant' | 'tool' | 'event';
   readonly content: string;
   readonly model?: string;
   readonly modelBindingHash?: string;
   readonly parts?: readonly StoredMessagePart[];
-  readonly kind?: 'interrupt';
   readonly blocks?: unknown;
   readonly responseRef?: string;
   readonly index?: number;
   readonly turnId?: string;
   readonly requestId?: string;
   readonly createdAt?: string;
-  readonly synthetic?: true;
+  readonly event?: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
   readonly toolCalls?: readonly { readonly callRef: string; readonly id: string; readonly name: string; readonly arguments: string }[];
   readonly callRef?: string;
   readonly callId?: string;
   readonly name?: string;
   readonly isError?: boolean;
 };
-
-export function isInterruptNote(message: { readonly kind?: unknown }): boolean {
-  return message.kind === 'interrupt';
-}
-
-export function withoutInterruptNotes<T extends { readonly kind?: unknown }>(messages: readonly T[]): T[] {
-  return messages.filter(message => !isInterruptNote(message));
-}
 
 export type LogicalModelMessage = ModelMessage;
 
@@ -84,7 +76,6 @@ function projectMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
       ...(typeof message.modelBindingHash === 'string' && message.modelBindingHash !== ''
         ? { modelBindingHash: message.modelBindingHash }
         : {}),
-      ...(message.synthetic === true ? { synthetic: true as const } : {}),
     };
     if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
       projected.toolCalls = message.toolCalls.map(entry => ({
@@ -106,8 +97,16 @@ function projectMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
       callId: message.callId ?? providerIds.get(callRef) ?? callRef,
       ...(typeof message.name === 'string' && message.name !== '' ? { name: message.name } : {}),
       ...(message.parts === undefined ? {} : { parts: clone(message.parts) }),
-      ...(message.synthetic === true ? { synthetic: true as const } : {}),
       ...(message.isError === true ? { isError: true as const } : {}),
+    };
+  }
+  if (message.role === 'event') {
+    return {
+      role: 'event',
+      event: message.event ?? 'runtime_event',
+      content: message.content,
+      ...(message.meta === undefined ? {} : { meta: clone(message.meta) as Readonly<Record<string, unknown>> }),
+      ...(message.parts === undefined ? {} : { parts: clone(message.parts) }),
     };
   }
   if (message.role === 'user') {
@@ -213,10 +212,9 @@ export function providerToolReceiptMessages(
 export function buildConversationMessages(
   history: readonly HistoryMessage[],
 ): LogicalModelMessage[] {
-  const visible = withoutInterruptNotes(history);
   const providerIds = new Map<string, string>();
   const messages: LogicalModelMessage[] = [];
-  for (const message of visible) {
+  for (const message of history) {
     if (message.role === 'assistant') {
       for (const call of message.toolCalls ?? []) providerIds.set(call.callRef, call.id);
     }
@@ -227,7 +225,7 @@ export function buildConversationMessages(
 
 /** Deterministically fold historical `toolCalls` and `role: 'tool'` receipts into plain text messages
  *  when `toolsMode === 'disabled'` so Anthropic & OpenAI wire protocols never reject tool blocks without `tools`.
- *  Always strips `responseRef`/`index`/`blocks`/`synthetic` from rewritten assistant messages so Journal response encoding remains sound. */
+ *  Always strips `responseRef`/`index`/`blocks` from rewritten assistant messages so Journal response encoding remains sound. */
 export function foldToolHistoryToPlainText(messages: readonly ModelMessage[]): ModelMessage[] {
   const callNameById = new Map<string, string>();
   const folded: ModelMessage[] = [];

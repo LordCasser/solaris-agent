@@ -6,6 +6,7 @@
  *  - T5: Scheduler (no redundant schedule.content, background service-ready metaIndex warm read_artifact, late >64KiB results, recovery double-delivery guard)
  *        & L2 requestBody offloading (10x120 KiB multi-turn, attempt-1, warm/cold reopen, SessionInspector, forkSession + _artifactRef safety). */
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -1264,7 +1265,7 @@ test('v0.15.0 T5: scheduler no-redundant-schedule.content, service-ready warm re
         // Return a candidate reply which SchedulingTurn waits until all late results settle & re-enters model with tool_scheduling_results!
         return { text: 'waiting-for-late', stop: 'stop' };
       }
-      const resMsg = [...msgs].reverse().find(m => m.role === 'user' && m.content.includes('"tool_scheduling_results"'));
+      const resMsg = [...msgs].reverse().find(m => m.role === 'event' && m.event === 'tool_scheduling_results' && m.content.includes('"tool_scheduling_results"'));
       if (resMsg !== undefined) {
         const parsed = JSON.parse(resMsg.content) as { results: Array<{ content: string }> };
         seenLateResultsCount = parsed.results.length;
@@ -1296,7 +1297,7 @@ test('v0.15.0 T5: scheduler no-redundant-schedule.content, service-ready warm re
   await sSvc.whenIdle();
 
   // Verify newly committed call:<ref> does NOT write redundant schedule.content!
-  for (const [k, v] of sSvc.journal.records.entries()) {
+  for (const [k, v] of getSessionJournalForInternal(sSvc).records.entries()) {
     if (k.startsWith('call:') && typeof v === 'object' && v !== null) {
       const sched = (v as Record<string, unknown>).schedule as Record<string, unknown> | undefined;
       assert.equal(sched?.content, undefined, `new call ${k} must NOT write redundant schedule.content`);
@@ -1306,7 +1307,7 @@ test('v0.15.0 T5: scheduler no-redundant-schedule.content, service-ready warm re
   // Close & warm-reopen -> read_artifact over backgrounded service-ready p1. MUST work via warm metaIndex!
   await sSvc.close();
   const sSvcWarm = await schedServer.openSession('S_SVC');
-  assert.equal(sSvcWarm.journal.getReadStats().warmIndexUsed, true);
+  assert.equal(getSessionJournalForInternal(sSvcWarm).getReadStats().warmIndexUsed, true);
   assert.equal(sSvcWarm.artifactSource(svcP1)?.kind, 'tool_continuation');
   await sSvcWarm.submit('read-svc-warm');
   await sSvcWarm.whenIdle();
@@ -1339,7 +1340,7 @@ test('v0.15.0 T5: scheduler no-redundant-schedule.content, service-ready warm re
       };
     }
     // Resumed step after recovery: c_ack was synchronously paired by recover() -> MUST NOT be re-delivered as late scheduling result!
-    if (msgs.some(m => m.role === 'user' && m.content.includes('"tool_scheduling_results"') && m.content.includes('c_ack'))) {
+    if (msgs.some(m => m.role === 'event' && m.event === 'tool_scheduling_results' && m.content.includes('c_ack'))) {
       resumedSawDuplicateLate = true;
     }
     return { text: 'recovered-clean', stop: 'stop' };
@@ -1423,7 +1424,7 @@ test('v0.15.0 T5: scheduler no-redundant-schedule.content, service-ready warm re
   const rep = await sRec2.recover();
   assert.equal(rep.pendingInteractions, 1);
   // Verify recovery marked c_ack.schedule.delivered = true!
-  const cAckAfterRec = sRec2.journal.records.get(cAckEntry[0]) as { schedule?: { ack?: string; delivered?: boolean } };
+  const cAckAfterRec = getSessionJournalForInternal(sRec2).records.get(cAckEntry[0]) as { schedule?: { ack?: string; delivered?: boolean } };
   assert.equal(cAckAfterRec.schedule?.ack, 'running');
   assert.equal(cAckAfterRec.schedule?.delivered, true, 'recovery MUST mark schedule.delivered=true on synchronously paired ACKed call');
 
@@ -1506,10 +1507,10 @@ test('v0.15.0 T5: scheduler no-redundant-schedule.content, service-ready warm re
   // Close & warm reopen -> verify warm index, request materialization, SessionInspector & forkSession!
   await sBig.close();
   const sBigWarm = await bigServer.openSession('S_BIG');
-  assert.equal(sBigWarm.journal.getReadStats().warmIndexUsed, true);
+  assert.equal(getSessionJournalForInternal(sBigWarm).getReadStats().warmIndexUsed, true);
   // Explicitly materialize an offloaded request:<ref> on warm index (tests collectCodecRefs + candidateFor!)
-  const reqKeys = [...sBigWarm.journal.records.keys()].filter(k => k.startsWith('request:'));
-  const lastReqVal = sBigWarm.journal.records.get(reqKeys.at(-1)!) as Record<string, unknown>;
+  const reqKeys = [...getSessionJournalForInternal(sBigWarm).records.keys()].filter(k => k.startsWith('request:'));
+  const lastReqVal = getSessionJournalForInternal(sBigWarm).records.get(reqKeys.at(-1)!) as Record<string, unknown>;
   assert.ok(Array.isArray(lastReqVal.messages) && lastReqVal.messages.length >= 20, 'warm materialize must hydrate requestBody.messages');
   assert.equal('requestBody' in lastReqVal, false);
 
@@ -1535,9 +1536,9 @@ test('v0.15.0 T5: scheduler no-redundant-schedule.content, service-ready warm re
   rmSync(join(bigDir, 'sessions', 'S_BIG', 'index'), { recursive: true, force: true });
   rmSync(join(bigDir, 'sessions', 'S_BIG_FORK', 'index'), { recursive: true, force: true });
   const sBigCold = await bigServer.openSession('S_BIG');
-  assert.equal(sBigCold.journal.getReadStats().warmIndexUsed, false);
+  assert.equal(getSessionJournalForInternal(sBigCold).getReadStats().warmIndexUsed, false);
   assert.equal(sBigCold.turns().length, 10);
-  const coldLastReq = sBigCold.journal.records.get(reqKeys.at(-1)!) as Record<string, unknown>;
+  const coldLastReq = getSessionJournalForInternal(sBigCold).records.get(reqKeys.at(-1)!) as Record<string, unknown>;
   assert.ok(Array.isArray(coldLastReq.messages) && coldLastReq.messages.length >= 20);
   await sBigCold.close();
 
@@ -1632,7 +1633,7 @@ test('v0.15.0 Review P1-1: Pass 4b already-ACK-paired running call keeps schedul
   }
   assert.ok(askId !== '', 'ask_user must be pending in Step 2');
 
-  const slowEntry = [...sLive.journal.records.entries()].find(
+  const slowEntry = [...getSessionJournalForInternal(sLive).records.entries()].find(
     ([k, v]) => k.startsWith('call:') && (v as Record<string, unknown>).callId === 'c_slow',
   )!;
   const slowRecBeforeCrash = slowEntry[1] as { status: string; schedule?: { ack?: string; delivered?: boolean } };
@@ -1652,7 +1653,7 @@ test('v0.15.0 Review P1-1: Pass 4b already-ACK-paired running call keeps schedul
   let deliveredLateSlowResult: { callId?: string; content: string; isError?: boolean } | undefined;
   const recProto = new MockProtocol(async req => {
     const resMsg = [...req.payload.messages].reverse().find(
-      m => m.role === 'user' && m.content.includes('"tool_scheduling_results"'),
+      m => m.role === 'event' && m.event === 'tool_scheduling_results' && m.content.includes('"tool_scheduling_results"'),
     );
     if (resMsg !== undefined) {
       const parsed = JSON.parse(resMsg.content) as {
@@ -1681,7 +1682,7 @@ test('v0.15.0 Review P1-1: Pass 4b already-ACK-paired running call keeps schedul
   assert.equal(rep.pendingInteractions, 1);
 
   // Pass 4b MUST settle c_slow as failed (interrupted-unknown) WITHOUT setting schedule.delivered = true!
-  const slowRecAfterRec = sCrashed.journal.records.get(slowEntry[0]) as {
+  const slowRecAfterRec = getSessionJournalForInternal(sCrashed).records.get(slowEntry[0]) as {
     status: string;
     error?: { code: string };
     schedule?: { ack?: string; delivered?: boolean };

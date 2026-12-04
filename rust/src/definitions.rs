@@ -48,6 +48,7 @@ pub use tool::{
     DEFAULT_TOOL_MAX_LIFETIME_MS, DynamicApprovalFn, LAYER7_NOTICE_NAMES, RESERVED_TOOL_NAMES,
     ToolBackground, ToolContext, ToolDefinition, ToolDelivery, ToolExecuteFn, ToolOptions,
     ToolOwner, ToolParseFn, ToolStatus, ToolToModelFn, ToolToModelPartsFn, define_tool,
+    is_reserved_tool_name,
 };
 pub(crate) use tool::{
     tool_fingerprint, valid_tool_group, valid_tool_group_pattern, valid_tool_kind, valid_tool_name,

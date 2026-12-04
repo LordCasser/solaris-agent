@@ -1,4 +1,4 @@
-//! Journal JSONL line codec, validation, v6 record reference graph, and low-level I/O helpers.
+//! Journal JSONL line codec, validation, v7 record reference graph, and low-level I/O helpers.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -29,7 +29,7 @@ impl Sink for File {
     }
 }
 
-/// Check whether line 1 belongs to a `SESSION_SCHEMA_VERSION = 6` (`session:meta`) session
+/// Check whether line 1 belongs to a `SESSION_SCHEMA_VERSION = 7` (`session:meta`) session
 /// eligible for derived index fast-prefix loading and publication.
 pub(super) fn fast_eligible_first_line(first_line: &[u8]) -> bool {
     let trimmed = first_line.strip_suffix(b"\n").unwrap_or(first_line);
@@ -47,7 +47,7 @@ pub(super) fn fast_eligible_first_line(first_line: &[u8]) -> bool {
     })
 }
 
-/// Collect cross-record response codec dependencies for v6 `conv:<cid>:msg:<index>`,
+/// Collect cross-record response codec dependencies for v7 `conv:<cid>:msg:<index>`,
 /// `conv:<cid>:turn:<tid>`, `attempt:<ref>`, and `request:<ref>` changes.
 pub(super) fn collect_codec_refs(changes: &[Value]) -> HashSet<String> {
     let mut ids = HashSet::new();

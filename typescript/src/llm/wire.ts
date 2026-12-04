@@ -253,6 +253,9 @@ const OVERFLOW_HIGH_CONFIDENCE_PHRASES: readonly string[] = [
   'exceed context limit',
   'context window exceeded',
   'input is too long',
+];
+
+const OVERFLOW_SIZE_GUARDED_PHRASES: readonly string[] = [
   'request exceeds the maximum size',
   'request size exceeds',
 ];
@@ -276,24 +279,27 @@ const OVERFLOW_EXCLUSION_TOKENS: readonly string[] = [
 
 function matchesContextOverflowPhrase(message: string): boolean {
   const lower = message.toLowerCase();
+  for (const exclusion of OVERFLOW_EXCLUSION_TOKENS) {
+    if (lower.includes(exclusion)) return false;
+  }
   for (const phrase of OVERFLOW_HIGH_CONFIDENCE_PHRASES) {
     if (lower.includes(phrase)) return true;
   }
   if (lower.includes(' tokens >') && (lower.includes('maximum') || lower.includes('limit'))) {
     return true;
   }
-  let matchedGuarded = false;
-  for (const phrase of OVERFLOW_GUARDED_PHRASES) {
-    if (lower.includes(phrase)) {
-      matchedGuarded = true;
-      break;
+  for (const phrase of OVERFLOW_SIZE_GUARDED_PHRASES) {
+    if (
+      lower.includes(phrase)
+      && (lower.includes('token') || lower.includes('context') || lower.includes('prompt'))
+    ) {
+      return true;
     }
   }
-  if (!matchedGuarded) return false;
-  for (const exclusion of OVERFLOW_EXCLUSION_TOKENS) {
-    if (lower.includes(exclusion)) return false;
+  for (const phrase of OVERFLOW_GUARDED_PHRASES) {
+    if (lower.includes(phrase)) return true;
   }
-  return true;
+  return false;
 }
 
 /** Pure in-memory context-overflow message classifier (zero persistence, zero prose exposure). */

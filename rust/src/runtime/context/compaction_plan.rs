@@ -5,26 +5,33 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::{Value, json};
 
 use crate::runtime::prompts::selective_compaction_prompt;
-use crate::records::synthetic::build_compaction_anchor_pair;
+use crate::records::runtime_event::build_compacted_context_anchor_event;
 
 use super::units::{LogicalUnit, build_logical_units, serialize_unit_ranges_map};
 
 pub(crate) fn compaction_plan_schema() -> Value {
     json!({
         "type": "object",
+        "additionalProperties": false,
         "required": ["spans"],
         "properties": {
             "spans": {
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "required": ["action", "startUnitId", "endUnitId"],
+                    "additionalProperties": false,
+                    "required": ["action", "startUnitId", "endUnitId", "summary", "preservedRefs"],
                     "properties": {
                         "action": {"type": "string", "enum": ["keep", "compact"]},
                         "startUnitId": {"type": "string"},
                         "endUnitId": {"type": "string"},
-                        "summary": {"type": "string"},
-                        "preservedRefs": {"type": "array", "items": {"type": "string"}}
+                        "summary": {"type": ["string", "null"]},
+                        "preservedRefs": {
+                            "anyOf": [
+                                {"type": "array", "items": {"type": "string"}},
+                                {"type": "null"}
+                            ]
+                        }
                     }
                 }
             }
@@ -142,17 +149,28 @@ pub(crate) fn format_compaction_directive(
     lines.join("\n")
 }
 
-pub(crate) fn validate_and_materialize_compaction_plan(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_and_materialize_compaction_plan_for_prefix(
     plan: &Value,
     messages: &[Value],
     existing_view: Option<&Value>,
     snapshot_seq: u64,
     created_at: &str,
+    prefix_len: Option<usize>,
+    covered_through_seq_override: Option<u64>,
 ) -> std::result::Result<Value, &'static str> {
-    let (units, next_u, mut next_c) = build_logical_units(messages, existing_view);
-    if units.is_empty() {
+    let (all_units, all_next_u, mut next_c) = build_logical_units(messages, existing_view);
+    if all_units.is_empty() {
         return Err("no-units");
     }
+    let effective_len = match prefix_len {
+        Some(0) => return Err("no-units"),
+        Some(k) if k < all_units.len() => k,
+        _ => all_units.len(),
+    };
+    let units = &all_units[..effective_len];
+    let is_prefix = effective_len < all_units.len();
+
     let spans = plan
         .get("spans")
         .and_then(Value::as_array)
@@ -185,6 +203,21 @@ pub(crate) fn validate_and_materialize_compaction_plan(
 
         match action {
             "keep" => {
+                // `keep` accepts `summary: null` or string (including `""`) and
+                // `preservedRefs: null` or string array (normalized to no preserved refs).
+                match span.get("summary") {
+                    None | Some(Value::Null) | Some(Value::String(_)) => {}
+                    Some(_) => return Err("invalid-spans"),
+                }
+                match span.get("preservedRefs") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(arr)) => {
+                        if arr.iter().any(|v| !v.is_string()) {
+                            return Err("invalid-spans");
+                        }
+                    }
+                    Some(_) => return Err("invalid-spans"),
+                }
                 let mut unit_ids = Vec::new();
                 let mut unit_ranges: BTreeMap<String, (u64, u64)> = BTreeMap::new();
                 for u in slice {
@@ -272,16 +305,14 @@ pub(crate) fn validate_and_materialize_compaction_plan(
                     "summary": summary,
                     "preservedRefs": preserved,
                 }));
-                let (a_msg, t_msg) = build_compaction_anchor_pair(
+                projected_messages.push(build_compacted_context_anchor_event(
                     &summary_id,
                     &slice.first().unwrap().unit_id,
                     &slice.last().unwrap().unit_id,
                     summary,
                     &preserved,
                     &covered_ids,
-                );
-                projected_messages.push(a_msg);
-                projected_messages.push(t_msg);
+                ));
             }
             _ => return Err("invalid-span-action"),
         }
@@ -305,6 +336,49 @@ pub(crate) fn validate_and_materialize_compaction_plan(
         return Err("no-net-token-reduction");
     }
 
+    let mut covered_through_msg_index = units.last().unwrap().end_msg_index;
+    let mut covered_through_seq = if is_prefix {
+        covered_through_seq_override.unwrap_or(snapshot_seq)
+    } else {
+        snapshot_seq
+    };
+
+    // If prefix truncation stopped before the end of an existing CompactionView (e.g., compaction
+    // model window shrank below the previous view), preserve any trailing already-compacted view
+    // entries untouched so previously compacted summaries are never lost or expanded.
+    if is_prefix
+        && let Some(ev) = existing_view
+        && let Some(ev_entries) = ev["entries"].as_array()
+    {
+        for trailing in ev_entries {
+            let s = trailing["startMsgIndex"].as_u64().unwrap_or(0);
+            let e = trailing["endMsgIndex"].as_u64().unwrap_or(s);
+            if s > covered_through_msg_index {
+                entries.push(trailing.clone());
+                covered_through_msg_index = covered_through_msg_index.max(e);
+            }
+        }
+        if let Some(ev_cov_seq) = ev["coveredThroughSeq"].as_u64() {
+            covered_through_seq = covered_through_seq.max(ev_cov_seq);
+        }
+    }
+
+    let next_u = if is_prefix {
+        let mut ord = existing_view
+            .and_then(|v| v["nextUnitOrdinal"].as_u64())
+            .unwrap_or(1);
+        for u in units {
+            if let Some(rest) = u.unit_id.strip_prefix("u_")
+                && let Ok(n) = rest.parse::<u64>()
+            {
+                ord = ord.max(n + 1);
+            }
+        }
+        ord
+    } else {
+        all_next_u
+    };
+
     let generation = existing_view
         .and_then(|v| v["generation"].as_u64())
         .unwrap_or(0)
@@ -314,8 +388,8 @@ pub(crate) fn validate_and_materialize_compaction_plan(
         "viewId": view_id,
         "generation": generation,
         "snapshotSeq": snapshot_seq,
-        "coveredThroughSeq": snapshot_seq,
-        "coveredThroughMsgIndex": units.last().unwrap().end_msg_index,
+        "coveredThroughSeq": covered_through_seq,
+        "coveredThroughMsgIndex": covered_through_msg_index,
         "nextUnitOrdinal": next_u,
         "nextSummaryOrdinal": next_c,
         "beforeTokens": before_tokens,
@@ -323,4 +397,24 @@ pub(crate) fn validate_and_materialize_compaction_plan(
         "createdAt": created_at,
         "entries": entries,
     }))
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn validate_and_materialize_compaction_plan(
+    plan: &Value,
+    messages: &[Value],
+    existing_view: Option<&Value>,
+    snapshot_seq: u64,
+    created_at: &str,
+) -> std::result::Result<Value, &'static str> {
+    validate_and_materialize_compaction_plan_for_prefix(
+        plan,
+        messages,
+        existing_view,
+        snapshot_seq,
+        created_at,
+        None,
+        None,
+    )
 }

@@ -6,13 +6,14 @@ use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 
-/// Current persisted session schema version (`v0.9.0`).
-pub const SESSION_SCHEMA_VERSION: u64 = 6;
+/// Current persisted session schema version (`v0.19.0`, Schema v7).
+pub const SESSION_SCHEMA_VERSION: u64 = 7;
 
 pub(crate) const SESSION_META_KEY: &str = "session:meta";
 pub(crate) const SESSION_OVERRIDES_KEY: &str = "session:overrides";
 pub(crate) const CONVERSATION_PREFIX: &str = "conversation:";
 pub(crate) const DIRECTIVE_PREFIX: &str = "directive:";
+pub(crate) const SUBTREE_CLOSE_PREFIX: &str = "subtree-close:";
 
 /// Canonical session root conversation ID from `session:meta`, with pre-v0.17.0 v6 disk fallback `"main"`.
 pub(crate) fn root_conversation_id_from_meta(meta: &Value) -> &str {
@@ -179,6 +180,37 @@ pub(crate) fn directive_key(cid: &str, req_id: &str) -> String {
     format!("{DIRECTIVE_PREFIX}{cid}:{req_id}")
 }
 
+pub(crate) fn subtree_close_key(target_id: &str) -> String {
+    format!("{SUBTREE_CLOSE_PREFIX}{target_id}")
+}
+
+pub(crate) fn parse_subtree_close_key(key: &str) -> Option<&str> {
+    key.strip_prefix(SUBTREE_CLOSE_PREFIX)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn subtree_close_intent_change(target_id: &str, started_at: &str) -> Value {
+    json!({
+        "id": subtree_close_key(target_id),
+        "value": {
+            "targetConversationId": target_id,
+            "status": "closing",
+            "startedAt": started_at,
+        }
+    })
+}
+
+pub(crate) fn subtree_close_completed_change(target_id: &str, completed_at: &str) -> Value {
+    json!({
+        "id": subtree_close_key(target_id),
+        "value": {
+            "targetConversationId": target_id,
+            "status": "completed",
+            "completedAt": completed_at,
+        }
+    })
+}
+
 pub(crate) fn parse_message_key(key: &str) -> Option<(&str, u64)> {
     let rest = key.strip_prefix("conv:")?;
     let (cid, idx_str) = rest.split_once(":msg:")?;
@@ -260,6 +292,58 @@ pub(crate) fn pending_directive_change(value: Value) -> Value {
     json!({"id": pending_directive_key(&cid, &rid), "value": value})
 }
 
+/// Build a zero-payload-copy compact cancellation tombstone for a queued `conv:<cid>:inbox:*`
+/// record, stripping large body fields (`content`, `data`, `artifactRefs`, `artifactOrigins`)
+/// while preserving identity keys needed for audit and deduplication.
+pub(crate) fn compact_cancelled_inbox(msg: &Value, cancelled_at: &str) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(v) = msg.get("messageId") {
+        out.insert("messageId".to_owned(), v.clone());
+    }
+    if let Some(v) = msg.get("toConversationId") {
+        out.insert("toConversationId".to_owned(), v.clone());
+    }
+    out.insert("status".to_owned(), json!("cancelled"));
+    out.insert("cancelledAt".to_owned(), json!(cancelled_at));
+    for key in ["fromConversationId", "source", "requestId", "coalesceKey"] {
+        if let Some(v) = msg.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Build a zero-payload-copy compact cancellation tombstone for a queued
+/// `conv:<cid>:pending-directive:*` record, stripping large payloads (`behaviors`, `message`,
+/// `prompt`, `artifactRefs`, `nextBinding`, `options`) while preserving identity & sequence keys.
+pub(crate) fn compact_cancelled_pending_directive(
+    pd: &Value,
+    cancelled_at: &str,
+    cancel_reason: Option<&str>,
+) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(v) = pd.get("requestId") {
+        out.insert("requestId".to_owned(), v.clone());
+    }
+    if let Some(v) = pd.get("conversationId") {
+        out.insert("conversationId".to_owned(), v.clone());
+    }
+    if let Some(v) = pd.get("control") {
+        out.insert("control".to_owned(), v.clone());
+    }
+    out.insert("status".to_owned(), json!("cancelled"));
+    out.insert("cancelledAt".to_owned(), json!(cancelled_at));
+    if let Some(reason) = cancel_reason {
+        out.insert("cancelReason".to_owned(), json!(reason));
+    }
+    for key in ["fingerprint", "payloadHash", "delegationRef", "sequence"] {
+        if let Some(v) = pd.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 pub(crate) fn directive_change(value: Value) -> Value {
     let cid = value["conversationId"].as_str().unwrap_or_default().to_owned();
     let rid = value["requestId"].as_str().unwrap_or_default().to_owned();
@@ -331,11 +415,75 @@ pub(crate) fn load_pending_directives(
     items
 }
 
+pub(crate) fn load_queued_inbox(records: &BTreeMap<String, Value>, cid: &str) -> Vec<Value> {
+    let prefix = format!("conv:{cid}:inbox:");
+    let mut items: Vec<Value> = records
+        .iter()
+        .filter_map(|(k, v)| {
+            if !k.starts_with(&prefix) || !v.is_object() {
+                return None;
+            }
+            if parse_inbox_key(k)?.0 != cid {
+                return None;
+            }
+            if v["status"].as_str() == Some("queued") {
+                Some(v.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        (
+            a["createdAt"].as_str().unwrap_or_default(),
+            a["messageId"].as_str().unwrap_or_default(),
+        )
+            .cmp(&(
+                b["createdAt"].as_str().unwrap_or_default(),
+                b["messageId"].as_str().unwrap_or_default(),
+            ))
+    });
+    items
+}
+
 pub(crate) fn load_compaction_view(records: &BTreeMap<String, Value>, cid: &str) -> Option<Value> {
     records
         .get(&compaction_key(cid))
         .filter(|v| v.is_object())
         .cloned()
+}
+
+/// Return all active (`status == "closing"`) durable subtree-close root conversation IDs.
+pub(crate) fn active_subtree_close_roots(records: &BTreeMap<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in records {
+        if let Some(root_id) = parse_subtree_close_key(k)
+            && v.is_object()
+            && v["status"].as_str() == Some("closing")
+        {
+            let tid = v["targetConversationId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(root_id);
+            out.push(tid.to_owned());
+        }
+    }
+    out
+}
+
+/// Return `true` iff `cid` is the target root or a descendant of any active (`status == "closing"`)
+/// durable `subtree-close:<root>` intent in `records`.
+pub(crate) fn is_under_active_subtree_close(
+    records: &BTreeMap<String, Value>,
+    cid: &str,
+) -> bool {
+    let roots = active_subtree_close_roots(records);
+    if roots.is_empty() {
+        return false;
+    }
+    roots
+        .iter()
+        .any(|r| r == cid || is_descendant_in_records(records, r, cid))
 }
 
 /// Pure helper: return direct children of `parent_id` in the persisted conversation records.

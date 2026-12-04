@@ -7,9 +7,8 @@ import { messagePrefixFor } from './conversation.js';
 
 export type ClosureMessage = {
   readonly index: number;
-  readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  readonly role: 'system' | 'user' | 'assistant' | 'tool' | 'event';
   readonly turnId?: string;
-  readonly synthetic?: true;
   readonly toolCalls?: readonly { readonly callRef: string; readonly id: string }[];
   readonly callRef?: string;
 };
@@ -17,7 +16,8 @@ export type ClosureMessage = {
 /** Return physical exclusive ends of the closed answer prefix of a conversation.
  *
  *  An open tool batch (unpaired tool_calls) or a pending answer attempt blocks
- *  later closure cuts so `sideband` and `ContextManager` never split a tool pair. */
+ *  later closure cuts so `sideband` and `ContextManager` never split a tool pair.
+ *  Native `role: 'event'` messages are standalone closed boundaries when no tool call is open. */
 export function closedStepEnds(
   records: ReadonlyMap<string, unknown>,
   conversationId: string,
@@ -30,15 +30,13 @@ export function closedStepEnds(
   let blocked = false;
 
   for (const message of messages) {
-    if (message.role === 'user') {
+    if (message.role === 'user' || message.role === 'event') {
       if (!blocked && open.size === 0) ends.push(message.index + 1);
       continue;
     }
     if (message.role === 'assistant') {
-      if (message.synthetic !== true) {
-        const family = owners.get(message.index);
-        if (family !== undefined && pending.has(family)) blocked = true;
-      }
+      const family = owners.get(message.index);
+      if (family !== undefined && pending.has(family)) blocked = true;
       for (const call of message.toolCalls ?? []) {
         if (open.has(call.callRef)) throw corrupt();
         open.set(call.callRef, message.turnId);

@@ -68,26 +68,11 @@ fn make_tool_with_opts(
     define_tool(opts).unwrap()
 }
 
-/// Locate the Layer 7 `tool_changes_notice` synthetic pair (`assistant.toolCalls[0].name == "tool_changes_notice"`
-/// followed by its paired `synthetic: true` `role == "tool"` receipt) and return its text content.
+/// Locate the Layer 7 `tool_changes_notice` native runtime event and return its text content.
 fn find_tool_changes_notice(msgs: &[Value]) -> Option<&str> {
-    for pair in msgs.windows(2) {
-        let a = &pair[0];
-        let t = &pair[1];
-        if a["role"] == "assistant"
-            && a["synthetic"] == json!(true)
-            && t["role"] == "tool"
-            && t["synthetic"] == json!(true)
-            && a["toolCalls"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|tc| tc["name"].as_str())
-                == Some("tool_changes_notice")
-        {
-            return t["content"].as_str();
-        }
-    }
-    None
+    msgs.iter()
+        .find(|m| m["role"] == "event" && m["event"] == "tool_changes_notice")
+        .and_then(|m| m["content"].as_str())
 }
 
 /// Find the last non-synthetic `role == "tool"` receipt content in wire `messages`.
@@ -321,13 +306,18 @@ async fn v080_taxonomy_validation_group_partition_kind_inference_and_conflicts()
 
 #[tokio::test]
 async fn v080_schema_v5_rejection_before_conversation_parsing() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 6);
+    assert_eq!(SESSION_SCHEMA_VERSION, 7);
     let dir = tempfile::tempdir().unwrap();
     let prof = define_profile(ProfileOptions::new("main", "sys", "prov/fast")).unwrap();
     let opts = AgentServerOptions::new(dir.path(), vec![prof], vec![default_provider()]);
     let srv = create_agent_server(opts).unwrap();
 
-    for (sid, found_ver) in [("legacy-v4", 4u64), ("legacy-v5", 5u64), ("future-v99", 99u64)] {
+    for (sid, found_ver) in [
+        ("legacy-v4", 4u64),
+        ("legacy-v5", 5u64),
+        ("legacy-v6", 6u64),
+        ("future-v99", 99u64),
+    ] {
         // Create an authentic journal, close it, then rewrite `schemaVersion` & replace `toolPool` with legacy `birthTools`!
         let mut cs = CreateSessionOptions::new("main");
         cs.session_id = Some(sid.into());
@@ -365,7 +355,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_open.status, 409);
         assert_eq!(
             err_open.details.unwrap(),
-            json!({"found": found_ver, "supported": 6})
+            json!({"found": found_ver, "supported": 7})
         );
 
         let err_fork = srv
@@ -377,7 +367,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_fork.status, 409);
         assert_eq!(
             err_fork.details.unwrap(),
-            json!({"found": found_ver, "supported": 6})
+            json!({"found": found_ver, "supported": 7})
         );
 
         let err_del = srv.delete_session(sid).await.err().unwrap();
@@ -385,7 +375,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_del.status, 409);
         assert_eq!(
             err_del.details.unwrap(),
-            json!({"found": found_ver, "supported": 6})
+            json!({"found": found_ver, "supported": 7})
         );
     }
 
@@ -803,6 +793,7 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
         ],
         vec![default_provider()],
     );
+    srv_opts.binding_fallback = solaris_agent::BindingFallbackPolicy::Strict;
     srv_opts.registered_tools = vec![core_tool];
     srv_opts.protocol = Some(Arc::clone(&proto) as Arc<dyn Protocol>);
     srv_opts.resolve_spawn = Some(Arc::new(move |ctx| {
@@ -2404,7 +2395,7 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
     ] {
         assert_eq!(err.code, "session-schema-unsupported", "v4-torn {op_name}");
         assert_eq!(err.status, 409);
-        assert_eq!(err.details.unwrap(), json!({"found": 4, "supported": 6}));
+        assert_eq!(err.details.unwrap(), json!({"found": 4, "supported": 7}));
     }
     assert_eq!(
         fs::read(&v4_jpath).unwrap(),
@@ -2412,40 +2403,40 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
         "rejected v4 torn-tail journal MUST NOT be modified on disk!"
     );
 
-    // 4. P1-2: v7 future journal with extended future line-2 envelope -> `409 session-schema-unsupported` (NEVER `503 corrupt-session`)!
-    let mut cs_v7 = CreateSessionOptions::new("main");
-    cs_v7.session_id = Some("v7-future".into());
-    let s_v7 = srv2.create_session(cs_v7).await.unwrap();
-    s_v7.close().await;
-    let v7_dir = dir.path().join("sessions/v7-future");
-    let _ = fs::remove_dir_all(v7_dir.join("index"));
-    let v7_jpath = v7_dir.join("journal.jsonl");
-    let raw_v7 = fs::read_to_string(&v7_jpath).unwrap();
-    let mut v7_line1: Value = serde_json::from_str(raw_v7.lines().next().unwrap()).unwrap();
-    for ch in v7_line1["changes"].as_array_mut().unwrap() {
+    // 4. P1-2: v8 future journal with extended future line-2 envelope -> `409 session-schema-unsupported` (NEVER `503 corrupt-session`)!
+    let mut cs_v8 = CreateSessionOptions::new("main");
+    cs_v8.session_id = Some("v8-future".into());
+    let s_v8 = srv2.create_session(cs_v8).await.unwrap();
+    s_v8.close().await;
+    let v8_dir = dir.path().join("sessions/v8-future");
+    let _ = fs::remove_dir_all(v8_dir.join("index"));
+    let v8_jpath = v8_dir.join("journal.jsonl");
+    let raw_v8 = fs::read_to_string(&v8_jpath).unwrap();
+    let mut v8_line1: Value = serde_json::from_str(raw_v8.lines().next().unwrap()).unwrap();
+    for ch in v8_line1["changes"].as_array_mut().unwrap() {
         if ch["id"] == "session:meta" {
-            ch["value"]["schemaVersion"] = json!(7);
+            ch["value"]["schemaVersion"] = json!(8);
         }
     }
-    let v7_content = format!(
-        "{v7_line1}\n{{\"version\":99,\"seq\":2,\"futureEnvelope\":true,\"payload\":[]}}\n"
+    let v8_content = format!(
+        "{v8_line1}\n{{\"version\":99,\"seq\":2,\"futureEnvelope\":true,\"payload\":[]}}\n"
     );
-    fs::write(&v7_jpath, &v7_content).unwrap();
+    fs::write(&v8_jpath, &v8_content).unwrap();
 
     for (op_name, err) in [
-        ("open", srv2.open_session("v7-future").await.err().unwrap()),
+        ("open", srv2.open_session("v8-future").await.err().unwrap()),
         (
             "fork",
-            srv2.fork_session("v7-future", ForkSessionOptions::default())
+            srv2.fork_session("v8-future", ForkSessionOptions::default())
                 .await
                 .err()
                 .unwrap(),
         ),
-        ("delete", srv2.delete_session("v7-future").await.err().unwrap()),
+        ("delete", srv2.delete_session("v8-future").await.err().unwrap()),
     ] {
-        assert_eq!(err.code, "session-schema-unsupported", "v7-future {op_name}");
+        assert_eq!(err.code, "session-schema-unsupported", "v8-future {op_name}");
         assert_eq!(err.status, 409);
-        assert_eq!(err.details.unwrap(), json!({"found": 7, "supported": 6}));
+        assert_eq!(err.details.unwrap(), json!({"found": 8, "supported": 7}));
     }
 
     srv2.close().await;

@@ -33,9 +33,15 @@ export type ModelMessage =
       modelBindingHash?: string;
       toolCalls?: ModelToolCall[];
       blocks?: ContentBlock[];
-      synthetic?: true;
     }
-  | { role: 'tool'; content: string; callId: string; name?: string; parts?: readonly ModelMessagePart[]; isError?: boolean; synthetic?: true };
+  | { role: 'tool'; content: string; callId: string; name?: string; parts?: readonly ModelMessagePart[]; isError?: boolean }
+  | {
+      role: 'event';
+      event: string;
+      content: string;
+      meta?: Readonly<Record<string, unknown>>;
+      parts?: readonly ModelMessagePart[];
+    };
 
 export type ModelTool = { name: string; description: string; parameters: unknown };
 

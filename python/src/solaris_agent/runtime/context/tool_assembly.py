@@ -123,7 +123,7 @@ def build_load_skill_tool() -> ToolDefinition:
 def build_conversation_spawn_tool() -> ToolDefinition:
     return ToolDefinition(
         name="conversation_spawn",
-        description="Spawn a supervised child conversation under an allowed profile.",
+        description="Spawn a supervised child conversation under an allowed profile (provide prompt to atomically start its first delegated turn).",
         parameters={
             "type": "object",
             "additionalProperties": False,
@@ -131,13 +131,14 @@ def build_conversation_spawn_tool() -> ToolDefinition:
             "properties": {
                 "profileId": {"type": "string", "minLength": 1},
                 "conversationId": {"type": "string", "minLength": 1},
+                "prompt": {"type": "string", "minLength": 1},
                 "retention": {"type": "string", "enum": ["persistent", "ephemeral"]},
-                "initialMessage": {"type": "string"},
+                "remainingDepth": {"type": "integer", "minimum": 0},
                 "tools": {"type": "array", "items": {"type": "string"}},
                 "skills": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+                "allowAskUser": {"type": "boolean"},
                 "model": {"type": "string", "minLength": 1},
                 "effort": {"type": ["string", "null"]},
-                "instructions": {"type": "string"},
             },
         },
         execute=lambda _a, _c: None,
@@ -211,18 +212,42 @@ def build_conversation_ask_tool() -> ToolDefinition:
     )
 
 
+def build_conversation_delegate_tool() -> ToolDefinition:
+    return ToolDefinition(
+        name="conversation_delegate",
+        description=(
+            "Formally delegate a dedicated turn to an open conversation (queues if busy without colliding "
+            "with inbox, tracks settlement via delegationRef, and reports back automatically upon completion)."
+        ),
+        parameters={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["targetId", "prompt"],
+            "properties": {
+                "targetId": {"type": "string", "minLength": 1},
+                "prompt": {"type": "string", "minLength": 1},
+                "artifactRefs": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        execute=lambda _a, _c: None,
+        replay="unsafe",
+        idempotent=False,
+        system="conversation",
+    )
+
+
 def build_conversation_send_tool() -> ToolDefinition:
     return ToolDefinition(
         name="conversation_send",
-        description="Deliver a durable message to another conversation's inbox and optionally auto-wake idle persistent targets.",
+        description="Deliver an informational message to another conversation's inbox and optionally auto-wake idle persistent targets.",
         parameters={
             "type": "object",
+            "additionalProperties": False,
             "required": ["targetId", "content"],
             "properties": {
                 "targetId": {"type": "string", "minLength": 1},
                 "content": {"type": "string", "minLength": 1},
                 "autoWake": {"type": "boolean"},
-                "wakeMode": {"type": "string", "enum": ["followUp", "steer"]},
                 "artifactRefs": {"type": "array", "items": {"type": "string"}},
             },
         },
@@ -405,7 +430,7 @@ def assemble_conversation_tools(
     if has_load_skill:
         builtin_defs.append(build_load_skill_tool())
 
-    # 6. Delegation / collaboration tools (exact Segment 2 order: spawn -> configure -> cancel -> close -> observe -> ask -> send)
+    # 6. Delegation / collaboration tools (exact Segment 2 order: spawn -> configure -> cancel -> close -> observe -> ask -> delegate -> send)
     if can_spawn:
         builtin_defs.append(build_conversation_spawn_tool())
     if can_configure:
@@ -416,6 +441,7 @@ def assemble_conversation_tools(
     if can_comm:
         builtin_defs.append(build_conversation_observe_tool())
         builtin_defs.append(build_conversation_ask_tool())
+        builtin_defs.append(build_conversation_delegate_tool())
         builtin_defs.append(build_conversation_send_tool())
 
     # 7. background_task (kept mounted while active background tasks exist even if originating group is disabled!)

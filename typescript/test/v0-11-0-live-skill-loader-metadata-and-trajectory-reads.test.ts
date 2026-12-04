@@ -38,7 +38,7 @@ import {
 import { INDEX_VERSION, VALIDATION_FAMILY } from '../src/storage/journalIndex.js';
 import { Journal } from '../src/storage/journal.js';
 import { SessionInspector } from '../src/session/inspector.js';
-import { getSessionServerControl } from '../src/session/session.js';
+import { getSessionServerControl, getSessionJournalForInternal } from '../src/session/session.js';
 import { getSkillLoaderControl } from '../src/surface/skillLoader.js';
 import { DEFAULT_PROVIDER, MockProtocol, tempDataDir } from './fakes.js';
 
@@ -856,7 +856,7 @@ test('v0.11.0 T4: Session.updateMetadata Merge-Patch, 16 KiB cap, zero-write no-
   await waitFor(() => watchEvents.length === 1); // initial snapshot
 
   // Top-level Merge-Patch preserving nested `null`, default touchUpdatedAt: false
-  const seqBeforePatch = session.journal.seq;
+  const seqBeforePatch = getSessionJournalForInternal(session).seq;
   const merged = await session.updateMetadata({
     title: 'Renamed',
     nested: { keepNull: null, replaced: true },
@@ -866,7 +866,7 @@ test('v0.11.0 T4: Session.updateMetadata Merge-Patch, 16 KiB cap, zero-write no-
     title: 'Renamed',
     nested: { keepNull: null, replaced: true },
   });
-  assert.equal(session.journal.seq, seqBeforePatch + 1);
+  assert.equal(getSessionJournalForInternal(session).seq, seqBeforePatch + 1);
   assert.deepEqual(session.view().metadata, merged);
   assert.equal(session.view().updatedAt, updatedAtBefore, 'touchUpdatedAt defaults to false');
   // Strict isolation from Conversation.metadata!
@@ -877,16 +877,16 @@ test('v0.11.0 T4: Session.updateMetadata Merge-Patch, 16 KiB cap, zero-write no-
   });
 
   // Zero-write no-op short-circuit when canonically unchanged AND !touchUpdatedAt!
-  const seqAfterPatch = session.journal.seq;
+  const seqAfterPatch = getSessionJournalForInternal(session).seq;
   const noop1 = await session.updateMetadata({ title: 'Renamed', missing: null });
   assert.deepEqual(noop1, merged);
-  assert.equal(session.journal.seq, seqAfterPatch, 'canonical no-op MUST NOT write to journal');
+  assert.equal(getSessionJournalForInternal(session).seq, seqAfterPatch, 'canonical no-op MUST NOT write to journal');
 
   // touchUpdatedAt: true with empty patch DOES write and advance updatedAt!
   await new Promise(r => setTimeout(r, 15));
   const touched = await session.updateMetadata({}, { touchUpdatedAt: true });
   assert.deepEqual(touched, merged);
-  assert.equal(session.journal.seq, seqAfterPatch + 1, 'touchUpdatedAt: true MUST commit even on empty patch');
+  assert.equal(getSessionJournalForInternal(session).seq, seqAfterPatch + 1, 'touchUpdatedAt: true MUST commit even on empty patch');
   assert.ok(session.view().updatedAt > updatedAtBefore, 'updatedAt must advance when touchUpdatedAt: true');
 
   // Verify ZERO WatchStream events emitted for any of the updateMetadata calls!
@@ -1204,15 +1204,15 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
       verification: { family: string };
     };
     assert.equal(manifest.indexVersion, INDEX_VERSION);
-    assert.equal(INDEX_VERSION, 5);
+    assert.equal(INDEX_VERSION, 6);
     assert.equal(manifest.verification.family, VALIDATION_FAMILY);
 
     const warmSession = await server.openSession('S_TRAJ');
-    warmSession.journal.resetReadStats();
+    getSessionJournalForInternal(warmSession).resetReadStats();
 
     // 5a) `branches()` on Session & SessionInspector (0 body preads on warm index!)
     const sBranches = warmSession.branches();
-    assert.equal(warmSession.journal.getReadStats().preadCount, 0, 'branches() MUST do 0 journal body preads on warm index');
+    assert.equal(getSessionJournalForInternal(warmSession).getReadStats().preadCount, 0, 'branches() MUST do 0 journal body preads on warm index');
     assert.deepEqual(sBranches.map(b => b.branchId), [branchAId, branchBId, branchCId]);
     assert.equal(sBranches[0]!.frozen, true);
     assert.equal(sBranches[0]!.isCurrent, false);
@@ -1396,18 +1396,18 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
     writeFileSync(manifestPath, JSON.stringify(staleManifest), 'utf8');
 
     const coldSession = await server.openSession('S_TRAJ');
-    assert.equal(coldSession.journal.getReadStats().warmIndexUsed, false, 'stale v3 index MUST be rejected');
+    assert.equal(getSessionJournalForInternal(coldSession).getReadStats().warmIndexUsed, false, 'stale v3 index MUST be rejected');
     const coldInsp = await server.inspectSession('S_TRAJ');
     verifyAllArtifacts(coldSession);
     verifyAllArtifacts(coldInsp);
     coldInsp.close();
 
-    // Force publication and close -> rebuilt manifest is v5!
-    coldSession.journal.requestForcedPublication();
+    // Force publication and close -> rebuilt manifest is v6!
+    getSessionJournalForInternal(coldSession).requestForcedPublication();
     await coldSession.close();
     const rebuiltManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { indexVersion: number; verification: { family: string } };
-    assert.equal(rebuiltManifest.indexVersion, 5);
-    assert.equal(rebuiltManifest.verification.family, 'journal-dense-v5');
+    assert.equal(rebuiltManifest.indexVersion, 6);
+    assert.equal(rebuiltManifest.verification.family, 'journal-dense-v6');
 
     // 5f) Queued pending-directive image MUST NOT be readable via readArtifact until committed to a message!
     if (layout === 'per-session-dir') {
@@ -1526,7 +1526,7 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
           id: 'session:meta',
           value: {
             sessionId: 'S_ACC',
-            schemaVersion: 6,
+            schemaVersion: 7,
             rootConversationId: 'main',
             foregroundConversationId: 'main',
             rootProfileId: 'main',

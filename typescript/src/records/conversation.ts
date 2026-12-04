@@ -4,8 +4,8 @@ import { isReasoningEffort } from '../definitions/configOptions.js';
 import type { RetentionPolicy } from '../definitions/profile.js';
 import {
   DEFAULT_TOOL_GROUP,
+  isReservedToolName,
   isValidGroupPattern,
-  RESERVED_TOOL_NAMES,
   TOOL_GROUP,
   TOOL_NAME,
 } from '../definitions/tool.js';
@@ -14,11 +14,15 @@ import { canPersist, clone, isJsonObject } from '../util/json.js';
 import { getBranchMetaView } from './branchMetaView.js';
 import type { Change } from './change.js';
 import type { StoredMessage, StoredToolCallEntry } from './message.js';
-import { parseSyntheticExchange, type SyntheticExchangeRecord } from './synthetic.js';
+import {
+  isPersistentRuntimeEventKind,
+  parseStagedRuntimeEvent,
+  type StagedRuntimeEventRecord,
+} from './runtimeEvent.js';
 
-export type { StoredMessage, StoredToolCallEntry };
+export type { StoredMessage, StoredToolCallEntry, StagedRuntimeEventRecord };
 
-export const SESSION_SCHEMA_VERSION = 6;
+export const SESSION_SCHEMA_VERSION = 7;
 export const MAX_CONVERSATION_METADATA_BYTES = 16 * 1024;
 export const SESSION_META_KEY = 'session:meta';
 export const SESSION_OVERRIDES_KEY = 'session:overrides';
@@ -68,7 +72,7 @@ export type SessionOverridesView = {
 
 export type ConversationLifecycle = 'idle' | 'active' | 'paused' | 'closed';
 
-export type PauseReason = 'user_interrupt' | 'quota_paused' | 'host_pause';
+export type PauseReason = 'user_interrupt' | 'quota_paused' | 'host_pause' | 'implementation-drift';
 
 export type ReActPhase =
   | 'Idle'
@@ -128,7 +132,7 @@ export type ConversationRecord = {
   readonly activeTurnId: string | null;
   readonly activeBranchId: string;
   readonly messageCount: number;
-  readonly stagedBackfills: readonly SyntheticExchangeRecord[];
+  readonly stagedEvents: readonly StagedRuntimeEventRecord[];
   readonly metadata?: Record<string, unknown>;
   readonly meta?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly createdAt: string;
@@ -157,11 +161,12 @@ export type InboxMessageRecord = {
   readonly source?: string;
   readonly toConversationId: string;
   readonly senderCallRef?: string;
-  readonly content: string;
+  /** Omitted on compact `status === 'cancelled'` tombstones (zero payload duplication). */
+  readonly content?: string;
   readonly data?: Record<string, unknown>;
-  readonly artifactRef?: string;
   readonly artifactRefs?: readonly string[];
   readonly producerCallRef?: string;
+  readonly producerCallRefs?: Readonly<Record<string, string>>;
   readonly coalesceKey?: string;
   readonly coalesceCount?: number;
   readonly wake?: PostEventWakeMode;
@@ -171,6 +176,24 @@ export type InboxMessageRecord = {
   readonly deliveredAt?: string;
   readonly cancelledAt?: string;
 };
+
+/** Build a compact `status: 'cancelled'` inbox tombstone stripping payload/data/artifacts while preserving identity keys. */
+export function compactCancelledInboxRecord(
+  item: InboxMessageRecord,
+  cancelledAt: string,
+): InboxMessageRecord {
+  return {
+    messageId: item.messageId,
+    ...(item.fromConversationId === undefined ? {} : { fromConversationId: item.fromConversationId }),
+    ...(item.source === undefined ? {} : { source: item.source }),
+    toConversationId: item.toConversationId,
+    ...(item.senderCallRef === undefined ? {} : { senderCallRef: item.senderCallRef }),
+    ...(item.coalesceKey === undefined ? {} : { coalesceKey: item.coalesceKey }),
+    status: 'cancelled',
+    createdAt: item.createdAt,
+    cancelledAt,
+  };
+}
 
 /** Exact physical message index range of one immutable ContextUnit preserved inside a CompactionView. */
 export type CompactionUnitRange = {
@@ -221,23 +244,131 @@ export type CompactionViewRecord = {
 
 export type PendingDirectiveStatus = 'queued' | 'included' | 'reclaimed';
 
-/** Durable queued Directive payload persisted atomically alongside `directive:<cid>:<requestId>` (P0-A). */
+/** Durable delegation queue item embedded in a FIFO `PendingDirectiveRecord` (never mixed into `inbox:*`). */
+export type PendingDelegationPayload = {
+  readonly delegationRef: string;
+  readonly fromConversationId: string;
+  readonly fromTurnId: string;
+  /** Omitted on compact `status === 'reclaimed'` tombstones. */
+  readonly prompt?: string;
+  readonly artifactRefs?: readonly string[];
+};
+
+export type QueuedPendingDelegationPayload = PendingDelegationPayload & {
+  readonly prompt: string;
+};
+
+/** Durable queued Directive or queued Delegation payload persisted atomically in FIFO order (P0-A & Schema v7). */
 export type PendingDirectiveRecord = {
   readonly requestId: string;
   readonly conversationId: string;
   readonly control: 'followUp' | 'steer' | 'interrupt';
-  readonly reduced: Record<string, unknown>;
-  readonly nextBinding: ActiveBinding;
+  /** Omitted on compact `status === 'reclaimed'` tombstones (zero payload duplication). */
+  readonly reduced?: Record<string, unknown>;
+  /** Omitted on compact `status === 'reclaimed'` tombstones. */
+  readonly nextBinding?: ActiveBinding;
   readonly nextMaxSessionTokens?: number | null;
   readonly closeConversation?: boolean;
   readonly reclaimQueuedInputs?: boolean;
   readonly cancelRunningTools?: boolean;
   readonly discardUncommittedDraft?: boolean;
+  readonly delegation?: PendingDelegationPayload;
   readonly status: PendingDirectiveStatus;
   readonly order: number;
   readonly createdAt: string;
   readonly settledAt?: string;
 };
+
+export type QueuedPendingDirectiveRecord = Omit<PendingDirectiveRecord, 'reduced' | 'nextBinding' | 'delegation'> & {
+  readonly reduced: Record<string, unknown>;
+  readonly nextBinding: ActiveBinding;
+  readonly delegation?: QueuedPendingDelegationPayload;
+};
+
+/** Build a compact `status: 'reclaimed'` pending-directive tombstone stripping body/binding/prompt payloads. */
+export function compactReclaimedPendingDirective(
+  rec: PendingDirectiveRecord,
+  settledAt: string,
+): PendingDirectiveRecord {
+  return {
+    requestId: rec.requestId,
+    conversationId: rec.conversationId,
+    control: rec.control,
+    ...(rec.delegation === undefined
+      ? {}
+      : {
+          delegation: {
+            delegationRef: rec.delegation.delegationRef,
+            fromConversationId: rec.delegation.fromConversationId,
+            fromTurnId: rec.delegation.fromTurnId,
+          },
+        }),
+    status: 'reclaimed',
+    order: rec.order,
+    createdAt: rec.createdAt,
+    settledAt,
+  };
+}
+
+/** Max per-commit byte budget (`512 KiB`) for recoverable chunked close & recovery batches. */
+export const CLOSE_CHUNK_BUDGET_BYTES = 512 * 1024;
+/** Overhead reserved per physical JSONL commit row for envelope, timeline node/branch/point, and optional `BINDING_KEY`
+ *  so every committed chunk stays strictly `<= 512 KiB` on disk. */
+export const CLOSE_CHUNK_OVERHEAD_RESERVE_BYTES = 4 * 1024;
+
+export function estimateChangeBytes(change: Change): number {
+  return Buffer.byteLength(JSON.stringify(change), 'utf8') + 2;
+}
+
+export function estimateChangesBytes(changes: readonly Change[]): number {
+  if (changes.length === 0) return 0;
+  let total = CLOSE_CHUNK_OVERHEAD_RESERVE_BYTES;
+  for (const ch of changes) total += estimateChangeBytes(ch);
+  return total;
+}
+
+/** Pack atomic change groups into deterministic `<= budgetBytes` chunks (never splitting a group).
+ *  Reserves `CLOSE_CHUNK_OVERHEAD_RESERVE_BYTES` per chunk for JSONL row envelope & timeline metadata.
+ *  When multiple groups in the same chunk overwrite the same `change.id` (e.g. monotonic `conversation:<cid>.messageCount`),
+ *  the later value replaces the earlier one in-place so each chunk has strictly unique IDs for `Journal.append`. */
+export function packChangeGroupsIntoChunks(
+  groups: readonly (readonly Change[])[],
+  budgetBytes: number = CLOSE_CHUNK_BUDGET_BYTES,
+): Change[][] {
+  const chunks: Change[][] = [];
+  let current = new Map<string, { readonly change: Change; readonly bytes: number }>();
+  let currentBytes = CLOSE_CHUNK_OVERHEAD_RESERVE_BYTES;
+
+  const flush = (): void => {
+    if (current.size === 0) return;
+    chunks.push([...current.values()].map(entry => entry.change));
+    current = new Map();
+    currentBytes = CLOSE_CHUNK_OVERHEAD_RESERVE_BYTES;
+  };
+
+  for (const group of groups) {
+    if (group.length === 0) continue;
+    const dedupGroup = new Map<string, { readonly change: Change; readonly bytes: number }>();
+    for (const ch of group) {
+      dedupGroup.set(ch.id, { change: ch, bytes: estimateChangeBytes(ch) });
+    }
+    let deltaBytes = 0;
+    for (const [id, entry] of dedupGroup) {
+      const existing = current.get(id);
+      deltaBytes += entry.bytes - (existing?.bytes ?? 0);
+    }
+    if (current.size > 0 && currentBytes + deltaBytes > budgetBytes) {
+      flush();
+    }
+    for (const [id, entry] of dedupGroup) {
+      const existing = current.get(id);
+      currentBytes += entry.bytes - (existing?.bytes ?? 0);
+      current.set(id, entry);
+    }
+  }
+  flush();
+  return chunks;
+}
 
 export type SidebandRunRecord = {
   readonly runId: string;
@@ -309,15 +440,15 @@ export function pendingDirectiveChange(record: PendingDirectiveRecord): Change {
 export function loadQueuedPendingDirectives(
   records: ReadonlyMap<string, unknown>,
   cid: string,
-): PendingDirectiveRecord[] {
-  const out: PendingDirectiveRecord[] = [];
+): QueuedPendingDirectiveRecord[] {
+  const out: QueuedPendingDirectiveRecord[] = [];
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     for (const slot of metaView.lifecycleByKind('pending-directive', cid)) {
       if (slot.meta.status !== 'queued') continue;
       const value = records.get(slot.meta.id);
       if (!isJsonObject(value) || value.status !== 'queued') continue;
-      out.push(value as unknown as PendingDirectiveRecord);
+      out.push(value as unknown as QueuedPendingDirectiveRecord);
     }
     out.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
     return out;
@@ -327,7 +458,7 @@ export function loadQueuedPendingDirectives(
     if (!key.startsWith(prefix)) continue;
     const value = records.get(key);
     if (!isJsonObject(value) || value.status !== 'queued') continue;
-    out.push(value as unknown as PendingDirectiveRecord);
+    out.push(value as unknown as QueuedPendingDirectiveRecord);
   }
   out.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt));
   return out;
@@ -357,7 +488,7 @@ export function parseSessionOverrides(value: unknown): SessionOverridesRecord {
   }
   const tools: Record<string, 'disabled' | 'enabled'> = {};
   for (const [toolName, state] of Object.entries(value.tools)) {
-    if (!TOOL_NAME.test(toolName) || RESERVED_TOOL_NAMES.includes(toolName)) throw corrupt();
+    if (!TOOL_NAME.test(toolName) || isReservedToolName(toolName)) throw corrupt();
     if (state !== 'disabled' && state !== 'enabled') throw corrupt();
     tools[toolName] = state;
   }
@@ -599,8 +730,8 @@ export function parseConversationRecord(cid: string, value: unknown): Conversati
   if (value.activeTurnId !== null && typeof value.activeTurnId !== 'string') throw corrupt();
   if (typeof value.activeBranchId !== 'string' || value.activeBranchId === '') throw corrupt();
   if (typeof value.messageCount !== 'number' || !Number.isSafeInteger(value.messageCount) || value.messageCount < 0) throw corrupt();
-  if (!Array.isArray(value.stagedBackfills)) throw corrupt();
-  for (const item of value.stagedBackfills) parseSyntheticExchange(item);
+  if (!Array.isArray(value.stagedEvents)) throw corrupt();
+  for (const item of value.stagedEvents) parseStagedRuntimeEvent(item);
   if (value.metadata !== undefined) {
     if (!isJsonObject(value.metadata) || Buffer.byteLength(JSON.stringify(value.metadata), 'utf8') > MAX_CONVERSATION_METADATA_BYTES) {
       throw corrupt();
@@ -615,8 +746,33 @@ export function parseStoredMessage(key: string, cid: string, value: unknown): St
   if (!isJsonObject(value)) throw corrupt();
   if (typeof value.index !== 'number' || !Number.isSafeInteger(value.index) || value.index < 0) throw corrupt();
   if (key !== messageKey(cid, value.index)) throw corrupt();
-  if (value.role !== 'system' && value.role !== 'user' && value.role !== 'assistant' && value.role !== 'tool') throw corrupt();
+  if (
+    value.role !== 'system'
+    && value.role !== 'user'
+    && value.role !== 'assistant'
+    && value.role !== 'tool'
+    && value.role !== 'event'
+  ) {
+    throw corrupt();
+  }
   if (typeof value.content !== 'string') throw corrupt();
+  if (value.synthetic !== undefined || value.kind !== undefined) throw corrupt();
+  if (value.role === 'event') {
+    if (!isPersistentRuntimeEventKind(value.event)) throw corrupt();
+    if (
+      value.toolCalls !== undefined
+      || value.callId !== undefined
+      || value.callRef !== undefined
+      || value.name !== undefined
+      || value.isError !== undefined
+    ) {
+      throw corrupt();
+    }
+    if (value.meta !== undefined && !isJsonObject(value.meta)) throw corrupt();
+    if (value.parts !== undefined && !Array.isArray(value.parts)) throw corrupt();
+  } else {
+    if (value.event !== undefined) throw corrupt();
+  }
   if (value.model !== undefined && typeof value.model !== 'string') throw corrupt();
   if (value.modelBindingHash !== undefined && typeof value.modelBindingHash !== 'string') throw corrupt();
   if (typeof value.createdAt !== 'string') throw corrupt();
@@ -716,4 +872,108 @@ export function parseTurnKey(key: string): { conversationId: string; turnId: str
   const turnId = rest.slice(marker + ':turn:'.length);
   if (turnId === '') return null;
   return { conversationId, turnId };
+}
+
+export const SUBTREE_CLOSE_PREFIX = 'subtree-close:';
+
+export type SubtreeCloseIntentStatus = 'closing' | 'completed';
+
+export type SubtreeCloseIntentRecord = {
+  readonly targetConversationId: string;
+  readonly status: SubtreeCloseIntentStatus;
+  readonly startedAt: string;
+  readonly completedAt?: string;
+};
+
+export function subtreeCloseKey(targetConversationId: string): string {
+  return `${SUBTREE_CLOSE_PREFIX}${targetConversationId}`;
+}
+
+export function subtreeCloseChange(record: SubtreeCloseIntentRecord): Change {
+  return { id: subtreeCloseKey(record.targetConversationId), value: clone(record) };
+}
+
+export function parseSubtreeCloseRecord(
+  targetConversationId: string,
+  value: unknown,
+): SubtreeCloseIntentRecord | null {
+  if (!isJsonObject(value)) return null;
+  if (value.status !== 'closing' && value.status !== 'completed') return null;
+  if (typeof value.startedAt !== 'string' || value.startedAt.length === 0) return null;
+  const target = typeof value.targetConversationId === 'string' && value.targetConversationId.length > 0
+    ? value.targetConversationId
+    : targetConversationId;
+  if (target.length === 0) return null;
+  const completedAt = typeof value.completedAt === 'string' && value.completedAt.length > 0
+    ? value.completedAt
+    : undefined;
+  return {
+    targetConversationId: target,
+    status: value.status,
+    startedAt: value.startedAt,
+    ...(completedAt === undefined ? {} : { completedAt }),
+  };
+}
+
+/** O(1) index-backed check for any active (`status === 'closing'`) durable `subtree-close:*` intent on the branch. */
+export function hasActiveSubtreeCloseIntent(records: ReadonlyMap<string, unknown>): boolean {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('subtree-close')) {
+      if (slot.meta.status === 'closing') return true;
+    }
+    return false;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith(SUBTREE_CLOSE_PREFIX)) continue;
+    const raw = records.get(key);
+    if (isJsonObject(raw) && raw.status === 'closing') return true;
+  }
+  return false;
+}
+
+/** Collect all root `targetConversationId`s currently covered by an active `subtree-close:*` intent (0 disk preads on warm index). */
+export function activeSubtreeCloseTargetIds(records: ReadonlyMap<string, unknown>): Set<string> {
+  const targets = new Set<string>();
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('subtree-close')) {
+      if (slot.meta.status === 'closing' && slot.meta.cid.length > 0) {
+        targets.add(slot.meta.cid);
+      }
+    }
+    return targets;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith(SUBTREE_CLOSE_PREFIX)) continue;
+    const parsed = parseSubtreeCloseRecord(key.slice(SUBTREE_CLOSE_PREFIX.length), records.get(key));
+    if (parsed !== null && parsed.status === 'closing') {
+      targets.add(parsed.targetConversationId);
+    }
+  }
+  return targets;
+}
+
+/** Load all active (`status === 'closing'`) `SubtreeCloseIntentRecord`s on the branch. */
+export function loadActiveSubtreeCloseIntents(records: ReadonlyMap<string, unknown>): SubtreeCloseIntentRecord[] {
+  const out: SubtreeCloseIntentRecord[] = [];
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('subtree-close')) {
+      if (slot.meta.status !== 'closing') continue;
+      const parsed = parseSubtreeCloseRecord(slot.meta.cid, records.get(slot.meta.id));
+      if (parsed !== null && parsed.status === 'closing') {
+        out.push(parsed);
+      }
+    }
+    return out;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith(SUBTREE_CLOSE_PREFIX)) continue;
+    const parsed = parseSubtreeCloseRecord(key.slice(SUBTREE_CLOSE_PREFIX.length), records.get(key));
+    if (parsed !== null && parsed.status === 'closing') {
+      out.push(parsed);
+    }
+  }
+  return out;
 }

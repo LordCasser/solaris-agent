@@ -30,6 +30,7 @@ RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "conversation_configure",
     "conversation_observe",
     "conversation_ask",
+    "conversation_delegate",
     "conversation_send",
     "conversation_cancel",
     "conversation_close",
@@ -38,9 +39,15 @@ RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "task_board",
     "conversation_consulted",
     "conversation_inbox_delivery",
+    "delegation_assigned",
+    "delegation_settled",
     "compacted_context_anchor",
     "route_handoff",
+    "tool_scheduling_results",
+    "strict_mode_nudge",
+    "task_board_settle_reminder",
     "completion_output_required",
+    "completion_gate_reminder",
     "completion_settle_feedback",
     "task_board_notice",
     "tool_changes_notice",
@@ -58,11 +65,17 @@ COLLABORATION_TOOL_NAMES: tuple[str, ...] = (
     "conversation_close",
     "conversation_observe",
     "conversation_ask",
+    "conversation_delegate",
     "conversation_send",
 )
 
 DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS = 15_000
 DEFAULT_TOOL_MAX_LIFETIME_MS = 1_800_000
+
+
+def is_reserved_tool_name(name: str) -> bool:
+    """Return True when ``name`` collides with a built-in tool/event or the reserved ``conversation_*`` namespace."""
+    return isinstance(name, str) and (name in RESERVED_TOOL_NAMES or name.startswith("conversation_"))
 
 
 def is_valid_group_pattern(pattern: Any) -> bool:
@@ -157,7 +170,7 @@ def read_deferred_names(value: Any, code: str = "invalid-profile") -> tuple[str,
     for item in value:
         if not isinstance(item, str) or TOOL_NAME.fullmatch(item) is None:
             raise ServiceError(code)
-        if item in seen or item in RESERVED_TOOL_NAMES:
+        if item in seen or is_reserved_tool_name(item):
             raise ServiceError(code)
         seen.add(item)
         out.append(item)
@@ -223,7 +236,7 @@ def define_tool(
     """Validate and freeze one domain tool declaration."""
     if not isinstance(name, str) or TOOL_NAME.fullmatch(name) is None:
         raise ServiceError("invalid-tool")
-    if name in RESERVED_TOOL_NAMES:
+    if is_reserved_tool_name(name):
         raise ServiceError("reserved-tool-name")
     if not isinstance(description, str) or not description:
         raise ServiceError("invalid-tool")

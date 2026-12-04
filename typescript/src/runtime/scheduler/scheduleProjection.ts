@@ -397,15 +397,26 @@ function resultCarriers(results: readonly ScheduleResult[]): ReadonlyMap<string,
   return carriers;
 }
 
+/** Format selected late scheduling results into the canonical JSON payload string. */
+export function formatScheduleResultsContent(results: readonly ScheduleResult[]): string {
+  return resultData(results, resultCarriers(results));
+}
+
 function settledXml(limit: number): string {
   return `<tasks view="settled" concurrency_limit="${limit}"/>`;
 }
 
 function appendProjection(messages: ModelMessage[], projection: ScheduleProjection): void {
   const notice = projection.xml ?? (projection.allSettled === true ? settledXml(projection.limit) : undefined);
-  if (notice !== undefined) messages.push({ role: 'system', content: notice });
+  if (notice !== undefined) {
+    messages.push({ role: 'event', event: RESULT_DATA_TYPE, content: notice });
+  }
   if (projection.results.length > 0) {
-    messages.push({ role: 'user', content: resultData(projection.results, resultCarriers(projection.results)) });
+    messages.push({
+      role: 'event',
+      event: RESULT_DATA_TYPE,
+      content: resultData(projection.results, resultCarriers(projection.results)),
+    });
   }
 }
 

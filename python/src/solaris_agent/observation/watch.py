@@ -21,7 +21,7 @@ from .indexed_reads import (
 MAX_WATCH_QUEUE_ITEMS = 128
 MAX_WATCH_QUEUE_BYTES = 1024 * 1024
 MAX_WATCH_RAW_ARGUMENTS_BYTES = 4096
-_TERMINAL_ATTEMPT_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
+_TERMINAL_ATTEMPT_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 _USAGE_FIELDS = ("input", "output", "cacheRead", "cacheWrite", "reasoning")
 _USAGE_FIELD_SET = frozenset(_USAGE_FIELDS)
 _MAX_SAFE_INT = 9007199254740991
@@ -333,6 +333,7 @@ def emit_commit_watch_events(
     prev_map: dict[str, Any],
     profiles: dict[str, Any] | None = None,
     providers: dict[str, dict[str, Any]] | None = None,
+    fallback_reasons: dict[str, str] | None = None,
 ) -> None:
     """Project committed record transitions onto durable WatchStream events (early -> terminal turn -> conv_state)."""
     early_events: list[dict[str, Any]] = []
@@ -462,6 +463,13 @@ def emit_commit_watch_events(
                         b_ev["effort"] = new_e
                     if new_max is not None:
                         b_ev["maxOutputTokens"] = new_max
+                    fb_reason = (
+                        fallback_reasons.get(val["conversationId"])
+                        if isinstance(fallback_reasons, dict)
+                        else None
+                    )
+                    if isinstance(fb_reason, str) and fb_reason:
+                        b_ev["fallbackReason"] = fb_reason
                     conv_state_events.append(b_ev)
             continue
 

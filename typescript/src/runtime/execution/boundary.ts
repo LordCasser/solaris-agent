@@ -11,6 +11,7 @@ import type { ModelMessage } from '../../llm/types.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import { latestClosedMessageIndex } from '../../records/closure.js';
 import {
+  compactReclaimedPendingDirective,
   compactionViewKey,
   conversationChange,
   loadActiveWindowMessages,
@@ -29,9 +30,20 @@ import {
   type SessionMetaRecord,
   type StoredMessage,
 } from '../../records/conversation.js';
-import { buildRouteHandoffExchange, materializeSyntheticMessages } from '../../records/synthetic.js';
+import { delegationChange } from '../../records/delegation.js';
+import {
+  buildDelegationSettledEvent,
+  buildRouteHandoffEvent,
+  materializeRuntimeEvents,
+  type StagedRuntimeEventRecord,
+} from '../../records/runtimeEvent.js';
 import { loadTaskBoard } from '../../records/taskBoard.js';
 import type { Change } from '../../storage/journal.js';
+import {
+  DEFAULT_BINDING_FALLBACK,
+  resolveExecutionBindingOrThrow,
+  type BindingFallbackReason,
+} from '../../surface/bindingFallback.js';
 import {
   toolFingerprint,
   type HostSurfaceSnapshot,
@@ -46,9 +58,14 @@ import { newRef } from '../../util/ids.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { now } from '../../util/time.js';
 import {
-  drainInboxToSynthetic,
-  hasConversationInboxArtifacts,
+  collectDelegatorTurnOpenCallRefs,
+  collectUndeliveredSettledDelegations,
+  settleTargetPausedDelegationsChanges,
+} from '../collaboration/delegationLifecycle.js';
+import {
+  drainInboxToEvents,
   hasConversationPersistedArtifacts,
+  hasTransferredArtifacts,
   loadQueuedInbox,
 } from '../collaboration/inbox.js';
 import { buildConversationMessages, providerToolReceiptMessages } from '../context/messages.js';
@@ -67,7 +84,6 @@ import {
   type FrozenRequest,
   type Layer7Notice,
 } from '../context/request.js';
-import { attachSchedulingHistory } from '../scheduler/scheduleProjection.js';
 import { modelTools } from '../context/registry.js';
 import {
   assembleConversationCapabilities,
@@ -75,7 +91,10 @@ import {
   type AssembledCapabilities,
 } from '../context/selection.js';
 import { deriveContextUnits, projectEffectiveMessages } from '../context/units.js';
-import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
+import {
+  collectPendingLateSchedulingResults,
+  type SchedulingTurn,
+} from '../scheduler/schedulingTurn.js';
 import type { SidebandSnapshot } from '../sideband.js';
 import { computeTaskBoardNotice } from '../taskboard.js';
 import { isSessionTokenWatermarkReached } from './quotas.js';
@@ -230,7 +249,7 @@ export function assembleDriverCapabilities(
     hasCompactedHistory: activeView !== null,
     hasAnyDescendants: ctx.host.hasAnyDescendants(),
     hasActiveBackgroundTasks: ctx.host.backgroundTasks.hasActiveForConversation(ctx.host.conversationId),
-    hasInboxArtifacts: hasConversationInboxArtifacts(ctx.host.records, ctx.host.conversationId),
+    hasInboxArtifacts: hasTransferredArtifacts(ctx.host.records, ctx.host.conversationId),
     hasOwnPersistedArtifacts: hasConversationPersistedArtifacts(ctx.host.records, ctx.host.conversationId),
     effort: record.activeBinding.effort,
   });
@@ -256,12 +275,11 @@ export function captureDriverSidebandSnapshot(ctx: DriverExecutionContext): Side
   for (const unit of derived.units) {
     closedMessages.push(...unit.messages);
   }
-  if (conv.stagedBackfills.length > 0) {
-    const overlay = materializeSyntheticMessages(
-      conv.stagedBackfills,
-      derived.snapshotMsgIndex >= 0 ? derived.snapshotMsgIndex + 1 : 0,
-      now(),
-    );
+  if (conv.stagedEvents.length > 0) {
+    const overlay = materializeRuntimeEvents({
+      events: conv.stagedEvents,
+      startIndex: derived.snapshotMsgIndex >= 0 ? derived.snapshotMsgIndex + 1 : 0,
+    });
     closedMessages.push(...overlay);
   }
   const logicalHistory = buildConversationMessages(closedMessages);
@@ -301,9 +319,17 @@ export function computeDriverContextBudget(ctx: DriverExecutionContext): Context
     { role: 'system', content: caps.systemPrefix },
     ...logical,
   ];
-  const binding = surface.modelCatalog.get(conv.activeBinding.model)!;
+  const resolved = resolveExecutionBindingOrThrow({
+    surface,
+    policy: ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
+    sessionId: ctx.host.sessionId,
+    conversationId: conv.conversationId,
+    profileId: conv.profileKey,
+    currentBinding: conv.activeBinding,
+  });
+  const binding = resolved.catalogBinding;
   const bindingHash = modelBindingHash(binding.model, binding.provider, binding.entry);
-  const maxOut = effectiveMaxOutputTokens(binding.entry, conv.activeBinding.maxOutputTokens, binding.provider);
+  const maxOut = effectiveMaxOutputTokens(binding.entry, resolved.binding.maxOutputTokens, binding.provider);
   const tools = modelTools(caps.tools);
   const compactionViewCommitSeq = activeView === null
     ? 0
@@ -317,7 +343,7 @@ export function computeDriverContextBudget(ctx: DriverExecutionContext): Context
     compactionViewCommitSeq,
     firstCommitSeq: ctx.host.firstCommitSeq,
   });
-  const effectiveEffort = resolveEffectiveEffort(conv.activeBinding);
+  const effectiveEffort = resolveEffectiveEffort(resolved.binding);
   return computeContextBudget({
     entry: binding.entry,
     maxOutputTokens: maxOut,
@@ -345,6 +371,7 @@ export function toPendingDirectiveRecord(
     reduced: clone(item.reduced) as Record<string, unknown>,
     nextBinding: clone(item.nextBinding),
     ...(item.nextMaxSessionTokens === undefined ? {} : { nextMaxSessionTokens: item.nextMaxSessionTokens }),
+    ...(item.delegation === undefined ? {} : { delegation: clone(item.delegation) }),
     ...(item.closeConversation === undefined ? {} : { closeConversation: item.closeConversation }),
     ...(item.reclaimQueuedInputs === undefined ? {} : { reclaimQueuedInputs: item.reclaimQueuedInputs }),
     ...(item.cancelRunningTools === undefined ? {} : { cancelRunningTools: item.cancelRunningTools }),
@@ -365,7 +392,25 @@ export function settleDurableDirectiveChange(
   const raw = ctx.host.records.get(pendingDirectiveKey(ctx.host.conversationId, requestId));
   if (!isJsonObject(raw) || raw.status !== 'queued') return null;
   const existing = raw as unknown as PendingDirectiveRecord;
+  if (status === 'reclaimed') {
+    return pendingDirectiveChange(compactReclaimedPendingDirective(existing, stamp));
+  }
   return pendingDirectiveChange({ ...existing, status, settledAt: stamp });
+}
+
+export function reclaimDurableDirectives(
+  ctx: DriverExecutionContext,
+  includeFollowUps: boolean,
+  stamp: string,
+): { readonly changes: Change[]; readonly reclaimed: PendingDirectiveRecord[] } {
+  const changes: Change[] = [];
+  const reclaimed: PendingDirectiveRecord[] = [];
+  for (const rec of loadQueuedPendingDirectives(ctx.host.records, ctx.host.conversationId)) {
+    if (!includeFollowUps && rec.control === 'followUp') continue;
+    changes.push(pendingDirectiveChange(compactReclaimedPendingDirective(rec, stamp)));
+    reclaimed.push(rec);
+  }
+  return { changes, reclaimed };
 }
 
 export function reclaimDurableDirectivesChanges(
@@ -373,12 +418,7 @@ export function reclaimDurableDirectivesChanges(
   includeFollowUps: boolean,
   stamp: string,
 ): Change[] {
-  const out: Change[] = [];
-  for (const rec of loadQueuedPendingDirectives(ctx.host.records, ctx.host.conversationId)) {
-    if (!includeFollowUps && rec.control === 'followUp') continue;
-    out.push(pendingDirectiveChange({ ...rec, status: 'reclaimed', settledAt: stamp }));
-  }
-  return out;
+  return reclaimDurableDirectives(ctx, includeFollowUps, stamp).changes;
 }
 
 /** Whether a reduced directive carries a user message payload (text or multimodal parts). */
@@ -540,10 +580,20 @@ export function applyDirectiveToConv(
   };
 }
 
+function pruneFollowUpIds(queue: PendingDirectiveItem[], ids: ReadonlySet<string>): void {
+  if (ids.size === 0) return;
+  for (let i = queue.length - 1; i >= 0; i -= 1) {
+    if (ids.has(queue[i]!.requestId)) {
+      queue.splice(i, 1);
+    }
+  }
+}
+
 /** BoundaryCommit:
- *  1. Drain `stagedBackfills` + queued `inbox` into paired synthetic messages (NEVER `role: 'user'`)
- *  2. Apply staged `interrupt` / `steer` Directives sequentially via delta merge
- *  3. Enforce Tier 3 `maxSessionTokens` -> `Paused(quota_paused)` */
+ *  1. Apply staged `interrupt` / `steer` Directives sequentially via delta merge (empty `interrupt([])` pauses via WUNTRACED)
+ *  2. Drain `stagedEvents`, queued `inbox`, late `tool_scheduling_results`, and QNX-filtered unseen `delegation_settled` as native `role: 'event'`
+ *  3. Enforce Tier 3 `maxSessionTokens` -> `Paused(quota_paused)` (with POSIX WUNTRACED delegation settlement)
+ *  4. Append single atomic `route_handoff` `role: 'event'` on cross-route tool continuations. */
 export async function executeBoundaryCommit(
   ctx: DriverExecutionContext,
   turnId: string,
@@ -568,22 +618,29 @@ export async function executeBoundaryCommit(
     const initialMsgCount = conv.messageCount;
     let msgCursor = conv.messageCount;
     const stamp = now();
+    let fallbackReason: BindingFallbackReason | undefined;
+    let bindingChangedByFallback = false;
+    const boundarySurface = ctx.effectiveTurnSurface();
+    const policy = ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK;
 
-    // Step 1: Drain stagedBackfills + queued inbox into paired synthetic exchanges.
-    const queuedInbox = loadQueuedInbox(ctx.host.records, cid);
-    const drainedInbox = drainInboxToSynthetic(queuedInbox, stamp);
-    const allSynthetic = [...conv.stagedBackfills, ...drainedInbox.exchanges];
-    if (allSynthetic.length > 0) {
-      const syntheticMsgs = materializeSyntheticMessages(allSynthetic, msgCursor, stamp, turnId, nextRequestId);
-      for (const msg of syntheticMsgs) {
-        changes.push(messageChange(cid, msg));
+    const resolveConvBindingInBoundary = (target: ConversationRecord): ConversationRecord => {
+      const res = resolveExecutionBindingOrThrow({
+        surface: boundarySurface,
+        policy,
+        sessionId: ctx.host.sessionId,
+        conversationId: cid,
+        profileId: target.profileKey,
+        currentBinding: target.activeBinding,
+      });
+      if (res.fallbackReason !== undefined) {
+        fallbackReason = res.fallbackReason;
+        bindingChangedByFallback = true;
+        return { ...target, activeBinding: res.binding };
       }
-      msgCursor += syntheticMsgs.length;
-      changes.push(...drainedInbox.changes);
-      conv = { ...conv, stagedBackfills: [], messageCount: msgCursor };
-    }
+      return target;
+    };
 
-    // Step 2: Apply Interrupt (highest priority) -> Steer (never dequeue queued followUps mid-Turn!).
+    // Step 1: Apply Interrupt (highest priority) -> Steer (never dequeue queued followUps mid-Turn!).
     const interruptItem = ctx.pendingInterrupt;
     if (interruptItem !== null) {
       ctx.pendingInterrupt = null;
@@ -592,6 +649,8 @@ export async function executeBoundaryCommit(
       if (settledInt !== null) changes.push(settledInt);
       const isEmpty = Object.keys(interruptItem.reduced).length === 0;
       if (isEmpty) {
+        const pausedDels = settleTargetPausedDelegationsChanges(ctx.host.records, cid, 'user_interrupt', stamp);
+        const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
         const pausedConv: ConversationRecord = {
           ...conv,
           lifecycle: 'paused',
@@ -599,13 +658,22 @@ export async function executeBoundaryCommit(
           pauseNote: undefined,
           messageCount: msgCursor,
         };
-        changes.push(conversationChange(pausedConv));
+        changes.push(...pausedDels.changes, conversationChange(pausedConv));
         ctx.host.commitChanges(changes);
+        ctx.host.waitGraph.removeDelegationEdges([...pausedDels.settledCallRefs, ...ownedOpenRefs]);
+        pruneFollowUpIds(ctx.followUpQueue, pausedDels.reclaimedDirectiveIds);
         if (metaBox.current !== null) ctx.host.adoptMeta(metaBox.current);
         ctx.host.adoptConversation(pausedConv);
+        for (const delegatorId of pausedDels.affectedDelegatorIds) {
+          ctx.host.waitGraph.notify(delegatorId);
+        }
         return { kind: 'paused' as const };
       }
+      if (interruptItem.reduced.model === undefined) {
+        conv = resolveConvBindingInBoundary(conv);
+      }
       conv = applyDirectiveToConv(ctx, conv, interruptItem, changes, msgCursor, stamp, turnId, metaBox);
+      conv = resolveConvBindingInBoundary(conv);
       msgCursor = conv.messageCount;
     }
 
@@ -614,8 +682,74 @@ export async function executeBoundaryCommit(
       nextRequestId = steer.requestId;
       const settledSteer = settleDurableDirectiveChange(ctx, steer.requestId, 'included', stamp);
       if (settledSteer !== null) changes.push(settledSteer);
+      if (steer.reduced.model === undefined) {
+        conv = resolveConvBindingInBoundary(conv);
+      }
       conv = applyDirectiveToConv(ctx, conv, steer, changes, msgCursor, stamp, turnId, metaBox);
+      conv = resolveConvBindingInBoundary(conv);
       msgCursor = conv.messageCount;
+    }
+
+    // Resolve persisted `activeBinding` even when no steer/interrupt arrived (e.g. post-updateSurface or post-resume).
+    conv = resolveConvBindingInBoundary(conv);
+
+    // Step 2: Deterministic native `role: 'event'` drain:
+    //         stagedEvents -> conversation_inbox_delivery -> late tool_scheduling_results -> delegation_settled.
+    const eventsToMaterialize: StagedRuntimeEventRecord[] = [...conv.stagedEvents];
+
+    const queuedInbox = loadQueuedInbox(ctx.host.records, cid);
+    const drainedInbox = drainInboxToEvents(queuedInbox, stamp);
+    if (drainedInbox.events.length > 0) {
+      eventsToMaterialize.push(...drainedInbox.events);
+      changes.push(...drainedInbox.changes);
+    }
+
+    let deliveredLateRefs: readonly string[] = [];
+    if (ctx.schedulingTurn !== null) {
+      const late = collectPendingLateSchedulingResults(
+        ctx.host.records,
+        turnId,
+        ctx.schedulingTurn.limit,
+        stamp,
+      );
+      if (late !== null) {
+        eventsToMaterialize.push(late.event);
+        changes.push(...late.callChanges);
+        deliveredLateRefs = late.deliveredRefs;
+      }
+    }
+
+    const undeliveredDelegations = collectUndeliveredSettledDelegations(ctx.host.records, cid, turnId);
+    for (const d of undeliveredDelegations) {
+      const settledStatus = d.status as 'completed' | 'failed' | 'cancelled' | 'closed' | 'paused';
+      eventsToMaterialize.push(
+        buildDelegationSettledEvent({
+          delegationRef: d.delegationRef,
+          targetConversationId: d.targetConversationId,
+          targetTurnId: d.targetTurnId,
+          status: settledStatus,
+          ...(d.outcome?.summary === undefined ? {} : { summary: d.outcome.summary }),
+          ...(d.outcome?.output === undefined ? {} : { output: d.outcome.output }),
+          ...(d.outcome?.error === undefined ? {} : { error: d.outcome.error }),
+          ...(d.pauseReason === null ? {} : { pauseReason: d.pauseReason }),
+          createdAt: stamp,
+        }),
+      );
+      changes.push(delegationChange({ ...d, deliveredToDelegator: true }));
+    }
+
+    if (eventsToMaterialize.length > 0 || conv.stagedEvents.length > 0) {
+      const materialized = materializeRuntimeEvents({
+        events: eventsToMaterialize,
+        startIndex: msgCursor,
+        turnId,
+        requestId: nextRequestId,
+      });
+      for (const msg of materialized) {
+        changes.push(messageChange(cid, msg));
+      }
+      msgCursor += materialized.length;
+      conv = { ...conv, stagedEvents: [], messageCount: msgCursor };
     }
 
     if (msgCursor > initialMsgCount) {
@@ -627,22 +761,36 @@ export async function executeBoundaryCommit(
       ctx.pendingReplyCandidate = null;
     }
 
-    // Step 3: Tier 3 `maxSessionTokens` watermark check -> recoverable `Paused(quota_paused)`.
+    // Step 3: Tier 3 `maxSessionTokens` watermark check -> recoverable `Paused(quota_paused)` (POSIX WUNTRACED).
     const meta = metaBox.current ?? ctx.host.getSessionMeta();
-    const totalTokens = ctx.host.getSessionTotalTokens();
-    if (isSessionTokenWatermarkReached(totalTokens, meta.maxSessionTokens)) {
-      const pausedConv: ConversationRecord = {
-        ...conv,
-        lifecycle: 'paused',
-        pauseReason: 'quota_paused',
-        pauseNote: undefined,
-        messageCount: msgCursor,
-      };
-      changes.push(conversationChange(pausedConv));
-      ctx.host.commitChanges(changes);
-      if (metaBox.current !== null) ctx.host.adoptMeta(metaBox.current);
-      ctx.host.adoptConversation(pausedConv);
-      return { kind: 'paused' as const };
+    if (meta.maxSessionTokens !== undefined && meta.maxSessionTokens !== null) {
+      const totalTokens = ctx.host.getConfirmedSessionTokensLowerBound();
+      if (isSessionTokenWatermarkReached(totalTokens, meta.maxSessionTokens)) {
+        const pausedDels = settleTargetPausedDelegationsChanges(ctx.host.records, cid, 'quota_paused', stamp);
+        const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
+        const pausedConv: ConversationRecord = {
+          ...conv,
+          lifecycle: 'paused',
+          pauseReason: 'quota_paused',
+          pauseNote: undefined,
+          messageCount: msgCursor,
+        };
+        const withoutConv = changes.filter(c => c.id !== `conversation:${cid}`);
+        withoutConv.push(...pausedDels.changes, conversationChange(pausedConv));
+        const fallbackReasons = fallbackReason === undefined
+          ? undefined
+          : new Map<string, BindingFallbackReason>([[cid, fallbackReason]]);
+        ctx.host.commitChanges(withoutConv, fallbackReasons === undefined ? undefined : { fallbackReasons });
+        ctx.host.waitGraph.removeDelegationEdges([...pausedDels.settledCallRefs, ...ownedOpenRefs]);
+        pruneFollowUpIds(ctx.followUpQueue, pausedDels.reclaimedDirectiveIds);
+        if (deliveredLateRefs.length > 0) ctx.schedulingTurn?.markDelivered(deliveredLateRefs);
+        if (metaBox.current !== null) ctx.host.adoptMeta(metaBox.current);
+        ctx.host.adoptConversation(pausedConv);
+        for (const delegatorId of pausedDels.affectedDelegatorIds) {
+          ctx.host.waitGraph.notify(delegatorId);
+        }
+        return { kind: 'paused' as const };
+      }
     }
 
     // Step 4: Single atomic `route_handoff` boundary when continuing to `Sampling` after real tool receipts
@@ -674,14 +822,14 @@ export async function executeBoundaryCommit(
       const tailIdx = msgCursor - 1;
       if (isInActiveWindow(tailIdx)) {
         const tailMsg = readMsg(tailIdx);
-        if (tailMsg !== undefined && tailMsg.role === 'tool' && tailMsg.synthetic !== true) {
+        if (tailMsg !== undefined && tailMsg.role === 'tool') {
           let lastAsst: StoredMessage | null = null;
           for (let i = tailIdx - 1; i >= 0; i -= 1) {
             if (!isInActiveWindow(i)) break;
             const msg = readMsg(i);
             if (msg === undefined) break;
-            if (msg.role === 'tool' && msg.synthetic !== true) continue;
-            if (msg.role === 'assistant' && msg.synthetic !== true && msg.toolCalls !== undefined && msg.toolCalls.length > 0) {
+            if (msg.role === 'tool') continue;
+            if (msg.role === 'assistant' && msg.toolCalls !== undefined && msg.toolCalls.length > 0) {
               lastAsst = msg;
             }
             break;
@@ -699,12 +847,17 @@ export async function executeBoundaryCommit(
             const routeChanged = lastModel !== targetModelKey
               || (lastHash !== undefined && targetBindingHash !== undefined && lastHash !== targetBindingHash);
             if (routeChanged) {
-              const handoffExchange = buildRouteHandoffExchange({
+              const handoffEvent = buildRouteHandoffEvent({
                 fromModel: lastModel ?? '',
                 toModel: targetModelKey,
                 createdAt: stamp,
               });
-              const handoffMsgs = materializeSyntheticMessages([handoffExchange], msgCursor, stamp, turnId, nextRequestId);
+              const handoffMsgs = materializeRuntimeEvents({
+                events: [handoffEvent],
+                startIndex: msgCursor,
+                turnId,
+                requestId: nextRequestId,
+              });
               for (const hm of handoffMsgs) {
                 changes.push(messageChange(cid, hm));
               }
@@ -716,11 +869,15 @@ export async function executeBoundaryCommit(
       }
     }
 
-    if (changes.length > 0) {
+    if (changes.length > 0 || bindingChangedByFallback) {
       const finalConv: ConversationRecord = { ...conv, messageCount: msgCursor };
       const withoutConv = changes.filter(c => c.id !== `conversation:${cid}`);
       withoutConv.push(conversationChange(finalConv));
-      ctx.host.commitChanges(withoutConv);
+      const fallbackReasons = fallbackReason === undefined
+        ? undefined
+        : new Map<string, BindingFallbackReason>([[cid, fallbackReason]]);
+      ctx.host.commitChanges(withoutConv, fallbackReasons === undefined ? undefined : { fallbackReasons });
+      if (deliveredLateRefs.length > 0) ctx.schedulingTurn?.markDelivered(deliveredLateRefs);
       if (metaBox.current !== null) ctx.host.adoptMeta(metaBox.current);
       ctx.host.adoptConversation(finalConv);
     }
@@ -742,12 +899,18 @@ export async function prepareFrozenRequest(
   const cid = conv.conversationId;
   const initialSurface = ctx.effectiveTurnSurface();
   const profile: ProfileDefinition = ctx.activeProfile(initialSurface);
-  const binding = initialSurface.modelCatalog.get(conv.activeBinding.model);
-  if (binding === undefined) {
-    throw new ServiceError('invalid-model', 400, { model: conv.activeBinding.model });
-  }
+  const resolvedInitial = resolveExecutionBindingOrThrow({
+    surface: initialSurface,
+    policy: ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
+    sessionId: ctx.host.sessionId,
+    conversationId: cid,
+    profileId: conv.profileKey,
+    currentBinding: conv.activeBinding,
+  });
+  const binding = resolvedInitial.catalogBinding;
   const bindingHash = modelBindingHash(binding.model, binding.provider, binding.entry);
-  const maxOut = effectiveMaxOutputTokens(binding.entry, conv.activeBinding.maxOutputTokens, binding.provider);
+  const maxOut = effectiveMaxOutputTokens(binding.entry, resolvedInitial.binding.maxOutputTokens, binding.provider);
+  const autoCompactionEnabled = profile.context?.compaction !== undefined;
   const bgRatio = profile.context?.compaction?.backgroundTriggerRatio ?? DEFAULT_BACKGROUND_TRIGGER_RATIO;
   const blockRatio = profile.context?.compaction?.blockingLimitRatio ?? DEFAULT_BLOCKING_LIMIT_RATIO;
 
@@ -789,10 +952,9 @@ export async function prepareFrozenRequest(
         });
     if (taskBoardProj !== undefined) {
       layer7Notices.push({
-        name: 'task_board_notice',
-        callId: taskBoardProj.callId,
-        arguments: JSON.stringify({ reason: taskBoardProj.reason, rev: taskBoardProj.rev }),
+        event: 'task_board_notice',
         content: taskBoardProj.content,
+        meta: { reason: taskBoardProj.reason, rev: taskBoardProj.rev },
       });
     }
 
@@ -855,8 +1017,15 @@ export async function prepareFrozenRequest(
 
   let candidate = buildCandidate();
 
-  // Dual-watermark check (Layer 4):
-  if (candidate.budget.ratio >= blockRatio || candidate.budget.remainingInputTokens < 0) {
+  // Dual-watermark check (Layer 4): strictly disabled when `Profile.context.compaction` is omitted!
+  if (!autoCompactionEnabled) {
+    if (candidate.budget.remainingInputTokens < 0) {
+      throw new ServiceError('context-overflow', 400, {
+        estimatedInputTokens: candidate.budget.estimatedInputTokens,
+        availableInputTokens: candidate.budget.availableInputBudget,
+      });
+    }
+  } else if (candidate.budget.ratio >= blockRatio || candidate.budget.remainingInputTokens < 0) {
     ctx.phaseValue = 'BlockingCompact';
     const sidebandPort = ctx.host.createSidebandPort(cid);
     const compactionAbort = new AbortController();
@@ -870,13 +1039,34 @@ export async function prepareFrozenRequest(
     }
     const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
       ?? conv.activeBinding.turnDurationMs;
-    const remainingTurnMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
-    const deadlineTimer = remainingTurnMs !== undefined
-      ? setTimeout(() => {
-          if (!compactionAbort.signal.aborted) compactionAbort.abort(new ServiceError('deadline'));
-        }, Math.max(0, remainingTurnMs))
-      : undefined;
-    deadlineTimer?.unref?.();
+    let deadlineFired = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const armDeadline = (): void => {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = undefined;
+      }
+      if (compactionAbort.signal.aborted) return;
+      const rem = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+      if (rem === undefined) return;
+      if (rem <= 0) {
+        deadlineFired = true;
+        if (!compactionAbort.signal.aborted) compactionAbort.abort(new ServiceError('deadline'));
+        return;
+      }
+      deadlineTimer = setTimeout(() => {
+        deadlineTimer = undefined;
+        const left = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+        if (left !== undefined && left > 0) {
+          armDeadline();
+          return;
+        }
+        deadlineFired = true;
+        if (!compactionAbort.signal.aborted) compactionAbort.abort(new ServiceError('deadline'));
+      }, rem);
+      deadlineTimer.unref?.();
+    };
+    armDeadline();
     ctx.streamAbort = compactionAbort;
     try {
       await ctx.compaction.runBlocking(
@@ -895,7 +1085,7 @@ export async function prepareFrozenRequest(
         throw error;
       }
       const postRemainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
-      if (postRemainingMs !== undefined && postRemainingMs <= 0) {
+      if (deadlineFired || (postRemainingMs !== undefined && postRemainingMs <= 0)) {
         throw new ServiceError('turn-duration-exceeded', 408, {
           limit: turnDurationLimit,
           actual: ctx.quotaTracker.elapsedComputeMs(),
@@ -950,9 +1140,6 @@ export async function prepareFrozenRequest(
     toolFingerprints: candidate.toolFingerprints,
     createdAt: now(),
   };
-  if (activeScheduling) {
-    attachSchedulingHistory(request, ctx.host.records);
-  }
 
   return { request, binding, capabilities: candidate.capabilities };
 }

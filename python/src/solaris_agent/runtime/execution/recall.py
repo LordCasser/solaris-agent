@@ -8,7 +8,7 @@ from ...definitions.profile import (
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
 )
-from ...errors import ServiceError
+from ...errors import ModelError, ServiceError
 from ...records.conversation import load_compaction_view, load_conversation_messages
 from ...util.json_copy import serialized_inner_json_bytes
 from ..context.units import resolve_unit_physical_range
@@ -43,6 +43,8 @@ def _render_verbatim(slice_msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "role": m["role"],
             "content": m.get("content", ""),
         }
+        if m.get("role") == "event" and isinstance(m.get("event"), str):
+            item["event"] = m["event"]
         if m.get("name"):
             item["name"] = m["name"]
         if m.get("toolCalls"):
@@ -96,17 +98,19 @@ async def run_recall_context(
     synthesis_enabled = recall_cfg.get("synthesis") is True
     question = args.get("question")
 
+    verbatim_result = {
+        "mode": "verbatim",
+        "startUnitId": args["startUnitId"],
+        "endUnitId": args["endUnitId"],
+        "startMsgIndex": start_idx,
+        "endMsgIndex": end_idx,
+        "messages": verbatim,
+        "synthesized": False,
+    }
+
     # 0-LLM-call verbatim return whenever synthesis is disabled or payload fits directly!
     if not synthesis_enabled or not question or len(serialized) <= INLINE_RECALL_MAX_CHARS:
-        return {
-            "mode": "verbatim",
-            "startUnitId": args["startUnitId"],
-            "endUnitId": args["endUnitId"],
-            "startMsgIndex": start_idx,
-            "endMsgIndex": end_idx,
-            "messages": verbatim,
-            "synthesized": False,
-        }
+        return verbatim_result
 
     directive = (
         f"Recall synthesis request over archived messages [{start_idx}..{end_idx}] "
@@ -114,12 +118,27 @@ async def run_recall_context(
         f"Question: {question}\n\n"
         f"Archived verbatim records:\n{serialized[:64_000]}"
     )
-    res = await run_sideband(
-        host=host,
-        conversation_id=conversation_id,
-        directive_prompt=directive,
-        purpose="recall",
-    )
+
+    def _build_recall_directive(snap_ctx: dict[str, Any]) -> str | None:
+        available = int(snap_ctx["budget"]["availableInputTokens"])
+        est = int(snap_ctx["estimate_tokens"](snap_ctx["closed_msgs"], directive))
+        if est > available:
+            return None
+        return directive
+
+    try:
+        res = await run_sideband(
+            host=host,
+            conversation_id=conversation_id,
+            directive_prompt=_build_recall_directive,
+            purpose="recall",
+        )
+    except ModelError as exc:
+        if exc.code == "context-overflow":
+            return verbatim_result
+        raise
+    if res is None:
+        return verbatim_result
     return {
         "mode": "synthesized",
         "startUnitId": args["startUnitId"],

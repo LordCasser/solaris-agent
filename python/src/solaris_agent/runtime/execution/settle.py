@@ -1,4 +1,4 @@
-"""CompletionGate (drain tools/children, strict/TaskBoard guard, onBeforeSettle/settlePresets, host_pause) and turn termination."""
+"""CompletionGate (drain tools/delegations with 4-level priority & SIGTTIN, strict/TaskBoard, settle policy, WUNTRACED) and turn termination."""
 
 import asyncio
 import inspect
@@ -8,9 +8,10 @@ from typing import Any, Callable
 from ...definitions.profile import DEFAULT_MAX_SETTLE_BOUNCES
 from ...errors import ServiceError
 from ...records.conversation import (
+    build_cancelled_inbox_tombstone,
+    build_cancelled_pending_directive_tombstone,
     conversation_change,
     inbox_change,
-    load_conversation_turns,
     load_pending_directives,
     maybe_reset_foreground_on_close,
     message_change,
@@ -18,16 +19,31 @@ from ...records.conversation import (
     turn_change,
     turn_key,
 )
-from ...records.synthetic import (
-    SYNTHETIC_COMPLETION_REMINDER_TOOL,
-    build_settle_feedback_exchange,
-    build_synthetic_exchange,
-    materialize_synthetic_pair,
+from ...records.delegation import (
+    ABNORMAL_DELEGATION_STATUSES,
+    OPEN_DELEGATION_STATUSES,
+    SETTLED_DELEGATION_STATUSES,
+    build_completed_delegation_outcome,
+    build_failed_delegation_outcome,
+    load_delegations_for_delegator_turn,
+    load_open_delegations_for_turn,
+)
+from ...records.interaction import load_interactions
+from ...records.runtime_event import (
+    build_settle_feedback_event,
+    build_strict_mode_nudge_event,
+    materialize_runtime_event,
 )
 from ...records.task_board import load_task_board
 from ...util.json_copy import clone
 from ...util.time import now
 from ..collaboration.inbox import load_queued_inbox
+from ..collaboration.settlement import (
+    build_pause_delegation_settlements,
+    build_turn_terminal_delegation_settlements,
+    commit_bounded_settlement_batches,
+    materialize_staged_events_locked,
+)
 from ..context.schedule_projection import collect_undelivered_late_settled
 from ..sideband import run_sideband
 from ..taskboard import check_task_board_clean_on_settle
@@ -156,54 +172,147 @@ async def drain_scheduled_tools_for_gate(
     return gate
 
 
-async def drain_active_children_for_gate(driver: Any, *, limits: dict[str, Any]) -> str:
-    """Suspend zero-slot while direct ``active`` child conversations finish."""
+def _is_delegation_hitl_blocked(
+    host: Any,
+    delegation: dict[str, Any],
+    visited: frozenset[str],
+) -> bool:
+    """POSIX ``SIGTTIN`` strict non-empty transitive HITL predicate for one open delegation."""
+    if delegation.get("status") not in OPEN_DELEGATION_STATUSES:
+        return False
+    target_cid = delegation.get("targetConversationId")
+    if not isinstance(target_cid, str) or not target_cid or target_cid in visited:
+        return False
+    target_conv = host.get_conversation(target_cid)
+    if not isinstance(target_conv, dict) or target_conv.get("lifecycle") != "active":
+        return False
+
+    # Condition 1: target itself has >= 1 pending HITL interaction:*
+    if load_interactions(host.records, conversation_id=target_cid, status="pending"):
+        return True
+
+    # Condition 2: target is in_delegation_gate_wait, its active turn's open delegation set is
+    # STRICTLY NON-EMPTY, and EVERY open delegation is recursively HITL-blocked.
+    target_drv = host.drivers.get(target_cid)
+    if target_drv is None or not getattr(target_drv, "in_delegation_gate_wait", False):
+        return False
+    target_turn_id = target_conv.get("activeTurnId") or getattr(target_drv, "_active_turn_id", None)
+    if not isinstance(target_turn_id, str) or not target_turn_id:
+        return False
+    child_open = load_open_delegations_for_turn(host.records, target_cid, target_turn_id)
+    if not child_open:
+        return False
+    next_visited = visited | {target_cid}
+    return all(_is_delegation_hitl_blocked(host, cd, next_visited) for cd in child_open)
+
+
+async def drain_delegations_for_gate(
+    driver: Any,
+    *,
+    turn_id: str,
+    limits: dict[str, Any],
+) -> str:
+    """CompletionGate Step ②: 4-level delegation gate with POSIX SIGTTIN clock freeze and turnDurationMs race.
+
+    Returns one of ``'drained' | 'reenter-boundary' | 'boundary-preempted' | 'cancelled'``.
+    """
     host = driver.host
     cid = driver.cid
-    while True:
-        if driver._cancel_event.is_set():
-            return "cancelled"
-        if driver.has_external_boundary():
-            return "boundary-preempted"
-        active_children = [
-            c
-            for c in host.conversations.children_of(cid, include_closed=False)
-            if c.get("lifecycle") == "active"
-        ]
-        if not active_children:
-            return "drained"
 
-        wake_ev = asyncio.Event()
-        unsub_state = host.subscribe_state_events(wake_ev.set)
-        unsub_bound = driver.on_boundary(wake_ev.set)
-        exit_susp = driver._enter_suspend_phase()
-        try:
-            active_again = any(
-                c.get("lifecycle") == "active"
-                for c in host.conversations.children_of(cid, include_closed=False)
-            )
-            if not active_again or driver.has_external_boundary() or driver._cancel_event.is_set():
-                continue
-            wait_task = asyncio.create_task(wake_ev.wait())
+    def _classify() -> tuple[str, list[dict[str, Any]]]:
+        if driver._cancel_event.is_set():
+            return "cancelled", []
+        if driver.has_round_interrupt_boundary():
+            return "boundary-preempted", []
+        dels = load_delegations_for_delegator_turn(host.records, cid, turn_id)
+        if not dels:
+            return "drained", []
+
+        # Priority 1: any unseen ABNORMAL/PAUSED settled delegation immediately preempts.
+        for d in dels:
+            if (
+                d.get("status") in ABNORMAL_DELEGATION_STATUSES
+                and d.get("deliveredToDelegator") is not True
+                and d.get("observedByDelegator") is not True
+            ):
+                return "reenter-boundary", []
+
+        # Priority 2: any open (queued/running) delegation -> enter/hold SuspendedWait.
+        open_dels = [d for d in dels if d.get("status") in OPEN_DELEGATION_STATUSES]
+        if open_dels:
+            return "wait", open_dels
+
+        # Priority 3: all delegations settled; if any unseen -> single batch ReenterBoundary.
+        for d in dels:
+            if (
+                d.get("status") in SETTLED_DELEGATION_STATUSES
+                and d.get("deliveredToDelegator") is not True
+                and d.get("observedByDelegator") is not True
+            ):
+                return "reenter-boundary", []
+
+        # Priority 4: all settled and already delivered/observed -> zero extra sampling.
+        return "drained", []
+
+    first_state, first_open = _classify()
+    if first_state != "wait":
+        return first_state
+
+    exit_hitl_cb: Callable[[], None] | None = None
+    exit_susp = driver._enter_suspend_phase()
+    driver.in_delegation_gate_wait = True
+    host.notify_state_change()
+
+    def _sync_hitl_freeze(open_dels: list[dict[str, Any]]) -> None:
+        nonlocal exit_hitl_cb
+        all_hitl = bool(open_dels) and all(
+            _is_delegation_hitl_blocked(host, d, frozenset({cid})) for d in open_dels
+        )
+        if all_hitl and exit_hitl_cb is None:
+            exit_hitl_cb = driver.quota_tracker.enter_hitl_wait()
+        elif not all_hitl and exit_hitl_cb is not None:
+            cb = exit_hitl_cb
+            exit_hitl_cb = None
+            cb()
+
+    try:
+        _sync_hitl_freeze(first_open)
+        while True:
+            wake_ev = asyncio.Event()
+            unsub_state = host.subscribe_state_events(wake_ev.set)
+            unsub_bound = driver.on_boundary(wake_ev.set)
             try:
-                await driver.quota_tracker.race_with_turn_duration(
-                    wait_task,
-                    lambda: host.get_conversation(cid)["activeBinding"].get(
-                        "turnDurationMs", limits.get("turnDurationMs")
-                    ) if host.get_conversation(cid) else None,
-                    driver._cancel_event,
-                )
+                state, open_dels = _classify()
+                if state != "wait":
+                    return state
+                _sync_hitl_freeze(open_dels)
+                wait_task = asyncio.create_task(wake_ev.wait())
+                try:
+                    await driver.quota_tracker.race_with_turn_duration(
+                        wait_task,
+                        lambda: host.get_conversation(cid)["activeBinding"].get(
+                            "turnDurationMs", limits.get("turnDurationMs")
+                        ) if host.get_conversation(cid) else None,
+                        driver._cancel_event,
+                    )
+                finally:
+                    if not wait_task.done():
+                        wait_task.cancel()
+                        try:
+                            await wait_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
             finally:
-                if not wait_task.done():
-                    wait_task.cancel()
-                    try:
-                        await wait_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
-        finally:
-            exit_susp()
-            unsub_bound()
-            unsub_state()
+                unsub_bound()
+                unsub_state()
+    finally:
+        if exit_hitl_cb is not None:
+            cb = exit_hitl_cb
+            exit_hitl_cb = None
+            cb()
+        driver.in_delegation_gate_wait = False
+        exit_susp()
+        host.notify_state_change()
 
 
 async def execute_completion_gate(
@@ -215,7 +324,7 @@ async def execute_completion_gate(
     candidate: dict[str, Any],
     pinned_profile: Any = None,
 ) -> bool:
-    """Full 5-step CompletionGate: drain tools & active children, strict/TaskBoard checks, and settle policy."""
+    """Full 5-step CompletionGate: drain tools & per-turn delegations, strict/TaskBoard checks, and settle policy."""
     host = driver.host
     cid = driver.cid
     driver.phase = "CompletionGate"
@@ -244,12 +353,15 @@ async def execute_completion_gate(
     profile = pinned_profile if pinned_profile is not None else host.get_profile(live_conv["profileKey"])
     limits = host.effective_limits(profile)
 
-    # 2. Drain direct active child conversations
-    child_gate = await drain_active_children_for_gate(driver, limits=limits)
-    if child_gate == "cancelled":
+    # 2. Drain per-turn formal delegations (4-level priority + SIGTTIN)
+    deleg_gate = await drain_delegations_for_gate(driver, turn_id=turn_id, limits=limits)
+    if deleg_gate == "cancelled":
         _clear_candidates()
         return True
-    if child_gate != "drained" or driver.has_external_boundary():
+    if deleg_gate == "reenter-boundary":
+        _clear_candidates()
+        return False
+    if deleg_gate != "drained" or driver.has_external_boundary():
         return False
 
     live_conv = host.get_conversation(cid)
@@ -258,37 +370,28 @@ async def execute_completion_gate(
         return True
     profile = pinned_profile if pinned_profile is not None else host.get_profile(live_conv["profileKey"])
 
-    # 3. Strict mode plain-reply rejection -> paired synthetic reminder
+    # 3. Strict mode plain-reply rejection -> native role: "event" strict_mode_nudge
     if candidate["kind"] == "reply" and profile.completion.get("mode") == "strict":
         def _append_strict_reminder() -> bool:
             cur = host.get_conversation(cid)
             if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(cid):
                 return False
-            ex = build_synthetic_exchange(
-                tool_name=SYNTHETIC_COMPLETION_REMINDER_TOOL,
-                arguments={"mode": "strict", "requiredTool": SUBMIT_TURN_OUTPUT_NAME},
-                result={
-                    "error": {
-                        "code": "completion-output-required",
-                        "message": (
-                            f"This conversation uses strict completion mode. "
-                            f"Call `{SUBMIT_TURN_OUTPUT_NAME}` alone in its own tool batch "
-                            f"with JSON matching the output schema to complete the turn."
-                        ),
-                    }
-                },
-                is_error=True,
+            ev = build_strict_mode_nudge_event(
+                message=(
+                    f"This conversation uses strict completion mode. "
+                    f"Call `{SUBMIT_TURN_OUTPUT_NAME}` alone in its own tool batch "
+                    f"with JSON matching the output schema to complete the turn."
+                ),
             )
             idx = cur["messageCount"]
-            a_msg, t_msg = materialize_synthetic_pair(
-                ex, start_index=idx, turn_id=turn_id, request_id=request_id
+            ev_msg = materialize_runtime_event(
+                ev, index=idx, turn_id=turn_id, request_id=request_id
             )
             upd = clone(cur)
-            upd["messageCount"] = idx + 2
+            upd["messageCount"] = idx + 1
             upd["updatedAt"] = now()
             host.commit_changes([
-                message_change(cid, a_msg),
-                message_change(cid, t_msg),
+                message_change(cid, ev_msg),
                 conversation_change(upd),
             ])
             return True
@@ -520,21 +623,21 @@ async def execute_completion_gate(
                     cur = host.get_conversation(cid)
                     if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(cid):
                         return False
-                    ex = build_settle_feedback_exchange(
+                    ev = build_settle_feedback_event(
                         feedback=feedback,
-                        bounce_number=bounce_num,
-                        source=source,
+                        bounce_count=bounce_num,
+                        max_bounces=max_bounces,
+                        preset=active_preset_name,
                     )
                     idx = cur["messageCount"]
-                    a_msg, t_msg = materialize_synthetic_pair(
-                        ex, start_index=idx, turn_id=turn_id, request_id=request_id
+                    ev_msg = materialize_runtime_event(
+                        ev, index=idx, turn_id=turn_id, request_id=request_id
                     )
                     upd = clone(cur)
-                    upd["messageCount"] = idx + 2
+                    upd["messageCount"] = idx + 1
                     upd["updatedAt"] = now()
                     host.commit_changes([
-                        message_change(cid, a_msg),
-                        message_change(cid, t_msg),
+                        message_change(cid, ev_msg),
                         conversation_change(upd),
                     ])
                     return True
@@ -554,21 +657,33 @@ async def execute_completion_gate(
                 cur = host.get_conversation(cid)
                 if cur is None or cur.get("lifecycle") == "closed" or host.is_closing(cid):
                     return False
+                stamp = now()
                 upd = clone(cur)
                 upd["lifecycle"] = "paused"
+                upd["activeTurnId"] = turn_id
                 upd["pauseReason"] = "host_pause"
                 if note is not None:
                     upd["pauseNote"] = note
                 else:
                     upd.pop("pauseNote", None)
-                upd["updatedAt"] = now()
-                host.commit_changes([conversation_change(upd)])
+                upd["updatedAt"] = stamp
+                pause_del_ch, pause_del_refs = build_pause_delegation_settlements(
+                    host.records,
+                    target_cid=cid,
+                    pause_reason="host_pause",
+                    pause_note=note,
+                    stamp=stamp,
+                )
+                host.commit_changes([conversation_change(upd), *pause_del_ch])
+                if pause_del_refs:
+                    host.wait_graph.remove_delegations(pause_del_refs)
                 return True
 
             paused_ok = await host.run_with_commit_lock(_commit_host_pause)
             _clear_candidates()
             if paused_ok:
                 driver.phase = "Paused"
+                host.notify_state_change()
             return True
 
         else:
@@ -614,25 +729,28 @@ def _apply_ephemeral_auto_close_locked(
     upd_conv: dict[str, Any],
     *,
     stamp: str,
-) -> list[dict[str, Any]]:
-    """Apply complete ephemeral auto-close state transitions and return extra atomic changes."""
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Apply complete ephemeral auto-close state transitions and return ``(fg_change, tombstone_changes)``."""
     upd_conv["lifecycle"] = "closed"
     upd_conv["closedAt"] = stamp
-    upd_conv["stagedBackfills"] = []
+    upd_conv["stagedEvents"] = []
+    upd_conv.pop("activeTurnId", None)
     driver._steer_queue.clear()
     driver._interrupt_queue.clear()
     driver._interrupt_event.clear()
     driver._inbox_wake_pending = False
 
-    extra: list[dict[str, Any]] = []
+    tombstones: list[dict[str, Any]] = []
     for pd in load_pending_directives(host.records, cid, only_queued=True):
-        extra.append(pending_directive_change({**pd, "status": "cancelled", "cancelledAt": stamp}))
+        tombstones.append(
+            pending_directive_change(build_cancelled_pending_directive_tombstone(pd, cancelled_at=stamp))
+        )
     for im in load_queued_inbox(host.records, cid):
-        extra.append(inbox_change(cid, {**im, "status": "cancelled", "cancelledAt": stamp}))
+        tombstones.append(
+            inbox_change(cid, build_cancelled_inbox_tombstone(im, cancelled_at=stamp))
+        )
     fg_ch = maybe_reset_foreground_on_close(host.records, {cid}, stamp=stamp)
-    if fg_ch is not None:
-        extra.append(fg_ch)
-    return extra
+    return fg_ch, tombstones
 
 
 async def complete_turn(
@@ -671,22 +789,89 @@ async def complete_turn(
         upd_conv = clone(conv)
         upd_conv.pop("pauseReason", None)
         upd_conv.pop("pauseNote", None)
-        extra_changes: list[dict[str, Any]] = []
-        if upd_conv.get("retention") == "ephemeral":
-            extra_changes = _apply_ephemeral_auto_close_locked(
+        upd_conv.pop("activeTurnId", None)
+        root_cid = host.root_conversation_id() if hasattr(host, "root_conversation_id") else "main"
+        is_ephemeral = (upd_conv.get("retention") == "ephemeral") and (cid != root_cid)
+        fg_ch: dict[str, Any] | None = None
+        tombstone_changes: list[dict[str, Any]] = []
+        staged_msg_changes: list[dict[str, Any]] = []
+        staged_start_cursor = int(upd_conv.get("messageCount", 0))
+
+        if is_ephemeral:
+            fg_ch, tombstone_changes = _apply_ephemeral_auto_close_locked(
                 host, driver, cid, upd_conv, stamp=stamp
             )
         else:
+            # Global invariant: lifecycle == "idle" => len(stagedEvents) == 0
+            staged = list(upd_conv.get("stagedEvents") or [])
+            if staged:
+                staged_msg_changes, next_cursor = materialize_staged_events_locked(
+                    cid,
+                    staged,
+                    start_index=staged_start_cursor,
+                    turn_id=turn_id,
+                    request_id=request_id,
+                )
+                upd_conv["messageCount"] = next_cursor
+            upd_conv["stagedEvents"] = []
             upd_conv["lifecycle"] = "idle"
         upd_conv["updatedAt"] = stamp
 
-        changes = [turn_change(turn_rec), conversation_change(upd_conv), *extra_changes]
-        host.commit_with_timeline_point(changes, kind="conversation-turn")
+        # Atomic delegation settlement (real completed outcome precedes ephemeral closed!)
+        is_structured = output_kind == "contract"
+        summary_text: str | None = None
+        if is_structured:
+            last_msg = host.journal.get_last_conversation_message(cid)
+            if (
+                isinstance(last_msg, dict)
+                and last_msg.get("role") == "assistant"
+                and last_msg.get("turnId") == turn_id
+                and isinstance(last_msg.get("content"), str)
+                and last_msg["content"].strip()
+            ):
+                summary_text = last_msg["content"]
+        del_outcome = build_completed_delegation_outcome(
+            output=output,
+            is_structured_submit=is_structured,
+            summary_text=summary_text,
+        )
+        del_changes, remove_wait_refs = build_turn_terminal_delegation_settlements(
+            host.records,
+            target_cid=cid,
+            target_turn_id=turn_id,
+            status="completed",
+            outcome=del_outcome,
+            also_closing_target=is_ephemeral,
+            stamp=stamp,
+        )
+
+        if is_ephemeral:
+            p1 = [turn_change(turn_rec), conversation_change(upd_conv)]
+            if fg_ch is not None:
+                p1.append(fg_ch)
+            commit_bounded_settlement_batches(
+                host,
+                phase1_priority=p1,
+                phase3_settlements=[*del_changes, *tombstone_changes],
+                emit_safe_point=True,
+                kind="conversation-turn",
+            )
+        else:
+            changes = [
+                turn_change(turn_rec),
+                conversation_change(upd_conv),
+                *staged_msg_changes,
+                *del_changes,
+            ]
+            host.commit_with_timeline_point(changes, kind="conversation-turn")
+        if remove_wait_refs:
+            host.wait_graph.remove_delegations(remove_wait_refs)
         return True
 
     wrote = await host.run_with_commit_lock(_write)
     if wrote:
         driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
+        host.notify_state_change()
 
 
 async def fail_turn(
@@ -722,19 +907,66 @@ async def fail_turn(
         upd_conv = clone(conv)
         upd_conv.pop("pauseReason", None)
         upd_conv.pop("pauseNote", None)
-        extra_changes: list[dict[str, Any]] = []
-        if upd_conv.get("retention") == "ephemeral":
-            extra_changes = _apply_ephemeral_auto_close_locked(
+        upd_conv.pop("activeTurnId", None)
+        root_cid = host.root_conversation_id() if hasattr(host, "root_conversation_id") else "main"
+        is_ephemeral = (upd_conv.get("retention") == "ephemeral") and (cid != root_cid)
+        fg_ch: dict[str, Any] | None = None
+        tombstone_changes: list[dict[str, Any]] = []
+        staged_msg_changes: list[dict[str, Any]] = []
+        if is_ephemeral:
+            fg_ch, tombstone_changes = _apply_ephemeral_auto_close_locked(
                 host, driver, cid, upd_conv, stamp=stamp
             )
         else:
+            staged = list(upd_conv.get("stagedEvents") or [])
+            if staged:
+                staged_msg_changes, next_cursor = materialize_staged_events_locked(
+                    cid,
+                    staged,
+                    start_index=int(upd_conv.get("messageCount", 0)),
+                    turn_id=turn_id,
+                    request_id=request_id,
+                )
+                upd_conv["messageCount"] = next_cursor
+            upd_conv["stagedEvents"] = []
             upd_conv["lifecycle"] = "idle"
         upd_conv["updatedAt"] = stamp
 
-        changes = [turn_change(turn_rec), conversation_change(upd_conv), *extra_changes]
-        host.commit_with_timeline_point(changes, kind="conversation-turn")
+        del_outcome = build_failed_delegation_outcome(code, message, details)
+        del_changes, remove_wait_refs = build_turn_terminal_delegation_settlements(
+            host.records,
+            target_cid=cid,
+            target_turn_id=turn_id,
+            status="failed",
+            outcome=del_outcome,
+            also_closing_target=is_ephemeral,
+            stamp=stamp,
+        )
+
+        if is_ephemeral:
+            p1 = [turn_change(turn_rec), conversation_change(upd_conv)]
+            if fg_ch is not None:
+                p1.append(fg_ch)
+            commit_bounded_settlement_batches(
+                host,
+                phase1_priority=p1,
+                phase3_settlements=[*del_changes, *tombstone_changes],
+                emit_safe_point=True,
+                kind="conversation-turn",
+            )
+        else:
+            changes = [
+                turn_change(turn_rec),
+                conversation_change(upd_conv),
+                *staged_msg_changes,
+                *del_changes,
+            ]
+            host.commit_with_timeline_point(changes, kind="conversation-turn")
+        if remove_wait_refs:
+            host.wait_graph.remove_delegations(remove_wait_refs)
         return True
 
     wrote = await host.run_with_commit_lock(_write)
     if wrote:
         driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
+        host.notify_state_change()

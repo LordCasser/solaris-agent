@@ -13,18 +13,18 @@
 
 | 文件 | 职责概要 |
 |---|---|
-| [taskboard.ts](taskboard.ts) | Layer 5 对话级任务黑板内置工具 `TASK_BOARD_TOOL`、拓扑可见性判定（`canReadConversationTaskBoard`）、支持 `MessageMeta` 零正文读取的 Layer 7 `<task_board>` 增量提醒投影（`computeTaskBoardNotice`）与结算洁净守卫（`checkTaskBoardCleanOnSettle`），零同级 `runtime/*` 依赖 |
-| [interaction.ts](interaction.ts) | Layer 5 持久化非破坏性 HITL 通道（`InteractionChannelImpl` 仅水化待决交互并按需惰性读取已结单交互、托管 `expiresAt` 定时器与规范 JSON 幂等比对）、零槽位 `ASK_USER_TOOL` 参数解析/超时回执及释放并发槽位的 `evaluateToolApproval` 审批门控 |
+| [taskboard.ts](taskboard.ts) | Layer 5 对话级任务黑板内置工具 `TASK_BOARD_TOOL`、拓扑可见性判定（`canReadConversationTaskBoard`）、支持 `MessageMeta` 零正文读取的 Layer 7 原生 `role: 'event'` `task_board_notice`（`<task_board_notice reason="stale" ...>`）增量提醒投影（`computeTaskBoardNotice`）与结算洁净守卫（`checkTaskBoardCleanOnSettle`），零同级 `runtime/*` 依赖 |
+| [interaction.ts](interaction.ts) | Layer 5 持久化非破坏性 HITL 通道（`InteractionChannelImpl` 仅水化待决交互并按需惰性读取已结单交互、托管 `expiresAt` 定时器、变更回调 `onChanged` 触发 `waitGraph.notify` 支持 POSIX `SIGTTIN` 传递计时冻结、规范 JSON 幂等比对）、零槽位 `ASK_USER_TOOL` 参数解析/超时回执及释放并发槽位的 `evaluateToolApproval` 审批门控 |
 | [modelRetry.ts](modelRetry.ts) | 跨主轮/旁路/压缩/召回共享的步内有界指数退避重试原语：定义 `AttemptRetryWatchEvent`、`isRetryableModelError`、`computeRetryDelayMs`（等抖动与 `Retry-After` 上界钳位）、基于可注入时钟且 0ms 响应取消/中断/超时的 `sleepRetryBackoff` 以及脱敏 `buildAttemptRetryEvent` |
-| [sideband.ts](sideband.ts) | Layer 3 非侵入三阶段 `runConversationSideband`（透传 `explicitFlags`、`stopReason`、持久化 `modelBindingHash` 与未校准 `estimatedInputTokens`，支持 `toolsMode: 'inherit' | 'disabled'`、步内 `modelRetry` 多尝试退避重试与退避休眠取消安全守卫、L2 `llm/attempt.ts` 调用并将 `kind: 'probe'` 归入独立 `RequestPurpose: 'probe'`；在 `purpose === 'compaction'` 时区分 `isCompactionDeferredToCloseBarrier` 与 `isCompactionAlreadyClosed`）、单次有效封口 `SidebandCommit` 与只读 `runConversationProbe` |
+| [sideband.ts](sideband.ts) | Layer 3 非侵入三阶段 `runConversationSideband`（将内部专用 `explicitFlags`/`snapshotOverride` 从公开 `SidebandSpec` 剥离至非导出第 3 参数 `InternalSidebandOptions`；透传 `stopReason`、持久化 `modelBindingHash` 与未校准 `estimatedInputTokens`，支持 `toolsMode: 'inherit' | 'disabled'`、步内 `modelRetry` 多尝试退避重试与退避休眠取消安全守卫、L2 `llm/attempt.ts` 调用并将 `kind: 'probe'` 归入独立 `RequestPurpose: 'probe'`；在 `purpose === 'compaction'` 时区分 `isCompactionDeferredToCloseBarrier` 与 `isCompactionAlreadyClosed`；Stage 3 严格先原子落盘 `[request.result, attempt(succeeded)]` 再在 `commitMutex` 锁外调用 `onComplete`，若 `onComplete` 抛出则显式将 `sideband:<runId>` 结算为 `'failed'` 以保持 `pointReady()` 干净）、单次有效封口 `SidebandCommit`（`recordEvent(spec)` 严格校验 9 类持久化事件白名单、按 `idle` 直写 / `active|paused` 入 `stagedEvents` 维护全局不变量、二次提交报 `409 sideband-sealed`、结构化校验失败报 `400 invalid-output`）与只读 `runConversationProbe` |
 
 ## 子目录导航
 
 | 子目录 | 对应架构层与职责概要 |
 |---|---|
-| [prompts/](prompts/README.md) | 随包分发的 8 份内置系统提示词 Markdown 资产（`foundation/`、`scheduling/`、`runtime/`、`compaction/`、`interaction/`） |
+| [prompts/](prompts/README.md) | 随包分发的内置系统提示词 Markdown 资产（`foundation/`、`scheduling/`、`runtime/`［含 `delegation*.md` `conversation_delegate` 说明］、`compaction/`、`interaction/`） |
 | [tools/](tools/README.md) | 零同级依赖的工具基础设施：参数与证据持久引用、图片附件、回执投影、Schema 校验、超时看门狗、MCP stdio 客户端与工具源（`mcp`/`mcpTool`）、`CallRecord` 与 `submit_turn_output` |
-| [scheduler/](scheduler/README.md) | Layer 2 单一自动重叠五车道 `TurnScheduler`、`SchedulingTurn` 聚拢器、调度前缀与 `<tasks>` 投影（`scheduleProjection`）、后台任务管理器及 `background_task` 控制面 |
-| [context/](context/README.md) | Layer 4 上下文与发现：内置工具注册表（`registry`）、消息组装与纯文本折叠、不可分割 `ContextUnit`、选择性压缩计划（`compactionPlan`）、`FrozenRequest` 与 `<tool_changes>`、能力装配 `selection`、延迟工具/技能发现及 0 模型调用 `recall` |
-| [collaboration/](collaboration/README.md) | Layer 3 跨对话协作与事件收件箱：`inbox`、`DependencyWaitGraph` 同步检环与七个正交协作工具（`spawn`/`configure`/`cancel`/`close`/`observe`/`ask`/`send`） |
-| [execution/](execution/README.md) | Layer 2 统一 11 相位 ReActLoop 执行引擎：`types`、`quotas`、`compaction`、`boundary`、`sampling`、`builtins`、`dispatch`、`settle`、`recovery` 与精简编排器 `turnDriver` |
+| [scheduler/](scheduler/README.md) | Layer 2 单一自动重叠五车道 `TurnScheduler`、`SchedulingTurn` 聚拢器、调度前缀与原生 `role: 'event'` `tool_scheduling_results` 多模态投影（`scheduleProjection`）、后台任务管理器及 `background_task` 控制面 |
+| [context/](context/README.md) | Layer 4 上下文与发现：内置工具注册表（`registry`，含 8 协作工具）、原生 `role: 'event'` 消息组装与纯文本折叠、不可分割 `ContextUnit`、选择性压缩计划（`compactionPlan`）、`FrozenRequest` 与瞬态 `role: 'event'` Layer 7 通知、能力装配 `selection`、延迟工具/技能发现及 0 模型调用 `recall` |
+| [collaboration/](collaboration/README.md) | Layer 3 跨对话协作与委派：`inbox`、`delegationLifecycle` 结案/队列回收辅助、统一 `DependencyWaitGraph`（`explicit ∪ activeDelegation`）同步检环与八个正交协作工具（`spawn`/`configure`/`cancel`/`close`/`observe`/`ask`/`delegate`/`send`） |
+| [execution/](execution/README.md) | Layer 2 统一 11 相位 ReActLoop 执行引擎：`types`、`quotas`、`compaction`、`boundary`、`sampling`、`builtins`、`dispatch`、`settle`（含 Step ② 按委派子 Turn 门控、POSIX `SIGTTIN`/`WUNTRACED`、QNX 延迟回复隔离与 OTP `DOWN`）、`recovery`（含全部 4 类委派恢复分支）与精简编排器 `turnDriver` |

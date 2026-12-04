@@ -1,7 +1,7 @@
 /** Session-scoped 3-layer tool overrides (`memory` / `session`), 6-state `listTools`, and `tools_changed` watch diff emission. */
 import {
   DEFAULT_TOOL_GROUP,
-  RESERVED_TOOL_NAMES,
+  isReservedToolName,
   TOOL_GROUP,
   TOOL_NAME,
 } from '../definitions/tool.js';
@@ -96,7 +96,7 @@ export function validateOverridesPatch(raw: unknown): SessionOverridesPatch {
     }
     tools = {};
     for (const [name, state] of Object.entries(raw.tools)) {
-      if (!TOOL_NAME.test(name) || RESERVED_TOOL_NAMES.includes(name)) {
+      if (!TOOL_NAME.test(name) || isReservedToolName(name)) {
         throw new ServiceError('invalid-override', 400, { field: 'tools', tool: name });
       }
       if (typeof state !== 'string' || !VALID_OVERRIDE_STATES.has(state as ToolOverrideState)) {

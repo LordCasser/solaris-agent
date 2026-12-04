@@ -15,6 +15,12 @@ use crate::records::attempt::attempt_change;
 use crate::records::conversation::{
     conversation_change, message_change, turn_change, turn_key,
 };
+use crate::records::delegation::{
+    build_completed_delegation_outcome, build_terminal_delegation_outcome,
+    collect_outbound_unsettled_delegation_refs, settle_delegations_for_target_turn_locked,
+    settle_delegations_on_close_locked,
+};
+use crate::records::runtime_event::materialize_staged_events_into_changes;
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::collaboration::wait_graph::DependencyWaitGraph;
 use crate::runtime::execution::boundary::BoundaryAction;
@@ -43,6 +49,7 @@ pub(crate) trait ExecutionHost: Send + Sync {
     fn compactor(&self) -> &ConversationCompactor;
     fn wait_graph(&self) -> &DependencyWaitGraph;
     fn driver_for(&self, cid: &str) -> Arc<ConversationTurnDriver>;
+    fn driver_if_exists(&self, cid: &str) -> Option<Arc<ConversationTurnDriver>>;
     fn live_running_cids(&self) -> HashSet<String>;
     fn schedule_post_turn_drain(&self, cid: &str);
     fn drain_one_follow_up(&self, cid: String) -> BoxFuture<()>;
@@ -55,6 +62,13 @@ pub(crate) trait ExecutionHost: Send + Sync {
         args: Value,
         call_cancel: watch::Receiver<bool>,
         batch_abort: watch::Receiver<bool>,
+    ) -> BoxFuture<Result<Value>>;
+    fn delegate_conversation(
+        &self,
+        caller_cid: String,
+        caller_turn_id: String,
+        call_ref: String,
+        args: Value,
     ) -> BoxFuture<Result<Value>>;
     fn cancel_conversation(
         &self,
@@ -207,6 +221,7 @@ pub(crate) struct ConversationTurnDriver {
     pub(in crate::runtime::execution) cid: String,
     pub(in crate::runtime::execution) quota_tracker: TurnQuotaTracker,
     pub(in crate::runtime::execution) running: AtomicBool,
+    pub(in crate::runtime::execution) in_delegation_gate_wait: AtomicBool,
     pub(in crate::runtime::execution) active_suspend_count: AtomicUsize,
     pub(in crate::runtime::execution) cancel_tx: watch::Sender<bool>,
     pub(in crate::runtime::execution) cancel_rx: watch::Receiver<bool>,
@@ -231,6 +246,7 @@ impl ConversationTurnDriver {
             cid,
             quota_tracker: TurnQuotaTracker::new(),
             running: AtomicBool::new(false),
+            in_delegation_gate_wait: AtomicBool::new(false),
             active_suspend_count: AtomicUsize::new(0),
             cancel_tx,
             cancel_rx,
@@ -265,6 +281,10 @@ impl ConversationTurnDriver {
 
     pub(crate) fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_in_delegation_gate_wait(&self) -> bool {
+        self.in_delegation_gate_wait.load(Ordering::SeqCst)
     }
 
     pub(crate) fn phase(&self) -> String {
@@ -488,6 +508,12 @@ impl ConversationTurnDriver {
         let _ = self.interrupt_tx.send(false);
     }
 
+    /// Clear only the in-memory `steer_queue` (used by `interrupt(reclaimQueuedInputs: true)`).
+    pub(crate) fn clear_steer_queue_locked(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.steer_queue.clear();
+    }
+
     pub(crate) fn start_turn(
         self: &Arc<Self>,
         turn_id: String,
@@ -562,10 +588,7 @@ impl ConversationTurnDriver {
                     return Ok(load_evidence_value(ev, self.core.artifacts_dir())?
                         .map(|output| SettleCandidate::Contract { output }));
                 }
-                if tail["role"].as_str() == Some("assistant")
-                    && tail.get("toolCalls").is_none()
-                    && tail["synthetic"].as_bool() != Some(true)
-                {
+                if tail["role"].as_str() == Some("assistant") && tail.get("toolCalls").is_none() {
                     return Ok(Some(SettleCandidate::Reply {
                         text: tail["content"].as_str().unwrap_or_default().to_owned(),
                         model: tail["model"].as_str().unwrap_or_default().to_owned(),
@@ -977,35 +1000,97 @@ impl ConversationTurnDriver {
             if let Some(obj) = upd_conv.as_object_mut() {
                 obj.remove("pauseReason");
                 obj.remove("pauseNote");
+                obj.remove("activeTurnId");
             }
-            let ephemeral_close = upd_conv["retention"].as_str() == Some("ephemeral");
+
+            // Settle any `running` formal delegation bound to this target turn FIRST so ephemeral
+            // auto-close preserves the real terminal outcome (`completed`) rather than `"closed"`.
+            let records_snap = st.journal.working_set().clone();
+            let reply_text = if output_kind == "reply" {
+                output.as_str().unwrap_or_default()
+            } else {
+                ""
+            };
+            let contract_opt = (output_kind == "contract").then_some(&output);
+            let del_outcome =
+                build_completed_delegation_outcome(output_kind, reply_text, contract_opt);
+            let mut graph_edges_to_remove = settle_delegations_for_target_turn_locked(
+                &records_snap,
+                &self.cid,
+                turn_id,
+                "completed",
+                del_outcome,
+                None,
+                &stamp,
+                &mut changes,
+            );
+            let already_settled: HashSet<String> = graph_edges_to_remove.iter().cloned().collect();
+            graph_edges_to_remove.extend(collect_outbound_unsettled_delegation_refs(
+                &records_snap,
+                &self.cid,
+                turn_id,
+            ));
+
+            let root_cid = SessionCore::root_conversation_id_locked(st);
+            let ephemeral_close =
+                upd_conv["retention"].as_str() == Some("ephemeral") && self.cid != root_cid;
             if ephemeral_close {
-                let records_snap = st.journal.working_set().clone();
-                SessionCore::append_close_cleanup_locked(
-                    &records_snap,
-                    &self.cid,
-                    &stamp,
-                    &mut changes,
+                let mut plan = crate::runtime::host::BoundedSettlementPlan::new(
+                    true,
+                    "conversation-turn",
                 );
+                let closed_set = HashSet::from([self.cid.clone()]);
                 self.clear_pending_queues_locked();
                 upd_conv["lifecycle"] = json!("closed");
                 upd_conv["closedAt"] = json!(stamp);
-                upd_conv["stagedBackfills"] = json!([]);
-                let closed_set = HashSet::from([self.cid.clone()]);
+                upd_conv["stagedEvents"] = json!([]);
+                upd_conv["updatedAt"] = json!(stamp);
+
+                // Phase 1: seal conversation closed + foreground reset first!
+                plan.phase1_close_seals.push(conversation_change(upd_conv));
                 SessionCore::maybe_reset_foreground_on_close_locked(
                     st,
                     &closed_set,
                     &stamp,
+                    &mut plan.phase1_close_seals,
+                );
+
+                // Phase 3: turn completion, delegations, and compact cancel tombstones.
+                plan.phase3_settlements.extend(changes);
+                plan.phase3_settlements.push(turn_change(turn_rec));
+                SessionCore::append_close_cleanup_locked(
+                    &records_snap,
+                    &self.cid,
+                    &stamp,
+                    &mut plan.phase3_settlements,
+                );
+                graph_edges_to_remove.extend(settle_delegations_on_close_locked(
+                    &records_snap,
+                    &closed_set,
+                    &already_settled,
+                    &stamp,
+                    &mut plan.phase3_settlements,
+                ));
+                st.commit_bounded_settlement(plan)?;
+            } else {
+                // Global Schema v7 invariant: `lifecycle == "idle" => stagedEvents.is_empty()`.
+                materialize_staged_events_into_changes(
+                    &self.cid,
+                    &mut upd_conv,
+                    Some(turn_id),
+                    Some(request_id),
+                    &stamp,
                     &mut changes,
                 );
-            } else {
                 upd_conv["lifecycle"] = json!("idle");
+                upd_conv["updatedAt"] = json!(stamp);
+                changes.push(turn_change(turn_rec));
+                changes.push(conversation_change(upd_conv));
+                st.commit_with_timeline_point(&changes, "conversation-turn")?;
             }
-            upd_conv["updatedAt"] = json!(stamp);
-
-            changes.push(turn_change(turn_rec));
-            changes.push(conversation_change(upd_conv));
-            st.commit_with_timeline_point(&changes, "conversation-turn")?;
+            self.host
+                .wait_graph()
+                .remove_delegation_edges(&graph_edges_to_remove);
             Ok(())
         })?;
         self.core.notify_state_change();
@@ -1151,42 +1236,109 @@ impl ConversationTurnDriver {
             if let Some(d) = details {
                 turn_err["details"] = d.clone();
             }
-            turn_rec["error"] = turn_err;
+            turn_rec["error"] = turn_err.clone();
             turn_rec["finishedAt"] = json!(stamp);
 
+            let records_snap = st.journal.working_set().clone();
+            let del_outcome = build_terminal_delegation_outcome("failed", Some(&turn_err), None);
+            let mut graph_edges_to_remove = settle_delegations_for_target_turn_locked(
+                &records_snap,
+                &self.cid,
+                turn_id,
+                "failed",
+                del_outcome,
+                None,
+                &stamp,
+                &mut changes,
+            );
+            let already_settled: HashSet<String> = graph_edges_to_remove.iter().cloned().collect();
+            graph_edges_to_remove.extend(collect_outbound_unsettled_delegation_refs(
+                &records_snap,
+                &self.cid,
+                turn_id,
+            ));
+
+            let orig_msg_count = conv["messageCount"].as_u64().unwrap_or(0);
             let mut upd_conv = conv;
             upd_conv["messageCount"] = json!(cursor);
             if let Some(obj) = upd_conv.as_object_mut() {
                 obj.remove("pauseReason");
                 obj.remove("pauseNote");
+                obj.remove("activeTurnId");
             }
-            if upd_conv["retention"].as_str() == Some("ephemeral") {
-                let records_snap = st.journal.working_set().clone();
-                SessionCore::append_close_cleanup_locked(
-                    &records_snap,
-                    &self.cid,
-                    &stamp,
-                    &mut changes,
+            let root_cid = SessionCore::root_conversation_id_locked(st);
+            if upd_conv["retention"].as_str() == Some("ephemeral") && self.cid != root_cid {
+                let mut plan = crate::runtime::host::BoundedSettlementPlan::new(
+                    true,
+                    "conversation-turn",
                 );
+                let closed_set = HashSet::from([self.cid.clone()]);
                 self.clear_pending_queues_locked();
                 upd_conv["lifecycle"] = json!("closed");
                 upd_conv["closedAt"] = json!(stamp);
-                upd_conv["stagedBackfills"] = json!([]);
-                let closed_set = HashSet::from([self.cid.clone()]);
+                upd_conv["stagedEvents"] = json!([]);
+                upd_conv["updatedAt"] = json!(stamp);
+
+                // Phase 1: seal closed with pre-receipt messageCount + reset foreground.
+                let mut seal_conv = upd_conv.clone();
+                seal_conv["messageCount"] = json!(orig_msg_count);
+                plan.phase1_close_seals.push(conversation_change(seal_conv));
                 SessionCore::maybe_reset_foreground_on_close_locked(
                     st,
                     &closed_set,
                     &stamp,
+                    &mut plan.phase1_close_seals,
+                );
+
+                // Split any unpaired tool receipts into Phase 2 paired with `upd_conv`.
+                let mut receipt_changes = Vec::new();
+                for ch in changes {
+                    if ch["id"]
+                        .as_str()
+                        .is_some_and(|id| crate::records::conversation::parse_message_key(id).is_some())
+                    {
+                        receipt_changes.push(ch);
+                    } else {
+                        plan.phase3_settlements.push(ch);
+                    }
+                }
+                if !receipt_changes.is_empty() {
+                    plan.phase2_paired_receipt_groups
+                        .push((receipt_changes, upd_conv));
+                }
+                plan.phase3_settlements.push(turn_change(turn_rec));
+                SessionCore::append_close_cleanup_locked(
+                    &records_snap,
+                    &self.cid,
+                    &stamp,
+                    &mut plan.phase3_settlements,
+                );
+                graph_edges_to_remove.extend(settle_delegations_on_close_locked(
+                    &records_snap,
+                    &closed_set,
+                    &already_settled,
+                    &stamp,
+                    &mut plan.phase3_settlements,
+                ));
+                st.commit_bounded_settlement(plan)?;
+            } else {
+                materialize_staged_events_into_changes(
+                    &self.cid,
+                    &mut upd_conv,
+                    Some(turn_id),
+                    Some(request_id),
+                    &stamp,
                     &mut changes,
                 );
-            } else {
                 upd_conv["lifecycle"] = json!("idle");
+                upd_conv["updatedAt"] = json!(stamp);
+                changes.push(turn_change(turn_rec));
+                changes.push(conversation_change(upd_conv));
+                st.commit_with_timeline_point(&changes, "conversation-turn")?;
             }
-            upd_conv["updatedAt"] = json!(stamp);
-
-            changes.push(turn_change(turn_rec));
-            changes.push(conversation_change(upd_conv));
-            st.commit_with_timeline_point(&changes, "conversation-turn")?;
+            self.host
+                .wait_graph()
+                .remove_delegation_edges(&graph_edges_to_remove);
             Ok(())
         });
         if !cancelled_interactions.is_empty() {

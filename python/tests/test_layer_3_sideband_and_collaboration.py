@@ -164,7 +164,7 @@ def test_p0_9_and_p1_9_collaboration_ask_closed_send_artifact_ownership_and_3nod
             ask_facts = [f for f in sess.tool_facts("main") if f["name"] == "conversation_ask"]
             assert ask_facts[-1]["status"] == "succeeded"
             assert len(e1.messages()) == before_e1_msgs
-            assert e1.record()["stagedBackfills"] == []
+            assert e1.record()["stagedEvents"] == []
 
             # Sideband model whitelist enforcement + seal check!
             with pytest.raises(ServiceError) as exc_wl:
@@ -180,7 +180,7 @@ def test_p0_9_and_p1_9_collaboration_ask_closed_send_artifact_ownership_and_3nod
             await sess.conversations.foreground().sideband(directive_prompt="check seal", on_complete=capture_commit)
             assert leaked_commit is not None
             with pytest.raises(ServiceError) as exc_seal:
-                leaked_commit.record_synthetic_exchange({"callId": "x"})
+                leaked_commit.record_event({"event": "conversation_consulted", "content": "x"})
             assert exc_seal.value.code == "sideband-sealed"
 
             # Artifact ownership: peer CANNOT read main's artifact BEFORE inbox delivery, CAN read AFTER!
@@ -195,10 +195,10 @@ def test_p0_9_and_p1_9_collaboration_ask_closed_send_artifact_ownership_and_3nod
             p1_ra1 = next(f for f in sess.tool_facts("p1") if f["name"] == "read_artifact")
             assert p1_ra1["status"] == "failed" and p1_ra1["error"]["code"] == "artifact-not-found"
 
-            # Now send artifact ref via conversation_send (auto-wakes p1 and delivers inbox as synthetic exchange!)
+            # Now send artifact ref via conversation_send (auto-wakes p1 and delivers inbox as native role:"event"!)
             await sess.submit(f"send artifact:{prod_ref}")
             await sess.when_idle()
-            assert any(m.get("synthetic") is True and m.get("name") == "conversation_inbox_delivery" for m in p1.messages())
+            assert any(m.get("role") == "event" and m.get("event") == "conversation_inbox_delivery" for m in p1.messages())
 
             await p1.submit(f"read artifact:{prod_ref}")
             await sess.when_idle()

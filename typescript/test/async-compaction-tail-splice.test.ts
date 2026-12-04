@@ -26,8 +26,8 @@ test('background compaction runs detached at soft watermark, splices concurrent 
       return {
         text: JSON.stringify({
           spans: [
-            { action: 'compact', startUnitId: first, endUnitId: compactEnd, summary: 'Compact summary of early discussion.' },
-            { action: 'keep', startUnitId: last, endUnitId: last },
+            { action: 'compact', startUnitId: first, endUnitId: compactEnd, summary: 'Compact summary of early discussion.', preservedRefs: null },
+            { action: 'keep', startUnitId: last, endUnitId: last, summary: null, preservedRefs: null },
           ],
         }),
         stop: 'stop',

@@ -203,6 +203,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
                 "conversation_close",
                 "conversation_observe",
                 "conversation_ask",
+                "conversation_delegate",
                 "conversation_send",
             ]
             assert "conversation_spawn" in t1["sys"]
@@ -217,12 +218,18 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
             assert tp["tools"] == []
             assert "conversation_close" not in tp["sys"] and "conversation_spawn" not in tp["sys"]
 
-            # Tier 3: leaf with allowCommunication=True and zero descendants -> ONLY observe/ask/send, NO spawn/cancel/close!
+            # Tier 3: leaf with allowCommunication=True and zero descendants -> ONLY observe/ask/delegate/send, NO spawn/cancel/close!
             leaf_h = await sess.create_conversation(profile_id="leaf_comm", parent_id="main", conversation_id="leaf1")
             await leaf_h.submit("TIER3:check")
             await sess.when_idle(timeout_s=5.0)
             t3 = captured["TIER3"][-1]
-            assert t3["tools"] == ["read_artifact", "conversation_observe", "conversation_ask", "conversation_send"]
+            assert t3["tools"] == [
+                "read_artifact",
+                "conversation_observe",
+                "conversation_ask",
+                "conversation_delegate",
+                "conversation_send",
+            ]
             assert "conversation_spawn" not in t3["sys"]
             assert "conversation_cancel" not in t3["sys"]
             assert "conversation_close" not in t3["sys"]
@@ -255,6 +262,7 @@ def test_monotonic_sticky_mounting_and_three_tier_layer4a_prompts(tmp_path: Path
                 "conversation_close",
                 "conversation_observe",
                 "conversation_ask",
+                "conversation_delegate",
                 "conversation_send",
             ]
             assert t2_step1["tools"] == expected_t2_tools
@@ -505,11 +513,11 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
             await asyncio.wait_for(p_hitl_created.wait(), timeout=5.0)
             await h_p.submit("queued-followup-on-P")
 
-            # Plant queued inbox, stagedBackfills, orphaned pending turn/compaction/recall attempts,
+            # Plant queued inbox, stagedEvents, orphaned pending turn/compaction/recall attempts,
             # AND a legitimate concurrent read-only sideband/probe pending attempt on P!
             stamp = now()
             p_cur = dict(sess.get_conversation("P"))
-            p_cur["stagedBackfills"] = [{"toolName": "conversation_consulted", "arguments": {}, "result": {"a": 1}}]
+            p_cur["stagedEvents"] = [{"event": "conversation_consulted", "content": '{"a":1}', "createdAt": stamp}]
             sess.commit_changes([
                 conversation_change(p_cur),
                 inbox_change("P", {
@@ -578,7 +586,7 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
             # Verify full subtree closure penetrating closed intermediate E -> G!
             assert closed_p["lifecycle"] == "closed" and isinstance(closed_p.get("closedAt"), str)
             assert h_g.record()["lifecycle"] == "closed"
-            assert h_p.record()["stagedBackfills"] == []
+            assert h_p.record()["stagedEvents"] == []
             assert sess.conversations.foreground().id == "main"
             assert sess.interactions.list_pending("P") == []
             assert load_pending_directives(sess.records, "P", only_queued=True) == []
@@ -705,62 +713,69 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
             assert sess.is_busy() is True
 
             # Verify ALL mutation / coordination / timeline paths blocked while closing barrier is held:
-            for fn in (
-                lambda: h_p.submit("blocked"),
-                lambda: h_p.directive("steer", [{"type": "message", "content": "blocked"}]),
-                lambda: h_p.resume(),
-                lambda: sess.create_conversation(profile_id="pers", parent_id="P"),
-                lambda: sess.compact("P"),
-                lambda: sess.conversations.set_foreground("P"),
-                lambda: sess.conversations.reparent("P", "OTHER"),
-                lambda: sess.conversations.reparent("OTHER", "P"),
-            ):
-                with pytest.raises(ServiceError) as exc_b:
-                    await fn()
-                assert exc_b.value.code == "conversation-closed" and exc_b.value.status == 409
+            try:
+                for fn in (
+                    lambda: h_p.submit("blocked"),
+                    lambda: h_p.directive("steer", [{"type": "message", "content": "blocked"}]),
+                    lambda: h_p.resume(),
+                    lambda: sess.create_conversation(profile_id="pers", parent_id="P"),
+                    lambda: sess.compact("P"),
+                    lambda: sess.conversations.set_foreground("P"),
+                ):
+                    with pytest.raises(ServiceError) as exc_b:
+                        await fn()
+                    assert exc_b.value.code == "conversation-closed" and exc_b.value.status == 409
 
-            with pytest.raises(ServiceError) as exc_pe:
-                await sess.post_event(source="sys", content="blocked", conversation_id="P")
-            assert exc_pe.value.code == "target-closed" and exc_pe.value.details == {"conversationId": "P"}
+                for rep_fn in (
+                    lambda: sess.conversations.reparent("P", "OTHER"),
+                    lambda: sess.conversations.reparent("OTHER", "P"),
+                ):
+                    with pytest.raises(ServiceError) as exc_rep:
+                        await rep_fn()
+                    assert exc_rep.value.code == "conversation-closed" and exc_rep.value.status == 409
 
-            with pytest.raises(ServiceError) as exc_rw:
-                await sess.rewind(point_id=sp_id)
-            assert exc_rw.value.code == "rewind-busy" and exc_rw.value.status == 409
+                with pytest.raises(ServiceError) as exc_pe:
+                    await sess.post_event(source="sys", content="blocked", conversation_id="P")
+                assert exc_pe.value.code == "target-closed" and exc_pe.value.details == {"conversationId": "P"}
 
-            with pytest.raises(ServiceError) as exc_rb:
-                await sess.rebind()
-            assert exc_rb.value.code == "session-busy" and exc_rb.value.status == 409
+                with pytest.raises(ServiceError) as exc_rw:
+                    await sess.rewind(point_id=sp_id)
+                assert exc_rw.value.code == "rewind-busy" and exc_rw.value.status == 409
 
-            # SidebandCommit skips recording synthetic exchange while target is in closing barrier!
-            sb_commit = SidebandCommit(target_closed=False, is_target_blocked=lambda: sess.is_closing("P"))
-            sb_commit.record_synthetic_exchange({"toolName": "conversation_consulted", "arguments": {}, "result": {}})
-            assert sb_commit.synthetic_exchanges == []
+                with pytest.raises(ServiceError) as exc_rb:
+                    await sess.rebind()
+                assert exc_rb.value.code == "session-busy" and exc_rb.value.status == 409
 
-            # when_idle waits while closing barrier is active!
-            idle_task = asyncio.create_task(sess.when_idle(timeout_s=5.0))
-            await asyncio.sleep(0.05)
-            assert not idle_task.done()
+                # SidebandCommit skips recording runtime event while target is in closing barrier!
+                sb_commit = SidebandCommit(target_closed=False, is_target_blocked=lambda: sess.is_closing("P"))
+                sb_commit.record_event({"event": "conversation_consulted", "content": "{}"})
+                assert sb_commit.events == []
 
-            # Overlapping close("C") runs & completes while close("P") is still paused;
-            # ref-count on "C" MUST stay >= 1 until close("P") ALSO exits!
-            await sess.conversations.close("C")
-            assert h_c.record()["lifecycle"] == "closed"
-            assert sess.is_closing("C") is True  # close("P") still holds ref-count 1!
-            assert sess.is_closing("P") is True
+                # when_idle waits while closing barrier is active!
+                idle_task = asyncio.create_task(sess.when_idle(timeout_s=5.0))
+                await asyncio.sleep(0.05)
+                assert not idle_task.done()
 
-            # Release close("P") -> barrier clears cleanly, when_idle finishes!
-            release_abort.set()
+                # Overlapping close("C") runs & completes while close("P") is still paused;
+                # ref-count on "C" MUST stay >= 1 until close("P") ALSO exits!
+                await sess.conversations.close("C")
+                assert h_c.record()["lifecycle"] == "closed"
+                assert sess.is_closing("C") is True  # close("P") still holds ref-count 1!
+                assert sess.is_closing("P") is True
+            finally:
+                # Release close("P") -> barrier clears cleanly, when_idle finishes!
+                release_abort.set()
             await close_p_task
             await idle_task
             assert sess.has_any_closing() is False
             assert h_p.record()["lifecycle"] == "closed"
 
-            # Ephemeral auto-close completeness: cancels queued directives, queued inbox, clears stagedBackfills, resets foreground!
+            # Ephemeral auto-close completeness: cancels queued directives, queued inbox, clears stagedEvents, resets foreground!
             h_eph = await sess.create_conversation(profile_id="eph", parent_id="main", conversation_id="EPH1")
             await sess.conversations.set_foreground("EPH1")
             e_cur = dict(sess.get_conversation("EPH1"))
-            e_cur["stagedBackfills"] = [{"toolName": "conversation_consulted", "arguments": {}, "result": {"z": 1}}]
             stamp = now()
+            e_cur["stagedEvents"] = [{"event": "conversation_consulted", "content": '{"z":1}', "createdAt": stamp}]
             sess.commit_changes([
                 conversation_change(e_cur),
                 pending_directive_change({
@@ -787,7 +802,7 @@ def test_refcounted_closing_barrier_overlapping_close_and_ephemeral_cleanup(tmp_
             await h_eph.submit("finish ephemeral")
             await sess.when_idle(timeout_s=5.0)
             assert h_eph.record()["lifecycle"] == "closed"
-            assert h_eph.record()["stagedBackfills"] == []
+            assert h_eph.record()["stagedEvents"] == []
             assert load_pending_directives(sess.records, "EPH1", only_queued=True) == []
             assert load_queued_inbox(sess.records, "EPH1") == []
             assert sess.conversations.foreground().id == "main"

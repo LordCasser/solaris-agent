@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::records::synthetic::build_compaction_anchor_pair;
+use crate::records::runtime_event::{
+    build_compacted_context_anchor_event, staged_event_to_transient_message,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct LogicalUnit {
     pub unit_id: String,
-    pub kind: String, // "raw" | "compact"
+    pub kind: String, // "raw" | "event" | "compact"
     pub start_msg_index: u64,
     pub end_msg_index: u64,
     pub messages: Vec<Value>,
@@ -90,9 +92,10 @@ pub(crate) fn segment_raw_units(messages: &[Value], start_ordinal: u64) -> (Vec<
         let uid = format!("u_{ordinal}");
         let mut ranges = BTreeMap::new();
         ranges.insert(uid.clone(), (idx, idx));
+        let unit_kind = if role == "event" { "event" } else { "raw" };
         units.push(LogicalUnit {
             unit_id: uid,
-            kind: "raw".to_owned(),
+            kind: unit_kind.to_owned(),
             start_msg_index: idx,
             end_msg_index: idx,
             messages: vec![msg.clone()],
@@ -168,9 +171,16 @@ pub(crate) fn build_logical_units(
                             }
                             let mut r = BTreeMap::new();
                             r.insert(uid.to_owned(), (s_idx, e_idx));
+                            let unit_kind = if grp.len() == 1
+                                && grp[0]["role"].as_str() == Some("event")
+                            {
+                                "event"
+                            } else {
+                                "raw"
+                            };
                             units.push(LogicalUnit {
                                 unit_id: uid.to_owned(),
-                                kind: "raw".to_owned(),
+                                kind: unit_kind.to_owned(),
                                 start_msg_index: s_idx,
                                 end_msg_index: e_idx,
                                 messages: grp,
@@ -204,7 +214,7 @@ pub(crate) fn build_logical_units(
                         .flatten()
                         .filter_map(|v| v.as_str().map(str::to_owned))
                         .collect();
-                    let (a_msg, t_msg) = build_compaction_anchor_pair(
+                    let anchor_msg = build_compacted_context_anchor_event(
                         &sid,
                         &start_uid,
                         &end_uid,
@@ -219,7 +229,7 @@ pub(crate) fn build_logical_units(
                         kind: "compact".to_owned(),
                         start_msg_index: s_idx,
                         end_msg_index: e_idx,
-                        messages: vec![a_msg, t_msg],
+                        messages: vec![anchor_msg],
                         unit_ranges: ranges,
                         summary_id: Some(sid),
                         start_unit_id: Some(start_uid),
@@ -281,7 +291,7 @@ pub(crate) fn trim_compaction_view_to_messages(
 pub(crate) fn project_effective_messages(
     messages: &[Value],
     compaction_view: Option<&Value>,
-    staged_backfills: &[Value],
+    staged_events: &[Value],
 ) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(view) = compaction_view {
@@ -319,16 +329,14 @@ pub(crate) fn project_effective_messages(
                             .flatten()
                             .filter_map(|v| v.as_str().map(str::to_owned))
                             .collect();
-                        let (a_msg, t_msg) = build_compaction_anchor_pair(
+                        out.push(build_compacted_context_anchor_event(
                             sid,
                             start_uid,
                             end_uid,
                             summary,
                             &preserved,
                             &covered,
-                        );
-                        out.push(a_msg);
-                        out.push(t_msg);
+                        ));
                     }
                     _ => {}
                 }
@@ -343,28 +351,10 @@ pub(crate) fn project_effective_messages(
         out.extend(messages.iter().cloned());
     }
 
-    for ex in staged_backfills {
-        out.push(json!({
-            "role": "assistant",
-            "content": "",
-            "blocks": [],
-            "synthetic": true,
-            "toolCalls": [{
-                "id": ex["callId"],
-                "callRef": ex["callRef"],
-                "name": ex["toolName"],
-                "arguments": ex["arguments"],
-            }],
-        }));
-        out.push(json!({
-            "role": "tool",
-            "content": ex["result"],
-            "callId": ex["callId"],
-            "callRef": ex["callRef"],
-            "name": ex["toolName"],
-            "isError": ex["isError"].as_bool().unwrap_or(false),
-            "synthetic": true,
-        }));
+    for ev in staged_events {
+        if ev.is_object() {
+            out.push(staged_event_to_transient_message(ev));
+        }
     }
     out
 }

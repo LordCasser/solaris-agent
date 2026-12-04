@@ -56,6 +56,7 @@ export type ObserveItem = {
   readonly pauseReason?: ConversationRecord['pauseReason'];
   readonly pauseNote?: string;
   readonly activeTurnId: string | null;
+  readonly lastTurnId?: string;
   readonly lastTurnStatus?: TurnRecord['status'];
   readonly lastTurnOutput?: unknown;
   readonly lastTurnError?: TurnRecord['error'];
@@ -78,6 +79,7 @@ export type ObservePort = {
   readonly waitGraph: DependencyWaitGraph;
   resolveTargetIds(requested?: readonly string[]): string[];
   snapshotItem(conversationId: string): ObserveItem | undefined;
+  hasUnseenSettledDelegation?(targetIds: readonly string[]): boolean;
   hasQueuedInbox(conversationId: string): boolean;
   hasExternalBoundary(): boolean;
   onExternalBoundary(wake: () => void): () => void;
@@ -110,7 +112,7 @@ export async function runConversationObserve(
     return { reason: 'snapshot', conversations: collect() };
   }
 
-  const releaseEdge = preAcquiredRelease ?? port.waitGraph.tryAcquireWaitEdge(port.callerId, targetIds);
+  const releaseEdge = preAcquiredRelease ?? port.waitGraph.tryAcquireWaitEdge(port.callerId, targetIds, { includeDelegations: true });
   try {
     const initialParents = new Map<string, string | null>();
     for (const item of collect()) {
@@ -121,7 +123,7 @@ export async function runConversationObserve(
 
     while (true) {
       if (port.signal.aborted) {
-        throw new ServiceError('cancelled');
+        throw new ServiceError('cancelled', 499);
       }
       const items = collect();
       // Wake source 1: any target settled (idle / paused / closed)
@@ -131,6 +133,10 @@ export async function runConversationObserve(
       // Wake source 1b: any target reparented
       if (items.some(item => initialParents.get(item.conversationId) !== item.parentId)) {
         return { reason: 'reparented', conversations: items };
+      }
+      // Wake source 1c: any unseen settled delegation owned by caller's active turn targeting targetIds
+      if (port.hasUnseenSettledDelegation?.(targetIds) === true) {
+        return { reason: 'settled', conversations: items };
       }
       // Wake source 2: inbound cross-conversation `send` for caller
       if (port.hasQueuedInbox(port.callerId)) {

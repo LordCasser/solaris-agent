@@ -18,8 +18,11 @@ use crate::runtime::tools::image_artifact::{
 use crate::runtime::tools::registry::conversation_pool_boundary_tools;
 use crate::definitions::ProfileDefinition;
 use crate::errors::{Error, Result};
-use crate::surface::EffectiveSurface;
 use crate::surface::skills::{effective_allowed_skill_ids, validate_explicit_skill_ids};
+use crate::surface::{
+    BindingFallbackPhase, BindingFallbackPolicy, EffectiveSurface, HostSurfaceSnapshot,
+    resolve_baseline_before_explicit_behaviors, resolve_binding_with_fallback,
+};
 
 /// Strongly-typed helper enum for constructing Directive behaviors (e.g. `Tools(None)` -> `{"type":"tools","tools":null}`).
 #[derive(Clone, Debug, PartialEq)]
@@ -278,11 +281,13 @@ pub(crate) fn apply_persisted_images(behaviors: &mut [Value], stored: &HashMap<S
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn normalize_and_validate_directive(
+    session_id: &str,
     control: &str,
     behaviors: &[Value],
     conv: &Value,
     profile: &ProfileDefinition,
     surface: &EffectiveSurface,
+    binding_fallback: &BindingFallbackPolicy,
     pending_directives: &[Value],
     current_request_id: Option<&str>,
     cancel_running_tools: bool,
@@ -608,53 +613,69 @@ pub(crate) fn normalize_and_validate_directive(
 
     if control != "cancel" {
         // Pre-flight validate merged target binding B_next BEFORE any state mutation or stream abort!
-        // Project pending `interrupt`/`steer` deltas first (matching BoundaryCommit order),
-        // then for `followUp` also project queued `followUp` deltas in strict FIFO order.
-        let mut cur_binding = conv["activeBinding"].clone();
-        let provs = surface.providers();
-        for pd in pending_directives {
-            if pd["control"].as_str() != Some("interrupt") {
-                continue;
-            }
-            if current_request_id.is_some()
-                && pd["requestId"].as_str() == current_request_id
-            {
-                break;
-            }
-            if let Some(p_behaviors) = pd["behaviors"].as_array()
-                && !p_behaviors.is_empty()
-            {
-                cur_binding = apply_binding_behaviors(
-                    &cur_binding,
-                    p_behaviors,
-                    Some(profile),
-                    Some(provs),
-                );
-            }
-        }
-        for pd in pending_directives {
-            if pd["control"].as_str() != Some("steer") {
-                continue;
-            }
-            if current_request_id.is_some()
-                && pd["requestId"].as_str() == current_request_id
-            {
-                break;
-            }
-            if let Some(p_behaviors) = pd["behaviors"].as_array()
-                && !p_behaviors.is_empty()
-            {
-                cur_binding = apply_binding_behaviors(
-                    &cur_binding,
-                    p_behaviors,
-                    Some(profile),
-                    Some(provs),
-                );
-            }
-        }
-        if control == "followUp" && conv["lifecycle"].as_str() != Some("paused") {
+        // Replay persisted `activeBinding` + queued persisted `pending-directive`s with
+        // `binding_fallback`, then apply caller's explicit `normalized` behaviors and validate
+        // strictly (explicit bad caller args ALWAYS fail with 400).
+        let cid = conv["conversationId"].as_str().unwrap_or_default();
+        let explicit_empty_effort = normalized.iter().any(|b| {
+            b["type"].as_str() == Some("effort")
+                && b.get("effort").and_then(Value::as_str) == Some("")
+        });
+        let explicit_max_out_opt = normalized
+            .iter()
+            .find(|b| b["type"].as_str() == Some("maxOutputTokens"))
+            .and_then(|b| b["maxOutputTokens"].as_u64());
+
+        let project_and_validate = |target_snap: &HostSurfaceSnapshot,
+                                    target_prof: &ProfileDefinition|
+         -> Result<(String, Value)> {
+            let provs = &target_snap.providers;
+            let mut cur_binding = conv["activeBinding"].clone();
+            let mut has_queued_deltas = false;
+
+            let mut replay_pd = |pd: &Value, binding: &mut Value| -> Result<()> {
+                if let Some(p_behaviors) = pd["behaviors"].as_array()
+                    && !p_behaviors.is_empty()
+                {
+                    if !has_queued_deltas {
+                        let resolved = resolve_binding_with_fallback(
+                            target_snap,
+                            binding_fallback,
+                            BindingFallbackPhase::Execution,
+                            session_id,
+                            cid,
+                            target_prof,
+                            binding,
+                        )?;
+                        if let Some(upd) = resolved.updated_active_binding {
+                            *binding = upd;
+                        }
+                        has_queued_deltas = true;
+                    }
+                    *binding = apply_binding_behaviors(
+                        binding,
+                        p_behaviors,
+                        Some(target_prof),
+                        Some(provs),
+                    );
+                    let resolved_after = resolve_binding_with_fallback(
+                        target_snap,
+                        binding_fallback,
+                        BindingFallbackPhase::Execution,
+                        session_id,
+                        cid,
+                        target_prof,
+                        binding,
+                    )?;
+                    if let Some(upd) = resolved_after.updated_active_binding {
+                        *binding = upd;
+                    }
+                }
+                Ok(())
+            };
+
             for pd in pending_directives {
-                if pd["control"].as_str() != Some("followUp") {
+                if pd["control"].as_str() != Some("interrupt") {
                     continue;
                 }
                 if current_request_id.is_some()
@@ -662,56 +683,79 @@ pub(crate) fn normalize_and_validate_directive(
                 {
                     break;
                 }
-                if let Some(p_behaviors) = pd["behaviors"].as_array()
-                    && !p_behaviors.is_empty()
+                replay_pd(pd, &mut cur_binding)?;
+            }
+            for pd in pending_directives {
+                if pd["control"].as_str() != Some("steer") {
+                    continue;
+                }
+                if current_request_id.is_some()
+                    && pd["requestId"].as_str() == current_request_id
                 {
-                    cur_binding = apply_binding_behaviors(
-                        &cur_binding,
-                        p_behaviors,
-                        Some(profile),
-                        Some(provs),
-                    );
+                    break;
+                }
+                replay_pd(pd, &mut cur_binding)?;
+            }
+            if control == "followUp" && conv["lifecycle"].as_str() != Some("paused") {
+                for pd in pending_directives {
+                    if pd["control"].as_str() != Some("followUp") {
+                        continue;
+                    }
+                    if current_request_id.is_some()
+                        && pd["requestId"].as_str() == current_request_id
+                    {
+                        break;
+                    }
+                    replay_pd(pd, &mut cur_binding)?;
                 }
             }
-        }
-        cur_binding = apply_binding_behaviors(
-            &cur_binding,
-            &normalized,
-            Some(profile),
-            Some(provs),
-        );
-        let eff_model = cur_binding["model"]
-            .as_str()
-            .unwrap_or(&profile.models.default);
-        let explicit_empty_effort = normalized.iter().any(|b| {
-            b["type"].as_str() == Some("effort")
-                && b.get("effort").and_then(Value::as_str) == Some("")
-        });
-        let eff_effort = if explicit_empty_effort {
-            Some("")
-        } else {
-            resolve_effective_effort(&cur_binding)
+
+            let (base_binding, _) = resolve_baseline_before_explicit_behaviors(
+                target_snap,
+                binding_fallback,
+                BindingFallbackPhase::Execution,
+                session_id,
+                cid,
+                target_prof,
+                &cur_binding,
+                &normalized,
+            )?;
+            let next_binding = apply_binding_behaviors(
+                &base_binding,
+                &normalized,
+                Some(target_prof),
+                Some(provs),
+            );
+            let eff_model = next_binding["model"]
+                .as_str()
+                .unwrap_or(&target_prof.models.default);
+            let eff_effort = if explicit_empty_effort {
+                Some("")
+            } else {
+                resolve_effective_effort(&next_binding)
+            };
+            let (_provider, entry, _resolved_max) = validate_model_for_profile(
+                target_prof,
+                provs,
+                eff_model,
+                eff_effort,
+                explicit_max_out_opt,
+            )?;
+            Ok((eff_model.to_owned(), entry.clone()))
         };
-        let eff_max_out = cur_binding["maxOutputTokens"].as_u64();
-        let (_provider, entry, _resolved_max) =
-            validate_model_for_profile(profile, provs, eff_model, eff_effort, eff_max_out)?;
+
+        let (eff_model, entry) = project_and_validate(&surface.core, profile)?;
         // Dual-surface active validation: when a pinned core snapshot differs from the live surface
         // (active steer/interrupt after `update_surface`), also validate B_next against liveSurface
-        // so retired models or tightened allowed lists cannot be committed onto the conversation.
+        // so explicit retired models or tightened allowed lists cannot be committed onto the conversation.
         if !std::sync::Arc::ptr_eq(&surface.core, &surface.dynamic) {
             let pk = conv["profileKey"].as_str().unwrap_or_default();
             let live_prof = surface.dynamic.profiles.get(pk).ok_or_else(|| {
                 Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
             })?;
-            let _ = validate_model_for_profile(
-                live_prof,
-                &surface.dynamic.providers,
-                eff_model,
-                eff_effort,
-                eff_max_out,
-            )?;
+            let _ = project_and_validate(&surface.dynamic, live_prof)?;
         }
-        if has_image && !model_supports_image(entry) {
+        if has_image && !model_supports_image(&entry) {
             return Err(Error::new("modality-not-supported", 400).with_details(json!({
                 "model": eff_model,
                 "modality": "image",

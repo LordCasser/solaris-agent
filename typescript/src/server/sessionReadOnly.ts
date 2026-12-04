@@ -307,7 +307,7 @@ async function tryAdvanceSummaryOverTailAsync(params: {
         const mk = parseMessageKey(id);
         if (mk !== null) {
           updatedAt = maxIsoTimestamp(updatedAt, val.createdAt) ?? updatedAt;
-          if (!(val.role === 'system' && val.kind !== 'interrupt')) {
+          if (val.role !== 'system') {
             const baseCount = initialCounts[mk.conversationId] ?? 0;
             if (mk.index >= baseCount && !tailAddedMsgKeys.has(id)) {
               tailAddedMsgKeys.add(id);

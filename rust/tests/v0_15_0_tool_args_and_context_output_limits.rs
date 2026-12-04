@@ -1469,7 +1469,7 @@ async fn v0150_pillar2_load_skill_and_recall_context_dynamic_overflow() {
             let plan = json!({
                 "spans": [
                     {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Archived 115 KiB exchange", "preservedRefs": []},
-                    {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"}
+                    {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": null, "preservedRefs": null}
                 ]
             });
             return Ok(text_reply(&plan.to_string()));
@@ -1647,8 +1647,11 @@ async fn v0150_pillar2_scheduling_zero_schedule_content_late_row_budget_and_reco
 
     let proto = MockProtocol::from_fn(move |req| {
         let msgs = req["payload"]["messages"].as_array().unwrap();
-        // Record any newly delivered late results (wire `role: "tool"` synthetic messages omit `name`)
-        for m in msgs.iter().filter(|m| m["role"] == "tool" && m["synthetic"] == json!(true)) {
+        // Record any newly delivered late results (native `role: "event"` `tool_scheduling_results`)
+        for m in msgs
+            .iter()
+            .filter(|m| m["role"] == "event" && m["event"] == "tool_scheduling_results")
+        {
             if let Ok(v) = serde_json::from_str::<Value>(m["content"].as_str().unwrap_or("{}"))
                 && let Some(arr) = v.get("settled").and_then(Value::as_array)
             {
@@ -1727,8 +1730,8 @@ async fn v0150_pillar2_scheduling_zero_schedule_content_late_row_budget_and_reco
                 );
             }
             if id.contains(":msg:")
-                && ch["value"]["role"] == "tool"
-                && ch["value"]["name"] == "tool_scheduling_results"
+                && ch["value"]["role"] == "event"
+                && ch["value"]["event"] == "tool_scheduling_results"
             {
                 sched_msg_batches += 1;
             }

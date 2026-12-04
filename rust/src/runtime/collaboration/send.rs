@@ -16,6 +16,11 @@ pub(crate) fn parse_send_arguments(raw: &Value) -> Result<Value> {
     let obj = raw
         .as_object()
         .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "targetId" | "content" | "autoWake" | "artifactRefs") {
+            return Err(Error::new("invalid-arguments", 400).with_details(json!({"field": k})));
+        }
+    }
     let target_id = obj
         .get("targetId")
         .and_then(Value::as_str)
@@ -31,20 +36,12 @@ pub(crate) fn parse_send_arguments(raw: &Value) -> Result<Value> {
         "targetId": target_id,
         "content": content,
         "autoWake": true,
-        "wakeMode": "followUp",
     });
     if let Some(aw) = obj.get("autoWake").filter(|v| !v.is_null()) {
         let b = aw
             .as_bool()
             .ok_or_else(|| Error::new("invalid-arguments", 400))?;
         out["autoWake"] = json!(b);
-    }
-    if let Some(wm) = obj.get("wakeMode").filter(|v| !v.is_null()) {
-        let s = wm
-            .as_str()
-            .filter(|s| matches!(*s, "followUp" | "steer"))
-            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
-        out["wakeMode"] = json!(s);
     }
     if let Some(refs) = obj.get("artifactRefs").filter(|v| !v.is_null()) {
         let arr = refs
@@ -78,7 +75,7 @@ pub(crate) fn prepare_conversation_send_locked(
     call_ref: &str,
     journal: &Journal,
     is_target_closing: bool,
-) -> Result<(Value, String, String, Option<String>)> {
+) -> Result<(Value, String, String, String)> {
     let target_id = args["targetId"].as_str().unwrap_or_default();
     if target_id == caller_id {
         return Err(
@@ -136,6 +133,8 @@ pub(crate) fn prepare_conversation_send_locked(
         .map(String::as_str)
         .unwrap_or(call_ref);
 
+    let auto_wake = args["autoWake"].as_bool().unwrap_or(true);
+    let wake = if auto_wake { "always" } else { "if_active" };
     let rec = build_inbox_record(
         caller_id,
         target_id,
@@ -147,13 +146,9 @@ pub(crate) fn prepare_conversation_send_locked(
         } else {
             Some(&artifact_origins)
         },
+        wake,
     );
     let msg_id = rec["messageId"].as_str().unwrap_or_default().to_owned();
     let change = inbox_change(target_id, rec);
-    let wake_mode = if args["autoWake"].as_bool().unwrap_or(true) {
-        Some(args["wakeMode"].as_str().unwrap_or("followUp").to_owned())
-    } else {
-        None
-    };
-    Ok((change, target_id.to_owned(), msg_id, wake_mode))
+    Ok((change, target_id.to_owned(), msg_id, wake.to_owned()))
 }

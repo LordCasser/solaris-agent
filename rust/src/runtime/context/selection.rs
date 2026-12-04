@@ -10,6 +10,9 @@ use crate::definitions::{
     EffortOverride, MaxOutputTokensOverride, ProfileDefinition, resolve_tool_output_limit,
 };
 use crate::errors::{Error, Result};
+use crate::surface::{
+    BindingFallbackPhase, BindingFallbackPolicy, HostSurfaceSnapshot, resolve_binding_with_fallback,
+};
 
 /// Extract normalized `supportedEfforts` from a catalog model entry (omitted -> `[]`).
 pub(crate) fn entry_supported_efforts(entry: &Value) -> Vec<String> {
@@ -156,19 +159,39 @@ pub(crate) fn resolve_initial_binding<'a>(
     ))
 }
 
-/// Resolve the dynamic per-call tool output limit for a conversation from its active model's
-/// `contextTokens`, `profile.context`, and the current tool batch size.
+/// Resolve the dynamic per-call tool output limit for a conversation from its effective active
+/// model's `contextTokens` (with `binding_fallback` resolution), `profile.context`, and batch size.
 pub(crate) fn resolve_conversation_tool_output_limit(
-    providers: &BTreeMap<String, Value>,
+    surface: &HostSurfaceSnapshot,
+    binding_fallback: &BindingFallbackPolicy,
+    session_id: &str,
     profile: &ProfileDefinition,
     conv: Option<&Value>,
     batch_size: usize,
 ) -> usize {
-    let model_key = conv
-        .and_then(|c| c.pointer("/activeBinding/model").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-        .unwrap_or(profile.models.default.as_str());
-    let context_tokens = lookup_catalog_model(providers, model_key)
+    let model_key = if let Some(c) = conv {
+        let cid = c["conversationId"].as_str().unwrap_or_default();
+        resolve_binding_with_fallback(
+            surface,
+            binding_fallback,
+            BindingFallbackPhase::Execution,
+            session_id,
+            cid,
+            profile,
+            &c["activeBinding"],
+        )
+        .map(|r| r.model)
+        .unwrap_or_else(|_| {
+            c.pointer("/activeBinding/model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(profile.models.default.as_str())
+                .to_owned()
+        })
+    } else {
+        profile.models.default.clone()
+    };
+    let context_tokens = lookup_catalog_model(&surface.providers, &model_key)
         .ok()
         .and_then(|(_, entry)| entry.get("contextTokens").and_then(Value::as_u64))
         .and_then(|n| usize::try_from(n).ok())

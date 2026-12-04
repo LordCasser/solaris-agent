@@ -1,4 +1,4 @@
-/** Durable conversation message DTOs shared between `records/conversation` and `records/synthetic` (L1 leaf). */
+/** Durable conversation message DTOs shared between `records/conversation` and `records/runtimeEvent` (L1 leaf). */
 import type { ContentBlock, StoredMessagePart } from '../definitions/content.js';
 
 export type StoredToolCallEntry = {
@@ -10,11 +10,11 @@ export type StoredToolCallEntry = {
 
 export type StoredMessage = {
   readonly index: number;
-  readonly role: 'system' | 'user' | 'assistant' | 'tool';
+  readonly role: 'system' | 'user' | 'assistant' | 'tool' | 'event';
   readonly content: string;
-  /** Exact `<providerId>/<modelId>` that generated a non-synthetic assistant message (for reasoning signature binding). */
+  /** Exact `<providerId>/<modelId>` that generated an assistant message (for reasoning signature binding). */
   readonly model?: string;
-  /** Route/binding fingerprint (`modelBindingHash`) of the non-synthetic assistant message for same-key hot-switch gating. */
+  /** Route/binding fingerprint (`modelBindingHash`) of the assistant message for same-key hot-switch gating. */
   readonly modelBindingHash?: string;
   readonly parts?: readonly StoredMessagePart[];
   readonly blocks?: readonly ContentBlock[];
@@ -24,8 +24,10 @@ export type StoredMessage = {
   readonly callId?: string;
   readonly name?: string;
   readonly isError?: boolean;
-  readonly synthetic?: true;
-  readonly kind?: 'interrupt';
+  /** Canonical runtime event kind (present strictly and exclusively when `role === 'event'`). */
+  readonly event?: string;
+  /** Structured index/audit metadata for `role === 'event'` messages (never projected directly on wire). */
+  readonly meta?: Readonly<Record<string, unknown>>;
   readonly turnId?: string;
   readonly requestId?: string;
   readonly createdAt: string;

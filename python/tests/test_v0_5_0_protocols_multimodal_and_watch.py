@@ -396,12 +396,12 @@ def test_openai_responses_end_to_end_sse_encrypted_reasoning_sideband_and_trunca
                 assert r3["text"]["format"]["type"] == "json_schema"
                 assert r3["text"]["format"]["strict"] is True
 
-                # Usage 5D aggregation
+                # Usage 5D aggregation (usage-statistics@0.4.0)
                 usage = sess.usage()
-                assert usage["totals"]["tokens"]["input"] == 120 + 210 + 225
-                assert usage["totals"]["tokens"]["output"] == 35 + 12 + 8
-                assert usage["totals"]["tokens"]["cacheRead"] == 80 + 160
-                assert usage["totals"]["tokens"]["reasoning"] == 20 + 4
+                assert usage["totals"]["tokens"]["input"]["observed"] == 120 + 210 + 225
+                assert usage["totals"]["tokens"]["output"]["observed"] == 35 + 12 + 8
+                assert usage["totals"]["tokens"]["cacheRead"]["observed"] == 80 + 160
+                assert usage["totals"]["tokens"]["reasoning"]["observed"] == 20 + 4
 
                 # Turn 2: response.incomplete(max_output_tokens) -> normalized to stop: 'length' on attempt!
                 await sess.submit("trigger truncation")
@@ -1128,8 +1128,8 @@ def test_watch_stream_full_event_family_scoping_close_and_503_slow_observer(tmp_
                 if "<context_units>" in last_content:
                     plan = json.dumps({
                         "spans": [
-                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_3", "summary": "S"},
-                            {"action": "keep", "startUnitId": "u_4", "endUnitId": "u_5"},
+                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_3", "summary": "S", "preservedRefs": None},
+                            {"action": "keep", "startUnitId": "u_4", "endUnitId": "u_5", "summary": None, "preservedRefs": None},
                         ]
                     })
                     yield {"type": "result", "text": plan, "blocks": [{"type": "text", "text": plan}], "stop": "stop", "usage": {"input": 30, "output": 10}}
@@ -1312,8 +1312,8 @@ def test_context_budget_allow_ask_user_compact_focus_preemption_and_tight_budget
                         await asyncio.sleep(30.0)
                     plan = json.dumps({
                         "spans": [
-                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Focused summary"},
-                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"},
+                            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Focused summary", "preservedRefs": None},
+                            {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": None, "preservedRefs": None},
                         ]
                     })
                     yield {"type": "result", "text": plan, "blocks": [{"type": "text", "text": plan}], "stop": "stop", "usage": {"input": 50, "output": 20}}
@@ -1427,15 +1427,15 @@ def test_context_budget_allow_ask_user_compact_focus_preemption_and_tight_budget
                 "<compaction_focus>\nPreserve deadlock stack trace and root cause\n</compaction_focus>"
             )
 
-            # 4. Subsequent turn receives compacted_context_anchor with scope == "replaced_history_only"!
+            # 4. Subsequent turn receives compacted_context_anchor as native role:"event" with scope == "replaced_history_only"!
             await handle.submit("continue after compaction")
             await sess.when_idle(timeout_s=5.0)
-            anchor_tools = [
+            anchor_events = [
                 m for m in post_compaction_messages[-1]
-                if m["role"] == "tool" and "compacted_context_anchor" in json.dumps(post_compaction_messages[-1])
+                if m.get("role") == "event" and m.get("event") == "compacted_context_anchor"
             ]
-            assert len(anchor_tools) == 1
-            anchor_obj = json.loads(anchor_tools[0]["content"])
+            assert len(anchor_events) == 1
+            anchor_obj = json.loads(anchor_events[0]["content"])
             assert anchor_obj["scope"] == "replaced_history_only"
             assert anchor_obj["summary"] == "Focused summary"
 
@@ -1519,7 +1519,7 @@ def test_conversation_metadata_and_tool_context_isolation(tmp_path: Path):
                                     "profileId": "worker",
                                     "conversationId": "spawned_c",
                                     "retention": "persistent",
-                                    "initialMessage": "run-inspect",
+                                    "prompt": "run-inspect",
                                 }),
                             },
                             {"id": "ic_main", "name": "inspect_ctx", "arguments": "{}"},
@@ -1671,9 +1671,9 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
                         "usage": {"input": 20, "output": 5},
                     }
                     return
-                if last["role"] == "tool" and "conversation_inbox_delivery" in json.dumps(msgs[-2:]):
+                if last["role"] == "event" and last.get("event") == "conversation_inbox_delivery":
                     parsed_inb = json.loads(last["content"])
-                    if parsed_inb.get("artifactRefs") and "read_artifact" not in json.dumps(msgs[:-2]):
+                    if parsed_inb.get("artifactRefs") and "read_artifact" not in json.dumps(msgs[:-1]):
                         yield {
                             "type": "result",
                             "text": "",
@@ -1869,7 +1869,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             assert [m["content"] for m in user_msgs] == ["make-artifact", "ask-first"]  # ZERO fake role: 'user'!
             inbox_tools = [
                 m for m in all_msgs
-                if m["role"] == "tool" and m.get("name") == "conversation_inbox_delivery" and m.get("synthetic") is True
+                if m["role"] == "event" and m.get("event") == "conversation_inbox_delivery"
             ]
             assert len(inbox_tools) == 1
             delivered_body = json.loads(inbox_tools[0]["content"])
@@ -1894,7 +1894,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             assert len(main_h.turns()) == turns_before_idle + 1
             inbox_tools_after = [
                 m for m in main_h.messages()
-                if m["role"] == "tool" and m.get("name") == "conversation_inbox_delivery"
+                if m["role"] == "event" and m.get("event") == "conversation_inbox_delivery"
             ]
             assert len(inbox_tools_after) == 4  # 1 earlier + 3 newly drained!
 
@@ -1916,7 +1916,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             latest_inbox = [
                 json.loads(m["content"])
                 for m in main_h.messages()
-                if m["role"] == "tool" and m.get("name") == "conversation_inbox_delivery"
+                if m["role"] == "event" and m.get("event") == "conversation_inbox_delivery"
             ][-1]
             assert latest_inbox["source"] == "daemon" and latest_inbox["content"] == "exit code 0"
 
@@ -1973,7 +1973,7 @@ def test_post_event_inbox_coalescing_ask_user_paused_protection_wake_modes_and_c
             obs_inbox_msgs = [
                 json.loads(m["content"])["content"]
                 for m in c_obs.messages()
-                if m["role"] == "tool" and m.get("name") == "conversation_inbox_delivery"
+                if m["role"] == "event" and m.get("event") == "conversation_inbox_delivery"
             ]
             assert obs_inbox_msgs == ["silent-note", "wake-note"]
 
@@ -2190,8 +2190,8 @@ def test_anthropic_thinking_auto_omission_three_scenarios_and_effort_max(tmp_pat
             if "<context_units>" in last_u_text:
                 plan = json.dumps({
                     "spans": [
-                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_7", "summary": "Compacted early history"},
-                        {"action": "keep", "startUnitId": "u_8", "endUnitId": "u_8"},
+                        {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_7", "summary": "Compacted early history", "preservedRefs": None},
+                        {"action": "keep", "startUnitId": "u_8", "endUnitId": "u_8", "summary": None, "preservedRefs": None},
                     ]
                 })
                 frames = [

@@ -1838,7 +1838,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
 
 #[tokio::test]
 async fn v090_structural_implementation_hash_v6_rebind_rewind_and_all_branch_guards() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 6);
+    assert_eq!(SESSION_SCHEMA_VERSION, 7);
     let dir = tempfile::tempdir().unwrap();
 
     let make_core_tool = |desc: &str, params: Value| {

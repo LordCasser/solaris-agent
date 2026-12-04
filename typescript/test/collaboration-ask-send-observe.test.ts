@@ -48,6 +48,9 @@ test('conversation_spawn + conversation_ask leaves paired synthetic conversation
         ],
       };
     }
+    if (last.role === 'event' && last.event === 'delegation_settled') {
+      return { text: 'consulted worker and observed settlement', stop: 'stop' };
+    }
     assert.ok(last.content.includes('I found 3 critical bugs.'));
     return { text: 'consulted worker successfully', stop: 'stop' };
   });
@@ -72,27 +75,25 @@ test('conversation_spawn + conversation_ask leaves paired synthetic conversation
 
   const worker = session.conversations.get('worker-1')!;
   assert.ok(worker !== undefined);
-  // Target worker has paired synthetic conversation_consulted trace (assistant + tool, ZERO role=user)!
+  // Target worker has native `role: 'event'` conversation_consulted trace (ZERO role=user)!
   const workerMsgs = worker.rawMessages();
-  const synAssistant = workerMsgs.find(m => m.role === 'assistant' && m.synthetic === true && m.toolCalls?.some(c => c.name === 'conversation_consulted'));
-  const synTool = workerMsgs.find(m => m.role === 'tool' && m.synthetic === true && m.name === 'conversation_consulted');
-  assert.ok(synAssistant !== undefined, 'target must record synthetic conversation_consulted assistant call');
-  assert.ok(synTool !== undefined, 'target must record synthetic conversation_consulted tool receipt');
-  assert.ok(synTool.content.includes('I found 3 critical bugs.'));
+  const consultEvent = workerMsgs.find(m => m.role === 'event' && m.event === 'conversation_consulted');
+  assert.ok(consultEvent !== undefined, 'target must record native role=event conversation_consulted');
+  assert.ok(consultEvent.content.includes('I found 3 critical bugs.'));
   // Only the original spawn prompt is a `user` message on worker
   assert.equal(workerMsgs.filter(m => m.role === 'user').length, 1);
 
   await session.close();
 });
 
-test('conversation_send 4-state routing: auto-wakes idle persistent target, rejects closed target, drains via synthetic inbox delivery', async t => {
+test('conversation_send 4-state routing: auto-wakes idle persistent target, rejects closed target, drains via native inbox delivery event', async t => {
   const dataDir = tempDataDir(t, 'solaris-l3-send-');
   const protocol = new MockProtocol(async request => {
     const sys = request.payload.messages[0]!.content;
     const last = request.payload.messages.at(-1)!;
 
     if (sys.includes('RECEIVER_ROLE')) {
-      if (last.role === 'tool' && last.content.includes('Wake up and analyze')) {
+      if (last.role === 'event' && last.event === 'conversation_inbox_delivery' && last.content.includes('Wake up and analyze')) {
         return { text: 'inbox processed cleanly', stop: 'stop' };
       }
       return { text: 'receiver idle now', stop: 'stop' };
@@ -140,9 +141,9 @@ test('conversation_send 4-state routing: auto-wakes idle persistent target, reje
   await session.submit('send to receiver');
   await session.whenIdle();
 
-  // Idle persistent receiver was auto-woken and drained inbox via `conversation_inbox_delivery` synthetic exchange
+  // Idle persistent receiver was auto-woken and drained inbox via `conversation_inbox_delivery` native event
   const recvMsgs = recv.rawMessages();
-  assert.ok(recvMsgs.some(m => m.role === 'tool' && m.synthetic === true && m.name === 'conversation_inbox_delivery'));
+  assert.ok(recvMsgs.some(m => m.role === 'event' && m.event === 'conversation_inbox_delivery'));
   assert.ok(recvMsgs.some(m => m.role === 'assistant' && m.content === 'inbox processed cleanly'));
   assert.equal(recvMsgs.some(m => m.role === 'user'), false, 'inbox delivery must NEVER inject role=user');
 

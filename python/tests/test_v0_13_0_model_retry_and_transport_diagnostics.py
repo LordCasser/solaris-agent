@@ -137,12 +137,12 @@ async def _start_raw_http_server(
 
 
 def test_v0_13_0_version_invariants_and_model_retry_schema(tmp_path: Path) -> None:
-    assert __version__ == "0.18.0"
-    assert SESSION_SCHEMA_VERSION == 6
-    assert INDEX_VERSION == 8
+    assert __version__ == "0.19.0"
+    assert SESSION_SCHEMA_VERSION == 7
+    assert INDEX_VERSION == 9
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.18.0"' in pyproject
+    assert 'version = "0.19.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Valid camelCase & snake_case normalization
@@ -825,8 +825,8 @@ def test_in_step_retry_recovery_credential_rotation_partial_usage_and_watch_orde
             # Usage aggregates BOTH attempts!
             u = sess.usage()
             assert u["totals"]["attempts"] == 2
-            assert u["totals"]["tokens"]["input"] == 90
-            assert u["totals"]["tokens"]["output"] == 12
+            assert u["totals"]["tokens"]["input"]["observed"] == 90
+            assert u["totals"]["tokens"]["output"]["observed"] == 12
 
             # Journal has ONE request:<ref> and TWO attempts :1 (failed with sanitized details) & :2 (succeeded)
             req_keys = [k for k in sess.journal.records if k.startswith("request:")]
@@ -1143,7 +1143,7 @@ def test_turn_duration_exceeded_settles_attempt_and_bounds_retry_delay(tmp_path:
             a1 = sess.journal.records.get(f"attempt:{req_k[len('request:'):]}:1")
             assert a1["status"] == "failed" and a1["error"]["code"] == "turn-duration-exceeded"
             assert a1["usage"] == {"input": 33} and a1["finalFields"] == ["input"]
-            assert sess.usage()["totals"]["tokens"]["input"] == 33
+            assert sess.usage()["totals"]["tokens"]["input"]["observed"] == 33
             await sess.close()
         finally:
             await srv.close()
@@ -1392,8 +1392,8 @@ def test_sideband_probe_compaction_recall_retry_and_sleep_cancel_guard(tmp_path:
 
         comp_plan = json.dumps({
             "spans": [
-                {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Condensed user turn"},
-                {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"},
+                {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Condensed user turn", "preservedRefs": None},
+                {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": None, "preservedRefs": None},
             ],
         })
         big_user_text = "A" * 13_000
@@ -1601,12 +1601,12 @@ def test_recovery_settles_orphaned_pending_attempts_warm_cold_and_sec_none(tmp_p
             a1 = sw.journal.records.get("attempt:req1:1")
             a2_1 = sw.journal.records.get("attempt:req2:1")
             a2_2 = sw.journal.records.get("attempt:req2:2")
-            assert a1["status"] == "interrupted" and a1["number"] == 1
+            assert a1["status"] == "failed" and a1["number"] == 1
             assert a1["error"] == {"code": "interrupted-by-crash"}
             assert a1["createdAt"] == "2026-01-01T00:00:01+00:00" and a1["turnId"] == "t1"
             assert isinstance(a1.get("finishedAt"), str)
             assert a2_1["status"] == "failed"  # untouched!
-            assert a2_2["status"] == "interrupted" and a2_2["number"] == 2
+            assert a2_2["status"] == "failed" and a2_2["number"] == 2
             assert a2_2["error"] == {"code": "interrupted-by-crash"}
             assert a2_2["createdAt"] == "2026-01-01T00:00:04+00:00" and a2_2["purpose"] == "sideband"
             await sw.close()
@@ -1640,7 +1640,7 @@ def test_recovery_settles_orphaned_pending_attempts_warm_cold_and_sec_none(tmp_p
                 assert getattr(sc.journal, "secondary_meta") is None
                 await sc.recover()
             a3 = sc.journal.records.get("attempt:req3:3")
-            assert a3["status"] == "interrupted" and a3["number"] == 3
+            assert a3["status"] == "failed" and a3["number"] == 3
             assert a3["error"] == {"code": "interrupted-by-crash"}
             assert a3["createdAt"] == "2026-01-01T00:00:09+00:00"
             await sc.close()

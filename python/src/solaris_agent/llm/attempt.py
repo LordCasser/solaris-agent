@@ -17,7 +17,8 @@ from .transport_diagnostics import (
     stream_idle_timeout_details,
 )
 
-_USAGE_FIELD_SET = frozenset({"input", "output", "cacheRead", "cacheWrite", "reasoning"})
+_FINAL_FIELD_SET_ORDER: tuple[str, ...] = ("input", "output", "cacheRead", "cacheWrite", "reasoning")
+_USAGE_FIELD_SET = frozenset(_FINAL_FIELD_SET_ORDER)
 _REASONING_OPTIONAL_KEYS = (
     "signature",
     "redactedData",
@@ -265,7 +266,8 @@ async def run_model_attempt(
     usage = result_event.get("usage")
     merged_usage = {**last_usage, **(usage if isinstance(usage, dict) else {})}
     res_final_fields = _normalize_final_fields(result_event.get("finalFields"))
-    final_fields = res_final_fields if res_final_fields else last_final_fields
+    ff_union = set(last_final_fields) | set(res_final_fields)
+    final_fields = [f for f in _FINAL_FIELD_SET_ORDER if f in ff_union]
 
     out: dict[str, Any] = {
         "text": text,

@@ -272,8 +272,8 @@ async fn openai_responses_wire_stateless_tool_loop_sideband_and_cross_model_encr
     );
 
     let usage = sess.usage(Some("main"), None).unwrap();
-    assert_eq!(usage["totals"]["tokens"]["cacheRead"], json!(300));
-    assert_eq!(usage["totals"]["tokens"]["reasoning"], json!(12));
+    assert_eq!(usage["totals"]["tokens"]["cacheRead"]["observed"], json!(300));
+    assert_eq!(usage["totals"]["tokens"]["reasoning"]["observed"], json!(12));
 
     sess.close().await;
     srv.close().await;
@@ -397,10 +397,10 @@ async fn anthropic_messages_wire_cache_breakpoints_thinking_and_cross_model_sign
     let u_turn1 = sess
         .usage(Some("main"), t1["turnId"].as_str())
         .unwrap();
-    assert_eq!(u_turn1["totals"]["tokens"]["input"], json!(2100));
-    assert_eq!(u_turn1["totals"]["tokens"]["cacheRead"], json!(1900));
-    assert_eq!(u_turn1["totals"]["tokens"]["cacheWrite"], json!(50));
-    assert_eq!(u_turn1["totals"]["tokens"]["output"], json!(55));
+    assert_eq!(u_turn1["totals"]["tokens"]["input"]["observed"], json!(2100));
+    assert_eq!(u_turn1["totals"]["tokens"]["cacheRead"]["observed"], json!(1900));
+    assert_eq!(u_turn1["totals"]["tokens"]["cacheWrite"]["observed"], json!(50));
+    assert_eq!(u_turn1["totals"]["tokens"]["output"]["observed"], json!(55));
 
     // Switch to `anth/sonnet` -> SIG_OPUS_1 MUST be stripped so Anthropic does not 400!
     sess.directive(
@@ -925,11 +925,7 @@ async fn post_event_coalescing_ask_user_paused_safety_target_closed_and_conversa
     assert_eq!(user_count, 1);
     let inbox_deliveries: Vec<&Value> = w_msgs
         .iter()
-        .filter(|m| {
-            m["role"] == "tool"
-                && m["synthetic"] == json!(true)
-                && m["name"] == "conversation_inbox_delivery"
-        })
+        .filter(|m| m["role"] == "event" && m["event"] == "conversation_inbox_delivery")
         .collect();
     assert_eq!(inbox_deliveries.len(), 1);
     let delivery_json: Value =
@@ -1012,7 +1008,7 @@ async fn compaction_focus_preemption_compact_budget_anchor_allow_ask_user_and_cl
                 let plan = json!({
                     "spans": [
                         {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Focused deadlock summary", "preservedRefs": []},
-                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"}
+                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": null, "preservedRefs": null}
                     ]
                 });
                 let ev = json!({
@@ -1621,7 +1617,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
                 let plan = json!({
                     "spans": [
                         {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Preempted summary", "preservedRefs": []},
-                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4"}
+                        {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": null, "preservedRefs": null}
                     ]
                 });
                 return Ok(Box::pin(futures_util::stream::iter(vec![Ok(json!({
@@ -1673,7 +1669,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
                     "toolCalls": [{
                         "id": "sp_ok",
                         "name": "conversation_spawn",
-                        "arguments": "{\"profileId\":\"worker\",\"conversationId\":\"c_ok\",\"initialMessage\":\"run child\"}"
+                        "arguments": "{\"profileId\":\"worker\",\"conversationId\":\"c_ok\",\"prompt\":\"run child\"}"
                     }],
                     "stop": "tools",
                     "usage": {"input": 20, "output": 10}
@@ -1834,7 +1830,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
         .unwrap()
         .into_iter()
         .rev()
-        .find(|m| m["role"] == "tool" && m["synthetic"] == true)
+        .find(|m| m["role"] == "event" && m["event"] == "conversation_inbox_delivery")
         .unwrap();
     let delivered_json: Value = serde_json::from_str(delivered_m1["content"].as_str().unwrap()).unwrap();
     assert_eq!(delivered_json["artifactRefs"], json!([real_art_ref]));

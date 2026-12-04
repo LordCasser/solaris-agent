@@ -7,6 +7,7 @@ import {
   getBranchMetaView,
   type AttemptMeta,
   type BranchMetaView,
+  type CalibrationSampleSlot,
   type CallMeta,
   type IndexedAttemptSlot,
   type IndexedCallSlot,
@@ -30,6 +31,7 @@ import {
   parseMessageKey,
   parseTurnKey,
   SIDEBAND_PREFIX,
+  SUBTREE_CLOSE_PREFIX,
 } from './conversation.js';
 import { INTERACTION_PREFIX } from './interaction.js';
 
@@ -38,6 +40,7 @@ export {
   getBranchMetaView,
   type AttemptMeta,
   type BranchMetaView,
+  type CalibrationSampleSlot,
   type CallMeta,
   type IndexedAttemptSlot,
   type IndexedCallSlot,
@@ -319,7 +322,7 @@ export function extractRowMeta(
     const msgKey = parseMessageKey(ch.id);
     if (msgKey !== null) {
       const role = val.role;
-      if (role !== 'system' && role !== 'user' && role !== 'assistant' && role !== 'tool') continue;
+      if (role !== 'system' && role !== 'user' && role !== 'assistant' && role !== 'tool' && role !== 'event') continue;
       const { contentBytes, preview, imageArtifactRefs } = extractMessagePreviewAndBytes(val, MAX_SUMMARY_PREVIEW_CHARS);
       const toolCallsArr = Array.isArray(val.toolCalls) ? val.toolCalls : [];
       const assistantToolCallRefs: string[] = [];
@@ -340,8 +343,7 @@ export function extractRowMeta(
         toolCallCount: toolCallsArr.length,
         contentBytes,
         preview,
-        synthetic: val.synthetic === true,
-        ...(val.kind === 'interrupt' ? { kind: 'interrupt' as const } : {}),
+        ...(role === 'event' && typeof val.event === 'string' && val.event.length > 0 ? { event: val.event } : {}),
         ...(imageArtifactRefs.length === 0 ? {} : { imageArtifactRefs }),
         ...(role === 'tool'
           ? {
@@ -369,7 +371,7 @@ export function extractRowMeta(
       if (!ATTEMPT_STATUSES.has(status)) malformed = true;
 
       let usage: Record<string, number> | undefined;
-      if (val.usage !== undefined) {
+      if (val.usage !== undefined && val.usage !== null) {
         if (!isJsonObject(val.usage)) {
           malformed = true;
         } else {
@@ -388,7 +390,7 @@ export function extractRowMeta(
       }
 
       let finalFields: string[] | undefined;
-      if (val.finalFields !== undefined) {
+      if (val.finalFields !== undefined && val.finalFields !== null) {
         if (!Array.isArray(val.finalFields)) {
           malformed = true;
         } else {
@@ -547,8 +549,7 @@ export function extractRowMeta(
 
     const inboxK = parseConvChildKey(ch.id, ':inbox:');
     if (inboxK !== null) {
-      const hasArtifacts = (typeof val.artifactRef === 'string' && val.artifactRef.length > 0)
-        || (Array.isArray(val.artifactRefs) && val.artifactRefs.length > 0);
+      const hasArtifacts = Array.isArray(val.artifactRefs) && val.artifactRefs.length > 0;
       lifecycle.push({
         id: ch.id,
         kind: 'inbox',
@@ -566,6 +567,34 @@ export function extractRowMeta(
         id: ch.id,
         kind: 'pending-directive',
         cid: pdK.conversationId,
+        status: typeof val.status === 'string' ? val.status : '',
+      });
+      continue;
+    }
+
+    if (ch.id.startsWith('delegation:')) {
+      const targetCid = typeof val.targetConversationId === 'string' ? val.targetConversationId : '';
+      const delegatorCid = typeof val.delegatorConversationId === 'string' ? val.delegatorConversationId : undefined;
+      const hasArtifacts = Array.isArray(val.artifactRefs) && val.artifactRefs.length > 0;
+      lifecycle.push({
+        id: ch.id,
+        kind: 'delegation',
+        cid: targetCid,
+        status: typeof val.status === 'string' ? val.status : '',
+        ...(delegatorCid === undefined ? {} : { delegatorCid }),
+        ...(hasArtifacts ? { hasArtifacts: true as const } : {}),
+      });
+      continue;
+    }
+
+    if (ch.id.startsWith(SUBTREE_CLOSE_PREFIX)) {
+      const targetCid = typeof val.targetConversationId === 'string' && val.targetConversationId.length > 0
+        ? val.targetConversationId
+        : ch.id.slice(SUBTREE_CLOSE_PREFIX.length);
+      lifecycle.push({
+        id: ch.id,
+        kind: 'subtree-close',
+        cid: targetCid,
         status: typeof val.status === 'string' ? val.status : '',
       });
       continue;
@@ -714,6 +743,34 @@ export class OverlayRecords implements ReadonlyMap<string, unknown> {
             return hit === undefined ? undefined : { seq: nextSeq, digest: digestOfCanonicalValue(valueMap.get(key)), meta: hit };
           }
           return baseMeta.attemptByKey?.(key);
+        },
+        latestCalibrationSample(cid: string): CalibrationSampleSlot | undefined {
+          let best = baseMeta.latestCalibrationSample?.(cid);
+          const added = overlayRow?.attempts;
+          if (added === undefined || added.length === 0) return best;
+          for (const m of added) {
+            if (m.conversationId !== cid || m.purpose !== 'turn' || m.status === 'pending') continue;
+            if (!m.finalFields?.includes('input')) continue;
+            const input = m.usage?.input;
+            if (typeof input !== 'number' || !Number.isSafeInteger(input) || input <= 0) continue;
+            const reqKey = `${REQUEST_PREFIX}${m.ref}`;
+            const reqCommitSeq = baseMeta.firstCommitSeq(reqKey) ?? (overridden.has(reqKey) ? nextSeq : undefined);
+            if (reqCommitSeq === undefined) continue;
+            if (
+              best === undefined
+              || reqCommitSeq > best.requestCommitSeq
+              || (reqCommitSeq === best.requestCommitSeq && m.number > best.attemptNumber)
+            ) {
+              best = {
+                requestCommitSeq: reqCommitSeq,
+                attemptNumber: m.number,
+                requestRef: m.ref,
+                model: m.model,
+                input,
+              };
+            }
+          }
+          return best;
         },
         allPhysicalAttempts(): readonly IndexedAttemptSlot[] {
           const baseAttempts = baseMeta.allPhysicalAttempts();
@@ -875,7 +932,7 @@ export function computeBranchSummary(params: {
     const countsByCid = new Map<string, number>();
     for (const slot of metaView.allMessages()) {
       updatedAt = maxIsoTimestamp(updatedAt, slot.meta.recordedAt ?? slot.meta.createdAt);
-      if (slot.meta.role === 'system' && slot.meta.kind !== 'interrupt') continue;
+      if (slot.meta.role === 'system') continue;
       countsByCid.set(slot.meta.cid, (countsByCid.get(slot.meta.cid) ?? 0) + 1);
     }
     for (const cid of Object.keys(conversationMessageCounts)) {
@@ -892,7 +949,7 @@ export function computeBranchSummary(params: {
         const msg = branchRecords.get(key);
         if (isJsonObject(msg)) {
           updatedAt = maxIsoTimestamp(updatedAt, msg.createdAt);
-          if (!(msg.role === 'system' && msg.kind !== 'interrupt')) {
+          if (msg.role !== 'system') {
             countsByCid.set(mk.conversationId, (countsByCid.get(mk.conversationId) ?? 0) + 1);
           }
         }

@@ -114,7 +114,6 @@ pub(crate) fn can_read_conversation_task_board(
 
 #[derive(Clone, Debug)]
 pub(crate) struct TaskBoardNoticeProjection {
-    pub call_id: String,
     pub reason: &'static str,
     pub rev: u64,
     pub content: String,
@@ -203,10 +202,10 @@ pub(crate) fn compute_task_board_notice_from_meta(
         && let Some(slots) = slots
     {
         let just_reminded = slots.iter().next_back().is_some_and(|(_, tail)| {
-            tail.meta.role == "tool"
+            tail.meta.role == "event"
                 && matches!(
-                    tail.meta.name.as_deref(),
-                    Some("completion_gate_reminder" | "completion_output_required")
+                    tail.meta.event.as_deref(),
+                    Some("task_board_settle_reminder" | "strict_mode_nudge")
                 )
         });
         if !just_reminded {
@@ -216,10 +215,7 @@ pub(crate) fn compute_task_board_notice_from_meta(
                 (last_updated_msg_index as u64).saturating_add(1)
             };
             for (_, slot) in slots.range(start_idx..) {
-                if slot.meta.role == "assistant"
-                    && !slot.meta.synthetic
-                    && slot.meta.has_tool_calls
-                {
+                if slot.meta.role == "assistant" && slot.meta.has_tool_calls {
                     steps_since_update += 1;
                 }
             }
@@ -234,15 +230,11 @@ pub(crate) fn compute_task_board_notice_from_meta(
 
     if last_updated_msg_index < 0 {
         let base = format_task_board_xml(board);
-        let (call_id, content) = match stale_notice {
-            None => (format!("syn_board_init_r{rev}"), base),
-            Some(stale) => (
-                format!("syn_board_init_r{rev}_s{steps_since_update}"),
-                format!("{base}\n{stale}"),
-            ),
+        let content = match stale_notice {
+            None => base,
+            Some(stale) => format!("{base}\n{stale}"),
         };
         return Some(TaskBoardNoticeProjection {
-            call_id,
             reason: "initial",
             rev,
             content,
@@ -254,17 +246,11 @@ pub(crate) fn compute_task_board_notice_from_meta(
         let covered_seq = cv["coveredThroughSeq"].as_u64().unwrap_or(0);
         if covered_msg >= last_updated_msg_index || covered_seq >= last_updated_commit_seq {
             let base = format_task_board_xml(board);
-            let vid = cv["viewId"].as_str().unwrap_or("cv");
-            let vid_prefix: String = vid.chars().take(8).collect();
-            let (call_id, content) = match stale_notice {
-                None => (format!("syn_board_cmp_r{rev}_{vid_prefix}"), base),
-                Some(stale) => (
-                    format!("syn_board_cmp_r{rev}_{vid_prefix}_s{steps_since_update}"),
-                    format!("{base}\n{stale}"),
-                ),
+            let content = match stale_notice {
+                None => base,
+                Some(stale) => format!("{base}\n{stale}"),
             };
             return Some(TaskBoardNoticeProjection {
-                call_id,
                 reason: "compacted",
                 rev,
                 content,
@@ -274,7 +260,6 @@ pub(crate) fn compute_task_board_notice_from_meta(
 
     if let Some(stale) = stale_notice {
         return Some(TaskBoardNoticeProjection {
-            call_id: format!("syn_board_stale_r{rev}_s{steps_since_update}"),
             reason: "stale",
             rev,
             content: stale,

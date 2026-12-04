@@ -11,9 +11,11 @@
  *  - Deterministic pure partition validation via `validateAndMaterializePlan` before CAS commit. */
 import type { ReasoningEffort } from '../../definitions/configOptions.js';
 import type { SidebandToolsMode } from '../../definitions/profile.js';
+import { modelBindingHash } from '../../definitions/provider.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
-import type { CompactionViewRecord } from '../../records/conversation.js';
+import type { ModelMessage } from '../../llm/types.js';
+import type { CompactionViewRecord, StoredMessage } from '../../records/conversation.js';
 import { isJsonObject, onlyKeys } from '../../util/json.js';
 import {
   buildCompactionDirectivePrompt,
@@ -21,9 +23,17 @@ import {
   validateAndMaterializePlan,
 } from '../context/compactionPlan.js';
 import {
+  buildConversationMessages,
+  foldToolHistoryToPlainText,
+  providerToolReceiptMessages,
+} from '../context/messages.js';
+import { computeBudgetWithRaw } from '../context/request.js';
+import type { ContextUnit } from '../context/units.js';
+import {
   runConversationSideband,
   type SidebandExplicitFlags,
   type SidebandPort,
+  type SidebandSnapshot,
 } from '../sideband.js';
 import { raceWithAbort } from './types.js';
 
@@ -164,6 +174,107 @@ function validateManualCompactionOptions(
     'compaction',
     explicitFlags,
   );
+}
+
+function buildPrefixModelMessages(
+  snapshot: SidebandSnapshot,
+  prefixUnits: readonly ContextUnit[],
+): readonly ModelMessage[] {
+  if (prefixUnits.length === snapshot.units.length) {
+    return snapshot.messages;
+  }
+  const stored: StoredMessage[] = [];
+  for (const unit of prefixUnits) {
+    stored.push(...unit.messages);
+  }
+  return providerToolReceiptMessages([
+    { role: 'system', content: snapshot.systemPrefix },
+    ...buildConversationMessages(stored),
+  ]);
+}
+
+/** Fit the longest contiguous closed prefix `[u_1 .. u_k]` that fits within the target compaction model's
+ *  `availableInputBudget`. Returns `compaction-input-too-large` with ZERO model calls if even `[u_1]`
+ *  (or the longest fitting prefix advancing beyond `coveredSeq`) does not fit. */
+function fitCompactionSnapshotToBudget(params: {
+  readonly port: SidebandPort;
+  readonly snapshot: SidebandSnapshot;
+  readonly options: CompactionRunOptions;
+  readonly explicitFlags?: CompactionExplicitFlags;
+  readonly coveredSeq: number;
+}): { readonly ok: true; readonly snapshot: SidebandSnapshot } | { readonly ok: false; readonly reason: 'compaction-input-too-large' } {
+  const { port, snapshot, options, explicitFlags, coveredSeq } = params;
+  const toolsMode: SidebandToolsMode = options.toolsMode ?? 'inherit';
+  const modelChoice = port.resolveModel(
+    options.model,
+    options.maxOutputTokens,
+    options.effort,
+    'compaction',
+    explicitFlags,
+  );
+  const hasTools = toolsMode === 'inherit' && snapshot.lockedTools.length > 0;
+  const bindingHash = modelBindingHash(modelChoice.model, modelChoice.provider, modelChoice.entry);
+
+  const testPrefix = (k: number): { readonly fits: boolean; readonly messages: readonly ModelMessage[] } => {
+    const prefixUnits = snapshot.units.slice(0, k);
+    const baseMsgs = buildPrefixModelMessages(snapshot, prefixUnits);
+    const historyMsgs = toolsMode === 'disabled' ? foldToolHistoryToPlainText(baseMsgs) : baseMsgs;
+    const promptText = buildCompactionDirectivePrompt(prefixUnits, options.prompt, options.focus);
+    const messages: ModelMessage[] = [...historyMsgs, { role: 'user', content: promptText }];
+    const { budget } = computeBudgetWithRaw({
+      entry: modelChoice.entry,
+      maxOutputTokens: modelChoice.maxOutputTokens,
+      headroomOverride: port.headroomTokens,
+      messages,
+      ...(hasTools ? { tools: snapshot.lockedTools, toolChoice: 'none' as const } : {}),
+      ...(modelChoice.effort === undefined ? {} : { effort: modelChoice.effort }),
+      activeModelKey: modelChoice.model,
+      activeModelBindingHash: bindingHash,
+    });
+    return { fits: budget.remainingInputTokens >= 0, messages: baseMsgs };
+  };
+
+  const totalUnits = snapshot.units.length;
+  if (testPrefix(totalUnits).fits) {
+    return { ok: true, snapshot };
+  }
+
+  const firstCheck = testPrefix(1);
+  if (!firstCheck.fits) {
+    return { ok: false, reason: 'compaction-input-too-large' };
+  }
+
+  let lo = 1;
+  let hi = totalUnits - 1;
+  let bestK = 1;
+  let bestMessages = firstCheck.messages;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const res = testPrefix(mid);
+    if (res.fits) {
+      bestK = mid;
+      bestMessages = res.messages;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const prefixUnits = snapshot.units.slice(0, bestK);
+  const lastUnit = prefixUnits[bestK - 1]!;
+  if (lastUnit.endCommitSeq <= coveredSeq) {
+    return { ok: false, reason: 'compaction-input-too-large' };
+  }
+  return {
+    ok: true,
+    snapshot: {
+      ...snapshot,
+      units: prefixUnits,
+      snapshotSeq: lastUnit.endCommitSeq,
+      snapshotMsgIndex: lastUnit.endMsgIndex,
+      messages: bestMessages,
+    },
+  };
 }
 
 /** Per-conversation single-flight coordinator for async background, blocking, and manual compaction. */
@@ -370,59 +481,91 @@ export class CompactionCoordinator {
       }
 
       const trimmedFocus = options.focus?.trim();
+      const fitted = fitCompactionSnapshotToBudget({
+        port,
+        snapshot: previewSnapshot,
+        options,
+        explicitFlags,
+        coveredSeq,
+      });
+
       emittedStart = true;
       try {
         this.onEvent?.({
           type: 'compaction_started',
           conversationId: port.conversationId,
           trigger,
-          snapshotSeq: previewSnapshot.snapshotSeq,
+          snapshotSeq: fitted.ok ? fitted.snapshot.snapshotSeq : previewSnapshot.snapshotSeq,
           ...(trimmedFocus !== undefined && trimmedFocus.length > 0 ? { focus: trimmedFocus } : {}),
         });
       } catch { /* isolate observer */ }
 
+      if (!fitted.ok) {
+        const tooLargeOutcome: CompactionOutcome = {
+          compacted: false,
+          reason: fitted.reason,
+        };
+        try {
+          this.onEvent?.({
+            type: 'compaction_settled',
+            conversationId: port.conversationId,
+            trigger,
+            compacted: false,
+            status: 'failed',
+            reason: fitted.reason,
+          });
+        } catch { /* isolate observer */ }
+        return tooLargeOutcome;
+      }
+
       let outcome: CompactionOutcome = { compacted: false, reason: 'invalid-spans' };
       try {
-        const sidebandRes = await runConversationSideband<Record<string, unknown>>(port, {
-          kind: 'compaction',
-          directivePrompt: snapshot => buildCompactionDirectivePrompt(snapshot.units, options.prompt, options.focus),
-          outputSchema: COMPACTION_PLAN_SCHEMA,
-          ...(options.model === undefined ? {} : { model: options.model }),
-          ...(options.effort === undefined ? {} : { effort: options.effort }),
-          ...(options.maxOutputTokens === undefined ? {} : { maxOutputTokens: options.maxOutputTokens }),
-          ...(explicitFlags === undefined ? {} : { explicitFlags }),
-          ...(options.toolsMode === undefined ? {} : { toolsMode: options.toolsMode }),
-          ...(options.signal === undefined ? {} : { signal: options.signal }),
-          onComplete: (plan, commit) => {
-            const validated = validateAndMaterializePlan({
-              conversationId: commit.snapshot.conversationId,
-              branchId: commit.snapshot.branchId,
-              units: commit.snapshot.units,
-              candidatePlan: plan,
-              coveredThroughSeq: commit.snapshot.snapshotSeq,
-              parentViewId: commit.snapshot.activeCompactionView?.viewId ?? null,
-              nextUnitOrdinal: commit.snapshot.nextUnitOrdinal,
-              nextSummaryOrdinal: commit.snapshot.nextSummaryOrdinal,
-            });
-            if (!validated.ok) {
-              outcome = { compacted: false, reason: validated.reason };
-              return;
-            }
-            const view: CompactionViewRecord = validated.view;
-            const accepted = commit.commitCompactionView(view);
-            if (!accepted) {
-              outcome = { compacted: false, reason: 'cas-stale' };
-              return;
-            }
-            outcome = {
-              compacted: true,
-              viewId: view.viewId,
-              coveredThroughSeq: view.coveredThroughSeq,
-              beforeTokens: view.beforeTokens,
-              afterTokens: view.afterTokens,
-            };
+        const sidebandRes = await runConversationSideband<Record<string, unknown>>(
+          port,
+          {
+            kind: 'compaction',
+            directivePrompt: snapshot => buildCompactionDirectivePrompt(snapshot.units, options.prompt, options.focus),
+            outputSchema: COMPACTION_PLAN_SCHEMA,
+            ...(options.model === undefined ? {} : { model: options.model }),
+            ...(options.effort === undefined ? {} : { effort: options.effort }),
+            ...(options.maxOutputTokens === undefined ? {} : { maxOutputTokens: options.maxOutputTokens }),
+            ...(options.toolsMode === undefined ? {} : { toolsMode: options.toolsMode }),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+            onComplete: (plan, commit) => {
+              const validated = validateAndMaterializePlan({
+                conversationId: commit.snapshot.conversationId,
+                branchId: commit.snapshot.branchId,
+                units: commit.snapshot.units,
+                candidatePlan: plan,
+                coveredThroughSeq: commit.snapshot.snapshotSeq,
+                parentViewId: commit.snapshot.activeCompactionView?.viewId ?? null,
+                nextUnitOrdinal: commit.snapshot.nextUnitOrdinal,
+                nextSummaryOrdinal: commit.snapshot.nextSummaryOrdinal,
+              });
+              if (!validated.ok) {
+                outcome = { compacted: false, reason: validated.reason };
+                return;
+              }
+              const view: CompactionViewRecord = validated.view;
+              const accepted = commit.commitCompactionView(view);
+              if (!accepted) {
+                outcome = { compacted: false, reason: 'cas-stale' };
+                return;
+              }
+              outcome = {
+                compacted: true,
+                viewId: view.viewId,
+                coveredThroughSeq: view.coveredThroughSeq,
+                beforeTokens: view.beforeTokens,
+                afterTokens: view.afterTokens,
+              };
+            },
           },
-        });
+          {
+            snapshotOverride: fitted.snapshot,
+            ...(explicitFlags === undefined ? {} : { explicitFlags }),
+          },
+        );
         const stopReason = sidebandRes.stopReason;
         if (outcome.compacted) {
           if (sidebandRes.committed) {
@@ -464,7 +607,7 @@ export class CompactionCoordinator {
           reason = 'stop-length';
         } else if (error instanceof ModelError) {
           reason = error.code === 'context-overflow' ? 'context-overflow' : 'model-error';
-        } else if (error instanceof ServiceError && error.code === 'invalid-sideband-output') {
+        } else if (error instanceof ServiceError && error.code === 'invalid-output') {
           reason = isJsonObject(error.details) && typeof error.details.reason === 'string'
             ? error.details.reason
             : 'invalid-spans';

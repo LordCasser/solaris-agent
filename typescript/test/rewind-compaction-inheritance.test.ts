@@ -19,6 +19,7 @@ test('rewind inherits CompactionView committed before the fork cut and excludes 
               startUnitId: matches[0]!,
               endUnitId: matches.at(-1)!,
               summary: `SUMMARY_GEN_${compactIdx}`,
+              preservedRefs: null,
             },
           ],
         }),

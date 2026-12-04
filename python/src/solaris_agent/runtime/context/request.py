@@ -52,27 +52,12 @@ def append_layer7_notices(
     wire_messages: list[dict[str, Any]],
     notices: list[dict[str, Any]],
 ) -> None:
-    """Append ordered Layer 7 synthetic pairs onto ``wire_messages`` (shared by budget & TurnDriver)."""
+    """Append ordered transient Layer 7 ``role: 'event'`` notices onto ``wire_messages``."""
     for notice in notices:
-        args_json = notice.get("arguments")
-        if not isinstance(args_json, str):
-            args_json = "{}"
         wire_messages.append({
-            "role": "assistant",
-            "content": "",
-            "blocks": [],
-            "synthetic": True,
-            "toolCalls": [{
-                "id": notice["callId"],
-                "name": notice["name"],
-                "arguments": args_json,
-            }],
-        })
-        wire_messages.append({
-            "role": "tool",
-            "callId": notice["callId"],
+            "role": "event",
+            "event": notice["name"],
             "content": notice["content"],
-            "synthetic": True,
         })
 
 

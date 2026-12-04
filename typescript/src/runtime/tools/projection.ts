@@ -432,11 +432,20 @@ export function collaborationErrorReceiptAndRecord(
       message = callerCanSpawn
         ? 'Target conversation is closed and cannot be configured. Use conversation_ask for read-only questions or conversation_spawn to start a new child conversation.'
         : 'Target conversation is closed and cannot be configured. Use conversation_ask for read-only questions.';
+    } else if (toolName === 'conversation_delegate') {
+      message = callerCanSpawn
+        ? 'Target conversation is closed and no longer accepts conversation_delegate. Use conversation_ask for read-only questions or conversation_spawn to start a new child conversation.'
+        : 'Target conversation is closed and no longer accepts conversation_delegate. Use conversation_ask for read-only questions.';
     } else {
       message = callerCanSpawn
         ? 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions or conversation_spawn to start a new child conversation.'
         : 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions.';
     }
+  } else if (code === 'target-paused' && toolName === 'conversation_delegate') {
+    const pauseReason = typeof details?.pauseReason === 'string' ? details.pauseReason : undefined;
+    message = pauseReason !== undefined
+      ? `Target conversation is paused (${pauseReason}) and cannot accept conversation_delegate until resumed by the host.`
+      : 'Target conversation is paused and cannot accept conversation_delegate until resumed by the host.';
   } else if (code === 'max-active-children' && toolName === 'conversation_spawn') {
     message = 'Active child conversation limit reached. Close finished persistent child conversations with conversation_close to free a slot.';
   }

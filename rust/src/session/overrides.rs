@@ -236,7 +236,7 @@ impl Session {
                 return Err(Error::new("invalid-limits", 400).with_details(json!({"field": key})));
             }
         }
-        let mut parsed: BTreeMap<String, u64> = BTreeMap::new();
+        let mut parsed: BTreeMap<String, Option<u64>> = BTreeMap::new();
         for (camel, snake) in key_map {
             let has_camel = obj.contains_key(camel);
             let has_snake = obj.contains_key(snake);
@@ -244,10 +244,17 @@ impl Session {
                 return Err(Error::new("invalid-limits", 400).with_details(json!({"field": camel})));
             }
             if let Some(val) = obj.get(camel).or_else(|| obj.get(snake)) {
-                let n = val.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
-                    Error::new("invalid-limits", 400).with_details(json!({"field": camel}))
-                })?;
-                parsed.insert(camel.to_owned(), n);
+                if val.is_null() && camel == "maxSessionTokens" {
+                    parsed.insert(camel.to_owned(), None);
+                } else {
+                    let n = val
+                        .as_u64()
+                        .filter(|n| *n >= 1 && *n <= crate::records::summary::MAX_SAFE_INTEGER)
+                        .ok_or_else(|| {
+                            Error::new("invalid-limits", 400).with_details(json!({"field": camel}))
+                        })?;
+                    parsed.insert(camel.to_owned(), Some(n));
+                }
             }
         }
         self.with_state(|st| {
@@ -265,7 +272,14 @@ impl Session {
                 .cloned()
                 .unwrap_or_default();
             for (k, v) in &parsed {
-                overrides.insert(k.clone(), json!(v));
+                match v {
+                    Some(n) => {
+                        overrides.insert(k.clone(), json!(n));
+                    }
+                    None => {
+                        overrides.insert(k.clone(), Value::Null);
+                    }
+                }
             }
             meta["limitOverrides"] = Value::Object(overrides.clone());
             meta["updatedAt"] = json!(now());

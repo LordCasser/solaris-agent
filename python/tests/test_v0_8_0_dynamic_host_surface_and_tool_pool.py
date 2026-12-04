@@ -282,7 +282,7 @@ def test_tool_taxonomy_partition_conflicts_and_startup_mcp_preservation(tmp_path
 
 def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
     async def run():
-        assert SESSION_SCHEMA_VERSION == 6
+        assert SESSION_SCHEMA_VERSION == 7
         p = define_profile(id="p", instructions="I", models={"default": "prov/fast"})
         srv = create_agent_server(
             data_dir=tmp_path,
@@ -290,13 +290,13 @@ def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
             providers=[DEFAULT_PROVIDER],
         )
         try:
-            sess = await srv.create_session(profile_id="p", session_id="s-v6")
+            sess = await srv.create_session(profile_id="p", session_id="s-v7")
             await sess.close()
-            paths = session_paths_of(tmp_path, StorageOptions(), "s-v6")
+            paths = session_paths_of(tmp_path, StorageOptions(), "s-v7")
             orig_text = paths.journal_path.read_text(encoding="utf-8")
 
-            # Mutate schemaVersion -> 4, 5, 7, None AND inject legacy birthTools to prove schema check runs BEFORE conv parsing!
-            for bad_ver in (4, 5, 7, None):
+            # Mutate schemaVersion -> 4, 5, 6, 8, None AND inject legacy birthTools to prove schema check runs BEFORE conv parsing!
+            for bad_ver in (4, 5, 6, 8, None):
                 sid = f"s-bad-{bad_ver}"
                 bad_paths = session_paths_of(tmp_path, StorageOptions(), sid)
                 bad_paths.journal_path.parent.mkdir(parents=True, exist_ok=True)
@@ -321,7 +321,7 @@ def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
                     await srv.open_session(sid)
                 assert exc_open.value.code == "session-schema-unsupported"
                 assert exc_open.value.status == 409
-                assert exc_open.value.details == {"found": bad_ver, "supported": 6}
+                assert exc_open.value.details == {"found": bad_ver, "supported": 7}
 
                 # fork_session -> 409 session-schema-unsupported
                 with pytest.raises(ServiceError) as exc_fork:
@@ -644,6 +644,7 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
             providers=[prov_two_models],
             protocol=proto,
             resolve_spawn=_slow_spawn_meta,
+            binding_fallback="strict",
         )
         try:
             sess = await srv.create_session(profile_id="main", session_id="s1")
@@ -1369,8 +1370,8 @@ def test_tool_changes_notice_truncation_escaping_and_double_layer7_anthropic_thi
             # AND Anthropic wire adapter stripped BOTH pairs before BP3 & preserved Extended Thinking!
             for idx in (0, 1):
                 payload = proto2.requests[idx]["payload"]
-                tail_msgs = payload["messages"][-4:]
-                tail_names = [m["toolCalls"][0]["name"] for m in tail_msgs if m.get("role") == "assistant" and m.get("toolCalls")]
+                tail_msgs = payload["messages"][-2:]
+                tail_names = [m["event"] for m in tail_msgs if m.get("role") == "event"]
                 assert tail_names == ["task_board_notice", "tool_changes_notice"]
                 tc_text = tail_msgs[-1]["content"]
                 assert "Added groups: mcp:github [mcp]" in tc_text
@@ -2344,8 +2345,8 @@ def test_r1_p1_4_and_p2_regressions(tmp_path: Path):
             await sess_a.close()
             await sess_b.close()
 
-            # P2-4: Rejected v4/v5/v7 journal with incomplete trailing bytes -> 409 with ZERO bytes modified!
-            for bad_ver, sid in ((4, "legacy-v4-tail"), (5, "legacy-v5-tail"), (7, "future-v7-tail")):
+            # P2-4: Rejected v5/v6/v8 journal with incomplete trailing bytes -> 409 with ZERO bytes modified!
+            for bad_ver, sid in ((5, "legacy-v5-tail"), (6, "legacy-v6-tail"), (8, "future-v8-tail")):
                 paths = session_paths_of(tmp_path / "srv", srv.storage, sid)
                 paths.journal_path.parent.mkdir(parents=True, exist_ok=True)
                 line1 = json.dumps({
@@ -2370,7 +2371,7 @@ def test_r1_p1_4_and_p2_regressions(tmp_path: Path):
                     await srv.open_session(sid)
                 assert ei_open.value.status == 409
                 assert ei_open.value.code == "session-schema-unsupported"
-                assert ei_open.value.details == {"found": bad_ver, "supported": 6}
+                assert ei_open.value.details == {"found": bad_ver, "supported": 7}
                 assert paths.journal_path.read_bytes() == raw_payload
                 assert not paths.index_dir.exists()
 

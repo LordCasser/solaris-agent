@@ -19,7 +19,7 @@ test('crossing blockingLimitRatio while background compaction is in-flight await
       return {
         text: JSON.stringify({
           spans: [
-            { action: 'compact', startUnitId: matches[0]!, endUnitId: matches.at(-1)!, summary: 'Compact.' },
+            { action: 'compact', startUnitId: matches[0]!, endUnitId: matches.at(-1)!, summary: 'Compact.', preservedRefs: null },
           ],
         }),
         stop: 'stop',

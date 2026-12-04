@@ -130,15 +130,16 @@ def _sys_text(req: dict[str, Any]) -> str:
 
 
 def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
-    assert solaris_agent.__version__ == "0.18.0"
-    assert SESSION_SCHEMA_VERSION == 6
-    assert INDEX_VERSION == 8
+    assert solaris_agent.__version__ == "0.19.0"
+    assert SESSION_SCHEMA_VERSION == 7
+    assert INDEX_VERSION == 9
     assert "conversation_configure" in RESERVED_TOOL_NAMES
+    assert "conversation_delegate" in RESERVED_TOOL_NAMES
     assert "route_handoff" in RESERVED_TOOL_NAMES
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.18.0"
+    assert pyproject["project"]["version"] == "0.19.0"
     assert pyproject["project"]["dependencies"] == []
 
     # Reserved tool names cannot be shadowed by host tools
@@ -709,7 +710,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
                                             "profileId": "worker",
                                             "conversationId": "c_hold_surface",
                                             "model": "prov/low-only",
-                                            "initialMessage": "hi",
+                                            "prompt": "hi",
                                         }
                                     ),
                                 }
@@ -738,7 +739,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
                                         "conversationId": "c_override",
                                         "model": "prov/fast",
                                         "effort": "high",
-                                        "initialMessage": "do work",
+                                        "prompt": "do work",
                                     }
                                 ),
                             },
@@ -749,7 +750,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
                                     {
                                         "profileId": "worker",
                                         "conversationId": "c_bad_null",
-                                        "initialMessage": "x",
+                                        "prompt": "x",
                                     }
                                 ),
                             },
@@ -808,6 +809,7 @@ def test_p1_spawn_observe_and_conversation_configure_builtin(tmp_path: Path) -> 
                             assert "effort" not in cfg
                             assert cfg["applied"] in ("immediate", "queued")
                     return {"text": "parent done", "stop": "stop"}
+                return {"text": "parent done", "stop": "stop"}
             if "OBS_WAIT_PARENT" in sys_text:
                 has_obs = any(m["role"] == "tool" and m.get("callId") == "obs_wait" for m in msgs)
                 if not has_obs:
@@ -976,14 +978,13 @@ def test_p2_wire_projection_same_origin_tool_ids_and_arg_sanitization() -> None:
     assert is_same_origin_model({"role": "assistant", "model": "prov/fast"}, "prov/fast", "hash-A") is True
     assert is_same_origin_model({"role": "assistant"}, "prov/fast", "hash-A") is False
 
-    # 2. build_protocol_tool_id_map: skips synthetic IDs, fast path returns {}, slow path tc_<sha256_24>
+    # 2. build_protocol_tool_id_map: ignores role="event" messages, fast path returns {}, slow path tc_<sha256_24>
     legal_msgs = [
         {
-            "role": "assistant",
-            "synthetic": True,
-            "toolCalls": [{"id": "synth:inbox:c1:e1", "name": "inbox_delivery", "arguments": "{}"}],
+            "role": "event",
+            "event": "conversation_inbox_delivery",
+            "content": "x",
         },
-        {"role": "tool", "synthetic": True, "callId": "synth:inbox:c1:e1", "content": "x"},
         {
             "role": "assistant",
             "toolCalls": [{"id": "call_abc_123", "name": "echo", "arguments": "{}"}],
@@ -1169,24 +1170,15 @@ def test_p2_route_handoff_on_mid_turn_route_switch_and_not_on_effort_only(tmp_pa
             assert real_assistants[0].get("modelBindingHash") == mock.requests[0]["payload"]["activeModelBindingHash"]
             assert real_assistants[1].get("modelBindingHash") == mock.requests[1]["payload"]["activeModelBindingHash"]
 
-            # Exactly ONE route_handoff synthetic pair between tool result and step 2 assistant!
+            # Exactly ONE route_handoff runtime event between tool result and step 2 assistant!
             def _is_route_handoff(m: dict[str, Any]) -> bool:
-                if m.get("synthetic") is not True:
-                    return False
-                if m.get("name") == "route_handoff":
-                    return True
-                tcs = m.get("toolCalls")
-                return isinstance(tcs, list) and any(tc.get("name") == "route_handoff" for tc in tcs)
+                return m.get("role") == "event" and m.get("event") == "route_handoff"
 
             handoffs = [m for m in msgs if _is_route_handoff(m)]
-            assert len(handoffs) == 2  # assistant(toolCalls) + tool(receipt)
-            assert handoffs[0]["role"] == "assistant"
-            assert json.loads(handoffs[0]["toolCalls"][0]["arguments"]) == {
-                "fromModel": "prov/fast",
-                "toModel": "prov/no-effort",
-            }
-            assert handoffs[1]["role"] == "tool"
-            assert "Model route changed" in handoffs[1]["content"]
+            assert len(handoffs) == 1
+            assert handoffs[0]["meta"]["fromModel"] == "prov/fast"
+            assert handoffs[0]["meta"]["toModel"] == "prov/no-effort"
+            assert "Model route changed" in handoffs[0]["content"]
 
             # Effort-only switch mid-turn MUST NOT append route_handoff!
             tool_started.clear()
@@ -1201,7 +1193,7 @@ def test_p2_route_handoff_on_mid_turn_route_switch_and_not_on_effort_only(tmp_pa
 
             msgs2 = main.messages()
             handoffs2 = [m for m in msgs2 if _is_route_handoff(m)]
-            assert len(handoffs2) == 2  # Still only the first route_handoff!
+            assert len(handoffs2) == 1  # Still only the first route_handoff!
         finally:
             await session.close()
             await server.close()
@@ -1301,7 +1293,7 @@ def test_p3_manual_compact_prevalidation_effort_decoupling_and_settled_status(tm
                         "text": json.dumps(
                             {
                                 "spans": [
-                                    {"action": "compact", "startUnitId": "u999", "endUnitId": "u999", "summary": "bad"}
+                                    {"action": "compact", "startUnitId": "u999", "endUnitId": "u999", "summary": "bad", "preservedRefs": None}
                                 ]
                             }
                         ),
@@ -1311,7 +1303,7 @@ def test_p3_manual_compact_prevalidation_effort_decoupling_and_settled_status(tm
                     "text": json.dumps(
                         {
                             "spans": [
-                                {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "brief"}
+                                {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "brief", "preservedRefs": None}
                             ]
                         }
                     ),
@@ -1443,7 +1435,7 @@ def test_p3_upstream_context_overflow_single_blocking_compact_retry_and_presend_
                         "text": json.dumps(
                             {
                                 "spans": [
-                                    {"action": "keep", "startUnitId": uids[0], "endUnitId": uids[-1]}
+                                    {"action": "keep", "startUnitId": uids[0], "endUnitId": uids[-1], "summary": None, "preservedRefs": None}
                                 ]
                             }
                         ),
@@ -1458,6 +1450,7 @@ def test_p3_upstream_context_overflow_single_blocking_compact_retry_and_presend_
                                     "startUnitId": uids[0],
                                     "endUnitId": uids[-1],
                                     "summary": "compact-summary",
+                                    "preservedRefs": None,
                                 }
                             ]
                         }
@@ -1557,7 +1550,7 @@ def test_p3_o1_upward_calibration_no_recursive_amplification_and_resets(tmp_path
                 uids = _re.findall(r"^- ([uc]_\d+)\b", last_user, flags=_re.MULTILINE)
                 return {
                     "text": json.dumps(
-                        {"spans": [{"action": "compact", "startUnitId": uids[0], "endUnitId": uids[-1], "summary": "tiny"}]}
+                        {"spans": [{"action": "compact", "startUnitId": uids[0], "endUnitId": uids[-1], "summary": "tiny", "preservedRefs": None}]}
                     ),
                     "stop": "stop",
                 }
@@ -1830,7 +1823,7 @@ def test_p2_same_key_gateway_hotswap_triggers_route_handoff_and_strips_reasoning
 
             # Verify route_handoff appended even though model key stayed prov/fast!
             msgs = main.messages()
-            handoff_tools = [m for m in msgs if m.get("synthetic") is True and m.get("name") == "route_handoff"]
+            handoff_tools = [m for m in msgs if m.get("role") == "event" and m.get("event") == "route_handoff"]
             assert len(handoff_tools) == 1
 
             # Verify chat_wire_input for step 2 payload strips step 1's gw1-secret-thought!
@@ -1861,7 +1854,7 @@ def test_p3_manual_compact_preemption_order_and_invalid_args_zero_preemption(tmp
                     await bg_release.wait()
                 return {
                     "text": json.dumps(
-                        {"spans": [{"action": "compact", "startUnitId": uids[0], "endUnitId": uids[-1], "summary": "s"}]}
+                        {"spans": [{"action": "compact", "startUnitId": uids[0], "endUnitId": uids[-1], "summary": "s", "preservedRefs": None}]}
                     ),
                     "stop": "stop",
                 }
@@ -2226,7 +2219,7 @@ def test_p1_no_default_effort_fallback_after_update_surface_adds_default_effort(
                             "id": "sp_noeff",
                             "name": "conversation_spawn",
                             "arguments": json.dumps(
-                                {"profileId": "agent", "conversationId": "c_sub", "initialMessage": "hi"}
+                                {"profileId": "agent", "conversationId": "c_sub", "prompt": "hi"}
                             ),
                         }
                     ],

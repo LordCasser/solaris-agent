@@ -13,7 +13,7 @@
             ↓
 [3 旁路]  sideband.rs (SidebandCommit, SidebandOptions, run_sideband)
             ↓
-[4 协作]  collaboration/ (inbox, wait_graph, spawn/observe/ask/send/cancel)
+[4 协作]  collaboration/ (inbox, wait_graph, spawn/delegate/observe/ask/send/cancel)
             ↓
 [5 引擎]  execution/ (ExecutionHost, ConversationTurnDriver, compaction, recall, recovery)
 ```
@@ -26,7 +26,7 @@
 | [tools/](tools/README.md) | 纯工具叶子层：内置系统工具目录（含 `ask_user`/`background_task`/`task_board` Schema）、4 段注册装配、参数/证据/多模态图像、Schema 校验、`submit_turn_output` 与 `#[cfg(feature = "mcp")]` stdio 客户端 |
 | [scheduler/](scheduler/README.md) | 5 泳道 `TurnScheduler`、自适应合并窗口 `SchedulingTurn` 与后台分离任务管理器 `BackgroundTaskManager` |
 | [context/](context/README.md) | 纯只读上下文投影与请求装配：消息投影与工具历史折叠、逻辑单元、选择性压缩计划、冻结请求与 Layer 7 通知、模型选择与预算、异步调度投影 |
-| [collaboration/](collaboration/README.md) | 跨对话持久化收件箱、同步 DFS 防死锁 `DependencyWaitGraph` 及 7 个 `conversation_{spawn, configure, observe, ask, send, cancel, close}` 协议 |
+| [collaboration/](collaboration/README.md) | 跨对话持久化收件箱、同步 DFS 防死锁统一 `DependencyWaitGraph`（`explicit ∪ activeDelegation`）及 8 个 `conversation_{spawn, configure, cancel, close, observe, ask, delegate, send}` 协议 |
 | [execution/](execution/README.md) | 11 相位异步执行引擎：`ExecutionHost` 回调边界、`ConversationTurnDriver`、`BoundaryCommit`、采样、分泳道工具派发、通用 `CompletionGate`、两阶段 `recover()`、三维配额、单飞压缩器 `compaction` 与上下文召回 `recall` |
 
 ## 文件说明
@@ -34,10 +34,10 @@
 | 文件 | 功能说明 |
 |---|---|
 | [../runtime.rs](../runtime.rs) | 父模块声明，聚合 L4 全部 10 个内核子模块 |
-| [host.rs](host.rs) | L4 共享会话宿主边界：同步短锁 `SessionState`（含引用计数 `closing_conversations` 关闭屏障、`pending_spawn_models` 活跃在途模型预留集合及 `is_conv_record_closed_or_closing` 守卫）、`Arc<SessionCore>`（含 `root_conversation_id_locked`/`foreground_id_locked`/统一前台重置 `maybe_reset_foreground_on_close_locked` 与统一关闭清理 `append_close_cleanup_locked`）、`emit_watch_if_open`（守卫 `!closed` 推送 `attempt_retry` 等非提交派生事件）、`commit_with_timeline`、`commit_accounting_changes`（落盘成功后且 `!closed` 时经 `WatchEventSink` 扇出 `usage` 等派生事件，带 `working_set` 回退 `Journal::latest_attempt_status` 终态去重）、`pair_unpaired_calls_locked`（同步配对时对携带 `schedule.ack` 的调用置 `schedule.delivered = true` 并支持 `<= 768 KiB` 安全分片）、纯结构 `implementation_info` 与原子 `BINDING_KEY` 对账及 `WatchEventSink` trait（供 L5 `WatchHub` 实现） |
-| [taskboard.rs](taskboard.rs) | 内聚任务板运行时：Lane 1 `task_board` 参数解析、跨对话拓扑可见性授权 `can_read_conversation_task_board` 与 KV-cache 安全 Layer 7 XML 投影 `compute_task_board_notice` |
+| [host.rs](host.rs) | L4 共享会话宿主边界（直接消费 L1 `records::conversation::load_queued_inbox`，保证 L4 `runtime/` 0 内部 SCC）：同步短锁 `SessionState`（含 `cold_open_drifted: bool` 区分真正冷开 `Open` 与活句柄 `Execution`、`limit_overrides: BTreeMap<String, Option<u64>>` 支持 `maxSessionTokens: null` 清除 Profile 限额、引用计数 `closing_conversations` 关闭屏障（拆分纯内存 `is_in_memory_conversation_closing`/`has_in_memory_closing_conversations` 供 `when_idle` 等待，综合 `is_conversation_closing`/`has_any_closing_conversations` 兼顾持久 `subtree-close:*` 意图供接纳与排空门控）、`pending_spawn_bindings` 在途 `{profile_key, model, effort}` 预留集合与 `is_conv_record_closed_or_closing` 守卫）、`Arc<SessionCore>`（含 `binding_fallback` 策略访问、`root_conversation_id_locked`/`foreground_id_locked`/统一前台重置 `maybe_reset_foreground_on_close_locked`、统一关闭清理 `append_close_cleanup_locked` 与 `BOUNDED_SETTLEMENT_CHUNK_BYTES = 512 KiB` 可恢复分块关闭 `BoundedSettlementPlan` / `SessionState::commit_bounded_settlement`［多批关闭在 Batch 1 头部原子写入 `subtree-close:<targetId>`（`closing`）+ 根封口 + 失焦前景复位、仅末批将其置为 `completed` 并于全会话 `pointReady` 发安全点］）、`emit_watch_if_open`（守卫 `!closed` 推送 `attempt_retry` 等非提交派生事件）、`commit_with_timeline`、`commit_accounting_changes`（落盘成功后且 `!closed` 时经 `WatchEventSink` 扇出 `usage` 等派生事件，带 `working_set` 回退 `Journal::latest_attempt_status` 终态去重）、`pair_unpaired_calls_locked`（同步配对时对携带 `schedule.ack` 的调用置 `schedule.delivered = true` 并支持 `<= 768 KiB` 安全分片）、纯结构 `implementation_info`（`implementation_info_with_phase_locked` / `implementation_info_for_surface_locked`）与原子 `BINDING_KEY` 对账及 `WatchEventSink` trait（供 L5 `WatchHub` 实现） |
+| [taskboard.rs](taskboard.rs) | 内聚任务板运行时：Lane 1 `task_board` 参数解析、跨对话拓扑可见性授权 `can_read_conversation_task_board` 与 KV-cache 安全 Layer 7 单条瞬态 `role: "event"`（`task_board_notice`）XML 投影 `compute_task_board_notice` |
 | [interaction.rs](interaction.rs) | 内聚 HITL 人机交互平面：持久化 `InteractionChannel`（持有 `Weak<SessionCore>` + `Weak<Self>` 驱动定时过期，零反向依赖；`create_pending`/`resolve`/`expire_interaction` 均守卫 `closed || closing` 且 `create_pending` 向回调暴露只读 `&SessionState` 以保留原调用 `createdAt`/`schedule`）、`InteractionSubscription`、`ask_user` 解析/超时回执与 `ApprovalGate` 审批评估 |
-| [sideband.rs](sideband.rs) | 内聚双模式（`Inherit \| Disabled`）非侵入旁路采样 `run_sideband`（解析凭证与派发前先物化 `resolve_effective_provider` 与剥离覆写键的能力条目，统一覆盖 `sideband`/`probe`/`compaction`/`recall`；压缩用途解耦主对话 `effort`、移除 `4096` 硬锁改为 `default_compaction_max_output_tokens = min(32_768, entry_max, max(1_024, ctx/4))` 且对 `invalid-output` 附带 `stopReason`；支持按 Profile `model_retry` 执行有界退避重试、每尝试重解析凭证、保留中途部分 `usage`/`finalFields`、落盘后发送无 `turnId` 且 `hadDelta: false` 的 `attempt_retry` 事件，以及在退避休眠期自动撤防、在途 attempt `:k` 取消时精确保留该尝试 `startedAt` 与部分 `usage` 的 `SidebandCancelGuard`）、`SidebandOptions`、`SidebandCompleteFn` 与四重 CAS 原子提交句柄 `SidebandCommit`（`record_synthetic_exchange` 守卫目标 `closed || closing` 跳过写回） |
+| [sideband.rs](sideband.rs) | 内聚双模式（`Inherit \| Disabled`）非侵入旁路采样 `run_sideband`（按 `resolve_binding_with_fallback(Execution)` 解析有效模型并物化 `resolve_effective_provider` 与剥离覆写键的能力条目，统一覆盖 `sideband`/`probe`/`compaction`/`recall`；向指令构造回调提供 `SidebandCaptureContext`［含 `staged_events`、`available_input_tokens`、`msg_commit_seq` 与 `estimate_wire_tokens`］及 `SidebandBuiltDirective { prompt, projected_override }`；新增 `SidebandOptions.abort_if_over_budget` 在出站线载荷超目标模型可用窗口时零写盘零模型调用提前返回 `Ok(None)`；压缩用途解耦主对话 `effort`、移除 `4096` 硬锁且对 `invalid-output` 附带 `stopReason`；支持按 Profile `model_retry` 执行有界退避重试、每尝试重解析凭证、保留中途部分 `usage`/`finalFields`、`attempt_retry` 事件及 `SidebandCancelGuard`）、`SidebandOptions`、`SidebandCompleteFn` 与四重 CAS 原子提交句柄 `SidebandCommit`（`record_event(spec: impl Into<Value>)` 严格按 9 类持久化白名单校验，拒未知/瞬态名报 `400 invalid-input`；对 `idle` 目标直接物化主历史保持 `stagedEvents == []`，对 `active`/`paused` 入 `stagedEvents`，对 `closed || closing` 跳过写回） |
 | [prompts.rs](prompts.rs) | 通过 `include_str!` 加载并导出 [prompts/](prompts/README.md) 下全部 8 份提示词文本 |
 | [tools.rs](tools.rs) | 工具基础设施父模块声明 |
 | [scheduler.rs](scheduler.rs) | 调度器父模块声明 |

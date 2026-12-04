@@ -10,6 +10,7 @@ import type { InteractionRecord } from '../records/interaction.js';
 import type { TaskBoardItem, TaskBoardSummary } from '../records/taskBoard.js';
 import type { RequestPurpose } from '../runtime/context/request.js';
 import type { AttemptRetryWatchEvent } from '../runtime/modelRetry.js';
+import type { BindingFallbackReason } from '../surface/bindingFallback.js';
 import { clone } from '../util/json.js';
 
 export type { AttemptRetryWatchEvent, RetryableModelCode };
@@ -18,7 +19,7 @@ export type WatchCompactionTrigger = 'background' | 'blocking' | 'manual';
 
 export type WatchCompactionStatus = 'committed' | 'noop' | 'cancelled' | 'failed';
 
-export type WatchUsageAttemptStatus = 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+export type WatchUsageAttemptStatus = 'succeeded' | 'failed' | 'cancelled';
 
 export type ConversationBindingChangedField = 'effort' | 'maxOutputTokens' | 'model';
 
@@ -30,6 +31,7 @@ export type ConversationBindingWatchEvent = {
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
   readonly changedFields: readonly ConversationBindingChangedField[];
+  readonly fallbackReason?: BindingFallbackReason;
 };
 
 export type UsageWatchEvent = {

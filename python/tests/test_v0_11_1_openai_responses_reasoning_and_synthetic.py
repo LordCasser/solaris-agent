@@ -60,8 +60,8 @@ def _make_png_b64(width: int = 32, height: int = 32) -> str:
 
 
 def test_v0_11_1_storage_response_reasoning_allowlist_and_format_validation(tmp_path: Path):
-    assert __version__ == "0.18.0"
-    assert SESSION_SCHEMA_VERSION == 6
+    assert __version__ == "0.19.0"
+    assert SESSION_SCHEMA_VERSION == 7
 
     journal_path = tmp_path / "journal.jsonl"
     artifacts_dir = tmp_path / "artifacts"
@@ -400,22 +400,8 @@ def test_v0_11_1_openai_responses_layer7_and_synthetic_projection_wire_only():
         "messages": [
             {"role": "system", "content": "System instructions."},
             {"role": "user", "content": "Start work"},
-            {
-                "role": "assistant",
-                "synthetic": True,
-                "content": "",
-                "blocks": [],
-                "toolCalls": [{"id": "l7_1", "name": "task_board_notice", "arguments": "{}"}],
-            },
-            {"role": "tool", "synthetic": True, "callId": "l7_1", "content": "<task_board>T1</task_board>"},
-            {
-                "role": "assistant",
-                "synthetic": True,
-                "content": "",
-                "blocks": [],
-                "toolCalls": [{"id": "l7_2", "name": "tool_changes_notice", "arguments": "{}"}],
-            },
-            {"role": "tool", "synthetic": True, "callId": "l7_2", "content": "<tool_changes>+gh</tool_changes>"},
+            {"role": "event", "event": "task_board_notice", "content": "<task_board>T1</task_board>"},
+            {"role": "event", "event": "tool_changes_notice", "content": "<tool_changes>+gh</tool_changes>"},
         ],
     })
     assert w_user_tail["instructions"] == "System instructions."
@@ -443,14 +429,7 @@ def test_v0_11_1_openai_responses_layer7_and_synthetic_projection_wire_only():
                     "toolCalls": [{"id": "real_1", "name": "echo", "arguments": '{"v":1}'}],
                 },
                 {"role": "tool", "callId": "real_1", "content": '{"v":1}'},
-                {
-                    "role": "assistant",
-                    "synthetic": True,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "l7_3", "name": "task_board_notice", "arguments": "{}"}],
-                },
-                {"role": "tool", "synthetic": True, "callId": "l7_3", "content": "<task_board>stale</task_board>"},
+                {"role": "event", "event": "task_board_notice", "content": "<task_board>stale</task_board>"},
             ],
         },
         target_model_key="ds/r1",
@@ -468,71 +447,24 @@ def test_v0_11_1_openai_responses_layer7_and_synthetic_projection_wire_only():
         "content": [{"type": "input_text", "text": "<task_board>stale</task_board>"}],
     }
 
-    # (c) All non-Layer-7 synthetic: True pairs (compacted_context_anchor, inbox, consulted,
-    #     settle_feedback, completion_output_required, multimodal tool_scheduling_results)
+    # (c) Native role:"event" records (compacted_context_anchor, inbox, consulted,
+    #     settle_feedback, strict_mode_nudge, multimodal tool_scheduling_results)
     w_syn = resp_wire_input(
         {
             "maxOutputTokens": 1024,
             "messages": [
-                # compacted_context_anchor -> passes _encode_user_parts directly (no <runtime_event>)
-                {
-                    "role": "assistant",
-                    "synthetic": True,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "cmp_1", "name": "compacted_context_anchor", "arguments": '{"summaryId":"c_1"}'}],
-                },
-                {"role": "tool", "synthetic": True, "callId": "cmp_1", "content": '{"summary":"Prior work"}'},
-                # conversation_inbox_delivery (non-empty args) -> merges into user message
-                {
-                    "role": "assistant",
-                    "synthetic": True,
-                    "content": "",
-                    "blocks": [{"type": "reasoning", "text": "must not emit", "reasoningFormat": "content"}],
-                    "toolCalls": [{"id": "inb_1", "name": "conversation_inbox_delivery", "arguments": '{"from":"worker"}'}],
-                },
-                {"role": "tool", "synthetic": True, "callId": "inb_1", "content": "Worker finished"},
-                # conversation_consulted (empty {} args) -> compact <runtime_event name="...">content</runtime_event>
-                {
-                    "role": "assistant",
-                    "synthetic": True,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "con_1", "name": "conversation_consulted", "arguments": "{}"}],
-                },
-                {"role": "tool", "synthetic": True, "callId": "con_1", "content": "Peer asked Q"},
+                # compacted_context_anchor -> passes raw content directly (no <runtime_event>)
+                {"role": "event", "event": "compacted_context_anchor", "content": '{"summary":"Prior work"}'},
+                {"role": "event", "event": "conversation_inbox_delivery", "content": "Worker finished"},
+                {"role": "event", "event": "conversation_consulted", "content": "Peer asked Q"},
                 # Real assistant reply breaks user merging
                 {"role": "assistant", "model": "ds/r1", "content": "Draft answer", "blocks": [{"type": "text", "text": "Draft answer"}]},
-                # completion_settle_feedback
-                {
-                    "role": "assistant",
-                    "synthetic": True,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "sf_1", "name": "completion_settle_feedback", "arguments": '{"bounce":1}'}],
-                },
-                {"role": "tool", "synthetic": True, "callId": "sf_1", "content": "Add citations"},
-                # completion_output_required
-                {
-                    "role": "assistant",
-                    "synthetic": True,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "cor_1", "name": "completion_output_required", "arguments": ""}],
-                },
-                {"role": "tool", "synthetic": True, "callId": "cor_1", "content": "Call submit_turn_output"},
+                {"role": "event", "event": "completion_settle_feedback", "content": "Add citations"},
+                {"role": "event", "event": "strict_mode_nudge", "content": "Call submit_turn_output"},
                 # multimodal tool_scheduling_results -> <runtime_event> + preserved input_image!
                 {
-                    "role": "assistant",
-                    "synthetic": True,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "tsr_1", "name": "tool_scheduling_results", "arguments": '{"settledCount":1}'}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": True,
-                    "callId": "tsr_1",
+                    "role": "event",
+                    "event": "tool_scheduling_results",
                     "content": "Screenshot ready",
                     "parts": [
                         {"type": "text", "text": "Screenshot ready"},
@@ -551,12 +483,7 @@ def test_v0_11_1_openai_responses_layer7_and_synthetic_projection_wire_only():
         {"type": "input_text", "text": '{"summary":"Prior work"}'},
         {
             "type": "input_text",
-            "text": (
-                '<runtime_event name="conversation_inbox_delivery">\n'
-                '<arguments>{"from":"worker"}</arguments>\n'
-                "<result>Worker finished</result>\n"
-                "</runtime_event>"
-            ),
+            "text": '<runtime_event name="conversation_inbox_delivery">Worker finished</runtime_event>',
         },
         {
             "type": "input_text",
@@ -572,25 +499,15 @@ def test_v0_11_1_openai_responses_layer7_and_synthetic_projection_wire_only():
     assert second_user["content"] == [
         {
             "type": "input_text",
-            "text": (
-                '<runtime_event name="completion_settle_feedback">\n'
-                '<arguments>{"bounce":1}</arguments>\n'
-                "<result>Add citations</result>\n"
-                "</runtime_event>"
-            ),
+            "text": '<runtime_event name="completion_settle_feedback">Add citations</runtime_event>',
         },
         {
             "type": "input_text",
-            "text": '<runtime_event name="completion_output_required">Call submit_turn_output</runtime_event>',
+            "text": '<runtime_event name="strict_mode_nudge">Call submit_turn_output</runtime_event>',
         },
         {
             "type": "input_text",
-            "text": (
-                '<runtime_event name="tool_scheduling_results">\n'
-                '<arguments>{"settledCount":1}</arguments>\n'
-                "<result>Screenshot ready</result>\n"
-                "</runtime_event>"
-            ),
+            "text": '<runtime_event name="tool_scheduling_results">Screenshot ready</runtime_event>',
         },
         {
             "type": "input_image",
@@ -1242,15 +1159,14 @@ def test_v0_11_1_end_to_end_deepseek_reasoning_loop_layer7_synthetic_cold_reopen
                         "reasoningFormat": "content",
                         "reasoningId": "rs_step1",
                     }
-                    # Persistent journal was NEVER mutated by wire projection: synthetic pairs intact!
-                    syn_names = {
-                        tc["name"]
+                    # Persistent journal was NEVER mutated by wire projection: native role:"event" records intact!
+                    ev_names = {
+                        m["event"]
                         for m in msgs
-                        if m["role"] == "assistant" and m.get("synthetic") is True
-                        for tc in (m.get("toolCalls") or ())
+                        if m["role"] == "event" and isinstance(m.get("event"), str)
                     }
-                    assert "completion_settle_feedback" in syn_names
-                    assert "conversation_inbox_delivery" in syn_names
+                    assert "completion_settle_feedback" in ev_names
+                    assert "conversation_inbox_delivery" in ev_names
                 finally:
                     await reopened.close()
             finally:

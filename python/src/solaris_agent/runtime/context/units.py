@@ -6,13 +6,13 @@ Invariants (Layer 4):
   multi-generation compaction).
 - Every ``compact`` entry persists flattened ``unitRanges`` mapping every
   covered ``u_*`` / ``c_*`` ID to its exact physical ``[startMsgIndex, endMsgIndex]``.
-- Compacted spans project strictly as paired ``synthetic: True`` tool exchanges
+- Compacted spans project strictly as a single transient ``role: "event"`` (``compacted_context_anchor``)
   (``compacted_context_anchor``) — zero mid-history ``role: 'system'`` messages.
 """
 
 from typing import Any
 
-from ...records.synthetic import build_compaction_anchor_pair
+from ...records.runtime_event import build_compaction_anchor_event
 
 
 def segment_raw_units(
@@ -65,6 +65,24 @@ def segment_raw_units(
             })
             ordinal += 1
             i = j
+            continue
+
+        if role == "event":
+            units.append({
+                "unitId": f"u_{ordinal}",
+                "kind": "event",
+                "startMsgIndex": msg["index"],
+                "endMsgIndex": msg["index"],
+                "messages": [msg],
+                "unitRanges": {
+                    f"u_{ordinal}": {
+                        "startMsgIndex": msg["index"],
+                        "endMsgIndex": msg["index"],
+                    }
+                },
+            })
+            ordinal += 1
+            i += 1
             continue
 
         if role == "tool":
@@ -135,9 +153,10 @@ def build_logical_units(
                 grp = [msg_by_index[idx] for idx in range(s_idx, e_idx + 1) if idx in msg_by_index]
                 if not grp:
                     continue
+                unit_kind = "event" if len(grp) == 1 and grp[0].get("role") == "event" else "raw"
                 units.append({
                     "unitId": uid,
-                    "kind": "raw",
+                    "kind": unit_kind,
                     "startMsgIndex": s_idx,
                     "endMsgIndex": e_idx,
                     "messages": grp,
@@ -145,7 +164,7 @@ def build_logical_units(
                 })
         elif kind == "compact":
             sid = entry["summaryId"]
-            a_msg, t_msg = build_compaction_anchor_pair(
+            anchor_msg = build_compaction_anchor_event(
                 summary_id=sid,
                 start_unit_id=entry["startUnitId"],
                 end_unit_id=entry["endUnitId"],
@@ -169,7 +188,7 @@ def build_logical_units(
                 "coveredUnitIds": list(entry.get("coveredUnitIds", [])),
                 "summary": entry["summary"],
                 "preservedRefs": list(entry.get("preservedRefs", [])),
-                "messages": [a_msg, t_msg],
+                "messages": [anchor_msg],
                 "unitRanges": ranges,
             })
 
@@ -210,9 +229,9 @@ def trim_compaction_view_to_messages(
 def project_effective_messages(
     messages: list[dict[str, Any]],
     compaction_view: dict[str, Any] | None = None,
-    staged_backfills: list[dict[str, Any]] | None = None,
+    staged_events: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Project ``CompactionView(<= K) + RawTail(> K) + stagedBackfills`` for model input."""
+    """Project ``CompactionView(<= K) + RawTail(> K) + stagedEvents`` for model input."""
     out: list[dict[str, Any]] = []
     if compaction_view is None:
         out.extend(messages)
@@ -225,45 +244,30 @@ def project_effective_messages(
                     if idx in msg_by_index:
                         out.append(msg_by_index[idx])
             elif entry.get("kind") == "compact":
-                a_msg, t_msg = build_compaction_anchor_pair(
-                    summary_id=entry["summaryId"],
-                    start_unit_id=entry["startUnitId"],
-                    end_unit_id=entry["endUnitId"],
-                    summary=entry["summary"],
-                    preserved_refs=entry.get("preservedRefs", []),
-                    covered_unit_ids=entry.get("coveredUnitIds", []),
+                out.append(
+                    build_compaction_anchor_event(
+                        summary_id=entry["summaryId"],
+                        start_unit_id=entry["startUnitId"],
+                        end_unit_id=entry["endUnitId"],
+                        summary=entry["summary"],
+                        preserved_refs=entry.get("preservedRefs", []),
+                        covered_unit_ids=entry.get("coveredUnitIds", []),
+                    )
                 )
-                out.append(a_msg)
-                out.append(t_msg)
         for m in messages:
             if m["index"] > covered_through:
                 out.append(m)
 
-    if staged_backfills:
-        for ex in staged_backfills:
-            out.append({
-                "role": "assistant",
-                "content": "",
-                "blocks": [],
-                "synthetic": True,
-                "toolCalls": [
-                    {
-                        "id": ex["callId"],
-                        "callRef": ex["callRef"],
-                        "name": ex["toolName"],
-                        "arguments": ex["arguments"],
-                    }
-                ],
-            })
-            out.append({
-                "role": "tool",
-                "content": ex["result"],
-                "callId": ex["callId"],
-                "callRef": ex["callRef"],
-                "name": ex["toolName"],
-                "isError": bool(ex.get("isError", False)),
-                "synthetic": True,
-            })
+    if staged_events:
+        for ev in staged_events:
+            ev_msg: dict[str, Any] = {
+                "role": "event",
+                "event": ev["event"],
+                "content": ev.get("content", ""),
+            }
+            if ev.get("parts"):
+                ev_msg["parts"] = ev["parts"]
+            out.append(ev_msg)
     return out
 
 

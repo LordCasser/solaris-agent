@@ -17,12 +17,14 @@ use crate::definitions::skill::{
 use crate::definitions::{
     ApprovalPolicy, BoxFuture, CompletionPolicy, DEFAULT_BACKGROUND_TRIGGER_RATIO,
     DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
-    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, MAX_TOOL_OUTPUT_BYTES, ProfileDefinition,
-    RESERVED_TOOL_NAMES, SidebandToolsMode, ToolDefinition, ToolDelivery, resolve_model_retry,
-    valid_tool_group, valid_tool_group_pattern, valid_tool_kind, validate_context_options,
-    validate_model_retry,
+    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, MAX_TOOL_OUTPUT_BYTES, ProfileDefinition, SidebandToolsMode,
+    ToolDefinition, ToolDelivery, is_reserved_tool_name, resolve_model_retry, valid_tool_group,
+    valid_tool_group_pattern, valid_tool_kind, validate_context_options, validate_model_retry,
 };
 use crate::errors::{Error, Result};
+use crate::surface::binding_fallback::{
+    ModelDefaultsSnapshot, build_model_defaults_snapshot_from_parts,
+};
 use crate::surface::skills::{
     NormalizedSkill, normalize_skill_definition, validate_skill_list_prefix,
 };
@@ -221,6 +223,8 @@ pub(crate) struct HostSurfaceSnapshot {
     pub providers: BTreeMap<String, Value>,
     pub profiles: BTreeMap<String, ProfileDefinition>,
     pub default_profile_id: Option<String>,
+    /// First declared profile ID (used by `model_defaults()` when `default_profile_id` is unset).
+    pub first_profile_id: String,
     /// Startup `mcp_sources` tools (preserved across `update_surface({ registered_tools })`).
     pub startup_mcp_tools: BTreeMap<String, ToolDefinition>,
     /// Non-`mcp_sources` static core tools (`group == "default"`).
@@ -235,6 +239,29 @@ pub(crate) struct HostSurfaceSnapshot {
     pub skills: BTreeMap<String, NormalizedSkill>,
     /// Global workspace instructions (placed after Layer 1 and before Layer 2).
     pub workspace_instructions: Option<String>,
+    /// Cached per-generation read-only model defaults snapshot for true O(1) `model_defaults()`
+    /// and `BindingFallbackContext.live_defaults` reads (P2-5).
+    pub cached_model_defaults: Arc<ModelDefaultsSnapshot>,
+}
+
+impl HostSurfaceSnapshot {
+    /// Update `first_profile_id` while keeping `cached_model_defaults.default_profile_id` in sync in O(1).
+    pub(crate) fn set_first_profile_id(&mut self, id: String) {
+        self.first_profile_id = id;
+        if self.default_profile_id.is_none()
+            && !self.first_profile_id.is_empty()
+            && self.profiles.contains_key(&self.first_profile_id)
+        {
+            Arc::make_mut(&mut self.cached_model_defaults).default_profile_id =
+                self.first_profile_id.clone();
+        }
+    }
+
+    /// Update `generation` while keeping `cached_model_defaults.generation` in sync in O(1).
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+        Arc::make_mut(&mut self.cached_model_defaults).generation = generation;
+    }
 }
 
 /// Two-tier effective surface combining a turn-pinned core snapshot with live dynamic `tool_groups`.
@@ -339,7 +366,7 @@ pub(crate) fn build_surface_snapshot(
     let mut norm_static_reg: BTreeMap<String, ToolDefinition> = BTreeMap::new();
 
     for (_, mut tdef) in startup_mcp_tools {
-        if RESERVED_TOOL_NAMES.contains(&tdef.name.as_str()) {
+        if is_reserved_tool_name(&tdef.name) {
             return Err(Error::new("reserved-tool-name", 400)
                 .with_details(json!({"tool": tdef.name})));
         }
@@ -374,7 +401,7 @@ pub(crate) fn build_surface_snapshot(
     }
 
     for mut tdef in static_registered_tools_list {
-        if RESERVED_TOOL_NAMES.contains(&tdef.name.as_str()) {
+        if is_reserved_tool_name(&tdef.name) {
             return Err(Error::new("reserved-tool-name", 400)
                 .with_details(json!({"tool": tdef.name})));
         }
@@ -472,7 +499,7 @@ pub(crate) fn build_surface_snapshot(
 
         let mut grp_tools: BTreeMap<String, ToolDefinition> = BTreeMap::new();
         for mut tdef in update.tools {
-            if RESERVED_TOOL_NAMES.contains(&tdef.name.as_str()) {
+            if is_reserved_tool_name(&tdef.name) {
                 return Err(Error::new("reserved-tool-name", 400)
                     .with_details(json!({"tool": tdef.name})));
             }
@@ -524,6 +551,10 @@ pub(crate) fn build_surface_snapshot(
     }
 
     // 4. Index & cross-validate profiles (strictly referencing CORE tools only!)
+    let first_profile_id = profiles
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
     let mut profile_map: BTreeMap<String, ProfileDefinition> = BTreeMap::new();
     for prof in profiles {
         if profile_map.contains_key(&prof.id) {
@@ -537,7 +568,7 @@ pub(crate) fn build_surface_snapshot(
     if let Some(ref dpid) = default_profile_id
         && !profile_map.contains_key(dpid)
     {
-        return Err(Error::new("profile-not-found", 400)
+        return Err(Error::new("profile-not-found", 404)
             .with_details(json!({"field": "defaultProfileId", "profileId": dpid})));
     }
 
@@ -681,11 +712,20 @@ pub(crate) fn build_surface_snapshot(
         validate_model_retry(prof.limits.model_retry.as_ref(), Some(&prof.id))?;
     }
 
+    let cached_model_defaults = Arc::new(build_model_defaults_snapshot_from_parts(
+        generation,
+        &provider_map,
+        &profile_map,
+        default_profile_id.as_deref(),
+        &first_profile_id,
+    ));
+
     Ok(HostSurfaceSnapshot {
         generation,
         providers: provider_map,
         profiles: profile_map,
         default_profile_id,
+        first_profile_id,
         startup_mcp_tools: norm_startup_mcp,
         static_registered_tools: norm_static_reg,
         core_tools,
@@ -693,6 +733,7 @@ pub(crate) fn build_surface_snapshot(
         all_tools,
         skills: skills_map,
         workspace_instructions,
+        cached_model_defaults,
     })
 }
 

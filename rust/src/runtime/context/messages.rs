@@ -18,20 +18,22 @@ use super::units::project_effective_messages;
 
 const MANAGE_AND_COMMUNICATE_PROMPT: &str = "<conversation_collaboration>\n\
 Coordinate with existing child and peer conversations using the mounted `conversation_*` tools:\n\
-- `conversation_observe`: inspect target conversation status (`wait: false`, returning `lifecycle`, `retention`, `acceptsSend`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).\n\
+- `conversation_observe`: inspect target conversation status (`wait: false`, returning `lifecycle`, `retention`, `acceptsSend`, `lastTurnId`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/delegation/messages (`wait: true`).\n\
 - `conversation_ask`: ask a read-only question against another conversation's closed context without interrupting its active turn (also works on permanently `closed` conversations).\n\
-- `conversation_send`: deliver a durable message to a non-closed conversation's inbox (wakes `idle` persistent targets unless `autoWake: false`; queues durably on `paused` targets without auto-waking). Never retry `conversation_send` against a `closed` conversation (`acceptsSend: false`): use `conversation_ask` for read-only follow-up.\n\
+- `conversation_delegate`: formally delegate a tracked sub-task (`prompt`, optional `artifactRefs`) to an existing non-closed, non-paused conversation (`1 delegation = 1 dedicated Turn`). Your current turn waits for active delegations before settling and receives bounded `delegation_settled` events automatically unless already observed.\n\
+- `conversation_send`: deliver a durable non-blocking message to a non-closed conversation's inbox (wakes `idle` persistent targets unless `autoWake: false`; queues durably on `paused` targets without auto-waking; does not block your turn's completion gate). Never retry `conversation_send` against a `closed` conversation (`acceptsSend: false`): use `conversation_ask` for read-only follow-up.\n\
 - `conversation_cancel`: cancel a strict descendant conversation's active turn and subtree (persistent targets return to `idle`).\n\
 - `conversation_close`: permanently close a strict descendant conversation and its non-closed descendant subtree to free slots in `maxActiveChildren`.\n\
-Paired `conversation_consulted` and `conversation_inbox_delivery` tool exchanges in history record prior cross-conversation consultations and inbound messages.\n\
+Native runtime events (`conversation_consulted`, `conversation_inbox_delivery`, `delegation_assigned`, `delegation_settled`) in history record prior consultations, inbound messages, and delegated work.\n\
 </conversation_collaboration>";
 
 const COMMUNICATION_ONLY_PROMPT: &str = "<conversation_collaboration>\n\
 Coordinate with peer conversations using the mounted `conversation_*` tools:\n\
-- `conversation_observe`: inspect target conversation status (`wait: false`, returning `lifecycle`, `retention`, `acceptsSend`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/messages (`wait: true`).\n\
+- `conversation_observe`: inspect target conversation status (`wait: false`, returning `lifecycle`, `retention`, `acceptsSend`, `lastTurnId`, and `closedAt` when closed) or suspend zero-slot waiting for settlement/delegation/messages (`wait: true`).\n\
 - `conversation_ask`: ask a read-only question against another conversation's closed context without interrupting its active turn (also works on permanently `closed` conversations).\n\
-- `conversation_send`: deliver a durable message to a non-closed conversation's inbox (wakes `idle` persistent targets unless `autoWake: false`; queues durably on `paused` targets without auto-waking). Never retry `conversation_send` against a `closed` conversation (`acceptsSend: false`, `target-closed`): use `conversation_ask` for read-only follow-up.\n\
-Paired `conversation_consulted` and `conversation_inbox_delivery` tool exchanges in history record prior cross-conversation consultations and inbound messages.\n\
+- `conversation_delegate`: formally delegate a tracked sub-task (`prompt`, optional `artifactRefs`) to an existing non-closed, non-paused conversation (`1 delegation = 1 dedicated Turn`). Your current turn waits for active delegations before settling and receives bounded `delegation_settled` events automatically unless already observed.\n\
+- `conversation_send`: deliver a durable non-blocking message to a non-closed conversation's inbox (wakes `idle` persistent targets unless `autoWake: false`; queues durably on `paused` targets without auto-waking; does not block your turn's completion gate). Never retry `conversation_send` against a `closed` conversation (`acceptsSend: false`, `target-closed`): use `conversation_ask` for read-only follow-up.\n\
+Native runtime events (`conversation_consulted`, `conversation_inbox_delivery`, `delegation_assigned`, `delegation_settled`) in history record prior consultations, inbound messages, and delegated work.\n\
 </conversation_collaboration>";
 
 const DEFERRED_TOOLS_PROMPT: &str = "<deferred_tools>\n\
@@ -291,6 +293,24 @@ pub(crate) fn provider_tool_receipt_messages_for_model(
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         match m["role"].as_str() {
+            Some("event") => {
+                let base = m.get("content").and_then(Value::as_str).unwrap_or_default();
+                let (content_str, wire_parts) = match m.get("parts").and_then(Value::as_array) {
+                    Some(parts) => {
+                        project_parts_for_wire(base, parts, artifacts_dir, supports_image)?
+                    }
+                    None => (base.to_owned(), None),
+                };
+                let mut entry = json!({
+                    "role": "event",
+                    "event": m.get("event").and_then(Value::as_str).unwrap_or("runtime_event"),
+                    "content": content_str,
+                });
+                if let Some(wp) = wire_parts {
+                    entry["parts"] = Value::Array(wp);
+                }
+                out.push(entry);
+            }
             Some("tool") => {
                 let base = m.get("content").and_then(Value::as_str).unwrap_or_default();
                 let (content_str, wire_parts) = match m.get("parts").and_then(Value::as_array) {
@@ -310,14 +330,11 @@ pub(crate) fn provider_tool_receipt_messages_for_model(
                 if let Some(wp) = wire_parts {
                     entry["parts"] = Value::Array(wp);
                 }
-                if m["synthetic"].as_bool() == Some(true) {
-                    entry["synthetic"] = json!(true);
-                }
                 out.push(entry);
             }
             Some("assistant") => {
-                // P1-2④ / P2-2 / v0.18.0: Reuse L2 `is_same_origin_model` as single source of truth
-                // (rejects `synthetic: true`, missing/empty `model`, foreign `model`, or foreign `modelBindingHash`).
+                // Reuse L2 `is_same_origin_model` as single source of truth
+                // (rejects missing/empty `model`, foreign `model`, or foreign `modelBindingHash`).
                 let same_origin = crate::llm::is_same_origin_model(
                     m,
                     active_model_key,
@@ -354,9 +371,6 @@ pub(crate) fn provider_tool_receipt_messages_for_model(
                         .collect();
                     entry["toolCalls"] = Value::Array(mapped);
                 }
-                if m["synthetic"].as_bool() == Some(true) {
-                    entry["synthetic"] = json!(true);
-                }
                 out.push(entry);
             }
             _ => {
@@ -386,14 +400,14 @@ pub(crate) fn build_model_messages_for_model(
     system_prompt: &str,
     raw_messages: &[Value],
     compaction_view: Option<&Value>,
-    staged_backfills: &[Value],
+    staged_events: &[Value],
     scheduling_messages: &[Value],
     artifacts_dir: Option<&Path>,
     supports_image: bool,
     active_model_key: Option<&str>,
     active_model_binding_hash: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let projected = project_effective_messages(raw_messages, compaction_view, staged_backfills);
+    let projected = project_effective_messages(raw_messages, compaction_view, staged_events);
     let mut wire = vec![json!({"role": "system", "content": system_prompt})];
     wire.extend(provider_tool_receipt_messages_for_model(
         &projected,
@@ -481,9 +495,6 @@ pub(crate) fn fold_tool_history_to_text(wire_messages: Vec<Value>) -> Vec<Value>
                 {
                     entry["modelBindingHash"] = json!(bh);
                 }
-                if msg["synthetic"].as_bool() == Some(true) {
-                    entry["synthetic"] = json!(true);
-                }
                 out.push(entry);
             }
             Some("tool") => {
@@ -526,30 +537,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn p2_2_synthetic_assistant_with_matching_model_strips_all_6_origin_bound_reasoning_keys() {
+    fn cross_model_assistant_strips_origin_bound_reasoning_keys_and_event_omits_meta() {
         let msgs = vec![
             json!({
                 "role": "assistant",
-                "synthetic": true,
-                "model": "ds/deepseek-reasoner",
-                "content": "synthetic",
+                "model": "other/foreign-model",
+                "content": "foreign",
                 "blocks": [
                     {
                         "type": "reasoning",
-                        "text": "syn thought",
-                        "signature": "sig_syn",
-                        "redactedData": "red_syn",
-                        "encryptedContent": "enc_syn",
-                        "reasoningId": "rs_syn",
+                        "text": "foreign thought",
+                        "signature": "sig_f",
+                        "redactedData": "red_f",
+                        "encryptedContent": "enc_f",
+                        "reasoningId": "rs_f",
                         "reasoningFormat": "content",
-                        "reasoningSummary": "syn sum",
+                        "reasoningSummary": "f sum",
                     },
                     {
                         "type": "reasoning",
                         "text": "",
-                        "redactedData": "red_empty_syn",
+                        "redactedData": "red_empty_f",
                     },
-                    {"type": "text", "text": "synthetic"},
+                    {"type": "text", "text": "foreign"},
                 ],
             }),
             json!({
@@ -570,6 +580,12 @@ mod tests {
                     {"type": "text", "text": "real"},
                 ],
             }),
+            json!({
+                "role": "event",
+                "event": "route_handoff",
+                "content": "handoff body",
+                "meta": {"fromModel": "other/foreign-model", "toModel": "ds/deepseek-reasoner"},
+            }),
         ];
 
         let projected = provider_tool_receipt_messages_for_model(
@@ -581,16 +597,14 @@ mod tests {
         )
         .unwrap();
 
-        // Synthetic assistant MUST strip all 6 origin-bound reasoning keys even when `model == active_model_key`
-        let syn_blocks = projected[0]["blocks"].as_array().unwrap();
-        assert_eq!(syn_blocks.len(), 2);
+        let foreign_blocks = projected[0]["blocks"].as_array().unwrap();
+        assert_eq!(foreign_blocks.len(), 2);
         assert_eq!(
-            syn_blocks[0],
-            json!({"type": "reasoning", "text": "syn thought"})
+            foreign_blocks[0],
+            json!({"type": "reasoning", "text": "foreign thought"})
         );
-        assert_eq!(syn_blocks[1], json!({"type": "text", "text": "synthetic"}));
+        assert_eq!(foreign_blocks[1], json!({"type": "text", "text": "foreign"}));
 
-        // Real same-origin assistant preserves all 6 keys intact
         let real_r = &projected[1]["blocks"][0];
         assert_eq!(real_r["signature"], json!("sig_real"));
         assert_eq!(real_r["redactedData"], json!("red_real"));
@@ -598,5 +612,10 @@ mod tests {
         assert_eq!(real_r["reasoningId"], json!("rs_real"));
         assert_eq!(real_r["reasoningFormat"], json!("content"));
         assert_eq!(real_r["reasoningSummary"], json!("real sum"));
+
+        assert_eq!(projected[2]["role"], json!("event"));
+        assert_eq!(projected[2]["event"], json!("route_handoff"));
+        assert_eq!(projected[2]["content"], json!("handoff body"));
+        assert!(projected[2].get("meta").is_none());
     }
 }

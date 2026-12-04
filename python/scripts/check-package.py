@@ -22,7 +22,9 @@ shared L2 wire projection, built-in conversation_close, convergent subtree close
 and root survival invariant (409 cannot-close-root) + v0.18.0 model/effort full
 lifecycle, conversations.configure(), built-in conversation_configure, 18th WatchEvent
 conversation_binding, cross-protocol/same-key gateway hardening (route_handoff),
-1M compaction recovery loop, O(1) upward token calibration, and narrowed update_surface
+1M compaction recovery loop, O(1) upward token calibration, and narrowed update_surface +
+v0.19.0 Schema v7, native role="event" runtime events, built-in conversation_delegate &
+delegated turns, usage-statistics@0.4.0, and confirmed maxSessionTokens quota
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -71,6 +73,7 @@ from pathlib import Path
 import solaris_agent
 from solaris_agent import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
+    DEFAULT_BINDING_FALLBACK,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
     DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     DefaultProtocol,
@@ -81,15 +84,19 @@ from solaris_agent import (
     MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
     MIN_TOOL_OUTPUT_BYTES,
     ModelError,
+    PERSISTENT_RUNTIME_EVENT_KINDS,
     ProxyConfig,
     RESERVED_TOOL_NAMES,
+    RUNTIME_EVENT_KINDS,
     SESSION_SCHEMA_VERSION,
     ServiceError,
     SessionInspector,
+    SidebandCommit,
     SkillLoader,
     SpawnResolution,
     StorageOptions,
     TOOL_OUTPUT_BYTES_PER_TOKEN,
+    TRANSIENT_RUNTIME_EVENT_KINDS,
     ToolGroupUpdate,
     __version__,
     create_agent_server,
@@ -263,16 +270,18 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 .. v0.18.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
+        # v0.8.0 .. v0.19.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
         # list_tools, sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
         # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
-        # WatchEvents, modelRetry, lazy index v8, list_session_summaries, inspect_session, multi-protocol provider overrides,
-        # tool arguments integrity, context-aware output limits, conversation_close, conversation_configure & route_handoff
-        assert __version__ == "0.18.0"
+        # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
+        # tool arguments integrity, context-aware output limits, conversation_close, conversation_configure,
+        # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0
+        assert __version__ == "0.19.0"
         assert "conversation_close" in RESERVED_TOOL_NAMES
         assert "conversation_configure" in RESERVED_TOOL_NAMES
+        assert "conversation_delegate" in RESERVED_TOOL_NAMES
         assert "route_handoff" in RESERVED_TOOL_NAMES
-        assert SESSION_SCHEMA_VERSION == 6
+        assert SESSION_SCHEMA_VERSION == 7
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
         parsed_md = parse_skill_markdown("---\nname: wheel-sk\ndescription: Wheel test skill\n---\nWheel skill body\n")
@@ -423,6 +432,7 @@ async def main():
                 assert insp.message_summaries(roles=["user", "assistant"], max_preview_chars=16)["items"] == sums["items"]
                 assert insp.tool_facts_by_refs([tf_all[0]["callRef"]], include_arguments=True)["items"][0]["rawArguments"] == batch_tf["items"][0]["rawArguments"]
                 assert insp.usage() == sd.usage()
+                assert set(insp.usage().keys()) == {"scope", "snapshot", "totals", "byModel", "byConversation", "byPurpose"}
                 assert insp.usage()["totals"]["tokens"]["total"] > 0
                 assert len(insp.list_safe_points()["items"]) >= 1
             finally:
@@ -505,8 +515,13 @@ async def main():
             await sr.when_idle(timeout_s=5.0)
             assert sr.turns("main")[-1]["status"] == "completed"
             assert sr.turns("main")[-1]["output"] == "recovered"
-            assert sr.usage()["totals"]["attempts"] == 2
-            assert sr.usage()["totals"]["tokens"]["input"] == 32
+            u_ret = sr.usage()
+            assert u_ret["scope"] == {}
+            assert u_ret["totals"]["attempts"] == 2
+            assert u_ret["totals"]["incompleteAttempts"] == 1
+            assert u_ret["totals"]["tokens"]["input"] == {"observed": 32, "reportedAttempts": 2, "finalAttempts": 2}
+            assert u_ret["totals"]["tokens"]["output"] == {"observed": 8, "reportedAttempts": 1, "finalAttempts": 1}
+            assert u_ret["totals"]["tokens"]["total"] is None
             evs = []
             while ws._queue:
                 evs.append(await ws.__anext__())
@@ -865,6 +880,114 @@ async def main():
         finally:
             await srv_v18.close()
 
+        # v0.19.0 out-of-tree check: Schema v7 native role="event" runtime events, built-in
+        # conversation_delegate (dedicated Turn + delegation_assigned / delegation_settled),
+        # usage-statistics@0.4.0, and confirmed maxSessionTokens quota pause + clear + resume.
+        class V19Proto:
+            def __init__(self):
+                self._p_step = 0
+
+            async def stream(self, req):
+                sys_text = next(
+                    (str(m.get("content", "")) for m in req["payload"]["messages"] if m.get("role") == "system"),
+                    "",
+                )
+                if "V19_EXPERT" in sys_text:
+                    yield {
+                        "type": "result",
+                        "text": "expert-result-v19",
+                        "blocks": [{"type": "text", "text": "expert-result-v19"}],
+                        "stop": "stop",
+                        "usage": {"input": 10, "output": 5},
+                        "finalFields": ["input", "output"],
+                    }
+                    return
+                self._p_step += 1
+                if self._p_step == 1:
+                    yield {
+                        "type": "result",
+                        "text": "",
+                        "blocks": [],
+                        "stop": "tools",
+                        "toolCalls": [
+                            {
+                                "id": "del1",
+                                "name": "conversation_delegate",
+                                "arguments": json.dumps({"targetId": "exp", "prompt": "solve v19"}),
+                            }
+                        ],
+                        "usage": {"input": 10, "output": 5},
+                        "finalFields": ["input", "output"],
+                    }
+                    return
+                yield {
+                    "type": "result",
+                    "text": "v19-delegation-complete",
+                    "blocks": [{"type": "text", "text": "v19-delegation-complete"}],
+                    "stop": "stop",
+                    "usage": {"input": 10, "output": 5},
+                    "finalFields": ["input", "output"],
+                }
+
+        p_v19_lead = define_profile(
+            id="v19_lead",
+            instructions="V19_LEAD",
+            models={"default": "prov/fast"},
+            delegation={"allowedProfiles": ["v19_expert"], "maxDepth": 2, "maxActiveChildren": 2},
+        )
+        p_v19_expert = define_profile(
+            id="v19_expert",
+            instructions="V19_EXPERT",
+            models={"default": "prov/fast"},
+        )
+        srv_v19 = create_agent_server(
+            data_dir=Path(td) / "v0190_check",
+            profiles=[p_v19_lead, p_v19_expert],
+            providers=[PROV],
+            protocol=V19Proto(),
+        )
+        try:
+            s19 = await srv_v19.create_session(session_id="S_V19", profile_id="v19_lead")
+            await s19.create_conversation(profile_id="v19_expert", parent_id="main", conversation_id="exp")
+            await s19.submit("delegate this")
+            await s19.when_idle(timeout_s=5.0)
+            assert s19.turns("main")[-1]["output"] == "v19-delegation-complete"
+            exp_msgs = s19.messages("exp")
+            main_msgs = s19.messages("main")
+            assert any(m.get("role") == "event" and m.get("event") == "delegation_assigned" for m in exp_msgs)
+            assert any(m.get("role") == "event" and m.get("event") == "delegation_settled" for m in main_msgs)
+            u19 = s19.usage()
+            assert u19["scope"] == {}
+            assert u19["totals"]["tokens"]["total"] > 0
+            # Verify clearing maxSessionTokens with None works cleanly
+            await s19.update_limits({"maxSessionTokens": 1000})
+            await s19.update_limits({"maxSessionTokens": None})
+            # Verify Pillar 4 model_defaults(), DEFAULT_BINDING_FALLBACK & root export hygiene
+            assert DEFAULT_BINDING_FALLBACK == "fallback"
+            assert len(RUNTIME_EVENT_KINDS) == 12
+            assert len(PERSISTENT_RUNTIME_EVENT_KINDS) == 9
+            assert len(TRANSIENT_RUNTIME_EVENT_KINDS) == 3
+            assert SidebandCommit is not None
+            for internal_name in (
+                "HostSurfaceSnapshot",
+                "ToolGroupState",
+                "project_model_defaults",
+                "effective_default_effort",
+                "resolve_fallback_effort",
+            ):
+                assert not hasattr(solaris_agent, internal_name), f"internal symbol leaked to root: {internal_name}"
+            md19 = srv_v19.model_defaults()
+            assert md19["generation"] >= 1
+            assert md19["defaultProfileId"] == "v19_lead"
+            assert md19["profiles"]["v19_lead"]["defaultModel"] == "prov/fast"
+            assert md19["profiles"]["v19_lead"]["fallbackEffort"] is None
+            assert "effectiveDefaultEffort" not in md19["profiles"]["v19_lead"]
+            assert md19["models"]["prov/fast"]["model"] == "prov/fast"
+            assert "credentialRef" not in json.dumps(md19)
+            await s19.close()
+        finally:
+            await srv_v19.close()
+
 asyncio.run(main())
 print("CONSUMER_OK")
 '''
@@ -926,6 +1049,18 @@ def _inspect_wheel(wheel: Path) -> dict[str, object]:
             raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/close.py")
         if "solaris_agent/runtime/collaboration/configure.py" not in names:
             raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/configure.py")
+        if "solaris_agent/runtime/collaboration/delegate.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/delegate.py")
+        if "solaris_agent/runtime/collaboration/settlement.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/settlement.py")
+        if "solaris_agent/records/runtime_event.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/records/runtime_event.py")
+        if "solaris_agent/records/delegation.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/records/delegation.py")
+        if "solaris_agent/surface/binding_fallback.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/surface/binding_fallback.py")
+        if "solaris_agent/records/synthetic.py" in names:
+            raise PackageCheckError("wheel still contains removed solaris_agent/records/synthetic.py")
         missing_prompts = sorted(EXPECTED_PROMPTS - names)
         if missing_prompts:
             raise PackageCheckError(f"wheel missing prompt assets: {missing_prompts}")

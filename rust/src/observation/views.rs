@@ -14,7 +14,6 @@ use crate::runtime::context::request::{
 };
 use crate::runtime::context::selection::{
     effective_binding_values, lookup_catalog_model, resolve_context_budget,
-    resolve_effective_effort,
 };
 use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
 use crate::runtime::tools::image_artifact::model_supports_image;
@@ -28,7 +27,10 @@ use crate::records::conversation::{
 use crate::records::interaction::load_interactions;
 use crate::records::task_board::load_task_board;
 use crate::records::timeline::checked_timeline;
-use crate::surface::{EffectiveSurface, OverridesLayer};
+use crate::surface::{
+    BindingFallbackPhase, BindingFallbackPolicy, EffectiveSurface, OverridesLayer,
+    resolve_binding_with_fallback,
+};
 use crate::storage::Journal;
 
 pub(crate) fn project_session_view(
@@ -216,8 +218,10 @@ pub(crate) fn project_watch_snapshot(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_context_budget(
     journal: &mut Journal,
+    session_id: &str,
     conversation_id: &str,
     surface: &EffectiveSurface,
+    binding_fallback: &BindingFallbackPolicy,
     session_overrides: &OverridesLayer,
     memory_overrides: &OverridesLayer,
     has_active_bg_task: bool,
@@ -241,17 +245,20 @@ pub(crate) fn project_context_budget(
         Error::new("profile-not-found", 404).with_details(json!({"profileId": profile_key}))
     })?;
     let active_binding = &conv["activeBinding"];
-    let model_key = active_binding["model"]
-        .as_str()
-        .unwrap_or(&profile.models.default);
+    let resolved = resolve_binding_with_fallback(
+        &surface.core,
+        binding_fallback,
+        BindingFallbackPhase::Execution,
+        session_id,
+        conversation_id,
+        profile,
+        active_binding,
+    )?;
+    let model_key = resolved.model.as_str();
     let (raw_provider, model_entry) = lookup_catalog_model(surface.providers(), model_key)?;
     let active_binding_hash = model_binding_hash(model_key, raw_provider, model_entry);
-    let entry_max = model_entry["maxOutputTokens"].as_u64().unwrap_or(4096);
-    let resolved_max_out = active_binding["maxOutputTokens"]
-        .as_u64()
-        .or_else(|| profile.models.max_output_tokens.map(|p| p.min(entry_max)))
-        .unwrap_or(entry_max);
-    let effort: Option<&str> = resolve_effective_effort(active_binding);
+    let resolved_max_out = resolved.effective_max_output_tokens;
+    let effort: Option<&str> = resolved.effort.as_deref();
 
     let budget = resolve_context_budget(profile, model_entry, resolved_max_out);
     let has_compact = comp
@@ -293,7 +300,7 @@ pub(crate) fn project_context_budget(
         assembled.has_search_tools,
         assembled.scheduling_limit,
     );
-    let staged_backfills = conv["stagedBackfills"]
+    let staged_events = conv["stagedEvents"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -301,7 +308,7 @@ pub(crate) fn project_context_budget(
         &sys_prompt,
         &raw_msgs,
         comp.as_ref(),
-        &staged_backfills,
+        &staged_events,
         &[],
         Some(artifacts_dir),
         model_supports_image(model_entry),
@@ -367,8 +374,10 @@ pub(crate) fn project_context_budget(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_conversation_context_full(
     journal: &mut Journal,
+    session_id: &str,
     conversation_id: &str,
     surface: &EffectiveSurface,
+    binding_fallback: &BindingFallbackPolicy,
     session_overrides: &OverridesLayer,
     memory_overrides: &OverridesLayer,
     has_active_bg_task: bool,
@@ -376,8 +385,10 @@ pub(crate) fn project_conversation_context_full(
 ) -> Result<Value> {
     let budget = project_context_budget(
         journal,
+        session_id,
         conversation_id,
         surface,
+        binding_fallback,
         session_overrides,
         memory_overrides,
         has_active_bg_task,

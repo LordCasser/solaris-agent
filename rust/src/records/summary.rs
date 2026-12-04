@@ -7,20 +7,23 @@ use serde_json::{Map, Value, json};
 
 use super::binding::BINDING_KEY;
 use super::conversation::{
-    CONVERSATION_PREFIX, DIRECTIVE_PREFIX, parse_compaction_key, parse_inbox_key,
-    parse_message_key, parse_pending_directive_key, parse_turn_key,
+    CONVERSATION_PREFIX, DIRECTIVE_PREFIX, SUBTREE_CLOSE_PREFIX, parse_compaction_key,
+    parse_inbox_key, parse_message_key, parse_pending_directive_key, parse_turn_key,
 };
 use super::task_board::parse_task_board_key;
 use super::timeline::{BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX};
 
 pub(crate) const SESSION_PREFIX: &str = "session:";
 pub(crate) const CALL_PREFIX: &str = "call:";
+pub(crate) const DELEGATION_PREFIX: &str = "delegation:";
 pub(crate) const REQUEST_PREFIX: &str = "request:";
 pub(crate) const ATTEMPT_PREFIX: &str = "attempt:";
 pub(crate) const INTERACTION_PREFIX: &str = "interaction:";
 pub(crate) const REWIND_PREFIX: &str = "rewind:";
 pub(crate) const REWIND_OP_PREFIX: &str = "rewind-op:";
 pub(crate) const SIDEBAND_PREFIX: &str = "sideband:";
+
+pub(crate) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 pub(crate) const DEFAULT_PREVIEW_CHARS: usize = 160;
 pub(crate) const MAX_PREVIEW_CHARS: usize = 512;
@@ -204,6 +207,7 @@ pub(crate) fn is_always_working_set_key(key: &str) -> bool {
         || key.starts_with(REWIND_PREFIX)
         || key.starts_with(REWIND_OP_PREFIX)
         || key.starts_with(CONVERSATION_PREFIX)
+        || key.starts_with(DELEGATION_PREFIX)
         || parse_task_board_key(key).is_some()
         || parse_compaction_key(key).is_some()
 }
@@ -258,6 +262,9 @@ pub(crate) fn should_keep_in_working_set(key: &str, value: &Value) -> bool {
     if key.starts_with(SIDEBAND_PREFIX) {
         return value["status"].as_str() == Some("running");
     }
+    if key.starts_with(SUBTREE_CLOSE_PREFIX) {
+        return value["status"].as_str() == Some("closing");
+    }
     true
 }
 
@@ -278,6 +285,7 @@ pub(crate) struct MessageMeta {
     pub cid: String,
     pub index: u64,
     pub role: String,
+    pub event: Option<String>,
     pub turn_id: Option<String>,
     /// Public `createdAt` (`None` when `role == "tool"` per root spec).
     pub created_at: Option<String>,
@@ -288,7 +296,6 @@ pub(crate) struct MessageMeta {
     pub content_bytes: u64,
     /// Up to `MAX_PREVIEW_CHARS` (512) Unicode scalar code points.
     pub preview: String,
-    pub synthetic: bool,
     pub image_artifact_refs: Vec<String>,
     pub call_ref: Option<String>,
     pub call_id: Option<String>,
@@ -304,6 +311,14 @@ impl MessageMeta {
             return None;
         }
         let role = msg["role"].as_str().unwrap_or_default().to_owned();
+        let event = if role == "event" {
+            msg["event"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let turn_id = msg["turnId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -321,7 +336,6 @@ impl MessageMeta {
         let tool_call_count = tool_calls.map_or(0, |a| a.len() as u64);
         let has_tool_calls = tool_call_count > 0;
         let (content_bytes, preview) = extract_message_text_stats(msg, MAX_PREVIEW_CHARS);
-        let synthetic = msg["synthetic"].as_bool().unwrap_or(false);
         let image_artifact_refs = extract_image_artifact_refs(msg.get("parts"));
         let (call_ref, call_id, name, is_error) = if role == "tool" {
             (
@@ -369,6 +383,7 @@ impl MessageMeta {
             cid: cid.to_owned(),
             index,
             role,
+            event,
             turn_id,
             created_at,
             raw_created_at: stored_created_at,
@@ -376,7 +391,6 @@ impl MessageMeta {
             tool_call_count,
             content_bytes,
             preview,
-            synthetic,
             image_artifact_refs,
             call_ref,
             call_id,
@@ -392,6 +406,9 @@ impl MessageMeta {
         obj.insert("cid".into(), json!(self.cid));
         obj.insert("index".into(), json!(self.index));
         obj.insert("role".into(), json!(self.role));
+        if let Some(ref ev) = self.event {
+            obj.insert("event".into(), json!(ev));
+        }
         obj.insert("turnId".into(), json!(self.turn_id));
         obj.insert("createdAt".into(), json!(self.created_at));
         if self.role == "tool"
@@ -403,7 +420,6 @@ impl MessageMeta {
         obj.insert("toolCallCount".into(), json!(self.tool_call_count));
         obj.insert("contentBytes".into(), json!(self.content_bytes));
         obj.insert("preview".into(), json!(self.preview));
-        obj.insert("synthetic".into(), json!(self.synthetic));
         if !self.image_artifact_refs.is_empty() {
             obj.insert("imageArtifactRefs".into(), json!(self.image_artifact_refs));
         }
@@ -436,6 +452,7 @@ impl MessageMeta {
         let cid = obj.get("cid")?.as_str()?.to_owned();
         let index = obj.get("index")?.as_u64()?;
         let role = obj.get("role")?.as_str()?.to_owned();
+        let event = opt_str_field(obj, "event")?;
         let turn_id = opt_str_field(obj, "turnId")?;
         let created_at = opt_str_field(obj, "createdAt")?;
         let raw_created_at = if role == "tool" {
@@ -447,7 +464,6 @@ impl MessageMeta {
         let tool_call_count = obj.get("toolCallCount")?.as_u64()?;
         let content_bytes = obj.get("contentBytes")?.as_u64()?;
         let preview = obj.get("preview")?.as_str()?.to_owned();
-        let synthetic = obj.get("synthetic")?.as_bool()?;
         let image_artifact_refs = opt_str_vec_field(obj, "imageArtifactRefs")?;
         let call_ref = opt_str_field(obj, "callRef")?;
         let call_id = opt_str_field(obj, "callId")?;
@@ -459,10 +475,12 @@ impl MessageMeta {
         let assistant_tool_call_refs = opt_str_vec_field(obj, "assistantToolCallRefs")?;
         let response_ref = opt_str_field(obj, "responseRef")?;
         let is_tool = role == "tool";
+        let event = if role == "event" { event } else { None };
         Some(Self {
             cid,
             index,
             role,
+            event,
             turn_id,
             created_at: if is_tool { None } else { created_at },
             raw_created_at,
@@ -470,7 +488,6 @@ impl MessageMeta {
             tool_call_count,
             content_bytes,
             preview,
-            synthetic,
             image_artifact_refs,
             call_ref,
             call_id,
@@ -482,19 +499,63 @@ impl MessageMeta {
     }
 }
 
+pub(crate) fn parse_safe_nonneg_u64(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return (u <= MAX_SAFE_INTEGER).then_some(u);
+    }
+    if let Some(i) = val.as_i64() {
+        if i >= 0 {
+            let u = i as u64;
+            return (u <= MAX_SAFE_INTEGER).then_some(u);
+        }
+        return None;
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+        && f.fract() == 0.0
+        && f <= MAX_SAFE_INTEGER as f64
+    {
+        return Some(f as u64);
+    }
+    None
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AttemptUsageMeta {
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub reasoning: u64,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
+}
+
+impl AttemptUsageMeta {
+    pub(crate) fn get(&self, field: &str) -> Option<u64> {
+        match field {
+            "input" => self.input,
+            "output" => self.output,
+            "cacheRead" => self.cache_read,
+            "cacheWrite" => self.cache_write,
+            "reasoning" => self.reasoning,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.input.is_none()
+            && self.output.is_none()
+            && self.cache_read.is_none()
+            && self.cache_write.is_none()
+            && self.reasoning.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AttemptMeta {
     pub key: String,
     pub request_ref: String,
+    pub number: u64,
     pub conversation_id: Option<String>,
     pub turn_id: Option<String>,
     pub model: Option<String>,
@@ -502,41 +563,158 @@ pub(crate) struct AttemptMeta {
     pub status: String,
     pub has_usage: bool,
     pub usage: AttemptUsageMeta,
+    pub final_fields: Vec<String>,
+    pub malformed: bool,
+    pub digest: String,
+}
+
+pub(crate) fn parse_attempt_key_parts(key: &str) -> Option<(&str, Option<u64>)> {
+    let rest = key.strip_prefix(ATTEMPT_PREFIX)?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((head, tail)) = rest.rsplit_once(':') {
+        if head.is_empty()
+            || tail.is_empty()
+            || tail.starts_with('0')
+            || !tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let num = tail.parse::<u64>().ok()?;
+        if num == 0 || num > MAX_SAFE_INTEGER {
+            return None;
+        }
+        return Some((head, Some(num)));
+    }
+    Some((rest, None))
 }
 
 impl AttemptMeta {
-    pub(crate) fn from_logical(key: &str, val: &Value) -> Option<Self> {
+    pub(crate) fn from_logical(key: &str, val: &Value, digest: &str) -> Option<Self> {
         if !val.is_object() {
             return None;
         }
-        let rest = key.strip_prefix(ATTEMPT_PREFIX)?;
-        let request_ref = val["requestRef"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                rest.rsplit_once(':')
-                    .map_or(rest, |(head, _)| head)
-                    .to_owned()
-            });
-        let usage_val = val.get("usage");
-        let has_usage = usage_val
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty());
-        let usage = if let Some(u) = usage_val.filter(|v| v.is_object()) {
-            AttemptUsageMeta {
-                input: u["input"].as_u64().unwrap_or(0),
-                output: u["output"].as_u64().unwrap_or(0),
-                cache_read: u["cacheRead"].as_u64().unwrap_or(0),
-                cache_write: u["cacheWrite"].as_u64().unwrap_or(0),
-                reasoning: u["reasoning"].as_u64().unwrap_or(0),
+        if !key.starts_with(ATTEMPT_PREFIX) {
+            return None;
+        }
+        let mut malformed = false;
+        let (key_req, key_num) = match parse_attempt_key_parts(key) {
+            Some((r, n)) => (r, n),
+            None => {
+                malformed = true;
+                (key.strip_prefix(ATTEMPT_PREFIX).unwrap_or_default(), None)
             }
-        } else {
-            AttemptUsageMeta::default()
         };
+
+        let request_ref = match val.get("requestRef") {
+            None | Some(Value::Null) => key_req.to_owned(),
+            Some(v) => match v.as_str().filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    if !malformed && !key_req.is_empty() && s != key_req {
+                        malformed = true;
+                    }
+                    s.to_owned()
+                }
+                None => {
+                    malformed = true;
+                    key_req.to_owned()
+                }
+            },
+        };
+
+        let number = match val.get("number") {
+            None | Some(Value::Null) => {
+                malformed = true;
+                key_num.unwrap_or(0)
+            }
+            Some(v) => match parse_safe_nonneg_u64(v).filter(|&n| n >= 1) {
+                Some(n) => {
+                    if let Some(kn) = key_num
+                        && kn != n
+                    {
+                        malformed = true;
+                    }
+                    n
+                }
+                None => {
+                    malformed = true;
+                    key_num.unwrap_or(0)
+                }
+            },
+        };
+
+        let status = match val.get("status").and_then(Value::as_str) {
+            Some(s) if matches!(s, "pending" | "succeeded" | "failed" | "cancelled") => {
+                s.to_owned()
+            }
+            Some(s) => {
+                malformed = true;
+                s.to_owned()
+            }
+            None => {
+                malformed = true;
+                String::new()
+            }
+        };
+
+        let mut usage = AttemptUsageMeta::default();
+        match val.get("usage") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(map)) => {
+                for field in ["input", "output", "cacheRead", "cacheWrite", "reasoning"] {
+                    let Some(raw) = map.get(field) else {
+                        continue;
+                    };
+                    let Some(parsed) = parse_safe_nonneg_u64(raw) else {
+                        malformed = true;
+                        continue;
+                    };
+                    match field {
+                        "input" => usage.input = Some(parsed),
+                        "output" => usage.output = Some(parsed),
+                        "cacheRead" => usage.cache_read = Some(parsed),
+                        "cacheWrite" => usage.cache_write = Some(parsed),
+                        "reasoning" => usage.reasoning = Some(parsed),
+                        _ => {}
+                    }
+                }
+            }
+            Some(_) => {
+                malformed = true;
+            }
+        }
+        let has_usage = !usage.is_empty();
+
+        let mut final_fields: Vec<String> = Vec::new();
+        match val.get("finalFields") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        malformed = true;
+                        continue;
+                    };
+                    if !matches!(s, "input" | "output" | "cacheRead" | "cacheWrite" | "reasoning")
+                        || usage.get(s).is_none()
+                    {
+                        malformed = true;
+                        continue;
+                    }
+                    if !final_fields.iter().any(|x| x == s) {
+                        final_fields.push(s.to_owned());
+                    }
+                }
+            }
+            Some(_) => {
+                malformed = true;
+            }
+        }
+
         Some(Self {
             key: key.to_owned(),
             request_ref,
+            number,
             conversation_id: val["conversationId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -553,9 +731,12 @@ impl AttemptMeta {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            status: val["status"].as_str().unwrap_or_default().to_owned(),
+            status,
             has_usage,
             usage,
+            final_fields,
+            malformed,
+            digest: digest.to_owned(),
         })
     }
 
@@ -563,22 +744,39 @@ impl AttemptMeta {
         let mut obj = Map::new();
         obj.insert("ref".into(), json!(self.key));
         obj.insert("requestRef".into(), json!(self.request_ref));
+        obj.insert("number".into(), json!(self.number));
         obj.insert("conversationId".into(), json!(self.conversation_id));
         obj.insert("turnId".into(), json!(self.turn_id));
         obj.insert("model".into(), json!(self.model));
         obj.insert("purpose".into(), json!(self.purpose));
         obj.insert("status".into(), json!(self.status));
         if self.has_usage {
-            obj.insert(
-                "usage".into(),
-                json!({
-                    "input": self.usage.input,
-                    "output": self.usage.output,
-                    "cacheRead": self.usage.cache_read,
-                    "cacheWrite": self.usage.cache_write,
-                    "reasoning": self.usage.reasoning,
-                }),
-            );
+            let mut u = Map::new();
+            if let Some(v) = self.usage.input {
+                u.insert("input".into(), json!(v));
+            }
+            if let Some(v) = self.usage.output {
+                u.insert("output".into(), json!(v));
+            }
+            if let Some(v) = self.usage.cache_read {
+                u.insert("cacheRead".into(), json!(v));
+            }
+            if let Some(v) = self.usage.cache_write {
+                u.insert("cacheWrite".into(), json!(v));
+            }
+            if let Some(v) = self.usage.reasoning {
+                u.insert("reasoning".into(), json!(v));
+            }
+            obj.insert("usage".into(), Value::Object(u));
+        }
+        if !self.final_fields.is_empty() {
+            obj.insert("finalFields".into(), json!(self.final_fields));
+        }
+        if self.malformed {
+            obj.insert("malformed".into(), json!(true));
+        }
+        if !self.digest.is_empty() {
+            obj.insert("digest".into(), json!(self.digest));
         }
         Value::Object(obj)
     }
@@ -587,6 +785,7 @@ impl AttemptMeta {
         let obj = val.as_object()?;
         let key = obj.get("ref")?.as_str()?.to_owned();
         let request_ref = obj.get("requestRef")?.as_str()?.to_owned();
+        let number = obj.get("number")?.as_u64()?;
         let conversation_id = opt_str_field(obj, "conversationId")?;
         let turn_id = opt_str_field(obj, "turnId")?;
         let model = opt_str_field(obj, "model")?;
@@ -596,21 +795,41 @@ impl AttemptMeta {
             None | Some(Value::Null) => (false, AttemptUsageMeta::default()),
             Some(u) => {
                 let uobj = u.as_object()?;
-                (
-                    true,
-                    AttemptUsageMeta {
-                        input: uobj.get("input").and_then(Value::as_u64).unwrap_or(0),
-                        output: uobj.get("output").and_then(Value::as_u64).unwrap_or(0),
-                        cache_read: uobj.get("cacheRead").and_then(Value::as_u64).unwrap_or(0),
-                        cache_write: uobj.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0),
-                        reasoning: uobj.get("reasoning").and_then(Value::as_u64).unwrap_or(0),
+                let meta = AttemptUsageMeta {
+                    input: match uobj.get("input") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64()?),
                     },
-                )
+                    output: match uobj.get("output") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64()?),
+                    },
+                    cache_read: match uobj.get("cacheRead") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64()?),
+                    },
+                    cache_write: match uobj.get("cacheWrite") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64()?),
+                    },
+                    reasoning: match uobj.get("reasoning") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64()?),
+                    },
+                };
+                (!meta.is_empty(), meta)
             }
         };
+        let final_fields = opt_str_vec_field(obj, "finalFields")?;
+        let malformed = obj
+            .get("malformed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let digest = opt_str_field(obj, "digest")?.unwrap_or_default();
         Some(Self {
             key,
             request_ref,
+            number,
             conversation_id,
             turn_id,
             model,
@@ -618,6 +837,9 @@ impl AttemptMeta {
             status,
             has_usage,
             usage,
+            final_fields,
+            malformed,
+            digest,
         })
     }
 }
@@ -1057,6 +1279,7 @@ impl RowMeta {
     /// `response::decode_with_dir` stripped `resultBody`.
     pub(crate) fn from_logical_batch(
         batch: &[(String, Value)],
+        ids: &[(String, String)],
         request_result_body_refs: &HashMap<String, String>,
     ) -> Self {
         let mut meta = Self::default();
@@ -1069,7 +1292,11 @@ impl RowMeta {
                     meta.messages.push(m);
                 }
             } else if id.starts_with(ATTEMPT_PREFIX) {
-                if let Some(a) = AttemptMeta::from_logical(id, val) {
+                let digest = ids
+                    .get(change_index)
+                    .map(|(_, d)| d.as_str())
+                    .unwrap_or_default();
+                if let Some(a) = AttemptMeta::from_logical(id, val, digest) {
                     meta.attempts.push(a);
                 }
             } else if id.starts_with(CALL_PREFIX) {

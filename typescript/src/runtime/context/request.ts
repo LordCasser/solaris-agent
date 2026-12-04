@@ -20,12 +20,11 @@ export type RequestPurpose = 'turn' | 'sideband' | 'probe' | 'compaction' | 'rec
 
 export type Layer7NoticeName = 'task_board_notice' | 'tool_changes_notice';
 
-/** Transient Layer 7 tail notice projected identically for budget estimation and outbound provider payloads. */
+/** Transient Layer 7 tail notice projected identically as a single native `role: 'event'` for budget & wire. */
 export type Layer7Notice = {
-  readonly name: Layer7NoticeName;
-  readonly callId: string;
-  readonly arguments?: string;
+  readonly event: Layer7NoticeName;
   readonly content: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
 };
 
 /** Compact per-group summary stored in `FrozenRequest.announcedToolPool` (zero descriptions, zero schemas). */
@@ -294,9 +293,7 @@ export function buildToolChangesNotice(params: {
   const fullXml = renderLines(fullLines);
   if (Buffer.byteLength(fullXml, 'utf8') <= MAX_TOOL_CHANGES_BYTES) {
     return {
-      name: 'tool_changes_notice',
-      callId: `syn_tools_${newRef().slice(0, 12)}`,
-      arguments: '{}',
+      event: 'tool_changes_notice',
       content: fullXml,
     };
   }
@@ -349,39 +346,23 @@ export function buildToolChangesNotice(params: {
 
   const content = renderLines(boundedLines);
   return {
-    name: 'tool_changes_notice',
-    callId: `syn_tools_${newRef().slice(0, 12)}`,
-    arguments: '{}',
+    event: 'tool_changes_notice',
     content,
   };
 }
 
-/** Single shared projection of `FrozenRequest.layer7Notices` into synthetic assistant/tool tail pairs.
+/** Single shared projection of `FrozenRequest.layer7Notices` into transient native `role: 'event'` tail messages.
  *  Used identically by `computeContextBudget` (budget) and `providerRequest` (wire). */
 export function projectLayer7NoticeMessages(notices: readonly Layer7Notice[] | undefined): ModelMessage[] {
   if (notices === undefined || notices.length === 0) return [];
   const out: ModelMessage[] = [];
   for (const notice of notices) {
-    out.push(
-      {
-        role: 'assistant',
-        content: '',
-        synthetic: true,
-        toolCalls: [
-          {
-            id: notice.callId,
-            name: notice.name,
-            arguments: notice.arguments ?? '{}',
-          },
-        ],
-      },
-      {
-        role: 'tool',
-        callId: notice.callId,
-        content: notice.content,
-        synthetic: true,
-      },
-    );
+    out.push({
+      role: 'event',
+      event: notice.event,
+      content: notice.content,
+      ...(notice.meta === undefined ? {} : { meta: notice.meta }),
+    });
   }
   return out;
 }
@@ -518,27 +499,45 @@ export function resolveInputTokenCalibrationRatio(params: {
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
     let latest: {
-      readonly seq: number;
-      readonly number: number;
-      readonly ref: string;
+      readonly requestCommitSeq: number;
+      readonly attemptNumber: number;
+      readonly requestRef: string;
       readonly model: string;
       readonly input: number;
-    } | null = null;
-    for (const slot of metaView.attempts()) {
-      const m = slot.meta;
-      if (m.conversationId !== conversationId) continue;
-      if (m.purpose !== 'turn') continue;
-      if (m.status === 'pending') continue;
-      const input = m.usage?.input;
-      if (typeof input !== 'number' || !Number.isSafeInteger(input) || input <= 0) continue;
-      if (latest === null || slot.seq > latest.seq || (slot.seq === latest.seq && m.number > latest.number)) {
-        latest = { seq: slot.seq, number: m.number, ref: m.ref, model: m.model, input };
+    } | undefined;
+    if (metaView.latestCalibrationSample !== undefined) {
+      // Strict O(1) lookup with zero disk reads and zero iteration over historical attempts.
+      latest = metaView.latestCalibrationSample(conversationId);
+    } else {
+      for (const slot of metaView.attempts()) {
+        const m = slot.meta;
+        if (m.conversationId !== conversationId) continue;
+        if (m.purpose !== 'turn') continue;
+        if (m.status === 'pending') continue;
+        if (!m.finalFields?.includes('input')) continue;
+        const input = m.usage?.input;
+        if (typeof input !== 'number' || !Number.isSafeInteger(input) || input <= 0) continue;
+        const reqCommitSeq = metaView.firstCommitSeq(`request:${m.ref}`) ?? metaView.requestByRef(m.ref)?.seq;
+        if (reqCommitSeq === undefined) continue;
+        if (
+          latest === undefined
+          || reqCommitSeq > latest.requestCommitSeq
+          || (reqCommitSeq === latest.requestCommitSeq && m.number > latest.attemptNumber)
+        ) {
+          latest = {
+            requestCommitSeq: reqCommitSeq,
+            attemptNumber: m.number,
+            requestRef: m.ref,
+            model: m.model,
+            input,
+          };
+        }
       }
     }
-    if (latest === null) return 1.0;
-    if (latest.seq <= compactionBarrierSeq) return 1.0;
+    if (latest === undefined) return 1.0;
+    if (latest.requestCommitSeq <= compactionBarrierSeq) return 1.0;
     if (latest.model !== activeModel) return 1.0;
-    const reqSlot = metaView.requestByRef(latest.ref);
+    const reqSlot = metaView.requestByRef(latest.requestRef);
     if (reqSlot === undefined) return 1.0;
     const rawEst = reqSlot.meta.estimatedInputTokens;
     if (typeof rawEst !== 'number' || !Number.isSafeInteger(rawEst) || rawEst < MIN_CALIBRATION_RAW_ESTIMATE) {
@@ -557,9 +556,9 @@ export function resolveInputTokenCalibrationRatio(params: {
   }
 
   let latest: {
-    readonly seq: number;
-    readonly number: number;
-    readonly ref: string;
+    readonly requestCommitSeq: number;
+    readonly attemptNumber: number;
+    readonly requestRef: string;
     readonly model: string;
     readonly input: number;
   } | null = null;
@@ -567,6 +566,7 @@ export function resolveInputTokenCalibrationRatio(params: {
     if (!key.startsWith('attempt:')) continue;
     const val = records.get(key);
     if (!isJsonObject(val) || val.status === 'pending' || !isJsonObject(val.usage)) continue;
+    if (!Array.isArray(val.finalFields) || !val.finalFields.includes('input')) continue;
     const input = val.usage.input;
     if (typeof input !== 'number' || !Number.isSafeInteger(input) || input <= 0) continue;
     const rest = key.slice('attempt:'.length);
@@ -577,15 +577,19 @@ export function resolveInputTokenCalibrationRatio(params: {
     if (!isJsonObject(rawReq) || !isJsonObject(rawReq.owner)) continue;
     if (rawReq.owner.conversationId !== conversationId || rawReq.purpose !== 'turn') continue;
     const model = typeof rawReq.model === 'string' ? rawReq.model : '';
-    const seq = firstCommitSeq?.(key) ?? 0;
-    if (latest === null || seq > latest.seq || (seq === latest.seq && num > latest.number)) {
-      latest = { seq, number: num, ref, model, input };
+    const reqCommitSeq = firstCommitSeq?.(`request:${ref}`) ?? firstCommitSeq?.(key) ?? 0;
+    if (
+      latest === null
+      || reqCommitSeq > latest.requestCommitSeq
+      || (reqCommitSeq === latest.requestCommitSeq && num > latest.attemptNumber)
+    ) {
+      latest = { requestCommitSeq: reqCommitSeq, attemptNumber: num, requestRef: ref, model, input };
     }
   }
   if (latest === null) return 1.0;
-  if (latest.seq <= compactionBarrierSeq) return 1.0;
+  if (latest.requestCommitSeq <= compactionBarrierSeq) return 1.0;
   if (latest.model !== activeModel) return 1.0;
-  const rawReq = records.get(`request:${latest.ref}`);
+  const rawReq = records.get(`request:${latest.requestRef}`);
   if (!isJsonObject(rawReq)) return 1.0;
   const rawEst = typeof rawReq.estimatedInputTokens === 'number' && Number.isSafeInteger(rawReq.estimatedInputTokens)
     ? rawReq.estimatedInputTokens

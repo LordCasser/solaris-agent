@@ -17,9 +17,9 @@ import {
   type SkillDisclosurePolicy,
 } from './skill.js';
 import {
+  isReservedToolName,
   isValidGroupPattern,
   readDeferredNames,
-  RESERVED_TOOL_NAMES,
   TOOL_NAME,
   type ApprovalPolicy,
   type ToolDelivery,
@@ -638,7 +638,7 @@ function readToolScheduling(value: unknown): ToolSchedulingOptions | undefined {
   if (value.serialTools !== undefined) {
     serialTools = readUniqueNames(value.serialTools, true);
     for (const name of serialTools) {
-      if (RESERVED_TOOL_NAMES.includes(name)) throw invalidProfile({ field: 'toolScheduling.serialTools' });
+      if (isReservedToolName(name)) throw invalidProfile({ field: 'toolScheduling.serialTools' });
     }
   }
   return clone({
@@ -1040,7 +1040,7 @@ export function defineProfile<TOutput = unknown>(input: ProfileInput<TOutput>): 
   const models = readModels(raw.models);
   const tools = raw.tools === undefined ? [] : readUniqueNames(raw.tools, true);
   for (const name of tools) {
-    if (RESERVED_TOOL_NAMES.includes(name)) throw invalidProfile({ field: 'tools', tool: name });
+    if (isReservedToolName(name)) throw invalidProfile({ field: 'tools', tool: name });
   }
   const deferredTools = readDeferredNames(raw.deferredTools, 'invalid-profile');
   if (deferredTools !== undefined) {

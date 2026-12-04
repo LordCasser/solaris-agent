@@ -15,30 +15,51 @@ import type {
 } from '../observation/views.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
+  CLOSE_CHUNK_BUDGET_BYTES,
+  compactReclaimedPendingDirective,
   conversationChange,
+  estimateChangesBytes,
+  loadActiveSubtreeCloseIntents,
   loadConversationMessages,
   loadQueuedPendingDirectives,
   maybeResetForegroundOnClose,
   messageChange,
   messageKey,
+  packChangeGroupsIntoChunks,
   parseStoredMessage,
   pendingDirectiveChange,
   sessionMetaChange,
   SIDEBAND_PREFIX,
   sidebandChange,
+  subtreeCloseChange,
+  subtreeCloseKey,
   turnChange,
   validateConversationMetadata,
   type CompactionViewRecord,
   type ConversationRecord,
+  type PendingDirectiveRecord,
   type ReActPhase,
   type SessionMetaRecord,
   type SidebandRunRecord,
   type StoredMessage,
+  type SubtreeCloseIntentRecord,
   type TurnRecord,
 } from '../records/conversation.js';
+import { delegationChange, type DelegationRecord } from '../records/delegation.js';
+import { buildDelegationAssignedEvent, materializeRuntimeEvents } from '../records/runtimeEvent.js';
 import { loadTaskBoard, type TaskBoardItemInput, type TaskBoardRecord } from '../records/taskBoard.js';
 import type { CloseSubtreeResult } from '../runtime/collaboration/close.js';
-import { cancelQueuedInboxChanges, type PostEventOptions, type PostEventResult } from '../runtime/collaboration/inbox.js';
+import type { DelegateArguments, DelegateResult } from '../runtime/collaboration/delegate.js';
+import {
+  collectDelegatorTurnOpenCallRefs,
+  settleClosedSubtreeDelegationsChanges,
+} from '../runtime/collaboration/delegationLifecycle.js';
+import {
+  cancelQueuedInboxChanges,
+  resolveSessionArtifactProducer,
+  type PostEventOptions,
+  type PostEventResult,
+} from '../runtime/collaboration/inbox.js';
 import type { ObserveItem } from '../runtime/collaboration/observe.js';
 import type { SpawnArguments } from '../runtime/collaboration/spawn.js';
 import { effectiveMaxOutputTokens, type ContextBudgetSnapshot } from '../runtime/context/request.js';
@@ -58,9 +79,15 @@ import {
   type SidebandSpec,
 } from '../runtime/sideband.js';
 import { canReadConversationTaskBoard } from '../runtime/taskboard.js';
+import { ARTIFACT_REF, CONTINUATION_REF } from '../runtime/tools/evidence.js';
 import { errorContent } from '../runtime/tools/projection.js';
 import { callChange, parseCall, type CallRecord } from '../runtime/tools/records.js';
 import type { Change } from '../storage/journal.js';
+import {
+  DEFAULT_BINDING_FALLBACK,
+  resolveExecutionBindingOrThrow,
+  type BindingFallbackPolicy,
+} from '../surface/bindingFallback.js';
 import {
   resolveProfileAllowedSkillIds,
   resolveProfileDefaultSkillIds,
@@ -256,11 +283,12 @@ export function buildObserveItem(
     readonly registry: ConversationRegistry;
     readonly branchRecords: ReadonlyMap<string, unknown>;
     readonly surface: HostSurfaceSnapshot;
+    readonly isClosing?: (cid: string) => boolean;
   },
   callerId: string,
   cid: string,
 ): ObserveItem | undefined {
-  const { registry, branchRecords, surface } = params;
+  const { registry, branchRecords, surface, isClosing } = params;
   const rec = registry.peek(cid);
   if (rec === undefined) return undefined;
   const convTurns = projectTurns(branchRecords, cid);
@@ -314,12 +342,12 @@ export function buildObserveItem(
     model: rec.activeBinding.model,
     ...(effectiveEffort === null ? {} : { effort: effectiveEffort }),
     lifecycle: rec.lifecycle,
-    acceptsSend: rec.lifecycle !== 'closed',
+    acceptsSend: rec.lifecycle !== 'closed' && !(isClosing?.(cid) ?? false),
     ...(rec.closedAt === undefined ? {} : { closedAt: rec.closedAt }),
     ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),
     ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
     activeTurnId: rec.activeTurnId,
-    ...(lastTurn === undefined ? {} : { lastTurnStatus: lastTurn.status }),
+    ...(lastTurn === undefined ? {} : { lastTurnId: lastTurn.turnId, lastTurnStatus: lastTurn.status }),
     ...(lastTurn !== undefined && lastTurn.status === 'completed' ? { lastTurnOutput: lastTurn.output } : {}),
     ...(lastTurn !== undefined && lastTurn.status === 'failed'
       ? { lastTurnError: { code: lastTurn.code } }
@@ -335,6 +363,8 @@ export function buildObserveItem(
 }
 
 export type SidebandPortContext = {
+  readonly sessionId: string;
+  readonly bindingFallback: BindingFallbackPolicy;
   readonly protocol: ProviderProtocol;
   readonly sessionSignal: AbortSignal;
   readonly artifactsDir: string;
@@ -381,6 +411,8 @@ export function createSidebandPort(
       if (kind === 'compaction' && profile.context?.compaction?.model !== undefined) {
         allowed.add(profile.context.compaction.model);
       }
+      let binding;
+      let effectiveInheritedBinding = liveConv.activeBinding;
       if (overrideModel !== undefined) {
         if (typeof overrideModel !== 'string' || overrideModel.length === 0) {
           throw new ServiceError('invalid-arguments', 400, { field: 'model' });
@@ -391,10 +423,21 @@ export function createSidebandPort(
             allowedModels: [...allowed],
           });
         }
+        binding = liveSurface.modelCatalog.get(overrideModel);
+        if (binding === undefined) throw new ServiceError('invalid-model', 400, { model: overrideModel });
+      } else {
+        const resolved = resolveExecutionBindingOrThrow({
+          surface: liveSurface,
+          policy: ctx.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
+          sessionId: ctx.sessionId,
+          conversationId,
+          profileId: liveConv.profileKey,
+          currentBinding: liveConv.activeBinding,
+        });
+        effectiveInheritedBinding = resolved.binding;
+        binding = resolved.catalogBinding;
       }
-      const modelKey = overrideModel ?? liveConv.activeBinding.model;
-      const binding = liveSurface.modelCatalog.get(modelKey);
-      if (binding === undefined) throw new ServiceError('invalid-model', 400, { model: modelKey });
+      const modelKey = binding.model;
       const supportedEfforts: readonly ReasoningEffort[] = binding.entry.reasoningEfforts ?? [];
 
       let maxOut: number;
@@ -459,7 +502,7 @@ export function createSidebandPort(
             });
           }
         }
-        const requestedMaxOut = overrideMaxOut ?? liveConv.activeBinding.maxOutputTokens;
+        const requestedMaxOut = overrideMaxOut ?? effectiveInheritedBinding.maxOutputTokens;
         maxOut = effectiveMaxOutputTokens(
           binding.entry,
           requestedMaxOut,
@@ -478,8 +521,8 @@ export function createSidebandPort(
           }
           effort = overrideEffort;
         } else {
-          const inheritedEffort = liveConv.activeBinding.effort ?? undefined;
-          if (inheritedEffort !== undefined && (overrideModel === undefined || supportedEfforts.includes(inheritedEffort))) {
+          const inheritedEffort = effectiveInheritedBinding.effort ?? undefined;
+          if (inheritedEffort !== undefined && supportedEfforts.includes(inheritedEffort)) {
             effort = inheritedEffort;
           }
         }
@@ -525,7 +568,7 @@ export type SpawnChildContext = {
   readonly registry: ConversationRegistry;
   readonly pendingSpawnIds: Set<string>;
   readonly pendingSpawnProfiles: Map<string, string>;
-  readonly pendingSpawnModels: Map<string, { readonly profileKey: string; readonly model: string }>;
+  readonly pendingSpawnModels: Map<string, { readonly profileKey: string; readonly model: string; readonly effort?: ReasoningEffort | null }>;
   readonly pendingSpawnCountsByParent: Map<string, number>;
   readonly resolveSpawn?: ResolveSpawn;
   requireOpen(): void;
@@ -679,7 +722,7 @@ export async function spawnChildConversation(
   callRef: string,
   args: SpawnArguments,
   signal: AbortSignal,
-): Promise<{ conversation: ConversationRecord; turnId: string }> {
+): Promise<{ conversation: ConversationRecord; turnId?: string; delegationRef?: string }> {
   const childConversationId = args.conversationId ?? `conv_${newRef().slice(0, 12)}`;
   const effectiveSignal = AbortSignal.any([signal, ctx.sessionSignal]);
 
@@ -754,6 +797,9 @@ export async function spawnChildConversation(
     ctx.pendingSpawnModels.set(childConversationId, {
       profileKey: args.profileId,
       model: dryPrepared.record.activeBinding.model,
+      ...(dryPrepared.record.activeBinding.effort === undefined
+        ? {}
+        : { effort: dryPrepared.record.activeBinding.effort }),
     });
     ctx.pendingSpawnCountsByParent.set(parentId, (ctx.pendingSpawnCountsByParent.get(parentId) ?? 0) + 1);
     reservationHeld = true;
@@ -921,21 +967,84 @@ export async function spawnChildConversation(
         createdBy: { kind: 'delegation', callerId: parentId, turnId, callRef },
         branchId: ctx.currentBranchId(),
       });
-      ctx.commitInternal(prepared.changes);
-      ctx.registry.adoptConversation(prepared.record);
 
-      const childDriver = ctx.ensureDriver(prepared.record.conversationId);
+      // Omit `prompt`: single-batch atomic creation of an `idle` child (no turn, no delegation, no waitGraph edge).
+      if (args.prompt === undefined) {
+        ctx.commitInternal(prepared.changes);
+        ctx.registry.adoptConversation(prepared.record);
+        return {
+          conversation: ctx.registry.get(prepared.record.conversationId)!,
+        };
+      }
+
+      // Present `prompt`: SINGLE-BATCH atomic commit of `active` child, `msg:0` (`role: 'user'`), `turn(running)`,
+      // optional initial `taskBoard`, AND `delegation:<callRef>` (`kind: 'spawn'`, `status: 'running'`),
+      // registering the mirror delegation edge under lock order `commitMutex -> waitGraph`.
+      const childId = prepared.record.conversationId;
+      const childTurnId = newRef();
       const reqId = newRef();
-      const submitted = childDriver.submitFollowUp({
+      const stamp = now();
+      const activeChild: ConversationRecord = {
+        ...prepared.record,
+        lifecycle: 'active',
+        activeTurnId: childTurnId,
+        messageCount: 1,
+      };
+      const openingMsg: StoredMessage = {
+        index: 0,
+        role: 'user',
+        content: args.prompt,
+        turnId: childTurnId,
         requestId: reqId,
-        control: 'followUp',
-        reduced: { message: args.prompt },
-        nextBinding: prepared.record.activeBinding,
-      });
+        createdAt: stamp,
+      };
+      const turnRecord: TurnRecord = {
+        turnId: childTurnId,
+        conversationId: childId,
+        requestId: reqId,
+        branchId: activeChild.activeBranchId,
+        status: 'running',
+        startedAt: stamp,
+      };
+      const delegationRecord: DelegationRecord = {
+        delegationRef: callRef,
+        kind: 'spawn',
+        delegatorConversationId: parentId,
+        delegatorTurnId: turnId,
+        targetConversationId: childId,
+        targetTurnId: childTurnId,
+        status: 'running',
+        createdAt: stamp,
+        settledAt: null,
+        pauseReason: null,
+        outcome: null,
+        deliveredToDelegator: false,
+        observedByDelegator: false,
+      };
+      const otherChanges = prepared.changes.filter(c => c.id !== `conversation:${childId}`);
+      const batchChanges: Change[] = [
+        conversationChange(activeChild),
+        ...otherChanges,
+        messageChange(childId, openingMsg),
+        turnChange(turnRecord),
+        delegationChange(delegationRecord),
+      ];
+
+      ctx.registry.waitGraph.tryAddDelegationEdge(callRef, parentId, childId);
+      try {
+        ctx.commitInternal(batchChanges);
+      } catch (err) {
+        ctx.registry.waitGraph.removeDelegationEdge(callRef);
+        throw err;
+      }
+      ctx.registry.adoptConversation(activeChild);
+      const childDriver = ctx.ensureDriver(childId);
+      childDriver.attachRunningTurn({ turnId: childTurnId, requestId: reqId });
 
       return {
-        conversation: ctx.registry.get(prepared.record.conversationId)!,
-        turnId: submitted.turnId ?? newRef(),
+        conversation: ctx.registry.get(childId)!,
+        turnId: childTurnId,
+        delegationRef: callRef,
       };
     });
   } finally {
@@ -947,6 +1056,234 @@ export async function spawnChildConversation(
       });
     }
   }
+}
+
+export type DelegateTaskContext = {
+  readonly commitMutex: CommitMutex;
+  readonly registry: ConversationRegistry;
+  readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
+  readonly interactionChannel: InteractionChannelImpl;
+  requireOpen(): void;
+  isClosing(conversationId: string): boolean;
+  getBranchRecords(): ReadonlyMap<string, unknown>;
+  commitInternal(changes: readonly Change[]): number;
+  ensureDriver(conversationId: string): ConversationTurnDriver;
+};
+
+/** Formal `conversation_delegate({ targetId, prompt, artifactRefs? })` (`1 delegation = 1 dedicated Turn`).
+ *  Executes under lock order `commitMutex -> waitGraph` with exact validation ordering:
+ *  self-target -> not-found -> target-closed -> target-paused -> artifactRefs provenance -> waitGraph cycle check. */
+export async function delegateTaskToConversation(
+  ctx: DelegateTaskContext,
+  callerId: string,
+  turnId: string,
+  callRef: string,
+  args: DelegateArguments,
+): Promise<DelegateResult> {
+  return await ctx.commitMutex.run(async () => {
+    ctx.requireOpen();
+    const caller = ctx.registry.peek(callerId);
+    if (caller === undefined || caller.lifecycle === 'closed' || ctx.isClosing(callerId)) {
+      throw new ServiceError('conversation-closed', 409, { conversationId: callerId });
+    }
+    if (caller.lifecycle !== 'active' || caller.activeTurnId !== turnId) {
+      throw new ServiceError('cancelled');
+    }
+
+    if (args.targetId === callerId) {
+      throw new ServiceError('self-target-forbidden', 400, { conversationId: callerId });
+    }
+    const target = ctx.registry.peek(args.targetId);
+    if (target === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId: args.targetId });
+    }
+    if (target.lifecycle === 'closed' || ctx.isClosing(args.targetId)) {
+      throw new ServiceError('target-closed', 409, {
+        conversationId: args.targetId,
+        retention: target.retention,
+        canAsk: true,
+        ...(target.closedAt === undefined ? {} : { closedAt: target.closedAt }),
+      });
+    }
+    if (target.lifecycle === 'paused') {
+      throw new ServiceError('target-paused', 409, {
+        conversationId: args.targetId,
+        ...(target.pauseReason === undefined ? {} : { pauseReason: target.pauseReason }),
+      });
+    }
+
+    const branchRecords = ctx.getBranchRecords();
+    let uniqueArtifactRefs: string[] | undefined;
+    let producerCallRefs: Record<string, string> | undefined;
+    if (args.artifactRefs !== undefined && args.artifactRefs.length > 0) {
+      const seen = new Set<string>();
+      const cleaned: string[] = [];
+      for (const rawRef of args.artifactRefs) {
+        const trimmed = rawRef.trim();
+        if (!ARTIFACT_REF.test(trimmed) && !CONTINUATION_REF.test(trimmed)) {
+          throw new ServiceError('invalid-input', 400, { field: 'artifactRefs', artifactRef: rawRef });
+        }
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          cleaned.push(trimmed);
+        }
+      }
+      if (cleaned.length > 0) {
+        uniqueArtifactRefs = cleaned;
+        producerCallRefs = {};
+        for (const ref of uniqueArtifactRefs) {
+          producerCallRefs[ref] = resolveSessionArtifactProducer(branchRecords, ref, callerId);
+        }
+      }
+    }
+
+    // Lock order: `commitMutex -> waitGraph` atomic cycle check & mirror edge pre-insertion.
+    ctx.registry.waitGraph.tryAddDelegationEdge(callRef, callerId, args.targetId);
+
+    const targetDriver = ctx.drivers.get(args.targetId);
+    const queuedDirectives = loadQueuedPendingDirectives(branchRecords, args.targetId);
+    const hasPendingAskUser = ctx.interactionChannel
+      .listPending({ conversationId: args.targetId })
+      .some(item => item.kind === 'ask_user');
+    const canStartImmediately =
+      target.lifecycle === 'idle'
+      && targetDriver?.isRunning !== true
+      && queuedDirectives.length === 0
+      && !hasPendingAskUser;
+
+    const stamp = now();
+    if (canStartImmediately) {
+      const childTurnId = newRef();
+      const reqId = newRef();
+      const assignedEvent = buildDelegationAssignedEvent({
+        delegationRef: callRef,
+        fromConversationId: callerId,
+        fromTurnId: turnId,
+        prompt: args.prompt,
+        ...(uniqueArtifactRefs === undefined ? {} : { artifactRefs: uniqueArtifactRefs }),
+        createdAt: stamp,
+      });
+      const materialized = materializeRuntimeEvents({
+        events: [assignedEvent],
+        startIndex: target.messageCount,
+        turnId: childTurnId,
+        requestId: reqId,
+      });
+      const activeTarget: ConversationRecord = {
+        ...target,
+        lifecycle: 'active',
+        pauseReason: undefined,
+        pauseNote: undefined,
+        activeTurnId: childTurnId,
+        messageCount: target.messageCount + materialized.length,
+      };
+      const turnRecord: TurnRecord = {
+        turnId: childTurnId,
+        conversationId: args.targetId,
+        requestId: reqId,
+        branchId: target.activeBranchId,
+        status: 'running',
+        startedAt: stamp,
+      };
+      const delegationRecord: DelegationRecord = {
+        delegationRef: callRef,
+        kind: 'delegate',
+        delegatorConversationId: callerId,
+        delegatorTurnId: turnId,
+        targetConversationId: args.targetId,
+        targetTurnId: childTurnId,
+        status: 'running',
+        ...(uniqueArtifactRefs === undefined ? {} : { artifactRefs: uniqueArtifactRefs }),
+        ...(producerCallRefs === undefined ? {} : { producerCallRefs }),
+        createdAt: stamp,
+        settledAt: null,
+        pauseReason: null,
+        outcome: null,
+        deliveredToDelegator: false,
+        observedByDelegator: false,
+      };
+      try {
+        ctx.commitInternal([
+          ...materialized.map(msg => messageChange(args.targetId, msg)),
+          turnChange(turnRecord),
+          delegationChange(delegationRecord),
+          conversationChange(activeTarget),
+        ]);
+      } catch (err) {
+        ctx.registry.waitGraph.removeDelegationEdge(callRef);
+        throw err;
+      }
+      ctx.registry.adoptConversation(activeTarget);
+      const driver = ctx.ensureDriver(args.targetId);
+      driver.attachRunningTurn({ turnId: childTurnId, requestId: reqId });
+      return {
+        delegationRef: callRef,
+        targetConversationId: args.targetId,
+        status: 'running',
+        turnId: childTurnId,
+      };
+    }
+
+    // Target is active, has earlier queued directives, or has pending `ask_user`:
+    // persist `delegation:<callRef>` (`queued`) + dedicated FIFO `pending-directive` (NEVER `inbox:*`).
+    const reqId = newRef();
+    const driver = ctx.ensureDriver(args.targetId);
+    const order = driver.allocateDirectiveOrder();
+    const delegationPayload = {
+      delegationRef: callRef,
+      fromConversationId: callerId,
+      fromTurnId: turnId,
+      prompt: args.prompt,
+      ...(uniqueArtifactRefs === undefined ? {} : { artifactRefs: uniqueArtifactRefs }),
+    };
+    const delegationRecord: DelegationRecord = {
+      delegationRef: callRef,
+      kind: 'delegate',
+      delegatorConversationId: callerId,
+      delegatorTurnId: turnId,
+      targetConversationId: args.targetId,
+      targetTurnId: null,
+      status: 'queued',
+      ...(uniqueArtifactRefs === undefined ? {} : { artifactRefs: uniqueArtifactRefs }),
+      ...(producerCallRefs === undefined ? {} : { producerCallRefs }),
+      createdAt: stamp,
+      settledAt: null,
+      pauseReason: null,
+      outcome: null,
+      deliveredToDelegator: false,
+      observedByDelegator: false,
+    };
+    const pendingDir: PendingDirectiveRecord = {
+      requestId: reqId,
+      conversationId: args.targetId,
+      control: 'followUp',
+      reduced: {},
+      nextBinding: clone(target.activeBinding),
+      delegation: delegationPayload,
+      status: 'queued',
+      order,
+      createdAt: stamp,
+    };
+    try {
+      ctx.commitInternal([delegationChange(delegationRecord), pendingDirectiveChange(pendingDir)]);
+    } catch (err) {
+      ctx.registry.waitGraph.removeDelegationEdge(callRef);
+      throw err;
+    }
+    driver.adoptQueuedDelegationDirective({
+      requestId: reqId,
+      control: 'followUp',
+      reduced: {},
+      nextBinding: clone(target.activeBinding),
+      delegation: delegationPayload,
+    });
+    ctx.registry.waitGraph.notify(args.targetId);
+    return {
+      delegationRef: callRef,
+      targetConversationId: args.targetId,
+      status: 'queued',
+    };
+  });
 }
 
 /** Wake or notify a peer conversation after inbox delivery. */
@@ -1012,6 +1349,7 @@ export type CloseSubtreeContext = {
   readonly closingConversations: Map<string, number>;
   requireOpen(): void;
   requireCompatible(): void;
+  getSurface(): HostSurfaceSnapshot;
   getBranchRecords(): ReadonlyMap<string, unknown>;
   commitInternal(changes: readonly Change[], options?: { readonly safePoint?: boolean }): number;
 };
@@ -1095,14 +1433,35 @@ export async function closeConversationSubtree(
           return { kind: 'quiesce' as const, drivers: busyDrivers };
         }
 
-        const targetIds = allSubtreeIds.filter(id => ctx.registry.peek(id)?.lifecycle !== 'closed');
+        const branchRecords = ctx.getBranchRecords();
+        const metaView = getBranchMetaView(branchRecords);
+        const allSubtreeSet = new Set(allSubtreeIds);
+
+        // Discover any lingering open `subtree-close:<tid>` intents (`status === 'closing'`) inside this subtree
+        // (either on `targetId` itself or on a nested descendant from an earlier crashed multi-batch close).
+        const lingeringIntentsById = new Map<string, SubtreeCloseIntentRecord>();
+        for (const intent of loadActiveSubtreeCloseIntents(branchRecords)) {
+          if (allSubtreeSet.has(intent.targetConversationId)) {
+            lingeringIntentsById.set(intent.targetConversationId, intent);
+          }
+        }
+        const lingeringIntentIds = [...lingeringIntentsById.keys()];
+
+        const newlyClosedIds = allSubtreeIds.filter(id => ctx.registry.peek(id)?.lifecycle !== 'closed');
+        const newlyClosedSet = new Set(newlyClosedIds);
         const nextMeta: SessionMetaRecord | null = maybeResetForegroundOnClose(
           ctx.registry.meta,
-          new Set(allSubtreeIds),
+          allSubtreeSet,
         );
-        if (targetIds.length === 0 && nextMeta === null && options.buildExtraChanges === undefined) {
+        if (
+          newlyClosedIds.length === 0
+          && lingeringIntentIds.length === 0
+          && nextMeta === null
+          && options.buildExtraChanges === undefined
+        ) {
           return {
             kind: 'done' as const,
+            affectedDelegatorIds: [] as string[],
             result: {
               conversationId: targetId,
               lifecycle: 'closed' as const,
@@ -1113,34 +1472,56 @@ export async function closeConversationSubtree(
           };
         }
 
+        // `settlementIds` includes every newly-closed conversation PLUS any already-closed conversation covered
+        // by a lingering `subtree-close:<tid>` intent whose Phase 2/3 records may not have been settled before crash.
+        const settlementSet = new Set<string>(newlyClosedIds);
+        if (lingeringIntentIds.length > 0) {
+          for (const cid of allSubtreeIds) {
+            if (settlementSet.has(cid)) continue;
+            for (const intentRootId of lingeringIntentIds) {
+              if (cid === intentRootId || ctx.registry.isDescendant(intentRootId, cid)) {
+                settlementSet.add(cid);
+                break;
+              }
+            }
+          }
+        }
+        const settlementIds = allSubtreeIds.filter(id => settlementSet.has(id));
+
         const stamp = now();
-        const targetSet = new Set(targetIds);
-        const branchRecords = ctx.getBranchRecords();
-        const metaView = getBranchMetaView(branchRecords);
-        const changes: Change[] = [];
+        // Structured buckets enabling single-batch atomic close (`<= 512 KiB`) OR
+        // 3-invariant recoverable chunked close (`> 512 KiB`):
+        //   - Phase 1: `lifecycle: 'closed'` barriers (`targetId` + `nextMeta` guaranteed in chunk 1)
+        //   - Phase 2: `(callChange?, messageChange, conversationChange(messageCount++))` atomic per receipt
+        //   - Phase 3: remaining settlements & compact cancel tombstones
+        //   - Final tail: `options.buildExtraChanges` + completed `subtree-close:*` intents + `{ safePoint }` ONLY on final chunk
+        const phase3Changes: Change[] = [];
+        const phase2ReceiptGroups: Change[][] = [];
+        const singleBatchReceiptChanges: Change[] = [];
+        const initialClosedById = new Map<string, ConversationRecord>();
         let hasBusinessSettlement = false;
 
         // 1. Pending HITL interactions
-        const preparedHitl = ctx.interactionChannel.prepareCancelForConversations(targetSet, 'conversation-closed');
+        const preparedHitl = ctx.interactionChannel.prepareCancelForConversations(settlementSet, 'conversation-closed');
         if (preparedHitl.changes.length > 0) {
-          changes.push(...preparedHitl.changes);
+          phase3Changes.push(...preparedHitl.changes);
           hasBusinessSettlement = true;
         }
 
         // 2. Orphan pending `attempt:*` ONLY for `purpose ∈ {'turn', 'compaction', 'recall'}` (NEVER `sideband`/`probe`!)
         const attemptChanges = cancelledAttemptChangesForConversations(
           branchRecords,
-          targetSet,
+          settlementSet,
           CLOSE_SETTLED_ATTEMPT_PURPOSES,
         );
         if (attemptChanges.length > 0) {
-          changes.push(...attemptChanges);
+          phase3Changes.push(...attemptChanges);
           hasBusinessSettlement = true;
         }
 
         // 3. Orphan running `sideband:*` ONLY for `compaction` / `recall` (NEVER concurrent read-only `ask`/`probe`!)
         const shouldSettleSideband = (run: SidebandRunRecord): boolean => {
-          if (run.status !== 'running' || !targetSet.has(run.conversationId)) return false;
+          if (run.status !== 'running' || !settlementSet.has(run.conversationId)) return false;
           if (metaView !== undefined) {
             const reqSlot = metaView.requestByRef(run.requestRef);
             if (reqSlot?.meta.purpose !== undefined) {
@@ -1160,7 +1541,7 @@ export async function closeConversationSubtree(
             if (!isJsonObject(raw)) continue;
             const run = raw as unknown as SidebandRunRecord;
             if (!shouldSettleSideband(run)) continue;
-            changes.push(sidebandChange({ ...run, status: 'cancelled', finishedAt: stamp }));
+            phase3Changes.push(sidebandChange({ ...run, status: 'cancelled', finishedAt: stamp }));
             hasBusinessSettlement = true;
           }
         } else {
@@ -1170,27 +1551,71 @@ export async function closeConversationSubtree(
             if (!isJsonObject(raw)) continue;
             const run = raw as unknown as SidebandRunRecord;
             if (!shouldSettleSideband(run)) continue;
-            changes.push(sidebandChange({ ...run, status: 'cancelled', finishedAt: stamp }));
+            phase3Changes.push(sidebandChange({ ...run, status: 'cancelled', finishedAt: stamp }));
             hasBusinessSettlement = true;
           }
         }
 
-        // 4. Per-conversation atomic settlement (queued directives, queued inbox, running turns, running & unpaired calls, stagedBackfills)
-        const updatedConvs: ConversationRecord[] = [];
-        for (const tid of targetIds) {
-          const conv = ctx.registry.peek(tid)!;
-          let msgCursor = conv.messageCount;
+        // 4. Per-conversation atomic settlement (queued directives, queued inbox, running turns, running & unpaired calls, stagedEvents, delegations)
+        const liveTools = ctx.getSurface().allTools;
+        const buildCloseRunningCallSettlement = (call: CallRecord): {
+          readonly status: CallRecord['status'];
+          readonly code: string;
+          readonly message: string;
+          readonly isUncertain: boolean;
+          readonly receipt: string;
+        } => {
+          const def = liveTools.get(call.name);
+          const notStarted = call.dispatchStarted !== true;
+          const isUncertain = !notStarted && def?.idempotent !== true && def?.system === undefined;
+          const code = isUncertain ? 'result-unknown' : 'cancelled';
+          const status: CallRecord['status'] = notStarted ? 'not-executed' : 'failed';
+          const message = isUncertain
+            ? `Tool "${call.name}" cancelled because conversation closed after dispatch started; external effect is uncertain.`
+            : `Tool "${call.name}" cancelled because conversation closed.`;
+          return { status, code, message, isUncertain, receipt: errorContent(code, message) };
+        };
 
-          // 4a. Queued pending directives -> reclaimed
+        const updatedConvs: ConversationRecord[] = [];
+        const closingOwnedOpenRefs: string[] = [];
+        for (const tid of settlementIds) {
+          const conv = ctx.registry.peek(tid)!;
+          const isNewlyClosed = newlyClosedSet.has(tid);
+          const alreadyClosedNeedsCleanup = !isNewlyClosed && (
+            conv.stagedEvents.length > 0
+            || conv.activeTurnId !== null
+            || conv.pauseReason !== undefined
+            || conv.pauseNote !== undefined
+          );
+          let msgCursor = conv.messageCount;
+          const initialClosedConv: ConversationRecord = {
+            ...conv,
+            lifecycle: 'closed',
+            pauseReason: undefined,
+            pauseNote: undefined,
+            activeTurnId: null,
+            messageCount: conv.messageCount,
+            stagedEvents: [],
+            closedAt: isNewlyClosed ? stamp : (conv.closedAt ?? stamp),
+          };
+          if (isNewlyClosed || alreadyClosedNeedsCleanup) {
+            initialClosedById.set(tid, initialClosedConv);
+          }
+
+          if (conv.activeTurnId !== null) {
+            closingOwnedOpenRefs.push(...collectDelegatorTurnOpenCallRefs(branchRecords, tid, conv.activeTurnId));
+          }
+
+          // 4a. Queued pending directives -> compact reclaimed tombstones
           for (const rec of loadQueuedPendingDirectives(branchRecords, tid)) {
-            changes.push(pendingDirectiveChange({ ...rec, status: 'reclaimed', settledAt: stamp }));
+            phase3Changes.push(pendingDirectiveChange(compactReclaimedPendingDirective(rec, stamp)));
             hasBusinessSettlement = true;
           }
 
-          // 4b. Queued inbox -> cancelled
+          // 4b. Queued inbox -> compact cancelled tombstones
           const inboxCancels = cancelQueuedInboxChanges(branchRecords, tid, stamp);
           if (inboxCancels.length > 0) {
-            changes.push(...inboxCancels);
+            phase3Changes.push(...inboxCancels);
             hasBusinessSettlement = true;
           }
 
@@ -1200,7 +1625,7 @@ export async function closeConversationSubtree(
             const rawTurn = branchRecords.get(`conv:${tid}:turn:${conv.activeTurnId}`);
             if (isJsonObject(rawTurn) && rawTurn.status === 'running') {
               const turn = rawTurn as unknown as TurnRecord;
-              changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
+              phase3Changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
               settledTurnIds.add(turn.turnId);
               hasBusinessSettlement = true;
             }
@@ -1212,7 +1637,7 @@ export async function closeConversationSubtree(
               if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
               const turn = rawTurn as unknown as TurnRecord;
               if (settledTurnIds.has(turn.turnId)) continue;
-              changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
+              phase3Changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
               settledTurnIds.add(turn.turnId);
               hasBusinessSettlement = true;
             }
@@ -1224,7 +1649,7 @@ export async function closeConversationSubtree(
               if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
               const turn = rawTurn as unknown as TurnRecord;
               if (settledTurnIds.has(turn.turnId)) continue;
-              changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
+              phase3Changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
               settledTurnIds.add(turn.turnId);
               hasBusinessSettlement = true;
             }
@@ -1290,83 +1715,94 @@ export async function closeConversationSubtree(
             }
           }
 
+          const recordPairedReceipt = (optionalCallCh: Change | null, msgCh: Change, nextCount: number): void => {
+            if (optionalCallCh !== null) singleBatchReceiptChanges.push(optionalCallCh);
+            singleBatchReceiptChanges.push(msgCh);
+            const atomicGroup: Change[] = [];
+            if (optionalCallCh !== null) atomicGroup.push(optionalCallCh);
+            atomicGroup.push(msgCh);
+            atomicGroup.push(conversationChange({ ...initialClosedConv, messageCount: nextCount }));
+            phase2ReceiptGroups.push(atomicGroup);
+          };
+
           const processedCallRefs = new Set<string>();
           for (const decl of unpairedDecls) {
             processedCallRefs.add(decl.callRef);
             const rawCall = branchRecords.get(`call:${decl.callRef}`);
             if (!isJsonObject(rawCall)) {
               const receipt = errorContent('cancelled', `Tool "${decl.name}" cancelled because conversation closed.`);
-              changes.push(
-                messageChange(tid, {
-                  index: msgCursor,
-                  role: 'tool',
-                  content: receipt,
-                  callRef: decl.callRef,
-                  callId: decl.callId,
-                  name: decl.name,
-                  isError: true,
-                  ...(decl.turnId === undefined ? {} : { turnId: decl.turnId }),
-                  ...(decl.requestId === undefined ? {} : { requestId: decl.requestId }),
-                  createdAt: stamp,
-                }),
-              );
+              const msgCh = messageChange(tid, {
+                index: msgCursor,
+                role: 'tool',
+                content: receipt,
+                callRef: decl.callRef,
+                callId: decl.callId,
+                name: decl.name,
+                isError: true,
+                ...(decl.turnId === undefined ? {} : { turnId: decl.turnId }),
+                ...(decl.requestId === undefined ? {} : { requestId: decl.requestId }),
+                createdAt: stamp,
+              });
               msgCursor += 1;
+              recordPairedReceipt(null, msgCh, msgCursor);
               pairedRefs.add(decl.callRef);
               hasBusinessSettlement = true;
               continue;
             }
             const call = parseCall(decl.callRef, rawCall);
             if (call.status === 'running') {
-              const receipt = errorContent('cancelled', `Tool "${call.name}" cancelled because conversation closed.`);
-              changes.push(
-                callChange({
-                  ...call,
-                  ...(call.schedule?.ack !== undefined && call.schedule.delivered !== true
-                    ? { schedule: { ...call.schedule, delivered: true } }
-                    : {}),
-                  status: 'failed',
-                  receiptContent: receipt,
-                  receiptIsError: true,
-                  error: { code: 'cancelled' },
-                }),
-              );
-              changes.push(
-                messageChange(tid, {
-                  index: msgCursor,
-                  role: 'tool',
-                  content: receipt,
-                  callRef: call.callRef,
-                  callId: decl.callId,
-                  name: call.name,
-                  isError: true,
-                  turnId: call.turnId,
-                  requestId: call.requestId,
-                  createdAt: stamp,
-                }),
-              );
+              const settled = buildCloseRunningCallSettlement(call);
+              const callCh = callChange({
+                ...call,
+                ...(call.schedule?.ack !== undefined && call.schedule.delivered !== true
+                  ? { schedule: { ...call.schedule, delivered: true } }
+                  : {}),
+                status: settled.status,
+                ...(settled.isUncertain ? { effectUncertain: true } : {}),
+                receiptContent: settled.receipt,
+                receiptIsError: true,
+                error: {
+                  code: settled.code,
+                  message: settled.message,
+                  ...(settled.isUncertain ? { effectUncertain: true } : {}),
+                },
+              });
+              const msgCh = messageChange(tid, {
+                index: msgCursor,
+                role: 'tool',
+                content: settled.receipt,
+                callRef: call.callRef,
+                callId: decl.callId,
+                name: call.name,
+                isError: true,
+                turnId: call.turnId,
+                requestId: call.requestId,
+                createdAt: stamp,
+              });
+              msgCursor += 1;
+              recordPairedReceipt(callCh, msgCh, msgCursor);
             } else {
               const content = call.receiptContent ?? errorContent('cancelled', `Tool "${call.name}" cancelled because conversation closed.`);
               const isError = call.receiptIsError ?? (call.status !== 'succeeded');
-              if (call.schedule?.ack !== undefined && call.schedule.delivered !== true) {
-                changes.push(callChange({ ...call, schedule: { ...call.schedule, delivered: true } }));
-              }
-              changes.push(
-                messageChange(tid, {
-                  index: msgCursor,
-                  role: 'tool',
-                  content,
-                  ...(call.receiptParts === undefined ? {} : { parts: call.receiptParts }),
-                  callRef: call.callRef,
-                  callId: decl.callId,
-                  name: call.name,
-                  isError,
-                  turnId: call.turnId,
-                  requestId: call.requestId,
-                  createdAt: stamp,
-                }),
-              );
+              const callCh = call.schedule?.ack !== undefined && call.schedule.delivered !== true
+                ? callChange({ ...call, schedule: { ...call.schedule, delivered: true } })
+                : null;
+              const msgCh = messageChange(tid, {
+                index: msgCursor,
+                role: 'tool',
+                content,
+                ...(call.receiptParts === undefined ? {} : { parts: call.receiptParts }),
+                callRef: call.callRef,
+                callId: decl.callId,
+                name: call.name,
+                isError,
+                turnId: call.turnId,
+                requestId: call.requestId,
+                createdAt: stamp,
+              });
+              msgCursor += 1;
+              recordPairedReceipt(callCh, msgCh, msgCursor);
             }
-            msgCursor += 1;
             pairedRefs.add(decl.callRef);
             hasBusinessSettlement = true;
           }
@@ -1393,70 +1829,177 @@ export async function closeConversationSubtree(
             }
           }
           for (const call of strayRunningCalls) {
-            const receipt = errorContent('cancelled', `Tool "${call.name}" cancelled because conversation closed.`);
-            changes.push(
-              callChange({
-                ...call,
-                ...(call.schedule?.ack !== undefined && call.schedule.delivered !== true
-                  ? { schedule: { ...call.schedule, delivered: true } }
-                  : {}),
-                status: 'failed',
-                receiptContent: receipt,
-                receiptIsError: true,
-                error: { code: 'cancelled' },
-              }),
-            );
+            const settled = buildCloseRunningCallSettlement(call);
+            const callCh = callChange({
+              ...call,
+              ...(call.schedule?.ack !== undefined && call.schedule.delivered !== true
+                ? { schedule: { ...call.schedule, delivered: true } }
+                : {}),
+              status: settled.status,
+              ...(settled.isUncertain ? { effectUncertain: true } : {}),
+              receiptContent: settled.receipt,
+              receiptIsError: true,
+              error: {
+                code: settled.code,
+                message: settled.message,
+                ...(settled.isUncertain ? { effectUncertain: true } : {}),
+              },
+            });
             if (!pairedRefs.has(call.callRef)) {
               const callId = callIdByRef.get(call.callRef) ?? call.callId ?? call.schedule?.callId ?? call.callRef;
-              changes.push(
-                messageChange(tid, {
-                  index: msgCursor,
-                  role: 'tool',
-                  content: receipt,
-                  callRef: call.callRef,
-                  callId,
-                  name: call.name,
-                  isError: true,
-                  turnId: call.turnId,
-                  requestId: call.requestId,
-                  createdAt: stamp,
-                }),
-              );
+              const msgCh = messageChange(tid, {
+                index: msgCursor,
+                role: 'tool',
+                content: settled.receipt,
+                callRef: call.callRef,
+                callId,
+                name: call.name,
+                isError: true,
+                turnId: call.turnId,
+                requestId: call.requestId,
+                createdAt: stamp,
+              });
               msgCursor += 1;
+              recordPairedReceipt(callCh, msgCh, msgCursor);
               pairedRefs.add(call.callRef);
+            } else {
+              phase3Changes.push(callCh);
             }
             hasBusinessSettlement = true;
           }
 
-          if (conv.stagedBackfills.length > 0) {
+          if (conv.stagedEvents.length > 0) {
             hasBusinessSettlement = true;
           }
 
           const closedConv: ConversationRecord = {
-            ...conv,
-            lifecycle: 'closed',
-            pauseReason: undefined,
-            pauseNote: undefined,
-            activeTurnId: null,
+            ...initialClosedConv,
             messageCount: msgCursor,
-            stagedBackfills: [],
-            closedAt: stamp,
           };
-          changes.push(conversationChange(closedConv));
-          updatedConvs.push(closedConv);
+          const convMutated = isNewlyClosed
+            || alreadyClosedNeedsCleanup
+            || msgCursor !== conv.messageCount;
+          if (convMutated) {
+            updatedConvs.push(closedConv);
+          }
         }
 
-        if (nextMeta !== null) {
-          changes.push(sessionMetaChange(nextMeta));
+        // 5. OTP `DOWN`: settle all remaining open `delegation:*` targeting any settled conversation in subtree.
+        const closedDels = settleClosedSubtreeDelegationsChanges(branchRecords, settlementSet, new Set(), stamp);
+        if (closedDels.changes.length > 0) {
+          phase3Changes.push(...closedDels.changes);
+          hasBusinessSettlement = true;
         }
+
         const rootClosed = updatedConvs.find(c => c.conversationId === targetId) ?? target;
-        if (options.buildExtraChanges !== undefined) {
-          changes.push(...options.buildExtraChanges(rootClosed));
-        }
+        const extraChanges = options.buildExtraChanges !== undefined
+          ? options.buildExtraChanges(rootClosed)
+          : [];
 
-        if (changes.length > 0) {
-          ctx.commitInternal(changes, { safePoint: hasBusinessSettlement });
+        const completedLingeringIntentChanges: Change[] = lingeringIntentIds.map(tid => {
+          const existing = lingeringIntentsById.get(tid)!;
+          return subtreeCloseChange({
+            targetConversationId: tid,
+            status: 'completed',
+            startedAt: existing.startedAt,
+            completedAt: stamp,
+          });
+        });
+        const emitSafePoint = hasBusinessSettlement || lingeringIntentIds.length > 0;
+
+        const singleBatchChanges: Change[] = [
+          ...phase3Changes,
+          ...singleBatchReceiptChanges,
+          ...updatedConvs.map(c => conversationChange(c)),
+          ...(nextMeta === null ? [] : [sessionMetaChange(nextMeta)]),
+          ...extraChanges,
+          ...completedLingeringIntentChanges,
+        ];
+
+        if (singleBatchChanges.length > 0) {
+          if (estimateChangesBytes(singleBatchChanges) <= CLOSE_CHUNK_BUDGET_BYTES) {
+            ctx.commitInternal(singleBatchChanges, { safePoint: emitSafePoint });
+          } else {
+            // 3-invariant recoverable chunked close (`<= 512 KiB` per commit) with durable `subtree-close:<targetId>` intent:
+            //   - Batch 1 atomically commits `subtree-close:<targetId>(status: 'closing')` + `targetId(closed)` + `nextMeta`
+            //     so even a mid-Phase-1 crash blocks admissions on every unsealed descendant until `recover()` converges.
+            //   - Final chunk atomically commits `status: 'completed'` for `targetId` AND every lingering nested intent
+            //     + `extraChanges` + `safePoint`.
+            const existingTargetIntent = lingeringIntentsById.get(targetId);
+            const intentStart: SubtreeCloseIntentRecord = {
+              targetConversationId: targetId,
+              status: 'closing',
+              startedAt: existingTargetIntent !== undefined ? existingTargetIntent.startedAt : stamp,
+            };
+
+            const phase1Groups: Change[][] = [];
+            const targetInit = initialClosedById.get(targetId);
+            const firstBarrierGroup: Change[] = [subtreeCloseChange(intentStart)];
+            if (targetInit !== undefined) firstBarrierGroup.push(conversationChange(targetInit));
+            if (nextMeta !== null) firstBarrierGroup.push(sessionMetaChange(nextMeta));
+            phase1Groups.push(firstBarrierGroup);
+            for (const tid of settlementIds) {
+              if (tid === targetId) continue;
+              const initConv = initialClosedById.get(tid);
+              if (initConv !== undefined) phase1Groups.push([conversationChange(initConv)]);
+            }
+
+            const chunks: Change[][] = [
+              ...packChangeGroupsIntoChunks(phase1Groups),
+              ...packChangeGroupsIntoChunks(phase2ReceiptGroups),
+              ...packChangeGroupsIntoChunks(phase3Changes.map(ch => [ch])),
+            ];
+            const finalCompletedIntentIds = new Set<string>([...lingeringIntentIds, targetId]);
+            const finalCompletedIntentChanges: Change[] = [...finalCompletedIntentIds].map(tid => {
+              const existing = lingeringIntentsById.get(tid);
+              return subtreeCloseChange({
+                targetConversationId: tid,
+                status: 'completed',
+                startedAt: existing !== undefined ? existing.startedAt : stamp,
+                completedAt: stamp,
+              });
+            });
+            const finalTailChanges: Change[] = [
+              ...extraChanges,
+              ...finalCompletedIntentChanges,
+            ];
+            if (chunks.length === 1 && finalTailChanges.length > 0 && estimateChangesBytes([...chunks[0]!, ...finalTailChanges]) <= CLOSE_CHUNK_BUDGET_BYTES) {
+              // Collapsed into a single commit: strip redundant `closing` intent for `targetId` while still completing all pre-existing lingering intents.
+              const collapsed = chunks[0]!.filter(ch => ch.id !== subtreeCloseKey(targetId));
+              chunks[0] = [
+                ...collapsed,
+                ...extraChanges,
+                ...completedLingeringIntentChanges,
+              ];
+            } else if (finalTailChanges.length > 0) {
+              const last = chunks[chunks.length - 1];
+              if (
+                chunks.length > 1
+                && last !== undefined
+                && estimateChangesBytes([...last, ...finalTailChanges]) <= CLOSE_CHUNK_BUDGET_BYTES
+              ) {
+                chunks[chunks.length - 1] = [...last, ...finalTailChanges];
+              } else {
+                chunks.push(...packChangeGroupsIntoChunks(finalTailChanges.map(ch => [ch])));
+              }
+            }
+            for (let i = 0; i < chunks.length; i += 1) {
+              const chunk = chunks[i]!;
+              const isFinal = i === chunks.length - 1;
+              ctx.commitInternal(chunk, { safePoint: isFinal && emitSafePoint });
+              for (const ch of chunk) {
+                if (ch.id === 'session:meta' && nextMeta !== null) {
+                  ctx.registry.adoptMeta(nextMeta);
+                } else if (ch.id.startsWith('conversation:')) {
+                  const adopted = ch.value as ConversationRecord;
+                  ctx.registry.adoptConversation(adopted);
+                  ctx.drivers.get(adopted.conversationId)?.markClosedSynchronized();
+                }
+              }
+            }
+          }
         }
+        ctx.registry.waitGraph.removeDelegationEdges([...closedDels.settledCallRefs, ...closingOwnedOpenRefs]);
         if (nextMeta !== null) {
           ctx.registry.adoptMeta(nextMeta);
         }
@@ -1470,12 +2013,13 @@ export async function closeConversationSubtree(
 
         return {
           kind: 'done' as const,
+          affectedDelegatorIds: [...closedDels.affectedDelegatorIds],
           result: {
             conversationId: targetId,
             lifecycle: 'closed' as const,
             closedAt: rootClosed.closedAt ?? stamp,
-            closedSubtreeCount: targetIds.length,
-            alreadyClosed: targetIds.length === 0,
+            closedSubtreeCount: newlyClosedIds.length,
+            alreadyClosed: newlyClosedIds.length === 0,
           },
         };
       });
@@ -1489,6 +2033,11 @@ export async function closeConversationSubtree(
       for (const cid of finalAllSubtreeIds) {
         ctx.registry.waitGraph.notify(cid);
         ctx.backgroundTasks.stopConversation(cid);
+      }
+      if ('affectedDelegatorIds' in step) {
+        for (const delegatorId of step.affectedDelegatorIds) {
+          ctx.registry.waitGraph.notify(delegatorId);
+        }
       }
       return step.result;
     }

@@ -12,7 +12,7 @@ from ..records.conversation import (
 )
 from ..runtime.collaboration.inbox import load_queued_inbox
 from ..runtime.context.tool_assembly import assemble_conversation_tools
-from ..runtime.tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
+from ..runtime.tools.evidence import has_own_persisted_artifacts, has_transferred_artifacts
 from ..surface.snapshot import IN_COMMIT_LOCK_SESSIONS
 from ..surface.tool_pool import (
     diff_tools_changed_event,
@@ -205,7 +205,7 @@ def list_session_tools(
         isinstance(comp_view, dict)
         and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
     )
-    has_inbox_artifacts = has_delivered_inbox_artifacts(session.journal.records, cid) or any(
+    has_inbox_artifacts = has_transferred_artifacts(session.journal.records, cid) or any(
         bool(m.get("artifactRefs"))
         for m in load_queued_inbox(session.journal.records, cid)
     )

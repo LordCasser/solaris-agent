@@ -4,7 +4,12 @@ import json
 from typing import Any
 
 from ...records.conversation import message_change
-from ...records.synthetic import build_synthetic_exchange, materialize_synthetic_pair
+from ...records.runtime_event import (
+    EVENT_TOOL_SCHEDULING_RESULTS,
+    build_staged_event,
+    build_transient_event,
+    materialize_runtime_event,
+)
 from ..tools.records import call_change
 
 LATE_SCHEDULING_ROW_CAP_BYTES = 768 * 1024
@@ -94,17 +99,16 @@ def _select_late_settled_batch(
     request_id: str,
     next_msg_index: int,
     max_row_bytes: int = LATE_SCHEDULING_ROW_CAP_BYTES,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]] | None]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     """Select the maximal prefix of ``undelivered`` whose ENTIRE physical commit row fits ``<= max_row_bytes``.
 
     Guarantees strict single-item forward progress even if the first item alone exceeds ``max_row_bytes``.
-    Accounts for ``a_msg + t_msg`` (including JSON-in-JSON double escaping and ``t_msg.parts``) PLUS all
-    selected ``call_updates``.
+    Accounts for the single ``role: 'event'`` record (including ``parts``) PLUS all selected ``call_updates``.
     """
     selected_items: list[dict[str, Any]] = []
     selected_image_parts: list[dict[str, Any]] = []
     selected_updates: list[dict[str, Any]] = []
-    selected_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+    selected_msg: dict[str, Any] | None = None
     updates_bytes = 0
 
     for rec in undelivered:
@@ -138,40 +142,37 @@ def _select_late_settled_batch(
 
         trial_items = [*selected_items, item]
         trial_imgs = [*selected_image_parts, *imgs]
-        exchange = build_synthetic_exchange(
-            tool_name="tool_scheduling_results",
-            arguments={"settledCount": len(trial_items), "view": "settled"},
-            result={"settled": trial_items},
-            is_error=False,
+        content_str = json.dumps({"settled": trial_items}, ensure_ascii=False, separators=(",", ":"))
+        ev_parts = (
+            [{"type": "text", "text": content_str}, *trial_imgs]
+            if trial_imgs
+            else None
         )
-        trial_a_msg, trial_t_msg = materialize_synthetic_pair(
-            exchange,
-            start_index=next_msg_index,
+        ev_spec = build_staged_event(
+            event=EVENT_TOOL_SCHEDULING_RESULTS,
+            content=content_str,
+            parts=ev_parts,
+            meta={"settledCount": len(trial_items), "view": "settled"},
+        )
+        trial_msg = materialize_runtime_event(
+            ev_spec,
+            index=next_msg_index,
             turn_id=turn_id,
             request_id=request_id,
         )
-        if trial_imgs:
-            trial_t_msg["parts"] = [{"type": "text", "text": trial_t_msg["content"]}, *trial_imgs]
 
-        pair_bytes = (
+        msg_bytes = (
             len(
                 json.dumps(
-                    message_change(conversation_id, trial_a_msg),
+                    message_change(conversation_id, trial_msg),
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ).encode("utf-8")
             )
-            + len(
-                json.dumps(
-                    message_change(conversation_id, trial_t_msg),
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            )
-            + 2
+            + 1
         )
         projected_row_bytes = (
-            _JOURNAL_ROW_ENVELOPE_OVERHEAD + updates_bytes + c_upd_bytes + pair_bytes
+            _JOURNAL_ROW_ENVELOPE_OVERHEAD + updates_bytes + c_upd_bytes + msg_bytes
         )
         if selected_items and projected_row_bytes > max_row_bytes:
             break
@@ -180,9 +181,9 @@ def _select_late_settled_batch(
         selected_image_parts = trial_imgs
         selected_updates.append(c_upd)
         updates_bytes += c_upd_bytes
-        selected_pair = (trial_a_msg, trial_t_msg)
+        selected_msg = trial_msg
 
-    return selected_updates, selected_items, selected_image_parts, selected_pair
+    return selected_updates, selected_items, selected_image_parts, selected_msg
 
 
 def materialize_late_scheduling_results(
@@ -194,12 +195,7 @@ def materialize_late_scheduling_results(
     next_msg_index: int,
     max_row_bytes: int = LATE_SCHEDULING_ROW_CAP_BYTES,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Convert undelivered late-settled scheduled calls into durable paired synthetic history messages + call marks.
-
-    Budgets the ENTIRE physical commit row (``a_msg + t_msg + selected call_updates <= 768 KiB``) with
-    single-item forward progress, emitting ``delivered = True`` ONLY for selected items and leaving any
-    overflow late results queued for the next turn boundary.
-    """
+    """Convert undelivered late-settled scheduled calls into a durable ``role: 'event'`` message + call marks."""
     undelivered = collect_undelivered_late_settled(
         records,
         conversation_id=conversation_id,
@@ -208,7 +204,7 @@ def materialize_late_scheduling_results(
     if not undelivered:
         return [], [], next_msg_index
 
-    call_updates, _items, _imgs, pair = _select_late_settled_batch(
+    call_updates, _items, _imgs, ev_msg = _select_late_settled_batch(
         undelivered,
         conversation_id=conversation_id,
         turn_id=turn_id,
@@ -216,10 +212,9 @@ def materialize_late_scheduling_results(
         next_msg_index=next_msg_index,
         max_row_bytes=max_row_bytes,
     )
-    if pair is None:
+    if ev_msg is None:
         return [], [], next_msg_index
-    a_msg, t_msg = pair
-    return call_updates, [a_msg, t_msg], next_msg_index + 2
+    return call_updates, [ev_msg], next_msg_index + 1
 
 
 def build_scheduling_delivery_messages(
@@ -230,7 +225,7 @@ def build_scheduling_delivery_messages(
     include_active_status: bool = True,
     max_row_bytes: int = LATE_SCHEDULING_ROW_CAP_BYTES,
 ) -> list[dict[str, Any]]:
-    """Project still-active and row-budgeted undelivered late-settled scheduled tasks at the tail."""
+    """Project still-active and row-budgeted undelivered late-settled scheduled tasks as one transient ``role: 'event'``."""
     still_active: list[dict[str, Any]] = []
     undelivered: list[tuple[int, str, dict[str, Any]]] = []
 
@@ -260,7 +255,7 @@ def build_scheduling_delivery_messages(
     settled_items: list[dict[str, Any]] = []
     settled_image_parts: list[dict[str, Any]] = []
     if undelivered:
-        _updates, settled_items, settled_image_parts, _pair = _select_late_settled_batch(
+        _updates, settled_items, settled_image_parts, _msg = _select_late_settled_batch(
             [item for _, _, item in undelivered],
             conversation_id=conversation_id,
             turn_id=turn_id,
@@ -269,41 +264,22 @@ def build_scheduling_delivery_messages(
             max_row_bytes=max_row_bytes,
         )
 
-    call_id = f"sched_{turn_id[:8]}_{len(settled_items)}_{len(still_active)}"
     payload: dict[str, Any] = {}
     if settled_items:
         payload["settled"] = settled_items
     if include_active_status and still_active:
         payload["active"] = still_active
 
-    assistant_msg = {
-        "role": "assistant",
-        "content": "",
-        "blocks": [],
-        "synthetic": True,
-        "toolCalls": [
-            {
-                "id": call_id,
-                "name": "tool_scheduling_results",
-                "arguments": json.dumps(
-                    {
-                        "settledCount": len(settled_items),
-                        "activeCount": len(still_active) if include_active_status else 0,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            }
-        ],
-    }
-    tool_content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    tool_msg: dict[str, Any] = {
-        "role": "tool",
-        "callId": call_id,
-        "name": "tool_scheduling_results",
-        "synthetic": True,
-        "content": tool_content,
-    }
-    if settled_image_parts:
-        tool_msg["parts"] = [{"type": "text", "text": tool_content}, *settled_image_parts]
-    return [assistant_msg, tool_msg]
+    content_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    parts = (
+        [{"type": "text", "text": content_str}, *settled_image_parts]
+        if settled_image_parts
+        else None
+    )
+    return [
+        build_transient_event(
+            event=EVENT_TOOL_SCHEDULING_RESULTS,
+            content=content_str,
+            parts=parts,
+        )
+    ]

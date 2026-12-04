@@ -68,14 +68,23 @@ _OVERFLOW_HIGH_CONFIDENCE_PHRASES = (
     "exceed context limit",
     "context window exceeded",
     "input is too long",
-    "request exceeds the maximum size",
-    "request size exceeds",
 )
 
 _OVERFLOW_GUARDED_PHRASES = (
     "too many tokens",
     "token limit exceeded",
     "request too large",
+)
+
+_OVERFLOW_SIZE_PHRASES = (
+    "request exceeds the maximum size",
+    "request size exceeds",
+)
+
+_OVERFLOW_SIZE_EVIDENCE_TOKENS = (
+    "token",
+    "context",
+    "prompt",
 )
 
 _OVERFLOW_EXCLUSION_TOKENS = (
@@ -478,13 +487,17 @@ def _message_indicates_context_overflow(message: Any) -> bool:
     if not isinstance(message, str) or not message:
         return False
     lower = message.lower()
+    if any(excl in lower for excl in _OVERFLOW_EXCLUSION_TOKENS):
+        return False
     for phrase in _OVERFLOW_HIGH_CONFIDENCE_PHRASES:
         if phrase in lower:
             return True
     if " tokens >" in lower and ("maximum" in lower or "limit" in lower):
         return True
     if any(phrase in lower for phrase in _OVERFLOW_GUARDED_PHRASES):
-        if not any(excl in lower for excl in _OVERFLOW_EXCLUSION_TOKENS):
+        return True
+    if any(phrase in lower for phrase in _OVERFLOW_SIZE_PHRASES):
+        if any(ev in lower for ev in _OVERFLOW_SIZE_EVIDENCE_TOKENS):
             return True
     return False
 

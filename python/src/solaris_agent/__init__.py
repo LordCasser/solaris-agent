@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 
 from .definitions import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
@@ -41,6 +41,7 @@ from .definitions import (
     define_mcp_tools,
     define_profile,
     define_tool,
+    is_reserved_tool_name,
     is_valid_skill_id,
     is_valid_skill_pattern,
     match_skill_pattern,
@@ -53,17 +54,28 @@ from .llm.default_protocol import DefaultProtocol
 from .llm.proxy import ProxyConfig
 from .observation import WatchStream
 from .records.conversation import SESSION_SCHEMA_VERSION
+from .records.runtime_event import (
+    PERSISTENT_RUNTIME_EVENT_KINDS,
+    RUNTIME_EVENT_KINDS,
+    TRANSIENT_RUNTIME_EVENT_KINDS,
+)
 from .runtime.interaction import InteractionChannel
+from .runtime.sideband import SidebandCommit
 from .server import AgentServer, create_agent_server
 from .session import ConversationHandle, ConversationRegistry, Session, SessionInspector
 from .storage.layout import StorageOptions
 from .surface import (
-    HostSurfaceSnapshot,
+    DEFAULT_BINDING_FALLBACK,
+    BindingFallbackContext,
+    BindingFallbackDecision,
+    BindingFallbackPhase,
+    BindingFallbackPolicy,
+    BindingFallbackReason,
+    BindingFallbackResolver,
     SkillLoader,
     SkillLoaderOptions,
     SkillLoaderWatchOptions,
     SkillSurfaceSink,
-    ToolGroupState,
     create_skill_loader,
     discover_skills,
     intersect_group_patterns,
@@ -75,8 +87,15 @@ from .util.time import SystemClock, clock, use_clock
 __all__ = [
     "AgentServer",
     "BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES",
+    "BindingFallbackContext",
+    "BindingFallbackDecision",
+    "BindingFallbackPhase",
+    "BindingFallbackPolicy",
+    "BindingFallbackReason",
+    "BindingFallbackResolver",
     "ConversationHandle",
     "ConversationRegistry",
+    "DEFAULT_BINDING_FALLBACK",
     "DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES",
     "DEFAULT_MAX_SETTLE_BOUNCES",
     "DEFAULT_SKILL_CATALOG_BUDGET_TOKENS",
@@ -89,7 +108,6 @@ __all__ = [
     "DefaultProtocol",
     "DiscoveredSkill",
     "ERROR_CONTENT_MAX_BYTES",
-    "HostSurfaceSnapshot",
     "INHERIT_METADATA",
     "InteractionChannel",
     "LAYER7_NOTICE_NAMES",
@@ -101,15 +119,18 @@ __all__ = [
     "MIN_TOOL_OUTPUT_BYTES",
     "McpToolSource",
     "ModelError",
+    "PERSISTENT_RUNTIME_EVENT_KINDS",
     "ParsedSkill",
     "ProfileDefinition",
     "ProxyConfig",
     "RESERVED_TOOL_NAMES",
+    "RUNTIME_EVENT_KINDS",
     "SESSION_SCHEMA_VERSION",
     "SKILL_INLINE_RECEIPT_BYTES",
     "ServiceError",
     "Session",
     "SessionInspector",
+    "SidebandCommit",
     "SkillDefinition",
     "SkillDirParseResult",
     "SkillDiscoveryDiagnostic",
@@ -124,8 +145,8 @@ __all__ = [
     "StorageOptions",
     "SystemClock",
     "TOOL_OUTPUT_BYTES_PER_TOKEN",
+    "TRANSIENT_RUNTIME_EVENT_KINDS",
     "ToolDefinition",
-    "ToolGroupState",
     "ToolGroupUpdate",
     "WatchStream",
     "__version__",
@@ -137,6 +158,7 @@ __all__ = [
     "define_tool",
     "discover_skills",
     "intersect_group_patterns",
+    "is_reserved_tool_name",
     "is_valid_skill_id",
     "is_valid_skill_pattern",
     "match_skill_pattern",

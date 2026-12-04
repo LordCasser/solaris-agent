@@ -21,12 +21,22 @@ from ..records.conversation import (
     conversation_change,
     load_pending_directives,
     maybe_reset_foreground_on_close,
+    message_change,
     pending_directive_change,
     session_meta_change,
+    subtree_close_change,
+    subtree_close_clear_change,
+    subtree_close_key,
+    turn_change,
     validate_conversation_metadata,
     validate_tool_pool_record,
 )
+from ..records.delegation import build_delegation_record, delegation_change
 from ..records.task_board import build_initial_task_board, task_board_change
+from ..runtime.collaboration.settlement import (
+    build_close_delegation_settlements,
+    commit_bounded_settlement_batches,
+)
 from ..runtime.context.selection import (
     UNSET_BINDING_FIELD,
     resolve_effective_binding,
@@ -34,7 +44,12 @@ from ..runtime.context.selection import (
     resolve_initial_binding,
     validate_model_for_profile,
 )
-from ..runtime.execution.boundary import CallbackContext, apply_binding_behaviors
+from ..runtime.execution.boundary import (
+    CallbackContext,
+    apply_binding_behaviors,
+    project_and_validate_binding_with_fallback,
+)
+from ..surface.binding_fallback import DEFAULT_BINDING_FALLBACK
 from ..surface.skills import (
     resolve_profile_allowed_skill_ids,
     resolve_profile_default_skill_ids,
@@ -44,7 +59,11 @@ from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
 from .conversation import ConversationHandle
-from .directive import drain_one_follow_up, settle_conversation_for_stop_locked
+from .directive import (
+    collect_conversation_stop_settlement_locked,
+    drain_one_follow_up,
+    settle_conversation_for_stop_locked,
+)
 
 
 class _SpawnAbortSignal(asyncio.Event):
@@ -416,12 +435,12 @@ class ConversationRegistry:
                         raise ServiceError("delegation-disabled", 403)
                     allowed_profiles = parent_deleg.get("allowedProfiles") or []
                     if profile_id not in allowed_profiles:
-                        raise ServiceError("delegation-profile-not-allowed", 400, {"profileId": profile_id})
+                        raise ServiceError("profile-not-allowed", 403, {"profileId": profile_id})
                     if retention is None and parent_deleg.get("defaultRetention"):
                         eff_retention = parent_deleg["defaultRetention"]
 
                 if (from_delegation or parent_deleg is not None) and parent["remainingDepth"] <= 0:
-                    raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_id})
+                    raise ServiceError("max-depth-exceeded", 409, {"parentId": parent_id})
 
                 if parent_deleg is not None:
                     max_children = parent_deleg.get("maxActiveChildren", 0)
@@ -508,7 +527,7 @@ class ConversationRegistry:
                 "activeBranchId": branch_id,
                 "toolPool": child_tool_pool,
                 "activeBinding": active_binding,
-                "stagedBackfills": [],
+                "stagedEvents": [],
                 "messageCount": 0,
                 "createdAt": stamp,
                 "updatedAt": stamp,
@@ -538,19 +557,33 @@ class ConversationRegistry:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
             root_id = self._session.root_conversation_id()
             if conversation_id == root_id or target.get("parentId") is None:
-                raise ServiceError("invalid-reparent", 400, {"conversationId": conversation_id, "reason": "cannot-reparent-root"})
+                raise ServiceError("invalid-reparent", 409, {"conversationId": conversation_id, "reason": "cannot-reparent-root"})
             new_parent = self._session.get_conversation(new_parent_id)
             if new_parent is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": new_parent_id})
-            if (
-                target["lifecycle"] == "closed"
-                or new_parent["lifecycle"] == "closed"
-                or self._session.is_closing(conversation_id)
-                or self._session.is_closing(new_parent_id)
-            ):
-                raise ServiceError("conversation-closed", 409)
+            subtree = self._subtree_nodes(conversation_id)
+            if self._session.is_closing(new_parent_id):
+                raise ServiceError(
+                    "conversation-closed",
+                    409,
+                    {"conversationId": new_parent_id},
+                )
+            for node in subtree:
+                nid = node["conversationId"]
+                if self._session.is_closing(nid):
+                    raise ServiceError(
+                        "conversation-closed",
+                        409,
+                        {"conversationId": nid},
+                    )
+            if target["lifecycle"] == "closed" or new_parent["lifecycle"] == "closed":
+                raise ServiceError(
+                    "invalid-reparent",
+                    409,
+                    {"conversationId": conversation_id, "newParentId": new_parent_id, "reason": "target-or-parent-closed"},
+                )
             if new_parent_id == conversation_id or self.is_descendant(conversation_id, new_parent_id):
-                raise ServiceError("conversation-cycle", 400, {"conversationId": conversation_id, "newParentId": new_parent_id})
+                raise ServiceError("reparent-cycle", 409, {"conversationId": conversation_id, "newParentId": new_parent_id})
 
             if target.get("parentId") != new_parent_id:
                 np_profile = self._session.get_profile(new_parent["profileKey"])
@@ -561,10 +594,9 @@ class ConversationRegistry:
                     if non_closed + pending_spawns >= np_deleg.get("maxActiveChildren", 0):
                         raise ServiceError("max-active-children", 409, {"parentId": new_parent_id})
 
-            subtree = self._subtree_nodes(conversation_id)
             max_rel_depth = max(node["depth"] - target["depth"] for node in subtree)
             if new_parent["remainingDepth"] < 1 + max_rel_depth:
-                raise ServiceError("conversation-depth-exceeded", 409)
+                raise ServiceError("max-depth-exceeded", 409)
 
             stamp = now()
             updated_map: dict[str, dict[str, Any]] = {}
@@ -780,29 +812,50 @@ async def configure_conversation(
             raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
 
         live_profile = session.get_profile(conv["profileKey"])
-        live_providers = session.surface.providers
+        live_surface = session.surface
+        policy = getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK)
         drv = session._driver_for(conversation_id)
         pending_q = load_pending_directives(session.journal.records, conversation_id, only_queued=True)
         stamp = now()
 
         # 1. Active conversation: dual-surface validate + enqueue pure-config steer
         if conv.get("lifecycle") == "active":
+            active_q_lists: list[list[dict[str, Any]]] = []
+            for pd in pending_q:
+                if pd.get("control") == "interrupt" and (pd.get("behaviors") or []):
+                    active_q_lists.append(list(pd["behaviors"]))
+            for pd in pending_q:
+                if pd.get("control") == "steer" and (pd.get("behaviors") or []):
+                    active_q_lists.append(list(pd["behaviors"]))
+
             pinned = drv._pinned_core if (drv.is_running and drv._pinned_core is not None) else None
             pinned_target: tuple[str, str | None, int | None] | None = None
             if pinned is not None:
                 pinned_prof = pinned.profiles.get(conv["profileKey"]) or live_profile
-                pinned_proj = _project_active_queue(
-                    conv["activeBinding"], pending_q, behaviors, pinned_prof, pinned.providers
+                pinned_proj, _, _, _, _ = project_and_validate_binding_with_fallback(
+                    base_binding=conv["activeBinding"],
+                    queued_behavior_lists=active_q_lists,
+                    incoming_behaviors=behaviors,
+                    profile=pinned_prof,
+                    surface=pinned,
+                    binding_fallback=policy,
+                    session_id=session.session_id,
+                    conversation_id=conversation_id,
+                    explicit_max_out=explicit_max_out,
                 )
-                pinned_target = _validate_projected_binding(
-                    pinned_proj, pinned_prof, pinned.providers, explicit_max_out=explicit_max_out
-                )
-            live_proj = _project_active_queue(
-                conv["activeBinding"], pending_q, behaviors, live_profile, live_providers
+                pinned_target = resolve_effective_binding(pinned_prof, pinned_proj, pinned.providers)
+            live_proj, _, _, _, _ = project_and_validate_binding_with_fallback(
+                base_binding=conv["activeBinding"],
+                queued_behavior_lists=active_q_lists,
+                incoming_behaviors=behaviors,
+                profile=live_profile,
+                surface=live_surface,
+                binding_fallback=policy,
+                session_id=session.session_id,
+                conversation_id=conversation_id,
+                explicit_max_out=explicit_max_out,
             )
-            live_target = _validate_projected_binding(
-                live_proj, live_profile, live_providers, explicit_max_out=explicit_max_out
-            )
+            live_target = resolve_effective_binding(live_profile, live_proj, live_surface.providers)
             eff_model, eff_effort, _ = pinned_target if pinned_target is not None else live_target
 
             if pending_q:
@@ -837,11 +890,19 @@ async def configure_conversation(
 
         # 2. Paused conversation: in-place silent update, NEVER wake or alter pauseReason/pauseNote
         if conv.get("lifecycle") == "paused":
-            upd_binding = apply_binding_behaviors(
-                conv["activeBinding"], behaviors, providers=live_providers, profile=live_profile
+            upd_binding, _, _, _, fb_r = project_and_validate_binding_with_fallback(
+                base_binding=conv["activeBinding"],
+                queued_behavior_lists=[],
+                incoming_behaviors=behaviors,
+                profile=live_profile,
+                surface=live_surface,
+                binding_fallback=policy,
+                session_id=session.session_id,
+                conversation_id=conversation_id,
+                explicit_max_out=explicit_max_out,
             )
-            eff_model, eff_effort, _ = _validate_projected_binding(
-                upd_binding, live_profile, live_providers, explicit_max_out=explicit_max_out
+            eff_model, eff_effort, _ = resolve_effective_binding(
+                live_profile, upd_binding, live_surface.providers
             )
             upd_conv = clone(conv)
             upd_conv["activeBinding"] = upd_binding
@@ -851,7 +912,10 @@ async def configure_conversation(
                 b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
                 if b_ch is not None:
                     changes.append(b_ch)
-            session.commit_changes(changes)
+            session.commit_changes(
+                changes,
+                fallback_reasons=({conversation_id: fb_r} if fb_r else None),
+            )
             return {
                 "record": clone(upd_conv),
                 "applied": "immediate",
@@ -864,11 +928,19 @@ async def configure_conversation(
         #    (b) pending queue is pure-config -> single-batch FIFO fold + absorb + safePoint, remain idle
         #    (c) pending queue has any message followUp -> FIFO tail enqueue + trigger drain
         if not pending_q:
-            upd_binding = apply_binding_behaviors(
-                conv["activeBinding"], behaviors, providers=live_providers, profile=live_profile
+            upd_binding, _, _, _, fb_r = project_and_validate_binding_with_fallback(
+                base_binding=conv["activeBinding"],
+                queued_behavior_lists=[],
+                incoming_behaviors=behaviors,
+                profile=live_profile,
+                surface=live_surface,
+                binding_fallback=policy,
+                session_id=session.session_id,
+                conversation_id=conversation_id,
+                explicit_max_out=explicit_max_out,
             )
-            eff_model, eff_effort, _ = _validate_projected_binding(
-                upd_binding, live_profile, live_providers, explicit_max_out=explicit_max_out
+            eff_model, eff_effort, _ = resolve_effective_binding(
+                live_profile, upd_binding, live_surface.providers
             )
             upd_conv = clone(conv)
             upd_conv["activeBinding"] = upd_binding
@@ -878,7 +950,11 @@ async def configure_conversation(
                 b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
                 if b_ch is not None:
                     changes.append(b_ch)
-            session.commit_with_timeline_point(changes, kind="conversation-turn")
+            session.commit_with_timeline_point(
+                changes,
+                kind="conversation-turn",
+                fallback_reasons=({conversation_id: fb_r} if fb_r else None),
+            )
             return {
                 "record": clone(upd_conv),
                 "applied": "immediate",
@@ -887,22 +963,26 @@ async def configure_conversation(
             }
 
         has_any_msg = any(
-            bool(pd.get("hasMessage"))
+            pd.get("kind") == "delegation"
+            or bool(pd.get("delegationRef"))
+            or bool(pd.get("hasMessage"))
             or any(isinstance(b, dict) and b.get("type") == "message" for b in (pd.get("behaviors") or ()))
             for pd in pending_q
         )
-        projected = clone(conv["activeBinding"])
-        for pd in pending_q:
-            pd_b = pd.get("behaviors") or []
-            if pd_b:
-                projected = apply_binding_behaviors(
-                    projected, pd_b, providers=live_providers, profile=live_profile
-                )
-        projected = apply_binding_behaviors(
-            projected, behaviors, providers=live_providers, profile=live_profile
+        idle_q_lists = [list(pd["behaviors"]) for pd in pending_q if pd.get("behaviors")]
+        projected, _, _, _, fb_r = project_and_validate_binding_with_fallback(
+            base_binding=conv["activeBinding"],
+            queued_behavior_lists=idle_q_lists,
+            incoming_behaviors=behaviors,
+            profile=live_profile,
+            surface=live_surface,
+            binding_fallback=policy,
+            session_id=session.session_id,
+            conversation_id=conversation_id,
+            explicit_max_out=explicit_max_out,
         )
-        eff_model, eff_effort, _ = _validate_projected_binding(
-            projected, live_profile, live_providers, explicit_max_out=explicit_max_out
+        eff_model, eff_effort, _ = resolve_effective_binding(
+            live_profile, projected, live_surface.providers
         )
 
         if not has_any_msg:
@@ -921,7 +1001,11 @@ async def configure_conversation(
                 b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
                 if b_ch is not None:
                     changes.append(b_ch)
-            session.commit_with_timeline_point(changes, kind="conversation-turn")
+            session.commit_with_timeline_point(
+                changes,
+                kind="conversation-turn",
+                fallback_reasons=({conversation_id: fb_r} if fb_r else None),
+            )
             if absorbed_ids:
                 drv._steer_queue[:] = [
                     it for it in drv._steer_queue if it.get("request_id") not in absorbed_ids
@@ -1040,32 +1124,78 @@ async def close_conversation_subtree(
                     return ("quiesce", all_ids, None)
 
                 stamp = now()
-                changes: list[dict[str, Any]] = []
+                phase1_prio: list[dict[str, Any]] = []
+                phase1_rest: list[dict[str, Any]] = []
+                phase2_bundles: list[tuple[dict[str, Any], list[dict[str, Any]], int, str]] = []
+                phase3: list[dict[str, Any]] = []
                 had_business_settlement = False
                 closed_count = 0
 
                 for tid in all_ids:
-                    c_changes, c_hitl, c_biz, c_became_closed = settle_conversation_for_stop_locked(
+                    info = collect_conversation_stop_settlement_locked(
                         session, tid, closing=True, stamp=stamp
                     )
-                    changes.extend(c_changes)
-                    cancelled_hitl.extend(c_hitl)
-                    if c_biz:
+                    if info["phase1_close_change"] is not None:
+                        if tid == conversation_id:
+                            phase1_prio.append(info["phase1_close_change"])
+                        else:
+                            phase1_rest.append(info["phase1_close_change"])
+                    if info["phase2_msg_bundle"] is not None:
+                        phase2_bundles.append(info["phase2_msg_bundle"])
+                    phase3.extend(info["phase3_settlements"])
+                    cancelled_hitl.extend(info["cancelled_hitl"])
+                    if info["had_business_settlement"]:
                         had_business_settlement = True
-                    if c_became_closed:
+                    if info["became_closed"]:
                         closed_count += 1
+
+                # OTP DOWN: atomically settle all open delegations targeting the closed subtree.
+                del_changes, wg_remove_refs = build_close_delegation_settlements(
+                    session.journal.records,
+                    closing_cids=set(all_ids),
+                    stamp=stamp,
+                )
+                if del_changes:
+                    phase3.extend(del_changes)
+                    had_business_settlement = True
 
                 fg_ch = maybe_reset_foreground_on_close(
                     session.journal.records, set(all_ids), stamp=stamp
                 )
                 if fg_ch is not None:
-                    changes.append(fg_ch)
+                    phase1_prio.append(fg_ch)
 
-                if changes:
-                    if had_business_settlement:
-                        session.commit_with_timeline_point(changes, kind="conversation-turn")
-                    else:
-                        session.commit_changes(changes)
+                existing_intent_ids = [
+                    tid
+                    for tid in all_ids
+                    if isinstance(
+                        (ri := session.journal.records.get(subtree_close_key(tid))),
+                        dict,
+                    )
+                    and ri.get("status") == "closing"
+                ]
+                if phase1_prio or phase1_rest or phase2_bundles or phase3 or existing_intent_ids:
+                    commit_bounded_settlement_batches(
+                        session,
+                        phase1_priority=phase1_prio,
+                        phase1_rest=phase1_rest,
+                        phase2_per_conv_messages=phase2_bundles,
+                        phase3_settlements=phase3,
+                        final_receipt_changes=(
+                            [subtree_close_clear_change(tid) for tid in existing_intent_ids]
+                            if existing_intent_ids
+                            else None
+                        ),
+                        multi_batch_intent_open=[
+                            subtree_close_change(conversation_id, started_at=stamp)
+                        ],
+                        multi_batch_intent_close=[subtree_close_clear_change(conversation_id)],
+                        emit_safe_point=had_business_settlement or bool(existing_intent_ids),
+                        kind="conversation-turn",
+                    )
+
+                if wg_remove_refs:
+                    session.wait_graph.remove_delegations(wg_remove_refs)
 
                 final_rec = session.get_conversation(conversation_id)
                 assert final_rec is not None
@@ -1148,7 +1278,7 @@ async def spawn_child_conversation(
         profile = session.get_profile(profile_id)
         allowed_profiles = parent_deleg.get("allowedProfiles") or []
         if profile_id not in allowed_profiles:
-            raise ServiceError("delegation-profile-not-allowed", 400, {"profileId": profile_id})
+            raise ServiceError("profile-not-allowed", 403, {"profileId": profile_id})
 
         cid = args.get("conversationId") or f"conv_{new_ref()[:12]}"
         if not isinstance(cid, str) or CONVERSATION_ID.fullmatch(cid) is None:
@@ -1161,7 +1291,7 @@ async def spawn_child_conversation(
             raise ServiceError("invalid-input", 400, {"retention": eff_retention})
 
         if parent["remainingDepth"] <= 0:
-            raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_cid})
+            raise ServiceError("max-depth-exceeded", 409, {"parentId": parent_cid})
 
         max_children = parent_deleg.get("maxActiveChildren", 0)
         non_closed = len(session.conversations.children_of(parent_cid, include_closed=False))
@@ -1210,7 +1340,11 @@ async def spawn_child_conversation(
         session._pending_spawn_ids.add(cid)
         session._pending_spawn_counts_by_parent[parent_cid] = pending_count + 1
         session._pending_spawn_profiles[cid] = profile_id
-        session._pending_spawn_models[cid] = (profile_id, pre_binding["model"])
+        session._pending_spawn_bindings[cid] = (
+            profile_id,
+            pre_binding["model"],
+            resolve_effective_effort(pre_binding),
+        )
 
         parent_meta = clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
         parent_inst_preset = (
@@ -1239,7 +1373,7 @@ async def spawn_child_conversation(
         reservation_released = True
         session._pending_spawn_ids.discard(reserved_cid)
         session._pending_spawn_profiles.pop(reserved_cid, None)
-        session._pending_spawn_models.pop(reserved_cid, None)
+        session._pending_spawn_bindings.pop(reserved_cid, None)
         rem_count = session._pending_spawn_counts_by_parent.get(parent_cid, 0) - 1
         if rem_count <= 0:
             session._pending_spawn_counts_by_parent.pop(parent_cid, None)
@@ -1355,9 +1489,9 @@ async def spawn_child_conversation(
             profile = session.get_profile(profile_id)
             allowed_profiles = parent_deleg.get("allowedProfiles") or []
             if profile_id not in allowed_profiles:
-                raise ServiceError("delegation-profile-not-allowed", 400, {"profileId": profile_id})
+                raise ServiceError("profile-not-allowed", 403, {"profileId": profile_id})
             if parent["remainingDepth"] <= 0:
-                raise ServiceError("delegation-depth-exceeded", 409, {"parentId": parent_cid})
+                raise ServiceError("max-depth-exceeded", 409, {"parentId": parent_cid})
 
             max_children = parent_deleg.get("maxActiveChildren", 0)
             non_closed = len(session.conversations.children_of(parent_cid, include_closed=False))
@@ -1371,6 +1505,8 @@ async def spawn_child_conversation(
             depth = parent["depth"] + 1
             own_max_depth = (profile.delegation or {}).get("maxDepth", 0)
             remaining_depth = min(max(0, parent["remainingDepth"] - 1), own_max_depth)
+            if "remainingDepth" in args and type(args["remainingDepth"]) is int:
+                remaining_depth = min(remaining_depth, max(0, args["remainingDepth"]))
 
             child_tool_pool = derive_child_tool_pool(
                 parent_conv=parent,
@@ -1485,20 +1621,28 @@ async def spawn_child_conversation(
             else:
                 resolved_metadata = parsed_res["explicit_metadata"]
 
-            instructions = args.get("instructions")
+            profile_allows_ask = bool((profile.human_interaction or {}).get("allowAskUser", False))
+            if "allowAskUser" in args and type(args["allowAskUser"]) is bool:
+                allow_ask_user = args["allowAskUser"] and profile_allows_ask
+            else:
+                allow_ask_user = profile_allows_ask
+
             active_binding: dict[str, Any] = {
                 **binding_fields,
-                "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
+                "allowAskUser": allow_ask_user,
                 "loadedSkills": final_skills,
             }
             if res_preset is not None:
                 active_binding["instructionPreset"] = res_preset
-            elif instructions is not None:
-                active_binding["instructions"] = instructions
             if profile.limits.get("turnDurationMs") is not None:
                 active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
 
             branch_id = (session.view().get("branch") or {}).get("branchId") or "main"
+            prompt_text = args.get("prompt")
+            has_prompt = isinstance(prompt_text, str) and bool(prompt_text.strip())
+            child_turn_id = new_ref() if has_prompt else None
+            child_req_id = f"spawn_{_call_ref[:12]}" if has_prompt else None
+
             conv_rec: dict[str, Any] = {
                 "conversationId": reserved_cid,
                 "parentId": parent_cid,
@@ -1506,30 +1650,98 @@ async def spawn_child_conversation(
                 "remainingDepth": remaining_depth,
                 "profileKey": profile_id,
                 "retention": eff_retention,
-                "lifecycle": "idle",
+                "lifecycle": "active" if has_prompt else "idle",
                 "activeBranchId": branch_id,
                 "toolPool": child_tool_pool,
                 "activeBinding": active_binding,
-                "stagedBackfills": [],
-                "messageCount": 0,
+                "stagedEvents": [],
+                "messageCount": 1 if has_prompt else 0,
+                "createdBy": {
+                    "kind": "delegation",
+                    "callerId": parent_cid,
+                    "turnId": turn_id,
+                    "callRef": _call_ref,
+                },
                 "createdAt": stamp,
                 "updatedAt": stamp,
             }
+            if child_turn_id is not None:
+                conv_rec["activeTurnId"] = child_turn_id
             if resolved_metadata is not None:
                 conv_rec["metadata"] = clone(resolved_metadata)
 
             changes: list[dict[str, Any]] = [conversation_change(conv_rec)]
             if board_rec is not None:
                 changes.append(task_board_change(board_rec))
+            if has_prompt:
+                assert child_turn_id is not None and child_req_id is not None
+                changes.append(
+                    message_change(
+                        reserved_cid,
+                        {
+                            "index": 0,
+                            "role": "user",
+                            "content": prompt_text,
+                            "turnId": child_turn_id,
+                            "requestId": child_req_id,
+                            "createdAt": stamp,
+                        },
+                    )
+                )
+                changes.append(
+                    turn_change({
+                        "turnId": child_turn_id,
+                        "conversationId": reserved_cid,
+                        "requestId": child_req_id,
+                        "delegationRef": _call_ref,
+                        "status": "running",
+                        "createdAt": stamp,
+                    })
+                )
+                changes.append(
+                    delegation_change(
+                        build_delegation_record(
+                            delegation_ref=_call_ref,
+                            delegator_conversation_id=parent_cid,
+                            delegator_turn_id=turn_id,
+                            target_conversation_id=reserved_cid,
+                            kind="spawn",
+                            status="running",
+                            target_turn_id=child_turn_id,
+                            created_at=stamp,
+                        )
+                    )
+                )
             binding_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
             if binding_ch is not None:
                 changes.append(binding_ch)
 
+            if has_prompt:
+                # Fixed lock order: commit_lock -> wait_graph. Roll back edge if commit fails.
+                session.wait_graph.try_register_delegation(parent_cid, reserved_cid, _call_ref)
+                try:
+                    session.commit_changes(changes)
+                except BaseException:
+                    session.wait_graph.remove_delegation(_call_ref)
+                    raise
+                _release_reservation_locked()
+                assert child_turn_id is not None and child_req_id is not None
+                session._driver_for(reserved_cid).start_turn(
+                    turn_id=child_turn_id,
+                    request_id=child_req_id,
+                    fresh_turn=True,
+                )
+                return {
+                    "record": conv_rec,
+                    "turnId": child_turn_id,
+                    "delegationRef": _call_ref,
+                }
+
             session.commit_changes(changes)
             _release_reservation_locked()
-            return conv_rec
+            return {"record": conv_rec, "turnId": None, "delegationRef": None}
 
-        await session.run_with_commit_lock(_commit_spawn)
+        spawned = await session.run_with_commit_lock(_commit_spawn)
     finally:
         if not reservation_released:
             async def _release_reservation() -> None:
@@ -1539,18 +1751,14 @@ async def spawn_child_conversation(
             await asyncio.shield(_release_reservation())
 
     session.notify_state_change()
-    handle = ConversationHandle(session, reserved_cid)
-    if args.get("initialMessage"):
-        if call_cancel is not None and call_cancel.is_set():
-            raise ServiceError("cancelled", 499)
-        await handle.submit(args["initialMessage"])
-    rec = handle.record()
+    rec = spawned["record"]
     child_prof = session.profiles.get(rec["profileKey"])
     eff_model, eff_effort, _ = resolve_effective_binding(
         child_prof, rec.get("activeBinding"), session.providers
     )
-    return {
-        "conversationId": handle.id,
+    receipt: dict[str, Any] = {
+        "conversationId": rec["conversationId"],
+        "parentId": parent_cid,
         "profileId": rec["profileKey"],
         "retention": rec["retention"],
         "lifecycle": rec["lifecycle"],
@@ -1561,3 +1769,7 @@ async def spawn_child_conversation(
         **({"effort": eff_effort} if eff_effort is not None else {}),
         **({"metadata": clone(rec["metadata"])} if "metadata" in rec else {}),
     }
+    if spawned["turnId"] is not None and spawned["delegationRef"] is not None:
+        receipt["turnId"] = spawned["turnId"]
+        receipt["delegationRef"] = spawned["delegationRef"]
+    return receipt

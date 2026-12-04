@@ -43,24 +43,31 @@ pub use crate::definitions::{
     ToolDefinition, ToolDelivery, ToolDiscoveryMode, ToolExecuteFn, ToolOptions, ToolOwner,
     ToolParseFn, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus, ToolToModelFn,
     ToolToModelPartsFn, TurnSettleContext, TurnValidationContext, ValidationVerdict,
-    define_mcp_tools, define_profile, define_tool, is_valid_skill_id, is_valid_skill_pattern,
-    is_valid_skill_resource_path, match_skill_pattern, resolve_single_tool_output_limit,
-    resolve_tool_output_limit,
+    define_mcp_tools, define_profile, define_tool, is_reserved_tool_name, is_valid_skill_id,
+    is_valid_skill_pattern, is_valid_skill_resource_path, match_skill_pattern,
+    resolve_single_tool_output_limit, resolve_tool_output_limit,
 };
 pub use crate::errors::{Error, Result};
 pub use crate::llm::{CustomProxyConfig, DefaultProtocol, ModelStream, Protocol, ProxyConfig};
+pub use crate::records::attempt::UsageQuery;
 pub use crate::records::conversation::{ConversationToolPool, SESSION_SCHEMA_VERSION};
+pub use crate::records::runtime_event::{
+    PERSISTENT_RUNTIME_EVENT_KINDS, RUNTIME_EVENT_KINDS, RuntimeEventSpec,
+    TRANSIENT_RUNTIME_EVENT_KINDS,
+};
 pub use crate::runtime::execution::compaction::CompactOptions;
 pub use crate::runtime::sideband::{SidebandCommit, SidebandCompleteFn, SidebandOptions};
 #[cfg(feature = "mcp")]
 pub use crate::runtime::tools::mcp::{McpConnection, connect_stdio_mcp};
 pub use crate::server::{
-    AgentServer, AgentServerOptions, CreateSessionOptions, DEFAULT_JOURNAL_FILE,
-    DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, EffectiveOverrideScope, ForkSessionOptions,
-    InspectorSessionView, OverrideScope, OverridesLayer, ServerToolEntry, SessionInspector,
-    SessionOverridesPatch, SessionOverridesView, SessionSummary, SessionSummaryStatus,
-    SessionToolEntry, StorageLayout, StorageLockScope, StorageOptions, ToolGroupUpdate,
-    ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
+    AgentServer, AgentServerOptions, BindingFallbackContext, BindingFallbackDecision,
+    BindingFallbackFn, BindingFallbackPhase, BindingFallbackPolicy, BindingFallbackReason,
+    CreateSessionOptions, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR,
+    EffectiveOverrideScope, ForkSessionOptions, InspectorSessionView, ModelCapabilitySummary,
+    ModelDefaultsSnapshot, OverrideScope, OverridesLayer, ProfileModelDefaults, ServerToolEntry,
+    SessionInspector, SessionOverridesPatch, SessionOverridesView, SessionSummary,
+    SessionSummaryStatus, SessionToolEntry, StorageLayout, StorageLockScope, StorageOptions,
+    ToolGroupUpdate, ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
     create_agent_server,
 };
 pub use crate::session::{

@@ -1,11 +1,11 @@
-//! Built-in `conversation_ask` tool built atop `run_sideband` with synthetic dual-end trail (Layer 3).
+//! Built-in `conversation_ask` tool built atop `run_sideband` with native `conversation_consulted` event trail (Layer 3).
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
-use crate::records::synthetic::{SYNTHETIC_CONSULTED_TOOL, build_synthetic_exchange};
+use crate::records::runtime_event::build_conversation_consulted_spec;
 use crate::runtime::host::SessionCore;
 use crate::runtime::sideband::{SidebandCommit, SidebandOptions, run_sideband};
 
@@ -79,13 +79,13 @@ pub(crate) async fn run_conversation_ask(
                 // P0-9: Closed target allows read-only ask with ZERO writeback!
                 return Ok(());
             }
-            let exchange = build_synthetic_exchange(
-                SYNTHETIC_CONSULTED_TOOL,
-                json!({"fromConversationId": caller_c, "question": q_c}),
-                json!({"answer": result["text"], "answeredBy": target_c}),
-                false,
+            let spec = build_conversation_consulted_spec(
+                &caller_c,
+                &q_c,
+                result["text"].as_str().unwrap_or_default(),
+                &target_c,
             );
-            commit.record_synthetic_exchange(exchange)?;
+            commit.record_event(spec)?;
             Ok(())
         }) as crate::definitions::BoxFuture<Result<()>>
     });

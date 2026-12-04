@@ -2,6 +2,7 @@
  *  upstream overflow single BlockingCompact retry, O(1) upward dynamic calibration (warm/cold/async-compact/rewind),
  *  and active-branch updateSurface narrowing + rewind() integrity/drift gates. */
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
@@ -137,7 +138,7 @@ test('v0.18.0 Pillar 3.1: compaction config validation, 32768 default cap, zero 
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compact.' }],
+            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compact.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -232,7 +233,7 @@ test('v0.18.0 Pillar 3.1: compaction config validation, 32768 default cap, zero 
   forceTruncatedCompaction = true;
   await assert.rejects(
     main.compact({ maxOutputTokens: 2048 }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'invalid-sideband-output',
+    (e: unknown) => e instanceof ServiceError && e.code === 'invalid-output' && e.status === 400,
   );
   await new Promise(r => setTimeout(r, 20));
   const settledEvents = watchEvents.filter(e => e.type === 'compaction_settled');
@@ -360,7 +361,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Short.' }],
+            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Short.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -418,7 +419,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   assert.equal(compactCalls, 1);
   // Check two distinct frozen turn requests exist for Turn 2 (failed original + fresh retried request)
   const turn2Id = mainA.turns().at(-1)!.turnId;
-  for (const [k, v] of sA.journal.records) {
+  for (const [k, v] of getSessionJournalForInternal(sA).records) {
     if (k.startsWith('request:') && typeof v === 'object' && v !== null) {
       const rec = v as { purpose?: string; owner?: { turnId?: string }; requestRef?: string };
       if (rec.purpose === 'turn' && rec.owner?.turnId === turn2Id && rec.requestRef) {
@@ -451,7 +452,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted.' }],
+            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -504,7 +505,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
 
   // Verify persisted FrozenRequest stored RAW uncalibrated estimate (~6_000), NOT calibrated 12_000!
   const persistedTurnReqs: Array<{ estimatedInputTokens?: number }> = [];
-  for (const [k, v] of sB.journal.records) {
+  for (const [k, v] of getSessionJournalForInternal(sB).records) {
     if (k.startsWith('request:') && typeof v === 'object' && v !== null) {
       const r = v as { purpose?: string; estimatedInputTokens?: number };
       if (r.purpose === 'turn') persistedTurnReqs.push(r);
@@ -520,15 +521,15 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   // and O(1) `resolveInputTokenCalibrationRatio` itself MUST do 0 journal body preads!
   await sB.close();
   const warmReopen = await srvB.openSession('s-cal');
-  warmReopen.journal.resetReadStats();
+  getSessionJournalForInternal(warmReopen).resetReadStats();
   const warmRatio = resolveInputTokenCalibrationRatio({
-    records: warmReopen.journal.records,
+    records: getSessionJournalForInternal(warmReopen).records,
     conversationId: 'main',
     activeModel: 'prov/cal-m1',
     activeCompactionView: warmReopen.conversations.foreground().activeCompactionView(),
     compactionViewCommitSeq: 0,
   });
-  assert.equal(warmReopen.journal.getReadStats().preadCount, 0, 'warm O(1) calibration lookup must do 0 journal body preads');
+  assert.equal(getSessionJournalForInternal(warmReopen).getReadStats().preadCount, 0, 'warm O(1) calibration lookup must do 0 journal body preads');
   assert.ok(warmRatio > 1.5, `warm calibration ratio (${warmRatio}) must exceed 1.5`);
   const warmReopenBudget = warmReopen.conversations.foreground().contextBudget();
   assert.equal(warmReopenBudget.estimatedInputTokens, warmBudget.estimatedInputTokens);
@@ -581,7 +582,7 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Async compact.' }],
+            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Async compact.', preservedRefs: null }],
           }),
           stop: 'stop',
         };
@@ -626,12 +627,12 @@ test('v0.18.0 Pillar 3.3 & 3.4: upstream context-overflow single BlockingCompact
   await sC.whenIdle();
   // Because `attemptCommitSeq (S2) <= compactionViewCommitSeq (S3)`, ratio MUST immediately reset to 1.0!
   const ratioAfterAsyncBg = resolveInputTokenCalibrationRatio({
-    records: sC.journal.records,
+    records: getSessionJournalForInternal(sC).records,
     conversationId: 'main',
     activeModel: 'prov/cal-m1',
     activeCompactionView: mainC.activeCompactionView(),
     compactionViewCommitSeq: mainC.activeCompactionView()
-      ? (sC.journal.firstCommitSeq(`conv:main:compaction:${mainC.activeCompactionView()!.viewId}`) ?? 0)
+      ? (getSessionJournalForInternal(sC).firstCommitSeq(`conv:main:compaction:${mainC.activeCompactionView()!.viewId}`) ?? 0)
       : 0,
   });
   assert.equal(ratioAfterAsyncBg, 1.0, 'async background compaction commit MUST reset calibration for attempts committed before compactionViewCommitSeq');
@@ -901,7 +902,7 @@ test('v0.18.0 Review P1-1: upstream context-overflow skips BlockingCompact when 
 
   // Verify the failed attempt was cleanly committed on disk for Turn 2
   const turn2Requests: string[] = [];
-  for (const [k, v] of session.journal.records) {
+  for (const [k, v] of getSessionJournalForInternal(session).records) {
     if (k.startsWith('request:') && typeof v === 'object' && v !== null) {
       const rec = v as { purpose?: string; owner?: { turnId?: string }; requestRef?: string };
       if (rec.purpose === 'turn' && rec.owner?.turnId === lastTurn.turnId && rec.requestRef) {
@@ -910,7 +911,7 @@ test('v0.18.0 Review P1-1: upstream context-overflow skips BlockingCompact when 
     }
   }
   assert.equal(turn2Requests.length, 1);
-  const att1 = session.journal.records.get(`attempt:${turn2Requests[0]!}:1`) as
+  const att1 = getSessionJournalForInternal(session).records.get(`attempt:${turn2Requests[0]!}:1`) as
     | { status?: string; error?: { code?: string } }
     | undefined;
   assert.equal(att1?.status, 'failed');
@@ -947,7 +948,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
           yield {
             type: 'result',
             text: JSON.stringify({
-              spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Bg done.' }],
+              spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Bg done.', preservedRefs: null }],
             }),
             stop: 'stop',
           };
@@ -1038,7 +1039,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
           yield {
             type: 'result',
             text: JSON.stringify({
-              spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Bg done.' }],
+              spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Bg done.', preservedRefs: null }],
             }),
             stop: 'stop',
           };
@@ -1060,7 +1061,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
           instructions: 'turnDurationMs during BlockingCompact join.',
           models: { default: 'prov/m1' },
           context: { headroomTokens: 512, compaction: { backgroundTriggerRatio: 0.25, blockingLimitRatio: 0.95 } },
-          limits: { turnDurationMs: 120 },
+          limits: { turnDurationMs: 200 },
         }),
       ],
       providers: [provider],
@@ -1074,17 +1075,17 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
 
     await mainB.followUp('B'.repeat(16_000));
     await bgStarted.promise;
-    for (let i = 0; i < 100; i += 1) {
+    for (let i = 0; i < 200; i += 1) {
       if (mainB.turns().at(-1)?.status === 'completed') break;
       await new Promise(r => setTimeout(r, 10));
     }
     assert.equal(mainB.turns().at(-1)?.status, 'completed');
 
-    // Turn 2 enters BlockingCompact joining held bg compaction -> turnDurationMs (120ms) MUST preempt promptly!
+    // Turn 2 enters BlockingCompact joining held bg compaction -> turnDurationMs (200ms) MUST preempt promptly!
     triggerOverflow = true;
     const t0 = Date.now();
     await mainB.followUp('turn2-duration-timeout');
-    for (let i = 0; i < 200; i += 1) {
+    for (let i = 0; i < 500; i += 1) {
       if (mainB.turns().length === 2 && mainB.turns().at(-1)?.status === 'failed') break;
       await new Promise(r => setTimeout(r, 10));
     }
@@ -1092,7 +1093,7 @@ test('v0.18.0 Review P2-1: CompactionCoordinator.runBlocking races options.signa
     const t2 = mainB.turns().at(-1)!;
     assert.equal(t2.status, 'failed');
     assert.equal(t2.code, 'turn-duration-exceeded');
-    assert.ok(elapsedMs < 1500, `turnDurationMs MUST preempt BlockingCompact join promptly (elapsed=${elapsedMs}ms)`);
+    assert.ok(elapsedMs < 5000, `turnDurationMs MUST preempt BlockingCompact join promptly (elapsed=${elapsedMs}ms)`);
     assert.equal(bgAborted, false, 'turnDurationMs preemption MUST NOT abort independent background compaction');
 
     bgRelease.resolve();

@@ -272,6 +272,7 @@ export type InteractionStorePort = {
   commitChanges(changes: readonly Change[]): number;
   runWithLock<T>(fn: () => Promise<T>): Promise<T>;
   onSettled?(record: InteractionRecord): void;
+  onChanged?(conversationId: string): void;
 };
 
 function matchesFilter(record: InteractionRecord, filter: InteractionFilter): boolean {
@@ -455,6 +456,7 @@ export class InteractionChannelImpl implements InteractionChannel {
       this.wakeWaiter(rec);
       this.publishToSubscribers(rec);
       this.port.onSettled?.(clone(rec));
+      this.port.onChanged?.(rec.conversationId);
     }
     this.armPendingTimers();
   }
@@ -639,6 +641,7 @@ export class InteractionChannelImpl implements InteractionChannel {
         this.wakeWaiter(expiredRecord);
         this.publishToSubscribers(expiredRecord);
         this.port.onSettled?.(clone(expiredRecord));
+        this.port.onChanged?.(expiredRecord.conversationId);
         throw new ServiceError('interaction-already-settled', 409, {
           interactionId,
           status: 'expired',
@@ -657,6 +660,7 @@ export class InteractionChannelImpl implements InteractionChannel {
       this.wakeWaiter(settled);
       this.publishToSubscribers(settled);
       this.port.onSettled?.(clone(settled));
+      this.port.onChanged?.(settled.conversationId);
       return clone(settled);
     });
   }
@@ -690,6 +694,7 @@ export class InteractionChannelImpl implements InteractionChannel {
       this.wakeWaiter(rec);
       this.publishToSubscribers(rec);
       this.port.onSettled?.(clone(rec));
+      this.port.onChanged?.(rec.conversationId);
     }
   }
 
@@ -735,6 +740,7 @@ export class InteractionChannelImpl implements InteractionChannel {
 
   private publishPending(record: InteractionRecord): void {
     this.publishToSubscribers(record);
+    this.port.onChanged?.(record.conversationId);
     const copy = clone(record);
     if (this.port.onInteraction !== undefined) {
       try {
@@ -807,6 +813,7 @@ export class InteractionChannelImpl implements InteractionChannel {
         this.wakeWaiter(settled);
         this.publishToSubscribers(settled);
         this.port.onSettled?.(clone(settled));
+        this.port.onChanged?.(settled.conversationId);
       });
     } catch {
       // Session may have closed concurrently; ignore teardown errors.

@@ -62,7 +62,9 @@ impl ConversationTurnDriver {
             .with_state(|st| Ok(st.effective_limits(&profile)))?;
         let batch_size = pending_calls.len().max(1);
         let effective_limit = resolve_conversation_tool_output_limit(
-            &pinned_core.providers,
+            pinned_core,
+            self.core.binding_fallback(),
+            self.core.session_id(),
             &profile,
             conv_snap.as_ref(),
             batch_size,

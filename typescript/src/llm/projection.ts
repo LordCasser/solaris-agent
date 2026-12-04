@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
 import { hasOnlyFiniteNumbers, isJsonObject, parseStrictFiniteJson, utf8CodepointPrefix } from '../util/json.js';
-import type { ModelMessage, ModelMessagePart, ModelToolCall } from './types.js';
+import type { ModelMessage, ModelMessagePart } from './types.js';
 
 export type ProjectionProtocolKind = 'chat-completions' | 'openai-responses' | 'anthropic-messages';
 
@@ -11,15 +11,14 @@ export const WIRE_TOOL_ARGS_RAW_FALLBACK_BYTES = 8_192;
 const ANTHROPIC_TOOL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Single source of truth for same-origin model & route gating shared by L4 (`messages.ts`) and all 3 L2 protocols.
- *  - Returns `false` for synthetic messages, empty/missing `activeModelKey`, missing `msg.model`, or `msg.model !== activeModelKey`.
+ *  - Returns `false` for empty/missing `activeModelKey`, missing `msg.model`, or `msg.model !== activeModelKey`.
  *  - When BOTH `msg.modelBindingHash` and `activeModelBindingHash` are non-empty, requires exact equality;
- *    otherwise falls back to `msg.model === activeModelKey` for v6 backward compatibility. */
+ *    otherwise falls back to `msg.model === activeModelKey`. */
 export function isSameOriginModel(
-  message: { readonly synthetic?: boolean; readonly model?: string; readonly modelBindingHash?: string },
+  message: { readonly model?: string; readonly modelBindingHash?: string },
   activeModelKey?: string,
   activeModelBindingHash?: string,
 ): boolean {
-  if (message.synthetic === true) return false;
   if (typeof activeModelKey !== 'string' || activeModelKey.length === 0) return false;
   if (typeof message.model !== 'string' || message.model.length === 0) return false;
   if (message.model !== activeModelKey) return false;
@@ -48,14 +47,13 @@ export function isProtocolValidToolId(id: string, protocol: ProjectionProtocolKi
 }
 
 /** Build a pure outbound deterministic `tool_call_id` remapping table for `durableMessages` (AFTER `stripTrailingLayer7Notices`).
- *  - Scans ONLY real non-synthetic tool IDs using the exact `syntheticCalls` state machine so synthetic IDs never trigger the slow path.
+ *  - Scans ONLY real `assistant.toolCalls[].id` and `role: 'tool'.callId`.
  *  - Fast path: returns an empty map when all real IDs already satisfy `protocol` (100% verbatim passthrough, zero KV Cache disruption).
  *  - Slow path: maps each invalid real ID to `tc_<sha256_hex[0..24]>` with `_1`/`_2` collision avoidance against all reserved & allocated IDs. */
 export function buildProtocolToolIdMap(
   durableMessages: readonly ModelMessage[],
   protocol: ProjectionProtocolKind,
 ): Map<string, string> {
-  const syntheticCalls = new Map<string, SyntheticCallEntry>();
   const orderedRealIds: string[] = [];
   const seenRealIds = new Set<string>();
   let hasInvalid = false;
@@ -72,28 +70,12 @@ export function buildProtocolToolIdMap(
 
   for (const message of durableMessages) {
     if (message.role === 'assistant') {
-      if (message.synthetic === true) {
-        if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
-          recordSyntheticCalls(message.toolCalls, syntheticCalls);
-        }
-        continue;
-      }
-      clearRealToolCalls(message.toolCalls, syntheticCalls);
       for (const call of message.toolCalls ?? []) {
         recordRealId(call.id);
       }
       continue;
     }
     if (message.role === 'tool') {
-      const matched = typeof message.callId === 'string' && message.callId.length > 0
-        ? syntheticCalls.get(message.callId)
-        : undefined;
-      if (matched !== undefined || message.synthetic === true) {
-        if (matched !== undefined) {
-          syntheticCalls.delete(message.callId);
-        }
-        continue;
-      }
       recordRealId(message.callId);
     }
   }
@@ -159,11 +141,6 @@ export function sanitizeWireToolArguments(raw: unknown): string {
   return '{}';
 }
 
-export type SyntheticCallEntry = {
-  readonly name: string;
-  readonly arguments: string;
-};
-
 export type LiveImagePart = {
   readonly mediaType: string;
   readonly data: string;
@@ -175,9 +152,9 @@ export type ProjectedContentPart =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'image'; readonly image: LiveImagePart };
 
-export type SyntheticToolProjection = {
+export type RuntimeEventProjection = {
   readonly kind: 'raw_anchor' | 'runtime_event';
-  readonly toolName: string;
+  readonly event: string;
   readonly text: string;
   readonly liveImages: readonly LiveImagePart[];
   readonly parts: readonly ProjectedContentPart[];
@@ -225,7 +202,7 @@ export function extractAssistantText(message: Extract<ModelMessage, { role: 'ass
   return message.content;
 }
 
-/** Unconditionally strip consecutive trailing transient Layer 7 synthetic pairs (`task_board_notice`, `tool_changes_notice`).
+/** Unconditionally strip consecutive trailing transient Layer 7 `role: 'event'` notices (`task_board_notice`, `tool_changes_notice`).
  *  Returns durable prefix messages and non-empty notice texts in their original chronological order. */
 export function stripTrailingLayer7Notices(messages: readonly ModelMessage[]): {
   readonly durableMessages: readonly ModelMessage[];
@@ -233,21 +210,10 @@ export function stripTrailingLayer7Notices(messages: readonly ModelMessage[]): {
 } {
   let end = messages.length;
   const trailingNotices: string[] = [];
-  while (end >= 2) {
-    const prev = messages[end - 2]!;
+  while (end >= 1) {
     const tail = messages[end - 1]!;
-    if (
-      prev.role === 'assistant'
-      && prev.synthetic === true
-      && prev.toolCalls?.length === 1
-      && typeof prev.toolCalls[0]!.id === 'string'
-      && prev.toolCalls[0]!.id.length > 0
-      && LAYER7_NOTICE_NAMES.has(prev.toolCalls[0]!.name)
-      && tail.role === 'tool'
-      && tail.synthetic === true
-      && tail.callId === prev.toolCalls[0]!.id
-    ) {
-      end -= 2;
+    if (tail.role === 'event' && LAYER7_NOTICE_NAMES.has(tail.event)) {
+      end -= 1;
       if (tail.content.length > 0) {
         trailingNotices.unshift(tail.content);
       }
@@ -261,50 +227,16 @@ export function stripTrailingLayer7Notices(messages: readonly ModelMessage[]): {
   };
 }
 
-/** Record all non-empty synthetic tool call IDs from a `synthetic: true` assistant message. */
-export function recordSyntheticCalls(
-  calls: readonly ModelToolCall[] | undefined,
-  syntheticCalls: Map<string, SyntheticCallEntry>,
-): void {
-  if (calls === undefined) return;
-  for (const call of calls) {
-    if (typeof call.id === 'string' && call.id.length > 0) {
-      syntheticCalls.set(call.id, { name: call.name, arguments: call.arguments });
-    }
-  }
-}
-
-/** Evict real tool call IDs from `syntheticCalls` so an orphaned historical synthetic call ID can never hijack a real receipt. */
-export function clearRealToolCalls(
-  calls: readonly ModelToolCall[] | undefined,
-  syntheticCalls: Map<string, SyntheticCallEntry>,
-): void {
-  if (calls === undefined || syntheticCalls.size === 0) return;
-  for (const call of calls) {
-    if (typeof call.id === 'string' && call.id.length > 0) {
-      syntheticCalls.delete(call.id);
-    }
-  }
-}
-
-/** Resolve whether a `role: 'tool'` message is synthetic and project it to a `user`-bound representation.
- *  Consumes and deletes any matching `callId` from `syntheticCalls`; returns `null` for real tool receipts. */
-export function resolveSyntheticToolProjection(
-  message: Extract<ModelMessage, { role: 'tool' }>,
-  syntheticCalls: Map<string, SyntheticCallEntry>,
-): SyntheticToolProjection | null {
-  const matched = typeof message.callId === 'string' && message.callId.length > 0
-    ? syntheticCalls.get(message.callId)
-    : undefined;
-  if (matched === undefined && message.synthetic !== true) {
-    return null;
-  }
-  if (matched !== undefined) {
-    syntheticCalls.delete(message.callId);
-  }
-  const toolName = matched?.name
-    ?? (typeof message.name === 'string' && message.name.length > 0 ? message.name : 'runtime_event');
-  const args = matched?.arguments ?? '';
+/** Project one native `role: 'event'` message to a `user`-bound wire representation strictly from `content` + live image `parts`
+ *  (NEVER reads or interpolates `meta`).
+ *  - `compacted_context_anchor`: raw `content` passthrough + live images.
+ *  - All other 11 runtime events: `<runtime_event name="${event}">${content}</runtime_event>` + live images. */
+export function projectRuntimeEvent(
+  message: Extract<ModelMessage, { role: 'event' }>,
+): RuntimeEventProjection {
+  const eventName = typeof message.event === 'string' && message.event.length > 0
+    ? message.event
+    : 'runtime_event';
 
   const liveImages: LiveImagePart[] = [];
   if (message.parts !== undefined) {
@@ -314,7 +246,7 @@ export function resolveSyntheticToolProjection(
     }
   }
 
-  if (toolName === 'compacted_context_anchor') {
+  if (eventName === 'compacted_context_anchor') {
     const parts: ProjectedContentPart[] = [];
     const textSegments: string[] = [];
     let sawText = false;
@@ -344,24 +276,21 @@ export function resolveSyntheticToolProjection(
     const text = textSegments.length > 0 ? textSegments.join('\n\n') : message.content;
     return {
       kind: 'raw_anchor',
-      toolName,
+      event: eventName,
       text,
       liveImages,
       parts,
     };
   }
 
-  const trimmedArgs = args.trim();
-  const text = trimmedArgs !== '' && trimmedArgs !== '{}'
-    ? `<runtime_event name="${toolName}">\n<arguments>${trimmedArgs}</arguments>\n<result>${message.content}</result>\n</runtime_event>`
-    : `<runtime_event name="${toolName}">${message.content}</runtime_event>`;
+  const text = `<runtime_event name="${eventName}">${message.content}</runtime_event>`;
   const parts: ProjectedContentPart[] = [
     { type: 'text', text },
     ...liveImages.map(image => ({ type: 'image' as const, image })),
   ];
   return {
     kind: 'runtime_event',
-    toolName,
+    event: eventName,
     text,
     liveImages,
     parts,

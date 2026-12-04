@@ -287,10 +287,10 @@ def format_task_board_xml(board: dict[str, Any]) -> str:
 def format_task_board_stale_notice_xml(board: dict[str, Any], steps_since_update: int) -> str:
     active = _escape_xml(board["activeHeadline"]) if board.get("activeHeadline") else "none"
     return "\n".join([
-        f'<task_board_stale_notice rev="{board["rev"]}" steps_since_update="{steps_since_update}">',
+        f'<task_board_notice reason="stale" rev="{board["rev"]}" steps_since_update="{steps_since_update}">',
         f"Your task board has not been updated for {steps_since_update} tool steps (active: {active}). "
         "Update task statuses via `task_board` if progress has changed, or continue if still working on the active task.",
-        "</task_board_stale_notice>",
+        "</task_board_notice>",
     ])
 
 
@@ -308,8 +308,8 @@ def compute_task_board_notice(
     tail_raw = raw_messages[-1] if raw_messages else None
     just_reminded = (
         isinstance(tail_raw, dict)
-        and tail_raw.get("role") == "tool"
-        and tail_raw.get("name") in ("completion_output_required", "completion_gate_reminder")
+        and tail_raw.get("role") == "event"
+        and tail_raw.get("event") == "task_board_settle_reminder"
     )
 
     steps_since_update = 0
@@ -318,7 +318,6 @@ def compute_task_board_notice(
             if (
                 msg.get("index", -1) > board["lastUpdatedMsgIndex"]
                 and msg.get("role") == "assistant"
-                and msg.get("synthetic") is not True
                 and len(msg.get("toolCalls") or ()) > 0
             ):
                 steps_since_update += 1

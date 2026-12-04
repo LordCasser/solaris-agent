@@ -5,11 +5,14 @@ from typing import Any
 
 from ..records.conversation import (
     CONVERSATION_PREFIX,
+    SUBTREE_CLOSE_PREFIX,
+    parse_compaction_key,
     parse_inbox_key,
     parse_message_key,
     parse_pending_directive_key,
     parse_turn_key,
 )
+from ..records.delegation import DELEGATION_PREFIX, OPEN_DELEGATION_STATUSES
 from ..records.interaction import INTERACTION_PREFIX
 from ..records.summary import (
     ATTEMPT_PREFIX,
@@ -18,12 +21,17 @@ from ..records.summary import (
     SIDEBAND_PREFIX,
     is_timeline_key,
 )
+from ..records.timeline import (
+    checked_timeline,
+    is_seq_visible_in_branch,
+    visible as timeline_visible,
+)
 from .journal_index import value_digest_of
 
 NULL_VALUE_DIGEST = value_digest_of(None)
 _EMPTY_INT_SET: frozenset[int] = frozenset()
 _TERMINAL_ATTEMPT_STATUSES: frozenset[str] = frozenset(
-    {"succeeded", "failed", "cancelled", "interrupted"}
+    {"succeeded", "failed", "cancelled"}
 )
 
 
@@ -51,23 +59,28 @@ class SecondaryMetaIndex:
         self.active_conv_messages: dict[str, dict[int, tuple[int, dict[str, Any]]]] = {}
         self._active_conv_sorted_indices: dict[str, list[int]] = {}
 
-        # Attempts (global across all physical branches + per-conv terminal turn index for O(1) calibration)
+        # Attempts (global across all physical branches) & O(1) monotonic calibration slots
         self.attempts_latest: dict[str, dict[str, Any]] = {}
         self.attempt_commit_seq: dict[str, int] = {}
-        self.turn_attempts_by_conv: dict[str, list[tuple[int, str]]] = {}
+        self.active_calibration_slot: dict[str, dict[str, Any]] = {}
+        self._calibration_samples_by_conv: dict[str, list[dict[str, Any]]] = {}
+        self.active_compaction_commit_seq: dict[str, int] = {}
+        self._compaction_history: dict[str, list[tuple[int, str]]] = {}
 
         # Calls
         self.calls_meta_at: dict[tuple[str, int], dict[str, Any]] = {}
         self.active_calls: dict[str, tuple[int, dict[str, Any]]] = {}
         self.active_running_calls: set[str] = set()
 
-        # Requests (per-seq + resultBody artifact index + global latest non-null)
+        # Requests (per-seq + resultBody artifact index + global latest non-null + first freeze seq)
+        self.request_first_commit_seq: dict[str, int] = {}
         self.requests_latest: dict[str, tuple[int, dict[str, Any]]] = {}
         self.requests_meta_at: dict[tuple[str, int], dict[str, Any]] = {}
         self.request_refs_by_result_body: dict[str, list[tuple[str, int]]] = {}
 
         # Working-set & timeline tracking
         self.active_conversation_keys: set[str] = set()
+        self.active_subtree_close_keys: set[str] = set()
         self.turns_meta_at: dict[tuple[str, str, int], dict[str, Any]] = {}
         self.active_turns: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
         self.active_running_turns: dict[str, set[str]] = {}
@@ -76,6 +89,8 @@ class SecondaryMetaIndex:
         self.active_inboxes: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
         self.active_pending_directives: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
         self.active_queued_directives: set[str] = set()
+        self.active_delegations: dict[str, tuple[int, dict[str, Any]]] = {}
+        self.active_open_delegations: set[str] = set()
         self.active_sidebands: dict[str, tuple[int, dict[str, Any]]] = {}
         self.timeline_latest: dict[str, dict[str, Any]] = {}
         self.rewinds: list[dict[str, Any]] = []
@@ -99,6 +114,19 @@ class SecondaryMetaIndex:
         if verify_timeline_digests:
             id_map = {pair[0]: pair[1] for pair in id_pairs}
 
+        prev_cur = self.timeline_latest.get("current")
+        prev_branch_id = prev_cur.get("branchId") if isinstance(prev_cur, dict) else None
+
+        # Validate timeline digests upfront before mutating index state.
+        tl_entries = meta.get("timeline") or ()
+        if verify_timeline_digests and id_map is not None:
+            for tl_pair in tl_entries:
+                tl_key, tl_val = tl_pair[0], tl_pair[1]
+                expected = id_map.get(tl_key)
+                if expected is None or value_digest_of(tl_val) != expected:
+                    return False
+
+        row_comp_changes: dict[str, str] = {}
         for pair in id_pairs:
             identifier, digest = pair[0], pair[1]
             versions = self.version_seqs.get(identifier)
@@ -110,6 +138,11 @@ class SecondaryMetaIndex:
             versions.append(seq)
             self.latest_seq[identifier] = seq
 
+            if identifier.startswith("conv:") and identifier.endswith(":compaction"):
+                comp_cid = parse_compaction_key(identifier)
+                if comp_cid is not None:
+                    row_comp_changes[comp_cid] = digest
+
             if digest == NULL_VALUE_DIGEST:
                 self.null_seqs.setdefault(identifier, set()).add(seq)
                 self._apply_tombstone(identifier)
@@ -117,6 +150,27 @@ class SecondaryMetaIndex:
                 self.latest_non_null_seq[identifier] = seq
                 if identifier.startswith(CONVERSATION_PREFIX):
                     self.active_conversation_keys.add(identifier)
+                elif identifier.startswith(SUBTREE_CLOSE_PREFIX):
+                    self.active_subtree_close_keys.add(identifier)
+
+        for tl_pair in tl_entries:
+            self.timeline_latest[tl_pair[0]] = tl_pair[1]
+
+        new_cur = self.timeline_latest.get("current")
+        new_branch_id = new_cur.get("branchId") if isinstance(new_cur, dict) else None
+        is_branch_switch = (
+            isinstance(prev_branch_id, str)
+            and isinstance(new_branch_id, str)
+            and new_branch_id != prev_branch_id
+        )
+
+        if not is_branch_switch:
+            for comp_cid, dig in row_comp_changes.items():
+                if dig == NULL_VALUE_DIGEST:
+                    self.active_compaction_commit_seq.pop(comp_cid, None)
+                else:
+                    self.active_compaction_commit_seq[comp_cid] = seq
+                    self._compaction_history.setdefault(comp_cid, []).append((seq, dig))
 
         for m_meta in meta.get("messages") or ():
             cid = m_meta["cid"]
@@ -133,21 +187,33 @@ class SecondaryMetaIndex:
                 else:
                     self._active_conv_sorted_indices.pop(cid, None)
 
+        # Process requests BEFORE attempts so same-row request+attempt commits see requestCommitSeq & rawEst.
+        for r_meta in meta.get("requests") or ():
+            rref = r_meta.get("requestRef")
+            if isinstance(rref, str) and rref:
+                if rref not in self.request_first_commit_seq:
+                    self.request_first_commit_seq[rref] = seq
+                self.requests_latest[rref] = (seq, r_meta)
+                self.requests_meta_at[(rref, seq)] = r_meta
+                rb_ref = r_meta.get("resultBodyArtifactRef")
+                if isinstance(rb_ref, str) and rb_ref:
+                    self.request_refs_by_result_body.setdefault(rb_ref, []).append((rref, seq))
+
+        if is_branch_switch:
+            self._rebuild_active_calibration_state(
+                rewind_seq=seq,
+                row_comp_changes=row_comp_changes,
+            )
+
         for a_meta in meta.get("attempts") or ():
-            ref = a_meta.get("ref")
-            if isinstance(ref, str) and ref:
-                akey = f"{ATTEMPT_PREFIX}{ref}"
+            akey = a_meta.get("key")
+            if not isinstance(akey, str) or not akey:
+                ref = a_meta.get("ref")
+                akey = f"{ATTEMPT_PREFIX}{ref}" if isinstance(ref, str) and ref else None
+            if isinstance(akey, str) and akey:
                 self.attempts_latest[akey] = a_meta
                 self.attempt_commit_seq[akey] = seq
-                if (
-                    a_meta.get("purpose", "turn") == "turn"
-                    and a_meta.get("status") in _TERMINAL_ATTEMPT_STATUSES
-                ):
-                    a_cid = a_meta.get("conversationId")
-                    a_usage = a_meta.get("usage")
-                    a_in = a_usage.get("input") if isinstance(a_usage, dict) else None
-                    if isinstance(a_cid, str) and a_cid and type(a_in) is int and a_in > 0:
-                        self.turn_attempts_by_conv.setdefault(a_cid, []).append((seq, akey))
+                self._maybe_record_calibration_sample(seq, a_meta)
 
         for c_meta in meta.get("calls") or ():
             cref = c_meta.get("callRef")
@@ -158,15 +224,6 @@ class SecondaryMetaIndex:
                     self.active_running_calls.add(cref)
                 else:
                     self.active_running_calls.discard(cref)
-
-        for r_meta in meta.get("requests") or ():
-            rref = r_meta.get("requestRef")
-            if isinstance(rref, str) and rref:
-                self.requests_latest[rref] = (seq, r_meta)
-                self.requests_meta_at[(rref, seq)] = r_meta
-                rb_ref = r_meta.get("resultBodyArtifactRef")
-                if isinstance(rb_ref, str) and rb_ref:
-                    self.request_refs_by_result_body.setdefault(rb_ref, []).append((rref, seq))
 
         for t_meta in meta.get("turns") or ():
             cid = t_meta.get("cid")
@@ -205,27 +262,158 @@ class SecondaryMetaIndex:
                 else:
                     self.active_queued_directives.discard(pkey)
 
+        for d_meta in meta.get("delegations") or ():
+            dkey = d_meta.get("key")
+            if isinstance(dkey, str) and dkey:
+                self.active_delegations[dkey] = (seq, d_meta)
+                if d_meta.get("status") in OPEN_DELEGATION_STATUSES:
+                    self.active_open_delegations.add(dkey)
+                else:
+                    self.active_open_delegations.discard(dkey)
+
         for sb_meta in meta.get("sidebands") or ():
             skey = sb_meta.get("key")
             if isinstance(skey, str):
                 self.active_sidebands[skey] = (seq, sb_meta)
-
-        for tl_pair in meta.get("timeline") or ():
-            tl_key, tl_val = tl_pair[0], tl_pair[1]
-            if verify_timeline_digests and id_map is not None:
-                expected = id_map.get(tl_key)
-                if expected is None or value_digest_of(tl_val) != expected:
-                    return False
-            self.timeline_latest[tl_key] = tl_val
 
         for rw_meta in meta.get("rewinds") or ():
             self.rewinds.append(rw_meta)
 
         return True
 
+    def _maybe_record_calibration_sample(self, att_seq: int, a_meta: dict[str, Any]) -> None:
+        """Strictly O(1) monotonic calibration slot update on finalized ``input`` turn attempts."""
+        if (a_meta.get("purpose") or "turn") != "turn":
+            return
+        if a_meta.get("status") not in _TERMINAL_ATTEMPT_STATUSES:
+            return
+        final_fields = a_meta.get("finalFields")
+        if not isinstance(final_fields, list) or "input" not in final_fields:
+            return
+        a_usage = a_meta.get("usage")
+        actual_input = a_usage.get("input") if isinstance(a_usage, dict) else None
+        if type(actual_input) is not int or actual_input <= 0:
+            return
+        a_cid = a_meta.get("conversationId")
+        a_model = a_meta.get("model")
+        req_ref = a_meta.get("requestRef")
+        att_num = a_meta.get("number")
+        if (
+            not isinstance(a_cid, str)
+            or not a_cid
+            or not isinstance(a_model, str)
+            or not a_model
+            or not isinstance(req_ref, str)
+            or not req_ref
+            or type(att_num) is not int
+            or att_num < 1
+        ):
+            return
+        req_commit_seq = self.request_first_commit_seq.get(req_ref)
+        req_entry = self.requests_latest.get(req_ref)
+        if req_commit_seq is None or req_entry is None:
+            return
+        _latest_req_seq, req_meta = req_entry
+        raw_est = req_meta.get("estimatedInputTokens")
+        if type(raw_est) is not int or raw_est < 4_096:
+            return
+        req_hash = req_meta.get("modelBindingHash")
+        if not isinstance(req_hash, str) or not req_hash:
+            req_hash = None
+
+        sample = {
+            "attSeq": att_seq,
+            "requestCommitSeq": req_commit_seq,
+            "attemptNumber": att_num,
+            "model": a_model,
+            "modelBindingHash": req_hash,
+            "rawEst": raw_est,
+            "actualInput": actual_input,
+        }
+        self._calibration_samples_by_conv.setdefault(a_cid, []).append(sample)
+
+        # Late pre-compaction requests never pollute the active compaction view slot.
+        comp_barrier = self.active_compaction_commit_seq.get(a_cid, 0)
+        if req_commit_seq <= comp_barrier:
+            return
+        cur_slot = self.active_calibration_slot.get(a_cid)
+        if cur_slot is None or (req_commit_seq, att_num) > (
+            cur_slot["requestCommitSeq"],
+            cur_slot["attemptNumber"],
+        ):
+            self.active_calibration_slot[a_cid] = sample
+
+    def _rebuild_active_calibration_state(
+        self,
+        *,
+        rewind_seq: int,
+        row_comp_changes: dict[str, str],
+    ) -> None:
+        """One-time branch-switch rebuild of per-conversation calibration slots and compaction seqs."""
+        try:
+            tl_idx = checked_timeline(self.timeline_latest)
+            vis = timeline_visible(tl_idx)
+        except Exception:
+            return
+        target_branch_id = vis["branchId"] if isinstance(vis, dict) else None
+        visible_node_seqs = (
+            {int(tl_idx["nodes"][nid]["seq"]) for nid in vis["nodes"]}
+            if isinstance(vis, dict) and target_branch_id is not None
+            else None
+        )
+
+        def _vis(s: int) -> bool:
+            return is_seq_visible_in_branch(tl_idx, target_branch_id, visible_node_seqs, s)
+
+        next_comp_seq: dict[str, int] = {}
+        all_comp_cids = set(self._compaction_history) | set(row_comp_changes)
+        for cid in all_comp_cids:
+            if cid in row_comp_changes:
+                dig = row_comp_changes[cid]
+                if dig == NULL_VALUE_DIGEST:
+                    continue
+                matched_seq: int | None = None
+                for hist_seq, hist_dig in reversed(self._compaction_history.get(cid, ())):
+                    if hist_seq < rewind_seq and hist_dig == dig and _vis(hist_seq):
+                        matched_seq = hist_seq
+                        break
+                next_comp_seq[cid] = matched_seq if matched_seq is not None else rewind_seq
+                if matched_seq is None:
+                    self._compaction_history.setdefault(cid, []).append((rewind_seq, dig))
+            else:
+                ck = f"conv:{cid}:compaction"
+                lseq = self.latest_seq.get(ck)
+                if lseq is not None and self.is_non_null_at(ck, lseq):
+                    for hist_seq, _hist_dig in reversed(self._compaction_history.get(cid, ())):
+                        if hist_seq <= rewind_seq and _vis(hist_seq):
+                            next_comp_seq[cid] = hist_seq
+                            break
+        self.active_compaction_commit_seq = next_comp_seq
+
+        next_slots: dict[str, dict[str, Any]] = {}
+        for cid, samples in self._calibration_samples_by_conv.items():
+            comp_barrier = next_comp_seq.get(cid, 0)
+            best: dict[str, Any] | None = None
+            for sample in samples:
+                if sample["requestCommitSeq"] <= comp_barrier:
+                    continue
+                if not (_vis(sample["attSeq"]) and _vis(sample["requestCommitSeq"])):
+                    continue
+                if best is None or (
+                    sample["requestCommitSeq"],
+                    sample["attemptNumber"],
+                ) > (best["requestCommitSeq"], best["attemptNumber"]):
+                    best = sample
+            if best is not None:
+                next_slots[cid] = best
+        self.active_calibration_slot = next_slots
+
     def _apply_tombstone(self, identifier: str) -> None:
         if identifier.startswith(CONVERSATION_PREFIX):
             self.active_conversation_keys.discard(identifier)
+            return
+        if identifier.startswith(SUBTREE_CLOSE_PREFIX):
+            self.active_subtree_close_keys.discard(identifier)
             return
         if identifier.startswith(CALL_PREFIX):
             cref = identifier[len(CALL_PREFIX):]
@@ -235,6 +423,10 @@ class SecondaryMetaIndex:
         if identifier.startswith(INTERACTION_PREFIX):
             self.active_interactions.pop(identifier, None)
             self.active_pending_interactions.discard(identifier)
+            return
+        if identifier.startswith(DELEGATION_PREFIX):
+            self.active_delegations.pop(identifier, None)
+            self.active_open_delegations.discard(identifier)
             return
         if identifier.startswith(SIDEBAND_PREFIX):
             self.active_sidebands.pop(identifier, None)

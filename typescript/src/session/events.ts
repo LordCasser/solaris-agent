@@ -32,6 +32,7 @@ import {
   type ReActPhase,
   type TurnRecord,
 } from '../records/conversation.js';
+import { DELEGATION_PREFIX } from '../records/delegation.js';
 import { INTERACTION_PREFIX, parseInteraction } from '../records/interaction.js';
 import { parseTaskBoardKey, parseTaskBoardRecord } from '../records/taskBoard.js';
 import {
@@ -48,6 +49,7 @@ import type { CompactionLifecycleEvent } from '../runtime/execution/compaction.j
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { InteractionChannelImpl } from '../runtime/interaction.js';
 import type { Change } from '../storage/journal.js';
+import type { BindingFallbackReason } from '../surface/bindingFallback.js';
 import type { CommitMutex } from '../surface/snapshot.js';
 import { newRef } from '../util/ids.js';
 import { canonicalJson, clone, isJsonObject } from '../util/json.js';
@@ -275,6 +277,15 @@ export function collectTouchedConversationIds(
       touchedCids.add(change.value.conversationId);
       continue;
     }
+    if (id.startsWith(DELEGATION_PREFIX) && isJsonObject(change.value)) {
+      if (typeof change.value.delegatorConversationId === 'string') {
+        touchedCids.add(change.value.delegatorConversationId);
+      }
+      if (typeof change.value.targetConversationId === 'string') {
+        touchedCids.add(change.value.targetConversationId);
+      }
+      continue;
+    }
     if (id.startsWith('request:') && isJsonObject(change.value) && isJsonObject(change.value.owner)
       && typeof change.value.owner.conversationId === 'string') {
       touchedCids.add(change.value.owner.conversationId);
@@ -326,7 +337,6 @@ const TERMINAL_USAGE_STATUSES: ReadonlySet<WatchUsageAttemptStatus> = new Set([
   'succeeded',
   'failed',
   'cancelled',
-  'interrupted',
 ]);
 
 const VALID_USAGE_PURPOSES: ReadonlySet<RequestPurpose> = new Set([
@@ -469,6 +479,7 @@ export function publishSessionWatchEvents(
   changes: readonly Change[],
   prevAttemptStatuses?: ReadonlyMap<string, string | undefined>,
   prevConvBindings?: ReadonlyMap<string, ActiveBinding | undefined>,
+  fallbackReasons?: ReadonlyMap<string, BindingFallbackReason>,
 ): void {
   if (ctx.watchers.size === 0) return;
   const branchRecords = ctx.getBranchRecords();
@@ -518,6 +529,7 @@ export function publishSessionWatchEvents(
         if (prevMax !== currMax) changedFields.push('maxOutputTokens');
         if (prev.model !== rec.activeBinding.model) changedFields.push('model');
         if (changedFields.length > 0) {
+          const fallbackReason = fallbackReasons?.get(cid);
           bindingEvents.push({
             type: 'conversation_binding',
             commitSeq: seq,
@@ -526,6 +538,7 @@ export function publishSessionWatchEvents(
             ...(currEff === null ? {} : { effort: currEff }),
             ...(currMax === undefined ? {} : { maxOutputTokens: currMax }),
             changedFields,
+            ...(fallbackReason === undefined ? {} : { fallbackReason }),
           });
         }
       }
@@ -658,6 +671,23 @@ export function publishSessionWatchEvents(
       }
     } catch {
       // Never allow observer errors to break durable commits.
+    }
+  }
+}
+
+/** Fan out committed `conversation_binding` events (used by `rewind()` when materializing fallback bindings). */
+export function emitConversationBindingEvents(
+  watchers: ReadonlySet<SessionWatchObserver>,
+  events: readonly ConversationBindingWatchEvent[],
+): void {
+  if (watchers.size === 0 || events.length === 0) return;
+  for (const watcher of [...watchers]) {
+    for (const ev of events) {
+      if (watcher.conversationId === undefined || watcher.conversationId === ev.conversationId) {
+        try {
+          watcher.push(ev);
+        } catch { /* isolate observer */ }
+      }
     }
   }
 }

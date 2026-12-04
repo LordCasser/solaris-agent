@@ -7,6 +7,7 @@ import type { ProfileDefinition } from '../definitions/profile.js';
 import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, StoredMessagePart } from '../llm/types.js';
+import { confirmedSessionTokensLowerBound } from '../observation/usage.js';
 import {
   conversationChange,
   loadQueuedPendingDirectives,
@@ -20,6 +21,7 @@ import {
 } from '../records/conversation.js';
 import { effectiveMaxOutputTokens } from '../runtime/context/request.js';
 import { applyBindingDelta, hasDirectiveMessage } from '../runtime/execution/boundary.js';
+import { isSessionTokenWatermarkReached } from '../runtime/execution/quotas.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { DirectiveControl, ReducedBehaviorSet } from '../runtime/execution/types.js';
 import {
@@ -28,6 +30,12 @@ import {
   type ValidatedContentPart,
 } from '../runtime/tools/imageArtifact.js';
 import type { Change } from '../storage/journal.js';
+import {
+  DEFAULT_BINDING_FALLBACK,
+  resolveExecutionBindingOrThrow,
+  type BindingFallbackPolicy,
+  type BindingFallbackReason,
+} from '../surface/bindingFallback.js';
 import { resolveProfileAllowedSkillIds, validateExplicitSkillIds } from '../surface/skills.js';
 import type { CommitMutex, HostSurfaceSnapshot, ModelBinding } from '../surface/snapshot.js';
 import { conversationPoolBoundaryTools } from '../surface/toolPool.js';
@@ -134,7 +142,7 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
     }
     const slot = item.type;
     if (seenSlots.has(slot)) {
-      throw new ServiceError('conflicting-behaviors', 409, { slot });
+      throw new ServiceError('conflicting-behaviors', 400, { slot });
     }
     seenSlots.add(slot);
 
@@ -544,6 +552,8 @@ export function preflightDirectiveBinding(params: {
 }
 
 export type DirectiveExecutionContext = {
+  readonly sessionId: string;
+  readonly bindingFallback: BindingFallbackPolicy;
   readonly artifactsDir: string;
   readonly commitMutex: CommitMutex;
   readonly registry: ConversationRegistry;
@@ -564,6 +574,67 @@ export type DirectiveExecutionContext = {
   getSurface(): HostSurfaceSnapshot;
   ensureDriver(conversationId: string): ConversationTurnDriver;
 };
+
+function resolveBaseForPatch(params: {
+  readonly baseBinding: ActiveBinding;
+  readonly reduced: Pick<ReducedBehaviorSet, 'model' | 'effort' | 'maxOutputTokens'>;
+  readonly surface: HostSurfaceSnapshot;
+  readonly policy: BindingFallbackPolicy;
+  readonly sessionId: string;
+  readonly conversationId: string;
+  readonly profileId: string;
+}): { readonly binding: ActiveBinding; readonly fallbackReason?: BindingFallbackReason } {
+  const { baseBinding, reduced, surface, policy, sessionId, conversationId, profileId } = params;
+  if (reduced.model !== undefined) {
+    return { binding: baseBinding };
+  }
+  const profile = surface.profiles.get(profileId);
+  const allowed = profile === undefined ? undefined : new Set(profile.models.allowed ?? [profile.models.default]);
+  const modelValid =
+    profile !== undefined
+    && surface.modelCatalog.has(baseBinding.model)
+    && allowed!.has(baseBinding.model);
+  if (modelValid && reduced.effort !== undefined) {
+    return { binding: baseBinding };
+  }
+  const resolved = resolveExecutionBindingOrThrow({
+    surface,
+    policy,
+    sessionId,
+    conversationId,
+    profileId,
+    currentBinding: baseBinding,
+  });
+  return {
+    binding: resolved.binding,
+    ...(resolved.fallbackReason === undefined ? {} : { fallbackReason: resolved.fallbackReason }),
+  };
+}
+
+function replayQueuedDeltaWithFallback(params: {
+  readonly base: ActiveBinding;
+  readonly delta: ReducedBehaviorSet;
+  readonly surface: HostSurfaceSnapshot;
+  readonly profile: ProfileDefinition;
+  readonly policy: BindingFallbackPolicy;
+  readonly sessionId: string;
+  readonly conversationId: string;
+}): { readonly binding: ActiveBinding; readonly fallbackReason?: BindingFallbackReason } {
+  const { base, delta, surface, profile, policy, sessionId, conversationId } = params;
+  const merged = applyBindingDelta(base, delta, surface.modelCatalog, profile);
+  const resolved = resolveExecutionBindingOrThrow({
+    surface,
+    policy,
+    sessionId,
+    conversationId,
+    profileId: profile.id,
+    currentBinding: merged,
+  });
+  return {
+    binding: resolved.binding,
+    ...(resolved.fallbackReason === undefined ? {} : { fallbackReason: resolved.fallbackReason }),
+  };
+}
 
 /** Stage 1-3 directive submission with single-flight idempotency, atomic preflight, and driver dispatch. */
 export async function executeSessionDirective(
@@ -754,6 +825,17 @@ export async function executeSessionDirective(
         });
       }
 
+      // Joint Preflight gate for `paused(quota_paused)`: reject any waking directive
+      // (`followUp`, `steer`, non-empty `interrupt`) while confirmed lower bound >= effective `maxSessionTokens`.
+      const isEmptyInterrupt = control === 'interrupt' && Object.keys(reduced).length === 0;
+      if (conv.lifecycle === 'paused' && conv.pauseReason === 'quota_paused' && !isEmptyInterrupt) {
+        const limit = ctx.registry.meta.maxSessionTokens ?? null;
+        const actual = confirmedSessionTokensLowerBound(branchRecords);
+        if (isSessionTokenWatermarkReached(actual, limit)) {
+          throw new ServiceError('session-token-quota-reached', 429, { limit, actual });
+        }
+      }
+
       const existingDriver = ctx.drivers.get(conversationId);
       const isMidTurnOverride = (control === 'steer' || control === 'interrupt') && existingDriver?.isRunning === true;
       const surface = isMidTurnOverride
@@ -763,49 +845,67 @@ export async function executeSessionDirective(
       if (profile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
 
       const availableSkills = new Set(resolveProfileAllowedSkillIds(profile, surface.skills));
+      const policy = ctx.bindingFallback ?? DEFAULT_BINDING_FALLBACK;
       let projectedBinding = conv.activeBinding;
+      let hasQueuedProjection = false;
+      const projectQueued = (delta: ReducedBehaviorSet): void => {
+        if (!hasQueuedProjection) {
+          hasQueuedProjection = true;
+          projectedBinding = resolveExecutionBindingOrThrow({
+            surface,
+            policy,
+            sessionId: ctx.sessionId,
+            conversationId,
+            profileId: conv.profileKey,
+            currentBinding: projectedBinding,
+          }).binding;
+        }
+        projectedBinding = replayQueuedDeltaWithFallback({
+          base: projectedBinding,
+          delta,
+          surface,
+          profile,
+          policy,
+          sessionId: ctx.sessionId,
+          conversationId,
+        }).binding;
+      };
       if (existingDriver !== undefined && existingDriver.isRunning) {
         if (existingDriver.pendingInterrupt !== null) {
-          projectedBinding = applyBindingDelta(
-            projectedBinding,
-            existingDriver.pendingInterrupt.reduced,
-            surface.modelCatalog,
-            profile,
-          );
+          projectQueued(existingDriver.pendingInterrupt.reduced);
         }
         for (const queuedSteer of existingDriver.steerQueue) {
-          projectedBinding = applyBindingDelta(projectedBinding, queuedSteer.reduced, surface.modelCatalog, profile);
+          projectQueued(queuedSteer.reduced);
         }
         if (control === 'followUp') {
           for (const queuedFollowUp of existingDriver.followUpQueue) {
-            projectedBinding = applyBindingDelta(projectedBinding, queuedFollowUp.reduced, surface.modelCatalog, profile);
+            projectQueued(queuedFollowUp.reduced);
           }
         }
       } else if (conv.lifecycle === 'idle' && control === 'followUp') {
         const durableQueued = loadQueuedPendingDirectives(branchRecords, conversationId);
         for (const rec of durableQueued) {
           if (rec.control !== 'followUp') {
-            projectedBinding = applyBindingDelta(
-              projectedBinding,
-              rec.reduced as ReducedBehaviorSet,
-              surface.modelCatalog,
-              profile,
-            );
+            projectQueued(rec.reduced as ReducedBehaviorSet);
           }
         }
         for (const rec of durableQueued) {
           if (rec.control === 'followUp') {
-            projectedBinding = applyBindingDelta(
-              projectedBinding,
-              rec.reduced as ReducedBehaviorSet,
-              surface.modelCatalog,
-              profile,
-            );
+            projectQueued(rec.reduced as ReducedBehaviorSet);
           }
         }
       }
+      const resolvedBase = resolveBaseForPatch({
+        baseBinding: projectedBinding,
+        reduced,
+        surface,
+        policy,
+        sessionId: ctx.sessionId,
+        conversationId,
+        profileId: conv.profileKey,
+      });
       const checked = preflightDirectiveBinding({
-        conversation: { ...conv, activeBinding: projectedBinding },
+        conversation: { ...conv, activeBinding: resolvedBase.binding },
         profile,
         reduced,
         catalog: surface.modelCatalog,
@@ -823,8 +923,17 @@ export async function executeSessionDirective(
         if (liveProfile === undefined) {
           throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
         }
-        validateModelBindingPatch({
+        const resolvedLiveBase = resolveBaseForPatch({
           baseBinding: projectedBinding,
+          reduced,
+          surface: liveSurface,
+          policy,
+          sessionId: ctx.sessionId,
+          conversationId,
+          profileId: conv.profileKey,
+        });
+        validateModelBindingPatch({
+          baseBinding: resolvedLiveBase.binding,
           reduced,
           profile: liveProfile,
           catalog: liveSurface.modelCatalog,
@@ -907,6 +1016,8 @@ export async function executeSessionDirective(
 }
 
 export type ConfigureExecutionContext = {
+  readonly sessionId: string;
+  readonly bindingFallback: BindingFallbackPolicy;
   readonly commitMutex: CommitMutex;
   readonly registry: ConversationRegistry;
   readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
@@ -916,7 +1027,13 @@ export type ConfigureExecutionContext = {
   getBranchRecords(): ReadonlyMap<string, unknown>;
   getSurface(): HostSurfaceSnapshot;
   ensureDriver(conversationId: string): ConversationTurnDriver;
-  commitInternal(changes: readonly Change[], options?: { readonly safePoint?: boolean }): number;
+  commitInternal(
+    changes: readonly Change[],
+    options?: {
+      readonly safePoint?: boolean;
+      readonly fallbackReasons?: ReadonlyMap<string, BindingFallbackReason>;
+    },
+  ): number;
 };
 
 export type ConfigureExecutionResult = {
@@ -1021,6 +1138,7 @@ export async function executeSessionConfigure(
 
     const existingDriver = ctx.drivers.get(conversationId);
     const liveSurface = ctx.getSurface();
+    const policy = ctx.bindingFallback ?? DEFAULT_BINDING_FALLBACK;
     const liveProfile = liveSurface.profiles.get(conv.profileKey);
     if (liveProfile === undefined) {
       throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
@@ -1035,37 +1153,68 @@ export async function executeSessionConfigure(
         throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
       }
       let projectedBinding = conv.activeBinding;
+      let hasQueuedProjection = false;
+      const projectPinnedQueued = (delta: ReducedBehaviorSet): void => {
+        if (!hasQueuedProjection) {
+          hasQueuedProjection = true;
+          projectedBinding = resolveExecutionBindingOrThrow({
+            surface: pinnedSurface,
+            policy,
+            sessionId: ctx.sessionId,
+            conversationId,
+            profileId: conv.profileKey,
+            currentBinding: projectedBinding,
+          }).binding;
+        }
+        projectedBinding = replayQueuedDeltaWithFallback({
+          base: projectedBinding,
+          delta,
+          surface: pinnedSurface,
+          profile: pinnedProfile,
+          policy,
+          sessionId: ctx.sessionId,
+          conversationId,
+        }).binding;
+      };
       if (existingDriver !== undefined && existingDriver.isRunning) {
         if (existingDriver.pendingInterrupt !== null) {
-          projectedBinding = applyBindingDelta(
-            projectedBinding,
-            existingDriver.pendingInterrupt.reduced,
-            pinnedSurface.modelCatalog,
-            pinnedProfile,
-          );
+          projectPinnedQueued(existingDriver.pendingInterrupt.reduced);
         }
         for (const queuedSteer of existingDriver.steerQueue) {
-          projectedBinding = applyBindingDelta(
-            projectedBinding,
-            queuedSteer.reduced,
-            pinnedSurface.modelCatalog,
-            pinnedProfile,
-          );
+          projectPinnedQueued(queuedSteer.reduced);
         }
       }
-      const validatedPinned = validateModelBindingPatch({
+      const resolvedPinnedBase = resolveBaseForPatch({
         baseBinding: projectedBinding,
+        reduced,
+        surface: pinnedSurface,
+        policy,
+        sessionId: ctx.sessionId,
+        conversationId,
+        profileId: conv.profileKey,
+      });
+      const validatedPinned = validateModelBindingPatch({
+        baseBinding: resolvedPinnedBase.binding,
         reduced,
         profile: pinnedProfile,
         catalog: pinnedSurface.modelCatalog,
       });
-      validateModelBindingPatch({
+      const resolvedLiveBase = resolveBaseForPatch({
         baseBinding: projectedBinding,
+        reduced,
+        surface: liveSurface,
+        policy,
+        sessionId: ctx.sessionId,
+        conversationId,
+        profileId: conv.profileKey,
+      });
+      validateModelBindingPatch({
+        baseBinding: resolvedLiveBase.binding,
         reduced,
         profile: liveProfile,
         catalog: liveSurface.modelCatalog,
       });
-      const nextBinding = buildUpdatedBinding(projectedBinding, validatedPinned);
+      const nextBinding = buildUpdatedBinding(resolvedPinnedBase.binding, validatedPinned);
       const driver = ctx.ensureDriver(conversationId);
       driver.enqueueConfigSteer({
         requestId: newRef(),
@@ -1083,18 +1232,30 @@ export async function executeSessionConfigure(
     // 2. Paused: update `activeBinding` in-place while strictly preserving `lifecycle: 'paused'`,
     //    `pauseReason`, `pauseNote`, and `activeTurnId` (NEVER wakes the conversation).
     if (conv.lifecycle === 'paused') {
-      const validated = validateModelBindingPatch({
+      const resolvedBase = resolveBaseForPatch({
         baseBinding: conv.activeBinding,
+        reduced,
+        surface: liveSurface,
+        policy,
+        sessionId: ctx.sessionId,
+        conversationId,
+        profileId: conv.profileKey,
+      });
+      const validated = validateModelBindingPatch({
+        baseBinding: resolvedBase.binding,
         reduced,
         profile: liveProfile,
         catalog: liveSurface.modelCatalog,
       });
-      const nextBinding = buildUpdatedBinding(conv.activeBinding, validated);
+      const nextBinding = buildUpdatedBinding(resolvedBase.binding, validated);
       const updatedConv: ConversationRecord = {
         ...conv,
         activeBinding: nextBinding,
       };
-      ctx.commitInternal([conversationChange(updatedConv)]);
+      const fallbackReasons = resolvedBase.fallbackReason === undefined
+        ? undefined
+        : new Map<string, BindingFallbackReason>([[conversationId, resolvedBase.fallbackReason]]);
+      ctx.commitInternal([conversationChange(updatedConv)], fallbackReasons === undefined ? undefined : { fallbackReasons });
       ctx.registry.adoptConversation(updatedConv);
       return {
         record: clone(updatedConv),
@@ -1107,13 +1268,22 @@ export async function executeSessionConfigure(
     const branchRecords = ctx.getBranchRecords();
     const rawDurableQueued = loadQueuedPendingDirectives(branchRecords, conversationId);
     if (rawDurableQueued.length === 0) {
-      const validated = validateModelBindingPatch({
+      const resolvedBase = resolveBaseForPatch({
         baseBinding: conv.activeBinding,
+        reduced,
+        surface: liveSurface,
+        policy,
+        sessionId: ctx.sessionId,
+        conversationId,
+        profileId: conv.profileKey,
+      });
+      const validated = validateModelBindingPatch({
+        baseBinding: resolvedBase.binding,
         reduced,
         profile: liveProfile,
         catalog: liveSurface.modelCatalog,
       });
-      const nextBinding = buildUpdatedBinding(conv.activeBinding, validated);
+      const nextBinding = buildUpdatedBinding(resolvedBase.binding, validated);
       const updatedConv: ConversationRecord = {
         ...conv,
         activeBinding: nextBinding,
@@ -1122,7 +1292,13 @@ export async function executeSessionConfigure(
         pauseNote: undefined,
         activeTurnId: null,
       };
-      ctx.commitInternal([conversationChange(updatedConv)], { safePoint: true });
+      const fallbackReasons = resolvedBase.fallbackReason === undefined
+        ? undefined
+        : new Map<string, BindingFallbackReason>([[conversationId, resolvedBase.fallbackReason]]);
+      ctx.commitInternal([conversationChange(updatedConv)], {
+        safePoint: true,
+        ...(fallbackReasons === undefined ? {} : { fallbackReasons }),
+      });
       ctx.registry.adoptConversation(updatedConv);
       return {
         record: clone(updatedConv),
@@ -1135,20 +1311,50 @@ export async function executeSessionConfigure(
       ...rawDurableQueued.filter(rec => rec.control !== 'followUp'),
       ...rawDurableQueued.filter(rec => rec.control === 'followUp'),
     ];
-    let projectedBinding = conv.activeBinding;
+    let fallbackReason: BindingFallbackReason | undefined;
+    const initResolved = resolveExecutionBindingOrThrow({
+      surface: liveSurface,
+      policy,
+      sessionId: ctx.sessionId,
+      conversationId,
+      profileId: conv.profileKey,
+      currentBinding: conv.activeBinding,
+    });
+    let projectedBinding = initResolved.binding;
+    if (initResolved.fallbackReason !== undefined) fallbackReason = initResolved.fallbackReason;
     let hasAnyMessage = false;
     for (const rec of durableQueued) {
       const recReduced = rec.reduced as ReducedBehaviorSet;
-      if (hasDirectiveMessage(recReduced)) hasAnyMessage = true;
-      projectedBinding = applyBindingDelta(projectedBinding, recReduced, liveSurface.modelCatalog, liveProfile);
+      if (hasDirectiveMessage(recReduced) || rec.delegation !== undefined) hasAnyMessage = true;
+      const stepRes = replayQueuedDeltaWithFallback({
+        base: projectedBinding,
+        delta: recReduced,
+        surface: liveSurface,
+        profile: liveProfile,
+        policy,
+        sessionId: ctx.sessionId,
+        conversationId,
+      });
+      projectedBinding = stepRes.binding;
+      if (stepRes.fallbackReason !== undefined) fallbackReason = stepRes.fallbackReason;
     }
-    const validated = validateModelBindingPatch({
+    const resolvedFinalBase = resolveBaseForPatch({
       baseBinding: projectedBinding,
+      reduced,
+      surface: liveSurface,
+      policy,
+      sessionId: ctx.sessionId,
+      conversationId,
+      profileId: conv.profileKey,
+    });
+    if (resolvedFinalBase.fallbackReason !== undefined) fallbackReason = resolvedFinalBase.fallbackReason;
+    const validated = validateModelBindingPatch({
+      baseBinding: resolvedFinalBase.binding,
       reduced,
       profile: liveProfile,
       catalog: liveSurface.modelCatalog,
     });
-    const nextBinding = buildUpdatedBinding(projectedBinding, validated);
+    const nextBinding = buildUpdatedBinding(resolvedFinalBase.binding, validated);
 
     if (!hasAnyMessage) {
       const stamp = now();
@@ -1178,7 +1384,13 @@ export async function executeSessionConfigure(
         activeTurnId: null,
       };
       changes.push(conversationChange(updatedConv));
-      ctx.commitInternal(changes, { safePoint: true });
+      const fallbackReasons = fallbackReason === undefined
+        ? undefined
+        : new Map<string, BindingFallbackReason>([[conversationId, fallbackReason]]);
+      ctx.commitInternal(changes, {
+        safePoint: true,
+        ...(fallbackReasons === undefined ? {} : { fallbackReasons }),
+      });
       if (nextMeta !== null) ctx.registry.adoptMeta(nextMeta);
       ctx.registry.adoptConversation(updatedConv);
       existingDriver?.pruneSettledQueues(settledIds);

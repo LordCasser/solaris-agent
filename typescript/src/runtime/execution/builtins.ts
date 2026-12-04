@@ -19,11 +19,18 @@ import {
 import { newRef } from '../../util/ids.js';
 import { isJsonObject, onlyKeys } from '../../util/json.js';
 import { now } from '../../util/time.js';
+import {
+  DEFAULT_BINDING_FALLBACK,
+  resolveBindingWithFallback,
+  resolveExecutionBindingOrThrow,
+} from '../../surface/bindingFallback.js';
 import { onDemandSkillEntriesFor, resolveProfileAllowedSkillIds } from '../../surface/skills.js';
 import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
 import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
 import { parseCloseArguments, runConversationClose } from '../collaboration/close.js';
 import { parseConfigureToolArguments, runConversationConfigure } from '../collaboration/configure.js';
+import { parseDelegateArguments, runConversationDelegate } from '../collaboration/delegate.js';
+import { hasUnseenSettledDelegationForTargets } from '../collaboration/delegationLifecycle.js';
 import { hasActiveWakeableInbox, resolveSessionArtifactProducer } from '../collaboration/inbox.js';
 import { parseObserveArguments, runConversationObserve } from '../collaboration/observe.js';
 import { parseSendArguments, runConversationSend } from '../collaboration/send.js';
@@ -356,6 +363,8 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
               resolveTargetIds: req => ctx.host.resolveObserveTargets(cid, req),
               snapshotItem: id => ctx.host.snapshotObserveItem(cid, id),
               hasQueuedInbox: id => hasActiveWakeableInbox(ctx.host.records, id),
+              hasUnseenSettledDelegation: ids =>
+                hasUnseenSettledDelegationForTargets(ctx.host.records, cid, turnId, ids),
               hasExternalBoundary: () => ctx.hasExternalBoundary(),
               onExternalBoundary: wake => ctx.onBoundary(wake),
             });
@@ -403,7 +412,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
     let preAcquiredRelease: (() => void) | undefined;
     try {
       if (targetIds.length > 0) {
-        preAcquiredRelease = ctx.host.waitGraph.tryAcquireWaitEdge(cid, targetIds);
+        preAcquiredRelease = ctx.host.waitGraph.tryAcquireWaitEdge(cid, targetIds, { includeDelegations: true });
       }
     } catch (err) {
       failCollabImmediately(err);
@@ -432,6 +441,8 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
               resolveTargetIds: () => targetIds,
               snapshotItem: id => ctx.host.snapshotObserveItem(cid, id),
               hasQueuedInbox: id => hasActiveWakeableInbox(ctx.host.records, id),
+              hasUnseenSettledDelegation: ids =>
+                hasUnseenSettledDelegationForTargets(ctx.host.records, cid, turnId, ids),
               hasExternalBoundary: () => ctx.hasInterruptiveBoundary(),
               onExternalBoundary: wake => ctx.onBoundary(wake),
             },
@@ -486,7 +497,9 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
       return;
     }
     try {
-      preAcquiredAskEdge = ctx.host.waitGraph.tryAcquireWaitEdge(cid, [parsedAskArgs.targetId]);
+      preAcquiredAskEdge = ctx.host.waitGraph.tryAcquireWaitEdge(cid, [parsedAskArgs.targetId], {
+        includeDelegations: false,
+      });
     } catch (err) {
       failCollabImmediately(err);
       return;
@@ -526,6 +539,14 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
             configureDescendant: (targetId, requiredAncestor, patch) =>
               ctx.host.configureDescendant(targetId, requiredAncestor, patch),
           });
+        } else if (entry.name === 'conversation_delegate') {
+          const parsed = parseDelegateArguments(rawParsed);
+          value = await runConversationDelegate(parsed, {
+            callerId: cid,
+            turnId,
+            callRef: entry.callRef,
+            delegateTask: args => ctx.host.delegateTask(cid, turnId, entry.callRef, args),
+          });
         } else if (entry.name === 'conversation_send') {
           const parsed = parseSendArguments(rawParsed);
           value = await ctx.host.runWithCommitLock(async () => {
@@ -539,6 +560,7 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
               records: ctx.host.records,
               getConversation: id => ctx.host.getConversation(id),
               isClosing: id => ctx.host.isClosing(id),
+              hasPendingAskUser: id => ctx.host.hasPendingAskUser(id),
               commitChanges: ch => ctx.host.commitChanges(ch),
               wakeTarget: (targetId, mode) => ctx.host.wakePeer(targetId, mode),
             });
@@ -667,8 +689,21 @@ export async function executeBuiltinTool(
   const profile = ctx.activeProfile(surface);
   const resolveEffectiveOutputLimit = (): number => {
     const conv = ctx.host.getConversation(cid);
-    const activeModelKey = conv?.activeBinding.model ?? profile.models.default;
-    const contextTokens = surface.modelCatalog.get(activeModelKey)?.entry.contextTokens;
+    const resolved = conv === undefined
+      ? undefined
+      : resolveBindingWithFallback({
+          surface,
+          policy: ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
+          phase: 'execution',
+          sessionId: ctx.host.sessionId,
+          conversationId: cid,
+          profileId: conv.profileKey,
+          currentBinding: conv.activeBinding,
+        });
+    const contextTokens =
+      resolved !== undefined && (resolved.kind === 'valid' || resolved.kind === 'fallback')
+        ? resolved.catalogBinding.entry.contextTokens
+        : surface.modelCatalog.get(conv?.activeBinding.model ?? profile.models.default)?.entry.contextTokens;
     return resolveToolOutputLimit(contextTokens, profile.context, batchSize);
   };
 
@@ -796,7 +831,15 @@ export async function executeBuiltinTool(
     if (profile.context?.recall?.synthesis === true && found.selected.length > 0) {
       const baseFormatted = formatRecallEvidence(found.selected, found.phrase, undefined, found.next);
       const conv = ctx.host.getConversation(cid)!;
-      const binding = surface.modelCatalog.get(conv.activeBinding.model)!;
+      const resolvedSynth = resolveExecutionBindingOrThrow({
+        surface,
+        policy: ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
+        sessionId: ctx.host.sessionId,
+        conversationId: cid,
+        profileId: conv.profileKey,
+        currentBinding: conv.activeBinding,
+      });
+      const binding = resolvedSynth.catalogBinding;
       const maxOut = Math.min(512, effectiveMaxOutputTokens(binding.entry, 512, binding.provider));
       const synthMessages = buildRecallSynthesisMessages(args.query, found.selected, found.phrase, {
         model: binding.model,
@@ -808,10 +851,12 @@ export async function executeBuiltinTool(
         const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
           entry: binding.entry,
           maxOutputTokens: maxOut,
+          headroomOverride: profile.context?.headroomTokens,
           messages: synthMessages,
           activeModelKey: binding.model,
           activeModelBindingHash: bindingHash,
         });
+        if (budget.remainingInputTokens >= 0) {
         const reqRef = newRef();
         const synthReq: FrozenRequest = {
           requestRef: reqRef,
@@ -947,6 +992,9 @@ export async function executeBuiltinTool(
             synthesisStatus = 'unavailable';
             break;
           }
+        }
+        } else {
+          synthesisStatus = 'unavailable';
         }
       }
     }

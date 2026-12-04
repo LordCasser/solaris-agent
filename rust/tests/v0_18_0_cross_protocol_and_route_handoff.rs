@@ -488,16 +488,11 @@ async fn v0180_route_handoff_injects_once_on_route_change_and_never_on_effort_on
         .messages(Some("main"))
         .unwrap()
         .into_iter()
-        .filter(|m| {
-            m["synthetic"].as_bool() == Some(true)
-                && m["toolCalls"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|tc| tc["name"] == "route_handoff"))
-        })
+        .filter(|m| m["role"] == "event" && m["event"] == "route_handoff")
         .collect();
     assert_eq!(handoffs_a.len(), 0, "effort-only switch MUST NOT inject route_handoff");
 
-    // Case B: Actual model switch (`prov/m1 -> prov/m2`) mid-turn -> EXACTLY 1 `route_handoff` pair!
+    // Case B: Actual model switch (`prov/m1 -> prov/m2`) mid-turn -> EXACTLY 1 `route_handoff` event!
     sess.submit("TRIGGER model switch", None, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), tool_entered.notified())
         .await
@@ -513,17 +508,11 @@ async fn v0180_route_handoff_injects_once_on_route_change_and_never_on_effort_on
         .messages(Some("main"))
         .unwrap()
         .into_iter()
-        .filter(|m| {
-            m["synthetic"].as_bool() == Some(true)
-                && m["toolCalls"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|tc| tc["name"] == "route_handoff"))
-        })
+        .filter(|m| m["role"] == "event" && m["event"] == "route_handoff")
         .collect();
     assert_eq!(handoffs_b.len(), 1, "actual mid-turn model switch MUST inject exactly 1 route_handoff");
     assert_eq!(
-        serde_json::from_str::<Value>(handoffs_b[0]["toolCalls"][0]["arguments"].as_str().unwrap())
-            .unwrap(),
+        handoffs_b[0]["meta"],
         json!({"fromModel": "prov/m1", "toModel": "prov/m2"})
     );
 
@@ -566,12 +555,7 @@ async fn v0180_route_handoff_injects_once_on_route_change_and_never_on_effort_on
         .messages(Some("main"))
         .unwrap()
         .into_iter()
-        .filter(|m| {
-            m["synthetic"].as_bool() == Some(true)
-                && m["toolCalls"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|tc| tc["name"] == "route_handoff"))
-        })
+        .filter(|m| m["role"] == "event" && m["event"] == "route_handoff")
         .collect();
     assert_eq!(
         handoffs_c.len(),

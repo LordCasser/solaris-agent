@@ -794,8 +794,9 @@ def query_message_summaries(
             "toolCallCount": int(m.get("toolCallCount", 0)),
             "contentBytes": int(m.get("contentBytes", 0)),
             "preview": truncate_preview(m.get("preview") or "", eff_max_preview),
-            "synthetic": bool(m.get("synthetic", False)),
         }
+        if role == "event" and isinstance(m.get("event"), str):
+            entry["event"] = m["event"]
         if role == "tool":
             if "callRef" in m:
                 entry["callRef"] = m["callRef"]

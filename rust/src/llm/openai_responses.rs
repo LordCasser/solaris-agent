@@ -3,8 +3,8 @@
 //! Enforces `"store": false` (never sends `previous_response_id`), preserves `tools` +
 //! `tool_choice: "none"` for `sideband` KV cache hits, losslessly round-trips both
 //! `reasoning_text` (`content`) and `summary_text` (`summary` + `encrypted_content`)
-//! reasoning items gated by L2 same-origin checks, projects Layer 7 and `synthetic: true`
-//! tool pairs onto `user` input items without altering the persistent journal, encodes
+//! reasoning items gated by L2 same-origin checks, projects Layer 7 and native `role: "event"`
+//! messages onto `user` input items without altering the persistent journal, encodes
 //! multimodal `input_image` parts, and normalizes 5-field `Usage`.
 
 use std::borrow::Cow;
@@ -13,9 +13,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value, json};
 
 use super::projection::{
-    SyntheticCallsMap, SyntheticToolProjection, WireProtocol, build_protocol_tool_id_map,
-    clear_real_tool_calls, extract_assistant_text, has_live_image_part, live_image_part,
-    map_wire_tool_id, record_synthetic_calls, resolve_synthetic_tool_projection,
+    RuntimeEventProjection, WireProtocol, build_protocol_tool_id_map, extract_assistant_text,
+    has_live_image_part, live_image_part, map_wire_tool_id, project_runtime_event,
     sanitize_wire_tool_arguments, strip_trailing_layer7_notices,
 };
 use super::proxy::TransportClient;
@@ -89,7 +88,6 @@ fn push_user_parts(input_items: &mut Vec<Value>, parts: Vec<Value>) {
 pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Value {
     let mut sys_parts: Vec<&str> = Vec::new();
     let mut input_items: Vec<Value> = Vec::new();
-    let mut synthetic_calls = SyntheticCallsMap::new();
 
     let effective_active_key = active_model_key.or_else(|| {
         payload
@@ -100,7 +98,7 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
     let active_binding_hash = crate::llm::active_model_binding_hash(payload);
 
     // Fixed 4-step L2 pipeline:
-    // 1. Unconditionally strip ALL trailing transient Layer 7 synthetic notice pairs
+    // 1. Unconditionally strip ALL trailing transient Layer 7 notice events
     let raw_all = payload
         .get("messages")
         .and_then(Value::as_array)
@@ -126,27 +124,29 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                     build_user_or_tool_parts(content_str, parts),
                 );
             }
+            "event" => match project_runtime_event(msg, content_str) {
+                RuntimeEventProjection::RawAnchor { content } => {
+                    push_user_parts(&mut input_items, build_user_or_tool_parts(content, parts));
+                }
+                RuntimeEventProjection::Wrapped { text } => {
+                    let mut event_parts = vec![json!({"type": "input_text", "text": text})];
+                    if let Some(arr) = parts {
+                        for p in arr {
+                            if let Some((mime, data)) = live_image_part(p) {
+                                event_parts.push(json!({
+                                    "type": "input_image",
+                                    "image_url": format!("data:{mime};base64,{data}"),
+                                }));
+                            }
+                        }
+                    }
+                    push_user_parts(&mut input_items, event_parts);
+                }
+            },
             "assistant" => {
-                let is_synthetic = msg.get("synthetic").and_then(Value::as_bool) == Some(true);
                 let tcs = msg.get("toolCalls").and_then(Value::as_array);
                 let has_tool_calls = tcs.is_some_and(|calls| !calls.is_empty());
                 let final_text = extract_assistant_text(msg, content_str);
-
-                if is_synthetic && has_tool_calls {
-                    // Project synthetic runtime tool pairs onto user input items rather than
-                    // emitting unreasoned assistant `function_call` items on wire.
-                    if let Some(calls) = tcs {
-                        record_synthetic_calls(calls, &mut synthetic_calls);
-                    }
-                    if !final_text.is_empty() {
-                        input_items.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": final_text}],
-                        }));
-                    }
-                    continue;
-                }
 
                 let has_following_output = !final_text.is_empty() || has_tool_calls;
                 let same_origin_model = crate::llm::is_same_origin_model(
@@ -237,7 +237,6 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                     }));
                 }
                 if let Some(calls) = tcs {
-                    clear_real_tool_calls(calls, &mut synthetic_calls);
                     for tc in calls {
                         let mapped_id = tc
                             .get("id")
@@ -255,50 +254,22 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                 }
             }
             "tool" => {
-                if let Some(proj) =
-                    resolve_synthetic_tool_projection(msg, content_str, &mut synthetic_calls)
-                {
-                    match proj {
-                        SyntheticToolProjection::RawAnchor { content } => {
-                            push_user_parts(
-                                &mut input_items,
-                                build_user_or_tool_parts(content, parts),
-                            );
-                        }
-                        SyntheticToolProjection::RuntimeEvent { text } => {
-                            let mut event_parts =
-                                vec![json!({"type": "input_text", "text": text})];
-                            if let Some(arr) = parts {
-                                for p in arr {
-                                    if let Some((mime, data)) = live_image_part(p) {
-                                        event_parts.push(json!({
-                                            "type": "input_image",
-                                            "image_url": format!("data:{mime};base64,{data}"),
-                                        }));
-                                    }
-                                }
-                            }
-                            push_user_parts(&mut input_items, event_parts);
-                        }
-                    }
+                let has_img = has_live_image_part(parts);
+                let output_val = if has_img {
+                    Value::Array(build_user_or_tool_parts(content_str, parts))
                 } else {
-                    let has_img = has_live_image_part(parts);
-                    let output_val = if has_img {
-                        Value::Array(build_user_or_tool_parts(content_str, parts))
-                    } else {
-                        json!(content_str)
-                    };
-                    let mapped_id = msg
-                        .get("callId")
-                        .and_then(Value::as_str)
-                        .map(|cid| json!(map_wire_tool_id(cid, &tool_id_map)))
-                        .unwrap_or_else(|| msg["callId"].clone());
-                    input_items.push(json!({
-                        "type": "function_call_output",
-                        "call_id": mapped_id,
-                        "output": output_val,
-                    }));
-                }
+                    json!(content_str)
+                };
+                let mapped_id = msg
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .map(|cid| json!(map_wire_tool_id(cid, &tool_id_map)))
+                    .unwrap_or_else(|| msg["callId"].clone());
+                input_items.push(json!({
+                    "type": "function_call_output",
+                    "call_id": mapped_id,
+                    "output": output_val,
+                }));
             }
             _ => {}
         }
@@ -1793,85 +1764,43 @@ mod tests {
     }
 
     #[test]
-    fn layer7_and_synthetic_tool_pair_wire_projection_including_multimodal() {
-        // 1. Layer 7 notices merging into preceding `user` message + non-Layer-7 synthetic pairs
+    fn layer7_and_runtime_event_wire_projection_including_multimodal() {
+        // 1. Layer 7 notices merging into preceding `user` message + native `role: "event"` items
         let payload = json!({
             "model": "deepseek-reasoner",
             "maxOutputTokens": 2048,
             "messages": [
                 {"role": "system", "content": "Sys"},
-                // Compaction anchor synthetic pair
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "cmp_1", "name": "compacted_context_anchor", "arguments": "{\"summaryId\":\"s1\"}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "cmp_1",
+                    "role": "event",
+                    "event": "compacted_context_anchor",
                     "content": "{\"summary\":\"earlier facts\"}",
+                    "meta": {"summaryId": "s1"},
                 },
                 {"role": "user", "content": "User prompt"},
-                // Synthetic inbox delivery with non-empty arguments
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "syn_in", "name": "conversation_inbox_delivery", "arguments": "{\"source\":\"ci\"}"}],
+                    "role": "event",
+                    "event": "conversation_inbox_delivery",
+                    "content": "{\"source\":\"ci\",\"status\":\"green\"}",
+                    "meta": {"internalMeta": "hidden"},
                 },
                 {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_in",
-                    "content": "{\"status\":\"green\"}",
-                },
-                // Synthetic multimodal tool_scheduling_results with empty "{}" args + image part
-                {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "sched_1", "name": "tool_scheduling_results", "arguments": "{}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "sched_1",
+                    "role": "event",
+                    "event": "tool_scheduling_results",
                     "content": "{\"settled\":[{\"name\":\"snap\"}]}",
                     "parts": [
                         {"type": "text", "text": "{\"settled\":[{\"name\":\"snap\"}]}"},
                         {"type": "image", "mediaType": "image/png", "data": "iVBORw0KGgo="},
                     ],
                 },
-                // Two trailing Layer 7 notices in order
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "syn_tb", "name": "task_board_notice", "arguments": "{\"rev\":1}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_tb",
+                    "role": "event",
+                    "event": "task_board_notice",
                     "content": "<task_board>\n[pending] #1 Ship\n</task_board>",
                 },
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "syn_tc", "name": "tool_changes_notice", "arguments": "{}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_tc",
+                    "role": "event",
+                    "event": "tool_changes_notice",
                     "content": "<tool_changes>\nAdded groups: mcp:gh [mcp]\n</tool_changes>",
                 },
             ],
@@ -1881,6 +1810,8 @@ mod tests {
         let serialized = body["input"].to_string();
         assert!(!serialized.contains("\"function_call\""));
         assert!(!serialized.contains("\"function_call_output\""));
+        assert!(!serialized.contains("internalMeta"));
+        assert!(!serialized.contains("summaryId"));
         // Consecutive `user` items (compacted_context_anchor + User prompt + inbox event +
         // multimodal scheduling event + Layer 7 notices) merge via `push_user_parts` into a
         // single `role: "user"` input item.
@@ -1898,7 +1829,7 @@ mod tests {
             u0[2],
             json!({
                 "type": "input_text",
-                "text": "<runtime_event name=\"conversation_inbox_delivery\">\n<arguments>{\"source\":\"ci\"}</arguments>\n<result>{\"status\":\"green\"}</result>\n</runtime_event>",
+                "text": "<runtime_event name=\"conversation_inbox_delivery\">{\"source\":\"ci\",\"status\":\"green\"}</runtime_event>",
             })
         );
         assert_eq!(
@@ -1939,16 +1870,8 @@ mod tests {
                 },
                 {"role": "tool", "callId": "c_real", "content": "ok"},
                 {
-                    "role": "assistant",
-                    "synthetic": true,
-                    "content": "",
-                    "blocks": [],
-                    "toolCalls": [{"id": "syn_tb", "name": "task_board_notice", "arguments": "{}"}],
-                },
-                {
-                    "role": "tool",
-                    "synthetic": true,
-                    "callId": "syn_tb",
+                    "role": "event",
+                    "event": "task_board_notice",
                     "content": "<task_board>\n#1\n</task_board>",
                 },
             ],

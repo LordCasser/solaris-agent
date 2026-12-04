@@ -51,9 +51,7 @@ pub(crate) fn is_valid_protocol_tool_id(id: &str, protocol: WireProtocol) -> boo
 
 /// Deterministic outbound tool ID compliance map (Step 2 of the fixed 4-step L2 pipeline).
 ///
-/// - Scans ONLY real non-synthetic `assistant.toolCalls[].id` and real non-synthetic `role: "tool"`
-///   `callId` values using identical `SyntheticCallsMap` tracking so synthetic IDs never trigger
-///   the slow path.
+/// - Scans ONLY real `assistant.toolCalls[].id` and `role: "tool"` `callId` values.
 /// - Zero-allocation fast path: returns an empty map when every real tool ID is already valid.
 /// - Slow path: maps each invalid real ID in encounter order to `tc_<sha256_24>` (resolving
 ///   collisions against `reserved ∪ allocated` with `_1`, `_2`, ...).
@@ -61,50 +59,33 @@ pub(crate) fn build_protocol_tool_id_map(
     source_msgs: &[Value],
     protocol: WireProtocol,
 ) -> HashMap<String, String> {
-    let mut synthetic_calls = SyntheticCallsMap::new();
     let mut real_ids_order: Vec<String> = Vec::new();
     let mut reserved: HashSet<String> = HashSet::new();
 
     for msg in source_msgs {
-        let role = msg.get("role").and_then(Value::as_str);
-        match role {
+        match msg.get("role").and_then(Value::as_str) {
             Some("assistant") => {
-                let is_synthetic = msg.get("synthetic").and_then(Value::as_bool) == Some(true);
-                let tcs = msg.get("toolCalls").and_then(Value::as_array);
-                let has_tool_calls = tcs.is_some_and(|calls| !calls.is_empty());
-                if is_synthetic && has_tool_calls {
-                    if let Some(calls) = tcs {
-                        record_synthetic_calls(calls, &mut synthetic_calls);
-                    }
-                    continue;
-                }
-                if let Some(calls) = tcs {
-                    clear_real_tool_calls(calls, &mut synthetic_calls);
+                if let Some(calls) = msg.get("toolCalls").and_then(Value::as_array) {
                     for tc in calls {
                         if let Some(id) = tc
                             .get("id")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
+                            && reserved.insert(id.to_owned())
                         {
-                            if reserved.insert(id.to_owned()) {
-                                real_ids_order.push(id.to_owned());
-                            }
+                            real_ids_order.push(id.to_owned());
                         }
                     }
                 }
             }
             Some("tool") => {
-                if resolve_synthetic_tool_projection(msg, "", &mut synthetic_calls).is_some() {
-                    continue;
-                }
                 if let Some(cid) = msg
                     .get("callId")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
+                    && reserved.insert(cid.to_owned())
                 {
-                    if reserved.insert(cid.to_owned()) {
-                        real_ids_order.push(cid.to_owned());
-                    }
+                    real_ids_order.push(cid.to_owned());
                 }
             }
             _ => {}
@@ -176,10 +157,6 @@ pub(crate) fn sanitize_wire_tool_arguments(raw: Option<&Value>) -> String {
     }
 }
 
-/// Map from synthetic tool call ID -> `(tool_name, raw_arguments)` used while projecting
-/// paired `synthetic: true` assistant/tool exchanges onto outbound `user` messages.
-pub(crate) type SyntheticCallsMap = HashMap<String, (String, String)>;
-
 /// Validate a live inline multimodal image part: `type == "image"` with non-empty `mediaType`
 /// AND non-empty `data`.
 pub(crate) fn live_image_part(part: &Value) -> Option<(&str, &str)> {
@@ -202,35 +179,20 @@ pub(crate) fn has_live_image_part(parts: Option<&Vec<Value>>) -> bool {
     parts.is_some_and(|arr| arr.iter().any(|p| live_image_part(p).is_some()))
 }
 
-/// Unconditionally strip ALL trailing transient Layer 7 synthetic notice pairs
+/// Unconditionally strip ALL trailing transient Layer 7 `role: "event"` notices
 /// (`task_board_notice`, `tool_changes_notice`) from `raw_all`, returning
 /// `(durable_messages, notice_texts_in_original_order)`.
-///
-/// Requires `assistant` (`synthetic: true`, single `toolCalls[0]` whose `name` is in
-/// `LAYER7_NOTICE_NAMES` with a non-empty `id`) immediately followed by `tool`
-/// (`synthetic: true` with exact matching `callId`).
 pub(crate) fn strip_trailing_layer7_notices(raw_all: &[Value]) -> (&[Value], Vec<&str>) {
     let mut source_msgs = raw_all;
     let mut trailing_notices: Vec<&str> = Vec::new();
-    while source_msgs.len() >= 2 {
-        let prev = &source_msgs[source_msgs.len() - 2];
-        let tail = &source_msgs[source_msgs.len() - 1];
-        if prev.get("role").and_then(Value::as_str) == Some("assistant")
-            && prev.get("synthetic").and_then(Value::as_bool) == Some(true)
-            && let Some(tcs) = prev.get("toolCalls").and_then(Value::as_array)
-            && tcs.len() == 1
-            && let Some(tname) = tcs[0].get("name").and_then(Value::as_str)
-            && LAYER7_NOTICE_NAMES.contains(&tname)
-            && tail.get("role").and_then(Value::as_str) == Some("tool")
-            && tail.get("synthetic").and_then(Value::as_bool) == Some(true)
-            && tcs[0]
-                .get("id")
+    while let Some(tail) = source_msgs.last() {
+        if tail.get("role").and_then(Value::as_str) == Some("event")
+            && tail
+                .get("event")
                 .and_then(Value::as_str)
-                .is_some_and(|id| {
-                    !id.is_empty() && tail.get("callId").and_then(Value::as_str) == Some(id)
-                })
+                .is_some_and(|ev| LAYER7_NOTICE_NAMES.contains(&ev))
         {
-            source_msgs = &source_msgs[..source_msgs.len() - 2];
+            source_msgs = &source_msgs[..source_msgs.len() - 1];
             if let Some(txt) = tail
                 .get("content")
                 .and_then(Value::as_str)
@@ -246,91 +208,33 @@ pub(crate) fn strip_trailing_layer7_notices(raw_all: &[Value]) -> (&[Value], Vec
     (source_msgs, trailing_notices)
 }
 
-/// Record synthetic assistant tool calls into `synthetic_calls` (`id -> (name, arguments)`).
-pub(crate) fn record_synthetic_calls(calls: &[Value], synthetic_calls: &mut SyntheticCallsMap) {
-    for tc in calls {
-        if let Some(cid) = tc
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let name = tc
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let args = match tc.get("arguments") {
-                Some(Value::String(s)) => s.clone(),
-                Some(v) if !v.is_null() => v.to_string(),
-                _ => String::new(),
-            };
-            synthetic_calls.insert(cid.to_owned(), (name, args));
-        }
-    }
-}
-
-/// Remove real non-synthetic assistant tool call IDs from `synthetic_calls` so stale orphaned
-/// synthetic IDs can never hijack a subsequent real `role: "tool"` receipt.
-pub(crate) fn clear_real_tool_calls(calls: &[Value], synthetic_calls: &mut SyntheticCallsMap) {
-    for tc in calls {
-        if let Some(cid) = tc
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            synthetic_calls.remove(cid);
-        }
-    }
-}
-
-/// Projected outbound representation for a synthetic `role: "tool"` message.
-pub(crate) enum SyntheticToolProjection<'a> {
-    /// `compacted_context_anchor`: emit verbatim anchor content (plus any live images).
+/// Projected outbound representation for a native `role: "event"` message.
+/// Strictly derived from `event` + `content` (+ valid `parts`); `meta` is NEVER serialized on wire.
+pub(crate) enum RuntimeEventProjection<'a> {
+    /// `compacted_context_anchor`: verbatim passthrough of `content` (plus any valid live images).
     RawAnchor { content: &'a str },
-    /// All other synthetic runtime events: wrapped in `<runtime_event name="...">`.
-    RuntimeEvent { text: String },
+    /// All other runtime events: wrapped in `<runtime_event name="...">{content}</runtime_event>`.
+    Wrapped { text: String },
 }
 
-/// If `msg` (`role: "tool"`) is `synthetic: true` or its non-empty `callId` hits
-/// `synthetic_calls`, consume (`.remove(call_id)`) that entry and return its outbound projection.
-pub(crate) fn resolve_synthetic_tool_projection<'a>(
+pub(crate) fn project_runtime_event<'a>(
     msg: &'a Value,
     content_str: &'a str,
-    synthetic_calls: &mut SyntheticCallsMap,
-) -> Option<SyntheticToolProjection<'a>> {
-    let call_id = msg.get("callId").and_then(Value::as_str).unwrap_or_default();
-    let is_synthetic = msg.get("synthetic").and_then(Value::as_bool) == Some(true);
-    let recorded = if !call_id.is_empty() {
-        synthetic_calls.remove(call_id)
-    } else {
-        None
-    };
-    if !is_synthetic && recorded.is_none() {
-        return None;
-    }
-    let (recorded_name, recorded_args) = recorded.unwrap_or_default();
-    let tool_name = if !recorded_name.is_empty() {
-        recorded_name.as_str()
-    } else {
-        msg.get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("runtime_event")
-    };
-    if tool_name == "compacted_context_anchor" {
-        return Some(SyntheticToolProjection::RawAnchor {
+) -> RuntimeEventProjection<'a> {
+    let ev_name = msg
+        .get("event")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("runtime_event");
+    if ev_name == "compacted_context_anchor" {
+        RuntimeEventProjection::RawAnchor {
             content: content_str,
-        });
-    }
-    let trimmed_args = recorded_args.trim();
-    let text = if !trimmed_args.is_empty() && trimmed_args != "{}" {
-        format!(
-            "<runtime_event name=\"{tool_name}\">\n<arguments>{trimmed_args}</arguments>\n<result>{content_str}</result>\n</runtime_event>"
-        )
+        }
     } else {
-        format!("<runtime_event name=\"{tool_name}\">{content_str}</runtime_event>")
-    };
-    Some(SyntheticToolProjection::RuntimeEvent { text })
+        RuntimeEventProjection::Wrapped {
+            text: format!("<runtime_event name=\"{ev_name}\">{content_str}</runtime_event>"),
+        }
+    }
 }
 
 /// Extract plain assistant text from `blocks` (concatenating `type == "text"`) with fallback to
@@ -365,105 +269,69 @@ mod tests {
             live_image_part(&json!({"type": "image", "mediaType": "image/png", "data": "AAAA"})),
             Some(("image/png", "AAAA"))
         );
-        assert!(live_image_part(&json!({"type": "image", "mediaType": "", "data": "AAAA"})).is_none());
-        assert!(live_image_part(&json!({"type": "image", "mediaType": "image/png", "data": ""})).is_none());
+        assert!(
+            live_image_part(&json!({"type": "image", "mediaType": "", "data": "AAAA"})).is_none()
+        );
+        assert!(
+            live_image_part(&json!({"type": "image", "mediaType": "image/png", "data": ""}))
+                .is_none()
+        );
         assert!(live_image_part(&json!({"type": "image", "data": "AAAA"})).is_none());
         assert!(live_image_part(&json!({"type": "text", "text": "hi"})).is_none());
     }
 
     #[test]
-    fn strip_trailing_layer7_notices_preserves_order_and_requires_synthetic_tail() {
+    fn strip_trailing_layer7_notices_strips_consecutive_event_notices_only() {
         let msgs = vec![
             json!({"role": "user", "content": "hi"}),
             json!({
-                "role": "assistant",
-                "synthetic": true,
-                "toolCalls": [{"id": "n1", "name": "task_board_notice", "arguments": "{}"}],
+                "role": "event",
+                "event": "route_handoff",
+                "content": "switch",
             }),
             json!({
-                "role": "tool",
-                "synthetic": true,
-                "callId": "n1",
-                "content": "<task_board/>",
+                "role": "event",
+                "event": "task_board_notice",
+                "content": "<task_board_notice/>",
             }),
             json!({
-                "role": "assistant",
-                "synthetic": true,
-                "toolCalls": [{"id": "n2", "name": "tool_changes_notice", "arguments": "{}"}],
-            }),
-            json!({
-                "role": "tool",
-                "synthetic": true,
-                "callId": "n2",
+                "role": "event",
+                "event": "tool_changes_notice",
                 "content": "<tool_changes/>",
             }),
         ];
         let (durable, notices) = strip_trailing_layer7_notices(&msgs);
-        assert_eq!(durable.len(), 1);
-        assert_eq!(notices, vec!["<task_board/>", "<tool_changes/>"]);
-
-        // Non-synthetic tool tail is NOT stripped.
-        let non_syn = vec![
-            json!({
-                "role": "assistant",
-                "synthetic": true,
-                "toolCalls": [{"id": "n1", "name": "task_board_notice", "arguments": "{}"}],
-            }),
-            json!({
-                "role": "tool",
-                "callId": "n1",
-                "content": "<task_board/>",
-            }),
-        ];
-        let (durable2, notices2) = strip_trailing_layer7_notices(&non_syn);
-        assert_eq!(durable2.len(), 2);
-        assert!(notices2.is_empty());
+        assert_eq!(durable.len(), 2);
+        assert_eq!(notices, vec!["<task_board_notice/>", "<tool_changes/>"]);
     }
 
     #[test]
-    fn synthetic_calls_remove_on_consume_and_clear_on_real_tool_call() {
-        let mut map = SyntheticCallsMap::new();
-        record_synthetic_calls(
-            &[
-                json!({"id": "c_dup", "name": "conversation_inbox_delivery", "arguments": "{\"a\":1}"}),
-                json!({"id": "c_orphan", "name": "compacted_context_anchor", "arguments": "{}"}),
-            ],
-            &mut map,
-        );
-        // Real assistant reuses `c_orphan` -> must clear it so subsequent real tool isn't hijacked.
-        clear_real_tool_calls(
-            &[json!({"id": "c_orphan", "name": "read_file", "arguments": "{}"})],
-            &mut map,
-        );
-        let real_tool = json!({"role": "tool", "callId": "c_orphan", "content": "file data"});
-        assert!(resolve_synthetic_tool_projection(&real_tool, "file data", &mut map).is_none());
-
-        // Consuming `c_dup` removes it so a later non-synthetic tool with the same id is NOT hijacked.
-        let syn_tool = json!({"role": "tool", "synthetic": true, "callId": "c_dup", "content": "ok"});
-        match resolve_synthetic_tool_projection(&syn_tool, "ok", &mut map) {
-            Some(SyntheticToolProjection::RuntimeEvent { text }) => {
-                assert!(text.contains("conversation_inbox_delivery"));
-                assert!(text.contains("<arguments>{\"a\":1}</arguments>"));
+    fn project_runtime_event_passthrough_anchor_and_wraps_others_ignoring_meta() {
+        let anchor = json!({
+            "role": "event",
+            "event": "compacted_context_anchor",
+            "content": "{\"scope\":\"replaced_history_only\"}",
+            "meta": {"secretAudit": "never-on-wire"},
+        });
+        match project_runtime_event(&anchor, anchor["content"].as_str().unwrap()) {
+            RuntimeEventProjection::RawAnchor { content } => {
+                assert_eq!(content, "{\"scope\":\"replaced_history_only\"}");
             }
-            _ => panic!("expected RuntimeEvent"),
+            _ => panic!("expected RawAnchor"),
         }
-        let later_real = json!({"role": "tool", "callId": "c_dup", "content": "real"});
-        assert!(resolve_synthetic_tool_projection(&later_real, "real", &mut map).is_none());
 
-        // Orphan synthetic tool falls back to `msg.name ?? "runtime_event"`.
-        let orphan_named = json!({"role": "tool", "synthetic": true, "callId": "missing", "name": "custom_ev", "content": "body"});
-        match resolve_synthetic_tool_projection(&orphan_named, "body", &mut map) {
-            Some(SyntheticToolProjection::RuntimeEvent { text }) => {
-                assert_eq!(text, "<runtime_event name=\"custom_ev\">body</runtime_event>");
+        let handoff = json!({
+            "role": "event",
+            "event": "route_handoff",
+            "content": "handoff body",
+            "meta": {"fromModel": "p/a", "toModel": "p/b"},
+        });
+        match project_runtime_event(&handoff, "handoff body") {
+            RuntimeEventProjection::Wrapped { text } => {
+                assert_eq!(text, "<runtime_event name=\"route_handoff\">handoff body</runtime_event>");
+                assert!(!text.contains("fromModel"));
             }
-            _ => panic!("expected RuntimeEvent"),
-        }
-        let orphan_unnamed = json!({"role": "tool", "synthetic": true, "callId": "missing2", "content": "body"});
-        match resolve_synthetic_tool_projection(&orphan_unnamed, "body", &mut map) {
-            Some(SyntheticToolProjection::RuntimeEvent { text }) => {
-                assert_eq!(text, "<runtime_event name=\"runtime_event\">body</runtime_event>");
-            }
-            _ => panic!("expected RuntimeEvent"),
+            _ => panic!("expected Wrapped"),
         }
     }
 }

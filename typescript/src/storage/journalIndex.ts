@@ -23,15 +23,24 @@ import type {
 } from '../records/metaIndex.js';
 import { canonicalJson, isJsonObject } from '../util/json.js';
 
-export const INDEX_VERSION = 5;
-export const VALIDATION_FAMILY = 'journal-dense-v5';
+export const INDEX_VERSION = 6;
+export const VALIDATION_FAMILY = 'journal-dense-v6';
 export const PUBLISH_PENDING_BYTES = 1024 * 1024;
 export const PUBLISH_PENDING_BATCHES = 128;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const MAX_LINE_WINDOW = 1024 * 1024 + 1;
-const VALID_ROLES = new Set(['system', 'user', 'assistant', 'tool']);
-const VALID_LIFECYCLE_KINDS = new Set(['turn', 'sideband', 'interaction', 'inbox', 'pending-directive', 'conversation']);
+const VALID_ROLES = new Set(['system', 'user', 'assistant', 'tool', 'event']);
+const VALID_LIFECYCLE_KINDS = new Set([
+  'turn',
+  'sideband',
+  'interaction',
+  'inbox',
+  'pending-directive',
+  'conversation',
+  'delegation',
+  'subtree-close',
+]);
 
 export type IndexRow = {
   readonly seq: number;
@@ -187,8 +196,7 @@ function validateMessageMeta(raw: unknown): MessageMeta {
   if (typeof raw.toolCallCount !== 'number' || !Number.isSafeInteger(raw.toolCallCount) || raw.toolCallCount < 0) throw new Error('message toolCallCount');
   if (typeof raw.contentBytes !== 'number' || !Number.isSafeInteger(raw.contentBytes) || raw.contentBytes < 0) throw new Error('message contentBytes');
   if (typeof raw.preview !== 'string') throw new Error('message preview');
-  if (typeof raw.synthetic !== 'boolean') throw new Error('message synthetic');
-  if (raw.kind !== undefined && raw.kind !== 'interrupt') throw new Error('message kind');
+  if (raw.event !== undefined && (typeof raw.event !== 'string' || raw.event.length === 0)) throw new Error('message event');
   if (raw.imageArtifactRefs !== undefined && !isStringArray(raw.imageArtifactRefs)) throw new Error('message imageArtifactRefs');
   if (raw.callRef !== undefined && typeof raw.callRef !== 'string') throw new Error('message callRef');
   if (raw.name !== undefined && typeof raw.name !== 'string') throw new Error('message name');
@@ -278,6 +286,7 @@ function validateLifecycleMeta(raw: unknown): LifecycleMeta {
   if (raw.instructionPreset !== undefined && typeof raw.instructionPreset !== 'string') throw new Error('lifecycle instructionPreset');
   if (raw.settlePreset !== undefined && typeof raw.settlePreset !== 'string') throw new Error('lifecycle settlePreset');
   if (raw.loadedSkills !== undefined && !isStringArray(raw.loadedSkills)) throw new Error('lifecycle loadedSkills');
+  if (raw.delegatorCid !== undefined && typeof raw.delegatorCid !== 'string') throw new Error('lifecycle delegatorCid');
   return raw as unknown as LifecycleMeta;
 }
 

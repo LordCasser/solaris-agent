@@ -16,6 +16,7 @@ use crate::observation::indexed::{
     project_tool_facts_by_refs, project_tool_facts_from_journal, project_tool_value_from_journal,
     project_turns_in_branch,
 };
+use crate::records::attempt::UsageQuery;
 use crate::session::timeline::list_safe_points as project_safe_points;
 use crate::storage::Journal;
 
@@ -196,9 +197,14 @@ impl SessionInspector {
         })
     }
 
-    /// Zero-pread 5-dimensional usage aggregation across all physical branches.
+    /// Zero-pread `usage-statistics@0.4.0` aggregation across all physical branches.
     pub fn usage(&self, conversation_id: Option<&str>, turn_id: Option<&str>) -> Result<Value> {
-        self.with_inner(|inner| Ok(inner.journal.project_usage(conversation_id, turn_id)))
+        self.with_inner(|inner| inner.journal.project_usage(conversation_id, turn_id))
+    }
+
+    /// Zero-pread `usage-statistics@0.4.0` aggregation with full scope filter (`conversationId` / `turnId` / `purpose`).
+    pub fn usage_query(&self, query: UsageQuery) -> Result<Value> {
+        self.with_inner(|inner| inner.journal.project_usage_query(&query))
     }
 
     /// List safe points visible on the active or specified `branch_id` (`404 branch-not-found` on unknown branch).

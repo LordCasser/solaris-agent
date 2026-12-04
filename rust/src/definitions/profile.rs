@@ -10,7 +10,7 @@ use crate::definitions::skill::{
     DEFAULT_CATALOG_BUDGET_TOKENS, SkillDisclosureMode, is_valid_skill_id, is_valid_skill_pattern,
 };
 use crate::definitions::tool::{
-    ApprovalPolicy, BoxFuture, RESERVED_TOOL_NAMES, ToolDelivery, valid_tool_group_pattern,
+    ApprovalPolicy, BoxFuture, ToolDelivery, is_reserved_tool_name, valid_tool_group_pattern,
     valid_tool_name,
 };
 use crate::errors::{Error, Result};
@@ -1253,7 +1253,7 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
 
     let mut tool_set = HashSet::new();
     for t in &opts.tools {
-        if !valid_tool_name(t) || RESERVED_TOOL_NAMES.contains(&t.as_str()) || !tool_set.insert(t.as_str()) {
+        if !valid_tool_name(t) || is_reserved_tool_name(t) || !tool_set.insert(t.as_str()) {
             return Err(Error::new("invalid-profile", 400));
         }
     }

@@ -1,15 +1,17 @@
-"""Built-in ``conversation_send`` durable inbox delivery, p1./sha256 artifact handoff, and peer wake (Layer 3)."""
+"""Built-in ``conversation_send`` durable inbox delivery, p1./sha256 artifact handoff, and peer wake (Layer 4)."""
 
 from typing import Any, Callable
 
 from ...errors import ServiceError
 from ...records.conversation import inbox_change
-from ..tools.evidence import ARTIFACT_REF_RE, find_accessible_call_for_artifact_ref
+from ..tools.evidence import ARTIFACT_REF_RE, validate_and_resolve_transferred_artifacts
 from .inbox import build_inbox_record
+
+_ALLOWED_SEND_KEYS = frozenset({"targetId", "content", "autoWake", "artifactRefs"})
 
 
 def parse_send_arguments(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or (set(raw) - _ALLOWED_SEND_KEYS):
         raise ServiceError("invalid-arguments")
     target_id = raw.get("targetId")
     content = raw.get("content")
@@ -21,16 +23,11 @@ def parse_send_arguments(raw: Any) -> dict[str, Any]:
         "targetId": target_id,
         "content": content,
         "autoWake": True,
-        "wakeMode": "followUp",
     }
     if "autoWake" in raw and raw["autoWake"] is not None:
         if type(raw["autoWake"]) is not bool:
             raise ServiceError("invalid-arguments")
         out["autoWake"] = raw["autoWake"]
-    if "wakeMode" in raw and raw["wakeMode"] is not None:
-        if raw["wakeMode"] not in ("followUp", "steer"):
-            raise ServiceError("invalid-arguments")
-        out["wakeMode"] = raw["wakeMode"]
     if "artifactRefs" in raw and raw["artifactRefs"] is not None:
         refs = raw["artifactRefs"]
         if not isinstance(refs, list):
@@ -47,42 +44,6 @@ def parse_send_arguments(raw: Any) -> dict[str, Any]:
     return out
 
 
-def _original_producer_call_ref(
-    records: dict[str, Any],
-    caller_id: str,
-    ref: str,
-    matched_call: dict[str, Any],
-) -> str:
-    """Preserve original producer's ``callRef`` across multi-hop inbox forwarding."""
-    if matched_call.get("conversationId") != caller_id:
-        journal = getattr(records, "_journal", None)
-        sec = getattr(journal, "secondary_meta", None) if journal is not None else None
-        if sec is not None:
-            imap = sec.active_inboxes.get(caller_id) or {}
-            for key, (_seq, meta) in imap.items():
-                if meta.get("status") != "delivered" or not meta.get("hasArtifactRefs"):
-                    continue
-                val = records.get(key)
-                if not isinstance(val, dict) or val.get("status") != "delivered":
-                    continue
-                producers = val.get("artifactProducers")
-                if isinstance(producers, dict) and isinstance(producers.get(ref), str) and producers[ref]:
-                    return producers[ref]
-            return str(matched_call.get("callRef") or "")
-
-        prefix = f"conv:{caller_id}:inbox:"
-        for key in records:
-            if not key.startswith(prefix):
-                continue
-            val = records.get(key)
-            if not isinstance(val, dict) or val.get("status") != "delivered":
-                continue
-            producers = val.get("artifactProducers")
-            if isinstance(producers, dict) and isinstance(producers.get(ref), str) and producers[ref]:
-                return producers[ref]
-    return str(matched_call.get("callRef") or "")
-
-
 def run_conversation_send_locked(
     args: dict[str, Any],
     *,
@@ -94,7 +55,7 @@ def run_conversation_send_locked(
     wake_target: Callable[[str, str], bool],
     is_target_closing: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Persist inbox delivery & trigger peer wake atomically inside ``commit_lock`` (P0-7, P0-9)."""
+    """Persist inbox delivery & trigger peer wake atomically inside ``commit_lock``."""
     target_id = args["targetId"]
     if target_id == caller_id:
         raise ServiceError("self-target-forbidden", 400, {"conversationId": caller_id})
@@ -116,21 +77,14 @@ def run_conversation_send_locked(
 
     # Sender MUST hold access to EVERY handed-off artifactRef (p1.<sha256> or <sha256>).
     artifact_refs = args.get("artifactRefs") or []
-    artifact_producers: dict[str, str] = {}
-    for ref in artifact_refs:
-        if ARTIFACT_REF_RE.fullmatch(ref) is None:
-            raise ServiceError("invalid-input", 400, {"field": "artifactRefs", "artifactRef": ref})
-        call_rec, _digest = find_accessible_call_for_artifact_ref(records, caller_id, ref)
-        if call_rec is None:
-            raise ServiceError("artifact-not-found", 404, {"artifactRef": ref})
-        prod_ref = _original_producer_call_ref(records, caller_id, ref, call_rec)
-        if prod_ref:
-            artifact_producers[ref] = prod_ref
+    artifact_producers = validate_and_resolve_transferred_artifacts(records, caller_id, artifact_refs)
 
+    auto_wake = bool(args.get("autoWake", True))
     rec = build_inbox_record(
         sender_id=caller_id,
         target_id=target_id,
         content=args["content"],
+        auto_wake=auto_wake,
         artifact_refs=artifact_refs or None,
         artifact_producers=artifact_producers or None,
         call_ref=call_ref,
@@ -138,8 +92,8 @@ def run_conversation_send_locked(
     commit_changes([inbox_change(target_id, rec)])
 
     woke = False
-    if args.get("autoWake", True):
-        woke = bool(wake_target(target_id, args.get("wakeMode", "followUp")))
+    if auto_wake:
+        woke = bool(wake_target(target_id, "followUp"))
 
     return {
         "targetId": target_id,

@@ -7,6 +7,7 @@ import {
   parseMessageKey,
   parseTurnKey,
   SIDEBAND_PREFIX,
+  SUBTREE_CLOSE_PREFIX,
   type CompactionViewRecord,
 } from './conversation.js';
 import { INTERACTION_PREFIX } from './interaction.js';
@@ -61,7 +62,8 @@ export type OpenWork = {
   queuedInputs: number;
   pendingInteractions: number;
   inFlightSidebands: number;
-  pendingBackfills: number;
+  pendingEvents: number;
+  openDelegations: number;
   closing: boolean;
 };
 
@@ -126,7 +128,8 @@ export function hasOpenWork(work: OpenWork): boolean {
     || work.queuedInputs !== 0
     || work.pendingInteractions !== 0
     || work.inFlightSidebands !== 0
-    || work.pendingBackfills !== 0
+    || work.pendingEvents !== 0
+    || work.openDelegations !== 0
     || work.closing;
 }
 
@@ -290,7 +293,7 @@ export function resolveEffectiveCompactionView(
 }
 
 /** Check whether a branch record snapshot is completely quiescent across all conversations, calls,
- *  attempts, interactions, sidebands, staged backfills, and inbox/directive queues. */
+ *  attempts, interactions, sidebands, staged events, open delegations, and inbox/directive queues. */
 export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
   const metaView = getBranchMetaView(records);
   if (metaView !== undefined) {
@@ -299,7 +302,7 @@ export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
       const value = records.get(key);
       if (!isJsonObject(value)) continue;
       if (value.lifecycle === 'active') return false;
-      if (Array.isArray(value.stagedBackfills) && value.stagedBackfills.length > 0) return false;
+      if (Array.isArray(value.stagedEvents) && value.stagedEvents.length > 0) return false;
     }
     for (const slot of metaView.lifecycleByKind('turn')) {
       if (slot.meta.status === 'running') return false;
@@ -321,6 +324,12 @@ export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
     }
     for (const slot of metaView.lifecycleByKind('pending-directive')) {
       if (slot.meta.status === 'queued') return false;
+    }
+    for (const slot of metaView.lifecycleByKind('delegation')) {
+      if (slot.meta.status === 'queued' || slot.meta.status === 'running') return false;
+    }
+    for (const slot of metaView.lifecycleByKind('subtree-close')) {
+      if (slot.meta.status === 'closing') return false;
     }
     const calls = new Set<string>();
     const receipts = new Set<string>();
@@ -347,15 +356,17 @@ export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
     const isAttempt = !isConv && !isTurn && !isCall && id.startsWith('attempt:');
     const isInter = !isConv && !isTurn && !isCall && !isAttempt && id.startsWith(INTERACTION_PREFIX);
     const isSideband = !isConv && !isTurn && !isCall && !isAttempt && !isInter && id.startsWith(SIDEBAND_PREFIX);
-    const isInbox = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && id.includes(':inbox:');
-    const isDirective = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isInbox && id.includes(':pending-directive:');
-    const isMsg = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isInbox && !isDirective && parseMessageKey(id) !== null;
-    if (!isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isInbox && !isDirective && !isMsg) continue;
+    const isDelegation = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && id.startsWith('delegation:');
+    const isSubtreeClose = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && id.startsWith(SUBTREE_CLOSE_PREFIX);
+    const isInbox = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && id.includes(':inbox:');
+    const isDirective = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isInbox && id.includes(':pending-directive:');
+    const isMsg = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isInbox && !isDirective && parseMessageKey(id) !== null;
+    if (!isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isInbox && !isDirective && !isMsg) continue;
     const value = records.get(id);
     if (!isJsonObject(value)) continue;
     if (isConv) {
       if (value.lifecycle === 'active') return false;
-      if (Array.isArray(value.stagedBackfills) && value.stagedBackfills.length > 0) return false;
+      if (Array.isArray(value.stagedEvents) && value.stagedEvents.length > 0) return false;
     } else if (isTurn) {
       if (value.status === 'running') return false;
     } else if (isCall) {
@@ -366,6 +377,10 @@ export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
       if (value.status === 'pending') return false;
     } else if (isSideband) {
       if (value.status === 'running') return false;
+    } else if (isDelegation) {
+      if (value.status === 'queued' || value.status === 'running') return false;
+    } else if (isSubtreeClose) {
+      if (value.status === 'closing') return false;
     } else if (isInbox) {
       if (value.status === 'queued') return false;
     } else if (isDirective) {

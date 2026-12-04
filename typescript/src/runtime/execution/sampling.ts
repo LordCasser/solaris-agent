@@ -299,12 +299,28 @@ export async function executeSamplingPhase(
           } else {
             streamController.signal.addEventListener('abort', onCompactAbort, { once: true });
           }
-          const deadlineTimer = remainingTurnMs !== undefined
-            ? setTimeout(() => {
-                if (!compactAbort.signal.aborted) compactAbort.abort(new ServiceError('deadline'));
-              }, Math.max(0, remainingTurnMs))
-            : undefined;
-          deadlineTimer?.unref?.();
+          let deadlineFired = false;
+          let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+          const armDeadline = (): void => {
+            if (deadlineTimer !== undefined) {
+              clearTimeout(deadlineTimer);
+              deadlineTimer = undefined;
+            }
+            if (compactAbort.signal.aborted) return;
+            const rem = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+            if (rem === undefined) return;
+            if (rem <= 0) {
+              deadlineFired = true;
+              compactAbort.abort(new ServiceError('deadline'));
+              return;
+            }
+            deadlineTimer = setTimeout(() => {
+              deadlineTimer = undefined;
+              armDeadline();
+            }, rem);
+            deadlineTimer.unref?.();
+          };
+          armDeadline();
 
           let outcomeCompacted = false;
           try {
@@ -330,7 +346,7 @@ export async function executeSamplingPhase(
             return { kind: 'retry-boundary', overflowRetried };
           }
           const postRemainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
-          if (postRemainingMs !== undefined && postRemainingMs <= 0) {
+          if (deadlineFired || (postRemainingMs !== undefined && postRemainingMs <= 0)) {
             throw new ServiceError('turn-duration-exceeded', 408, {
               limit: turnDurationLimit,
               actual: ctx.quotaTracker.elapsedComputeMs(),

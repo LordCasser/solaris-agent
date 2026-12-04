@@ -263,6 +263,7 @@ impl Drop for PendingOpenGuard {
 /// Owned snapshot of `AgentServer` fields needed to build a `Session` inside `spawn_blocking`.
 pub(super) struct SessionBuildContext {
     pub(super) surface: Arc<std::sync::RwLock<Arc<crate::surface::HostSurfaceSnapshot>>>,
+    pub(super) binding_fallback: Arc<crate::surface::BindingFallbackPolicy>,
     pub(super) in_flight_tools: Arc<crate::surface::InFlightToolTracker>,
     pub(super) resolve_credential: crate::session::CredentialResolverFn,
     pub(super) resolve_spawn: Option<crate::definitions::ResolveSpawnFn>,
@@ -295,6 +296,7 @@ impl SessionBuildContext {
         session_id: &str,
         paths: &SessionPaths,
         cancel_flag: Option<Arc<AtomicBool>>,
+        is_cold_open: bool,
     ) -> Result<(Arc<Session>, Arc<AtomicBool>)> {
         let journal = Journal::open_with(
             &paths.journal_path,
@@ -326,6 +328,7 @@ impl SessionBuildContext {
             journal,
             paths.artifacts_dir.clone(),
             Arc::clone(&self.surface),
+            Arc::clone(&self.binding_fallback),
             Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
             self.resolve_spawn.clone(),
@@ -333,6 +336,7 @@ impl SessionBuildContext {
             self.on_interaction.clone(),
             Some(on_closing),
             Some(on_close),
+            is_cold_open,
         );
         Ok((session, registered))
     }
@@ -465,6 +469,7 @@ impl AgentServer {
     pub(super) fn build_context(&self) -> SessionBuildContext {
         SessionBuildContext {
             surface: Arc::clone(&self.surface),
+            binding_fallback: Arc::clone(&self.binding_fallback),
             in_flight_tools: Arc::clone(&self.in_flight_tools),
             resolve_credential: Arc::clone(&self.resolve_credential),
             resolve_spawn: self.resolve_spawn.clone(),

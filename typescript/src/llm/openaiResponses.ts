@@ -10,17 +10,14 @@ import {
 import { ModelError } from '../errors/modelError.js';
 import {
   buildProtocolToolIdMap,
-  clearRealToolCalls,
   extractAssistantText,
   hasLiveImagePart,
   isSameOriginModel,
   liveImagePart,
   mapToolCallId,
-  recordSyntheticCalls,
-  resolveSyntheticToolProjection,
+  projectRuntimeEvent,
   sanitizeWireToolArguments,
   stripTrailingLayer7Notices,
-  type SyntheticCallEntry,
 } from './projection.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import type { SseEvent } from './sse.js';
@@ -191,7 +188,6 @@ export function wireOpenaiResponsesInput(
 
   const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
   const toolIdMap = buildProtocolToolIdMap(durableMessages, 'openai-responses');
-  const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
   for (const message of durableMessages) {
     if (message.role === 'system') {
@@ -202,24 +198,26 @@ export function wireOpenaiResponsesInput(
       pushUserParts(input, encodeUserContent(message));
       continue;
     }
-    if (message.role === 'assistant') {
-      if (message.synthetic === true && message.toolCalls !== undefined && message.toolCalls.length > 0) {
-        recordSyntheticCalls(message.toolCalls, syntheticCalls);
-        const text = extractAssistantText(message);
-        if (text.length > 0) {
-          input.push({
-            type: 'message',
-            role: 'assistant',
-            content: [{ type: 'output_text', text }],
+    if (message.role === 'event') {
+      const projected = projectRuntimeEvent(message);
+      const parts: Array<Record<string, unknown>> = [];
+      for (const part of projected.parts) {
+        if (part.type === 'text') {
+          if (part.text.length > 0) parts.push({ type: 'input_text', text: part.text });
+        } else {
+          parts.push({
+            type: 'input_image',
+            image_url: `data:${part.image.mediaType};base64,${part.image.data}`,
           });
         }
-        continue;
       }
-
-      if (message.synthetic !== true) {
-        clearRealToolCalls(message.toolCalls, syntheticCalls);
-      }
-
+      pushUserParts(
+        input,
+        parts.length > 0 ? parts : [{ type: 'input_text', text: projected.text }],
+      );
+      continue;
+    }
+    if (message.role === 'assistant') {
       const finalText = extractAssistantText(message);
       const hasToolCalls = message.toolCalls !== undefined && message.toolCalls.length > 0;
       const hasFollowingOutput = finalText.length > 0 || hasToolCalls;
@@ -286,25 +284,6 @@ export function wireOpenaiResponsesInput(
       continue;
     }
     if (message.role === 'tool') {
-      const projected = resolveSyntheticToolProjection(message, syntheticCalls);
-      if (projected !== null) {
-        const parts: Array<Record<string, unknown>> = [];
-        for (const part of projected.parts) {
-          if (part.type === 'text') {
-            if (part.text.length > 0) parts.push({ type: 'input_text', text: part.text });
-          } else {
-            parts.push({
-              type: 'input_image',
-              image_url: `data:${part.image.mediaType};base64,${part.image.data}`,
-            });
-          }
-        }
-        pushUserParts(
-          input,
-          parts.length > 0 ? parts : [{ type: 'input_text', text: projected.text }],
-        );
-        continue;
-      }
       input.push({
         type: 'function_call_output',
         call_id: mapToolCallId(message.callId, toolIdMap),

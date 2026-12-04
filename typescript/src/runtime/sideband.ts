@@ -27,11 +27,11 @@ import {
   type SidebandRunRecord,
 } from '../records/conversation.js';
 import {
-  buildSyntheticExchange,
-  materializeSyntheticMessages,
-  type SyntheticExchangeRecord,
-  type SyntheticExchangeSpec,
-} from '../records/synthetic.js';
+  buildRuntimeEventFromSpec,
+  materializeRuntimeEvents,
+  type RuntimeEventSpec,
+  type StagedRuntimeEventRecord,
+} from '../records/runtimeEvent.js';
 import { newRef } from '../util/ids.js';
 import { clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
@@ -70,7 +70,7 @@ export type SidebandSnapshot = {
 /** Single-use commit handle supplied only to `SidebandSpec.onComplete`. */
 export type SidebandCommit = {
   readonly snapshot: SidebandSnapshot;
-  recordSyntheticExchange(spec: SyntheticExchangeSpec): void;
+  recordEvent(spec: RuntimeEventSpec): void;
   commitCompactionView(view: CompactionViewRecord): boolean;
   setConversationMeta(namespace: string, value: Record<string, unknown>): void;
 };
@@ -78,7 +78,7 @@ export type SidebandCommit = {
 /** Internal controller backing one `SidebandCommit` instance. */
 export class SidebandCommitController {
   private sealed = false;
-  private readonly syntheticSpecs: SyntheticExchangeSpec[] = [];
+  private readonly eventSpecs: RuntimeEventSpec[] = [];
   private stagedCompactionView: CompactionViewRecord | null = null;
   private readonly metaUpdates = new Map<string, Record<string, unknown>>();
 
@@ -91,7 +91,7 @@ export class SidebandCommitController {
   get handle(): SidebandCommit {
     return {
       snapshot: this.snapshot,
-      recordSyntheticExchange: spec => this.recordSyntheticExchange(spec),
+      recordEvent: spec => this.recordEvent(spec),
       commitCompactionView: view => this.commitCompactionView(view),
       setConversationMeta: (namespace, value) => this.setConversationMeta(namespace, value),
     };
@@ -99,7 +99,7 @@ export class SidebandCommitController {
 
   private assertOpen(): void {
     if (this.sealed) {
-      throw new ServiceError('sideband-commit-closed', 409);
+      throw new ServiceError('sideband-sealed', 409);
     }
   }
 
@@ -108,14 +108,16 @@ export class SidebandCommitController {
   }
 
   hasStagedChanges(): boolean {
-    return this.syntheticSpecs.length > 0
+    return this.eventSpecs.length > 0
       || this.stagedCompactionView !== null
       || this.metaUpdates.size > 0;
   }
 
-  recordSyntheticExchange(spec: SyntheticExchangeSpec): void {
+  recordEvent(spec: RuntimeEventSpec): void {
     this.assertOpen();
-    this.syntheticSpecs.push(clone(spec));
+    // Eagerly validate persistent 9-kind whitelist and persistability inside `onComplete`.
+    buildRuntimeEventFromSpec(spec);
+    this.eventSpecs.push(clone(spec));
   }
 
   commitCompactionView(view: CompactionViewRecord): boolean {
@@ -173,16 +175,19 @@ export class SidebandCommitController {
       }
     }
 
-    if (this.syntheticSpecs.length > 0) {
-      const exchanges: SyntheticExchangeRecord[] = this.syntheticSpecs.map(spec => buildSyntheticExchange(spec, stamp));
-      if (updated.lifecycle === 'active') {
+    if (this.eventSpecs.length > 0) {
+      const events: StagedRuntimeEventRecord[] = this.eventSpecs.map(spec => buildRuntimeEventFromSpec(spec, stamp));
+      if (updated.lifecycle === 'active' || updated.lifecycle === 'paused') {
         updated = {
           ...updated,
-          stagedBackfills: [...updated.stagedBackfills, ...exchanges],
+          stagedEvents: [...updated.stagedEvents, ...events],
         };
         convDirty = true;
       } else {
-        const materialized = materializeSyntheticMessages(exchanges, updated.messageCount, stamp);
+        const materialized = materializeRuntimeEvents({
+          events,
+          startIndex: updated.messageCount,
+        });
         for (const msg of materialized) {
           changes.push(messageChange(updated.conversationId, msg));
         }
@@ -228,6 +233,13 @@ export type SidebandExplicitFlags = {
   readonly maxOutputTokens?: boolean;
 };
 
+/** Internal-only execution options for `runConversationSideband` (NOT part of public `SidebandSpec`). */
+export type InternalSidebandOptions = {
+  readonly explicitFlags?: SidebandExplicitFlags;
+  /** Pre-fitted snapshot override (used by compaction prefix budget fitting). */
+  readonly snapshotOverride?: SidebandSnapshot;
+};
+
 export type SidebandSpec<TOutput = string> = {
   readonly kind: string;
   readonly directivePrompt: string | ((snapshot: SidebandSnapshot) => string);
@@ -235,7 +247,6 @@ export type SidebandSpec<TOutput = string> = {
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
-  readonly explicitFlags?: SidebandExplicitFlags;
   readonly toolsMode?: SidebandToolsMode;
   readonly signal?: AbortSignal;
   readonly onComplete?: (output: TOutput, commit: SidebandCommit) => void | Promise<void>;
@@ -332,11 +343,11 @@ function parseStructuredOutput(rawText: string, schema: Record<string, unknown>)
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    throw new ServiceError('invalid-sideband-output', 422, { reason: 'invalid-json' });
+    throw new ServiceError('invalid-output', 400, { reason: 'invalid-json' });
   }
   const violation = argumentViolation(schema as Schema, parsed, 'output', '$');
   if (violation !== null) {
-    throw new ServiceError('invalid-sideband-output', 422, {
+    throw new ServiceError('invalid-output', 400, {
       field: violation.field,
       expected: violation.expected,
       message: violation.message,
@@ -349,6 +360,7 @@ function parseStructuredOutput(rawText: string, schema: Record<string, unknown>)
 export async function runConversationSideband<TOutput = string>(
   port: SidebandPort,
   spec: SidebandSpec<TOutput>,
+  internal?: InternalSidebandOptions,
 ): Promise<SidebandOutcome<TOutput>> {
   const toolsMode: SidebandToolsMode = spec.toolsMode ?? 'inherit';
   if (toolsMode !== 'inherit' && toolsMode !== 'disabled') {
@@ -371,7 +383,7 @@ export async function runConversationSideband<TOutput = string>(
 
   port.onSidebandStart(runId);
   try {
-    const snapshot = port.captureSnapshot();
+    const snapshot = internal?.snapshotOverride ?? port.captureSnapshot();
     const promptText = typeof spec.directivePrompt === 'function'
       ? spec.directivePrompt(snapshot)
       : spec.directivePrompt;
@@ -384,7 +396,7 @@ export async function runConversationSideband<TOutput = string>(
       spec.maxOutputTokens,
       spec.effort,
       spec.kind,
-      spec.explicitFlags,
+      internal?.explicitFlags,
     );
     const historyMessages = toolsMode === 'disabled'
       ? foldToolHistoryToPlainText(snapshot.messages)
@@ -671,9 +683,9 @@ export async function runConversationSideband<TOutput = string>(
       if (deferredToCloseBarrier || alreadyClosed) {
         throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
       }
-      if (error instanceof ServiceError && error.code === 'invalid-sideband-output') {
+      if (error instanceof ServiceError && error.code === 'invalid-output') {
         const baseDetails = isJsonObject(error.details) ? error.details : {};
-        throw new ServiceError('invalid-sideband-output', error.status, {
+        throw new ServiceError('invalid-output', 400, {
           ...baseDetails,
           stopReason: result.stop,
         });
@@ -681,56 +693,123 @@ export async function runConversationSideband<TOutput = string>(
       throw error;
     }
 
-    // Stage 3: Single-use sealed `onComplete` executed OUTSIDE commitMutex (prevents host reentrancy deadlocks).
-    const controller = new SidebandCommitController(
-      snapshot,
-      () => port.currentBranchId(),
-      () => port.currentCompactionView(),
-    );
-    try {
-      if (spec.onComplete !== undefined) {
-        await spec.onComplete(parsedOutput, controller.handle);
-      }
-    } finally {
-      controller.seal();
-    }
-
     let committed = false;
     let commitSeq = 0;
-    let closedBeforeStage3Commit = false;
-    await port.runWithCommitLock(async () => {
-      if (isCompactionDeferredToCloseBarrier()) {
-        throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
-      }
-      if (isCompactionAlreadyClosed()) {
+
+    if (spec.onComplete === undefined) {
+      let closedBeforeStage3Commit = false;
+      await port.runWithCommitLock(async () => {
+        if (isCompactionDeferredToCloseBarrier()) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+        }
+        if (isCompactionAlreadyClosed()) {
+          commitSeq = port.commitChanges([
+            sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }),
+            { id: `request:${requestRef}`, value: completedRequest },
+            { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
+          ]);
+          closedBeforeStage3Commit = true;
+          return;
+        }
         commitSeq = port.commitChanges([
-          sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }),
+          sidebandChange({ ...runningRun, status: 'completed', finishedAt: now() }),
           { id: `request:${requestRef}`, value: completedRequest },
           { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
         ]);
-        closedBeforeStage3Commit = true;
-        return;
+      });
+      if (closedBeforeStage3Commit) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
       }
-      const liveConv = port.currentConversation();
-      const liveBranch = port.currentBranchId();
-      const liveView = port.currentCompactionView();
-      const staged = controller.buildChanges(liveConv, liveBranch, liveView, port.isClosing?.() === true);
+    } else {
+      // Stage 3a: Atomically commit `request.result` + `attempt(status: 'succeeded')` (and publish `usage`)
+      // BEFORE invoking host `onComplete`, so succeeded model cost/result is never lost if `onComplete` throws.
+      let closedBeforeResultCommit = false;
+      await port.runWithCommitLock(async () => {
+        if (isCompactionDeferredToCloseBarrier()) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+        }
+        if (isCompactionAlreadyClosed()) {
+          commitSeq = port.commitChanges([
+            sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }),
+            { id: `request:${requestRef}`, value: completedRequest },
+            { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
+          ]);
+          closedBeforeResultCommit = true;
+          return;
+        }
+        commitSeq = port.commitChanges([
+          { id: `request:${requestRef}`, value: completedRequest },
+          { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
+        ]);
+      });
+      if (closedBeforeResultCommit) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+      }
 
-      const baseChanges: Change[] = [
-        sidebandChange({ ...runningRun, status: 'completed', finishedAt: now() }),
-        { id: `request:${requestRef}`, value: completedRequest },
-        { id: `attempt:${requestRef}:${attemptNumber}`, value: succeeded },
-      ];
-      if (staged !== null && staged.changes.length > 0) {
-        commitSeq = port.commitChanges([...baseChanges, ...staged.changes]);
-        committed = true;
-        port.onCommitted?.(staged.updatedConversation, staged.committedView);
-      } else {
-        commitSeq = port.commitChanges(baseChanges);
+      // Stage 3b: Single-use sealed `onComplete` executed OUTSIDE commitMutex (prevents host reentrancy deadlocks).
+      const controller = new SidebandCommitController(
+        snapshot,
+        () => port.currentBranchId(),
+        () => port.currentCompactionView(),
+      );
+      let onCompleteError: unknown;
+      let onCompleteFailed = false;
+      try {
+        await spec.onComplete(parsedOutput, controller.handle);
+      } catch (err) {
+        onCompleteFailed = true;
+        onCompleteError = err;
+      } finally {
+        controller.seal();
       }
-    });
-    if (closedBeforeStage3Commit) {
-      throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+
+      if (onCompleteFailed) {
+        // Settle `sideband:<runId>` to `status: 'failed'` (leaving already-committed `request` + `attempt(succeeded)`
+        // untouched) so no `'running'` sideband residue ever poisons `pointReady()` / `rewind` / `rebind`.
+        try {
+          await port.runWithCommitLock(async () => {
+            if (isCompactionDeferredToCloseBarrier()) return;
+            const status = isCompactionAlreadyClosed() ? 'cancelled' : 'failed';
+            port.commitChanges([
+              sidebandChange({ ...runningRun, status, finishedAt: now() }),
+            ]);
+          });
+        } catch {
+          // Best-effort settlement if session is closing.
+        }
+        throw onCompleteError;
+      }
+
+      // Stage 3c: Commit `sideband(completed)` + staged writeback changes in one atomic batch.
+      let closedBeforeStage3Commit = false;
+      await port.runWithCommitLock(async () => {
+        if (isCompactionDeferredToCloseBarrier()) {
+          throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+        }
+        if (isCompactionAlreadyClosed()) {
+          commitSeq = port.commitChanges([
+            sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }),
+          ]);
+          closedBeforeStage3Commit = true;
+          return;
+        }
+        const liveConv = port.currentConversation();
+        const liveBranch = port.currentBranchId();
+        const liveView = port.currentCompactionView();
+        const staged = controller.buildChanges(liveConv, liveBranch, liveView, port.isClosing?.() === true);
+
+        const completedSideband = sidebandChange({ ...runningRun, status: 'completed', finishedAt: now() });
+        if (staged !== null && staged.changes.length > 0) {
+          commitSeq = port.commitChanges([completedSideband, ...staged.changes]);
+          committed = true;
+          port.onCommitted?.(staged.updatedConversation, staged.committedView);
+        } else {
+          commitSeq = port.commitChanges([completedSideband]);
+        }
+      });
+      if (closedBeforeStage3Commit) {
+        throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
+      }
     }
 
     return {

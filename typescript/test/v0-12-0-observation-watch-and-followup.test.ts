@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getSessionJournalForInternal } from '../src/session/session.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -330,8 +331,8 @@ test('v0.12.0 Pillar A2 & A3: consecutive queued binding-only followUps absorb s
   assert.equal(seenModels.at(-1), 'm2', 'Inbox turn immediately used m2');
   assert.equal(seenEfforts.at(-1), 'high', 'Inbox turn immediately used effort=high');
   assert.ok(
-    main.rawMessages().some(m => m.synthetic === true && m.content.includes('wake-tick')),
-    'inbox event delivered as synthetic exchange',
+    main.rawMessages().some(m => m.role === 'event' && m.event === 'conversation_inbox_delivery' && m.content.includes('wake-tick')),
+    'inbox event delivered as native role=event',
   );
 
   await session.close();
@@ -831,7 +832,7 @@ test('v0.12.0 Pillar B: callId, P1-3 marker classification (<=4KiB / >4KiB / >64
   await session.close();
 });
 
-test('v0.12.0 Pillar B (P1-2): stop === length MUST NOT mark schedule.delivered = true', async t => {
+test('v0.12.0 / v0.19.0 Pillar B (P1-2): late tool_scheduling_results persists atomically in BoundaryCommit with schedule.delivered = true and survives stop === length without duplicate delivery', async t => {
   const dataDir = tempDataDir(t, 'solaris-v012-b-len-');
   const provider = twoModelProvider();
   const slowGate = Promise.withResolvers<void>();
@@ -856,9 +857,8 @@ test('v0.12.0 Pillar B (P1-2): stop === length MUST NOT mark schedule.delivered 
   });
 
   let step = 0;
-  let deliveredAfterLengthStep: boolean | undefined = true;
-  let sessionRef: Awaited<ReturnType<Awaited<ReturnType<typeof createAgentServer>>['createSession']>> | null = null;
-  const protocol = new MockProtocol(() => {
+  let sawLateEventInStep3 = false;
+  const protocol = new MockProtocol(req => {
     step += 1;
     if (step === 1) {
       return {
@@ -874,14 +874,10 @@ test('v0.12.0 Pillar B (P1-2): stop === length MUST NOT mark schedule.delivered 
       slowGate.resolve();
       return { text: '', stop: 'tools', toolCalls: [{ id: 'c_tick', name: 'search_skills', arguments: '{"query":"x"}' }] };
     }
-    if (step === 3) {
-      // Truncated reply `stop: 'length'` MUST NOT adopt late results as delivered!
-      return { text: 'truncated...', stop: 'length' };
-    }
-    // Step 4 runs ONLY because step 3's stop='length' did NOT adopt the late result;
-    // snapshot persisted schedule.delivered RIGHT NOW before adopting on stop='stop'!
-    deliveredAfterLengthStep = sessionRef!.toolFacts({ includeValues: false }).find(f => f.callId === 'c_len')?.schedule?.delivered;
-    return { text: 'finally-adopted', stop: 'stop' };
+    sawLateEventInStep3 = req.payload.messages.some(
+      m => m.role === 'event' && m.event === 'tool_scheduling_results' && m.content.includes('c_len'),
+    );
+    return { text: 'truncated...', stop: 'length' };
   });
 
   const server = await createAgentServer({
@@ -903,16 +899,19 @@ test('v0.12.0 Pillar B (P1-2): stop === length MUST NOT mark schedule.delivered 
   t.after(() => server.close());
 
   const session = await server.createSession({ sessionId: 'b-len', profileId: 'main' });
-  sessionRef = session;
   await session.submit('go');
   await slowStarted.promise;
   await session.whenIdle();
 
-  assert.equal(step, 4, 'turn must retry after stop=length because late result was not adopted');
-  assert.equal(deliveredAfterLengthStep, undefined, 'stop=length must NEVER persist schedule.delivered=true');
+  assert.equal(step, 3, 'late result already persisted at BoundaryCommit before Step 3; stop=length completes without duplicate delivery');
+  assert.equal(sawLateEventInStep3, true, 'Step 3 receives persisted role=event tool_scheduling_results');
   const fact = session.toolFacts({ includeValues: false }).find(f => f.callId === 'c_len')!;
   assert.equal(fact.schedule?.ack, 'running');
-  assert.equal(fact.schedule?.delivered, true, 'subsequent stop=stop adopts late result and persists schedule.delivered=true');
+  assert.equal(fact.schedule?.delivered, true, 'BoundaryCommit atomically marks schedule.delivered=true alongside role=event');
+  const schedEvents = session.conversations.foreground().rawMessages().filter(
+    m => m.role === 'event' && m.event === 'tool_scheduling_results',
+  );
+  assert.equal(schedEvents.length, 1, 'persisted exactly once with zero duplicates');
   await session.close();
 });
 
@@ -1144,9 +1143,9 @@ test('v0.12.0 Pillar C: zero-disk-I/O artifactSource & ArtifactSlice.source acro
   const evFile = join(dataDir, 'sessions', 'c-sess', 'artifacts', `${cEv1.artifactRef!}.json`);
   assert.equal(existsSync(evFile), true);
   unlinkSync(evFile);
-  const beforePreads = session.journal.getReadStats().preadCount;
+  const beforePreads = getSessionJournalForInternal(session).getReadStats().preadCount;
   const zeroIoSource: ArtifactSource | null = session.artifactSource(cEv1.artifactRef!, { branchId: branchA });
-  const afterPreads = session.journal.getReadStats().preadCount;
+  const afterPreads = getSessionJournalForInternal(session).getReadStats().preadCount;
   assert.deepEqual(zeroIoSource, evSrc, 'artifactSource must succeed with 0 disk reads even when artifact file is deleted');
   assert.equal(afterPreads, beforePreads, 'artifactSource must perform 0 journal body preads');
   // Meanwhile readArtifact MUST fail 503 artifact-unavailable because the file is missing!
@@ -1198,7 +1197,7 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
         yield {
           type: 'result',
           text: JSON.stringify({
-            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted summary.' }],
+            spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted summary.', preservedRefs: null }],
           }),
           stop: 'stop',
         };

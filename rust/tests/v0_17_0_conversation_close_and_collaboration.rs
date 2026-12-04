@@ -91,7 +91,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
                 return Ok(tool_reply(vec![json!({
                     "id": "sp_ephem",
                     "name": "conversation_spawn",
-                    "arguments": "{\"profileId\":\"ephem\",\"conversationId\":\"c_ephem\",\"initialMessage\":\"go\"}"
+                    "arguments": "{\"profileId\":\"ephem\",\"conversationId\":\"c_ephem\",\"prompt\":\"go\"}"
                 })]));
             }
         }
@@ -114,7 +114,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
                 3 => Ok(tool_reply(vec![json!({
                     "id": "sp_p1",
                     "name": "conversation_spawn",
-                    "arguments": "{\"profileId\":\"persist\",\"conversationId\":\"c_p1\",\"initialMessage\":\"hi\"}"
+                    "arguments": "{\"profileId\":\"persist\",\"conversationId\":\"c_p1\",\"prompt\":\"hi\"}"
                 })])),
                 // 4. Wait for c_p1 to finish (idle)
                 4 => Ok(tool_reply(vec![json!({
@@ -126,7 +126,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
                 5 => Ok(tool_reply(vec![json!({
                     "id": "sp_p2_blocked",
                     "name": "conversation_spawn",
-                    "arguments": "{\"profileId\":\"persist\",\"conversationId\":\"c_p2\",\"initialMessage\":\"hi\"}"
+                    "arguments": "{\"profileId\":\"persist\",\"conversationId\":\"c_p2\",\"prompt\":\"hi\"}"
                 })])),
                 // 6. Close c_p1 via conversation_close
                 6 => Ok(tool_reply(vec![json!({
@@ -156,7 +156,7 @@ async fn target_closed_receipts_and_observe_sendability_cover_ephemeral_and_pers
                 10 => Ok(tool_reply(vec![json!({
                     "id": "sp_p2_ok",
                     "name": "conversation_spawn",
-                    "arguments": "{\"profileId\":\"persist\",\"conversationId\":\"c_p2\",\"initialMessage\":\"slot freed\"}"
+                    "arguments": "{\"profileId\":\"persist\",\"conversationId\":\"c_p2\",\"prompt\":\"slot freed\"}"
                 })])),
                 _ => Ok(text_reply("flow-done")),
             };
@@ -686,7 +686,7 @@ async fn ephemeral_auto_close_cleans_directives_inbox_detached_bg_and_keeps_rewi
     let rec = sess.conversation("e_bg").unwrap().record().unwrap();
     assert_eq!(rec["lifecycle"], json!("closed"));
     assert!(rec["closedAt"].is_string());
-    assert_eq!(rec["stagedBackfills"], json!([]));
+    assert_eq!(rec["stagedEvents"], json!([]));
     assert_eq!(
         sess.conversations().foreground().unwrap().id(),
         "main",
@@ -1681,7 +1681,7 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
             .await
             .unwrap_err()
             .code,
-        "conversation-closed"
+        "invalid-reparent"
     );
     assert_eq!(
         sess.conversations()
@@ -1689,7 +1689,7 @@ async fn closing_conversations_ref_counted_barrier_blocks_concurrent_mutations_a
             .await
             .unwrap_err()
             .code,
-        "conversation-closed"
+        "invalid-reparent"
     );
     let mut ev_after = PostEventOptions::new("webhook", "too late");
     ev_after.conversation_id = Some("mid_b".into());
@@ -1803,7 +1803,7 @@ async fn close_enforces_ensure_compatible_preserves_sideband_attempts_and_is_fut
     assert_eq!(probe_res["text"], json!("read-only-sideband-ok"));
     let w_after = sess.conversation("w_sb").unwrap().record().unwrap();
     assert_eq!(w_after["lifecycle"], json!("closed"));
-    assert_eq!(w_after["stagedBackfills"], json!([]));
+    assert_eq!(w_after["stagedEvents"], json!([]));
 
     // 2. Cancel a `close()` future mid-flight and confirm RAII barrier guard cleans up with zero deadlock!
     let mut w3_opts = CreateConversationOptions::new("worker");

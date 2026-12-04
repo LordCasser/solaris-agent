@@ -177,16 +177,18 @@ class ConversationHandle:
         *,
         request_id: str | None = None,
         cancel_running_tools: bool = False,
+        reclaim_queued_inputs: bool = False,
     ) -> dict[str, Any]:
         return await self.directive(
             "interrupt",
             [] if behaviors is None else behaviors,
             request_id=request_id,
             cancel_running_tools=cancel_running_tools,
+            reclaim_queued_inputs=reclaim_queued_inputs,
         )
 
     async def when_idle(self, *, timeout_s: float | None = None) -> None:
-        await self._session.when_idle(timeout_s=timeout_s)
+        await self._session.when_conversation_idle(self.id, timeout_s=timeout_s)
 
     async def submit(self, content: str | list[dict[str, Any]], *, request_id: str | None = None) -> dict[str, Any]:
         return await self._session.directive(
@@ -204,6 +206,7 @@ class ConversationHandle:
         request_id: str | None = None,
         cancel_running_tools: bool = False,
         cascade_children: bool = True,
+        reclaim_queued_inputs: bool | None = None,
     ) -> dict[str, Any]:
         return await self._session.directive(
             control,
@@ -212,6 +215,7 @@ class ConversationHandle:
             request_id=request_id,
             cancel_running_tools=cancel_running_tools,
             cascade_children=cascade_children,
+            reclaim_queued_inputs=reclaim_queued_inputs,
         )
 
     async def cancel(self, *, cascade_children: bool = True, request_id: str | None = None) -> dict[str, Any]:

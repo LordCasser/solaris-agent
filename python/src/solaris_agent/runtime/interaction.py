@@ -423,6 +423,8 @@ class InteractionChannel:
         for rec in records:
             self._settle_in_memory(rec)
             self._broadcast(rec, is_new_pending=False)
+        if records:
+            self._host.notify_state_change()
 
     def attach_recovered_pending(self, rec: dict[str, Any]) -> asyncio.Future[dict[str, Any]]:
         """Re-arm timer and return live future for an unexpired pending interaction during ``recover()``."""

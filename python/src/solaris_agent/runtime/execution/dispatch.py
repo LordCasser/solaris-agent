@@ -6,6 +6,11 @@ from typing import Any, Callable
 
 from ...definitions.profile import resolve_tool_output_limit
 from ...records.conversation import conversation_change, message_change
+from ...records.delegation import (
+    SETTLED_DELEGATION_STATUSES,
+    delegation_change,
+    load_delegations_for_delegator_turn,
+)
 from ...surface.snapshot import HostSurfaceSnapshot
 from ...util.json_copy import clone, sanitize_utf8
 from ...util.time import now
@@ -72,7 +77,8 @@ class BatchContext:
         self.scheduling_turn = scheduling_turn
         self.batch_abort = batch_abort
         self.batch_size = max(1, batch_size)
-        providers = pinned_core.providers if pinned_core is not None else driver.host.providers
+        eff_surface = pinned_core if pinned_core is not None else getattr(driver.host, "surface", None)
+        providers = eff_surface.providers if eff_surface is not None else driver.host.providers
         conv = driver.host.get_conversation(driver.cid)
         deleg = getattr(profile, "delegation", None)
         self.caller_can_spawn = bool(
@@ -82,7 +88,14 @@ class BatchContext:
             and deleg.get("maxActiveChildren", 0) > 0
             and bool(deleg.get("allowedProfiles"))
         )
-        self.context_tokens = resolve_conversation_context_tokens(providers, profile, conv)
+        self.context_tokens = resolve_conversation_context_tokens(
+            providers,
+            profile,
+            conv,
+            surface=eff_surface,
+            binding_fallback=getattr(driver.host, "binding_fallback", "fallback"),
+            session_id=getattr(driver.host, "session_id", ""),
+        )
         self.effective_output_limit = resolve_tool_output_limit(
             self.context_tokens,
             getattr(profile, "context", None),
@@ -195,6 +208,7 @@ class BatchContext:
         error: dict[str, Any] | None = None,
         interaction_id: str | None = None,
         dispatch_started: bool | None = None,
+        observe_result: dict[str, Any] | None = None,
     ) -> None:
         await self.driver.host.run_with_commit_lock(
             lambda: self.write_call_terminal_locked(
@@ -216,6 +230,7 @@ class BatchContext:
             "content": content,
             "isError": is_error,
             **({"parts": parts} if parts else {}),
+            **({"observeResult": observe_result} if observe_result is not None else {}),
         }
         self.scheduling_turn.notify()
 
@@ -368,6 +383,55 @@ async def commit_batch_receipts(
         upd["messageCount"] = cursor
         upd["updatedAt"] = stamp
         receipt_changes.append(conversation_change(upd))
+
+        # Mark observedByDelegator atomically on PairReceipts ONLY when a successful
+        # non-timeout/non-cancelled conversation_observe receipt accurately observed the
+        # delegation's exact targetTurnId in a non-running (or paused) state.
+        observed_items_by_target: dict[str, list[dict[str, Any]]] = {}
+        for entry in batch_entries:
+            if entry["name"] != "conversation_observe":
+                continue
+            term = batch_terminal.get(entry["callRef"])
+            if term is None or term.get("isError"):
+                continue
+            obs_res = term.get("observeResult")
+            if not isinstance(obs_res, dict):
+                continue
+            if obs_res.get("status") in ("timed_out", "cancelled"):
+                continue
+            items = obs_res.get("conversations")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("conversationId"), str):
+                    observed_items_by_target.setdefault(item["conversationId"], []).append(item)
+
+        if observed_items_by_target:
+            marked_refs: set[str] = set()
+            for d in load_delegations_for_delegator_turn(host.records, cid, turn_id):
+                dref = d["delegationRef"]
+                if dref in marked_refs:
+                    continue
+                if d.get("status") not in SETTLED_DELEGATION_STATUSES:
+                    continue
+                if d.get("observedByDelegator") is True:
+                    continue
+                t_tid = d.get("targetTurnId")
+                if not isinstance(t_tid, str) or not t_tid:
+                    continue
+                cand_items = observed_items_by_target.get(d["targetConversationId"])
+                if not cand_items:
+                    continue
+                matched = any(
+                    it.get("lastTurnId") == t_tid
+                    and (it.get("lastTurnStatus") != "running" or it.get("lifecycle") == "paused")
+                    for it in cand_items
+                )
+                if matched:
+                    upd_d = clone(d)
+                    upd_d["observedByDelegator"] = True
+                    receipt_changes.append(delegation_change(upd_d))
+                    marked_refs.add(dref)
 
         combined = [*ack_call_changes, *receipt_changes]
         if not ack_call_changes or _serialized_row_bytes(combined) <= PAIR_RECEIPTS_ROW_CAP_BYTES:
