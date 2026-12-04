@@ -120,7 +120,7 @@ def _compact_utf8_len(obj: Any) -> int:
 
 
 def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equivalence(tmp_path: Path):
-    assert __version__ == "0.17.0"
+    assert __version__ == "0.18.0"
     assert SESSION_SCHEMA_VERSION == 6
 
     async def run() -> None:
@@ -164,10 +164,17 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
                 return {"text": f"{big_reply_prefix}{turn_no}_" + ("Z" * 9500), "stop": "stop"}
             return {"text": f"short-reply-{turn_no}", "stop": "stop"}
 
+        big_provider = {
+            **DEFAULT_PROVIDER,
+            "models": [
+                {**m, "contextTokens": 256_000} if m["id"] == "fast" else dict(m)
+                for m in DEFAULT_PROVIDER["models"]
+            ],
+        }
         srv = create_agent_server(
             data_dir=data_dir,
             profiles=[profile],
-            providers=[DEFAULT_PROVIDER],
+            providers=[big_provider],
             registered_tools=[emit_tool],
             tool_groups={"mcp:ext": ToolGroupUpdate(tools=[deferred_tool], delivery="deferred")},
             protocol=ScriptProtocol(_script),
@@ -192,7 +199,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
             # Verify v6 unified manifest schema (NO dead v1 channel!)
-            assert manifest["indexVersion"] == 7
+            assert manifest["indexVersion"] == 8
             assert manifest["verification"]["family"] == "journal-v6-meta"
             assert manifest["session"]["sessionId"] == "S100"
             assert manifest["session"]["schemaVersion"] == 6
@@ -368,7 +375,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
             assert rec_s.view() == snap_view
             await rec_s.close()
             rebuilt = json.loads((idx_dir / "manifest.json").read_text(encoding="utf-8"))
-            assert rebuilt["indexVersion"] == 7
+            assert rebuilt["indexVersion"] == 8
 
             # ------------------------------------------------------------------
             # Mid-file tamper (same file length!) -> on-demand pread raises 503 corrupt-session!

@@ -26,13 +26,25 @@ export type ModelToolCall = { id: string; name: string; arguments: string };
 export type ModelMessage =
   | { role: 'system'; content: string }
   | { role: 'user'; content: string; parts?: readonly ModelMessagePart[] }
-  | { role: 'assistant'; content: string; model?: string; toolCalls?: ModelToolCall[]; blocks?: ContentBlock[]; synthetic?: true }
+  | {
+      role: 'assistant';
+      content: string;
+      model?: string;
+      modelBindingHash?: string;
+      toolCalls?: ModelToolCall[];
+      blocks?: ContentBlock[];
+      synthetic?: true;
+    }
   | { role: 'tool'; content: string; callId: string; name?: string; parts?: readonly ModelMessagePart[]; isError?: boolean; synthetic?: true };
 
 export type ModelTool = { name: string; description: string; parameters: unknown };
 
 export type ModelPayload = {
   model: string;
+  /** Optional catalog model key (`<providerId>/<modelId>`) for unified same-origin reasoning gating across protocols & token estimation. */
+  activeModelKey?: string;
+  /** Optional route fingerprint (`modelBindingHash`) for same-key gateway/wireModel hot-switch gating. */
+  activeModelBindingHash?: string;
   messages: ModelMessage[];
   tools?: readonly ModelTool[];
   /** Explicit tool choice override (`'none'` used by `conversation.sideband` to preserve Prefix KV Cache). */

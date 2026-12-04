@@ -1,6 +1,7 @@
 /** Bounded committed & transient observation stream for Session activity, deltas, turns, tools, HITL, and compaction. */
 import type { ActivityView } from './activity.js';
 import type { ToolEvent } from './toolEvents.js';
+import type { ReasoningEffort } from '../definitions/configOptions.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { RetryableModelCode } from '../errors/modelError.js';
 import type { ContentBlock, Usage, UsageField } from '../llm/types.js';
@@ -18,6 +19,18 @@ export type WatchCompactionTrigger = 'background' | 'blocking' | 'manual';
 export type WatchCompactionStatus = 'committed' | 'noop' | 'cancelled' | 'failed';
 
 export type WatchUsageAttemptStatus = 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+
+export type ConversationBindingChangedField = 'effort' | 'maxOutputTokens' | 'model';
+
+export type ConversationBindingWatchEvent = {
+  readonly type: 'conversation_binding';
+  readonly commitSeq: number;
+  readonly conversationId: string;
+  readonly model: string;
+  readonly effort?: ReasoningEffort;
+  readonly maxOutputTokens?: number;
+  readonly changedFields: readonly ConversationBindingChangedField[];
+};
 
 export type UsageWatchEvent = {
   readonly type: 'usage';
@@ -92,6 +105,7 @@ export type WatchEvent =
       readonly pauseNote?: string;
       readonly activeTurnId: string | null;
     }
+  | ConversationBindingWatchEvent
   | ToolEvent
   | UsageWatchEvent
   | AttemptRetryWatchEvent
@@ -137,6 +151,7 @@ export type WatchEvent =
       readonly beforeTokens?: number;
       readonly afterTokens?: number;
       readonly reason?: string;
+      readonly stopReason?: string;
     }
   | {
       readonly type: 'tools_changed';

@@ -152,8 +152,28 @@ pub(crate) fn build_conversation_spawn_tool() -> ToolDefinition {
                     "maxItems": 64,
                     "items": {"type": "string", "minLength": 1},
                 },
-                "model": {"type": "string"},
+                "model": {"type": "string", "minLength": 1},
+                "effort": {"type": ["string", "null"]},
                 "instructions": {"type": "string"},
+            }
+        }),
+        "conversation",
+        false,
+    )
+}
+
+pub(crate) fn build_conversation_configure_tool() -> ToolDefinition {
+    builtin_stub(
+        "conversation_configure",
+        "Update a strict descendant conversation's model and/or reasoning effort. Idle and paused targets update in place (never waking paused targets); active targets queue safely for the next boundary.",
+        json!({
+            "type": "object",
+            "required": ["targetId"],
+            "additionalProperties": false,
+            "properties": {
+                "targetId": {"type": "string", "minLength": 1},
+                "model": {"type": "string", "minLength": 1},
+                "effort": {"type": ["string", "null"]},
             }
         }),
         "conversation",

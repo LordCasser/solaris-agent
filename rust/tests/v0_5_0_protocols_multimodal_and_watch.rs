@@ -966,6 +966,7 @@ async fn compaction_focus_preemption_compact_budget_anchor_allow_ask_user_and_cl
             blocking_limit_ratio: Some(0.95),
             model: None,
             tools_mode: None,
+            ..Default::default()
         }),
         recall_synthesis: None,
         ..Default::default()
@@ -1096,7 +1097,8 @@ async fn compaction_focus_preemption_compact_budget_anchor_allow_ask_user_and_cl
         .unwrap()
         .unwrap();
     assert_eq!(view["generation"], json!(1));
-    assert_eq!(comp_max_outs.lock().unwrap()[0], 4096);
+    // v0.18.0 removes the 4096 hard lock: default is min(32768, entry.maxOutputTokens=8192, max(1024, 128000/4=32000)) = 8192!
+    assert_eq!(comp_max_outs.lock().unwrap()[0], 8192);
     assert!(
         comp_prompts.lock().unwrap()[0].contains("<compaction_focus>\npreserve deadlock stacktrace\n</compaction_focus>")
     );
@@ -1184,9 +1186,10 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
     )
     .to_owned();
 
+    // Units: u_1 (inbox), u_2 (a1), u_3 (u2), u_4 (tool pair), u_5 (route_handoff), u_6 (a2)
     let compaction_plan_json = json!({
         "spans": [
-            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_5", "summary": "Short summary", "preservedRefs": []}
+            {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_6", "summary": "Short summary", "preservedRefs": []}
         ]
     })
     .to_string()
@@ -1264,6 +1267,7 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
             blocking_limit_ratio: Some(0.98),
             model: None,
             tools_mode: None,
+            ..Default::default()
         }),
         recall_synthesis: None,
         ..Default::default()
@@ -1576,6 +1580,7 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
             blocking_limit_ratio: Some(0.95),
             model: None,
             tools_mode: None,
+            ..Default::default()
         }),
         recall_synthesis: None,
         ..Default::default()

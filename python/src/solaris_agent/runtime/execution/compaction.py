@@ -4,24 +4,41 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
-from ...errors import ServiceError
+from ...definitions.config_options import is_reasoning_effort
+from ...errors import ModelError, ServiceError
 from ...util.time import now
 from ..context.compaction_plan import (
     COMPACTION_PLAN_SCHEMA,
     format_compaction_directive,
     validate_and_materialize_compaction_plan,
 )
+from ..context.selection import (
+    allowed_models_for_profile,
+    default_compaction_max_output_tokens,
+    lookup_catalog_model,
+)
 from ..context.units import build_logical_units
 from ..sideband import run_sideband
+
+_NOOP_REASONS: frozenset[str] = frozenset({
+    "no-units",
+    "already-covered",
+    "no-compact-span",
+    "no-net-token-reduction",
+    "cas-stale",
+})
 
 
 @dataclass
 class _InFlightCompaction:
     task: asyncio.Task[dict[str, Any] | None]
     trigger: str
-    focus: str | None
-    model: str | None
+    focus: str | None = None
+    prompt: str | None = None
+    model: str | None = None
     tools_mode: str | None = None
+    max_output_tokens: int | None = None
+    effort: str | None = None
     cancel_requested: bool = False
 
 
@@ -42,8 +59,11 @@ class ConversationCompactor:
         *,
         trigger: str,
         focus: str | None = None,
+        prompt: str | None = None,
         model: str | None = None,
         tools_mode: str | None = None,
+        max_output_tokens: int | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any] | None:
         # P1-6: Capture units and build compaction directive atomically inside run_sideband's SINGLE commit lock!
         def _peek_config() -> tuple[str | None, str, bool]:
@@ -64,19 +84,18 @@ class ConversationCompactor:
         if blocked_before_start:
             return None
         started_emitted = False
+        settle_status = "noop"
+        settle_reason = "no-units"
+        observed_stop_reason: str | None = None
 
         def _build_directive(snap_ctx: dict[str, Any]) -> str | None:
-            nonlocal started_emitted
+            nonlocal started_emitted, settle_status, settle_reason
             conv = snap_ctx["conv"]
             if conv["lifecycle"] == "closed" or host.is_closing(conversation_id):
                 return None
             closed_msgs = snap_ctx["closed_msgs"]
             existing_view = snap_ctx["comp_view"]
             units, _, _ = build_logical_units(closed_msgs, existing_view)
-            if len(units) < 2:
-                return None
-            profile = snap_ctx["profile"]
-            comp_cfg = (profile.context or {}).get("compaction") or {}
             started_emitted = True
             host.emit_watch({
                 "type": "compaction_started",
@@ -85,17 +104,26 @@ class ConversationCompactor:
                 "snapshotSeq": snap_ctx["snapshot_seq"],
                 **({"focus": focus} if focus else {}),
             })
+            if len(units) == 0:
+                settle_status = "noop"
+                settle_reason = "no-units"
+                return None
+            profile = snap_ctx["profile"]
+            comp_cfg = (profile.context or {}).get("compaction") or {}
+            effective_prompt = prompt if prompt is not None else comp_cfg.get("prompt")
             return format_compaction_directive(
                 units,
-                custom_prompt=comp_cfg.get("prompt"),
+                custom_prompt=effective_prompt,
                 focus=focus,
             )
 
         committed_view: dict[str, Any] | None = None
-        noop_reason = "noop"
 
         def _on_complete(result: dict[str, Any], commit: Any) -> None:
-            nonlocal committed_view, noop_reason
+            nonlocal committed_view, settle_status, settle_reason, observed_stop_reason
+            stop_val = result.get("stop")
+            if isinstance(stop_val, str) and stop_val:
+                observed_stop_reason = stop_val
             plan = result.get("output")
             view, reason = validate_and_materialize_compaction_plan(
                 plan=plan,
@@ -108,7 +136,12 @@ class ConversationCompactor:
                 committed_view = view
                 commit.commit_compaction_view(view)
             elif reason:
-                noop_reason = reason
+                if reason in _NOOP_REASONS:
+                    settle_status = "noop"
+                    settle_reason = reason
+                else:
+                    settle_status = "failed"
+                    settle_reason = "stop-length" if observed_stop_reason == "length" else reason
 
         try:
             res = await run_sideband(
@@ -117,6 +150,8 @@ class ConversationCompactor:
                 directive_prompt=_build_directive,
                 purpose="compaction",
                 model=captured_model,
+                effort=effort,
+                max_output_tokens=max_output_tokens,
                 output_schema=COMPACTION_PLAN_SCHEMA,
                 tools_mode=captured_tools_mode,
                 on_complete=_on_complete,
@@ -132,7 +167,44 @@ class ConversationCompactor:
                     "reason": "cancelled",
                 })
             raise
-        except Exception as exc:
+        except ModelError as exc:
+            if started_emitted:
+                err_reason = "context-overflow" if exc.code == "context-overflow" else "model-error"
+                host.emit_watch({
+                    "type": "compaction_settled",
+                    "conversationId": conversation_id,
+                    "trigger": trigger,
+                    "compacted": False,
+                    "status": "failed",
+                    "reason": err_reason,
+                })
+            raise
+        except ServiceError as exc:
+            if started_emitted:
+                det = exc.details if isinstance(exc.details, dict) else {}
+                stop_r = det.get("stopReason")
+                if exc.code == "invalid-output":
+                    if stop_r == "length":
+                        err_reason = "stop-length"
+                    elif det.get("reason") == "sideband-json-parse-failed":
+                        err_reason = "invalid-json"
+                    else:
+                        err_reason = "invalid-spans"
+                else:
+                    err_reason = "context-overflow" if exc.code == "context-overflow" else "model-error"
+                ev: dict[str, Any] = {
+                    "type": "compaction_settled",
+                    "conversationId": conversation_id,
+                    "trigger": trigger,
+                    "compacted": False,
+                    "status": "failed",
+                    "reason": err_reason,
+                }
+                if isinstance(stop_r, str) and stop_r:
+                    ev["stopReason"] = stop_r
+                host.emit_watch(ev)
+            raise
+        except Exception:
             if started_emitted:
                 host.emit_watch({
                     "type": "compaction_settled",
@@ -140,7 +212,7 @@ class ConversationCompactor:
                     "trigger": trigger,
                     "compacted": False,
                     "status": "failed",
-                    "reason": getattr(exc, "code", "compaction-failed"),
+                    "reason": "model-error",
                 })
             raise
 
@@ -151,11 +223,12 @@ class ConversationCompactor:
                     "conversationId": conversation_id,
                     "trigger": trigger,
                     "compacted": False,
-                    "status": "noop",
-                    "reason": noop_reason,
+                    "status": settle_status,
+                    "reason": settle_reason,
                 })
             return None
 
+        stop_extra = {"stopReason": observed_stop_reason} if observed_stop_reason else {}
         if committed_view is not None and "committedSeq" in res:
             host.emit_watch({
                 "type": "compaction_settled",
@@ -168,8 +241,13 @@ class ConversationCompactor:
                 "coveredThroughSeq": committed_view.get("coveredThroughSeq", committed_view["snapshotSeq"]),
                 "beforeTokens": committed_view["beforeTokens"],
                 "afterTokens": committed_view["afterTokens"],
+                **stop_extra,
             })
             return committed_view
+
+        if committed_view is not None and "committedSeq" not in res:
+            settle_status = "noop"
+            settle_reason = "cas-stale"
 
         if started_emitted:
             host.emit_watch({
@@ -177,8 +255,9 @@ class ConversationCompactor:
                 "conversationId": conversation_id,
                 "trigger": trigger,
                 "compacted": False,
-                "status": "noop",
-                "reason": noop_reason,
+                "status": settle_status,
+                "reason": settle_reason,
+                **stop_extra,
             })
         return None
 
@@ -189,8 +268,11 @@ class ConversationCompactor:
         *,
         trigger: str,
         focus: str | None = None,
+        prompt: str | None = None,
         model: str | None = None,
         tools_mode: str | None = None,
+        max_output_tokens: int | None = None,
+        effort: str | None = None,
     ) -> _InFlightCompaction:
         async def _guarded() -> dict[str, Any] | None:
             try:
@@ -199,8 +281,11 @@ class ConversationCompactor:
                     conversation_id,
                     trigger=trigger,
                     focus=focus,
+                    prompt=prompt,
                     model=model,
                     tools_mode=tools_mode,
+                    max_output_tokens=max_output_tokens,
+                    effort=effort,
                 )
             finally:
                 cur = self._in_flight.get(conversation_id)
@@ -212,8 +297,11 @@ class ConversationCompactor:
             task=task,
             trigger=trigger,
             focus=focus,
+            prompt=prompt,
             model=model,
             tools_mode=tools_mode,
+            max_output_tokens=max_output_tokens,
+            effort=effort,
         )
         self._in_flight[conversation_id] = entry
         return entry
@@ -283,27 +371,133 @@ class ConversationCompactor:
         conversation_id: str,
         *,
         focus: str | None = None,
+        prompt: str | None = None,
         model: str | None = None,
         tools_mode: str | None = None,
+        max_output_tokens: int | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any] | None:
-        """Explicit host-triggered compaction; preempts unfocused background soft-watermark runs when focus/model is given."""
-        def _verify_not_closed() -> None:
+        """Explicit host-triggered compaction with strict pre-validation BEFORE preemption & compaction_started."""
+        if focus is not None and (not isinstance(focus, str) or not focus.strip()):
+            raise ServiceError("invalid-arguments", 400, {"field": "focus"})
+        if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
+            raise ServiceError("invalid-arguments", 400, {"field": "prompt"})
+        if tools_mode is not None and tools_mode not in ("inherit", "disabled"):
+            raise ServiceError("invalid-arguments", 400, {"field": "toolsMode", "value": tools_mode})
+        if model is not None and (not isinstance(model, str) or not model):
+            raise ServiceError("invalid-arguments", 400, {"field": "model"})
+        if effort is not None and not isinstance(effort, str):
+            raise ServiceError("invalid-arguments", 400, {"field": "effort"})
+        if max_output_tokens is not None and type(max_output_tokens) is not int:
+            raise ServiceError("invalid-arguments", 400, {"field": "maxOutputTokens"})
+
+        clean_focus = focus.strip() if isinstance(focus, str) else None
+        clean_prompt = prompt.strip() if isinstance(prompt, str) else None
+
+        def _verify_and_prevalidate() -> dict[str, Any]:
             conv = host.get_conversation(conversation_id)
             if conv is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
             if conv.get("lifecycle") == "closed" or host.is_closing(conversation_id):
                 raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
+            profile = host.get_profile(conv["profileKey"])
+            comp_cfg = (profile.context or {}).get("compaction") or {}
+            comp_override_model = comp_cfg.get("model")
+            active_binding = conv["activeBinding"]
+            eff_model = (
+                model
+                if model is not None
+                else (
+                    comp_override_model
+                    if isinstance(comp_override_model, str) and comp_override_model
+                    else active_binding.get("model", profile.models["default"])
+                )
+            )
+            if isinstance(comp_override_model, str) and eff_model == comp_override_model:
+                _prov, entry = lookup_catalog_model(host.providers, eff_model)
+            else:
+                allowed_models = allowed_models_for_profile(profile)
+                if eff_model not in allowed_models:
+                    raise ServiceError(
+                        "model-not-allowed",
+                        400,
+                        {"model": eff_model, "allowedModels": allowed_models},
+                    )
+                _prov, entry = lookup_catalog_model(host.providers, eff_model)
 
-        await host.run_with_commit_lock(_verify_not_closed)
-        clean_focus = focus.strip() if isinstance(focus, str) and focus.strip() else None
+            supported_efforts = list(entry.get("reasoningEfforts") or ())
+            if effort is not None:
+                if not is_reasoning_effort(effort) or effort not in supported_efforts:
+                    raise ServiceError(
+                        "effort-not-allowed",
+                        400,
+                        {
+                            "effort": effort,
+                            "model": eff_model,
+                            "supportedEfforts": supported_efforts,
+                        },
+                    )
+
+            entry_max = int(entry["maxOutputTokens"])
+            if max_output_tokens is not None:
+                if max_output_tokens < 1 or max_output_tokens > entry_max:
+                    raise ServiceError(
+                        "invalid-sampling",
+                        400,
+                        {"maxOutputTokens": max_output_tokens, "limit": entry_max},
+                    )
+
+            # Compute default background values so we preempt whenever ANY explicit override differs.
+            bg_model = (
+                comp_override_model
+                if isinstance(comp_override_model, str) and comp_override_model
+                else active_binding.get("model", profile.models["default"])
+            )
+            bg_tools_mode = comp_cfg.get("toolsMode", "inherit")
+            bg_prompt = comp_cfg.get("prompt")
+            bg_eff_model_entry = entry if bg_model == eff_model else lookup_catalog_model(host.providers, bg_model)[1]
+            bg_entry_max = int(bg_eff_model_entry["maxOutputTokens"])
+            bg_max_out = (
+                min(int(comp_cfg["maxOutputTokens"]), bg_entry_max)
+                if type(comp_cfg.get("maxOutputTokens")) is int
+                else default_compaction_max_output_tokens(bg_eff_model_entry)
+            )
+            bg_supported = list(bg_eff_model_entry.get("reasoningEfforts") or ())
+            prof_comp_eff = comp_cfg.get("effort")
+            bg_effort = (
+                prof_comp_eff
+                if isinstance(prof_comp_eff, str) and prof_comp_eff in bg_supported
+                else None
+            )
+            return {
+                "bg_model": bg_model,
+                "bg_tools_mode": bg_tools_mode,
+                "bg_prompt": bg_prompt,
+                "bg_max_out": bg_max_out,
+                "bg_effort": bg_effort,
+            }
+
+        bg_defaults = await host.run_with_commit_lock(_verify_and_prevalidate)
         existing = self._in_flight.get(conversation_id)
         if existing is not None and not existing.task.done():
+            ex_model = existing.model if existing.model is not None else bg_defaults["bg_model"]
+            ex_tools = existing.tools_mode if existing.tools_mode is not None else bg_defaults["bg_tools_mode"]
+            ex_prompt = existing.prompt if existing.prompt is not None else bg_defaults["bg_prompt"]
+            ex_max_out = (
+                existing.max_output_tokens
+                if existing.max_output_tokens is not None
+                else bg_defaults["bg_max_out"]
+            )
+            ex_effort = existing.effort if existing.effort is not None else bg_defaults["bg_effort"]
             should_preempt = (
                 existing.trigger == "background"
                 and (
-                    (clean_focus is not None and existing.focus is None)
-                    or (model is not None and existing.model != model)
-                    or (tools_mode is not None and existing.tools_mode != tools_mode)
+                    (clean_focus is not None and existing.focus != clean_focus)
+                    or (clean_prompt is not None and ex_prompt != clean_prompt)
+                    or (model is not None and ex_model != model)
+                    or (tools_mode is not None and ex_tools != tools_mode)
+                    or (max_output_tokens is not None and ex_max_out != max_output_tokens)
+                    or (effort is not None and ex_effort != effort)
                 )
             )
             if should_preempt:
@@ -313,7 +507,7 @@ class ConversationCompactor:
                 await asyncio.gather(existing.task, return_exceptions=True)
                 if self._in_flight.get(conversation_id) is existing and existing.task.done():
                     self._in_flight.pop(conversation_id, None)
-                await host.run_with_commit_lock(_verify_not_closed)
+                await host.run_with_commit_lock(_verify_and_prevalidate)
                 existing_after = self._in_flight.get(conversation_id)
                 if existing_after is not None and not existing_after.task.done():
                     return await existing_after.task
@@ -325,8 +519,11 @@ class ConversationCompactor:
             conversation_id,
             trigger="manual",
             focus=clean_focus,
+            prompt=clean_prompt,
             model=model,
             tools_mode=tools_mode,
+            max_output_tokens=max_output_tokens,
+            effort=effort,
         )
         return await entry.task
 

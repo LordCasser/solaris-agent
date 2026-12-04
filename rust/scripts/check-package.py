@@ -68,6 +68,9 @@ REQUIRED_ENTRIES = (
     "tests/v0_16_0_tolerant_sse_streaming_and_diagnostics.rs",
     "tests/v0_17_0_wire_projection.rs",
     "tests/v0_17_0_conversation_close_and_collaboration.rs",
+    "tests/v0_18_0_model_lifecycle_and_configure.rs",
+    "tests/v0_18_0_cross_protocol_and_route_handoff.rs",
+    "tests/v0_18_0_compaction_calibration_and_surface_gate.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -117,7 +120,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use solaris_agent::{
     AgentServerOptions, ArtifactKind, ArtifactSlice, ArtifactSource, ArtifactSourceKind,
-    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BranchSummary, CompletionPolicy, ContextOptions,
+    BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES, BranchSummary, CompactOptions, CompactionOptions,
+    CompletionPolicy, ContextOptions, ConversationConfigurePatch, EffortOverride,
+    MaxOutputTokensOverride,
     CreateConversationOptions, CreateSessionOptions, CustomProxyConfig,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
     DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
@@ -939,6 +944,7 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         max_depth: 2,
         max_active_children: 4,
         allow_communication: Some(true),
+        allow_configure: Some(true),
         default_retention: None,
         inherit_skills: InheritSkillsMode::None,
     });
@@ -985,6 +991,23 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     assert_eq!(closed_rec["lifecycle"], json!("closed"));
     assert!(closed_rec["closedAt"].as_str().is_some());
     assert_eq!(v17_sess.conversations().foreground().unwrap().id(), "main");
+    // v0.18.0 root exports & configure() / CompactOptions / CompactionOptions smoke check
+    let _ = (EffortOverride::Inherit, MaxOutputTokensOverride::Clear);
+    let _ = CompactOptions::new().with_max_output_tokens(8_192);
+    let _ = CompactionOptions::new().with_max_output_tokens(8_192);
+    let cfg_res = v17_sess
+        .conversations()
+        .configure("main", ConversationConfigurePatch::new().with_max_output_tokens(2_048))
+        .await
+        .unwrap();
+    assert_eq!(cfg_res["activeBinding"]["maxOutputTokens"], json!(2_048));
+    let handle_cfg = v17_sess
+        .conversation("main")
+        .unwrap()
+        .configure(ConversationConfigurePatch::new().clear_max_output_tokens())
+        .await
+        .unwrap();
+    assert_eq!(handle_cfg["lifecycle"], json!("idle"));
     v17_sess.close().await;
     v17_srv.close().await;
 

@@ -749,6 +749,7 @@ async fn r1_p1_4_p1_10_p1_12_compaction_overflow_cas_discard_and_model_ceiling()
             blocking_limit_ratio: Some(0.75),
             prompt: None,
             tools_mode: None,
+            ..Default::default()
         }),
         ..Default::default()
     });

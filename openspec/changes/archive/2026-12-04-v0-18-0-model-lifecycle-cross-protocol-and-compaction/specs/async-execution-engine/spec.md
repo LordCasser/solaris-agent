@@ -1,0 +1,107 @@
+## MODIFIED Requirements
+
+### Requirement: 11 相位 ReActLoop 与 BoundaryCommit 单一状态漏斗
+每个活跃 `Conversation` 的推理驱动器（`ReActLoop`）SHALL 按显式定义的 11 个命名相位演进：`Idle`、`BoundaryCommit`、`BlockingCompact`、`Sampling`、`BatchAdmit`、`Coalescing`、`SuspendedWait`、`PairReceipts`、`CompletionGate`、`Paused` 与 `Closed`。
+
+`BoundaryCommit` SHALL 作为跨步状态变更汇入对话历史的唯一串行提交边界：
+1. 在 `Sampling`、工具并发执行或挂起等待期间到达的宿主 `steer` 指令与后台已终结工具结果，MUST 先驻留待交付缓冲，SHALL NOT 原地回改或插入已冻结的历史消息前缀；
+2. 每次进入 `BoundaryCommit` 时，运行时按固定确定性顺序原子落盘已认领的 `Directive`（含 `activeBinding` 更新与新增用户消息）与已到达的后台工具终态交付块；当本步无新增输入、无迟到结果且无在途任务状态跃迁时，SHALL NOT 注入空动态状态消息（零变动零注入）；
+3. **同轮工具循环中途实际换路由的单次 `route_handoff` 边界**：在活跃轮次 `BoundaryCommit` 完成指令、收件箱与调度回执合并、**且确认未进入 `Paused`（在暂停/配额检查之后）**、即将进入下一步 `Sampling` 前（即使本步无新 `steer`/`inbox`，例如 `paused` 态经 `configure` 换模型后恢复），若同时满足：① 当前有效上下文窗口的最后一条持久消息为非合成 `role: 'tool'` 回执（天然保证一旦已有新 `user`、压缩锚点、收件箱、调度交付或已追加过 `route_handoff` 时绝不重复插入）；② 仅沿尾部连续真实 `role: 'tool'` 消息回溯其直接归属的非合成 `assistant(toolCalls)` 消息（不跨越 `user` 或压缩锚点），且与当前生效目标发生**实际路由变化**（`lastAsst.model !== activeModelKey`，或两者均具非空 `modelBindingHash` 且不等；**仅变更 `effort` 或 `maxOutputTokens` 绝不触发**），运行时 MUST 在同一事务中原子追加恰好一对非授权 `synthetic: true` `route_handoff` 合成记录（线层经 `llm/projection` 投影为 `user` 上下文块），以在严格思考模式上游安全闭合旧路由工具往返；
+4. 当单次模型尝试在 `Sampling` 相位（以及 `compaction` / `sideband` / `probe` / `recall` 辅助采样）因可重试模型错误失败时，受控退避重试循环 MUST 在同一冻结 `request:<requestRef>` 内原地执行（不引入第 12 相位），依次创建递增编号的 `attempt:<requestRef>:1, 2, ...`，并在采样与退避睡眠期间严格按 `cancel > interrupt > turnDurationMs > stream-idle-timeout` 优先级保持 `0ms` 即时抢占响应；
+5. **三语言统一上游 `context-overflow` 单次阻塞压缩恢复闭环**：在主轮次 `Sampling` 收到上游 `ModelError('context-overflow')` 且满足前置条件（本步尚未执行过溢出重试、目标 `Profile.context.compaction` 已启用、`modelCalls < maxTurnModelCalls`、且若配置 `turnDurationMs` 则剩余时长 `> 0`）时，三语言运行时 MUST 在提交该次失败 `attempt` 后进入至多一次 `BlockingCompact` 恢复尝试（严密包裹异常处理，确保压缩自身失败或被取消绝不掩盖原始 `context-overflow` 错误）；`BlockingCompact` 返回后 MUST **先**按 `cancel > interrupt > turnDurationMs` 判定抢占，未被抢占且实际提交了有净缩减的新 `CompactionView`（`compacted === true`）时，在当前逻辑步内重装更小载荷并**创建全新冻结 `request:<newRef>`（`attempt:<newRef>:1`）重发一次**（消耗 `maxTurnModelCalls` 但**绝不重复扣减 `maxTurnSteps`**）；否则立即以原始 `context-overflow` 结束该步。
+
+#### Scenario: 采样期间后台慢工具完成不污染当前在途前缀并在下一步 BoundaryCommit 交付
+- **WHEN** 第 2 轮模型正在 `Sampling` 流式输出时，第 1 轮转入后台的慢查询完成并返回结果
+- **THEN** 第 2 轮流式采样不受干扰直至当前批次闭合，该慢查询终态在随后进入第 3 轮前的 `BoundaryCommit` 相位一次性原子追加交付
+
+#### Scenario: 同 Turn 工具循环中途实际切换模型路由注入单次 route_handoff 而纯 effort 切换不注入
+- **WHEN** 用例 A：对话在模型 `m1` 上完成一轮工具调用后，通过 `configure` / `steer` 在安全边界切换至 `m2`（或同键但 `modelBindingHash` 变化的新网关）并继续同轮采样；用例 B：同一场景仅将 `effort` 由 `high` 改为 `low`
+- **THEN** 用例 A 在 `BoundaryCommit` 原子追加恰好一对 `synthetic: true` `route_handoff` 记录并投影为线层 `<runtime_event name="route_handoff">` `user` 上下文块（不重复追加）；用例 B 不产生任何 `route_handoff` 记录
+
+#### Scenario: 三语言主采样收到上游 context-overflow 自动触发单次阻塞压缩并在有净缩减时重试成功
+- **WHEN** 启用了 `Profile.context.compaction` 的对话在主采样时估算未达阻塞水位但上游仍返回 `context-overflow`（覆盖 TS、Python、Rust）；另测 `BlockingCompact` 自身失败或无净缩减场景
+- **THEN** 前者提交失败 `attempt` 后自动触发一次 `BlockingCompact` 并在成功缩减上下文后重发一次完成本步；后者不掩盖原始 `context-overflow` 错误且不无限循环重试
+
+#### Scenario: Sampling 退避等待期间收到 interrupt 或 cancel 立即 0ms 抢占退出
+- **WHEN** 模型在 `attempt:1` 遇到 `transport` 失败并进入 `5,000 ms` 退避睡眠，10ms 后宿主提交 `interrupt` 或 `cancel`
+- **THEN** 退避睡眠立即中止（不等待剩余退避窗口），不创建幽灵 `attempt:2` 且不泄漏 `maxTurnModelCalls` 额度：`interrupt` 直接重入 `BoundaryCommit`，`cancel` 立即按取消策略收尾
+
+### Requirement: 单一自动重叠调度模型与五车道正交分流
+`Profile.toolScheduling` SHALL 采用无多档位分叉的单一自动重叠调度模型，仅通过 `maxConcurrentTools`（缺省 `1`）与 `serialTools` 声明并发上限与互斥约束：
+- 运行时 SHALL NOT 向领域业务工具或远端 MCP 工具的 JSON Schema 附加 `queue_id` 或 `force_serial` 等调度字段，宿主业务工具可自由定义任意同名业务属性；
+- 后台任务控制工具 `background_task`（`status | wait | cancel | detach`）SHALL 仅在对话启用长驻后台任务或装配 `kind: 'service'` 常驻工具时同源按需挂载；未开启后台驻留能力的普通对话 SHALL NOT 挂载 `background_task`。
+
+在 `BatchAdmit` 相位，所有获准工具调用 SHALL 统一按职责分流至五条车道：
+1. `ImmediateControl`：无外部长阻塞的内置协同与控制调用，零池槽位占用并当步结算真实终态；
+2. `SuspendWait`：显式挂起等待调用，MUST 在 `BatchAdmit` 同步帧立即获取等待租约、SHALL NOT 占用 `ConcurrentPool` 槽位、SHALL NOT 生成 `queued` 或 `running` 占位回执，并在同批可运行项启动后使对话进入零模型采样的 `SuspendedWait` 相位；
+3. `ConcurrentPool`：普通业务工具，受 `maxConcurrentTools` 并发槽位约束，采用空闲槽自动滚动补位与完成驱动自适应合并窗口（整批终结或**中断性外部输入边界** `hasInterruptiveBoundary() || wakeableInbox` `0ms` 唤醒；纯配置 `steer` 或 `conversations.configure()` SHALL NOT 提前打断正在等待中的工具合并窗口或催生伪 `"running"` ACK，而是顺延至当前批次自然闭合后的下一个 `BoundaryCommit` 生效；全慢在途零定时器驻留；成功微批静默/上限聚拢与多波补位顺延；局部快失败宽限）；
+4. `ExclusiveSerial`：列于 `serialTools` 的领域工具及 `read_artifact`、`recall_context`，等待前置在途池工作排空后独占执行；
+5. `ExclusiveTerminal`：独占批次的轮次契约交付工具 `submit_turn_output`，与同批其他工具混排时整批以 `invalid-batch` 拒绝。
+
+#### Scenario: 普通异步重叠对话保持业务工具 Schema 纯净且零控制工具税
+- **WHEN** 对话启用 `toolScheduling`（`maxConcurrentTools = 8`）且仅装配普通只读/读写业务工具（无长驻 `background` 或 `service` 工具），在执行 1 个 80ms 的普通业务工具（尚未超时合并窗口）期间宿主调用 `conversations.configure(cid, { model: 'p/m2', effort: 'low' })` 或纯配置 `steer([model, effort])`
+- **THEN** 出站请求 `tools` 列表不包含 `background_task`，所有业务工具参数 Schema 不含 `queue_id` 或 `force_serial`；在途工具合并等待不被纯配置 `steer` 提前打断、不向模型吐出伪 `"running"` ACK，待该工具自然完成后配对真实结果并在下一 `BoundaryCommit` 原子生效 `'p/m2'` 与 `'low'`，快慢混合调用自动并发重叠并经 `tool_scheduling_results` 交付迟到结果
+
+#### Scenario: 装配常驻 service 工具时按需挂载 background_task 并支持 SuspendWait 挂起
+- **WHEN** `maxConcurrentTools = 2` 且对话装配了后台驻留能力，当前已有 2 个慢业务工具占满 `ConcurrentPool`，模型调用 `background_task({ action: 'wait', taskIds })`
+- **THEN** 该 `wait` 调用走 `SuspendWait` 车道立即注册等待而不因池满排队为 `queued`，挂起期间模型新增请求数为 `0`，待目标任务终结后一次性写入真实终态 `role: 'tool'` 回执
+
+### Requirement: 面向任意 Conversation 的正交 Directive 事务引擎
+SDK SHALL 提供面向 `ConversationRegistry` 内任意 `conversationId` 的统一指令提交接口 `directive(input)`，将控制切入边界 `Control`（`followUp | steer | interrupt | cancel`）与无序正交行为集 `BehaviorSet`（`message`［支持纯文本或多模态图文内容块数组］、`model`、`effort`、`maxOutputTokens`、`instructions`、`tools`、`allowAskUser`、`settlePolicy`、`skills`、`timeout`）组合，并通过 `requestId` 保证幂等。（若宿主需在 `paused` 态静默修改 `model`/`effort`/`maxOutputTokens` 而不唤醒对话，请使用专用正交原语 `conversations.configure()` / `handle.configure()`；既有 `directive()` 在 `paused` 态恢复轮次的语义保持不变。）
+
+每条 `Directive` MUST 严格经历三阶段事务处理：
+1. **无序槽归约（Commutative Reduction）**：将 `behaviors` 数组归约为顺序无关的正交属性槽，同槽出现冲突值时立即以 `400 conflicting-behaviors` 拒绝；
+2. **中断前联合预检（Joint Preflight）**：在掐断任何在途流或写入日志前，按控制类型投影合成目标绑定 `B_next = merge(B_effective, delta)`（其中 `steer`/`interrupt` 基于当前有效绑定叠加待消费 `interrupt`/`steer` 增量，且活跃态对模型/推理强度/输出上限同时校验本轮锁定 `pinnedCoreSurface` 与实时 `liveSurface` 防退役模型污染；`followUp` 在此基础上继续按 FIFO 叠加目标对话尚未消费的排队 `followUp` 增量；凡切换 `model` 而未显式指定 `effort` 或 `maxOutputTokens` 时，三语言统一清除新模型不兼容的继承/默认 `effort` 为 `null` 并将继承 `maxOutputTokens` 钳位至新模型上限）并联合校验目标对话状态、模型/推理强度兼容性（返回 `400 model-not-allowed` 时附带 `allowedModels`，返回 `400 effort-not-allowed` 时附带 `supportedEfforts`）、多模态输入块与目标模型 `inputModalities` 兼容性、工具白名单子集、`allowAskUser` 单调性上限（当对话所属 `Profile.humanInteraction.allowAskUser` 未开启为 `true` 时，尝试通过 `Directive` 将 `allowAskUser` 设为 `true` MUST 以 `400 invalid-directive` 拒绝）、`settlePolicy` 预设合法性（非 `null` 的 `preset` MUST 已在目标 `Profile.completion.settlePresets` 中注册，否则以 `400 invalid-directive` 拒绝）及输出限额，预检失败保持零副作用；
+3. **切入边界原子提交（Atomic Boundary Commit）**：
+   - **`followUp`**：当目标对话处于 `Idle` 且不存在更早的未消费持久化排队指令时立即生效；若当前活跃或已存在未消费排队指令，MUST 按 FIFO 顺序写入持久化待消费队列（严禁插队；若处于 `Idle` 且兼容，追加后立即触发排空防止队列滞留），待前序轮次结束后排空生效；
+   - **`Idle` 态无 `message` 纯绑定指令（binding-only）**：当目标对话处于 `Idle`（且无需入队等待）时，提交不含 `message` 槽的 `followUp`、`steer` 或非空 `interrupt` 指令 MUST 仅原位合并更新 `activeBinding`（含上述跨模型 `effort`/输出上限归一与 `model` 变化时原子对账 `BINDING_KEY`），保持 `lifecycle: "idle"`，**SHALL NOT 分配 `turnId`、创建 `turn:*` 记录或发起模型采样轮次**；仅当包含 `message` 或目标处于 `Paused`（非空指令用于解除暂停并续行原轮次）时才启动或恢复 `Turn`；
+   - **活跃态排空纯绑定 `followUp`（零幽灵轮次与增量合并）**：轮次完成回归 `Idle` 后，或宿主在 `compatible === true` 状态下调用 `resume()` / `recover()` 触发 `Idle` 队列排空时，运行时 MUST 按 FIFO 顺序连续吸收队首全部不含 `message` 的纯绑定排队指令，逐条增量合并至最新 `activeBinding`（严禁以提交期旧快照覆盖前序排队修改，并同步执行跨模型 `effort`/输出上限归一）并统一对账 `BINDING_KEY`：
+     - 若后续存在含 `message` 的排队指令，将已吸收的前序绑定变更与该 `message` 指令合并开启**唯一**新 `Turn`；
+     - 若队列全部为纯绑定指令且目标对话存在 `wake: "always"` 的持久化排队收件箱事件（且无挂起 `ask_user`，不限于 `persistent` 留存模式），MUST 在应用全部绑定更新后开启单次收件箱唤醒 `Turn`；
+     - 若队列全部为纯绑定指令且无可唤醒收件箱事件，运行时 MUST 在同一原子提交中保持 `lifecycle: "idle"`、标记排队指令已吸收/已纳入、在全会话满足 `pointReady` 时落盘时间线安全点并确保 `whenIdle()` 等待该排空提交完成后再返回，**SHALL NOT 启动空幽灵轮次**或发射 `turn_started`/`conversation_state(active)` 事件；
+     - 处于 `implementationIncompatible` 漂移状态的会话在 `whenIdle()`（扫描边界与排空入口双守卫，绝不忙等死循环）、`recover()` 与 `resume()` 中均 MUST NOT 绕过兼容性守卫执行排队排空；
+   - **`interrupt` / `steer` / `cancel`**：`interrupt` 立即掐断目标对话在途采样/摘要流（保留本对话已派发后台工具及子对话运行；空行为集 `interrupt([])` 在活跃态使对话驻留于 `Paused`，在 `Paused` 态保持驻留且不分配虚假新 `turnId`），`steer` 保全当前采样流并在下一 `BoundaryCommit` 按增量原子生效（纯配置 `steer` 不打断运行中工具批合并等待；同源切换 `allowAskUser` 时同步增删内置 `ask_user` 工具与提示词，切换 `settlePolicy` 时持久化更新 `activeBinding.settlePreset`），`cancel` 级联清场目标对话及其后代子树。
+
+#### Scenario: 对正在流式采样且有后台工具的对话执行同轮 interrupt 热切配置并重采
+- **WHEN** 宿主提交 `interrupt` 指令并组合 `[effort('high'), allowAskUser(true), message('修正方向')]`（或反序排列，且 `Profile` 允许 `allowAskUser`）
+- **THEN** 两种顺序归约为完全一致的变更集，当前未落盘流式回复立即中止而后台在途慢工具继续运行，新推理强度、`allowAskUser` 开关与修正消息在 `BoundaryCommit` 单批原子落盘并立即启动新一轮采样
+
+#### Scenario: Profile 未开启 allowAskUser 时通过 Directive 尝试开启被单调性预检拦截
+- **WHEN** 对话所属 `Profile` 未开启 `humanInteraction.allowAskUser`（为 `false` 或省略），宿主提交包含 `allowAskUser: true` 的 `Directive`
+- **THEN** 联合预检器立即以 `400 invalid-directive` 拒绝，对话绑定与持久日志保持零变更
+
+#### Scenario: 运行期通过 Directive 动态开启与关闭命名 settlePolicy 预设并跨恢复保持
+- **WHEN** `Profile` 注册 `settlePresets: { goal: fn }`，宿主通过 `directive('steer', [{ type: 'settlePolicy', preset: 'goal' }, { type: 'message', content: '推进目标' }])` 激活预设，而尝试传入未注册预设 `'unknown'`
+- **THEN** 未注册预设以 `400 invalid-directive` 拒绝；合法预设 `'goal'` 持久化于 `activeBinding.settlePreset` 并在 `CompletionGate` 生效，后续传入 `{ type: 'settlePolicy', preset: null }` 可随时关闭该门控
+
+#### Scenario: 空行为集 interrupt 使对话驻留于 Paused 直至后续 steer 唤醒
+- **WHEN** 宿主对正在采样的对话提交空行为集 `interrupt([])`
+- **THEN** 当前采样流中止后对话进入零采样的 `Paused` 状态且后台已派发工具继续运行，直至宿主提交后续 `steer` 指令才原子应用变更并恢复采样
+
+#### Scenario: 活跃运行中连续排队两条纯绑定 followUp 不启动幽灵轮次并按序合并绑定
+- **WHEN** 对话处于 `active` 执行 Turn 1 工具调用期间，宿主先后提交 `followUp([{ type: 'model', model: 'm2' }])` 与 `followUp([{ type: 'effort', effort: 'high' }])`（均不含 `message`），随后 Turn 1 正常完成
+- **THEN** Turn 1 结束后排空循环一次吸收两条纯绑定指令，最终 `activeBinding` 同时保留 `model: 'm2'` 与 `effort: 'high'`（不互相覆盖）并完成 `BINDING_KEY` 对账；对话直接停稳于 `idle` 并产生可用安全点，`turns` 数量仍为 `1`（零幽灵 Turn 2/Turn 3），未向模型发送任何额外采样请求
+
+#### Scenario: 纯绑定 followUp 后紧跟含 message 的 followUp 或 wake=always 收件箱事件时按新绑定启动单轮
+- **WHEN** 用例 A 在活跃 Turn 1 期间依次排队 `followUp([{ type: 'model', model: 'm2' }])` 与 `followUp([{ type: 'message', content: '继续' }])`；用例 B 在活跃 Turn 1 期间依次排队 `followUp([{ type: 'model', model: 'm2' }])` 与 `postEvent({ source: 'timer', content: 'tick', wake: 'always' })`
+- **THEN** Turn 1 结束后，用例 A 与用例 B 均先应用 `model: 'm2'` 再分别仅启动 1 个 Turn 2（用例 A 携带 `'继续'`，用例 B 携带 `conversation_inbox_delivery`），Turn 2 首步采样即使用 `m2`，全程无中间空轮次
+
+#### Scenario: 空闲态提交纯绑定 followUp 或 steer 原位更新绑定且不起轮次
+- **WHEN** 对话处于 `idle` 且无排队指令，宿主提交 `followUp([{ type: 'effort', effort: 'high' }])` 或 `steer([{ type: 'model', model: 'm2' }])`（无 `message`）
+- **THEN** 调用成功更新 `activeBinding` 与 `BINDING_KEY`，对话保持 `lifecycle: "idle"`，`turns` 计数不变且不触发模型请求
+
+#### Scenario: 漂移会话的 whenIdle 与 recover 遵守兼容性守卫，且 recover 不因 added_receipts 漏排空
+- **WHEN** 存在排队 `followUp` 的会话重启后出现实现漂移（`compatible === false`），宿主调用 `whenIdle()`；另有一兼容会话在崩溃前 `idle` 且同时存在待配对孤儿工具回执与排队纯绑定 `followUp`，重启后宿主调用 `recover()`
+- **THEN** 漂移会话的 `whenIdle()` 不得绕过漂移守卫排空队列；兼容会话的 `recover()` 同时完成孤儿回执补齐与排队纯绑定 `followUp` 吸收并停稳于 `idle`
+
+### Requirement: 可重试模型错误的步内受控退避重试与多尝试原子入账
+在 `Sampling`（以及 `compaction`、`sideband`、`probe`、`recall` 采样）执行同一冻结请求 `request:<requestRef>` 时，运行时 SHALL 按对话 `Profile.limits.modelRetry` 策略（默认 `maxAttempts: 4`、`initialDelayMs: 500`、`maxDelayMs: 30_000`、`retryOnMidStream: true`；`maxAttempts: 1` 关闭重试）对可重试模型错误执行步内自动退避重试：
+- **封闭可重试集合与抢占优先级**：仅当错误为模型协议错误、`retryable === true` 且 `code ∈ { 'transport', 'rate-limit', 'incomplete-stream', 'stream-idle-timeout' }` 时才允许自动重试；`context-overflow`、`invalid-request`、`model-auth`、`invalid-stream`、`model-error`（即使自定义协议误标 `retryable: true`）等均 MUST NOT 触发退避重试；采样收尾严格遵守 `cancel > interrupt > turnDurationMs > stream-idle-timeout` 优先级，并发取消或轮次超时绝不可误判为可重试 `stream-idle-timeout`；
+- **流式中途（mid-stream）重试边界**：因流式 `delta` 严格属未落盘瞬态预览，`hadDelta` 追踪是否已发出至少 1 条非空 `delta` 预览事件（非 `turn` 用途不发射 `delta`，`hadDelta` 恒为 `false`）；当 `retryOnMidStream === true` 时允许在 `hadDelta === true` 后重试，并在退避前向 `WatchStream` 发射携带 `hadDelta: true` 的 `attempt_retry` 事件通知宿主清空旧尝试草稿；当 `retryOnMidStream === false` 且 `hadDelta === true` 时 MUST 立即中止重试；
+- **退避计算与 `Retry-After` 尊重**：第 `k` 次失败后的退避按指数基线 `expBase = min(maxDelayMs, initialDelayMs * 2^(k-1))` 施加 `[0.5, 1.0]` 等幅抖动（`initialDelayMs === 0` 时 `jittered` 确定性为 `0ms`），并取 `delayMs = min(maxDelayMs, max(jittered, error.retryAfterMs))`；
+- **多尝试持久记录、凭据轮换与部分用量保真**：每次尝试持久化独立记录 `attempt:<requestRef>:<number>`（`number = 1, 2, ...`），不重复覆写冻结 `request:<requestRef>`，每次重发前重新调用 `resolveCredential(ref)`；失败或被取消/超时中止的尝试 MUST 保留已观测的部分 `usage`、`finalFields` 与受控 `error.details`；在退避睡眠期间若发生取消或未来丢弃，MUST NOT 覆写已提交终态的 `:k` 或写入幽灵 `:(k+1)`；崩溃恢复 `recover()` MUST 结算任意编号（含 `number > 1`）的遗留 `pending` `attempt:*` 记录；
+- **配额与截止边界**：单次逻辑步的重试不额外扣减 `maxTurnSteps`；重试决策前先检查本轮已用模型调用计数 `modelCalls < maxTurnModelCalls`（已达上限则停止重试并呈现最后一次真实模型失败而非覆盖为 `turn-model-limit`），且仅在退避睡眠结束并通过取消/打断/超时校验后、提交 `attempt:<ref>:(k+1)` 前递增本轮已用模型调用计数 `modelCalls`；若配置了 `turnDurationMs` 且剩余时间 `<= 0`（含在退避睡眠期间因调度抖动耗尽截止窗口）则以 `turn-duration-exceeded` 失败且不创建 `attempt:<ref>:(k+1)`，若 `0 < remainingMs <= delayMs` 则不睡眠越界而是直接呈现原模型失败。
+
+#### Scenario: 长跑中途流断流经自动退避重试在 attempt 2 恢复成功且保留两次用量
+- **WHEN** 对话在 `attempt:1` 已流式吐出部分 `delta` 并上报部分输入用量后遭遇 `transport`（`stream-read-exception`），随后在 `attempt:2` 成功返回完整回复
+- **THEN** `attempt:<ref>:1` 落盘为 `failed`（保留 `error.details.transport` 与部分 `usage`），`WatchStream` 在退避前发出 `attempt_retry`（`failedAttempt: 1, nextAttempt: 2, hadDelta: true, details.transport.source === 'stream-read-exception'`），`attempt:<ref>:2` 复用同一冻结请求并成功完成整轮，累计 `usage()` 同时涵盖两次尝试的实际消耗

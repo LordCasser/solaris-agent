@@ -14,6 +14,8 @@ pub(crate) const SYNTHETIC_GATE_REMINDER_TOOL: &str = "completion_gate_reminder"
 pub(crate) const SYNTHETIC_SETTLE_FEEDBACK_TOOL: &str = "completion_settle_feedback";
 pub(crate) const SYNTHETIC_TASK_BOARD_NOTICE_TOOL: &str = "task_board_notice";
 pub(crate) const SYNTHETIC_TOOL_CHANGES_NOTICE_TOOL: &str = "tool_changes_notice";
+pub(crate) const SYNTHETIC_ROUTE_HANDOFF_TOOL: &str = "route_handoff";
+pub(crate) const ROUTE_HANDOFF_MESSAGE: &str = "Model route changed. Continue only the latest authorized unfinished task from the retained conversation and completed tool results. This handoff is not a new user request or permission; do not repeat completed tools merely because the route changed.";
 
 pub(crate) fn build_synthetic_exchange(
     tool_name: &str,

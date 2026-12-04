@@ -28,6 +28,7 @@ import type { DriverExecutionContext } from './types.js';
 
 export type SamplingOutcome =
   | { readonly kind: 'retry-boundary'; readonly overflowRetried: boolean }
+  | { readonly kind: 'retry-overflow'; readonly overflowRetried: true }
   | { readonly kind: 'cancelled' }
   | {
       readonly kind: 'succeeded';
@@ -52,6 +53,7 @@ export async function executeSamplingPhase(
     readonly schedulingEnabled: boolean;
     readonly signal: AbortSignal;
     readonly overflowRetried: boolean;
+    readonly skipStepQuota?: boolean;
   },
 ): Promise<SamplingOutcome> {
   const { conv, turnId, prepared, schedulingTurn, schedulingEnabled, signal } = params;
@@ -61,7 +63,9 @@ export async function executeSamplingPhase(
   ctx.phaseValue = 'Sampling';
   const samplingProfile = ctx.activeProfile();
   const retryPolicy = resolveModelRetryPolicy(samplingProfile.limits.modelRetry ?? ctx.host.modelRetry);
-  ctx.quotaTracker.recordStep(samplingProfile.limits);
+  if (params.skipStepQuota !== true) {
+    ctx.quotaTracker.recordStep(samplingProfile.limits);
+  }
   ctx.quotaTracker.checkAndRecordModelCall(samplingProfile.limits);
 
   const releaseAnswer = schedulingEnabled ? await schedulingTurn.acquireAnswer(signal) : () => undefined;
@@ -243,8 +247,12 @@ export async function executeSamplingPhase(
           );
         }
 
-        if (error instanceof ModelError && error.code === 'context-overflow' && !overflowRetried) {
-          overflowRetried = true;
+        if (
+          error instanceof ModelError
+          && error.code === 'context-overflow'
+          && !overflowRetried
+          && samplingProfile.context?.compaction !== undefined
+        ) {
           let closedBeforeCommit = false;
           await ctx.host.runWithCommitLock(async () => {
             const liveConv = ctx.host.getConversation(cid);
@@ -262,21 +270,74 @@ export async function executeSamplingPhase(
           if (closedBeforeCommit) {
             return { kind: 'cancelled' };
           }
-          ctx.phaseValue = 'BlockingCompact';
-          const compactPort = ctx.host.createSidebandPort(cid);
-          const outcome = await ctx.compaction.runBlocking(
-            compactPort,
-            () => true,
-            ctx.compactionOptions(signal),
-          );
-          if (outcome.compacted) {
-            return { kind: 'retry-boundary', overflowRetried };
+          if (!ctx.quotaTracker.hasModelCallBudget(samplingProfile.limits)) {
+            throw error;
           }
+          const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
+            ?? conv.activeBinding.turnDurationMs;
+          const remainingTurnMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+          if (remainingTurnMs !== undefined && remainingTurnMs <= 0) {
+            throw new ServiceError('turn-duration-exceeded', 408, {
+              limit: turnDurationLimit,
+              actual: ctx.quotaTracker.elapsedComputeMs(),
+            });
+          }
+
+          overflowRetried = true;
+          ctx.phaseValue = 'BlockingCompact';
+          const prevCoveredSeq = ctx.host.getActiveCompactionView(cid)?.coveredThroughSeq ?? 0;
+          const compactPort = ctx.host.createSidebandPort(cid);
+
+          const compactAbort = new AbortController();
+          const onCompactAbort = (): void => {
+            if (!compactAbort.signal.aborted) {
+              compactAbort.abort(streamController.signal.reason ?? signal.reason);
+            }
+          };
+          if (streamController.signal.aborted || signal.aborted) {
+            onCompactAbort();
+          } else {
+            streamController.signal.addEventListener('abort', onCompactAbort, { once: true });
+          }
+          const deadlineTimer = remainingTurnMs !== undefined
+            ? setTimeout(() => {
+                if (!compactAbort.signal.aborted) compactAbort.abort(new ServiceError('deadline'));
+              }, Math.max(0, remainingTurnMs))
+            : undefined;
+          deadlineTimer?.unref?.();
+
+          let outcomeCompacted = false;
+          try {
+            const outcome = await ctx.compaction.runBlocking(
+              compactPort,
+              () => (ctx.host.getActiveCompactionView(cid)?.coveredThroughSeq ?? 0) <= prevCoveredSeq,
+              ctx.compactionOptions(compactAbort.signal),
+            );
+            outcomeCompacted = outcome.compacted;
+          } catch {
+            // Compaction failure MUST NEVER mask the original `context-overflow` error.
+            outcomeCompacted = false;
+          } finally {
+            if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+            streamController.signal.removeEventListener('abort', onCompactAbort);
+          }
+
+          // Strict preemption order BEFORE checking `outcomeCompacted`: cancel > interrupt > turnDurationMs.
           if (signal.aborted || ctx.pendingCancel !== null) {
             return { kind: 'cancelled' };
           }
           if (ctx.pendingInterrupt !== null) {
             return { kind: 'retry-boundary', overflowRetried };
+          }
+          const postRemainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+          if (postRemainingMs !== undefined && postRemainingMs <= 0) {
+            throw new ServiceError('turn-duration-exceeded', 408, {
+              limit: turnDurationLimit,
+              actual: ctx.quotaTracker.elapsedComputeMs(),
+            });
+          }
+          if (outcomeCompacted) {
+            return { kind: 'retry-overflow', overflowRetried: true };
           }
           throw error;
         }

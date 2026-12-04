@@ -108,12 +108,12 @@ test('v0.12.0 Pillar A1: idle binding-only followUp/steer/interrupt update activ
   assert.equal(protocol.requests.length, 0);
   assert.ok(session.safePoints().length > initialSafePoints, 'binding-only idle commit emits safe point when pointReady');
 
-  // 2. Idle binding-only `steer` switching model m2(effort=high) -> m1(efforts=['low']): clears incompatible effort!
+  // 2. Idle binding-only `steer` switching model m2(effort=high) -> m1(efforts=['low']): clears incompatible effort to null!
   const r2 = await main.directive('steer', [{ type: 'model', model: 'prov/m1' }]);
   assert.equal(r2.lifecycle, 'idle');
   assert.equal(r2.turnId, undefined);
   assert.equal(r2.binding.model, 'prov/m1');
-  assert.equal(r2.binding.effort, undefined, 'switching to m1 must clear incompatible inherited high effort');
+  assert.equal(r2.binding.effort, null, 'switching to m1 must clear incompatible inherited high effort to null');
   assert.equal(r2.binding.instructionPreset, 'concise');
   assert.equal(main.turns().length, 0);
   assert.equal(protocol.requests.length, 0);
@@ -250,7 +250,7 @@ test('v0.12.0 Pillar A2 & A3: consecutive queued binding-only followUps absorb s
   // Mid-turn steer for effort='high' MUST FAIL because active model is m1 (only ['low']) — steer never projects followUpQueue!
   await assert.rejects(
     () => main.directive('steer', [{ type: 'effort', effort: 'high' }]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'effort-not-supported',
+    (e: unknown) => e instanceof ServiceError && e.code === 'effort-not-allowed',
   );
 
   // Queue binding-only followUp #1: switch model to m2
@@ -258,7 +258,7 @@ test('v0.12.0 Pillar A2 & A3: consecutive queued binding-only followUps absorb s
   // Mid-turn steer still rejects effort='high' (followUp #1 has not taken effect!)
   await assert.rejects(
     () => main.directive('steer', [{ type: 'effort', effort: 'high' }]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'effort-not-supported',
+    (e: unknown) => e instanceof ServiceError && e.code === 'effort-not-allowed',
   );
   // Queue binding-only followUp #2: set effort='high' (passes sequential preflight over queued m2!)
   await main.directive('followUp', [{ type: 'effort', effort: 'high' }]);
@@ -306,7 +306,7 @@ test('v0.12.0 Pillar A2 & A3: consecutive queued binding-only followUps absorb s
 
   assert.equal(main.turns().length, 3, 'Turn 2 + ONE Turn 3 (binding-only directives merged into Turn 3)');
   assert.equal(main.record().activeBinding.model, 'prov/m1');
-  assert.equal(main.record().activeBinding.effort, undefined, 'switching back to m1 cleared effort');
+  assert.equal(main.record().activeBinding.effort, null, 'switching back to m1 cleared effort to null');
   assert.equal(main.record().activeBinding.tools, undefined, 'tools: null cleared narrowing');
   assert.equal(seenModels.at(-1), 'm1', 'Turn 3 first request immediately used m1');
 
@@ -1562,15 +1562,15 @@ test('v0.12.0 Review P1-1: paused directives and idle steer/interrupt preflight 
 
   await assert.rejects(
     () => mainA.directive('followUp', [{ type: 'effort', effort: 'high' }]),
-    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-supported',
+    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-allowed',
   );
   await assert.rejects(
     () => mainA.directive('steer', [{ type: 'effort', effort: 'high' }]),
-    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-supported',
+    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-allowed',
   );
   await assert.rejects(
     () => mainA.directive('interrupt', [{ type: 'effort', effort: 'high' }]),
-    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-supported',
+    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-allowed',
   );
   assert.equal(mainA.record().lifecycle, 'paused', 'rejected paused directive must not resume conversation');
   assert.equal(mainA.record().activeBinding.model, 'prov/m1', 'rejected paused directive must not mutate activeBinding');
@@ -1612,7 +1612,7 @@ test('v0.12.0 Review P1-1: paused directives and idle steer/interrupt preflight 
   assert.deepEqual(seenResumedA.at(-1), { model: 'm2', effort: 'high' }, 'resumed paused turn must execute on m2 with effort=high');
   assert.equal(mainB.record().lifecycle, 'idle');
   assert.equal(mainB.record().activeBinding.model, 'prov/m1', 'post-turn drain subsequently applies queued followUp(m1)');
-  assert.equal(mainB.record().activeBinding.effort, undefined, 'draining to m1 clears unsupported effort=high');
+  assert.equal(mainB.record().activeBinding.effort, null, 'draining to m1 clears unsupported effort=high to null');
   await sessB.close();
 
   // Direction C: idle steer/interrupt with durable queued followUp(m2) on active m1 MUST NOT project queued followUp(m2)!
@@ -1656,11 +1656,11 @@ test('v0.12.0 Review P1-1: paused directives and idle steer/interrupt preflight 
   const openedC = await server.openSession('p1-1-c');
   await assert.rejects(
     () => openedC.directive('steer', [{ type: 'effort', effort: 'high' }]),
-    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-supported',
+    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-allowed',
   );
   await assert.rejects(
     () => openedC.directive('interrupt', [{ type: 'effort', effort: 'high' }]),
-    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-supported',
+    (e: unknown) => e instanceof ServiceError && e.status === 400 && e.code === 'effort-not-allowed',
   );
   await openedC.close();
 });

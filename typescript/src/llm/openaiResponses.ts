@@ -9,12 +9,16 @@ import {
 } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import {
+  buildProtocolToolIdMap,
   clearRealToolCalls,
   extractAssistantText,
   hasLiveImagePart,
+  isSameOriginModel,
   liveImagePart,
+  mapToolCallId,
   recordSyntheticCalls,
   resolveSyntheticToolProjection,
+  sanitizeWireToolArguments,
   stripTrailingLayer7Notices,
   type SyntheticCallEntry,
 } from './projection.js';
@@ -178,11 +182,15 @@ function extractReasoningParts(
 export function wireOpenaiResponsesInput(
   payload: ModelPayload,
   activeModelKey?: string,
+  activeModelBindingHash?: string,
 ): Record<string, unknown> {
+  const resolvedModelKey = activeModelKey ?? payload.activeModelKey;
+  const resolvedBindingHash = activeModelBindingHash ?? payload.activeModelBindingHash;
   const systemParts: string[] = [];
   const input: Array<Record<string, unknown>> = [];
 
   const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
+  const toolIdMap = buildProtocolToolIdMap(durableMessages, 'openai-responses');
   const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
   for (const message of durableMessages) {
@@ -216,10 +224,7 @@ export function wireOpenaiResponsesInput(
       const hasToolCalls = message.toolCalls !== undefined && message.toolCalls.length > 0;
       const hasFollowingOutput = finalText.length > 0 || hasToolCalls;
 
-      const hasNonEmptyOriginModel = typeof message.model === 'string' && message.model !== '';
-      const sameOriginModel = message.synthetic !== true
-        && hasNonEmptyOriginModel
-        && (activeModelKey === undefined || message.model === activeModelKey);
+      const sameOriginModel = isSameOriginModel(message, resolvedModelKey, resolvedBindingHash);
       if (sameOriginModel) {
         for (const block of message.blocks ?? []) {
           if (block.type !== 'reasoning') continue;
@@ -273,9 +278,9 @@ export function wireOpenaiResponsesInput(
       for (const call of message.toolCalls ?? []) {
         input.push({
           type: 'function_call',
-          call_id: call.id,
+          call_id: mapToolCallId(call.id, toolIdMap),
           name: call.name,
-          arguments: call.arguments,
+          arguments: sanitizeWireToolArguments(call.arguments),
         });
       }
       continue;
@@ -302,7 +307,7 @@ export function wireOpenaiResponsesInput(
       }
       input.push({
         type: 'function_call_output',
-        call_id: message.callId,
+        call_id: mapToolCallId(message.callId, toolIdMap),
         output: encodeToolOutput(message),
       });
     }
@@ -1099,7 +1104,8 @@ export async function* streamOpenaiResponses(
   const { payload, secret } = request;
   const selected = arguments.length >= 3 ? entry : uniqueWireEntry(request.provider, payload.model);
   const provider = selected !== undefined ? resolveEffectiveProvider(request.provider, selected) : request.provider;
-  const activeModelKey = `${provider.id}/${selected?.id ?? payload.model}`;
+  const activeModelKey = payload.activeModelKey ?? `${provider.id}/${selected?.id ?? payload.model}`;
+  const activeModelBindingHash = payload.activeModelBindingHash;
   const { semantic: semanticLimit, transport: transportLimit } = ceilings(selected, payload);
 
   const url = provider.baseUrl === undefined
@@ -1122,7 +1128,7 @@ export async function* streamOpenaiResponses(
         ? ['authorization', `Bearer ${secret}`]
         : [provider.auth.header ?? 'x-api-key', secret],
     ],
-    body: JSON.stringify(wireOpenaiResponsesInput(payload, activeModelKey)),
+    body: JSON.stringify(wireOpenaiResponsesInput(payload, activeModelKey, activeModelBindingHash)),
   });
 
   const decoder = new ResponsesStreamDecoder({

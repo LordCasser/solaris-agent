@@ -191,6 +191,7 @@ export type DelegationOptions = {
   readonly maxActiveChildren: number;
   readonly defaultRetention?: RetentionPolicy;
   readonly allowCommunication?: boolean;
+  readonly allowConfigure?: boolean;
   readonly inheritSkills?: SkillInheritancePolicy;
 };
 
@@ -210,6 +211,8 @@ export type CompactionOptions = {
   readonly blockingLimitRatio?: number;
   readonly model?: string;
   readonly toolsMode?: SidebandToolsMode;
+  readonly maxOutputTokens?: number;
+  readonly effort?: ReasoningEffort;
 };
 
 /** Recall synthesis options. */
@@ -582,7 +585,7 @@ function readDelegation(value: unknown): DelegationOptions | undefined {
   if (!isJsonObject(value)) throw invalidProfile({ field: 'delegation' });
   onlyKeys(
     value,
-    ['allowedProfiles', 'maxDepth', 'maxActiveChildren', 'defaultRetention', 'allowCommunication', 'inheritSkills'],
+    ['allowedProfiles', 'maxDepth', 'maxActiveChildren', 'defaultRetention', 'allowCommunication', 'allowConfigure', 'inheritSkills'],
     'invalid-profile',
   );
   const maxDepth = optionalNonNegativeInt(value.maxDepth, 'invalid-profile');
@@ -606,6 +609,9 @@ function readDelegation(value: unknown): DelegationOptions | undefined {
   if (value.allowCommunication !== undefined && typeof value.allowCommunication !== 'boolean') {
     throw invalidProfile({ field: 'delegation.allowCommunication' });
   }
+  if (value.allowConfigure !== undefined && typeof value.allowConfigure !== 'boolean') {
+    throw invalidProfile({ field: 'delegation.allowConfigure' });
+  }
   if (value.inheritSkills !== undefined && value.inheritSkills !== 'none' && value.inheritSkills !== 'intersect') {
     throw invalidProfile({ field: 'delegation.inheritSkills' });
   }
@@ -615,6 +621,7 @@ function readDelegation(value: unknown): DelegationOptions | undefined {
     maxActiveChildren,
     ...(value.defaultRetention === undefined ? {} : { defaultRetention: value.defaultRetention as RetentionPolicy }),
     ...(value.allowCommunication === undefined ? {} : { allowCommunication: value.allowCommunication as boolean }),
+    ...(value.allowConfigure === undefined ? {} : { allowConfigure: value.allowConfigure as boolean }),
     ...(value.inheritSkills === undefined ? {} : { inheritSkills: value.inheritSkills as SkillInheritancePolicy }),
   });
 }
@@ -764,7 +771,11 @@ export function validateProfileContext(value: unknown): ContextOptions | undefin
   if (value.compaction !== undefined) {
     const raw = value.compaction;
     if (!isJsonObject(raw)) throw invalidProfile({ field: 'context.compaction' });
-    onlyKeys(raw, ['prompt', 'backgroundTriggerRatio', 'blockingLimitRatio', 'model', 'toolsMode'], 'invalid-profile');
+    onlyKeys(
+      raw,
+      ['prompt', 'backgroundTriggerRatio', 'blockingLimitRatio', 'model', 'toolsMode', 'maxOutputTokens', 'effort'],
+      'invalid-profile',
+    );
     if (raw.prompt !== undefined && (typeof raw.prompt !== 'string' || raw.prompt.trim().length === 0)) {
       throw invalidProfile({ field: 'context.compaction.prompt' });
     }
@@ -773,7 +784,7 @@ export function validateProfileContext(value: unknown): ContextOptions | undefin
     if (bg !== undefined && (typeof bg !== 'number' || !Number.isFinite(bg) || bg <= 0 || bg >= 1)) {
       throw invalidProfile({ field: 'context.compaction.backgroundTriggerRatio' });
     }
-    if (bl !== undefined && (typeof bl !== 'number' || !Number.isFinite(bl) || bl <= 0 || bl > 1)) {
+    if (bl !== undefined && (typeof bl !== 'number' || !Number.isFinite(bl) || bl <= 0 || bl >= 1)) {
       throw invalidProfile({ field: 'context.compaction.blockingLimitRatio' });
     }
     if ((bg ?? DEFAULT_BACKGROUND_TRIGGER_RATIO) >= (bl ?? DEFAULT_BLOCKING_LIMIT_RATIO)) {
@@ -789,12 +800,28 @@ export function validateProfileContext(value: unknown): ContextOptions | undefin
     if (raw.toolsMode !== undefined && raw.toolsMode !== 'inherit' && raw.toolsMode !== 'disabled') {
       throw invalidProfile({ field: 'context.compaction.toolsMode' });
     }
+    let maxOutputTokens: number | undefined;
+    if (raw.maxOutputTokens !== undefined) {
+      if (typeof raw.maxOutputTokens !== 'number' || !Number.isSafeInteger(raw.maxOutputTokens) || raw.maxOutputTokens < 1) {
+        throw invalidProfile({ field: 'context.compaction.maxOutputTokens' });
+      }
+      maxOutputTokens = raw.maxOutputTokens;
+    }
+    let effort: ReasoningEffort | undefined;
+    if (raw.effort !== undefined) {
+      if (!isReasoningEffort(raw.effort)) {
+        throw invalidProfile({ field: 'context.compaction.effort' });
+      }
+      effort = raw.effort;
+    }
     compaction = {
       ...(raw.prompt === undefined ? {} : { prompt: (raw.prompt as string).trim() }),
       ...(bg === undefined ? {} : { backgroundTriggerRatio: bg as number }),
       ...(bl === undefined ? {} : { blockingLimitRatio: bl as number }),
       ...(raw.model === undefined ? {} : { model: raw.model as string }),
       ...(raw.toolsMode === undefined ? {} : { toolsMode: raw.toolsMode as SidebandToolsMode }),
+      ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+      ...(effort === undefined ? {} : { effort }),
     };
   }
   let recall: RecallOptions | undefined;

@@ -7,14 +7,18 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::definitions::ProfileDefinition;
-use crate::definitions::provider::lookup_catalog_model;
+use crate::definitions::provider::{lookup_catalog_model, model_binding_hash};
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
-    conversation_change, message_change, pending_directive_change,
+    conversation_change, load_compaction_view, message_change, pending_directive_change,
 };
-use crate::records::synthetic::materialize_synthetic_pair;
+use crate::records::synthetic::{
+    ROUTE_HANDOFF_MESSAGE, SYNTHETIC_ROUTE_HANDOFF_TOOL, build_synthetic_exchange,
+    materialize_synthetic_pair,
+};
 use crate::runtime::collaboration::inbox::drain_inbox_to_synthetic_changes;
 use crate::runtime::context::schedule_projection::materialize_late_scheduling_results;
+use crate::runtime::context::selection::resolve_effective_effort;
 use crate::surface::HostSurfaceSnapshot;
 use crate::util::time::now;
 
@@ -23,9 +27,9 @@ use super::turn_driver::ConversationTurnDriver;
 /// Merge validated non-message behaviors into a copy of `activeBinding`.
 ///
 /// Whenever `behaviors` changes `model` to a different target model `M_new` without explicitly
-/// specifying `effort` or `maxOutputTokens`, clears any inherited/profile-default `effort` not
-/// supported by `M_new` (writing explicit `null` so `profile.models.default_effort` cannot
-/// re-inject an illegal effort) and clamps inherited `maxOutputTokens` to `M_new.maxOutputTokens`.
+/// specifying `effort` or `maxOutputTokens`, clears any inherited `effort` on `activeBinding` not
+/// supported by `M_new` (writing explicit `null`) and clamps inherited `maxOutputTokens` on
+/// `activeBinding` to `M_new.maxOutputTokens`.
 pub(crate) fn apply_binding_behaviors(
     binding: &Value,
     behaviors: &[Value],
@@ -39,6 +43,7 @@ pub(crate) fn apply_binding_behaviors(
     let mut explicit_model: Option<String> = None;
     let mut explicit_effort = false;
     let mut explicit_max_output_tokens = false;
+    let mut clear_max_output_tokens = false;
 
     for b in behaviors {
         match b["type"].as_str() {
@@ -54,7 +59,12 @@ pub(crate) fn apply_binding_behaviors(
                 explicit_effort = true;
             }
             Some("maxOutputTokens") => {
-                next_b["maxOutputTokens"] = b["maxOutputTokens"].clone();
+                if b["maxOutputTokens"].is_null() {
+                    clear_max_output_tokens = true;
+                } else {
+                    clear_max_output_tokens = false;
+                    next_b["maxOutputTokens"] = b["maxOutputTokens"].clone();
+                }
                 explicit_max_output_tokens = true;
             }
             Some("instructions") => {
@@ -109,15 +119,7 @@ pub(crate) fn apply_binding_behaviors(
         && let Ok((_, entry)) = lookup_catalog_model(provs, new_model)
     {
         if !explicit_effort {
-            let cur_effort: Option<&str> = if next_b
-                .as_object()
-                .is_some_and(|m| m.contains_key("effort"))
-            {
-                next_b["effort"].as_str()
-            } else {
-                profile.and_then(|p| p.models.default_effort.as_deref())
-            };
-            if let Some(eff) = cur_effort {
+            if let Some(eff) = resolve_effective_effort(&next_b) {
                 let supported = entry
                     .get("reasoningEfforts")
                     .and_then(Value::as_array)
@@ -129,14 +131,26 @@ pub(crate) fn apply_binding_behaviors(
         }
         if !explicit_max_output_tokens {
             let entry_max = entry["maxOutputTokens"].as_u64().unwrap_or(4096);
-            let cur_max = next_b["maxOutputTokens"]
-                .as_u64()
-                .or_else(|| profile.and_then(|p| p.models.max_output_tokens));
-            if let Some(m) = cur_max
+            if let Some(m) = next_b["maxOutputTokens"].as_u64()
                 && m > entry_max
             {
                 next_b["maxOutputTokens"] = json!(entry_max);
             }
+        }
+    }
+
+    if clear_max_output_tokens {
+        let target_model = next_b["model"]
+            .as_str()
+            .or_else(|| profile.map(|p| p.models.default.as_str()));
+        let entry_max = target_model
+            .and_then(|mk| providers.and_then(|p| lookup_catalog_model(p, mk).ok()))
+            .and_then(|(_, e)| e["maxOutputTokens"].as_u64());
+        if let Some(pm) = profile.and_then(|p| p.models.max_output_tokens) {
+            let clamped = entry_max.map_or(pm, |em| pm.min(em));
+            next_b["maxOutputTokens"] = json!(clamped);
+        } else if let Some(obj) = next_b.as_object_mut() {
+            obj.remove("maxOutputTokens");
         }
     }
 
@@ -407,6 +421,92 @@ impl ConversationTurnDriver {
                         action: BoundaryAction::Pause,
                         conv: updated,
                     });
+                }
+            }
+
+            // 7. v0.18.0: Single-pair `route_handoff` when mid-turn tool loop switched actual route
+            // (evaluated strictly AFTER pause/quota checks, even when no new steer/inbox arrived).
+            if cursor == initial_cursor {
+                let comp_view = load_compaction_view(st.journal.working_set(), &self.cid);
+                let is_compacted = |idx: u64| -> bool {
+                    comp_view
+                        .as_ref()
+                        .and_then(|v| v["entries"].as_array())
+                        .is_some_and(|entries| {
+                            entries.iter().any(|e| {
+                                e["kind"].as_str() == Some("compact")
+                                    && e["startMsgIndex"].as_u64().is_some_and(|s| idx >= s)
+                                    && e["endMsgIndex"].as_u64().is_some_and(|end| idx <= end)
+                            })
+                        })
+                };
+                let preceding_asst: Option<(u64, u64)> = st
+                    .journal
+                    .active_conversation_messages_meta(&self.cid)
+                    .and_then(|slots| {
+                        let mut rev = slots.iter().rev();
+                        let tail_is_real_tool = rev.next().is_some_and(|(&idx, slot)| {
+                            !is_compacted(idx)
+                                && slot.meta.role == "tool"
+                                && !slot.meta.synthetic
+                        });
+                        if !tail_is_real_tool {
+                            return None;
+                        }
+                        for (&idx, slot) in rev {
+                            if is_compacted(idx) {
+                                break;
+                            }
+                            if slot.meta.role == "tool" && !slot.meta.synthetic {
+                                continue;
+                            }
+                            if slot.meta.role == "assistant"
+                                && !slot.meta.synthetic
+                                && slot.meta.has_tool_calls
+                            {
+                                return Some((idx, slot.seq));
+                            }
+                            break;
+                        }
+                        None
+                    });
+                if let Some((asst_idx, asst_seq)) = preceding_asst
+                    && let Some(asst_msg) =
+                        st.journal.read_message_at_seq(&self.cid, asst_idx, asst_seq)?
+                {
+                    let from_model = asst_msg["model"].as_str().unwrap_or_default();
+                    let from_hash = asst_msg
+                        .get("modelBindingHash")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let active_model_key = updated["activeBinding"]["model"]
+                        .as_str()
+                        .unwrap_or(profile.models.default.as_str());
+                    let active_hash = lookup_catalog_model(&pinned_core.providers, active_model_key)
+                        .ok()
+                        .map(|(rp, re)| model_binding_hash(active_model_key, rp, re));
+                    let model_changed = !from_model.is_empty() && from_model != active_model_key;
+                    let hash_changed = match (from_hash, active_hash.as_deref()) {
+                        (Some(fh), Some(ah)) => fh != ah,
+                        _ => false,
+                    };
+                    if model_changed || hash_changed {
+                        let ex = build_synthetic_exchange(
+                            SYNTHETIC_ROUTE_HANDOFF_TOOL,
+                            json!({"fromModel": from_model, "toModel": active_model_key}),
+                            json!(ROUTE_HANDOFF_MESSAGE),
+                            false,
+                        );
+                        let (a_msg, t_msg) = materialize_synthetic_pair(
+                            &ex,
+                            cursor,
+                            Some(turn_id),
+                            Some(request_id),
+                        );
+                        changes.push(message_change(&self.cid, a_msg));
+                        changes.push(message_change(&self.cid, t_msg));
+                        cursor += 2;
+                    }
                 }
             }
 

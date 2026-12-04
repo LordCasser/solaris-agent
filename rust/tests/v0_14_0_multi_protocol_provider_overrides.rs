@@ -383,9 +383,9 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
         // 6. `probe` on `router/chat-base` (inherited chat-completions)
         chat_sse_text("probe chat ok"),
         // 7. `compaction` on `router/claude-msg` (compaction.model catalog override)
-        //    Units: u_1 (u), u_2 (tc+tr), u_3 (a), u_4 (u), u_5 (a), u_6 (u), u_7 (a)
+        //    Units: u_1 (u), u_2 (tc+tr), u_3 (route_handoff), u_4 (a), u_5 (u), u_6 (a), u_7 (u), u_8 (a)
         anthropic_sse_text(
-            r#"{"spans":[{"action":"compact","startUnitId":"u_1","endUnitId":"u_3","summary":"Short summary of turn 1."},{"action":"keep","startUnitId":"u_4","endUnitId":"u_7"}]}"#,
+            r#"{"spans":[{"action":"compact","startUnitId":"u_1","endUnitId":"u_4","summary":"Short summary of turn 1."},{"action":"keep","startUnitId":"u_5","endUnitId":"u_8"}]}"#,
             None,
         ),
         // 8. Turn 4 on `router/gpt-resp` (overridden openai-responses): invokes `recall_context` with `question`
@@ -446,6 +446,7 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
             blocking_limit_ratio: Some(0.999),
             model: Some("router/claude-msg".into()),
             tools_mode: None,
+            ..Default::default()
         }),
         recall_synthesis: Some(true),
         ..Default::default()
@@ -746,6 +747,7 @@ async fn conversation_spawn_child_default_and_explicit_model_override_on_multi_p
         default_retention: None,
         allow_communication: Some(true),
         inherit_skills: Default::default(),
+        ..Default::default()
     });
 
     let child_default = ProfileOptions::new(

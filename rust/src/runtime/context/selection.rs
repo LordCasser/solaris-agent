@@ -4,10 +4,157 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::definitions::{ProfileDefinition, resolve_tool_output_limit};
-pub(crate) use crate::definitions::provider::lookup_catalog_model;
 use crate::definitions::provider::REASONING_EFFORTS;
+pub(crate) use crate::definitions::provider::lookup_catalog_model;
+use crate::definitions::{
+    EffortOverride, MaxOutputTokensOverride, ProfileDefinition, resolve_tool_output_limit,
+};
 use crate::errors::{Error, Result};
+
+/// Extract normalized `supportedEfforts` from a catalog model entry (omitted -> `[]`).
+pub(crate) fn entry_supported_efforts(entry: &Value) -> Vec<String> {
+    entry
+        .get("reasoningEfforts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Canonical single-source-of-truth reader for effective `effort` from `activeBinding`.
+///
+/// Never falls back to `profile.models.default_effort`: birth binding already persists any
+/// applicable default effort onto `activeBinding.effort`, so an omitted or `null` key always
+/// means no reasoning effort is active (protecting conversations created before a profile adds
+/// `default_effort` via `update_surface` and legacy v0.17.0 volumes omitting `"effort"`).
+pub(crate) fn resolve_effective_effort(active_binding: &Value) -> Option<&str> {
+    active_binding
+        .get("effort")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Canonical effective `(model, effort, maxOutputTokens)` triple for a conversation record.
+///
+/// Reads `effort` via [`resolve_effective_effort`] and `maxOutputTokens` strictly from
+/// `activeBinding` (never falling back to `profile.models.default_effort` or unclamped
+/// `profile.models.max_output_tokens`).
+pub(crate) fn effective_binding_values(
+    conv: &Value,
+    profile: Option<&ProfileDefinition>,
+) -> (String, Option<String>, Option<u64>) {
+    let ab = &conv["activeBinding"];
+    let model = ab
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| profile.map(|p| p.models.default.as_str()))
+        .unwrap_or_default()
+        .to_owned();
+    let effort = resolve_effective_effort(ab).map(str::to_owned);
+    let max_output_tokens = ab.get("maxOutputTokens").and_then(Value::as_u64);
+    (model, effort, max_output_tokens)
+}
+
+/// Unified initial binding resolved across `create_session`, `conversations().create`, and `spawn_child`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedInitialBinding {
+    pub model: String,
+    /// `None` => omit `"effort"` key; `Some(None)` => write explicit `"effort": null`; `Some(Some(s))` => write `"effort": s`.
+    pub effort: Option<Option<String>>,
+    /// `None` => omit `"maxOutputTokens"` key; `Some(n)` => write `"maxOutputTokens": n`.
+    pub max_output_tokens: Option<u64>,
+}
+
+/// Resolve and validate initial `(model, effort, maxOutputTokens)` binding against `profile` and `providers`.
+pub(crate) fn resolve_initial_binding<'a>(
+    profile: &ProfileDefinition,
+    providers: &'a BTreeMap<String, Value>,
+    requested_model: Option<&str>,
+    requested_effort: &EffortOverride,
+    requested_max_output_tokens: &MaxOutputTokensOverride,
+) -> Result<(ResolvedInitialBinding, &'a Value, &'a Value)> {
+    let allowed_models: Vec<String> = profile
+        .models
+        .allowed
+        .clone()
+        .unwrap_or_else(|| vec![profile.models.default.clone()]);
+    let chosen_model = match requested_model {
+        Some(m) => {
+            if m.is_empty() {
+                return Err(Error::new("invalid-arguments", 400)
+                    .with_details(json!({"field": "model"})));
+            }
+            m.to_owned()
+        }
+        None => profile.models.default.clone(),
+    };
+    if !allowed_models.iter().any(|m| m == &chosen_model) {
+        return Err(Error::new("model-not-allowed", 400).with_details(json!({
+            "model": chosen_model,
+            "allowedModels": allowed_models,
+        })));
+    }
+    let (provider, entry) = lookup_catalog_model(providers, &chosen_model)?;
+    let supported_efforts = entry_supported_efforts(entry);
+
+    let effort = match requested_effort {
+        EffortOverride::Set(eff) => {
+            if !REASONING_EFFORTS.contains(&eff.as_str())
+                || !supported_efforts.iter().any(|s| s == eff)
+            {
+                return Err(Error::new("effort-not-allowed", 400).with_details(json!({
+                    "effort": eff,
+                    "model": chosen_model,
+                    "supportedEfforts": supported_efforts,
+                })));
+            }
+            Some(Some(eff.clone()))
+        }
+        EffortOverride::Clear => Some(None),
+        EffortOverride::Inherit => match &profile.models.default_effort {
+            Some(def) => {
+                if supported_efforts.iter().any(|s| s == def) {
+                    Some(Some(def.clone()))
+                } else {
+                    // Non-default model does not support profile.models.default_effort:
+                    // explicitly persist `"effort": null` so runtime never inherits an invalid tier!
+                    Some(None)
+                }
+            }
+            None => None,
+        },
+    };
+
+    let entry_max = entry["maxOutputTokens"].as_u64().unwrap_or(4096);
+    let max_output_tokens = match requested_max_output_tokens {
+        MaxOutputTokensOverride::Set(m) => {
+            if *m == 0 || *m > entry_max {
+                return Err(Error::new("invalid-sampling", 400).with_details(json!({
+                    "maxOutputTokens": m,
+                    "limit": entry_max,
+                })));
+            }
+            Some(*m)
+        }
+        MaxOutputTokensOverride::Inherit | MaxOutputTokensOverride::Clear => {
+            profile.models.max_output_tokens.map(|pm| pm.min(entry_max))
+        }
+    };
+
+    Ok((
+        ResolvedInitialBinding {
+            model: chosen_model,
+            effort,
+            max_output_tokens,
+        },
+        provider,
+        entry,
+    ))
+}
 
 /// Resolve the dynamic per-call tool output limit for a conversation from its active model's
 /// `contextTokens`, `profile.context`, and the current tool batch size.
@@ -36,35 +183,45 @@ pub(crate) fn validate_model_for_profile<'a>(
     effort: Option<&str>,
     max_output_tokens: Option<u64>,
 ) -> Result<(&'a Value, &'a Value, u64)> {
-    let allowed_ok = match &profile.models.allowed {
-        Some(list) => list.iter().any(|m| m == model_key),
-        None => model_key == profile.models.default,
-    };
-    if !allowed_ok {
-        return Err(Error::new("model-not-allowed", 400).with_details(json!({"model": model_key})));
+    let allowed_models: Vec<String> = profile
+        .models
+        .allowed
+        .clone()
+        .unwrap_or_else(|| vec![profile.models.default.clone()]);
+    if !allowed_models.iter().any(|m| m == model_key) {
+        return Err(Error::new("model-not-allowed", 400).with_details(json!({
+            "model": model_key,
+            "allowedModels": allowed_models,
+        })));
     }
     let (provider, entry) = lookup_catalog_model(providers, model_key)?;
     if let Some(eff) = effort {
-        if !REASONING_EFFORTS.contains(&eff) {
-            return Err(Error::new("effort-not-allowed", 400).with_details(json!({"effort": eff})));
-        }
-        let supported = entry
-            .get("reasoningEfforts")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(eff)));
-        if !supported {
-            return Err(Error::new("effort-not-allowed", 400)
-                .with_details(json!({"effort": eff, "model": model_key})));
+        let supported_efforts = entry_supported_efforts(entry);
+        if !REASONING_EFFORTS.contains(&eff)
+            || !supported_efforts.iter().any(|s| s == eff)
+        {
+            return Err(Error::new("effort-not-allowed", 400).with_details(json!({
+                "effort": eff,
+                "model": model_key,
+                "supportedEfforts": supported_efforts,
+            })));
         }
     }
     let entry_max = entry["maxOutputTokens"].as_u64().unwrap_or(4096);
-    let resolved_max = max_output_tokens
-        .or(profile.models.max_output_tokens)
-        .unwrap_or(entry_max);
-    if resolved_max > entry_max {
-        return Err(Error::new("invalid-sampling", 400)
-            .with_details(json!({"maxOutputTokens": resolved_max, "limit": entry_max})));
-    }
+    let resolved_max = match max_output_tokens {
+        Some(m) => {
+            if m == 0 || m > entry_max {
+                return Err(Error::new("invalid-sampling", 400)
+                    .with_details(json!({"maxOutputTokens": m, "limit": entry_max})));
+            }
+            m
+        }
+        None => profile
+            .models
+            .max_output_tokens
+            .map(|p| p.min(entry_max))
+            .unwrap_or(entry_max),
+    };
     Ok((provider, entry, resolved_max))
 }
 

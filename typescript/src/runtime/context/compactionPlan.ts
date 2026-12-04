@@ -188,7 +188,7 @@ export function validateAndMaterializePlan(params: {
   let afterTokens = 0;
 
   for (const raw of rawSpans) {
-    if (!isJsonObject(raw)) return { ok: false, reason: 'invalid-span-item' };
+    if (!isJsonObject(raw)) return { ok: false, reason: 'invalid-spans' };
     const action = raw.action;
     if (action !== 'keep' && action !== 'compact') return { ok: false, reason: 'invalid-span-action' };
     const startId = typeof raw.startUnitId === 'string'
@@ -201,12 +201,12 @@ export function validateAndMaterializePlan(params: {
       : typeof raw.toUnitId === 'string'
         ? raw.toUnitId
         : null;
-    if (startId === null || endId === null) return { ok: false, reason: 'missing-unit-bounds' };
+    if (startId === null || endId === null) return { ok: false, reason: 'invalid-spans' };
     const startInfo = unitById.get(startId);
     const endInfo = unitById.get(endId);
     if (startInfo === undefined || endInfo === undefined) return { ok: false, reason: 'unknown-unit-id' };
     if (startInfo.idx !== expectedIndex) return { ok: false, reason: 'non-contiguous-or-overlapping-span' };
-    if (endInfo.idx < startInfo.idx) return { ok: false, reason: 'inverted-span-bounds' };
+    if (endInfo.idx < startInfo.idx) return { ok: false, reason: 'non-contiguous-or-overlapping-span' };
 
     const spanUnits = units.slice(startInfo.idx, endInfo.idx + 1);
     const startMsgIndex = spanUnits[0]!.startMsgIndex;
@@ -251,7 +251,7 @@ export function validateAndMaterializePlan(params: {
       let preservedRefs: readonly string[] | undefined;
       if (raw.preservedRefs !== undefined) {
         if (!Array.isArray(raw.preservedRefs) || raw.preservedRefs.some(r => typeof r !== 'string' || r === '')) {
-          return { ok: false, reason: 'invalid-preserved-refs' };
+          return { ok: false, reason: 'invalid-spans' };
         }
         preservedRefs = [...raw.preservedRefs];
       }

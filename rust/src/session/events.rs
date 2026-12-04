@@ -57,11 +57,13 @@ impl Session {
                 return Err(Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": cid})));
             }
+            let surface_snap = self.surface_snapshot();
             let snap = project_watch_snapshot(
                 st.journal.working_set(),
                 self.session_id(),
                 st.journal.seq(),
                 conversation_id,
+                Some(&surface_snap.profiles),
                 |cid| self.driver_phase(cid),
             );
             Ok(self

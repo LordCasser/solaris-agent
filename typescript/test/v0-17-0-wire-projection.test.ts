@@ -229,11 +229,13 @@ test('v0.17.0 chat-completions: consecutive assistant merging, synthetic reasoni
   // 1) Consecutive no-tool_calls assistant merging & synthetic reasoning suppression
   const payload: ModelPayload = {
     model: 'ds-r1',
+    activeModelKey: 'ds/ds-r1',
     maxOutputTokens: 1024,
     messages: [
       { role: 'user', content: 'Step 1' },
       {
         role: 'assistant',
+        model: 'ds/ds-r1',
         content: 'First reply',
         blocks: [{ type: 'reasoning', text: 'Thought 1' }, { type: 'text', text: 'First reply' }],
       },
@@ -247,6 +249,7 @@ test('v0.17.0 chat-completions: consecutive assistant merging, synthetic reasoni
       // Another real assistant with reasoning -> merges content & reasoning with '\n\n'
       {
         role: 'assistant',
+        model: 'ds/ds-r1',
         content: 'Second reply',
         blocks: [{ type: 'reasoning', text: 'Thought 2' }, { type: 'text', text: 'Second reply' }],
       },

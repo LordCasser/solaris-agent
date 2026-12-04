@@ -18,21 +18,21 @@
 
 | 记录键模式（Key Pattern） | 归属模块 | 核心持久化字段与设计意图 |
 |---|---|---|
-| `session:meta` | `Session` | `sessionId`、根 `profileId`、业务扩展 `metadata`、锁定的远端 MCP 工具与技能目录快照、`implementationHash`、可选会话级成本水位配置 |
-| `session:foreground` | `ConversationRegistry` | `{ foregroundConversationId, updatedAt }`：记录当前前台焦点对话标识（默认初始化为 `'main'`） |
-| `branch:<branchId>` / `session:head` | `Timeline` | 分支前驱截点 `baseCommitSeq` 及会话当前活动分支指针 `{ branchId, head }` |
-| `conversation:<cid>` | `ConversationRegistry` | **统一对话控制记录（`ConversationRecord`）**：`conversationId`、`parentId: string \| null`、`depth`、`profileId`、可选只读属性 `metadata`（`<= 16 KiB` JSON 对象）、`birthTools`、`activeBinding`、`retention`（`'persistent'` \| `'ephemeral'`）、当前状态 `lifecycle`（`'idle'` / `'active'` / `'paused'` / `'closed'`）、当前 `activeTurnId` |
+| `session:meta` | `Session` | `sessionId`、根 `rootConversationId` / `profileId`、业务扩展 `metadata`、`schemaVersion: 6`、可选会话级成本水位配置与 `updatedAt`（技能目录驻留内存 `SkillLoader`/`HostSurface.skills`，零磁盘快照） |
+| `session:foreground` | `ConversationRegistry` | `{ foregroundConversationId, updatedAt }`：记录当前前台焦点对话标识（默认初始化为 `rootConversationId`） |
+| `branch:<branchId>` / `session:head` | `Timeline` | 会话级分支前驱截点 `baseCommitSeq` 及会话当前活动分支指针 `{ branchId, head }` |
+| `conversation:<cid>` | `ConversationRegistry` | **统一对话控制记录（`ConversationRecord`）**：`conversationId`、`parentId: string \| null`、`depth`、`profileId`、可选只读属性 `metadata`（`<= 16 KiB` JSON 对象）、`toolPool`（`'locked'` \| `'dynamic'`）、`activeBinding`、`retention`（`'persistent'` \| `'ephemeral'`）、当前状态 `lifecycle`（`'idle'` / `'active'` / `'paused'` / `'closed'`）、当前 `activeTurnId` |
 | `spawn-key:<parentTurnId>:<key>` | `ConversationRegistry` | 独立幂等派生索引 `-> conversationId`：确保同一父轮重试 `conversation_spawn` 时幂等找回原对话，同时保持 `conversation:<cid>` 主键与父轮次解耦 |
 | `turn:<cid>:<turnId>` | `ReActLoop` | 对话单轮执行周期记录：唤醒源（`directiveId` 或收件箱 `messageIds`）、本轮已耗步数/采样计数、终态状态及文本或结构化 `output` |
 | `conv:<cid>:board` | `TaskBoard` | 可选对话级结构化任务黑板记录：单调修订号 `rev`、当前活跃标题 `activeHeadline`、五状态汇总计数 `summary` 与有序事务项 `items`（随分支快照回滚继承） |
-| `message:<cid>:<seq>` | `Conversation` | 统一对话消息序列：`role`（`user` / `assistant` / `tool`）、生成该响应的源模型身份 `model`（`assistant` 消息必填，用于跨模型不透明签名隔离）、有序 `blocks`（`text` / `reasoning` / `image`）、`toolCalls`、`synthetic?: boolean` 与所属上下文单元标识 `unitId` |
+| `message:<cid>:<seq>` | `Conversation` | 统一对话消息序列：`role`（`user` / `assistant` / `tool`）、生成该响应的源模型身份 `model` 与可选路由指纹 `modelBindingHash`（真实非合成 `assistant` 落盘，用于全三协议跨模型/跨网关同源推理隔离）、有序 `blocks`（`text` / `reasoning` / `image`）、`toolCalls`、`synthetic?: boolean` 与所属上下文单元标识 `unitId` |
 | `directive:<requestId>` | `Directive` | 外部幂等控制事务：`control`、目标 `conversationId`、无序归约后的 `normalizedBehaviors`、状态（`queued` / `pending` / `applied` / `discarded`） |
 | `interaction:<interactionId>` | `InteractionChannel` | **统一 HITL 待回复交互单（非阅后即焚持久记录）**：`conversationId`、`turnId`、`callRef`、`kind`（`'ask_user'` / `'tool_approval'` / 扩展类型）、`payload`、必填有限截止时间 `expiresAt`、默认超时策略 `timeoutBehavior` 及状态（`pending` / `resolved` / `timed_out` / `cancelled`；未成功 `resolve` 落盘且未超时前始终保持 `pending` 可重复读取） |
 | `inbox:<cid>:<msgId>` | 跨对话协同器 / 宿主事件入口 | 异步 `conversation_send` 与宿主 `post_event` 消息记录：来源（对话 `(senderCid, senderCallRef)` 或外部 `source`）、正文、可选结构化 `data`/`artifactRefs`、可选合并键 `coalesceKey`/`coalesceCount`、投递状态（`queued` / `delivered` / `cancelled`） |
 | `sideband:<cid>:<runId>` | `SidebandRunner` | 旁路采样审计记录：`kind`（`ask`/`compact`/`probe`/自定义名）、快照截点 `snapshotSeq`、关联 `requestRef`、结算状态与产物摘要 |
 | `staged-backfill:<cid>:<id>` | `SidebandRunner` | 活跃对话尚未到达 `BoundaryCommit` 刷入主消息序列的已完成旁路合成记录（刷入 `message:<cid>:<seq>` 时同批标为 `flushed`） |
 | `compaction-view:<cid>:<viewId>` | `ContextManager` | 分支感知的选择性区间压缩视图：`coveredThroughSeq`（即 `snapshotSeq`）与有序区间段（`keep` 原文段 / `compact` 摘要段与 `preservedRefs`） |
-| `request:<requestRef>` / `attempt:<ref>:<n>` | `Sampler` | 冻结模型请求快照（含当时 `activeBinding`、窗口预算快照与异步调度差量投影）与每次实际网络采样尝试的五项 Token 计数 |
+| `request:<requestRef>` / `attempt:<ref>:<n>` | `Sampler` | 冻结模型请求快照（含当时 `activeBinding`、未校准静态 `estimatedInputTokens`、可选 `modelBindingHash` 与异步调度差量投影）与每次实际网络采样尝试的五项 Token 计数 |
 | `call:<callRef>` | `ToolScheduler` | 工具调用全生命周期记录：所属调度轨、参数快照（`prepared`/`preparedArtifact`）、关联 `interactionId`、`dispatchStarted`、原始证据附件引用、8 KiB 有界模型投影、交付状态与 `DeliveryBarrier` 传输确认标记 |
 
 流式增量预览（`delta`）、内存 `DependencyWaitGraph` 邻接关系与并发信号量仅驻留当前服务进程内存，不写入磁盘日志。
@@ -60,20 +60,19 @@
 
 1. **已落盘取消与超时轮次结算**：凡已写入 `cancel` 决定或已超过单轮截止时限的活跃 `Turn`，将其关联的未决 `interaction:<id>` 标为 `cancelled`，补齐配对停止回执并收尾回 `Idle`（若标记了关闭则归档至 `Closed`）。
 2. **已过期 HITL 交互单默认回退结算**：扫描所有 `status === 'pending'` 且满足 `now >= expiresAt` 的 `interaction:<id>` 记录，按其持久化的 `timeoutBehavior` 确定性结算为 `timed_out`——`ask_user` 生成超时未回复提示回执，`tool_approval` 直接按未审批拒绝生成失败回执（绝不触发外部 `execute()`）。
-3. **中断采样与非幂等工具收敛**：崩溃时尚未保存完整响应的模型采样尝试标记中止；已写入 `dispatchStarted: true` 但尚无证据落盘的**非幂等领域工具**严禁自动重执行，统一收敛为 `result-unknown` 并生成配对错误回执。
+3. **中断采样与未完成工具保守收敛（零自动重派）**：崩溃时尚未保存完整响应的模型采样尝试标记中止且绝不隐式重发；跨过派发线性化点（已写入 `dispatchStarted: true`）但尚无证据落盘的工具调用统一收敛为 `status: 'failed'`、`effectUncertain: true` 并生成配对错误回执；尚未跨过线性化点的工具调用统一收敛为 `not-executed`；`recover()` 绝不自动重新派发外部动作。
 4. **半途 `SidebandRun` 清理**：崩溃前尚未完成 `onComplete` 提交的在途旁路采样直接标为 `aborted`，对源对话历史保持零副作用；已落盘 `staged-backfill` 的记录完整保留待步前汇入。
 
 ### 第二阶段：核验实现指纹兼容性后续行
 
-核对当前服务部署的 `implementationHash`、模型目录及锁定的 MCP 工具 Schema 与会话记录一致后，按各对话状态续行：
+核对当前服务部署的 `implementationHash`、模型目录及锁定的工具 Schema 与会话记录一致后，按各对话状态续行：
 
 | 崩溃前对话所处状态 | `recover()` 第二阶段恢复行为 |
 |---|---|
-| **`Idle`（空闲待命态，含已完成前轮的持久子对话）** | 原样恢复对话控制记录与 `CompactionView`，保持 `Idle`；若收件箱已有待唤醒来信或 `followUp` 队列非空，自动进入 `BoundaryCommit` 开启新 `Turn` |
-| **存在未过期 `pending` 交互单（`ask_user` 或 `tool_approval`）** | 按剩余窗口 `expiresAt - now` 重新挂载超时计时器，该单继续保留在 `interactions.listPending()` 队列中供宿主拉取并调用 `resolve()` 唤醒；若已在阶段一超时产生回执，则直接携带超时回执恢复推理循环 |
-| **`Paused`（空 `interrupt` 暂停或成本水位挂起）** | 完整保留暂停状态，不自动发起模型采样，等待宿主发送 `steer` 解冻 |
-| **`SuspendedWait`（挂起在 `conversation_observe(wait=true)`）** | 重建内存 `DependencyWaitGraph` 等待边；若被等待的子对话在第一阶段收尾中已发生状态变化，立即唤醒进入 `PairReceipts -> BoundaryCommit`，否则继续零采样等待 |
-| **含未派发或幂等在途工具的 `Active` 对话** | 尚未写入 `dispatchStarted`（且无需审批或已获批）的工具与声明 `idempotent: true` 的工具重新进入 `ToolScheduler` 派发并驱动推理循环继续推进 |
+| **`Idle`（空闲待命态，含已完成前轮的持久子对话）** | 原样恢复对话控制记录与 `CompactionView`，保持 `Idle`；若存在排队纯绑定 `followUp` 原位吸收零幽灵轮，若存在含消息 `followUp` 或可唤醒收件箱来信则进入 `BoundaryCommit` 开启新 `Turn` |
+| **存在未过期 `pending` 交互单（`ask_user` 或 `tool_approval`）** | 按剩余窗口 `expiresAt - now` 重新挂载超时计时器，该单继续保留在 `interactions.listPending()` 队列中供宿主拉取并调用 `resolve()` 唤醒（批准后经派发前原子复核校验工具仍在池内且指纹未变）；若已在阶段一超时产生回执，则直接携带超时回执恢复推理循环 |
+| **`Paused`（空 `interrupt` 暂停或成本水位挂起）** | 完整保留暂停状态，不自动发起模型采样，等待宿主发送 `steer` 解冻（如需在 `Paused` 态静默修改模型/档位而不唤醒，调用 `conversations.configure()`） |
+| **含未收口运行轮或工具调用的 `Active` 对话** | 阶段一已完成中断尝试、已派发无证据调用（`effectUncertain: true`）与未派发调用（`not-executed`）的保守收口配对；已保存证据的调用沿原证据补齐配对回执，绝不在恢复期自动重派外部工具 |
 
 ## 4.6 静止会话原子删除与备份边界
 

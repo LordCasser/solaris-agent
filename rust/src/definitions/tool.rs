@@ -123,6 +123,7 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "search_skills",
     "load_skill",
     "conversation_spawn",
+    "conversation_configure",
     "conversation_observe",
     "conversation_ask",
     "conversation_send",
@@ -140,6 +141,7 @@ pub const RESERVED_TOOL_NAMES: &[&str] = &[
     "task_board_notice",
     "tool_changes_notice",
     "tool_scheduling_results",
+    "route_handoff",
 ];
 
 pub const DEFAULT_TOOL_FOREGROUND_TIMEOUT_MS: u64 = 15_000;

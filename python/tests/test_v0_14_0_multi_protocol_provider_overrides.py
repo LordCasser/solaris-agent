@@ -328,15 +328,15 @@ async def _start_local_http_router(responder: Any) -> tuple[Any, str, list[dict[
 
 
 def test_v0_14_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "0.17.0"
+    assert __version__ == "0.18.0"
     assert SESSION_SCHEMA_VERSION == 6
-    assert INDEX_VERSION == 7
+    assert INDEX_VERSION == 8
     assert resolve_effective_provider is def_resolve_effective_provider
     assert "resolve_effective_provider" in solaris_agent.__all__
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.17.0"' in pyproject
+    assert 'version = "0.18.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)

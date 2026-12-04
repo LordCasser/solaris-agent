@@ -26,6 +26,7 @@ from ...util.json_copy import clone, serialized_inner_json_bytes
 from ..collaboration.ask import parse_ask_arguments, run_conversation_ask
 from ..collaboration.cancel import parse_cancel_arguments, run_conversation_cancel
 from ..collaboration.close import parse_close_arguments, run_conversation_close
+from ..collaboration.configure import parse_configure_arguments, run_conversation_configure
 from ..collaboration.inbox import load_queued_inbox
 from ..collaboration.observe import parse_observe_arguments, run_conversation_observe
 from ..collaboration.send import parse_send_arguments, run_conversation_send_locked
@@ -682,6 +683,12 @@ def schedule_conversation_tool_call(batch_ctx: Any, entry: dict[str, Any], raw_p
                     spawn_child=lambda a: host.spawn_child(
                         cid, batch_ctx.turn_id, _e["callRef"], a, call_cancel=call_cancel
                     ),
+                )
+            elif _e["name"] == "conversation_configure":
+                parsed = parse_configure_arguments(_rp)
+                val = await run_conversation_configure(
+                    parsed,
+                    configure_target=lambda a: host.configure_descendant(cid, a),
                 )
             elif _e["name"] == "conversation_send":
                 parsed = parse_send_arguments(_rp)

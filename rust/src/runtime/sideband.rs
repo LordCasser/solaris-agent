@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::definitions::provider::{resolve_effective_provider, strip_model_transport_overrides};
+use crate::definitions::provider::{
+    model_binding_hash, resolve_effective_provider, strip_model_transport_overrides,
+};
 use crate::definitions::{
     BoxFuture, ProfileDefinition, ResolvedModelRetry, SidebandToolsMode, resolve_model_retry,
 };
@@ -38,7 +40,8 @@ use crate::runtime::context::messages::{
 };
 use crate::runtime::context::request::{build_request_record, build_wire_payload};
 use crate::runtime::context::selection::{
-    ContextBudget, lookup_catalog_model, resolve_context_budget, validate_model_for_profile,
+    ContextBudget, entry_supported_efforts, lookup_catalog_model, resolve_context_budget,
+    resolve_effective_effort, validate_model_for_profile,
 };
 use crate::runtime::host::SessionCore;
 use crate::runtime::tools::image_artifact::model_supports_image;
@@ -201,6 +204,16 @@ fn extract_json_candidate(text: &str) -> std::result::Result<Value, serde_json::
     serde_json::from_str(trimmed)
 }
 
+/// Default output token ceiling for `purpose == "compaction"` when neither manual nor profile
+/// `compaction.maxOutputTokens` is configured:
+/// `min(32_768, entry.maxOutputTokens, max(1_024, floor(entry.contextTokens / 4)))`.
+pub(crate) fn default_compaction_max_output_tokens(entry: &Value) -> u64 {
+    let entry_max = entry["maxOutputTokens"].as_u64().unwrap_or(4096);
+    let ctx_tokens = entry["contextTokens"].as_u64().unwrap_or(128_000);
+    let quarter_ctx = (ctx_tokens / 4).max(1_024);
+    32_768u64.min(entry_max).min(quarter_ctx).max(1)
+}
+
 fn has_compact_span(comp_view: Option<&Value>) -> bool {
     comp_view
         .and_then(|v| v["entries"].as_array())
@@ -211,6 +224,7 @@ struct SidebandSnapshot {
     provider: Value,
     entry: Value,
     model_key: String,
+    model_binding_hash: String,
     budget: ContextBudget,
     payload: Value,
     snapshot_seq: u64,
@@ -253,75 +267,97 @@ pub(crate) async fn run_sideband(
             Error::new("profile-not-found", 404).with_details(json!({"profileId": profile_key}))
         })?;
         let active_binding = &conv["activeBinding"];
-        let comp_override_model = profile
-            .context
-            .as_ref()
-            .and_then(|c| c.compaction.as_ref())
-            .and_then(|c| c.model.as_deref());
+        let comp_cfg = profile.context.as_ref().and_then(|c| c.compaction.as_ref());
+        let comp_override_model = comp_cfg.and_then(|c| c.model.as_deref());
 
         let chosen_model = opts
             .model
             .clone()
             .or_else(|| active_binding["model"].as_str().map(str::to_owned))
             .unwrap_or_else(|| profile.models.default.clone());
-        let is_compaction_override =
-            purpose == "compaction" && comp_override_model == Some(chosen_model.as_str());
 
-        let chosen_effort = if let Some(ref e) = opts.effort {
-            Some(e.clone())
-        } else if is_compaction_override {
-            None
-        } else if active_binding.as_object().is_some_and(|m| m.contains_key("effort")) {
-            active_binding["effort"].as_str().map(str::to_owned)
-        } else {
-            profile.models.default_effort.clone()
-        };
-        let chosen_max_out = if purpose == "compaction" {
-            opts.max_output_tokens
-        } else {
-            opts.max_output_tokens
-                .or_else(|| active_binding["maxOutputTokens"].as_u64())
-        };
-
-        let (provider, entry, resolved_max_out) = if is_compaction_override {
-            let (p, e) = lookup_catalog_model(&surface_snap.providers, &chosen_model)?;
-            let emax = e["maxOutputTokens"].as_u64().unwrap_or(4096);
-            let rm = chosen_max_out.unwrap_or_else(|| 4_096.min(emax)).min(emax);
-            if let Some(ref eff) = chosen_effort {
-                let supported = e
-                    .get("reasoningEfforts")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(eff.as_str())));
-                if !supported {
-                    return Err(Error::new("effort-not-allowed", 400)
-                        .with_details(json!({"effort": eff, "model": chosen_model})));
-                }
-            }
-            (
-                resolve_effective_provider(p, e),
-                strip_model_transport_overrides(e),
-                rm,
-            )
-        } else {
-            let (p, e, rm) = validate_model_for_profile(
-                profile,
-                &surface_snap.providers,
-                &chosen_model,
-                chosen_effort.as_deref(),
-                chosen_max_out,
-            )?;
-            let emax = e["maxOutputTokens"].as_u64().unwrap_or(4096);
-            let final_rm = if purpose == "compaction" && opts.max_output_tokens.is_none() {
-                4_096.min(emax)
+        let (provider, entry, resolved_max_out, chosen_effort, active_binding_hash) =
+            if purpose == "compaction" {
+                let is_profile_comp_model = comp_override_model == Some(chosen_model.as_str());
+                let (p, e) = if is_profile_comp_model {
+                    lookup_catalog_model(&surface_snap.providers, &chosen_model)?
+                } else {
+                    let (p, e, _) = validate_model_for_profile(
+                        profile,
+                        &surface_snap.providers,
+                        &chosen_model,
+                        None,
+                        None,
+                    )?;
+                    (p, e)
+                };
+                let bh = model_binding_hash(&chosen_model, p, e);
+                let supported_efforts = entry_supported_efforts(e);
+                let resolved_effort = if let Some(ref eff) = opts.effort {
+                    if eff.is_empty() || !supported_efforts.iter().any(|s| s == eff) {
+                        return Err(Error::new("effort-not-allowed", 400).with_details(json!({
+                            "effort": eff,
+                            "model": chosen_model,
+                            "supportedEfforts": supported_efforts,
+                        })));
+                    }
+                    Some(eff.clone())
+                } else if let Some(ref pe) = comp_cfg.and_then(|c| c.effort.as_ref()) {
+                    if supported_efforts.iter().any(|s| s == *pe) {
+                        Some((*pe).clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let emax = e["maxOutputTokens"].as_u64().unwrap_or(4096);
+                let resolved_max = if let Some(m) = opts.max_output_tokens {
+                    if m < 1 || m > emax {
+                        return Err(Error::new("invalid-sampling", 400).with_details(json!({
+                            "field": "maxOutputTokens",
+                            "maxOutputTokens": m,
+                            "limit": emax,
+                        })));
+                    }
+                    m
+                } else if let Some(pm) = comp_cfg.and_then(|c| c.max_output_tokens) {
+                    pm.min(emax).max(1)
+                } else {
+                    default_compaction_max_output_tokens(e)
+                };
+                (
+                    resolve_effective_provider(p, e),
+                    strip_model_transport_overrides(e),
+                    resolved_max,
+                    resolved_effort,
+                    bh,
+                )
             } else {
-                rm
+                let chosen_effort = if let Some(ref e) = opts.effort {
+                    Some(e.clone())
+                } else {
+                    resolve_effective_effort(active_binding).map(str::to_owned)
+                };
+                let chosen_max_out = opts
+                    .max_output_tokens
+                    .or_else(|| active_binding["maxOutputTokens"].as_u64());
+                let (p, e, rm) = validate_model_for_profile(
+                    profile,
+                    &surface_snap.providers,
+                    &chosen_model,
+                    chosen_effort.as_deref(),
+                    chosen_max_out,
+                )?;
+                let bh = model_binding_hash(&chosen_model, p, e);
+                (
+                    resolve_effective_provider(p, e),
+                    strip_model_transport_overrides(e),
+                    rm,
+                    chosen_effort,
+                    bh,
+                )
             };
-            (
-                resolve_effective_provider(p, e),
-                strip_model_transport_overrides(e),
-                final_rm,
-            )
-        };
 
         let budget = resolve_context_budget(profile, &entry, resolved_max_out);
         let ws = st.journal.working_set();
@@ -399,6 +435,7 @@ pub(crate) async fn run_sideband(
             &loaded_skills,
             catalog_text.as_deref(),
             assembled.can_spawn,
+            assembled.can_configure,
             assembled.can_manage_children,
             assembled.can_comm,
             assembled.has_submit_output,
@@ -416,6 +453,7 @@ pub(crate) async fn run_sideband(
             Some(core.artifacts_dir()),
             model_supports_image(&entry),
             Some(&chosen_model),
+            Some(&active_binding_hash),
         )?;
         if opts.tools_mode == SidebandToolsMode::Disabled {
             wire_messages = fold_tool_history_to_text(wire_messages);
@@ -455,6 +493,8 @@ pub(crate) async fn run_sideband(
             chosen_effort.as_deref(),
             payload_tool_choice,
             response_format,
+            Some(&chosen_model),
+            Some(&active_binding_hash),
         );
 
         let branch_id = st
@@ -474,6 +514,7 @@ pub(crate) async fn run_sideband(
             provider,
             entry,
             model_key: chosen_model,
+            model_binding_hash: active_binding_hash,
             budget,
             payload,
             snapshot_seq: st.journal.seq(),
@@ -634,6 +675,7 @@ pub(crate) async fn run_sideband(
                     &snap.payload,
                     &snap.budget,
                     &started_at,
+                    Some(&snap.model_binding_hash),
                 );
                 st.commit_accounting_changes(&[request_change(req_rec), attempt_change(att_rec)])?;
             } else {
@@ -840,12 +882,17 @@ pub(crate) async fn run_sideband(
     let mut parsed_output: Option<Value> = None;
     if let Some(ref schema) = opts.output_schema {
         let candidate = extract_json_candidate(&outcome.text).map_err(|_| {
-            Error::new("invalid-output", 400)
-                .with_details(json!({"reason": "sideband-json-parse-failed"}))
+            Error::new("invalid-output", 400).with_details(json!({
+                "reason": "sideband-json-parse-failed",
+                "stopReason": outcome.stop,
+            }))
         })?;
         if let Some(v) = argument_violation(schema, &candidate, "$") {
-            return Err(Error::new("invalid-output", 400)
-                .with_details(json!({"field": v.field, "message": v.message})));
+            return Err(Error::new("invalid-output", 400).with_details(json!({
+                "field": v.field,
+                "message": v.message,
+                "stopReason": outcome.stop,
+            })));
         }
         parsed_output = Some(candidate);
     }

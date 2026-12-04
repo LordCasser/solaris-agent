@@ -19,6 +19,7 @@ import type {
 import type { HostSurfaceSnapshot, ModelBinding } from '../../surface/snapshot.js';
 import type { SessionOverridesPair } from '../../surface/toolPool.js';
 import type { CloseSubtreeResult } from '../collaboration/close.js';
+import type { ConfigureToolResult } from '../collaboration/configure.js';
 import type { ObserveItem } from '../collaboration/observe.js';
 import type { SpawnArguments } from '../collaboration/spawn.js';
 import type { DependencyWaitGraph } from '../collaboration/waitGraph.js';
@@ -42,8 +43,8 @@ export type ReducedBehaviorSet = {
   readonly message?: string;
   readonly messageParts?: readonly StoredMessagePart[];
   readonly model?: string;
-  readonly effort?: ReasoningEffort;
-  readonly maxOutputTokens?: number;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
   readonly instructionPreset?: string | null;
   readonly settlePreset?: string | null;
   readonly tools?: readonly string[] | null;
@@ -76,6 +77,7 @@ export type PendingCancelState = {
 export type ReplyCandidate = {
   readonly kind: 'reply';
   readonly model: string;
+  readonly modelBindingHash?: string;
   readonly text: string;
   readonly blocks: ContentBlock[];
   readonly responseRef: string;
@@ -186,6 +188,11 @@ export type TurnDriverHost = {
     requiredAncestor: string,
   ) => Promise<{ cancelledIds: readonly string[]; cancelledInteractions: number }>;
   readonly closeSubtree: (targetId: string, requiredAncestor: string) => Promise<CloseSubtreeResult>;
+  readonly configureDescendant: (
+    targetId: string,
+    requiredAncestor: string,
+    patch: { readonly model?: string; readonly effort?: ReasoningEffort | null; readonly hasEffort: boolean },
+  ) => Promise<ConfigureToolResult>;
   readonly resolveObserveTargets: (callerId: string, requested?: readonly string[]) => string[];
   readonly snapshotObserveItem: (callerId: string, cid: string) => ObserveItem | undefined;
   readonly modelRetry?: ModelRetryOptions;

@@ -6,4 +6,4 @@
 
 | 文件 | 功能说明 |
 |---|---|
-| [tests.rs](tests.rs) | Token 估算、推理块回放、目录模型匹配、2xx 非 SSE 错误对象分类、SSE `error` 帧分类、语义/传输双字节上限与纯 `ChatStreamDecoder` 中转兼容/严格性回归测试 |
+| [tests.rs](tests.rs) | Token 估算、同来源/同键异哈希 `reasoning_content` 门控与推理块回放、目录模型匹配、2xx 非 SSE 错误对象分类、SSE `error` 帧分类、语义/传输双字节上限与纯 `ChatStreamDecoder` 中转兼容/严格性回归测试 |

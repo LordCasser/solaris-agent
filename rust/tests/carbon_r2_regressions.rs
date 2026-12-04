@@ -629,6 +629,7 @@ async fn r2_p1_5_blocking_compaction_second_pass_never_joins_stale_completed_ent
             blocking_limit_ratio: Some(0.60),
             prompt: None,
             tools_mode: None,
+            ..Default::default()
         }),
         ..Default::default()
     });
@@ -710,16 +711,16 @@ async fn r2_p1_5_blocking_compaction_second_pass_never_joins_stale_completed_ent
         .await
         .unwrap();
 
-    // Turn 1: ~200 tokens (below soft trigger 300)
-    sess.submit(&"ALPHA ".repeat(110), None, None)
+    // Turn 1: ~140 tokens (strictly below soft trigger 300 even under v0.18.0 1-unit threshold)
+    sess.submit(&"ALPHA ".repeat(50), None, None)
         .await
         .unwrap();
     sess.when_idle(Some(Duration::from_secs(4))).await.unwrap();
     assert_eq!(compact_calls.load(Ordering::SeqCst), 0);
 
-    // Turn 2: adds ~200 tokens -> total ~400 tokens (>= soft trigger 300, < blocking 600)
+    // Turn 2: adds ~260 tokens -> total ~400 tokens (>= soft trigger 300, < blocking 600)
     // => launches background compaction (Pass 1) which blocks on pass1_release!
-    sess.submit(&"BETA ".repeat(110), None, None).await.unwrap();
+    sess.submit(&"BETA ".repeat(140), None, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), pass1_started.notified())
         .await
         .expect("background compaction Pass 1 must start");

@@ -428,6 +428,15 @@ def extract_request_meta(
         entry["turnId"] = owner["turnId"]
     if isinstance(val.get("announcedToolPool"), dict):
         entry["hasAnnouncedToolPool"] = True
+    raw_est = val.get("estimatedInputTokens")
+    if type(raw_est) is not int:
+        b = val.get("budget")
+        raw_est = b.get("estimatedInputTokens") if isinstance(b, dict) else None
+    if type(raw_est) is int and raw_est >= 0:
+        entry["estimatedInputTokens"] = raw_est
+    mb_hash = val.get("modelBindingHash")
+    if isinstance(mb_hash, str) and mb_hash:
+        entry["modelBindingHash"] = mb_hash
     rb_ref = result_body_artifact_ref or _extract_artifact_ref_stub(val.get("resultBody"))
     if isinstance(rb_ref, str) and rb_ref:
         entry["resultBodyArtifactRef"] = rb_ref

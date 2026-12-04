@@ -171,13 +171,13 @@ pub(crate) fn validate_and_materialize_compaction_plan(
     let mut projected_messages = Vec::new();
 
     for span in spans {
-        let action = span["action"].as_str().ok_or("invalid-action")?;
+        let action = span["action"].as_str().ok_or("invalid-span-action")?;
         let start_id = span["startUnitId"].as_str().ok_or("unknown-unit-id")?;
         let end_id = span["endUnitId"].as_str().ok_or("unknown-unit-id")?;
         let &s_pos = id_to_pos.get(start_id).ok_or("unknown-unit-id")?;
         let &e_pos = id_to_pos.get(end_id).ok_or("unknown-unit-id")?;
         if s_pos != cursor || e_pos < s_pos {
-            return Err("non-contiguous-partition");
+            return Err("non-contiguous-or-overlapping-span");
         }
         let slice = &units[s_pos..=e_pos];
         let s_msg = slice.first().unwrap().start_msg_index;
@@ -239,14 +239,14 @@ pub(crate) fn validate_and_materialize_compaction_plan(
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or("empty-summary")?;
+                    .ok_or("empty-compact-summary")?;
                 let preserved: Vec<String> = match span.get("preservedRefs") {
                     None | Some(Value::Null) => Vec::new(),
                     Some(Value::Array(arr)) => arr
                         .iter()
-                        .map(|v| v.as_str().map(str::to_owned).ok_or("invalid-preserved-refs"))
+                        .map(|v| v.as_str().map(str::to_owned).ok_or("invalid-spans"))
                         .collect::<std::result::Result<Vec<_>, _>>()?,
-                    _ => return Err("invalid-preserved-refs"),
+                    _ => return Err("invalid-spans"),
                 };
                 let summary_id = format!("c_{next_c}");
                 next_c += 1;
@@ -283,7 +283,7 @@ pub(crate) fn validate_and_materialize_compaction_plan(
                 projected_messages.push(a_msg);
                 projected_messages.push(t_msg);
             }
-            _ => return Err("invalid-action"),
+            _ => return Err("invalid-span-action"),
         }
         cursor = e_pos + 1;
     }
@@ -302,7 +302,7 @@ pub(crate) fn validate_and_materialize_compaction_plan(
     let before_tokens = estimate_messages_tokens(&before_messages);
     let after_tokens = estimate_messages_tokens(&projected_messages);
     if after_tokens >= before_tokens {
-        return Err("no-token-reduction");
+        return Err("no-net-token-reduction");
     }
 
     let generation = existing_view

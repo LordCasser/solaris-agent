@@ -651,14 +651,14 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
             await sess.when_idle()
             sp_before = sess.safe_points()[-1]["pointId"]
 
-            # Create child with worker profile, switch main to prov/pro, then rewind!
+            # Create child with worker profile, switch main to prov/pro, capture frozen branch point, then rewind!
             c = await sess.conversations.create(profile_id="worker", parent_id="main", conversation_id="w-old")
             await c.close()
             await sess.directive("followUp", [{"type": "model", "model": "prov/pro"}])
-            await sess.rewind(point_id=sp_before)
+            sp_on_frozen = sess.safe_points()[-1]["pointId"]
 
-            # Even AFTER rewind, historical branch STILL references `worker` profile & `prov/pro` model!
-            # Deleting `worker` -> 409 surface-in-use!
+            # While active branch STILL references `worker` profile & `prov/pro` model:
+            # Deleting `worker` -> 409 surface-in-use; deleting/removing `prov/pro` -> 409 model-in-use!
             p_main_no_worker = define_profile(
                 id="main",
                 instructions="M",
@@ -668,7 +668,6 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
                 await srv.update_surface(profiles=[p_main_no_worker])
             assert exc_prof.value.code == "surface-in-use" and exc_prof.value.status == 409
 
-            # Deleting `prov/pro` from catalog -> 409 model-in-use!
             p_main_one = define_profile(
                 id="main",
                 instructions="M",
@@ -679,10 +678,25 @@ def test_update_surface_referential_integrity_binding_guard_and_reentrancy(tmp_p
                 await srv.update_surface(providers=[prov_one_model], profiles=[p_main_one, p_worker])
             assert exc_mod1.value.code == "model-in-use" and exc_mod1.value.status == 409
 
-            # Removing `prov/pro` from models.allowed -> 409 model-in-use!
             with pytest.raises(ServiceError) as exc_mod2:
                 await srv.update_surface(profiles=[p_main_one, p_worker])
             assert exc_mod2.value.code == "model-in-use" and exc_mod2.value.status == 409
+
+            # v0.18.0 Pillar 4: After rewinding back to sp_before, `worker` & `prov/pro` exist ONLY on the
+            # frozen historical branch -> update_surface ALLOWS retiring them online, and attempting to rewind
+            # back into that retired frozen branch is atomically blocked with 409 implementation-incompatible!
+            await sess.rewind(point_id=sp_before)
+            p_main_one_no_worker = define_profile(
+                id="main",
+                instructions="M",
+                models={"default": "prov/fast", "allowed": ["prov/fast"]},
+            )
+            await srv.update_surface(providers=[prov_one_model], profiles=[p_main_one_no_worker])
+            with pytest.raises(ServiceError) as exc_rw:
+                await sess.rewind(point_id=sp_on_frozen)
+            assert exc_rw.value.code == "implementation-incompatible" and exc_rw.value.status == 409
+            # Restore providers & profiles for the remaining pending-spawn / queued-directive checks below.
+            await srv.update_surface(providers=[prov_two_models], profiles=[p_main, p_worker])
 
             # Pending spawn protects target profile even BEFORE child conversation is committed!
             sess2 = await srv.create_session(profile_id="main", session_id="s2")

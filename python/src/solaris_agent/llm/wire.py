@@ -59,6 +59,43 @@ _CONTEXT_OVERFLOW_CODES = frozenset((
     "model_context_window_exceeded",
 ))
 
+_OVERFLOW_HIGH_CONFIDENCE_PHRASES = (
+    "context length exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "exceeds the context window",
+    "exceeds context limit",
+    "exceed context limit",
+    "context window exceeded",
+    "input is too long",
+    "request exceeds the maximum size",
+    "request size exceeds",
+)
+
+_OVERFLOW_GUARDED_PHRASES = (
+    "too many tokens",
+    "token limit exceeded",
+    "request too large",
+)
+
+_OVERFLOW_EXCLUSION_TOKENS = (
+    "per minute",
+    "tpm",
+    "rpm",
+    "daily",
+    "quota",
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+)
+
+_GENERIC_OVERFLOW_ERROR_TYPES = frozenset((
+    "invalid_request_error",
+    "request_too_large",
+    "bad_request",
+    "api_error",
+))
+
 # Wire error token buckets (BYOK-only; zero Google gRPC status tokens).
 # Order mirrors `_response_error`: context-overflow, 401/403, 429/concurrency, >=500, api_error.
 _TOKEN_CLASSES = (
@@ -436,6 +473,51 @@ def _response_error(status: int, code: str | None = None) -> ModelError:
     return ModelError("invalid-request")
 
 
+def _message_indicates_context_overflow(message: Any) -> bool:
+    """Strictly in-memory prose-free ASCII phrase classifier for upstream context-overflow errors."""
+    if not isinstance(message, str) or not message:
+        return False
+    lower = message.lower()
+    for phrase in _OVERFLOW_HIGH_CONFIDENCE_PHRASES:
+        if phrase in lower:
+            return True
+    if " tokens >" in lower and ("maximum" in lower or "limit" in lower):
+        return True
+    if any(phrase in lower for phrase in _OVERFLOW_GUARDED_PHRASES):
+        if not any(excl in lower for excl in _OVERFLOW_EXCLUSION_TOKENS):
+            return True
+    return False
+
+
+def _error_object_is_context_overflow(
+    err_obj: dict[str, Any],
+    *,
+    is_flat_envelope: bool = False,
+) -> bool:
+    """Return True iff ``err_obj`` represents a context-overflow (never overriding rate-limit/auth/transport)."""
+    placed = _token_class(err_obj, is_flat_envelope=is_flat_envelope)
+    if placed is not None:
+        if placed[0] == "context-overflow":
+            return True
+        if placed[0] != "model-error":
+            return False
+    raw_type = err_obj.get("type")
+    eff_type = None if (is_flat_envelope and raw_type == "error") else raw_type
+    for tok in (err_obj.get("code"), err_obj.get("error_type"), eff_type):
+        if isinstance(tok, str) and tok:
+            if tok.isascii() and tok.isdigit():
+                num = _status_number(tok)
+                if num is not None and num not in (400, 413):
+                    return False
+                continue
+            if tok not in _GENERIC_OVERFLOW_ERROR_TYPES:
+                return False
+        elif isinstance(tok, int) and not isinstance(tok, bool):
+            if tok not in (400, 413):
+                return False
+    return _message_indicates_context_overflow(err_obj.get("message"))
+
+
 def _non_2xx_error(
     status: int,
     err_obj: dict[str, Any] | None,
@@ -444,6 +526,7 @@ def _non_2xx_error(
     parsed_retry_after: int | None,
     *,
     is_flat_envelope: bool = False,
+    raw_text: str | None = None,
 ) -> ModelError:
     """Classify a real non-2xx HTTP response once with bounded diagnostics and ``Retry-After``."""
     # Forward proxy 407 is always non-retryable invalid-request with zero details.
@@ -460,6 +543,13 @@ def _non_2xx_error(
     for cand in candidates:
         if isinstance(cand, str) and cand in _CONTEXT_OVERFLOW_CODES:
             # Context-overflow override MUST attach neither retryAfterMs nor details.transport.
+            return ModelError("context-overflow")
+    if status in (400, 413):
+        if isinstance(err_obj, dict) and _error_object_is_context_overflow(
+            err_obj, is_flat_envelope=is_flat_envelope
+        ):
+            return ModelError("context-overflow")
+        if err_obj is None and raw_text is not None and _message_indicates_context_overflow(raw_text):
             return ModelError("context-overflow")
     if status in (401, 403):
         return ModelError("model-auth")
@@ -494,6 +584,8 @@ def _from_error_object(
     is_flat_envelope: bool = False,
 ) -> ModelError:
     """Map a parsed error object from a 2xx non-SSE response with the wire token table."""
+    if _error_object_is_context_overflow(error, is_flat_envelope=is_flat_envelope):
+        return ModelError("context-overflow")
     placed = _token_class(error, is_flat_envelope=is_flat_envelope)
     if placed is not None:
         if placed[0] == "transport":
@@ -528,6 +620,8 @@ def _stream_error(
     """Classify one SSE stream frame's error value."""
     if not isinstance(value, dict):
         return ModelError("model-error")
+    if _error_object_is_context_overflow(value, is_flat_envelope=is_flat_envelope):
+        return ModelError("context-overflow")
     placed = _token_class(value, is_flat_envelope=is_flat_envelope)
     if placed is None:
         embedded = _embedded_status(value)
@@ -696,11 +790,15 @@ async def open_sse_response(
                 err_obj: dict[str, Any] | None = None
                 code: str | None = None
                 is_flat = False
+                raw_text: str | None = None
                 try:
                     if response.content is not None:
                         sample, truncated, _n = await _read_bounded_body(
                             response.content, _NON_2XX_LIMIT
                         )
+                        decoded = sample.decode("utf-8", errors="ignore")
+                        if decoded:
+                            raw_text = decoded
                         if not truncated:
                             parsed_err = json.loads(
                                 sample.decode("utf-8"),
@@ -733,6 +831,7 @@ async def open_sse_response(
                     started,
                     parsed_retry_after,
                     is_flat_envelope=is_flat,
+                    raw_text=raw_text,
                 )
 
             if not _is_sse_content_type(response.headers.get("content-type", "")):

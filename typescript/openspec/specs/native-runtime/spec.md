@@ -362,7 +362,7 @@ SQLite 文件锁在 POSIX 下按进程生效（锁文件属 SDK 内部资源，�
 - **THEN** 分片器自动对齐至完整码点边界并返回精确下一次续读偏移量
 
 ### Requirement: timeline 记录形状与可重建派生索引
-`src/records/timeline.ts` 与 `src/storage/journalIndex.ts` SHALL 支持会话内任意 `Conversation` 独立维护各自的分支树与安全点，并将全部 `conversation:<cid>` 及 `conv:<cid>:*` 记录纳入派生索引生成文件与 `stateDigest` 校验折叠；任何索引缺失或校验失配 MUST 自动回退至 canonical JSONL 全量重放，公开读取结果逐字节等价。
+`src/records/timeline.ts` 与 `src/storage/journalIndex.ts` SHALL 在会话级统一维护不可变时间线分支树（`branch:<branchId>`、`node:<nodeId>`、`point:<pointId>`、`current`）与安全点，并将全部 `conversation:<cid>` 及 `conv:<cid>:*` 记录纳入派生索引生成文件（当前 `INDEX_VERSION = 5` / `VALIDATION_FAMILY = 'journal-dense-v5'`）与 `stateDigest` 校验折叠；任何索引缺失或校验失配 MUST 自动回退至 canonical JSONL 全量重放，公开读取结果逐字节等价。
 
 #### Scenario: 删除派生索引目录后重开多对话会话公开读取逐字节一致
 - **WHEN** 手工删除会话派生索引目录（默认 `<sessionDir>/index/` 或扁平模式 `<session>.index/`）后重新 `openSession`
@@ -370,17 +370,18 @@ SQLite 文件锁在 POSIX 下按进程生效（锁文件属 SDK 内部资源，�
 
 ### Requirement: session History 固定版本与稀疏消息
 
-`session/history.ts` SHALL 满足根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的固定读取与来源授权合同:`captureHistory` 在同步片段内以全日志 `checkedTimeline` 解析 branch/head/until,通过祖先精确 seq 集合调用 `Journal.snapshot({seqs,untilSeq})`,只返回独立版本数据而不授权。`readHistory` SHALL 使用持久 conversation key,从同一快照提取真实 message 键并按原 index 排序;物理完整性仍对照全日志密集消息与配对校验,不把分支稀疏间隙视为损坏。Session/InteractiveSession 的公开消息入口 SHALL 转发到此模块,以 Node `JSON`/`Buffer` base64url 编解码固定游标,不引注册表、缓存、签名或依赖;纯 `surface.messagePage` 保持独立的数字分页签名。
-
-每页与新冻结模型上下文 SHALL 经 History 检查当前 session.read,再从可见消息 callRef 定位同快照原 prepared 调用 `checkTool('read')`;失败/unknown 的 prepared 仍须检查,preparedRef 经既有 artifact 读取。协调证据 SHALL 只展开其实际引用的同快照 conversation;成功 artifact 回执 SHALL 从目标 conversation 的可见调用 `ownedRefs` 解析原来源,找不到为 `artifact-not-found`。委派的 `historyConversations` 端口 SHALL 只收窄历史消费的树与版本,物理 carrier 和调度继续独立。已冻结 payload 不从 current 重建,私有 summary/checkpoint/attempt prompt 不被当作 message。已采用摘要的模型投影 SHALL 由同一准备快照的 `projectMessages` 提供,公开页保持原文;执行采用与固定ask来源见S4独立约束。artifact 执行前归属复核 SHALL 由 `runtime/execution/dispatch` 在读取证据字节前以同路径实际调用认领原 producer,再复核读取操作与原 prepared 资源的 read 权限;History 交付检查不能代替这条执行边界。
+`src/session/session.ts`、`src/session/inspector.ts`、`src/storage/secondaryIndex.ts` 与 `src/observation/{views,facts,artifacts}.ts` SHALL 满足根 [timeline-branches](../../../../openspec/specs/timeline-branches/spec.md) 的固定分支读取与跨分支隔离合同：
+1. 在同步帧内按全日志 `checkedTimeline` 解析 `branchId`/`head` 与谱系可见提交序号集合（含按分支起始序号区间映射的无时间线节点会计提交），通过 `LazyBranchView` / `SecondaryMetaIndex` 按需提取各 `conversation:<cid>` 对应的 `conv:<cid>:msg:<index>` 记录并按物理 `index` 升序返回；物理完整性对照全日志密集消息与配对校验，不把分支稀疏间隙视为损坏；
+2. 公开消息查询（`Session`/`ConversationHandle`/`SessionInspector` 的 `messagesPage` 与 `messageSummaries`）直接基于内存索引与按需浅读交付，不再经逐页 IAM 授权门（`session.read`/`checkTool('read')`）；已冻结 payload 不从 `current` 重建，私有摘要或尝试提示词不被当作消息；已采用压缩视图的模型投影由 `runtime/context/messages.ts` 提供而公开历史保持原文；
+3. 产物读取（`read_artifact` 工具与宿主只读 `readArtifact`/`artifactSource`）严格在目标分支谱系可见调用/消息范围内核验归属与 SHA-256 完整性，拒绝孤儿或跨分支兄弟产物引用。
 
 #### Scenario: 稀疏分支页保持原物理身份
-- **WHEN** A4 已提交后从 A3 建 B 并追加 B 输入,调用方在切换或冷开后继续原 messages cursor
-- **THEN** `captureHistory` 仍按该 cursor 原 branch/head/until 重建版本,返回路径内原物理 index,不把 A4 或后续 B 混入该页、不因视图间隙报损坏
+- **WHEN** A4 已提交后从 A3 建 B 并追加 B 输入，调用方在切换或冷开后按分支 A 或 B 查询 `messagesPage` 与 `messageSummaries`
+- **THEN** 各分支严格按自身谱系可见提交集合返回原物理 `index` 与内容，不把 A4 或后续 B 混入对端分支、不因视图间隙报损坏
 
-#### Scenario: 原来源撤权与兄弟来源隔离
-- **WHEN** History 固定在 B 的共享前缀,原可见 prepared 工具资源或被排除的兄弟 A4 来源当前已撤权
-- **THEN** 原前缀撤权按当前 read 拒绝交付或阻塞执行,兄弟来源不加入问询;对兄弟 artifact 的猜测由工具 owner 在证据读取前拒绝
+#### Scenario: 跨分支产物与兄弟分支历史严格隔离
+- **WHEN** 分支 B 共享分支 A 的前缀，分支 A 在分叉后产出新的外置产物与消息
+- **THEN** 在分支 B 查询 `artifactSource`/`readArtifact` 或通过工具读取仅属分支 A 的产物引用时均被拒绝为 `artifact-not-found`，不泄漏兄弟分支数据
 
 ### Requirement: records 从固定快照派生 answer step 闭合前缀
 `src/records/closure.ts` 与 `src/runtime/context/units.ts` SHALL 从固定的分支提交快照确定性识别最后一个完整配对闭合的 `ContextUnit` 序号 `snapshotSeq`，排除任何尚未写入全部 `role: 'tool'` 回执的在途批次。
@@ -432,7 +433,7 @@ SQLite 文件锁在 POSIX 下按进程生效（锁文件属 SDK 内部资源，�
 
 #### Scenario: 干净环境安装与导入
 - **WHEN** 使用方在干净目录安装本包产物并 import 根入口
-- **THEN** 十个公开名字可用,Node 24+ 上无需额外安装第三方运行时依赖(MCP 工具源只在其显式 `connect()` 时才需要可选 peer 依赖);缺失 prompts 资产时按上一条款暴露读取失败
+- **THEN** 包根公开 API 导出全部可用,Node 24+ 上无需额外安装第三方运行时依赖(MCP 工具源只在其显式 `connect()` 时才需要可选 peer 依赖);缺失 prompts 资产时按上一条款暴露读取失败
 
 #### Scenario: 更旧 Node 上的行为
 - **WHEN** 运行时低于 `engines` 下界
@@ -447,7 +448,7 @@ SQLite 文件锁在 POSIX 下按进程生效（锁文件属 SDK 内部资源，�
 
 ### Requirement: ConversationRegistry 与正交记录键的模块落点
 TypeScript 实现 SHALL 在 `src/records/conversation.ts` 与 `src/session/registry.ts` 中承载 [conversation-runtime](../../../../openspec/specs/conversation-runtime/spec.md) 定义的统一会话注册中心与正交记录格式：
-1. `SessionJournal` 记录键空间 SHALL 统一采用 `session:meta`、`conversation:<cid>`、`conv:<cid>:msg:<seq>` 与 `conv:<cid>:branch:<branchId>`，移除根 `'conversation'` 与 `conversation:child:*` 的分裂存储逻辑；
+1. `SessionJournal` 记录键空间 SHALL 统一采用会话级时间线键（`session:meta`、`branch:<branchId>`、`node:<nodeId>`、`point:<pointId>`、`current`）与对话级正交键（`conversation:<cid>`、`conv:<cid>:msg:<index>`、`conv:<cid>:turn:<turnId>`、`conv:<cid>:inbox:<msgId>`、`conv:<cid>:pending-directive:<id>` 等），移除根 `'conversation'` 与 `conversation:child:*` 的分裂存储逻辑；
 2. `ConversationRegistry` 在单事件循环内存中维护父子邻接表、活跃子对话瞬时计数与 `foregroundConversationId`；`setForeground(cid)` 与 `reparent(cid, newParentId)` 的全部拓扑与容量预检 MUST 在调用 `journal.append` 之前的同一同步调用栈内完成，严禁跨 `await` 间隙校验，`fsync` 成功后立即同步 `adopt` 更新内存图。
 
 #### Scenario: reparent 在单事件循环同步帧内拦截环路且零 Journal 写入
@@ -561,7 +562,7 @@ TypeScript 实现 SHALL 在 `src/runtime/tools/imageArtifact.ts`、`src/runtime/
 TypeScript 实现 SHALL 在 `src/observation/watch.ts`、`src/runtime/collaboration/inbox.ts`、`src/session/session.ts` 与 `src/storage/lock.ts` 中兑现观察、异步事件汇合与卷锁排空保证：
 1. `SessionWatchObserver` 维护独立有界缓冲（`MAX_WATCH_QUEUE = 128` 且累计 JSON `<= 1 MiB`）与 `lastDeliveredSeq` 游标，统一推送 `snapshot`、`activity`、`delta`、`turn_started`/`completed`/`failed`/`cancelled`、`conversation_state`、`tool`、`tool_progress`（全领域工具注入 `reportProgress` 并截断至 512 字符）、`interaction` 与 `compaction_started`/`settled`；溢出时清空缓冲并以 `503 slow-observer`（`details: { constraint: 'observation', lastCommitSeq }`）结流，`session.close()` 时清空缓冲并干净结束迭代；
 2. `ConversationRecord.metadata`（`<= 16 KiB`）在创建与 `conversation_spawn` 时校验落盘，并在每次工具分派时深拷贝冻结透传至 `ToolContext.conversationMetadata`；`session.postEvent` / `conversation.postEvent` 在提交互斥锁内复用 `conv:<cid>:inbox:<msgId>`（支持同 `coalesceKey` 未交付记录原地合并、三态 `wake` 及对 `Paused` / 在途 `ask_user` 的零干扰保护），在 `BoundaryCommit` 物化为 `synthetic: true` `conversation_inbox_delivery`；
-3. `CompactionCoordinator.compactNow({ focus })` 支持抢占在途无焦点后台软水位压缩，`compaction` `sideband` 默认夹取紧凑输出上限 `Math.min(4096, entry.maxOutputTokens)` 并在 `compacted_context_anchor` 标记 `scope: "replaced_history_only"`；`VolumeLock` 基于 `node:sqlite` `O_CLOEXEC` 隔离锁描述符，`server.close()` 先排空全部会话调度器、后台任务、旁路与压缩器并关闭 `Journal` 后再释放卷锁。
+3. `CompactionCoordinator.compactNow(options)` 在校验完所有显式覆盖参数后抢占在途默认后台软水位压缩，`compaction` `sideband` 默认不继承主对话 `effort` 并按 `min(32_768, entry.maxOutputTokens, max(1_024, floor(entry.contextTokens / 4)))`（不锁死 `4096`）解析默认输出预算，并在 `compacted_context_anchor` 标记 `scope: "replaced_history_only"`；`VolumeLock` 基于 `node:sqlite` `O_CLOEXEC` 隔离锁描述符，`server.close()` 先排空全部会话调度器、后台任务、旁路与压缩器并关闭 `Journal` 后再释放卷锁。
 
 #### Scenario: 慢观察者超出 128 条缓冲返回精确 lastCommitSeq 且重连首帧恢复 snapshot
 - **WHEN** 观察者读取首帧 `snapshot` 后暂停消费，对话连续产生超过 128 条增量与状态事件
@@ -664,3 +665,14 @@ TypeScript 实现 SHALL 在 `src/util/json.ts`、`src/definitions/profile.ts`、
 #### Scenario: 200 KiB 工具参数原文保真、200K 上下文动态输出缩放与 10×120 KiB 透明 requestBody 外置端到端闭环
 - **WHEN** 会话在 Anthropic/OpenAI/Chat Completions 上连续发出 16 KiB/200 KiB/350 KiB/1.1 MiB 与 10×55 KiB 并行 `write_file` 调用、在 200K 模型执行大输出/`toModelParts`/`\u0000` 转义/8 路并行/`read_artifact`/`load_skill` 与后台服务就绪暖索引续读，并在 10 轮 120 KiB 多轮对话后冷重开、`forkSession` 与 `inspectSession`
 - **THEN** 16 KiB 与 200 KiB 参数在后续线协议 100% 原文回放且 350 KiB/1.1 MiB/并行溢出与遗留截断日志安全降级为合法摘要或 `{"_raw": ...}`；每条物理日志行严格 `<= 1 MiB`；200K 工具输出按 80,000 B（多模态减半 40,000 B、8 路并行 20,000 B、错误解耦 8,192 B）动态缩放且零二次 `read_artifact` 产物；新落盘调用零冗余 `schedule.content` 且暖索引 `read_artifact` 与恢复防重投成立；所有 `> 64 KiB` 的 `request:<ref>` 透明外置 `requestBody` 并经冷重开、`forkSession` 与 `SessionInspector` 无损还原
+
+### Requirement: 模型全生命周期控制、跨协议热切加固、1M 压缩恢复闭环、O(1) 向上校准与索引 v5 的模块落点
+TypeScript 实现 SHALL 在 `src/definitions/{profile,tool}.ts`、`src/records/{branchMetaView,conversation,metaIndex,synthetic}.ts`、`src/storage/{journalIndex,secondaryIndex}.ts`、`src/surface/snapshot.ts`、`src/llm/{wire,projection,types,attempt,protocol,openaiResponses,anthropicMessages}.ts`、`src/runtime/{collaboration,context,execution,sideband}.ts`、`src/observation/{watch,activity}.ts`、`src/session/{session,conversation,directive,events,registry,timeline}.ts` 与 `src/server/surfaceUpdate.ts` 中兑现 `0.18.0` 跨语言共同合同（链接根 [v0-18-0-model-lifecycle-cross-protocol-and-compaction](../../../../openspec/changes/v0-18-0-model-lifecycle-cross-protocol-and-compaction/design.md)，零新增运行时依赖、维持 `SESSION_SCHEMA_VERSION = 6`、零 `implementationHash` v6 漂移、升级衍生侧车至 `INDEX_VERSION = 5` / `VALIDATION_FAMILY = 'journal-dense-v5'` 并保持严格 6 层无环 DAG）：
+1. **模型/`effort` 出生绑定统一与安全边界热切**：`runtime/context/selection.ts` 提供统一出生绑定解析 `resolveInitialBinding`（`ProviderModel.reasoningEfforts` 省略视为 `[]`、统一 `400 model-not-allowed`［`allowedModels`］/`400 effort-not-allowed`［`supportedEfforts`］/`400 invalid-sampling`［`{ maxOutputTokens, limit }`］、兼容 `activeBinding.effort = null` 与 `maxOutputTokens = null`）；`CreateConversationOptions`、`conversation_spawn`、`SpawnResolveContext`/`SpawnResolution` 与 `conversation_observe` 齐平模型与推理档位字段；`turnDriver.ts` 的 `waitForRound` 改用 `hasInterruptiveBoundary() || wakeableInbox`；新增 `session.conversations.configure`、`handle.configure`、可选 `Profile.delegation.allowConfigure`（默认 `false`）及第 7 内置协作工具 `conversation_configure`（单调粘性挂载）与第 18 类 `WatchEvent` `conversation_binding`（`session.ts` 预提交快照 `prevConvBindings`）；
+2. **跨协议与同键换网关热切加固**：非合成 `assistant` 消息持久化可选 `modelBindingHash`，`ModelPayload` 顶层透传 `(activeModelKey, activeModelBindingHash)` 给 L2 三协议与 `estimateInputTokens`；三协议（含 `chat-completions`）统一经 `isSameOriginModel` 门控并由 `llm/projection.ts` 按固定管线序执行 `buildProtocolToolIdMap`（仅扫描真实非合成工具 ID，合规零改动）与 `sanitizeWireToolArguments`；`records/synthetic.ts` 与 `RESERVED_TOOL_NAMES` 登记 `route_handoff`，在 `BoundaryCommit`（暂停/配额检查之后）单次原子追加同轮实际换路由交接；
+3. **1M 压缩恢复闭环与 O(1) 同路由向上校准**：`Profile.context.compaction.{maxOutputTokens, effort}` 与手动 `compact()` 前置参数严检齐平，移除 `4096` 硬锁与压缩盲目继承 `effort`；收紧 `llm/wire.ts` 零散文 `isContextOverflow`（含 2xx 非 SSE 信封与防限流/`max_tokens` 误伤），在 `execution/sampling.ts` 落地单次 `BlockingCompact` + 全新冻结 `request:<newRef>` 恢复重发（先检配置/额度/截止、不重扣 `maxTurnSteps`、按 `cancel > interrupt > turnDurationMs` 先判抢占）并统一前检 `400 context-overflow` 与封闭 `compaction_settled` 诊断（`'no-units'`/`'stop-length'`）；`FrozenRequest` 与 `RequestMeta` 持久化/索引原始未校准 `estimatedInputTokens` 与 `modelBindingHash`，配合 `INDEX_VERSION = 5` 按分支区间可见性与 `attemptCommitSeq > max(coveredThroughSeq, compactionViewCommitSeq)` 实现 O(1) 暖冷等价向上校准；
+4. **`updateSurface` 活跃分支收窄与 `rewind()` 完整性门禁**：`server/surfaceUpdate.ts` 仅扫描活跃分支、活跃排队 `pending-directive` 与 `pendingSpawn` 预留（含 `pendingSpawnModels`）并启用 `surfaceShrunk` 快路径；`session/timeline.ts` 的 `executeSessionRewind` 在入口校验 `ensureCompatible()` 并在提交 `forkNode` 前核验目标分支（含 `rootProfileId` 与已关闭对话）引用完整性及 v6 单哈希结构漂移，失配一律原子返回 `409 implementation-incompatible`。
+
+#### Scenario: 跨协议热切、1M 溢出单次阻塞压缩重发、INDEX_VERSION v5 暖冷等价校准与活跃分支 updateSurface/rewind 门禁端到端成立
+- **WHEN** 会话完成模型配置切换（含 `configure()` 与 `conversation_configure`）、跨协议长/特殊 `tool_call_id` 切换、上游 `context-overflow` 触发单次阻塞压缩重发、高密度载荷向上动态校准（暖开与删索引冷开对比），并执行冻结分支模型退役热更新后尝试 `rewind` 至该冻结分支
+- **THEN** 全链路行为与跨语言合同逐项一致，`INDEX_VERSION = 5` 暖冷开校准结果完全等价，冻结分支退役热更新成功放行且 `rewind` 原子返回 `409 implementation-incompatible`

@@ -68,6 +68,8 @@ export type RequestMeta = {
   readonly hasAnnouncedToolPool?: true;
   readonly createdAt?: string;
   readonly replaces?: string;
+  readonly estimatedInputTokens?: number;
+  readonly modelBindingHash?: string;
 };
 
 export type LifecycleMetaKind = 'turn' | 'sideband' | 'interaction' | 'inbox' | 'pending-directive' | 'conversation';

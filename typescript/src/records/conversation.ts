@@ -97,8 +97,8 @@ export type SessionMetaRecord = {
 
 export type ActiveBinding = {
   readonly model: string;
-  readonly effort?: ReasoningEffort;
-  readonly maxOutputTokens?: number;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
   readonly instructionPreset?: string;
   readonly settlePreset?: string | null;
   readonly tools?: readonly string[];
@@ -449,8 +449,12 @@ export function parseSessionMeta(value: unknown): SessionMetaRecord {
 export function parseActiveBinding(value: unknown): ActiveBinding {
   if (!isJsonObject(value)) throw corrupt();
   if (typeof value.model !== 'string' || value.model === '') throw corrupt();
-  if (value.effort !== undefined && !isReasoningEffort(value.effort)) throw corrupt();
-  if (value.maxOutputTokens !== undefined && (typeof value.maxOutputTokens !== 'number' || !Number.isSafeInteger(value.maxOutputTokens) || value.maxOutputTokens < 1)) {
+  if (value.effort !== undefined && value.effort !== null && !isReasoningEffort(value.effort)) throw corrupt();
+  if (
+    value.maxOutputTokens !== undefined
+    && value.maxOutputTokens !== null
+    && (typeof value.maxOutputTokens !== 'number' || !Number.isSafeInteger(value.maxOutputTokens) || value.maxOutputTokens < 1)
+  ) {
     throw corrupt();
   }
   if (value.instructionPreset !== undefined && (typeof value.instructionPreset !== 'string' || value.instructionPreset === '')) {
@@ -614,6 +618,7 @@ export function parseStoredMessage(key: string, cid: string, value: unknown): St
   if (value.role !== 'system' && value.role !== 'user' && value.role !== 'assistant' && value.role !== 'tool') throw corrupt();
   if (typeof value.content !== 'string') throw corrupt();
   if (value.model !== undefined && typeof value.model !== 'string') throw corrupt();
+  if (value.modelBindingHash !== undefined && typeof value.modelBindingHash !== 'string') throw corrupt();
   if (typeof value.createdAt !== 'string') throw corrupt();
   return value as unknown as StoredMessage;
 }

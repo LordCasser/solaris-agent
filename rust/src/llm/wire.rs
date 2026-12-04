@@ -48,6 +48,104 @@ const CONTEXT_OVERFLOW_CODES: [&str; 3] = [
     "model_context_window_exceeded",
 ];
 
+const GENERIC_OVERFLOW_ERROR_TYPES: [&str; 4] = [
+    "invalid_request_error",
+    "request_too_large",
+    "bad_request",
+    "api_error",
+];
+
+const HIGH_CONFIDENCE_OVERFLOW_PHRASES: [&str; 10] = [
+    "context length exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "exceeds the context window",
+    "exceeds context limit",
+    "exceed context limit",
+    "context window exceeded",
+    "input is too long",
+    "request exceeds the maximum size",
+    "request size exceeds",
+];
+
+const GUARDED_OVERFLOW_PHRASES: [&str; 3] = [
+    "too many tokens",
+    "token limit exceeded",
+    "request too large",
+];
+
+const OVERFLOW_EXCLUSION_GUARDS: [&str; 8] = [
+    "per minute",
+    "tpm",
+    "rpm",
+    "daily",
+    "quota",
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+];
+
+/// In-memory ASCII case-insensitive classifier for common upstream context-overflow error messages.
+///
+/// Strictly for internal classification — prose MUST NEVER be copied into `Error.details`, logs,
+/// or public Watch events.
+pub(crate) fn is_context_overflow_message(msg: &str) -> bool {
+    if msg.is_empty() {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if HIGH_CONFIDENCE_OVERFLOW_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        return true;
+    }
+    if lower.contains(" tokens >") && (lower.contains("maximum") || lower.contains("limit")) {
+        return true;
+    }
+    if GUARDED_OVERFLOW_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+        && !OVERFLOW_EXCLUSION_GUARDS
+            .iter()
+            .any(|guard| lower.contains(guard))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_overflow_eligible_error_object(
+    error: &Map<String, Value>,
+    is_flat_envelope: bool,
+) -> bool {
+    if status_number(error.get("code"))
+        .is_some_and(|s| matches!(s, 401 | 403 | 429) || s >= 500)
+    {
+        return false;
+    }
+    let candidates = [
+        error.get("code").and_then(Value::as_str),
+        error.get("error_type").and_then(Value::as_str),
+        error
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|t| !(is_flat_envelope && *t == "error")),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if cand.is_empty() || matches!(cand, "400" | "413") {
+            continue;
+        }
+        if !GENERIC_OVERFLOW_ERROR_TYPES.contains(&cand) {
+            return false;
+        }
+    }
+    error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(is_context_overflow_message)
+}
+
 /// Wire error token classification table, ordered consistently with [`response_error`]:
 /// context-overflow first, then auth (401/403), rate-limit/concurrency (429), retryable
 /// transport (>=500), and finally ambiguous non-retryable `api_error` -> `model-error`.
@@ -424,10 +522,19 @@ fn classify_non_sse_error_object(
     started: Instant,
     bytes: u64,
 ) -> Error {
-    if let Some((code, retryable)) = token_class(error, is_flat_envelope) {
+    let exact = token_class(error, is_flat_envelope);
+    if let Some((code, retryable)) = exact
+        && code != "model-error"
+    {
         if code == "transport" {
             return transport_error("non-sse-error-token", started, Some(bytes), None);
         }
+        return model_error(code, retryable);
+    }
+    if is_overflow_eligible_error_object(error, is_flat_envelope) {
+        return model_error("context-overflow", false);
+    }
+    if let Some((code, retryable)) = exact {
         return model_error(code, retryable);
     }
     if let Some(embedded) = status_number(error.get("code"))
@@ -463,7 +570,19 @@ fn classify_stream_error_object(
     started: Instant,
     bytes: u64,
 ) -> Error {
-    let (code, retryable) = match token_class(error, is_flat_envelope) {
+    let exact = token_class(error, is_flat_envelope);
+    if let Some((code, retryable)) = exact
+        && code != "model-error"
+    {
+        if code == "transport" {
+            return transport_error("sse-error-token", started, Some(bytes), None);
+        }
+        return model_error(code, retryable);
+    }
+    if is_overflow_eligible_error_object(error, is_flat_envelope) {
+        return model_error("context-overflow", false);
+    }
+    let (code, retryable) = match exact {
         Some(placed) => placed,
         None => {
             if let Some(status) = status_number(error.get("code"))
@@ -483,9 +602,6 @@ fn classify_stream_error_object(
             ("model-error", false)
         }
     };
-    if code == "transport" {
-        return transport_error("sse-error-token", started, Some(bytes), None);
-    }
     let classified = model_error(code, retryable);
     if code != "model-error" {
         return classified;
@@ -626,20 +742,43 @@ pub(crate) fn request_url_with_suffix(provider: &Value, default_suffix: &str) ->
     Ok(url)
 }
 
-fn extract_non_2xx_context_code(parsed: &Value) -> Option<String> {
-    let extracted = extract_error_object(parsed, true)?;
-    let candidates = [
-        extracted.obj.get("code").and_then(Value::as_str),
-        extracted.obj.get("error_type").and_then(Value::as_str),
-        extracted
-            .obj
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|t| !(extracted.is_flat_envelope && *t == "error")),
-    ];
-    for cand in candidates.into_iter().flatten() {
-        if CONTEXT_OVERFLOW_CODES.contains(&cand) {
-            return Some(cand.to_owned());
+fn extract_non_2xx_context_code(status: u16, body_buf: &[u8]) -> Option<String> {
+    if body_buf.len() <= 8192 {
+        if let Ok(parsed) = serde_json::from_slice::<Value>(body_buf) {
+            let extracted = extract_error_object(&parsed, true)?;
+            let candidates = [
+                extracted.obj.get("code").and_then(Value::as_str),
+                extracted.obj.get("error_type").and_then(Value::as_str),
+                extracted
+                    .obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|t| !(extracted.is_flat_envelope && *t == "error")),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                if CONTEXT_OVERFLOW_CODES.contains(&cand) {
+                    return Some(cand.to_owned());
+                }
+            }
+            if matches!(status, 400 | 413) {
+                let exact = token_class(extracted.obj, extracted.is_flat_envelope);
+                let is_specific_non_overflow =
+                    exact.is_some_and(|(code, _)| code != "model-error");
+                if !is_specific_non_overflow
+                    && is_overflow_eligible_error_object(extracted.obj, extracted.is_flat_envelope)
+                {
+                    return Some("context_overflow".to_owned());
+                }
+            }
+            return None;
+        }
+    }
+    // Plain-text HTTP 400/413 body fallback (e.g. HTTP 413 "Request too large").
+    if matches!(status, 400 | 413) {
+        let truncated = body_buf.len() > 8192;
+        let sample = &body_buf[..body_buf.len().min(8192)];
+        if bounded_text(sample, truncated).is_some_and(is_context_overflow_message) {
+            return Some("context_overflow".to_owned());
         }
     }
     None
@@ -734,13 +873,7 @@ pub(crate) async fn open_sse_response(
             let room = 8193 - body_buf.len();
             body_buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
-        let context_code = if body_buf.len() <= 8192 {
-            serde_json::from_slice::<Value>(&body_buf)
-                .ok()
-                .and_then(|v| extract_non_2xx_context_code(&v))
-        } else {
-            None
-        };
+        let context_code = extract_non_2xx_context_code(status, &body_buf);
         let mut failure = response_error(status, context_code.as_deref());
         // Only real HTTP 5xx (NOT overridden to context-overflow) gets `http-response-5xx` & 503/529 Retry-After.
         if failure.code == "transport" {

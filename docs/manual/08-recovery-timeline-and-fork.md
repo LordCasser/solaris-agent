@@ -1,6 +1,6 @@
 # 08 · 崩溃恢复、时间线分支与跨会话安全点分叉
 
-> 对应共同合同：[session-service@0.11.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.5.0](../../openspec/specs/timeline-branches/spec.md)
+> 对应共同合同：[session-service@0.15.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.6.0](../../openspec/specs/timeline-branches/spec.md)
 
 本层规范 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检、进程 `SIGKILL` 强制终止后的确定性两阶段恢复、单会话内同文件多分支 `rewind` 时间线（含离线结构漂移守卫与 `BINDING_KEY` 原子对账），以及存储层原生跨会话安全点分叉 `forkSession`。
 
@@ -24,9 +24,9 @@
 1. **残缺尾行修整**：截除崩溃瞬间未写完的半行字节（若尾行 JSON 完整仅缺 `\n` 则补换行并 `fsync` 保留）。
 2. **已落盘取消与到期轮次结算**：凡已提交 `cancel` 决定或已超 `turnDurationMs` 截止期的活跃 `Turn`，取消关联未决 `interaction:<id>`，补齐成对停止回执并收口回 `idle`（或 `closed`）。
 3. **过期 HITL 交互单降级结算**：扫描所有 `status === 'pending'` 且 `now >= expiresAt` 的交互单——`ask_user` 生成超时回执，`tool_approval` 按未审批拒绝生成失败回执（**绝不执行工具**）。
-4. **中断采样与非幂等工具安全收敛**：
-   - 未保存完整响应的模型 `attempt` 标记中止；
-   - 已落盘 `dispatchStarted: true` 但尚无证据的**非幂等工具（`idempotent: false`）**严禁自动重放，一律收敛为 **`result-unknown`** 配对回执，防止扣款/发信等副作用重复执行。
+4. **中断采样与未完成工具保守收敛（零自动重派）**：
+   - 未保存完整响应的模型 `attempt`（含多尝试重试的任意 `attempt:*`）标记中止，绝不隐式重发；
+   - 跨过派发线性化点（已落盘 `dispatchStarted: true`）但尚无证据的调用一律按保守未知结果（`status: 'failed'`, `effectUncertain: true`）收口配对；尚未跨过派发线性化点的调用一律按 `not-executed` 收口配对；`recover()` **绝不自动重新派发外部工具动作**（无论 `replay` 档位如何），重试由宿主按业务语义显式提交新输入决定。
 5. **半途 `SidebandRun` 清理**：未完成 `onComplete` 提交的在途旁路采样标记中止（零历史副作用）；已落盘 `stagedBackfills` 完整保留待下一步汇入。
 
 ### 1.2 阶段二：核验实现指纹兼容性与逐态续行
@@ -35,11 +35,10 @@
 
 | 崩溃前状态 | `recover()` 阶段二行为 |
 |---|---|
-| **`idle`**（含已完成前轮的持久子对话） | 保持 `idle` 并恢复 `CompactionView` 与 `TaskBoard`；若收件箱有待唤醒来信或 `followUp` 队列非空，自动进入 `BoundaryCommit` 开启新轮次 |
-| **存在未过期 `pending` HITL 单** | 按剩余时间 `expiresAt - now` 重新挂载超时计时器，继续暴露在 `interactions.listPending()` 等待宿主 `resolve()` |
-| **`paused`**（`user_interrupt` / `quota_paused` / `host_pause`） | 完整保留暂停态与 `pauseNote`，**不自动采样**，等待宿主 `resume()` / `steer()` |
-| **`SuspendedWait`**（`conversation_observe(wait=true)`） | 重建 `DependencyWaitGraph` 等待边；若目标已在阶段一变化则立即唤醒进入 `PairReceipts`，否则继续零采样等待 |
-| **含未派发或 `idempotent: true` 工具的 `active`** | 未写入 `dispatchStarted`（且无需审批或已获批）的工具与声明 `idempotent: true` 的工具重新入队 `ToolScheduler` 推进完成本轮 |
+| **`idle`**（含已完成前轮的持久子对话） | 保持 `idle` 并恢复 `CompactionView` 与 `TaskBoard`；若存在排队纯绑定 `followUp` 原位吸收不启幽灵轮，若存在含消息 `followUp` 或可唤醒收件箱来信则进入 `BoundaryCommit` 开启新轮次 |
+| **存在未过期 `pending` HITL 单** | 按剩余时间 `expiresAt - now` 重新挂载超时计时器，继续暴露在 `interactions.listPending()` 等待宿主 `resolve()`（批准后经派发前原子复核校验工具仍在池内且 `toolFingerprint` 未变） |
+| **`paused`**（`user_interrupt` / `quota_paused` / `host_pause`） | 完整保留暂停态与 `pauseNote`，**不自动采样**，等待宿主 `resume()` / `steer()`（如需在 `paused` 态静默改模型/档位而不唤醒，请调用 `conversations.configure()`） |
+| **含未收口运行轮或工具调用的 `active`** | 阶段一已将中断尝试、已派发未落盘证据调用（`effectUncertain: true`）与未派发调用（`not-executed`）保守收口配对；已落盘证据的调用使用原证据补齐配对回执；绝不在恢复期自动重跑外部动作 |
 
 ---
 
@@ -57,6 +56,7 @@
   - `expectedHead` 与当前分支头不符 → 拒绝 **`409 stale-branch`**；
   - 相同 `operationId` 与相同参数重提 → 幂等返回原 `RewindResult`（`replayed: true`），参数不同报 **`409 rewind-id-conflict`**；
   - `pointId` 不存在 → 报 **`404 rewind-point-not-found`**。
+- **前置兼容守卫与目标分支完整性门禁（`v0.18.0` 三语言统一）**：`updateSurface` 仅保护已打开会话的活跃分支与排队工作，允许在线退役仅存在于冻结历史分支的 Profile/Model/Preset；对应地，三语言 `Session.rewind()` 在入口先校验当前会话 `compatible === true`，并在提交 `forkNode` 前核验目标安全点快照的 `session:meta.rootProfileId` 及目标分支可见全部对话（含已关闭对话）的引用完整性（Profile、模型、允许集、`instructionPreset`、`settlePreset`）与 v6 单哈希结构漂移，任一不满足一律原子拒绝并返回 **`409 implementation-incompatible`**（不切换分支、不污染当前会话）。
 - **分支继承与三语言统一 `forkNode` 语义（`v0.11.0`）**：三语言 `rewind(pointId)` 统一在 `next_seq` 写入显式 `forkNode`（`parent = targetNodeId`、`kind = 'rewind'`、不发新安全点，使新分支恒满足 `head !== baseHead` 且 `headSeq === createdSeq > baseSeq`），在同批次内保留实时会话全局 `session:meta.{metadata, updatedAt, limitOverrides/maxSessionTokens}`、恢复目标安全点 `foregroundConversationId` 并原子对账 `binding`；自动继承截至该安全点的可见历史、`CompactionView`、`TaskBoard` 与 `session:overrides`（`scope: 'session'`）状态；已提交的旧分支快照与已发出的固定 `messages()` 游标不受破坏，可通过 `branches()` 枚举全部活跃与冻结分支拓扑。
 
 ---

@@ -5,7 +5,7 @@ import {
   type ModelRetryOptions,
   type SidebandToolsMode,
 } from '../definitions/profile.js';
-import type { Provider, ProviderModel } from '../definitions/provider.js';
+import { modelBindingHash, type Provider, type ProviderModel } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
 import {
@@ -36,7 +36,7 @@ import { newRef } from '../util/ids.js';
 import { clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
 import { foldToolHistoryToPlainText } from './context/messages.js';
-import { computeContextBudget, providerRequest, type FrozenRequest, type RequestPurpose } from './context/request.js';
+import { computeBudgetWithRaw, providerRequest, type FrozenRequest, type RequestPurpose } from './context/request.js';
 import type { ContextUnit } from './context/units.js';
 import {
   buildAttemptRetryEvent,
@@ -222,6 +222,12 @@ export class SidebandCommitController {
 
 // ==================== Three-Stage `conversation.sideband` Engine ====================
 
+export type SidebandExplicitFlags = {
+  readonly model?: boolean;
+  readonly effort?: boolean;
+  readonly maxOutputTokens?: boolean;
+};
+
 export type SidebandSpec<TOutput = string> = {
   readonly kind: string;
   readonly directivePrompt: string | ((snapshot: SidebandSnapshot) => string);
@@ -229,6 +235,7 @@ export type SidebandSpec<TOutput = string> = {
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly maxOutputTokens?: number;
+  readonly explicitFlags?: SidebandExplicitFlags;
   readonly toolsMode?: SidebandToolsMode;
   readonly signal?: AbortSignal;
   readonly onComplete?: (output: TOutput, commit: SidebandCommit) => void | Promise<void>;
@@ -242,6 +249,7 @@ export type SidebandOutcome<TOutput = string> = {
   readonly output: TOutput;
   readonly rawText: string;
   readonly committed: boolean;
+  readonly stopReason?: ModelResult['stop'];
   readonly usage?: Usage;
 };
 
@@ -268,6 +276,7 @@ export type SidebandPort = {
     overrideMaxOutputTokens?: number,
     overrideEffort?: ReasoningEffort,
     kind?: string,
+    explicitFlags?: SidebandExplicitFlags,
   ): SidebandModelChoice;
   resolveSecret(provider: Provider): Promise<string>;
   runWithCommitLock<T>(fn: () => Promise<T>): Promise<T>;
@@ -370,7 +379,13 @@ export async function runConversationSideband<TOutput = string>(
       throw new ServiceError('invalid-input', 400, { reason: 'empty-sideband-prompt' });
     }
 
-    const modelChoice = port.resolveModel(spec.model, spec.maxOutputTokens, spec.effort, spec.kind);
+    const modelChoice = port.resolveModel(
+      spec.model,
+      spec.maxOutputTokens,
+      spec.effort,
+      spec.kind,
+      spec.explicitFlags,
+    );
     const historyMessages = toolsMode === 'disabled'
       ? foldToolHistoryToPlainText(snapshot.messages)
       : snapshot.messages;
@@ -384,13 +399,16 @@ export async function runConversationSideband<TOutput = string>(
       : spec.kind === 'probe'
         ? 'probe'
         : 'sideband';
-    const budget = computeContextBudget({
+    const bindingHash = modelBindingHash(modelChoice.model, modelChoice.provider, modelChoice.entry);
+    const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
       entry: modelChoice.entry,
       maxOutputTokens: modelChoice.maxOutputTokens,
       headroomOverride: port.headroomTokens,
       messages,
       ...(hasTools ? { tools: snapshot.lockedTools, toolChoice: 'none' as const } : {}),
       ...(modelChoice.effort === undefined ? {} : { effort: modelChoice.effort }),
+      activeModelKey: modelChoice.model,
+      activeModelBindingHash: bindingHash,
     });
 
     const requestRecord: FrozenRequest = {
@@ -404,6 +422,8 @@ export async function runConversationSideband<TOutput = string>(
       model: modelChoice.model,
       wireModel: modelChoice.wireModel,
       providerId: modelChoice.provider.id,
+      modelBindingHash: bindingHash,
+      estimatedInputTokens: rawEstimatedInputTokens,
       maxOutputTokens: modelChoice.maxOutputTokens,
       ...(modelChoice.effort === undefined ? {} : { effort: modelChoice.effort }),
       messages,
@@ -651,6 +671,13 @@ export async function runConversationSideband<TOutput = string>(
       if (deferredToCloseBarrier || alreadyClosed) {
         throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
       }
+      if (error instanceof ServiceError && error.code === 'invalid-sideband-output') {
+        const baseDetails = isJsonObject(error.details) ? error.details : {};
+        throw new ServiceError('invalid-sideband-output', error.status, {
+          ...baseDetails,
+          stopReason: result.stop,
+        });
+      }
       throw error;
     }
 
@@ -714,6 +741,7 @@ export async function runConversationSideband<TOutput = string>(
       output: parsedOutput,
       rawText: result.text,
       committed,
+      stopReason: result.stop,
       ...(result.usage === undefined ? {} : { usage: result.usage }),
     };
   } finally {

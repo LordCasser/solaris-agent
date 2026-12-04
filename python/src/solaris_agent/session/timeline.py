@@ -371,7 +371,19 @@ async def rewind_session(
 
         cur_root, cur_profiles, cur_models = extract_active_branch_seeds(session.journal.records)
         snap_root, snap_profiles, snap_models = extract_active_branch_seeds(snap)
-        if (set(snap_profiles) - set(cur_profiles)) or (set(snap_models) - set(cur_models)):
+        live_profile_set = set(cur_profiles)
+        target_profile_set = set(snap_profiles)
+        live_model_set = set(cur_models) | {
+            prof.models["default"]
+            for pid in live_profile_set
+            if (prof := session.surface.profiles.get(pid)) is not None
+        }
+        target_model_set = set(snap_models) | {
+            prof.models["default"]
+            for pid in target_profile_set
+            if (prof := session.surface.profiles.get(pid)) is not None
+        }
+        if (target_profile_set - live_profile_set) or (target_model_set - live_model_set):
             target_hash = session._compute_impl_hash(snap_root, snap_profiles, snap_models)
             snap_bind = snap.get(binding_rec.BINDING_KEY)
             if isinstance(snap_bind, dict) and snap_bind.get("boundHash") != target_hash:

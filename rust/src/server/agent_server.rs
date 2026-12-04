@@ -14,7 +14,8 @@ use tokio::sync::{Notify, watch};
 
 use crate::definitions::skill::{SkillDefinition, SkillSummary};
 use crate::definitions::{
-    DEFAULT_TOOL_GROUP, McpToolSource, ProfileDefinition, ToolDefinition, ToolPoolMode,
+    DEFAULT_TOOL_GROUP, EffortOverride, MaxOutputTokensOverride, McpToolSource, ProfileDefinition,
+    ToolDefinition, ToolPoolMode,
 };
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
@@ -24,6 +25,7 @@ use crate::records::conversation::{
     session_meta_change, validate_session_schema_version,
 };
 use crate::records::task_board::{build_initial_task_board, task_board_change};
+use crate::runtime::context::selection::resolve_initial_binding;
 use crate::runtime::host::commit_with_timeline;
 use crate::runtime::interaction::InteractionCallbackFn;
 use crate::runtime::tools::registry::child_cap_tools;
@@ -202,17 +204,19 @@ pub struct CreateSessionOptions {
     pub skills: Option<Vec<String>>,
     /// Optional named preset key in `profile.instruction_presets` (persisted as `activeBinding.instructionPreset`).
     pub instruction_preset: Option<String>,
+    /// Optional initial model key override (must be allowed by `profile.models.allowed ?? [default]`).
+    pub model: Option<String>,
+    /// Optional three-state initial reasoning effort override (`Inherit` / `Clear` / `Set`).
+    pub effort: EffortOverride,
+    /// Optional three-state initial `maxOutputTokens` override (`Inherit` / `Clear` / `Set`).
+    pub max_output_tokens: MaxOutputTokensOverride,
 }
 
 impl CreateSessionOptions {
     pub fn new(profile_id: impl Into<String>) -> Self {
         Self {
             profile_id: profile_id.into(),
-            session_id: None,
-            metadata: None,
-            initial_tasks: None,
-            skills: None,
-            instruction_preset: None,
+            ..Default::default()
         }
     }
 
@@ -223,6 +227,31 @@ impl CreateSessionOptions {
 
     pub fn with_instruction_preset(mut self, preset: impl Into<String>) -> Self {
         self.instruction_preset = Some(preset.into());
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = EffortOverride::Set(effort.into());
+        self
+    }
+
+    pub fn clear_effort(mut self) -> Self {
+        self.effort = EffortOverride::Clear;
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Set(max_output_tokens);
+        self
+    }
+
+    pub fn clear_max_output_tokens(mut self) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Clear;
         self
     }
 }
@@ -391,6 +420,13 @@ impl AgentServer {
                 "preset": preset,
             })));
         }
+        let (resolved_binding, _, _) = resolve_initial_binding(
+            profile,
+            &surface.providers,
+            opts.model.as_deref(),
+            &opts.effort,
+            &opts.max_output_tokens,
+        )?;
         let stamp = now();
         let initial_board = match profile.task_board.as_ref() {
             Some(tb_cfg) => build_initial_task_board(
@@ -437,13 +473,17 @@ impl AgentServer {
             }
         };
 
+        let mut init_models = vec![profile.models.default.clone()];
+        if resolved_binding.model != profile.models.default {
+            init_models.push(resolved_binding.model.clone());
+        }
         let impl_hash = compute_session_implementation_hash(
             &resolved_profile_id,
             &surface.profiles,
             &surface.providers,
             &surface.core_tools,
             std::slice::from_ref(&resolved_profile_id),
-            std::slice::from_ref(&profile.models.default),
+            &init_models,
         );
         let mut meta_rec = json!({
             "schemaVersion": SESSION_SCHEMA_VERSION,
@@ -466,17 +506,23 @@ impl AgentServer {
         // Canonical v0.9.0 ActiveBinding: omit `instructions` at birth so Layer 2 resolves
         // `profile.instructions` or `profile.instruction_presets[instructionPreset]` live.
         let mut active_binding = json!({
-            "model": profile.models.default,
+            "model": resolved_binding.model,
             "allowAskUser": allow_ask,
             "loadedSkills": resolved_skills,
         });
         if let Some(ref preset) = opts.instruction_preset {
             active_binding["instructionPreset"] = json!(preset);
         }
-        if let Some(ref eff) = profile.models.default_effort {
-            active_binding["effort"] = json!(eff);
+        match resolved_binding.effort {
+            Some(Some(ref eff)) => {
+                active_binding["effort"] = json!(eff);
+            }
+            Some(None) => {
+                active_binding["effort"] = Value::Null;
+            }
+            None => {}
         }
-        if let Some(mo) = profile.models.max_output_tokens {
+        if let Some(mo) = resolved_binding.max_output_tokens {
             active_binding["maxOutputTokens"] = json!(mo);
         }
         if let Some(td) = profile.limits.turn_duration_ms {

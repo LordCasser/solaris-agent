@@ -19,8 +19,10 @@ import inspect
 import json
 from typing import Any, Callable
 
+from ..definitions.config_options import is_reasoning_effort
 from ..definitions.profile import resolve_model_retry
 from ..definitions.provider import (
+    model_binding_hash,
     model_supports_image,
     resolve_effective_provider,
     strip_model_transport_overrides,
@@ -51,8 +53,11 @@ from ..util.time import now
 from .context.messages import assemble_system_prompt, build_model_messages, fold_tool_history_to_text
 from .context.request import build_request_record, build_wire_payload
 from .context.selection import (
+    allowed_models_for_profile,
+    default_compaction_max_output_tokens,
     lookup_catalog_model,
     resolve_context_budget,
+    resolve_effective_effort,
     validate_model_for_profile,
 )
 from .context.tool_assembly import assemble_conversation_tools
@@ -159,39 +164,80 @@ async def run_sideband(
         comp_cfg = (profile.context or {}).get("compaction") or {}
         comp_override_model = comp_cfg.get("model")
 
-        chosen_model = model if model is not None else active_binding.get("model", profile.models["default"])
-        is_compaction_override = (
-            purpose == "compaction"
-            and isinstance(comp_override_model, str)
-            and chosen_model == comp_override_model
-        )
-
-        if effort is not None:
-            chosen_effort = effort
-        elif is_compaction_override:
-            chosen_effort = None
-        elif "effort" in active_binding:
-            chosen_effort = active_binding["effort"]
-        else:
-            chosen_effort = profile.models.get("defaultEffort")
-
-        if purpose == "compaction" and max_output_tokens is None:
-            chosen_max_out = None
-        else:
-            chosen_max_out = max_output_tokens if max_output_tokens is not None else active_binding.get("maxOutputTokens")
-
-        if is_compaction_override:
-            provider, entry = lookup_catalog_model(host.providers, chosen_model)
-            entry_max = int(entry.get("maxOutputTokens", 4096))
-            resolved_max_out = min(
-                int(chosen_max_out if chosen_max_out is not None else (profile.models.get("maxOutputTokens") or entry_max)),
-                entry_max,
+        if purpose == "compaction":
+            chosen_model = (
+                model
+                if model is not None
+                else (
+                    comp_override_model
+                    if isinstance(comp_override_model, str) and comp_override_model
+                    else active_binding.get("model", profile.models["default"])
+                )
             )
-            if chosen_effort is not None:
-                supported_efforts = entry.get("reasoningEfforts") or ()
-                if chosen_effort not in supported_efforts:
-                    raise ServiceError("effort-not-allowed", 400, {"effort": chosen_effort, "model": chosen_model})
+            is_compaction_override = (
+                isinstance(comp_override_model, str) and chosen_model == comp_override_model
+            )
+            if is_compaction_override:
+                provider, entry = lookup_catalog_model(host.providers, chosen_model)
+            else:
+                allowed_models = allowed_models_for_profile(profile)
+                if chosen_model not in allowed_models:
+                    raise ServiceError(
+                        "model-not-allowed",
+                        400,
+                        {"model": chosen_model, "allowedModels": allowed_models},
+                    )
+                provider, entry = lookup_catalog_model(host.providers, chosen_model)
+
+            supported_efforts = list(entry.get("reasoningEfforts") or ())
+            if effort is not None:
+                if not is_reasoning_effort(effort) or effort not in supported_efforts:
+                    raise ServiceError(
+                        "effort-not-allowed",
+                        400,
+                        {
+                            "effort": effort,
+                            "model": chosen_model,
+                            "supportedEfforts": supported_efforts,
+                        },
+                    )
+                chosen_effort: str | None = effort
+            else:
+                prof_comp_effort = comp_cfg.get("effort")
+                if isinstance(prof_comp_effort, str) and prof_comp_effort in supported_efforts:
+                    chosen_effort = prof_comp_effort
+                else:
+                    # Never blindly inherit main conversation effort; auto-degrade unsupported profile compaction effort.
+                    chosen_effort = None
+
+            entry_max = int(entry["maxOutputTokens"])
+            if max_output_tokens is not None:
+                if (
+                    type(max_output_tokens) is not int
+                    or max_output_tokens < 1
+                    or max_output_tokens > entry_max
+                ):
+                    raise ServiceError(
+                        "invalid-sampling",
+                        400,
+                        {"maxOutputTokens": max_output_tokens, "limit": entry_max},
+                    )
+                resolved_max_out = max_output_tokens
+            elif type(comp_cfg.get("maxOutputTokens")) is int:
+                resolved_max_out = min(int(comp_cfg["maxOutputTokens"]), entry_max)
+            else:
+                resolved_max_out = default_compaction_max_output_tokens(entry)
         else:
+            chosen_model = (
+                model if model is not None else active_binding.get("model", profile.models["default"])
+            )
+            chosen_effort = effort if effort is not None else resolve_effective_effort(active_binding)
+
+            chosen_max_out = (
+                max_output_tokens
+                if max_output_tokens is not None
+                else active_binding.get("maxOutputTokens")
+            )
             provider, entry, resolved_max_out = validate_model_for_profile(
                 profile,
                 host.providers,
@@ -200,8 +246,7 @@ async def run_sideband(
                 max_output_tokens=chosen_max_out,
             )
 
-        if purpose == "compaction" and max_output_tokens is None:
-            resolved_max_out = min(4096, int(entry.get("maxOutputTokens", 4096)))
+        chosen_binding_hash = model_binding_hash(chosen_model, provider, entry)
 
         budget = resolve_context_budget(profile, entry, resolved_max_out)
         comp_view = load_compaction_view(host.records, conversation_id)
@@ -264,6 +309,7 @@ async def run_sideband(
                 supports_image=model_supports_image(entry),
                 artifacts_dir=host.artifacts_dir,
                 target_model_key=chosen_model,
+                target_model_binding_hash=chosen_binding_hash,
             )
             wire_messages = fold_tool_history_to_text(wire_messages)
             wire_messages.append({"role": "user", "content": prompt_text})
@@ -292,6 +338,7 @@ async def run_sideband(
                 skill_catalog_text=catalog_text,
                 has_delegation=assembled["flags"]["has_delegation"],
                 can_spawn=assembled["flags"]["can_spawn"],
+                can_configure=assembled["flags"]["can_configure"],
                 can_manage_children=assembled["flags"]["can_manage_children"],
                 can_comm=assembled["flags"]["can_comm"],
                 has_submit_output=assembled["flags"]["has_submit_output"],
@@ -308,6 +355,7 @@ async def run_sideband(
                 supports_image=model_supports_image(entry),
                 artifacts_dir=host.artifacts_dir,
                 target_model_key=chosen_model,
+                target_model_binding_hash=chosen_binding_hash,
             )
             wire_messages.append({"role": "user", "content": prompt_text})
             raw_wt = assembled["wire_tools"]
@@ -333,6 +381,8 @@ async def run_sideband(
             reasoning_effort=chosen_effort,
             tool_choice=wire_tool_choice,
             response_format=response_format,
+            active_model_key=chosen_model,
+            active_model_binding_hash=chosen_binding_hash,
         )
         eff_limits = host.effective_limits(eff_profile) if hasattr(host, "effective_limits") else eff_profile.limits
         eff_provider = resolve_effective_provider(provider, entry)
@@ -347,6 +397,7 @@ async def run_sideband(
             "provider": eff_provider,
             "entry": stripped_entry,
             "model_key": chosen_model,
+            "model_binding_hash": chosen_binding_hash,
             "budget": budget,
             "payload": payload,
             "snapshot_seq": host.journal.seq,
@@ -400,6 +451,7 @@ async def run_sideband(
                     payload=snap["payload"],
                     budget=snap["budget"],
                     created_at=_started,
+                    model_binding_hash=snap.get("model_binding_hash"),
                 )
                 host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
             else:
@@ -594,13 +646,20 @@ async def run_sideband(
 
     parsed_output: Any = None
     if output_schema is not None:
+        stop_val = outcome.get("stop")
         try:
             parsed_output = _extract_json_candidate(outcome["text"])
         except (ValueError, TypeError):
-            raise ServiceError("invalid-output", 400, {"reason": "sideband-json-parse-failed"}) from None
+            det: dict[str, Any] = {"reason": "sideband-json-parse-failed"}
+            if isinstance(stop_val, str) and stop_val:
+                det["stopReason"] = stop_val
+            raise ServiceError("invalid-output", 400, det) from None
         violation = argument_violation(output_schema, parsed_output, "output", "$")
         if violation is not None:
-            raise ServiceError("invalid-output", 400, violation)
+            v_det = dict(violation)
+            if isinstance(stop_val, str) and stop_val:
+                v_det["stopReason"] = stop_val
+            raise ServiceError("invalid-output", 400, v_det)
 
     result_obj: dict[str, Any] = {
         "requestRef": req_ref,

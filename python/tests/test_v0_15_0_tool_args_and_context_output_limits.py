@@ -351,9 +351,9 @@ def _chat_sse(*, text: str = "", tool_calls: list[dict[str, Any]] | None = None)
 
 
 def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "0.17.0"
+    assert __version__ == "0.18.0"
     assert SESSION_SCHEMA_VERSION == 6
-    assert INDEX_VERSION == 7
+    assert INDEX_VERSION == 8
 
     assert TOOL_OUTPUT_BYTES_PER_TOKEN == DEF_BPT == 4
     assert DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO == DEF_RATIO == 0.10
@@ -386,7 +386,7 @@ def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.17.0"' in pyproject
+    assert 'version = "0.18.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward imports, 0 SCCs)
@@ -1366,6 +1366,9 @@ def test_v0_15_0_dynamic_output_limits_all_4_sites_multimodal_parallel_and_error
                     p.name for p in _session_paths(tmp_path / "p2_srv", "s-p2").artifacts_dir.iterdir()
                 )
                 state["phase"] = 8
+                return {"text": "p2-sites-123-ok", "stop": "stop"}
+            if ph == 8:
+                state["phase"] = 9
                 # 8x parallel 100 KiB escape-heavy outputs on 200K -> perCallShare = 20_000 B!
                 return {
                     "stop": "tools",
@@ -1374,13 +1377,13 @@ def test_v0_15_0_dynamic_output_limits_all_4_sites_multimodal_parallel_and_error
                         for i in range(8)
                     ],
                 }
-            if ph == 8:
+            if ph == 9:
                 recent_8 = tool_msgs[-8:]
                 for tm in recent_8:
                     assert serialized_inner_json_bytes(tm["content"]) <= 20_000
                     assert json.loads(tm["content"])["truncated"] is True
-                state["phase"] = 9
-                return {"text": "p2-sites-123-ok", "stop": "stop"}
+                state["phase"] = 10
+                return {"text": "p2-parallel-8x-ok", "stop": "stop"}
             return {"text": "done", "stop": "stop"}
 
         srv = create_agent_server(
@@ -1395,6 +1398,12 @@ def test_v0_15_0_dynamic_output_limits_all_4_sites_multimodal_parallel_and_error
             await sess.submit("run pillar 2 checks")
             await sess.when_idle(timeout_s=15.0)
             assert sess.turns("main")[-1]["output"] == "p2-sites-123-ok"
+            # Run 8x parallel 100 KiB batch in a fresh conversation on the same 200K profile
+            # so combined history stays within prov/m200k's 200K window under v0.18.0 pre-send cap.
+            c_par = await sess.conversations.create(profile_id="p200k", conversation_id="par8")
+            await c_par.submit("run 8x parallel batch")
+            await sess.when_idle(timeout_s=15.0)
+            assert sess.turns("par8")[-1]["output"] == "p2-parallel-8x-ok"
             assert "".join(reconstructed_200k) == evil_200k
             # read_artifact created ZERO secondary artifact files!
             assert artifacts_after_ra == artifacts_before_ra

@@ -1,9 +1,10 @@
 """Read-only tool facts, tool value, activity, response, context, and session views."""
 
+import math
 from pathlib import Path
 from typing import Any
 
-from ..definitions.provider import model_supports_image
+from ..definitions.provider import model_binding_hash, model_supports_image
 from ..errors import ServiceError
 from ..llm.chat_completions import estimate_input_tokens
 from ..records.closure import closed_boundary_index
@@ -26,7 +27,13 @@ from ..records.task_board import load_task_board
 from ..records.timeline import checked_timeline
 from ..runtime.context.messages import assemble_system_prompt, build_model_messages
 from ..runtime.context.request import append_layer7_notices, build_wire_payload, collect_layer7_notices
-from ..runtime.context.selection import lookup_catalog_model, resolve_context_budget
+from ..runtime.context.selection import (
+    lookup_catalog_model,
+    resolve_context_budget,
+    resolve_effective_binding,
+    resolve_effective_effort,
+    resolve_input_token_calibration_ratio,
+)
 from ..runtime.context.units import build_logical_units
 from ..runtime.tools.evidence import (
     has_delivered_inbox_artifacts,
@@ -296,6 +303,8 @@ def project_watch_snapshot(
     commit_seq: int,
     drivers: dict[str, Any],
     conversation_id: str | None = None,
+    profiles: dict[str, Any] | None = None,
+    providers: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the initial ``snapshot`` event delivered immediately upon ``watch()`` subscription."""
     convs: list[dict[str, Any]] = []
@@ -335,12 +344,18 @@ def project_watch_snapshot(
             else "Idle"
         )
         phase = drv.phase if (drv is not None and drv.is_running) else default_phase
+        prof = profiles.get(val["profileKey"]) if isinstance(profiles, dict) else None
+        eff_model, eff_effort, _ = resolve_effective_binding(
+            prof, val.get("activeBinding"), providers
+        )
         convs.append({
             "conversationId": cid,
             "parentId": val.get("parentId"),
             "profileKey": val["profileKey"],
             "depth": val["depth"],
             "lifecycle": lc,
+            "model": eff_model,
+            **({"effort": eff_effort} if eff_effort is not None else {}),
             **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
             **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
             "phase": phase,
@@ -375,7 +390,7 @@ def project_live_conversation_budget_and_context(
     active_binding = conv["activeBinding"]
 
     model_key = active_binding.get("model", profile.models["default"])
-    effort = active_binding["effort"] if "effort" in active_binding else profile.models.get("defaultEffort")
+    effort = resolve_effective_effort(active_binding)
     max_out_opt = active_binding.get("maxOutputTokens")
     _provider, model_entry = lookup_catalog_model(session.providers, model_key)
     entry_max = int(model_entry["maxOutputTokens"])
@@ -418,6 +433,7 @@ def project_live_conversation_budget_and_context(
         skill_catalog_text=catalog_text,
         has_delegation=assembled["flags"]["has_delegation"],
         can_spawn=assembled["flags"]["can_spawn"],
+        can_configure=assembled["flags"]["can_configure"],
         can_manage_children=assembled["flags"]["can_manage_children"],
         can_comm=assembled["flags"]["can_comm"],
         has_submit_output=assembled["flags"]["has_submit_output"],
@@ -426,6 +442,7 @@ def project_live_conversation_budget_and_context(
         has_search_tools=assembled["flags"]["has_search_tools"],
         scheduling_limit=assembled["flags"]["scheduling_limit"],
     )
+    active_binding_hash = model_binding_hash(model_key, _provider, model_entry)
     wire_msgs = build_model_messages(
         system_prompt=sys_prompt,
         raw_messages=raw_msgs,
@@ -435,6 +452,7 @@ def project_live_conversation_budget_and_context(
         artifacts_dir=session.artifacts_dir,
         hydrate_artifacts=False,
         target_model_key=model_key,
+        target_model_binding_hash=active_binding_hash,
     )
     layer7_notices = collect_layer7_notices(
         records=session.records,
@@ -453,8 +471,18 @@ def project_live_conversation_budget_and_context(
         tools=wire_tools if wire_tools else None,
         max_output_tokens=resolved_max_out,
         reasoning_effort=effort,
+        active_model_key=model_key,
+        active_model_binding_hash=active_binding_hash,
     )
-    est_tokens = estimate_input_tokens(payload)
+    raw_est = estimate_input_tokens(payload)
+    cal_ratio = resolve_input_token_calibration_ratio(
+        session.journal,
+        conversation_id,
+        model_key,
+        active_binding_hash,
+        comp_view,
+    )
+    est_tokens = math.ceil(raw_est * cal_ratio) if cal_ratio > 1.0 else raw_est
     avail = raw_budget["availableInputTokens"]
     rem = avail - est_tokens
     ratio = (est_tokens / avail) if avail > 0 else 1.0

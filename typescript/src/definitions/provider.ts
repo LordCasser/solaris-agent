@@ -42,7 +42,7 @@ export type ProviderModel = {
   maxOutputTokens: number;
   /** Declared transport ceiling for this model; replaces only the stream formula. */
   streamByteLimit?: number;
-  /** Supported reasoning effort tiers; absent means any standard ReasoningEffort is accepted. */
+  /** Supported reasoning effort tiers; absent means `[]` (no reasoning effort tiers supported). */
   reasoningEfforts?: readonly ReasoningEffort[];
   /** Supported input modalities; absent defaults to `['text']`. */
   inputModalities?: readonly InputModality[];

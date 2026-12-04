@@ -954,35 +954,52 @@ async fn v080_update_surface_concurrency_closure_refresh_retired_drain_and_refer
         );
     }
 
-    // 4. Full-branch referential integrity (`409 surface-in-use` & `409 model-in-use`) on rewound dead branch!
+    // 4. v0.18.0 active-branch referential integrity (`409 model-in-use` on active branch,
+    //    while frozen-branch-only `worker_old` MAY be retired via `update_surface` and is
+    //    then rejected atomically at `rewind()` with `409 implementation-incompatible`!).
     let pts0 = sess.safe_points(None).unwrap();
     let p0 = pts0.last().unwrap()["pointId"]
         .as_str()
         .unwrap()
         .to_owned();
 
-    // Switch main model back to `prov/fast`, create `worker_old` child, then rewind to `p0`
-    // (remember `prov/smart` was active on the branch before `p0` and `worker_old` exists on the rewound branch!).
+    // Create `worker_old` child, run a turn so a new safe point `p_with_old` exists, then rewind to `p0`
+    // (remember `prov/smart` is still active on `p0`, while `worker_old` exists ONLY on frozen `p_with_old`!).
     let mut w_opts = CreateConversationOptions::new("worker_old");
     w_opts.conversation_id = Some("w1".into());
     w_opts.retention = Some("persistent".into());
-    sess.conversations().create(w_opts).await.unwrap();
+    let w1_h = sess.conversations().create(w_opts).await.unwrap();
+    w1_h.submit("hello worker_old", None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    let p_with_old = sess.safe_points(None).unwrap().last().unwrap()["pointId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(p_with_old, p0);
     sess.rewind(&p0, None, None).await.unwrap();
 
-    // Deleting `worker_old` (only on rewound dead branch!) MUST fail with `409 surface-in-use`!
+    // Deleting `worker_old` (only on frozen dead branch!) SUCCEEDS in `update_surface` under v0.18.0,
+    // and attempting `rewind(&p_with_old)` fails atomically with `409 implementation-incompatible`!
     let mut p_root_no_old = p_root.clone();
     p_root_no_old.delegation.as_mut().unwrap().allowed_profiles = vec!["worker_spawn".into()];
-    let err_prof = srv
-        .update_surface(UpdateSurfacePatch::new().with_profiles(vec![
-            define_profile(p_root_no_old).unwrap(),
-            define_profile(p_worker_spawn.clone()).unwrap(),
-        ]))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(err_prof.code, "surface-in-use");
-    assert_eq!(err_prof.status, 409);
+    srv.update_surface(UpdateSurfacePatch::new().with_profiles(vec![
+        define_profile(p_root_no_old).unwrap(),
+        define_profile(p_worker_spawn.clone()).unwrap(),
+    ]))
+    .await
+    .unwrap();
+    let err_rw_old = sess.rewind(&p_with_old, None, None).await.unwrap_err();
+    assert_eq!(err_rw_old.code, "implementation-incompatible");
+    assert_eq!(err_rw_old.status, 409);
+
+    // Restore `worker_old` before testing active-branch `model-in-use` and `pendingSpawn` barrier.
+    srv.update_surface(UpdateSurfacePatch::new().with_profiles(vec![
+        define_profile(p_root.clone()).unwrap(),
+        define_profile(p_worker_old.clone()).unwrap(),
+        define_profile(p_worker_spawn.clone()).unwrap(),
+    ]))
+    .await
+    .unwrap();
 
     // Tightening `root.models.allowed` to exclude `prov/smart` MUST fail with `409 model-in-use`!
     let mut p_root_tight = p_root.clone();
@@ -2126,6 +2143,7 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
             blocking_limit_ratio: Some(0.99),
             model: None,
             tools_mode: Some(SidebandToolsMode::Disabled),
+            ..Default::default()
         }),
         recall_synthesis: Some(false),
         ..Default::default()

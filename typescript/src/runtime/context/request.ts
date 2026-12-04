@@ -9,6 +9,7 @@ import {
 import { estimateInputTokens } from '../../llm/protocol.js';
 import type { ContentBlock, ModelMessage, ModelTool } from '../../llm/types.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
+import type { CompactionViewRecord } from '../../records/conversation.js';
 import { newRef } from '../../util/ids.js';
 import { clone, isJsonObject } from '../../util/json.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
@@ -64,6 +65,10 @@ export type FrozenRequest = {
   readonly model: string;
   readonly wireModel: string;
   readonly providerId: string;
+  /** Route fingerprint (`modelBindingHash`) persisted top-level for same-key hot-switch gating & O(1) calibration. */
+  readonly modelBindingHash?: string;
+  /** Raw uncalibrated static input token estimate persisted top-level (never calibrated) for O(1) calibration. */
+  readonly estimatedInputTokens?: number;
   readonly maxOutputTokens: number;
   readonly effort?: ReasoningEffort;
   readonly messages: ModelMessage[];
@@ -387,6 +392,65 @@ export function resolveHeadroomTokens(contextTokens: number, override?: number):
   return Math.min(Math.floor(contextTokens / 4), Math.max(1024, Math.ceil(contextTokens * 0.05)));
 }
 
+/** Compute deterministic context budget snapshot together with raw uncalibrated static estimate. */
+export function computeBudgetWithRaw(params: {
+  readonly entry: ProviderModel;
+  readonly maxOutputTokens: number;
+  readonly headroomOverride?: number;
+  readonly messages: ModelMessage[];
+  readonly tools?: readonly ModelTool[];
+  readonly toolChoice?: 'auto' | 'none';
+  readonly effort?: ReasoningEffort;
+  readonly activeModelKey?: string;
+  readonly activeModelBindingHash?: string;
+  readonly calibrationRatio?: number;
+}): { readonly budget: ContextBudgetSnapshot; readonly rawEstimatedInputTokens: number } {
+  const {
+    entry,
+    maxOutputTokens,
+    headroomOverride,
+    messages,
+    tools,
+    toolChoice,
+    effort,
+    activeModelKey,
+    activeModelBindingHash,
+    calibrationRatio,
+  } = params;
+  const headroomTokens = resolveHeadroomTokens(entry.contextTokens, headroomOverride);
+  const availableInputBudget = Math.max(1, entry.contextTokens - maxOutputTokens - headroomTokens);
+  const rawEstimatedInputTokens = estimateInputTokens({
+    model: entry.wireModelId ?? entry.id,
+    ...(activeModelKey === undefined ? {} : { activeModelKey }),
+    ...(activeModelBindingHash === undefined ? {} : { activeModelBindingHash }),
+    messages,
+    ...(tools === undefined ? {} : { tools }),
+    ...(toolChoice === undefined ? {} : { toolChoice }),
+    maxOutputTokens,
+    ...(effort === undefined ? {} : { effort }),
+  });
+  const effectiveRatio = calibrationRatio !== undefined && Number.isFinite(calibrationRatio) && calibrationRatio > 1.0
+    ? calibrationRatio
+    : 1.0;
+  const estimatedInputTokens = effectiveRatio > 1.0
+    ? Math.ceil(rawEstimatedInputTokens * effectiveRatio)
+    : rawEstimatedInputTokens;
+  const remainingInputTokens = availableInputBudget - estimatedInputTokens;
+  const ratio = estimatedInputTokens / availableInputBudget;
+  return {
+    rawEstimatedInputTokens,
+    budget: {
+      contextTokens: entry.contextTokens,
+      estimatedInputTokens,
+      reservedOutputTokens: maxOutputTokens,
+      headroomTokens,
+      availableInputBudget,
+      remainingInputTokens,
+      ratio,
+    },
+  };
+}
+
 /** Compute deterministic context budget snapshot for a candidate model payload. */
 export function computeContextBudget(params: {
   readonly entry: ProviderModel;
@@ -396,35 +460,17 @@ export function computeContextBudget(params: {
   readonly tools?: readonly ModelTool[];
   readonly toolChoice?: 'auto' | 'none';
   readonly effort?: ReasoningEffort;
+  readonly activeModelKey?: string;
+  readonly activeModelBindingHash?: string;
+  readonly calibrationRatio?: number;
 }): ContextBudgetSnapshot {
-  const { entry, maxOutputTokens, headroomOverride, messages, tools, toolChoice, effort } = params;
-  const headroomTokens = resolveHeadroomTokens(entry.contextTokens, headroomOverride);
-  const availableInputBudget = Math.max(1, entry.contextTokens - maxOutputTokens - headroomTokens);
-  const estimatedInputTokens = estimateInputTokens({
-    model: entry.wireModelId ?? entry.id,
-    messages,
-    ...(tools === undefined ? {} : { tools }),
-    ...(toolChoice === undefined ? {} : { toolChoice }),
-    maxOutputTokens,
-    ...(effort === undefined ? {} : { effort }),
-  });
-  const remainingInputTokens = availableInputBudget - estimatedInputTokens;
-  const ratio = estimatedInputTokens / availableInputBudget;
-  return {
-    contextTokens: entry.contextTokens,
-    estimatedInputTokens,
-    reservedOutputTokens: maxOutputTokens,
-    headroomTokens,
-    availableInputBudget,
-    remainingInputTokens,
-    ratio,
-  };
+  return computeBudgetWithRaw(params).budget;
 }
 
 /** Project one frozen request into the provider-ready payload copy (leaving frozen logical history intact). */
 export function providerRequest(request: FrozenRequest): FrozenRequest {
   const logical = clone(request.messages) as LogicalModelMessage[];
-  const base = providerToolReceiptMessages(logical, request.model);
+  const base = providerToolReceiptMessages(logical, request.model, request.modelBindingHash);
   const scheduled = request.scheduling === undefined
     ? base
     : schedulingMessages(base, request.scheduling, request.schedulingHistory ?? []);
@@ -439,14 +485,136 @@ export function providerRequest(request: FrozenRequest): FrozenRequest {
   };
 }
 
+const MIN_CALIBRATION_RAW_ESTIMATE = 4_096;
+const MAX_CALIBRATION_RATIO = 2.5;
+
+/** Resolve O(1) upward input-token calibration ratio (`1.0..=2.5`) from the latest branch-visible
+ *  terminal `purpose === 'turn'` attempt matching `(conversationId, activeModel, activeModelBindingHash)`
+ *  committed strictly after `max(activeCompactionView?.coveredThroughSeq ?? 0, compactionViewCommitSeq)`.
+ *  Performs zero disk body reads and yields identical results across warm and cold open. */
+export function resolveInputTokenCalibrationRatio(params: {
+  readonly records: ReadonlyMap<string, unknown>;
+  readonly conversationId: string;
+  readonly activeModel: string;
+  readonly activeModelBindingHash?: string;
+  readonly activeCompactionView: CompactionViewRecord | null;
+  readonly compactionViewCommitSeq: number;
+  readonly firstCommitSeq?: (recordId: string) => number | undefined;
+}): number {
+  const {
+    records,
+    conversationId,
+    activeModel,
+    activeModelBindingHash,
+    activeCompactionView,
+    compactionViewCommitSeq,
+    firstCommitSeq,
+  } = params;
+  const compactionBarrierSeq = Math.max(
+    activeCompactionView?.coveredThroughSeq ?? 0,
+    compactionViewCommitSeq,
+  );
+
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    let latest: {
+      readonly seq: number;
+      readonly number: number;
+      readonly ref: string;
+      readonly model: string;
+      readonly input: number;
+    } | null = null;
+    for (const slot of metaView.attempts()) {
+      const m = slot.meta;
+      if (m.conversationId !== conversationId) continue;
+      if (m.purpose !== 'turn') continue;
+      if (m.status === 'pending') continue;
+      const input = m.usage?.input;
+      if (typeof input !== 'number' || !Number.isSafeInteger(input) || input <= 0) continue;
+      if (latest === null || slot.seq > latest.seq || (slot.seq === latest.seq && m.number > latest.number)) {
+        latest = { seq: slot.seq, number: m.number, ref: m.ref, model: m.model, input };
+      }
+    }
+    if (latest === null) return 1.0;
+    if (latest.seq <= compactionBarrierSeq) return 1.0;
+    if (latest.model !== activeModel) return 1.0;
+    const reqSlot = metaView.requestByRef(latest.ref);
+    if (reqSlot === undefined) return 1.0;
+    const rawEst = reqSlot.meta.estimatedInputTokens;
+    if (typeof rawEst !== 'number' || !Number.isSafeInteger(rawEst) || rawEst < MIN_CALIBRATION_RAW_ESTIMATE) {
+      return 1.0;
+    }
+    const reqHash = reqSlot.meta.modelBindingHash;
+    if (
+      typeof reqHash === 'string' && reqHash.length > 0
+      && typeof activeModelBindingHash === 'string' && activeModelBindingHash.length > 0
+      && reqHash !== activeModelBindingHash
+    ) {
+      return 1.0;
+    }
+    if (latest.input <= rawEst) return 1.0;
+    return Math.min(MAX_CALIBRATION_RATIO, Math.max(1.0, latest.input / rawEst));
+  }
+
+  let latest: {
+    readonly seq: number;
+    readonly number: number;
+    readonly ref: string;
+    readonly model: string;
+    readonly input: number;
+  } | null = null;
+  for (const key of records.keys()) {
+    if (!key.startsWith('attempt:')) continue;
+    const val = records.get(key);
+    if (!isJsonObject(val) || val.status === 'pending' || !isJsonObject(val.usage)) continue;
+    const input = val.usage.input;
+    if (typeof input !== 'number' || !Number.isSafeInteger(input) || input <= 0) continue;
+    const rest = key.slice('attempt:'.length);
+    const colon = rest.lastIndexOf(':');
+    const ref = colon > 0 ? rest.slice(0, colon) : rest;
+    const num = typeof val.number === 'number' && Number.isSafeInteger(val.number) ? val.number : 1;
+    const rawReq = records.get(`request:${ref}`);
+    if (!isJsonObject(rawReq) || !isJsonObject(rawReq.owner)) continue;
+    if (rawReq.owner.conversationId !== conversationId || rawReq.purpose !== 'turn') continue;
+    const model = typeof rawReq.model === 'string' ? rawReq.model : '';
+    const seq = firstCommitSeq?.(key) ?? 0;
+    if (latest === null || seq > latest.seq || (seq === latest.seq && num > latest.number)) {
+      latest = { seq, number: num, ref, model, input };
+    }
+  }
+  if (latest === null) return 1.0;
+  if (latest.seq <= compactionBarrierSeq) return 1.0;
+  if (latest.model !== activeModel) return 1.0;
+  const rawReq = records.get(`request:${latest.ref}`);
+  if (!isJsonObject(rawReq)) return 1.0;
+  const rawEst = typeof rawReq.estimatedInputTokens === 'number' && Number.isSafeInteger(rawReq.estimatedInputTokens)
+    ? rawReq.estimatedInputTokens
+    : isJsonObject(rawReq.budget)
+        && typeof rawReq.budget.estimatedInputTokens === 'number'
+        && Number.isSafeInteger(rawReq.budget.estimatedInputTokens)
+      ? rawReq.budget.estimatedInputTokens
+      : undefined;
+  if (rawEst === undefined || rawEst < MIN_CALIBRATION_RAW_ESTIMATE) return 1.0;
+  const reqHash = typeof rawReq.modelBindingHash === 'string' ? rawReq.modelBindingHash : undefined;
+  if (
+    reqHash !== undefined && reqHash.length > 0
+    && typeof activeModelBindingHash === 'string' && activeModelBindingHash.length > 0
+    && reqHash !== activeModelBindingHash
+  ) {
+    return 1.0;
+  }
+  if (latest.input <= rawEst) return 1.0;
+  return Math.min(MAX_CALIBRATION_RATIO, Math.max(1.0, latest.input / rawEst));
+}
+
 /** Resolve effective output token limit clamped against catalog entry bounds. */
 export function effectiveMaxOutputTokens(
   entry: ProviderModel,
-  requested: number | undefined,
+  requested: number | null | undefined,
   provider?: Provider,
 ): number {
   void provider;
   const cap = Math.min(entry.maxOutputTokens, Math.max(1, entry.contextTokens - 1));
-  if (requested === undefined) return cap;
+  if (requested === undefined || requested === null) return cap;
   return Math.min(requested, cap);
 }

@@ -33,6 +33,7 @@ import { deadlineAfter, now } from '../../util/time.js';
 import { cancelQueuedInboxChanges, hasActiveWakeableInbox, hasIdleWakeableInbox } from '../collaboration/inbox.js';
 import {
   CompactionCoordinator,
+  type CompactionExplicitFlags,
   type CompactionOutcome,
   type CompactionRunOptions,
 } from './compaction.js';
@@ -155,6 +156,8 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       ...(cfg?.prompt === undefined ? {} : { prompt: cfg.prompt }),
       ...(cfg?.model === undefined ? {} : { model: cfg.model }),
       ...(cfg?.toolsMode === undefined ? {} : { toolsMode: cfg.toolsMode }),
+      ...(cfg?.maxOutputTokens === undefined ? {} : { maxOutputTokens: cfg.maxOutputTokens }),
+      ...(cfg?.effort === undefined ? {} : { effort: cfg.effort }),
       ...(signal === undefined ? {} : { signal }),
     };
   }
@@ -226,7 +229,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       .some(item => item.kind === 'ask_user');
   }
 
-  private pruneSettledQueues(settledRequestIds: ReadonlySet<string>): void {
+  pruneSettledQueues(settledRequestIds: ReadonlySet<string>): void {
     if (settledRequestIds.size === 0) return;
     for (let i = this.followUpQueue.length - 1; i >= 0; i -= 1) {
       if (settledRequestIds.has(this.followUpQueue[i]!.requestId)) {
@@ -240,6 +243,35 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     }
     if (this.pendingInterrupt !== null && settledRequestIds.has(this.pendingInterrupt.requestId)) {
       this.pendingInterrupt = null;
+    }
+  }
+
+  /** Enqueue a non-interruptive config-only `steer` directive during an active turn (`conversations.configure` / `conversation_configure`).
+   *  Persists a durable `PendingDirective(steer)` and queues it for the next safe `BoundaryCommit` WITHOUT triggering interruptive wakeup. */
+  enqueueConfigSteer(item: PendingDirectiveItem): void {
+    const stamp = now();
+    this.host.commitChanges([
+      pendingDirectiveChange(toPendingDirectiveRecord(this, item, 'queued', stamp)),
+    ]);
+    this.steerQueue.push(item);
+  }
+
+  /** Enqueue a config-only `followUp` directive at FIFO tail behind existing message-bearing `followUp` directives in `idle` state. */
+  enqueueConfigFollowUp(item: PendingDirectiveItem): void {
+    const durableQueued = loadQueuedPendingDirectives(this.host.records, this.host.conversationId);
+    for (const rec of durableQueued) {
+      if (rec.order > this.nextDirectiveOrder) this.nextDirectiveOrder = rec.order;
+    }
+    if (this.followUpQueue.length === 0 && durableQueued.length > 0) {
+      this.syncFromRecord();
+    }
+    const stamp = now();
+    this.host.commitChanges([
+      pendingDirectiveChange(toPendingDirectiveRecord(this, item, 'queued', stamp)),
+    ]);
+    this.followUpQueue.push(item);
+    if (!this.host.sessionSignal.aborted && this.pendingCancel === null && this.host.isCompatible()) {
+      this.scheduleDrain();
     }
   }
 
@@ -472,7 +504,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
       ...extra,
     ]);
     this.steerQueue.push(item);
-    this.notifyBoundary();
+    if (hasDirectiveMessage(item.reduced)) {
+      this.notifyBoundary();
+    }
     return applied;
   }
 
@@ -1018,14 +1052,30 @@ export class ConversationTurnDriver implements DriverExecutionContext {
     if (conv.lifecycle === 'closed' || this.host.isClosing(this.host.conversationId)) {
       throw new ServiceError('conversation-closed', 409, { conversationId: this.host.conversationId });
     }
+    if (!isJsonObject(options)) {
+      throw new ServiceError('invalid-arguments', 400, { field: 'options' });
+    }
     const port = this.host.createSidebandPort(this.host.conversationId);
     const cfg = this.activeProfile().context?.compaction;
-    return await this.compaction.compactNow(port, {
-      ...options,
-      ...(options.prompt === undefined && cfg?.prompt !== undefined ? { prompt: cfg.prompt } : {}),
-      ...(options.model === undefined && cfg?.model !== undefined ? { model: cfg.model } : {}),
-      ...(options.toolsMode === undefined && cfg?.toolsMode !== undefined ? { toolsMode: cfg.toolsMode } : {}),
-    });
+    const explicitFlags: CompactionExplicitFlags = {
+      ...(options.model !== undefined ? { model: true } : {}),
+      ...(options.effort !== undefined ? { effort: true } : {}),
+      ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: true } : {}),
+    };
+    return await this.compaction.compactNow(
+      port,
+      {
+        ...options,
+        ...(options.prompt === undefined && cfg?.prompt !== undefined ? { prompt: cfg.prompt } : {}),
+        ...(options.model === undefined && cfg?.model !== undefined ? { model: cfg.model } : {}),
+        ...(options.toolsMode === undefined && cfg?.toolsMode !== undefined ? { toolsMode: cfg.toolsMode } : {}),
+        ...(options.maxOutputTokens === undefined && cfg?.maxOutputTokens !== undefined
+          ? { maxOutputTokens: cfg.maxOutputTokens }
+          : {}),
+        ...(options.effort === undefined && cfg?.effort !== undefined ? { effort: cfg.effort } : {}),
+      },
+      explicitFlags,
+    );
   }
 
   async whenIdle(): Promise<void> {
@@ -1217,6 +1267,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
           this.pendingReplyCandidate = {
             kind: 'reply',
             model: typeof tailRaw.model === 'string' ? tailRaw.model : activeConv.activeBinding.model,
+            ...(typeof tailRaw.modelBindingHash === 'string' && tailRaw.modelBindingHash.length > 0
+              ? { modelBindingHash: tailRaw.modelBindingHash }
+              : {}),
             text: typeof tailRaw.content === 'string' ? tailRaw.content : '',
             blocks: Array.isArray(tailRaw.blocks) ? clone(tailRaw.blocks as ContentBlock[]) : [],
             responseRef: tailRaw.responseRef,
@@ -1289,7 +1342,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
         return ms === undefined ? undefined : deadlineAfter(ms);
       },
       onBoundary: wake => this.onBoundary(wake),
-      hasBoundary: () => this.hasExternalBoundary() || hasActiveWakeableInbox(this.host.records, cid),
+      hasBoundary: () => this.hasInterruptiveBoundary() || hasActiveWakeableInbox(this.host.records, cid),
     });
     this.schedulingTurn = schedulingTurn;
     const offHitlQuota = this.quotaTracker.onHitlChange(() => schedulingTurn.notify());
@@ -1298,6 +1351,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
 
     try {
       let overflowRetried = false;
+      let skipStepQuota = false;
 
       while (true) {
         if (signal.aborted || this.pendingCancel !== null) {
@@ -1366,6 +1420,7 @@ export class ConversationTurnDriver implements DriverExecutionContext {
           prepared = await prepareFrozenRequest(this, conv, turnId, currentRequestId, schedulingTurn, schedulingEnabled, signal);
         } catch (error) {
           if (this.pendingInterrupt !== null && !signal.aborted && this.pendingCancel === null) {
+            skipStepQuota = false;
             continue;
           }
           throw error;
@@ -1380,7 +1435,14 @@ export class ConversationTurnDriver implements DriverExecutionContext {
           schedulingEnabled,
           signal,
           overflowRetried,
+          skipStepQuota,
         });
+        skipStepQuota = false;
+        if (sampling.kind === 'retry-overflow') {
+          overflowRetried = true;
+          skipStepQuota = true;
+          continue;
+        }
         if (sampling.kind === 'retry-boundary') {
           overflowRetried = sampling.overflowRetried;
           continue;
@@ -1403,6 +1465,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
             requestId: currentRequestId,
             responseRef: completedRequest.requestRef,
             assistantModel: completedRequest.model,
+            ...(completedRequest.modelBindingHash === undefined
+              ? {}
+              : { assistantModelBindingHash: completedRequest.modelBindingHash }),
             assistantText: sampleResult.text,
             assistantBlocks: completedBlocks,
             toolCalls: sampleResult.toolCalls,
@@ -1418,6 +1483,9 @@ export class ConversationTurnDriver implements DriverExecutionContext {
         const replyCandidate: ReplyCandidate = {
           kind: 'reply',
           model: completedRequest.model,
+          ...(completedRequest.modelBindingHash === undefined
+            ? {}
+            : { modelBindingHash: completedRequest.modelBindingHash }),
           text: sampleResult.text,
           blocks: completedBlocks,
           responseRef: completedRequest.requestRef,

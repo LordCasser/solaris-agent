@@ -180,41 +180,41 @@ export function listSessionSafePoints(
   };
 }
 
-/** Collect every profileId referenced by any conversation version across all timeline branches. */
-export function collectPersistedProfileIdsAllBranches(
-  journal: Journal,
+/** Collect every profileId referenced on the current active branch (`session:meta` root + all visible conversations, including `closed`). Zero disk preads when index is attached. */
+export function collectActiveBranchProfileIds(
+  branchRecords: ReadonlyMap<string, unknown>,
   registry: ConversationRegistry,
 ): Set<string> {
   const profileIds = new Set<string>();
   for (const conv of registry.all()) {
     profileIds.add(conv.profileKey);
   }
-  const convRefs = journal.allPhysicalConversationRefs();
-  if (convRefs.length > 0) {
-    for (const slot of convRefs) {
+  const metaView = getBranchMetaView(branchRecords);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('conversation')) {
       if (slot.meta.profileKey !== undefined) profileIds.add(slot.meta.profileKey);
     }
     return profileIds;
   }
-  for (const key of journal.records.keys()) {
+  for (const key of branchRecords.keys()) {
     if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+    const raw = branchRecords.get(key);
+    if (!isJsonObject(raw)) continue;
     const cid = key.slice(CONVERSATION_PREFIX.length);
-    for (const ver of journal.versions(key)) {
-      if (!isJsonObject(ver.value)) continue;
-      profileIds.add(parseConversationRecord(cid, ver.value).profileKey);
-    }
+    profileIds.add(parseConversationRecord(cid, raw).profileKey);
   }
   return profileIds;
 }
 
-/** Collect every `(conversationId, profileKey, model)` pair referenced across all branches & queued directives. */
-export function collectReferencedModelsAllBranches(
-  journal: Journal,
+/** Collect every `(conversationId, profileKey, model)` pair referenced on the current active branch
+ *  (all visible conversations including `closed` + queued `pending-directive`s). Does NOT scan frozen branches. */
+export function collectActiveBranchReferencedModels(
   branchRecords: ReadonlyMap<string, unknown>,
   registry: ConversationRegistry,
 ): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }> {
   const seen = new Set<string>();
   const out: Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }> = [];
+  const profileByCid = new Map<string, string>();
   const add = (conversationId: string, profileKey: string, model: string): void => {
     const k = `${conversationId}\0${profileKey}\0${model}`;
     if (!seen.has(k)) {
@@ -223,73 +223,59 @@ export function collectReferencedModelsAllBranches(
     }
   };
 
-  const convRefs = journal.allPhysicalConversationRefs();
-  if (convRefs.length > 0) {
-    for (const slot of convRefs) {
-      if (slot.meta.profileKey !== undefined && slot.meta.model !== undefined) {
-        add(slot.meta.cid, slot.meta.profileKey, slot.meta.model);
-      }
-    }
-  } else {
-    for (const key of journal.records.keys()) {
-      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
-      const cid = key.slice(CONVERSATION_PREFIX.length);
-      for (const ver of journal.versions(key)) {
-        if (!isJsonObject(ver.value)) continue;
-        const rec = parseConversationRecord(cid, ver.value);
-        add(cid, rec.profileKey, rec.activeBinding.model);
-      }
-    }
+  for (const conv of registry.all()) {
+    profileByCid.set(conv.conversationId, conv.profileKey);
+    add(conv.conversationId, conv.profileKey, conv.activeBinding.model);
   }
 
-  const scanQueuedDirectives = (snap: ReadonlyMap<string, unknown>): void => {
-    const metaView = getBranchMetaView(snap);
-    if (metaView !== undefined) {
-      for (const slot of metaView.lifecycleByKind('pending-directive')) {
-        if (slot.meta.status !== 'queued') continue;
-        const raw = snap.get(slot.meta.id);
-        if (!isJsonObject(raw) || raw.status !== 'queued') continue;
-        const rec = raw as unknown as PendingDirectiveRecord;
-        const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
-        const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
-          ? convRaw.profileKey
-          : registry.peek(rec.conversationId)?.profileKey;
-        if (profileKey !== undefined && typeof rec.nextBinding?.model === 'string') {
-          add(rec.conversationId, profileKey, rec.nextBinding.model);
+  const metaView = getBranchMetaView(branchRecords);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('conversation')) {
+      if (slot.meta.profileKey !== undefined) {
+        profileByCid.set(slot.meta.cid, slot.meta.profileKey);
+        if (slot.meta.model !== undefined) {
+          add(slot.meta.cid, slot.meta.profileKey, slot.meta.model);
         }
       }
-      return;
     }
-    for (const key of snap.keys()) {
-      if (!key.includes(':pending-directive:')) continue;
-      const raw = snap.get(key);
+    for (const slot of metaView.lifecycleByKind('pending-directive')) {
+      if (slot.meta.status !== 'queued') continue;
+      const raw = branchRecords.get(slot.meta.id);
       if (!isJsonObject(raw) || raw.status !== 'queued') continue;
       const rec = raw as unknown as PendingDirectiveRecord;
-      const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
-      const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
-        ? convRaw.profileKey
-        : registry.peek(rec.conversationId)?.profileKey;
+      const profileKey = profileByCid.get(rec.conversationId) ?? registry.peek(rec.conversationId)?.profileKey;
       if (profileKey !== undefined && typeof rec.nextBinding?.model === 'string') {
         add(rec.conversationId, profileKey, rec.nextBinding.model);
       }
     }
-  };
-
-  scanQueuedDirectives(branchRecords);
-  const timeline = checkedTimeline(journal.records);
-  for (const branch of timeline.branches.values()) {
-    const range = visible(timeline, branch.branchId);
-    if (range === null) continue;
-    const snap = journal.branchView(range.seqs);
-    scanQueuedDirectives(snap);
+    return out;
   }
 
+  for (const key of branchRecords.keys()) {
+    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+    const raw = branchRecords.get(key);
+    if (!isJsonObject(raw)) continue;
+    const cid = key.slice(CONVERSATION_PREFIX.length);
+    const rec = parseConversationRecord(cid, raw);
+    profileByCid.set(cid, rec.profileKey);
+    add(cid, rec.profileKey, rec.activeBinding.model);
+  }
+  for (const key of branchRecords.keys()) {
+    if (!key.includes(':pending-directive:')) continue;
+    const raw = branchRecords.get(key);
+    if (!isJsonObject(raw) || raw.status !== 'queued') continue;
+    const rec = raw as unknown as PendingDirectiveRecord;
+    const profileKey = profileByCid.get(rec.conversationId) ?? registry.peek(rec.conversationId)?.profileKey;
+    if (profileKey !== undefined && typeof rec.nextBinding?.model === 'string') {
+      add(rec.conversationId, profileKey, rec.nextBinding.model);
+    }
+  }
   return out;
 }
 
-/** Collect every `(conversationId, profileKey, preset)` instructionPreset and settlePreset referenced across all branches & queued directives. */
-export function collectReferencedPresetsAllBranches(
-  journal: Journal,
+/** Collect every `(conversationId, profileKey, preset)` instructionPreset and settlePreset referenced on the current active branch
+ *  (all visible conversations including `closed` + queued `pending-directive`s). Does NOT scan frozen branches. */
+export function collectActiveBranchReferencedPresets(
   branchRecords: ReadonlyMap<string, unknown>,
   registry: ConversationRegistry,
 ): {
@@ -300,6 +286,7 @@ export function collectReferencedPresetsAllBranches(
   const instructionPresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }> = [];
   const seenSettle = new Set<string>();
   const settlePresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }> = [];
+  const profileByCid = new Map<string, string>();
 
   const addInst = (conversationId: string, profileKey: string, preset: string): void => {
     const k = `${conversationId}\0${profileKey}\0${preset}`;
@@ -316,10 +303,21 @@ export function collectReferencedPresetsAllBranches(
     }
   };
 
-  const convRefs = journal.allPhysicalConversationRefs();
-  if (convRefs.length > 0) {
-    for (const slot of convRefs) {
+  for (const conv of registry.all()) {
+    profileByCid.set(conv.conversationId, conv.profileKey);
+    if (conv.activeBinding.instructionPreset !== undefined) {
+      addInst(conv.conversationId, conv.profileKey, conv.activeBinding.instructionPreset);
+    }
+    if (typeof conv.activeBinding.settlePreset === 'string') {
+      addSettle(conv.conversationId, conv.profileKey, conv.activeBinding.settlePreset);
+    }
+  }
+
+  const metaView = getBranchMetaView(branchRecords);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('conversation')) {
       if (slot.meta.profileKey === undefined) continue;
+      profileByCid.set(slot.meta.cid, slot.meta.profileKey);
       if (slot.meta.instructionPreset !== undefined) {
         addInst(slot.meta.cid, slot.meta.profileKey, slot.meta.instructionPreset);
       }
@@ -327,54 +325,12 @@ export function collectReferencedPresetsAllBranches(
         addSettle(slot.meta.cid, slot.meta.profileKey, slot.meta.settlePreset);
       }
     }
-  } else {
-    for (const key of journal.records.keys()) {
-      if (!key.startsWith(CONVERSATION_PREFIX)) continue;
-      const cid = key.slice(CONVERSATION_PREFIX.length);
-      for (const ver of journal.versions(key)) {
-        if (!isJsonObject(ver.value)) continue;
-        const rec = parseConversationRecord(cid, ver.value);
-        if (rec.activeBinding.instructionPreset !== undefined) {
-          addInst(cid, rec.profileKey, rec.activeBinding.instructionPreset);
-        }
-        if (typeof rec.activeBinding.settlePreset === 'string') {
-          addSettle(cid, rec.profileKey, rec.activeBinding.settlePreset);
-        }
-      }
-    }
-  }
-
-  const scanQueued = (snap: ReadonlyMap<string, unknown>): void => {
-    const metaView = getBranchMetaView(snap);
-    if (metaView !== undefined) {
-      for (const slot of metaView.lifecycleByKind('pending-directive')) {
-        if (slot.meta.status !== 'queued') continue;
-        const raw = snap.get(slot.meta.id);
-        if (!isJsonObject(raw) || raw.status !== 'queued') continue;
-        const rec = raw as unknown as PendingDirectiveRecord;
-        const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
-        const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
-          ? convRaw.profileKey
-          : registry.peek(rec.conversationId)?.profileKey;
-        if (profileKey === undefined || rec.nextBinding === undefined) continue;
-        if (typeof rec.nextBinding.instructionPreset === 'string') {
-          addInst(rec.conversationId, profileKey, rec.nextBinding.instructionPreset);
-        }
-        if (typeof rec.nextBinding.settlePreset === 'string') {
-          addSettle(rec.conversationId, profileKey, rec.nextBinding.settlePreset);
-        }
-      }
-      return;
-    }
-    for (const key of snap.keys()) {
-      if (!key.includes(':pending-directive:')) continue;
-      const raw = snap.get(key);
+    for (const slot of metaView.lifecycleByKind('pending-directive')) {
+      if (slot.meta.status !== 'queued') continue;
+      const raw = branchRecords.get(slot.meta.id);
       if (!isJsonObject(raw) || raw.status !== 'queued') continue;
       const rec = raw as unknown as PendingDirectiveRecord;
-      const convRaw = snap.get(`${CONVERSATION_PREFIX}${rec.conversationId}`);
-      const profileKey = isJsonObject(convRaw) && typeof convRaw.profileKey === 'string'
-        ? convRaw.profileKey
-        : registry.peek(rec.conversationId)?.profileKey;
+      const profileKey = profileByCid.get(rec.conversationId) ?? registry.peek(rec.conversationId)?.profileKey;
       if (profileKey === undefined || rec.nextBinding === undefined) continue;
       if (typeof rec.nextBinding.instructionPreset === 'string') {
         addInst(rec.conversationId, profileKey, rec.nextBinding.instructionPreset);
@@ -383,17 +339,37 @@ export function collectReferencedPresetsAllBranches(
         addSettle(rec.conversationId, profileKey, rec.nextBinding.settlePreset);
       }
     }
-  };
-
-  scanQueued(branchRecords);
-  const timeline = checkedTimeline(journal.records);
-  for (const branch of timeline.branches.values()) {
-    const range = visible(timeline, branch.branchId);
-    if (range === null) continue;
-    const snap = journal.branchView(range.seqs);
-    scanQueued(snap);
+    return { instructionPresets, settlePresets };
   }
 
+  for (const key of branchRecords.keys()) {
+    if (!key.startsWith(CONVERSATION_PREFIX)) continue;
+    const raw = branchRecords.get(key);
+    if (!isJsonObject(raw)) continue;
+    const cid = key.slice(CONVERSATION_PREFIX.length);
+    const rec = parseConversationRecord(cid, raw);
+    profileByCid.set(cid, rec.profileKey);
+    if (rec.activeBinding.instructionPreset !== undefined) {
+      addInst(cid, rec.profileKey, rec.activeBinding.instructionPreset);
+    }
+    if (typeof rec.activeBinding.settlePreset === 'string') {
+      addSettle(cid, rec.profileKey, rec.activeBinding.settlePreset);
+    }
+  }
+  for (const key of branchRecords.keys()) {
+    if (!key.includes(':pending-directive:')) continue;
+    const raw = branchRecords.get(key);
+    if (!isJsonObject(raw) || raw.status !== 'queued') continue;
+    const rec = raw as unknown as PendingDirectiveRecord;
+    const profileKey = profileByCid.get(rec.conversationId) ?? registry.peek(rec.conversationId)?.profileKey;
+    if (profileKey === undefined || rec.nextBinding === undefined) continue;
+    if (typeof rec.nextBinding.instructionPreset === 'string') {
+      addInst(rec.conversationId, profileKey, rec.nextBinding.instructionPreset);
+    }
+    if (typeof rec.nextBinding.settlePreset === 'string') {
+      addSettle(rec.conversationId, profileKey, rec.nextBinding.settlePreset);
+    }
+  }
   return { instructionPresets, settlePresets };
 }
 
@@ -440,6 +416,12 @@ export async function executeSessionRewind(
       }
     }
 
+    // Entry compatibility guard: drifted sessions must explicitly `rebind()` before rewinding.
+    const liveImpl = ctx.implementationStatus();
+    if (liveImpl !== null && !liveImpl.compatible) {
+      throw new ServiceError('implementation-incompatible', 409, liveImpl);
+    }
+
     if (ctx.hasClosingConversations()) {
       throw new ServiceError('rewind-busy', 409, { reason: 'conversation-closing' });
     }
@@ -469,6 +451,68 @@ export async function executeSessionRewind(
       throw new ServiceError('point-not-found', 404, { pointId });
     }
     const cutRecords = ctx.journal.branchView(cutRange.seqs);
+
+    // Target branch referential integrity + v6 single-hash structural drift gate BEFORE committing `forkNode`.
+    const surface = ctx.getSurface();
+    const liveSeeds = extractActiveBranchImplementationSeeds(ctx.getBranchRecords(), surface.defaultProfileId);
+    const targetSeeds = extractActiveBranchImplementationSeeds(cutRecords, surface.defaultProfileId);
+
+    const liveProfiles = new Set<string>([liveSeeds.rootProfileId, ...liveSeeds.seedProfileIds]);
+    const liveModels = new Set<string>(liveSeeds.boundModelKeys);
+    for (const pid of liveProfiles) {
+      const prof = surface.profiles.get(pid);
+      if (prof !== undefined) liveModels.add(prof.models.default);
+    }
+
+    const targetProfiles = new Set<string>([targetSeeds.rootProfileId, ...targetSeeds.seedProfileIds]);
+    const targetModels = new Set<string>(targetSeeds.boundModelKeys);
+    for (const pid of targetProfiles) {
+      const prof = surface.profiles.get(pid);
+      if (prof !== undefined) targetModels.add(prof.models.default);
+    }
+
+    let reintroducesEntity = false;
+    for (const pid of targetProfiles) {
+      if (!liveProfiles.has(pid)) {
+        reintroducesEntity = true;
+        break;
+      }
+    }
+    if (!reintroducesEntity) {
+      for (const m of targetModels) {
+        if (!liveModels.has(m)) {
+          reintroducesEntity = true;
+          break;
+        }
+      }
+    }
+
+    const targetIntegrity = checkSessionReferentialIntegrity(cutRecords, surface);
+    const targetHash = ctx.computeAvailableHash(targetSeeds);
+    const cutBindingRaw = cutRecords.get(BINDING_KEY);
+    const cutBinding = cutBindingRaw !== undefined ? checkedBinding(cutBindingRaw) : undefined;
+    const driftedOnReintroducedEntity =
+      reintroducesEntity
+      && cutBinding !== undefined
+      && cutBinding.boundHash !== targetHash;
+
+    if (!targetIntegrity.ok || driftedOnReintroducedEntity) {
+      throw new ServiceError('implementation-incompatible', 409, {
+        pointId,
+        ...(cutBinding === undefined ? {} : { boundHash: cutBinding.boundHash }),
+        availableHash: targetHash,
+        compatible: false,
+        ...(targetIntegrity.missingProfiles.length === 0 ? {} : { missingProfiles: targetIntegrity.missingProfiles }),
+        ...(targetIntegrity.invalidModels.length === 0 ? {} : { invalidModels: targetIntegrity.invalidModels }),
+        ...(targetIntegrity.missingInstructionPresets.length === 0
+          ? {}
+          : { missingInstructionPresets: targetIntegrity.missingInstructionPresets }),
+        ...(targetIntegrity.missingSettlePresets.length === 0
+          ? {}
+          : { missingSettlePresets: targetIntegrity.missingSettlePresets }),
+        ...(driftedOnReintroducedEntity ? { reason: 'structural-drift' } : {}),
+      });
+    }
 
     const newBranchId = newRef();
     const forkNodeId = newRef();
@@ -528,21 +572,9 @@ export async function executeSessionRewind(
       changes.push(sessionMetaChange(preservedMeta));
     }
 
-    // Reconcile `BINDING_KEY` and `currentAvailableHash` against the target branch's active-branch seeds.
-    // Never launder an offline structurally drifted or referentially invalid frozen branch into `compatible: true`!
-    const surface = ctx.getSurface();
-    const targetSeeds = extractActiveBranchImplementationSeeds(cutRecords, surface.defaultProfileId);
-    const targetHash = ctx.computeAvailableHash(targetSeeds);
-    const targetIntegrity = checkSessionReferentialIntegrity(cutRecords, surface);
-    const cutBindingRaw = cutRecords.get(BINDING_KEY);
-    if (cutBindingRaw !== undefined) {
-      const cutBinding = checkedBinding(cutBindingRaw);
-      if (targetIntegrity.ok && cutBinding.boundHash === targetHash) {
-        changes.push({ id: BINDING_KEY, value: bindingRecord(targetHash, now()) });
-      } else {
-        // Restore historical binding so structural/referential drift stays visible (`compatible: false`).
-        changes.push({ id: BINDING_KEY, value: cutBinding });
-      }
+    // Target branch passed integrity & drift gate: reconcile `BINDING_KEY` to `targetHash`.
+    if (cutBinding !== undefined) {
+      changes.push({ id: BINDING_KEY, value: bindingRecord(targetHash, now()) });
     }
 
     ctx.journal.requestForcedPublication();

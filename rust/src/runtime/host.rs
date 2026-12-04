@@ -49,6 +49,7 @@ pub(crate) trait WatchEventSink: Send + Sync {
         &self,
         prev_records: &BTreeMap<String, Value>,
         prev_attempt_statuses: &HashMap<String, String>,
+        profiles: Option<&BTreeMap<String, ProfileDefinition>>,
         changes: &[Value],
         commit_seq: u64,
     ) -> Vec<Value>;
@@ -114,6 +115,7 @@ pub(crate) fn commit_with_timeline(
 /// Synchronous commit-locked session state (NEVER held across `.await`!).
 pub(crate) struct SessionState {
     pub journal: Journal,
+    pub surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     pub event_sink: Arc<dyn WatchEventSink>,
     pub closed: bool,
     pub limit_overrides: BTreeMap<String, u64>,
@@ -123,6 +125,9 @@ pub(crate) struct SessionState {
     /// In-flight `conversation_spawn` target profile reservations (`child_cid -> profile_id`)
     /// checked by `update_surface` to prevent deleting an in-flight spawn target profile.
     pub pending_spawn_profiles: HashMap<String, String>,
+    /// In-flight `conversation_spawn` target model reservations (`child_cid -> (profile_id, model_key)`)
+    /// checked by `update_surface` to prevent retiring an in-flight spawn target model.
+    pub pending_spawn_models: HashMap<String, (String, String)>,
     /// Ref-counted close barrier (`conversation_id -> active close_subtree_internal count`).
     /// While `count > 0`, mutations / spawns / wakes / sideband backfills / rewinds targeting
     /// or conflicting with the closing subtree are rejected or held until closure commits.
@@ -227,9 +232,11 @@ impl SessionState {
                 prev_attempt_statuses.insert(id.to_owned(), prev_st.to_owned());
             }
         }
+        let snap = Arc::clone(&self.surface.read().unwrap_or_else(|e| e.into_inner()));
         self.event_sink.derive_commit_events(
             self.journal.working_set(),
             &prev_attempt_statuses,
+            Some(&snap.profiles),
             changes,
             next_seq,
         )
@@ -461,13 +468,14 @@ impl SessionCore {
         Arc::new(Self {
             session_id,
             artifacts_dir,
-            surface,
+            surface: Arc::clone(&surface),
             in_flight_tools,
             resolve_credential_fn,
             resolve_spawn,
             protocol,
             state: Mutex::new(SessionState {
                 journal,
+                surface,
                 event_sink: Arc::clone(&event_sink),
                 closed: false,
                 limit_overrides: BTreeMap::new(),
@@ -475,6 +483,7 @@ impl SessionCore {
                 pending_spawn_ids: HashSet::new(),
                 pending_spawn_counts_by_parent: HashMap::new(),
                 pending_spawn_profiles: HashMap::new(),
+                pending_spawn_models: HashMap::new(),
                 closing_conversations: HashMap::new(),
                 memory_overrides: OverridesLayer::default(),
                 overrides_rev: 0,

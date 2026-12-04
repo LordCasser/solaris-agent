@@ -257,8 +257,9 @@ export type {
   UsageField,
 } from './llm/types.js';
 
-// Directives (Layer 2)
+// Directives & Configuration (Layer 2)
 export type {
+  ConfigureConversationPatch,
   DirectiveBehavior,
   DirectiveControl,
   DirectiveOptions,
@@ -400,6 +401,8 @@ export type {
 } from './observation/views.js';
 export type {
   AttemptRetryWatchEvent,
+  ConversationBindingChangedField,
+  ConversationBindingWatchEvent,
   UsageWatchEvent,
   WatchCompactionStatus,
   WatchCompactionTrigger,

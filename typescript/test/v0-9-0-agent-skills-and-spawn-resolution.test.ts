@@ -1328,7 +1328,7 @@ test('v0.9.0 T8: structural implementation_hash v6 (soft edits zero 409, M1<->M2
   await srvSoft.close();
 
   // Boot 3 (Offline drift on frozen branch `worker_a`): active branch has ONLY `{ root, worker_b }` -> compatible: true,
-  // but `rewind(pWorkerA)` MUST NOT launder drifted frozen branch into `compatible: true`!
+  // and `rewind(pWorkerA)` MUST atomically reject BEFORE committing forkNode with `409 implementation-incompatible`!
   const srvFrozenDrift = await createAgentServer({
     dataDir,
     profiles: [makeRoot(), workerAStructuralV2, workerB],
@@ -1339,15 +1339,13 @@ test('v0.9.0 T8: structural implementation_hash v6 (soft edits zero 409, M1<->M2
   });
   const sFrozen = await srvFrozenDrift.openSession('S_V6');
   assert.equal(sFrozen.view().implementation?.compatible, true);
-  await sFrozen.rewind(pWorkerA);
-  assert.equal(
-    sFrozen.view().implementation?.compatible,
-    false,
-    'rewinding onto an offline structurally drifted frozen branch MUST mark compatible: false',
+  const headBeforeRewind = sFrozen.view().branch?.head;
+  await assert.rejects(
+    () => sFrozen.rewind(pWorkerA),
+    (e: unknown) => e instanceof ServiceError && e.code === 'implementation-incompatible' && e.status === 409,
   );
-  // Explicit rebind clears drift cleanly
-  const rebound = await sFrozen.rebind();
-  assert.equal(rebound.compatible, true);
+  assert.equal(sFrozen.view().branch?.head, headBeforeRewind, 'rejected rewind MUST NOT advance branch head');
+  assert.equal(sFrozen.view().implementation?.compatible, true, 'rejected rewind MUST keep current branch healthy');
   await srvFrozenDrift.close();
 
   // Boot 4 (Version B1): Structural tool schema drift -> compatible: false

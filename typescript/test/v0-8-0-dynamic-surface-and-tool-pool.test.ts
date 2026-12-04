@@ -672,7 +672,8 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
   watchAbort.abort();
   await watchReader;
 
-  // 3. Full-branch referential checks: model on rewound historical branch + queued PendingDirective + pendingSpawn profile!
+  // 3. Active-branch referential checks (v0.18.0): frozen historical branch does NOT block retiring `prov/smart`,
+  //    but `rewind(spSmart)` rejects 409 implementation-incompatible; active `pendingSpawn` & queued `PendingDirective` DO block!
   const spInitial = session.safePoints().at(-1)!.pointId;
   // Switch model to `prov/smart` then rewind back to `spInitial` (which used `prov/fast`)
   await main.directive('followUp', [
@@ -680,34 +681,31 @@ test('v0.8.0 P0-4: updateSurface concurrent upserts, full-branch surface-in-use/
     { type: 'message', content: 'on-smart' },
   ]);
   await main.whenIdle();
+  const spSmart = session.safePoints().at(-1)!.pointId;
   await session.rewind(spInitial);
 
-  // Deleting `prov/smart` (only used on the frozen/rewound branch!) MUST fail with `409 model-in-use`!
+  // Deleting `prov/smart` (only used on the frozen/rewound branch!) NOW SUCCEEDS in `updateSurface` (v0.18.0)!
   const providerWithoutSmart: Provider = {
     ...DEFAULT_PROVIDER,
     models: DEFAULT_PROVIDER.models.filter(m => m.id !== 'smart'),
   };
+  await server.updateSurface({
+    providers: [providerWithoutSmart],
+    profiles: [
+      makeProfile({ id: 'main', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/tiny'] }, toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' }, delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4 } }),
+      makeProfile({ id: 'worker', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast', 'prov/tiny'] } }),
+    ],
+  });
+  // Rewinding onto the frozen branch referencing the retired `prov/smart` MUST reject atomically with `409 implementation-incompatible`!
   await assert.rejects(
-    server.updateSurface({
-      providers: [providerWithoutSmart],
-      profiles: [
-        makeProfile({ id: 'main', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast'] }, toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' }, delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4 } }),
-        makeProfile({ id: 'worker', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast'] } }),
-      ],
-    }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'model-in-use' && e.status === 409,
+    session.rewind(spSmart),
+    (e: unknown) => e instanceof ServiceError && e.code === 'implementation-incompatible' && e.status === 409,
   );
-
-  // Restricting `profile.models.allowed` to exclude `prov/smart` (while keeping it in provider) MUST ALSO fail with `409 model-in-use`!
-  await assert.rejects(
-    server.updateSurface({
-      profiles: [
-        makeProfile({ id: 'main', tools: ['core_a'], models: { default: 'prov/fast', allowed: ['prov/fast'] }, toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'eager' }, delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxActiveChildren: 4 } }),
-        workerProf,
-      ],
-    }),
-    (e: unknown) => e instanceof ServiceError && e.code === 'model-in-use' && e.status === 409,
-  );
+  // Restore `DEFAULT_PROVIDER` for subsequent active-branch pendingSpawn / queued-directive checks.
+  await server.updateSurface({
+    providers: [DEFAULT_PROVIDER],
+    profiles: [mainProf, workerProf],
+  });
 
   // PendingSpawn referencing `worker` profile blocks deleting `worker` with `409 surface-in-use`!
   blockSpawnHook = true;

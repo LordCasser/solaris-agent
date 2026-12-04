@@ -16,7 +16,7 @@ from typing import Any
 
 from ..records.conversation import SESSION_SCHEMA_VERSION
 
-INDEX_VERSION = 7
+INDEX_VERSION = 8
 VALIDATION_FAMILY = "journal-v6-meta"
 PUBLISH_PENDING_BYTES = 1024 * 1024
 PUBLISH_PENDING_BATCHES = 128
@@ -212,7 +212,7 @@ def _valid_meta_section(meta: Any) -> dict[str, Any] | None:
 
 
 def parse_generation(data: bytes) -> list[dict[str, Any]]:
-    """Parse v7 generation bytes. Any shape deviation raises ``ValueError``."""
+    """Parse v8 generation bytes. Any shape deviation raises ``ValueError``."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:

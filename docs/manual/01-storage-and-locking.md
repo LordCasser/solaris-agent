@@ -1,6 +1,6 @@
 # 01 · 物理存储、声明式布局与双粒度排他锁
 
-> 对应共同合同：[session-service@0.11.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md) · [2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads](../../openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/design.md) · [2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads](../../openspec/changes/archive/2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads/design.md)
+> 对应共同合同：[session-service@0.15.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 历史归档：[2026-11-30-v0-7-0-storage-layout-and-session-locks](../../openspec/changes/archive/2026-11-30-v0-7-0-storage-layout-and-session-locks/design.md) · [2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool](../../openspec/changes/archive/2026-11-30-v0-8-0-dynamic-host-surface-and-tool-pool/design.md) · [2026-12-01-v0-9-0-agent-skills-and-spawn-resolution](../../openspec/changes/archive/2026-12-01-v0-9-0-agent-skills-and-spawn-resolution/design.md) · [2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads](../../openspec/changes/archive/2026-12-01-v0-10-0-lazy-session-open-and-indexed-reads/design.md) · [2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads](../../openspec/changes/archive/2026-12-02-v0-11-0-live-skill-loader-metadata-and-trajectory-reads/design.md)
 
 本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性以及启动期防护机制。
 
@@ -51,7 +51,7 @@
       artifacts/                  # 统一内容寻址不可变附件库：
         <64-hex-sha256>.json      #   > 8 KiB 工具证据、> 64 KiB 参数、> 8 KiB 模型大响应正文、> 32 KiB 技能溢出正文
         <64-hex-sha256>.bin       #   > 8 KiB 多模态图片二进制
-      index/                      # 可随时丢弃重建的派生读索引（TS v4 / Py & Rust v7）
+      index/                      # 可随时丢弃重建的派生读索引（TS v5 / Py & Rust v8）
         manifest.json             #   显式绑定 session.sessionId（绝不取 journal.jsonl basename）
         g/<sha256>.idx
       <lockFile>                  # 仅 lockScope === 'session'（默认 '.lock'）
@@ -101,8 +101,9 @@
 
 > **关键运行铁律（宿主必须遵守）**：
 > 1. **锁文件属于 SDK 内部资源**：同一进程内的宿主代码（尤其是 Node.js/TypeScript，其 SQLite 底层使用进程级 POSIX `fcntl` 锁）**严禁直接打开并关闭锁文件**（例如自行遍历备份 `dataDir` 时必须排除锁文件），否则关闭任意指向同一文件的 fd 都会使 POSIX `fcntl` 锁在内核中静默释放。
-> 2. **持锁原子摘除**：三语言执行 `deleteSession` 或失败回滚时，均在**仍持有锁的前提下**将目标目录或扁平锁文件 `rename` 至 `.delete-*` / `.delete-lock-*` 隔离路径，关闭锁后再物理删除暂存路径；**POSIX 下绝不在释放锁后 `unlink` 原锁路径**（仅 Windows 允许在 open-file rename 受限时走解锁后回退清理）。
-> 3. **协作进程配置一致**：共享同一 `dataDir` 的所有协作进程必须使用相同的 `lockScope`、`lockFile` 与 `layout`；OS 文件锁仅保证同一主机/同一 OS 内核可见语义，不构成 NFS/SMB 跨主机分布式锁承诺。
+> 2. **严禁异构语言 SDK 共用同一可写 `dataDir`**：TypeScript 在 POSIX 上使用 `node:sqlite`（`fcntl` 记录锁），而 Python 与 Rust 在 POSIX 上使用 `flock`；在 Linux/macOS 内核上 `fcntl` 锁与 `flock` 锁互不互斥，且各语言可丢弃派生 `index/` 内部编码与记录细节彼此独立。**同一 `dataDir` 必须仅由同一种语言运行时读写访问**，严禁同时以 TypeScript 与 Python/Rust 进程打开同一可写数据卷。
+> 3. **持锁原子摘除**：三语言执行 `deleteSession` 或失败回滚时，均在**仍持有锁的前提下**将目标目录或扁平锁文件 `rename` 至 `.delete-*` / `.delete-lock-*` 隔离路径，关闭锁后再物理删除暂存路径；**POSIX 下绝不在释放锁后 `unlink` 原锁路径**（仅 Windows 允许在 open-file rename 受限时走解锁后回退清理）。
+> 4. **协作进程配置一致**：共享同一 `dataDir` 的所有同语言协作进程必须使用相同的 `lockScope`、`lockFile` 与 `layout`；OS 文件锁仅保证同一主机/同一 OS 内核可见语义，不构成 NFS/SMB 跨主机分布式锁承诺。
 
 ---
 
@@ -136,7 +137,7 @@
 
 ### 4.4 `SESSION_SCHEMA_VERSION = 6` 零副作用版本预检与 `0.8 → 0.9` 升级
 
-- **`v0.9.0`–`v0.11.0` 存储格式约定**：`SESSION_SCHEMA_VERSION = 6` 自 `v0.9.0` 起沿用至 `v0.11.0`（100% 兼容既有 `0.9.0`/`0.10.x` 会话卷；旧会话目录残留的 `skills.json` 打开时无害忽略、`deleteSession` 时尽力清理；`v0.11.0` 将派生 `index/` 版本递进至 TS `4` / Python `7` / Rust `7` 自动重建，新增 `CallMeta.preparedArtifactRef` 与按 `seq` 索引的预水合 `RequestMeta.resultBodyArtifactRef` 并排除内联 `<= 8 KiB` 图片 `sha256`）。
+- **`v0.9.0`–`v0.18.0` 存储格式约定**：`SESSION_SCHEMA_VERSION = 6` 自 `v0.9.0` 起沿用至 `v0.18.0`（100% 兼容既有 `0.9.0`–`0.17.0` 会话卷；旧会话目录残留的 `skills.json` 打开时无害忽略、`deleteSession` 时尽力清理；`v0.18.0` 将各语言内部可丢弃派生 `index/` 版本递进至 TS `5` / Python `8` / Rust `8` 自动自愈重建，新增 `RequestMeta.{estimatedInputTokens, modelBindingHash}` 与每 `attempt` 提交序号支撑 O(1) 同路由向上输入校准并保持暖/冷开 100% 行为等价）。
 - **零副作用首行预检**：`openSession`、`recover`、`forkSession` 与未打开会话 `deleteSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 6`（如 `v0.8.0` 的 `schemaVersion = 5`、`v0.7.0` 的 `4` 或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 6 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。
 - **升级规程**：`0.9.0` 不自动迁移 `0.8.0` 旧卷；升级前须先停机并归档/清理历史 `v5` 会话数据。
 
@@ -149,8 +150,8 @@
 3. **故障熔断**：任意 `write`/`fsync` 失败立即将当前 `Journal` 标记为 `faulted`，拒绝本次及全部后续写入（`503 storage-failed`），不沿旧内存继续推进。
 4. **损坏分级**：完整区域（最后一个 `\n` 之前）的中间坏行或 UTF-8 解码错误立即以 `503 corrupt-session` 拒绝且**绝不改写原文件**；仅对可写打开时末尾无换行符的残缺尾字节按规则补换行（若批次完整合法）或 `ftruncate + fsync` 截断修复。
 5. **只读模式（`readOnly: true`）与钉死只读快照**：跨进程安全点 `forkSession(pointId)`、未打开会话 `deleteSession` 静止检查、无锁 `inspectSession(sessionId)` 与 `listSessionSummaries()` 均使用单次钉死的只读文件句柄（Windows `share_mode(7)`）与 `snapshotLimitOffset`（截断至最后一个完整 `0x0a` 字节）：绝不创建目录、绝不修尾、绝不写入或覆盖 `index/`，并复用已验真的只读索引（代际轮换 `ENOENT` 时有界重试 1 次）。
-6. **O(working_set) 惰性前缀冷开与可重算派生索引（`v0.10.0` / `v0.11.0`）**：
-   - `index/manifest.json`（含 `sessionId`、`schemaVersion: 6`、`initializationCommitDigest`、跨平台 `statSignals` 与 O(1) `summary`）与 `index/g/<sha256>.idx`（TS `INDEX_VERSION = 4`、Python/Rust `INDEX_VERSION = 7`；含 有序 `ids` + 四类逻辑二级元数据 `messages`/`attempts`/`calls`［含 `preparedArtifactRef`］/`requests`［按 `seq` 索引并预水合捕获 `resultBodyArtifactRef`］，始终保留最近 **2** 代防止并发轮换读空）100% 为可丢弃重建的派生缓存；
+6. **O(working_set) 惰性前缀冷开与可重算派生索引（`v0.10.0`–`v0.18.0`）**：
+   - `index/manifest.json`（含 `sessionId`、`schemaVersion: 6`、`initializationCommitDigest`、跨平台 `statSignals` 与 O(1) `summary`）与 `index/g/<sha256>.idx`（TS `INDEX_VERSION = 5`、Python/Rust `INDEX_VERSION = 8`；含有序 `ids` + 四类逻辑二级元数据 `messages`/`attempts`［含 `commitSeq`］/`calls`［含 `preparedArtifactRef`］/`requests`［含 `resultBodyArtifactRef`、`estimatedInputTokens` 与 `modelBindingHash`］，始终保留最近 **2** 代防止并发轮换读空）100% 为可丢弃重建的派生缓存；
    - 暖冷开仅物化活跃工作集与末尾未索引增量，历史消息/轮次/调用记录通过钉死复用只读句柄按需 `pread` 并做浅结果水合 `readRequestResult`（`<= 2` 行 + `<= 1` 产物，绝不级联加载 `request.messages`）；
    - 日志正文篡改（`lineDigest` 失配）立即报 `503 corrupt-session`；派生 `.idx` `valueDigest` 漂移或 `manifest.frontier.seq` 篡改则自动退回致密 `journal.jsonl` 重放（只读零写入，可写会话在 `close()` 原子覆写自愈，删除开放会话时自动跳过冗余 `publishDerived()`）。
 

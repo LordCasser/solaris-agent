@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Map, Value, json};
 
 use super::projection::{
-    SyntheticCallsMap, SyntheticToolProjection, clear_real_tool_calls, extract_assistant_text,
-    has_live_image_part, live_image_part, record_synthetic_calls,
-    resolve_synthetic_tool_projection, strip_trailing_layer7_notices,
+    SyntheticCallsMap, SyntheticToolProjection, WIRE_RAW_ARGUMENTS_FALLBACK_BYTES, WireProtocol,
+    build_protocol_tool_id_map, clear_real_tool_calls, extract_assistant_text,
+    has_live_image_part, live_image_part, map_wire_tool_id, record_synthetic_calls,
+    resolve_synthetic_tool_projection, strip_trailing_layer7_notices, utf8_codepoint_prefix,
 };
 use super::proxy::TransportClient;
 use super::sse::SseEvent;
@@ -29,18 +30,7 @@ use crate::{
     llm::ModelStream,
 };
 
-pub(crate) const ANTHROPIC_RAW_FALLBACK_BYTES: usize = 8_192;
-
-fn utf8_codepoint_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
+pub(crate) const ANTHROPIC_RAW_FALLBACK_BYTES: usize = WIRE_RAW_ARGUMENTS_FALLBACK_BYTES;
 
 /// Defensively decode a historical `toolCalls[].arguments` value into the JSON object
 /// required by Anthropic Messages `tool_use.input`:
@@ -63,7 +53,8 @@ pub(crate) fn parse_tool_use_input(raw_args: Option<&Value>) -> Value {
                 Err(_) => json!({"_raw": utf8_codepoint_prefix(raw, ANTHROPIC_RAW_FALLBACK_BYTES)}),
             }
         }
-        _ => json!({}),
+        Some(Value::Null) | None => json!({}),
+        Some(other) => json!({"_value": other}),
     }
 }
 
@@ -201,13 +192,24 @@ pub(crate) fn wire_body(
     let mut emitted_asst_signed: Vec<bool> = Vec::new();
     let mut synthetic_calls = SyntheticCallsMap::new();
 
-    // Unconditionally strip ALL trailing transient Layer 7 synthetic notice pairs BEFORE building
-    // durable `messages`, placing Breakpoint 3, and evaluating Extended Thinking (`last_pure_user_idx`).
+    let effective_active_key = active_model_key.or_else(|| {
+        payload
+            .get("activeModelKey")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    });
+    let active_binding_hash = crate::llm::active_model_binding_hash(payload);
+
+    // Fixed 4-step L2 pipeline:
+    // 1. Unconditionally strip ALL trailing transient Layer 7 synthetic notice pairs BEFORE building
+    //    durable `messages`, placing Breakpoint 3, and evaluating Extended Thinking (`last_pure_user_idx`).
     let raw_all = payload
         .get("messages")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let (source_msgs, trailing_layer7_notices) = strip_trailing_layer7_notices(raw_all);
+    // 2. Deterministic real tool ID compliance mapping
+    let tool_id_map = build_protocol_tool_id_map(source_msgs, WireProtocol::AnthropicMessages);
 
     for msg in source_msgs {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
@@ -267,9 +269,14 @@ pub(crate) fn wire_body(
                 } else {
                     json!(content_str)
                 };
+                let mapped_id = msg
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .map(|cid| json!(map_wire_tool_id(cid, &tool_id_map)))
+                    .unwrap_or_else(|| msg["callId"].clone());
                 let mut tr = json!({
                     "type": "tool_result",
-                    "tool_use_id": msg["callId"],
+                    "tool_use_id": mapped_id,
                     "content": tr_content,
                 });
                 if msg.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -301,7 +308,11 @@ pub(crate) fn wire_body(
 
                 let mut ablocks: Vec<Value> = Vec::new();
                 let mut saw_text_block = false;
-                let same_origin_model = crate::llm::is_same_origin_model(msg, active_model_key);
+                let same_origin_model = crate::llm::is_same_origin_model(
+                    msg,
+                    effective_active_key,
+                    active_binding_hash,
+                );
                 if let Some(b_arr) = msg.get("blocks").and_then(Value::as_array) {
                     for b in b_arr {
                         match b["type"].as_str() {
@@ -351,9 +362,14 @@ pub(crate) fn wire_body(
                     clear_real_tool_calls(calls, &mut synthetic_calls);
                     for tc in calls {
                         let parsed_input = parse_tool_use_input(tc.get("arguments"));
+                        let mapped_id = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| json!(map_wire_tool_id(id, &tool_id_map)))
+                            .unwrap_or_else(|| tc["id"].clone());
                         ablocks.push(json!({
                             "type": "tool_use",
-                            "id": tc["id"],
+                            "id": mapped_id,
                             "name": tc["name"],
                             "input": parsed_input,
                         }));

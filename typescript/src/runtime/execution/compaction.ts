@@ -9,15 +9,23 @@
  *    - Manual `compactNow({ focus })`: preempts an in-flight focus-less background soft-watermark
  *      compaction when a non-empty `focus` is supplied so explicit retention hints are never dropped.
  *  - Deterministic pure partition validation via `validateAndMaterializePlan` before CAS commit. */
+import type { ReasoningEffort } from '../../definitions/configOptions.js';
 import type { SidebandToolsMode } from '../../definitions/profile.js';
+import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { CompactionViewRecord } from '../../records/conversation.js';
+import { isJsonObject, onlyKeys } from '../../util/json.js';
 import {
   buildCompactionDirectivePrompt,
   COMPACTION_PLAN_SCHEMA,
   validateAndMaterializePlan,
 } from '../context/compactionPlan.js';
-import { runConversationSideband, type SidebandPort } from '../sideband.js';
+import {
+  runConversationSideband,
+  type SidebandExplicitFlags,
+  type SidebandPort,
+} from '../sideband.js';
+import { raceWithAbort } from './types.js';
 
 export type CompactionTriggerKind = 'background' | 'blocking' | 'manual';
 
@@ -31,6 +39,7 @@ export type CompactionOutcome = {
   readonly beforeTokens?: number;
   readonly afterTokens?: number;
   readonly reason?: string;
+  readonly stopReason?: string;
   readonly reusedInFlight?: boolean;
 };
 
@@ -39,8 +48,12 @@ export type CompactionRunOptions = {
   readonly prompt?: string;
   readonly model?: string;
   readonly toolsMode?: SidebandToolsMode;
+  readonly maxOutputTokens?: number;
+  readonly effort?: ReasoningEffort;
   readonly signal?: AbortSignal;
 };
+
+export type CompactionExplicitFlags = SidebandExplicitFlags;
 
 export type CompactionLifecycleEvent =
   | {
@@ -62,14 +75,96 @@ export type CompactionLifecycleEvent =
       readonly beforeTokens?: number;
       readonly afterTokens?: number;
       readonly reason?: string;
+      readonly stopReason?: string;
     };
+
+const COMPACTION_RUN_OPTION_KEYS = [
+  'focus',
+  'prompt',
+  'model',
+  'toolsMode',
+  'maxOutputTokens',
+  'effort',
+  'signal',
+] as const;
+
+const NOOP_REASONS: ReadonlySet<string> = new Set([
+  'no-units',
+  'already-covered',
+  'no-compact-span',
+  'no-net-token-reduction',
+  'cas-stale',
+]);
 
 type InFlightCompaction = {
   readonly promise: Promise<CompactionOutcome>;
   readonly trigger: CompactionTriggerKind;
-  readonly hasFocus: boolean;
+  readonly configKey: string;
   readonly abortController?: AbortController;
 };
+
+function computeCompactionConfigKey(
+  port: SidebandPort,
+  options: CompactionRunOptions,
+  explicitFlags?: CompactionExplicitFlags,
+): string {
+  let resolvedModel: string | null = options.model ?? null;
+  let resolvedMaxOut: number | null = options.maxOutputTokens ?? null;
+  let resolvedEffort: string | null = options.effort ?? null;
+  try {
+    const choice = port.resolveModel(
+      options.model,
+      options.maxOutputTokens,
+      options.effort,
+      'compaction',
+      explicitFlags,
+    );
+    resolvedModel = choice.model;
+    resolvedMaxOut = choice.maxOutputTokens;
+    resolvedEffort = choice.effort ?? null;
+  } catch {
+    // Fallback to raw options if model resolution is unavailable in background trigger.
+  }
+  return JSON.stringify({
+    focus: options.focus?.trim() ?? null,
+    prompt: options.prompt?.trim() ?? null,
+    model: resolvedModel,
+    toolsMode: options.toolsMode ?? 'inherit',
+    maxOutputTokens: resolvedMaxOut,
+    effort: resolvedEffort,
+  });
+}
+
+function validateManualCompactionOptions(
+  port: SidebandPort,
+  options: CompactionRunOptions,
+  explicitFlags?: CompactionExplicitFlags,
+): void {
+  if (!isJsonObject(options)) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'options' });
+  }
+  onlyKeys(options, COMPACTION_RUN_OPTION_KEYS, 'invalid-arguments');
+  if (options.focus !== undefined && (typeof options.focus !== 'string' || options.focus.trim().length === 0)) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'focus' });
+  }
+  if (options.prompt !== undefined && (typeof options.prompt !== 'string' || options.prompt.trim().length === 0)) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'prompt' });
+  }
+  if (options.toolsMode !== undefined && options.toolsMode !== 'inherit' && options.toolsMode !== 'disabled') {
+    throw new ServiceError('invalid-arguments', 400, { field: 'toolsMode' });
+  }
+  if (options.model !== undefined && (typeof options.model !== 'string' || options.model.length === 0)) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'model' });
+  }
+  // Strictly pre-validate model/effort/maxOutputTokens before preemption or `compaction_started`.
+  port.resolveModel(
+    options.model,
+    options.maxOutputTokens,
+    options.effort,
+    'compaction',
+    explicitFlags,
+  );
+}
 
 /** Per-conversation single-flight coordinator for async background, blocking, and manual compaction. */
 export class CompactionCoordinator {
@@ -126,7 +221,7 @@ export class CompactionCoordinator {
     const entryPromise = this.executeSingle(port, { ...options, signal: bgAbort.signal }, 'background')
       .catch((error: unknown): CompactionOutcome => ({
         compacted: false,
-        reason: error instanceof Error ? error.message : 'compaction-failed',
+        reason: error instanceof Error ? error.message : 'model-error',
       }))
       .finally(() => {
         parentSignal?.removeEventListener('abort', onParentAbort);
@@ -135,7 +230,7 @@ export class CompactionCoordinator {
     this.inFlight = {
       promise: entryPromise,
       trigger: 'background',
-      hasFocus: Boolean(options.focus?.trim()),
+      configKey: computeCompactionConfigKey(port, options),
       abortController: bgAbort,
     };
     void entryPromise.catch(() => undefined);
@@ -150,19 +245,36 @@ export class CompactionCoordinator {
     stillNeedsCompaction: () => boolean,
     options: CompactionRunOptions = {},
   ): Promise<CompactionOutcome> {
+    const parentSignal = options.signal;
     while (this.inFlight !== null) {
-      const first = await this.inFlight.promise;
-      if (!stillNeedsCompaction()) {
-        return { ...first, reusedInFlight: true };
+      if (parentSignal?.aborted) {
+        throw new ServiceError('cancelled');
+      }
+      const inFlightPromise = this.inFlight.promise;
+      if (parentSignal !== undefined) {
+        const raced = await raceWithAbort(inFlightPromise, parentSignal);
+        if (raced === 'aborted') {
+          // Exit blocking wait in 0ms without aborting an independent background compaction pass.
+          throw new ServiceError('cancelled');
+        }
+        if (!stillNeedsCompaction()) {
+          return { ...raced, reusedInFlight: true };
+        }
+      } else {
+        const first = await inFlightPromise;
+        if (!stillNeedsCompaction()) {
+          return { ...first, reusedInFlight: true };
+        }
       }
     }
+    if (parentSignal?.aborted) {
+      throw new ServiceError('cancelled');
+    }
     const controller = new AbortController();
-    const parentSignal = options.signal;
     const onParentAbort = (): void => {
       if (!controller.signal.aborted) controller.abort(parentSignal?.reason);
     };
-    if (parentSignal?.aborted) onParentAbort();
-    else if (parentSignal !== undefined) parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    if (parentSignal !== undefined) parentSignal.addEventListener('abort', onParentAbort, { once: true });
 
     const promise = this.executeSingle(port, { ...options, signal: controller.signal }, 'blocking').finally(() => {
       parentSignal?.removeEventListener('abort', onParentAbort);
@@ -171,7 +283,7 @@ export class CompactionCoordinator {
     this.inFlight = {
       promise,
       trigger: 'blocking',
-      hasFocus: Boolean(options.focus?.trim()),
+      configKey: computeCompactionConfigKey(port, options),
       abortController: controller,
     };
     return await promise;
@@ -188,16 +300,21 @@ export class CompactionCoordinator {
   }
 
   /** Explicit manual `conversation.compact(...)`:
-   *  - When `options.focus` is non-empty and a focus-less background soft-watermark compaction is in flight,
-   *    aborts that background pass and immediately runs a new focused compaction.
+   *  - Strictly validates ALL explicit options BEFORE preempting any in-flight background compaction or emitting events.
+   *  - When an in-flight background compaction exists and ANY effective option differs (`focus`, `prompt`, `model`,
+   *    `toolsMode`, `maxOutputTokens`, `effort`), aborts that background pass and immediately re-runs with manual options.
    *  - Otherwise reuses any in-flight compaction or runs one now. */
-  async compactNow(port: SidebandPort, options: CompactionRunOptions = {}): Promise<CompactionOutcome> {
+  async compactNow(
+    port: SidebandPort,
+    options: CompactionRunOptions = {},
+    explicitFlags?: CompactionExplicitFlags,
+  ): Promise<CompactionOutcome> {
     this.assertNotClosingOrClosed(port);
-    const requestedFocus = options.focus?.trim();
-    const hasRequestedFocus = requestedFocus !== undefined && requestedFocus.length > 0;
+    validateManualCompactionOptions(port, options, explicitFlags);
+    const targetConfigKey = computeCompactionConfigKey(port, options, explicitFlags);
 
     while (this.inFlight !== null) {
-      if (hasRequestedFocus && this.inFlight.trigger === 'background' && !this.inFlight.hasFocus) {
+      if (this.inFlight.trigger === 'background' && this.inFlight.configKey !== targetConfigKey) {
         const preempted = this.inFlight;
         preempted.abortController?.abort(new ServiceError('cancelled'));
         await preempted.promise.catch(() => undefined);
@@ -220,14 +337,14 @@ export class CompactionCoordinator {
     if (parentSignal?.aborted) onParentAbort();
     else if (parentSignal !== undefined) parentSignal.addEventListener('abort', onParentAbort, { once: true });
 
-    const promise = this.executeSingle(port, { ...options, signal: controller.signal }, 'manual').finally(() => {
+    const promise = this.executeSingle(port, { ...options, signal: controller.signal }, 'manual', explicitFlags).finally(() => {
       parentSignal?.removeEventListener('abort', onParentAbort);
       if (this.inFlight?.promise === promise) this.inFlight = null;
     });
     this.inFlight = {
       promise,
       trigger: 'manual',
-      hasFocus: hasRequestedFocus,
+      configKey: targetConfigKey,
       abortController: controller,
     };
     return await promise;
@@ -237,6 +354,7 @@ export class CompactionCoordinator {
     port: SidebandPort,
     options: CompactionRunOptions,
     trigger: CompactionTriggerKind,
+    explicitFlags?: CompactionExplicitFlags,
   ): Promise<CompactionOutcome> {
     this.activeCount += 1;
     let emittedStart = false;
@@ -244,7 +362,7 @@ export class CompactionCoordinator {
       this.assertNotClosingOrClosed(port);
       const previewSnapshot = port.captureSnapshot();
       if (previewSnapshot.units.length === 0) {
-        return { compacted: false, reason: 'no-closed-units' };
+        return { compacted: false, reason: 'no-units' };
       }
       const coveredSeq = previewSnapshot.activeCompactionView?.coveredThroughSeq ?? 0;
       if (previewSnapshot.snapshotSeq <= coveredSeq) {
@@ -263,13 +381,16 @@ export class CompactionCoordinator {
         });
       } catch { /* isolate observer */ }
 
-      let outcome: CompactionOutcome = { compacted: false, reason: 'not-committed' };
+      let outcome: CompactionOutcome = { compacted: false, reason: 'invalid-spans' };
       try {
         const sidebandRes = await runConversationSideband<Record<string, unknown>>(port, {
           kind: 'compaction',
           directivePrompt: snapshot => buildCompactionDirectivePrompt(snapshot.units, options.prompt, options.focus),
           outputSchema: COMPACTION_PLAN_SCHEMA,
           ...(options.model === undefined ? {} : { model: options.model }),
+          ...(options.effort === undefined ? {} : { effort: options.effort }),
+          ...(options.maxOutputTokens === undefined ? {} : { maxOutputTokens: options.maxOutputTokens }),
+          ...(explicitFlags === undefined ? {} : { explicitFlags }),
           ...(options.toolsMode === undefined ? {} : { toolsMode: options.toolsMode }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
           onComplete: (plan, commit) => {
@@ -302,23 +423,56 @@ export class CompactionCoordinator {
             };
           },
         });
+        const stopReason = sidebandRes.stopReason;
         if (outcome.compacted) {
           if (sidebandRes.committed) {
-            outcome = { ...outcome, commitSeq: sidebandRes.commitSeq };
+            outcome = {
+              ...outcome,
+              commitSeq: sidebandRes.commitSeq,
+              ...(stopReason === undefined ? {} : { stopReason }),
+            };
           } else {
-            outcome = { compacted: false, reason: 'cas-stale' };
+            outcome = {
+              compacted: false,
+              reason: 'cas-stale',
+              ...(stopReason === undefined ? {} : { stopReason }),
+            };
           }
+        } else {
+          const effectiveReason = stopReason === 'length'
+            && (outcome.reason === undefined || !NOOP_REASONS.has(outcome.reason))
+            ? 'stop-length'
+            : outcome.reason;
+          outcome = {
+            ...outcome,
+            ...(effectiveReason === undefined ? {} : { reason: effectiveReason }),
+            ...(stopReason === undefined ? {} : { stopReason }),
+          };
         }
       } catch (error) {
         const isCancelled = options.signal?.aborted === true
           || (error instanceof ServiceError && (error.code === 'cancelled' || error.code === 'session-closed'));
-        const reason = isCancelled
-          ? 'cancelled'
-          : error instanceof ServiceError
-            ? error.code
-            : error instanceof Error && error.message
-              ? error.message
-              : 'compaction-failed';
+        const stopReason = error instanceof ServiceError
+          && isJsonObject(error.details)
+          && typeof error.details.stopReason === 'string'
+          ? error.details.stopReason
+          : undefined;
+        let reason: string;
+        if (isCancelled) {
+          reason = 'cancelled';
+        } else if (stopReason === 'length') {
+          reason = 'stop-length';
+        } else if (error instanceof ModelError) {
+          reason = error.code === 'context-overflow' ? 'context-overflow' : 'model-error';
+        } else if (error instanceof ServiceError && error.code === 'invalid-sideband-output') {
+          reason = isJsonObject(error.details) && typeof error.details.reason === 'string'
+            ? error.details.reason
+            : 'invalid-spans';
+        } else if (error instanceof ServiceError) {
+          reason = error.code;
+        } else {
+          reason = 'model-error';
+        }
         if (emittedStart) {
           try {
             this.onEvent?.({
@@ -328,23 +482,16 @@ export class CompactionCoordinator {
               compacted: false,
               status: isCancelled ? 'cancelled' : 'failed',
               reason,
+              ...(stopReason === undefined ? {} : { stopReason }),
             });
           } catch { /* isolate observer */ }
         }
         throw error;
       }
 
-      const noopReasons = new Set([
-        'no-units',
-        'no-closed-units',
-        'already-covered',
-        'no-compact-span',
-        'no-net-token-reduction',
-        'cas-stale',
-      ]);
       const settledStatus: CompactionSettledStatus = outcome.compacted
         ? 'committed'
-        : outcome.reason !== undefined && noopReasons.has(outcome.reason)
+        : outcome.reason !== undefined && NOOP_REASONS.has(outcome.reason)
           ? 'noop'
           : 'failed';
 
@@ -361,6 +508,7 @@ export class CompactionCoordinator {
           ...(outcome.beforeTokens === undefined ? {} : { beforeTokens: outcome.beforeTokens }),
           ...(outcome.afterTokens === undefined ? {} : { afterTokens: outcome.afterTokens }),
           ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+          ...(outcome.stopReason === undefined ? {} : { stopReason: outcome.stopReason }),
         });
       } catch { /* isolate observer */ }
 

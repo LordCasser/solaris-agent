@@ -12,6 +12,7 @@ _ALLOWED_SPAWN_KEYS = frozenset({
     "initialMessage",
     "tools",
     "model",
+    "effort",
     "instructions",
     "skills",
 })
@@ -40,10 +41,15 @@ def parse_spawn_arguments(raw: Any) -> dict[str, Any]:
         if not isinstance(raw["tools"], list) or any(not isinstance(t, str) for t in raw["tools"]):
             raise ServiceError("invalid-arguments")
         out["tools"] = list(raw["tools"])
-    if "model" in raw and raw["model"] is not None:
+    if "model" in raw:
         if not isinstance(raw["model"], str) or not raw["model"]:
-            raise ServiceError("invalid-arguments")
+            raise ServiceError("invalid-arguments", 400, {"field": "model"})
         out["model"] = raw["model"]
+    if "effort" in raw:
+        eff_val = raw["effort"]
+        if eff_val is not None and not isinstance(eff_val, str):
+            raise ServiceError("invalid-arguments", 400, {"field": "effort"})
+        out["effort"] = eff_val
     if "instructions" in raw and raw["instructions"] is not None:
         if not isinstance(raw["instructions"], str):
             raise ServiceError("invalid-arguments")

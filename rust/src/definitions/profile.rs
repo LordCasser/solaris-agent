@@ -131,17 +131,93 @@ pub enum MetadataOverride {
     Set(Value),
 }
 
+/// Three-way reasoning effort override distinguishing omitted (`Inherit`), explicit `null` (`Clear`),
+/// and an explicit effort tier (`Set`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum EffortOverride {
+    /// Keep existing / inherit profile default (default).
+    #[default]
+    Inherit,
+    /// Explicitly clear `activeBinding.effort` (`null`).
+    Clear,
+    /// Explicitly bind a reasoning effort string (no `.trim()`).
+    Set(String),
+}
+
+/// Three-way `maxOutputTokens` override distinguishing omitted (`Inherit`), explicit `null` (`Clear` ->
+/// reset to profile clamped default or omit), and an explicit positive limit (`Set`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum MaxOutputTokensOverride {
+    /// Keep existing / inherit profile default (default).
+    #[default]
+    Inherit,
+    /// Explicitly clear custom `maxOutputTokens` (`null`).
+    Clear,
+    /// Explicitly bind a positive `maxOutputTokens` ceiling.
+    Set(u64),
+}
+
+/// Non-waking configuration patch passed to `conversations().configure(cid, patch)` and
+/// `ConversationHandle::configure(patch)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConversationConfigurePatch {
+    pub model: Option<String>,
+    pub effort: EffortOverride,
+    pub max_output_tokens: MaxOutputTokensOverride,
+}
+
+impl ConversationConfigurePatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = EffortOverride::Set(effort.into());
+        self
+    }
+
+    pub fn clear_effort(mut self) -> Self {
+        self.effort = EffortOverride::Clear;
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Set(max_output_tokens);
+        self
+    }
+
+    pub fn clear_max_output_tokens(mut self) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Clear;
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.effort == EffortOverride::Inherit
+            && self.max_output_tokens == MaxOutputTokensOverride::Inherit
+    }
+}
+
 /// Read-only context passed to `AgentServerOptions::resolve_spawn` when `conversation_spawn` creates a child conversation.
 #[derive(Clone, Debug)]
 pub struct SpawnResolveContext {
     pub session_id: String,
     pub parent_conversation_id: String,
     pub parent_profile_id: String,
+    pub parent_model: String,
+    pub parent_effort: Option<String>,
     pub parent_metadata: Option<Value>,
     pub parent_pinned_skills: Vec<String>,
     pub parent_instruction_preset: Option<String>,
     pub child_conversation_id: String,
     pub profile_id: String,
+    pub requested_model: Option<String>,
+    pub requested_effort: EffortOverride,
     pub requested_skills: Option<Vec<String>>,
     pub signal: tokio::sync::watch::Receiver<bool>,
 }
@@ -153,6 +229,9 @@ pub struct SpawnResolution {
     pub skills: Option<Vec<String>>,
     pub instruction_preset: Option<String>,
     pub initial_tasks: Option<Vec<Value>>,
+    pub model: Option<String>,
+    pub effort: EffortOverride,
+    pub max_output_tokens: MaxOutputTokensOverride,
 }
 
 impl SpawnResolution {
@@ -182,6 +261,31 @@ impl SpawnResolution {
 
     pub fn with_initial_tasks(mut self, tasks: Vec<Value>) -> Self {
         self.initial_tasks = Some(tasks);
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = EffortOverride::Set(effort.into());
+        self
+    }
+
+    pub fn clear_effort(mut self) -> Self {
+        self.effort = EffortOverride::Clear;
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Set(max_output_tokens);
+        self
+    }
+
+    pub fn clear_max_output_tokens(mut self) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Clear;
         self
     }
 }
@@ -564,6 +668,7 @@ pub struct DelegationOptions {
     pub max_active_children: u32,
     pub default_retention: Option<RetentionPolicy>,
     pub allow_communication: Option<bool>,
+    pub allow_configure: Option<bool>,
     pub inherit_skills: InheritSkillsMode,
 }
 
@@ -649,6 +754,39 @@ pub struct CompactionOptions {
     pub blocking_limit_ratio: Option<f64>,
     pub model: Option<String>,
     pub tools_mode: Option<SidebandToolsMode>,
+    pub max_output_tokens: Option<u64>,
+    pub effort: Option<String>,
+}
+
+impl CompactionOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = Some(prompt.into());
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_tools_mode(mut self, tools_mode: SidebandToolsMode) -> Self {
+        self.tools_mode = Some(tools_mode);
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = Some(effort.into());
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -713,6 +851,38 @@ pub(crate) fn validate_context_options(
         && !(MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES..=MAX_TOOL_OUTPUT_BYTES).contains(&max_bytes)
     {
         return Err(make_err("context.maxToolOutputBytes"));
+    }
+    if let Some(ref comp) = ctx.compaction {
+        let bg_r = comp
+            .background_trigger_ratio
+            .unwrap_or(DEFAULT_BACKGROUND_TRIGGER_RATIO);
+        let blk_r = comp
+            .blocking_limit_ratio
+            .unwrap_or(DEFAULT_BLOCKING_LIMIT_RATIO);
+        if !bg_r.is_finite()
+            || !blk_r.is_finite()
+            || !(0.0 < bg_r && bg_r < blk_r && blk_r < 1.0)
+        {
+            return Err(make_err("context.compaction"));
+        }
+        if let Some(ref prompt) = comp.prompt
+            && prompt.trim().is_empty()
+        {
+            return Err(make_err("context.compaction.prompt"));
+        }
+        if let Some(ref model) = comp.model
+            && split_model(model).is_err()
+        {
+            return Err(make_err("context.compaction.model"));
+        }
+        if comp.max_output_tokens == Some(0) {
+            return Err(make_err("context.compaction.maxOutputTokens"));
+        }
+        if let Some(ref eff) = comp.effort
+            && !REASONING_EFFORTS.contains(&eff.as_str())
+        {
+            return Err(make_err("context.compaction.effort"));
+        }
     }
     Ok(())
 }
@@ -1154,23 +1324,6 @@ pub fn define_profile(opts: ProfileOptions) -> Result<ProfileDefinition> {
             && behavior != "fail_tool"
         {
             return Err(Error::new("invalid-profile", 400));
-        }
-    }
-
-    if let Some(ref ctx) = opts.context
-        && let Some(ref comp) = ctx.compaction
-    {
-        let bg_r = comp
-            .background_trigger_ratio
-            .unwrap_or(DEFAULT_BACKGROUND_TRIGGER_RATIO);
-        let blk_r = comp
-            .blocking_limit_ratio
-            .unwrap_or(DEFAULT_BLOCKING_LIMIT_RATIO);
-        if !(0.0 < bg_r && bg_r < 1.0 && 0.0 < blk_r && blk_r < 1.0 && bg_r < blk_r) {
-            return Err(Error::new("invalid-profile", 400));
-        }
-        if let Some(ref m) = comp.model {
-            split_model(m).map_err(|_| Error::new("invalid-profile", 400))?;
         }
     }
 

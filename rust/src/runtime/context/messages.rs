@@ -39,6 +39,25 @@ Additional domain tools may be available on demand. Call `search_tools` with a c
 discover and load matching deferred tools into your active toolset.\n\
 </deferred_tools>";
 
+const CONVERSATION_CONFIGURE_GUIDANCE_LINE: &str =
+    "- `conversation_configure`: update a strict descendant conversation's model and/or reasoning effort (`idle`/`paused` apply immediately without waking paused targets; `active` queues safely for the next boundary).";
+
+fn render_collaboration_prompt(base: &str, can_configure: bool) -> String {
+    if !can_configure {
+        return base.to_owned();
+    }
+    if let Some(pos) = base.rfind("\n</conversation_collaboration>") {
+        let mut out = String::with_capacity(base.len() + CONVERSATION_CONFIGURE_GUIDANCE_LINE.len() + 2);
+        out.push_str(&base[..pos]);
+        out.push('\n');
+        out.push_str(CONVERSATION_CONFIGURE_GUIDANCE_LINE);
+        out.push_str(&base[pos..]);
+        out
+    } else {
+        format!("{base}\n{CONVERSATION_CONFIGURE_GUIDANCE_LINE}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_system_prompt(
     profile: &ProfileDefinition,
@@ -48,6 +67,7 @@ pub(crate) fn assemble_system_prompt(
     loaded_skills: &[(String, String)],
     skill_catalog_text: Option<&str>,
     can_spawn: bool,
+    can_configure: bool,
     can_manage_children: bool,
     can_comm: bool,
     has_submit_output: bool,
@@ -119,9 +139,12 @@ pub(crate) fn assemble_system_prompt(
         parts.push(submit_output_prompt().to_owned());
     }
     if can_spawn {
-        parts.push(delegation_prompt().to_owned());
+        parts.push(render_collaboration_prompt(delegation_prompt(), can_configure));
     } else if can_manage_children {
-        parts.push(MANAGE_AND_COMMUNICATE_PROMPT.to_owned());
+        parts.push(render_collaboration_prompt(
+            MANAGE_AND_COMMUNICATE_PROMPT,
+            can_configure,
+        ));
     } else if can_comm {
         parts.push(COMMUNICATION_ONLY_PROMPT.to_owned());
     }
@@ -263,6 +286,7 @@ pub(crate) fn provider_tool_receipt_messages_for_model(
     artifacts_dir: Option<&Path>,
     supports_image: bool,
     active_model_key: Option<&str>,
+    active_model_binding_hash: Option<&str>,
 ) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
@@ -292,9 +316,13 @@ pub(crate) fn provider_tool_receipt_messages_for_model(
                 out.push(entry);
             }
             Some("assistant") => {
-                // P1-2④ / P2-2: Reuse L2 `is_same_origin_model` as single source of truth
-                // (always rejects `synthetic: true`, missing/empty `model`, or foreign `model`).
-                let same_origin = crate::llm::is_same_origin_model(m, active_model_key);
+                // P1-2④ / P2-2 / v0.18.0: Reuse L2 `is_same_origin_model` as single source of truth
+                // (rejects `synthetic: true`, missing/empty `model`, foreign `model`, or foreign `modelBindingHash`).
+                let same_origin = crate::llm::is_same_origin_model(
+                    m,
+                    active_model_key,
+                    active_model_binding_hash,
+                );
                 let blocks = filter_blocks_for_target_model(m.get("blocks"), same_origin);
                 let mut entry = json!({
                     "role": "assistant",
@@ -303,6 +331,13 @@ pub(crate) fn provider_tool_receipt_messages_for_model(
                 });
                 if let Some(mk) = m.get("model").and_then(Value::as_str) {
                     entry["model"] = json!(mk);
+                }
+                if let Some(bh) = m
+                    .get("modelBindingHash")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    entry["modelBindingHash"] = json!(bh);
                 }
                 if let Some(tcs) = m["toolCalls"].as_array()
                     && !tcs.is_empty()
@@ -356,6 +391,7 @@ pub(crate) fn build_model_messages_for_model(
     artifacts_dir: Option<&Path>,
     supports_image: bool,
     active_model_key: Option<&str>,
+    active_model_binding_hash: Option<&str>,
 ) -> Result<Vec<Value>> {
     let projected = project_effective_messages(raw_messages, compaction_view, staged_backfills);
     let mut wire = vec![json!({"role": "system", "content": system_prompt})];
@@ -364,6 +400,7 @@ pub(crate) fn build_model_messages_for_model(
         artifacts_dir,
         supports_image,
         active_model_key,
+        active_model_binding_hash,
     )?);
     if !scheduling_messages.is_empty() {
         wire.extend(provider_tool_receipt_messages_for_model(
@@ -371,6 +408,7 @@ pub(crate) fn build_model_messages_for_model(
             artifacts_dir,
             supports_image,
             active_model_key,
+            active_model_binding_hash,
         )?);
     }
     Ok(wire)
@@ -435,6 +473,13 @@ pub(crate) fn fold_tool_history_to_text(wire_messages: Vec<Value>) -> Vec<Value>
                 });
                 if let Some(mk) = msg.get("model") {
                     entry["model"] = mk.clone();
+                }
+                if let Some(bh) = msg
+                    .get("modelBindingHash")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    entry["modelBindingHash"] = json!(bh);
                 }
                 if msg["synthetic"].as_bool() == Some(true) {
                     entry["synthetic"] = json!(true);
@@ -532,6 +577,7 @@ mod tests {
             None,
             false,
             Some("ds/deepseek-reasoner"),
+            None,
         )
         .unwrap();
 

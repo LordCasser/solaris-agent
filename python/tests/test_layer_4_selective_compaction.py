@@ -137,9 +137,9 @@ def test_background_compaction_fault_isolation_and_blocking_graceful_degradation
             if "<selective_compaction_instructions>" in last:
                 # Return malformed non-JSON to force compaction failure!
                 return {"text": "NOT VALID JSON!!!", "stop": "stop"}
-            return {"text": "answer-" + ("Z" * 1800), "stop": "stop"}
+            return {"text": "answer-" + ("Z" * 1000), "stop": "stop"}
 
-        # prov/tiny has contextTokens=1200, maxOutputTokens=200 -> available=1000 -> blockingTrigger=950!
+        # prov/tiny has contextTokens=1200, maxOutputTokens=200 -> available=1000 -> blockingTrigger=800!
         prof = define_profile(
             id="tiny",
             instructions="Tiny",
@@ -151,12 +151,13 @@ def test_background_compaction_fault_isolation_and_blocking_graceful_degradation
         )
         try:
             sess = await srv.create_session(profile_id="tiny")
-            await sess.submit("turn 1 " + ("A" * 1000))
+            await sess.submit("turn 1 " + ("A" * 600))
             await sess.when_idle()
             assert sess.turns("main")[-1]["status"] == "completed"
 
-            # Turn 2 hits BlockingCompact, compaction fails -> MUST degrade gracefully without failing Turn!
-            await sess.submit("turn 2 " + ("B" * 1000))
+            # Turn 2 hits BlockingCompact (~850 tokens in [800, 1000]), compaction fails ->
+            # MUST degrade gracefully without failing Turn while still within physical window!
+            await sess.submit("turn 2 " + ("B" * 600))
             await sess.when_idle()
             assert sess.turns("main")[-1]["status"] == "completed"
             await sess.close()

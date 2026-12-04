@@ -18,6 +18,7 @@ from ..records.conversation import (
     load_conversation_messages,
     load_conversation_turns,
 )
+from ..runtime.context.selection import UNSET_BINDING_FIELD
 from ..util.json_copy import clone
 
 
@@ -227,14 +228,20 @@ class ConversationHandle:
         self,
         *,
         focus: str | None = None,
+        prompt: str | None = None,
         model: str | None = None,
         tools_mode: str | None = None,
+        max_output_tokens: int | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any] | None:
         return await self._session.compact(
             conversation_id=self.id,
             focus=focus,
+            prompt=prompt,
             model=model,
             tools_mode=tools_mode,
+            max_output_tokens=max_output_tokens,
+            effort=effort,
         )
 
     async def post_event(
@@ -306,3 +313,20 @@ class ConversationHandle:
 
     async def close(self) -> dict[str, Any]:
         return await self._session.conversations.close(self.id)
+
+    async def configure(
+        self,
+        patch: dict[str, Any] | None = None,
+        *,
+        model: Any = UNSET_BINDING_FIELD,
+        effort: Any = UNSET_BINDING_FIELD,
+        max_output_tokens: Any = UNSET_BINDING_FIELD,
+    ) -> dict[str, Any]:
+        """Configure ``model``/``effort``/``maxOutputTokens`` at a safe boundary without waking paused or starting ghost turns."""
+        return await self._session.conversations.configure(
+            self.id,
+            patch,
+            model=model,
+            effort=effort,
+            max_output_tokens=max_output_tokens,
+        )

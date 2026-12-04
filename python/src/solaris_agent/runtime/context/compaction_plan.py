@@ -123,18 +123,18 @@ def validate_and_materialize_compaction_plan(
 
     for span in spans:
         if not isinstance(span, dict):
-            return None, "invalid-span-item"
+            return None, "invalid-spans"
         action = span.get("action")
         start_id = span.get("startUnitId")
         end_id = span.get("endUnitId")
         if action not in ("keep", "compact"):
-            return None, "invalid-action"
+            return None, "invalid-span-action"
         if start_id not in id_to_pos or end_id not in id_to_pos:
             return None, "unknown-unit-id"
         s_pos = id_to_pos[start_id]
         e_pos = id_to_pos[end_id]
         if s_pos != cursor or e_pos < s_pos:
-            return None, "non-contiguous-partition"
+            return None, "non-contiguous-or-overlapping-span"
 
         slice_units = units[s_pos : e_pos + 1]
         s_msg = slice_units[0]["startMsgIndex"]
@@ -189,14 +189,14 @@ def validate_and_materialize_compaction_plan(
             has_compact = True
             summary = span.get("summary")
             if not isinstance(summary, str) or not summary.strip():
-                return None, "empty-summary"
+                return None, "empty-compact-summary"
             preserved = span.get("preservedRefs")
             if preserved is None:
                 preserved_list: list[str] = []
             elif isinstance(preserved, list) and all(isinstance(r, str) for r in preserved):
                 preserved_list = list(preserved)
             else:
-                return None, "invalid-preserved-refs"
+                return None, "invalid-spans"
 
             summary_id = f"c_{next_c}"
             next_c += 1
@@ -248,7 +248,7 @@ def validate_and_materialize_compaction_plan(
     before_tokens = estimate_messages_tokens(before_messages)
     after_tokens = estimate_messages_tokens(projected_messages)
     if after_tokens >= before_tokens:
-        return None, "no-token-reduction"
+        return None, "no-net-token-reduction"
 
     generation = int(existing_view.get("generation", 0)) + 1 if existing_view else 1
     view = {

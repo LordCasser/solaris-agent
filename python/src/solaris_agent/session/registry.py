@@ -10,6 +10,7 @@ from ..definitions.config_options import CONVERSATION_ID
 from ..definitions.skill import (
     INHERIT_METADATA,
     MAX_SPAWN_SKILLS,
+    UNSET_SPAWN_FIELD,
     SpawnResolution,
     is_valid_skill_id,
 )
@@ -18,14 +19,22 @@ from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
     conversation_change,
+    load_pending_directives,
     maybe_reset_foreground_on_close,
+    pending_directive_change,
     session_meta_change,
     validate_conversation_metadata,
     validate_tool_pool_record,
 )
 from ..records.task_board import build_initial_task_board, task_board_change
-from ..runtime.context.selection import validate_model_for_profile
-from ..runtime.execution.boundary import CallbackContext
+from ..runtime.context.selection import (
+    UNSET_BINDING_FIELD,
+    resolve_effective_binding,
+    resolve_effective_effort,
+    resolve_initial_binding,
+    validate_model_for_profile,
+)
+from ..runtime.execution.boundary import CallbackContext, apply_binding_behaviors
 from ..surface.skills import (
     resolve_profile_allowed_skill_ids,
     resolve_profile_default_skill_ids,
@@ -35,7 +44,7 @@ from ..util.ids import new_ref
 from ..util.json_copy import clone
 from ..util.time import now
 from .conversation import ConversationHandle
-from .directive import settle_conversation_for_stop_locked
+from .directive import drain_one_follow_up, settle_conversation_for_stop_locked
 
 
 class _SpawnAbortSignal(asyncio.Event):
@@ -67,7 +76,7 @@ def _dedup_skills(items: list[str] | tuple[str, ...]) -> list[str]:
 
 
 def _parse_spawn_resolution(raw: Any) -> dict[str, Any]:
-    """Strictly parse ``resolve_spawn(ctx)`` return value distinguishing omitted vs explicit ``None`` metadata."""
+    """Strictly parse ``resolve_spawn(ctx)`` return value distinguishing omitted vs explicit ``None`` fields."""
     if raw is None:
         return {
             "inherit_metadata": True,
@@ -75,6 +84,9 @@ def _parse_spawn_resolution(raw: Any) -> dict[str, Any]:
             "skills": None,
             "instruction_preset": None,
             "initial_tasks": None,
+            "model": UNSET_SPAWN_FIELD,
+            "effort": UNSET_SPAWN_FIELD,
+            "max_output_tokens": UNSET_SPAWN_FIELD,
         }
 
     if isinstance(raw, SpawnResolution):
@@ -104,12 +116,30 @@ def _parse_spawn_resolution(raw: Any) -> dict[str, Any]:
         if init_tasks is not None and not isinstance(init_tasks, (list, tuple)):
             raise ServiceError("invalid-spawn-resolution", 400, {"field": "initialTasks"})
 
+        res_model: Any = raw.model
+        if res_model is not UNSET_SPAWN_FIELD:
+            if not isinstance(res_model, str) or not res_model:
+                raise ServiceError("invalid-spawn-resolution", 400, {"field": "model"})
+
+        res_effort: Any = raw.effort
+        if res_effort is not UNSET_SPAWN_FIELD:
+            if res_effort is not None and not isinstance(res_effort, str):
+                raise ServiceError("invalid-spawn-resolution", 400, {"field": "effort"})
+
+        res_max_out: Any = raw.max_output_tokens
+        if res_max_out is not UNSET_SPAWN_FIELD:
+            if res_max_out is not None and type(res_max_out) is not int:
+                raise ServiceError("invalid-spawn-resolution", 400, {"field": "maxOutputTokens"})
+
         return {
             "inherit_metadata": inherit_meta,
             "explicit_metadata": explicit_meta,
             "skills": skills_val,
             "instruction_preset": inst_preset,
             "initial_tasks": list(init_tasks) if init_tasks is not None else None,
+            "model": res_model,
+            "effort": res_effort,
+            "max_output_tokens": res_max_out,
         }
 
     if not isinstance(raw, dict):
@@ -122,6 +152,10 @@ def _parse_spawn_resolution(raw: Any) -> dict[str, Any]:
         "instruction_preset",
         "initialTasks",
         "initial_tasks",
+        "model",
+        "effort",
+        "maxOutputTokens",
+        "max_output_tokens",
     }
     extra = set(raw) - allowed_keys
     if extra:
@@ -130,6 +164,8 @@ def _parse_spawn_resolution(raw: Any) -> dict[str, Any]:
         raise ServiceError("invalid-spawn-resolution", 400, {"field": "instructionPreset"})
     if "initialTasks" in raw and "initial_tasks" in raw:
         raise ServiceError("invalid-spawn-resolution", 400, {"field": "initialTasks"})
+    if "maxOutputTokens" in raw and "max_output_tokens" in raw:
+        raise ServiceError("invalid-spawn-resolution", 400, {"field": "maxOutputTokens"})
 
     if "metadata" not in raw:
         inherit_meta = True
@@ -158,12 +194,40 @@ def _parse_spawn_resolution(raw: Any) -> dict[str, Any]:
     if raw_tasks is not None and not isinstance(raw_tasks, (list, tuple)):
         raise ServiceError("invalid-spawn-resolution", 400, {"field": "initialTasks"})
 
+    if "model" not in raw:
+        res_model = UNSET_SPAWN_FIELD
+    else:
+        res_model = raw["model"]
+        if not isinstance(res_model, str) or not res_model:
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "model"})
+
+    if "effort" not in raw:
+        res_effort = UNSET_SPAWN_FIELD
+    else:
+        res_effort = raw["effort"]
+        if res_effort is not None and not isinstance(res_effort, str):
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "effort"})
+
+    if "maxOutputTokens" in raw:
+        res_max_out = raw["maxOutputTokens"]
+        if res_max_out is not None and type(res_max_out) is not int:
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "maxOutputTokens"})
+    elif "max_output_tokens" in raw:
+        res_max_out = raw["max_output_tokens"]
+        if res_max_out is not None and type(res_max_out) is not int:
+            raise ServiceError("invalid-spawn-resolution", 400, {"field": "maxOutputTokens"})
+    else:
+        res_max_out = UNSET_SPAWN_FIELD
+
     return {
         "inherit_metadata": inherit_meta,
         "explicit_metadata": explicit_meta,
         "skills": skills_val,
         "instruction_preset": raw_preset,
         "initial_tasks": list(raw_tasks) if raw_tasks is not None else None,
+        "model": res_model,
+        "effort": res_effort,
+        "max_output_tokens": res_max_out,
     }
 
 
@@ -282,6 +346,8 @@ class ConversationRegistry:
         tools: list[str] | None = None,
         tool_pool: dict[str, Any] | None = None,
         model: str | None = None,
+        effort: Any = UNSET_BINDING_FIELD,
+        max_output_tokens: Any = UNSET_BINDING_FIELD,
         instructions: str | None = None,
         instruction_preset: str | None = None,
         skills: list[str] | tuple[str, ...] | None = None,
@@ -377,8 +443,13 @@ class ConversationRegistry:
                     requested_tools=tools,
                 )
 
-            chosen_model = model if model is not None else profile.models["default"]
-            validate_model_for_profile(profile, self._session.providers, chosen_model)
+            binding_fields, _, _ = resolve_initial_binding(
+                profile,
+                self._session.providers,
+                requested_model=model,
+                effort=effort,
+                max_output_tokens=max_output_tokens,
+            )
 
             surf = self._session.surface
             allowed_skills, default_skills = _profile_allowed_and_default_skills(profile, surf)
@@ -414,7 +485,7 @@ class ConversationRegistry:
             )
 
             active_binding: dict[str, Any] = {
-                "model": chosen_model,
+                **binding_fields,
                 "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
                 "loadedSkills": loaded_skills,
             }
@@ -422,10 +493,6 @@ class ConversationRegistry:
                 active_binding["instructionPreset"] = instruction_preset
             elif instructions is not None:
                 active_binding["instructions"] = instructions
-            if profile.models.get("defaultEffort") is not None:
-                active_binding["effort"] = profile.models["defaultEffort"]
-            if profile.models.get("maxOutputTokens") is not None:
-                active_binding["maxOutputTokens"] = profile.models["maxOutputTokens"]
             if profile.limits.get("turnDurationMs") is not None:
                 active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
 
@@ -532,6 +599,375 @@ class ConversationRegistry:
         """Idempotently and convergently close ``conversation_id`` and its full subtree (rejecting root with 409 cannot-close-root)."""
         res = await close_conversation_subtree(self._session, conversation_id)
         return res["record"]
+
+    async def configure(
+        self,
+        conversation_id: str,
+        patch: dict[str, Any] | None = None,
+        *,
+        model: Any = UNSET_BINDING_FIELD,
+        effort: Any = UNSET_BINDING_FIELD,
+        max_output_tokens: Any = UNSET_BINDING_FIELD,
+    ) -> dict[str, Any]:
+        """Configure ``model``/``effort``/``maxOutputTokens`` at a safe boundary without waking paused or starting ghost turns."""
+        behaviors, explicit_max_out = parse_configure_patch(
+            patch,
+            model=model,
+            effort=effort,
+            max_output_tokens=max_output_tokens,
+        )
+        res = await configure_conversation(
+            self._session,
+            conversation_id,
+            behaviors,
+            explicit_max_out=explicit_max_out,
+        )
+        return res["record"]
+
+
+def parse_configure_patch(
+    patch: dict[str, Any] | None = None,
+    *,
+    model: Any = UNSET_BINDING_FIELD,
+    effort: Any = UNSET_BINDING_FIELD,
+    max_output_tokens: Any = UNSET_BINDING_FIELD,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Strictly parse host ``configure()`` patch / keyword args into binding behaviors."""
+    has_model = False
+    model_val: Any = None
+    has_effort = False
+    effort_val: Any = None
+    has_max_out = False
+    max_out_val: Any = None
+
+    if patch is not None:
+        if not isinstance(patch, dict):
+            raise ServiceError("invalid-arguments", 400)
+        allowed = {"model", "effort", "maxOutputTokens", "max_output_tokens"}
+        extra = set(patch) - allowed
+        if extra:
+            raise ServiceError("invalid-arguments", 400, {"unknownFields": sorted(extra)})
+        if "maxOutputTokens" in patch and "max_output_tokens" in patch:
+            raise ServiceError("invalid-arguments", 400, {"field": "maxOutputTokens"})
+        if "model" in patch:
+            has_model = True
+            model_val = patch["model"]
+        if "effort" in patch:
+            has_effort = True
+            effort_val = patch["effort"]
+        if "maxOutputTokens" in patch:
+            has_max_out = True
+            max_out_val = patch["maxOutputTokens"]
+        elif "max_output_tokens" in patch:
+            has_max_out = True
+            max_out_val = patch["max_output_tokens"]
+
+    if model is not UNSET_BINDING_FIELD:
+        if has_model:
+            raise ServiceError("invalid-arguments", 400, {"field": "model"})
+        has_model = True
+        model_val = model
+    if effort is not UNSET_BINDING_FIELD:
+        if has_effort:
+            raise ServiceError("invalid-arguments", 400, {"field": "effort"})
+        has_effort = True
+        effort_val = effort
+    if max_output_tokens is not UNSET_BINDING_FIELD:
+        if has_max_out:
+            raise ServiceError("invalid-arguments", 400, {"field": "maxOutputTokens"})
+        has_max_out = True
+        max_out_val = max_output_tokens
+
+    if not has_model and not has_effort and not has_max_out:
+        raise ServiceError("invalid-arguments", 400, {"reason": "at-least-one-field-required"})
+
+    behaviors: list[dict[str, Any]] = []
+    explicit_max_out: int | None = None
+    if has_model:
+        if not isinstance(model_val, str) or not model_val:
+            raise ServiceError("invalid-arguments", 400, {"field": "model"})
+        behaviors.append({"type": "model", "model": model_val})
+    if has_effort:
+        if effort_val is not None and not isinstance(effort_val, str):
+            raise ServiceError("invalid-arguments", 400, {"field": "effort"})
+        behaviors.append({"type": "effort", "effort": effort_val})
+    if has_max_out:
+        if max_out_val is not None and type(max_out_val) is not int:
+            raise ServiceError("invalid-arguments", 400, {"field": "maxOutputTokens"})
+        if type(max_out_val) is int:
+            explicit_max_out = max_out_val
+        behaviors.append({"type": "maxOutputTokens", "maxOutputTokens": max_out_val})
+    return behaviors, explicit_max_out
+
+
+def _project_active_queue(
+    base_binding: dict[str, Any],
+    pending_q: list[dict[str, Any]],
+    behaviors: list[dict[str, Any]],
+    profile: Any,
+    providers: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    projected = clone(base_binding)
+    for pd in pending_q:
+        if pd.get("control") == "interrupt" and (pd.get("behaviors") or []):
+            projected = apply_binding_behaviors(
+                projected, pd["behaviors"], providers=providers, profile=profile
+            )
+    for pd in pending_q:
+        if pd.get("control") == "steer" and (pd.get("behaviors") or []):
+            projected = apply_binding_behaviors(
+                projected, pd["behaviors"], providers=providers, profile=profile
+            )
+    return apply_binding_behaviors(projected, behaviors, providers=providers, profile=profile)
+
+
+def _validate_projected_binding(
+    projected: dict[str, Any],
+    profile: Any,
+    providers: dict[str, dict[str, Any]],
+    *,
+    explicit_max_out: int | None = None,
+) -> tuple[str, str | None, int | None]:
+    eff_model = projected.get("model", profile.models["default"])
+    eff_effort = "" if projected.get("effort") == "" else resolve_effective_effort(projected)
+    check_max = explicit_max_out if explicit_max_out is not None else projected.get("maxOutputTokens")
+    validate_model_for_profile(
+        profile,
+        providers,
+        eff_model,
+        effort=eff_effort,
+        max_output_tokens=check_max,
+    )
+    return resolve_effective_binding(profile, projected, providers)
+
+
+async def configure_conversation(
+    session: Any,
+    conversation_id: str,
+    behaviors: list[dict[str, Any]],
+    *,
+    explicit_max_out: int | None = None,
+    required_ancestor: str | None = None,
+) -> dict[str, Any]:
+    """Atomic safe-boundary model/effort/maxOutputTokens update shared by host ``configure()`` and ``conversation_configure``."""
+    session.ensure_compatible()
+    should_drain_after_commit = False
+
+    def _commit() -> dict[str, Any]:
+        nonlocal should_drain_after_commit
+        session.ensure_compatible()
+        conv = session.get_conversation(conversation_id)
+        if conv is None:
+            raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
+        if required_ancestor is not None:
+            if not session.conversations.is_descendant(required_ancestor, conversation_id):
+                raise ServiceError(
+                    "not-descendant",
+                    403,
+                    {"callerId": required_ancestor, "targetId": conversation_id},
+                )
+        if conv.get("lifecycle") == "closed" or session.is_closing(conversation_id):
+            if required_ancestor is not None:
+                details: dict[str, Any] = {
+                    "conversationId": conversation_id,
+                    "retention": conv.get("retention", "persistent"),
+                    "canAsk": True,
+                }
+                closed_at = conv.get("closedAt")
+                if isinstance(closed_at, str) and closed_at:
+                    details["closedAt"] = closed_at
+                raise ServiceError("target-closed", 409, details)
+            raise ServiceError("conversation-closed", 409, {"conversationId": conversation_id})
+
+        live_profile = session.get_profile(conv["profileKey"])
+        live_providers = session.surface.providers
+        drv = session._driver_for(conversation_id)
+        pending_q = load_pending_directives(session.journal.records, conversation_id, only_queued=True)
+        stamp = now()
+
+        # 1. Active conversation: dual-surface validate + enqueue pure-config steer
+        if conv.get("lifecycle") == "active":
+            pinned = drv._pinned_core if (drv.is_running and drv._pinned_core is not None) else None
+            pinned_target: tuple[str, str | None, int | None] | None = None
+            if pinned is not None:
+                pinned_prof = pinned.profiles.get(conv["profileKey"]) or live_profile
+                pinned_proj = _project_active_queue(
+                    conv["activeBinding"], pending_q, behaviors, pinned_prof, pinned.providers
+                )
+                pinned_target = _validate_projected_binding(
+                    pinned_proj, pinned_prof, pinned.providers, explicit_max_out=explicit_max_out
+                )
+            live_proj = _project_active_queue(
+                conv["activeBinding"], pending_q, behaviors, live_profile, live_providers
+            )
+            live_target = _validate_projected_binding(
+                live_proj, live_profile, live_providers, explicit_max_out=explicit_max_out
+            )
+            eff_model, eff_effort, _ = pinned_target if pinned_target is not None else live_target
+
+            if pending_q:
+                max_seq = max(int(d.get("sequence", 0)) for d in pending_q)
+                if session._pending_directive_seq < max_seq:
+                    session._pending_directive_seq = max_seq
+            session._pending_directive_seq += 1
+            req_id = f"cfg_{new_ref()[:12]}"
+            pd_rec: dict[str, Any] = {
+                "conversationId": conversation_id,
+                "requestId": req_id,
+                "control": "steer",
+                "behaviors": clone(behaviors),
+                "options": {"cancelRunningTools": False, "cascadeChildren": True},
+                "hasMessage": False,
+                "status": "queued",
+                "sequence": session._pending_directive_seq,
+                "createdAt": stamp,
+            }
+            session.commit_changes([pending_directive_change(pd_rec)])
+            drv.enqueue_steer({
+                "request_id": req_id,
+                "behaviors": clone(behaviors),
+                "has_message": False,
+            })
+            return {
+                "record": clone(conv),
+                "applied": "queued",
+                "model": eff_model,
+                "effort": eff_effort,
+            }
+
+        # 2. Paused conversation: in-place silent update, NEVER wake or alter pauseReason/pauseNote
+        if conv.get("lifecycle") == "paused":
+            upd_binding = apply_binding_behaviors(
+                conv["activeBinding"], behaviors, providers=live_providers, profile=live_profile
+            )
+            eff_model, eff_effort, _ = _validate_projected_binding(
+                upd_binding, live_profile, live_providers, explicit_max_out=explicit_max_out
+            )
+            upd_conv = clone(conv)
+            upd_conv["activeBinding"] = upd_binding
+            upd_conv["updatedAt"] = stamp
+            changes: list[dict[str, Any]] = [conversation_change(upd_conv)]
+            if upd_binding.get("model") != conv["activeBinding"].get("model"):
+                b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
+                if b_ch is not None:
+                    changes.append(b_ch)
+            session.commit_changes(changes)
+            return {
+                "record": clone(upd_conv),
+                "applied": "immediate",
+                "model": eff_model,
+                "effort": eff_effort,
+            }
+
+        # 3. Idle conversation:
+        #    (a) no pending queue -> in-place update + safePoint, remain idle
+        #    (b) pending queue is pure-config -> single-batch FIFO fold + absorb + safePoint, remain idle
+        #    (c) pending queue has any message followUp -> FIFO tail enqueue + trigger drain
+        if not pending_q:
+            upd_binding = apply_binding_behaviors(
+                conv["activeBinding"], behaviors, providers=live_providers, profile=live_profile
+            )
+            eff_model, eff_effort, _ = _validate_projected_binding(
+                upd_binding, live_profile, live_providers, explicit_max_out=explicit_max_out
+            )
+            upd_conv = clone(conv)
+            upd_conv["activeBinding"] = upd_binding
+            upd_conv["updatedAt"] = stamp
+            changes = [conversation_change(upd_conv)]
+            if upd_binding.get("model") != conv["activeBinding"].get("model"):
+                b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
+                if b_ch is not None:
+                    changes.append(b_ch)
+            session.commit_with_timeline_point(changes, kind="conversation-turn")
+            return {
+                "record": clone(upd_conv),
+                "applied": "immediate",
+                "model": eff_model,
+                "effort": eff_effort,
+            }
+
+        has_any_msg = any(
+            bool(pd.get("hasMessage"))
+            or any(isinstance(b, dict) and b.get("type") == "message" for b in (pd.get("behaviors") or ()))
+            for pd in pending_q
+        )
+        projected = clone(conv["activeBinding"])
+        for pd in pending_q:
+            pd_b = pd.get("behaviors") or []
+            if pd_b:
+                projected = apply_binding_behaviors(
+                    projected, pd_b, providers=live_providers, profile=live_profile
+                )
+        projected = apply_binding_behaviors(
+            projected, behaviors, providers=live_providers, profile=live_profile
+        )
+        eff_model, eff_effort, _ = _validate_projected_binding(
+            projected, live_profile, live_providers, explicit_max_out=explicit_max_out
+        )
+
+        if not has_any_msg:
+            changes = []
+            absorbed_ids: set[str] = set()
+            for pd in pending_q:
+                changes.append(pending_directive_change({**pd, "status": "absorbed", "absorbedAt": stamp}))
+                pd_rid = pd.get("requestId")
+                if isinstance(pd_rid, str) and pd_rid:
+                    absorbed_ids.add(pd_rid)
+            upd_conv = clone(conv)
+            upd_conv["activeBinding"] = projected
+            upd_conv["updatedAt"] = stamp
+            changes.append(conversation_change(upd_conv))
+            if projected.get("model") != conv["activeBinding"].get("model"):
+                b_ch = session.build_binding_reconciliation_change(changes, stamp=stamp)
+                if b_ch is not None:
+                    changes.append(b_ch)
+            session.commit_with_timeline_point(changes, kind="conversation-turn")
+            if absorbed_ids:
+                drv._steer_queue[:] = [
+                    it for it in drv._steer_queue if it.get("request_id") not in absorbed_ids
+                ]
+                drv._interrupt_queue[:] = [
+                    it for it in drv._interrupt_queue if it.get("request_id") not in absorbed_ids
+                ]
+                if not drv._interrupt_queue:
+                    drv._interrupt_event.clear()
+            return {
+                "record": clone(upd_conv),
+                "applied": "immediate",
+                "model": eff_model,
+                "effort": eff_effort,
+            }
+
+        max_seq = max(int(d.get("sequence", 0)) for d in pending_q)
+        if session._pending_directive_seq < max_seq:
+            session._pending_directive_seq = max_seq
+        session._pending_directive_seq += 1
+        req_id = f"cfg_{new_ref()[:12]}"
+        pd_rec = {
+            "conversationId": conversation_id,
+            "requestId": req_id,
+            "control": "followUp",
+            "behaviors": clone(behaviors),
+            "options": {"cancelRunningTools": False, "cascadeChildren": True},
+            "hasMessage": False,
+            "status": "queued",
+            "sequence": session._pending_directive_seq,
+            "createdAt": stamp,
+        }
+        session.commit_changes([pending_directive_change(pd_rec)])
+        should_drain_after_commit = True
+        return {
+            "record": clone(conv),
+            "applied": "queued",
+            "model": eff_model,
+            "effort": eff_effort,
+        }
+
+    res = await session.run_with_commit_lock(_commit)
+    if should_drain_after_commit:
+        await drain_one_follow_up(session, conversation_id)
+    session.notify_state_change()
+    return res
 
 
 async def close_conversation_subtree(
@@ -740,11 +1176,22 @@ async def spawn_child_conversation(
             requested_tools=args.get("tools"),
         )
 
-        chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
-        validate_model_for_profile(profile, session.providers, chosen_model)
+        has_req_model = "model" in args
+        req_model = args["model"] if has_req_model else None
+        has_req_effort = "effort" in args
+        req_effort = args["effort"] if has_req_effort else UNSET_BINDING_FIELD
+        pre_binding, _, _ = resolve_initial_binding(
+            profile,
+            session.providers,
+            requested_model=req_model,
+            effort=req_effort,
+        )
 
         surf = session.surface
         parent_binding = parent.get("activeBinding") or {}
+        parent_model, parent_effort, _ = resolve_effective_binding(
+            parent_profile, parent_binding, session.providers
+        )
         parent_pinned = [s for s in (parent_binding.get("loadedSkills") or ()) if isinstance(s, str)]
         parent_visible, _ = _profile_allowed_and_default_skills(parent_profile, surf)
         child_allowed, _ = _profile_allowed_and_default_skills(profile, surf)
@@ -763,7 +1210,7 @@ async def spawn_child_conversation(
         session._pending_spawn_ids.add(cid)
         session._pending_spawn_counts_by_parent[parent_cid] = pending_count + 1
         session._pending_spawn_profiles[cid] = profile_id
-        session._pending_spawn_models[cid] = (profile_id, chosen_model)
+        session._pending_spawn_models[cid] = (profile_id, pre_binding["model"])
 
         parent_meta = clone(parent["metadata"]) if isinstance(parent.get("metadata"), dict) else None
         parent_inst_preset = (
@@ -774,6 +1221,8 @@ async def spawn_child_conversation(
         return {
             "cid": cid,
             "parent_profile_id": parent_profile_id,
+            "parent_model": parent_model,
+            "parent_effort": parent_effort,
             "parent_meta": parent_meta,
             "parent_pinned": parent_pinned,
             "parent_inst_preset": parent_inst_preset,
@@ -823,6 +1272,10 @@ async def spawn_child_conversation(
                 "parent_conversation_id": parent_cid,
                 "parentProfileId": reserved["parent_profile_id"],
                 "parent_profile_id": reserved["parent_profile_id"],
+                "parentModel": reserved["parent_model"],
+                "parent_model": reserved["parent_model"],
+                "parentEffort": reserved["parent_effort"],
+                "parent_effort": reserved["parent_effort"],
                 "parentMetadata": clone(reserved["parent_meta"]) if reserved["parent_meta"] is not None else None,
                 "parent_metadata": clone(reserved["parent_meta"]) if reserved["parent_meta"] is not None else None,
                 "parentPinnedSkills": list(reserved["parent_pinned"]),
@@ -835,6 +1288,12 @@ async def spawn_child_conversation(
                 "profile_id": args["profileId"],
                 "signal": abort_signal,
             }
+            if "model" in args:
+                ctx_payload["requestedModel"] = args["model"]
+                ctx_payload["requested_model"] = args["model"]
+            if "effort" in args:
+                ctx_payload["requestedEffort"] = args["effort"]
+                ctx_payload["requested_effort"] = args["effort"]
             if requested_skills is not None:
                 ctx_payload["requestedSkills"] = list(requested_skills)
                 ctx_payload["requested_skills"] = list(requested_skills)
@@ -920,8 +1379,26 @@ async def spawn_child_conversation(
                 requested_tools=args.get("tools"),
             )
 
-            chosen_model = args.get("model") if args.get("model") is not None else profile.models["default"]
-            validate_model_for_profile(profile, session.providers, chosen_model)
+            req_model_p2 = args["model"] if "model" in args else None
+            req_effort_p2 = args["effort"] if "effort" in args else UNSET_BINDING_FIELD
+            final_model = (
+                parsed_res["model"] if parsed_res["model"] is not UNSET_SPAWN_FIELD else req_model_p2
+            )
+            final_effort = (
+                parsed_res["effort"] if parsed_res["effort"] is not UNSET_SPAWN_FIELD else req_effort_p2
+            )
+            final_max_out = (
+                parsed_res["max_output_tokens"]
+                if parsed_res["max_output_tokens"] is not UNSET_SPAWN_FIELD
+                else UNSET_BINDING_FIELD
+            )
+            binding_fields, _, _ = resolve_initial_binding(
+                profile,
+                session.providers,
+                requested_model=final_model,
+                effort=final_effort,
+                max_output_tokens=final_max_out,
+            )
 
             # Live Phase-2 skill catalog & allowed-set re-validation
             surf = session.surface
@@ -1010,7 +1487,7 @@ async def spawn_child_conversation(
 
             instructions = args.get("instructions")
             active_binding: dict[str, Any] = {
-                "model": chosen_model,
+                **binding_fields,
                 "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
                 "loadedSkills": final_skills,
             }
@@ -1018,10 +1495,6 @@ async def spawn_child_conversation(
                 active_binding["instructionPreset"] = res_preset
             elif instructions is not None:
                 active_binding["instructions"] = instructions
-            if profile.models.get("defaultEffort") is not None:
-                active_binding["effort"] = profile.models["defaultEffort"]
-            if profile.models.get("maxOutputTokens") is not None:
-                active_binding["maxOutputTokens"] = profile.models["maxOutputTokens"]
             if profile.limits.get("turnDurationMs") is not None:
                 active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
 
@@ -1072,6 +1545,10 @@ async def spawn_child_conversation(
             raise ServiceError("cancelled", 499)
         await handle.submit(args["initialMessage"])
     rec = handle.record()
+    child_prof = session.profiles.get(rec["profileKey"])
+    eff_model, eff_effort, _ = resolve_effective_binding(
+        child_prof, rec.get("activeBinding"), session.providers
+    )
     return {
         "conversationId": handle.id,
         "profileId": rec["profileKey"],
@@ -1080,5 +1557,7 @@ async def spawn_child_conversation(
         "acceptsSend": True,
         "depth": rec["depth"],
         "remainingDepth": rec["remainingDepth"],
+        "model": eff_model,
+        **({"effort": eff_effort} if eff_effort is not None else {}),
         **({"metadata": clone(rec["metadata"])} if "metadata" in rec else {}),
     }

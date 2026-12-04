@@ -50,6 +50,7 @@ from ..records.summary import OverlayRecords
 from ..records.task_board import load_task_board
 from ..runtime.collaboration.inbox import load_queued_inbox
 from ..runtime.collaboration.wait_graph import DependencyWaitGraph
+from ..runtime.context.selection import UNSET_BINDING_FIELD, resolve_effective_binding
 from ..runtime.execution.compaction import ConversationCompactor
 from ..runtime.execution.recovery import pair_unpaired_calls_locked, recover_session
 from ..runtime.execution.turn_driver import ConversationTurnDriver
@@ -76,7 +77,12 @@ from .directive import (
 )
 from .events import post_session_event
 from .overrides import get_session_overrides, list_session_tools, set_session_overrides
-from .registry import ConversationRegistry, close_conversation_subtree, spawn_child_conversation
+from .registry import (
+    ConversationRegistry,
+    close_conversation_subtree,
+    configure_conversation,
+    spawn_child_conversation,
+)
 from .timeline import (
     commit_with_timeline,
     list_safe_points as _list_safe_points,
@@ -337,6 +343,8 @@ class Session:
             seq=seq,
             changes=changes,
             prev_map=prev_map,
+            profiles=self.profiles,
+            providers=self.providers,
         )
         return seq
 
@@ -359,6 +367,8 @@ class Session:
             seq=seq,
             changes=changes,
             prev_map=prev_map,
+            profiles=self.profiles,
+            providers=self.providers,
         )
         return seq
 
@@ -659,6 +669,8 @@ class Session:
             commit_seq=self.journal.seq,
             drivers=self.drivers,
             conversation_id=conversation_id,
+            profiles=self.profiles,
+            providers=self.providers,
         )
         return self.watch_hub.subscribe(snapshot, conversation_id=conversation_id)
 
@@ -938,23 +950,24 @@ class Session:
         conversation_id: str | None = None,
         *,
         focus: str | None = None,
+        prompt: str | None = None,
         model: str | None = None,
         tools_mode: str | None = None,
+        max_output_tokens: int | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any] | None:
         self.ensure_compatible()
-        if focus is not None and not isinstance(focus, str):
-            raise ServiceError("invalid-input", 400, {"field": "focus"})
-        if model is not None and (not isinstance(model, str) or not model.strip()):
-            raise ServiceError("invalid-model", 400)
-        if tools_mode is not None and tools_mode not in ("inherit", "disabled"):
-            raise ServiceError("invalid-sideband", 400, {"field": "toolsMode", "value": tools_mode})
         cid = conversation_id or self.conversations.foreground().id
-        conv = self.get_conversation(cid)
-        if conv is None:
-            raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-        if conv.get("lifecycle") == "closed" or self.is_closing(cid):
-            raise ServiceError("conversation-closed", 409, {"conversationId": cid})
-        return await self.compactor.run_manual(self, cid, focus=focus, model=model, tools_mode=tools_mode)
+        return await self.compactor.run_manual(
+            self,
+            cid,
+            focus=focus,
+            prompt=prompt,
+            model=model,
+            tools_mode=tools_mode,
+            max_output_tokens=max_output_tokens,
+            effort=effort,
+        )
 
     async def create_conversation(
         self,
@@ -966,6 +979,8 @@ class Session:
         tools: list[str] | None = None,
         tool_pool: dict[str, Any] | None = None,
         model: str | None = None,
+        effort: Any = UNSET_BINDING_FIELD,
+        max_output_tokens: Any = UNSET_BINDING_FIELD,
         instructions: str | None = None,
         instruction_preset: str | None = None,
         skills: list[str] | tuple[str, ...] | None = None,
@@ -980,6 +995,8 @@ class Session:
             tools=tools,
             tool_pool=tool_pool,
             model=model,
+            effort=effort,
+            max_output_tokens=max_output_tokens,
             instructions=instructions,
             instruction_preset=instruction_preset,
             skills=skills,
@@ -1096,12 +1113,18 @@ class Session:
         latest_tid = self.journal.latest_turn_id(cid)
         raw_last = self.journal.records.get(turn_key(cid, latest_tid)) if latest_tid else None
         last_turn = raw_last if isinstance(raw_last, dict) else None
+        prof = self.profiles.get(conv["profileKey"])
+        eff_model, eff_effort, _ = resolve_effective_binding(
+            prof, conv.get("activeBinding"), self.providers
+        )
         out: dict[str, Any] = {
             "conversationId": cid,
             "parentId": conv.get("parentId"),
             "profileKey": conv["profileKey"],
             "retention": conv["retention"],
             "lifecycle": conv["lifecycle"],
+            "model": eff_model,
+            **({"effort": eff_effort} if eff_effort is not None else {}),
             "acceptsSend": conv["lifecycle"] != "closed",
             "messageCount": conv["messageCount"],
         }
@@ -1161,6 +1184,30 @@ class Session:
             "closedSubtreeCount": res["closedSubtreeCount"],
             "alreadyClosed": res["alreadyClosed"],
         }
+
+    async def configure_descendant(self, caller_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        target_id = args["targetId"]
+        behaviors: list[dict[str, Any]] = []
+        if "model" in args:
+            behaviors.append({"type": "model", "model": args["model"]})
+        if "effort" in args:
+            behaviors.append({"type": "effort", "effort": args["effort"]})
+        res = await configure_conversation(
+            self,
+            target_id,
+            behaviors,
+            required_ancestor=caller_id,
+        )
+        live_rec = self.get_conversation(target_id) or res["record"]
+        out: dict[str, Any] = {
+            "conversationId": target_id,
+            "lifecycle": live_rec["lifecycle"],
+            "applied": res["applied"],
+            "model": res["model"],
+        }
+        if res["effort"] is not None:
+            out["effort"] = res["effort"]
+        return out
 
     async def run_peer_sideband(self, target_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         return await run_sideband(

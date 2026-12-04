@@ -19,12 +19,15 @@ from ..definitions.provider import (
 )
 from ..errors import ModelError
 from .projection import (
+    build_protocol_tool_id_map,
     clear_real_tool_calls,
     extract_assistant_text,
     has_live_image_part,
+    is_same_origin_model,
     live_image_part,
     record_synthetic_calls,
     resolve_synthetic_tool_projection,
+    sanitize_wire_tool_arguments,
     strip_trailing_layer7_notices,
 )
 from .proxy import ProxyConfig, normalize_proxy_config
@@ -155,8 +158,21 @@ def _wire_input(
     payload: dict[str, Any],
     *,
     target_model_key: str | None = None,
+    target_model_binding_hash: str | None = None,
 ) -> dict[str, Any]:
     raw_messages, trailing_notices = strip_trailing_layer7_notices(payload["messages"])
+    id_map = build_protocol_tool_id_map(raw_messages, "openai-responses")
+    active_model_key = (
+        payload.get("activeModelKey")
+        if isinstance(payload.get("activeModelKey"), str) and payload.get("activeModelKey")
+        else target_model_key
+    )
+    active_binding_hash = (
+        payload.get("activeModelBindingHash")
+        if isinstance(payload.get("activeModelBindingHash"), str)
+        and payload.get("activeModelBindingHash")
+        else target_model_binding_hash
+    )
 
     system_parts: list[str] = []
     items: list[dict[str, Any]] = []
@@ -197,17 +213,7 @@ def _wire_input(
             has_tool_calls = bool(tool_calls)
             can_emit_encrypted_reasoning = bool(final_text) or has_tool_calls
 
-            msg_origin = message.get("model")
-            if is_synthetic:
-                origin_ok = False
-            elif target_model_key is not None:
-                origin_ok = (
-                    isinstance(msg_origin, str)
-                    and msg_origin != ""
-                    and msg_origin == target_model_key
-                )
-            else:
-                origin_ok = isinstance(msg_origin, str) and msg_origin != ""
+            origin_ok = is_same_origin_model(message, active_model_key, active_binding_hash)
             for block in blocks:
                 if not isinstance(block, dict):
                     continue
@@ -266,11 +272,12 @@ def _wire_input(
                     "content": [{"type": "output_text", "text": message["content"]}],
                 })
             for call in tool_calls:
+                raw_cid = call["id"]
                 items.append({
                     "type": "function_call",
-                    "call_id": call["id"],
+                    "call_id": id_map.get(raw_cid, raw_cid),
                     "name": call["name"],
-                    "arguments": call["arguments"],
+                    "arguments": sanitize_wire_tool_arguments(call.get("arguments")),
                 })
             continue
 
@@ -293,7 +300,7 @@ def _wire_input(
                 call_id = message.get("callId", "")
                 items.append({
                     "type": "function_call_output",
-                    "call_id": call_id,
+                    "call_id": id_map.get(call_id, call_id),
                     "output": _encode_tool_output(message),
                 })
 

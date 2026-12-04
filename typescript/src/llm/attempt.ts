@@ -300,6 +300,7 @@ export type AttemptRecord =
 export type AttemptRequest = {
   readonly model: string;
   readonly wireModel: string;
+  readonly modelBindingHash?: string;
   readonly messages: ModelMessage[];
   readonly maxOutputTokens: number;
   readonly effort?: ReasoningEffort;
@@ -468,6 +469,8 @@ async function consume(
 ): Promise<ModelResult | null> {
   const payload: ModelPayload = {
     model: request.wireModel,
+    activeModelKey: request.model,
+    ...(request.modelBindingHash === undefined ? {} : { activeModelBindingHash: request.modelBindingHash }),
     messages: request.messages,
     maxOutputTokens: request.maxOutputTokens,
     ...(request.effort === undefined ? {} : { effort: request.effort }),

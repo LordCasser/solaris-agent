@@ -5,6 +5,7 @@ import {
   resolveToolOutputLimit,
   type ProfileDefinition,
 } from '../../definitions/profile.js';
+import { modelBindingHash } from '../../definitions/provider.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -22,6 +23,7 @@ import { onDemandSkillEntriesFor, resolveProfileAllowedSkillIds } from '../../su
 import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
 import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
 import { parseCloseArguments, runConversationClose } from '../collaboration/close.js';
+import { parseConfigureToolArguments, runConversationConfigure } from '../collaboration/configure.js';
 import { hasActiveWakeableInbox, resolveSessionArtifactProducer } from '../collaboration/inbox.js';
 import { parseObserveArguments, runConversationObserve } from '../collaboration/observe.js';
 import { parseSendArguments, runConversationSend } from '../collaboration/send.js';
@@ -43,7 +45,7 @@ import {
   searchCompactedRecall,
 } from '../context/recall.js';
 import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../llm/attempt.js';
-import { computeContextBudget, effectiveMaxOutputTokens, providerRequest, type FrozenRequest } from '../context/request.js';
+import { computeBudgetWithRaw, effectiveMaxOutputTokens, providerRequest, type FrozenRequest } from '../context/request.js';
 import type { AssembledCapabilities } from '../context/selection.js';
 import { buildRecallSynthesisMessages, validateSynthesisResult } from '../context/synthesis.js';
 import {
@@ -517,6 +519,13 @@ export function admitConversationTool(env: BuiltinAdmissionEnv, entry: BatchEntr
                 AbortSignal.any([callSignal, batchAbort.signal]),
               ),
           });
+        } else if (entry.name === 'conversation_configure') {
+          const parsed = parseConfigureToolArguments(rawParsed);
+          value = await runConversationConfigure(parsed, {
+            callerId: cid,
+            configureDescendant: (targetId, requiredAncestor, patch) =>
+              ctx.host.configureDescendant(targetId, requiredAncestor, patch),
+          });
         } else if (entry.name === 'conversation_send') {
           const parsed = parseSendArguments(rawParsed);
           value = await ctx.host.runWithCommitLock(async () => {
@@ -795,7 +804,14 @@ export async function executeBuiltinTool(
         contextTokens: binding.entry.contextTokens,
       });
       if (synthMessages !== null) {
-        const budget = computeContextBudget({ entry: binding.entry, maxOutputTokens: maxOut, messages: synthMessages });
+        const bindingHash = modelBindingHash(binding.model, binding.provider, binding.entry);
+        const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
+          entry: binding.entry,
+          maxOutputTokens: maxOut,
+          messages: synthMessages,
+          activeModelKey: binding.model,
+          activeModelBindingHash: bindingHash,
+        });
         const reqRef = newRef();
         const synthReq: FrozenRequest = {
           requestRef: reqRef,
@@ -804,6 +820,8 @@ export async function executeBuiltinTool(
           model: binding.model,
           wireModel: binding.entry.wireModelId ?? binding.entry.id,
           providerId: binding.provider.id,
+          modelBindingHash: bindingHash,
+          estimatedInputTokens: rawEstimatedInputTokens,
           maxOutputTokens: maxOut,
           messages: synthMessages,
           budget,

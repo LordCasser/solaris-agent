@@ -24,6 +24,7 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
                 | "tools"
                 | "skills"
                 | "model"
+                | "effort"
                 | "instructions"
         ) {
             return Err(Error::new("invalid-arguments", 400).with_details(json!({"field": k})));
@@ -98,12 +99,29 @@ pub(crate) fn parse_spawn_arguments(raw: &Value) -> Result<Value> {
         }
         out["skills"] = Value::Array(arr.clone());
     }
-    if let Some(model) = obj.get("model").filter(|v| !v.is_null()) {
+    if let Some(model) = obj.get("model") {
         let s = model
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::new("invalid-arguments", 400))?;
+            .ok_or_else(|| {
+                Error::new("invalid-arguments", 400).with_details(json!({"field": "model"}))
+            })?;
         out["model"] = json!(s);
+    }
+    if let Some(effort) = obj.get("effort") {
+        match effort {
+            Value::Null => {
+                out["effort"] = Value::Null;
+            }
+            Value::String(s) => {
+                out["effort"] = json!(s);
+            }
+            _ => {
+                return Err(
+                    Error::new("invalid-arguments", 400).with_details(json!({"field": "effort"}))
+                );
+            }
+        }
     }
     if let Some(inst) = obj.get("instructions").filter(|v| !v.is_null()) {
         let s = inst

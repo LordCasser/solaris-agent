@@ -82,6 +82,7 @@ function toModelMessagePreview(message: StoredMessage): ModelMessage {
       role: 'assistant',
       content: message.content,
       ...(message.model === undefined ? {} : { model: message.model }),
+      ...(message.modelBindingHash === undefined ? {} : { modelBindingHash: message.modelBindingHash }),
       ...(message.toolCalls === undefined
         ? {}
         : { toolCalls: message.toolCalls.map(c => ({ id: c.id, name: c.name, arguments: c.arguments })) }),

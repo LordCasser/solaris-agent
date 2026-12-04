@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import math
 from typing import Any, Callable
 
 from ...definitions.profile import resolve_model_retry
 from ...definitions.provider import (
+    model_binding_hash,
     model_supports_image,
     resolve_effective_provider,
     strip_model_transport_overrides,
@@ -40,6 +42,7 @@ from ..context.request import (
     collect_layer7_notices,
 )
 from ..context.schedule_projection import build_scheduling_delivery_messages
+from ..context.selection import resolve_input_token_calibration_ratio
 from ..context.tool_assembly import assemble_conversation_tools
 from ..tools.arguments import (
     is_oversized_raw_arguments,
@@ -60,13 +63,14 @@ def build_step_payload(
     pinned_core: HostSurfaceSnapshot,
     profile: Any,
     active_binding: dict[str, Any],
+    provider: dict[str, Any],
     model_key: str,
     model_entry: dict[str, Any],
     resolved_max_out: int,
     effort: str | None,
     scheduling_enabled: bool,
-) -> tuple[dict[str, Any], int, dict[str, Any], list[dict[str, Any]]]:
-    """Assemble FrozenRequest payload with pinnedCore + live dynamic toolGroups and Layer 7 notices."""
+) -> tuple[dict[str, Any], int, int, dict[str, Any], list[dict[str, Any]]]:
+    """Assemble FrozenRequest payload with pinnedCore + live dynamic toolGroups, Layer 7 notices, and O(1) calibration."""
     host = driver.host
     cid = driver.cid
     live_conv = host.get_conversation(cid) or conv
@@ -104,6 +108,7 @@ def build_step_payload(
         skill_catalog_text=catalog_text,
         has_delegation=step_assembled["flags"]["has_delegation"],
         can_spawn=step_assembled["flags"]["can_spawn"],
+        can_configure=step_assembled["flags"]["can_configure"],
         can_manage_children=step_assembled["flags"]["can_manage_children"],
         can_comm=step_assembled["flags"]["can_comm"],
         has_submit_output=step_assembled["flags"]["has_submit_output"],
@@ -121,6 +126,7 @@ def build_step_payload(
         if scheduling_enabled
         else []
     )
+    active_binding_hash = model_binding_hash(model_key, provider, model_entry)
     wire_msgs = build_model_messages(
         system_prompt=sys_prompt,
         raw_messages=raw_msgs,
@@ -129,6 +135,7 @@ def build_step_payload(
         supports_image=model_supports_image(model_entry),
         artifacts_dir=host.artifacts_dir,
         target_model_key=model_key,
+        target_model_binding_hash=active_binding_hash,
     )
     l7_notices = collect_layer7_notices(
         records=host.records,
@@ -147,8 +154,19 @@ def build_step_payload(
         tools=wire_tools if wire_tools else None,
         max_output_tokens=resolved_max_out,
         reasoning_effort=effort,
+        active_model_key=model_key,
+        active_model_binding_hash=active_binding_hash,
     )
-    return step_payload, estimate_input_tokens(step_payload), step_assembled, l7_notices
+    raw_est = estimate_input_tokens(step_payload)
+    cal_ratio = resolve_input_token_calibration_ratio(
+        host.journal,
+        cid,
+        model_key,
+        active_binding_hash,
+        live_comp,
+    )
+    effective_est = math.ceil(raw_est * cal_ratio) if cal_ratio > 1.0 else raw_est
+    return step_payload, raw_est, effective_est, step_assembled, l7_notices
 
 
 async def apply_compaction_watermarks(
@@ -157,33 +175,20 @@ async def apply_compaction_watermarks(
     profile: Any,
     budget: dict[str, int],
     payload: dict[str, Any],
-    est_tokens: int,
+    raw_est: int,
+    effective_est: int,
     assembled: dict[str, Any],
     layer7_notices: list[dict[str, Any]],
-    rebuild_payload: Callable[[], tuple[dict[str, Any], int, dict[str, Any], list[dict[str, Any]]]],
-) -> tuple[str, dict[str, Any], int, dict[str, Any], list[dict[str, Any]]]:
-    """Phase 2: trigger soft (0.75) background compaction or await blocking (0.95) compaction."""
+    rebuild_payload: Callable[[], tuple[dict[str, Any], int, int, dict[str, Any], list[dict[str, Any]]]],
+) -> tuple[str, dict[str, Any], int, int, dict[str, Any], list[dict[str, Any]]]:
+    """Phase 2: trigger soft background compaction, await blocking compaction, and enforce pre-send window cap."""
     comp_cfg = (profile.context or {}).get("compaction")
-    if not isinstance(comp_cfg, dict):
-        return "proceed", payload, est_tokens, assembled, layer7_notices
-
-    host = driver.host
-    cid = driver.cid
-    if est_tokens >= budget["blockingTriggerTokens"]:
-        driver.phase = "BlockingCompact"
-        was_already_running = host.compactor.is_running(cid)
-        await host.compactor.run_blocking(
-            host,
-            cid,
-            cancel_event=driver._cancel_event,
-            interrupt_event=driver._interrupt_event,
-        )
-        if driver._cancel_event.is_set():
-            return "return", payload, est_tokens, assembled, layer7_notices
-        if driver._interrupt_event.is_set():
-            return "continue", payload, est_tokens, assembled, layer7_notices
-        payload, est_tokens, assembled, layer7_notices = rebuild_payload()
-        if was_already_running and est_tokens >= budget["blockingTriggerTokens"]:
+    if isinstance(comp_cfg, dict):
+        host = driver.host
+        cid = driver.cid
+        if effective_est >= budget["blockingTriggerTokens"]:
+            driver.phase = "BlockingCompact"
+            was_already_running = host.compactor.is_running(cid)
             await host.compactor.run_blocking(
                 host,
                 cid,
@@ -191,14 +196,36 @@ async def apply_compaction_watermarks(
                 interrupt_event=driver._interrupt_event,
             )
             if driver._cancel_event.is_set():
-                return "return", payload, est_tokens, assembled, layer7_notices
+                return "return", payload, raw_est, effective_est, assembled, layer7_notices
             if driver._interrupt_event.is_set():
-                return "continue", payload, est_tokens, assembled, layer7_notices
-            payload, est_tokens, assembled, layer7_notices = rebuild_payload()
-    elif est_tokens >= budget["softTriggerTokens"]:
-        host.compactor.trigger_background(host, cid)
+                return "continue", payload, raw_est, effective_est, assembled, layer7_notices
+            payload, raw_est, effective_est, assembled, layer7_notices = rebuild_payload()
+            if was_already_running and effective_est >= budget["blockingTriggerTokens"]:
+                await host.compactor.run_blocking(
+                    host,
+                    cid,
+                    cancel_event=driver._cancel_event,
+                    interrupt_event=driver._interrupt_event,
+                )
+                if driver._cancel_event.is_set():
+                    return "return", payload, raw_est, effective_est, assembled, layer7_notices
+                if driver._interrupt_event.is_set():
+                    return "continue", payload, raw_est, effective_est, assembled, layer7_notices
+                payload, raw_est, effective_est, assembled, layer7_notices = rebuild_payload()
+        elif effective_est >= budget["softTriggerTokens"]:
+            host.compactor.trigger_background(host, cid)
 
-    return "proceed", payload, est_tokens, assembled, layer7_notices
+    if effective_est > budget["availableInputTokens"]:
+        raise ServiceError(
+            "context-overflow",
+            400,
+            {
+                "estimatedInputTokens": effective_est,
+                "availableInputTokens": budget["availableInputTokens"],
+            },
+        )
+
+    return "proceed", payload, raw_est, effective_est, assembled, layer7_notices
 
 
 async def record_attempt_terminal(
@@ -296,18 +323,21 @@ async def execute_sampling_step(
     *,
     turn_id: str,
     request_id: str,
+    profile: Any,
     provider: dict[str, Any],
     model_key: str,
     model_entry: dict[str, Any],
     payload: dict[str, Any],
+    raw_est: int,
     budget: dict[str, int],
     assembled: dict[str, Any],
     layer7_notices: list[dict[str, Any]],
     limits: dict[str, Any],
     scheduling_enabled: bool,
+    rebuild_payload: Callable[[], tuple[dict[str, Any], int, int, dict[str, Any], list[dict[str, Any]]]],
     fail_turn_fn: Callable[..., Any],
 ) -> dict[str, Any]:
-    """Phase 3: persist pending request/attempt(s), stream with bounded retry loop, check tool budget, and Commit 1."""
+    """Phase 3: persist pending request/attempt(s), stream with bounded retry + single overflow compact retry, and Commit 1."""
     host = driver.host
     cid = driver.cid
 
@@ -320,11 +350,17 @@ async def execute_sampling_step(
     max_model_calls = limits.get("maxTurnModelCalls")
 
     req_ref = new_ref()
+    active_binding_hash = model_binding_hash(model_key, provider, model_entry)
     eff_provider = resolve_effective_provider(provider, model_entry)
     stripped_entry = strip_model_transport_overrides(model_entry)
     cred_ref = eff_provider["auth"]["credentialRef"]
-    frozen_tool_fingerprints = dict(assembled["tool_fingerprints"])
-    frozen_announced_pool = clone(assembled["announced_tool_pool"])
+    cur_payload = payload
+    cur_raw_est = raw_est
+    cur_assembled = assembled
+    cur_layer7_notices = layer7_notices
+    frozen_tool_fingerprints = dict(cur_assembled["tool_fingerprints"])
+    frozen_announced_pool = clone(cur_assembled["announced_tool_pool"])
+    overflow_retried = False
 
     def _get_turn_duration_ms() -> int | None:
         live = host.get_conversation(cid)
@@ -385,12 +421,14 @@ async def execute_sampling_step(
                     },
                     model_key=model_key,
                     provider_id=eff_provider["id"],
-                    payload=payload,
+                    payload=cur_payload,
                     budget=budget,
                     created_at=_started,
-                    layer7_notices=layer7_notices,
+                    layer7_notices=cur_layer7_notices,
                     announced_tool_pool=frozen_announced_pool,
                     tool_fingerprints=frozen_tool_fingerprints,
+                    raw_estimated_input_tokens=cur_raw_est,
+                    model_binding_hash=active_binding_hash,
                 )
                 host.commit_accounting_changes([request_change(req_rec), attempt_change(att_rec)])
             else:
@@ -477,7 +515,7 @@ async def execute_sampling_step(
             protocol=host.protocol,
             provider=eff_provider,
             model_entry=stripped_entry,
-            payload=payload,
+            payload=cur_payload,
             secret=secret,
             stream_idle_timeout_ms=limits.get("streamIdleTimeoutMs"),
             on_event=_on_delta,
@@ -614,6 +652,46 @@ async def execute_sampling_step(
             if driver._interrupt_event.is_set():
                 return {"action": "continue"}
 
+            # Single BlockingCompact recovery attempt on upstream context-overflow (never double-charges maxTurnSteps).
+            if (
+                exc.code == "context-overflow"
+                and not overflow_retried
+                and isinstance((profile.context or {}).get("compaction"), dict)
+                and (max_model_calls is None or driver.quota_tracker.model_calls < max_model_calls)
+            ):
+                rem_ov = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
+                if rem_ov is not None and rem_ov <= 0:
+                    raise ServiceError("turn-duration-exceeded", 408) from None
+                overflow_retried = True
+                driver.phase = "BlockingCompact"
+                compacted_view: dict[str, Any] | None = None
+                try:
+                    compacted_view = await host.compactor.run_blocking(
+                        host,
+                        cid,
+                        cancel_event=driver._cancel_event,
+                        interrupt_event=driver._interrupt_event,
+                    )
+                except Exception:
+                    compacted_view = None
+                # STRICT preemption precedence before inspecting compacted_view: cancel > interrupt > turnDurationMs
+                if driver._cancel_event.is_set():
+                    return {"action": "return"}
+                if driver._interrupt_event.is_set():
+                    return {"action": "continue"}
+                post_ov_rem = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
+                if post_ov_rem is not None and post_ov_rem <= 0:
+                    raise ServiceError("turn-duration-exceeded", 408) from None
+                if compacted_view is not None:
+                    cur_payload, cur_raw_est, cur_eff_est, cur_assembled, cur_layer7_notices = rebuild_payload()
+                    if cur_eff_est <= budget["availableInputTokens"]:
+                        req_ref = new_ref()
+                        attempt_number = 1
+                        frozen_tool_fingerprints = dict(cur_assembled["tool_fingerprints"])
+                        frozen_announced_pool = clone(cur_assembled["announced_tool_pool"])
+                        driver.phase = "Sampling"
+                        continue
+
             can_retry = (
                 is_retryable_model_error(exc)
                 and attempt_number < max_attempts
@@ -730,7 +808,7 @@ async def execute_sampling_step(
             "rawArguments": raw_args,
             "persistedRawArguments": persisted_raw,
             "isOversized": oversized,
-            "def": assembled["by_name"].get(tc["name"]),
+            "def": cur_assembled["by_name"].get(tc["name"]),
             "toolFingerprint": frozen_tool_fingerprints.get(tc["name"]),
         })
 
@@ -796,6 +874,7 @@ async def execute_sampling_step(
             "index": msg_idx,
             "role": "assistant",
             "model": model_key,
+            "modelBindingHash": active_binding_hash,
             "content": outcome["text"],
             "blocks": outcome["blocks"],
             "responseRef": req_ref,

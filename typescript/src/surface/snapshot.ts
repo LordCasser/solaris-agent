@@ -2,6 +2,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import {
+  DEFAULT_BACKGROUND_TRIGGER_RATIO,
+  DEFAULT_BLOCKING_LIMIT_RATIO,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_TOOL_OUTPUT_BYTES,
   resolveModelRetryPolicy,
@@ -467,16 +469,75 @@ export function buildHostSurfaceSnapshot(params: {
     if (profile.context !== undefined) {
       validateProfileContext(profile.context);
     }
-    if (!modelCatalog.has(profile.models.default)) {
+    if (profile.delegation !== undefined) {
+      if (!isJsonObject(profile.delegation)) {
+        throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'delegation' });
+      }
+      if (profile.delegation.allowConfigure !== undefined && typeof profile.delegation.allowConfigure !== 'boolean') {
+        throw new ServiceError('invalid-profile', 400, { profileId: profile.id, field: 'delegation.allowConfigure' });
+      }
+    }
+    const defaultModelBinding = modelCatalog.get(profile.models.default);
+    if (defaultModelBinding === undefined) {
       throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: profile.models.default });
+    }
+    if (
+      profile.models.maxOutputTokens !== undefined
+      && profile.models.maxOutputTokens > defaultModelBinding.entry.maxOutputTokens
+    ) {
+      throw new ServiceError('invalid-profile', 400, {
+        profileId: profile.id,
+        field: 'models.maxOutputTokens',
+        maxOutputTokens: profile.models.maxOutputTokens,
+        limit: defaultModelBinding.entry.maxOutputTokens,
+      });
+    }
+    if (profile.models.defaultEffort !== undefined) {
+      const supportedEfforts = defaultModelBinding.entry.reasoningEfforts ?? [];
+      if (!supportedEfforts.includes(profile.models.defaultEffort)) {
+        throw new ServiceError('effort-not-allowed', 400, {
+          profileId: profile.id,
+          model: profile.models.default,
+          effort: profile.models.defaultEffort,
+          supportedEfforts: [...supportedEfforts],
+        });
+      }
     }
     for (const allowedModel of profile.models.allowed ?? []) {
       if (!modelCatalog.has(allowedModel)) {
         throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: allowedModel });
       }
     }
-    if (profile.context?.compaction?.model !== undefined && !modelCatalog.has(profile.context.compaction.model)) {
-      throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: profile.context.compaction.model });
+    const compactionCfg = profile.context?.compaction;
+    if (compactionCfg !== undefined) {
+      const compModelKey = compactionCfg.model ?? profile.models.default;
+      const compBinding = modelCatalog.get(compModelKey);
+      if (compBinding === undefined) {
+        throw new ServiceError('invalid-model', 400, { profileId: profile.id, model: compModelKey });
+      }
+      if (
+        compactionCfg.maxOutputTokens !== undefined
+        && compactionCfg.maxOutputTokens > compBinding.entry.maxOutputTokens
+      ) {
+        throw new ServiceError('invalid-profile', 400, {
+          profileId: profile.id,
+          field: 'context.compaction.maxOutputTokens',
+          maxOutputTokens: compactionCfg.maxOutputTokens,
+          limit: compBinding.entry.maxOutputTokens,
+        });
+      }
+      if (compactionCfg.effort !== undefined) {
+        const compSupportedEfforts = compBinding.entry.reasoningEfforts ?? [];
+        if (!compSupportedEfforts.includes(compactionCfg.effort)) {
+          throw new ServiceError('invalid-profile', 400, {
+            profileId: profile.id,
+            field: 'context.compaction.effort',
+            model: compModelKey,
+            effort: compactionCfg.effort,
+            supportedEfforts: [...compSupportedEfforts],
+          });
+        }
+      }
     }
     profileMap.set(profile.id, profile);
   }
@@ -770,6 +831,19 @@ function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unk
   if (profile.context !== undefined) {
     for (const [k, v] of Object.entries(profile.context)) {
       if (k === 'toolOutputContextRatio' || k === 'maxToolOutputBytes' || v === undefined) continue;
+      if (k === 'compaction' && profile.context.compaction !== undefined) {
+        const c = profile.context.compaction;
+        canonicalContext.compaction = {
+          backgroundTriggerRatio: c.backgroundTriggerRatio ?? DEFAULT_BACKGROUND_TRIGGER_RATIO,
+          blockingLimitRatio: c.blockingLimitRatio ?? DEFAULT_BLOCKING_LIMIT_RATIO,
+          toolsMode: c.toolsMode ?? 'inherit',
+          ...(c.prompt === undefined ? {} : { prompt: c.prompt.trim() }),
+          ...(c.model === undefined ? {} : { model: c.model }),
+          ...(c.maxOutputTokens === undefined ? {} : { maxOutputTokens: c.maxOutputTokens }),
+          ...(c.effort === undefined ? {} : { effort: c.effort }),
+        };
+        continue;
+      }
       canonicalContext[k] = v;
     }
   }
@@ -803,7 +877,14 @@ function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unk
         : { maxSettleBounces: profile.completion.maxSettleBounces }),
     },
     retention: profile.retention,
-    ...(profile.delegation === undefined ? {} : { delegation: profile.delegation }),
+    ...(profile.delegation === undefined
+      ? {}
+      : {
+          delegation: {
+            ...profile.delegation,
+            allowConfigure: profile.delegation.allowConfigure ?? false,
+          },
+        }),
     ...(profile.toolScheduling === undefined ? {} : { toolScheduling: profile.toolScheduling }),
     ...(profile.background === undefined ? {} : { background: profile.background }),
     ...(profile.taskBoard === undefined ? {} : { taskBoard: profile.taskBoard }),

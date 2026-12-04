@@ -98,7 +98,11 @@ def validate_open_sessions_referential_integrity(
     candidate: HostSurfaceSnapshot,
     open_sessions: list[tuple[str, Any]],
 ) -> None:
-    """Full-branch referential check across ALL open sessions' branches, pending spawns, and queued directives."""
+    """Active-branch, queued pending-directive, and pending-spawn zero-pread referential check.
+
+    Allows retiring profiles/models/presets referenced ONLY on historical frozen branches
+    (those frozen branches are validated lazily at ``rewind()`` time with ``409 implementation-incompatible``).
+    """
     old_models = {
         f"{pid}/{m['id']}"
         for pid, prov in old.providers.items()
@@ -152,40 +156,36 @@ def validate_open_sessions_referential_integrity(
         conv_profiles: dict[str, set[str]] = {}
 
         journal = sess.journal
-        all_keys = (
-            journal.all_known_keys()
-            if hasattr(journal, "all_known_keys")
-            else set(journal.records.keys())
-        )
-        if hasattr(journal, "_versions") and isinstance(journal._versions, dict):
-            all_keys.update(journal._versions.keys())
+        meta = journal.records.get(SESSION_META_KEY)
+        if isinstance(meta, dict) and isinstance(meta.get("rootProfileId"), str) and meta["rootProfileId"]:
+            used_profiles.add(meta["rootProfileId"])
 
-        for key in all_keys:
-            if key == SESSION_META_KEY:
-                for _seq, val in journal.versions(key):
-                    if isinstance(val, dict) and isinstance(val.get("rootProfileId"), str) and val["rootProfileId"]:
-                        used_profiles.add(val["rootProfileId"])
-            elif key.startswith(CONVERSATION_PREFIX):
-                for _seq, val in journal.versions(key):
-                    if not isinstance(val, dict):
-                        continue
-                    cid = val.get("conversationId")
-                    pid = val.get("profileKey")
-                    if isinstance(pid, str) and pid:
-                        used_profiles.add(pid)
-                        if isinstance(cid, str) and cid:
-                            conv_profiles.setdefault(cid, set()).add(pid)
-                    binding = val.get("activeBinding")
-                    if isinstance(binding, dict) and isinstance(pid, str) and pid:
-                        mkey = binding.get("model")
-                        if isinstance(mkey, str) and mkey:
-                            used_profile_models.add((pid, mkey))
-                        ipreset = binding.get("instructionPreset")
-                        if isinstance(ipreset, str) and ipreset:
-                            used_profile_inst_presets.add((pid, ipreset))
-                        spreset = binding.get("settlePreset")
-                        if isinstance(spreset, str) and spreset:
-                            used_profile_settle_presets.add((pid, spreset))
+        conv_keys = (
+            journal.iter_keys_with_prefix(CONVERSATION_PREFIX)
+            if hasattr(journal, "iter_keys_with_prefix")
+            else [k for k in journal.records if k.startswith(CONVERSATION_PREFIX)]
+        )
+        for key in conv_keys:
+            val = journal.records.get(key)
+            if not isinstance(val, dict):
+                continue
+            cid = val.get("conversationId")
+            pid = val.get("profileKey")
+            if isinstance(pid, str) and pid:
+                used_profiles.add(pid)
+                if isinstance(cid, str) and cid:
+                    conv_profiles.setdefault(cid, set()).add(pid)
+            binding = val.get("activeBinding")
+            if isinstance(binding, dict) and isinstance(pid, str) and pid:
+                mkey = binding.get("model")
+                if isinstance(mkey, str) and mkey:
+                    used_profile_models.add((pid, mkey))
+                ipreset = binding.get("instructionPreset")
+                if isinstance(ipreset, str) and ipreset:
+                    used_profile_inst_presets.add((pid, ipreset))
+                spreset = binding.get("settlePreset")
+                if isinstance(spreset, str) and spreset:
+                    used_profile_settle_presets.add((pid, spreset))
 
         for _cid, target_pid in getattr(sess, "_pending_spawn_profiles", {}).items():
             if isinstance(target_pid, str) and target_pid:
@@ -197,7 +197,7 @@ def validate_open_sessions_referential_integrity(
         queued_pd_keys = (
             journal.iter_queued_pending_directive_keys()
             if hasattr(journal, "iter_queued_pending_directive_keys")
-            else [k for k in all_keys if parse_pending_directive_key(k) is not None]
+            else [k for k in journal.records if parse_pending_directive_key(k) is not None]
         )
         for key in queued_pd_keys:
             parsed_pd = parse_pending_directive_key(key)

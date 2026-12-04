@@ -797,7 +797,7 @@ test('P0-8: concurrent identical directive requestIds single-flight atomically i
 test('P1-6 & P1-7: SuspendedWait phase, config-only steer does NOT wake observe(wait), oversized >1MiB & >64KiB args, empty steer 400, omitted reasoningEfforts, interrupt aborts BlockingCompact, cancel cascadeChildren:false', async t => {
   const dataDir = tempDataDir(t, 'solaris-p1-6-7-');
 
-  // Provider whose model omits `reasoningEfforts` (must allow any standard effort per provider.ts!)
+  // Provider whose model omits `reasoningEfforts` (v0.18.0: omitted reasoningEfforts means `[]`, no effort tiers supported!)
   const openEffortProvider: Provider = {
     id: 'prov',
     type: 'chat-completions',
@@ -863,9 +863,16 @@ test('P1-6 & P1-7: SuspendedWait phase, config-only steer does NOT wake observe(
     s1.directive('steer', []),
     (e: unknown) => e instanceof ServiceError && e.status === 400,
   );
-  // Model omitting reasoningEfforts MUST allow effort: 'high'!
-  const effRes = await s1.directive('steer', [{ type: 'effort', effort: 'high' }]);
-  assert.equal(effRes.binding.effort, 'high');
+  // Model omitting reasoningEfforts treats supported efforts as `[]` -> rejects effort: 'high' with 400 effort-not-allowed!
+  await assert.rejects(
+    s1.directive('steer', [{ type: 'effort', effort: 'high' }]),
+    (e: unknown) =>
+      e instanceof ServiceError
+      && e.code === 'effort-not-allowed'
+      && e.status === 400
+      && Array.isArray((e.details as { supportedEfforts?: unknown } | undefined)?.supportedEfforts)
+      && ((e.details as { supportedEfforts: unknown[] }).supportedEfforts.length === 0),
+  );
   await s1.whenIdle();
 
   await s1.submit('test sizes');

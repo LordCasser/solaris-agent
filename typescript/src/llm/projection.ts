@@ -1,6 +1,163 @@
 /** Shared L2 outbound wire-projection helpers reused across chat-completions, anthropic-messages, and openai-responses. */
+import { createHash } from 'node:crypto';
 import { LAYER7_NOTICE_NAMES } from '../definitions/tool.js';
+import { hasOnlyFiniteNumbers, isJsonObject, parseStrictFiniteJson, utf8CodepointPrefix } from '../util/json.js';
 import type { ModelMessage, ModelMessagePart, ModelToolCall } from './types.js';
+
+export type ProjectionProtocolKind = 'chat-completions' | 'openai-responses' | 'anthropic-messages';
+
+export const WIRE_TOOL_ARGS_RAW_FALLBACK_BYTES = 8_192;
+
+const ANTHROPIC_TOOL_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Single source of truth for same-origin model & route gating shared by L4 (`messages.ts`) and all 3 L2 protocols.
+ *  - Returns `false` for synthetic messages, empty/missing `activeModelKey`, missing `msg.model`, or `msg.model !== activeModelKey`.
+ *  - When BOTH `msg.modelBindingHash` and `activeModelBindingHash` are non-empty, requires exact equality;
+ *    otherwise falls back to `msg.model === activeModelKey` for v6 backward compatibility. */
+export function isSameOriginModel(
+  message: { readonly synthetic?: boolean; readonly model?: string; readonly modelBindingHash?: string },
+  activeModelKey?: string,
+  activeModelBindingHash?: string,
+): boolean {
+  if (message.synthetic === true) return false;
+  if (typeof activeModelKey !== 'string' || activeModelKey.length === 0) return false;
+  if (typeof message.model !== 'string' || message.model.length === 0) return false;
+  if (message.model !== activeModelKey) return false;
+  const msgHash = typeof message.modelBindingHash === 'string' && message.modelBindingHash.length > 0
+    ? message.modelBindingHash
+    : undefined;
+  const activeHash = typeof activeModelBindingHash === 'string' && activeModelBindingHash.length > 0
+    ? activeModelBindingHash
+    : undefined;
+  if (msgHash !== undefined && activeHash !== undefined) {
+    return msgHash === activeHash;
+  }
+  return true;
+}
+
+/** Whether a real tool call ID satisfies the outbound wire constraint for `protocol`. */
+export function isProtocolValidToolId(id: string, protocol: ProjectionProtocolKind): boolean {
+  if (id.length === 0) return false;
+  if (protocol === 'anthropic-messages') {
+    return ANTHROPIC_TOOL_ID_RE.test(id);
+  }
+  if (protocol === 'chat-completions') {
+    return id.length <= 40;
+  }
+  return id.length <= 64;
+}
+
+/** Build a pure outbound deterministic `tool_call_id` remapping table for `durableMessages` (AFTER `stripTrailingLayer7Notices`).
+ *  - Scans ONLY real non-synthetic tool IDs using the exact `syntheticCalls` state machine so synthetic IDs never trigger the slow path.
+ *  - Fast path: returns an empty map when all real IDs already satisfy `protocol` (100% verbatim passthrough, zero KV Cache disruption).
+ *  - Slow path: maps each invalid real ID to `tc_<sha256_hex[0..24]>` with `_1`/`_2` collision avoidance against all reserved & allocated IDs. */
+export function buildProtocolToolIdMap(
+  durableMessages: readonly ModelMessage[],
+  protocol: ProjectionProtocolKind,
+): Map<string, string> {
+  const syntheticCalls = new Map<string, SyntheticCallEntry>();
+  const orderedRealIds: string[] = [];
+  const seenRealIds = new Set<string>();
+  let hasInvalid = false;
+
+  const recordRealId = (id: string): void => {
+    if (!seenRealIds.has(id)) {
+      seenRealIds.add(id);
+      orderedRealIds.push(id);
+      if (!isProtocolValidToolId(id, protocol)) {
+        hasInvalid = true;
+      }
+    }
+  };
+
+  for (const message of durableMessages) {
+    if (message.role === 'assistant') {
+      if (message.synthetic === true) {
+        if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
+          recordSyntheticCalls(message.toolCalls, syntheticCalls);
+        }
+        continue;
+      }
+      clearRealToolCalls(message.toolCalls, syntheticCalls);
+      for (const call of message.toolCalls ?? []) {
+        recordRealId(call.id);
+      }
+      continue;
+    }
+    if (message.role === 'tool') {
+      const matched = typeof message.callId === 'string' && message.callId.length > 0
+        ? syntheticCalls.get(message.callId)
+        : undefined;
+      if (matched !== undefined || message.synthetic === true) {
+        if (matched !== undefined) {
+          syntheticCalls.delete(message.callId);
+        }
+        continue;
+      }
+      recordRealId(message.callId);
+    }
+  }
+
+  if (!hasInvalid) {
+    return new Map<string, string>();
+  }
+
+  const reserved = new Set<string>(seenRealIds);
+  const allocated = new Set<string>();
+  const mapping = new Map<string, string>();
+  for (const id of orderedRealIds) {
+    if (isProtocolValidToolId(id, protocol)) continue;
+    const base = `tc_${createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 24)}`;
+    let candidate = base;
+    let suffix = 1;
+    while (reserved.has(candidate) || allocated.has(candidate)) {
+      candidate = `${base}_${suffix}`;
+      suffix += 1;
+    }
+    allocated.add(candidate);
+    mapping.set(id, candidate);
+  }
+  return mapping;
+}
+
+/** Look up a remapped real tool call ID (returns verbatim `id` on fast path / valid IDs). */
+export function mapToolCallId(id: string, toolIdMap: ReadonlyMap<string, string>): string {
+  return toolIdMap.get(id) ?? id;
+}
+
+function wellFormedText(text: string): string {
+  return typeof text.toWellFormed === 'function' ? text.toWellFormed() : text;
+}
+
+/** Non-destructive outbound wire JSON sanitizer for historical `toolCalls[].arguments` across OpenAI Chat & Responses.
+ *  - Empty/whitespace -> `"{}"`.
+ *  - Valid strict finite RFC 8259 JSON object -> verbatim original string (KV Cache byte-preserving).
+ *  - Valid strict finite non-object JSON -> `{"_value": parsed}`.
+ *  - Invalid/truncated/non-finite JSON -> `{"_raw": utf8CodepointPrefix(wellFormed(raw), 8192)}`. */
+export function sanitizeWireToolArguments(raw: unknown): string {
+  if (typeof raw === 'string') {
+    if (raw.trim().length === 0) return '{}';
+    const parsed = parseStrictFiniteJson(raw);
+    if (parsed.ok) {
+      if (isJsonObject(parsed.value)) return raw;
+      return JSON.stringify({ _value: parsed.value });
+    }
+    return JSON.stringify({ _raw: utf8CodepointPrefix(wellFormedText(raw), WIRE_TOOL_ARGS_RAW_FALLBACK_BYTES) });
+  }
+  if (isJsonObject(raw)) {
+    if (hasOnlyFiniteNumbers(raw)) {
+      return JSON.stringify(raw);
+    }
+    let text: string;
+    try {
+      text = JSON.stringify(raw);
+    } catch {
+      text = String(raw);
+    }
+    return JSON.stringify({ _raw: utf8CodepointPrefix(wellFormedText(text), WIRE_TOOL_ARGS_RAW_FALLBACK_BYTES) });
+  }
+  return '{}';
+}
 
 export type SyntheticCallEntry = {
   readonly name: string;

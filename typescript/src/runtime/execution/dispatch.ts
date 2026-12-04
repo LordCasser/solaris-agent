@@ -67,6 +67,7 @@ export async function executeToolBatch(
     readonly requestId: string;
     readonly responseRef: string;
     readonly assistantModel: string;
+    readonly assistantModelBindingHash?: string;
     readonly assistantText: string;
     readonly assistantBlocks: ContentBlock[];
     readonly toolCalls: readonly { id: string; name: string; arguments: string }[];
@@ -82,6 +83,7 @@ export async function executeToolBatch(
     requestId,
     responseRef,
     assistantModel,
+    assistantModelBindingHash,
     assistantText,
     assistantBlocks,
     toolCalls,
@@ -162,6 +164,7 @@ export async function executeToolBatch(
         index: conv.messageCount,
         role: 'assistant' as const,
         model: assistantModel,
+        ...(assistantModelBindingHash === undefined ? {} : { modelBindingHash: assistantModelBindingHash }),
         responseRef,
         toolCalls: shellCalls,
         turnId,
@@ -203,6 +206,7 @@ export async function executeToolBatch(
         role: 'assistant',
         content: assistantText,
         model: assistantModel,
+        ...(assistantModelBindingHash === undefined ? {} : { modelBindingHash: assistantModelBindingHash }),
         blocks: assistantBlocks,
         responseRef,
         toolCalls: storedCalls,

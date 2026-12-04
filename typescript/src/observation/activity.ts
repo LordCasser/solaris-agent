@@ -1,4 +1,5 @@
 /** Pure synchronous activity projection for Conversations, Requests, and live runtime state (zero IAM). */
+import type { ReasoningEffort } from '../definitions/configOptions.js';
 import { ServiceError } from '../errors/serviceError.js';
 import {
   CONVERSATION_PREFIX,
@@ -12,6 +13,7 @@ import {
 import { ATTEMPT_PREFIX, parseAttemptKey, uniqueAttemptForms } from '../records/attempt.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
 import { loadTaskBoard, type TaskBoardSummary } from '../records/taskBoard.js';
+import { resolveEffectiveEffort } from '../runtime/context/selection.js';
 import { clone, isJsonObject } from '../util/json.js';
 
 export type RequestStage = 'pending' | 'running' | 'unknown' | 'completed' | 'failed' | 'cancelled';
@@ -27,6 +29,8 @@ export type ActivityConversation = {
   readonly conversationId: string;
   readonly parentId: string | null;
   readonly profileKey: string;
+  readonly model: string;
+  readonly effort?: ReasoningEffort;
   readonly depth: number;
   readonly lifecycle: ConversationLifecycle;
   readonly pauseReason?: PauseReason;
@@ -197,10 +201,13 @@ export function projectActivityView(
             ? 'Sampling'
             : 'Idle';
     const board = loadTaskBoard(records, cid);
+    const effectiveEffort = resolveEffectiveEffort(rec.activeBinding);
     conversations.push({
       conversationId: cid,
       parentId: rec.parentId,
       profileKey: rec.profileKey,
+      model: rec.activeBinding.model,
+      ...(effectiveEffort === null ? {} : { effort: effectiveEffort }),
       depth: rec.depth,
       lifecycle: rec.lifecycle,
       ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),

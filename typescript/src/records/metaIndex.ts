@@ -249,6 +249,22 @@ export function extractRowMeta(
       ?? (isJsonObject(ch.value.resultBody) && typeof ch.value.resultBody.artifactRef === 'string' && SHA256_HEX.test(ch.value.resultBody.artifactRef)
         ? ch.value.resultBody.artifactRef
         : undefined);
+    const topEstimatedInput = typeof ch.value.estimatedInputTokens === 'number'
+      && Number.isSafeInteger(ch.value.estimatedInputTokens)
+      && ch.value.estimatedInputTokens >= 0
+      ? ch.value.estimatedInputTokens
+      : undefined;
+    const budgetEstimatedInput = topEstimatedInput === undefined
+      && isJsonObject(ch.value.budget)
+      && typeof ch.value.budget.estimatedInputTokens === 'number'
+      && Number.isSafeInteger(ch.value.budget.estimatedInputTokens)
+      && ch.value.budget.estimatedInputTokens >= 0
+      ? ch.value.budget.estimatedInputTokens
+      : undefined;
+    const estimatedInputTokens = topEstimatedInput ?? budgetEstimatedInput;
+    const reqModelBindingHash = typeof ch.value.modelBindingHash === 'string' && ch.value.modelBindingHash.length > 0
+      ? ch.value.modelBindingHash
+      : undefined;
     const meta: RequestMeta = {
       requestRef,
       conversationId,
@@ -260,6 +276,8 @@ export function extractRowMeta(
       ...(isJsonObject(ch.value.announcedToolPool) ? { hasAnnouncedToolPool: true as const } : {}),
       ...(typeof ch.value.createdAt === 'string' ? { createdAt: ch.value.createdAt } : {}),
       ...(typeof ch.value.replaces === 'string' ? { replaces: ch.value.replaces } : {}),
+      ...(estimatedInputTokens === undefined ? {} : { estimatedInputTokens }),
+      ...(reqModelBindingHash === undefined ? {} : { modelBindingHash: reqModelBindingHash }),
     };
     requests.push(meta);
     sameBatchRequests.set(requestRef, meta);

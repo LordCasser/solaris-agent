@@ -8,14 +8,18 @@ import { isValidSkillId } from '../definitions/skill.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, StoredMessagePart } from '../llm/types.js';
 import {
+  conversationChange,
   loadQueuedPendingDirectives,
+  pendingDirectiveChange,
   pendingDirectiveKey,
+  sessionMetaChange,
   type ActiveBinding,
   type ConversationRecord,
   type PauseReason,
+  type SessionMetaRecord,
 } from '../records/conversation.js';
 import { effectiveMaxOutputTokens } from '../runtime/context/request.js';
-import { applyBindingDelta } from '../runtime/execution/boundary.js';
+import { applyBindingDelta, hasDirectiveMessage } from '../runtime/execution/boundary.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { DirectiveControl, ReducedBehaviorSet } from '../runtime/execution/types.js';
 import {
@@ -37,8 +41,8 @@ export type { DirectiveControl, ReducedBehaviorSet };
 export type DirectiveBehavior =
   | { readonly type: 'message'; readonly content: string | readonly InputContentPart[] }
   | { readonly type: 'model'; readonly model: string }
-  | { readonly type: 'effort'; readonly effort: ReasoningEffort }
-  | { readonly type: 'maxOutputTokens'; readonly maxOutputTokens: number }
+  | { readonly type: 'effort'; readonly effort: ReasoningEffort | null }
+  | { readonly type: 'maxOutputTokens'; readonly maxOutputTokens: number | null }
   | { readonly type: 'instructions'; readonly preset?: string | null }
   | { readonly type: 'settlePolicy'; readonly preset: string | null }
   | { readonly type: 'tools'; readonly tools: readonly string[] | null }
@@ -46,6 +50,12 @@ export type DirectiveBehavior =
   | { readonly type: 'skills'; readonly skills: readonly string[] }
   | { readonly type: 'timeout'; readonly turnDurationMs: number | null }
   | { readonly type: 'sessionQuota'; readonly maxSessionTokens: number | null };
+
+export type ConfigureConversationPatch = {
+  readonly model?: string;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
+};
 
 export type DirectiveOptions = {
   readonly requestId?: string;
@@ -106,8 +116,8 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
     message?: string;
     messageParts?: readonly StoredMessagePart[];
     model?: string;
-    effort?: ReasoningEffort;
-    maxOutputTokens?: number;
+    effort?: ReasoningEffort | null;
+    maxOutputTokens?: number | null;
     instructionPreset?: string | null;
     settlePreset?: string | null;
     tools?: readonly string[] | null;
@@ -171,18 +181,24 @@ export function reduceBehaviorSet(behaviors: readonly DirectiveBehavior[] | unde
       }
       case 'effort': {
         onlyKeys(item, ['type', 'effort'], 'invalid-directive');
-        if (!isReasoningEffort(item.effort)) {
+        if (item.effort === null) {
+          out.effort = null;
+        } else if (isReasoningEffort(item.effort)) {
+          out.effort = item.effort;
+        } else {
           throw new ServiceError('invalid-directive', 400, { slot });
         }
-        out.effort = item.effort;
         break;
       }
       case 'maxOutputTokens': {
         onlyKeys(item, ['type', 'maxOutputTokens'], 'invalid-directive');
-        if (typeof item.maxOutputTokens !== 'number' || !Number.isSafeInteger(item.maxOutputTokens) || item.maxOutputTokens < 1) {
+        if (item.maxOutputTokens === null) {
+          out.maxOutputTokens = null;
+        } else if (typeof item.maxOutputTokens === 'number' && Number.isSafeInteger(item.maxOutputTokens) && item.maxOutputTokens >= 1) {
+          out.maxOutputTokens = item.maxOutputTokens;
+        } else {
           throw new ServiceError('invalid-directive', 400, { slot });
         }
-        out.maxOutputTokens = item.maxOutputTokens;
         break;
       }
       case 'instructions': {
@@ -317,6 +333,90 @@ export type PreflightResult = {
   readonly nextMaxSessionTokens?: number | null;
 };
 
+/** Validate model/effort/maxOutputTokens overlay against a specific `ProfileDefinition` + `HostSurfaceSnapshot`.
+ *  Shared by `preflightDirectiveBinding`, active-turn dual-surface verification, and `executeSessionConfigure`. */
+export function validateModelBindingPatch(params: {
+  readonly baseBinding: ActiveBinding;
+  readonly reduced: Pick<ReducedBehaviorSet, 'model' | 'effort' | 'maxOutputTokens'>;
+  readonly profile: ProfileDefinition;
+  readonly catalog: ReadonlyMap<string, ModelBinding>;
+}): {
+  readonly nextModel: string;
+  readonly modelBinding: ModelBinding;
+  readonly nextEffort: ReasoningEffort | null | undefined;
+  readonly nextMaxOutputTokens: number | undefined;
+} {
+  const { baseBinding, reduced, profile, catalog } = params;
+
+  // 1. Model validation
+  const nextModel = reduced.model ?? baseBinding.model;
+  const allowedModels = profile.models.allowed ?? [profile.models.default];
+  if (reduced.model !== undefined && !allowedModels.includes(nextModel)) {
+    throw new ServiceError('model-not-allowed', 400, {
+      model: nextModel,
+      allowedModels: [...allowedModels],
+    });
+  }
+  const modelBinding = catalog.get(nextModel);
+  if (modelBinding === undefined) {
+    throw new ServiceError('invalid-model', 400, { model: nextModel });
+  }
+
+  // 2. Effort validation against target model's `reasoningEfforts` (absent means `[]`)
+  const supportedEfforts: readonly ReasoningEffort[] = modelBinding.entry.reasoningEfforts ?? [];
+  let nextEffort: ReasoningEffort | null | undefined;
+  if (reduced.effort !== undefined) {
+    if (reduced.effort === null) {
+      nextEffort = null;
+    } else if (!isReasoningEffort(reduced.effort) || !supportedEfforts.includes(reduced.effort)) {
+      throw new ServiceError('effort-not-allowed', 400, {
+        model: nextModel,
+        effort: reduced.effort,
+        supportedEfforts: [...supportedEfforts],
+      });
+    } else {
+      nextEffort = reduced.effort;
+    }
+  } else {
+    nextEffort = baseBinding.effort;
+    if (nextEffort !== undefined && nextEffort !== null && !supportedEfforts.includes(nextEffort)) {
+      if (reduced.model !== undefined) {
+        nextEffort = null;
+      } else {
+        throw new ServiceError('effort-not-allowed', 400, {
+          model: nextModel,
+          effort: nextEffort,
+          supportedEfforts: [...supportedEfforts],
+        });
+      }
+    }
+  }
+
+  // 3. Output token cap validation (explicit out-of-range -> 400 invalid-sampling; null resets via clamped profile default)
+  const modelCap = effectiveMaxOutputTokens(modelBinding.entry, undefined, modelBinding.provider);
+  let nextMaxOutputTokens: number | undefined;
+  if (reduced.maxOutputTokens === null) {
+    nextMaxOutputTokens = profile.models.maxOutputTokens !== undefined
+      ? Math.min(profile.models.maxOutputTokens, modelCap)
+      : undefined;
+  } else if (reduced.maxOutputTokens !== undefined) {
+    if (reduced.maxOutputTokens < 1 || reduced.maxOutputTokens > modelCap) {
+      throw new ServiceError('invalid-sampling', 400, {
+        maxOutputTokens: reduced.maxOutputTokens,
+        limit: modelCap,
+      });
+    }
+    nextMaxOutputTokens = reduced.maxOutputTokens;
+  } else {
+    nextMaxOutputTokens = baseBinding.maxOutputTokens ?? undefined;
+    if (nextMaxOutputTokens !== undefined && nextMaxOutputTokens > modelCap) {
+      nextMaxOutputTokens = modelCap;
+    }
+  }
+
+  return { nextModel, modelBinding, nextEffort, nextMaxOutputTokens };
+}
+
 /** Stage 2: Zero-side-effect joint preflight against Profile, ModelCatalog, and Conversation `toolPool`. */
 export function preflightDirectiveBinding(params: {
   readonly conversation: ConversationRecord;
@@ -329,16 +429,12 @@ export function preflightDirectiveBinding(params: {
   const { conversation, profile, reduced, catalog, surface, availableSkillIds } = params;
   const current = conversation.activeBinding;
 
-  // 1. Model validation
-  const nextModel = reduced.model ?? current.model;
-  const allowedModels = profile.models.allowed ?? [profile.models.default];
-  if (reduced.model !== undefined && !allowedModels.includes(nextModel)) {
-    throw new ServiceError('model-not-allowed', 400, { model: nextModel, allowed: allowedModels });
-  }
-  const modelBinding = catalog.get(nextModel);
-  if (modelBinding === undefined) {
-    throw new ServiceError('invalid-model', 400, { model: nextModel });
-  }
+  const { nextModel, modelBinding, nextEffort, nextMaxOutputTokens } = validateModelBindingPatch({
+    baseBinding: current,
+    reduced,
+    profile,
+    catalog,
+  });
 
   // 1b. Input modality validation against target model's `inputModalities` (defaults to `['text']`)
   const hasImageInDirective = reduced.messageParts?.some(part => part.type === 'image') === true;
@@ -350,45 +446,6 @@ export function preflightDirectiveBinding(params: {
         modality: 'image',
       });
     }
-  }
-
-  // 2. Effort validation against target model's `reasoningEfforts`
-  let nextEffort = reduced.effort !== undefined ? reduced.effort : current.effort;
-  const supportedEfforts = modelBinding.entry.reasoningEfforts;
-  if (reduced.effort !== undefined) {
-    if (supportedEfforts !== undefined && !supportedEfforts.includes(reduced.effort)) {
-      throw new ServiceError('effort-not-supported', 400, {
-        model: nextModel,
-        effort: reduced.effort,
-        supported: supportedEfforts,
-      });
-    }
-  } else if (nextEffort !== undefined && supportedEfforts !== undefined && !supportedEfforts.includes(nextEffort)) {
-    if (reduced.model !== undefined) {
-      nextEffort = undefined;
-    } else {
-      throw new ServiceError('effort-not-supported', 400, {
-        model: nextModel,
-        effort: nextEffort,
-        supported: supportedEfforts,
-      });
-    }
-  }
-
-  // 3. Output token cap validation
-  const modelCap = effectiveMaxOutputTokens(modelBinding.entry, undefined, modelBinding.provider);
-  let nextMaxOutputTokens = reduced.maxOutputTokens !== undefined
-    ? reduced.maxOutputTokens
-    : current.maxOutputTokens;
-  if (reduced.maxOutputTokens !== undefined && reduced.maxOutputTokens > modelCap) {
-    throw new ServiceError('max-output-tokens-exceeded', 400, {
-      model: nextModel,
-      requested: reduced.maxOutputTokens,
-      limit: modelCap,
-    });
-  }
-  if (nextMaxOutputTokens !== undefined && nextMaxOutputTokens > modelCap) {
-    nextMaxOutputTokens = modelCap;
   }
 
   // 4. Instruction preset validation
@@ -713,14 +770,15 @@ export async function executeSessionDirective(
             projectedBinding,
             existingDriver.pendingInterrupt.reduced,
             surface.modelCatalog,
+            profile,
           );
         }
         for (const queuedSteer of existingDriver.steerQueue) {
-          projectedBinding = applyBindingDelta(projectedBinding, queuedSteer.reduced, surface.modelCatalog);
+          projectedBinding = applyBindingDelta(projectedBinding, queuedSteer.reduced, surface.modelCatalog, profile);
         }
         if (control === 'followUp') {
           for (const queuedFollowUp of existingDriver.followUpQueue) {
-            projectedBinding = applyBindingDelta(projectedBinding, queuedFollowUp.reduced, surface.modelCatalog);
+            projectedBinding = applyBindingDelta(projectedBinding, queuedFollowUp.reduced, surface.modelCatalog, profile);
           }
         }
       } else if (conv.lifecycle === 'idle' && control === 'followUp') {
@@ -731,6 +789,7 @@ export async function executeSessionDirective(
               projectedBinding,
               rec.reduced as ReducedBehaviorSet,
               surface.modelCatalog,
+              profile,
             );
           }
         }
@@ -740,6 +799,7 @@ export async function executeSessionDirective(
               projectedBinding,
               rec.reduced as ReducedBehaviorSet,
               surface.modelCatalog,
+              profile,
             );
           }
         }
@@ -752,6 +812,24 @@ export async function executeSessionDirective(
         surface,
         availableSkillIds: availableSkills,
       });
+
+      // Active-turn dual-surface validation: prevent mid-turn `steer`/`interrupt` from binding a model retired on `liveSurface`.
+      if (
+        isMidTurnOverride
+        && (reduced.model !== undefined || reduced.effort !== undefined || reduced.maxOutputTokens !== undefined)
+      ) {
+        const liveSurface = ctx.getSurface();
+        const liveProfile = liveSurface.profiles.get(conv.profileKey);
+        if (liveProfile === undefined) {
+          throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+        }
+        validateModelBindingPatch({
+          baseBinding: projectedBinding,
+          reduced,
+          profile: liveProfile,
+          catalog: liveSurface.modelCatalog,
+        });
+      }
 
       const persistedReduced = materializeDirectiveMessageParts(reduced, ctx.artifactsDir);
       const driver = ctx.ensureDriver(conversationId);
@@ -826,4 +904,302 @@ export async function executeSessionDirective(
       ctx.inFlightDirectives.delete(idemKey);
     }
   }
+}
+
+export type ConfigureExecutionContext = {
+  readonly commitMutex: CommitMutex;
+  readonly registry: ConversationRegistry;
+  readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
+  requireOpen(): void;
+  requireCompatible(): void;
+  isClosing(conversationId: string): boolean;
+  getBranchRecords(): ReadonlyMap<string, unknown>;
+  getSurface(): HostSurfaceSnapshot;
+  ensureDriver(conversationId: string): ConversationTurnDriver;
+  commitInternal(changes: readonly Change[], options?: { readonly safePoint?: boolean }): number;
+};
+
+export type ConfigureExecutionResult = {
+  readonly record: ConversationRecord;
+  readonly applied: 'immediate' | 'queued';
+  readonly projectedBinding: ActiveBinding;
+};
+
+function parseConfigurePatch(raw: unknown): ReducedBehaviorSet {
+  if (!isJsonObject(raw)) {
+    throw new ServiceError('invalid-arguments', 400);
+  }
+  onlyKeys(raw, ['model', 'effort', 'maxOutputTokens'], 'invalid-arguments');
+  const hasModel = Object.hasOwn(raw, 'model') && raw.model !== undefined;
+  const hasEffort = Object.hasOwn(raw, 'effort') && raw.effort !== undefined;
+  const hasMaxOut = Object.hasOwn(raw, 'maxOutputTokens') && raw.maxOutputTokens !== undefined;
+  if (!hasModel && !hasEffort && !hasMaxOut) {
+    throw new ServiceError('invalid-arguments', 400, { reason: 'empty-configure-patch' });
+  }
+  const out: {
+    model?: string;
+    effort?: ReasoningEffort | null;
+    maxOutputTokens?: number | null;
+  } = {};
+  if (hasModel) {
+    if (typeof raw.model !== 'string' || raw.model.length === 0) {
+      throw new ServiceError('invalid-arguments', 400, { field: 'model' });
+    }
+    out.model = raw.model;
+  }
+  if (hasEffort) {
+    if (raw.effort === null) {
+      out.effort = null;
+    } else if (typeof raw.effort === 'string' && raw.effort.length > 0) {
+      out.effort = raw.effort as ReasoningEffort;
+    } else {
+      throw new ServiceError('invalid-arguments', 400, { field: 'effort' });
+    }
+  }
+  if (hasMaxOut) {
+    if (raw.maxOutputTokens === null) {
+      out.maxOutputTokens = null;
+    } else if (typeof raw.maxOutputTokens === 'number' && Number.isSafeInteger(raw.maxOutputTokens)) {
+      out.maxOutputTokens = raw.maxOutputTokens;
+    } else {
+      throw new ServiceError('invalid-arguments', 400, { field: 'maxOutputTokens' });
+    }
+  }
+  return out;
+}
+
+function buildUpdatedBinding(
+  baseBinding: ActiveBinding,
+  validated: ReturnType<typeof validateModelBindingPatch>,
+): ActiveBinding {
+  const { effort: _prevEffort, maxOutputTokens: _prevMaxOut, ...restBase } = baseBinding;
+  return clone({
+    ...restBase,
+    model: validated.nextModel,
+    ...(validated.nextEffort === undefined ? {} : { effort: validated.nextEffort }),
+    ...(validated.nextMaxOutputTokens === undefined ? {} : { maxOutputTokens: validated.nextMaxOutputTokens }),
+  });
+}
+
+/** Dedicated non-waking, safe-boundary configuration primitive shared by `conversations.configure()`,
+ *  `handle.configure()`, and built-in `conversation_configure`. */
+export async function executeSessionConfigure(
+  ctx: ConfigureExecutionContext,
+  conversationId: string,
+  patch: ConfigureConversationPatch,
+  options?: { readonly requiredAncestor?: string },
+): Promise<ConfigureExecutionResult> {
+  ctx.requireOpen();
+  const reduced = parseConfigurePatch(patch);
+  const requiredAncestor = options?.requiredAncestor;
+
+  return await ctx.commitMutex.run(async () => {
+    ctx.requireOpen();
+    ctx.requireCompatible();
+
+    const conv = ctx.registry.peek(conversationId);
+    if (conv === undefined) {
+      throw new ServiceError('conversation-not-found', 404, { conversationId });
+    }
+    if (requiredAncestor !== undefined && !ctx.registry.isDescendant(requiredAncestor, conversationId)) {
+      throw new ServiceError('not-descendant', 403, {
+        callerId: requiredAncestor,
+        targetId: conversationId,
+      });
+    }
+    if (conv.lifecycle === 'closed' || ctx.isClosing(conversationId)) {
+      if (requiredAncestor !== undefined) {
+        throw new ServiceError('target-closed', 409, {
+          conversationId,
+          retention: conv.retention,
+          canAsk: true,
+          ...(conv.closedAt === undefined ? {} : { closedAt: conv.closedAt }),
+        });
+      }
+      throw new ServiceError('conversation-closed', 409, { conversationId });
+    }
+
+    const existingDriver = ctx.drivers.get(conversationId);
+    const liveSurface = ctx.getSurface();
+    const liveProfile = liveSurface.profiles.get(conv.profileKey);
+    if (liveProfile === undefined) {
+      throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+    }
+
+    // 1. Active turn: project `activeBinding -> queued interrupt -> queued steer`, dual-validate against
+    //    BOTH `pinnedCoreSurface` and `liveSurface`, enqueue non-interruptive config-only `steer`.
+    if (conv.lifecycle === 'active' || existingDriver?.isRunning === true) {
+      const pinnedSurface = existingDriver !== undefined ? existingDriver.effectiveTurnSurface() : liveSurface;
+      const pinnedProfile = pinnedSurface.profiles.get(conv.profileKey);
+      if (pinnedProfile === undefined) {
+        throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
+      }
+      let projectedBinding = conv.activeBinding;
+      if (existingDriver !== undefined && existingDriver.isRunning) {
+        if (existingDriver.pendingInterrupt !== null) {
+          projectedBinding = applyBindingDelta(
+            projectedBinding,
+            existingDriver.pendingInterrupt.reduced,
+            pinnedSurface.modelCatalog,
+            pinnedProfile,
+          );
+        }
+        for (const queuedSteer of existingDriver.steerQueue) {
+          projectedBinding = applyBindingDelta(
+            projectedBinding,
+            queuedSteer.reduced,
+            pinnedSurface.modelCatalog,
+            pinnedProfile,
+          );
+        }
+      }
+      const validatedPinned = validateModelBindingPatch({
+        baseBinding: projectedBinding,
+        reduced,
+        profile: pinnedProfile,
+        catalog: pinnedSurface.modelCatalog,
+      });
+      validateModelBindingPatch({
+        baseBinding: projectedBinding,
+        reduced,
+        profile: liveProfile,
+        catalog: liveSurface.modelCatalog,
+      });
+      const nextBinding = buildUpdatedBinding(projectedBinding, validatedPinned);
+      const driver = ctx.ensureDriver(conversationId);
+      driver.enqueueConfigSteer({
+        requestId: newRef(),
+        control: 'steer',
+        reduced,
+        nextBinding,
+      });
+      return {
+        record: ctx.registry.get(conversationId)!,
+        applied: 'queued',
+        projectedBinding: nextBinding,
+      };
+    }
+
+    // 2. Paused: update `activeBinding` in-place while strictly preserving `lifecycle: 'paused'`,
+    //    `pauseReason`, `pauseNote`, and `activeTurnId` (NEVER wakes the conversation).
+    if (conv.lifecycle === 'paused') {
+      const validated = validateModelBindingPatch({
+        baseBinding: conv.activeBinding,
+        reduced,
+        profile: liveProfile,
+        catalog: liveSurface.modelCatalog,
+      });
+      const nextBinding = buildUpdatedBinding(conv.activeBinding, validated);
+      const updatedConv: ConversationRecord = {
+        ...conv,
+        activeBinding: nextBinding,
+      };
+      ctx.commitInternal([conversationChange(updatedConv)]);
+      ctx.registry.adoptConversation(updatedConv);
+      return {
+        record: clone(updatedConv),
+        applied: 'immediate',
+        projectedBinding: nextBinding,
+      };
+    }
+
+    // 3. Idle: inspect durable queued directives to preserve strict FIFO ordering and zero ghost turns.
+    const branchRecords = ctx.getBranchRecords();
+    const rawDurableQueued = loadQueuedPendingDirectives(branchRecords, conversationId);
+    if (rawDurableQueued.length === 0) {
+      const validated = validateModelBindingPatch({
+        baseBinding: conv.activeBinding,
+        reduced,
+        profile: liveProfile,
+        catalog: liveSurface.modelCatalog,
+      });
+      const nextBinding = buildUpdatedBinding(conv.activeBinding, validated);
+      const updatedConv: ConversationRecord = {
+        ...conv,
+        activeBinding: nextBinding,
+        lifecycle: 'idle',
+        pauseReason: undefined,
+        pauseNote: undefined,
+        activeTurnId: null,
+      };
+      ctx.commitInternal([conversationChange(updatedConv)], { safePoint: true });
+      ctx.registry.adoptConversation(updatedConv);
+      return {
+        record: clone(updatedConv),
+        applied: 'immediate',
+        projectedBinding: nextBinding,
+      };
+    }
+
+    const durableQueued = [
+      ...rawDurableQueued.filter(rec => rec.control !== 'followUp'),
+      ...rawDurableQueued.filter(rec => rec.control === 'followUp'),
+    ];
+    let projectedBinding = conv.activeBinding;
+    let hasAnyMessage = false;
+    for (const rec of durableQueued) {
+      const recReduced = rec.reduced as ReducedBehaviorSet;
+      if (hasDirectiveMessage(recReduced)) hasAnyMessage = true;
+      projectedBinding = applyBindingDelta(projectedBinding, recReduced, liveSurface.modelCatalog, liveProfile);
+    }
+    const validated = validateModelBindingPatch({
+      baseBinding: projectedBinding,
+      reduced,
+      profile: liveProfile,
+      catalog: liveSurface.modelCatalog,
+    });
+    const nextBinding = buildUpdatedBinding(projectedBinding, validated);
+
+    if (!hasAnyMessage) {
+      const stamp = now();
+      const changes: Change[] = [];
+      const settledIds = new Set<string>();
+      let nextMeta: SessionMetaRecord | null = null;
+      for (const rec of durableQueued) {
+        const recReduced = rec.reduced as ReducedBehaviorSet;
+        const maxSessionTokens = recReduced.maxSessionTokens !== undefined
+          ? recReduced.maxSessionTokens
+          : rec.nextMaxSessionTokens;
+        if (maxSessionTokens !== undefined) {
+          nextMeta = { ...(nextMeta ?? ctx.registry.meta), maxSessionTokens };
+        }
+        changes.push(pendingDirectiveChange({ ...rec, status: 'included', settledAt: stamp }));
+        settledIds.add(rec.requestId);
+      }
+      if (nextMeta !== null) {
+        changes.push(sessionMetaChange(nextMeta));
+      }
+      const updatedConv: ConversationRecord = {
+        ...conv,
+        activeBinding: nextBinding,
+        lifecycle: 'idle',
+        pauseReason: undefined,
+        pauseNote: undefined,
+        activeTurnId: null,
+      };
+      changes.push(conversationChange(updatedConv));
+      ctx.commitInternal(changes, { safePoint: true });
+      if (nextMeta !== null) ctx.registry.adoptMeta(nextMeta);
+      ctx.registry.adoptConversation(updatedConv);
+      existingDriver?.pruneSettledQueues(settledIds);
+      return {
+        record: clone(updatedConv),
+        applied: 'immediate',
+        projectedBinding: nextBinding,
+      };
+    }
+
+    const driver = ctx.ensureDriver(conversationId);
+    driver.enqueueConfigFollowUp({
+      requestId: newRef(),
+      control: 'followUp',
+      reduced,
+      nextBinding,
+    });
+    return {
+      record: ctx.registry.get(conversationId)!,
+      applied: 'queued',
+      projectedBinding: nextBinding,
+    };
+  });
 }

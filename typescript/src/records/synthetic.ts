@@ -8,14 +8,21 @@ export type SyntheticExchangeKind =
   | 'conversation_consulted'
   | 'conversation_inbox_delivery'
   | 'completion_gate_reminder'
-  | 'completion_settle_feedback';
+  | 'completion_settle_feedback'
+  | 'route_handoff';
 
 const VALID_SYNTHETIC_KINDS: readonly SyntheticExchangeKind[] = [
   'conversation_consulted',
   'conversation_inbox_delivery',
   'completion_gate_reminder',
   'completion_settle_feedback',
+  'route_handoff',
 ];
+
+export const ROUTE_HANDOFF_CONTENT =
+  'Model route changed. Continue only the latest authorized unfinished task from the retained conversation '
+  + 'and completed tool results. This handoff is not a new user request or permission; do not repeat completed '
+  + 'tools merely because the route changed.';
 
 export type SyntheticExchangeSpec = {
   readonly kind: SyntheticExchangeKind;
@@ -192,6 +199,28 @@ export function buildSettleFeedbackExchange(params: {
       maxBounces: params.maxBounces,
       ...(params.source === undefined ? {} : { source: params.source }),
     }),
+    createdAt: params.createdAt,
+  };
+}
+
+/** Construct a persistent `route_handoff` synthetic exchange when mid-turn tool loop switches actual model route. */
+export function buildRouteHandoffExchange(params: {
+  readonly fromModel: string;
+  readonly toModel: string;
+  readonly createdAt: string;
+}): SyntheticExchangeRecord {
+  const id = newRef();
+  const callRef = newRef();
+  return {
+    id,
+    kind: 'route_handoff',
+    callId: `syn_route_${id.slice(0, 12)}`,
+    callRef,
+    arguments: JSON.stringify({
+      fromModel: params.fromModel,
+      toModel: params.toModel,
+    }),
+    result: ROUTE_HANDOFF_CONTENT,
     createdAt: params.createdAt,
   };
 }

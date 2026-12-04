@@ -306,6 +306,34 @@ impl ReferentialIntegrityReport {
         }
         None
     }
+
+    /// Map any target-branch referential integrity violation in `Session::rewind` to the unified
+    /// v0.18.0 `409 implementation-incompatible` error carrying structured diagnostics.
+    pub(crate) fn into_incompatible_error(&self) -> Option<Error> {
+        if self.is_ok() {
+            return None;
+        }
+        let mut details = serde_json::Map::new();
+        if !self.missing_profiles.is_empty() {
+            details.insert("missingProfiles".into(), json!(self.missing_profiles));
+        }
+        if !self.invalid_models.is_empty() {
+            details.insert("invalidModels".into(), json!(self.invalid_models));
+        }
+        if !self.missing_instruction_presets.is_empty() {
+            details.insert(
+                "missingInstructionPresets".into(),
+                json!(self.missing_instruction_presets),
+            );
+        }
+        if !self.missing_settle_presets.is_empty() {
+            details.insert(
+                "missingSettlePresets".into(),
+                json!(self.missing_settle_presets),
+            );
+        }
+        Some(Error::new("implementation-incompatible", 409).with_details(Value::Object(details)))
+    }
 }
 
 fn model_allowed_by_profile(profile: &ProfileDefinition, model_key: &str) -> bool {

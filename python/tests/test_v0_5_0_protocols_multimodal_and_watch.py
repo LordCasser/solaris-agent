@@ -1413,7 +1413,7 @@ def test_context_budget_allow_ask_user_compact_focus_preemption_and_tight_budget
             assert "ask_user" in sys_prompts_seen[-1]
 
             # 3. Preempt in-flight unfocused background compaction with manual compact(focus=...)
-            # AND verify tight maxOutputTokens <= 4096 clamping!
+            # AND verify v0.18.0 default compaction maxOutputTokens = min(32768, 16384, max(1024, 128000//4)) = 16384!
             sess.compactor.trigger_background(sess, "main")
             await asyncio.wait_for(comp_bg_entered.wait(), timeout=2.0)
             assert sess.compactor.is_running("main")
@@ -1421,7 +1421,7 @@ def test_context_budget_allow_ask_user_compact_focus_preemption_and_tight_budget
             comp_view = await handle.compact(focus="Preserve deadlock stack trace and root cause")
             assert comp_view is not None and comp_view["generation"] == 1
             assert len(compaction_prompts) == 2
-            assert compaction_max_out == [4096, 4096]
+            assert compaction_max_out == [16384, 16384]
             assert "<compaction_focus>" not in compaction_prompts[0]
             assert compaction_prompts[1].endswith(
                 "<compaction_focus>\nPreserve deadlock stack trace and root cause\n</compaction_focus>"

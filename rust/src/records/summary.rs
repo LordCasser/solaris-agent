@@ -845,6 +845,8 @@ pub(crate) struct RequestMeta {
     pub has_result: bool,
     pub has_announced_tool_pool: bool,
     pub result_body_artifact_ref: Option<String>,
+    pub estimated_input_tokens: Option<u64>,
+    pub model_binding_hash: Option<String>,
 }
 
 impl RequestMeta {
@@ -892,6 +894,18 @@ impl RequestMeta {
         let result_body_artifact_ref = pre_hydration_result_body_ref
             .filter(|s| is_lower_hex_64(s))
             .map(str::to_owned);
+        let estimated_input_tokens = val
+            .get("estimatedInputTokens")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                val.pointer("/budget/estimatedInputTokens")
+                    .and_then(Value::as_u64)
+            });
+        let model_binding_hash = val
+            .get("modelBindingHash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Some(Self {
             request_ref,
             conversation_id,
@@ -901,6 +915,8 @@ impl RequestMeta {
             has_result,
             has_announced_tool_pool,
             result_body_artifact_ref,
+            estimated_input_tokens,
+            model_binding_hash,
         })
     }
 
@@ -920,6 +936,12 @@ impl RequestMeta {
         if let Some(ref rb) = self.result_body_artifact_ref {
             obj.insert("resultBodyArtifactRef".into(), json!(rb));
         }
+        if let Some(est) = self.estimated_input_tokens {
+            obj.insert("estimatedInputTokens".into(), json!(est));
+        }
+        if let Some(ref bh) = self.model_binding_hash {
+            obj.insert("modelBindingHash".into(), json!(bh));
+        }
         Value::Object(obj)
     }
 
@@ -936,6 +958,11 @@ impl RequestMeta {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let result_body_artifact_ref = opt_str_field(obj, "resultBodyArtifactRef")?;
+        let estimated_input_tokens = match obj.get("estimatedInputTokens") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64()?),
+        };
+        let model_binding_hash = opt_str_field(obj, "modelBindingHash")?;
         Some(Self {
             request_ref,
             conversation_id,
@@ -945,6 +972,8 @@ impl RequestMeta {
             has_result,
             has_announced_tool_pool,
             result_body_artifact_ref,
+            estimated_input_tokens,
+            model_binding_hash,
         })
     }
 }

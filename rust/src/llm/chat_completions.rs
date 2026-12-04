@@ -15,9 +15,10 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::projection::{
-    SyntheticCallsMap, SyntheticToolProjection, clear_real_tool_calls, extract_assistant_text,
-    has_live_image_part, live_image_part, record_synthetic_calls,
-    resolve_synthetic_tool_projection, strip_trailing_layer7_notices,
+    SyntheticCallsMap, SyntheticToolProjection, WireProtocol, build_protocol_tool_id_map,
+    clear_real_tool_calls, extract_assistant_text, has_live_image_part, live_image_part,
+    map_wire_tool_id, record_synthetic_calls, resolve_synthetic_tool_projection,
+    sanitize_wire_tool_arguments, strip_trailing_layer7_notices,
 };
 use super::proxy::TransportClient;
 use super::sse::SseEvent;
@@ -189,11 +190,28 @@ fn push_chat_assistant(messages: &mut Vec<Value>, content: &str, reasoning_conte
 }
 
 pub(crate) fn wire_input(payload: &Value) -> Value {
+    let active_key = payload
+        .get("activeModelKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let active_hash = crate::llm::active_model_binding_hash(payload);
+    wire_input_with_origin(payload, active_key, active_hash)
+}
+
+pub(crate) fn wire_input_with_origin(
+    payload: &Value,
+    active_model_key: Option<&str>,
+    active_model_binding_hash: Option<&str>,
+) -> Value {
     let raw_all = payload
         .get("messages")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    // Fixed 4-step L2 pipeline:
+    // 1. Strip trailing Layer 7 notices
     let (source_msgs, trailing_layer7_notices) = strip_trailing_layer7_notices(raw_all);
+    // 2. Deterministic real tool ID compliance mapping
+    let tool_id_map = build_protocol_tool_id_map(source_msgs, WireProtocol::ChatCompletions);
 
     let mut messages: Vec<Value> = Vec::with_capacity(source_msgs.len() + 1);
     let mut synthetic_calls = SyntheticCallsMap::new();
@@ -279,9 +297,13 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
                         }
                     }
                 }
+                let raw_call_id = message.get("callId").and_then(Value::as_str);
+                let mapped_call_id = raw_call_id
+                    .map(|cid| json!(map_wire_tool_id(cid, &tool_id_map)))
+                    .unwrap_or_else(|| message.get("callId").cloned().unwrap_or(Value::Null));
                 messages.push(json!({
                     "role": "tool",
-                    "tool_call_id": message.get("callId"),
+                    "tool_call_id": mapped_call_id,
                     "content": text_content,
                 }));
             }
@@ -307,22 +329,33 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
                 let calls: Vec<Value> = tcs
                     .iter()
                     .map(|call| {
+                        let mapped_id = call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| json!(map_wire_tool_id(id, &tool_id_map)))
+                            .unwrap_or_else(|| call.get("id").cloned().unwrap_or(Value::Null));
+                        let safe_args = sanitize_wire_tool_arguments(call.get("arguments"));
                         json!({
-                            "id": call.get("id"),
+                            "id": mapped_id,
                             "type": "function",
                             "function": {
                                 "name": call.get("name"),
-                                "arguments": call.get("arguments")
+                                "arguments": safe_args,
                             }
                         })
                     })
                     .collect();
+                let same_origin = crate::llm::is_same_origin_model(
+                    message,
+                    active_model_key,
+                    active_model_binding_hash,
+                );
                 let mut wire = json!({
                     "role": "assistant",
                     "content": content_str,
                     "tool_calls": calls
                 });
-                if !reasoning_content.is_empty() {
+                if same_origin && !reasoning_content.is_empty() {
                     wire["reasoning_content"] = json!(reasoning_content);
                 }
                 messages.push(wire);
@@ -335,7 +368,17 @@ pub(crate) fn wire_input(payload: &Value) -> Value {
                     }
                     continue;
                 }
-                let rc = (!reasoning_content.is_empty()).then_some(reasoning_content.as_str());
+                let same_origin = crate::llm::is_same_origin_model(
+                    message,
+                    active_model_key,
+                    active_model_binding_hash,
+                );
+                let rc = (same_origin && !reasoning_content.is_empty())
+                    .then_some(reasoning_content.as_str());
+                // Skip empty assistant step (no toolCalls, no emitted reasoning_content, empty content).
+                if content_str.is_empty() && rc.is_none() {
+                    continue;
+                }
                 push_chat_assistant(&mut messages, content_str, rc);
             }
             Some("user") => {
@@ -443,13 +486,18 @@ pub(crate) fn estimate_input_tokens(payload: &Value) -> usize {
     text_tokens.saturating_add(vision_tokens)
 }
 
-fn wire_body(provider: &Value, payload: &Value) -> Value {
+fn wire_body(provider: &Value, entry: Option<&Value>, payload: &Value) -> Value {
     let mut body = Map::new();
     body.insert(
         "model".into(),
         payload.get("model").cloned().unwrap_or(Value::Null),
     );
-    if let Value::Object(wire) = wire_input(payload) {
+    let active_key =
+        crate::llm::active_model_key(provider, entry.unwrap_or(&Value::Null), payload);
+    let active_hash = crate::llm::active_model_binding_hash(payload);
+    if let Value::Object(wire) =
+        wire_input_with_origin(payload, active_key.as_deref(), active_hash)
+    {
         body.extend(wire);
     }
     body.insert("stream".into(), json!(true));
@@ -1012,7 +1060,7 @@ async fn open_stream(
         .and_then(Value::as_str)
         .ok_or_else(|| Error::new("invalid-request", 400))?;
     let disallow_tools = payload.get("toolChoice").and_then(Value::as_str) == Some("none");
-    let body = wire_body(provider, payload);
+    let body = wire_body(provider, entry, payload);
     let (response, started) = open_sse_response(
         provider,
         "chat/completions",

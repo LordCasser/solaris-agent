@@ -1,15 +1,16 @@
-/** Co-located runtime capability assembly (Layer 4a), domain tool usagePrompt assembly (Layer 4b), and 4-segment tool mounting. */
-import type { ReasoningEffort } from '../../definitions/configOptions.js';
+/** Co-located runtime capability assembly (Layer 4a), domain tool usagePrompt assembly (Layer 4b), 4-segment tool mounting, and unified initial model binding resolution. */
+import { isReasoningEffort, type ReasoningEffort } from '../../definitions/configOptions.js';
 import type { ProfileDefinition } from '../../definitions/profile.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
-import type { ConversationRecord } from '../../records/conversation.js';
+import { ServiceError } from '../../errors/serviceError.js';
+import type { ActiveBinding, ConversationRecord } from '../../records/conversation.js';
 import {
   chooseSkillDisclosure,
   formatSkillCatalogLine,
   onDemandSkillEntriesFor,
   resolveProfileAllowedSkillIds,
 } from '../../surface/skills.js';
-import { toolFingerprint, type HostSurfaceSnapshot } from '../../surface/snapshot.js';
+import { toolFingerprint, type HostSurfaceSnapshot, type ModelBinding } from '../../surface/snapshot.js';
 import {
   resolveConversationToolStates,
   type ListToolsFilter,
@@ -23,6 +24,7 @@ import {
   CONVERSATION_ASK_TOOL,
   CONVERSATION_CANCEL_TOOL,
   CONVERSATION_CLOSE_TOOL,
+  CONVERSATION_CONFIGURE_TOOL,
   CONVERSATION_OBSERVE_TOOL,
   CONVERSATION_SEND_TOOL,
   CONVERSATION_SPAWN_TOOL,
@@ -43,6 +45,125 @@ import {
   loadTaskBoardGuidance,
 } from './messages.js';
 import { schedulingGuidance } from '../scheduler/scheduleProjection.js';
+
+export type ResolvedInitialModelBinding = {
+  readonly model: string;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number;
+};
+
+/** Resolve effective `effort` for a conversation binding.
+ *  Birth-time `resolveInitialBinding` already materializes `profile.models.defaultEffort` onto `activeBinding.effort`
+ *  (value when supported, `null` when unsupported), and legacy v0.17.0 records omit `effort` when cleared.
+ *  Treating `binding.effort ?? null` as the single source of truth keeps `boundary.ts` sampling, `activity()`/`snapshot`,
+ *  `conversation_observe`, `SpawnResolveContext.parentEffort`, `conversation_configure` receipts, and `conversation_binding`
+ *  events 100% consistent without leaking an unsupported hot-updated `profile.models.defaultEffort`. */
+export function resolveEffectiveEffort(
+  binding: Pick<ActiveBinding, 'effort'>,
+): ReasoningEffort | null {
+  return binding.effort ?? null;
+}
+
+/** Unified birth-time model/effort/maxOutputTokens binding resolution shared by `createSession`, `conversations.create`, and `spawnChild`.
+ *  - NEVER calls `.trim()` on `requestedModel`.
+ *  - Treats omitted `entry.reasoningEfforts` as `[]` (no effort tiers supported).
+ *  - Writes `effort: null` when explicitly cleared (`null`) or when inherited `profile.models.defaultEffort` is unsupported by the chosen model.
+ *  - Clamps inherited `profile.models.maxOutputTokens` to `entry.maxOutputTokens` when `explicitMaxOutputTokens` is omitted or `null`, and omits key if profile defines none. */
+export function resolveInitialBinding(params: {
+  readonly profile: ProfileDefinition;
+  readonly modelCatalog: ReadonlyMap<string, ModelBinding>;
+  readonly requestedModel?: string;
+  readonly explicitEffort?: ReasoningEffort | null;
+  readonly explicitMaxOutputTokens?: number | null;
+}): ResolvedInitialModelBinding {
+  const { profile, modelCatalog, requestedModel, explicitEffort, explicitMaxOutputTokens } = params;
+
+  if (requestedModel !== undefined && (typeof requestedModel !== 'string' || requestedModel.length === 0)) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'model' });
+  }
+  const chosenModel = requestedModel ?? profile.models.default;
+  const allowedModels = profile.models.allowed ?? [profile.models.default];
+  if (!allowedModels.includes(chosenModel)) {
+    throw new ServiceError('model-not-allowed', 400, {
+      model: chosenModel,
+      allowedModels: [...allowedModels],
+    });
+  }
+  const catalogBinding = modelCatalog.get(chosenModel);
+  if (catalogBinding === undefined) {
+    throw new ServiceError('invalid-model', 400, { model: chosenModel });
+  }
+  const supportedEfforts: readonly ReasoningEffort[] = catalogBinding.entry.reasoningEfforts ?? [];
+
+  let effort: ReasoningEffort | null | undefined;
+  if (explicitEffort === null) {
+    effort = null;
+  } else if (explicitEffort !== undefined) {
+    if (typeof explicitEffort !== 'string') {
+      throw new ServiceError('invalid-arguments', 400, { field: 'effort' });
+    }
+    if (!isReasoningEffort(explicitEffort) || !supportedEfforts.includes(explicitEffort)) {
+      throw new ServiceError('effort-not-allowed', 400, {
+        effort: explicitEffort,
+        model: chosenModel,
+        supportedEfforts: [...supportedEfforts],
+      });
+    }
+    effort = explicitEffort;
+  } else if (profile.models.defaultEffort !== undefined) {
+    effort = supportedEfforts.includes(profile.models.defaultEffort)
+      ? profile.models.defaultEffort
+      : null;
+  } else {
+    effort = undefined;
+  }
+
+  const limit = catalogBinding.entry.maxOutputTokens;
+  let maxOutputTokens: number | undefined;
+  if (explicitMaxOutputTokens !== undefined && explicitMaxOutputTokens !== null) {
+    if (typeof explicitMaxOutputTokens !== 'number' || !Number.isSafeInteger(explicitMaxOutputTokens)) {
+      throw new ServiceError('invalid-arguments', 400, { field: 'maxOutputTokens' });
+    }
+    if (explicitMaxOutputTokens < 1 || explicitMaxOutputTokens > limit) {
+      throw new ServiceError('invalid-sampling', 400, {
+        maxOutputTokens: explicitMaxOutputTokens,
+        limit,
+      });
+    }
+    maxOutputTokens = explicitMaxOutputTokens;
+  } else if (profile.models.maxOutputTokens !== undefined) {
+    maxOutputTokens = Math.min(profile.models.maxOutputTokens, limit);
+  }
+
+  return {
+    model: chosenModel,
+    ...(effort === undefined ? {} : { effort }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+  };
+}
+
+const CONFIGURE_GUIDANCE_LINE =
+  '- `conversation_configure`: update a strict descendant conversation\'s `model` and/or `effort` (`null` clears effort) without waking paused targets or interrupting running tool batches.';
+
+function injectConfigureGuidance(basePrompt: string): string {
+  const lines = basePrompt.split('\n');
+  const spawnIdx = lines.findIndex(line => line.startsWith('- `conversation_spawn`:'));
+  if (spawnIdx >= 0) {
+    lines.splice(spawnIdx + 1, 0, CONFIGURE_GUIDANCE_LINE);
+    return lines.join('\n');
+  }
+  const cancelIdx = lines.findIndex(line => line.startsWith('- `conversation_cancel`:'));
+  if (cancelIdx >= 0) {
+    lines.splice(cancelIdx, 0, CONFIGURE_GUIDANCE_LINE);
+    return lines.join('\n');
+  }
+  const closeTagIdx = lines.lastIndexOf('</conversation_collaboration>');
+  if (closeTagIdx >= 0) {
+    lines.splice(closeTagIdx, 0, CONFIGURE_GUIDANCE_LINE);
+    return lines.join('\n');
+  }
+  return `${basePrompt}\n${CONFIGURE_GUIDANCE_LINE}`;
+}
 
 const MANAGE_AND_COMM_PROMPT = [
   '<conversation_collaboration>',
@@ -103,7 +224,7 @@ export type AssemblyInputs = {
   readonly hasActiveBackgroundTasks?: boolean;
   readonly hasInboxArtifacts?: boolean;
   readonly hasOwnPersistedArtifacts?: boolean;
-  readonly effort?: ReasoningEffort;
+  readonly effort?: ReasoningEffort | null;
 };
 
 /** Co-located capability assembly (Layers 1–5) with 3-layer override resolution and 4-segment outbound tool ordering. */
@@ -177,10 +298,14 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     && conversation.remainingDepth > 0
     && delegation.maxActiveChildren > 0;
   const canManageChildren = hasDelegation && (canSpawn || hasAnyDescendants);
+  const canConfigure = hasDelegation && delegation.allowConfigure === true && (canSpawn || hasAnyDescendants);
   const canCommunicate = hasDelegation && (delegation.allowCommunication === true || canManageChildren);
 
   if (canSpawn) {
     systemTools.push(CONVERSATION_SPAWN_TOOL);
+  }
+  if (canConfigure) {
+    systemTools.push(CONVERSATION_CONFIGURE_TOOL);
   }
   if (canManageChildren) {
     systemTools.push(CONVERSATION_CANCEL_TOOL);
@@ -192,9 +317,10 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     systemTools.push(CONVERSATION_SEND_TOOL);
   }
   if (canSpawn) {
-    layer4aSections.push(loadDelegationGuidance());
+    const base = loadDelegationGuidance();
+    layer4aSections.push(canConfigure ? injectConfigureGuidance(base) : base);
   } else if (canManageChildren) {
-    layer4aSections.push(MANAGE_AND_COMM_PROMPT);
+    layer4aSections.push(canConfigure ? injectConfigureGuidance(MANAGE_AND_COMM_PROMPT) : MANAGE_AND_COMM_PROMPT);
   } else if (canCommunicate) {
     layer4aSections.push(COMMUNICATION_ONLY_PROMPT);
   }

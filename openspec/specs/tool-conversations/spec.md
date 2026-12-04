@@ -1,6 +1,6 @@
 # tool-conversations Specification
 
-共同 Schema：`tool-conversations@0.13.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`tool-conversations@0.14.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 设计依据：[对话执行与委派](../../../docs/design/runtime/05-conversations.md)、[服务接口](../../../docs/design/service/02-api.md)。
 
@@ -27,7 +27,7 @@
 
 ### Requirement: 工具证据与结果配对
 
-服务 SHALL 保存工具证据后再准备模型可见结果；当前工具批次取得全部配对回执后才可继续模型。系统创建工具的回执表示 child 已持久创建，允许父模型在 child 运行时继续协调；父调查终态仍须等待其全部后代收尾。其他工具仍以实际调用收尾为配对条件。
+服务 SHALL 保存工具证据后再准备模型可见结果；当前工具批次取得全部配对回执后才可继续模型。系统创建工具的回执表示 child 已持久创建，允许父模型在 child 运行时继续协调；父对话终态结算门控仍须按完成门控契约等待当前直接活跃子对话收敛。其他工具仍以实际调用收尾为配对条件。
 
 #### Scenario: 证据已保存后进程重启
 - **WHEN** 工具证据已经持久保存，而最终工具消息尚未保存
@@ -35,11 +35,11 @@
 
 ### Requirement: 外部结果未知时保守恢复
 
-服务 SHALL 区分尚未执行和可能已经执行的工具动作；未知结果仅在原调用允许安全再次执行、原额度期限与当前工具可用性均成立时才可再次执行。
+服务 SHALL 区分尚未执行和可能已经执行的工具动作；崩溃中断后执行显式 `recover()` 时，对跨过派发线性化点而尚未保存结果证据的调用 MUST 按保守未知结果（`effectUncertain: true`）收口配对，对未跨过线性化点的调用按 `not-executed` 收口配对，SHALL NOT 在恢复期自动重新派发外部工具动作；重试由宿主按业务语义显式提交新输入决定。
 
 #### Scenario: 非安全动作响应丢失
-- **WHEN** 外部动作可能已执行，结果未保存且该工具未声明安全再次执行
-- **THEN** 服务记录结果未知或中断，不因恢复再次发起动作
+- **WHEN** 外部动作可能已执行，结果未保存且进程中断后执行显式恢复
+- **THEN** 服务记录结果未知（`effectUncertain: true`）并完成配对收口，不因恢复再次发起外部动作
 
 #### Scenario: MCP 重连后定义变化
 - **WHEN** MCP server 断连后重连且工具 schema 发生变化（新增、修改或移除工具），宿主通过 `updateSurface` 刷新该 MCP 工具组
@@ -84,11 +84,11 @@
 - **THEN** 排队项标记未执行取消、挂起等待立即唤醒返回取消、运行项中止收口，三者均获得各自唯一的配对 `role: 'tool'` 回执后对话安全停稳
 
 ### Requirement: Conversation 主请求按完整预算阻塞压缩
-当 `BoundaryCommit` 核算完整上下文预算达到或超过 `blockingLimitRatio`（默认 `0.95`）时，主循环 SHALL 在发出普通模型请求前进入 `BlockingCompact` 相位（优先复用在途单飞压缩，必要时同步执行基于 `sideband` 的单元跨度压缩），直至有效上下文回落至模型物理窗口安全上限之内；若压缩后仍超出硬上限则拒绝盲目发送超限请求并返回明确上下文溢出错误。
+当 `BoundaryCommit` 核算完整上下文预算（纳入同分支、同实际路由、同压缩视图下基于最近已确认 `purpose: "turn"` 尝试的 O(1) 向上动态输入 Token 校准系数）达到或超过 `blockingLimitRatio`（默认 `0.95`）时，主循环 SHALL 在发出普通模型请求前进入 `BlockingCompact` 相位（优先复用在途单飞压缩，必要时同步执行基于 `sideband` 的单元跨度压缩），直至有效上下文回落至模型物理窗口安全上限之内；若压缩后（或未开启压缩时）有效估算输入仍超出可用输入预算，三语言 MUST 统一拒绝盲目发送超限请求并返回结构化 **`400 context-overflow`**（携带 `{ estimatedInputTokens, availableInputTokens }`）。
 
 #### Scenario: 单轮打满窗口上限时先完成阻塞压缩再发起主采样
-- **WHEN** 对话上下文逼近模型窗口 96% 且无在途压缩
-- **THEN** 运行时先通过 `BlockingCompact` 生成并采纳 `CompactionView` 释放窗口，再发出主推理请求
+- **WHEN** 用例 A：对话上下文（经静态或同路由向上校准估算）逼近模型窗口 96% 且无在途压缩；用例 B：单条不可再缩减的超大载荷在 `BlockingCompact` 后仍超出 `availableInputTokens`
+- **THEN** 用例 A 运行时先通过 `BlockingCompact` 生成并采纳 `CompactionView` 释放窗口，再发出主推理请求；用例 B 三语言统一在发送前以 `400 context-overflow`（含 `estimatedInputTokens` 与 `availableInputTokens`）明确拒绝而不盲发请求
 
 ### Requirement: 摘要只处理闭合的历史前缀
 无论是异步压缩、阻塞压缩还是显式手动 `compact()`，`captureSnapshot` SHALL 仅截取截至最近一个完整闭合 `ContextUnit` 边界 `snapshotSeq` 的历史单元序列 `[u_1..u_N]`，绝不纳入尚未完成 `role: 'tool'` 配对的半截工具批次或未提交流式分片。
@@ -147,10 +147,10 @@ SDK SHALL 维护统一的工具模型，区分 SDK 内置系统级工具（`owne
 
 SDK SHALL 提供只读枚举查询入口 `server.listTools(filter?)`（仅枚举服务器当前 `HostSurfaceSnapshot` 中的注册工具，传入 `owner: 'system'` 返回空数组 `[]`）与 `session.listTools(conversationId?, filter?)`（缺省 `conversationId` 时取前台对话），支持按 `owner`、`kind`（如 `'mcp'`）与 `group` 过滤，返回每项工具的规范元数据、当前解析状态（`'active' | 'deferred' | 'narrowed_by_binding' | 'disabled_by_session' | 'disabled_by_server' | 'outside_pool'`）、决定层覆盖作用域（`'memory' | 'session' | 'none'`，组键优先于工具键）与延迟准入标志（系统工具仅列出当前已挂载项）。
 
-系统内置工具名（`submit_turn_output`、`read_artifact`、`search_tools`、`search_skills`、`load_skill`、`recall_context`、`conversation_spawn`、`conversation_observe`、`conversation_ask`、`conversation_send`、`conversation_cancel`、`conversation_close` 及 `conversation_*` 命名空间、`background_task`、`ask_user`、`task_board`、`task_board_notice`、`tool_changes_notice`）为保留标识，宿主在装配期或热更新期注册同名工具时 MUST 立即以 `400 reserved-tool-name` 拒绝。
+系统内置工具名（`submit_turn_output`、`read_artifact`、`search_tools`、`search_skills`、`load_skill`、`recall_context`、`conversation_spawn`、`conversation_configure`、`conversation_observe`、`conversation_ask`、`conversation_send`、`conversation_cancel`、`conversation_close` 及 `conversation_*` 命名空间、`route_handoff`、`background_task`、`ask_user`、`task_board`、`task_board_notice`、`tool_changes_notice`）为保留标识，宿主在装配期或热更新期注册同名工具时 MUST 立即以 `400 reserved-tool-name` 拒绝。
 
 #### Scenario: 注册与内置保留名冲突的业务工具被拒绝
-- **WHEN** 宿主尝试在装配期或热更新期注册名为 `submit_turn_output`、`task_board`、`conversation_close` 或 `tool_changes_notice` 的自定义工具
+- **WHEN** 宿主尝试在装配期或热更新期注册名为 `submit_turn_output`、`task_board`、`conversation_configure`、`conversation_close` 或 `tool_changes_notice` 的自定义工具
 - **THEN** 立即抛出保留名称冲突错误 `400 reserved-tool-name` 且零状态变更
 
 #### Scenario: 按 kind='mcp' 枚举当前会话工具实时反映六态解析结果与决定层

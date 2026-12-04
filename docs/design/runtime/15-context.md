@@ -13,7 +13,7 @@ flowchart TB
     L3["第 3 层：Profile 角色职责指令 (Role Instructions)\n当前对话的专项职责、分析方法论与产出质量要求"]
     L4a["第 4a 层：内置运行时工具使用规范 (Runtime Tool Guidance)\n按当前开启的 allowAskUser / taskBoard / 委派协同 / CompletionPolicy / 异步并发与后台服务能力同源生成"]
     L4b["第 4b 层：激活领域业务工具规范 (Domain Tool Prompts)\n仅提取当前 activeBinding.tools 中业务工具声明的 usagePrompt 确定性拼装"]
-    L5["第 5 层：固定知识与已加载领域技能 (Knowledge & Skills)\nProfile 静态知识 + 默认或经 load_skill 动态加载的 SKILL.md 快照"]
+    L5["第 5 层：固定知识与实时内存技能目录 (Knowledge & Skills)\nProfile 静态知识 + 固定 loadedSkills 与按需披露目录（轮次接纳时锁定内存 HostSurfaceSnapshot）"]
     L6["第 6 层：有效历史流投影 (Projected Effective History)\n经 CompactionView 投影的闭合单元序列（含 keep 原文、compact 摘要与合成工具对）"]
     L7["第 7 层：本步即时增量区 (Current Boundary Delta)\n新认领的外部输入 · 异步工具即时变动通知 · 本次新到达的 deferredResults · 按需投递的瞬态 task_board_notice"]
 
@@ -26,7 +26,7 @@ flowchart TB
 
 1. **第 4a 层（内置运行时工具层）**：完全由 SDK 内部按当前对话开启的能力位自动拼装，宿主无需手写任何系统工具提示词：
    - **`allowAskUser` 开关同源注入**：当且仅当该对话配置了 `humanInteraction.allowAskUser === true` 时，运行时同时挂载 `ask_user` 工具 Schema 并在第 4a 层注入提问规范（仅在缺失关键外部决策输入时提问、合并问题一次发出、若收到用户超时未回复回执则按合理默认假设推进或清晰说明待确认项）；当 `allowAskUser` 关闭时，Schema 与提示词同步为零。
-   - **委派与协同开关**：按 `delegation` 与协同配置自动注入 `conversation_spawn` / `observe` / `ask` / `send` 准则。
+   - **委派与协同开关**：按 `delegation`（含可选 `allowConfigure`）与活跃分支后代归属同源注入 `conversation_spawn` / `conversation_configure` / `conversation_cancel` / `conversation_close` / `conversation_observe` / `conversation_ask` / `conversation_send` 准则，未挂载的工具零提示词泄漏。
    - **交付契约与异步调度规则**：按 `CompletionPolicy.mode`（`strict` / `collaborative`）注入 `submit_turn_output` 交付规范；启用异步工具调度时注入单一精简并发重叠与延迟结果投递规则（约 80–100 tokens），且仅在按需挂载 `background_task` 时同源补充长驻服务控制说明。
 2. **第 4b 层（领域业务工具层）**：宿主在 `server.registeredTools` 注册每个领域业务工具时可附带专属提示词片段 `usagePrompt`。对话装配时，`ContextManager` **仅提取当前 `activeBinding.tools` 激活集合中的业务工具 `usagePrompt` 按稳定顺序拼接注入第 4b 层**：
    - 未装配某业务工具的对话零字节注入，杜绝跨角色提示词污染与幻觉调用；
@@ -34,16 +34,16 @@ flowchart TB
 
 ### 可信系统指令护栏与对话状态衔接
 
-- **指令层级不可越界**：第 1 至第 4b 层仅由服务端注册配置生成；外部业务输入、技能正文、工具返回证据、跨对话来信及压缩摘要均作为对话材料处理，不能关闭核心护栏或突破当前对话绑定的 `birthTools` 范围。
+- **指令层级不可越界**：第 1 至第 4b 层仅由服务端注册配置生成；外部业务输入、技能正文、工具返回证据、跨对话来信及压缩摘要均作为对话材料处理，不能关闭核心护栏或突破当前对话绑定的 `toolPool` 边界。
 - **异常终止轮次的状态衔接**：若当前 `persistent` 对话的上一轮 `Turn` 因用户显式 `cancel` 或超时而提前中止，下一轮新 `Turn` 组装第 6 层历史时，会在该中止轮末尾自动投影一条简明的运行时状态标记（注明前轮已因取消/超时闭合），防止模型误将已取消的旧任务当作当前新轮的隐含待办。
 
-## 15.2 领域技能（`Skills`）：快照冻结与按需加载
+## 15.2 领域技能（`Skills`）：内存目录、轮次快照锁定与渐进按需加载
 
-`Profile.knowledge` 支持将静态常驻技能与运行期按需查阅技能结合使用：
+`Profile.knowledge` 纯声明式配置静态固定技能（`defaultSkills`）与允许通配模式（`allowedSkills`），配合服务器级内存技能目录（`AgentServerOptions.skills` 或统一内存 `SkillLoader`，零 `<dataDir>/.skill-blobs/` 与零每会话 `skills.json`）：
 
-1. **会话级不可变快照**：当 `Profile` 配置了 `skillsDirectory` 时，会话初始化阶段扫描允许列表内的 `<id>/SKILL.md`（自动跳过符号链接）并保存内容快照。
-2. **默认常驻技能（`defaultSkills`）**：首步即须遵循的核心方法论直接装配至第 5 层固定前缀。
-3. **运行期按需发现与加载（`onDemandSkills`）**：针对长尾专项手册，仅在前缀中提供极简目录索引（配合内置工具 `search_skills({ query })`），模型按需调用 `load_skill({ id })`（走 `ImmediateControl` 0 槽位轨）读取该对话允许范围内的技能快照正文。
+1. **轮次接纳锁定内存快照（Turn-Start Pinning）**：每个对话在轮次接纳时锁定当前不可变内存 `HostSurfaceSnapshot.skills` 贯穿全轮，运行中外部 `SkillLoader` 重载或 `updateSurface({ skills })` 绝不破坏在途轮次的 Prefix KV Cache，并在下一轮自动生效。
+2. **固定常驻技能（`activeBinding.loadedSkills`）**：首步即须遵循的核心方法论直接装配至固定前缀（缺失或撤权 ID 渲染期安全跳过）。
+3. **两阶段渐进披露与按需加载（`search_skills` + `load_skill`）**：受 `disclosure`（`'auto' | 'inline' | 'search_only'`）与 `catalogBudgetTokens` 控制，未固定技能按预算内联目录或输出命名空间计数摘要并同源挂载 `search_skills` / `load_skill({ id })`（走 `ImmediateControl` 0 槽位轨；回执直接落入尾部 `role: 'tool'` 不改前缀，超 `skillInlineLimit` 时自动转存 `p1.<sha256>` 经 `read_artifact` 分页续读）。
 
 ## 15.3 已压缩历史的精读召回（`recall_context`）
 
@@ -52,5 +52,5 @@ flowchart TB
 ## 15.4 实时与冻结请求窗口预算只读自省
 
 宿主可通过 `session.context(options)` / `session.contextBudget(requestRef?)`（或对话句柄同名方法）零副作用自省上下文窗口占用：
-- **实时投影自省（省略 `requestRef`）**：基于对话当前分支最新闭合单元、`CompactionView` 与 `activeBinding` 即时核算组装投影与窗口预算，不追加任何日志记录，供宿主 UI 实时展示上下文水位或在空闲期决策维护动作；
-- **历史冻结快照读取（指定 `requestRef`）**：每次模型请求在完成八层组装并写入 `request:<requestRef>` 时均持久化当时的预算快照，指定 `requestRef` 即可精确回查 `{ contextTokens, estimatedInputTokens, reservedOutputTokens, headroomTokens, remainingInputTokens }`。
+- **实时投影自省（省略 `requestRef`）**：基于对话当前分支最新闭合单元、`CompactionView`、`activeBinding` 以及同分支/同路由/同压缩视图的 O(1) 向上动态输入校准系数即时核算组装投影与窗口预算，不追加任何日志记录，供宿主 UI 实时展示上下文水位或在空闲期决策维护动作；
+- **历史冻结快照读取（指定 `requestRef`）**：每次模型请求在完成八层组装并写入 `request:<requestRef>` 时均持久化当时的**原始未校准静态估值 `estimatedInputTokens`** 与预算快照，指定 `requestRef` 即可精确回查 `{ contextTokens, estimatedInputTokens, reservedOutputTokens, headroomTokens, remainingInputTokens }`。

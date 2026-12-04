@@ -4,16 +4,20 @@ import {
   DEFAULT_BLOCKING_LIMIT_RATIO,
   type ProfileDefinition,
 } from '../../definitions/profile.js';
+import { modelBindingHash } from '../../definitions/provider.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ModelMessage } from '../../llm/types.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import { latestClosedMessageIndex } from '../../records/closure.js';
 import {
+  compactionViewKey,
   conversationChange,
   loadActiveWindowMessages,
   loadQueuedPendingDirectives,
   messageChange,
+  messageKey,
+  parseStoredMessage,
   pendingDirectiveChange,
   pendingDirectiveKey,
   sessionMetaChange,
@@ -25,7 +29,7 @@ import {
   type SessionMetaRecord,
   type StoredMessage,
 } from '../../records/conversation.js';
-import { materializeSyntheticMessages } from '../../records/synthetic.js';
+import { buildRouteHandoffExchange, materializeSyntheticMessages } from '../../records/synthetic.js';
 import { loadTaskBoard } from '../../records/taskBoard.js';
 import type { Change } from '../../storage/journal.js';
 import {
@@ -52,10 +56,12 @@ import {
   buildAnnouncedToolPool,
   buildToolChangesNotice,
   buildToolFingerprints,
+  computeBudgetWithRaw,
   computeContextBudget,
   effectiveMaxOutputTokens,
   findLastCommittedTurnAnnouncedPool,
   projectLayer7NoticeMessages,
+  resolveInputTokenCalibrationRatio,
   type AnnouncedToolPool,
   type ContextBudgetSnapshot,
   type FrozenRequest,
@@ -63,7 +69,11 @@ import {
 } from '../context/request.js';
 import { attachSchedulingHistory } from '../scheduler/scheduleProjection.js';
 import { modelTools } from '../context/registry.js';
-import { assembleConversationCapabilities, type AssembledCapabilities } from '../context/selection.js';
+import {
+  assembleConversationCapabilities,
+  resolveEffectiveEffort,
+  type AssembledCapabilities,
+} from '../context/selection.js';
 import { deriveContextUnits, projectEffectiveMessages } from '../context/units.js';
 import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import type { SidebandSnapshot } from '../sideband.js';
@@ -292,15 +302,32 @@ export function computeDriverContextBudget(ctx: DriverExecutionContext): Context
     ...logical,
   ];
   const binding = surface.modelCatalog.get(conv.activeBinding.model)!;
+  const bindingHash = modelBindingHash(binding.model, binding.provider, binding.entry);
   const maxOut = effectiveMaxOutputTokens(binding.entry, conv.activeBinding.maxOutputTokens, binding.provider);
   const tools = modelTools(caps.tools);
+  const compactionViewCommitSeq = activeView === null
+    ? 0
+    : (ctx.host.firstCommitSeq(compactionViewKey(conv.conversationId, activeView.viewId)) ?? 0);
+  const calibrationRatio = resolveInputTokenCalibrationRatio({
+    records: ctx.host.records,
+    conversationId: conv.conversationId,
+    activeModel: binding.model,
+    activeModelBindingHash: bindingHash,
+    activeCompactionView: activeView,
+    compactionViewCommitSeq,
+    firstCommitSeq: ctx.host.firstCommitSeq,
+  });
+  const effectiveEffort = resolveEffectiveEffort(conv.activeBinding);
   return computeContextBudget({
     entry: binding.entry,
     maxOutputTokens: maxOut,
     headroomOverride: profile.context?.headroomTokens,
     messages,
     ...(tools.length === 0 ? {} : { tools }),
-    ...(conv.activeBinding.effort === undefined ? {} : { effort: conv.activeBinding.effort }),
+    ...(effectiveEffort === null ? {} : { effort: effectiveEffort }),
+    activeModelKey: binding.model,
+    activeModelBindingHash: bindingHash,
+    calibrationRatio,
   });
 }
 
@@ -360,12 +387,13 @@ export function hasDirectiveMessage(reduced: ReducedBehaviorSet): boolean {
 }
 
 /** Pure sequential binding delta application with cross-model `effort` clearing and `maxOutputTokens` clamping.
- *  Shared by Stage 2 sequential preflight (`session/directive.ts`), `BoundaryCommit`, idle binding-only commit,
- *  and post-turn / recovery `followUp` drain so queued directives NEVER clobber each other with stale snapshots. */
+ *  Shared by Stage 2 sequential preflight (`session/directive.ts`), `configure()`, `BoundaryCommit`,
+ *  idle binding-only commit, and post-turn / recovery `followUp` drain so queued directives NEVER clobber each other. */
 export function applyBindingDelta(
   base: ActiveBinding,
   reduced: ReducedBehaviorSet,
   catalog: ReadonlyMap<string, ModelBinding>,
+  profile?: ProfileDefinition,
 ): ActiveBinding {
   if (Object.keys(reduced).length === 0) {
     return clone(base);
@@ -374,16 +402,33 @@ export function applyBindingDelta(
   const modelBinding = catalog.get(nextModel);
 
   let nextEffort = reduced.effort !== undefined ? reduced.effort : base.effort;
-  if (reduced.model !== undefined && reduced.effort === undefined && nextEffort !== undefined && modelBinding !== undefined) {
-    const supportedEfforts = modelBinding.entry.reasoningEfforts;
-    if (supportedEfforts !== undefined && !supportedEfforts.includes(nextEffort)) {
-      nextEffort = undefined;
+  if (
+    reduced.model !== undefined
+    && reduced.effort === undefined
+    && nextEffort !== undefined
+    && nextEffort !== null
+    && modelBinding !== undefined
+  ) {
+    const supportedEfforts = modelBinding.entry.reasoningEfforts ?? [];
+    if (!supportedEfforts.includes(nextEffort)) {
+      nextEffort = null;
     }
   }
 
-  let nextMaxOutputTokens = reduced.maxOutputTokens !== undefined
-    ? reduced.maxOutputTokens
-    : base.maxOutputTokens;
+  let nextMaxOutputTokens: number | undefined;
+  if (reduced.maxOutputTokens === null) {
+    if (profile?.models.maxOutputTokens !== undefined) {
+      nextMaxOutputTokens = modelBinding !== undefined
+        ? Math.min(profile.models.maxOutputTokens, effectiveMaxOutputTokens(modelBinding.entry, undefined, modelBinding.provider))
+        : profile.models.maxOutputTokens;
+    } else {
+      nextMaxOutputTokens = undefined;
+    }
+  } else if (reduced.maxOutputTokens !== undefined) {
+    nextMaxOutputTokens = reduced.maxOutputTokens;
+  } else {
+    nextMaxOutputTokens = base.maxOutputTokens ?? undefined;
+  }
   if (nextMaxOutputTokens !== undefined && modelBinding !== undefined) {
     const modelCap = effectiveMaxOutputTokens(modelBinding.entry, undefined, modelBinding.provider);
     if (nextMaxOutputTokens > modelCap) {
@@ -482,8 +527,10 @@ export function applyDirectiveToConv(
       ctx.host.adoptMeta(nextMeta);
     }
   }
-  const catalog = catalogOverride ?? ctx.effectiveTurnSurface().modelCatalog;
-  const nextBinding = applyBindingDelta(conv.activeBinding, item.reduced, catalog);
+  const surface = ctx.effectiveTurnSurface();
+  const catalog = catalogOverride ?? surface.modelCatalog;
+  const profile = surface.profiles.get(conv.profileKey) ?? ctx.host.getSurface().profiles.get(conv.profileKey);
+  const nextBinding = applyBindingDelta(conv.activeBinding, item.reduced, catalog, profile);
   return {
     ...conv,
     activeBinding: nextBinding,
@@ -598,6 +645,77 @@ export async function executeBoundaryCommit(
       return { kind: 'paused' as const };
     }
 
+    // Step 4: Single atomic `route_handoff` boundary when continuing to `Sampling` after real tool receipts
+    //         if the actual route (`model` key or `modelBindingHash`) changed from the tool-batch assistant.
+    //         Evaluated EVEN when `changes.length === 0` (e.g. `paused -> configure(m2) -> resume()`).
+    if (!ctx.acceptedContractOutput.hasOutput && ctx.pendingReplyCandidate === null && msgCursor > 0) {
+      const overlayMsgs = new Map<number, StoredMessage>();
+      for (const ch of changes) {
+        if (!ch.id.startsWith(`conv:${cid}:msg:`)) continue;
+        const parsed = parseStoredMessage(ch.id, cid, ch.value);
+        overlayMsgs.set(parsed.index, parsed);
+      }
+      const activeView = ctx.host.getActiveCompactionView(cid);
+      const isInActiveWindow = (idx: number): boolean => {
+        if (activeView === null) return true;
+        if (idx > activeView.coveredThroughMsgIndex) return true;
+        return activeView.entries.some(
+          entry => entry.action === 'keep' && idx >= entry.startMsgIndex && idx <= entry.endMsgIndex,
+        );
+      };
+      const readMsg = (idx: number): StoredMessage | undefined => {
+        const fromOverlay = overlayMsgs.get(idx);
+        if (fromOverlay !== undefined) return fromOverlay;
+        const key = messageKey(cid, idx);
+        const raw = ctx.host.records.get(key);
+        return raw === undefined ? undefined : parseStoredMessage(key, cid, raw);
+      };
+
+      const tailIdx = msgCursor - 1;
+      if (isInActiveWindow(tailIdx)) {
+        const tailMsg = readMsg(tailIdx);
+        if (tailMsg !== undefined && tailMsg.role === 'tool' && tailMsg.synthetic !== true) {
+          let lastAsst: StoredMessage | null = null;
+          for (let i = tailIdx - 1; i >= 0; i -= 1) {
+            if (!isInActiveWindow(i)) break;
+            const msg = readMsg(i);
+            if (msg === undefined) break;
+            if (msg.role === 'tool' && msg.synthetic !== true) continue;
+            if (msg.role === 'assistant' && msg.synthetic !== true && msg.toolCalls !== undefined && msg.toolCalls.length > 0) {
+              lastAsst = msg;
+            }
+            break;
+          }
+          if (lastAsst !== null) {
+            const targetModelKey = conv.activeBinding.model;
+            const targetBinding = ctx.effectiveTurnSurface().modelCatalog.get(targetModelKey);
+            const targetBindingHash = targetBinding !== undefined
+              ? modelBindingHash(targetBinding.model, targetBinding.provider, targetBinding.entry)
+              : undefined;
+            const lastModel = typeof lastAsst.model === 'string' && lastAsst.model.length > 0 ? lastAsst.model : undefined;
+            const lastHash = typeof lastAsst.modelBindingHash === 'string' && lastAsst.modelBindingHash.length > 0
+              ? lastAsst.modelBindingHash
+              : undefined;
+            const routeChanged = lastModel !== targetModelKey
+              || (lastHash !== undefined && targetBindingHash !== undefined && lastHash !== targetBindingHash);
+            if (routeChanged) {
+              const handoffExchange = buildRouteHandoffExchange({
+                fromModel: lastModel ?? '',
+                toModel: targetModelKey,
+                createdAt: stamp,
+              });
+              const handoffMsgs = materializeSyntheticMessages([handoffExchange], msgCursor, stamp, turnId, nextRequestId);
+              for (const hm of handoffMsgs) {
+                changes.push(messageChange(cid, hm));
+              }
+              msgCursor += handoffMsgs.length;
+              conv = { ...conv, messageCount: msgCursor };
+            }
+          }
+        }
+      }
+    }
+
     if (changes.length > 0) {
       const finalConv: ConversationRecord = { ...conv, messageCount: msgCursor };
       const withoutConv = changes.filter(c => c.id !== `conversation:${cid}`);
@@ -628,6 +746,7 @@ export async function prepareFrozenRequest(
   if (binding === undefined) {
     throw new ServiceError('invalid-model', 400, { model: conv.activeBinding.model });
   }
+  const bindingHash = modelBindingHash(binding.model, binding.provider, binding.entry);
   const maxOut = effectiveMaxOutputTokens(binding.entry, conv.activeBinding.maxOutputTokens, binding.provider);
   const bgRatio = profile.context?.compaction?.backgroundTriggerRatio ?? DEFAULT_BACKGROUND_TRIGGER_RATIO;
   const blockRatio = profile.context?.compaction?.blockingLimitRatio ?? DEFAULT_BLOCKING_LIMIT_RATIO;
@@ -636,6 +755,7 @@ export async function prepareFrozenRequest(
     capabilities: AssembledCapabilities;
     messages: ModelMessage[];
     budget: ContextBudgetSnapshot;
+    rawEstimatedInputTokens: number;
     activeView: CompactionViewRecord | null;
     layer7Notices: readonly Layer7Notice[];
     announcedToolPool: AnnouncedToolPool;
@@ -697,18 +817,35 @@ export async function prepareFrozenRequest(
       ? messages
       : [...messages, ...noticeMessages];
     const tools = modelTools(capabilities.tools);
-    const budget = computeContextBudget({
+    const compactionViewCommitSeq = activeView === null
+      ? 0
+      : (ctx.host.firstCommitSeq(compactionViewKey(cid, activeView.viewId)) ?? 0);
+    const calibrationRatio = resolveInputTokenCalibrationRatio({
+      records: ctx.host.records,
+      conversationId: cid,
+      activeModel: binding.model,
+      activeModelBindingHash: bindingHash,
+      activeCompactionView: activeView,
+      compactionViewCommitSeq,
+      firstCommitSeq: ctx.host.firstCommitSeq,
+    });
+    const effectiveEffort = resolveEffectiveEffort(latestConv.activeBinding);
+    const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
       entry: binding.entry,
       maxOutputTokens: maxOut,
       headroomOverride: latestProfile.context?.headroomTokens,
       messages: budgetMessages,
       ...(tools.length === 0 ? {} : { tools }),
-      ...(latestConv.activeBinding.effort === undefined ? {} : { effort: latestConv.activeBinding.effort }),
+      ...(effectiveEffort === null ? {} : { effort: effectiveEffort }),
+      activeModelKey: binding.model,
+      activeModelBindingHash: bindingHash,
+      calibrationRatio,
     });
     return {
       capabilities,
       messages,
       budget,
+      rawEstimatedInputTokens,
       activeView,
       layer7Notices,
       announcedToolPool,
@@ -731,6 +868,15 @@ export async function prepareFrozenRequest(
     } else {
       signal.addEventListener('abort', onTurnAbort, { once: true });
     }
+    const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
+      ?? conv.activeBinding.turnDurationMs;
+    const remainingTurnMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+    const deadlineTimer = remainingTurnMs !== undefined
+      ? setTimeout(() => {
+          if (!compactionAbort.signal.aborted) compactionAbort.abort(new ServiceError('deadline'));
+        }, Math.max(0, remainingTurnMs))
+      : undefined;
+    deadlineTimer?.unref?.();
     ctx.streamAbort = compactionAbort;
     try {
       await ctx.compaction.runBlocking(
@@ -742,19 +888,30 @@ export async function prepareFrozenRequest(
         ctx.compactionOptions(compactionAbort.signal),
       );
     } catch (error) {
-      if (signal.aborted || ctx.pendingInterrupt !== null || ctx.pendingCancel !== null || ctx.host.isClosing(cid)) {
+      if (signal.aborted || ctx.pendingCancel !== null || ctx.host.isClosing(cid)) {
         throw error;
+      }
+      if (ctx.pendingInterrupt !== null) {
+        throw error;
+      }
+      const postRemainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+      if (postRemainingMs !== undefined && postRemainingMs <= 0) {
+        throw new ServiceError('turn-duration-exceeded', 408, {
+          limit: turnDurationLimit,
+          actual: ctx.quotaTracker.elapsedComputeMs(),
+        });
       }
       // Graceful degradation when foreground payload still fits within physical headroom.
     } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
       signal.removeEventListener('abort', onTurnAbort);
       if (ctx.streamAbort === compactionAbort) ctx.streamAbort = null;
     }
     candidate = buildCandidate();
     if (candidate.budget.remainingInputTokens < 0) {
-      throw new ServiceError('context-budget', 413, {
+      throw new ServiceError('context-overflow', 400, {
         estimatedInputTokens: candidate.budget.estimatedInputTokens,
-        availableInputBudget: candidate.budget.availableInputBudget,
+        availableInputTokens: candidate.budget.availableInputBudget,
       });
     }
   } else if (candidate.budget.ratio >= bgRatio) {
@@ -763,6 +920,7 @@ export async function prepareFrozenRequest(
   }
 
   const latestConv = ctx.host.getConversation(cid)!;
+  const latestEffectiveEffort = resolveEffectiveEffort(latestConv.activeBinding);
   const tools = modelTools(candidate.capabilities.tools);
   const activeScheduling = schedulingEnabled && tools.length > 0;
   const scheduling = activeScheduling ? schedulingTurn.freeze(ctx.host.records, candidate.messages) : undefined;
@@ -778,8 +936,10 @@ export async function prepareFrozenRequest(
     model: binding.model,
     wireModel: binding.entry.wireModelId ?? binding.entry.id,
     providerId: binding.provider.id,
+    modelBindingHash: bindingHash,
+    estimatedInputTokens: candidate.rawEstimatedInputTokens,
     maxOutputTokens: maxOut,
-    ...(latestConv.activeBinding.effort === undefined ? {} : { effort: latestConv.activeBinding.effort }),
+    ...(latestEffectiveEffort === null ? {} : { effort: latestEffectiveEffort }),
     messages: candidate.messages,
     ...(tools.length === 0 ? {} : { tools }),
     budget: candidate.budget,

@@ -34,6 +34,39 @@ function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** O(1) surface-shrink detector: returns `true` iff any profile, model, profile allowed-model,
+ *  instructionPreset, or settlePreset present in `prev` was removed in `next`. */
+function isSurfaceShrunk(prev: HostSurfaceSnapshot, next: HostSurfaceSnapshot): boolean {
+  for (const pid of prev.profiles.keys()) {
+    if (!next.profiles.has(pid)) return true;
+  }
+  for (const modelKey of prev.modelCatalog.keys()) {
+    if (!next.modelCatalog.has(modelKey)) return true;
+  }
+  for (const [pid, prevProfile] of prev.profiles) {
+    const nextProfile = next.profiles.get(pid);
+    if (nextProfile === undefined) return true;
+    const prevAllowed = new Set(prevProfile.models.allowed ?? [prevProfile.models.default]);
+    const nextAllowed = new Set(nextProfile.models.allowed ?? [nextProfile.models.default]);
+    for (const m of prevAllowed) {
+      if (!nextAllowed.has(m)) return true;
+    }
+    if (prevProfile.instructionPresets !== undefined) {
+      const nextInst = nextProfile.instructionPresets;
+      for (const preset of Object.keys(prevProfile.instructionPresets)) {
+        if (nextInst === undefined || !Object.hasOwn(nextInst, preset)) return true;
+      }
+    }
+    if (prevProfile.completion.settlePresets !== undefined) {
+      const nextSettle = nextProfile.completion.settlePresets;
+      for (const preset of Object.keys(prevProfile.completion.settlePresets)) {
+        if (nextSettle === undefined || !Object.hasOwn(nextSettle, preset)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Reader-writer gate coordinating concurrent session opens/creates/forks (readers) with atomic `updateSurface` (writer). */
 export class SurfaceReadWriteGate {
   private activeReaders = 0;
@@ -205,75 +238,102 @@ export async function executeSurfaceUpdate(
           replacedCoreTools: patch.registeredTools !== undefined,
         });
 
-        // Full-branch referential integrity checks across ALL open sessions BEFORE any mutation.
-        // Only reject removals/narrowings introduced by *this* update so a cold-opened incompatible
-        // session never deadlocks unrelated updates.
-        for (const { sid, ctrl } of lockedSessions) {
-          const usedProfiles = ctrl.persistedProfileIdsAllBranches();
-          for (const pendingPid of ctrl.pendingSpawnProfileIds()) {
-            usedProfiles.add(pendingPid);
-          }
-          for (const pid of usedProfiles) {
-            if (prevSurface.profiles.has(pid) && !candidate.profiles.has(pid)) {
-              throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: pid });
+        // Active-branch referential integrity checks across ALL open sessions BEFORE any mutation.
+        // O(1) fast path: skip scanning completely when `!surfaceShrunk` (purely additive / non-shrinking update).
+        // Frozen historical branches are NOT scanned here; `Session.rewind()` enforces target-branch gates on rewind.
+        if (isSurfaceShrunk(prevSurface, candidate)) {
+          for (const { sid, ctrl } of lockedSessions) {
+            const usedProfiles = ctrl.activeBranchProfileIds();
+            for (const pendingPid of ctrl.pendingSpawnProfileIds()) {
+              usedProfiles.add(pendingPid);
             }
-          }
-          for (const ref of ctrl.referencedModelsAllBranches()) {
-            if (prevSurface.modelCatalog.has(ref.model) && !candidate.modelCatalog.has(ref.model)) {
-              throw new ServiceError('model-in-use', 409, {
-                sessionId: sid,
-                conversationId: ref.conversationId,
-                model: ref.model,
-              });
+            for (const pid of usedProfiles) {
+              if (prevSurface.profiles.has(pid) && !candidate.profiles.has(pid)) {
+                throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: pid });
+              }
             }
-            const prevProfile = prevSurface.profiles.get(ref.profileKey);
-            const nextProfile = candidate.profiles.get(ref.profileKey);
-            if (prevProfile !== undefined && nextProfile === undefined) {
-              throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: ref.profileKey });
-            }
-            if (prevProfile !== undefined && nextProfile !== undefined) {
-              const prevAllowed = new Set(prevProfile.models.allowed ?? [prevProfile.models.default]);
-              const nextAllowed = new Set(nextProfile.models.allowed ?? [nextProfile.models.default]);
-              if (prevAllowed.has(ref.model) && !nextAllowed.has(ref.model)) {
+            for (const ref of ctrl.activeBranchReferencedModels()) {
+              if (prevSurface.modelCatalog.has(ref.model) && !candidate.modelCatalog.has(ref.model)) {
                 throw new ServiceError('model-in-use', 409, {
                   sessionId: sid,
                   conversationId: ref.conversationId,
-                  profileId: ref.profileKey,
                   model: ref.model,
                 });
               }
-            }
-          }
-          const presets = ctrl.referencedPresetsAllBranches();
-          for (const ref of presets.instructionPresets) {
-            const prevProfile = prevSurface.profiles.get(ref.profileKey);
-            const nextProfile = candidate.profiles.get(ref.profileKey);
-            if (prevProfile !== undefined && nextProfile !== undefined) {
-              const prevHas = prevProfile.instructionPresets !== undefined && Object.hasOwn(prevProfile.instructionPresets, ref.preset);
-              const nextHas = nextProfile.instructionPresets !== undefined && Object.hasOwn(nextProfile.instructionPresets, ref.preset);
-              if (prevHas && !nextHas) {
-                throw new ServiceError('surface-in-use', 409, {
-                  sessionId: sid,
-                  conversationId: ref.conversationId,
-                  profileId: ref.profileKey,
-                  instructionPreset: ref.preset,
-                });
+              const prevProfile = prevSurface.profiles.get(ref.profileKey);
+              const nextProfile = candidate.profiles.get(ref.profileKey);
+              if (prevProfile !== undefined && nextProfile === undefined) {
+                throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: ref.profileKey });
+              }
+              if (prevProfile !== undefined && nextProfile !== undefined) {
+                const prevAllowed = new Set(prevProfile.models.allowed ?? [prevProfile.models.default]);
+                const nextAllowed = new Set(nextProfile.models.allowed ?? [nextProfile.models.default]);
+                if (prevAllowed.has(ref.model) && !nextAllowed.has(ref.model)) {
+                  throw new ServiceError('model-in-use', 409, {
+                    sessionId: sid,
+                    conversationId: ref.conversationId,
+                    profileId: ref.profileKey,
+                    model: ref.model,
+                  });
+                }
               }
             }
-          }
-          for (const ref of presets.settlePresets) {
-            const prevProfile = prevSurface.profiles.get(ref.profileKey);
-            const nextProfile = candidate.profiles.get(ref.profileKey);
-            if (prevProfile !== undefined && nextProfile !== undefined) {
-              const prevHas = prevProfile.completion.settlePresets !== undefined && Object.hasOwn(prevProfile.completion.settlePresets, ref.preset);
-              const nextHas = nextProfile.completion.settlePresets !== undefined && Object.hasOwn(nextProfile.completion.settlePresets, ref.preset);
-              if (prevHas && !nextHas) {
-                throw new ServiceError('surface-in-use', 409, {
+            for (const pending of ctrl.pendingSpawnModels()) {
+              if (prevSurface.modelCatalog.has(pending.model) && !candidate.modelCatalog.has(pending.model)) {
+                throw new ServiceError('model-in-use', 409, {
                   sessionId: sid,
-                  conversationId: ref.conversationId,
-                  profileId: ref.profileKey,
-                  settlePreset: ref.preset,
+                  profileId: pending.profileKey,
+                  model: pending.model,
                 });
+              }
+              const prevProfile = prevSurface.profiles.get(pending.profileKey);
+              const nextProfile = candidate.profiles.get(pending.profileKey);
+              if (prevProfile !== undefined && nextProfile === undefined) {
+                throw new ServiceError('surface-in-use', 409, { sessionId: sid, profileId: pending.profileKey });
+              }
+              if (prevProfile !== undefined && nextProfile !== undefined) {
+                const prevAllowed = new Set(prevProfile.models.allowed ?? [prevProfile.models.default]);
+                const nextAllowed = new Set(nextProfile.models.allowed ?? [nextProfile.models.default]);
+                if (prevAllowed.has(pending.model) && !nextAllowed.has(pending.model)) {
+                  throw new ServiceError('model-in-use', 409, {
+                    sessionId: sid,
+                    profileId: pending.profileKey,
+                    model: pending.model,
+                  });
+                }
+              }
+            }
+            const presets = ctrl.activeBranchReferencedPresets();
+            for (const ref of presets.instructionPresets) {
+              const prevProfile = prevSurface.profiles.get(ref.profileKey);
+              const nextProfile = candidate.profiles.get(ref.profileKey);
+              if (prevProfile !== undefined && nextProfile !== undefined) {
+                const prevHas = prevProfile.instructionPresets !== undefined && Object.hasOwn(prevProfile.instructionPresets, ref.preset);
+                const nextHas = nextProfile.instructionPresets !== undefined && Object.hasOwn(nextProfile.instructionPresets, ref.preset);
+                if (prevHas && !nextHas) {
+                  throw new ServiceError('surface-in-use', 409, {
+                    sessionId: sid,
+                    conversationId: ref.conversationId,
+                    profileId: ref.profileKey,
+                    instructionPreset: ref.preset,
+                  });
+                }
+              }
+            }
+            for (const ref of presets.settlePresets) {
+              const prevProfile = prevSurface.profiles.get(ref.profileKey);
+              const nextProfile = candidate.profiles.get(ref.profileKey);
+              if (prevProfile !== undefined && nextProfile !== undefined) {
+                const prevHas = prevProfile.completion.settlePresets !== undefined && Object.hasOwn(prevProfile.completion.settlePresets, ref.preset);
+                const nextHas = nextProfile.completion.settlePresets !== undefined && Object.hasOwn(nextProfile.completion.settlePresets, ref.preset);
+                if (prevHas && !nextHas) {
+                  throw new ServiceError('surface-in-use', 409, {
+                    sessionId: sid,
+                    conversationId: ref.conversationId,
+                    profileId: ref.profileKey,
+                    settlePreset: ref.preset,
+                  });
+                }
               }
             }
           }

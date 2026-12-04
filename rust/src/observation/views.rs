@@ -5,12 +5,17 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::definitions::ProfileDefinition;
+use crate::definitions::provider::model_binding_hash;
 use crate::runtime::context::messages::{assemble_system_prompt, build_model_messages_for_model};
 use crate::runtime::context::units::build_logical_units;
 use crate::runtime::context::request::{
     append_layer7_notices, build_layer7_notices, build_wire_payload,
 };
-use crate::runtime::context::selection::{lookup_catalog_model, resolve_context_budget};
+use crate::runtime::context::selection::{
+    effective_binding_values, lookup_catalog_model, resolve_context_budget,
+    resolve_effective_effort,
+};
 use crate::surface::skills::{evaluate_skill_disclosure, load_active_skills};
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::registry::evaluate_conversation_tools;
@@ -89,6 +94,7 @@ pub(crate) fn project_conversation_activity(
     records: &BTreeMap<String, Value>,
     conversation_id: &str,
     live_phase: Option<&str>,
+    profiles: Option<&BTreeMap<String, ProfileDefinition>>,
 ) -> Value {
     let conv = records
         .get(&format!("{CONVERSATION_PREFIX}{conversation_id}"))
@@ -109,14 +115,24 @@ pub(crate) fn project_conversation_activity(
         })
     };
     let board = load_task_board(records, conversation_id);
+    let prof = profiles.and_then(|pm| {
+        conv["profileKey"]
+            .as_str()
+            .and_then(|pk| pm.get(pk))
+    });
+    let (eff_model, eff_effort, _) = effective_binding_values(conv, prof);
     let mut out = json!({
         "conversationId": conversation_id,
         "lifecycle": lifecycle,
         "phase": phase,
+        "model": eff_model,
         "activeTurnId": active_turn.and_then(|t| t["turnId"].as_str()),
         "activeHeadline": board.as_ref().map(|b| b["activeHeadline"].clone()).unwrap_or(Value::Null),
         "pendingInteractions": pending.iter().filter_map(|p| p["interactionId"].as_str()).collect::<Vec<_>>(),
     });
+    if let Some(eff) = eff_effort {
+        out["effort"] = json!(eff);
+    }
     if let Some(ref b) = board {
         out["taskBoard"] = b["summary"].clone();
     }
@@ -134,6 +150,7 @@ pub(crate) fn project_watch_snapshot(
     session_id: &str,
     commit_seq: u64,
     conversation_id: Option<&str>,
+    profiles: Option<&BTreeMap<String, ProfileDefinition>>,
     phase_lookup: impl Fn(&str) -> Option<String>,
 ) -> Value {
     let meta = records.get(SESSION_META_KEY).unwrap_or(&Value::Null);
@@ -141,7 +158,7 @@ pub(crate) fn project_watch_snapshot(
 
     if let Some(cid) = conversation_id {
         let phase = phase_lookup(cid);
-        let act = project_conversation_activity(records, cid, phase.as_deref());
+        let act = project_conversation_activity(records, cid, phase.as_deref(), profiles);
         let mut out = json!({
             "type": "snapshot",
             "sessionId": session_id,
@@ -150,11 +167,15 @@ pub(crate) fn project_watch_snapshot(
             "foregroundConversationId": fg,
             "lifecycle": act["lifecycle"],
             "phase": act["phase"],
+            "model": act["model"],
             "activeTurnId": act["activeTurnId"],
             "activeHeadline": act["activeHeadline"],
             "pendingInteractions": act["pendingInteractions"],
             "conversations": [act],
         });
+        if let Some(eff) = out["conversations"][0].get("effort").cloned() {
+            out["effort"] = eff;
+        }
         if let Some(tb) = out["conversations"][0].get("taskBoard").cloned() {
             out["taskBoard"] = tb;
         }
@@ -174,7 +195,12 @@ pub(crate) fn project_watch_snapshot(
         }
         let cid = val["conversationId"].as_str().unwrap_or_default();
         let phase = phase_lookup(cid);
-        convs.push(project_conversation_activity(records, cid, phase.as_deref()));
+        convs.push(project_conversation_activity(
+            records,
+            cid,
+            phase.as_deref(),
+            profiles,
+        ));
     }
     let pending = load_interactions(records, None, Some("pending"));
     json!({
@@ -218,20 +244,14 @@ pub(crate) fn project_context_budget(
     let model_key = active_binding["model"]
         .as_str()
         .unwrap_or(&profile.models.default);
-    let (_provider, model_entry) = lookup_catalog_model(surface.providers(), model_key)?;
+    let (raw_provider, model_entry) = lookup_catalog_model(surface.providers(), model_key)?;
+    let active_binding_hash = model_binding_hash(model_key, raw_provider, model_entry);
     let entry_max = model_entry["maxOutputTokens"].as_u64().unwrap_or(4096);
     let resolved_max_out = active_binding["maxOutputTokens"]
         .as_u64()
-        .or(profile.models.max_output_tokens)
+        .or_else(|| profile.models.max_output_tokens.map(|p| p.min(entry_max)))
         .unwrap_or(entry_max);
-    let effort: Option<&str> = if active_binding
-        .as_object()
-        .is_some_and(|m| m.contains_key("effort"))
-    {
-        active_binding["effort"].as_str()
-    } else {
-        profile.models.default_effort.as_deref()
-    };
+    let effort: Option<&str> = resolve_effective_effort(active_binding);
 
     let budget = resolve_context_budget(profile, model_entry, resolved_max_out);
     let has_compact = comp
@@ -265,6 +285,7 @@ pub(crate) fn project_context_budget(
         &loaded_skills,
         skill_disc.catalog_text.as_deref(),
         assembled.can_spawn,
+        assembled.can_configure,
         assembled.can_manage_children,
         assembled.can_comm,
         assembled.has_submit_output,
@@ -285,6 +306,7 @@ pub(crate) fn project_context_budget(
         Some(artifacts_dir),
         model_supports_image(model_entry),
         Some(model_key),
+        Some(&active_binding_hash),
     )?;
     // Single shared Layer 7 notice projection (`[task_board_notice, tool_changes_notice]`).
     let layer7_notices = build_layer7_notices(
@@ -308,8 +330,21 @@ pub(crate) fn project_context_budget(
         effort,
         None,
         None,
+        Some(model_key),
+        Some(&active_binding_hash),
     );
-    let estimated = estimate_input_tokens(&payload) as i64;
+    let raw_estimated = estimate_input_tokens(&payload) as u64;
+    let cal_ratio = journal.resolve_input_token_calibration_ratio(
+        conversation_id,
+        model_key,
+        Some(&active_binding_hash),
+        comp.as_ref(),
+    );
+    let estimated = if cal_ratio > 1.0 {
+        ((raw_estimated as f64) * cal_ratio).ceil() as i64
+    } else {
+        raw_estimated as i64
+    };
     let avail = budget.available_input_tokens as i64;
     let remaining = avail - estimated;
     let ratio = (estimated as f64) / (budget.available_input_tokens.max(1) as f64);

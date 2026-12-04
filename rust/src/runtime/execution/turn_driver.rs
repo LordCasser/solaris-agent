@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
-use crate::definitions::{BoxFuture, SettleCandidate, ToolDefinition};
+use crate::definitions::{BoxFuture, ConversationConfigurePatch, SettleCandidate, ToolDefinition};
 use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::attempt_change;
@@ -64,6 +64,12 @@ pub(crate) trait ExecutionHost: Send + Sync {
         request_id: Option<String>,
     ) -> BoxFuture<Result<Value>>;
     fn close_conversation(&self, caller_id: String, cid: String) -> BoxFuture<Result<Value>>;
+    fn configure_conversation(
+        &self,
+        caller_id: String,
+        cid: String,
+        patch: ConversationConfigurePatch,
+    ) -> BoxFuture<Result<Value>>;
     fn resolve_observe_targets(&self, caller_id: &str, requested: Option<&[String]>)
         -> Vec<String>;
     fn snapshot_observe_item(&self, caller_id: &str, cid: &str) -> Option<Value>;
@@ -370,6 +376,17 @@ impl ConversationTurnDriver {
             return true;
         }
         g.steer_queue.iter().any(|s| s.has_message)
+    }
+
+    /// `wait_for_round` preemption predicate: interruptive boundaries (`cancel` / `interrupt` /
+    /// message-bearing `steer`) OR a wakeable inbox message (NEVER config-only `steer`).
+    pub(crate) fn has_interruptive_boundary_or_inbox(&self) -> bool {
+        if self.has_interruptive_boundary() {
+            return true;
+        }
+        self.core
+            .with_state(|st| Ok(has_wakeable_inbox(st.journal.working_set(), &self.cid)))
+            .unwrap_or(false)
     }
 
     /// Phase 1 (pure in-memory, safe under `Session::with_state`): stage steer into `steer_queue`.

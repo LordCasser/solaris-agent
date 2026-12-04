@@ -12,7 +12,8 @@ use crate::definitions::{
 use crate::records::conversation::ConversationToolPool;
 use crate::runtime::tools::builtin_catalog::{
     build_ask_user_tool, build_background_task_tool, build_conversation_ask_tool,
-    build_conversation_cancel_tool, build_conversation_close_tool, build_conversation_observe_tool,
+    build_conversation_cancel_tool, build_conversation_close_tool,
+    build_conversation_configure_tool, build_conversation_observe_tool,
     build_conversation_send_tool, build_conversation_spawn_tool, build_load_skill_tool,
     build_read_artifact_tool, build_recall_context_tool, build_search_skills_tool,
     build_search_tools_tool, build_task_board_tool,
@@ -346,16 +347,17 @@ pub(crate) fn evaluate_conversation_tools(
             && v.is_object()
             && v["parentId"].as_str() == Some(cid)
     });
-    let (can_spawn, can_manage_children, can_comm) = match &profile.delegation {
+    let (can_spawn, can_configure, can_manage_children, can_comm) = match &profile.delegation {
         Some(deleg) => {
             let spawn = rem_depth > 0
                 && deleg.max_active_children > 0
                 && !deleg.allowed_profiles.is_empty();
             let manage = spawn || has_any_descendants;
+            let configure = deleg.allow_configure == Some(true) && manage;
             let comm = deleg.allow_communication == Some(true) || manage;
-            (spawn, manage, comm)
+            (spawn, configure, manage, comm)
         }
-        None => (false, false, false),
+        None => (false, false, false, false),
     };
 
     let discovery_always = profile.effective_tool_pool().discovery == ToolDiscoveryMode::Always;
@@ -401,6 +403,9 @@ pub(crate) fn evaluate_conversation_tools(
 
     if can_spawn {
         seg2_builtins.push(build_conversation_spawn_tool());
+    }
+    if can_configure {
+        seg2_builtins.push(build_conversation_configure_tool());
     }
     if can_manage_children {
         seg2_builtins.push(build_conversation_cancel_tool());
@@ -553,6 +558,7 @@ pub(crate) fn evaluate_conversation_tools(
         has_submit_output,
         has_search_tools,
         can_spawn,
+        can_configure,
         can_manage_children,
         can_comm,
         has_ask_user,

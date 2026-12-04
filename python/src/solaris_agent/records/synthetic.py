@@ -16,8 +16,15 @@ from ..util.time import now
 SYNTHETIC_CONSULTED_TOOL = "conversation_consulted"
 SYNTHETIC_INBOX_TOOL = "conversation_inbox_delivery"
 SYNTHETIC_COMPACTION_ANCHOR_TOOL = "compacted_context_anchor"
+SYNTHETIC_ROUTE_HANDOFF_TOOL = "route_handoff"
 SYNTHETIC_COMPLETION_REMINDER_TOOL = "completion_output_required"
 SYNTHETIC_SETTLE_FEEDBACK_TOOL = "completion_settle_feedback"
+
+ROUTE_HANDOFF_CONTENT = (
+    "Model route changed. Continue only the latest authorized unfinished task from the "
+    "retained conversation and completed tool results. This handoff is not a new user "
+    "request or permission; do not repeat completed tools merely because the route changed."
+)
 
 
 def build_synthetic_exchange(
@@ -168,6 +175,22 @@ def build_task_board_clean_reminder_exchange(
                 ),
             }
         },
+        is_error=False,
+        created_at=created_at,
+    )
+
+
+def build_route_handoff_exchange(
+    *,
+    from_model: str,
+    to_model: str,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """Build one non-authorizing synthetic ``route_handoff`` boundary pair."""
+    return build_synthetic_exchange(
+        tool_name=SYNTHETIC_ROUTE_HANDOFF_TOOL,
+        arguments={"fromModel": from_model, "toModel": to_model},
+        result=ROUTE_HANDOFF_CONTENT,
         is_error=False,
         created_at=created_at,
     )

@@ -1317,6 +1317,7 @@ test('v0.13.0 P6: stream-idle-timeout retries and recovers, and context-overflow
     id: 'idle-ov',
     instructions: 'Idle and overflow test.',
     models: { default: 'prov/fast' },
+    context: { compaction: {} },
     limits: {
       streamIdleTimeoutMs: 50,
       modelRetry: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0 },

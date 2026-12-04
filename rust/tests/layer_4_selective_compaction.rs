@@ -28,6 +28,7 @@ async fn layer_4_selective_compaction_recall_context_and_rewind_inheritance() {
             blocking_limit_ratio: Some(0.95),
             model: Some("prov/compact".into()),
             tools_mode: None,
+            ..Default::default()
         }),
         recall_synthesis: Some(false),
         ..Default::default()

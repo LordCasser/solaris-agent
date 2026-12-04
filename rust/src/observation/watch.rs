@@ -10,12 +10,14 @@ use futures_util::Stream;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use crate::definitions::ProfileDefinition;
 use crate::errors::{Error, Result};
 use crate::observation::indexed::{
     build_tool_schedule_view, extract_call_id, inspect_call_arguments_meta,
 };
 use crate::records::conversation::{conversation_key, parse_turn_key};
 use crate::records::task_board::parse_task_board_key;
+use crate::runtime::context::selection::effective_binding_values;
 use crate::runtime::host::WatchEventSink;
 
 pub const MAX_WATCH_QUEUE_ITEMS: usize = 128;
@@ -213,6 +215,7 @@ fn extract_valid_final_fields(val: &Value) -> Option<Vec<Value>> {
 pub(crate) fn derive_commit_watch_events(
     prev_records: &BTreeMap<String, Value>,
     prev_attempt_statuses: &HashMap<String, String>,
+    profiles: Option<&BTreeMap<String, ProfileDefinition>>,
     changes: &[Value],
     commit_seq: u64,
 ) -> Vec<Value> {
@@ -327,6 +330,41 @@ pub(crate) fn derive_commit_watch_events(
                     ev["pauseNote"] = pn.clone();
                 }
                 conv_state_events.push(ev);
+            }
+            if let Some(p) = prev {
+                let prof = profiles.and_then(|pm| {
+                    val["profileKey"]
+                        .as_str()
+                        .and_then(|pk| pm.get(pk))
+                });
+                let (prev_model, prev_effort, prev_max_out) = effective_binding_values(p, prof);
+                let (next_model, next_effort, next_max_out) = effective_binding_values(val, prof);
+                let mut changed_fields: Vec<&'static str> = Vec::new();
+                if prev_effort != next_effort {
+                    changed_fields.push("effort");
+                }
+                if prev_max_out != next_max_out {
+                    changed_fields.push("maxOutputTokens");
+                }
+                if prev_model != next_model {
+                    changed_fields.push("model");
+                }
+                if !changed_fields.is_empty() {
+                    let mut bev = json!({
+                        "type": "conversation_binding",
+                        "commitSeq": commit_seq,
+                        "conversationId": cid,
+                        "model": next_model,
+                        "changedFields": changed_fields,
+                    });
+                    if let Some(ref eff) = next_effort {
+                        bev["effort"] = json!(eff);
+                    }
+                    if let Some(mo) = next_max_out {
+                        bev["maxOutputTokens"] = json!(mo);
+                    }
+                    conv_state_events.push(bev);
+                }
             }
         } else if id.starts_with("call:") {
             let mut ev = json!({
@@ -475,10 +513,17 @@ impl WatchEventSink for WatchHub {
         &self,
         prev_records: &BTreeMap<String, Value>,
         prev_attempt_statuses: &HashMap<String, String>,
+        profiles: Option<&BTreeMap<String, ProfileDefinition>>,
         changes: &[Value],
         commit_seq: u64,
     ) -> Vec<Value> {
-        derive_commit_watch_events(prev_records, prev_attempt_statuses, changes, commit_seq)
+        derive_commit_watch_events(
+            prev_records,
+            prev_attempt_statuses,
+            profiles,
+            changes,
+            commit_seq,
+        )
     }
 
     fn emit(&self, event: Value) {

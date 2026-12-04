@@ -30,8 +30,12 @@ fn tool_messages_use_provider_wire_names() {
 #[test]
 fn assistant_history_replays_only_typed_reasoning_as_provider_reasoning_content() {
     let payload = json!({
+        "activeModelKey": "ds/deepseek-reasoner",
+        "activeModelBindingHash": "hash_a",
         "messages":[{
             "role":"assistant",
+            "model":"ds/deepseek-reasoner",
+            "modelBindingHash":"hash_a",
             "content":"answer",
             "blocks":[{"type":"text","text":"answer"},{"type":"reasoning","text":"because"}],
             "toolCalls":[{"id":"c","name":"lookup","arguments":"{}"}]
@@ -44,6 +48,36 @@ fn assistant_history_replays_only_typed_reasoning_as_provider_reasoning_content(
             "content":"answer",
             "tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}],
             "reasoning_content":"because"
+        }]})
+    );
+    // Foreign modelBindingHash on same key MUST strip reasoning_content and skip empty assistant step!
+    let foreign_payload = json!({
+        "activeModelKey": "ds/deepseek-reasoner",
+        "activeModelBindingHash": "hash_b",
+        "messages":[
+            {
+                "role":"assistant",
+                "model":"ds/deepseek-reasoner",
+                "modelBindingHash":"hash_a",
+                "content":"",
+                "blocks":[{"type":"reasoning","text":"only-thought"}]
+            },
+            {
+                "role":"assistant",
+                "model":"ds/deepseek-reasoner",
+                "modelBindingHash":"hash_a",
+                "content":"answer",
+                "blocks":[{"type":"text","text":"answer"},{"type":"reasoning","text":"secret"}],
+                "toolCalls":[{"id":"c","name":"lookup","arguments":"{}"}]
+            }
+        ]
+    });
+    assert_eq!(
+        wire_input(&foreign_payload),
+        json!({"messages":[{
+            "role":"assistant",
+            "content":"answer",
+            "tool_calls":[{"id":"c","type":"function","function":{"name":"lookup","arguments":"{}"}}]
         }]})
     );
 }
@@ -1084,6 +1118,7 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
     //    mid-history multimodal `tool_scheduling_results`, and trailing Layer 7 notices.
     let payload = json!({
         "model": "deepseek-reasoner",
+        "activeModelKey": "ds/deepseek-reasoner",
         "maxOutputTokens": 2048,
         "tools": [
             {"name": "read_file", "description": "Read file", "parameters": {"type": "object"}}
@@ -1105,6 +1140,7 @@ fn post_compaction_and_synthetic_tool_pairs_project_to_user_with_multimodal_and_
             },
             {
                 "role": "assistant",
+                "model": "ds/deepseek-reasoner",
                 "content": "",
                 "blocks": [{"type": "reasoning", "text": "check file"}],
                 "toolCalls": [{"id": "real_1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}],

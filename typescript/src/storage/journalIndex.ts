@@ -23,8 +23,8 @@ import type {
 } from '../records/metaIndex.js';
 import { canonicalJson, isJsonObject } from '../util/json.js';
 
-export const INDEX_VERSION = 4;
-export const VALIDATION_FAMILY = 'journal-dense-v4';
+export const INDEX_VERSION = 5;
+export const VALIDATION_FAMILY = 'journal-dense-v5';
 export const PUBLISH_PENDING_BYTES = 1024 * 1024;
 export const PUBLISH_PENDING_BATCHES = 128;
 
@@ -253,6 +253,15 @@ function validateRequestMeta(raw: unknown): RequestMeta {
   if (raw.hasAnnouncedToolPool !== undefined && raw.hasAnnouncedToolPool !== true) throw new Error('request pool');
   if (raw.createdAt !== undefined && typeof raw.createdAt !== 'string') throw new Error('request createdAt');
   if (raw.replaces !== undefined && typeof raw.replaces !== 'string') throw new Error('request replaces');
+  if (
+    raw.estimatedInputTokens !== undefined
+    && (typeof raw.estimatedInputTokens !== 'number' || !Number.isSafeInteger(raw.estimatedInputTokens) || raw.estimatedInputTokens < 0)
+  ) {
+    throw new Error('request estimatedInputTokens');
+  }
+  if (raw.modelBindingHash !== undefined && typeof raw.modelBindingHash !== 'string') {
+    throw new Error('request modelBindingHash');
+  }
   return raw as unknown as RequestMeta;
 }
 

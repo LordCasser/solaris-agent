@@ -4,11 +4,177 @@
 //! depending only on `definitions::LAYER7_NOTICE_NAMES` + `std` + `serde_json`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::definitions::LAYER7_NOTICE_NAMES;
+
+pub(crate) const WIRE_RAW_ARGUMENTS_FALLBACK_BYTES: usize = 8_192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WireProtocol {
+    ChatCompletions,
+    OpenaiResponses,
+    AnthropicMessages,
+}
+
+/// UTF-8 codepoint-safe prefix bounded to `<= max_bytes` bytes (zero `unsafe`).
+pub(crate) fn utf8_codepoint_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Protocol-specific legality check for outbound real tool call IDs.
+pub(crate) fn is_valid_protocol_tool_id(id: &str, protocol: WireProtocol) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    match protocol {
+        WireProtocol::AnthropicMessages => {
+            id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        WireProtocol::ChatCompletions => id.chars().count() <= 40,
+        WireProtocol::OpenaiResponses => id.chars().count() <= 64,
+    }
+}
+
+/// Deterministic outbound tool ID compliance map (Step 2 of the fixed 4-step L2 pipeline).
+///
+/// - Scans ONLY real non-synthetic `assistant.toolCalls[].id` and real non-synthetic `role: "tool"`
+///   `callId` values using identical `SyntheticCallsMap` tracking so synthetic IDs never trigger
+///   the slow path.
+/// - Zero-allocation fast path: returns an empty map when every real tool ID is already valid.
+/// - Slow path: maps each invalid real ID in encounter order to `tc_<sha256_24>` (resolving
+///   collisions against `reserved ∪ allocated` with `_1`, `_2`, ...).
+pub(crate) fn build_protocol_tool_id_map(
+    source_msgs: &[Value],
+    protocol: WireProtocol,
+) -> HashMap<String, String> {
+    let mut synthetic_calls = SyntheticCallsMap::new();
+    let mut real_ids_order: Vec<String> = Vec::new();
+    let mut reserved: HashSet<String> = HashSet::new();
+
+    for msg in source_msgs {
+        let role = msg.get("role").and_then(Value::as_str);
+        match role {
+            Some("assistant") => {
+                let is_synthetic = msg.get("synthetic").and_then(Value::as_bool) == Some(true);
+                let tcs = msg.get("toolCalls").and_then(Value::as_array);
+                let has_tool_calls = tcs.is_some_and(|calls| !calls.is_empty());
+                if is_synthetic && has_tool_calls {
+                    if let Some(calls) = tcs {
+                        record_synthetic_calls(calls, &mut synthetic_calls);
+                    }
+                    continue;
+                }
+                if let Some(calls) = tcs {
+                    clear_real_tool_calls(calls, &mut synthetic_calls);
+                    for tc in calls {
+                        if let Some(id) = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if reserved.insert(id.to_owned()) {
+                                real_ids_order.push(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Some("tool") => {
+                if resolve_synthetic_tool_projection(msg, "", &mut synthetic_calls).is_some() {
+                    continue;
+                }
+                if let Some(cid) = msg
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if reserved.insert(cid.to_owned()) {
+                        real_ids_order.push(cid.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if real_ids_order
+        .iter()
+        .all(|id| is_valid_protocol_tool_id(id, protocol))
+    {
+        return HashMap::new();
+    }
+
+    let mut mapping: HashMap<String, String> = HashMap::new();
+    let mut allocated: HashSet<String> = HashSet::new();
+    for id in real_ids_order {
+        if is_valid_protocol_tool_id(&id, protocol) || mapping.contains_key(&id) {
+            continue;
+        }
+        let hex = format!("{:x}", Sha256::digest(id.as_bytes()));
+        let base = format!("tc_{}", &hex[..24]);
+        let mut cand = base.clone();
+        let mut suffix = 1u64;
+        while reserved.contains(&cand) || allocated.contains(&cand) {
+            cand = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        allocated.insert(cand.clone());
+        mapping.insert(id, cand);
+    }
+    mapping
+}
+
+/// Resolve an outbound tool call ID through `tool_id_map`.
+pub(crate) fn map_wire_tool_id<'a>(
+    raw_id: &'a str,
+    tool_id_map: &'a HashMap<String, String>,
+) -> &'a str {
+    tool_id_map
+        .get(raw_id)
+        .map(String::as_str)
+        .unwrap_or(raw_id)
+}
+
+/// Sanitize historical `toolCalls[].arguments` for strict wire transmission (`chat-completions`
+/// and `openai-responses`):
+/// - Empty/whitespace -> `"{}"`
+/// - Valid finite RFC 8259 JSON object string -> verbatim passthrough (preserves KV cache bytes)
+/// - Valid non-object JSON -> `{"_value": parsed}`
+/// - Malformed/truncated/non-finite JSON -> `{"_raw": utf8_codepoint_prefix(raw, 8192)}`
+pub(crate) fn sanitize_wire_tool_arguments(raw: Option<&Value>) -> String {
+    match raw {
+        None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::Object(_)) => raw.unwrap().to_string(),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                return "{}".to_owned();
+            }
+            match serde_json::from_str::<Value>(s) {
+                Ok(Value::Object(_)) => s.clone(),
+                Ok(non_object) => json!({"_value": non_object}).to_string(),
+                Err(_) => {
+                    json!({"_raw": utf8_codepoint_prefix(s, WIRE_RAW_ARGUMENTS_FALLBACK_BYTES)})
+                        .to_string()
+                }
+            }
+        }
+        Some(other) => json!({"_value": other}).to_string(),
+    }
+}
 
 /// Map from synthetic tool call ID -> `(tool_name, raw_arguments)` used while projecting
 /// paired `synthetic: true` assistant/tool exchanges onto outbound `user` messages.

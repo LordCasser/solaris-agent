@@ -421,12 +421,13 @@ impl Session {
             }
             let reconcile = |target_snap: &BTreeMap<String, Value>| -> Result<Option<Value>> {
                 // 1. Validate active-branch referential integrity on target snapshot BEFORE appending!
+                // v0.18.0: unified `409 implementation-incompatible` across missing profiles, models, and presets.
                 let integrity = check_active_branch_referential_integrity(
                     target_snap,
                     &surface.profiles,
                     &surface.providers,
                 );
-                if let Some(err) = integrity.first_error() {
+                if let Some(err) = integrity.into_incompatible_error() {
                     return Err(err);
                 }
                 let target_root_pid = target_snap

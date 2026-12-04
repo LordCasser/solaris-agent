@@ -237,6 +237,79 @@ function isContextOverflowCode(code: string | undefined): boolean {
   );
 }
 
+const GENERIC_OVERFLOW_ERROR_TOKENS: ReadonlySet<string> = new Set([
+  'invalid_request_error',
+  'request_too_large',
+  'bad_request',
+  'api_error',
+]);
+
+const OVERFLOW_HIGH_CONFIDENCE_PHRASES: readonly string[] = [
+  'context length exceeded',
+  'maximum context length',
+  'prompt is too long',
+  'exceeds the context window',
+  'exceeds context limit',
+  'exceed context limit',
+  'context window exceeded',
+  'input is too long',
+  'request exceeds the maximum size',
+  'request size exceeds',
+];
+
+const OVERFLOW_GUARDED_PHRASES: readonly string[] = [
+  'too many tokens',
+  'token limit exceeded',
+  'request too large',
+];
+
+const OVERFLOW_EXCLUSION_TOKENS: readonly string[] = [
+  'per minute',
+  'tpm',
+  'rpm',
+  'daily',
+  'quota',
+  'max_tokens',
+  'max_output_tokens',
+  'max_completion_tokens',
+];
+
+function matchesContextOverflowPhrase(message: string): boolean {
+  const lower = message.toLowerCase();
+  for (const phrase of OVERFLOW_HIGH_CONFIDENCE_PHRASES) {
+    if (lower.includes(phrase)) return true;
+  }
+  if (lower.includes(' tokens >') && (lower.includes('maximum') || lower.includes('limit'))) {
+    return true;
+  }
+  let matchedGuarded = false;
+  for (const phrase of OVERFLOW_GUARDED_PHRASES) {
+    if (lower.includes(phrase)) {
+      matchedGuarded = true;
+      break;
+    }
+  }
+  if (!matchedGuarded) return false;
+  for (const exclusion of OVERFLOW_EXCLUSION_TOKENS) {
+    if (lower.includes(exclusion)) return false;
+  }
+  return true;
+}
+
+/** Pure in-memory context-overflow message classifier (zero persistence, zero prose exposure). */
+function isContextOverflowMessage(error: Record<string, unknown>, isFlatEnvelope: boolean): boolean {
+  if (typeof error.message !== 'string' || error.message.length === 0) return false;
+  if (embeddedStatus(error) !== undefined) return false;
+  if (typeof error.code === 'number' && error.code !== 400 && error.code !== 413) return false;
+  const typeCandidate = isFlatEnvelope && error.type === 'error' ? undefined : error.type;
+  for (const candidate of [error.code, error.error_type, typeCandidate]) {
+    if (typeof candidate !== 'string' || candidate.length === 0) continue;
+    if (candidate === '400' || candidate === '413') continue;
+    if (!GENERIC_OVERFLOW_ERROR_TOKENS.has(candidate.toLowerCase())) return false;
+  }
+  return matchesContextOverflowPhrase(error.message);
+}
+
 export function responseError(status: number, code: string | undefined): ModelError {
   if (status === 407) return new ModelError('invalid-request', false, 0);
   if (isContextOverflowCode(code)) return new ModelError('context-overflow', false, 0);
@@ -287,19 +360,27 @@ function fromErrorObject(
   bytes: number,
 ): ModelError {
   const placed = tokenClass(error, isFlatEnvelope);
-  if (placed) {
+  if (placed && placed.code !== 'model-error') {
     if (placed.code === 'transport') {
       return transportError('non-sse-error-token', started, { bytes });
     }
     return new ModelError(placed.code, placed.retryable, 0);
   }
-  const embedded = embeddedStatus(error);
-  if (embedded !== undefined) {
-    const failure = responseError(embedded, undefined);
-    if (failure.code === 'transport') {
-      return transportError('non-sse-embedded-status', started, { bytes, status: embedded });
+  if (!placed) {
+    const embedded = embeddedStatus(error);
+    if (embedded !== undefined) {
+      const failure = responseError(embedded, undefined);
+      if (failure.code === 'transport') {
+        return transportError('non-sse-embedded-status', started, { bytes, status: embedded });
+      }
+      return failure;
     }
-    return failure;
+  }
+  if (isContextOverflowMessage(error, isFlatEnvelope)) {
+    return new ModelError('context-overflow', false, 0);
+  }
+  if (placed) {
+    return new ModelError(placed.code, placed.retryable, 0);
   }
   return responseError(status, undefined);
 }
@@ -313,6 +394,12 @@ export function streamError(
 ): ModelError {
   if (!isRecord(value)) return new ModelError('model-error', false, 0);
   const placed = tokenClass(value, isFlatEnvelope);
+  if (placed && placed.code !== 'model-error') {
+    if (placed.code === 'transport') {
+      return transportError('sse-error-token', started, { bytes });
+    }
+    return new ModelError(placed.code, placed.retryable, 0);
+  }
   if (!placed) {
     const embedded = embeddedStatus(value);
     if (embedded !== undefined) {
@@ -322,13 +409,14 @@ export function streamError(
       }
       return failure;
     }
-    return new ModelError('model-error', false, 0, upstreamDiagnostic(value, isFlatEnvelope));
   }
-  if (placed.code === 'transport') {
-    return transportError('sse-error-token', started, { bytes });
+  if (isContextOverflowMessage(value, isFlatEnvelope)) {
+    return new ModelError('context-overflow', false, 0);
   }
-  const details = placed.code === 'model-error' ? upstreamDiagnostic(value, isFlatEnvelope) : undefined;
-  return new ModelError(placed.code, placed.retryable, 0, details);
+  if (placed) {
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDiagnostic(value, isFlatEnvelope));
+  }
+  return new ModelError('model-error', false, 0, upstreamDiagnostic(value, isFlatEnvelope));
 }
 
 function boundedText(sample: Buffer, truncated: boolean): string | undefined {
@@ -455,9 +543,20 @@ async function readBoundedNonOkBody(response: Response, limit: number): Promise<
   return total > 0 ? Buffer.concat(chunks) : undefined;
 }
 
-function extractNonOkErrorCode(obj: Record<string, unknown>, isFlatEnvelope: boolean): string | undefined {
+function extractNonOkErrorCode(
+  obj: Record<string, unknown>,
+  isFlatEnvelope: boolean,
+  status: number,
+): string | undefined {
   const placed = tokenClass(obj, isFlatEnvelope);
   if (placed?.code === 'context-overflow') return 'context_overflow';
+  if (
+    (status === 400 || status === 413)
+    && (placed === undefined || placed.code === 'model-error')
+    && isContextOverflowMessage(obj, isFlatEnvelope)
+  ) {
+    return 'context_overflow';
+  }
   const typeCandidate = isFlatEnvelope && obj.type === 'error' ? undefined : obj.type;
   for (const candidate of [obj.code, obj.error_type, typeCandidate]) {
     if (typeof candidate === 'string' && candidate.length > 0) return candidate;
@@ -505,10 +604,25 @@ export async function openSseResponse(
     try {
       const sample = await readBoundedNonOkBody(response, NON_OK_ERROR_BODY_LIMIT);
       if (sample !== undefined) {
-        const parsed: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: false }).decode(sample));
-        const extracted = extractErrorObject(parsed, true);
-        if (extracted !== undefined) {
-          code = extractNonOkErrorCode(extracted.obj, extracted.isFlatEnvelope);
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(sample);
+        let parsed: unknown;
+        let parsedOk = false;
+        try {
+          parsed = JSON.parse(decoded);
+          parsedOk = true;
+        } catch {
+          parsedOk = false;
+        }
+        if (parsedOk) {
+          const extracted = extractErrorObject(parsed, true);
+          if (extracted !== undefined) {
+            code = extractNonOkErrorCode(extracted.obj, extracted.isFlatEnvelope, response.status);
+          }
+        } else if (
+          (response.status === 400 || response.status === 413)
+          && matchesContextOverflowPhrase(decoded)
+        ) {
+          code = 'context_overflow';
         }
       }
     } catch { /* HTTP status determines safe error classification. */ }

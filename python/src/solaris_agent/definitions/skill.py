@@ -66,6 +66,16 @@ class _InheritMetadataSentinel:
 INHERIT_METADATA = _InheritMetadataSentinel()
 
 
+class _UnsetSpawnFieldSentinel:
+    """Internal sentinel distinguishing omitted ``SpawnResolution`` fields from explicit ``None``."""
+
+    def __repr__(self) -> str:
+        return "UNSET_SPAWN_FIELD"
+
+
+UNSET_SPAWN_FIELD = _UnsetSpawnFieldSentinel()
+
+
 def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
 
@@ -355,12 +365,18 @@ class SpawnResolution:
 
     ``metadata`` defaults to ``INHERIT_METADATA`` (inherit parent metadata); passing ``metadata=None``
     explicitly clears metadata on the child conversation.
+    ``model``, ``effort``, and ``max_output_tokens`` default to ``UNSET_SPAWN_FIELD`` (omitted):
+    explicit ``model=None`` is rejected with ``400 invalid-spawn-resolution``, explicit ``effort=None``
+    clears reasoning effort, and explicit ``max_output_tokens=None`` falls back/clamps to profile defaults.
     """
 
     metadata: Any = INHERIT_METADATA
     skills: Sequence[str] | None = None
     instruction_preset: str | None = None
     initial_tasks: Sequence[dict[str, Any]] | None = None
+    model: Any = UNSET_SPAWN_FIELD
+    effort: Any = UNSET_SPAWN_FIELD
+    max_output_tokens: Any = UNSET_SPAWN_FIELD
 
     @property
     def instructionPreset(self) -> str | None:
@@ -369,6 +385,10 @@ class SpawnResolution:
     @property
     def initialTasks(self) -> Sequence[dict[str, Any]] | None:
         return self.initial_tasks
+
+    @property
+    def maxOutputTokens(self) -> Any:
+        return self.max_output_tokens
 
 
 def _invalid_skill(details: dict[str, Any] | None = None) -> ServiceError:

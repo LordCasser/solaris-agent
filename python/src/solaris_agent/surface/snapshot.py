@@ -5,10 +5,13 @@ from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 from ..definitions.profile import (
+    DEFAULT_BACKGROUND_TRIGGER_RATIO,
+    DEFAULT_BLOCKING_LIMIT_RATIO,
     DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     MAX_TOOL_OUTPUT_BYTES,
     ProfileDefinition,
     read_context,
+    read_delegation,
     read_limits,
     resolve_model_retry,
 )
@@ -221,6 +224,17 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
     canonical_context: dict[str, Any] = dict(read_context(prof.context) or {})
     canonical_context.setdefault("toolOutputContextRatio", DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO)
     canonical_context.setdefault("maxToolOutputBytes", MAX_TOOL_OUTPUT_BYTES)
+    if isinstance(canonical_context.get("compaction"), dict):
+        canonical_comp = dict(canonical_context["compaction"])
+        canonical_comp.setdefault("backgroundTriggerRatio", DEFAULT_BACKGROUND_TRIGGER_RATIO)
+        canonical_comp.setdefault("blockingLimitRatio", DEFAULT_BLOCKING_LIMIT_RATIO)
+        canonical_comp.setdefault("toolsMode", "inherit")
+        canonical_context["compaction"] = canonical_comp
+
+    canonical_delegation = None
+    if isinstance(prof.delegation, dict):
+        canonical_delegation = dict(prof.delegation)
+        canonical_delegation.setdefault("allowConfigure", False)
 
     return {
         "id": prof.id,
@@ -232,7 +246,7 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
         "toolPool": prof.tool_pool,
         "completion": completion,
         "retention": prof.retention,
-        "delegation": prof.delegation,
+        "delegation": canonical_delegation,
         "toolScheduling": prof.tool_scheduling,
         "background": prof.background,
         "humanInteraction": hitl,
@@ -467,8 +481,18 @@ def build_surface_snapshot(
             raise ServiceError("invalid-profile", 400, {"duplicate": prof.id})
         validated_limits = read_limits(prof.limits)
         validated_context = read_context(prof.context)
-        if validated_limits != prof.limits or validated_context != prof.context:
-            prof = replace(prof, limits=validated_limits, context=validated_context)
+        validated_delegation = read_delegation(prof.delegation)
+        if (
+            validated_limits != prof.limits
+            or validated_context != prof.context
+            or validated_delegation != prof.delegation
+        ):
+            prof = replace(
+                prof,
+                limits=validated_limits,
+                context=validated_context,
+                delegation=validated_delegation,
+            )
         profile_map[prof.id] = prof
 
     eff_default_profile_id = default_profile_id if default_profile_id is not None else profiles[0].id
@@ -483,22 +507,65 @@ def build_surface_snapshot(
             if not is_valid_group_pattern(pat):
                 raise ServiceError("invalid-profile", 400, {"profile": prof.id, "pattern": pat})
 
-        check_models = [prof.models["default"], *(prof.models.get("allowed") or ())]
-        comp_model = ((prof.context or {}).get("compaction") or {}).get("model")
-        if comp_model:
-            check_models.append(comp_model)
-        for mkey in check_models:
-            _, entry = lookup_catalog_model(provider_map, mkey)
-            max_out = prof.models.get("maxOutputTokens")
-            if max_out is not None and max_out > entry["maxOutputTokens"]:
-                raise ServiceError("invalid-profile", 400, {"field": "models.maxOutputTokens"})
+        _, def_entry = lookup_catalog_model(provider_map, prof.models["default"])
+        max_out = prof.models.get("maxOutputTokens")
+        if max_out is not None and max_out > def_entry["maxOutputTokens"]:
+            raise ServiceError(
+                "invalid-profile",
+                400,
+                {"field": "models.maxOutputTokens", "limit": def_entry["maxOutputTokens"]},
+            )
+
+        for mkey in prof.models.get("allowed") or ():
+            lookup_catalog_model(provider_map, mkey)
 
         def_effort = prof.models.get("defaultEffort")
         if def_effort is not None:
-            _, def_entry = lookup_catalog_model(provider_map, prof.models["default"])
-            supported = def_entry.get("reasoningEfforts")
-            if not supported or def_effort not in supported:
-                raise ServiceError("effort-not-allowed", 400, {"effort": def_effort})
+            supported = list(def_entry.get("reasoningEfforts") or ())
+            if def_effort not in supported:
+                raise ServiceError(
+                    "effort-not-allowed",
+                    400,
+                    {
+                        "effort": def_effort,
+                        "model": prof.models["default"],
+                        "supportedEfforts": supported,
+                    },
+                )
+
+        comp_cfg = (prof.context or {}).get("compaction")
+        if isinstance(comp_cfg, dict):
+            comp_model = comp_cfg.get("model")
+            comp_target_key = (
+                comp_model if isinstance(comp_model, str) and comp_model else prof.models["default"]
+            )
+            _, comp_entry = lookup_catalog_model(provider_map, comp_target_key)
+            comp_max_out = comp_cfg.get("maxOutputTokens")
+            if comp_max_out is not None and comp_max_out > comp_entry["maxOutputTokens"]:
+                raise ServiceError(
+                    "invalid-profile",
+                    400,
+                    {
+                        "field": "context.compaction.maxOutputTokens",
+                        "model": comp_target_key,
+                        "maxOutputTokens": comp_max_out,
+                        "limit": comp_entry["maxOutputTokens"],
+                    },
+                )
+            comp_effort = comp_cfg.get("effort")
+            if comp_effort is not None:
+                comp_supported = list(comp_entry.get("reasoningEfforts") or ())
+                if comp_effort not in comp_supported:
+                    raise ServiceError(
+                        "invalid-profile",
+                        400,
+                        {
+                            "field": "context.compaction.effort",
+                            "model": comp_target_key,
+                            "effort": comp_effort,
+                            "supportedEfforts": comp_supported,
+                        },
+                    )
 
         for tname in prof.tools:
             if tname not in core_tools:

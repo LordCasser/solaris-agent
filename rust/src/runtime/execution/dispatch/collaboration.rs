@@ -12,7 +12,9 @@ use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::collaboration::ask::{parse_ask_arguments, run_conversation_ask};
-use crate::runtime::collaboration::cancel::{parse_cancel_arguments, parse_close_arguments};
+use crate::runtime::collaboration::cancel::{
+    parse_cancel_arguments, parse_close_arguments, parse_configure_arguments,
+};
 use crate::runtime::collaboration::observe::{
     parse_observe_arguments, run_conversation_observe,
 };
@@ -529,6 +531,15 @@ impl ConversationTurnDriver {
                             drv_s
                                 .host
                                 .close_conversation(drv_s.cid.clone(), tid)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    "conversation_configure" => match parse_configure_arguments(&rp_s) {
+                        Ok((tid, patch)) => {
+                            drv_s
+                                .host
+                                .configure_conversation(drv_s.cid.clone(), tid, patch)
                                 .await
                         }
                         Err(e) => Err(e),

@@ -1,4 +1,5 @@
 /** Built-in `conversation_spawn` delegation handler (Layer 1 & Layer 3). */
+import type { ReasoningEffort } from '../../definitions/configOptions.js';
 import type { RetentionPolicy } from '../../definitions/profile.js';
 import { isValidSkillId } from '../../definitions/skill.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -14,6 +15,8 @@ const SPAWN_ARGUMENT_KEYS = [
   'tools',
   'skills',
   'allowAskUser',
+  'model',
+  'effort',
 ] as const;
 
 export const MAX_SPAWN_SKILLS = 64;
@@ -27,11 +30,13 @@ export type SpawnArguments = {
   readonly tools?: readonly string[];
   readonly skills?: readonly string[];
   readonly allowAskUser?: boolean;
+  readonly model?: string;
+  readonly effort?: ReasoningEffort | null;
 };
 
 export function parseSpawnArguments(value: unknown): SpawnArguments {
   if (!isJsonObject(value)) throw new ServiceError('invalid-arguments');
-  // Security boundary: `metadata` is strictly host-owned and NEVER accepted from model `conversation_spawn` arguments!
+  // Security boundary: `metadata` and `maxOutputTokens` are strictly host-owned and NEVER accepted from model `conversation_spawn` arguments!
   onlyKeys(value, SPAWN_ARGUMENT_KEYS, 'invalid-arguments');
   if (typeof value.profileId !== 'string' || value.profileId.trim().length === 0) {
     throw new ServiceError('invalid-arguments');
@@ -63,6 +68,25 @@ export function parseSpawnArguments(value: unknown): SpawnArguments {
   if (value.allowAskUser !== undefined && typeof value.allowAskUser !== 'boolean') {
     throw new ServiceError('invalid-arguments');
   }
+  let model: string | undefined;
+  if (value.model !== undefined) {
+    if (typeof value.model !== 'string' || value.model.length === 0) {
+      throw new ServiceError('invalid-arguments', 400, { field: 'model' });
+    }
+    model = value.model;
+  }
+  let hasEffort = false;
+  let effort: ReasoningEffort | null | undefined;
+  if (Object.hasOwn(value, 'effort') && value.effort !== undefined) {
+    hasEffort = true;
+    if (value.effort === null) {
+      effort = null;
+    } else if (typeof value.effort === 'string' && value.effort.length > 0) {
+      effort = value.effort as ReasoningEffort;
+    } else {
+      throw new ServiceError('invalid-arguments', 400, { field: 'effort' });
+    }
+  }
   return {
     ...(value.conversationId === undefined ? {} : { conversationId: value.conversationId.trim() }),
     profileId: value.profileId.trim(),
@@ -72,6 +96,8 @@ export function parseSpawnArguments(value: unknown): SpawnArguments {
     ...(value.tools === undefined ? {} : { tools: [...(value.tools as string[])] }),
     ...(value.skills === undefined ? {} : { skills: [...(value.skills as string[])] }),
     ...(value.allowAskUser === undefined ? {} : { allowAskUser: value.allowAskUser }),
+    ...(model === undefined ? {} : { model }),
+    ...(hasEffort ? { effort } : {}),
   };
 }
 
@@ -87,6 +113,7 @@ export type SpawnPort = {
 
 export async function runConversationSpawn(args: SpawnArguments, port: SpawnPort): Promise<Record<string, unknown>> {
   const created = await port.spawnChild(args);
+  const binding = created.conversation.activeBinding;
   return {
     conversationId: created.conversation.conversationId,
     parentId: created.conversation.parentId,
@@ -96,6 +123,8 @@ export async function runConversationSpawn(args: SpawnArguments, port: SpawnPort
     retention: created.conversation.retention,
     lifecycle: created.conversation.lifecycle,
     acceptsSend: true,
+    model: binding.model,
+    ...(binding.effort == null ? {} : { effort: binding.effort }),
     turnId: created.turnId,
     ...(created.conversation.metadata === undefined ? {} : { metadata: clone(created.conversation.metadata) }),
   };

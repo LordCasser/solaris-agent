@@ -142,8 +142,34 @@ export const CONVERSATION_SPAWN_TOOL: ToolDefinition = {
       tools: { type: 'array', items: { type: 'string' }, description: 'Optional subset of allowed business tools.' },
       skills: { type: 'array', items: { type: 'string' }, description: 'Optional subset of parent-visible skills allowed on the child profile.' },
       allowAskUser: { type: 'boolean', description: 'Optional override for ask_user permission.' },
+      model: { type: 'string', minLength: 1, description: 'Optional model key allowed by the child profile.' },
+      effort: { type: ['string', 'null'], description: 'Optional reasoning effort tier or null to clear.' },
     },
     required: ['profileId', 'prompt'],
+    additionalProperties: false,
+  },
+  system: 'conversation',
+  execute: () => {
+    throw new ServiceError('internal-error', 500);
+  },
+  replay: 'unsafe',
+  idempotent: false,
+};
+
+/** Built-in `conversation_configure`: update a strict descendant conversation's model and/or reasoning effort. */
+export const CONVERSATION_CONFIGURE_TOOL: ToolDefinition = {
+  name: 'conversation_configure',
+  description:
+    'Update a strict descendant conversation\'s model and/or reasoning effort (null clears effort) without waking paused targets '
+    + 'or interrupting running tool batches. Applies immediately on idle/paused targets and at the next safe boundary on active targets.',
+  parameters: {
+    type: 'object',
+    properties: {
+      targetId: { type: 'string', minLength: 1 },
+      model: { type: 'string', minLength: 1 },
+      effort: { type: ['string', 'null'] },
+    },
+    required: ['targetId'],
     additionalProperties: false,
   },
   system: 'conversation',

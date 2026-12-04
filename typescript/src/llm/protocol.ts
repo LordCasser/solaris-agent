@@ -10,12 +10,16 @@ import {
 } from '../definitions/provider.js';
 import { ModelError } from '../errors/modelError.js';
 import {
+  buildProtocolToolIdMap,
   clearRealToolCalls,
   extractAssistantText,
   hasLiveImagePart,
+  isSameOriginModel,
   liveImagePart,
+  mapToolCallId,
   recordSyntheticCalls,
   resolveSyntheticToolProjection,
+  sanitizeWireToolArguments,
   stripTrailingLayer7Notices,
   type SyntheticCallEntry,
 } from './projection.js';
@@ -201,9 +205,16 @@ function formatChatToolOmittedImages(message: Extract<ModelMessage, { role: 'too
     : omittedLines.join('\n');
 }
 
-export function wireInput(payload: ModelPayload) {
+export function wireInput(
+  payload: ModelPayload,
+  activeModelKey?: string,
+  activeModelBindingHash?: string,
+) {
+  const resolvedModelKey = activeModelKey ?? payload.activeModelKey;
+  const resolvedBindingHash = activeModelBindingHash ?? payload.activeModelBindingHash;
   const messages: Array<Record<string, unknown>> = [];
   const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
+  const toolIdMap = buildProtocolToolIdMap(durableMessages, 'chat-completions');
   const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
   for (const message of durableMessages) {
@@ -249,7 +260,7 @@ export function wireInput(payload: ModelPayload) {
       }
       messages.push({
         role: 'tool',
-        tool_call_id: message.callId,
+        tool_call_id: mapToolCallId(message.callId, toolIdMap),
         content: formatChatToolOmittedImages(message),
       });
       continue;
@@ -265,16 +276,21 @@ export function wireInput(payload: ModelPayload) {
           }
           continue;
         }
-        pushChatAssistant(messages, extractAssistantText(message), undefined);
+        const synthText = extractAssistantText(message);
+        if (synthText.length > 0) {
+          pushChatAssistant(messages, synthText, undefined);
+        }
         continue;
       }
 
       clearRealToolCalls(message.toolCalls, syntheticCalls);
       const text = extractAssistantText(message);
-      const hasReasoning = message.blocks?.some(block => block.type === 'reasoning') === true;
-      const reasoningContent = hasReasoning
+      const sameOrigin = isSameOriginModel(message, resolvedModelKey, resolvedBindingHash);
+      const hasReasoning = sameOrigin && message.blocks?.some(block => block.type === 'reasoning') === true;
+      const rawReasoning = hasReasoning
         ? message.blocks!.filter(block => block.type === 'reasoning').map(block => block.text).join('')
         : undefined;
+      const reasoningContent = rawReasoning !== undefined && rawReasoning.length > 0 ? rawReasoning : undefined;
 
       if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
         messages.push({
@@ -282,11 +298,14 @@ export function wireInput(payload: ModelPayload) {
           content: text,
           ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
           tool_calls: message.toolCalls.map(call => ({
-            id: call.id,
+            id: mapToolCallId(call.id, toolIdMap),
             type: 'function',
-            function: { name: call.name, arguments: call.arguments },
+            function: { name: call.name, arguments: sanitizeWireToolArguments(call.arguments) },
           })),
         });
+        continue;
+      }
+      if (text.length === 0 && reasoningContent === undefined) {
         continue;
       }
       pushChatAssistant(messages, text, reasoningContent);
@@ -749,6 +768,8 @@ export async function* streamChatCompletions(
   const { payload, secret } = request;
   const selected = arguments.length >= 3 ? entry : uniqueWireEntry(request.provider, payload.model);
   const provider = selected !== undefined ? resolveEffectiveProvider(request.provider, selected) : request.provider;
+  const activeModelKey = payload.activeModelKey ?? `${provider.id}/${selected?.id ?? payload.model}`;
+  const activeModelBindingHash = payload.activeModelBindingHash;
   const { semantic: semanticLimit, transport: transportLimit } = ceilings(selected, payload);
 
   const url = provider.baseUrl === undefined
@@ -773,7 +794,7 @@ export async function* streamChatCompletions(
     ],
     body: JSON.stringify({
       model: payload.model,
-      ...wireInput(payload),
+      ...wireInput(payload, activeModelKey, activeModelBindingHash),
       stream: true,
       stream_options: { include_usage: true },
       [provider.outputLimitField ?? 'max_completion_tokens']: payload.maxOutputTokens,

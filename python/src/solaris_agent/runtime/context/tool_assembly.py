@@ -135,8 +135,33 @@ def build_conversation_spawn_tool() -> ToolDefinition:
                 "initialMessage": {"type": "string"},
                 "tools": {"type": "array", "items": {"type": "string"}},
                 "skills": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
-                "model": {"type": "string"},
+                "model": {"type": "string", "minLength": 1},
+                "effort": {"type": ["string", "null"]},
                 "instructions": {"type": "string"},
+            },
+        },
+        execute=lambda _a, _c: None,
+        replay="unsafe",
+        idempotent=False,
+        system="conversation",
+    )
+
+
+def build_conversation_configure_tool() -> ToolDefinition:
+    return ToolDefinition(
+        name="conversation_configure",
+        description=(
+            "Update a strict descendant conversation's model or reasoning effort at a safe boundary "
+            "(applies immediately on idle/paused without waking; queues cleanly for active targets)."
+        ),
+        parameters={
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["targetId"],
+            "properties": {
+                "targetId": {"type": "string", "minLength": 1},
+                "model": {"type": "string", "minLength": 1},
+                "effort": {"type": ["string", "null"]},
             },
         },
         execute=lambda _a, _c: None,
@@ -332,6 +357,11 @@ def assemble_conversation_tools(
     else:
         eff_has_descendants = bool(has_any_descendants)
     can_manage_children = has_delegation_cfg and (can_spawn or eff_has_descendants)
+    can_configure = (
+        has_delegation_cfg
+        and deleg.get("allowConfigure") is True
+        and (can_spawn or eff_has_descendants)
+    )
     can_comm = has_delegation_cfg and (deleg.get("allowCommunication") is True or can_manage_children)
     has_delegation = can_spawn or can_manage_children or can_comm
 
@@ -375,9 +405,11 @@ def assemble_conversation_tools(
     if has_load_skill:
         builtin_defs.append(build_load_skill_tool())
 
-    # 6. Delegation / collaboration tools (exact Segment 2 order: spawn -> cancel -> close -> observe -> ask -> send)
+    # 6. Delegation / collaboration tools (exact Segment 2 order: spawn -> configure -> cancel -> close -> observe -> ask -> send)
     if can_spawn:
         builtin_defs.append(build_conversation_spawn_tool())
+    if can_configure:
+        builtin_defs.append(build_conversation_configure_tool())
     if can_manage_children:
         builtin_defs.append(build_conversation_cancel_tool())
         builtin_defs.append(build_conversation_close_tool())
@@ -443,6 +475,7 @@ def assemble_conversation_tools(
             "has_submit_output": has_submit_output,
             "has_delegation": has_delegation,
             "can_spawn": can_spawn,
+            "can_configure": can_configure,
             "can_manage_children": can_manage_children,
             "can_comm": can_comm,
             "has_ask_user": has_ask_user,

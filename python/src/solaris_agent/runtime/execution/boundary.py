@@ -2,18 +2,22 @@
 
 from typing import Any
 
+from ...definitions.provider import model_binding_hash
 from ...errors import ServiceError
 from ...records.conversation import (
     conversation_change,
+    load_active_window_messages,
+    load_compaction_view,
     message_change,
     pending_directive_change,
 )
-from ...records.synthetic import materialize_synthetic_pair
+from ...records.synthetic import build_route_handoff_exchange, materialize_synthetic_pair
 from ...util.json_copy import clone
 from ...util.time import now
 from ..collaboration.inbox import claim_inbox_changes_and_exchanges
 from ..context.schedule_projection import materialize_late_scheduling_results
-from ..context.selection import lookup_catalog_model
+from ..context.selection import lookup_catalog_model, resolve_effective_effort
+from ..context.units import project_effective_messages
 
 
 class CallbackContext(dict[str, Any]):
@@ -54,6 +58,7 @@ def apply_binding_behaviors(
     has_model = False
     has_effort = False
     has_max_out = False
+    clear_max_out = False
 
     for b in behaviors:
         btype = b.get("type")
@@ -65,7 +70,13 @@ def apply_binding_behaviors(
             next_binding["effort"] = b.get("effort")
             has_effort = True
         elif btype == "maxOutputTokens":
-            next_binding["maxOutputTokens"] = b["maxOutputTokens"]
+            val = b.get("maxOutputTokens")
+            if val is None:
+                next_binding.pop("maxOutputTokens", None)
+                clear_max_out = True
+            else:
+                next_binding["maxOutputTokens"] = val
+                clear_max_out = False
             has_max_out = True
         elif btype == "instructions":
             if "preset" in b:
@@ -93,33 +104,38 @@ def apply_binding_behaviors(
         elif btype == "settlePolicy":
             next_binding["settlePreset"] = b["preset"]
 
-    if has_model and providers is not None and next_binding.get("model") != prev_model:
-        new_model = next_binding.get("model")
-        if isinstance(new_model, str) and new_model:
-            try:
-                _prov, target_entry = lookup_catalog_model(providers, new_model)
-            except ServiceError:
-                target_entry = None
+    target_entry: dict[str, Any] | None = None
+    eff_model = next_binding.get("model") or (profile.models.get("default") if profile is not None else None)
+    if providers is not None and isinstance(eff_model, str) and eff_model:
+        try:
+            _prov, target_entry = lookup_catalog_model(providers, eff_model)
+        except ServiceError:
+            target_entry = None
+
+    if has_max_out and clear_max_out:
+        prof_max = profile.models.get("maxOutputTokens") if profile is not None else None
+        if type(prof_max) is int:
             if target_entry is not None:
-                if not has_effort:
-                    cur_eff = (
-                        next_binding["effort"]
-                        if "effort" in next_binding
-                        else (profile.models.get("defaultEffort") if profile is not None else None)
-                    )
-                    supported = target_entry.get("reasoningEfforts") or ()
-                    if cur_eff is not None and cur_eff not in supported:
-                        next_binding["effort"] = None
-                if not has_max_out:
-                    entry_max = int(target_entry["maxOutputTokens"])
-                    cur_max = next_binding.get("maxOutputTokens")
-                    if type(cur_max) is int:
-                        if cur_max > entry_max:
-                            next_binding["maxOutputTokens"] = entry_max
-                    elif cur_max is None and profile is not None:
-                        prof_max = profile.models.get("maxOutputTokens")
-                        if type(prof_max) is int and prof_max > entry_max:
-                            next_binding["maxOutputTokens"] = entry_max
+                next_binding["maxOutputTokens"] = min(prof_max, int(target_entry["maxOutputTokens"]))
+            else:
+                next_binding["maxOutputTokens"] = prof_max
+
+    if has_model and target_entry is not None and next_binding.get("model") != prev_model:
+        if not has_effort:
+            cur_eff = resolve_effective_effort(next_binding)
+            supported = target_entry.get("reasoningEfforts") or ()
+            if cur_eff is not None and cur_eff not in supported:
+                next_binding["effort"] = None
+        if not has_max_out:
+            entry_max = int(target_entry["maxOutputTokens"])
+            cur_max = next_binding.get("maxOutputTokens")
+            if type(cur_max) is int:
+                if cur_max > entry_max:
+                    next_binding["maxOutputTokens"] = entry_max
+            elif cur_max is None and profile is not None:
+                prof_max = profile.models.get("maxOutputTokens")
+                if type(prof_max) is int:
+                    next_binding["maxOutputTokens"] = min(prof_max, entry_max)
     return next_binding
 
 
@@ -300,6 +316,84 @@ async def run_boundary_commit(
                 return {"action": "pause", "conv": updated}
 
         appended_messages = cursor > conv["messageCount"]
+
+        # 7. Route handoff: append ONE non-authorizing synthetic route_handoff pair iff
+        #    no new user/synthetic messages were appended in this BoundaryCommit, we are not
+        #    immediately settling a completed candidate, the active window ends with a real
+        #    non-synthetic role: "tool", and its immediately preceding real assistant(toolCalls)
+        #    came from a different actual route (model or modelBindingHash).
+        if (
+            not appended_messages
+            and getattr(driver, "_accepted_contract_output", None) is None
+            and getattr(driver, "_pending_reply_candidate", None) is None
+        ):
+            comp_view = load_compaction_view(host.records, cid)
+            raw_msgs = load_active_window_messages(host.records, cid, comp_view)
+            eff_msgs = project_effective_messages(raw_msgs, comp_view)
+            if (
+                eff_msgs
+                and eff_msgs[-1].get("role") == "tool"
+                and eff_msgs[-1].get("synthetic") is not True
+            ):
+                idx = len(eff_msgs) - 1
+                while (
+                    idx >= 0
+                    and eff_msgs[idx].get("role") == "tool"
+                    and eff_msgs[idx].get("synthetic") is not True
+                ):
+                    idx -= 1
+                if idx >= 0:
+                    last_asst = eff_msgs[idx]
+                    if (
+                        last_asst.get("role") == "assistant"
+                        and last_asst.get("synthetic") is not True
+                        and bool(last_asst.get("toolCalls"))
+                    ):
+                        active_model_key = updated["activeBinding"].get(
+                            "model", profile.models["default"]
+                        )
+                        active_binding_hash: str | None = None
+                        try:
+                            target_prov, target_entry = lookup_catalog_model(
+                                boundary_providers, active_model_key
+                            )
+                            active_binding_hash = model_binding_hash(
+                                active_model_key, target_prov, target_entry
+                            )
+                        except ServiceError:
+                            active_binding_hash = None
+                        from_model = last_asst.get("model")
+                        last_hash = last_asst.get("modelBindingHash")
+                        route_changed = (
+                            isinstance(from_model, str)
+                            and bool(from_model)
+                            and (
+                                from_model != active_model_key
+                                or (
+                                    isinstance(last_hash, str)
+                                    and bool(last_hash)
+                                    and isinstance(active_binding_hash, str)
+                                    and bool(active_binding_hash)
+                                    and last_hash != active_binding_hash
+                                )
+                            )
+                        )
+                        if route_changed:
+                            ex = build_route_handoff_exchange(
+                                from_model=from_model,
+                                to_model=active_model_key,
+                                created_at=stamp,
+                            )
+                            a_msg, t_msg = materialize_synthetic_pair(
+                                ex,
+                                start_index=cursor,
+                                turn_id=turn_id,
+                                request_id=request_id,
+                            )
+                            changes.append(message_change(cid, a_msg))
+                            changes.append(message_change(cid, t_msg))
+                            cursor += 2
+
         cleared_pause = False
         if "pauseReason" in updated or "pauseNote" in updated:
             updated.pop("pauseReason", None)

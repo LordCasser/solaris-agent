@@ -10,14 +10,13 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::runtime::context::selection::validate_model_for_profile;
+use crate::runtime::context::selection::{resolve_effective_effort, validate_model_for_profile};
 use crate::runtime::execution::turn_driver::apply_binding_behaviors;
 use crate::runtime::tools::image_artifact::{
     model_supports_image, store_validated_image, validate_image_part_json,
 };
 use crate::runtime::tools::registry::conversation_pool_boundary_tools;
 use crate::definitions::ProfileDefinition;
-use crate::definitions::provider::REASONING_EFFORTS;
 use crate::errors::{Error, Result};
 use crate::surface::EffectiveSurface;
 use crate::surface::skills::{effective_allowed_skill_ids, validate_explicit_skill_ids};
@@ -429,13 +428,13 @@ pub(crate) fn normalize_and_validate_directive(
             "effort" => {
                 let effort_val = obj.get("effort").cloned().unwrap_or(Value::Null);
                 if !effort_val.is_null() {
-                    let s = effort_val
-                        .as_str()
-                        .filter(|s| REASONING_EFFORTS.contains(s))
-                        .ok_or_else(|| {
-                            Error::new("effort-not-allowed", 400)
-                                .with_details(json!({"effort": effort_val}))
-                        })?;
+                    let s = effort_val.as_str().ok_or_else(|| {
+                        Error::new("invalid-directive", 400)
+                            .with_details(json!({"field": "effort"}))
+                    })?;
+                    // Pass all string values (including `""` and unknown tiers) through to
+                    // `validate_model_for_profile` so `400 effort-not-allowed` always includes
+                    // `{ effort, model, supportedEfforts }` against projected `eff_model`.
                     normalized.push(json!({"type": "effort", "effort": s}));
                 } else {
                     // P1-4: Preserve explicit null so cleared effort never falls back to defaultEffort!
@@ -684,17 +683,34 @@ pub(crate) fn normalize_and_validate_directive(
         let eff_model = cur_binding["model"]
             .as_str()
             .unwrap_or(&profile.models.default);
-        let eff_effort = if cur_binding
-            .as_object()
-            .is_some_and(|m| m.contains_key("effort"))
-        {
-            cur_binding["effort"].as_str()
+        let explicit_empty_effort = normalized.iter().any(|b| {
+            b["type"].as_str() == Some("effort")
+                && b.get("effort").and_then(Value::as_str) == Some("")
+        });
+        let eff_effort = if explicit_empty_effort {
+            Some("")
         } else {
-            profile.models.default_effort.as_deref()
+            resolve_effective_effort(&cur_binding)
         };
         let eff_max_out = cur_binding["maxOutputTokens"].as_u64();
         let (_provider, entry, _resolved_max) =
             validate_model_for_profile(profile, provs, eff_model, eff_effort, eff_max_out)?;
+        // Dual-surface active validation: when a pinned core snapshot differs from the live surface
+        // (active steer/interrupt after `update_surface`), also validate B_next against liveSurface
+        // so retired models or tightened allowed lists cannot be committed onto the conversation.
+        if !std::sync::Arc::ptr_eq(&surface.core, &surface.dynamic) {
+            let pk = conv["profileKey"].as_str().unwrap_or_default();
+            let live_prof = surface.dynamic.profiles.get(pk).ok_or_else(|| {
+                Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
+            })?;
+            let _ = validate_model_for_profile(
+                live_prof,
+                &surface.dynamic.providers,
+                eff_model,
+                eff_effort,
+                eff_max_out,
+            )?;
+        }
         if has_image && !model_supports_image(entry) {
             return Err(Error::new("modality-not-supported", 400).with_details(json!({
                 "model": eff_model,

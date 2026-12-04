@@ -176,11 +176,13 @@ def test_chat_completions_synthetic_projection_assistant_merge_and_token_estimat
             # Consecutive no-tool_calls assistants (1st has reasoning_content, 2nd has None content, 3rd is synthetic)
             {
                 "role": "assistant",
+                "model": "chat/r1",
                 "content": "step A",
                 "blocks": [{"type": "reasoning", "text": "think A"}, {"type": "text", "text": "step A"}],
             },
             {
                 "role": "assistant",
+                "model": "chat/r1",
                 "content": None,
                 "blocks": [{"type": "reasoning", "text": "think B"}, {"type": "text", "text": ""}],
             },
@@ -216,7 +218,7 @@ def test_chat_completions_synthetic_projection_assistant_merge_and_token_estimat
         "tools": [{"name": "capture_screen", "description": "Screen", "parameters": {"type": "object"}}],
     }
 
-    wire = chat_wire_input(payload)
+    wire = chat_wire_input(payload, target_model_key="chat/r1")
     msgs = wire["messages"]
 
     # Index 0: system
@@ -323,7 +325,7 @@ def test_anthropic_sideband_unconditional_layer7_shim_offset_and_thinking_guards
         "reasoningEffort": "high",
         "maxOutputTokens": 4096,
     }
-    wire_sb = anthropic_wire_input(sideband_payload, {"id": "claude-opus-4-6"})
+    wire_sb = anthropic_wire_input(sideband_payload, {"id": "claude-opus-4-6"}, target_model_key="anth/opus")
     # messages[0] = [Conversation context] shim, messages[1] = signed assistant (BP2!), messages[2] = user + folded L7
     assert wire_sb["messages"][0]["role"] == "user"
     assert wire_sb["messages"][0]["content"][0]["text"] == "[Conversation context]"
@@ -409,7 +411,7 @@ def test_anthropic_sideband_unconditional_layer7_shim_offset_and_thinking_guards
         "reasoningEffort": "high",
         "maxOutputTokens": 4096,
     }
-    wire_consec = anthropic_wire_input(consec_asst_payload, {"id": "claude-opus-4-6"})
+    wire_consec = anthropic_wire_input(consec_asst_payload, {"id": "claude-opus-4-6"}, target_model_key="anth/opus")
     asst_blocks = wire_consec["messages"][1]["content"]
     # Only the leading thinking block from part 1 remains; incoming mid-message thinking/redacted_thinking stripped!
     assert [b["type"] for b in asst_blocks] == ["thinking", "text", "text"]
@@ -484,7 +486,7 @@ def test_openai_responses_orphan_encrypted_guard_on_both_formats_and_shared_proj
             },
         ]
     }
-    wire_st = responses_wire_input(p_summary_with_text)
+    wire_st = responses_wire_input(p_summary_with_text, target_model_key="openai/o3")
     assert any(it.get("type") == "reasoning" and it.get("encrypted_content") == "enc_keep" for it in wire_st["input"])
 
     # C. reasoningFormat="content" branch: orphan encrypted_content-only assistant -> OMITTED!
@@ -529,7 +531,7 @@ def test_openai_responses_orphan_encrypted_guard_on_both_formats_and_shared_proj
             {"role": "user", "content": "continue"},
         ]
     }
-    wire_ds = responses_wire_input(p_deepseek)
+    wire_ds = responses_wire_input(p_deepseek, target_model_key="deepseek/r1")
     ds_reasoning = [it for it in wire_ds["input"] if it.get("type") == "reasoning"]
     assert len(ds_reasoning) == 1
     assert ds_reasoning[0]["content"] == [{"type": "reasoning_text", "text": "deepseek plain reasoning"}]

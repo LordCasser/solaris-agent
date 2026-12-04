@@ -1,4 +1,5 @@
 /** Session-owned ConversationRegistry: multi-conversation tree topology, foreground pointer, and reparent (Layer 1). */
+import type { ReasoningEffort } from '../definitions/configOptions.js';
 import {
   DEFAULT_TASK_BOARD_MAX_ITEMS,
   type ProfileDefinition,
@@ -41,6 +42,7 @@ import {
   profileCapTools,
 } from '../surface/toolPool.js';
 import { DependencyWaitGraph } from '../runtime/collaboration/waitGraph.js';
+import { resolveInitialBinding } from '../runtime/context/selection.js';
 import type { Change } from '../storage/journal.js';
 import { newRef } from '../util/ids.js';
 import { clone } from '../util/json.js';
@@ -56,6 +58,9 @@ export type CreateConversationOptions = {
   readonly conversationId?: string;
   readonly parentId?: string;
   readonly profileId: string;
+  readonly model?: string;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
   readonly retention?: RetentionPolicy;
   readonly tools?: readonly string[];
   readonly toolPool?: ConversationToolPool;
@@ -274,6 +279,9 @@ export class ConversationRegistry {
     readonly sessionId: string;
     readonly schemaVersion: number;
     readonly profileId: string;
+    readonly model?: string;
+    readonly effort?: ReasoningEffort | null;
+    readonly maxOutputTokens?: number | null;
     readonly branchId: string;
     readonly metadata?: Record<string, unknown>;
     readonly loadedSkills?: readonly string[];
@@ -312,12 +320,16 @@ export class ConversationRegistry {
     const createdAt = params.createdAt ?? now();
     const cleanMetadata = validateConversationMetadata(params.metadata);
     const maxDepth = profile.delegation?.maxDepth ?? 0;
-    const binding = this.defaultBindingFor(
+    const binding = this.initialBindingFor({
       profile,
-      profile.humanInteraction?.allowAskUser ?? false,
-      params.loadedSkills ?? [...(profile.knowledge?.defaultSkills ?? [])],
-      params.instructionPreset,
-    );
+      surface,
+      requestedModel: params.model,
+      explicitEffort: params.effort,
+      explicitMaxOutputTokens: params.maxOutputTokens,
+      allowAskUser: profile.humanInteraction?.allowAskUser ?? false,
+      loadedSkills: params.loadedSkills ?? [...(profile.knowledge?.defaultSkills ?? [])],
+      instructionPreset: params.instructionPreset,
+    });
 
     const poolMode = profile.toolPool?.mode ?? 'locked';
     const toolPool: ConversationToolPool = poolMode === 'dynamic'
@@ -522,12 +534,16 @@ export class ConversationRegistry {
       createdBy: options.createdBy ?? { kind: 'host' },
       toolPool,
       retention,
-      activeBinding: this.defaultBindingFor(
-        childProfile,
+      activeBinding: this.initialBindingFor({
+        profile: childProfile,
+        surface,
+        requestedModel: options.model,
+        explicitEffort: options.effort,
+        explicitMaxOutputTokens: options.maxOutputTokens,
         allowAskUser,
-        options.loadedSkills ?? [...(childProfile.knowledge?.defaultSkills ?? [])],
-        options.instructionPreset,
-      ),
+        loadedSkills: options.loadedSkills ?? [...(childProfile.knowledge?.defaultSkills ?? [])],
+        instructionPreset: options.instructionPreset,
+      }),
       lifecycle: 'idle',
       activeTurnId: null,
       activeBranchId: options.branchId,
@@ -685,20 +701,31 @@ export class ConversationRegistry {
     return { oldParentId, updatedRecords, changes };
   }
 
-  private defaultBindingFor(
-    profile: ProfileDefinition,
-    allowAskUser: boolean,
-    loadedSkills: readonly string[],
-    instructionPreset?: string,
-  ): ActiveBinding {
+  private initialBindingFor(params: {
+    readonly profile: ProfileDefinition;
+    readonly surface: HostSurfaceSnapshot;
+    readonly requestedModel?: string;
+    readonly explicitEffort?: ReasoningEffort | null;
+    readonly explicitMaxOutputTokens?: number | null;
+    readonly allowAskUser: boolean;
+    readonly loadedSkills: readonly string[];
+    readonly instructionPreset?: string;
+  }): ActiveBinding {
+    const resolved = resolveInitialBinding({
+      profile: params.profile,
+      modelCatalog: params.surface.modelCatalog,
+      requestedModel: params.requestedModel,
+      explicitEffort: params.explicitEffort,
+      explicitMaxOutputTokens: params.explicitMaxOutputTokens,
+    });
     return {
-      model: profile.models.default,
-      ...(profile.models.defaultEffort === undefined ? {} : { effort: profile.models.defaultEffort }),
-      ...(profile.models.maxOutputTokens === undefined ? {} : { maxOutputTokens: profile.models.maxOutputTokens }),
-      ...(instructionPreset === undefined ? {} : { instructionPreset }),
-      allowAskUser,
-      loadedSkills: [...loadedSkills],
-      ...(profile.limits.turnDurationMs === undefined ? {} : { turnDurationMs: profile.limits.turnDurationMs }),
+      model: resolved.model,
+      ...(resolved.effort === undefined ? {} : { effort: resolved.effort }),
+      ...(resolved.maxOutputTokens === undefined ? {} : { maxOutputTokens: resolved.maxOutputTokens }),
+      ...(params.instructionPreset === undefined ? {} : { instructionPreset: params.instructionPreset }),
+      allowAskUser: params.allowAskUser,
+      loadedSkills: [...params.loadedSkills],
+      ...(params.profile.limits.turnDurationMs === undefined ? {} : { turnDurationMs: params.profile.limits.turnDurationMs }),
     };
   }
 }

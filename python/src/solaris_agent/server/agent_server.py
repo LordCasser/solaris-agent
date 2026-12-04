@@ -26,6 +26,7 @@ from ..records.conversation import (
     validate_conversation_metadata,
 )
 from ..records.task_board import build_initial_task_board, task_board_change
+from ..runtime.context.selection import UNSET_BINDING_FIELD, resolve_initial_binding
 from ..session.inspector import SessionInspector
 from ..session.session import Session
 from ..session.timeline import commit_with_timeline
@@ -752,6 +753,9 @@ class AgentServer:
         instruction_preset: str | None = None,
         metadata: dict[str, Any] | None = None,
         initial_tasks: list[dict[str, Any]] | None = None,
+        model: str | None = None,
+        effort: Any = UNSET_BINDING_FIELD,
+        max_output_tokens: Any = UNSET_BINDING_FIELD,
     ) -> Session:
         """Create a new durable Session initialized with root ``main`` Conversation, schema v6, and start safePoint."""
         self._ensure_open()
@@ -818,6 +822,13 @@ class AgentServer:
                     )
             if paths.journal_path.exists():
                 raise ServiceError("session-already-exists", 409, {"sessionId": sid})
+            binding_fields, _, _ = resolve_initial_binding(
+                profile,
+                surf.providers,
+                requested_model=model,
+                effort=effort,
+                max_output_tokens=max_output_tokens,
+            )
             validated_metadata = validate_conversation_metadata(metadata)
             stamp = now()
             initial_board = (
@@ -839,7 +850,7 @@ class AgentServer:
             else:
                 dir_created = paths.session_dir is not None and not paths.session_dir.exists()
 
-            impl_hash = self._compute_hash(eff_profile_id, [eff_profile_id], [profile.models["default"]])
+            impl_hash = self._compute_hash(eff_profile_id, [eff_profile_id], [binding_fields["model"]])
             meta_rec: dict[str, Any] = {
                 "schemaVersion": SESSION_SCHEMA_VERSION,
                 "sessionId": sid,
@@ -853,16 +864,12 @@ class AgentServer:
                 meta_rec["metadata"] = clone(validated_metadata)
 
             active_binding: dict[str, Any] = {
-                "model": profile.models["default"],
+                **binding_fields,
                 "allowAskUser": bool((profile.human_interaction or {}).get("allowAskUser", False)),
                 "loadedSkills": loaded_skills,
             }
             if instruction_preset is not None:
                 active_binding["instructionPreset"] = instruction_preset
-            if profile.models.get("defaultEffort") is not None:
-                active_binding["effort"] = profile.models["defaultEffort"]
-            if profile.models.get("maxOutputTokens") is not None:
-                active_binding["maxOutputTokens"] = profile.models["maxOutputTokens"]
             if profile.limits.get("turnDurationMs") is not None:
                 active_binding["turnDurationMs"] = profile.limits["turnDurationMs"]
 

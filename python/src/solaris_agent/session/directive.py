@@ -26,7 +26,7 @@ from ..records.conversation import (
 from ..records.interaction import load_interactions
 from ..records.media import parts_plain_text, persist_content_parts, validate_content_parts
 from ..runtime.collaboration.inbox import load_queued_inbox
-from ..runtime.context.selection import validate_model_for_profile
+from ..runtime.context.selection import resolve_effective_effort, validate_model_for_profile
 from ..runtime.execution.boundary import apply_binding_behaviors
 from ..runtime.tools.records import call_change, error_content
 from ..surface.skills import resolve_profile_allowed_skill_ids
@@ -172,7 +172,9 @@ def normalize_and_validate_directive(
             normalized.append({"type": "model", "model": model})
         elif btype == "effort":
             effort = item.get("effort")
-            if effort is not None and not is_reasoning_effort(effort):
+            if effort is not None and not isinstance(effort, str):
+                raise ServiceError("invalid-directive", 400, {"field": "effort"})
+            if skip_binding_preflight and effort is not None and not is_reasoning_effort(effort):
                 raise ServiceError("effort-not-allowed", 400, {"effort": effort})
             normalized.append({"type": "effort", "effort": effort})
         elif btype == "maxOutputTokens":
@@ -315,7 +317,7 @@ def normalize_and_validate_directive(
         )
 
         eff_model = cur_binding.get("model", profile.models["default"])
-        eff_effort = cur_binding["effort"] if "effort" in cur_binding else profile.models.get("defaultEffort")
+        eff_effort = "" if cur_binding.get("effort") == "" else resolve_effective_effort(cur_binding)
         eff_max_out = cur_binding.get("maxOutputTokens")
         _, target_entry, _ = validate_model_for_profile(
             profile,
@@ -556,6 +558,52 @@ async def _execute_directive(
 
         if conv["lifecycle"] == "closed" or session.is_closing(cid):
             raise ServiceError("conversation-closed", 409, {"conversationId": cid})
+
+        drv_check = session.drivers.get(cid)
+        if (
+            control in ("steer", "interrupt")
+            and drv_check is not None
+            and drv_check.is_running
+            and drv_check._pinned_core is not None
+            and drv_check._pinned_core is not session.surface
+            and any(b.get("type") in ("model", "effort", "maxOutputTokens") for b in parsed["behaviors"])
+        ):
+            live_prof = session.surface.profiles.get(conv["profileKey"])
+            if live_prof is None:
+                raise ServiceError("profile-not-found", 404, {"profileId": conv["profileKey"]})
+            live_binding = clone(conv["activeBinding"])
+            for pd in pending_q:
+                if pd.get("control") == "interrupt" and (pd.get("behaviors") or []):
+                    live_binding = apply_binding_behaviors(
+                        live_binding,
+                        pd["behaviors"],
+                        providers=session.surface.providers,
+                        profile=live_prof,
+                    )
+            for pd in pending_q:
+                if pd.get("control") == "steer" and (pd.get("behaviors") or []):
+                    live_binding = apply_binding_behaviors(
+                        live_binding,
+                        pd["behaviors"],
+                        providers=session.surface.providers,
+                        profile=live_prof,
+                    )
+            live_binding = apply_binding_behaviors(
+                live_binding,
+                parsed["behaviors"],
+                providers=session.surface.providers,
+                profile=live_prof,
+            )
+            live_model = live_binding.get("model", live_prof.models["default"])
+            live_effort = "" if live_binding.get("effort") == "" else resolve_effective_effort(live_binding)
+            live_max_out = live_binding.get("maxOutputTokens")
+            validate_model_for_profile(
+                live_prof,
+                session.surface.providers,
+                live_model,
+                effort=live_effort,
+                max_output_tokens=live_max_out,
+            )
 
         for b in parsed["behaviors"]:
             if b["type"] == "message" and b.get("parts"):

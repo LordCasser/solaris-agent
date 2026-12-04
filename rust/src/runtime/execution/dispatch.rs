@@ -688,7 +688,7 @@ impl ConversationTurnDriver {
                     &get_rem,
                     &self.cancel_rx,
                     &batch_abort_rx,
-                    || self.has_external_boundary(),
+                    || self.has_interruptive_boundary_or_inbox(),
                 )
                 .await;
             if *batch_abort_rx.borrow() && !*self.cancel_rx.borrow() {

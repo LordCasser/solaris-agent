@@ -31,14 +31,14 @@ export interface ConversationRecord {
   parentId: string | null;                // 父对话 ID；顶层根对话（含 reparent 剥离后）为 null
   depth: number;                          // 委派拓扑层级：parentId === null 时为 0，否则为 parent.depth + 1
   readonly profileId: string;             // 绑定的 Profile 角色契约 ID
-  readonly metadata?: Readonly<Record<string, JsonValue>>; // 宿主权威只读隔离属性（<= 16 KiB，禁止模型工具写入；conversation_spawn 可经宿主 resolveSpawnMetadata 动态分配独立值或默认继承父对话值，并在工具/审批/校验/结算四类回调一致只读透传）
+  readonly metadata?: Readonly<Record<string, JsonValue>>; // 宿主权威只读隔离属性（<= 16 KiB，禁止模型工具写入；conversation_spawn 可经宿主 resolveSpawn 动态分配独立值或默认继承父对话值，并在工具/审批/校验/结算四类回调一致只读透传）
   readonly createdBy:
     | { readonly kind: 'host' }
     | { readonly kind: 'delegation'; readonly callerId: string; readonly turnId: string; readonly callRef: string };
-  readonly birthTools: readonly string[]; // 创建时由该对话 Profile 锁定的领域业务工具上限
+  readonly toolPool: ConversationToolPool; // 中性工具池边界（locked 或 dynamic；单调不扩张）
   readonly maxDepthCeiling: number;       // 创建或派生时锁定的最大允许子树层级深度
   retention: 'persistent' | 'ephemeral';  // 存续策略：默认 'persistent' 跨轮待命；'ephemeral' 首轮完结自动归档
-  activeBinding: ActiveBinding;           // 当前生效的 model / effort / maxOutputTokens / tools / skills
+  activeBinding: ActiveBinding;           // 当前生效的 model / effort / maxOutputTokens / tools / loadedSkills / instructionPreset / settlePreset
   lifecycle: 'idle' | 'active' | 'paused' | 'closed'; // 对话宏观生命周期状态
   activeTurnId: string | null;            // 当前未闭合的活跃 Turn ID（idle 或 closed 时为 null）
 }
@@ -52,16 +52,16 @@ export interface ConversationRecord {
 
 ```mermaid
 stateDiagram-v2
-    [*] --> idle: 宿主 createConversation 创建待命对话
+    [*] --> idle: 宿主 conversations.create 创建待命对话
     [*] --> active: conversation_spawn 派生并立即启动首轮 Turn
-    idle --> active: 收到 followUp 指令 / 收到 conversation_send 自动唤醒
-    active --> paused: 空 interrupt([]) / 人工审批挂起 / 成本水位挂起
-    paused --> active: 收到 steer / 带行为 interrupt / 审批裁决通过
+    idle --> active: 收到含消息 followUp / conversation_send 自动唤醒
+    active --> paused: 空 interrupt([]) / 成本水位挂起 / 结算门控 pause
+    paused --> active: 收到 steer / 带行为 interrupt / resume（configure() 保持 paused 不唤醒）
     active --> idle: Turn 满足 CompletionPolicy 完结 (retention == 'persistent')
     active --> closed: Turn 完结且 retention == 'ephemeral'
-    idle --> closed: 显式 cancel(closeConversation=true) / conversation_cancel / 父级子树关闭
-    active --> closed: 显式 cancel(closeConversation=true) / conversation_cancel / 父级子树关闭
-    paused --> closed: 显式 cancel(closeConversation=true) / conversation_cancel / 父级子树关闭
+    idle --> closed: 宿主 conversations.close() / 模型 conversation_close / 父级子树关闭
+    active --> closed: 宿主 conversations.close() / 模型 conversation_close / 父级子树关闭
+    paused --> closed: 宿主 conversations.close() / 模型 conversation_close / 父级子树关闭
 ```
 
 1. **持久存续模式（`retention: 'persistent'`，默认）**：对话完成当前 `Turn` 后清空 `activeTurnId` 并平滑退回 **`idle` 待命态**，完整保留已积累的消息历史、`ContextManager` 压缩视图与远端模型的 Prefix KV Cache。在后续任意轮次中，父对话、同树对话或宿主均可通过 `conversation_send` 或 `followUp` 再次唤醒该对话启动第 $2, 3, \dots, k$ 轮 `Turn`，也可随时对其调用 `conversation_ask` 执行零唤醒成本的快照追问。
@@ -81,10 +81,10 @@ stateDiagram-v2
 
 旧实现将 `maxChildren` 按历史累计创建总数扣减，导致长期运行的协调对话在完成若干轮子调查后耗尽历史名额而无法再派生新子对话。在新架构下，槽位配额严格定义为**即时并发活跃占用数**：
 
-$$\text{activeChildCount}(P) = \bigl|\{\, C \in \text{children}(P) \;\big|\; C.\text{lifecycle} \in \{\text{'active'}, \text{'paused'}\}\,\}\bigr|$$
+$$\text{liveChildCount}(P) = \bigl|\{\, C \in \text{children}(P) \;\big|\; C.\text{lifecycle} \ne \text{'closed'}\,\}\bigr|$$
 
-- **准入检查**：父对话 $P$ 通过 `conversation_spawn` 创建子对话（或唤醒处于 `idle` 的既有直接子对话进入 `active`）前，核验 $\text{activeChildCount}(P) < P.\text{profile.delegation.maxActiveChildren}$；槽位已满时同步返回 `409 max-active-children` 工具回执，引导协调模型先调用 `conversation_observe(wait=true)` 等待在途子对话完成本轮退回 `idle` 后再继续扇出。
-- **槽位即时回收**：子对话一旦完成当前 `Turn` 回到 `idle` 或归档为 `closed`，在同一日志提交批次立即释放占用的父级活跃槽位。
+- **准入检查**：父对话 $P$ 通过 `conversation_spawn` 创建子对话前，核验 $\text{liveChildCount}(P) < P.\text{profile.delegation.maxActiveChildren}$；槽位已满时同步返回 `409 max-active-children` 工具回执，引导协调模型先等待一次性子对话自动收敛或通过 `conversation_close` 关闭不再需要的持久子对话后再继续扇出。
+- **槽位即时回收**：子对话一旦通过 `ephemeral` 自动收敛或显式关闭（`conversations.close()` / `conversation_close`）进入 `closed`，在同一日志提交批次立即释放占用的父级并发槽位。
 
 ### 5.4.2 `maxDepth` 与 `remainingDepth`：静态天花板加派生期动态收紧
 
@@ -106,15 +106,15 @@ $$\text{activeChildCount}(P) = \bigl|\{\, C \in \text{children}(P) \;\big|\; C.\
 | **1. 拓扑树无环性（Tree Acyclicity）** | $P_{\text{new}} \ne C$ 且 $P_{\text{new}} \notin \text{Subtree}(C)$，同时 $C$ 与 $P_{\text{new}}$ 均未处于 `closed` 终态 | 防止子树挂载到自身后代下形成孤立环路（违者返回 `400 reparent-cycle`） |
 | **2. 依赖等待图无环与旧父唤醒（WaitGraph Acyclicity）** | 活跃父子间存在隐式收尾等待边 $P_{\text{new}} \to C$；预演将 $(P_{\text{old}} \to C)$ 替换为 $(P_{\text{new}} \to C)$ 后执行 `DependencyWaitGraph.wouldCycle()` 必须为 `false`，且若 $C$ 非 `idle` 则 $P_{\text{new}}$ 活跃子槽位未满 | 防止例如“$C$ 正通过 `observe(wait=true)` 等待 $P_{\text{new}}$，而宿主将 $C$ 挂为 $P_{\text{new}}$ 的子对话”造成双向互锁（违者返回 `409 wait-deadlock`）。**提交成功后立即通知 `P_old`**，若旧父对话正停在 `CompletionGate` 或 `SuspendedWait` 等待 $C$，立即解除阻塞 |
 | **3. 子树层级深度守恒（Subtree Depth Bound）** | 设新基准层级 $d_0 = (P_{\text{new}} == \text{null} ? 0 : P_{\text{new}}.\text{depth} + 1)$，层差 $\Delta = d_0 - C.\text{depth}$；对 $\forall X \in \text{Subtree}(C)$，重算后层级 $X.\text{depth}' = X.\text{depth} + \Delta$ 不得超过目标树根允许的最大深度上限 | 防止将深层子树挂载至高层级节点下突破委派深度约束（违者返回 `400 max-depth-exceeded`） |
-| **4. 角色工具边界独立守恒（Tool Scope Isolation）** | $\forall X \in \text{Subtree}(C)$，其 `birthTools` 与 `activeBinding.tools` 保持各自 `Profile` 绑定的原值不变 | 确保改变父子监督归属不会错乱或隐式放大被迁移对话自身的工具集合 |
+| **4. 角色工具边界独立守恒（Tool Scope Isolation）** | $\forall X \in \text{Subtree}(C)$，其 `toolPool`（含 `locked` 锁止态与 `allowedTools`/`allowedGroups` 上限）及 `activeBinding.tools` 保持各自原边界永不扩张 | 确保改变父子监督归属不会错乱或隐式放大被迁移对话自身的工具集合 |
 
 ## 5.6 对话间可见性、控制合理性与级联收尾规则
 
 各对话间的可见性与操作合理性直接由实时拓扑关系推导，同时允许宿主传入可选的拓扑策略函数 `topologyPolicy.canInteract(caller, target, operation)` 按业务需要收紧：
 
-| 操作入口 | 对话间合理性约束 | 轮次完结与取消级联规则 |
+| 操作入口 | 对话间合理性约束 | 轮次完结与取消/关闭级联规则 |
 |---|---|---|
-| **宿主层 SDK 操作** | 宿主可直接查询、切换焦点、迁移拓扑或向注册表内任意存在的 `conversationId` 发送 `Directive` | 宿主对指定 `cid` 执行 `cancel` 时级联清理 `Subtree(cid)` 内的活跃工作，不影响父对话与兄弟对话 |
-| **模型调用 `conversation_cancel`** | **严格后代约束**：仅允许祖先对话取消位于自身后代子树 `Subtree(caller)` 内的子对话，严禁子对话取消父对话或平级互撤（违者返回 `invalid-hierarchy-cancel`） | 目标子树内所有活跃 `Turn` 与在途工具在同一批次转入取消清场并归档为 `closed` |
+| **宿主层 SDK 操作** | 宿主可直接查询、切换焦点、迁移拓扑、通过 `conversations.configure()` 静默调整绑定、通过 `conversations.close()` 幂等收敛关闭非根子树或向任意存活 `conversationId` 发送 `Directive` | 宿主对指定 `cid` 执行 `cancel` 时级联清理 `Subtree(cid)` 内的活跃工作（不关闭 `persistent` 对话）；调用 `conversations.close(cid)` 时拒绝根对话（`409 cannot-close-root`），对非根目标原子收敛并永久关闭整棵后代子树 |
+| **模型调用 `conversation_cancel` / `conversation_close` / `conversation_configure`** | **严格后代约束（单写锁内原子核验）**：仅允许祖先对话对自身后代子树 `Subtree(caller)` 发起，严禁操作自身、祖先或兄弟（违者返回 `403 not-descendant`）；其中 `conversation_configure` 仅当 `Profile.delegation.allowConfigure === true`（默认 `false`）时按单调粘性挂载 | `conversation_cancel` 仅取消后代活跃轮次（不关闭 `persistent` 对话，仅 `ephemeral` 按策略自动关闭）；`conversation_close` 幂等收敛关闭后代子树释放并发槽位；`conversation_configure` 复用 `conversations.configure()` 语义（对已关闭目标返 `409 target-closed`） |
 | **模型协同调用（`ask` / `send` / `observe`）** | **同连通拓扑树可见且非自指**（默认允许同一根树内的父、子、兄弟对话互调；两个无血缘关系的独立顶层树默认隔离，除非宿主策略显式放行） | 父对话当前 `Turn` 在 `CompletionGate` 完结前，其名下处于 `active` 态的直接子对话须已收敛回 `idle` 或 `closed`（**已处于 `idle` 待命态的子对话不阻塞父对话完结本轮**） |
-| **父对话归档级联保护** | 当父对话被彻底关闭（`closed`）时，仍归属其名下的子对话一并级联关闭；若需保留某子对话独立存续，可在关闭父对话前执行 `reparent(childId, null)` 剥离归属 | 确保会话内不遗留失去拓扑监管的悬空在途任务 |
+| **父对话归档级联保护** | 当父对话通过 `conversations.close()` 或 `conversation_close` 被关闭（`closed`）时，其整棵后代子树（穿透已关闭中间节点）一并收敛关闭；若需保留某子对话独立存续，可在关闭父对话前执行 `reparent(childId, null)` 剥离归属 | 确保会话内不遗留失去拓扑监管的悬空在途任务 |

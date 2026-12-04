@@ -24,9 +24,11 @@ from ..util.json_copy import (
     utf8_codepoint_prefix,
 )
 from .projection import (
+    build_protocol_tool_id_map,
     clear_real_tool_calls,
     extract_assistant_text,
     has_live_image_part,
+    is_same_origin_model,
     live_image_part,
     record_synthetic_calls,
     resolve_synthetic_tool_projection,
@@ -105,7 +107,11 @@ def _encode_user_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"type": "text", "text": content if isinstance(content, str) and content else " "}]
 
 
-def _encode_tool_result_block(message: dict[str, Any]) -> dict[str, Any]:
+def _encode_tool_result_block(
+    message: dict[str, Any],
+    *,
+    tool_use_id: str | None = None,
+) -> dict[str, Any]:
     parts = message.get("parts")
     if has_live_image_part(parts):
         tr_content: str | list[dict[str, Any]] = []
@@ -140,7 +146,7 @@ def _encode_tool_result_block(message: dict[str, Any]) -> dict[str, Any]:
 
     block: dict[str, Any] = {
         "type": "tool_result",
-        "tool_use_id": message["callId"],
+        "tool_use_id": tool_use_id if tool_use_id is not None else message["callId"],
         "content": tr_content,
     }
     if message.get("isError") is True:
@@ -196,6 +202,7 @@ def _wire_input(
     entry: dict[str, Any] | None = None,
     *,
     target_model_key: str | None = None,
+    target_model_binding_hash: str | None = None,
 ) -> dict[str, Any]:
     max_tokens = int(payload["maxOutputTokens"])
     is_sideband = payload.get("toolChoice") == "none"
@@ -254,10 +261,23 @@ def _wire_input(
     if system_blocks:
         result["system"] = system_blocks
 
-    # 3. Conversation messages: unconditionally strip trailing Layer 7 notices, project
-    #    synthetic pairs to user, coalesce tool_results, and keep emitted_asst_signed 1-to-1.
+    # 3. Conversation messages: unconditionally strip trailing Layer 7 notices, build deterministic
+    #    protocol tool ID map, project synthetic pairs to user, coalesce tool_results, and keep
+    #    emitted_asst_signed 1-to-1.
     raw_non_sys = [m for m in payload["messages"] if m["role"] != "system"]
     non_sys, trailing_notices = strip_trailing_layer7_notices(raw_non_sys)
+    id_map = build_protocol_tool_id_map(non_sys, "anthropic-messages")
+    active_model_key = (
+        payload.get("activeModelKey")
+        if isinstance(payload.get("activeModelKey"), str) and payload.get("activeModelKey")
+        else target_model_key
+    )
+    active_binding_hash = (
+        payload.get("activeModelBindingHash")
+        if isinstance(payload.get("activeModelBindingHash"), str)
+        and payload.get("activeModelBindingHash")
+        else target_model_binding_hash
+    )
 
     anth_messages: list[dict[str, Any]] = []
     emitted_asst_signed: list[bool] = []
@@ -319,7 +339,8 @@ def _wire_input(
                     _push_user_blocks(u_blocks)
                 continue
 
-            tr_block = _encode_tool_result_block(msg)
+            raw_cid = msg["callId"]
+            tr_block = _encode_tool_result_block(msg, tool_use_id=id_map.get(raw_cid, raw_cid))
             if anth_messages and anth_messages[-1]["role"] == "user" and all(
                 b.get("type") == "tool_result" for b in anth_messages[-1]["content"]
             ):
@@ -356,17 +377,7 @@ def _wire_input(
 
             a_blocks: list[dict[str, Any]] = []
             emitted_text = False
-            msg_origin = msg.get("model")
-            if is_synthetic:
-                origin_ok = False
-            elif target_model_key is not None:
-                origin_ok = (
-                    isinstance(msg_origin, str)
-                    and msg_origin != ""
-                    and msg_origin == target_model_key
-                )
-            else:
-                origin_ok = isinstance(msg_origin, str) and msg_origin != ""
+            origin_ok = is_same_origin_model(msg, active_model_key, active_binding_hash)
             for b in msg.get("blocks") or ():
                 if not isinstance(b, dict):
                     continue
@@ -391,15 +402,16 @@ def _wire_input(
                 a_blocks.append({"type": "text", "text": msg["content"]})
 
             for call in tool_calls:
+                raw_cid = call["id"]
                 a_blocks.append({
                     "type": "tool_use",
-                    "id": call["id"],
+                    "id": id_map.get(raw_cid, raw_cid),
                     "name": call["name"],
                     "input": _parse_tool_use_input(call.get("arguments")),
                 })
 
             if not a_blocks:
-                a_blocks.append({"type": "text", "text": " "})
+                continue
 
             starts_signed = a_blocks[0].get("type") in ("thinking", "redacted_thinking")
             _push_assistant_blocks(a_blocks, starts_signed=starts_signed)

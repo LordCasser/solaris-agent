@@ -22,6 +22,9 @@ from .journal_index import value_digest_of
 
 NULL_VALUE_DIGEST = value_digest_of(None)
 _EMPTY_INT_SET: frozenset[int] = frozenset()
+_TERMINAL_ATTEMPT_STATUSES: frozenset[str] = frozenset(
+    {"succeeded", "failed", "cancelled", "interrupted"}
+)
 
 
 class SecondaryMetaIndex:
@@ -48,8 +51,10 @@ class SecondaryMetaIndex:
         self.active_conv_messages: dict[str, dict[int, tuple[int, dict[str, Any]]]] = {}
         self._active_conv_sorted_indices: dict[str, list[int]] = {}
 
-        # Attempts (global across all physical branches)
+        # Attempts (global across all physical branches + per-conv terminal turn index for O(1) calibration)
         self.attempts_latest: dict[str, dict[str, Any]] = {}
+        self.attempt_commit_seq: dict[str, int] = {}
+        self.turn_attempts_by_conv: dict[str, list[tuple[int, str]]] = {}
 
         # Calls
         self.calls_meta_at: dict[tuple[str, int], dict[str, Any]] = {}
@@ -131,7 +136,18 @@ class SecondaryMetaIndex:
         for a_meta in meta.get("attempts") or ():
             ref = a_meta.get("ref")
             if isinstance(ref, str) and ref:
-                self.attempts_latest[f"{ATTEMPT_PREFIX}{ref}"] = a_meta
+                akey = f"{ATTEMPT_PREFIX}{ref}"
+                self.attempts_latest[akey] = a_meta
+                self.attempt_commit_seq[akey] = seq
+                if (
+                    a_meta.get("purpose", "turn") == "turn"
+                    and a_meta.get("status") in _TERMINAL_ATTEMPT_STATUSES
+                ):
+                    a_cid = a_meta.get("conversationId")
+                    a_usage = a_meta.get("usage")
+                    a_in = a_usage.get("input") if isinstance(a_usage, dict) else None
+                    if isinstance(a_cid, str) and a_cid and type(a_in) is int and a_in > 0:
+                        self.turn_attempts_by_conv.setdefault(a_cid, []).append((seq, akey))
 
         for c_meta in meta.get("calls") or ():
             cref = c_meta.get("callRef")

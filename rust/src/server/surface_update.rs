@@ -1,7 +1,9 @@
 //! Atomic `AgentServer::update_surface` orchestration: strict deadlock-free lock order
-//! (`update_mutex -> lifecycle -> ascending Session.state -> brief surface.write()`), full-branch
-//! integrity validation, handler-identity decoupling & `retired` drain, zero-disk-write live
-//! memory skills swap with `skills_changed` WatchStream diffing, and `Weak`-backed `ServerSkillSink`.
+//! (`update_mutex -> lifecycle -> ascending Session.state -> brief surface.write()`), O(1)
+//! `surface_shrunk` fast path, zero-pread active-branch + pending-work referential integrity
+//! validation (including `pending_spawn_profiles` and `pending_spawn_models`), handler-identity
+//! decoupling & `retired` drain, zero-disk-write live memory skills swap with `skills_changed`
+//! WatchStream diffing, and `Weak`-backed `ServerSkillSink`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::pin;
@@ -35,6 +37,58 @@ use crate::util::time::now;
 
 use super::agent_server::AgentServer;
 use super::lifecycle::{ServerLifecycle, SurfaceUpdateGuard};
+
+/// Return `true` iff `candidate` removes or narrows any profile, catalog model, surviving
+/// profile `models.allowed` set, `instruction_presets` key, or `settle_presets` key relative
+/// to `old_snap`. Purely additive / non-shrinking updates take an O(1) fast path skipping open
+/// session scanning.
+fn surface_shrunk(old_snap: &HostSurfaceSnapshot, candidate: &HostSurfaceSnapshot) -> bool {
+    for (pid, old_prof) in &old_snap.profiles {
+        let Some(new_prof) = candidate.profiles.get(pid) else {
+            return true;
+        };
+        let old_allowed: BTreeSet<&str> = match &old_prof.models.allowed {
+            Some(list) => list.iter().map(String::as_str).collect(),
+            None => std::iter::once(old_prof.models.default.as_str()).collect(),
+        };
+        let new_allowed: BTreeSet<&str> = match &new_prof.models.allowed {
+            Some(list) => list.iter().map(String::as_str).collect(),
+            None => std::iter::once(new_prof.models.default.as_str()).collect(),
+        };
+        if old_allowed.iter().any(|m| !new_allowed.contains(m)) {
+            return true;
+        }
+        if old_prof
+            .instruction_presets
+            .keys()
+            .any(|k| !new_prof.instruction_presets.contains_key(k))
+        {
+            return true;
+        }
+        if old_prof
+            .settle_presets
+            .keys()
+            .any(|k| !new_prof.settle_presets.contains_key(k))
+        {
+            return true;
+        }
+    }
+    for (prov_id, prov) in &old_snap.providers {
+        if let Some(models) = prov["models"].as_array() {
+            for m in models {
+                if let Some(mid) = m["id"].as_str()
+                    && !mid.is_empty()
+                {
+                    let mkey = format!("{prov_id}/{mid}");
+                    if lookup_catalog_model(&candidate.providers, &mkey).is_err() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Shared synchronization handles backing [`AgentServer::update_surface`] and the `Weak`-backed
 /// [`ServerSkillSink`] registered on a bound [`crate::SkillLoader`].
@@ -241,181 +295,184 @@ impl SurfaceCoordinator {
             next_workspace_instructions,
         )?;
 
-        // Full-branch referential integrity checks across EVERY open session:
-        // collects all-branch profiles, models, instructionPresets, and settlePresets.
+        // v0.18.0: O(1) fast path when surface did not shrink; otherwise zero-pread active-branch
+        // referential integrity check across EVERY open session's active branch (`session:meta` +
+        // active `conversation:*` including closed conversations on the active branch), queued
+        // `pending-directive`, and live in-flight `pending_spawn_{profiles,models}` reservations.
+        // Frozen-branch entities are NOT scanned here and are gated atomically at `rewind()`.
         // Removing skills from the live memory catalog NEVER blocks update_surface!
-        for (sid, _, st) in &mut locked_sessions {
-            let mut ref_profiles: BTreeSet<String> = BTreeSet::new();
-            let mut ref_models: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut ref_inst_presets: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut ref_settle_presets: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut conv_profile_by_id: HashMap<String, String> = HashMap::new();
+        if surface_shrunk(&old_snap, &candidate) {
+            for (sid, _, st) in &mut locked_sessions {
+                let mut ref_profiles: BTreeSet<String> = BTreeSet::new();
+                let mut ref_models: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut ref_inst_presets: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut ref_settle_presets: BTreeSet<(String, String)> = BTreeSet::new();
+                let mut conv_profile_by_id: HashMap<String, String> = HashMap::new();
 
-            let versioned = st.journal.versions_matching(|id| {
-                id == SESSION_META_KEY || id.starts_with(CONVERSATION_PREFIX)
-            })?;
-            for (id, versions) in versioned {
-                for (_seq, val) in versions {
-                    if !val.is_object() {
+                let ws = st.journal.working_set();
+                if let Some(meta) = ws.get(SESSION_META_KEY).filter(|v| v.is_object())
+                    && let Some(rpid) = meta["rootProfileId"].as_str()
+                    && !rpid.is_empty()
+                {
+                    ref_profiles.insert(rpid.to_owned());
+                }
+                for (id, val) in ws {
+                    if !id.starts_with(CONVERSATION_PREFIX) || !val.is_object() {
                         continue;
                     }
-                    if id == SESSION_META_KEY {
-                        if let Some(rpid) = val["rootProfileId"].as_str()
-                            && !rpid.is_empty()
-                        {
-                            ref_profiles.insert(rpid.to_owned());
-                        }
-                    } else if id.starts_with(CONVERSATION_PREFIX) {
-                        let pk = val["profileKey"].as_str().unwrap_or_default();
-                        if !pk.is_empty() {
-                            ref_profiles.insert(pk.to_owned());
-                            if let Some(cid) = val["conversationId"].as_str() {
-                                conv_profile_by_id.insert(cid.to_owned(), pk.to_owned());
-                            }
-                        }
-                        if let Some(m) =
-                            val.pointer("/activeBinding/model").and_then(Value::as_str)
-                            && !m.is_empty()
-                        {
-                            ref_models.insert((pk.to_owned(), m.to_owned()));
-                        }
-                        if let Some(ip) = val
-                            .pointer("/activeBinding/instructionPreset")
-                            .and_then(Value::as_str)
-                            && !ip.is_empty()
-                        {
-                            ref_inst_presets.insert((pk.to_owned(), ip.to_owned()));
-                        }
-                        if let Some(sp) = val
-                            .pointer("/activeBinding/settlePreset")
-                            .and_then(Value::as_str)
-                            && !sp.is_empty()
-                        {
-                            ref_settle_presets.insert((pk.to_owned(), sp.to_owned()));
+                    let pk = val["profileKey"].as_str().unwrap_or_default();
+                    if !pk.is_empty() {
+                        ref_profiles.insert(pk.to_owned());
+                        if let Some(cid) = val["conversationId"].as_str() {
+                            conv_profile_by_id.insert(cid.to_owned(), pk.to_owned());
                         }
                     }
-                }
-            }
-
-            // Also include live in-flight `conversation_spawn` target profile reservations!
-            for pid in st.pending_spawn_profiles.values() {
-                if !pid.is_empty() {
-                    ref_profiles.insert(pid.clone());
-                }
-            }
-
-            // Include all queued `PendingDirective` target models and presets from working_set!
-            for (id, val) in st.journal.working_set() {
-                if let Some((cid, _)) = parse_pending_directive_key(id)
-                    && val.is_object()
-                    && val["status"].as_str() == Some("queued")
-                {
-                    let pk = st
-                        .get_conversation(cid)
-                        .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
-                        .or_else(|| conv_profile_by_id.get(cid).cloned())
-                        .unwrap_or_default();
-                    if let Some(m) = val.pointer("/nextBinding/model").and_then(Value::as_str)
+                    if let Some(m) = val.pointer("/activeBinding/model").and_then(Value::as_str)
                         && !m.is_empty()
                     {
-                        ref_models.insert((pk.clone(), m.to_owned()));
+                        ref_models.insert((pk.to_owned(), m.to_owned()));
                     }
-                    if let Some(behaviors) = val["behaviors"].as_array() {
-                        for b in behaviors {
-                            match b["type"].as_str() {
-                                Some("model") => {
-                                    if let Some(m) = b["model"].as_str()
-                                        && !m.is_empty()
-                                    {
-                                        ref_models.insert((pk.clone(), m.to_owned()));
+                    if let Some(ip) = val
+                        .pointer("/activeBinding/instructionPreset")
+                        .and_then(Value::as_str)
+                        && !ip.is_empty()
+                    {
+                        ref_inst_presets.insert((pk.to_owned(), ip.to_owned()));
+                    }
+                    if let Some(sp) = val
+                        .pointer("/activeBinding/settlePreset")
+                        .and_then(Value::as_str)
+                        && !sp.is_empty()
+                    {
+                        ref_settle_presets.insert((pk.to_owned(), sp.to_owned()));
+                    }
+                }
+
+                // Include live in-flight `conversation_spawn` target profile & model reservations!
+                for pid in st.pending_spawn_profiles.values() {
+                    if !pid.is_empty() {
+                        ref_profiles.insert(pid.clone());
+                    }
+                }
+                for (pk, mkey) in st.pending_spawn_models.values() {
+                    if !pk.is_empty() {
+                        ref_profiles.insert(pk.clone());
+                    }
+                    if !mkey.is_empty() {
+                        ref_models.insert((pk.clone(), mkey.clone()));
+                    }
+                }
+
+                // Include all queued `PendingDirective` target models and presets from working_set!
+                for (id, val) in ws {
+                    if let Some((cid, _)) = parse_pending_directive_key(id)
+                        && val.is_object()
+                        && val["status"].as_str() == Some("queued")
+                    {
+                        let pk = conv_profile_by_id.get(cid).cloned().unwrap_or_default();
+                        if let Some(m) = val.pointer("/nextBinding/model").and_then(Value::as_str)
+                            && !m.is_empty()
+                        {
+                            ref_models.insert((pk.clone(), m.to_owned()));
+                        }
+                        if let Some(behaviors) = val["behaviors"].as_array() {
+                            for b in behaviors {
+                                match b["type"].as_str() {
+                                    Some("model") => {
+                                        if let Some(m) = b["model"].as_str()
+                                            && !m.is_empty()
+                                        {
+                                            ref_models.insert((pk.clone(), m.to_owned()));
+                                        }
                                     }
-                                }
-                                Some("instructions") => {
-                                    if let Some(ip) = b["preset"].as_str()
-                                        && !ip.is_empty()
-                                    {
-                                        ref_inst_presets.insert((pk.clone(), ip.to_owned()));
+                                    Some("instructions") => {
+                                        if let Some(ip) = b["preset"].as_str()
+                                            && !ip.is_empty()
+                                        {
+                                            ref_inst_presets.insert((pk.clone(), ip.to_owned()));
+                                        }
                                     }
-                                }
-                                Some("settlePolicy") => {
-                                    if let Some(sp) = b["preset"].as_str()
-                                        && !sp.is_empty()
-                                    {
-                                        ref_settle_presets.insert((pk.clone(), sp.to_owned()));
+                                    Some("settlePolicy") => {
+                                        if let Some(sp) = b["preset"].as_str()
+                                            && !sp.is_empty()
+                                        {
+                                            ref_settle_presets.insert((pk.clone(), sp.to_owned()));
+                                        }
                                     }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
                     }
                 }
-            }
 
-            for pid in &ref_profiles {
-                if old_snap.profiles.contains_key(pid) && !candidate.profiles.contains_key(pid) {
-                    return Err(Error::new("surface-in-use", 409).with_details(json!({
-                        "sessionId": sid,
-                        "profileId": pid,
-                    })));
-                }
-            }
-
-            for (pk, mkey) in &ref_models {
-                if lookup_catalog_model(&old_snap.providers, mkey).is_ok()
-                    && lookup_catalog_model(&candidate.providers, mkey).is_err()
-                {
-                    return Err(Error::new("model-in-use", 409).with_details(json!({
-                        "sessionId": sid,
-                        "model": mkey,
-                    })));
-                }
-                if let (Some(old_prof), Some(new_prof)) =
-                    (old_snap.profiles.get(pk), candidate.profiles.get(pk))
-                {
-                    let old_allowed = match &old_prof.models.allowed {
-                        Some(list) => list.iter().any(|m| m == mkey),
-                        None => mkey == &old_prof.models.default,
-                    };
-                    let new_allowed = match &new_prof.models.allowed {
-                        Some(list) => list.iter().any(|m| m == mkey),
-                        None => mkey == &new_prof.models.default,
-                    };
-                    if old_allowed && !new_allowed {
-                        return Err(Error::new("model-in-use", 409).with_details(json!({
+                for pid in &ref_profiles {
+                    if old_snap.profiles.contains_key(pid) && !candidate.profiles.contains_key(pid)
+                    {
+                        return Err(Error::new("surface-in-use", 409).with_details(json!({
                             "sessionId": sid,
-                            "profileId": pk,
-                            "model": mkey,
-                            "reason": "outside-profile-allowed-models",
+                            "profileId": pid,
                         })));
                     }
                 }
-            }
 
-            for (pk, ip) in &ref_inst_presets {
-                if let (Some(old_prof), Some(new_prof)) =
-                    (old_snap.profiles.get(pk), candidate.profiles.get(pk))
-                    && old_prof.instruction_presets.contains_key(ip)
-                    && !new_prof.instruction_presets.contains_key(ip)
-                {
-                    return Err(Error::new("surface-in-use", 409).with_details(json!({
-                        "sessionId": sid,
-                        "profileId": pk,
-                        "instructionPreset": ip,
-                    })));
+                for (pk, mkey) in &ref_models {
+                    if lookup_catalog_model(&old_snap.providers, mkey).is_ok()
+                        && lookup_catalog_model(&candidate.providers, mkey).is_err()
+                    {
+                        return Err(Error::new("model-in-use", 409).with_details(json!({
+                            "sessionId": sid,
+                            "model": mkey,
+                        })));
+                    }
+                    if let (Some(old_prof), Some(new_prof)) =
+                        (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                    {
+                        let old_allowed = match &old_prof.models.allowed {
+                            Some(list) => list.iter().any(|m| m == mkey),
+                            None => mkey == &old_prof.models.default,
+                        };
+                        let new_allowed = match &new_prof.models.allowed {
+                            Some(list) => list.iter().any(|m| m == mkey),
+                            None => mkey == &new_prof.models.default,
+                        };
+                        if old_allowed && !new_allowed {
+                            return Err(Error::new("model-in-use", 409).with_details(json!({
+                                "sessionId": sid,
+                                "profileId": pk,
+                                "model": mkey,
+                                "reason": "outside-profile-allowed-models",
+                            })));
+                        }
+                    }
                 }
-            }
 
-            for (pk, sp) in &ref_settle_presets {
-                if let (Some(old_prof), Some(new_prof)) =
-                    (old_snap.profiles.get(pk), candidate.profiles.get(pk))
-                    && old_prof.settle_presets.contains_key(sp)
-                    && !new_prof.settle_presets.contains_key(sp)
-                {
-                    return Err(Error::new("surface-in-use", 409).with_details(json!({
-                        "sessionId": sid,
-                        "profileId": pk,
-                        "settlePreset": sp,
-                    })));
+                for (pk, ip) in &ref_inst_presets {
+                    if let (Some(old_prof), Some(new_prof)) =
+                        (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                        && old_prof.instruction_presets.contains_key(ip)
+                        && !new_prof.instruction_presets.contains_key(ip)
+                    {
+                        return Err(Error::new("surface-in-use", 409).with_details(json!({
+                            "sessionId": sid,
+                            "profileId": pk,
+                            "instructionPreset": ip,
+                        })));
+                    }
+                }
+
+                for (pk, sp) in &ref_settle_presets {
+                    if let (Some(old_prof), Some(new_prof)) =
+                        (old_snap.profiles.get(pk), candidate.profiles.get(pk))
+                        && old_prof.settle_presets.contains_key(sp)
+                        && !new_prof.settle_presets.contains_key(sp)
+                    {
+                        return Err(Error::new("surface-in-use", 409).with_details(json!({
+                            "sessionId": sid,
+                            "profileId": pk,
+                            "settlePreset": sp,
+                        })));
+                    }
                 }
             }
         }

@@ -22,12 +22,15 @@ from ..definitions.provider import (
 from ..errors import ModelError
 from ..records.media import estimate_image_tokens, image_ref_prefix
 from .projection import (
+    build_protocol_tool_id_map,
     clear_real_tool_calls,
     extract_assistant_text,
     has_live_image_part,
+    is_same_origin_model,
     live_image_part,
     record_synthetic_calls,
     resolve_synthetic_tool_projection,
+    sanitize_wire_tool_arguments,
     strip_trailing_layer7_notices,
 )
 from .proxy import ProxyConfig, normalize_proxy_config
@@ -217,8 +220,25 @@ def _push_chat_assistant(
     messages.append(entry)
 
 
-def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
+def _wire_input(
+    payload: dict[str, Any],
+    *,
+    target_model_key: str | None = None,
+    target_model_binding_hash: str | None = None,
+) -> dict[str, Any]:
     durable_messages, trailing_notices = strip_trailing_layer7_notices(payload["messages"])
+    id_map = build_protocol_tool_id_map(durable_messages, "chat-completions")
+    active_model_key = (
+        payload.get("activeModelKey")
+        if isinstance(payload.get("activeModelKey"), str) and payload.get("activeModelKey")
+        else target_model_key
+    )
+    active_binding_hash = (
+        payload.get("activeModelBindingHash")
+        if isinstance(payload.get("activeModelBindingHash"), str)
+        and payload.get("activeModelBindingHash")
+        else target_model_binding_hash
+    )
     messages: list[dict[str, Any]] = []
     synthetic_calls: dict[str, tuple[str, str]] = {}
 
@@ -276,7 +296,7 @@ def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
                 clear_real_tool_calls(tool_calls, synthetic_calls)
 
             reasoning_val: str | None = None
-            if not is_synthetic:
+            if is_same_origin_model(message, active_model_key, active_binding_hash):
                 reasoning = "".join(
                     block["text"]
                     for block in (message.get("blocks") or ())
@@ -291,11 +311,11 @@ def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
             if tool_calls:
                 wire_tcs = [
                     {
-                        "id": call["id"],
+                        "id": id_map.get(call["id"], call["id"]),
                         "type": "function",
                         "function": {
                             "name": call["name"],
-                            "arguments": call["arguments"],
+                            "arguments": sanitize_wire_tool_arguments(call.get("arguments")),
                         },
                     }
                     for call in tool_calls
@@ -306,7 +326,7 @@ def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
                     reasoning=reasoning_val,
                     tool_calls=wire_tcs,
                 )
-            else:
+            elif reasoning_val or content:
                 _push_chat_assistant(
                     messages,
                     content=content,
@@ -338,9 +358,10 @@ def _wire_input(payload: dict[str, Any]) -> dict[str, Any]:
                     _push_user_text(messages, proj.text)
                 continue
 
+            raw_cid = message["callId"]
             messages.append({
                 "role": "tool",
-                "tool_call_id": message["callId"],
+                "tool_call_id": id_map.get(raw_cid, raw_cid),
                 "content": _encode_chat_completions_tool_content(message),
             })
             continue
@@ -798,9 +819,16 @@ class ChatCompletions:
         else:
             headers[auth.get("header", "x-api-key")] = secret
 
+        pid = provider.get("id")
+        mid = (entry.get("id") if isinstance(entry, dict) else None) or payload.get("model")
+        target_model_key = (
+            f"{pid}/{mid}"
+            if isinstance(pid, str) and pid and isinstance(mid, str) and mid
+            else None
+        )
         body = {
             "model": payload["model"],
-            **_wire_input(payload),
+            **_wire_input(payload, target_model_key=target_model_key),
             "stream": True,
             "stream_options": {"include_usage": True},
             (provider.get("outputLimitField") or "max_completion_tokens"): payload["maxOutputTokens"],

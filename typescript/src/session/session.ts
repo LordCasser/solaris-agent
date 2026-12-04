@@ -1,4 +1,5 @@
 /** Unified Session coordinator integrating Layers 1–5 (delegates subsystems to cohesive siblings). */
+import type { ReasoningEffort } from '../definitions/configOptions.js';
 import type { RetentionPolicy } from '../definitions/profile.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { InputContentPart, ProviderProtocol } from '../llm/types.js';
@@ -53,8 +54,10 @@ import {
   loadQueuedPendingDirectives,
   loadSessionOverrides,
   MAX_CONVERSATION_METADATA_BYTES,
+  parseConversationRecord,
   SESSION_SCHEMA_VERSION,
   sessionMetaChange,
+  type ActiveBinding,
   type CompactionViewRecord,
   type ConversationRecord,
   type ConversationToolPool,
@@ -73,7 +76,9 @@ import {
   type TimelinePoint,
 } from '../records/timeline.js';
 import type { CloseSubtreeResult } from '../runtime/collaboration/close.js';
+import type { ConfigureToolResult } from '../runtime/collaboration/configure.js';
 import { hasIdleWakeableInbox, type PostEventOptions, type PostEventResult } from '../runtime/collaboration/inbox.js';
+import { resolveEffectiveEffort } from '../runtime/context/selection.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import { isSessionTokenWatermarkReached } from '../runtime/execution/quotas.js';
 import { recoverSessionState, type RecoveryReport } from '../runtime/execution/recovery.js';
@@ -127,7 +132,9 @@ import {
   type SpawnResolveContext,
 } from './conversation.js';
 import {
+  executeSessionConfigure,
   executeSessionDirective,
+  type ConfigureConversationPatch,
   type DirectiveBehavior,
   type DirectiveControl,
   type DirectiveOptions,
@@ -164,9 +171,9 @@ import {
 import {
   activeCompactionViewOnBranch,
   allCompactionViewsOnBranch,
-  collectPersistedProfileIdsAllBranches,
-  collectReferencedModelsAllBranches,
-  collectReferencedPresetsAllBranches,
+  collectActiveBranchProfileIds,
+  collectActiveBranchReferencedModels,
+  collectActiveBranchReferencedPresets,
   computeSessionOpenWork,
   decorateTimeline,
   executeSessionRebind,
@@ -201,6 +208,9 @@ export type CreateChildConversationInput = {
   readonly conversationId?: string;
   readonly parentId?: string;
   readonly profileId: string;
+  readonly model?: string;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
   readonly retention?: RetentionPolicy;
   readonly tools?: readonly string[];
   readonly toolPool?: ConversationToolPool;
@@ -225,6 +235,7 @@ export type ConversationRegistryHandle = {
   get(conversationId: string): ConversationHandle | undefined;
   foreground(): ConversationHandle;
   create(options: CreateChildConversationInput): Promise<ConversationHandle>;
+  configure(conversationId: string, patch: ConfigureConversationPatch): Promise<ConversationRecord>;
   setForeground(conversationId: string): Promise<void>;
   reparent(conversationId: string, newParentId: string): Promise<void>;
   close(conversationId: string): Promise<ConversationRecord>;
@@ -257,13 +268,14 @@ export type SessionServerControl = {
   advanceBindingRecordLocked(newHash: string): void;
   activeBranchImplementationSeeds(): ActiveBranchImplementationSeeds;
   rootProfileId(): string;
-  persistedProfileIdsAllBranches(): Set<string>;
-  referencedModelsAllBranches(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }>;
-  referencedPresetsAllBranches(): {
+  activeBranchProfileIds(): Set<string>;
+  activeBranchReferencedModels(): Array<{ readonly conversationId: string; readonly profileKey: string; readonly model: string }>;
+  activeBranchReferencedPresets(): {
     readonly instructionPresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
     readonly settlePresets: Array<{ readonly conversationId: string; readonly profileKey: string; readonly preset: string }>;
   };
   pendingSpawnProfileIds(): Set<string>;
+  pendingSpawnModels(): Array<{ readonly profileKey: string; readonly model: string }>;
   captureToolWatchStates(): Map<string, ConversationToolWatchSnapshot>;
   emitToolsChangedDiff(before: ReadonlyMap<string, ConversationToolWatchSnapshot>, generation: number): void;
   captureSkillWatchStates(): Map<string, ConversationSkillWatchSnapshot>;
@@ -300,6 +312,7 @@ export class Session {
   private readonly closingConversations = new Map<string, number>();
   private readonly pendingSpawnIds = new Set<string>();
   private readonly pendingSpawnProfiles = new Map<string, string>();
+  private readonly pendingSpawnModels = new Map<string, { readonly profileKey: string; readonly model: string }>();
   private readonly pendingSpawnCountsByParent = new Map<string, number>();
   private readonly inFlightDirectives = new Map<string, { fingerprint: string; promise: Promise<DirectiveResult> }>();
   private readonly inFlightPostEvents = new Map<string, { fingerprint: string; promise: Promise<PostEventResult> }>();
@@ -349,10 +362,11 @@ export class Session {
         extractActiveBranchImplementationSeeds(this.branchRecords, this.deps.getSurface().defaultProfileId),
       rootProfileId: () =>
         this.registry.peek(this.registry.rootConversationId)?.profileKey ?? this.deps.getSurface().defaultProfileId,
-      persistedProfileIdsAllBranches: () => collectPersistedProfileIdsAllBranches(this.journal, this.registry),
-      referencedModelsAllBranches: () => collectReferencedModelsAllBranches(this.journal, this.branchRecords, this.registry),
-      referencedPresetsAllBranches: () => collectReferencedPresetsAllBranches(this.journal, this.branchRecords, this.registry),
+      activeBranchProfileIds: () => collectActiveBranchProfileIds(this.branchRecords, this.registry),
+      activeBranchReferencedModels: () => collectActiveBranchReferencedModels(this.branchRecords, this.registry),
+      activeBranchReferencedPresets: () => collectActiveBranchReferencedPresets(this.branchRecords, this.registry),
       pendingSpawnProfileIds: () => new Set(this.pendingSpawnProfiles.values()),
+      pendingSpawnModels: () => [...this.pendingSpawnModels.values()],
       captureToolWatchStates: () => captureConversationToolWatchStates(this.overridesContext()),
       emitToolsChangedDiff: (before, generation) => {
         emitToolsChangedDiff(this.overridesContext(), before, generation);
@@ -375,6 +389,9 @@ export class Session {
     deps: SessionRuntimeDeps,
     options: {
       readonly profileId: string;
+      readonly model?: string;
+      readonly effort?: ReasoningEffort | null;
+      readonly maxOutputTokens?: number | null;
       readonly metadata?: Record<string, unknown>;
       readonly skills?: readonly string[];
       readonly instructionPreset?: string;
@@ -404,6 +421,9 @@ export class Session {
       sessionId: deps.sessionId,
       schemaVersion: SESSION_SCHEMA_VERSION,
       profileId: options.profileId,
+      model: options.model,
+      effort: options.effort,
+      maxOutputTokens: options.maxOutputTokens,
       branchId,
       metadata: options.metadata,
       loadedSkills,
@@ -438,6 +458,7 @@ export class Session {
       get: cid => this.getConversation(cid),
       foreground: () => this.foregroundConversation(),
       create: options => this.createConversation(options),
+      configure: (cid, patch) => this.configureConversation(cid, patch),
       setForeground: cid => this.setForeground(cid),
       reparent: (cid, newParentId) => this.reparent(cid, newParentId),
       close: cid => this.closeConversation(cid),
@@ -592,6 +613,29 @@ export class Session {
       return prepared.record;
     });
     return this.ensureHandle(created.conversationId);
+  }
+
+  async configureConversation(
+    conversationId: string,
+    patch: ConfigureConversationPatch,
+  ): Promise<ConversationRecord> {
+    const outcome = await executeSessionConfigure(
+      {
+        commitMutex: this.commitMutex,
+        registry: this.registry,
+        drivers: this.drivers,
+        requireOpen: () => this.requireOpen(),
+        requireCompatible: () => this.requireCompatible(),
+        isClosing: cid => this.isClosing(cid),
+        getBranchRecords: () => this.branchRecords,
+        getSurface: () => this.deps.getSurface(),
+        ensureDriver: cid => this.ensureDriver(cid),
+        commitInternal: (changes, opts) => this.commitInternal(changes, opts),
+      },
+      conversationId,
+      patch,
+    );
+    return outcome.record;
   }
 
   async setForeground(conversationId: string): Promise<void> {
@@ -1322,18 +1366,30 @@ export class Session {
     );
     const shouldEmitWatch = options?.emitWatch !== false && this.watchers.size > 0;
     let prevAttemptStatuses: Map<string, string | undefined> | undefined;
+    let prevConvBindings: Map<string, ActiveBinding | undefined> | undefined;
     if (shouldEmitWatch) {
       const metaView = getBranchMetaView(this.branchRecords);
       for (const ch of decorated.changes) {
-        if (!ch.id.startsWith(ATTEMPT_PREFIX)) continue;
-        prevAttemptStatuses ??= new Map<string, string | undefined>();
-        if (metaView?.attemptByKey !== undefined) {
-          prevAttemptStatuses.set(ch.id, metaView.attemptByKey(ch.id)?.meta.status);
-        } else {
-          const prev = this.branchRecords.get(ch.id);
-          prevAttemptStatuses.set(
-            ch.id,
-            isJsonObject(prev) && typeof prev.status === 'string' ? prev.status : undefined,
+        if (ch.id.startsWith(ATTEMPT_PREFIX)) {
+          prevAttemptStatuses ??= new Map<string, string | undefined>();
+          if (metaView?.attemptByKey !== undefined) {
+            prevAttemptStatuses.set(ch.id, metaView.attemptByKey(ch.id)?.meta.status);
+          } else {
+            const prev = this.branchRecords.get(ch.id);
+            prevAttemptStatuses.set(
+              ch.id,
+              isJsonObject(prev) && typeof prev.status === 'string' ? prev.status : undefined,
+            );
+          }
+          continue;
+        }
+        if (ch.id.startsWith(CONVERSATION_PREFIX)) {
+          const cid = ch.id.slice(CONVERSATION_PREFIX.length);
+          prevConvBindings ??= new Map<string, ActiveBinding | undefined>();
+          const prevRaw = this.branchRecords.get(ch.id);
+          prevConvBindings.set(
+            cid,
+            prevRaw === undefined ? undefined : parseConversationRecord(cid, prevRaw).activeBinding,
           );
         }
       }
@@ -1361,6 +1417,7 @@ export class Session {
         seq,
         appendedBatch,
         prevAttemptStatuses,
+        prevConvBindings,
       );
     }
     return seq;
@@ -1415,6 +1472,7 @@ export class Session {
             registry: this.registry,
             pendingSpawnIds: this.pendingSpawnIds,
             pendingSpawnProfiles: this.pendingSpawnProfiles,
+            pendingSpawnModels: this.pendingSpawnModels,
             pendingSpawnCountsByParent: this.pendingSpawnCountsByParent,
             resolveSpawn: this.deps.resolveSpawn,
             requireOpen: () => this.requireOpen(),
@@ -1444,6 +1502,39 @@ export class Session {
         ),
       closeSubtree: (targetId, requiredAncestor) =>
         this.closeConversationSubtreeInternal(targetId, { requiredAncestor }),
+      configureDescendant: async (targetId, requiredAncestor, patch): Promise<ConfigureToolResult> => {
+        const outcome = await executeSessionConfigure(
+          {
+            commitMutex: this.commitMutex,
+            registry: this.registry,
+            drivers: this.drivers,
+            requireOpen: () => this.requireOpen(),
+            requireCompatible: () => this.requireCompatible(),
+            isClosing: cid => this.isClosing(cid),
+            getBranchRecords: () => this.branchRecords,
+            getSurface: () => this.deps.getSurface(),
+            ensureDriver: cid => this.ensureDriver(cid),
+            commitInternal: (changes, opts) => this.commitInternal(changes, opts),
+          },
+          targetId,
+          {
+            ...(patch.model === undefined ? {} : { model: patch.model }),
+            ...(patch.hasEffort ? { effort: patch.effort } : {}),
+          },
+          { requiredAncestor },
+        );
+        const effBinding = outcome.applied === 'immediate'
+          ? outcome.record.activeBinding
+          : outcome.projectedBinding;
+        const effectiveEffort = resolveEffectiveEffort(effBinding);
+        return {
+          conversationId: outcome.record.conversationId,
+          lifecycle: outcome.record.lifecycle,
+          applied: outcome.applied,
+          model: effBinding.model,
+          ...(effectiveEffort === null ? {} : { effort: effectiveEffort }),
+        };
+      },
       resolveObserveTargets: (callerId, requested) =>
         requested !== undefined && requested.length > 0 ? [...requested] : this.registry.childIds(callerId),
       snapshotObserveItem: (callerId, cid) =>
@@ -1486,6 +1577,7 @@ export class Session {
         getBranchRecords: () => this.branchRecords,
         ensureDriver: cid => this.ensureDriver(cid),
         executeDirective: (cid, control, behaviors, opts) => this.executeDirective(cid, control, behaviors, opts),
+        configureConversation: (cid, patch) => this.configureConversation(cid, patch),
         executePostEvent: (cid, opts) => this.executePostEvent(cid, opts),
         runSidebandOn: (cid, spec) => this.runSidebandOn(cid, spec),
         createSidebandPort: cid => this.createSidebandPort(cid),

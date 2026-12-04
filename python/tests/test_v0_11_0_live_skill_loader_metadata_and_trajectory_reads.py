@@ -123,9 +123,9 @@ async def _wait_for(predicate, *, timeout: float = 4.0, interval: float = 0.02) 
 
 def test_v0_11_0_skill_loader_standalone_merge_errors_reads_and_coalescing(tmp_path: Path):
     async def run():
-        assert __version__ == "0.17.0"
+        assert __version__ == "0.18.0"
         assert SESSION_SCHEMA_VERSION == 6
-        assert INDEX_VERSION == 7
+        assert INDEX_VERSION == 8
 
         # Invalid watch bounds -> 400 invalid-server-config
         for bad_watch in (
@@ -1270,7 +1270,7 @@ def test_v0_11_0_branches_turns_tool_facts_read_artifact_and_index_v7(tmp_path: 
             await sess.close()
             paths = session_paths_of(data_dir, StorageOptions(), "s-traj")
             manifest = json.loads((paths.index_dir / "manifest.json").read_text(encoding="utf-8"))
-            assert manifest["indexVersion"] == 7
+            assert manifest["indexVersion"] == 8
 
             def _assert_all_reads(handle: Any, *, check_zero_pread: bool = False) -> None:
                 # 1) branches() sorted (createdSeq ASC, branchId ASC), exact 8 fields, 0 pread on warm inspector!
@@ -1418,7 +1418,7 @@ def test_v0_11_0_branches_turns_tool_facts_read_artifact_and_index_v7(tmp_path: 
                 assert ei_pe_cold.value.code == "artifact-not-found" and ei_pe_cold.value.status == 404
             finally:
                 await sess_rebuilt.close()
-            assert json.loads(m_path.read_text(encoding="utf-8"))["indexVersion"] == 7
+            assert json.loads(m_path.read_text(encoding="utf-8"))["indexVersion"] == 8
 
             # Path 4: Tampered bytes, symlink, and missing file -> 503 artifact-unavailable EVEN when offset >= totalBytes!
             ev_path = paths.artifacts_dir / f"{ev_ref_a}.json"

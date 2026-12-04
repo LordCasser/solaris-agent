@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ...llm.projection import is_same_origin_model
 from ...records.media import project_parts_for_model
 from ..prompts import (
     ask_user_prompt,
@@ -46,6 +47,21 @@ _DEFERRED_TOOLS_PROMPT = (
 )
 
 
+_CONFIGURE_GUIDANCE_LINE = (
+    "- `conversation_configure`: update a strict descendant conversation's `model` or `effort` "
+    "(applies immediately on `idle`/`paused` without waking; queues safely for the next boundary on `active`).\n"
+)
+
+
+def _with_configure_guidance(block: str, can_configure: bool) -> str:
+    if not can_configure:
+        return block
+    closing = "</conversation_collaboration>"
+    if block.endswith(closing):
+        return f"{block[:-len(closing)]}{_CONFIGURE_GUIDANCE_LINE}{closing}"
+    return f"{block}\n{_CONFIGURE_GUIDANCE_LINE.rstrip()}"
+
+
 def assemble_system_prompt(
     *,
     profile: Any,
@@ -56,6 +72,7 @@ def assemble_system_prompt(
     skill_catalog_text: str | None = None,
     has_delegation: bool = False,
     can_spawn: bool | None = None,
+    can_configure: bool = False,
     can_manage_children: bool | None = None,
     can_comm: bool | None = None,
     has_submit_output: bool = False,
@@ -105,9 +122,9 @@ def assemble_system_prompt(
     eff_manage = can_manage_children if can_manage_children is not None else eff_spawn
     eff_comm = can_comm if can_comm is not None else (has_delegation or eff_manage)
     if eff_spawn:
-        parts.append(delegation_prompt())
+        parts.append(_with_configure_guidance(delegation_prompt(), can_configure))
     elif eff_manage:
-        parts.append(_MANAGE_AND_COMMUNICATE_PROMPT)
+        parts.append(_with_configure_guidance(_MANAGE_AND_COMMUNICATE_PROMPT, can_configure))
     elif eff_comm:
         parts.append(_COMMUNICATION_ONLY_PROMPT)
     if has_ask_user:
@@ -139,6 +156,7 @@ def provider_tool_receipt_messages(
     artifacts_dir: Path | None = None,
     hydrate_artifacts: bool = True,
     target_model_key: str | None = None,
+    target_model_binding_hash: str | None = None,
 ) -> list[dict[str, Any]]:
     """Project internal logical messages into clean protocol-neutral wire messages.
 
@@ -179,16 +197,15 @@ def provider_tool_receipt_messages(
         elif role == "assistant":
             is_synthetic = m.get("synthetic") is True
             origin_model = m.get("model")
-            if is_synthetic:
-                same_origin = False
-            elif target_model_key is not None:
-                same_origin = (
-                    isinstance(origin_model, str)
-                    and origin_model != ""
-                    and origin_model == target_model_key
-                )
+            origin_hash = m.get("modelBindingHash")
+            if target_model_key is not None:
+                same_origin = is_same_origin_model(m, target_model_key, target_model_binding_hash)
             else:
-                same_origin = isinstance(origin_model, str) and origin_model != ""
+                same_origin = (
+                    (not is_synthetic)
+                    and isinstance(origin_model, str)
+                    and origin_model != ""
+                )
             projected_blocks: list[dict[str, Any]] = []
             for b in m.get("blocks") or ():
                 if same_origin:
@@ -208,6 +225,8 @@ def provider_tool_receipt_messages(
             }
             if isinstance(origin_model, str) and origin_model:
                 entry["model"] = origin_model
+            if isinstance(origin_hash, str) and origin_hash:
+                entry["modelBindingHash"] = origin_hash
             if m.get("toolCalls"):
                 entry["toolCalls"] = [
                     {
@@ -255,6 +274,7 @@ def build_model_messages(
     artifacts_dir: Path | None = None,
     hydrate_artifacts: bool = True,
     target_model_key: str | None = None,
+    target_model_binding_hash: str | None = None,
 ) -> list[dict[str, Any]]:
     """Assemble full wire message list ``[system, ...effective_history, ...scheduling_deliveries]``."""
     projected = project_effective_messages(raw_messages, compaction_view, staged_backfills)
@@ -266,6 +286,7 @@ def build_model_messages(
             artifacts_dir=artifacts_dir,
             hydrate_artifacts=hydrate_artifacts,
             target_model_key=target_model_key,
+            target_model_binding_hash=target_model_binding_hash,
         )
     )
     if scheduling_messages:
@@ -276,6 +297,7 @@ def build_model_messages(
                 artifacts_dir=artifacts_dir,
                 hydrate_artifacts=hydrate_artifacts,
                 target_model_key=target_model_key,
+                target_model_binding_hash=target_model_binding_hash,
             )
         )
     return wire

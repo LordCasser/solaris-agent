@@ -268,7 +268,7 @@ def _read_task_board(value: Any) -> dict[str, Any] | None:
     }
 
 
-def _read_delegation(value: Any) -> dict[str, Any] | None:
+def read_delegation(value: Any) -> dict[str, Any] | None:
     if value is None:
         return None
     if not is_json_object(value):
@@ -281,12 +281,15 @@ def _read_delegation(value: Any) -> dict[str, Any] | None:
             "maxActiveChildren", "max_active_children",
             "defaultRetention", "default_retention",
             "allowCommunication", "allow_communication",
+            "allowConfigure", "allow_configure",
             "inheritSkills", "inherit_skills",
         },
         "invalid-profile",
     )
     if "inheritSkills" in value and "inherit_skills" in value:
         raise _invalid_profile({"field": "delegation.inheritSkills"})
+    if "allowConfigure" in value and "allow_configure" in value:
+        raise _invalid_profile({"field": "delegation.allowConfigure"})
     max_depth = optional_non_negative_int(value.get("maxDepth", value.get("max_depth")), "invalid-profile")
     max_active = optional_non_negative_int(
         value.get("maxActiveChildren", value.get("max_active_children")), "invalid-profile"
@@ -315,6 +318,14 @@ def _read_delegation(value: Any) -> dict[str, Any] | None:
     if allow_comm is not None and type(allow_comm) is not bool:
         raise _invalid_profile({"field": "delegation.allowCommunication"})
 
+    has_allow_configure = ("allowConfigure" in value) or ("allow_configure" in value)
+    allow_configure: bool | None = None
+    if has_allow_configure:
+        raw_ac = value["allowConfigure"] if "allowConfigure" in value else value["allow_configure"]
+        if type(raw_ac) is not bool:
+            raise _invalid_profile({"field": "delegation.allowConfigure"})
+        allow_configure = raw_ac
+
     inherit_skills = value.get("inheritSkills", value.get("inherit_skills"))
     if inherit_skills is None:
         inherit_skills = "none"
@@ -332,7 +343,12 @@ def _read_delegation(value: Any) -> dict[str, Any] | None:
         out["defaultRetention"] = default_retention
     if allow_comm is not None:
         out["allowCommunication"] = allow_comm
+    if allow_configure is not None:
+        out["allowConfigure"] = allow_configure
     return out
+
+
+_read_delegation = read_delegation
 
 
 def _read_tool_scheduling(value: Any) -> dict[str, Any] | None:
@@ -617,6 +633,8 @@ def read_context(value: Any) -> dict[str, Any] | None:
         "invalid-profile",
     )
     out: dict[str, Any] = {}
+    if "headroomTokens" in value and "headroom_tokens" in value:
+        raise _invalid_profile({"field": "context.headroomTokens"})
     headroom = optional_non_negative_int(
         value.get("headroomTokens", value.get("headroom_tokens")), "invalid-profile"
     )
@@ -670,11 +688,19 @@ def read_context(value: Any) -> dict[str, Any] | None:
                 "blockingLimitRatio", "blocking_limit_ratio",
                 "model",
                 "toolsMode", "tools_mode",
+                "maxOutputTokens", "max_output_tokens",
+                "effort",
             },
             "invalid-profile",
         )
-        if "toolsMode" in comp and "tools_mode" in comp:
-            raise _invalid_profile({"field": "context.compaction.toolsMode"})
+        for camel, snake in (
+            ("backgroundTriggerRatio", "background_trigger_ratio"),
+            ("blockingLimitRatio", "blocking_limit_ratio"),
+            ("toolsMode", "tools_mode"),
+            ("maxOutputTokens", "max_output_tokens"),
+        ):
+            if camel in comp and snake in comp:
+                raise _invalid_profile({"field": f"context.compaction.{camel}"})
         c_out: dict[str, Any] = {}
         if "prompt" in comp and comp["prompt"] is not None:
             if not isinstance(comp["prompt"], str) or not comp["prompt"].strip():
@@ -707,6 +733,21 @@ def read_context(value: Any) -> dict[str, Any] | None:
             if raw_tm not in ("inherit", "disabled"):
                 raise _invalid_profile({"field": "context.compaction.toolsMode"})
             c_out["toolsMode"] = raw_tm
+        if "maxOutputTokens" in comp or "max_output_tokens" in comp:
+            raw_c_max = comp["maxOutputTokens"] if "maxOutputTokens" in comp else comp["max_output_tokens"]
+            if (
+                raw_c_max is None
+                or type(raw_c_max) is not int
+                or raw_c_max < 1
+                or raw_c_max > 9007199254740991
+            ):
+                raise _invalid_profile({"field": "context.compaction.maxOutputTokens"})
+            c_out["maxOutputTokens"] = raw_c_max
+        if "effort" in comp:
+            raw_c_eff = comp["effort"]
+            if not isinstance(raw_c_eff, str) or not is_reasoning_effort(raw_c_eff):
+                raise _invalid_profile({"field": "context.compaction.effort"})
+            c_out["effort"] = raw_c_eff
         out["compaction"] = c_out
     recall = value.get("recall")
     if recall is not None:

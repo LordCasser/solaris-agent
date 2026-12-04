@@ -7,6 +7,8 @@ import type { DeltaBody } from '../observation/observation.js';
 import { extractToolEvents } from '../observation/toolEvents.js';
 import type {
   AttemptRetryWatchEvent,
+  ConversationBindingChangedField,
+  ConversationBindingWatchEvent,
   SessionWatchObserver,
   UsageWatchEvent,
   WatchEvent,
@@ -24,6 +26,7 @@ import {
   SESSION_META_KEY,
   SESSION_OVERRIDES_KEY,
   SIDEBAND_PREFIX,
+  type ActiveBinding,
   type ConversationRecord,
   type PauseReason,
   type ReActPhase,
@@ -40,6 +43,7 @@ import {
   type PostEventResult,
 } from '../runtime/collaboration/inbox.js';
 import type { RequestPurpose } from '../runtime/context/request.js';
+import { resolveEffectiveEffort } from '../runtime/context/selection.js';
 import type { CompactionLifecycleEvent } from '../runtime/execution/compaction.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import type { InteractionChannelImpl } from '../runtime/interaction.js';
@@ -457,13 +461,14 @@ function extractUsageEvents(
   return events;
 }
 
-/** Publish committed activity, turn_started, conversation_state, usage, tool, interaction, task_board,
- *  and terminal turn lifecycle WatchEvents (strictly emitting `usage` BEFORE terminal `turn_*` in the same batch). */
+/** Publish committed activity, turn_started, conversation_state, conversation_binding, usage, tool, interaction,
+ *  task_board, and terminal turn lifecycle WatchEvents (strictly emitting `usage` BEFORE terminal `turn_*`). */
 export function publishSessionWatchEvents(
   ctx: WatchPublishContext,
   seq: number,
   changes: readonly Change[],
   prevAttemptStatuses?: ReadonlyMap<string, string | undefined>,
+  prevConvBindings?: ReadonlyMap<string, ActiveBinding | undefined>,
 ): void {
   if (ctx.watchers.size === 0) return;
   const branchRecords = ctx.getBranchRecords();
@@ -480,6 +485,7 @@ export function publishSessionWatchEvents(
     readonly pauseNote?: string;
     readonly activeTurnId: string | null;
   }> = [];
+  const bindingEvents: ConversationBindingWatchEvent[] = [];
   for (const cid of touchedCids) {
     const rawConv = branchRecords.get(`${CONVERSATION_PREFIX}${cid}`);
     if (rawConv === undefined) continue;
@@ -498,6 +504,31 @@ export function publishSessionWatchEvents(
         ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
         activeTurnId: rec.activeTurnId,
       });
+    }
+    if (prevConvBindings !== undefined && prevConvBindings.has(cid)) {
+      const prev = prevConvBindings.get(cid);
+      if (prev !== undefined) {
+        const prevEff = resolveEffectiveEffort(prev);
+        const currEff = resolveEffectiveEffort(rec.activeBinding);
+        const prevMax = prev.maxOutputTokens ?? undefined;
+        const currMax = rec.activeBinding.maxOutputTokens ?? undefined;
+        const changedFields: ConversationBindingChangedField[] = [];
+        // ASCII order: 'effort' < 'maxOutputTokens' < 'model'
+        if (prevEff !== currEff) changedFields.push('effort');
+        if (prevMax !== currMax) changedFields.push('maxOutputTokens');
+        if (prev.model !== rec.activeBinding.model) changedFields.push('model');
+        if (changedFields.length > 0) {
+          bindingEvents.push({
+            type: 'conversation_binding',
+            commitSeq: seq,
+            conversationId: cid,
+            model: rec.activeBinding.model,
+            ...(currEff === null ? {} : { effort: currEff }),
+            ...(currMax === undefined ? {} : { maxOutputTokens: currMax }),
+            changedFields,
+          });
+        }
+      }
     }
   }
 
@@ -599,6 +630,10 @@ export function publishSessionWatchEvents(
 
       for (const st of stateEvents) {
         if (matchesCid(st.conversationId)) watcher.push(st);
+      }
+
+      for (const bindingEvent of bindingEvents) {
+        if (matchesCid(bindingEvent.conversationId)) watcher.push(bindingEvent);
       }
 
       for (const usageEvent of usageEvents) {
@@ -725,6 +760,7 @@ export function emitCompactionWatchEvent(
             ...(ev.beforeTokens === undefined ? {} : { beforeTokens: ev.beforeTokens }),
             ...(ev.afterTokens === undefined ? {} : { afterTokens: ev.afterTokens }),
             ...(ev.reason === undefined ? {} : { reason: ev.reason }),
+            ...(ev.stopReason === undefined ? {} : { stopReason: ev.stopReason }),
           });
         }
       } catch { /* isolate observer */ }

@@ -428,9 +428,15 @@ export function collaborationErrorReceiptAndRecord(
 
   let message = defaultMessage;
   if (code === 'target-closed') {
-    message = callerCanSpawn
-      ? 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions or conversation_spawn to start a new child conversation.'
-      : 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions.';
+    if (toolName === 'conversation_configure') {
+      message = callerCanSpawn
+        ? 'Target conversation is closed and cannot be configured. Use conversation_ask for read-only questions or conversation_spawn to start a new child conversation.'
+        : 'Target conversation is closed and cannot be configured. Use conversation_ask for read-only questions.';
+    } else {
+      message = callerCanSpawn
+        ? 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions or conversation_spawn to start a new child conversation.'
+        : 'Target conversation is closed and no longer accepts conversation_send. Use conversation_ask for read-only questions.';
+    }
   } else if (code === 'max-active-children' && toolName === 'conversation_spawn') {
     message = 'Active child conversation limit reached. Close finished persistent child conversations with conversation_close to free a slot.';
   }

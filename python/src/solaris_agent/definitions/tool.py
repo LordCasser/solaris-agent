@@ -27,6 +27,7 @@ RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "search_skills",
     "load_skill",
     "conversation_spawn",
+    "conversation_configure",
     "conversation_observe",
     "conversation_ask",
     "conversation_send",
@@ -38,6 +39,7 @@ RESERVED_TOOL_NAMES: tuple[str, ...] = (
     "conversation_consulted",
     "conversation_inbox_delivery",
     "compacted_context_anchor",
+    "route_handoff",
     "completion_output_required",
     "completion_settle_feedback",
     "task_board_notice",
@@ -51,6 +53,7 @@ LAYER7_NOTICE_NAMES: frozenset[str] = frozenset({
 
 COLLABORATION_TOOL_NAMES: tuple[str, ...] = (
     "conversation_spawn",
+    "conversation_configure",
     "conversation_cancel",
     "conversation_close",
     "conversation_observe",

@@ -492,7 +492,7 @@ async def execute_tool_batch(
                 is_error=lambda r: bool(batch_ctx.batch_terminal.get(r, {}).get("isError", False)),
                 cancel_event=driver._cancel_event,
                 batch_abort_event=batch_abort,
-                has_boundary=driver.has_external_boundary,
+                has_boundary=driver.has_round_interrupt_boundary,
             )
             if batch_abort.is_set() and not driver._cancel_event.is_set():
                 await asyncio.gather(*batch_ctx.all_call_futures, return_exceptions=True)

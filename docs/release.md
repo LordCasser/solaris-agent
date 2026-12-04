@@ -4,7 +4,8 @@
 
 ## 当前发布概览
 
-- **当前本地发布基线（`0.17.0`）**　完成全三协议共享 L2 `llm/projection` 合成消息/Layer 7 线层 `user` 投影、第 6 个内置委派工具 `conversation_close` 与 3 档单调粘性挂载、根对话存活不变量（持久化 `rootConversationId`、拒收 `ephemeral` 根、`409 cannot-close-root`、全路径前台回归）、三语言统一收敛式子树关闭与引用计数 `closingConversations` 屏障（含 `ephemeral` 自动关闭清理齐平与 TS `conversations.close()`/`cancel()` 对齐）、`acceptsSend`/`closedAt` 与纯结构化 `target-closed` 有界回执，以及 Rust `Cargo.toml` 可组合 `reqwest` `default-tls`/`rustls-no-provider` 特性门控（`--no-default-features` 零 panic）。沿用 `SESSION_SCHEMA_VERSION = 6` 与既有派生 `INDEX_VERSION`、零 `implementationHash` v6 漂移、零新增第三方依赖、Rust `llm/` 零 `unsafe`、升版 5 项共同 Schema（`model-catalog@0.9.0`、`sideband-and-collaboration@0.3.0`、`conversation-delegation@0.9.0`、`conversation-runtime@0.9.0`、`tool-conversations@0.13.0`）。[变更与升级说明](../CHANGELOG.md)
+- **当前本地发布基线（`0.18.0`）**　完成五大支柱三语言齐平交付：（1）子对话 `model`/`effort` 全生命周期控制（共享 `resolveInitialBinding` 与三语言运行期/观察层 `resolveEffectiveEffort` 单源真相、`CreateConversationOptions`/`conversation_spawn`/`resolveSpawn`/`conversation_observe` 齐平、`wait_for_round` 收紧为 `hasInterruptiveBoundary() || wakeableInbox`、专用不唤醒 `paused`/零幽灵轮/双表面校验 `conversations.configure()`、受控可选第 7 内置工具 `conversation_configure`［`Profile.delegation.allowConfigure` 默认 `false`］及第 18 类 WatchEvent `conversation_binding`）；（2）跨协议与同键换网关热切上下文加固（非合成助手持久化 `modelBindingHash`、`ModelPayload` 透传 `(activeModelKey, activeModelBindingHash)`、全三协议含 `chat-completions` 同源门控与空助手步跳过、共享 L2 `llm/projection` 四步管线序新增确定性 `buildProtocolToolIdMap` 与 `sanitizeWireToolArguments`、同轮工具循环中途实际换路由单次非授权 `route_handoff` 边界）；（3）P0 1M 长上下文推理模型压缩恢复闭环（`Profile.context.compaction.{maxOutputTokens, effort}` 与手动 `compact()` 齐平、移除 `4096` 硬锁与盲目继承主对话 `effort`、收紧零散文 `isContextOverflow`、统一发前 `400 context-overflow` 与主采样上游溢出单次 `BlockingCompact` 全新 `request:<newRef>` 重发、封闭 `compaction_settled`［含 `stop-length`］、及基于侧车索引 TS v5 / Py & Rust v8 的 O(1) 同分支/同路由/同压缩视图向上动态输入校准）；（4）`updateSurface` 仅保护活跃分支与排队工作（O(1) `surfaceShrunk` 快路径）与三语言统一 `Session.rewind()` `ensureCompatible()` + 目标分支完整性/漂移门禁（`409 implementation-incompatible`）；（5）根规格去实现细节化与滞后规格/文档清零。沿用 `SESSION_SCHEMA_VERSION = 6`、零 `implementationHash` v6 漂移、零新增第三方依赖、Rust `llm/` 零 `unsafe`、升版 10 项共同 Schema。[变更与升级说明](../CHANGELOG.md)
+- **历史基线（`0.17.0`）**　完成全三协议共享 L2 `llm/projection` 合成消息/Layer 7 线层 `user` 投影、第 6 个内置委派工具 `conversation_close` 与 3 档单调粘性挂载、根对话存活不变量（持久化 `rootConversationId`、拒收 `ephemeral` 根、`409 cannot-close-root`、全路径前台回归）、三语言统一收敛式子树关闭与引用计数 `closingConversations` 屏障（含 `ephemeral` 自动关闭清理齐平与 TS `conversations.close()`/`cancel()` 对齐）、`acceptsSend`/`closedAt` 与纯结构化 `target-closed` 有界回执，以及 Rust `Cargo.toml` 可组合 `reqwest` `default-tls`/`rustls-no-provider` 特性门控（tag `v0.17.0`，沿用 `SESSION_SCHEMA_VERSION = 6`，升版 5 项共同 Schema）。
 - **历史基线（`0.16.0`）**　完成 L2 `llm/` 解耦式架构重构（纯 `sse`/`usage`/`wire` 与三协议纯同步解码器）、全三协议第三方中转兼容升级（纯 BYOK、零 Gemini 特例、无非流式回退）与无散文封闭 16 枚举 `invalid-stream` `details.reason` 白名单（tag `v0.16.0`，沿用 `SESSION_SCHEMA_VERSION = 6`，升版 2 项共同 Schema）。
 - **历史基线（`0.15.0`）**　彻底修复 P0 历史 `toolCalls[].arguments` 4,096 字符硬切与 Anthropic 回放静默退化 `{}` 缺陷，并将工具输出/`read_artifact` 截断升级为 **10% 模型上下文比例自适应兜底**（tag `v0.15.0`，沿用 `SESSION_SCHEMA_VERSION = 6`，升版 3 项共同 Schema）。
 - **历史基线（`0.14.0`）**　升级 **`model-catalog@0.6.0`** 落地单逻辑 Provider 多协议模型级可选接入覆写（`provider.models[]` 支持可选 `type`/`auth`/`baseUrl`/`endpoint`/`outputLimitField`、幂等 `resolveEffectiveProvider` 剥离 5 键保障 `validateProvider(eff)` 与自定义装饰器改写保真、单协议 `model_binding_hash` 按位零漂移、`updateSurface` 头名大小写规范归一与全五类采样有效凭据路由）（tag `v0.14.0`，沿用 `SESSION_SCHEMA_VERSION = 6`）。
@@ -84,6 +85,22 @@ shasum -a 256 dist/sdk/*
 构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。
 
 ## 发布记录
+
+### v0.18.0 本地发布基线（2026-12-04）
+
+| 项目 | 记录 |
+|---|---|
+| 整体与语言包版本 | 整体、TypeScript、Python、Rust 均为 `0.18.0`（沿用 `SESSION_SCHEMA_VERSION = 6`、`MAX_RECORD_BYTES = 1 MiB`，侧车可丢弃派生 `INDEX_VERSION` 递进至 TS `5` / Python `8` / Rust `8` 自动自愈重建保障暖冷开校准等价，零 `implementationHash` v6 漂移，核心零新增第三方依赖，Rust `llm/` 零 `unsafe`） |
+| 升版的 10 项共同 schema | `conversation-delegation@0.10.0`、`conversation-runtime@0.10.0`、`tool-conversations@0.14.0`、`async-execution-engine@0.6.0`、`sideband-and-collaboration@0.4.0`、`session-service@0.15.0`、`model-catalog@0.10.0`、`context-compaction@0.3.0`、`session-configuration@0.8.0`、`timeline-branches@0.6.0` |
+| 维持原版的 2 项共同 schema | `human-interaction@0.1.0`、`usage-statistics@0.3.0` |
+| 规格与代码独立审查 | 根规格在编码前经独立 `software-architect` 2 轮对抗审查清零全部 `4 P0 / 7 P1 / 4 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**；三语言实现各经独立架构师 2–3 轮深度对抗审查及跨语言横向排雷（TS 2 轮清零 2 P1 / 2 P2；Python 3 轮清零 2 P1 / 3 P2 + 跨语言 `resolve_effective_effort` 单源收口；Rust 2 轮清零 1 P1 / 3 P2）全部达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`** |
+| 交付状态 | 附注 tag `v0.18.0`（归档 [2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction](../openspec/changes/archive/2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction/proposal.md)）；私有 registry 上传待执行 |
+
+| 语言验证 | 单元测试 / 集成测试 | 源码外分发产物消费验证 |
+|---|---|---|
+| TypeScript（Node >= 24） | `npm run check` + `npm test`：**466 / 466 通过**（含 `v0-18-0-*.test.ts` 13 项对抗与审查回归） | `npm run test:package`：PASS（`0.18.0`, 263 entries, 8 prompts，ESM + 严格 TS 源码外消费校验） |
+| Python | `.venv/bin/python -m pytest -q tests`：**353 passed, 249 subtests passed**（`dependencies = []`，含 `test_v0_18_0.py` 23 项对抗与审查回归） | `.venv/bin/python scripts/check-package.py`：OK（`solaris_agent-0.18.0-py3-none-any.whl`, 137 entries, 8 prompts；`uv lock --check` 通过） |
+| Rust | `RUSTFLAGS="-D warnings" cargo test --no-default-features`：**403 passed**（含 `--lib` 225）；`--locked --all-targets`：**403 passed, 0 warnings**；`--all-features`：**405 passed, 0 warnings**（`rust/src/llm/` 零 `unsafe`） | `python3 rust/scripts/check-package.py`：OK（`solaris-agent-0.18.0.crate`, 203 entries, 8 prompts，`default + preserve_order` 双模式验证通过；已清理 `rust/target`） |
 
 ### v0.17.0 本地发布基线（2026-12-04）
 

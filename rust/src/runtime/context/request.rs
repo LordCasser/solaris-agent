@@ -43,6 +43,7 @@ impl Layer7Notice {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_wire_payload(
     model_entry: &Value,
     messages: Vec<Value>,
@@ -51,6 +52,8 @@ pub(crate) fn build_wire_payload(
     reasoning_effort: Option<&str>,
     tool_choice: Option<&str>,
     response_format: Option<Value>,
+    active_model_key: Option<&str>,
+    active_model_binding_hash: Option<&str>,
 ) -> Value {
     let wire_model = model_entry
         .get("wireModelId")
@@ -62,6 +65,12 @@ pub(crate) fn build_wire_payload(
         "messages": messages,
         "maxOutputTokens": max_output_tokens,
     });
+    if let Some(amk) = active_model_key.filter(|s| !s.is_empty()) {
+        payload["activeModelKey"] = json!(amk);
+    }
+    if let Some(abh) = active_model_binding_hash.filter(|s| !s.is_empty()) {
+        payload["activeModelBindingHash"] = json!(abh);
+    }
     if let Some(tlist) = tools {
         let non_empty = !tlist.is_empty();
         payload["tools"] = Value::Array(tlist);
@@ -79,6 +88,7 @@ pub(crate) fn build_wire_payload(
     payload
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_request_record(
     request_ref: &str,
     purpose: &str,
@@ -88,9 +98,10 @@ pub(crate) fn build_request_record(
     payload: &Value,
     budget: &ContextBudget,
     created_at: &str,
+    model_binding_hash: Option<&str>,
 ) -> Value {
     let est = estimate_input_tokens(payload);
-    json!({
+    let mut rec = json!({
         "requestRef": request_ref,
         "purpose": purpose,
         "owner": owner,
@@ -99,7 +110,11 @@ pub(crate) fn build_request_record(
         "estimatedInputTokens": est,
         "budget": budget.to_json(),
         "createdAt": created_at,
-    })
+    });
+    if let Some(bh) = model_binding_hash.filter(|s| !s.is_empty()) {
+        rec["modelBindingHash"] = json!(bh);
+    }
+    rec
 }
 
 /// Find the `announcedToolPool` of the most recent durably committed `purpose == "turn"` request

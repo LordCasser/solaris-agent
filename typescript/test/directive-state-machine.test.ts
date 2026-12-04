@@ -49,14 +49,17 @@ test('Stage 1 rejects duplicate behavior slots; Stage 2 joint preflight fails at
     (e: unknown) => e instanceof ServiceError && e.code === 'conflicting-behaviors',
   );
 
-  // Stage 2: prov/fast only supports ['low', 'medium'], NOT 'high' -> effort-not-supported
+  // Stage 2: prov/fast only supports ['low', 'medium'], NOT 'high' -> effort-not-allowed
   await assert.rejects(
     main.directive('followUp', [
       { type: 'model', model: 'prov/fast' },
       { type: 'effort', effort: 'high' },
       { type: 'message', content: 'hi' },
     ]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'effort-not-supported',
+    (e: unknown) =>
+      e instanceof ServiceError
+      && e.code === 'effort-not-allowed'
+      && Array.isArray((e.details as { supportedEfforts?: unknown } | undefined)?.supportedEfforts),
   );
 
   // Stage 2: prov/tiny not in profile.models.allowed -> model-not-allowed
@@ -65,7 +68,10 @@ test('Stage 1 rejects duplicate behavior slots; Stage 2 joint preflight fails at
       { type: 'model', model: 'prov/tiny' },
       { type: 'message', content: 'hi' },
     ]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'model-not-allowed',
+    (e: unknown) =>
+      e instanceof ServiceError
+      && e.code === 'model-not-allowed'
+      && Array.isArray((e.details as { allowedModels?: unknown } | undefined)?.allowedModels),
   );
 
   // Stage 2: allowAskUser: true forbidden by profile -> 400 invalid-directive
@@ -86,13 +92,16 @@ test('Stage 1 rejects duplicate behavior slots; Stage 2 joint preflight fails at
     (e: unknown) => e instanceof ServiceError && e.code === 'invalid-instruction-preset',
   );
 
-  // Stage 2: maxOutputTokens above model cap -> max-output-tokens-exceeded
+  // Stage 2: maxOutputTokens above model cap -> invalid-sampling
   await assert.rejects(
     main.directive('followUp', [
       { type: 'maxOutputTokens', maxOutputTokens: 999999 },
       { type: 'message', content: 'hi' },
     ]),
-    (e: unknown) => e instanceof ServiceError && e.code === 'max-output-tokens-exceeded',
+    (e: unknown) =>
+      e instanceof ServiceError
+      && e.code === 'invalid-sampling'
+      && (e.details as { maxOutputTokens?: number; limit?: number } | undefined)?.maxOutputTokens === 999999,
   );
 
   // Verify ZERO side effects: binding unchanged, zero messages, zero model calls

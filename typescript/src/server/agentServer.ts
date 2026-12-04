@@ -9,6 +9,7 @@ import {
   statSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { ReasoningEffort } from '../definitions/configOptions.js';
 import type { ProfileDefinition } from '../definitions/profile.js';
 import { type Provider } from '../definitions/provider.js';
 import type {
@@ -32,6 +33,7 @@ import {
 } from '../records/conversation.js';
 import type { TaskBoardItemInput } from '../records/taskBoard.js';
 import { checkedTimeline, pointReady, visible } from '../records/timeline.js';
+import { resolveInitialBinding } from '../runtime/context/selection.js';
 import type { InteractionHook } from '../runtime/interaction.js';
 import { convertFace, type McpToolSource } from '../runtime/tools/mcpTool.js';
 import type {
@@ -159,6 +161,9 @@ export type AgentServerOptions = {
 export type CreateSessionOptions = {
   readonly sessionId?: string;
   readonly profileId?: string;
+  readonly model?: string;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
   readonly metadata?: Record<string, unknown>;
   readonly skills?: readonly string[];
   readonly instructionPreset?: string;
@@ -861,9 +866,17 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
           throw new ServiceError('session-busy', 409, { sessionId });
         }
         const profileId = createOpts.profileId ?? currentSurface.defaultProfileId;
-        if (!currentSurface.profiles.has(profileId)) {
+        const profile = currentSurface.profiles.get(profileId);
+        if (profile === undefined) {
           throw new ServiceError('profile-not-found', 404, { profileId });
         }
+        const initialBinding = resolveInitialBinding({
+          profile,
+          modelCatalog: currentSurface.modelCatalog,
+          requestedModel: createOpts.model,
+          explicitEffort: createOpts.effort,
+          explicitMaxOutputTokens: createOpts.maxOutputTokens,
+        });
         const paths = pathsFor(sessionId);
         if (openSessions.has(sessionId) || existsSync(paths.journalPath)) {
           throw new ServiceError('session-already-exists', 409, { sessionId });
@@ -880,11 +893,10 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
         } else {
           dirCreated = paths.sessionDir !== null && !existsSync(paths.sessionDir);
         }
-        const profile = currentSurface.profiles.get(profileId)!;
         const availableHash = availableHashFor({
           rootProfileId: profileId,
           seedProfileIds: [profileId],
-          boundModelKeys: [profile.models.default],
+          boundModelKeys: [initialBinding.model],
         });
         let journal: Journal | null = null;
         try {
@@ -920,6 +932,9 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
             },
             {
               profileId,
+              model: createOpts.model,
+              effort: createOpts.effort,
+              maxOutputTokens: createOpts.maxOutputTokens,
               metadata: createOpts.metadata,
               skills: createOpts.skills,
               instructionPreset: createOpts.instructionPreset,

@@ -23,8 +23,15 @@ from .schedule_projection import (
     materialize_late_scheduling_results,
 )
 from .selection import (
+    UNSET_BINDING_FIELD,
+    allowed_models_for_profile,
+    default_compaction_max_output_tokens,
     lookup_catalog_model,
     resolve_context_budget,
+    resolve_effective_binding,
+    resolve_effective_effort,
+    resolve_initial_binding,
+    resolve_input_token_calibration_ratio,
     validate_model_for_profile,
 )
 from .tool_assembly import assemble_conversation_tools
@@ -37,6 +44,8 @@ from .units import (
 
 __all__ = [
     "COMPACTION_PLAN_SCHEMA",
+    "UNSET_BINDING_FIELD",
+    "allowed_models_for_profile",
     "append_layer7_notices",
     "assemble_conversation_tools",
     "assemble_system_prompt",
@@ -47,6 +56,7 @@ __all__ = [
     "build_wire_payload",
     "collect_layer7_notices",
     "collect_undelivered_late_settled",
+    "default_compaction_max_output_tokens",
     "fold_tool_history_to_text",
     "format_compaction_directive",
     "lookup_catalog_model",
@@ -54,6 +64,10 @@ __all__ = [
     "project_effective_messages",
     "provider_tool_receipt_messages",
     "resolve_context_budget",
+    "resolve_effective_binding",
+    "resolve_effective_effort",
+    "resolve_initial_binding",
+    "resolve_input_token_calibration_ratio",
     "resolve_unit_physical_range",
     "trim_compaction_view_to_messages",
     "validate_and_materialize_compaction_plan",

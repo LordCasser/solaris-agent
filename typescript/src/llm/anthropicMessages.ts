@@ -11,10 +11,13 @@ import {
 import { ModelError } from '../errors/modelError.js';
 import { hasOnlyFiniteNumbers, parseStrictFiniteJson, utf8CodepointPrefix } from '../util/json.js';
 import {
+  buildProtocolToolIdMap,
   clearRealToolCalls,
   extractAssistantText,
   hasLiveImagePart,
+  isSameOriginModel,
   liveImagePart,
+  mapToolCallId,
   recordSyntheticCalls,
   resolveSyntheticToolProjection,
   stripTrailingLayer7Notices,
@@ -83,7 +86,8 @@ export function parseToolUseInput(rawArgs: unknown): Record<string, unknown> {
       if (isRecord(parsed.value)) return parsed.value;
       return { _value: parsed.value };
     }
-    return { _raw: utf8CodepointPrefix(rawArgs, ANTHROPIC_RAW_FALLBACK_BYTES) };
+    const wellFormed = typeof rawArgs.toWellFormed === 'function' ? rawArgs.toWellFormed() : rawArgs;
+    return { _raw: utf8CodepointPrefix(wellFormed, ANTHROPIC_RAW_FALLBACK_BYTES) };
   }
   return {};
 }
@@ -161,7 +165,10 @@ function isErrorToolReceipt(message: Extract<ModelMessage, { role: 'tool' }>): b
   }
 }
 
-function encodeToolResultBlock(message: Extract<ModelMessage, { role: 'tool' }>): Record<string, unknown> {
+function encodeToolResultBlock(
+  message: Extract<ModelMessage, { role: 'tool' }>,
+  toolIdMap: ReadonlyMap<string, string>,
+): Record<string, unknown> {
   let content: string | Array<Record<string, unknown>> = message.content;
   if (hasLiveImagePart(message.parts)) {
     const blocks: Array<Record<string, unknown>> = [];
@@ -193,7 +200,7 @@ function encodeToolResultBlock(message: Extract<ModelMessage, { role: 'tool' }>)
   }
   return {
     type: 'tool_result',
-    tool_use_id: message.callId,
+    tool_use_id: mapToolCallId(message.callId, toolIdMap),
     content,
     ...(isErrorToolReceipt(message) ? { is_error: true } : {}),
   };
@@ -201,14 +208,13 @@ function encodeToolResultBlock(message: Extract<ModelMessage, { role: 'tool' }>)
 
 function encodeAssistantBlocks(
   message: Extract<ModelMessage, { role: 'assistant' }>,
+  toolIdMap: ReadonlyMap<string, string>,
   activeModelKey?: string,
+  activeModelBindingHash?: string,
 ): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   let emittedText = false;
-  const hasNonEmptyOriginModel = typeof message.model === 'string' && message.model !== '';
-  const sameOriginModel = message.synthetic !== true
-    && hasNonEmptyOriginModel
-    && (activeModelKey === undefined || message.model === activeModelKey);
+  const sameOriginModel = isSameOriginModel(message, activeModelKey, activeModelBindingHash);
 
   for (const block of message.blocks ?? []) {
     if (block.type === 'reasoning') {
@@ -238,7 +244,7 @@ function encodeAssistantBlocks(
   for (const call of message.toolCalls ?? []) {
     out.push({
       type: 'tool_use',
-      id: call.id,
+      id: mapToolCallId(call.id, toolIdMap),
       name: call.name,
       input: parseToolUseInput(call.arguments),
     });
@@ -270,12 +276,16 @@ export function wireAnthropicMessagesInput(
   payload: ModelPayload,
   entry?: ProviderModel,
   activeModelKey?: string,
+  activeModelBindingHash?: string,
 ): Record<string, unknown> {
+  const resolvedModelKey = activeModelKey ?? payload.activeModelKey;
+  const resolvedBindingHash = activeModelBindingHash ?? payload.activeModelBindingHash;
   const systemTexts: string[] = [];
   const wireMessages: AnthropicWireMessage[] = [];
   const emittedAsstSigned: boolean[] = [];
 
   const { durableMessages, trailingNotices } = stripTrailingLayer7Notices(payload.messages);
+  const toolIdMap = buildProtocolToolIdMap(durableMessages, 'anthropic-messages');
   const syntheticCalls = new Map<string, SyntheticCallEntry>();
 
   const pushUserBlocks = (blocks: readonly Record<string, unknown>[]): void => {
@@ -338,7 +348,7 @@ export function wireAnthropicMessagesInput(
         }
         continue;
       }
-      pushUserBlocks([encodeToolResultBlock(message)]);
+      pushUserBlocks([encodeToolResultBlock(message, toolIdMap)]);
       continue;
     }
     if (message.role === 'assistant') {
@@ -353,7 +363,7 @@ export function wireAnthropicMessagesInput(
       if (message.synthetic !== true) {
         clearRealToolCalls(message.toolCalls, syntheticCalls);
       }
-      const blocks = encodeAssistantBlocks(message, activeModelKey);
+      const blocks = encodeAssistantBlocks(message, toolIdMap, resolvedModelKey, resolvedBindingHash);
       pushAssistantBlocks(blocks);
     }
   }
@@ -807,7 +817,8 @@ export async function* streamAnthropicMessages(
   const { payload, secret } = request;
   const selected = arguments.length >= 3 ? entry : uniqueWireEntry(request.provider, payload.model);
   const provider = selected !== undefined ? resolveEffectiveProvider(request.provider, selected) : request.provider;
-  const activeModelKey = `${provider.id}/${selected?.id ?? payload.model}`;
+  const activeModelKey = payload.activeModelKey ?? `${provider.id}/${selected?.id ?? payload.model}`;
+  const activeModelBindingHash = payload.activeModelBindingHash;
   const { semantic: semanticLimit, transport: transportLimit } = ceilings(selected, payload);
 
   const url = provider.baseUrl === undefined
@@ -834,7 +845,7 @@ export async function* streamAnthropicMessages(
         ? ['authorization', `Bearer ${secret}`]
         : [provider.auth.header ?? 'x-api-key', secret],
     ],
-    body: JSON.stringify(wireAnthropicMessagesInput(payload, selected, activeModelKey)),
+    body: JSON.stringify(wireAnthropicMessagesInput(payload, selected, activeModelKey, activeModelBindingHash)),
   });
 
   const decoder = new AnthropicStreamDecoder({

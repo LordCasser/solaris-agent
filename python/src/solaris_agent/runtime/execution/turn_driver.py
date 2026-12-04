@@ -9,7 +9,11 @@ from ...records.conversation import load_conversation_messages, turn_key
 from ...surface.snapshot import IN_COMMIT_LOCK_SESSIONS, HostSurfaceSnapshot
 from ...util.json_copy import clone
 from ..collaboration.inbox import load_queued_inbox
-from ..context.selection import resolve_context_budget, validate_model_for_profile
+from ..context.selection import (
+    resolve_context_budget,
+    resolve_effective_effort,
+    validate_model_for_profile,
+)
 from ..scheduler.scheduling_turn import SchedulingTurn
 from ..tools.evidence import load_evidence_value
 from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME
@@ -106,9 +110,7 @@ class ConversationTurnDriver:
             except Exception:
                 pass
 
-    def has_external_boundary(self) -> bool:
-        if self._steer_queue or self._interrupt_queue or self._cancel_event.is_set():
-            return True
+    def has_wakeable_inbox(self) -> bool:
         if not self._inbox_wake_pending:
             return False
         return any(
@@ -116,11 +118,20 @@ class ConversationTurnDriver:
             for m in load_queued_inbox(self.host.records, self.cid)
         )
 
+    def has_external_boundary(self) -> bool:
+        if self._steer_queue or self._interrupt_queue or self._cancel_event.is_set():
+            return True
+        return self.has_wakeable_inbox()
+
     def has_interruptive_boundary(self) -> bool:
         """Config-only steer MUST NOT wake ``conversation_observe(wait=True)``."""
         if self._cancel_event.is_set() or bool(self._interrupt_queue):
             return True
         return any(item.get("has_message", False) for item in self._steer_queue)
+
+    def has_round_interrupt_boundary(self) -> bool:
+        """Boundary predicate for ``SchedulingTurn.wait_for_round``: excludes config-only steer."""
+        return self.has_interruptive_boundary() or self.has_wakeable_inbox()
 
     def _enter_suspend_phase(self) -> Callable[[], None]:
         self._active_suspend_count += 1
@@ -380,7 +391,7 @@ class ConversationTurnDriver:
                 self.quota_tracker.check_before_step(limits, active_binding)
 
                 model_key = active_binding.get("model", profile.models["default"])
-                effort = active_binding["effort"] if "effort" in active_binding else profile.models.get("defaultEffort")
+                effort = resolve_effective_effort(active_binding)
                 max_out_opt = active_binding.get("maxOutputTokens")
                 provider, model_entry, resolved_max_out = validate_model_for_profile(
                     profile,
@@ -391,7 +402,7 @@ class ConversationTurnDriver:
                 )
                 budget = resolve_context_budget(profile, model_entry, resolved_max_out)
 
-                def _rebuild() -> tuple[dict[str, Any], int, dict[str, Any], list[dict[str, Any]]]:
+                def _rebuild() -> tuple[dict[str, Any], int, int, dict[str, Any], list[dict[str, Any]]]:
                     return build_step_payload(
                         self,
                         conv=conv,
@@ -399,6 +410,7 @@ class ConversationTurnDriver:
                         pinned_core=pinned_core,
                         profile=profile,
                         active_binding=active_binding,
+                        provider=provider,
                         model_key=model_key,
                         model_entry=model_entry,
                         resolved_max_out=resolved_max_out,
@@ -406,15 +418,16 @@ class ConversationTurnDriver:
                         scheduling_enabled=scheduling_enabled,
                     )
 
-                payload, est_tokens, assembled, layer7_notices = _rebuild()
+                payload, raw_est, effective_est, assembled, layer7_notices = _rebuild()
 
                 # Phase 2: Compaction Watermarks
-                wm_action, payload, est_tokens, assembled, layer7_notices = await apply_compaction_watermarks(
+                wm_action, payload, raw_est, effective_est, assembled, layer7_notices = await apply_compaction_watermarks(
                     self,
                     profile=profile,
                     budget=budget,
                     payload=payload,
-                    est_tokens=est_tokens,
+                    raw_est=raw_est,
+                    effective_est=effective_est,
                     assembled=assembled,
                     layer7_notices=layer7_notices,
                     rebuild_payload=_rebuild,
@@ -429,15 +442,18 @@ class ConversationTurnDriver:
                     self,
                     turn_id=turn_id,
                     request_id=request_id,
+                    profile=profile,
                     provider=provider,
                     model_key=model_key,
                     model_entry=model_entry,
                     payload=payload,
+                    raw_est=raw_est,
                     budget=budget,
                     assembled=assembled,
                     layer7_notices=layer7_notices,
                     limits=limits,
                     scheduling_enabled=scheduling_enabled,
+                    rebuild_payload=_rebuild,
                     fail_turn_fn=lambda tid, rid, code, msg, det=None: fail_turn(
                         self, tid, rid, code, msg, details=det
                     ),

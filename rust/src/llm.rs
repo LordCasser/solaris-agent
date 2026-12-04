@@ -123,11 +123,21 @@ impl Protocol for DefaultProtocol {
 }
 
 /// Derive the canonical `<providerId>/<modelId>` key for L2 same-origin reasoning checks.
+///
+/// Prefers explicit `payload.activeModelKey` when present; otherwise falls back to
+/// `<provider.id>/<entry.id ?? payload.model>` for direct adapter calls.
 pub(crate) fn active_model_key(
     provider: &Value,
     entry: &Value,
     payload: &Value,
 ) -> Option<String> {
+    if let Some(explicit) = payload
+        .get("activeModelKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_owned());
+    }
     let pid = provider
         .get("id")
         .and_then(Value::as_str)
@@ -145,14 +155,32 @@ pub(crate) fn active_model_key(
     Some(format!("{pid}/{mid}"))
 }
 
-/// L2 defense-in-depth same-origin check for opaque reasoning replay.
+/// Extract optional `activeModelBindingHash` carried on a neutral `ModelPayload`.
+pub(crate) fn active_model_binding_hash(payload: &Value) -> Option<&str> {
+    payload
+        .get("activeModelBindingHash")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// L2 defense-in-depth same-origin check for opaque reasoning replay across all three protocols.
 ///
-/// Synthetic messages and messages without a non-empty origin `model` are never trusted;
-/// when `active_model_key` is known, `msg.model` must match it verbatim.
-pub(crate) fn is_same_origin_model(msg: &Value, active_model_key: Option<&str>) -> bool {
+/// - Rejects `synthetic: true`, empty/missing `active_model_key`, empty/missing `msg.model`, or
+///   `msg.model != active_model_key`.
+/// - When both `msg.modelBindingHash` and `active_model_binding_hash` are non-empty, requires
+///   exact equality (catching same-key gateway/upstream hot-swaps); when either is absent,
+///   falls back to `msg.model == active_model_key` for legacy v6 compatibility.
+pub(crate) fn is_same_origin_model(
+    msg: &Value,
+    active_model_key: Option<&str>,
+    active_model_binding_hash: Option<&str>,
+) -> bool {
     if msg.get("synthetic").and_then(Value::as_bool) == Some(true) {
         return false;
     }
+    let Some(target) = active_model_key.filter(|s| !s.is_empty()) else {
+        return false;
+    };
     let Some(origin) = msg
         .get("model")
         .and_then(Value::as_str)
@@ -160,7 +188,18 @@ pub(crate) fn is_same_origin_model(msg: &Value, active_model_key: Option<&str>) 
     else {
         return false;
     };
-    active_model_key.is_none_or(|target| origin == target)
+    if origin != target {
+        return false;
+    }
+    if let (Some(msg_hash), Some(target_hash)) = (
+        msg.get("modelBindingHash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+        active_model_binding_hash.filter(|s| !s.is_empty()),
+    ) {
+        return msg_hash == target_hash;
+    }
+    true
 }
 
 /// 按 `provider.type` 将已选定目录项的冻结请求路由至内置 wire 适配器（使用共享直连池）。

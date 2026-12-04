@@ -61,6 +61,7 @@ fn base_profile(id: &str, tools: Vec<String>) -> solaris_agent::ProfileDefinitio
         default_retention: None,
         allow_communication: Some(false),
         inherit_skills: InheritSkillsMode::default(),
+        ..Default::default()
     });
     define_profile(opts).unwrap()
 }
@@ -123,10 +124,18 @@ async fn v0100_100_turn_response_ref_warm_open_o1_pread_mid_tamper_and_index_del
         Ok(text_reply(&large_text))
     });
 
+    let mut big_provider = default_provider();
+    if let Some(models) = big_provider["models"].as_array_mut() {
+        for m in models.iter_mut() {
+            if m["id"].as_str() == Some("fast") {
+                m["contextTokens"] = json!(512_000);
+            }
+        }
+    }
     let mut opts = AgentServerOptions::new(
         dir.path(),
         vec![base_profile("main", vec!["emit_big".into()])],
-        vec![default_provider()],
+        vec![big_provider],
     );
     opts.registered_tools = vec![emit_big];
     opts.protocol = Some(proto);

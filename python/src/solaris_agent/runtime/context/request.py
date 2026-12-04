@@ -85,6 +85,8 @@ def build_wire_payload(
     reasoning_effort: str | None = None,
     tool_choice: str | None = None,
     response_format: dict[str, Any] | None = None,
+    active_model_key: str | None = None,
+    active_model_binding_hash: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the exact protocol wire payload."""
     payload: dict[str, Any] = {
@@ -92,6 +94,10 @@ def build_wire_payload(
         "messages": messages,
         "maxOutputTokens": max_output_tokens,
     }
+    if isinstance(active_model_key, str) and active_model_key:
+        payload["activeModelKey"] = active_model_key
+    if isinstance(active_model_binding_hash, str) and active_model_binding_hash:
+        payload["activeModelBindingHash"] = active_model_binding_hash
     if tools is not None:
         payload["tools"] = tools
         # P2-2: Only include toolChoice when tools is non-empty!
@@ -118,9 +124,15 @@ def build_request_record(
     layer7_notices: list[dict[str, Any]] | None = None,
     announced_tool_pool: dict[str, Any] | None = None,
     tool_fingerprints: dict[str, str] | None = None,
+    raw_estimated_input_tokens: int | None = None,
+    model_binding_hash: str | None = None,
 ) -> dict[str, Any]:
-    """Build the persisted ``request:<ref>`` record."""
-    est_tokens = estimate_input_tokens(payload)
+    """Build the persisted ``request:<ref>`` record (``estimatedInputTokens`` is always raw uncalibrated)."""
+    est_tokens = (
+        raw_estimated_input_tokens
+        if type(raw_estimated_input_tokens) is int and raw_estimated_input_tokens >= 0
+        else estimate_input_tokens(payload)
+    )
     rec: dict[str, Any] = {
         "requestRef": request_ref,
         "purpose": purpose,
@@ -131,6 +143,8 @@ def build_request_record(
         "budget": budget,
         "createdAt": created_at,
     }
+    if isinstance(model_binding_hash, str) and model_binding_hash:
+        rec["modelBindingHash"] = model_binding_hash
     if result is not None:
         rec["result"] = result
     if layer7_notices:

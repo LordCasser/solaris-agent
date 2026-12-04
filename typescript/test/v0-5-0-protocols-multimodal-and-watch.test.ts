@@ -1503,7 +1503,11 @@ test('v0.5.0 compact({ focus }) preempts background compaction with maxOutputTok
   await bgAborted.promise;
   assert.equal(compactOutcome.compacted, true);
   assert.equal(compactionCallIndex, 2);
-  assert.deepEqual(seenCompactionMaxTokens, [4096, 4096], 'compaction sideband must clamp default maxOutputTokens to min(4096, entry.maxOutputTokens)');
+  assert.deepEqual(
+    seenCompactionMaxTokens,
+    [3000, 3000],
+    'compaction sideband default maxOutputTokens uses min(32768, entry.maxOutputTokens, max(1024, floor(contextTokens/4)))',
+  );
   assert.ok(seenCompactionPrompts[1]!.includes('<compaction_focus>\nKeep deadlock stack trace and fix\n</compaction_focus>'));
 
   // Run Turn 3 that spawns the persistent child process AND verifies `compacted_context_anchor` carries `scope: "replaced_history_only"`!

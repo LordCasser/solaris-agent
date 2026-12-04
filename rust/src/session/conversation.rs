@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::definitions::{ContentPart, SidebandToolsMode};
+use crate::definitions::{
+    ContentPart, ConversationConfigurePatch, EffortOverride, MaxOutputTokensOverride,
+    SidebandToolsMode,
+};
 use crate::errors::{Error, Result};
 use crate::observation::indexed::{
     MessageSummariesOptions, MessageSummaryPage, MessagesPage, MessagesPageOptions,
@@ -69,6 +72,8 @@ pub struct CreateConversationOptions {
     /// which always enforces strict monotonic convergence from parent's toolPool boundary).
     pub tool_pool: Option<ConversationToolPool>,
     pub model: Option<String>,
+    pub effort: EffortOverride,
+    pub max_output_tokens: MaxOutputTokensOverride,
     pub instructions: Option<String>,
     /// Optional named preset key in `profile.instruction_presets` (persisted as `activeBinding.instructionPreset`).
     pub instruction_preset: Option<String>,
@@ -84,6 +89,31 @@ impl CreateConversationOptions {
             profile_id: profile_id.into(),
             ..Default::default()
         }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_effort(mut self, effort: impl Into<String>) -> Self {
+        self.effort = EffortOverride::Set(effort.into());
+        self
+    }
+
+    pub fn clear_effort(mut self) -> Self {
+        self.effort = EffortOverride::Clear;
+        self
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Set(max_output_tokens);
+        self
+    }
+
+    pub fn clear_max_output_tokens(mut self) -> Self {
+        self.max_output_tokens = MaxOutputTokensOverride::Clear;
+        self
     }
 
     pub fn with_skills(mut self, skills: Vec<String>) -> Self {
@@ -172,11 +202,13 @@ impl ConversationHandle {
 
     pub fn activity(&self) -> Result<Value> {
         let phase = self.session.driver_phase(&self.id);
+        let snap = self.session.surface_snapshot();
         self.session.with_state(|st| {
             Ok(project_conversation_activity(
                 st.journal.working_set(),
                 &self.id,
                 phase.as_deref(),
+                Some(&snap.profiles),
             ))
         })
     }
@@ -285,6 +317,13 @@ impl ConversationHandle {
         }
         opts.on_complete = None;
         self.session.run_sideband_for(&self.id, opts).await
+    }
+
+    pub async fn configure(&self, patch: ConversationConfigurePatch) -> Result<Value> {
+        self.session
+            .conversations()
+            .configure(&self.id, patch)
+            .await
     }
 
     pub async fn close(&self) -> Result<Value> {

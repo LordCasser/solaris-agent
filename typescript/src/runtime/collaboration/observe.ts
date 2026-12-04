@@ -1,4 +1,5 @@
 /** Built-in `conversation_observe` inspector and zero-slot `SuspendWait` observer (Layer 3). */
+import type { ReasoningEffort } from '../../definitions/configOptions.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { ConversationRecord, TurnRecord } from '../../records/conversation.js';
 import type { TaskBoardSummary } from '../../records/taskBoard.js';
@@ -47,6 +48,8 @@ export type ObserveItem = {
   readonly conversationId: string;
   readonly parentId: string | null;
   readonly profileKey: string;
+  readonly model: string;
+  readonly effort?: ReasoningEffort;
   readonly lifecycle: ConversationRecord['lifecycle'];
   readonly acceptsSend: boolean;
   readonly closedAt?: string;

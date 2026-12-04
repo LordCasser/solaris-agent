@@ -581,6 +581,7 @@ async fn v090_kv_cache_safe_load_skill_progressive_disclosure_and_turn_pinning()
 
     let mut p_main = ProfileOptions::new("main", "Base instructions", "prov/fast");
     p_main.tools = vec!["pause_turn".into()];
+    p_main.context = Some(solaris_agent::ContextOptions::new().with_max_tool_output_bytes(8_192));
     p_main.tool_scheduling = Some(ToolSchedulingOptions {
         max_concurrent_tools: Some(4),
         serial_tools: vec![],
@@ -717,10 +718,18 @@ async fn v090_kv_cache_safe_load_skill_progressive_disclosure_and_turn_pinning()
         Ok(text_reply("plain-done"))
     });
 
+    let mut prov_128k = default_provider();
+    if let Some(models) = prov_128k["models"].as_array_mut() {
+        for m in models.iter_mut() {
+            if m["id"].as_str() == Some("fast") {
+                m["contextTokens"] = json!(128_000);
+            }
+        }
+    }
     let mut s_opts = AgentServerOptions::new(
         dir.path(),
         vec![define_profile(p_main).unwrap()],
-        vec![default_provider()],
+        vec![prov_128k],
     );
     s_opts.registered_tools = vec![slow_tool];
     s_opts.skills = vec![sk_pinned_v1, sk_med.clone(), sk_big, sk_secret];
@@ -1426,6 +1435,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         inherit_skills: InheritSkillsMode::Intersect,
+        ..Default::default()
     });
 
     let mut p_worker = ProfileOptions::new("worker", "WORKER_BASE", "prov/fast");
@@ -1575,6 +1585,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
                         default_retention: Some(RetentionPolicy::Persistent),
                         allow_communication: Some(true),
                         inherit_skills: InheritSkillsMode::Intersect,
+                        ..Default::default()
                     });
 
                     srv.update_surface(
@@ -1790,6 +1801,7 @@ async fn v090_unified_resolve_spawn_inherit_skills_symmetric_birth_and_active_bi
         default_retention: Some(RetentionPolicy::Persistent),
         allow_communication: Some(true),
         inherit_skills: InheritSkillsMode::Intersect,
+        ..Default::default()
     });
     let mut p_w3 = ProfileOptions::new("worker", "WORKER_BASE", "prov/fast");
     p_w3.instruction_presets.insert("focused".into(), "WORKER_FOCUSED".into());
@@ -2020,7 +2032,8 @@ async fn v090_structural_implementation_hash_v6_rebind_rewind_and_all_branch_gua
     sess.rewind(&p0, None, None).await.unwrap();
     assert_eq!(sess.implementation_info().unwrap()["compatible"], json!(true));
 
-    // All-branch `update_surface` guards: deleting `gate1` (only on rewound branch!) -> `409 surface-in-use`!
+    // v0.18.0 active-branch `update_surface` narrowing: deleting `gate1` (only on frozen branch!)
+    // SUCCEEDS in `update_surface`, and rewinding to `pt_worker` rejects atomically with `409 implementation-incompatible`!
     {
         let mut p_no_gate = ProfileOptions::new("main", "ORIG_INST", "prov/fast");
         p_no_gate.tools = vec!["core_op".into()];
@@ -2030,16 +2043,24 @@ async fn v090_structural_implementation_hash_v6_rebind_rewind_and_all_branch_gua
         kn.default_skills = vec!["s_main".into()];
         p_no_gate.knowledge = Some(kn);
         let p_w = ProfileOptions::new("worker", "Worker inst", "prov/fast");
-        let err_gate = srv1
-            .update_surface(UpdateSurfacePatch::new().with_profiles(vec![
-                define_profile(p_no_gate).unwrap(),
-                define_profile(p_w).unwrap(),
-            ]))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(err_gate.code, "surface-in-use");
-        assert_eq!(err_gate.status, 409);
+        srv1.update_surface(UpdateSurfacePatch::new().with_profiles(vec![
+            define_profile(p_no_gate).unwrap(),
+            define_profile(p_w).unwrap(),
+        ]))
+        .await
+        .unwrap();
+        let err_rw_gate = sess.rewind(&pt_worker, None, None).await.unwrap_err();
+        assert_eq!(err_rw_gate.code, "implementation-incompatible");
+        assert_eq!(err_rw_gate.status, 409);
+        assert!(
+            err_rw_gate
+                .details
+                .as_ref()
+                .and_then(|d| d["missingSettlePresets"].as_array())
+                .is_some_and(|a| !a.is_empty()),
+            "expected missingSettlePresets diagnostic: {:?}",
+            err_rw_gate.details
+        );
     }
 
     sess.close().await;
@@ -2066,10 +2087,15 @@ async fn v090_structural_implementation_hash_v6_rebind_rewind_and_all_branch_gua
         json!(true),
         "soft edits & unused model/profile removal MUST stay compatible: true under v6 structural hash!"
     );
-    // Attempting to rewind forward to `pt_worker` (whose branch needs missing `worker`!) MUST fail cleanly!
+    // Attempting to rewind forward to `pt_worker` (whose branch needs missing `worker`!) MUST fail cleanly
+    // with unified v0.18.0 `409 implementation-incompatible`!
     let err_rw_missing = s_soft.rewind(&pt_worker, None, None).await.unwrap_err();
-    assert_eq!(err_rw_missing.code, "profile-not-found");
-    assert_eq!(err_rw_missing.status, 404);
+    assert_eq!(err_rw_missing.code, "implementation-incompatible");
+    assert_eq!(err_rw_missing.status, 409);
+    assert_eq!(
+        err_rw_missing.details.as_ref().unwrap()["missingProfiles"],
+        json!(["worker"])
+    );
     s_soft.close().await;
     srv_soft.close().await;
 

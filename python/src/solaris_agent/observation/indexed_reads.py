@@ -12,6 +12,7 @@ from typing import Any, Sequence
 from ..errors import ServiceError
 from ..llm.transport_diagnostics import public_diagnostics
 from ..records import timeline as timeline_rec
+from ..records.timeline import is_seq_visible_in_branch
 from ..records.conversation import SESSION_META_KEY, conversation_key, message_key
 from ..records.summary import (
     DEFAULT_PREVIEW_CHARS,
@@ -883,63 +884,6 @@ def query_turns(
         if isinstance(val, dict):
             turns.append(project_turn_view(val))
     return turns
-
-
-def is_seq_visible_in_branch(
-    tl_idx: dict[str, Any],
-    target_branch_id: str | None,
-    visible_node_seqs: set[int] | None,
-    seq: int,
-) -> bool:
-    """Exact timeline-interval + lineage ``cutSeq`` visibility check for node and non-node commits."""
-    branches = tl_idx.get("branches") or {}
-    nodes = tl_idx.get("nodes") or {}
-    if not branches or target_branch_id is None or visible_node_seqs is None:
-        return True
-    target_branch = branches.get(target_branch_id)
-    if target_branch is None:
-        return False
-
-    all_node_seqs = {int(n["seq"]) for n in nodes.values()}
-    if seq in all_node_seqs:
-        return seq in visible_node_seqs
-
-    ordered_branches = sorted(
-        branches.values(),
-        key=lambda b: (int(b["createdSeq"]), str(b["branchId"])),
-    )
-
-    def _write_branch(s: int) -> dict[str, Any]:
-        chosen = ordered_branches[0]
-        for b in ordered_branches:
-            if int(b["createdSeq"]) <= s:
-                chosen = b
-            else:
-                break
-        return chosen
-
-    ancestor_cuts: dict[str, int] = {}
-    curr = target_branch
-    seen: set[str] = {curr["branchId"]}
-    while True:
-        base_node = nodes.get(curr["baseHead"])
-        if base_node is None:
-            break
-        base_seq = int(base_node["seq"])
-        anc = _write_branch(base_seq)
-        anc_id = anc["branchId"]
-        if anc_id == curr["branchId"] or anc_id in seen:
-            break
-        ancestor_cuts[anc_id] = base_seq
-        seen.add(anc_id)
-        curr = anc
-
-    wb = _write_branch(seq)
-    wb_id = wb["branchId"]
-    if wb_id == target_branch_id:
-        return True
-    cut = ancestor_cuts.get(wb_id)
-    return cut is not None and seq <= cut
 
 
 def _read_verified_artifact_file(path: Path, expected_sha: str) -> bytes:

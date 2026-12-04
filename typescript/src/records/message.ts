@@ -14,6 +14,8 @@ export type StoredMessage = {
   readonly content: string;
   /** Exact `<providerId>/<modelId>` that generated a non-synthetic assistant message (for reasoning signature binding). */
   readonly model?: string;
+  /** Route/binding fingerprint (`modelBindingHash`) of the non-synthetic assistant message for same-key hot-switch gating. */
+  readonly modelBindingHash?: string;
   readonly parts?: readonly StoredMessagePart[];
   readonly blocks?: readonly ContentBlock[];
   readonly responseRef?: string;

@@ -1,6 +1,7 @@
 /** Prompt fence assets and logical-to-provider message projection (preserves `synthetic: true`). */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isSameOriginModel } from '../../llm/projection.js';
 import type { ContentBlock, ModelMessage, StoredMessagePart } from '../../llm/types.js';
 import { clone, isJsonObject } from '../../util/json.js';
 
@@ -46,6 +47,7 @@ export type HistoryMessage = {
   readonly role: 'system' | 'user' | 'assistant' | 'tool';
   readonly content: string;
   readonly model?: string;
+  readonly modelBindingHash?: string;
   readonly parts?: readonly StoredMessagePart[];
   readonly kind?: 'interrupt';
   readonly blocks?: unknown;
@@ -79,6 +81,9 @@ function projectMessage(message: HistoryMessage, providerIds: ReadonlyMap<string
       role: 'assistant',
       content: message.content,
       ...(typeof message.model === 'string' && message.model !== '' ? { model: message.model } : {}),
+      ...(typeof message.modelBindingHash === 'string' && message.modelBindingHash !== ''
+        ? { modelBindingHash: message.modelBindingHash }
+        : {}),
       ...(message.synthetic === true ? { synthetic: true as const } : {}),
     };
     if (message.toolCalls !== undefined && message.toolCalls.length > 0) {
@@ -137,11 +142,10 @@ function hasStructuredToolError(content: string): boolean {
 function stripForeignReasoningMetadata(
   message: Extract<ModelMessage, { role: 'assistant' }>,
   targetModelKey: string,
+  targetModelBindingHash?: string,
 ): Extract<ModelMessage, { role: 'assistant' }> {
   if (message.blocks === undefined || message.blocks.length === 0) return message;
-  const hasOrigin = typeof message.model === 'string' && message.model !== '';
-  const sameOriginModel = message.synthetic !== true && hasOrigin && message.model === targetModelKey;
-  if (sameOriginModel) return message;
+  if (isSameOriginModel(message, targetModelKey, targetModelBindingHash)) return message;
 
   let changed = false;
   const sanitized: ContentBlock[] = [];
@@ -175,6 +179,7 @@ function stripForeignReasoningMetadata(
 export function providerToolReceiptMessages(
   messages: LogicalModelMessage[],
   targetModelKey?: string,
+  targetModelBindingHash?: string,
 ): ModelMessage[] {
   const hasToolError = messages.some(message => message.role === 'tool' && message.isError === true);
   if (!hasToolError && targetModelKey === undefined) return messages;
@@ -187,7 +192,9 @@ export function providerToolReceiptMessages(
         batch += 1;
         position = 0;
       }
-      return targetModelKey === undefined ? message : stripForeignReasoningMetadata(message, targetModelKey);
+      return targetModelKey === undefined
+        ? message
+        : stripForeignReasoningMetadata(message, targetModelKey, targetModelBindingHash);
     }
     if (message.role !== 'tool') return message;
     position += 1;

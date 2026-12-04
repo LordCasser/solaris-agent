@@ -1,4 +1,4 @@
-"""Bounded per-subscriber WatchStream (17-event family), WatchHub, and durable commit watch projection."""
+"""Bounded per-subscriber WatchStream (18-event family), WatchHub, and durable commit watch projection."""
 
 import asyncio
 from collections import deque
@@ -9,6 +9,7 @@ from ..errors import ServiceError
 from ..llm.transport_diagnostics import public_diagnostics
 from ..records.conversation import CONVERSATION_PREFIX, parse_turn_key
 from ..records.task_board import parse_task_board_key
+from ..runtime.context.selection import resolve_effective_binding
 from ..util.json_copy import clone
 from .indexed_reads import (
     extract_call_arguments_meta,
@@ -330,6 +331,8 @@ def emit_commit_watch_events(
     seq: int,
     changes: list[dict[str, Any]],
     prev_map: dict[str, Any],
+    profiles: dict[str, Any] | None = None,
+    providers: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Project committed record transitions onto durable WatchStream events (early -> terminal turn -> conv_state)."""
     early_events: list[dict[str, Any]] = []
@@ -430,6 +433,36 @@ def emit_commit_watch_events(
                     **({"pauseReason": val["pauseReason"]} if "pauseReason" in val else {}),
                     **({"pauseNote": val["pauseNote"]} if "pauseNote" in val else {}),
                 })
+            if isinstance(prev, dict):
+                prof = profiles.get(val.get("profileKey")) if isinstance(profiles, dict) else None
+                prev_prof = profiles.get(prev.get("profileKey")) if isinstance(profiles, dict) else prof
+                old_m, old_e, old_max = resolve_effective_binding(
+                    prev_prof, prev.get("activeBinding"), providers
+                )
+                new_m, new_e, new_max = resolve_effective_binding(
+                    prof, val.get("activeBinding"), providers
+                )
+                changed_fields: list[str] = []
+                if new_e != old_e:
+                    changed_fields.append("effort")
+                if new_max != old_max:
+                    changed_fields.append("maxOutputTokens")
+                if new_m != old_m:
+                    changed_fields.append("model")
+                if changed_fields:
+                    changed_fields.sort()
+                    b_ev: dict[str, Any] = {
+                        "type": "conversation_binding",
+                        "commitSeq": seq,
+                        "conversationId": val["conversationId"],
+                        "model": new_m,
+                        "changedFields": changed_fields,
+                    }
+                    if new_e is not None:
+                        b_ev["effort"] = new_e
+                    if new_max is not None:
+                        b_ev["maxOutputTokens"] = new_max
+                    conv_state_events.append(b_ev)
             continue
 
         if parse_task_board_key(key) is not None:

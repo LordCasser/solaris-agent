@@ -19,7 +19,10 @@ retryable projection + v0.14.0 multi-protocol provider per-model overrides and
 resolve_effective_provider + v0.15.0 tool call arguments integrity, Anthropic
 replay hardening, and context-percentage-aware tool output limits + v0.17.0
 shared L2 wire projection, built-in conversation_close, convergent subtree close,
-and root survival invariant (409 cannot-close-root)
+and root survival invariant (409 cannot-close-root) + v0.18.0 model/effort full
+lifecycle, conversations.configure(), built-in conversation_configure, 18th WatchEvent
+conversation_binding, cross-protocol/same-key gateway hardening (route_handoff),
+1M compaction recovery loop, O(1) upward token calibration, and narrowed update_surface
 strictly through the public ``solaris_agent`` root exports.
 
 Run from ``python/``:
@@ -260,13 +263,15 @@ async def main():
             await srv_b.close()
             await srv_a.close()
 
-        # v0.8.0 .. v0.15.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
+        # v0.8.0 .. v0.18.0 Dynamic HostSurface, ToolPool, 3-layer overrides,
         # list_tools, sideband tools_mode, live SkillLoader (zero .skill-blobs / skills.json), update_metadata,
         # branches(), turns(branch_id=...), read_artifact(), artifact_source(), include_arguments, usage & attempt_retry
-        # WatchEvents, modelRetry, lazy index v7, list_session_summaries, inspect_session, multi-protocol provider overrides,
-        # tool arguments integrity & context-aware output limits
-        assert __version__ == "0.17.0"
+        # WatchEvents, modelRetry, lazy index v8, list_session_summaries, inspect_session, multi-protocol provider overrides,
+        # tool arguments integrity, context-aware output limits, conversation_close, conversation_configure & route_handoff
+        assert __version__ == "0.18.0"
         assert "conversation_close" in RESERVED_TOOL_NAMES
+        assert "conversation_configure" in RESERVED_TOOL_NAMES
+        assert "route_handoff" in RESERVED_TOOL_NAMES
         assert SESSION_SCHEMA_VERSION == 6
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
@@ -781,6 +786,85 @@ async def main():
         finally:
             await srv_v17.close()
 
+        # v0.18.0 out-of-tree check: birth binding auto-degrade, conversations.configure() / handle.configure(),
+        # Profile.delegation.allowConfigure & context.compaction.{maxOutputTokens, effort}, 18th WatchEvent
+        # conversation_binding, SpawnResolution 3-state fields, and canonical update_surface (changed == False).
+        prov18 = {
+            "id": "prov18",
+            "type": "chat-completions",
+            "baseUrl": "https://api.example.invalid/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "prov18-key"},
+            "models": [
+                {
+                    "id": "reasoner",
+                    "contextTokens": 200_000,
+                    "maxOutputTokens": 16_384,
+                    "reasoningEfforts": ["low", "medium", "high"],
+                },
+                {
+                    "id": "plain",
+                    "contextTokens": 64_000,
+                    "maxOutputTokens": 4_096,
+                },
+            ],
+        }
+        p_v18 = define_profile(
+            id="v18_agent",
+            instructions="v0.18.0 consumer",
+            models={
+                "default": "prov18/reasoner",
+                "allowed": ["prov18/reasoner", "prov18/plain"],
+                "defaultEffort": "high",
+                "maxOutputTokens": 12_000,
+            },
+            delegation={
+                "allowedProfiles": ["v18_agent"],
+                "maxDepth": 1,
+                "maxActiveChildren": 2,
+                "allowConfigure": True,
+            },
+            context={"compaction": {"maxOutputTokens": 8_000, "effort": "low"}},
+        )
+        sr18 = SpawnResolution(model="prov18/plain", effort=None, max_output_tokens=2_048)
+        assert sr18.model == "prov18/plain" and sr18.effort is None and sr18.max_output_tokens == 2_048
+        srv_v18 = create_agent_server(
+            data_dir=Path(td) / "v0180_check",
+            profiles=[p_v18],
+            providers=[prov18],
+            protocol=OfflineProto([{"text": "v18-ok", "stop": "stop"}]),
+        )
+        try:
+            s18 = await srv_v18.create_session(session_id="S_V18", profile_id="v18_agent", model="prov18/plain")
+            w18 = s18.watch()
+            try:
+                snap18 = await w18.__anext__()
+                assert snap18["type"] == "snapshot"
+                m18 = next(c for c in snap18["conversations"] if c["conversationId"] == "main")
+                assert m18["model"] == "prov18/plain" and "effort" not in m18
+                h18 = s18.conversations.get("main")
+                assert h18.record()["activeBinding"]["effort"] is None
+                assert h18.record()["activeBinding"]["maxOutputTokens"] == 4_096
+                assert "conversation_configure" in [t["name"] for t in h18.list_tools()]
+
+                cfg18 = await h18.configure(model="prov18/reasoner", effort="medium", max_output_tokens=8_192)
+                assert cfg18["activeBinding"]["model"] == "prov18/reasoner"
+                assert cfg18["activeBinding"]["effort"] == "medium"
+                assert cfg18["activeBinding"]["maxOutputTokens"] == 8_192
+                ev_b = None
+                for _ in range(5):
+                    cand = await w18.__anext__()
+                    if cand["type"] == "conversation_binding":
+                        ev_b = cand
+                        break
+                assert ev_b is not None
+                assert ev_b["changedFields"] == ["effort", "maxOutputTokens", "model"]
+                assert ev_b["model"] == "prov18/reasoner" and ev_b["effort"] == "medium"
+            finally:
+                await w18.aclose()
+                await s18.close()
+        finally:
+            await srv_v18.close()
+
 asyncio.run(main())
 print("CONSUMER_OK")
 '''
@@ -840,6 +924,8 @@ def _inspect_wheel(wheel: Path) -> dict[str, object]:
             raise PackageCheckError("wheel missing solaris_agent/llm/projection.py")
         if "solaris_agent/runtime/collaboration/close.py" not in names:
             raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/close.py")
+        if "solaris_agent/runtime/collaboration/configure.py" not in names:
+            raise PackageCheckError("wheel missing solaris_agent/runtime/collaboration/configure.py")
         missing_prompts = sorted(EXPECTED_PROMPTS - names)
         if missing_prompts:
             raise PackageCheckError(f"wheel missing prompt assets: {missing_prompts}")

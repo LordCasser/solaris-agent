@@ -703,12 +703,20 @@ async fn v0150_pillar1_oversized_350k_1m_2m_batch_10x55k_and_nul_adversarial_esc
         text_reply("t4-done"),
     ]);
 
+    let mut prov_1m = common::default_provider();
+    if let Some(models) = prov_1m["models"].as_array_mut() {
+        for m in models.iter_mut() {
+            if m["id"].as_str() == Some("smart") {
+                m["contextTokens"] = json!(1_000_000);
+            }
+        }
+    }
     let mut p = ProfileOptions::new("main", "Pillar 1 stress", "prov/smart");
     p.tools = vec!["write".into()];
     let mut s_opts = AgentServerOptions::new(
         dir.path(),
         vec![define_profile(p).unwrap()],
-        vec![common::default_provider()],
+        vec![prov_1m],
     );
     s_opts.registered_tools = vec![write_tool];
     s_opts.protocol = Some(Arc::clone(&proto) as Arc<dyn Protocol>);
@@ -1545,6 +1553,7 @@ async fn v0150_pillar2_load_skill_and_recall_context_dynamic_overflow() {
             blocking_limit_ratio: Some(0.99),
             model: None,
             tools_mode: None,
+            ..Default::default()
         }),
         recall_synthesis: Some(false),
         ..Default::default()

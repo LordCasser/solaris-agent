@@ -15,10 +15,11 @@ use crate::definitions::skill::{
     SkillDefinition, SkillSummary, is_valid_skill_id, is_valid_skill_pattern,
 };
 use crate::definitions::{
-    ApprovalPolicy, BoxFuture, CompletionPolicy, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
+    ApprovalPolicy, BoxFuture, CompletionPolicy, DEFAULT_BACKGROUND_TRIGGER_RATIO,
+    DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
     DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, MAX_TOOL_OUTPUT_BYTES, ProfileDefinition,
-    RESERVED_TOOL_NAMES, ToolDefinition, ToolDelivery, resolve_model_retry,
-    validate_context_options, valid_tool_group, valid_tool_group_pattern, valid_tool_kind,
+    RESERVED_TOOL_NAMES, SidebandToolsMode, ToolDefinition, ToolDelivery, resolve_model_retry,
+    valid_tool_group, valid_tool_group_pattern, valid_tool_kind, validate_context_options,
     validate_model_retry,
 };
 use crate::errors::{Error, Result};
@@ -541,6 +542,7 @@ pub(crate) fn build_surface_snapshot(
     }
 
     for prof in profile_map.values() {
+        validate_context_options(prof.context.as_ref(), Some(&prof.id))?;
         let (_, def_entry) = lookup_catalog_model(&provider_map, &prof.models.default)?;
         if let Some(max_out) = prof.models.max_output_tokens
             && max_out > def_entry["maxOutputTokens"].as_u64().unwrap_or(0)
@@ -553,24 +555,57 @@ pub(crate) fn build_surface_snapshot(
                 let _ = lookup_catalog_model(&provider_map, mkey)?;
             }
         }
-        if let Some(cm) = prof
-            .context
-            .as_ref()
-            .and_then(|c| c.compaction.as_ref())
-            .and_then(|c| c.model.as_deref())
-        {
-            let _ = lookup_catalog_model(&provider_map, cm)?;
+        if let Some(comp) = prof.context.as_ref().and_then(|c| c.compaction.as_ref()) {
+            let comp_model_key = comp.model.as_deref().unwrap_or(&prof.models.default);
+            let (_, comp_entry) = lookup_catalog_model(&provider_map, comp_model_key)?;
+            let comp_limit = comp_entry["maxOutputTokens"].as_u64().unwrap_or(0);
+            if let Some(max_out) = comp.max_output_tokens
+                && max_out > comp_limit
+            {
+                return Err(Error::new("invalid-profile", 400).with_details(json!({
+                    "profile": prof.id,
+                    "field": "context.compaction.maxOutputTokens",
+                    "maxOutputTokens": max_out,
+                    "limit": comp_limit,
+                })));
+            }
+            if let Some(ref ceff) = comp.effort {
+                let supported: Vec<String> = comp_entry
+                    .get("reasoningEfforts")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !supported.iter().any(|s| s == ceff) {
+                    return Err(Error::new("invalid-profile", 400).with_details(json!({
+                        "profile": prof.id,
+                        "field": "context.compaction.effort",
+                        "effort": ceff,
+                        "model": comp_model_key,
+                        "supportedEfforts": supported,
+                    })));
+                }
+            }
         }
         if let Some(ref def_eff) = prof.models.default_effort {
-            let (_, def_entry) = lookup_catalog_model(&provider_map, &prof.models.default)?;
-            let supported = def_entry
+            let supported: Vec<String> = def_entry
                 .get("reasoningEfforts")
                 .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(def_eff.as_str())));
-            if !supported {
-                return Err(
-                    Error::new("effort-not-allowed", 400).with_details(json!({"effort": def_eff})),
-                );
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !supported.iter().any(|s| s == def_eff) {
+                return Err(Error::new("effort-not-allowed", 400).with_details(json!({
+                    "effort": def_eff,
+                    "model": prof.models.default,
+                    "supportedEfforts": supported,
+                })));
             }
         }
         // Validate `tool_pool.groups` patterns
@@ -643,7 +678,6 @@ pub(crate) fn build_surface_snapshot(
                 }
             }
         }
-        validate_context_options(prof.context.as_ref(), Some(&prof.id))?;
         validate_model_retry(prof.limits.model_retry.as_ref(), Some(&prof.id))?;
     }
 
@@ -763,10 +797,12 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
         let comp = c.and_then(|ctx| ctx.compaction.as_ref()).map(|co| {
             json!({
                 "prompt": co.prompt,
-                "backgroundTriggerRatio": co.background_trigger_ratio,
-                "blockingLimitRatio": co.blocking_limit_ratio,
+                "backgroundTriggerRatio": co.background_trigger_ratio.unwrap_or(DEFAULT_BACKGROUND_TRIGGER_RATIO),
+                "blockingLimitRatio": co.blocking_limit_ratio.unwrap_or(DEFAULT_BLOCKING_LIMIT_RATIO),
                 "model": co.model,
-                "toolsMode": co.tools_mode.map(|m| m.as_str()),
+                "toolsMode": co.tools_mode.unwrap_or(SidebandToolsMode::Inherit).as_str(),
+                "maxOutputTokens": co.max_output_tokens,
+                "effort": co.effort,
             })
         });
         let eff_ratio = c
@@ -809,6 +845,7 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
             "maxActiveChildren": d.max_active_children,
             "defaultRetention": d.default_retention.map(|r| r.as_str()),
             "allowCommunication": d.allow_communication,
+            "allowConfigure": d.allow_configure.unwrap_or(false),
             "inheritSkills": d.inherit_skills.as_str(),
         })),
         "toolScheduling": profile.tool_scheduling.as_ref().map(|s| json!({

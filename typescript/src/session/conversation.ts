@@ -1,5 +1,5 @@
 /** ConversationHandle facade, SidebandPort wiring, peer observe projection, and unified `resolveSpawn` child delegation. */
-import { isReasoningEffort } from '../definitions/configOptions.js';
+import { isReasoningEffort, type ReasoningEffort } from '../definitions/configOptions.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import type { ActivityView } from '../observation/activity.js';
@@ -42,6 +42,7 @@ import { cancelQueuedInboxChanges, type PostEventOptions, type PostEventResult }
 import type { ObserveItem } from '../runtime/collaboration/observe.js';
 import type { SpawnArguments } from '../runtime/collaboration/spawn.js';
 import { effectiveMaxOutputTokens, type ContextBudgetSnapshot } from '../runtime/context/request.js';
+import { resolveEffectiveEffort } from '../runtime/context/selection.js';
 import type { CompactionOutcome, CompactionRunOptions } from '../runtime/execution/compaction.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
 import { raceWithAbort } from '../runtime/execution/types.js';
@@ -72,6 +73,7 @@ import { clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
 import { cancelledAttemptChangesForConversations } from './attempts.js';
 import type {
+  ConfigureConversationPatch,
   DirectiveBehavior,
   DirectiveControl,
   DirectiveOptions,
@@ -84,23 +86,33 @@ export type SpawnResolveContext = {
   readonly sessionId: string;
   readonly parentConversationId: string;
   readonly parentProfileId: string;
+  readonly parentModel: string;
+  readonly parentEffort: ReasoningEffort | null;
   readonly parentMetadata?: Readonly<Record<string, unknown>>;
   readonly parentPinnedSkills: readonly string[];
   readonly parentInstructionPreset: string | null;
   readonly childConversationId: string;
   readonly profileId: string;
+  readonly requestedModel?: string;
+  readonly requestedEffort?: ReasoningEffort | null;
   readonly requestedSkills?: readonly string[];
   readonly signal: AbortSignal;
 };
 
 /** Host override returned by `AgentServerOptions.resolveSpawn(ctx)`.
  *  - Top-level `null` / `undefined`: use all default rules (inherit `parentMetadata`, base skills, no preset/tasks).
- *  - Inside object: omitted `metadata` inherits `parentMetadata`; `metadata: null` clears metadata. */
+ *  - Inside object: omitted `metadata` inherits `parentMetadata`; `metadata: null` clears metadata.
+ *  - `model`: omitted retains requested/default; `null` is rejected (`400 invalid-spawn-resolution`).
+ *  - `effort`: omitted retains requested/default; `null` clears effort explicitly; string overrides.
+ *  - `maxOutputTokens`: omitted/`null` falls back to clamped profile default; positive integer overrides. */
 export type SpawnResolution = {
   readonly metadata?: Record<string, unknown> | null;
   readonly skills?: readonly string[];
   readonly instructionPreset?: string | null;
   readonly initialTasks?: readonly TaskBoardItemInput[];
+  readonly model?: string;
+  readonly effort?: ReasoningEffort | null;
+  readonly maxOutputTokens?: number | null;
 };
 
 export type ResolveSpawn = (
@@ -116,6 +128,7 @@ export type ConversationHandle = {
   steer(messageOrBehaviors: string | readonly DirectiveBehavior[], options?: DirectiveOptions): Promise<DirectiveResult>;
   interrupt(behaviors?: readonly DirectiveBehavior[], options?: DirectiveOptions): Promise<DirectiveResult>;
   cancel(options?: DirectiveOptions): Promise<DirectiveResult>;
+  configure(patch: ConfigureConversationPatch): Promise<ConversationRecord>;
   postEvent(options: PostEventOptions): Promise<PostEventResult>;
   sideband<TOutput = string>(spec: SidebandSpec<TOutput>): Promise<SidebandOutcome<TOutput>>;
   probe<TOutput = string>(options: ProbeOptions): Promise<ProbeResult<TOutput>>;
@@ -149,6 +162,10 @@ export type ConversationHandleContext = {
     behaviors?: readonly DirectiveBehavior[],
     options?: DirectiveOptions,
   ): Promise<DirectiveResult>;
+  configureConversation(
+    conversationId: string,
+    patch: ConfigureConversationPatch,
+  ): Promise<ConversationRecord>;
   executePostEvent(conversationId: string, options: PostEventOptions): Promise<PostEventResult>;
   runSidebandOn<TOutput = string>(conversationId: string, spec: SidebandSpec<TOutput>): Promise<SidebandOutcome<TOutput>>;
   createSidebandPort(conversationId: string): SidebandPort;
@@ -195,6 +212,7 @@ export function createConversationHandle(
     steer: (input, options) => ctx.executeDirective(conversationId, 'steer', toBehaviors(input), options),
     interrupt: (behaviors, options) => ctx.executeDirective(conversationId, 'interrupt', behaviors ?? [], options),
     cancel: options => ctx.executeDirective(conversationId, 'cancel', [], options),
+    configure: patch => ctx.configureConversation(conversationId, patch),
     postEvent: options => ctx.executePostEvent(conversationId, options),
     sideband: spec => ctx.runSidebandOn(conversationId, spec),
     probe: options => runConversationProbe(ctx.createSidebandPort(conversationId), options),
@@ -287,11 +305,14 @@ export function buildObserveItem(
     targetProfile: surface.profiles.get(rec.profileKey),
     isDescendant: (anc, tgt) => registry.isDescendant(anc, tgt),
   });
+  const effectiveEffort = resolveEffectiveEffort(rec.activeBinding);
   const board = canSeeBoard ? loadTaskBoard(branchRecords, cid) : null;
   return {
     conversationId: rec.conversationId,
     parentId: rec.parentId,
     profileKey: rec.profileKey,
+    model: rec.activeBinding.model,
+    ...(effectiveEffort === null ? {} : { effort: effectiveEffort }),
     lifecycle: rec.lifecycle,
     acceptsSend: rec.lifecycle !== 'closed',
     ...(rec.closedAt === undefined ? {} : { closedAt: rec.closedAt }),
@@ -351,46 +372,119 @@ export function createSidebandPort(
     modelRetry: initialProfile.limits.modelRetry,
     headroomTokens: initialProfile.context?.headroomTokens,
     captureSnapshot: () => ctx.ensureDriver(conversationId).captureSidebandSnapshot(),
-    resolveModel: (overrideModel, overrideMaxOut, overrideEffort, kind) => {
+    resolveModel: (overrideModel, overrideMaxOut, overrideEffort, kind, explicitFlags) => {
       const liveConv = ctx.registry.peek(conversationId) ?? conv;
       const liveSurface = ctx.getSurface();
       const profile = liveSurface.profiles.get(liveConv.profileKey) ?? initialProfile;
       const allowed = new Set<string>(profile.models.allowed ?? [profile.models.default]);
+      allowed.add(profile.models.default);
       if (kind === 'compaction' && profile.context?.compaction?.model !== undefined) {
         allowed.add(profile.context.compaction.model);
       }
-      if (overrideModel !== undefined && !allowed.has(overrideModel)) {
-        throw new ServiceError('model-not-allowed', 400, {
-          model: overrideModel,
-          allowed: [...allowed],
-        });
+      if (overrideModel !== undefined) {
+        if (typeof overrideModel !== 'string' || overrideModel.length === 0) {
+          throw new ServiceError('invalid-arguments', 400, { field: 'model' });
+        }
+        if (!allowed.has(overrideModel)) {
+          throw new ServiceError('model-not-allowed', 400, {
+            model: overrideModel,
+            allowedModels: [...allowed],
+          });
+        }
       }
       const modelKey = overrideModel ?? liveConv.activeBinding.model;
       const binding = liveSurface.modelCatalog.get(modelKey);
       if (binding === undefined) throw new ServiceError('invalid-model', 400, { model: modelKey });
-      const requestedMaxOut = overrideMaxOut !== undefined
-        ? overrideMaxOut
-        : kind === 'compaction'
-          ? Math.min(4096, binding.entry.maxOutputTokens)
-          : liveConv.activeBinding.maxOutputTokens;
-      const maxOut = effectiveMaxOutputTokens(
-        binding.entry,
-        requestedMaxOut,
-        binding.provider,
-      );
-      const effort = overrideEffort ?? liveConv.activeBinding.effort;
-      if (overrideEffort !== undefined) {
-        if (!isReasoningEffort(overrideEffort)) {
-          throw new ServiceError('invalid-effort', 400, { effort: overrideEffort });
+      const supportedEfforts: readonly ReasoningEffort[] = binding.entry.reasoningEfforts ?? [];
+
+      let maxOut: number;
+      let effort: ReasoningEffort | undefined;
+
+      if (kind === 'compaction') {
+        if (explicitFlags?.maxOutputTokens === true) {
+          if (
+            typeof overrideMaxOut !== 'number'
+            || !Number.isSafeInteger(overrideMaxOut)
+            || overrideMaxOut < 1
+            || overrideMaxOut > binding.entry.maxOutputTokens
+          ) {
+            throw new ServiceError('invalid-sampling', 400, {
+              maxOutputTokens: overrideMaxOut,
+              limit: binding.entry.maxOutputTokens,
+            });
+          }
+          maxOut = effectiveMaxOutputTokens(binding.entry, overrideMaxOut, binding.provider);
+        } else if (overrideMaxOut !== undefined) {
+          const clamped = Math.min(overrideMaxOut, binding.entry.maxOutputTokens);
+          maxOut = effectiveMaxOutputTokens(binding.entry, clamped, binding.provider);
+        } else {
+          const defaultCompactionMaxOut = Math.min(
+            32_768,
+            binding.entry.maxOutputTokens,
+            Math.max(1_024, Math.floor(binding.entry.contextTokens / 4)),
+          );
+          maxOut = effectiveMaxOutputTokens(binding.entry, defaultCompactionMaxOut, binding.provider);
         }
-        if (binding.entry.reasoningEfforts !== undefined && !binding.entry.reasoningEfforts.includes(overrideEffort)) {
-          throw new ServiceError('effort-not-supported', 400, {
-            model: modelKey,
-            effort: overrideEffort,
-            supported: binding.entry.reasoningEfforts,
-          });
+
+        // Compaction NEVER inherits main conversation's `effort`!
+        if (explicitFlags?.effort === true) {
+          if (typeof overrideEffort !== 'string') {
+            throw new ServiceError('invalid-arguments', 400, { field: 'effort' });
+          }
+          if (!isReasoningEffort(overrideEffort) || !supportedEfforts.includes(overrideEffort)) {
+            throw new ServiceError('effort-not-allowed', 400, {
+              model: modelKey,
+              effort: overrideEffort,
+              supportedEfforts: [...supportedEfforts],
+            });
+          }
+          effort = overrideEffort;
+        } else if (overrideEffort !== undefined) {
+          // Profile-configured compaction effort: auto-degrade cleanly if active model doesn't support it.
+          if (isReasoningEffort(overrideEffort) && supportedEfforts.includes(overrideEffort)) {
+            effort = overrideEffort;
+          }
+        }
+      } else {
+        if (overrideMaxOut !== undefined) {
+          if (
+            typeof overrideMaxOut !== 'number'
+            || !Number.isSafeInteger(overrideMaxOut)
+            || overrideMaxOut < 1
+            || overrideMaxOut > binding.entry.maxOutputTokens
+          ) {
+            throw new ServiceError('invalid-sampling', 400, {
+              maxOutputTokens: overrideMaxOut,
+              limit: binding.entry.maxOutputTokens,
+            });
+          }
+        }
+        const requestedMaxOut = overrideMaxOut ?? liveConv.activeBinding.maxOutputTokens;
+        maxOut = effectiveMaxOutputTokens(
+          binding.entry,
+          requestedMaxOut,
+          binding.provider,
+        );
+        if (overrideEffort !== undefined) {
+          if (typeof overrideEffort !== 'string') {
+            throw new ServiceError('invalid-arguments', 400, { field: 'effort' });
+          }
+          if (!isReasoningEffort(overrideEffort) || !supportedEfforts.includes(overrideEffort)) {
+            throw new ServiceError('effort-not-allowed', 400, {
+              model: modelKey,
+              effort: overrideEffort,
+              supportedEfforts: [...supportedEfforts],
+            });
+          }
+          effort = overrideEffort;
+        } else {
+          const inheritedEffort = liveConv.activeBinding.effort ?? undefined;
+          if (inheritedEffort !== undefined && (overrideModel === undefined || supportedEfforts.includes(inheritedEffort))) {
+            effort = inheritedEffort;
+          }
         }
       }
+
       return {
         model: binding.model,
         wireModel: binding.entry.wireModelId ?? binding.entry.id,
@@ -431,6 +525,7 @@ export type SpawnChildContext = {
   readonly registry: ConversationRegistry;
   readonly pendingSpawnIds: Set<string>;
   readonly pendingSpawnProfiles: Map<string, string>;
+  readonly pendingSpawnModels: Map<string, { readonly profileKey: string; readonly model: string }>;
   readonly pendingSpawnCountsByParent: Map<string, number>;
   readonly resolveSpawn?: ResolveSpawn;
   requireOpen(): void;
@@ -448,13 +543,26 @@ type ParsedSpawnResolution = {
   readonly skills?: readonly string[];
   readonly instructionPreset?: string;
   readonly initialTasks?: readonly TaskBoardItemInput[];
+  readonly model?: string;
+  readonly effortOverride: 'inherit' | 'clear' | 'set';
+  readonly effort?: ReasoningEffort;
+  readonly maxOutputTokensOverride: 'inherit' | 'clear' | 'set';
+  readonly maxOutputTokens?: number;
 };
 
-const SPAWN_RESOLUTION_KEYS = new Set(['metadata', 'skills', 'instructionPreset', 'initialTasks']);
+const SPAWN_RESOLUTION_KEYS = new Set([
+  'metadata',
+  'skills',
+  'instructionPreset',
+  'initialTasks',
+  'model',
+  'effort',
+  'maxOutputTokens',
+]);
 
 function parseRawSpawnResolution(raw: unknown): ParsedSpawnResolution {
   if (raw === null || raw === undefined) {
-    return { metadataOverride: 'inherit' };
+    return { metadataOverride: 'inherit', effortOverride: 'inherit', maxOutputTokensOverride: 'inherit' };
   }
   if (!isJsonObject(raw)) {
     throw new ServiceError('invalid-spawn-resolution', 400, { reason: 'resolution-must-be-object' });
@@ -502,12 +610,51 @@ function parseRawSpawnResolution(raw: unknown): ParsedSpawnResolution {
     initialTasks = raw.initialTasks as readonly TaskBoardItemInput[];
   }
 
+  let model: string | undefined;
+  if (Object.hasOwn(raw, 'model') && raw.model !== undefined) {
+    if (typeof raw.model !== 'string' || raw.model.length === 0) {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: 'model' });
+    }
+    model = raw.model;
+  }
+
+  let effortOverride: 'inherit' | 'clear' | 'set' = 'inherit';
+  let effort: ReasoningEffort | undefined;
+  if (Object.hasOwn(raw, 'effort') && raw.effort !== undefined) {
+    if (raw.effort === null) {
+      effortOverride = 'clear';
+    } else if (typeof raw.effort === 'string' && raw.effort.length > 0) {
+      effortOverride = 'set';
+      effort = raw.effort as ReasoningEffort;
+    } else {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: 'effort' });
+    }
+  }
+
+  let maxOutputTokensOverride: 'inherit' | 'clear' | 'set' = 'inherit';
+  let maxOutputTokens: number | undefined;
+  if (Object.hasOwn(raw, 'maxOutputTokens') && raw.maxOutputTokens !== undefined) {
+    if (raw.maxOutputTokens === null) {
+      maxOutputTokensOverride = 'clear';
+    } else if (typeof raw.maxOutputTokens === 'number' && Number.isSafeInteger(raw.maxOutputTokens)) {
+      maxOutputTokensOverride = 'set';
+      maxOutputTokens = raw.maxOutputTokens;
+    } else {
+      throw new ServiceError('invalid-spawn-resolution', 400, { field: 'maxOutputTokens' });
+    }
+  }
+
   return {
     metadataOverride,
     ...(metadata === undefined ? {} : { metadata }),
     ...(skills === undefined ? {} : { skills }),
     ...(instructionPreset === undefined ? {} : { instructionPreset }),
     ...(initialTasks === undefined ? {} : { initialTasks }),
+    ...(model === undefined ? {} : { model }),
+    effortOverride,
+    ...(effort === undefined ? {} : { effort }),
+    maxOutputTokensOverride,
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
   };
 }
 
@@ -542,12 +689,13 @@ export async function spawnChildConversation(
     reservationHeld = false;
     ctx.pendingSpawnIds.delete(childConversationId);
     ctx.pendingSpawnProfiles.delete(childConversationId);
+    ctx.pendingSpawnModels.delete(childConversationId);
     const cur = ctx.pendingSpawnCountsByParent.get(parentId) ?? 0;
     if (cur <= 1) ctx.pendingSpawnCountsByParent.delete(parentId);
     else ctx.pendingSpawnCountsByParent.set(parentId, cur - 1);
   };
 
-  // Phase 1 (holding `commitMutex`): pre-validate topology, delegation, requested skills, and reserve slot/ID.
+  // Phase 1 (holding `commitMutex`): pre-validate topology, delegation, requested model/effort/skills, and reserve slot/ID.
   const resolveContext = await ctx.commitMutex.run(async (): Promise<SpawnResolveContext> => {
     ctx.requireOpen();
     if (effectiveSignal.aborted) {
@@ -563,11 +711,14 @@ export async function spawnChildConversation(
     if (parentConv.lifecycle !== 'active' || parentConv.activeTurnId !== turnId) {
       throw new ServiceError('cancelled');
     }
-    // Dry-run topology, depth, maxActiveChildren, allowedProfiles, toolPool, and ID uniqueness.
-    ctx.registry.prepareCreate({
+    const hasRequestedEffort = Object.hasOwn(args, 'effort') && args.effort !== undefined;
+    // Dry-run topology, depth, maxActiveChildren, allowedProfiles, toolPool, model/effort, and ID uniqueness.
+    const dryPrepared = ctx.registry.prepareCreate({
       conversationId: childConversationId,
       parentId,
       profileId: args.profileId,
+      ...(args.model === undefined ? {} : { model: args.model }),
+      ...(hasRequestedEffort ? { effort: args.effort } : {}),
       retention: args.retention,
       tools: args.tools,
       allowAskUser: args.allowAskUser,
@@ -578,11 +729,12 @@ export async function spawnChildConversation(
       branchId: ctx.currentBranchId(),
     });
 
+    const surface = ctx.getSurface();
+    const parentProfile = surface.profiles.get(parentConv.profileKey);
+
     // Validate model-requested `skills` strictly against `surface.skills` (`skill-not-registered`)
     // and `parentVisibleSkills ∩ childAllowedSkills` (`skill-not-allowed`) BEFORE `resolveSpawn`.
     if (args.skills !== undefined) {
-      const surface = ctx.getSurface();
-      const parentProfile = surface.profiles.get(parentConv.profileKey);
       const parentVisible = parentProfile === undefined
         ? new Set<string>()
         : new Set(resolveProfileAllowedSkillIds(parentProfile, surface.skills));
@@ -599,13 +751,22 @@ export async function spawnChildConversation(
 
     ctx.pendingSpawnIds.add(childConversationId);
     ctx.pendingSpawnProfiles.set(childConversationId, args.profileId);
+    ctx.pendingSpawnModels.set(childConversationId, {
+      profileKey: args.profileId,
+      model: dryPrepared.record.activeBinding.model,
+    });
     ctx.pendingSpawnCountsByParent.set(parentId, (ctx.pendingSpawnCountsByParent.get(parentId) ?? 0) + 1);
     reservationHeld = true;
+
+    const parentModel = parentConv.activeBinding.model || parentProfile?.models.default || '';
+    const parentEffort = resolveEffectiveEffort(parentConv.activeBinding);
 
     return {
       sessionId: ctx.sessionId,
       parentConversationId: parentId,
       parentProfileId: parentConv.profileKey,
+      parentModel,
+      parentEffort,
       ...(parentConv.metadata === undefined
         ? {}
         : { parentMetadata: Object.freeze(clone(parentConv.metadata)) }),
@@ -613,6 +774,8 @@ export async function spawnChildConversation(
       parentInstructionPreset: parentConv.activeBinding.instructionPreset ?? null,
       childConversationId,
       profileId: args.profileId,
+      ...(args.model === undefined ? {} : { requestedModel: args.model }),
+      ...(hasRequestedEffort ? { requestedEffort: args.effort } : {}),
       ...(args.skills === undefined ? {} : { requestedSkills: Object.freeze([...args.skills]) }),
       signal: effectiveSignal,
     };
@@ -620,7 +783,11 @@ export async function spawnChildConversation(
 
   try {
     // Unlocked external `resolveSpawn` invocation raced against cancel/session abort signal.
-    let parsedResolution: ParsedSpawnResolution = { metadataOverride: 'inherit' };
+    let parsedResolution: ParsedSpawnResolution = {
+      metadataOverride: 'inherit',
+      effortOverride: 'inherit',
+      maxOutputTokensOverride: 'inherit',
+    };
     if (ctx.resolveSpawn !== undefined) {
       const raced = await raceWithAbort(Promise.resolve(ctx.resolveSpawn(resolveContext)), effectiveSignal);
       if (raced === 'aborted') {
@@ -708,12 +875,36 @@ export async function spawnChildConversation(
         childMetadata = parsedResolution.metadata;
       }
 
+      // Merge final model/effort/maxOutputTokens overrides (host `resolveSpawn` takes precedence over model request).
+      const finalModel = parsedResolution.model ?? args.model;
+      let hasFinalEffort = false;
+      let finalEffort: ReasoningEffort | null | undefined;
+      if (parsedResolution.effortOverride === 'clear') {
+        hasFinalEffort = true;
+        finalEffort = null;
+      } else if (parsedResolution.effortOverride === 'set') {
+        hasFinalEffort = true;
+        finalEffort = parsedResolution.effort;
+      } else if (Object.hasOwn(args, 'effort') && args.effort !== undefined) {
+        hasFinalEffort = true;
+        finalEffort = args.effort;
+      }
+      let finalMaxOutputTokens: number | null | undefined;
+      if (parsedResolution.maxOutputTokensOverride === 'clear') {
+        finalMaxOutputTokens = null;
+      } else if (parsedResolution.maxOutputTokensOverride === 'set') {
+        finalMaxOutputTokens = parsedResolution.maxOutputTokens;
+      }
+
       // Release our own reservation atomically inside `commitMutex` right before `prepareCreate` + commit.
       releaseReservationLocked();
       const prepared = ctx.registry.prepareCreate({
         conversationId: childConversationId,
         parentId,
         profileId: args.profileId,
+        ...(finalModel === undefined ? {} : { model: finalModel }),
+        ...(hasFinalEffort ? { effort: finalEffort } : {}),
+        ...(finalMaxOutputTokens === undefined ? {} : { maxOutputTokens: finalMaxOutputTokens }),
         retention: args.retention,
         tools: args.tools,
         allowAskUser: args.allowAskUser,

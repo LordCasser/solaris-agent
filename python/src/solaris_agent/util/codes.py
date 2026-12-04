@@ -19,6 +19,7 @@ ERROR_STATUS: dict[str, int] = {
     "cancelled": 499,
     "cannot-close-root": 409,
     "conflicting-behaviors": 400,
+    "context-overflow": 400,
     "conversation-already-exists": 409,
     "conversation-closed": 409,
     "conversation-cycle": 400,

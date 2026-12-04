@@ -79,6 +79,10 @@ assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
 // v0.17.0: conversation_close reserved & ordered immediately after conversation_cancel
 assert.equal(RESERVED_TOOL_NAMES.includes('conversation_close'), true);
 assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_close'), COLLABORATION_TOOL_NAMES.indexOf('conversation_cancel') + 1);
+// v0.18.0: conversation_configure & route_handoff reserved; conversation_configure ordered immediately after conversation_spawn
+assert.equal(RESERVED_TOOL_NAMES.includes('conversation_configure'), true);
+assert.equal(RESERVED_TOOL_NAMES.includes('route_handoff'), true);
+assert.equal(COLLABORATION_TOOL_NAMES.indexOf('conversation_configure'), COLLABORATION_TOOL_NAMES.indexOf('conversation_spawn') + 1);
 // v0.15.0: context-aware tool output limit constants & IEEE-754 resolvers
 assert.equal(TOOL_OUTPUT_BYTES_PER_TOKEN, 4);
 assert.equal(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, 0.10);
@@ -309,6 +313,10 @@ const bindOnly = await main.directive('followUp', [{ type: 'effort', effort: 'me
 assert.equal(bindOnly.lifecycle, 'idle');
 assert.equal(bindOnly.turnId, undefined);
 assert.equal(main.turns().length, 0);
+// v0.18.0: conversations.configure() & handle.configure() in-place idle binding update + conversation_binding event
+const cfgRec = await session.conversations.configure('main', { effort: 'low' });
+assert.equal(cfgRec.activeBinding.effort, 'low');
+await main.configure({ effort: 'medium' });
 
 // Layer 1 + 2 + 5: start turn -> approve deploy (after slot release) -> answer ask_user -> contract output
 await main.followUp('run release ' + 'X'.repeat(600));
@@ -363,6 +371,7 @@ assert.ok(watchEvents.some(e => e.type === 'attempt_retry' && e.code === 'transp
 assert.ok(watchEvents.some(e => e.type === 'usage' && e.purpose === 'turn' && e.usage.input === 50));
 assert.ok(watchEvents.some(e => e.type === 'usage' && e.purpose === 'probe' && e.usage.input === 12));
 assert.ok(watchEvents.some(e => e.type === 'tool' && e.callId === 'c1' && e.rawArguments === '{"env":"staging"}'));
+assert.ok(watchEvents.some(e => e.type === 'conversation_binding' && e.conversationId === 'main' && e.changedFields.includes('effort')));
 
 // v0.8.0: updateSurface dynamic tool group + server/session listTools + setOverrides
 const dynMcpTool = defineTool({
@@ -550,6 +559,9 @@ const CONSUMER_TS = `import {
   type AttemptRetryWatchEvent,
   type BranchSummary,
   type CompactionOutcome,
+  type ConfigureConversationPatch,
+  type ConversationBindingChangedField,
+  type ConversationBindingWatchEvent,
   type ConversationHandle,
   type ConversationMessagesPageOptions,
   type ConversationMessageSummariesOptions,
@@ -704,6 +716,15 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   const handle: ConversationHandle = session.conversations.foreground();
   const closedRec: Promise<ConversationRecord> = session.conversations.close('w1');
   const closedViaHandle: Promise<ConversationRecord> = handle.close();
+  const cfgPatch: ConfigureConversationPatch = { model: 'prov/fast', effort: null, maxOutputTokens: null };
+  const configuredRec: Promise<ConversationRecord> = session.conversations.configure('main', cfgPatch);
+  const configuredViaHandle: Promise<ConversationRecord> = handle.configure(cfgPatch);
+  const changedField: ConversationBindingChangedField = 'model';
+  let _bindEv: ConversationBindingWatchEvent | undefined;
+  void configuredRec;
+  void configuredViaHandle;
+  void changedField;
+  void _bindEv;
   const namedToolMsg: ModelMessage = { role: 'tool', callId: 'c1', name: 'runtime_event', content: 'ok', synthetic: true };
   void closedRec;
   void closedViaHandle;

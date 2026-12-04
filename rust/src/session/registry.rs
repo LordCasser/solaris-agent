@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::definitions::profile::{
-    InheritSkillsMode, MetadataOverride, SpawnResolveContext, SpawnResolution,
-    valid_conversation_id,
+    ConversationConfigurePatch, EffortOverride, InheritSkillsMode, MaxOutputTokensOverride,
+    MetadataOverride, SpawnResolveContext, SpawnResolution, valid_conversation_id,
 };
 use crate::definitions::{
     RESERVED_TOOL_NAMES, ToolPoolMode, valid_tool_group_pattern, valid_tool_name,
@@ -17,10 +17,17 @@ use crate::definitions::{
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
     CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, conversation_change,
-    load_conversation_turns, message_change, session_meta_change, turn_change,
+    load_conversation_turns, load_pending_directives, message_change, pending_directive_change,
+    session_meta_change, turn_change,
 };
 use crate::records::task_board::{build_initial_task_board, load_task_board, task_board_change};
-use crate::runtime::context::selection::validate_model_for_profile;
+use crate::runtime::context::selection::{
+    effective_binding_values, resolve_effective_effort, resolve_initial_binding,
+    validate_model_for_profile,
+};
+use crate::runtime::execution::turn_driver::{
+    ConversationTurnDriver, SteerEntry, apply_binding_behaviors,
+};
 use crate::runtime::taskboard::can_read_conversation_task_board;
 use crate::runtime::tools::registry::{
     child_cap_tools, conversation_pool_boundary_tools, parent_group_patterns,
@@ -133,6 +140,20 @@ impl ConversationRegistry {
     /// Create a new Conversation enforcing toolPool intersection, remainingDepth, and maxActiveChildren.
     pub async fn create(&self, opts: CreateConversationOptions) -> Result<ConversationHandle> {
         self.create_internal(opts, false).await
+    }
+
+    /// Update a conversation's `(model, effort, maxOutputTokens)` binding without waking `paused`
+    /// conversations, launching ghost turns on `idle`, or interrupting in-flight tool batches on `active`.
+    pub async fn configure(
+        &self,
+        conversation_id: &str,
+        patch: ConversationConfigurePatch,
+    ) -> Result<Value> {
+        let (rec, _, _, _) = self
+            .session
+            .configure_conversation_internal(conversation_id, patch, None)
+            .await?;
+        Ok(rec)
     }
 
     pub(crate) fn prepare_conversation_locked(
@@ -360,16 +381,12 @@ impl ConversationRegistry {
             }
         };
 
-        let chosen_model = opts
-            .model
-            .clone()
-            .unwrap_or_else(|| profile.models.default.clone());
-        validate_model_for_profile(
+        let (resolved_binding, _, _) = resolve_initial_binding(
             profile,
             &surface_snap.providers,
-            &chosen_model,
-            None,
-            None,
+            opts.model.as_deref(),
+            &opts.effort,
+            &opts.max_output_tokens,
         )?;
 
         let profile_allow_ask = profile
@@ -385,7 +402,7 @@ impl ConversationRegistry {
         // - Persist `instructionPreset` when selected (or custom `instructions` ONLY if explicitly provided);
         // - Persist `loadedSkills` as the single source of truth for Layer 3 pinned skills.
         let mut active_binding = json!({
-            "model": chosen_model,
+            "model": resolved_binding.model,
             "allowAskUser": allow_ask,
             "loadedSkills": resolved_skills,
         });
@@ -394,10 +411,16 @@ impl ConversationRegistry {
         } else if let Some(ref custom_inst) = opts.instructions {
             active_binding["instructions"] = json!(custom_inst);
         }
-        if let Some(ref eff) = profile.models.default_effort {
-            active_binding["effort"] = json!(eff);
+        match resolved_binding.effort {
+            Some(Some(ref eff)) => {
+                active_binding["effort"] = json!(eff);
+            }
+            Some(None) => {
+                active_binding["effort"] = Value::Null;
+            }
+            None => {}
         }
-        if let Some(mo) = profile.models.max_output_tokens {
+        if let Some(mo) = resolved_binding.max_output_tokens {
             active_binding["maxOutputTokens"] = json!(mo);
         }
         if let Some(td) = profile.limits.turn_duration_ms {
@@ -703,6 +726,7 @@ impl Session {
                     let mut st = self.session.lock_state_raw();
                     st.pending_spawn_ids.remove(&self.child_cid);
                     st.pending_spawn_profiles.remove(&self.child_cid);
+                    st.pending_spawn_models.remove(&self.child_cid);
                     if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(&self.parent_cid) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
@@ -729,6 +753,17 @@ impl Session {
                 .collect()
         });
         opts.model = args["model"].as_str().map(str::to_owned);
+        opts.effort = if let Some(obj) = args.as_object()
+            && let Some(ev) = obj.get("effort")
+        {
+            match ev {
+                Value::Null => EffortOverride::Clear,
+                Value::String(s) => EffortOverride::Set(s.clone()),
+                _ => EffortOverride::Inherit,
+            }
+        } else {
+            EffortOverride::Inherit
+        };
         opts.instructions = args["instructions"].as_str().map(str::to_owned);
         let requested_skills: Option<Vec<String>> = args["skills"].as_array().map(|a| {
             a.iter()
@@ -739,10 +774,17 @@ impl Session {
         let allow_ask_override = args["allowAskUser"].as_bool();
 
         // Phase 1 (short commit lock, ZERO .await):
-        // Dry-run validate topology, delegation & model `skills` (bounded by `parentVisible ∩ childAllowedInSnapshot`)
-        // BEFORE calling `resolve_spawn`, and reserve ID, profile & active child slot!
-        let (parent_profile_id, parent_metadata, parent_pinned_skills, parent_instruction_preset) =
-            self.with_state(|st| -> Result<(String, Option<Value>, Vec<String>, Option<String>)> {
+        // Dry-run validate topology, delegation, model/effort & model `skills` (bounded by
+        // `parentVisible ∩ childAllowedInSnapshot`) BEFORE calling `resolve_spawn`, and reserve
+        // ID, profile, model & active child slot!
+        let (
+            parent_profile_id,
+            parent_model,
+            parent_effort,
+            parent_metadata,
+            parent_pinned_skills,
+            parent_instruction_preset,
+        ) = self.with_state(|st| -> Result<(String, String, Option<String>, Option<Value>, Vec<String>, Option<String>)> {
                 if *call_cancel.borrow() || *batch_abort.borrow() {
                     return Err(Error::new("cancelled", 499));
                 }
@@ -771,6 +813,8 @@ impl Session {
                         .with_details(json!({"profileId": opts.profile_id}))
                 })?;
                 let ppid = parent["profileKey"].as_str().unwrap_or_default().to_owned();
+                let (p_model, p_effort, _) =
+                    effective_binding_values(&parent, surface_snap.profiles.get(&ppid));
                 let parent_pinned: Vec<String> = parent["activeBinding"]["loadedSkills"]
                     .as_array()
                     .into_iter()
@@ -795,16 +839,22 @@ impl Session {
                     let _ = validate_explicit_skill_ids(req, &surface_snap.skills, &intersection)?;
                 }
 
-                self.conversations().prepare_conversation_locked(
+                let preflight_rec = self.conversations().prepare_conversation_locked(
                     st,
                     &opts,
                     true,
                     rem_cap,
                     allow_ask_override,
                 )?;
+                let preflight_model = preflight_rec["activeBinding"]["model"]
+                    .as_str()
+                    .unwrap_or(child_profile.models.default.as_str())
+                    .to_owned();
                 st.pending_spawn_ids.insert(child_cid.clone());
                 st.pending_spawn_profiles
                     .insert(child_cid.clone(), opts.profile_id.clone());
+                st.pending_spawn_models
+                    .insert(child_cid.clone(), (opts.profile_id.clone(), preflight_model));
                 *st.pending_spawn_counts_by_parent
                     .entry(parent_cid.to_owned())
                     .or_insert(0) += 1;
@@ -813,7 +863,7 @@ impl Session {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                Ok((ppid, pmeta, parent_pinned, ppreset))
+                Ok((ppid, p_model, p_effort, pmeta, parent_pinned, ppreset))
             })?;
 
         let mut guard = SpawnReservationGuard {
@@ -857,11 +907,15 @@ impl Session {
                 session_id: self.session_id().to_owned(),
                 parent_conversation_id: parent_cid.to_owned(),
                 parent_profile_id,
+                parent_model,
+                parent_effort,
                 parent_metadata: parent_metadata.clone(),
                 parent_pinned_skills,
                 parent_instruction_preset,
                 child_conversation_id: child_cid.clone(),
                 profile_id: opts.profile_id.clone(),
+                requested_model: opts.model.clone(),
+                requested_effort: opts.effort.clone(),
                 requested_skills: requested_skills.clone(),
                 signal: sig_rx,
             };
@@ -923,6 +977,19 @@ impl Session {
                         opts.instructions = None;
                     }
                     opts.initial_tasks = res.initial_tasks;
+                    if let Some(m) = res.model {
+                        if m.is_empty() {
+                            return Err(Error::new("invalid-spawn-resolution", 400)
+                                .with_details(json!({"field": "model"})));
+                        }
+                        opts.model = Some(m);
+                    }
+                    if res.effort != EffortOverride::Inherit {
+                        opts.effort = res.effort;
+                    }
+                    if res.max_output_tokens != MaxOutputTokensOverride::Inherit {
+                        opts.max_output_tokens = res.max_output_tokens;
+                    }
                 }
             }
         } else {
@@ -957,6 +1024,7 @@ impl Session {
 
                 st.pending_spawn_ids.remove(&child_cid);
                 st.pending_spawn_profiles.remove(&child_cid);
+                st.pending_spawn_models.remove(&child_cid);
                 if let Some(cnt) = st.pending_spawn_counts_by_parent.get_mut(parent_cid) {
                     *cnt = cnt.saturating_sub(1);
                     if *cnt == 0 {
@@ -1130,9 +1198,13 @@ impl Session {
             "retention": rec["retention"],
             "lifecycle": rec["lifecycle"],
             "acceptsSend": rec["lifecycle"].as_str() != Some("closed"),
+            "model": rec["activeBinding"]["model"],
             "depth": rec["depth"],
             "remainingDepth": rec["remainingDepth"],
         });
+        if let Some(eff) = resolve_effective_effort(&rec["activeBinding"]) {
+            out["effort"] = json!(eff);
+        }
         if let Some(tid) = launched_turn_id {
             out["turnId"] = json!(tid);
         }
@@ -1172,6 +1244,15 @@ impl Session {
                 Some((key, seq)) => st.journal.read_record_at_seq(&key, seq)?,
                 None => None,
             };
+            let snap = self.surface_snapshot();
+            let caller_prof = st
+                .get_conversation(caller_id)
+                .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
+                .and_then(|pk| snap.profiles.get(&pk));
+            let target_prof = conv["profileKey"]
+                .as_str()
+                .and_then(|pk| snap.profiles.get(pk));
+            let (eff_model, eff_effort, _) = effective_binding_values(&conv, target_prof);
             let mut out = json!({
                 "conversationId": cid,
                 "parentId": conv["parentId"],
@@ -1179,8 +1260,12 @@ impl Session {
                 "retention": conv["retention"],
                 "lifecycle": conv["lifecycle"],
                 "acceptsSend": conv["lifecycle"].as_str() != Some("closed"),
+                "model": eff_model,
                 "messageCount": conv["messageCount"],
             });
+            if let Some(eff) = eff_effort {
+                out["effort"] = json!(eff);
+            }
             if let Some(ca) = conv.get("closedAt").filter(|v| v.is_string()) {
                 out["closedAt"] = ca.clone();
             }
@@ -1197,14 +1282,6 @@ impl Session {
                     out["lastTurnOutput"] = lt["output"].clone();
                 }
             }
-            let snap = self.surface_snapshot();
-            let caller_prof = st
-                .get_conversation(caller_id)
-                .and_then(|c| c["profileKey"].as_str().map(str::to_owned))
-                .and_then(|pk| snap.profiles.get(&pk));
-            let target_prof = conv["profileKey"]
-                .as_str()
-                .and_then(|pk| snap.profiles.get(pk));
             let ws = st.journal.working_set();
             let can_see_board = can_read_conversation_task_board(
                 caller_id,
@@ -1272,6 +1349,391 @@ impl Session {
             return true;
         }
         false
+    }
+
+    // ==================== Non-waking Configure ====================
+
+    pub(crate) async fn configure_conversation_for_tool(
+        self: &Arc<Self>,
+        caller_id: &str,
+        target_cid: &str,
+        patch: ConversationConfigurePatch,
+    ) -> Result<Value> {
+        let (rec, applied, model, effort) = self
+            .configure_conversation_internal(target_cid, patch, Some(caller_id))
+            .await?;
+        let mut out = json!({
+            "conversationId": target_cid,
+            "lifecycle": rec["lifecycle"],
+            "applied": applied,
+            "model": model,
+        });
+        if let Some(eff) = effort {
+            out["effort"] = json!(eff);
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn configure_conversation_internal(
+        self: &Arc<Self>,
+        target_cid: &str,
+        patch: ConversationConfigurePatch,
+        caller_ancestor: Option<&str>,
+    ) -> Result<(Value, &'static str, String, Option<String>)> {
+        if patch.is_empty() {
+            return Err(Error::new("invalid-arguments", 400)
+                .with_details(json!({"reason": "at-least-one-field-required"})));
+        }
+        if let Some(ref m) = patch.model
+            && m.is_empty()
+        {
+            return Err(Error::new("invalid-arguments", 400)
+                .with_details(json!({"field": "model", "reason": "must-be-non-empty-string"})));
+        }
+
+        let explicit_empty_effort = matches!(&patch.effort, EffortOverride::Set(s) if s.is_empty());
+        let mut behaviors: Vec<Value> = Vec::new();
+        if let Some(ref m) = patch.model {
+            behaviors.push(json!({"type": "model", "model": m}));
+        }
+        match &patch.effort {
+            EffortOverride::Inherit => {}
+            EffortOverride::Clear => {
+                behaviors.push(json!({"type": "effort", "effort": Value::Null}));
+            }
+            EffortOverride::Set(eff) => {
+                behaviors.push(json!({"type": "effort", "effort": eff}));
+            }
+        }
+        match &patch.max_output_tokens {
+            MaxOutputTokensOverride::Inherit => {}
+            MaxOutputTokensOverride::Clear => {
+                behaviors.push(json!({"type": "maxOutputTokens", "maxOutputTokens": Value::Null}));
+            }
+            MaxOutputTokensOverride::Set(m) => {
+                behaviors.push(json!({"type": "maxOutputTokens", "maxOutputTokens": m}));
+            }
+        }
+
+        self.ensure_compatible()?;
+
+        let mut should_drain = false;
+        let mut should_notify = false;
+        let result = loop {
+            let mut wait_drv: Option<Arc<ConversationTurnDriver>> = None;
+            let step = self.with_state(|st| -> Result<Option<(Value, &'static str, String, Option<String>)>> {
+                let conv = st.get_conversation(target_cid).ok_or_else(|| {
+                    Error::new("conversation-not-found", 404)
+                        .with_details(json!({"conversationId": target_cid}))
+                })?;
+                if let Some(caller_id) = caller_ancestor {
+                    if st.is_conversation_closed_or_closing(caller_id) {
+                        return Err(Error::new("cancelled", 499));
+                    }
+                    if !is_descendant_in_records(st.journal.working_set(), caller_id, target_cid) {
+                        return Err(Error::new("not-descendant", 403).with_details(json!({
+                            "callerId": caller_id,
+                            "targetId": target_cid,
+                        })));
+                    }
+                }
+                if st.is_conv_record_closed_or_closing(target_cid, &conv) {
+                    if caller_ancestor.is_some() {
+                        let mut details = json!({
+                            "conversationId": target_cid,
+                            "retention": conv["retention"],
+                            "canAsk": true,
+                        });
+                        if let Some(ca) = conv.get("closedAt").filter(|v| v.is_string()) {
+                            details["closedAt"] = ca.clone();
+                        }
+                        return Err(Error::new("target-closed", 409).with_details(details));
+                    }
+                    return Err(Error::new("conversation-closed", 409)
+                        .with_details(json!({"conversationId": target_cid})));
+                }
+
+                let lc = conv["lifecycle"].as_str().unwrap_or("idle");
+                let drv_running = self.is_driver_running(target_cid);
+                if matches!(lc, "idle" | "paused") && drv_running {
+                    wait_drv = self.drivers.lock().unwrap().get(target_cid).cloned();
+                    return Ok(None);
+                }
+
+                let stamp = now();
+                let pk = conv["profileKey"].as_str().unwrap_or_default();
+
+                if lc == "active" {
+                    let eff_surface =
+                        self.effective_surface_for_directive_locked(target_cid, &conv, "steer");
+                    let pinned_prof = eff_surface.profiles().get(pk).ok_or_else(|| {
+                        Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
+                    })?;
+                    let live_prof = eff_surface.dynamic.profiles.get(pk).ok_or_else(|| {
+                        Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
+                    })?;
+
+                    let pending_q =
+                        load_pending_directives(st.journal.working_set(), Some(target_cid), true);
+                    let mut cur_binding = conv["activeBinding"].clone();
+                    for ctrl in ["interrupt", "steer"] {
+                        for pd in &pending_q {
+                            if pd["control"].as_str() != Some(ctrl) {
+                                continue;
+                            }
+                            if let Some(pb) = pd["behaviors"].as_array()
+                                && !pb.is_empty()
+                            {
+                                cur_binding = apply_binding_behaviors(
+                                    &cur_binding,
+                                    pb,
+                                    Some(pinned_prof),
+                                    Some(eff_surface.providers()),
+                                );
+                            }
+                        }
+                    }
+                    let next_binding = apply_binding_behaviors(
+                        &cur_binding,
+                        &behaviors,
+                        Some(pinned_prof),
+                        Some(eff_surface.providers()),
+                    );
+                    let eff_model = next_binding["model"]
+                        .as_str()
+                        .unwrap_or(&pinned_prof.models.default);
+                    let eff_effort = resolve_effective_effort(&next_binding);
+                    let validate_effort = if explicit_empty_effort {
+                        Some("")
+                    } else {
+                        eff_effort
+                    };
+                    let eff_max_out = next_binding["maxOutputTokens"].as_u64();
+
+                    // Dual validation: pinned core (current turn sampling) AND live surface (no retired model refs)!
+                    validate_model_for_profile(
+                        pinned_prof,
+                        eff_surface.providers(),
+                        eff_model,
+                        validate_effort,
+                        eff_max_out,
+                    )?;
+                    validate_model_for_profile(
+                        live_prof,
+                        &eff_surface.dynamic.providers,
+                        eff_model,
+                        validate_effort,
+                        eff_max_out,
+                    )?;
+
+                    let req_id = format!("cfg_{}", &new_ref()[..12]);
+                    st.pending_directive_seq += 1;
+                    let pd_seq = st.pending_directive_seq;
+                    let pd_rec = json!({
+                        "conversationId": target_cid,
+                        "requestId": req_id,
+                        "control": "steer",
+                        "behaviors": behaviors,
+                        "hasMessage": false,
+                        "sequence": pd_seq,
+                        "status": "queued",
+                        "createdAt": stamp,
+                    });
+                    st.commit_changes(&[pending_directive_change(pd_rec)])?;
+                    // Stage purely in-memory without firing interrupt or boundary wakeup.
+                    self.driver_for(target_cid).stage_steer_locked(SteerEntry {
+                        request_id: req_id,
+                        behaviors: behaviors.clone(),
+                        has_message: false,
+                    });
+                    return Ok(Some((
+                        conv,
+                        "queued",
+                        eff_model.to_owned(),
+                        eff_effort.map(str::to_owned),
+                    )));
+                }
+
+                let live_snap = self.surface_snapshot();
+                let live_prof = live_snap.profiles.get(pk).ok_or_else(|| {
+                    Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
+                })?;
+
+                if lc == "paused" {
+                    let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
+                    let next_binding = apply_binding_behaviors(
+                        &conv["activeBinding"],
+                        &behaviors,
+                        Some(live_prof),
+                        Some(&live_snap.providers),
+                    );
+                    let eff_model = next_binding["model"]
+                        .as_str()
+                        .unwrap_or(&live_prof.models.default)
+                        .to_owned();
+                    let eff_effort = resolve_effective_effort(&next_binding).map(str::to_owned);
+                    let validate_effort = if explicit_empty_effort {
+                        Some("")
+                    } else {
+                        eff_effort.as_deref()
+                    };
+                    let eff_max_out = next_binding["maxOutputTokens"].as_u64();
+                    validate_model_for_profile(
+                        live_prof,
+                        &live_snap.providers,
+                        &eff_model,
+                        validate_effort,
+                        eff_max_out,
+                    )?;
+
+                    let mut upd_conv = conv.clone();
+                    upd_conv["activeBinding"] = next_binding;
+                    upd_conv["updatedAt"] = json!(stamp);
+                    let model_changed =
+                        upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                    let mut changes = vec![conversation_change(upd_conv.clone())];
+                    if model_changed {
+                        self.core
+                            .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                    }
+                    st.commit_changes(&changes)?;
+                    should_notify = true;
+                    return Ok(Some((
+                        upd_conv,
+                        "immediate",
+                        eff_model,
+                        eff_effort,
+                    )));
+                }
+
+                // `lc == "idle"`
+                let queued =
+                    load_pending_directives(st.journal.working_set(), Some(target_cid), true);
+                let mut ordered_queued: Vec<Value> = Vec::with_capacity(queued.len());
+                for ctrl in ["interrupt", "steer", "followUp"] {
+                    for pd in &queued {
+                        if pd["control"].as_str() == Some(ctrl) {
+                            ordered_queued.push(pd.clone());
+                        }
+                    }
+                }
+                let mut cur_binding = conv["activeBinding"].clone();
+                for pd in &ordered_queued {
+                    if let Some(pb) = pd["behaviors"].as_array()
+                        && !pb.is_empty()
+                    {
+                        cur_binding = apply_binding_behaviors(
+                            &cur_binding,
+                            pb,
+                            Some(live_prof),
+                            Some(&live_snap.providers),
+                        );
+                    }
+                }
+                let next_binding = apply_binding_behaviors(
+                    &cur_binding,
+                    &behaviors,
+                    Some(live_prof),
+                    Some(&live_snap.providers),
+                );
+                let eff_model = next_binding["model"]
+                    .as_str()
+                    .unwrap_or(&live_prof.models.default)
+                    .to_owned();
+                let eff_effort = resolve_effective_effort(&next_binding).map(str::to_owned);
+                let validate_effort = if explicit_empty_effort {
+                    Some("")
+                } else {
+                    eff_effort.as_deref()
+                };
+                let eff_max_out = next_binding["maxOutputTokens"].as_u64();
+                validate_model_for_profile(
+                    live_prof,
+                    &live_snap.providers,
+                    &eff_model,
+                    validate_effort,
+                    eff_max_out,
+                )?;
+
+                let has_queued_message = ordered_queued
+                    .iter()
+                    .any(|pd| pd["hasMessage"].as_bool() == Some(true));
+                if has_queued_message {
+                    let req_id = format!("cfg_{}", &new_ref()[..12]);
+                    st.pending_directive_seq += 1;
+                    let pd_seq = st.pending_directive_seq;
+                    let pd_rec = json!({
+                        "conversationId": target_cid,
+                        "requestId": req_id,
+                        "control": "followUp",
+                        "behaviors": behaviors,
+                        "hasMessage": false,
+                        "sequence": pd_seq,
+                        "status": "queued",
+                        "createdAt": stamp,
+                    });
+                    st.commit_changes(&[pending_directive_change(pd_rec)])?;
+                    should_drain = true;
+                    return Ok(Some((
+                        conv,
+                        "queued",
+                        eff_model,
+                        eff_effort,
+                    )));
+                }
+
+                // Empty queue or config-only queue: fold FIFO in one atomic batch, stay `idle`, zero ghost turns!
+                let orig_model = conv["activeBinding"]["model"].as_str().map(str::to_owned);
+                let mut changes = Vec::new();
+                let mut absorbed_ids = HashSet::new();
+                for mut pd in ordered_queued {
+                    pd["status"] = json!("absorbed");
+                    pd["absorbedAt"] = json!(stamp);
+                    if let Some(rid) = pd["requestId"].as_str() {
+                        absorbed_ids.insert(rid.to_owned());
+                    }
+                    changes.push(pending_directive_change(pd));
+                }
+                let mut upd_conv = conv.clone();
+                upd_conv["activeBinding"] = next_binding;
+                upd_conv["updatedAt"] = json!(stamp);
+                let model_changed =
+                    upd_conv["activeBinding"]["model"].as_str() != orig_model.as_deref();
+                changes.push(conversation_change(upd_conv.clone()));
+                if model_changed {
+                    self.core
+                        .append_reconciled_binding_if_needed_locked(st, &mut changes, &stamp);
+                }
+                st.commit_with_timeline_point(&changes, "conversation-turn")?;
+                if !absorbed_ids.is_empty()
+                    && let Some(drv) = self.drivers.lock().unwrap().get(target_cid).cloned()
+                {
+                    drv.prune_absorbed_locked(&absorbed_ids);
+                }
+                should_notify = true;
+                Ok(Some((
+                    upd_conv,
+                    "immediate",
+                    eff_model,
+                    eff_effort,
+                )))
+            })?;
+
+            if let Some(res) = step {
+                break res;
+            }
+            if let Some(drv) = wait_drv {
+                drv.wait_until_stopped().await;
+            }
+        };
+
+        if should_notify {
+            self.notify_state_change();
+        }
+        if should_drain {
+            self.drain_one_follow_up(target_cid).await;
+        }
+        Ok(result)
     }
 
     // ==================== Idle & Close ====================

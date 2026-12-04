@@ -11,7 +11,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
-use crate::definitions::{BoxFuture, ProfileDefinition, ResolveSpawnFn};
+use crate::definitions::{
+    BoxFuture, ConversationConfigurePatch, ProfileDefinition, ResolveSpawnFn,
+};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
 use crate::observation::indexed::{
@@ -426,11 +428,13 @@ impl Session {
             Ok(resolved)
         })?;
         let phase = self.driver_phase(&cid);
+        let snap = self.surface_snapshot();
         self.with_state(|st| {
             Ok(project_conversation_activity(
                 st.journal.working_set(),
                 &cid,
                 phase.as_deref(),
+                Some(&snap.profiles),
             ))
         })
     }
@@ -1091,6 +1095,19 @@ impl ExecutionHost for Session {
     fn close_conversation(&self, caller_id: String, cid: String) -> BoxFuture<Result<Value>> {
         let sess = self.arc_self();
         Box::pin(async move { sess.close_conversation_for_tool(&caller_id, &cid).await })
+    }
+
+    fn configure_conversation(
+        &self,
+        caller_id: String,
+        cid: String,
+        patch: ConversationConfigurePatch,
+    ) -> BoxFuture<Result<Value>> {
+        let sess = self.arc_self();
+        Box::pin(async move {
+            sess.configure_conversation_for_tool(&caller_id, &cid, patch)
+                .await
+        })
     }
 
     fn resolve_observe_targets(&self, caller_id: &str, requested: Option<&[String]>) -> Vec<String> {
