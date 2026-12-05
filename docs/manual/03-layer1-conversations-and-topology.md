@@ -1,6 +1,6 @@
 # 03 · Layer 1：统一会话、对话树拓扑与三维配额
 
-> 对应共同合同：[conversation-runtime@0.12.0](../../openspec/specs/conversation-runtime/spec.md) · [session-configuration@0.10.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[conversation-runtime@1.0.0](../../openspec/specs/conversation-runtime/spec.md) · [session-configuration@1.0.0](../../openspec/specs/session-configuration/spec.md)
 
 Layer 1 是 Solaris Agent 的实体模型核心：以**统一 `Session` + 树形 `Conversation` 注册表 + 声明式 `Profile`** 取代传统通道隔离与内置 IAM。根对话（`session:meta.rootConversationId`，缺省 `'main'`）、宿主直接创建的专职子对话与模型委派派生的子对话在内核中 **100% 同构**。
 

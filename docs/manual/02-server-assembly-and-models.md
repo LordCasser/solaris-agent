@@ -1,6 +1,6 @@
 # 02 · 服务装配、动态 Host Surface 与三协议模型目录
 
-> 对应共同合同：[model-catalog@0.12.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@0.16.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@0.10.0](../../openspec/specs/session-configuration/spec.md)
+> 对应共同合同：[model-catalog@1.0.0](../../openspec/specs/model-catalog/spec.md) · [tool-conversations@1.0.0](../../openspec/specs/tool-conversations/spec.md) · [session-configuration@1.0.0](../../openspec/specs/session-configuration/spec.md)
 
 本层规范 `AgentServer` 的启动装配流水线、不可变版本化 `HostSurfaceSnapshot`、实时默认模型快照 `modelDefaults()` 与开放式绑定回落 `bindingFallback`、单一原子热更新入口 `updateSurface(patch)`、统一工具分类体系、解耦式 L2 三线协议架构、多模态图片管线，以及结构化 `implementationHash`（Descriptor v7）与显式重绑定（`rebind`）。
 

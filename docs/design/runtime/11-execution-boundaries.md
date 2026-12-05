@@ -1,6 +1,6 @@
 # 11. 执行边界、分层配额预算与活性看门狗
 
-> **架构演进说明**：本章定义 `v0.20.0`（Schema v7）运行时的执行标识边界、采样器（`Sampler`）信号量短锁契约，以及**三层解耦的配额与期限模型（单轮自治软配额［含 POSIX `SIGTTIN` 传递冻表］ + 单步看门狗与 `modelRetry` + 基于 `confirmedSessionTokensLowerBound` 的会话成本水位）**。
+> **架构演进说明**：本章定义 `v1.0.0`（Schema v7）运行时的执行标识边界、采样器（`Sampler`）信号量短锁契约，以及**三层解耦的配额与期限模型（单轮自治软配额［含 POSIX `SIGTTIN` 传递冻表］ + 单步看门狗与 `modelRetry` + 基于 `confirmedSessionTokensLowerBound` 的会话成本水位）**。
 
 ## 11.1 执行实体与持久标识边界
 

@@ -1,6 +1,6 @@
 # 01 · 物理存储、声明式布局与双粒度排他锁
 
-> 对应共同合同：[session-service@0.17.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 相关变更：[v0-20-0-pre-1-0-api-freeze-and-structural-refactor](../../openspec/changes/v0-20-0-pre-1-0-api-freeze-and-structural-refactor/design.md) · [2026-12-05-v0-19-0-schema-v7-native-events-and-delegated-turns](../../openspec/changes/archive/2026-12-05-v0-19-0-schema-v7-native-events-and-delegated-turns/design.md) · [2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction](../../openspec/changes/archive/2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction/design.md)
+> 对应共同合同：[session-service@1.0.0](../../openspec/specs/session-service/spec.md#requirement-数据卷单进程独占) · 相关变更：[2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor](../../openspec/changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/design.md) · [2026-12-05-v0-19-0-schema-v7-native-events-and-delegated-turns](../../openspec/changes/archive/2026-12-05-v0-19-0-schema-v7-native-events-and-delegated-turns/design.md) · [2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction](../../openspec/changes/archive/2026-12-04-v0-18-0-model-lifecycle-cross-protocol-and-compaction/design.md)
 
 本层定义 Solaris Agent 在本地持久化文件系统上的物理数据边界、并发所有权模型、日志提交原子性、内部存储封装以及启动期防护机制。
 
@@ -126,7 +126,7 @@
 ### 4.3 `SESSION_SCHEMA_VERSION = 7` 零副作用版本预检与兼容边界
 
 - **当前存储格式约定（`v0.19.0` → `v0.20.0`）**：
-  - `SESSION_SCHEMA_VERSION = 7` 自 `v0.19.0` 启用，引入原生 `role: "event"` 系统事件、`delegation:<callRef>` 正式委派记录、`subtree-close:<targetId>` 持久子树终结意图及 `usage-statistics@0.4.0` 确认字段。
+  - `SESSION_SCHEMA_VERSION = 7` 自 `v0.19.0` 启用，引入原生 `role: "event"` 系统事件、`delegation:<callRef>` 正式委派记录、`subtree-close:<targetId>` 持久子树终结意图及 `usage-statistics@1.0.0` 确认字段。
   - **`v0.20.0` 100% 无缝打开既有 `v0.19.0` v7 会话卷（零 `409`）**：沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 不变；TypeScript 可丢弃派生 `index/` 版本由 `6` 递增至 **`7`**（`journal-dense-v7`，新增委派轮次索引元数据，冷开自动平滑自愈重建），Python 与 Rust 维持 **`9`** 不变（内存维护 `active_delegations_by_turn`）。
 - **零副作用首行预检（旧 v6 及未知版本卷）**：`openSession`、`recover`、`forkSession`、`inspectSession` 与未打开会话 `deleteSession` 在打开可写 `Journal`、修尾、写入派生索引或解析任何 `conversation:*` 记录**之前**，先以只读方式预检日志首行 `session:meta.schemaVersion`；凡 `schemaVersion !== 7`（例如 `v0.9.0`–`v0.18.0` 生成的旧 Schema v6 卷或更高未来版本），立即释放会话锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 7 }`）零副作用拒绝，**绝不误报为 `503 corrupt-session`**。`listSessionSummaries()` 对不匹配版本的卷以 `status: 'unsupported_schema'` 容错返回。
 - **升级规程**：`0.x.x` 阶段不提供旧 Schema v6 → v7 的原地自动迁移层；从 `<= v0.18.0` 升级前须先停机并归档旧卷或使用独立新目录。从 `v0.19.0` 升级至 `v0.20.0` 可直接原地打开既有 v7 卷。

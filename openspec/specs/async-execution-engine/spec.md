@@ -1,6 +1,6 @@
 # async-execution-engine Specification
 
-共同 Schema：`async-execution-engine@0.8.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`async-execution-engine@1.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 ## Purpose
 

@@ -1,6 +1,6 @@
 # 6. 跨语言实现约束、Pre-1.0 黄金门禁与对抗性验收矩阵
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7 + Pre-1.0 公开 API 冻结 + 严格 6 层无环 DAG）的三语言（TypeScript、Rust、Python）工程实现边界、**3 项 Pre-1.0 冻结消费端黄金验收用例**、全子系统对抗性边界验收矩阵、架构分层门禁以及故障注入与源码外打包消费验证规范。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7 + Pre-1.0 公开 API 冻结 + 严格 6 层无环 DAG）的三语言（TypeScript、Rust、Python）工程实现边界、**3 项 Pre-1.0 冻结消费端黄金验收用例**、全子系统对抗性边界验收矩阵、架构分层门禁以及故障注入与源码外打包消费验证规范。
 
 ## 6.1 核心工程实现准则与 6 层 DAG 门禁
 
@@ -28,7 +28,7 @@
 | **原生 `role: "event"`、旁路与 `postToInbox`** | `SidebandCommit.recordEvent` 传入 9 类合法名 vs 3 类瞬态名/伪造 `createdAt`；活跃期并发多次 `conversation_ask`；逃逸 `commit` 句柄；`onComplete` 抛错；对 `Paused`/`ask_user` 对话调 `postToInbox(wake: 'always')` 与 `wake: 'never'`；并发 `probe()` 下调 `conv.whenIdle()` 与兄弟 `whenIdle()` | 非法事件/瞬态名报 `400 invalid-input`；活跃期暂存 `stagedEvents` 对并发旁路立即可见、迁回 `idle` 同批物化清空（`idle => stagedEvents=[]`）；逃逸报 `409 sideband-sealed`；`onComplete` 抛错仍保留已提交 `attempt(succeeded)` 并将 `sideband` 结案 `'failed'`；`postToInbox` 物化为原生 `role: "event"` `conversation_inbox_delivery` 且绝不强解 `Paused` 或取消 `ask_user`；`conv.whenIdle()` 零轮询等待本对话 `sideband`/`probe`/`compactor` 且不受忙碌兄弟阻塞 |
 | **依赖等待图（`DependencyWaitGraph`）** | 自等待、三方传递环、`P` 委派 `C` 期间 `C` 调 `observe(P, wait=true)` 或 `delegate(P)` vs `C` 调 `ask(P)`；宿主独立唤醒 `C` 时 `C` 调 `observe(P, wait=true)` | `observe`/`delegate` 在 `explicit ∪ activeDelegation` 上于固定锁序 `commitMutex -> waitGraph` 拦截成环报 `409 deadlock-detected`；`ask` 仅查 `explicit` 允许受委派子对话只读咨询父对话；无未结委派的独立活跃子对话观察父对话零假死锁 |
 | **模型默认、回落、三协议与预算压缩** | `updateSurface` 收窄在用 `effort` 或退役模型（`'fallback'` / `'strict'` / 自定义回调，区分在线与真冷开相位）；固定正文增大 `openai-responses` `reasoningSummary` 对比估算；`COMPACTION_PLAN_SCHEMA` OpenAI `strict: true` 与超窗前缀拟合 `[u_1..u_k]`；省略 `Profile.context.compaction` 越水位；未确认 `input` 与压缩前晚到旧尝试校准 | 默认 `'fallback'` 三级兜底并推 `conversation_binding(fallbackReason)`，`'strict'` 报 `409 effort-in-use`/`model-in-use`，显式非法入参恒报 `400`；L2 `llm/estimate` 随协议专有推理字段单调增长且剥离活图；`[u_1]` 超窗零盲发报 `compaction-input-too-large`；省略 `compaction` 零自动压缩；L4 校准仅采 `"input" ∈ finalFields` 且 `requestCommitSeq > compactionBarrierSeq`，冷/暖/`rewind` 逐字节等价 |
-| **`usage-statistics@0.4.0` 与 `maxSessionTokens`** | 混合完整、部分确认、无用量失败/取消尝试及顶层/内层 `null`；存在不完整尝试使 `totals.tokens.total === null` 但已确认下界超 `maxSessionTokens`；暖开 vs 删除衍生索引冷开 | 三语言及冷暖开 `usage()` 逐字节等价（含 `incompleteAttempts`、7 字段 `cache`、Unicode 标量升序、内层 `null` 报 `503 corrupt-session`、超 $2^{53}-1$ 报 `503 usage-overflow`）；确认下界独立准确触发 `quota_paused` 与 `429 session-token-quota-reached { limit, actual }` |
+| **`usage-statistics@1.0.0` 与 `maxSessionTokens`** | 混合完整、部分确认、无用量失败/取消尝试及顶层/内层 `null`；存在不完整尝试使 `totals.tokens.total === null` 但已确认下界超 `maxSessionTokens`；暖开 vs 删除衍生索引冷开 | 三语言及冷暖开 `usage()` 逐字节等价（含 `incompleteAttempts`、7 字段 `cache`、Unicode 标量升序、内层 `null` 报 `503 corrupt-session`、超 $2^{53}-1$ 报 `503 usage-overflow`）；确认下界独立准确触发 `quota_paused` 与 `429 session-token-quota-reached { limit, actual }` |
 | **统一 HITL 通道（`InteractionChannel`）** | 推拉多次不调用 `resolve` 模拟网关故障后重连 `subscribe(replayPending)`；同载荷重复 `resolve` vs 冲突载荷；`ask_user` 与 `tool_approval` 到期超时 | 非破坏队列不丢单；同载荷重试幂等，冲突或已结案报 `409 interaction-already-settled`；`ask_user` 超时返回未回复提示不崩轮；`tool_approval` 超时安全拒绝失败且释放并发槽位 |
 
 ## 6.4 进程级故障注入与源码树外分发包消费验证

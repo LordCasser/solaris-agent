@@ -1,6 +1,6 @@
 # 07 · Layer 5：HITL 交互通道、TaskBoard、会话覆盖、有界 Watch 与只读表面
 
-> 对应共同合同：[human-interaction@0.1.0](../../openspec/specs/human-interaction/spec.md) · [session-service@0.17.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@0.16.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@0.4.0](../../openspec/specs/usage-statistics/spec.md)
+> 对应共同合同：[human-interaction@1.0.0](../../openspec/specs/human-interaction/spec.md) · [session-service@1.0.0](../../openspec/specs/session-service/spec.md) · [tool-conversations@1.0.0](../../openspec/specs/tool-conversations/spec.md) · [usage-statistics@1.0.0](../../openspec/specs/usage-statistics/spec.md)
 
 Layer 5 是内核面向外部世界（人类审批、前端 UI、运行时工具开关、状态大盘与计费审计）的完整出站与控制界面，严格遵循**非破坏性持久读取、三层覆盖隔离、有界背压保护、严格存储封装与零副作用纯投影**五项原则。
 
@@ -140,7 +140,7 @@ await session.setOverrides({
 
 ---
 
-## 5. 统一 `whenIdle()`、三语言齐平 `usage-statistics@0.4.0` 与只读观察表面
+## 5. 统一 `whenIdle()`、三语言齐平 `usage-statistics@1.0.0` 与只读观察表面
 
 ### 5.1 统一工作范围与零轮询 `whenIdle()` / `conv.whenIdle()`
 
@@ -149,9 +149,9 @@ await session.setOverrides({
 - **`conv.whenIdle()`**（`ConversationHandle.whenIdle()` / `when_idle()`）：严格等价于 `session.whenIdle()` 按目标 `conversationId` 过滤的视图（含归属目标 `cid` 的在途 `sideband`/`probe` 与 `compactor`，Rust 通过 RAII `Drop` 守卫杜绝 Future 取消导致计数泄漏），**绝不被无关忙碌兄弟对话阻塞**。
 - `paused` 对话与仅存崩溃未恢复的持久 `subtree-close:*` 意图（无本进程内存关闭任务）不无限阻塞 `whenIdle()`；漂移会话（`compatible === false`）绝不绕过兼容性守卫排空队列。
 
-### 5.2 三语言齐平 `usage-statistics@0.4.0`
+### 5.2 三语言齐平 `usage-statistics@1.0.0`
 
-Python、Rust 与 TypeScript 全面对齐 `usage-statistics@0.4.0` 聚合模型（跨越全部物理分支统计真实历史消耗，`rewind` 不抹除实际已发生费用，暖/冷开逐字节等价）：
+Python、Rust 与 TypeScript 全面对齐 `usage-statistics@1.0.0` 聚合模型（跨越全部物理分支统计真实历史消耗，`rewind` 不抹除实际已发生费用，暖/冷开逐字节等价）：
 
 ```ts
 type UsageQuery = { readonly conversationId?: string; readonly turnId?: string; readonly purpose?: string };

@@ -1,6 +1,6 @@
 # 4. Session 存储引擎、Schema v7 正交键空间与显式恢复
 
-> **架构状态说明**：本章定义 `v0.20.0`（**`SESSION_SCHEMA_VERSION = 7`**）会话工作区的磁盘文件布局、全对话 100% 同构的正交记录键空间（含原生一等公民 `role: "event"`、`delegation:<callRef>` 与持久子树关闭意图 `subtree-close:<targetId>`）、单写事件日志（`SessionJournal`）的原子与 `<= 512 KiB` 分块提交协议、L2 无策略衍生索引与 `Session` 存储封装边界，以及两阶段显式恢复流程。
+> **架构状态说明**：本章定义 `v1.0.0`（**`SESSION_SCHEMA_VERSION = 7`**）会话工作区的磁盘文件布局、全对话 100% 同构的正交记录键空间（含原生一等公民 `role: "event"`、`delegation:<callRef>` 与持久子树关闭意图 `subtree-close:<targetId>`）、单写事件日志（`SessionJournal`）的原子与 `<= 512 KiB` 分块提交协议、L2 无策略衍生索引与 `Session` 存储封装边界，以及两阶段显式恢复流程。
 
 ## 4.1 目录布局、双粒度排他锁与存储封装原则
 

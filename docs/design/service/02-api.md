@@ -81,7 +81,7 @@ export interface DirectiveInput {
 | `messagesPage(opts)` / `messageSummaries(opts)` | 索引化四模式分页（`latest`/`before`/`after`/`around`，支持 `maxBytes`、原生 `role: "event"`、冻结 `branchId`）与零正文盘读轻量大纲（含 `event?`，移除旧版 `synthetic`，按 Unicode 码点截断） |
 | `turns(opts?)` / `toolFacts(opts?)` / `toolFactsByRefs(refs)` | 轮次列表（三语言统一 15 码读时派生 `retryable` 与白名单净化顶层 `details`）与闭合工具事实（可选 `includeArguments`） |
 | `artifactSource(ref)` / `readArtifact(ref, opts?)` | 零盘读附件溯源（含 `message_image(role: "event")`）与验签安全字节切片（附 `source`） |
-| `listTools(cid?, filter?)` / `activity()` / `taskBoard()` / `response(ref)` / `usage(filter?)` | 6 态实时工具视图、活动快照、任务黑板、模型响应与三语言齐平 `usage-statistics@0.4.0`（支持 `conversationId`/`turnId`/`purpose` 过滤与 `503 usage-overflow`） |
+| `listTools(cid?, filter?)` / `activity()` / `taskBoard()` / `response(ref)` / `usage(filter?)` | 6 态实时工具视图、活动快照、任务黑板、模型响应与三语言齐平 `usage-statistics@1.0.0`（支持 `conversationId`/`turnId`/`purpose` 过滤与 `503 usage-overflow`） |
 | `watch(scope?)` | 订阅 **18 类事件族**的有界实时观察流（支持整会话或指定 `conversationId`） |
 
 ## 2.2 观察流一致性与慢消费者背压保护

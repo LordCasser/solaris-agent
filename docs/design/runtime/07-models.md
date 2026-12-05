@@ -1,6 +1,6 @@
 # 7. 模型接入、实时默认回落、协议投影与估算
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7）的模型服务商目录（含单逻辑 Provider 多协议模型级覆写与原生可选代理）、**实时 O(1) `server.modelDefaults()` 观测与开放式 `bindingFallback` 兜底策略**、**解耦式 L2 `llm/` 流式线协议栈**、**原生 `role: "event"` 四步共享线层投影（`llm/projection`）**、**协议感知 L2 输入 Token 估算（`llm/estimate`）**、全三协议同源路由签名门控及跨用途步内退避重试（`modelRetry`）。五维用量统计见 [第 17 章](17-model-identity-and-usage.md)。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7）的模型服务商目录（含单逻辑 Provider 多协议模型级覆写与原生可选代理）、**实时 O(1) `server.modelDefaults()` 观测与开放式 `bindingFallback` 兜底策略**、**解耦式 L2 `llm/` 流式线协议栈**、**原生 `role: "event"` 四步共享线层投影（`llm/projection`）**、**协议感知 L2 输入 Token 估算（`llm/estimate`）**、全三协议同源路由签名门控及跨用途步内退避重试（`modelRetry`）。五维用量统计见 [第 17 章](17-model-identity-and-usage.md)。
 
 ## 7.1 统一模型采样入口（`Sampler`）与五类用途
 

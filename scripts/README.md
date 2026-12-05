@@ -6,7 +6,7 @@
 
 | 脚本 | 用途 | 运行命令 |
 |---|---|---|
-| [check-release.py](check-release.py) | 核对根 `README.md` 版本与共同 schema 映射、三语言 manifest 与锁文件版本、各 spec 的 schema 声明及 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v0.2.0]` |
+| [check-release.py](check-release.py) | 核对根 `README.md` 版本与共同 schema 映射、三语言 manifest 与锁文件版本、各 spec 的 schema 声明及 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v1.0.0]` |
 | [check-http-contract.py](check-http-contract.py) | 启动三语言 `examples/` 中的参考 HTTP 服务，对拍 17 组 HTTP/SSE 与进程恢复结果，覆盖同轮原位打断、手动压缩与控制互斥 | `PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust` |
 | [submitter-mcp-fixture.py](submitter-mcp-fixture.py) | 回归用 stdio MCP 端点。`register` 核验提交者断言并在 sqlite 事务中记录一条明细；`echo` 确认默认调用没有身份注入 | `python3 scripts/submitter-mcp-fixture.py <db-path>` |
 
@@ -42,7 +42,7 @@ cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py pyt
 
 ## 已退役的历史契约脚本（重写前基线）
 
-本目录其余 15 个 `check-*-contract.py` 脚本及配套 `*-fixture.md` / `*.json` 文件，在 2026-10 阶段用于驱动重写前的三语言测试夹具程序。2026-11-02 启动三语言原生重写后，旧夹具程序已随旧实现迁入 [`archive/`](../archive/)，这些脚本在当前工作树上不再直接运行：
+本目录其余 15 个 `check-*-contract.py` 脚本及配套 `*-fixture.md` / `*.json` 文件，在 2026-10 阶段用于驱动重写前的三语言测试夹具程序。2026-11-02 启动三语言原生重写后，旧夹具程序已随旧实现归档（原 `archive/` 目录，现已历史清理），这些脚本在当前工作树上不再直接运行：
 
 | 历史脚本 | 原驱动的已归档夹具程序 |
 |---|---|

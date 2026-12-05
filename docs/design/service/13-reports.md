@@ -1,6 +1,6 @@
 # 13. 用量统计接口与跨会话报表
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7，三语言齐平的 **`usage-statistics@0.4.0`**）单会话多维度只读用量查询契约，以及面向宿主运营平台的跨会话时间窗报表设计边界（底层五维归一化、7 字段 `cache` 覆盖率与 `confirmedSessionTokensLowerBound` 定义见 [第 17 章](../runtime/17-model-identity-and-usage.md)）。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7，三语言齐平的 **`usage-statistics@1.0.0`**）单会话多维度只读用量查询契约，以及面向宿主运营平台的跨会话时间窗报表设计边界（底层五维归一化、7 字段 `cache` 覆盖率与 `confirmedSessionTokensLowerBound` 定义见 [第 17 章](../runtime/17-model-identity-and-usage.md)）。
 
 ## 13.1 单会话多维度用量查询（`Session.usage` / `SessionInspector.usage`）
 

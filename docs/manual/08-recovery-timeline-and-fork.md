@@ -1,6 +1,6 @@
 # 08 · 崩溃恢复、时间线分支与跨会话安全点分叉
 
-> 对应共同合同：[session-service@0.17.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@0.7.0](../../openspec/specs/timeline-branches/spec.md)
+> 对应共同合同：[session-service@1.0.0](../../openspec/specs/session-service/spec.md) · [timeline-branches@1.0.0](../../openspec/specs/timeline-branches/spec.md)
 
 本层规范 `SESSION_SCHEMA_VERSION = 7` 零副作用版本预检、进程 `SIGKILL` 强制终止后的确定性两阶段恢复（含活跃 `subtree-close:*` 分批清扫与 4 类遗留 `delegation:*` 收口）、单会话内同文件多分支 `rewind` 时间线，以及存储层原生跨会话安全点分叉 `forkSession`。
 
@@ -11,7 +11,7 @@
 在进入 `openSession`、`recover`、`forkSession`、`inspectSession` 或未打开会话 `deleteSession` 的可写 `Journal` 打开、尾行修剪、索引刷新或任何 `conversation:*` 解析之前，三语言统一执行只读首行预检：
 - 若首行 `session:meta.schemaVersion !== 7`（例如旧版 Schema v6 或更高未来版本卷），立即释放锁并以 **`409 session-schema-unsupported`**（`details: { found, supported: 7 }`）返回；
 - 保证对原日志、派生索引与锁目录**零改写副作用**，绝不误报为 `503 corrupt-session`；
-- 既有 `v0.19.0` 生成的 v7 会话卷在 `v0.20.0` 中直接平滑打开，**零 `409`**（TS 派生索引 v6 → v7 自动自愈重建，Python/Rust 维持 v9）。
+- 既有 `v0.19.0` 生成的 v7 会话卷在 `v1.0.0`（及 `v0.20.0`）中直接平滑打开，**零 `409`**（TS 派生索引 v6 → v7 自动自愈重建，Python/Rust 维持 v9）。
 
 ---
 

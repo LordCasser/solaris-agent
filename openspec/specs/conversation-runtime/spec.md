@@ -1,6 +1,6 @@
 # conversation-runtime Specification
 
-共同 Schema：`conversation-runtime@0.12.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
+共同 Schema：`conversation-runtime@1.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。
 
 ## Purpose
 

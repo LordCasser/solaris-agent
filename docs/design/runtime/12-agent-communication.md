@@ -1,6 +1,6 @@
 # 12. 跨对话协同、原生运行事件、委派专属轮与等待图
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7，`conversation-delegation@0.12.0`）同一 `Session` 内多对话协作的完整契约——涵盖 **Schema v7 原生一等公民 `role: "event"` 12 类运行事件体系**、**8 个正交内置协作工具**、基于 `sideband` 的双端留痕咨询（`conversation_ask`）、**与监督树解耦的正式结果型委派（`conversation_delegate` + `delegation:<callRef>` + `1 delegation = 1 dedicated Turn` + POSIX `WUNTRACED`/`SIGTTIN`/QNX/OTP `DOWN`）**、四态异步信箱（`conversation_send`）、宿主异步收件箱入口（**`postToInbox()`**），以及固定锁序 `commitMutex -> waitGraph` 的动态依赖等待图（`DependencyWaitGraph`）。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7，`conversation-delegation@1.0.0`）同一 `Session` 内多对话协作的完整契约——涵盖 **Schema v7 原生一等公民 `role: "event"` 12 类运行事件体系**、**8 个正交内置协作工具**、基于 `sideband` 的双端留痕咨询（`conversation_ask`）、**与监督树解耦的正式结果型委派（`conversation_delegate` + `delegation:<callRef>` + `1 delegation = 1 dedicated Turn` + POSIX `WUNTRACED`/`SIGTTIN`/QNX/OTP `DOWN`）**、四态异步信箱（`conversation_send`）、宿主异步收件箱入口（**`postToInbox()`**），以及固定锁序 `commitMutex -> waitGraph` 的动态依赖等待图（`DependencyWaitGraph`）。
 
 ## 12.1 为什么跨对话与运行时事件采用原生 `role: "event"`
 

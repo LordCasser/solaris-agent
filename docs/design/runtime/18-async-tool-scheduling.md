@@ -1,6 +1,6 @@
 # 18. 多轨异步工具调度、原生事件差量通知与自适应聚拢
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7）每个 `Conversation` 内部后台工具调度器（`ToolScheduler`）的完整设计规范，涵盖四阶段执行解耦、**单一自动重叠异步调度模型**（领域工具零 Schema 污染、3 点执行前复检、按需挂载 `background_task`）、**原生 `role: "event"`（`tool_scheduling_results`）统一延迟交付**、实测时延自适应微批聚拢窗（纯配置 `steer`/`configure()` 绝不提前打断），以及并行波次合并提交与崩溃收口预检。前后台双平面耦合状态机见 [第 19 章](19-async-react-and-directive-state-machine.md)。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7）每个 `Conversation` 内部后台工具调度器（`ToolScheduler`）的完整设计规范，涵盖四阶段执行解耦、**单一自动重叠异步调度模型**（领域工具零 Schema 污染、3 点执行前复检、按需挂载 `background_task`）、**原生 `role: "event"`（`tool_scheduling_results`）统一延迟交付**、实测时延自适应微批聚拢窗（纯配置 `steer`/`configure()` 绝不提前打断），以及并行波次合并提交与崩溃收口预检。前后台双平面耦合状态机见 [第 19 章](19-async-react-and-directive-state-machine.md)。
 
 ## 18.1 设计目标与四条核心准则
 

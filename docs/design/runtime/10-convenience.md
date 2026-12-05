@@ -1,6 +1,6 @@
 # 10. Sideband 对话级旁路采样原语
 
-> **架构演进说明**：本章定义 `v0.20.0`（Schema v7，`sideband-and-collaboration@0.6.0`）的通用对话实例级旁路采样原语 **`conversation.sideband`**。跨对话只读咨询（`conversation_ask`）、后台异步压缩、步前阻塞与溢出恢复压缩、只读进度探针（`probe`）及宿主自定义旁路任务，均统一构建在该原语与受控写回端口 `SidebandCommit`（`recordEvent` / `commitCompactionView` / `setConversationMeta`）之上。
+> **架构演进说明**：本章定义 `v1.0.0`（Schema v7，`sideband-and-collaboration@1.0.0`）的通用对话实例级旁路采样原语 **`conversation.sideband`**。跨对话只读咨询（`conversation_ask`）、后台异步压缩、步前阻塞与溢出恢复压缩、只读进度探针（`probe`）及宿主自定义旁路任务，均统一构建在该原语与受控写回端口 `SidebandCommit`（`recordEvent` / `commitCompactionView` / `setConversationMeta`）之上。
 
 ## 10.1 设计定位：为什么 `sideband` 严格归属于 `Conversation`
 

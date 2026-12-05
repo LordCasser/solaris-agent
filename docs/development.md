@@ -32,7 +32,7 @@ done
 业务项目只通过公开包入口消费 SDK，不直接引用仓库源码树或内部模块。包消费验证必须在源码目录之外安装实际打包产物（npm tarball、Python wheel、Rust `.crate`），再通过公开导出接口运行装配、生成与冷重开幂等检查：
 
 ```sh
-python/.venv/bin/python scripts/check-release.py
+python/.venv/bin/python scripts/check-release.py --tag v1.0.0
 PATH=/opt/homebrew/bin:$PATH npm --prefix typescript run test:package
 python/.venv/bin/python python/scripts/check-package.py
 python/.venv/bin/python python/scripts/check-package.py --mcp

@@ -2,6 +2,20 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 1.0.0 — 正式稳定主版本发布准备（GA 候选）：通用 Agent 运行时底座冻结、全量 1.0.0 Schema 晋升与文档体系重构（2026-12-05）
+
+本版本为 Solaris Agent **首个正式稳定主版本（`1.0.0` GA）**：完整承继 `0.20.0` Pre-1.0 冻结公开 API、严格 6 层无环 DAG 源码架构与 `SESSION_SCHEMA_VERSION = 7` / 按位稳定 `implementationHash` v7（**零破坏性变更、零新增第三方依赖、与 `0.19.0` / `0.20.0` v7 数据卷 100% 平滑兼容**），正式启用 `1.x` 大版本向后兼容性承诺。
+
+- **STABILITY · 全部 12 项跨语言共同 Schema 晋升 `1.0.0`（遵循 [multilanguage-sdk](openspec/specs/multilanguage-sdk/spec.md) 稳定主版本合同）**：
+  - 整体版本、TypeScript / Python / Rust 三个原生语言包与锁文件统一升至 **`1.0.0`**；
+  - 全部 12 项跨语言共同数据与行为契约（`conversation-runtime`、`async-execution-engine`、`sideband-and-collaboration`、`context-compaction`、`human-interaction`、`session-service`、`session-configuration`、`tool-conversations`、`timeline-branches`、`model-catalog`、`usage-statistics`、`conversation-delegation`）同步晋升至 **`1.0.0`** 纳入稳定主版本兼容性承诺；自 `1.0.0` 起，常规破坏性变更均延期至下一个主版本边界（`2.0.0`），兼容新增递增次版本，内部修复或重构递增补丁版本。
+- **DOCS · 围绕“通用 Agent 运行时底座”核心理念全面重构 README 与文档体系**：
+  - **重构根 [README.md](README.md)**：系统阐释「作为 Agent 底座，任意模式的 Agent 都可以基于 Solaris 构建」的核心设计哲学、7 大主流 Agent 模式在正交原语上的声明式装配矩阵、双视角分层架构详解（五层运行时能力栈 + 三语言统一的 6 层严格无环源码 DAG）、6 大典型业务应用领域映射、三语言原生 SDK 概览与最小装配闭环示例，并保留完整的 `1.0.0` 及全部历史 `0.x` 版本/Schema 映射；
+  - **精炼三语言包 README**：将随包分发的 [typescript/README.md](typescript/README.md)、[python/README.md](python/README.md) 与 [rust/README.md](rust/README.md) 精简升级为面向消费方的 `1.0.0` GA 入口文档（含快速上手、公开导出分组、6 层无环与并发锁约束及源码模块导航，历史逐版细节归口至本 `CHANGELOG.md`）；
+  - **同步全部配套文档至 `v1.0.0`**：全面对齐 [docs/manual/](docs/manual/README.md)（10 篇手册）、[docs/design/](docs/design/README.md)（23 篇现行架构设计文档）、[docs/README.md](docs/README.md)、[docs/development.md](docs/development.md)、[docs/prd/README.md](docs/prd/README.md)、[openspec/README.md](openspec/README.md)、[scripts/README.md](scripts/README.md)、[docs/release.md](docs/release.md) 与 [docs/implementation-matrix.md](docs/implementation-matrix.md)。
+- **从 `0.20.0` 升级至 `1.0.0` 须知**：
+  - **零代码改动、零数据迁移**：公开 API、错误码、持久日志格式（`SESSION_SCHEMA_VERSION = 7`）与实现指纹（`implementationHash` v7）与 `0.20.0` 100% 一致，直接升级包依赖即可平滑过渡（自 `0.19.0` 跨越升级的用户请参阅下方 `0.20.0` 五项 API 冻结迁移清单）。
+
 ## 0.20.0 — Pre-1.0 公开 API 冻结、跨语言边界收口、结构重构与全量文档刷新（2026-12-05）
 
 本版本为 **Pre-1.0 稳定化与 API 冻结专版**（零新增业务功能、零新增第三方依赖，`python/pyproject.toml` 核心 `dependencies = []`，Rust `llm/` 零 `unsafe`，三语言严格保持 6 层 0 向上依赖 / 0 SCC；沿用 **`SESSION_SCHEMA_VERSION = 7`** 与按位稳定的 `implementationHash` v7，既有 `0.19.0` v7 卷零 `409` 直接平滑打开）。

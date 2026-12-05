@@ -1,6 +1,6 @@
 # 20. 统一 HITL 交互通道与内置人机工具规范
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7，`human-interaction@0.1.0`）面向人机回环（Human-in-the-Loop, HITL）的底层原语——**统一外部交互通道（`InteractionChannel`）**，涵盖其**非破坏性持久化待回复队列语义**、按对话同源装配的 `ask_user` 工具、释放并发槽位的 `tool_approval` 审批门控、与委派时钟冻结的 POSIX `SIGTTIN` 双向唤醒联动，以及防永久阻塞的强制有限超时回退与崩溃恢复语义。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7，`human-interaction@1.0.0`）面向人机回环（Human-in-the-Loop, HITL）的底层原语——**统一外部交互通道（`InteractionChannel`）**，涵盖其**非破坏性持久化待回复队列语义**、按对话同源装配的 `ask_user` 工具、释放并发槽位的 `tool_approval` 审批门控、与委派时钟冻结的 POSIX `SIGTTIN` 双向唤醒联动，以及防永久阻塞的强制有限超时回退与崩溃恢复语义。
 
 ## 20.1 设计定位与核心原则
 

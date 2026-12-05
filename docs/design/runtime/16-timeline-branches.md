@@ -1,6 +1,6 @@
 # 16. Timeline 树状分支与原子 Rewind
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7，`timeline-branches@0.7.0`）单日志内的不可变前驱树状时间线、**全会话多对话静止安全点判定（含 `stagedEvents`、未结案 `delegation:*` 与活跃 `subtree-close:*` 意图）**、空闲态幂等原子 `rewind` 与 `409 implementation-incompatible` 门禁、分支拓扑枚举 `branches()` 与冻结分支黑盒等价查询，以及 `CompactionView` 分支继承规范。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7，`timeline-branches@1.0.0`）单日志内的不可变前驱树状时间线、**全会话多对话静止安全点判定（含 `stagedEvents`、未结案 `delegation:*` 与活跃 `subtree-close:*` 意图）**、空闲态幂等原子 `rewind` 与 `409 implementation-incompatible` 门禁、分支拓扑枚举 `branches()` 与冻结分支黑盒等价查询，以及 `CompactionView` 分支继承规范。
 
 ## 16.1 同日志不可变前驱链表达树状分支
 

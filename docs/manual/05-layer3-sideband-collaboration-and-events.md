@@ -1,6 +1,6 @@
 # 05 · Layer 3：旁路原语、原生运行事件、八协作工具与收件箱投递
 
-> 对应共同合同：[sideband-and-collaboration@0.6.0](../../openspec/specs/sideband-and-collaboration/spec.md) · [conversation-delegation@0.12.0](../../openspec/specs/conversation-delegation/spec.md)
+> 对应共同合同：[sideband-and-collaboration@1.0.0](../../openspec/specs/sideband-and-collaboration/spec.md) · [conversation-delegation@1.0.0](../../openspec/specs/conversation-delegation/spec.md)
 
 Layer 3 解决多智能体系统最棘手的四个工程难题：**可配置双模式的非侵入旁路分析**、**Schema v7 一等公民 `role: "event"` 原生系统事件**、**监督树与委派等待解耦的八正交跨对话工具**，以及**无歧义的宿主异步收件箱投递 `postToInbox()`**。
 

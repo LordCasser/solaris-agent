@@ -1190,7 +1190,7 @@ wheels = [
 
 [[package]]
 name = "solaris-agent"
-version = "0.20.0"
+version = "1.0.0"
 source = { editable = "." }
 
 [package.optional-dependencies]

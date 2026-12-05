@@ -22,22 +22,20 @@
 
 | 关注问题 | 文档入口 |
 |---|---|
-| **内核级逐层特性与实战用法手册（v0.20.0 推荐首选）** | **[Solaris Agent Kernel Reference Manual](manual/README.md)**（存储与双粒度锁、服务装配/动态热更新/`modelDefaults()`/`bindingFallback` 与三协议、Layers 1–5、Pre-1.0 冻结 API、崩溃恢复与 `forkSession`、错误码目录与 5 套宿主装配范式） |
-| 产品定位、适用场景与功能边界 | [产品需求 PRD](prd/README.md) |
-| 各阶段交付进度、已实现能力与 OpenSpec 对应关系 | [交付记录](prd/delivery-plan.md) |
-| 暂缓纳入核心 SDK 的能力及后续触发条件 | [待确认清单](prd/deferred-decisions.md) |
-| 统一 `Conversation` 运行时架构设计原理（存储、拓扑、调度、压缩、HITL） | [Solaris Agent 架构设计](design/README.md) |
+| **内核级逐层特性与实战用法手册（v1.0.0 推荐首选）** | **[Solaris Agent Kernel Reference Manual](manual/README.md)**（存储与双粒度锁、服务装配/动态热更新/`modelDefaults()`/`bindingFallback` 与三协议、Layers 1–5、1.0.0 稳定公开 API、崩溃恢复与 `forkSession`、错误码目录与 5 套宿主装配范式） |
+| 统一 `Conversation` 运行时架构设计原理（存储、拓扑、调度、压缩、HITL、6 层无环 DAG） | [Solaris Agent 架构设计](design/README.md) |
 | 进程内 SDK 与宿主 HTTP/SSE 适配层的职责划分 | [原生 SDK 与 HTTP/SSE 参考交付层](design/delivery-reference.md) |
 | 本地测试、源码外包消费验证与参考 HTTP 检查命令 | [本地开发与验证](development.md) |
-| 版本递增规则、发布前检查清单与构建产物记录 | [发布流程与版本记录](release.md) |
+| 版本递增规则、1.0.0 兼容性承诺、发布前检查清单与构建产物记录 | [发布流程与版本记录](release.md) |
 | 三语言各项特性的验收状态、测试计数与历史记录 | [跨语言实施与验收矩阵](implementation-matrix.md) |
-| 纵向滚动式网页架构演示（基于 design 与 OpenSpec 整理） | [架构演示（HTML）](presentation/solaris-agent-core-deck.html) |
+| 早期产品定位、背景需求与历史演进参考（v0.1–v0.3 四通道基线） | [产品需求 PRD（历史基线）](prd/README.md) · [交付记录](prd/delivery-plan.md) · [待确认清单](prd/deferred-decisions.md) |
+| 纵向滚动式网页架构演示（早期基于 design 与 OpenSpec 整理） | [架构演示（HTML）](presentation/solaris-agent-core-deck.html) |
 
 ## 目录结构
 
 | 路径 | 内容说明 |
 |---|---|
-| [docs/manual/](manual/README.md) | **Kernel Reference Manual（v0.20.0）**：按物理存储、服务装配与 Layers 1–5 逐层编写的严谨内核技术参考与多语言使用手册（Schema v7 + Pre-1.0 冻结公开 API） |
+| [docs/manual/](manual/README.md) | **Kernel Reference Manual（v1.0.0）**：按物理存储、服务装配与 Layers 1–5 逐层编写的严谨内核技术参考与多语言使用手册（Schema v7 + 1.0.0 稳定公开 API） |
 | [docs/prd/](prd/README.md) | 产品需求、场景分析、交付记录与暂缓事项 |
 | [docs/design/](design/README.md) | 共同架构设计：运行时机制（`runtime/`）、对外服务契约（`service/`）、验证与演进范围（`validation/`）及修订依据（`references/`） |
 | `docs/presentation/` | 面向架构汇报的单页 HTML 演示材料，不构成独立规格合同 |

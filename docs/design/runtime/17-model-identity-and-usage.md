@@ -1,6 +1,6 @@
-# 17. 模型身份、五维 Token 统计与 `usage-statistics@0.4.0`
+# 17. 模型身份、五维 Token 统计与 `usage-statistics@1.0.0`
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7，三语言 100% 对齐的 **`usage-statistics@0.4.0`**）的 `<providerId>/<modelId>` 唯一模型身份、五维无重叠 Token 用量与 `finalFields` 逐字段确认机制、7 字段 `cache` 覆盖率公式、全五类 `purpose` 分账、`confirmedSessionTokensLowerBound` 独立确认下界，以及暖冷开逐字节等价的只读查询契约。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7，三语言 100% 对齐的 **`usage-statistics@1.0.0`**）的 `<providerId>/<modelId>` 唯一模型身份、五维无重叠 Token 用量与 `finalFields` 逐字段确认机制、7 字段 `cache` 覆盖率公式、全五类 `purpose` 分账、`confirmedSessionTokensLowerBound` 独立确认下界，以及暖冷开逐字节等价的只读查询契约。
 
 ## 17.1 计量事实来源与唯一尝试身份
 

@@ -3,7 +3,7 @@
 ## Purpose
 定义唯一 provider/model 目录身份、wire 映射、内置协议适配与冻结请求。
 
-共同 Schema：`model-catalog@0.12.0`。当前增量见 [v0.20.0 Pre-1.0 公开 API 冻结、跨语言边界收口与结构重构](../../changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/proposal.md)。
+共同 Schema：`model-catalog@1.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)（Pre-1.0 冻结归档见 [v0.20.0 提案](../../changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/proposal.md)）。
 
 ## Requirements
 

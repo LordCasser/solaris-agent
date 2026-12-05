@@ -172,13 +172,13 @@ def _make_request(
 
 
 def test_v0_16_0_version_decoupled_topology_and_sse_purity() -> None:
-    assert __version__ == "0.20.0"
+    assert __version__ == "1.0.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.20.0"' in pyproject
+    assert 'version = "1.0.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     llm_dir = py_root / "src" / "solaris_agent" / "llm"
@@ -1565,7 +1565,7 @@ def test_review_r1_p1_and_p2_regressions() -> None:
 
     # P1-5: python/uv.lock editable package version synced to 0.19.0
     uv_lock = (Path(__file__).resolve().parent.parent / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "0.20.0"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "1.0.0"' in uv_lock
 
     # P2-1: Anthropic duplicate content_block_start (open or closed) -> invalid-content-block,
     # AND eager semantic limit enforcement on tool_use.input at content_block_start

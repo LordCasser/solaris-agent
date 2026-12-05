@@ -1,6 +1,6 @@
 # 3. Profile 角色契约、轮次交付策略与宿主层业务编排
 
-> **架构演进说明**：本章定义 `v0.20.0`（Schema v7，`session-configuration@0.10.0`）的声明式角色画像 **`Profile`** 与全模式轮次交付策略 **`CompletionPolicy`**（取代早期 `generation` / `workflow` / `interactive` / `loop` 四类固化通道）。多阶段流程、外部事件循环与业务权限判定全部上移至宿主编排层自由组合。
+> **架构演进说明**：本章定义 `v1.0.0`（Schema v7，`session-configuration@1.0.0`）的声明式角色画像 **`Profile`** 与全模式轮次交付策略 **`CompletionPolicy`**（取代早期 `generation` / `workflow` / `interactive` / `loop` 四类固化通道）。多阶段流程、外部事件循环与业务权限判定全部上移至宿主编排层自由组合。
 
 ## 3.1 取消四类固化通道的架构动因
 

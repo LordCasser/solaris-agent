@@ -1,6 +1,6 @@
 # 19. 异步 ReAct 状态机与正交指令事务规范
 
-> **架构状态说明**：本章作为对话执行层（[第 5 章](05-conversations.md)、[第 12 章](12-agent-communication.md)、[第 18 章](18-async-tool-scheduling.md)、[第 20 章](20-human-interaction-channel.md)）的总汇合规范，定义 `v0.20.0`（Schema v7，`async-execution-engine@0.8.0`）的**前后台双平面并发自动机**、**五轨工具调度契约**、**`ConversationHandle` 统一 5 动词与 `Control × BehaviorSet` 三段式事务引擎（含 `idle` 严格持久化 FIFO vs `active` 抢占序）**、**O(本轮委派数) 索引化 `CompletionGate` Step ②**、11 阶段推理状态机以及 **18 事件族有界 `WatchStream`**。
+> **架构状态说明**：本章作为对话执行层（[第 5 章](05-conversations.md)、[第 12 章](12-agent-communication.md)、[第 18 章](18-async-tool-scheduling.md)、[第 20 章](20-human-interaction-channel.md)）的总汇合规范，定义 `v1.0.0`（Schema v7，`async-execution-engine@1.0.0`）的**前后台双平面并发自动机**、**五轨工具调度契约**、**`ConversationHandle` 统一 5 动词与 `Control × BehaviorSet` 三段式事务引擎（含 `idle` 严格持久化 FIFO vs `active` 抢占序）**、**O(本轮委派数) 索引化 `CompletionGate` Step ②**、11 阶段推理状态机以及 **18 事件族有界 `WatchStream`**。
 
 ## 19.1 四条核心执行公理
 

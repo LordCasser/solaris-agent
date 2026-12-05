@@ -1,6 +1,6 @@
 # 06 · Layer 4：上下文装配、协议感知估算、选择性压缩与零 LLM 召回
 
-> 对应共同合同：[context-compaction@0.4.0](../../openspec/specs/context-compaction/spec.md) · [tool-conversations@0.16.0](../../openspec/specs/tool-conversations/spec.md)
+> 对应共同合同：[context-compaction@1.0.0](../../openspec/specs/context-compaction/spec.md) · [tool-conversations@1.0.0](../../openspec/specs/tool-conversations/spec.md)
 
 Layer 4 管理有限模型上下文窗口内的全部信息流动，核心设计目标是：**在维持 100% 远端 Prefix KV Cache 稳定性的前提下，实现协议感知输入估算与 O(1) 同路由动态校准、1M 长上下文选择性压缩闭环与零模型调用原文召回**。
 

@@ -3,7 +3,7 @@
 ## Purpose
 定义原 attempt 上的逐字段确认、token 与缓存覆盖统计、scope 和原子快照读取。
 
-共同 Schema：`usage-statistics@0.4.0`。
+共同 Schema：`usage-statistics@1.0.0`。
 
 ## Requirements
 

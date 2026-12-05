@@ -4,7 +4,7 @@
 
 ## 1. 架构分工与传输无关接入
 
-- **核心 SDK 包（`solaris-agent` `v0.20.0`，Schema v7）**：维护声明式双粒度独占锁（`'volume' | 'session'`）、`journal.jsonl` 单写事件日志（私有封装 `_journal`）、对话注册表（`ConversationRegistry`）与拓扑/委派合理性校验、统一 HITL 交互通道（`session.interactions`）、异步推理与五轨工具调度器、`ContextManager`、`conversation.sideband`、实时 `server.modelDefaults()` / `bindingFallback` 及 18 事件族有界观察流。SDK 不绑定 HTTP，也不内置业务身份系统。
+- **核心 SDK 包（`solaris-agent` `v1.0.0`，Schema v7）**：维护声明式双粒度独占锁（`'volume' | 'session'`）、`journal.jsonl` 单写事件日志（私有封装 `_journal`）、对话注册表（`ConversationRegistry`）与拓扑/委派合理性校验、统一 HITL 交互通道（`session.interactions`）、异步推理与五轨工具调度器、`ContextManager`、`conversation.sideband`、实时 `server.modelDefaults()` / `bindingFallback` 及 18 事件族有界观察流。SDK 不绑定 HTTP，也不内置业务身份系统。
 - **多样化宿主接入与非破坏性待回复保障（HTTP / IM / 工单 / 外部系统）**：`session.interactions` 是持久化待回复消息队列而非阅后即焚通道——推送事件或调用 `listPending()` 读取绝不会删除待回复消息；若宿主因网络故障或业务异常未能成功调用 `resolve()` 落盘，消息在超时前始终保留在待回复队列中供重试获取。
 - **三语言契约等价核验**：`scripts/check-http-contract.py` 对三套参考 HTTP 服务执行一致的请求序列并逐字段比对状态码与 JSON 载荷。完整原生接口语义见 [第 2 章 会话服务接口](service/02-api.md) 与 [第 20 章 统一 HITL 交互通道](runtime/20-human-interaction-channel.md)。
 
@@ -42,7 +42,7 @@
 | `GET` | `/activity`、`/events` | `session.activity()` / `session.watch(scope)` | 读取实时活动快照或订阅 18 类事件族的有界 SSE 观察流（`128` 条 / `1 MiB`） |
 | `GET` | `/responses/{requestRef}`、`/context` | `session.response(ref)` / `context()` / `contextBudget(ref?)` | 读取已提交模型响应，或自省实时/冻结窗口预算快照 |
 | `GET` | `/safe-points`、`POST /rewinds` | `listSafePoints` / `rewind` | 列举全会话静止安全点，或按 `operationId` 幂等执行原子分叉切换 |
-| `GET` | `/usage` | `session.usage(filter?)` | `usage-statistics@0.4.0`：按会话、`conversationId`、`turnId` 或 `purpose` 聚合五维 Token 与 7 字段 `cache` 覆盖率 |
+| `GET` | `/usage` | `session.usage(filter?)` | `usage-statistics@1.0.0`：按会话、`conversationId`、`turnId` 或 `purpose` 聚合五维 Token 与 7 字段 `cache` 覆盖率 |
 
 ## 3. SSE 观察流事件族与统一错误码映射
 

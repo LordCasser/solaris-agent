@@ -1,6 +1,6 @@
 # Timeline 分支
 
-共同 Schema：`timeline-branches@0.7.0`。
+共同 Schema：`timeline-branches@1.0.0`。
 
 ## Purpose
 规定统一 Session 内各 Conversation 在同一 session timeline 上从安全边界分叉、冻结原分支、显式接纳后续执行，以及固定历史、上下文投影、幂等和恢复的共同合同。原生数据结构由各语言实现规格规定。

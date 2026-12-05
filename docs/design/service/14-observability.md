@@ -1,6 +1,6 @@
 # 14. 执行观测、只读轨迹闭环与运行日志
 
-> **架构状态说明**：本章定义 `v0.20.0`（Schema v7）会话内已提交执行事实的分粒度只读轨迹闭环（覆盖 `Session` 与 100% 无锁 `SessionInspector`）、18 类事件族有界 `WatchStream`、按码白名单净化诊断 `publicDiagnostics`，以及运维日志与 `journal.jsonl` 的职责隔离。
+> **架构状态说明**：本章定义 `v1.0.0`（Schema v7）会话内已提交执行事实的分粒度只读轨迹闭环（覆盖 `Session` 与 100% 无锁 `SessionInspector`）、18 类事件族有界 `WatchStream`、按码白名单净化诊断 `publicDiagnostics`，以及运维日志与 `journal.jsonl` 的职责隔离。
 
 ## 14.1 按结构粒度拆分的完整只读轨迹闭环
 
@@ -14,7 +14,7 @@ SDK 提供零直读日志、零副作用的完整只读轨迹 API（业务访问
 | `turns(opts?)` / `toolFacts(opts?)` / `toolFactsByRefs(refs)` | 轮次轨迹（三语言统一 15 码读时派生 `retryable` 与白名单净化顶层 `details`）与闭合工具事实（可选 `includeArguments`） | 支持指定冻结 `branchId` 黑盒等价查询，严禁因查询触发全历史物化 |
 | `artifactSource(ref)` / `readArtifact(ref, opts?)` | 零盘读附件溯源（含 `message_image(role: "event")` 与 8 级确定性 CAS 决胜序）及验签 UTF-8 安全字节切片（附 `source`） | 仅按需读取指定附件切片，发现哈希失配立即报 `503 corrupt-session` |
 | `server.listTools()` / `session.listTools()` / `activity()` / `taskBoard()` | 6 态实时工具视图（含决定层覆盖作用域）、实时活动快照（含 `model` / `effort?` / `activeHeadline` / `pendingInteractions` / `taskBoard` 摘要）与任务黑板全量快照 | 仅展示有界摘要，不内联大体积参数或原始证据全文 |
-| `response(ref)` / `context()` / `contextBudget(ref?)` / `usage(filter?)` | 已提交模型响应、实时/冻结窗口预算与三语言齐平 `usage-statistics@0.4.0`（含 7 字段 `cache` 与 `503 usage-overflow`） | 未提交完整响应报 `404 response-not-found`；只读查询零日志写入 |
+| `response(ref)` / `context()` / `contextBudget(ref?)` / `usage(filter?)` | 已提交模型响应、实时/冻结窗口预算与三语言齐平 `usage-statistics@1.0.0`（含 7 字段 `cache` 与 `503 usage-overflow`） | 未提交完整响应报 `404 response-not-found`；只读查询零日志写入 |
 | `watch(scope?)` | 18 类事件族实时有界观察流（`snapshot`、`delta`、`turn_*`、`conversation_state`、`conversation_binding`、`tool`、`tool_progress`、`usage`、`attempt_retry`、`interaction`、`task_board`、`compaction_*`、`tools_changed`、`skills_changed`） | `128` 条或 `1 MiB` 共享上限，慢消费端以 `503 slow-observer` 显式结流 |
 
 ### 完整诊断轨迹导出的冷只读红线

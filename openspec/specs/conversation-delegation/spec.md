@@ -1,6 +1,6 @@
 # conversation-delegation Specification
 
-共同 Schema：`conversation-delegation@0.12.0`。
+共同 Schema：`conversation-delegation@1.0.0`。
 
 ## Purpose
 

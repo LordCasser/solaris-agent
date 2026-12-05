@@ -1,6 +1,6 @@
 # 8. ContextManager：闭合上下文单元、协议感知预算与选择性区间压缩
 
-> **架构演进说明**：本章定义 `v0.20.0`（Schema v7，`context-compaction@0.4.0`）每个 `Conversation` 实例内置的上下文管理器（`ContextManager`），涵盖**协议感知动态窗口预算核算与 L2/L4 分离的 O(1) 确认输入校准**、**包含原子 `event` 单元的闭合上下文单元（`ContextUnit`）**、**OpenAI `strict: true` `CompactionPlanSchema` 与最长可容纳前缀拟合 `[u_1..u_k]`**，以及解耦输出预算/推理强度的异步、阻塞与上游溢出恢复同构压缩引擎。
+> **架构演进说明**：本章定义 `v1.0.0`（Schema v7，`context-compaction@1.0.0`）每个 `Conversation` 实例内置的上下文管理器（`ContextManager`），涵盖**协议感知动态窗口预算核算与 L2/L4 分离的 O(1) 确认输入校准**、**包含原子 `event` 单元的闭合上下文单元（`ContextUnit`）**、**OpenAI `strict: true` `CompactionPlanSchema` 与最长可容纳前缀拟合 `[u_1..u_k]`**，以及解耦输出预算/推理强度的异步、阻塞与上游溢出恢复同构压缩引擎。
 
 ## 8.1 协议感知动态窗口预算与 L2/L4 分离 O(1) 确认输入校准
 

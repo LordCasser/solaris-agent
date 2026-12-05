@@ -1,6 +1,6 @@
 # session-configuration Specification
 
-共同 Schema：`session-configuration@0.10.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。配置能力只开放宿主声明的 Profile 与资源选择，不暴露底层内部状态或任意宿主路径。
+共同 Schema：`session-configuration@1.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.md#版本与兼容性)。配置能力只开放宿主声明的 Profile 与资源选择，不暴露底层内部状态或任意宿主路径。
 
 ## Purpose
 

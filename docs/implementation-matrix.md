@@ -4,8 +4,18 @@
 
 阅读说明：
 
-- **当前验收基线（v0.20.0）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
+- **当前验收基线（v1.0.0 GA 候选）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+
+## 2026-12-05 1.0.0 正式稳定主版本发布准备（GA 候选：12 项共同 Schema 晋升 1.0.0 与全量文档体系重构）
+
+在 `v0.20.0` 三语言全部达成独立架构师 **`APPROVED (0 P0 / 0 P1 / 0 P2)`** 的基础上，按 [multilanguage-sdk](../openspec/specs/multilanguage-sdk/spec.md) 稳定主版本合同将整体版本、TypeScript / Python / Rust 三个语言包及锁文件、以及全部 12 项跨语言共同 Schema 统一晋升至 **`1.0.0`**（零公开 API 破坏、零新增第三方依赖、`SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 按位兼容 `v0.19.0` / `v0.20.0` 卷），同时围绕「作为通用 Agent 运行时底座，任意模式的 Agent 都可以基于 Solaris 构建」核心理念全面重构根 `README.md`、三语言随包 README 及全套手册/设计/规格文档，并在 `1.0.0` 产物基线上重跑全量发布门禁（`check-release.py --tag v1.0.0`、四目录 `openspec validate --all --strict` 17/17 及三语言测试与源码外打包消费验证）：
+
+| 语言 | 原生测试结果 | 源码外分发产物消费验证 | 架构与稳定化状态 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**494/494 通过**（140 文件 0 向上/0 SCC） | `npm run test:package`：**PASS**（`1.0.0`, 297 entries, 8 prompts，ESM + 严格 TS 负向与导出零泄漏校验） | 承继 `v0.20.0` 独立审查 **APPROVED (`0 P0 / 0 P1 / 0 P2`)**，零代码语义漂移 |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**420 passed, 249 subtests passed**（核心 `dependencies = []`，133 模块 0 向上/0 SCC/L1 零 I/O） | `.venv/bin/python scripts/check-package.py`：**OK**（`solaris_agent-1.0.0-py3-none-any.whl`, 153 entries, 8 prompts；`uv lock --check` 通过） | 承继 `v0.20.0` 独立审查 **APPROVED (`0 P0 / 0 P1 / 0 P2`)**，零代码语义漂移 |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --no-default-features`：**452 passed**；`--locked --all-targets`：**452 passed, 0 warnings**；`--all-features`：**454 passed, 0 warnings**（`rust/src/llm/` `0` `unsafe`、0 SCC、0 新增 crate） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-1.0.0.crate`, 233 entries, 8 prompts，`default + preserve_order` 双模式 + 全 7 项负向冻结编译校验；已清理 `rust/target`） | 承继 `v0.20.0` 独立审查 **APPROVED (`0 P0 / 0 P1 / 0 P2`)**，零代码语义漂移 |
 
 ## 2026-12-05 Pre-1.0 公开 API 冻结、跨语言边界收口、结构重构与全量文档刷新（v0.20.0 三语言齐平归档）
 
