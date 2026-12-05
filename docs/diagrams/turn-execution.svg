@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="solaris-turn-execution-title solaris-turn-execution-desc">
+      <title id="solaris-turn-execution-title">Solaris Agent turn execution and BoundaryCommit architecture</title>
+      <desc id="solaris-turn-execution-desc">Architecture diagram showing host directives entering Session Control, driving the ReActLoop, five-lane ToolScheduler, LLM Providers, and asynchronous Sideband and HITL channel, with all durable state mutations converging through BoundaryCommit into the append-only SessionJournal v7 and fanning out to WatchStream.</desc>
+      <defs>
+        <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap');</style>
+        <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4e5d73"/></marker>
+        <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#d95b26"/></marker>
+        <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#255999"/></marker>
+      </defs>
+
+      <rect width="1280" height="720" fill="#f6f4ef"/>
+
+      <!-- Eyebrow header inside SVG -->
+      <text x="40" y="52" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" letter-spacing="0.16em">SOLARIS AGENT v1.0.0 · TURN EXECUTION &amp; BOUNDARY COMMIT</text>
+
+      <!-- Zones (drawn before arrows and nodes) -->
+      <!-- Zone 1: Execution Kernel (L4) -->
+      <rect x="488" y="88" width="216" height="484" rx="8" fill="#f2f0eb" stroke="rgba(28,35,49,0.12)" stroke-width="0.8"/>
+      <rect x="512" y="92" width="168" height="16" rx="2" fill="#f2f0eb"/>
+      <text x="596" y="104" fill="rgba(28,35,49,0.52)" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">EXECUTION KERNEL (L4)</text>
+
+      <!-- Zone 2: Durable Commit Plane -->
+      <rect x="760" y="268" width="480" height="144" rx="8" fill="#f5efe9" stroke="rgba(217,91,38,0.36)" stroke-width="0.8" stroke-dasharray="4,4"/>
+      <rect x="780" y="272" width="176" height="16" rx="2" fill="#f5efe9"/>
+      <text x="868" y="284" fill="#d95b26" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.14em">DURABLE COMMIT PLANE</text>
+
+      <!-- Arrows (drawn before boxes, all strictly orthogonal, zero crossings) -->
+      <!-- 1. Host -> Session Control -->
+      <line x1="184" y1="264" x2="256" y2="264" stroke="#255999" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+
+      <!-- 2. Session Control -> ReActLoop -->
+      <path d="M 416,264 H 440 Q 448,264 448,256 V 176 Q 448,168 456,168 H 504" fill="none" stroke="#4e5d73" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+      <!-- 3. Session Control -> Sideband & HITL (dashed, exit bottom) -->
+      <path d="M 336,304 V 500 Q 336,508 344,508 H 504" fill="none" stroke="#4e5d73" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+      <!-- 4. ReActLoop -> LLM Providers (PROMPT) -->
+      <line x1="688" y1="144" x2="776" y2="144" stroke="#255999" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+
+      <!-- 5. LLM Providers -> ReActLoop (STREAM, dashed) -->
+      <line x1="776" y1="168" x2="688" y2="168" stroke="#4e5d73" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+      <!-- 6. ReActLoop -> ToolScheduler (DISPATCH) -->
+      <line x1="572" y1="208" x2="572" y2="308" stroke="#4e5d73" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+      <!-- 7. ToolScheduler -> ReActLoop (RESULTS, dashed) -->
+      <line x1="620" y1="308" x2="620" y2="208" stroke="#4e5d73" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+      <!-- 8. ReActLoop -> BoundaryCommit (FOCAL CORAL) -->
+      <path d="M 688,200 H 724 Q 732,200 732,208 V 340 Q 732,348 740,348 H 776" fill="none" stroke="#d95b26" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+
+      <!-- 9. Sideband & HITL -> BoundaryCommit (enter bottom) -->
+      <path d="M 688,508 H 860 Q 868,508 868,500 V 388" fill="none" stroke="#4e5d73" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+      <!-- 10. BoundaryCommit -> SessionJournal v7 (FOCAL CORAL) -->
+      <line x1="960" y1="348" x2="1032" y2="348" stroke="#d95b26" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+
+      <!-- 11. SessionJournal v7 -> WatchStream (dashed) -->
+      <line x1="1124" y1="388" x2="1124" y2="468" stroke="#4e5d73" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+      <!-- Arrow Labels (all masked with #f6f4ef, 8px clear gap from strokes, zero node overlap) -->
+      <!-- 1. DIRECTIVE -->
+      <rect x="192" y="244" width="56" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="220" y="252" fill="#255999" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DIRECTIVE</text>
+
+      <!-- 2. RUN TURN -->
+      <rect x="424" y="148" width="56" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="452" y="156" fill="#4e5d73" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">RUN TURN</text>
+
+      <!-- 3. INBOX / HITL -->
+      <rect x="364" y="488" width="88" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="408" y="496" fill="#4e5d73" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">INBOX / HITL</text>
+
+      <!-- 4. PROMPT -->
+      <rect x="708" y="124" width="48" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="732" y="132" fill="#255999" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PROMPT</text>
+
+      <!-- 5. STREAM -->
+      <rect x="708" y="176" width="48" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="732" y="184" fill="#4e5d73" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STREAM</text>
+
+      <!-- 6. DISPATCH -->
+      <rect x="500" y="252" width="64" height="12" rx="2" fill="#f2f0eb"/>
+      <text x="532" y="260" fill="#4e5d73" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">DISPATCH</text>
+
+      <!-- 7. RESULTS -->
+      <rect x="628" y="252" width="56" height="12" rx="2" fill="#f2f0eb"/>
+      <text x="656" y="260" fill="#4e5d73" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">RESULTS</text>
+
+      <!-- 8. COMMIT DELTA -->
+      <rect x="740" y="236" width="80" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="780" y="244" fill="#d95b26" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">COMMIT DELTA</text>
+
+      <!-- 9. DRAIN SIGNAL -->
+      <rect x="740" y="488" width="88" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="784" y="496" fill="#4e5d73" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">DRAIN SIGNAL</text>
+
+      <!-- 10. APPEND -->
+      <rect x="972" y="328" width="48" height="12" rx="2" fill="#f5efe9"/>
+      <text x="996" y="336" fill="#d95b26" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">APPEND</text>
+
+      <!-- 11. WATCH EVENTS -->
+      <rect x="1132" y="428" width="88" height="12" rx="2" fill="#f6f4ef"/>
+      <text x="1176" y="436" fill="#4e5d73" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">WATCH EVENTS</text>
+
+      <!-- Nodes (drawn after arrows) -->
+      <!-- Node 1: Host / Client (Input) -->
+      <rect x="40" y="224" width="144" height="80" rx="6" fill="#f6f4ef"/>
+      <rect x="40" y="224" width="144" height="80" rx="6" fill="rgba(78,93,115,0.10)" stroke="#768396" stroke-width="1"/>
+      <rect x="48" y="232" width="40" height="12" rx="2" fill="none" stroke="rgba(118,131,150,0.45)" stroke-width="0.8"/>
+      <text x="68" y="240" fill="#768396" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">HOST</text>
+      <text x="112" y="268" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Host App</text>
+      <text x="112" y="288" fill="#4e5d73" font-size="12" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">in-process SDK</text>
+
+      <!-- Node 2: Session Control (Backend) -->
+      <rect x="256" y="224" width="160" height="80" rx="6" fill="#ffffff" stroke="#1c2331" stroke-width="1"/>
+      <rect x="264" y="232" width="32" height="12" rx="2" fill="none" stroke="rgba(28,35,49,0.35)" stroke-width="0.8"/>
+      <text x="280" y="240" fill="#1c2331" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">L5</text>
+      <text x="336" y="268" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Session Control</text>
+      <text x="336" y="288" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">lease · routing</text>
+
+      <!-- Node 3: ReActLoop (Backend) -->
+      <rect x="504" y="128" width="184" height="80" rx="6" fill="#ffffff" stroke="#1c2331" stroke-width="1"/>
+      <rect x="512" y="136" width="48" height="12" rx="2" fill="none" stroke="rgba(28,35,49,0.35)" stroke-width="0.8"/>
+      <text x="536" y="144" fill="#1c2331" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">LOOP</text>
+      <text x="596" y="172" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">ReActLoop</text>
+      <text x="596" y="192" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle">compact · stream</text>
+
+      <!-- Node 4: 5-Lane ToolScheduler (Backend) -->
+      <rect x="504" y="308" width="184" height="80" rx="6" fill="#ffffff" stroke="#1c2331" stroke-width="1"/>
+      <rect x="512" y="316" width="48" height="12" rx="2" fill="none" stroke="rgba(28,35,49,0.35)" stroke-width="0.8"/>
+      <text x="536" y="324" fill="#1c2331" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">LANES</text>
+      <text x="596" y="352" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">ToolScheduler</text>
+      <text x="596" y="372" fill="#4e5d73" font-size="12" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">5-lane scheduler</text>
+
+      <!-- Node 5: Sideband & HITL (Async / Optional) -->
+      <rect x="504" y="468" width="184" height="80" rx="6" fill="#f6f4ef"/>
+      <rect x="504" y="468" width="184" height="80" rx="6" fill="rgba(28,35,49,0.02)" stroke="rgba(28,35,49,0.28)" stroke-width="1" stroke-dasharray="4,3"/>
+      <rect x="512" y="476" width="48" height="12" rx="2" fill="none" stroke="rgba(78,93,115,0.45)" stroke-width="0.8"/>
+      <text x="536" y="484" fill="#4e5d73" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">ASYNC</text>
+      <text x="596" y="512" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Sideband &amp; HITL</text>
+      <text x="596" y="532" fill="#4e5d73" font-size="12" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">KV-cache safe</text>
+
+      <!-- Node 6: LLM Providers (External / Cloud) -->
+      <rect x="776" y="128" width="184" height="80" rx="6" fill="#f6f4ef"/>
+      <rect x="776" y="128" width="184" height="80" rx="6" fill="rgba(28,35,49,0.03)" stroke="rgba(28,35,49,0.30)" stroke-width="1"/>
+      <rect x="784" y="136" width="32" height="12" rx="2" fill="none" stroke="rgba(28,35,49,0.25)" stroke-width="0.8"/>
+      <text x="800" y="144" fill="#768396" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">LLM</text>
+      <text x="868" y="172" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">Model Providers</text>
+      <text x="868" y="192" fill="#4e5d73" font-size="12" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">3 protocols · custom</text>
+
+      <!-- Node 7: BoundaryCommit (FOCAL 1) -->
+      <rect x="776" y="308" width="184" height="80" rx="6" fill="#f6f4ef"/>
+      <rect x="776" y="308" width="184" height="80" rx="6" fill="rgba(217,91,38,0.08)" stroke="#d95b26" stroke-width="1.2"/>
+      <rect x="784" y="316" width="48" height="12" rx="2" fill="none" stroke="rgba(217,91,38,0.55)" stroke-width="0.8"/>
+      <text x="808" y="324" fill="#d95b26" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">FUNNEL</text>
+      <text x="868" y="352" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">BoundaryCommit</text>
+      <text x="868" y="372" fill="#d95b26" font-size="12" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">serialized commit</text>
+
+      <!-- Node 8: SessionJournal v7 (FOCAL 2) -->
+      <rect x="1032" y="308" width="184" height="80" rx="6" fill="#f6f4ef"/>
+      <rect x="1032" y="308" width="184" height="80" rx="6" fill="rgba(217,91,38,0.08)" stroke="#d95b26" stroke-width="1.2"/>
+      <rect x="1040" y="316" width="48" height="12" rx="2" fill="none" stroke="rgba(217,91,38,0.55)" stroke-width="0.8"/>
+      <text x="1064" y="324" fill="#d95b26" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">STORE</text>
+      <text x="1124" y="352" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">SessionJournal v7</text>
+      <text x="1124" y="372" fill="#d95b26" font-size="12" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">append-only log</text>
+
+      <!-- Node 9: WatchStream (Store / Read Projection) -->
+      <rect x="1032" y="468" width="184" height="80" rx="6" fill="#f6f4ef"/>
+      <rect x="1032" y="468" width="184" height="80" rx="6" fill="rgba(28,35,49,0.05)" stroke="#4e5d73" stroke-width="1"/>
+      <rect x="1040" y="476" width="40" height="12" rx="2" fill="none" stroke="rgba(78,93,115,0.50)" stroke-width="0.8"/>
+      <text x="1060" y="484" fill="#4e5d73" font-size="8" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">READ</text>
+      <text x="1124" y="512" fill="#1c2331" font-size="16" font-weight="600" font-family="'Geist', system-ui, sans-serif" text-anchor="middle">WatchStream</text>
+      <text x="1124" y="532" fill="#4e5d73" font-size="12" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">events · metrics</text>
+
+      <!-- Legend strip (bottom 60px band, y=612..676) -->
+      <line x1="40" y1="612" x2="1240" y2="612" stroke="rgba(28,35,49,0.12)" stroke-width="0.8"/>
+      <text x="40" y="632" fill="#4e5d73" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+      <rect x="40" y="648" width="16" height="12" rx="2" fill="rgba(217,91,38,0.08)" stroke="#d95b26" stroke-width="1"/>
+      <text x="64" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Focal commit path</text>
+
+      <rect x="208" y="648" width="16" height="12" rx="2" fill="#ffffff" stroke="#1c2331" stroke-width="1"/>
+      <text x="232" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Runtime component</text>
+
+      <rect x="384" y="648" width="16" height="12" rx="2" fill="rgba(28,35,49,0.02)" stroke="rgba(28,35,49,0.28)" stroke-width="1" stroke-dasharray="4,3"/>
+      <text x="408" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Async / sideband</text>
+
+      <rect x="548" y="648" width="16" height="12" rx="2" fill="rgba(28,35,49,0.05)" stroke="#4e5d73" stroke-width="1"/>
+      <text x="572" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Read projection</text>
+
+      <rect x="704" y="648" width="16" height="12" rx="2" fill="rgba(78,93,115,0.10)" stroke="#768396" stroke-width="1"/>
+      <text x="728" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Host / External</text>
+
+      <line x1="852" y1="656" x2="884" y2="656" stroke="#255999" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+      <text x="892" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Request / API</text>
+
+      <line x1="1008" y1="656" x2="1040" y2="656" stroke="#d95b26" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+      <text x="1048" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Commit</text>
+
+      <line x1="1128" y1="656" x2="1160" y2="656" stroke="#4e5d73" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+      <text x="1168" y="660" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Async / stream</text>
+    </svg>

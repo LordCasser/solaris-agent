@@ -1,6 +1,6 @@
 # Changelog
 
-本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
+本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
 ## 1.0.0 — 正式稳定主版本发布准备（GA 候选）：通用 Agent 运行时底座冻结、全量 1.0.0 Schema 晋升与文档体系重构（2026-12-05）
 
@@ -420,7 +420,7 @@
 - **F · COMPATIBLE**　支持 `manualCompact` 的空闲 interactive 会话可按分支头和 `operationId` 幂等提交手动压缩，后续主轮可召回被压缩的证据。[空闲手动压缩](openspec/changes/archive/2026-11-22-manual-idle-compaction/proposal.md)
 - **G · BREAKING**　`interrupt` 可在原 `turnId` 内打断主回答采样并保留已取得的证据和子调查；开放入口前须升级写卷运行时，并让客户端识别 `pending` 投递态及打断说明。[同轮原位打断](openspec/changes/archive/2026-11-22-interrupt-in-turn/proposal.md)
 
-三语言包统一升至 `0.3.0`。七项共同 schema 的新版本及其余四项的映射见[根 README](README.md#版本与兼容性)。本版还包含以下模型接入变更。
+三语言包统一升至 `0.3.0`。七项共同 schema 的新版本及其余四项的映射见[根 README](README.zh-CN.md#版本与兼容性)。本版还包含以下模型接入变更。
 
 - 选中模型的完整目录 key 贯穿授权、凭证和派发。请求级绑定漂移时拒绝恢复发送。同 wire 名目录项各自使用其流上限，技能正文计入冻结请求的上下文预算。 [执行绑定与预算变更](openspec/changes/archive/2026-11-22-bind-model-execution/design.md)
 - TypeScript、Python 和 Rust 的内置 Chat Completions 支持精确 POST 地址、query、普通 header 与单凭证自定义认证头。自定义网关的有效配置进入已有恢复绑定检查，凭证值仍可轮换。本版采用工作树中已有的 `model-catalog@0.2.0`。 [配置与恢复变更](openspec/changes/archive/2026-11-22-configure-chat-gateway/proposal.md)
@@ -430,7 +430,7 @@
 - Interactive 主对话以最终助手正文完成。未启用的 `end` 保留拒绝回执，workflow/loop 调查和显式结束 schema 的委派子对话继续使用 `end`。升级时删除 TypeScript interactive 的 `readOutput` 或 Python interactive 的 `read_output`，并让主对话提示词要求模型直接输出最终回复。已保存的历史结果仍可读取。 [Interactive 变更](openspec/changes/archive/2026-11-21-interactive-main-reply/proposal.md)
 - 宿主可给 interactive `followUp` 绑定可信 `submitter`，并为指定 MCP 工具配置按实际调用签发的提交者断言。 [提交者变更](openspec/changes/archive/2026-11-19-tool-submitter/proposal.md)
 - Python 在 Windows 延迟加载原生卷锁，派生索引使用二进制定位 I/O。原生 Windows 验收与权威大响应附件的目录同步仍待完成。 [Python Windows 变更](python/openspec/changes/windows-volume-storage/proposal.md)
-- 三语言包统一为 `0.2.1`。`session-service`、`interactive-channel` 和 `tool-conversations` schema 升至 `0.2.0`。 [版本映射](README.md#版本与兼容性)
+- 三语言包统一为 `0.2.1`。`session-service`、`interactive-channel` 和 `tool-conversations` schema 升至 `0.2.0`。 [版本映射](README.zh-CN.md#版本与兼容性)
 
 ## 0.2.0 — workflow 同 key 在途唯一与通道期限声明（2026-11-19）
 

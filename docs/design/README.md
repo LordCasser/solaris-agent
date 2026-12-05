@@ -1,6 +1,6 @@
 # Solaris Agent 运行时架构总纲
 
-> **架构状态与基线说明**：本文档集定义 Solaris Agent **分层对话中心型运行时架构（Layered Conversation-Centric Agent Runtime）**规范，作为 TypeScript、Rust、Python 三套原生 SDK 的统一架构权威。当前仓库代码树已交付至 **`v1.0.0`（GA 稳定主版本 · Schema v7 + 冻结公开 API + 严格 6 层无环 DAG 架构）**基线——包含 `SESSION_SCHEMA_VERSION = 7`、原生一等公民 `role: "event"` 12 类运行事件体系、与监督树解耦的委派专属轮（`conversation_delegate` + `delegation:<callRef>` + 8 个内置协作工具）、四动词正交生命周期（`close` / `cancel` / `terminate` / `deleteSession`）、`postToInbox`、前台缺省 `resume(id?)` + 单锁原子 `resumeAll()`、`maxOpenChildren`、宿主结构化 `configure()` 回执、实时 `server.modelDefaults()` 与开放式 `bindingFallback`、协议感知 L2 `llm/estimate`、L2/L4 输入校准策略分离、`usage-statistics@1.0.0` 以及全三语言 0 向上依赖 / 0 SCC 的 6 层 DAG。跨语言共同合同登记于根 [OpenSpec](../../openspec/README.md)，各阶段验收证据登记于 [实现矩阵](../implementation-matrix.md)。
+> **架构状态与基线说明**：本文档集定义 Solaris Agent **分层对话中心型运行时架构（Layered Conversation-Centric Agent Runtime）**，作为 TypeScript、Rust、Python 三套原生 SDK 的统一设计依据。当前仓库代码树已交付 **`v1.0.0`**（稳定主版本，Schema v7 + 冻结公开 API + 严格 6 层无环 DAG），覆盖 `SESSION_SCHEMA_VERSION = 7`、原生 `role: "event"` 12 类运行事件、与监督树解耦的委派专属轮（`conversation_delegate` + `delegation:<callRef>` + 8 个内置协作工具）、四动词正交生命周期（`close` / `cancel` / `terminate` / `deleteSession`）、`postToInbox`、前台缺省 `resume(id?)` + 单锁原子 `resumeAll()`、`maxOpenChildren`、宿主结构化 `configure()` 回执、实时 `server.modelDefaults()` 与开放式 `bindingFallback`、协议感知 L2 `llm/estimate`、L2/L4 输入校准策略分离、`usage-statistics@1.0.0` 以及全三语言 0 向上依赖 / 0 SCC 的 6 层 DAG。跨语言共同合同登记于根 [OpenSpec](../../openspec/README.md)，各阶段验收证据登记于 [实现矩阵](../implementation-matrix.md)，矢量架构图见 [docs/diagrams/](../diagrams/README.md)。
 
 Solaris Agent 是嵌入在自有服务进程内的多智能体运行时 SDK，提供 TypeScript、Rust、Python 三语言原生实现。架构遵循**“运行时原语与业务策略解耦”**的核心原则：
 - **不固化业务流程通道**：取消早期 `generation`、`workflow`、`interactive`、`loop` 四类预置通道封装，围绕统一的**对话实体（`Conversation`）**构建自顶向下自洽的分层体系；多阶段确定性编排、外部业务时钟触发与具体通知媒介交由宿主编排层自由组合。
@@ -20,12 +20,14 @@ Solaris Agent 是嵌入在自有服务进程内的多智能体运行时 SDK，�
    跨对话只读咨询（`conversation_ask`）、后台异步上下文压缩、步前阻塞兜底压缩、非侵入进度探针（`probe`）及宿主自定义旁路分析，统一构建在对话实例原语 `conversation.sideband(options)` 之上。该原语在最新闭合上下文单元边界无锁捕获只读快照（`captureSnapshot`），支持 `toolsMode: 'inherit'`（保留锁定 `tools` Schema 并设 `tool_choice: 'none'` 复用远端 Prefix KV Cache）与 `'disabled'`（省 Token 折叠工具历史），先原子提交 `request.result` 与 `attempt(succeeded)`，再于锁外执行 `onComplete(output, commit)` 并通过 `SidebandCommit.recordEvent` / `commitCompactionView` / `setConversationMeta` 安全写回。
 5. **统一 HITL 交互通道（`InteractionChannel`）、原生 `role: "event"` 与解耦委派专属轮**
    - **对人交互统一走非破坏性 `InteractionChannel`**：`ask_user` 询问工具与领域工具 `tool_approval` 权限审批统一写入持久化待回复队列（`interaction:<id>`）并零业务槽位 `await` 结果；推拉读取均不销毁消息，并强制绑定有限超时与默认回退（`ask_user` 超时返回用户未回复提示，`tool_approval` 默认安全拒绝），既防丢单又杜绝永久阻塞。
-   - **原生 `role: "event"` 一等公民运行事件（Schema v7）**：`role: 'user'` 严格且唯一承载真实外部宿主输入（及 `conversation_spawn(prompt)` 子对话首轮任务）；全部运行时内部事件统一采用封闭 12 类规范事件表（`RUNTIME_EVENT_KINDS`：9 类持久化白名单 + 3 类瞬态专属），通过 `stagedEvents`（强制维护 `lifecycle === 'idle' => stagedEvents.length === 0`）与共享 L2 `llm/projection` 四步线层投影，彻底取代早期合成工具对编码。
+   - **原生 `role: "event"` 运行事件（Schema v7）**：`role: 'user'` 严格且唯一承载真实外部宿主输入（及 `conversation_spawn(prompt)` 子对话首轮任务）；全部运行时内部事件统一采用封闭 12 类规范事件表（`RUNTIME_EVENT_KINDS`：9 类持久化白名单 + 3 类瞬态专属），通过 `stagedEvents`（强制维护 `lifecycle === 'idle' => stagedEvents.length === 0`）与共享 L2 `llm/projection` 四步线层投影，彻底取代早期合成工具对编码。
    - **监督树与委派等待彻底解耦**：`parentId` 仅负责树拓扑管理权（`cancel` / `terminate` / `configure`）、`maxOpenChildren` 槽位与 `maxDepth`；正式结果型委派由带 `prompt` 的 `conversation_spawn` 与第 8 内置工具 `conversation_delegate` 承载（`1 delegation = 1 dedicated Turn`），通过持久化 `delegation:<callRef>` 与按 `(delegatorCid, delegatorTurnId)` 索引化的 `CompletionGate` Step ② 完成按子 Turn 终态结案、POSIX `WUNTRACED`/`SIGTTIN` 暂停感知、QNX 迟到隔离与 OTP `DOWN` 收口；纯异步信箱由 `conversation_send` 与宿主 `postToInbox()` 承载。
 6. **单写事件日志权威、6 层严格无环 DAG 与容错恢复（`SessionJournal` & Strict 6-Layer DAG）**
    单个 `Session` 内所有状态演进通过单写串行队列向 `journal.jsonl`（Schema v7）追加原子变更集（大子树终结通过持久 `subtree-close:<targetId>` 意图屏障按 `<= 512 KiB` 可恢复分批落盘），崩溃后通过显式两阶段 `recover()` 确定性收敛。三语言源码树统一采用严格单向 **6 层无环 DAG（`L0 → L1 → L2 → L3 → L4 → L5`，0 向上依赖、0 SCC）**，内部存储 `Journal` 私有封装、目录视图不可变隔离，零轮询 `whenIdle()` 精确覆盖目标范围全部主循环、压缩器、内存关闭屏障与按 `cid` 追踪的在途 `sideband`/`probe`。
 
-## 2. 严格 6 层无环 DAG 与运行时协作全景
+## 2. 严格 6 层无环 DAG 与子系统边界
+
+![Solaris Agent 6 层严格无环源码依赖 DAG](../diagrams/source-dag.svg)
 
 Solaris Agent 在 TypeScript、Python、Rust 三套原生实现中统一遵循以下 **6 层严格单向无环架构（`0` 向上依赖、`0` SCC）**，上层仅可依赖同层偏序前驱与下层公开边界：
 
@@ -65,7 +67,7 @@ flowchart TB
 ### 3.2 `InteractionChannel` 人机询问/审批与 `conversation.sideband` 协同
 
 1. **统一 HITL 交互与传递时钟冻结**：开启 `allowAskUser: true` 的对话调用 `ask_user`，或领域工具命中 `approvalPolicy` 触发 `tool_approval` 时，统一向 `session.interactions` 写入带 `expiresAt` 的非破坏性待回复记录并零业务槽位挂起。若受委派子对话全部处于 HITL 等待态，委派方自动按 POSIX `SIGTTIN` 冻结 `turnDurationMs` 计时时钟；到期未回复时自动确定性降级（`ask_user` 返回超时提示，`tool_approval` 安全拒绝失败），杜绝永久卡死。
-2. **原生事件旁路咨询与无锁异步压缩**：跨对话 `conversation_ask` 与 `ContextManager` 区间压缩统一构建在 `conversation.sideband` 之上——无锁捕获最新闭合单元快照、按 `toolsMode: 'inherit'` 保留锁定 `tools` 声明并设 `tool_choice: 'none'` 复用前缀缓存，先提交 `attempt(succeeded)` 再在锁外通过 `SidebandCommit.recordEvent` 写入或暂存（`stagedEvents`）原生 `role: "event"` `conversation_consulted` 记录，或通过 `commitCompactionView` 落盘 `CompactionView` 并无锁拼接并发尾部消息。
+2. **原生事件旁路咨询与无锁异步压缩**：跨对话 `conversation_ask` 与 `ContextManager` 区间压缩统一构建在 `conversation.sideband` 之上：无锁捕获最新闭合单元快照、按 `toolsMode: 'inherit'` 保留锁定 `tools` 声明并设 `tool_choice: 'none'` 复用前缀缓存，先提交 `attempt(succeeded)` 再在锁外通过 `SidebandCommit.recordEvent` 写入或暂存（`stagedEvents`）原生 `role: "event"` `conversation_consulted` 记录，或通过 `commitCompactionView` 落盘 `CompactionView` 并无锁拼接并发尾部消息。
 
 ## 4. 专题章节导航目录
 
@@ -91,5 +93,5 @@ flowchart TB
 | | [18. 多轨异步工具调度与差量通知](runtime/18-async-tool-scheduling.md) | 四阶段解耦、单一自动重叠异步调度（业务工具零 Schema 注入 + 3 点执行前复检 + 按需 `background_task`）、原生 `tool_scheduling_results` 事件、零变动零注入协议与自适应聚拢窗 |
 | | [19. 异步 ReAct 状态机与正交指令事务](runtime/19-async-react-and-directive-state-machine.md) | 前后台双平面 6 信号协调、五轨 `ToolScheduler`、`Control × BehaviorSet` 三段式正交事务引擎（`idle` 严格 FIFO vs `active` 抢占序）、11 阶段状态机、O(本轮委派) `CompletionGate` Step ② 与 18 事件有界 `WatchStream` |
 | **质量验收与外围扩展** | [6. 跨语言实现验收规范](validation/06-validation.md) | 3 项 Pre-1.0 冻结消费端黄金验收、全子系统对抗性故障矩阵、`SIGKILL` 恢复验证、6 层 DAG 门禁与源码外打包消费验证 |
-| | [9. 反馈驱动改进（候选扩展）](service/09-feedback.md) / [13. Report 统计](service/13-reports.md) / [14. 执行观测](service/14-observability.md) | 负面反馈事后分析闭环、跨会话统计报表与实时/事后只读可观测性边界（含无锁 `SessionInspector`） |
+| | [9. 反馈驱动改进（候选扩展）](service/09-feedback.md) / [13. Report 统计](service/13-reports.md) / [14. 执行观测](service/14-observability.md) | 负面反馈事后分析机制、跨会话统计报表与实时/事后只读可观测性边界（含无锁 `SessionInspector`） |
 | | [待排期特性](validation/deferred-features.md) / [异步调度实验（历史档案）](validation/typescript-async-tool-scheduling-experiment.md) / [后台工具实验（历史档案）](validation/typescript-background-tools-experiment.md) / [参考附录](references/appendix-references.md) / [审查记录](references/review-history.md) | 暂缓排期边界（含延期至未来 Schema v8 的 `modelBindingHash` 线层身份与能力分离）、历史实验报告、外部参考核实依据与架构评审档案 |

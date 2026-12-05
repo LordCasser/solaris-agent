@@ -38,16 +38,45 @@ def repository_url(value):
     return ""
 
 
-def check(tag=None):
-    readme = (ROOT / "README.md").read_text()
-    overall = re.findall(rf"当前整体版本为 \*\*`({SEMVER})`\*\*", readme)
+def _extract_readme_release(path, label):
+    text = path.read_text()
+    overall = re.findall(
+        rf"(?:Current release version:\s*|当前整体版本为\s*)\*\*`({SEMVER})`\*\*",
+        text,
+    )
     assert len(overall) == 1, (
-        "README.md: expected exactly one '当前整体版本为 **`X.Y.Z`**', "
+        f"{label}: expected exactly one release version declaration "
+        f"('Current release version: **`X.Y.Z`**' or '当前整体版本为 **`X.Y.Z`**'), "
         f"found {len(overall)}"
     )
     version = overall[0]
+    mappings = re.findall(r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|", text, re.M)
+    schema_rows = [
+        (schema, revision)
+        for release, schema, revision in mappings
+        if release == version and not re.fullmatch(SEMVER, schema)
+    ]
+    assert schema_rows, f"{label}: no shared schema rows for overall version {version}"
+    schemas = dict(schema_rows)
+    assert len(schemas) == len(schema_rows), f"{label}: duplicate shared schema rows for {version}"
+    return text, version, schemas
+
+
+def check(tag=None):
+    readme, version, schemas = _extract_readme_release(ROOT / "README.md", "README.md")
     if tag is not None:
         assert tag == f"v{version}", f"tag {tag!r} does not match v{version}"
+
+    zh_readme_path = ROOT / "README.zh-CN.md"
+    zh_readme = None
+    if zh_readme_path.is_file():
+        zh_readme, zh_version, zh_schemas = _extract_readme_release(zh_readme_path, "README.zh-CN.md")
+        assert zh_version == version, (
+            f"README.zh-CN.md: overall version {zh_version!r} differs from README.md {version!r}"
+        )
+        assert zh_schemas == schemas, (
+            f"README.zh-CN.md: shared schema table differs from README.md"
+        )
 
     npm = load_json("typescript/package.json")
     python = load_toml("python/pyproject.toml")
@@ -112,16 +141,8 @@ def check(tag=None):
                                    package_versions["python"], package_versions["rust"])
     ) + " |"
     assert package_row in readme, f"README.md: language package mapping row missing or wrong: {package_row}"
-
-    mappings = re.findall(r"^\| `([^`]+)` \| `([^`]+)` \| `([^`]+)` \|", readme, re.M)
-    schema_rows = [
-        (schema, revision)
-        for release, schema, revision in mappings
-        if release == version and not re.fullmatch(SEMVER, schema)
-    ]
-    assert schema_rows, f"README.md: no shared schema rows for overall version {version}"
-    schemas = dict(schema_rows)
-    assert len(schemas) == len(schema_rows), f"README.md: duplicate shared schema rows for {version}"
+    if zh_readme is not None:
+        assert package_row in zh_readme, f"README.zh-CN.md: language package mapping row missing or wrong: {package_row}"
 
     declared = {}
     for path in sorted((ROOT / "openspec/specs").glob("*/spec.md")):

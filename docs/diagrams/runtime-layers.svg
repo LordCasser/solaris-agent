@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="solaris-runtime-layers-title solaris-runtime-layers-desc">
+      <title id="solaris-runtime-layers-title">Solaris Agent runtime capability layer stack</title>
+      <desc id="solaris-runtime-layers-desc">Six-layer stack showing how host applications assemble agent patterns on top of Solaris context and observation, sideband and delegation, the focal ReAct engine and five-lane tool scheduler, conversation lifecycle core, and storage and protocol foundations.</desc>
+      <defs>
+        <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap');</style>
+      </defs>
+
+      <rect width="1280" height="720" fill="#f6f4ef"/>
+
+      <!-- Eyebrow header inside SVG for standalone embedding -->
+      <text x="160" y="52" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" letter-spacing="0.16em">SOLARIS AGENT v1.0.0 · RUNTIME CAPABILITY STACK</text>
+
+      <!-- Left direction indicator -->
+      <text x="88" y="88" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">DOMAIN</text>
+      <line x1="88" y1="104" x2="88" y2="564" stroke="rgba(28,35,49,0.28)" stroke-width="1"/>
+      <polygon points="84,104 92,104 88,96" fill="#4e5d73"/>
+      <text x="88" y="584" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">KERNEL</text>
+
+      <!-- Outer stack border -->
+      <rect x="160" y="88" width="1080" height="480" fill="none" stroke="rgba(28,35,49,0.18)" stroke-width="1"/>
+
+      <!-- Layer 6: Host Applications -->
+      <rect x="160" y="88" width="1080" height="80" fill="#ffffff"/>
+      <line x1="160" y1="168" x2="1240" y2="168" stroke="rgba(28,35,49,0.14)" stroke-width="1"/>
+      <text x="184" y="132" fill="#255999" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" letter-spacing="0.14em">HOST</text>
+      <text x="296" y="124" fill="#1c2331" font-size="20" font-weight="600" font-family="'Geist', sans-serif">Host Applications &amp; Agent Patterns</text>
+      <text x="296" y="148" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Coding agents · workflows · multi-agent swarms · research &amp; ops copilots · MCP harnesses</text>
+      <text x="1216" y="132" fill="#255999" font-size="12" font-family="'Geist Mono', monospace" text-anchor="end">outside SDK · assembled by you</text>
+
+      <!-- Layer 5: Context, HITL & Observation -->
+      <rect x="160" y="168" width="1080" height="80" fill="#f6f4ef"/>
+      <line x1="160" y1="248" x2="1240" y2="248" stroke="rgba(28,35,49,0.14)" stroke-width="1"/>
+      <text x="184" y="212" fill="#4e5d73" font-size="12" font-weight="500" font-family="'Geist Mono', monospace" letter-spacing="0.14em">L4–L5</text>
+      <text x="296" y="204" fill="#1c2331" font-size="20" font-weight="600" font-family="'Geist', sans-serif">Context Budgeting, HITL &amp; Observation</text>
+      <text x="296" y="228" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Rolling compaction · PromptCachePolicy · InteractionChannel pause/resume · WatchStream &amp; metrics</text>
+      <text x="1216" y="212" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="end">context/ · interactions · observation/</text>
+
+      <!-- Layer 4: Sideband, Events & Delegation -->
+      <rect x="160" y="248" width="1080" height="80" fill="#ece8df"/>
+      <line x1="160" y1="328" x2="1240" y2="328" stroke="rgba(28,35,49,0.14)" stroke-width="1"/>
+      <text x="184" y="292" fill="#4e5d73" font-size="12" font-weight="500" font-family="'Geist Mono', monospace" letter-spacing="0.14em">L3</text>
+      <text x="296" y="284" fill="#1c2331" font-size="20" font-weight="600" font-family="'Geist', sans-serif">Sideband, Signals &amp; Delegation</text>
+      <text x="296" y="308" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Mid-turn inbox signals · Prefix KV cache safe sideband · Supervision tree decoupled from delegation wait</text>
+      <text x="1216" y="292" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="end">postToInbox() · spawn · wait</text>
+
+      <!-- Layer 3: FOCAL ReAct Engine & 5-Lane Tool Scheduler -->
+      <rect x="160" y="328" width="1080" height="80" fill="rgba(217,91,38,0.08)"/>
+      <rect x="160" y="328" width="1080" height="80" fill="none" stroke="#d95b26" stroke-width="1.2"/>
+      <text x="184" y="372" fill="#d95b26" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" letter-spacing="0.14em">L2</text>
+      <text x="296" y="364" fill="#1c2331" font-size="20" font-weight="600" font-family="'Geist', sans-serif">ReAct Engine &amp; 5-Lane Tool Scheduler</text>
+      <text x="296" y="388" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Read / Write / Exclusive / Unclassified / Builtin lanes · deterministic BoundaryCommit funnel</text>
+      <text x="1216" y="372" fill="#d95b26" font-size="12" font-weight="500" font-family="'Geist Mono', monospace" text-anchor="end">ReActLoop · ToolScheduler</text>
+
+      <!-- Layer 2: Conversation Core & Contracts -->
+      <rect x="160" y="408" width="1080" height="80" fill="#f6f4ef"/>
+      <line x1="160" y1="488" x2="1240" y2="488" stroke="rgba(28,35,49,0.14)" stroke-width="1"/>
+      <text x="184" y="452" fill="#4e5d73" font-size="12" font-weight="500" font-family="'Geist Mono', monospace" letter-spacing="0.14em">L1</text>
+      <text x="296" y="444" fill="#1c2331" font-size="20" font-weight="600" font-family="'Geist', sans-serif">Conversation Core &amp; Lifecycle Contracts</text>
+      <text x="296" y="468" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Unified root &amp; child Conversation · submit / steer / interrupt / cancel / terminate · Session &amp; Profile</text>
+      <text x="1216" y="452" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="end">12 common schemas @1.0.0</text>
+
+      <!-- Layer 1: Storage, Locking & Protocol Surface -->
+      <rect x="160" y="488" width="1080" height="80" fill="#ece8df"/>
+      <text x="184" y="532" fill="#4e5d73" font-size="12" font-weight="500" font-family="'Geist Mono', monospace" letter-spacing="0.14em">BASE</text>
+      <text x="296" y="524" fill="#1c2331" font-size="20" font-weight="600" font-family="'Geist', sans-serif">Storage, Locking &amp; Protocol Surface</text>
+      <text x="296" y="548" fill="#4e5d73" font-size="12" font-family="'Geist', sans-serif">Append-only SessionJournal v7 · exclusive lease lock · 3 native LLM protocols · optional stdio MCP</text>
+      <text x="1216" y="532" fill="#4e5d73" font-size="12" font-family="'Geist Mono', monospace" text-anchor="end">storage/ · llm/ · surface/</text>
+
+      <!-- Bottom Legend & Editorial Note -->
+      <line x1="160" y1="612" x2="1240" y2="612" stroke="rgba(28,35,49,0.12)" stroke-width="1"/>
+      <rect x="160" y="632" width="16" height="12" rx="2" fill="rgba(217,91,38,0.08)" stroke="#d95b26" stroke-width="1"/>
+      <text x="184" y="644" fill="#d95b26" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" letter-spacing="0.14em">FOCAL LAYER</text>
+      <text x="312" y="644" fill="#4e5d73" font-size="16" font-family="'Instrument Serif', Georgia, serif" font-style="italic">One ReAct kernel and 5-lane scheduler power every Conversation; host apps plug in prompts, tools, and policies above.</text>
+    </svg>

@@ -8,15 +8,15 @@
 
 | 层级 | 目录与入口 | 职责范围 |
 |---|---|---|
-| 根层 | [README.md](../README.md)、`docs/`、[openspec/](../openspec/README.md) | 产品范围、共同架构设计、跨语言共同规格、发布治理与三语言验收状态 |
-| 语言包层 | [typescript/](../typescript/README.md)、[rust/](../rust/README.md)、[python/](../python/README.md) | 各语言公开 API、类型与模块装配、并发与资源管理、依赖与打包验证 |
+| 根层 | [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md)、`docs/`、[openspec/](../openspec/README.md) | 产品范围、分层架构图、共同架构设计、跨语言规格、发布治理与三语言验收状态 |
+| 语言包层 | [typescript/](../typescript/README.md)、[rust/](../rust/README.md)、[python/](../python/README.md) | 各语言公开 API（均含默认英文与 `.zh-CN.md` 中文文档）、并发与资源管理、依赖与打包验证 |
 | 源码模块层 | 各语言 `src/**/README.md`、`test(s)/README.md` | 所在目录的职责边界、上下游关系、当前能力与逐文件功能说明 |
 
 分层原则：
 
 1. 根 `openspec/` 定义跨语言共同可观察行为；语言 `openspec/` 定义本语言实现约束并通过链接引用根规格。
 2. 共同架构不要求三种语言采用相同的类结构、目录树或内部 JSONL 编码；不能把一种语言的内部结构当作其他语言的规范。
-3. 根 `docs/design/` 同时包含已实现的共同机制和明确标记为后续阶段的目标设计（如 HTTP 适配层目标接口、提前压缩、Feedback 改进闭环）；当前 SDK 可直接调用的接口以各语言包 `README.md` 和公开导出入口为准。
+3. 根 `docs/design/` 同时包含已实现的共同机制和明确标记为后续阶段的目标设计（如 HTTP 适配层目标接口、提前压缩、Feedback 改进机制）；当前 SDK 可直接调用的接口以各语言包 `README.md` 和公开导出入口为准。
 
 ## 阅读入口
 
@@ -35,7 +35,8 @@
 
 | 路径 | 内容说明 |
 |---|---|
-| [docs/manual/](manual/README.md) | **Kernel Reference Manual（v1.0.0）**：按物理存储、服务装配与 Layers 1–5 逐层编写的严谨内核技术参考与多语言使用手册（Schema v7 + 1.0.0 稳定公开 API） |
+| [docs/manual/](manual/README.md) | **Kernel Reference Manual（v1.0.0）**：按物理存储、服务装配与 Layers 1–5 逐层编写的内核技术参考与多语言使用手册（Schema v7 + 1.0.0 稳定公开 API） |
+| [docs/diagrams/](diagrams/README.md) | 架构图 `.html` 源文件与独立 `.svg` 导出产物（运行时分层、L5->L0 源码 DAG、单轮 `BoundaryCommit`） |
 | [docs/prd/](prd/README.md) | 产品需求、场景分析、交付记录与暂缓事项 |
 | [docs/design/](design/README.md) | 共同架构设计：运行时机制（`runtime/`）、对外服务契约（`service/`）、验证与演进范围（`validation/`）及修订依据（`references/`） |
 | `docs/presentation/` | 面向架构汇报的单页 HTML 演示材料，不构成独立规格合同 |
@@ -47,5 +48,5 @@
 
 ## 历史记录与外部研究阅读说明
 
-- `docs/research/`、`docs/comparisons/`、`docs/sources/`、`docs/reviews/` 与 `docs/archive/` 保存当时的调研证据或审查现场记录。其中引用的外部仓库 commit、早期文件路经和历史测试计数用于追溯判断依据，不作为当前三语言 SDK 的实现模板。
+- `docs/research/`、`docs/comparisons/`、`docs/sources/`、`docs/reviews/` 与 `docs/archive/` 保存当时的调研证据或审查现场记录。其中引用的外部仓库 commit、早期文件路径和历史测试计数用于追溯判断依据，不作为当前三语言 SDK 的实现模板。
 - 借鉴外部项目的某项机制不代表引入其运行时、框架或第三方依赖。

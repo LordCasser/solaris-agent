@@ -1,0 +1,130 @@
+# Solaris Agent for TypeScript
+
+[English](README.md) | 简体中文
+
+`solaris-agent`（TypeScript，`1.0.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
+
+宿主通过包根入口声明模型目录、领域工具、`Agent Skills` 与 `Profile` 策略，即可在进程内自由装配单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，TypeScript 原生约束见 [typescript/openspec/](openspec/README.md)。
+
+---
+
+## 运行环境与本地验证
+
+`package.json` 的 `engines` 要求 **Node.js `>= 24.0.0`**（[src/storage/lock.ts](src/storage/lock.ts) 使用 Node 24 内置 `node:sqlite` 提供跨进程排他锁）。如果本机默认 `PATH` 指向旧版 Node，请在命令前注入 Node 24+ 路径：
+
+```sh
+cd typescript
+PATH=/opt/homebrew/bin:$PATH npm ci
+PATH=/opt/homebrew/bin:$PATH npm run check
+PATH=/opt/homebrew/bin:$PATH npm test
+PATH=/opt/homebrew/bin:$PATH npm run test:package
+```
+
+- `npm run build`：编译 TypeScript 到 `dist/`，并将 `src/runtime/prompts/` 下 8 份提示词 Markdown 复制到 `dist/src/runtime/prompts/`。
+- `npm run check`：`tsc --noEmit` 严格类型检查。
+- `npm test`：先构建再执行 `node --test dist/test/*.test.js` 全量测试（含 6 层 DAG / 0-SCC 静态守卫与真实子进程 `SIGKILL` 崩溃恢复测试）。
+- `npm run test:package`：运行 [scripts/check-package.mjs](scripts/check-package.mjs)，在源码目录外安装 `npm pack` 产出的 `.tgz`，验证 ESM 消费、严格 TS 类型解析与冻结负向断言。
+
+---
+
+## 快速上手
+
+```ts
+import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
+
+const lookupStatus = defineTool({
+  name: 'lookup_status',
+  description: '查询目标服务健康状态',
+  parameters: {
+    type: 'object',
+    properties: { service: { type: 'string' } },
+    required: ['service'],
+  },
+  execute: async ({ service }) => ({ service, healthy: true }),
+});
+
+const opsProfile = defineProfile({
+  id: 'ops-assistant',
+  instructions: '先核实服务状态，再给出简明结论。',
+  models: { default: 'openai/gpt-4o', allowed: ['openai/gpt-4o'] },
+  tools: ['lookup_status'],
+  retention: 'persistent',
+  completion: { mode: 'open' },
+});
+
+const server = await createAgentServer({
+  dataDir: './data/solaris',
+  providers: [{
+    id: 'openai',
+    type: 'chat-completions',
+    baseUrl: 'https://api.openai.com/v1',
+    auth: { scheme: 'bearer', credentialRef: 'OPENAI_API_KEY' },
+    models: [{ id: 'gpt-4o', contextTokens: 128_000, maxOutputTokens: 16_384 }],
+  }],
+  profiles: [opsProfile],
+  registeredTools: [lookupStatus],
+  resolveCredential: ref => process.env[ref] ?? '',
+});
+
+const session = await server.createSession({ profileId: 'ops-assistant' });
+try {
+  const main = session.conversations.get('main')!;
+  await main.submit('检查支付网关当前健康状态');
+  await session.whenIdle();
+} finally {
+  // close() 仅释放进程内资源句柄，持久会话可随时通过 openSession() 重开
+  await session.close();
+  await server.close();
+}
+```
+
+---
+
+## 核心能力（`1.0.0`）
+
+- **四动词正交生命周期与统一五动词句柄**：`close()` 仅释放进程内资源句柄（`AgentServer` / `Session` / `SessionInspector` / `SkillLoader` / `VolumeLock`），`ConversationHandle` 不暴露 `close()`；`cancel()` 停止在途工作并保留 `persistent` 对话可用；`terminate()`（`conversations.terminate(id)` / `conv.terminate()` / 内置工具 `conversation_terminate`）经 `<= 512 KiB` 分批落盘与 `subtree-close:<targetId>` 屏障终结当前分支非根子树（根对话受 `409 cannot-close-root` 保护）并释放 `maxOpenChildren` 槽位；`deleteSession()` 删除静止会话数据。`ConversationHandle` 统一暴露 `submit` / `steer` / `interrupt` / `directive` / `cancel`，另配结构化 `configure()`、前台缺省 `session.resume(id?)`、单锁原子 `session.resumeAll()`、`postToInbox()` 与零轮询 `whenIdle()`。
+- **三协议流式接入与实时回落**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存与同源签名隔离），支持单逻辑 Provider 按模型覆写传输（`resolveEffectiveProvider`）、可选 HTTP(S) 代理 `createDefaultProtocol({ proxy })`、`Profile.limits.modelRetry`、封闭 16 枚举 `INVALID_STREAM_REASONS` 及协议感知 `estimateInputTokens`。`server.modelDefaults()` 提供 O(1) 无密钥冻结快照（含 `fallbackEffort`）；`bindingFallback` 支持 `'fallback'` / `'strict'` / 自定义同步回调；`server.profiles()` 在关服态返回 `503 server-closed`；`server.updateSurface(patch)` 支持原子热收窄。
+- **Schema v7 与 Layers 1–5 运行时**：追加式 `SESSION_SCHEMA_VERSION = 7` + `implementationHash` v7，配合派生密集索引 `INDEX_VERSION = 7`（`journal-dense-v7`）实现 `O(working_set)` 冷开。涵盖 12 类原生 `role: 'event'`、`SidebandCommit.recordEvent`、8 个内置协作工具（`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`）、与监督树解耦的 `delegation:<callRef>` 等待、五车道 `ToolScheduler`、内存实时 `SkillLoader`（`agentskills.io`）、闭合单元选择性压缩（`recall_context` / `read_artifact`）、持久化 HITL `session.interactions`、18 事件有界 `WatchStream`、`usage-statistics@1.0.0` 及无锁只读 `inspectSession`。
+
+---
+
+## 公开导出入口（`src/index.ts`）
+
+包根 `solaris-agent`（`dist/src/index.js` 与 `dist/src/index.d.ts`）只暴露稳定的装配与控制面，不暴露内部 `Journal` 或实现类：
+
+| 类别 | 核心导出符号 | 说明 |
+| --- | --- | --- |
+| **服务与会话** | `createAgentServer`、`Session`、`SessionInspector`、`SESSION_SCHEMA_VERSION`、`resolveSingleToolOutputLimit`、`resolveToolOutputLimit` 及容量常量 | 校验并冻结宿主配置、获取双粒度排他锁并返回 `AgentServer`；支持 `openSession`、`forkSession`、`deleteSession`、`listSessionSummaries`、无锁 `inspectSession`、`modelDefaults`、`profiles`、`updateSurface` 与全套只读轨迹 API。 |
+| **Agent Skills** | `createSkillLoader`、`parseSkillMarkdown`、`parseSkillDir`、`discoverSkills`、`isValidSkillId`、`isValidSkillPattern`、`matchesSkillPattern` | 纯内存实时 `SkillLoader`（多根、`transform`、`staticSkills`、singleflight `reload()`、防抖 `lstat` 监听）与零依赖 `agentskills.io` 解析发现工具。 |
+| **协议与估算** | `defaultProtocol`、`createDefaultProtocol`、`chatCompletions`、`openaiResponses`、`anthropicMessages`、`estimateInputTokens` | 三内置流式协议、`createDefaultProtocol({ proxy })` 代理路由与协议感知输入 token 估算。 |
+| **声明与常量** | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource`、`validateProvider`、`resolveEffectiveProvider`、`modelBindingHash`、`splitModel`、`RESERVED_TOOL_NAMES`、`COLLABORATION_TOOL_NAMES`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`LAYER7_NOTICE_NAMES`、`intersectGroupPatterns` | 声明统一 `ProfileDefinition`、多协议 Provider、本机工具与按需 stdio MCP 工具源（peer `@modelcontextprotocol/sdk` 按需安装）。 |
+| **错误契约** | `ServiceError`、`ModelError`、`RETRYABLE_MODEL_CODES`、`TRANSPORT_SOURCES`、`INVALID_STREAM_REASONS` | 携带稳定 `code`、HTTP 状态码与无散文有界诊断详情的错误类型与封闭枚举。 |
+| **公开句柄与 DTO** | `AgentServer`、`AgentServerOptions`、`ModelDefaultsSnapshot`、`BindingFallbackPolicy`、`ConversationHandle`、`ConversationRegistryHandle`、`ConfigureConversationPatch`、`ConfigureConversationResult`、`ResumeResult`、`PostToInboxOptions`、`PostToInboxResult`、`InteractionChannel`、`SidebandSpec`、`ProbeResult`、`WatchEvent`、`StorageOptions`、`UpdateSurfacePatch`、`SkillLoader` | 严格 TypeScript 类型声明，不泄漏内部实现类型。 |
+
+---
+
+## 源码 6 层无环架构与目录导航
+
+源码位于 [src/](src/README.md)，按严格 6 层单向依赖组织（自动化静态测试守卫 `0` 向上依赖、`0` 含 `import type` 边的 SCC），每个目录均维护 `README.md`：
+
+| 层级 | 模块目录 | 核心职责 |
+| --- | --- | --- |
+| **L0** | [src/errors/](src/errors/README.md)、[src/util/](src/util/README.md) | `ServiceError` / `ModelError`、封闭诊断枚举、规范 JSON、可注入时钟与 `raceWithAbort`（`async.ts`）。 |
+| **L1** | [src/definitions/](src/definitions/README.md)、[src/records/](src/records/README.md) | `Profile` / `Provider` / `Tool` / `Skill` 校验与 Schema v7 正交记录键空间（零 I/O）。 |
+| **L2** | [src/storage/](src/storage/README.md)、[src/llm/](src/llm/README.md) | 声明式布局、`node:sqlite` 双粒度锁、惰性异步 `Journal`、v7 派生索引与 `fork`；解耦式 `sse` / `usage` / `projection` / `wire` / 三内置协议 -> `estimate.ts`。 |
+| **L3** | [src/surface/](src/surface/README.md) | 不可变 `HostSurfaceSnapshot`、`concurrency.ts`、`modelDefaults()`、`bindingFallback`、`SkillLoader`、`ToolPool` 与 `implementationHash` v7。 |
+| **L4** | [src/runtime/](src/runtime/README.md)（含 [prompts/](src/runtime/prompts/README.md)、[tools/](src/runtime/tools/README.md)、[scheduler/](src/runtime/scheduler/README.md)、[context/](src/runtime/context/README.md)、[collaboration/](src/runtime/collaboration/README.md)、[execution/](src/runtime/execution/README.md)） | 8 份随包提示词、工具执行门与 MCP 源、五车道调度、8 层上下文与压缩/召回、旁路与 8 协作工具、11 相位 `ReActLoop` 与两阶段恢复。 |
+| **L5** | [src/observation/](src/observation/README.md) -> [src/session/](src/session/README.md) -> [src/server/](src/server/README.md) | 只读轨迹/用量与 18 事件 `WatchStream`；私有 `_journal` 会话门面与 5 动词句柄；`AgentServer` 生命周期与原子 `updateSurface`。 |
+
+辅助目录：
+- [openspec/](openspec/README.md)：TypeScript 原生运行时规格与语言实施记录。
+- [examples/](examples/README.md)：基于 `node:http` 的 HTTP/SSE 与 HITL 参考交付层（不随 npm 包分发）。
+- [scripts/](scripts/README.md)：源码外 tarball 消费校验与基准脚本。
+- [test/](test/README.md) 与 [test/fixtures/](test/fixtures/README.md)：全量单元、集成、DAG 静态守卫与真实子进程 `SIGKILL` 恢复测试。
+
+---
+
+## 版本与许可证
+
+- **当前版本**：`1.0.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **许可证**：Proprietary / All rights reserved，详见 [LICENSE](LICENSE)。

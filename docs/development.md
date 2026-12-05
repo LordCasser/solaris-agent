@@ -4,9 +4,9 @@ TypeScript、Rust、Python 三套原生 SDK 各自独立构建，共同满足根
 
 | 语言 | 原生实现规格 | 包文档与源码导航 |
 |---|---|---|
-| TypeScript | [native-runtime](../typescript/openspec/specs/native-runtime/spec.md) | [typescript/README.md](../typescript/README.md) · [typescript/src/README.md](../typescript/src/README.md) |
-| Rust | [native-runtime](../rust/openspec/specs/native-runtime/spec.md) | [rust/README.md](../rust/README.md) · [rust/src/README.md](../rust/src/README.md) |
-| Python | [native-runtime](../python/openspec/specs/native-runtime/spec.md) | [python/README.md](../python/README.md) · [python/src/README.md](../python/src/README.md) |
+| TypeScript | [native-runtime](../typescript/openspec/specs/native-runtime/spec.md) | [README.md](../typescript/README.md) · [中文](../typescript/README.zh-CN.md) · [src/](../typescript/src/README.md) |
+| Rust | [native-runtime](../rust/openspec/specs/native-runtime/spec.md) | [README.md](../rust/README.md) · [中文](../rust/README.zh-CN.md) · [src/](../rust/src/README.md) |
+| Python | [native-runtime](../python/openspec/specs/native-runtime/spec.md) | [README.md](../python/README.md) · [中文](../python/README.zh-CN.md) · [src/](../python/src/solaris_agent/README.md) |
 
 ## 原生测试与规格校验
 
@@ -41,7 +41,7 @@ python/.venv/bin/python rust/scripts/check-package.py
 
 各脚本验证范围：
 
-- [scripts/check-release.py](../scripts/check-release.py)：核对根 `README.md` 的整体版本、三语言包版本映射、12 项共同 schema 版本与各 `openspec/specs/*/spec.md` 声明一致，检查 `package-lock.json`、`uv.lock`、`Cargo.lock` 版本同步，并校验根与三语言目录的 `LICENSE` 及发布元数据。支持传入 `--tag vX.Y.Z` 校验拟发布标签。
+- [scripts/check-release.py](../scripts/check-release.py)：核对根 `README.md` 与 `README.zh-CN.md` 的整体版本、三语言包版本映射、12 项共同 schema 版本与各 `openspec/specs/*/spec.md` 声明一致，检查 `package-lock.json`、`uv.lock`、`Cargo.lock` 版本同步，并校验根与三语言目录的 `LICENSE` 及发布元数据。支持传入 `--tag vX.Y.Z` 校验拟发布标签。
 - [typescript/scripts/check-package.mjs](../typescript/scripts/check-package.mjs)：执行 `npm pack`（触发 `prepack` 构建 `dist/`），校验归档仅包含 `package.json`、`README.md`、`LICENSE` 与 `dist/src/**`，在临时目录安装 tarball 后运行 ESM 运行时消费与 `tsc --noEmit --strict` 类型声明解析检查。
 - [python/scripts/check-package.py](../python/scripts/check-package.py)：在临时目录构建 wheel 并安装到独立虚拟环境，验证默认安装不含可选 `mcp` 依赖、`--mcp` 模式正确安装并暴露 `define_mcp_tools`。
 - [rust/scripts/check-package.py](../rust/scripts/check-package.py)：在独立 `CARGO_TARGET_DIR` 中执行 `cargo package --locked`，校验 `.crate` 归档严格落在 `Cargo.toml` 的 `include` 白名单内，并在源码外构造独立 consumer crate 执行编译与运行验证。

@@ -6,7 +6,7 @@
 
 | 脚本 | 用途 | 运行命令 |
 |---|---|---|
-| [check-release.py](check-release.py) | 核对根 `README.md` 版本与共同 schema 映射、三语言 manifest 与锁文件版本、各 spec 的 schema 声明及 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v1.0.0]` |
+| [check-release.py](check-release.py) | 核对根 `README.md` 与 `README.zh-CN.md` 版本与共同 schema 映射一致、三语言 manifest 与锁文件版本、各 spec 的 schema 声明及 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v1.0.0]` |
 | [check-http-contract.py](check-http-contract.py) | 启动三语言 `examples/` 中的参考 HTTP 服务，对拍 17 组 HTTP/SSE 与进程恢复结果，覆盖同轮原位打断、手动压缩与控制互斥 | `PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust` |
 | [submitter-mcp-fixture.py](submitter-mcp-fixture.py) | 回归用 stdio MCP 端点。`register` 核验提交者断言并在 sqlite 事务中记录一条明细；`echo` 确认默认调用没有身份注入 | `python3 scripts/submitter-mcp-fixture.py <db-path>` |
 

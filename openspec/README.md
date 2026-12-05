@@ -11,7 +11,7 @@ OpenSpec 分为两层：根目录 `openspec/specs/` 定义 TypeScript、Rust、P
 
 ## 当前共同规格与 Schema 版本（v1.0.0）
 
-除治理规格 `multilanguage-sdk` 外，其余 12 份根规格各自声明独立的共同 Schema 标识与版本，并自 `1.0.0` 起全部晋升至 **`1.0.0`** 稳定承诺基线，由 [scripts/check-release.py](../scripts/check-release.py) 与 [根 README](../README.md#版本与兼容性) 自动核对一致性：
+除治理规格 `multilanguage-sdk` 外，其余 12 份根规格各自声明独立的共同 Schema 标识与版本，并自 `1.0.0` 起全部晋升至 **`1.0.0`** 稳定承诺基线，由 [scripts/check-release.py](../scripts/check-release.py) 与 [根 README（中文）](../README.zh-CN.md#版本与兼容性) 自动核对一致性：
 
 | 共同规格 / Schema 标识 | 当前 Schema 版本 | 核心约束范围 |
 |---|---|---|
@@ -57,10 +57,10 @@ OpenSpec 分为两层：根目录 `openspec/specs/` 定义 TypeScript、Rust、P
 
 1. **核心能力建立（2026-10-23 至 2026-10-27）**：完成持久 `generation`、工具 `workflow`、`interactive` 对话、固定间隔 `loop`、阻塞压缩、必备 `end` 工具与漏调纠正、已提交工具事实、同文件 `timeline` 分支与 `rewind`、`providerId/modelId` 身份、token/缓存用量统计、受监督父子对话委派，以及首次多语言 SDK 扩展与候选校验优化。
 2. **SDK 完备化与边界加固（2026-10-29 至 2026-10-30）**：完成会话配置与共享预算、结构化错误、数据卷进程独占锁、显式 `rebind`、活动与工具事件观察、`reasoning` 内容通道、冻结请求上下文预算、会话元数据与静止删除、同树对话依赖等待，以及读取生命周期、模型响应存储消重、恢复快照身份与工具大参数单次持久化修复。
-3. **三语言原生 SDK 从头重写与契约闭环（2026-11-02 至 2026-11-16）**：通过 [rewrite-native-sdks](changes/archive/2026-11-10-rewrite-native-sdks/proposal.md)（F1–F12 及 S0–S7 阶段）与 [close-contract-gaps](changes/archive/2026-11-11-close-contract-gaps/proposal.md)，在三种语言按各自原生架构完整实现全部共同规格，冻结发布 `0.1.0`。
+3. **三语言原生 SDK 从头重写与契约收敛（2026-11-02 至 2026-11-16）**：通过 [rewrite-native-sdks](changes/archive/2026-11-10-rewrite-native-sdks/proposal.md)（F1–F12 及 S0–S7 阶段）与 [close-contract-gaps](changes/archive/2026-11-11-close-contract-gaps/proposal.md)，在三种语言按各自原生架构完整实现全部共同规格，冻结发布 `0.1.0`。
 4. **0.2.0 – 0.5.0 统一 Conversation 底座演进（2026-11-18 至 2026-11-30）**：交付 `0.2.0` 与 `0.3.0` 七项按需能力后，于 `0.4.0` 合并归档 [Layer 1](changes/archive/2026-11-28-layer-1-conversation-core/proposal.md) 至 [Layer 5](changes/archive/2026-11-28-layer-5-hitl-interaction-channel/proposal.md) 彻底退役旧四通道；于 `0.5.0` 归档 [多协议、多模态与有界 WatchStream](changes/archive/2026-11-30-v0-5-0-multimodal-protocols-and-watch/proposal.md)。
-5. **0.6.0 – 0.12.0 生产级运行时、声明式存储、动态 Surface、内存 SkillLoader 与只读轨迹闭环（2026-11-30 至 2026-12-03）**：依次归档 `CompletionGate`/`TaskBoard`/`forkSession`（`0.6.0`）、声明式 `per-session-dir` 布局与双粒度排他锁（`0.7.0`）、动态 `HostSurface`/`toolPool`（`0.8.0`）、`agentskills.io` 解析器与结构化 `implementationHash`（`0.9.0`）、O(working_set) 惰性冷开与无锁 `inspectSession`（`0.10.0`）、统一内存 `SkillLoader` 与完整只读轨迹闭环（`0.11.0`）、`openai-responses` 无损思考通道补丁（`0.11.1`）以及 16 事件 `WatchStream` 与 Rust 全 `Send` 保证（`0.12.0`）。
-6. **0.13.0 – 0.18.0 协议解耦、中转兼容、1M 压缩恢复与模型全生命周期（2026-12-03 至 2026-12-04）**：依次归档步内模型退避重试 `modelRetry` 与 `DefaultProtocol` 原生代理（`0.13.0`）、单逻辑 Provider 多协议模型覆写（`0.14.0`）、历史工具入参完整保真与 10% 上下文自适应输出兜底（`0.15.0`）、解耦式 L2 流式线协议与封闭 16 枚举 `invalid-stream`（`0.16.0`）、三协议共享 `llm/projection` 与根对话存活不变量（`0.17.0`）以及子对话模型/`effort` 全生命周期、跨协议热切加固与 1M 压缩恢复闭环（`0.18.0`）。
+5. **0.6.0 – 0.12.0 生产级运行时、声明式存储、动态 Surface、内存 SkillLoader 与只读轨迹查询（2026-11-30 至 2026-12-03）**：依次归档 `CompletionGate`/`TaskBoard`/`forkSession`（`0.6.0`）、声明式 `per-session-dir` 布局与双粒度排他锁（`0.7.0`）、动态 `HostSurface`/`toolPool`（`0.8.0`）、`agentskills.io` 解析器与结构化 `implementationHash`（`0.9.0`）、O(working_set) 惰性冷开与无锁 `inspectSession`（`0.10.0`）、统一内存 `SkillLoader` 与完整只读轨迹查询（`0.11.0`）、`openai-responses` 无损思考通道补丁（`0.11.1`）以及 16 事件 `WatchStream` 与 Rust 全 `Send` 保证（`0.12.0`）。
+6. **0.13.0 – 0.18.0 协议解耦、中转兼容、1M 压缩恢复与模型全生命周期（2026-12-03 至 2026-12-04）**：依次归档步内模型退避重试 `modelRetry` 与 `DefaultProtocol` 原生代理（`0.13.0`）、单逻辑 Provider 多协议模型覆写（`0.14.0`）、历史工具入参完整保真与 10% 上下文自适应输出兜底（`0.15.0`）、解耦式 L2 流式线协议与封闭 16 枚举 `invalid-stream`（`0.16.0`）、三协议共享 `llm/projection` 与根对话存活不变量（`0.17.0`）以及子对话模型/`effort` 全生命周期、跨协议热切加固与 1M 压缩恢复机制（`0.18.0`）。
 7. **0.19.0 – 1.0.0 Schema v7 收口、Pre-1.0 API 冻结与 1.0.0 稳定主版本发布（2026-12-05）**：于 [0.19.0](changes/archive/2026-12-05-v0-19-0-schema-v7-native-events-and-delegated-turns/proposal.md) 落地 `SESSION_SCHEMA_VERSION = 7` 原生 `role: "event"`、解耦委派专属轮（`conversation_delegate`）、`server.modelDefaults()` 与开放式 `bindingFallback`；于 [0.20.0](changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/proposal.md) 完成 Pre-1.0 五项公开 API 冻结（零遗留别名）、跨语言边界收口与 6 层严格无环重构；随后将整体版本、三语言包与全部 12 项共同 Schema 同步晋升至 **`1.0.0`** 正式稳定承诺基线。
 
 详细的逐阶段测试计数、独立审查结论与验证范围见 [跨语言实施与验收矩阵](../docs/implementation-matrix.md)。

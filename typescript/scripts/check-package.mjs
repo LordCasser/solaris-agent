@@ -15,7 +15,12 @@ import { gunzipSync } from 'node:zlib';
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-const ALLOWED_FILES = new Set(['package/package.json', 'package/README.md', 'package/LICENSE']);
+const ALLOWED_FILES = new Set([
+  'package/package.json',
+  'package/README.md',
+  'package/README.zh-CN.md',
+  'package/LICENSE',
+]);
 const ALLOWED_PREFIXES = ['package/dist/src/'];
 const FORBIDDEN_PREFIXES = ['package/src/', 'package/test/', 'package/openspec/'];
 
