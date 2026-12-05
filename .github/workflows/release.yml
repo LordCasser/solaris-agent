@@ -1,0 +1,224 @@
+name: Private Release and GitHub Packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.tag }}
+      release_version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Ensure private repository boundary
+        if: github.event.repository.private != true
+        run: |
+          echo "Refusing to run private release workflow on a non-private repository."
+          exit 1
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Prepare runtimes and dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          npm ci --prefix typescript
+          python -m pip install uv
+          uv sync --project python --locked --extra dev --extra mcp --extra aiohttp
+          uv pip install --python python/.venv/bin/python pip build
+      - name: Verify release baseline and OpenSpec contracts
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python scripts/check-release.py --tag "$RELEASE_TAG"
+          npm install --global @fission-ai/openspec@1.11.0
+          for directory in . typescript python rust; do
+            (cd "$directory" && openspec validate --all --strict --no-interactive)
+          done
+      - name: Verify TypeScript SDK and tarball consumer
+        working-directory: typescript
+        run: |
+          npm run check
+          npm test
+          npm run test:package
+      - name: Verify Python SDK and wheel consumer
+        run: |
+          python/.venv/bin/python -m pytest -q python/tests
+          python/.venv/bin/python python/scripts/check-package.py
+          python/.venv/bin/python python/scripts/check-package.py --mcp
+      - name: Verify Rust SDK and crate consumer
+        working-directory: rust
+        env:
+          RUSTFLAGS: '-D warnings'
+        run: |
+          cargo test --no-default-features
+          cargo test --locked --all-targets
+          cargo test --locked --all-features
+          ../python/.venv/bin/python scripts/check-package.py
+      - name: Build official three-language distribution artifacts
+        run: |
+          mkdir -p dist/sdk
+          npm pack ./typescript --pack-destination dist/sdk
+          python/.venv/bin/python -m build python --outdir dist/sdk
+          cargo package --manifest-path rust/Cargo.toml --locked
+          cp rust/target/package/solaris-agent-*.crate dist/sdk/
+          (cd dist/sdk && sha256sum solaris-agent-*.tgz solaris_agent-*.whl solaris_agent-*.tar.gz solaris-agent-*.crate > SHA256SUMS.txt)
+          ls -lh dist/sdk/
+          cat dist/sdk/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-artifacts-${{ steps.meta.outputs.tag }}
+          path: dist/sdk/*
+          if-no-files-found: error
+
+  publish-github-package-npm:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-verify.outputs.release_tag }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@lordcasser'
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - name: Build TypeScript package
+        working-directory: typescript
+        run: |
+          npm ci
+          npm run build
+      - name: Stage scoped private GitHub Package (@lordcasser/solaris-agent)
+        env:
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.release_version }}
+        run: |
+          STAGE_DIR="$(mktemp -d)"
+          echo "STAGE_DIR=$STAGE_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$STAGE_DIR/dist"
+          cp -R typescript/dist/src "$STAGE_DIR/dist/src"
+          cp typescript/README.md typescript/README.zh-CN.md typescript/LICENSE "$STAGE_DIR/"
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("typescript/package.json", "utf8"));
+            pkg.name = "@lordcasser/solaris-agent";
+            pkg.publishConfig = { registry: "https://npm.pkg.github.com" };
+            delete pkg.scripts;
+            delete pkg.devDependencies;
+            fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
+          ' "$STAGE_DIR"
+          test -f "$STAGE_DIR/dist/src/index.js"
+          test -f "$STAGE_DIR/dist/src/index.d.ts"
+          test -f "$STAGE_DIR/dist/src/runtime/prompts/foundation/baseline.md"
+          npm pack --dry-run "$STAGE_DIR"
+      - name: Publish @lordcasser/solaris-agent to private GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.release_version }}
+        run: |
+          if npm view "@lordcasser/solaris-agent@${RELEASE_VERSION}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "@lordcasser/solaris-agent@${RELEASE_VERSION} already published to GitHub Packages; skipping."
+          else
+            npm publish "$STAGE_DIR" --ignore-scripts --registry https://npm.pkg.github.com
+          fi
+
+  publish-github-release:
+    needs: [build-and-verify, publish-github-package-npm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-verify.outputs.release_tag }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-artifacts-${{ needs.build-and-verify.outputs.release_tag }}
+          path: dist/sdk
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ needs.build-and-verify.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.release_version }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## Solaris Agent ${RELEASE_TAG}
+
+          Private release containing all three native SDK distribution packages (TypeScript, Python, Rust) aligned on schema baseline \`1.0.0\` (\`SESSION_SCHEMA_VERSION = 7\`).
+
+          See [CHANGELOG.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/CHANGELOG.md) and [docs/release.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/docs/release.md) for full details.
+
+          ### Private Installation
+
+          #### TypeScript (GitHub Packages npm)
+          Configure \`~/.npmrc\` with \`@lordcasser:registry=https://npm.pkg.github.com\` and a GitHub token with \`read:packages\`, then install:
+          \`\`\`sh
+          npm install @lordcasser/solaris-agent@${RELEASE_VERSION}
+          \`\`\`
+          Or install directly from the attached unscoped tarball \`solaris-agent-${RELEASE_VERSION}.tgz\`.
+
+          #### Python (Private Git Tag or Release Wheel)
+          *(GitHub Packages does not natively host PyPI registries; consume via private git tag or the attached wheel.)*
+          \`\`\`sh
+          uv add "solaris-agent @ git+https://github.com/LordCasser/solaris-agent.git@${RELEASE_TAG}#subdirectory=python"
+          # Or download solaris_agent-${RELEASE_VERSION}-py3-none-any.whl from this Release
+          \`\`\`
+
+          #### Rust (Private Git Tag or Release Crate)
+          *(GitHub Packages does not natively host Cargo registries; consume via private git tag or the attached \`.crate\` archive.)*
+          \`\`\`toml
+          [dependencies]
+          solaris-agent = { git = "https://github.com/LordCasser/solaris-agent.git", tag = "${RELEASE_TAG}" }
+          \`\`\`
+
+          ### Artifacts & SHA-256 Checksums
+
+          \`\`\`text
+          $(cat dist/sdk/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          cat release-notes.md
+      - name: Create or update private GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.build-and-verify.outputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/sdk/* --clobber
+            gh release edit "$RELEASE_TAG" --title "Solaris Agent ${RELEASE_TAG}" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" dist/sdk/* \
+              --title "Solaris Agent ${RELEASE_TAG}" \
+              --notes-file release-notes.md \
+              --verify-tag
+          fi

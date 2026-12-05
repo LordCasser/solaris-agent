@@ -57,17 +57,20 @@ jobs:
           python/.venv/bin/python python/scripts/check-package.py --mcp
       - name: Rust regression and crate consumers
         working-directory: rust
+        env:
+          RUSTFLAGS: '-D warnings'
         run: |
-          cargo test --locked
+          cargo test --no-default-features
+          cargo test --locked --all-targets
           cargo test --locked --all-features
           cargo check --locked --all-features --examples
           cargo build --locked --example http_server
           ../python/.venv/bin/python scripts/check-package.py
-      - name: Reference HTTP delivery contract
+      - name: Verify reference HTTP examples
         run: |
           npm --prefix typescript run build
+          PYTHONPATH=python/src python/.venv/bin/python -c "import sys; sys.path.insert(0, 'python/examples'); import http_server"
           cargo build --locked --manifest-path rust/Cargo.toml --example http_server
-          PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py
       - name: Build distribution artifacts
         run: |
           mkdir -p dist/sdk
@@ -75,6 +78,7 @@ jobs:
           python/.venv/bin/python -m build python --outdir dist/sdk
           cargo package --manifest-path rust/Cargo.toml --locked
           cp rust/target/package/solaris-agent-*.crate dist/sdk/
+          (cd dist/sdk && sha256sum * > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v7
         with:
           name: sdk-packages

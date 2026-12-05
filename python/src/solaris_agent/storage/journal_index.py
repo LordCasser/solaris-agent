@@ -7,6 +7,8 @@ A missing or mismatched sidecar is discarded as a whole without affecting correc
 This module is storage-internal (Layer 2) and imports ONLY stdlib, L0, and L1 ``records/``.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
