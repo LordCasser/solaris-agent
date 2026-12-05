@@ -8,19 +8,96 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "solaris-agent"
+GO_CORE_MODULE = "github.com/LordCasser/solaris-agent/go"
+GO_MCP_MODULE = "github.com/LordCasser/solaris-agent/go/mcp"
+GO_MIN_VERSION = (1, 24)
+LICENSE_DIRS = ("typescript", "python", "rust", "go", "go/mcp")
 SEMVER = r"[0-9]+\.[0-9]+\.[0-9]+"
 
 
-def load_json(relative):
+def load_text(relative):
     path = ROOT / relative
     assert path.is_file(), f"{relative}: file missing"
-    return json.loads(path.read_text())
+    return path.read_text(encoding="utf-8")
+
+
+def load_json(relative):
+    return json.loads(load_text(relative))
 
 
 def load_toml(relative):
-    path = ROOT / relative
-    assert path.is_file(), f"{relative}: file missing"
-    return tomllib.loads(path.read_text())
+    return tomllib.loads(load_text(relative))
+
+
+def _strip_go_mod_comments(text):
+    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+
+
+def _parse_go_mod_header(relative, text, expected_module):
+    cleaned = _strip_go_mod_comments(text)
+    modules = re.findall(r"^\s*module\s+(\S+)\s*$", cleaned, re.M)
+    assert len(modules) == 1, f"{relative}: expected exactly one module directive, found {len(modules)}"
+    assert modules[0] == expected_module, (
+        f"{relative}: module {modules[0]!r} must be {expected_module!r}"
+    )
+    go_versions = re.findall(r"^\s*go\s+([0-9]+)\.([0-9]+)(?:\.([0-9]+))?\s*$", cleaned, re.M)
+    assert len(go_versions) == 1, f"{relative}: expected exactly one go directive, found {len(go_versions)}"
+    major, minor, _ = go_versions[0]
+    assert (int(major), int(minor)) >= GO_MIN_VERSION, (
+        f"{relative}: go version {major}.{minor} must be >= {GO_MIN_VERSION[0]}.{GO_MIN_VERSION[1]}"
+    )
+    return cleaned
+
+
+def _parse_go_mod_requires(cleaned):
+    requires = []
+    in_require_block = False
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if in_require_block:
+            if line == ")":
+                in_require_block = False
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                requires.append((parts[0], parts[1]))
+            continue
+        if re.fullmatch(r"require\s*\(", line):
+            in_require_block = True
+            continue
+        match = re.fullmatch(r"require\s+(\S+)\s+(\S+)", line)
+        if match:
+            requires.append((match.group(1), match.group(2)))
+    return requires
+
+
+def _check_go_modules():
+    core_mod_text = load_text("go/go.mod")
+    _parse_go_mod_header("go/go.mod", core_mod_text, GO_CORE_MODULE)
+    assert "modelcontextprotocol" not in core_mod_text.casefold(), (
+        "go/go.mod: core Go module must not mention modelcontextprotocol"
+    )
+    core_sum = load_text("go/go.sum")
+    assert core_sum.strip(), "go/go.sum: file is empty"
+
+    mcp_mod_text = load_text("go/mcp/go.mod")
+    mcp_cleaned = _parse_go_mod_header("go/mcp/go.mod", mcp_mod_text, GO_MCP_MODULE)
+    assert re.search(r"^\s*replace(?:\s|\()", mcp_cleaned, re.M) is None, (
+        "go/mcp/go.mod: must not contain any replace directive"
+    )
+    core_reqs = [ver for mod, ver in _parse_go_mod_requires(mcp_cleaned) if mod == GO_CORE_MODULE]
+    assert len(core_reqs) == 1, (
+        f"go/mcp/go.mod: expected exactly one require for {GO_CORE_MODULE}, found {len(core_reqs)}"
+    )
+    match = re.fullmatch(rf"v({SEMVER})", core_reqs[0])
+    assert match is not None, (
+        f"go/mcp/go.mod: {GO_CORE_MODULE} require {core_reqs[0]!r} must match vX.Y.Z"
+    )
+    mcp_sum = load_text("go/mcp/go.sum")
+    assert mcp_sum.strip(), "go/mcp/go.sum: file is empty"
+    return match.group(1)
 
 
 def required_text(mapping, field, label):
@@ -68,15 +145,14 @@ def check(tag=None):
         assert tag == f"v{version}", f"tag {tag!r} does not match v{version}"
 
     zh_readme_path = ROOT / "README.zh-CN.md"
-    zh_readme = None
-    if zh_readme_path.is_file():
-        zh_readme, zh_version, zh_schemas = _extract_readme_release(zh_readme_path, "README.zh-CN.md")
-        assert zh_version == version, (
-            f"README.zh-CN.md: overall version {zh_version!r} differs from README.md {version!r}"
-        )
-        assert zh_schemas == schemas, (
-            f"README.zh-CN.md: shared schema table differs from README.md"
-        )
+    assert zh_readme_path.is_file(), "README.zh-CN.md: file missing"
+    zh_readme, zh_version, zh_schemas = _extract_readme_release(zh_readme_path, "README.zh-CN.md")
+    assert zh_version == version, (
+        f"README.zh-CN.md: overall version {zh_version!r} differs from README.md {version!r}"
+    )
+    assert zh_schemas == schemas, (
+        "README.zh-CN.md: shared schema table differs from README.md"
+    )
 
     npm = load_json("typescript/package.json")
     python = load_toml("python/pyproject.toml")
@@ -94,10 +170,13 @@ def check(tag=None):
     for manifest, name in names.items():
         assert name == PACKAGE, f"{manifest}: package name {name!r} must be {PACKAGE!r}"
 
+    go_version = _check_go_modules()
+
     version_sources = {
         "typescript": ("typescript/package.json", required_text(npm, "version", "typescript/package.json")),
         "python": ("python/pyproject.toml", required_text(python_project, "version", "python/pyproject.toml [project]")),
         "rust": ("rust/Cargo.toml", required_text(rust_package, "version", "rust/Cargo.toml [package]")),
+        "go": ("go/mcp/go.mod", go_version),
     }
     package_versions = {language: package_version for language, (_, package_version) in version_sources.items()}
     for language, (manifest, package_version) in version_sources.items():
@@ -137,19 +216,24 @@ def check(tag=None):
                 assert extra in extras, f"python/uv.lock: missing extra {extra!r}"
 
     package_row = "| " + " | ".join(
-        f"`{value}`" for value in (version, package_versions["typescript"],
-                                   package_versions["python"], package_versions["rust"])
+        f"`{value}`"
+        for value in (
+            version,
+            package_versions["typescript"],
+            package_versions["python"],
+            package_versions["rust"],
+            package_versions["go"],
+        )
     ) + " |"
     assert package_row in readme, f"README.md: language package mapping row missing or wrong: {package_row}"
-    if zh_readme is not None:
-        assert package_row in zh_readme, f"README.zh-CN.md: language package mapping row missing or wrong: {package_row}"
+    assert package_row in zh_readme, f"README.zh-CN.md: language package mapping row missing or wrong: {package_row}"
 
     declared = {}
     for path in sorted((ROOT / "openspec/specs").glob("*/spec.md")):
         if path.parent.name == "multilanguage-sdk":
             continue  # Governance contract, not a shared data schema.
         relative = path.relative_to(ROOT)
-        declarations = re.findall(rf"共同 Schema：`([^@`]+)@({SEMVER})`", path.read_text())
+        declarations = re.findall(rf"共同 Schema：`([^@`]+)@({SEMVER})`", path.read_text(encoding="utf-8"))
         assert len(declarations) == 1, (
             f"{relative}: expected exactly one shared schema declaration, found {len(declarations)}"
         )
@@ -175,8 +259,8 @@ def check(tag=None):
     assert license_path.is_file(), "LICENSE: file missing"
     license_bytes = license_path.read_bytes()
     assert license_bytes.strip(), "LICENSE: file is empty"
-    for language in package_versions:
-        path = ROOT / language / "LICENSE"
+    for target in LICENSE_DIRS:
+        path = ROOT / target / "LICENSE"
         relative = path.relative_to(ROOT)
         assert path.is_file(), f"{relative}: file missing"
         assert path.read_bytes() == license_bytes, f"{relative}: content differs from LICENSE"
@@ -221,12 +305,13 @@ def check(tag=None):
 
     print(
         f"SDK {version}; 包版本 typescript={package_versions['typescript']} "
-        f"python={package_versions['python']} rust={package_versions['rust']}; "
+        f"python={package_versions['python']} rust={package_versions['rust']} "
+        f"go={package_versions['go']}; "
         f"schema={len(schemas)}; 许可证=Proprietary / All rights reserved; 锁文件=一致"
     )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", help="Release tag, e.g. v0.1.0")
+    parser.add_argument("--tag", help="Release tag, e.g. v1.1.0")
     check(parser.parse_args().tag)

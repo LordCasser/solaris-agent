@@ -1,0 +1,1435 @@
+package execution
+
+import (
+	"cmp"
+	"context"
+	stderrors "errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/LordCasser/solaris-agent/go/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/internal/records"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
+	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/taskboard"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/internal/util"
+)
+
+// completionGateOutcome directs runTurnBody after Phase 8 CompletionGate executes.
+type completionGateOutcome int
+
+const (
+	gateOutcomeFinished       completionGateOutcome = iota // Turn settled, paused, cancelled, or closed.
+	gateOutcomeKeepCandidate                               // Preempted by boundary/inbox; keep pendingSettleCandidate.
+	gateOutcomeClearCandidate                              // Nudge/reminder/feedback committed; clear candidate & continue sampling.
+)
+
+// turnSettleCandidate tracks the pending reply or contract candidate awaiting Phase 8 CompletionGate.
+type turnSettleCandidate struct {
+	Kind             definitions.SettleCandidateKind
+	Text             string
+	Model            string
+	ModelBindingHash string
+	Blocks           []map[string]any
+	ResponseRef      string
+	Output           any
+	AlreadyCommitted bool
+}
+
+// executeCompletionGate executes Phase 8 CompletionGate for the active turn:
+//  1. Step ①: drains active SchedulingTurn background work and checks late-settled tool results.
+//  2. Step ②: O(turn delegations) delegation gate with strict 4-level priority and POSIX SIGTTIN
+//     strict non-empty transitive HITL clock freeze.
+//  3. Step ③: strict_mode_nudge, task_board_settle_reminder, and unified settlePresets /
+//     OnBeforeSettle evaluation (with SettleCancelGuard-wrapped SettleProbeFn and Paused(host_pause)).
+//  4. Step ④: atomic terminal turn settlement (preserving real delegation outcome before ephemeral
+//     auto-close, enforcing `idle => stagedEvents == []`, cleaning waitGraph mirror edges).
+func (d *ConversationTurnDriver) executeCompletionGate(
+	ctx context.Context,
+	turnID string,
+	requestID string,
+	cand turnSettleCandidate,
+) (completionGateOutcome, error) {
+	d.setPhase(PhaseCompletionGate)
+
+	// Step ①: Drain asynchronous scheduling turn & re-check undelivered late tool results.
+	lateOutcome, err := d.runScheduledToolGate(ctx, turnID)
+	if err != nil {
+		return gateOutcomeFinished, err
+	}
+	if lateOutcome != gateOutcomeFinished {
+		return lateOutcome, nil
+	}
+
+	// Step ②: O(turn delegations) formal delegation gate with 4-level priority & SIGTTIN clock freeze.
+	delOutcome, err := d.drainDelegationsForGate(ctx, turnID)
+	if err != nil {
+		return gateOutcomeFinished, err
+	}
+	if delOutcome != gateOutcomeFinished {
+		return delOutcome, nil
+	}
+
+	// Check preemption before Step ③ / ④.
+	if d.shouldPreemptCompletionGate(ctx) {
+		return gateOutcomeKeepCandidate, nil
+	}
+
+	// Snapshot conversation, profile, taskboard, and effective settle policy under SessionCore.mu.
+	var (
+		convSnapshot     map[string]any
+		profile          *definitions.ProfileDefinition
+		board            *records.TaskBoardRecord
+		effectivePreset  string
+		policyFn         definitions.SettlePolicyFn
+		maxBounces       int
+		sessionID        string
+		closedOrNotReady bool
+	)
+	if err := d.core.WithState(ctx, func(st *host.SessionState) error {
+		conv := st.GetConversation(d.cid)
+		if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
+			closedOrNotReady = true
+			return nil
+		}
+		if strField(conv, "lifecycle") != string(records.LifecycleActive) || strField(conv, "activeTurnId") != turnID {
+			closedOrNotReady = true
+			return nil
+		}
+		sessionID = st.SessionID
+		convSnapshot = conv
+		pk := strField(conv, "profileKey")
+		prof, pErr := d.core.GetProfileLocked(st, pk)
+		if pErr != nil {
+			return pErr
+		}
+		profile = prof
+		board, _ = taskboard.LoadBoardFromMap(st.Journal.WorkingSet(), d.cid)
+		effectivePreset, policyFn, maxBounces = resolveEffectiveSettlePolicy(conv, profile)
+		return nil
+	}); err != nil {
+		return gateOutcomeFinished, err
+	}
+	if closedOrNotReady {
+		return gateOutcomeFinished, nil
+	}
+
+	// Step ③a: Strict completion mode nudge if candidate is a plain reply (not contract).
+	if profile != nil && profile.Completion.Mode == definitions.CompletionModeStrict &&
+		cand.Kind == definitions.SettleCandidateReply {
+		committed, err := d.commitGateBounceEvent(ctx, turnID, requestID, cand, buildStrictModeNudgeEvent(util.NowISO()))
+		if err != nil {
+			return gateOutcomeFinished, err
+		}
+		if !committed {
+			return gateOutcomeFinished, nil
+		}
+		return gateOutcomeClearCandidate, nil
+	}
+
+	// Step ③b: TaskBoard requireCleanOnSettle reminder (at most once per board rev).
+	if profile != nil && profile.TaskBoard != nil {
+		requireClean := true
+		if profile.TaskBoard.RequireCleanOnSettle != nil {
+			requireClean = *profile.TaskBoard.RequireCleanOnSettle
+		}
+		if requireClean && board != nil {
+			d.mu.Lock()
+			lastRem := d.cleanBoardRemindedRev
+			d.mu.Unlock()
+			if reminder := taskboard.CheckCleanOnSettle(board, lastRem); reminder != nil {
+				revCopy := reminder.Rev
+				d.mu.Lock()
+				d.cleanBoardRemindedRev = &revCopy
+				d.mu.Unlock()
+				ev := buildTaskBoardSettleReminderEvent(reminder, util.NowISO())
+				committed, err := d.commitGateBounceEvent(ctx, turnID, requestID, cand, ev)
+				if err != nil {
+					return gateOutcomeFinished, err
+				}
+				if !committed {
+					return gateOutcomeFinished, nil
+				}
+				return gateOutcomeClearCandidate, nil
+			}
+		}
+	}
+
+	// Step ③c: Unified settlePresets[activeBinding.settlePreset] / OnBeforeSettle hook.
+	resolvedOutput := cand.Output
+	if policyFn != nil {
+		outcome, nextOutput, err := d.evaluateSettlePolicy(
+			ctx,
+			sessionID,
+			turnID,
+			requestID,
+			convSnapshot,
+			board,
+			cand,
+			effectivePreset,
+			policyFn,
+			maxBounces,
+		)
+		if err != nil {
+			return gateOutcomeFinished, err
+		}
+		if outcome != gateOutcomeFinished {
+			return outcome, nil
+		}
+		// If evaluateSettlePolicy returned gateOutcomeFinished because of Paused(host_pause) or closed:
+		if d.Phase() == PhasePaused || d.Phase() == PhaseClosed {
+			return gateOutcomeFinished, nil
+		}
+		resolvedOutput = nextOutput
+	}
+
+	// Step ④: Atomic terminal turn completion.
+	if err := d.completeTurn(ctx, turnID, requestID, cand, resolvedOutput); err != nil {
+		return gateOutcomeFinished, err
+	}
+	return gateOutcomeFinished, nil
+}
+
+// runScheduledToolGate drains any in-flight SchedulingTurn tasks and checks for undelivered late tool results.
+func (d *ConversationTurnDriver) runScheduledToolGate(ctx context.Context, turnID string) (completionGateOutcome, error) {
+	sturn := d.currentSchedulingTurn()
+	if sturn != nil && len(sturn.RunningRefs()) > 0 {
+		d.setPhase(PhaseSuspendedWait)
+		waitCtx, cancelWait := d.deriveCancelContext(ctx)
+		defer cancelWait()
+
+		for len(sturn.RunningRefs()) > 0 {
+			if d.shouldPreemptCompletionGate(ctx) {
+				d.setPhase(PhaseCompletionGate)
+				return gateOutcomeKeepCandidate, nil
+			}
+			waitReason, err := sturn.DrainForCompletionGate(waitCtx, scheduler.GateDrainOptions{
+				RunningRefs:   sturn.RunningRefs,
+				HasNewFailure: sturn.HasPendingDeferredFailure,
+				RemainingBudget: func() *time.Duration {
+					rem, bounded := d.quotaTracker.RemainingDuration(d.effectiveTurnDurationMS())
+					if !bounded {
+						return nil
+					}
+					return &rem
+				},
+				WakeCheck: func() scheduler.BoundaryState {
+					return scheduler.BoundaryState{
+						HasInterruptiveBoundary: d.hasInterruptiveBoundary(),
+						HasWakeableInbox:        d.hasWakeableInbox(),
+					}
+				},
+			})
+			if err != nil {
+				d.setPhase(PhaseCompletionGate)
+				if d.isCancelled() || ctx.Err() != nil {
+					return gateOutcomeKeepCandidate, nil
+				}
+				return gateOutcomeFinished, err
+			}
+			if d.isTurnDurationExceeded() {
+				d.setPhase(PhaseCompletionGate)
+				return gateOutcomeFinished, errors.NewService("turn-duration-exceeded", 408, "turn duration exceeded while waiting for scheduled tools", nil)
+			}
+			if waitReason == scheduler.GateDrainBoundaryPreempted || waitReason == scheduler.GateDrainFailurePreempted || d.shouldPreemptCompletionGate(ctx) {
+				d.setPhase(PhaseCompletionGate)
+				return gateOutcomeKeepCandidate, nil
+			}
+			if waitReason == scheduler.GateDrainDrained || waitReason == scheduler.GateDrainCancelled {
+				break
+			}
+		}
+		d.setPhase(PhaseCompletionGate)
+	}
+
+	// Check for any undelivered late-settled tool results in journal (zero full-history pread).
+	hasLate := false
+	err := d.core.WithState(ctx, func(st *host.SessionState) error {
+		late := rtcontext.CollectUndeliveredLateSettled(st.Journal.WorkingSet(), d.cid, turnID)
+		hasLate = len(late) > 0
+		return nil
+	})
+	if err != nil {
+		return gateOutcomeFinished, err
+	}
+	if hasLate {
+		return gateOutcomeKeepCandidate, nil
+	}
+	return gateOutcomeFinished, nil
+}
+
+// drainDelegationsForGate implements CompletionGate Step ② using O(turn delegations)
+// Journal.LoadTurnDelegations with strict 4-level priority and POSIX SIGTTIN transitive HITL freeze:
+//  1. Unseen abnormal/paused settled delegation -> immediate preemption (`gateOutcomeKeepCandidate`);
+//  2. Open (`queued` | `running`) delegations -> SuspendedWait + DelegationGateWaitGuard + SIGTTIN clock freeze;
+//  3. All settled, any unseen -> single-batch delivery (`gateOutcomeKeepCandidate`);
+//  4. Zero open & zero unseen -> proceed to Step ③ (`gateOutcomeFinished`).
+func (d *ConversationTurnDriver) drainDelegationsForGate(ctx context.Context, turnID string) (completionGateOutcome, error) {
+	wg := d.host.WaitGraph()
+
+	var hitlFreeze *HitlWaitGuard
+	releaseFreeze := func() {
+		if hitlFreeze != nil {
+			hitlFreeze.Release()
+			hitlFreeze = nil
+		}
+	}
+	defer releaseFreeze()
+
+	enteredGateWait := false
+	leaveGateWait := func() {
+		if enteredGateWait {
+			enteredGateWait = false
+			d.inDelegationGateWait.Store(false)
+			if wg != nil {
+				wg.LeaveDelegationGateWait(d.cid)
+			}
+		}
+	}
+	defer leaveGateWait()
+
+	isInGateWait := func(targetCID string) bool {
+		if targetCID == d.cid {
+			return d.inDelegationGateWait.Load()
+		}
+		if drv := d.host.DriverIfExists(targetCID); drv != nil && drv.IsInDelegationGateWait() {
+			return true
+		}
+		if wg != nil && wg.IsInDelegationGateWait(targetCID) {
+			return true
+		}
+		return false
+	}
+
+	for {
+		if d.shouldPreemptCompletionGate(ctx) {
+			return gateOutcomeKeepCandidate, nil
+		}
+
+		// Capture wait channels BEFORE reading state to prevent missed wakeups.
+		stateCh := d.core.StateNotifyCh()
+		boundaryCh := d.boundaryWaitCh()
+		var wgCh <-chan struct{}
+		if wg != nil {
+			wgCh = wg.WaitChan()
+		}
+
+		var (
+			closedOrInactive   bool
+			hasUnseenAbnormal  bool
+			hasUnseenAny       bool
+			openCount          int
+			allOpenHitlBlocked bool
+		)
+		err := d.core.WithState(ctx, func(st *host.SessionState) error {
+			conv := st.GetConversation(d.cid)
+			if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
+				closedOrInactive = true
+				return nil
+			}
+			if strField(conv, "lifecycle") != string(records.LifecycleActive) || strField(conv, "activeTurnId") != turnID {
+				closedOrInactive = true
+				return nil
+			}
+			dels, dErr := st.Journal.LoadTurnDelegations(d.cid, turnID)
+			if dErr != nil {
+				return dErr
+			}
+			if len(dels) == 0 {
+				return nil
+			}
+			var openDels []*records.DelegationRecord
+			for _, del := range dels {
+				if records.IsDelegationUnsettled(del.Status) {
+					openDels = append(openDels, del)
+				} else if !del.DeliveredToDelegator && !del.ObservedByDelegator {
+					hasUnseenAny = true
+					if del.Status != records.DelegationStatusCompleted {
+						hasUnseenAbnormal = true
+					}
+				}
+			}
+			openCount = len(openDels)
+			if openCount > 0 {
+				// Strict non-empty universal quantifier: every open delegation MUST be HITL-blocked.
+				allBlocked := true
+				for _, del := range openDels {
+					visited := make(map[string]struct{})
+					if !collaboration.IsDelegationHitlBlocked(st.Journal, del, isInGateWait, visited) {
+						allBlocked = false
+						break
+					}
+				}
+				allOpenHitlBlocked = allBlocked
+			}
+			return nil
+		})
+		if err != nil {
+			return gateOutcomeFinished, err
+		}
+		if closedOrInactive {
+			return gateOutcomeFinished, nil
+		}
+
+		// Priority 1: Unseen abnormal or paused settled delegation -> immediate preemption!
+		if hasUnseenAbnormal {
+			return gateOutcomeKeepCandidate, nil
+		}
+
+		// Priority 4: Zero open & zero unseen -> proceed to Step ③.
+		if openCount == 0 && !hasUnseenAny {
+			return gateOutcomeFinished, nil
+		}
+
+		// Priority 3: All delegations settled and >= 1 unseen -> single-batch delivery.
+		if openCount == 0 && hasUnseenAny {
+			return gateOutcomeKeepCandidate, nil
+		}
+
+		// Priority 2: Open delegations remain -> enter SuspendedWait & manage SIGTTIN HITL clock freeze.
+		if !enteredGateWait {
+			enteredGateWait = true
+			d.inDelegationGateWait.Store(true)
+			d.setPhase(PhaseSuspendedWait)
+			if wg != nil {
+				wg.EnterDelegationGateWait(d.cid)
+			}
+		}
+
+		if allOpenHitlBlocked {
+			if hitlFreeze == nil {
+				hitlFreeze = d.quotaTracker.EnterHitlWait()
+			}
+		} else {
+			releaseFreeze()
+		}
+
+		// Check turn duration expiry if NOT frozen.
+		if !allOpenHitlBlocked && d.isTurnDurationExceeded() {
+			return gateOutcomeFinished, errors.NewService("turn-duration-exceeded", 408, "turn duration exceeded while waiting for delegations", nil)
+		}
+
+		// Wait for any state transition, waitGraph notify, boundary/cancel/interrupt, or turnDurationMs timeout.
+		remCh := d.turnDurationTimer()
+		select {
+		case <-ctx.Done():
+			return gateOutcomeKeepCandidate, nil
+		case <-d.cancelCh():
+			return gateOutcomeKeepCandidate, nil
+		case <-d.interruptCh():
+			return gateOutcomeKeepCandidate, nil
+		case <-boundaryCh:
+		case <-stateCh:
+		case <-wgCh:
+		case <-remCh:
+			if !allOpenHitlBlocked && d.isTurnDurationExceeded() {
+				return gateOutcomeFinished, errors.NewService("turn-duration-exceeded", 408, "turn duration exceeded while waiting for delegations", nil)
+			}
+		}
+	}
+}
+
+func (d *ConversationTurnDriver) evaluateSettlePolicy(
+	ctx context.Context,
+	sessionID string,
+	turnID string,
+	requestID string,
+	convSnapshot map[string]any,
+	board *records.TaskBoardRecord,
+	cand turnSettleCandidate,
+	effectivePreset string,
+	policyFn definitions.SettlePolicyFn,
+	maxBounces int,
+) (completionGateOutcome, any, error) {
+	// SettleCancelGuard: child context cancelled immediately on return, cancel, interrupt, or turnDurationMs.
+	settleCtx, settleCancel := context.WithCancelCause(surface.WithoutCommitLock(ctx))
+	defer settleCancel(errors.NewService("cancelled", 499, "", nil))
+
+	d.setActiveStreamCancel(settleCancel)
+	defer d.clearActiveStreamCancel(settleCancel)
+
+	// Watch cancel / interrupt / turnDurationMs in a bounded watcher goroutine.
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		remCh := d.turnDurationTimer()
+		for {
+			bCh := d.boundaryWaitCh()
+			select {
+			case <-stopWatch:
+				return
+			case <-settleCtx.Done():
+				return
+			case <-d.cancelCh():
+				settleCancel(errors.NewService("cancelled", 499, "", nil))
+				return
+			case <-d.interruptCh():
+				settleCancel(errors.NewService("cancelled", 499, "", nil))
+				return
+			case <-bCh:
+				if d.hasInterruptiveBoundaryOrInbox() {
+					settleCancel(errors.NewService("cancelled", 499, "", nil))
+					return
+				}
+			case <-remCh:
+				if d.isTurnDurationExceeded() {
+					settleCancel(errors.NewService("turn-duration-exceeded", 408, "turn duration exceeded during settle policy", nil))
+					return
+				}
+				remCh = d.turnDurationTimer()
+			}
+		}
+	}()
+
+	var parentPtr *string
+	if pid := strField(convSnapshot, "parentId"); pid != "" {
+		parentPtr = &pid
+	}
+	var depth uint32
+	if n, ok := u64Field(convSnapshot, "depth"); ok {
+		depth = uint32(n)
+	}
+	var convMeta map[string]any
+	if m := mapField(convSnapshot, "metadata"); m != nil {
+		convMeta = cloneMap(m)
+	}
+	var boardMap map[string]any
+	if board != nil {
+		boardMap = structToMap(board)
+	}
+
+	pubCand := definitions.SettleCandidate{
+		Kind: cand.Kind,
+	}
+	if cand.Kind == definitions.SettleCandidateReply {
+		pubCand.Text = cand.Text
+		pubCand.Model = cand.Model
+		pubCand.ResponseRef = cand.ResponseRef
+	} else {
+		pubCand.Output = util.DeepCloneJSON(cand.Output)
+	}
+
+	d.mu.Lock()
+	bounceCount := d.settleBounceCount
+	d.mu.Unlock()
+
+	probeFn := func(probeCtx context.Context, opts definitions.SettleProbeOptions) (*definitions.SettleProbeResult, error) {
+		if probeCtx == nil {
+			probeCtx = settleCtx
+		}
+		// Link probeCtx with settleCtx so settleCancel immediately aborts any in-flight probe!
+		linkedCtx, cancelLinked := context.WithCancelCause(surface.WithoutCommitLock(probeCtx))
+		defer cancelLinked(nil)
+		stopLink := context.AfterFunc(settleCtx, func() {
+			cancelLinked(context.Cause(settleCtx))
+		})
+		defer stopLink()
+
+		var effortOv definitions.Override[string]
+		if opts.Effort != "" {
+			effortOv = definitions.Set(opts.Effort)
+		}
+		var maxOutOv definitions.Override[uint64]
+		if opts.MaxOutputTokens != nil {
+			maxOutOv = definitions.Set(*opts.MaxOutputTokens)
+		}
+		res, err := sideband.RunProbe(linkedCtx, d.core, d.cid, sideband.ProbeOptions{
+			Prompt:          opts.Prompt,
+			OutputSchema:    opts.OutputSchema,
+			Model:           opts.Model,
+			Effort:          effortOv,
+			MaxOutputTokens: maxOutOv,
+			ToolsMode:       opts.ToolsMode,
+		})
+		if err != nil {
+			return nil, err
+		}
+		var usageMap map[string]any
+		if !res.Output.Usage.IsEmpty() {
+			usageMap = res.Output.Usage.ToMap()
+		}
+		return &definitions.SettleProbeResult{
+			Output:      res.Output.ParsedOutput,
+			RawText:     res.Output.Text,
+			SnapshotSeq: res.Output.SnapshotSeq,
+			RequestRef:  res.RequestRef,
+			Usage:       usageMap,
+		}, nil
+	}
+
+	turnSettleCtx := definitions.TurnSettleContext{
+		SessionID:            sessionID,
+		ConversationID:       d.cid,
+		ParentConversationID: parentPtr,
+		Depth:                depth,
+		ProfileKey:           strField(convSnapshot, "profileKey"),
+		TurnID:               turnID,
+		Candidate:            pubCand,
+		BounceCount:          bounceCount,
+		MaxSettleBounces:     maxBounces,
+		Preset:               effectivePreset,
+		ConversationMetadata: convMeta,
+		TaskBoard:            boardMap,
+		Probe:                probeFn,
+	}
+
+	var (
+		decision definitions.SettleDecision
+		cbErr    error
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				cbErr = errors.NewService("settle-policy-failed", 500, fmt.Sprintf("settle policy panicked: %v", r), nil)
+			}
+		}()
+		decision, cbErr = policyFn(settleCtx, turnSettleCtx)
+	}()
+
+	// Immediately cancel SettleCancelGuard and join watcher goroutine before inspecting decision.
+	settleCancel(errors.NewService("cancelled", 499, "", nil))
+	close(stopWatch)
+	<-watchDone
+
+	if cbErr != nil {
+		if d.isCancelled() || d.isInterrupted() || ctx.Err() != nil {
+			return gateOutcomeKeepCandidate, nil, nil
+		}
+		if cause := context.Cause(settleCtx); errors.IsCode(cause, "turn-duration-exceeded") {
+			return gateOutcomeFinished, nil, cause
+		}
+		return gateOutcomeFinished, nil, cbErr
+	}
+
+	if d.shouldPreemptCompletionGate(ctx) {
+		return gateOutcomeKeepCandidate, nil, nil
+	}
+
+	switch decision.Action {
+	case definitions.SettleActionContinue:
+		feedback := strings.TrimSpace(decision.Feedback)
+		if feedback == "" {
+			return gateOutcomeFinished, nil, errors.NewService("invalid-settle-decision", 500, "settle continue requires non-empty feedback", map[string]any{"reason": "missing-feedback"})
+		}
+		d.mu.Lock()
+		curBounce := d.settleBounceCount
+		d.mu.Unlock()
+		if curBounce < maxBounces {
+			nextBounce := curBounce + 1
+			d.mu.Lock()
+			d.settleBounceCount = nextBounce
+			d.mu.Unlock()
+			ev := buildCompletionSettleFeedbackEvent(
+				feedback,
+				nextBounce,
+				maxBounces,
+				strings.TrimSpace(decision.Source),
+				effectivePreset,
+				util.NowISO(),
+			)
+			committed, err := d.commitGateBounceEvent(ctx, turnID, requestID, cand, ev)
+			if err != nil {
+				return gateOutcomeFinished, nil, err
+			}
+			if !committed {
+				return gateOutcomeFinished, nil, nil
+			}
+			return gateOutcomeClearCandidate, nil, nil
+		}
+		// Bounce budget exhausted -> converge and settle normally.
+		return gateOutcomeFinished, cand.Output, nil
+
+	case definitions.SettleActionPause:
+		pauseNote := strings.TrimSpace(decision.Reason)
+		if pauseNote == "" {
+			pauseNote = strings.TrimSpace(decision.Feedback)
+		}
+		if err := d.commitHostPause(ctx, turnID, requestID, cand, pauseNote); err != nil {
+			return gateOutcomeFinished, nil, err
+		}
+		return gateOutcomeFinished, nil, nil
+
+	case definitions.SettleActionSettle:
+		resolved := cand.Output
+		if decision.NormalizedOutput != nil {
+			if _, err := util.CanonicalJSONBytes(decision.NormalizedOutput); err != nil {
+				return gateOutcomeFinished, nil, errors.NewService("invalid-normalized-output", 500, "normalizedOutput must be JSON-serializable", nil)
+			}
+			resolved = util.DeepCloneJSON(decision.NormalizedOutput)
+		}
+		return gateOutcomeFinished, resolved, nil
+
+	default:
+		return gateOutcomeFinished, nil, errors.NewService("invalid-settle-decision", 500, fmt.Sprintf("invalid settle action %q", decision.Action), nil)
+	}
+}
+
+func (d *ConversationTurnDriver) commitGateBounceEvent(
+	ctx context.Context,
+	turnID string,
+	requestID string,
+	cand turnSettleCandidate,
+	eventMsgTemplate map[string]any,
+) (bool, error) {
+	committed := false
+	err := d.core.WithState(ctx, func(st *host.SessionState) error {
+		conv := st.GetConversation(d.cid)
+		if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
+			return nil
+		}
+		if strField(conv, "lifecycle") != string(records.LifecycleActive) || strField(conv, "activeTurnId") != turnID {
+			return nil
+		}
+		stamp := util.NowISO()
+		cursor, _ := u64Field(conv, "messageCount")
+		var changes []storage.Change
+
+		if cand.Kind == definitions.SettleCandidateReply && !cand.AlreadyCommitted {
+			changes = append(changes, messageChange(d.cid, buildAssistantCandidateMsg(cursor, cand, turnID, requestID, stamp)))
+			cursor++
+		}
+		evMsg := cloneMap(eventMsgTemplate)
+		evMsg["index"] = cursor
+		evMsg["turnId"] = turnID
+		evMsg["requestId"] = requestID
+		if strField(evMsg, "createdAt") == "" {
+			evMsg["createdAt"] = stamp
+		}
+		changes = append(changes, messageChange(d.cid, evMsg))
+		cursor++
+
+		conv["messageCount"] = cursor
+		conv["updatedAt"] = stamp
+		changes = append(changes, conversationChange(conv))
+
+		if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
+}
+
+func (d *ConversationTurnDriver) commitHostPause(
+	ctx context.Context,
+	turnID string,
+	requestID string,
+	cand turnSettleCandidate,
+	pauseNote string,
+) error {
+	var (
+		affectedDelegators map[string]struct{}
+		reclaimedIDs       map[string]struct{}
+		paused             bool
+	)
+	wg := d.host.WaitGraph()
+
+	err := d.core.WithState(ctx, func(st *host.SessionState) error {
+		conv := st.GetConversation(d.cid)
+		if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
+			return nil
+		}
+		if strField(conv, "lifecycle") != string(records.LifecycleActive) || strField(conv, "activeTurnId") != turnID {
+			return nil
+		}
+		stamp := util.NowISO()
+		cursor, _ := u64Field(conv, "messageCount")
+		var changes []storage.Change
+
+		if cand.Kind == definitions.SettleCandidateReply && !cand.AlreadyCommitted {
+			changes = append(changes, messageChange(d.cid, buildAssistantCandidateMsg(cursor, cand, turnID, requestID, stamp)))
+			cursor++
+		}
+
+		ws := st.Journal.WorkingSet()
+		pausedDels := collaboration.SettleTargetPausedDelegationsChanges(ws, d.cid, records.PauseReasonHostPause, stamp)
+		ownedOpenRefs := collaboration.CollectDelegatorTurnOpenCallRefs(st.Journal, d.cid, turnID)
+
+		conv["lifecycle"] = string(records.LifecyclePaused)
+		conv["pauseReason"] = string(records.PauseReasonHostPause)
+		if pauseNote != "" {
+			conv["pauseNote"] = pauseNote
+		} else {
+			delete(conv, "pauseNote")
+		}
+		conv["messageCount"] = cursor
+		conv["updatedAt"] = stamp
+
+		changes = append(changes, pausedDels.AllChanges()...)
+		changes = append(changes, conversationChange(conv))
+
+		if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
+			return err
+		}
+
+		removeRefs := make([]string, 0, len(pausedDels.SettledCallRefs)+len(ownedOpenRefs))
+		removeRefs = append(removeRefs, pausedDels.SettledCallRefs...)
+		removeRefs = append(removeRefs, ownedOpenRefs...)
+		if wg != nil && len(removeRefs) > 0 {
+			wg.RemoveDelegationEdges(removeRefs)
+		}
+		affectedDelegators = pausedDels.AffectedDelegators
+		reclaimedIDs = pausedDels.ReclaimedDirectiveIDs
+		paused = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if paused {
+		d.pruneFollowUpIDs(reclaimedIDs)
+		d.setPhase(PhasePaused)
+		d.notifyDelegatorsUnlocked(affectedDelegators)
+	}
+	return nil
+}
+
+// completeTurn atomically commits a completed turn, settling any running delegation bound to this
+// turn FIRST so ephemeral auto-close preserves real outcome `completed` (never clobbered by `closed`),
+// enforcing `idle => stagedEvents == []` on persistent/root conversations, and cleaning waitGraph edges.
+func (d *ConversationTurnDriver) completeTurn(
+	ctx context.Context,
+	turnID string,
+	requestID string,
+	cand turnSettleCandidate,
+	resolvedOutput any,
+) error {
+	var (
+		affectedDelegators map[string]struct{}
+		becameClosed       bool
+		committed          bool
+	)
+	wg := d.host.WaitGraph()
+
+	err := d.core.WithState(ctx, func(st *host.SessionState) error {
+		conv := st.GetConversation(d.cid)
+		ws := st.Journal.WorkingSet()
+		rawTurn, _ := ws[records.TurnKey(d.cid, turnID)].(map[string]any)
+		if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) || rawTurn == nil || strField(rawTurn, "status") != "running" {
+			return nil
+		}
+
+		stamp := util.NowISO()
+		cursor, _ := u64Field(conv, "messageCount")
+		var msgChanges []storage.Change
+		if cand.Kind == definitions.SettleCandidateReply && !cand.AlreadyCommitted {
+			msgChanges = append(msgChanges, messageChange(d.cid, buildAssistantCandidateMsg(cursor, cand, turnID, requestID, stamp)))
+			cursor++
+		}
+		conv["messageCount"] = cursor
+
+		updTurn := cloneMap(rawTurn)
+		updTurn["status"] = "completed"
+		updTurn["finishedAt"] = stamp
+		if cand.Kind == definitions.SettleCandidateContract {
+			updTurn["output"] = util.DeepCloneJSON(resolvedOutput)
+			updTurn["outputKind"] = "contract"
+			delete(updTurn, "responseRef")
+		} else {
+			updTurn["outputKind"] = "reply"
+			var turnOut any = cand.Text
+			if resolvedOutput != nil {
+				turnOut = util.DeepCloneJSON(resolvedOutput)
+			}
+			updTurn["output"] = turnOut
+			if cand.Model != "" {
+				updTurn["model"] = cand.Model
+			}
+			// Only attach `responseRef` when `output` matches the referenced assistant reply text
+			// (required by storage response deduplication invariant `valObj["output"] == res["text"]`).
+			if outStr, ok := turnOut.(string); ok && outStr == cand.Text && cand.ResponseRef != "" {
+				updTurn["responseRef"] = cand.ResponseRef
+			} else {
+				delete(updTurn, "responseRef")
+			}
+		}
+
+		// Build real terminal delegation outcome BEFORE any ephemeral auto-close.
+		delOutcome := records.DelegationOutcome{
+			Status: records.DelegationStatusCompleted,
+		}
+		if cand.Kind == definitions.SettleCandidateContract || resolvedOutput != nil {
+			delOutcome.Output = util.DeepCloneJSON(resolvedOutput)
+		}
+		if cand.Kind == definitions.SettleCandidateReply {
+			delOutcome.Summary = truncateDelegationSummary(cand.Text)
+		} else if resolvedOutput != nil {
+			if b, mErr := util.MarshalNoEscape(resolvedOutput); mErr == nil {
+				delOutcome.Summary = truncateDelegationSummary(string(b))
+			}
+		}
+
+		runningDelBatch := collaboration.SettleTargetRunningDelegationChanges(
+			ws,
+			d.cid,
+			turnID,
+			records.DelegationStatusCompleted,
+			delOutcome,
+			stamp,
+		)
+		alreadySettledRefs := make(map[string]struct{}, len(runningDelBatch.SettledCallRefs))
+		for _, ref := range runningDelBatch.SettledCallRefs {
+			alreadySettledRefs[ref] = struct{}{}
+		}
+		ownedOpenRefs := collaboration.CollectDelegatorTurnOpenCallRefs(st.Journal, d.cid, turnID)
+
+		rootID := d.core.RootConversationIDLocked(st)
+		isEphemeral := strField(conv, "retention") == string(definitions.RetentionEphemeral) && d.cid != rootID
+
+		if isEphemeral {
+			// Auto-close non-root ephemeral via bounded settlement plan (`<= 512 KiB` chunks).
+			closingSet := map[string]struct{}{d.cid: {}}
+			downBatch := collaboration.SettleClosedSubtreeDelegationsChanges(ws, closingSet, alreadySettledRefs, stamp)
+
+			closedConv := cloneMap(conv)
+			closedConv["lifecycle"] = string(records.LifecycleClosed)
+			closedConv["activeTurnId"] = nil
+			delete(closedConv, "pauseReason")
+			delete(closedConv, "pauseNote")
+			closedConv["stagedEvents"] = []any{}
+			closedConv["closedAt"] = stamp
+			closedConv["updatedAt"] = stamp
+
+			var phase1 []storage.Change
+			phase1 = append(phase1, conversationChange(closedConv))
+			d.core.MaybeResetForegroundOnCloseLocked(st, closingSet, &phase1)
+
+			var phase3 []storage.Change
+			phase3 = append(phase3, msgChanges...)
+			phase3 = append(phase3, turnChange(d.cid, turnID, updTurn))
+			phase3 = append(phase3, runningDelBatch.Changes...)
+			phase3 = append(phase3, downBatch.Changes...)
+			host.AppendCloseCleanupLocked(ws, d.cid, stamp, &phase3)
+
+			plan := host.BoundedSettlementPlan{
+				Phase1CloseSeals:  phase1,
+				Phase3Settlements: phase3,
+				EmitSafePoint:     true,
+				PointReason:       records.PointKindConversationTurn,
+			}
+			if _, err := d.core.CommitBoundedSettlementLocked(st, plan); err != nil {
+				return err
+			}
+
+			removeRefs := make([]string, 0, len(runningDelBatch.SettledCallRefs)+len(downBatch.SettledCallRefs)+len(ownedOpenRefs))
+			removeRefs = append(removeRefs, runningDelBatch.SettledCallRefs...)
+			removeRefs = append(removeRefs, downBatch.SettledCallRefs...)
+			removeRefs = append(removeRefs, ownedOpenRefs...)
+			if wg != nil && len(removeRefs) > 0 {
+				wg.RemoveDelegationEdges(removeRefs)
+			}
+			affectedDelegators = mergeStringSets(runningDelBatch.AffectedDelegators, downBatch.AffectedDelegators)
+			becameClosed = true
+			committed = true
+			return nil
+		}
+
+		// Persistent or root conversation: return to `idle` and materialize any `stagedEvents`.
+		changes := make([]storage.Change, 0, len(msgChanges)+len(runningDelBatch.Changes)+4)
+		changes = append(changes, msgChanges...)
+		collaboration.MaterializeStagedEventsIntoChanges(d.cid, conv, turnID, requestID, stamp, &changes)
+
+		conv["lifecycle"] = string(records.LifecycleIdle)
+		conv["activeTurnId"] = nil
+		delete(conv, "pauseReason")
+		delete(conv, "pauseNote")
+		conv["updatedAt"] = stamp
+
+		changes = append(changes, turnChange(d.cid, turnID, updTurn))
+		changes = append(changes, runningDelBatch.Changes...)
+		changes = append(changes, conversationChange(conv))
+
+		if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
+			EmitSafePoint: true,
+			PointReason:   records.PointKindConversationTurn,
+		}); err != nil {
+			return err
+		}
+
+		removeRefs := make([]string, 0, len(runningDelBatch.SettledCallRefs)+len(ownedOpenRefs))
+		removeRefs = append(removeRefs, runningDelBatch.SettledCallRefs...)
+		removeRefs = append(removeRefs, ownedOpenRefs...)
+		if wg != nil && len(removeRefs) > 0 {
+			wg.RemoveDelegationEdges(removeRefs)
+		}
+		affectedDelegators = runningDelBatch.AffectedDelegators
+		committed = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if committed {
+		d.quotaTracker.Reset()
+		if becameClosed {
+			d.setPhase(PhaseClosed)
+			d.stopConversationBackgroundTasksUnlocked()
+		} else {
+			d.setPhase(PhaseIdle)
+		}
+		d.notifyDelegatorsUnlocked(affectedDelegators)
+	}
+	return nil
+}
+
+// failTurn atomically settles a running turn as `failed`, settling running target delegations FIRST
+// with real error outcome before ephemeral auto-close, materializing `stagedEvents` on `idle`, and
+// cleaning waitGraph mirror edges.
+func (d *ConversationTurnDriver) failTurn(turnID string, requestID string, cause error) error {
+	code := "internal-error"
+	errMsg := "Turn failed."
+	var details map[string]any
+	if cause != nil {
+		errMsg = cause.Error()
+		var se *errors.ServiceError
+		var me *errors.ModelError
+		switch {
+		case stderrors.As(cause, &se):
+			code = cmp.Or(se.Code, code)
+			if se.Message != "" {
+				errMsg = se.Message
+			}
+			if len(se.Details) > 0 {
+				if _, isKnownModel := errors.ModelRetryable(code); isKnownModel || se.IsModelError {
+					details = errors.PublicDiagnostics(code, se.Details)
+				} else {
+					details = cloneMap(se.Details)
+				}
+			}
+		case stderrors.As(cause, &me):
+			code = cmp.Or(me.Code, code)
+			errMsg = cmp.Or(me.Message, me.Code)
+			if len(me.Details) > 0 {
+				details = errors.PublicDiagnostics(code, me.Details)
+			}
+		}
+	}
+
+	var (
+		affectedDelegators map[string]struct{}
+		becameClosed       bool
+		committed          bool
+	)
+	wg := d.host.WaitGraph()
+
+	err := d.core.WithStateForShutdown(func(st *host.SessionState) error {
+		conv := st.GetConversation(d.cid)
+		ws := st.Journal.WorkingSet()
+		rawTurn, _ := ws[records.TurnKey(d.cid, turnID)].(map[string]any)
+		if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) || rawTurn == nil || strField(rawTurn, "status") != "running" {
+			return nil
+		}
+
+		// Ensure no unpaired assistant toolCalls remain before transitioning to terminal idle/closed.
+		_ = d.core.PairUnpairedCallsLocked(st, d.cid, turnID, requestID)
+		conv = st.GetConversation(d.cid)
+		ws = st.Journal.WorkingSet()
+
+		stamp := util.NowISO()
+		errObj := map[string]any{
+			"code":    code,
+			"message": errMsg,
+		}
+		if len(details) > 0 {
+			errObj["details"] = details
+		}
+		updTurn := cloneMap(rawTurn)
+		updTurn["status"] = "failed"
+		updTurn["error"] = errObj
+		updTurn["finishedAt"] = stamp
+
+		delOutcome := records.BuildTerminalDelegationOutcome(records.DelegationStatusFailed, code, errMsg, "")
+		runningDelBatch := collaboration.SettleTargetRunningDelegationChanges(
+			ws,
+			d.cid,
+			turnID,
+			records.DelegationStatusFailed,
+			delOutcome,
+			stamp,
+		)
+		alreadySettledRefs := make(map[string]struct{}, len(runningDelBatch.SettledCallRefs))
+		for _, ref := range runningDelBatch.SettledCallRefs {
+			alreadySettledRefs[ref] = struct{}{}
+		}
+		ownedOpenRefs := collaboration.CollectDelegatorTurnOpenCallRefs(st.Journal, d.cid, turnID)
+
+		rootID := d.core.RootConversationIDLocked(st)
+		isEphemeral := strField(conv, "retention") == string(definitions.RetentionEphemeral) && d.cid != rootID
+
+		if isEphemeral {
+			closingSet := map[string]struct{}{d.cid: {}}
+			downBatch := collaboration.SettleClosedSubtreeDelegationsChanges(ws, closingSet, alreadySettledRefs, stamp)
+
+			closedConv := cloneMap(conv)
+			closedConv["lifecycle"] = string(records.LifecycleClosed)
+			closedConv["activeTurnId"] = nil
+			delete(closedConv, "pauseReason")
+			delete(closedConv, "pauseNote")
+			closedConv["stagedEvents"] = []any{}
+			closedConv["closedAt"] = stamp
+			closedConv["updatedAt"] = stamp
+
+			var phase1 []storage.Change
+			phase1 = append(phase1, conversationChange(closedConv))
+			d.core.MaybeResetForegroundOnCloseLocked(st, closingSet, &phase1)
+
+			var phase3 []storage.Change
+			phase3 = append(phase3, turnChange(d.cid, turnID, updTurn))
+			phase3 = append(phase3, runningDelBatch.Changes...)
+			phase3 = append(phase3, downBatch.Changes...)
+			host.AppendCloseCleanupLocked(ws, d.cid, stamp, &phase3)
+
+			plan := host.BoundedSettlementPlan{
+				Phase1CloseSeals:  phase1,
+				Phase3Settlements: phase3,
+				EmitSafePoint:     true,
+				PointReason:       records.PointKindConversationTurn,
+			}
+			if _, err := d.core.CommitBoundedSettlementLocked(st, plan); err != nil {
+				return err
+			}
+
+			removeRefs := make([]string, 0, len(runningDelBatch.SettledCallRefs)+len(downBatch.SettledCallRefs)+len(ownedOpenRefs))
+			removeRefs = append(removeRefs, runningDelBatch.SettledCallRefs...)
+			removeRefs = append(removeRefs, downBatch.SettledCallRefs...)
+			removeRefs = append(removeRefs, ownedOpenRefs...)
+			if wg != nil && len(removeRefs) > 0 {
+				wg.RemoveDelegationEdges(removeRefs)
+			}
+			affectedDelegators = mergeStringSets(runningDelBatch.AffectedDelegators, downBatch.AffectedDelegators)
+			becameClosed = true
+			committed = true
+			return nil
+		}
+
+		var changes []storage.Change
+		collaboration.MaterializeStagedEventsIntoChanges(d.cid, conv, turnID, requestID, stamp, &changes)
+
+		conv["lifecycle"] = string(records.LifecycleIdle)
+		conv["activeTurnId"] = nil
+		delete(conv, "pauseReason")
+		delete(conv, "pauseNote")
+		conv["updatedAt"] = stamp
+
+		changes = append(changes, turnChange(d.cid, turnID, updTurn))
+		changes = append(changes, runningDelBatch.Changes...)
+		changes = append(changes, conversationChange(conv))
+
+		if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
+			EmitSafePoint: true,
+			PointReason:   records.PointKindConversationTurn,
+		}); err != nil {
+			return err
+		}
+
+		removeRefs := make([]string, 0, len(runningDelBatch.SettledCallRefs)+len(ownedOpenRefs))
+		removeRefs = append(removeRefs, runningDelBatch.SettledCallRefs...)
+		removeRefs = append(removeRefs, ownedOpenRefs...)
+		if wg != nil && len(removeRefs) > 0 {
+			wg.RemoveDelegationEdges(removeRefs)
+		}
+		affectedDelegators = runningDelBatch.AffectedDelegators
+		committed = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if committed {
+		d.quotaTracker.Reset()
+		if becameClosed {
+			d.setPhase(PhaseClosed)
+			d.stopConversationBackgroundTasksUnlocked()
+		} else {
+			d.setPhase(PhaseIdle)
+		}
+		d.notifyDelegatorsUnlocked(affectedDelegators)
+	}
+	return nil
+}
+
+// cancelTurn atomically settles a cancelled turn without ever closing `persistent` conversations
+// (while auto-closing non-root `ephemeral` conversations), preserving real `cancelled` delegation
+// outcomes and executing any pending cancel BuildExtraChanges cleanly.
+func (d *ConversationTurnDriver) cancelTurn(turnID string, requestID string) error {
+	d.mu.Lock()
+	pc := d.pendingCancel
+	d.mu.Unlock()
+
+	reclaimQueued := pc.ShouldReclaimQueuedInputs()
+	wg := d.host.WaitGraph()
+	collabHost := d.host.BuildCollaborationHost()
+
+	var (
+		becameClosed          bool
+		hasPreservedFollowUps bool
+		committed             bool
+	)
+
+	err := d.core.WithStateForShutdown(func(st *host.SessionState) error {
+		conv := st.GetConversation(d.cid)
+		if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
+			return nil
+		}
+		summary, err := collaboration.SettleConversationForStopLocked(
+			d.core,
+			st,
+			wg,
+			collabHost,
+			d.cid,
+			false,
+			reclaimQueued,
+			util.NowISO(),
+		)
+		if err != nil {
+			return err
+		}
+		becameClosed = summary.Closed
+		hasPreservedFollowUps = summary.HasPreservedFollowUps
+		committed = true
+
+		if pc != nil && pc.BuildExtraChanges != nil && !pc.ExtraCommitted {
+			updatedConv := st.GetConversation(d.cid)
+			if extras := pc.BuildExtraChanges(updatedConv); len(extras) > 0 {
+				if _, err := d.core.CommitWithTimelineLocked(st, extras, host.CommitOptions{}); err != nil {
+					return err
+				}
+				pc.ExtraCommitted = true
+			}
+		}
+		if pc != nil {
+			pc.Settled = true
+			pc.BecameClosed = becameClosed
+			pc.HasPreservedFollowUps = hasPreservedFollowUps
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if committed {
+		d.quotaTracker.Reset()
+		if becameClosed {
+			d.setPhase(PhaseClosed)
+			d.stopConversationBackgroundTasksUnlocked()
+		} else {
+			d.setPhase(PhaseIdle)
+		}
+		if wg != nil {
+			wg.Notify()
+		}
+		d.core.NotifyStateChange()
+	}
+	return nil
+}
+
+// ==================== Settle Helpers ====================
+
+func (d *ConversationTurnDriver) shouldPreemptCompletionGate(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	return d.hasExternalBoundary()
+}
+
+func (d *ConversationTurnDriver) effectiveTurnDurationMS() *uint64 {
+	var durMS *uint64
+	_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
+		conv := st.GetConversation(d.cid)
+		if conv == nil {
+			return nil
+		}
+		prof, _ := d.core.GetProfileLocked(st, strField(conv, "profileKey"))
+		durMS = ResolveTurnDurationMS(mapField(conv, "activeBinding"), st.EffectiveLimits(prof))
+		return nil
+	})
+	return durMS
+}
+
+func (d *ConversationTurnDriver) isTurnDurationExceeded() bool {
+	rem, bounded := d.quotaTracker.RemainingDuration(d.effectiveTurnDurationMS())
+	return bounded && rem <= 0
+}
+
+func (d *ConversationTurnDriver) turnDurationTimer() <-chan time.Time {
+	rem, ok := d.quotaTracker.RemainingDuration(d.effectiveTurnDurationMS())
+	if !ok {
+		return nil
+	}
+	if rem <= 0 {
+		ch := make(chan time.Time, 1)
+		ch <- util.CurrentClock().Now()
+		return ch
+	}
+	return util.CurrentClock().After(rem)
+}
+
+func (d *ConversationTurnDriver) notifyDelegatorsUnlocked(delegators map[string]struct{}) {
+	if wg := d.host.WaitGraph(); wg != nil {
+		wg.Notify()
+	}
+	d.core.NotifyStateChange()
+	for _, delegatorID := range slices.Sorted(maps.Keys(delegators)) {
+		if delegatorID == "" || delegatorID == d.cid {
+			continue
+		}
+		if drv := d.host.DriverIfExists(delegatorID); drv != nil {
+			drv.NotifyBoundary()
+		}
+	}
+}
+
+func (d *ConversationTurnDriver) stopConversationBackgroundTasksUnlocked() {
+	st, unlock := d.core.LockStateRaw()
+	bg := st.Background
+	unlock()
+	if bg != nil {
+		_ = bg.StopConversations(context.Background(), []string{d.cid})
+	}
+}
+
+func resolveEffectiveSettlePolicy(
+	conv map[string]any,
+	profile *definitions.ProfileDefinition,
+) (effectivePreset string, fn definitions.SettlePolicyFn, maxBounces int) {
+	maxBounces = definitions.DefaultMaxSettleBounces
+	if profile == nil {
+		return "", nil, maxBounces
+	}
+	if profile.Completion.MaxSettleBounces != nil {
+		maxBounces = *profile.Completion.MaxSettleBounces
+	}
+	if ab := mapField(conv, "activeBinding"); ab != nil {
+		if p := strField(ab, "settlePreset"); p != "" {
+			if presetFn, ok := profile.Completion.SettlePresets[p]; ok && presetFn != nil {
+				return p, presetFn, maxBounces
+			}
+		}
+	}
+	if profile.Completion.OnBeforeSettle != nil {
+		return "", profile.Completion.OnBeforeSettle, maxBounces
+	}
+	return "", nil, maxBounces
+}
+
+func buildAssistantCandidateMsg(
+	index uint64,
+	cand turnSettleCandidate,
+	turnID string,
+	requestID string,
+	stamp string,
+) map[string]any {
+	msg := map[string]any{
+		"index":       index,
+		"role":        "assistant",
+		"content":     cand.Text,
+		"model":       cand.Model,
+		"responseRef": cand.ResponseRef,
+		"turnId":      turnID,
+		"requestId":   requestID,
+		"createdAt":   stamp,
+	}
+	if cand.ModelBindingHash != "" {
+		msg["modelBindingHash"] = cand.ModelBindingHash
+	}
+	if len(cand.Blocks) > 0 {
+		blocks := make([]any, len(cand.Blocks))
+		for i, b := range cand.Blocks {
+			blocks[i] = cloneMap(b)
+		}
+		msg["blocks"] = blocks
+	}
+	return msg
+}
+
+func buildStrictModeNudgeEvent(stamp string) map[string]any {
+	return map[string]any{
+		"role":      "event",
+		"event":     records.EventStrictModeNudge,
+		"content":   fmt.Sprintf("Strict completion mode is active. You MUST finish this turn by calling %q with a valid structured output matching the required schema rather than replying with plain text.", tools.SubmitTurnOutputToolName),
+		"meta":      map[string]any{"toolName": tools.SubmitTurnOutputToolName},
+		"createdAt": stamp,
+	}
+}
+
+func buildTaskBoardSettleReminderEvent(rem *taskboard.SettleReminder, stamp string) map[string]any {
+	ids := make([]any, len(rem.InProgressIDs))
+	for i, id := range rem.InProgressIDs {
+		ids[i] = id
+	}
+	return map[string]any{
+		"role":    "event",
+		"event":   records.EventTaskBoardSettleReminder,
+		"content": rem.Message,
+		"meta": map[string]any{
+			"rev":           rem.Rev,
+			"inProgressIds": ids,
+		},
+		"createdAt": stamp,
+	}
+}
+
+func buildCompletionSettleFeedbackEvent(
+	feedback string,
+	bounceCount int,
+	maxBounces int,
+	source string,
+	preset string,
+	stamp string,
+) map[string]any {
+	meta := map[string]any{
+		"bounceCount": bounceCount,
+		"maxBounces":  maxBounces,
+	}
+	if source != "" {
+		meta["source"] = source
+	}
+	if preset != "" {
+		meta["preset"] = preset
+	}
+	return map[string]any{
+		"role":      "event",
+		"event":     records.EventCompletionSettleFeedback,
+		"content":   feedback,
+		"meta":      meta,
+		"createdAt": stamp,
+	}
+}
+
+func truncateDelegationSummary(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) <= 1024 {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= 512 {
+		return trimmed
+	}
+	return string(runes[:512]) + "..."
+}
+
+func mergeStringSets(a, b map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		out[k] = struct{}{}
+	}
+	for k := range b {
+		out[k] = struct{}{}
+	}
+	return out
+}

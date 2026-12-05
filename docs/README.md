@@ -1,6 +1,6 @@
 # 文档导航
 
-`docs/` 目录保存三语言共用的产品需求（PRD）、共同架构设计、开发验证指南、跨语言验收台账以及外部参考研究。
+`docs/` 目录保存四语言共用的产品需求（PRD）、共同架构设计、开发验证指南、跨语言验收台账以及外部参考研究。
 
 ## 文档分层职责
 
@@ -8,14 +8,14 @@
 
 | 层级 | 目录与入口 | 职责范围 |
 |---|---|---|
-| 根层 | [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md)、`docs/`、[openspec/](../openspec/README.md) | 产品范围、分层架构图、共同架构设计、跨语言规格、发布治理与三语言验收状态 |
-| 语言包层 | [typescript/](../typescript/README.md)、[rust/](../rust/README.md)、[python/](../python/README.md) | 各语言公开 API（均含默认英文与 `.zh-CN.md` 中文文档）、并发与资源管理、依赖与打包验证 |
-| 源码模块层 | 各语言 `src/**/README.md`、`test(s)/README.md` | 所在目录的职责边界、上下游关系、当前能力与逐文件功能说明 |
+| 根层 | [README.md](../README.md) / [README.zh-CN.md](../README.zh-CN.md)、`docs/`、[openspec/](../openspec/README.md) | 产品范围、分层架构图、共同架构设计、跨语言规格、发布治理与四语言验收状态 |
+| 语言包层 | [typescript/](../typescript/README.md)、[rust/](../rust/README.md)、[python/](../python/README.md)、[go/](../go/README.md) | 各语言公开 API（均含默认英文与 `.zh-CN.md` 中文文档）、并发与资源管理、依赖与打包验证 |
+| 源码模块层 | 各语言 `src/**/README.md`、`go/internal/**/README.md`、`test(s)/README.md` | 所在目录的职责边界、上下游关系、当前能力与逐文件功能说明 |
 
 分层原则：
 
 1. 根 `openspec/` 定义跨语言共同可观察行为；语言 `openspec/` 定义本语言实现约束并通过链接引用根规格。
-2. 共同架构不要求三种语言采用相同的类结构、目录树或内部 JSONL 编码；不能把一种语言的内部结构当作其他语言的规范。
+2. 共同架构不要求四种语言采用相同的类结构、目录树或内部 JSONL 编码；不能把一种语言的内部结构当作其他语言的规范。
 3. 根 `docs/design/` 同时包含已实现的共同机制和明确标记为后续阶段的目标设计（如 HTTP 适配层目标接口、提前压缩、Feedback 改进机制）；当前 SDK 可直接调用的接口以各语言包 `README.md` 和公开导出入口为准。
 
 ## 阅读入口
@@ -27,7 +27,7 @@
 | 进程内 SDK 与宿主 HTTP/SSE 适配层的职责划分 | [原生 SDK 与 HTTP/SSE 参考交付层](design/delivery-reference.md) |
 | 本地测试、源码外包消费验证与参考 HTTP 检查命令 | [本地开发与验证](development.md) |
 | 版本递增规则、1.0.0 兼容性承诺、发布前检查清单与构建产物记录 | [发布流程与版本记录](release.md) |
-| 三语言各项特性的验收状态、测试计数与历史记录 | [跨语言实施与验收矩阵](implementation-matrix.md) |
+| 四语言各项特性的验收状态、测试计数与历史记录 | [跨语言实施与验收矩阵](implementation-matrix.md) |
 | 早期产品定位、背景需求与历史演进参考（v0.1–v0.3 四通道基线） | [产品需求 PRD（历史基线）](prd/README.md) · [交付记录](prd/delivery-plan.md) · [待确认清单](prd/deferred-decisions.md) |
 | 纵向滚动式网页架构演示（早期基于 design 与 OpenSpec 整理） | [架构演示（HTML）](presentation/solaris-agent-core-deck.html) |
 
@@ -48,5 +48,5 @@
 
 ## 历史记录与外部研究阅读说明
 
-- `docs/research/`、`docs/comparisons/`、`docs/sources/`、`docs/reviews/` 与 `docs/archive/` 保存当时的调研证据或审查现场记录。其中引用的外部仓库 commit、早期文件路径和历史测试计数用于追溯判断依据，不作为当前三语言 SDK 的实现模板。
+- `docs/research/`、`docs/comparisons/`、`docs/sources/`、`docs/reviews/` 与 `docs/archive/` 保存当时的调研证据或审查现场记录。其中引用的外部仓库 commit、早期文件路径和历史测试计数用于追溯判断依据，不作为当前四语言 SDK 的实现模板。
 - 借鉴外部项目的某项机制不代表引入其运行时、框架或第三方依赖。

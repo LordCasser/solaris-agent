@@ -1,0 +1,212 @@
+# Solaris Agent for Go
+
+English | [简体中文](README.zh-CN.md)
+
+`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.1.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
+
+Optional stdio MCP server connectivity lives in the standalone sub-module `github.com/LordCasser/solaris-agent/go/mcp` (`package solarismcp`, built on the official `github.com/modelcontextprotocol/go-sdk`), so callers that do not use MCP take zero MCP dependency.
+
+Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through `package solarisagent`, then assemble single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows without bundling an HTTP server or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [go/openspec/specs/native-runtime/spec.md](openspec/specs/native-runtime/spec.md) for Go-specific implementation rules.
+
+---
+
+## Requirements & Verification
+
+- **Go toolchain**: `>= 1.24.0` (uses `json:",omitzero"` for tri-state `Override[T]`, `iter.Seq2` streams, and `testing.T.Context`).
+- **Core module isolation**: pass `GOWORK=off GOTOOLCHAIN=local` when validating the core module so Go does not pick up `go/go.work` or auto-upgrade the toolchain baseline.
+- **Optional MCP sub-module**: `github.com/LordCasser/solaris-agent/go/mcp` imports only public `package solarisagent`, the official `github.com/modelcontextprotocol/go-sdk`, and the standard library (`0` imports from `go/internal/...`). Passing an unbound `MCPToolSource` without `Connection` or `Connector` fails cleanly with `400 unsupported-capability { capability: "mcp" }`.
+
+```sh
+cd go
+
+# Core module static checks and race-enabled full test suite (GOWORK=off proves zero MCP dep)
+GOWORK=off GOTOOLCHAIN=local go vet ./...
+GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./...
+
+# Optional stdio MCP sub-module (via go/go.work)
+GOTOOLCHAIN=local go vet ./mcp/...
+GOTOOLCHAIN=local go test -race -count=1 ./mcp/...
+
+# Cross-platform compilation checks (Linux + Windows file-lock backends)
+GOWORK=off GOTOOLCHAIN=local GOOS=linux GOARCH=amd64 go build ./...
+GOWORK=off GOTOOLCHAIN=local GOOS=windows GOARCH=amd64 go build ./...
+
+# Out-of-tree consumer module check (core isolation + 6 negative freeze assertions + optional MCP)
+python3 scripts/check-package.py --mcp
+```
+
+- `go test -race -count=1 ./...`: runs unit and integration suites across all core packages, including `internal/dag_test.go` (AST 6-layer DAG & L1 zero-I/O guard), `export_audit_test.go` (`go/types` public export audit), `protocols_e2e_test.go` (live `httptest` 3-protocol roundtrips), `adversarial_e2e_test.go` (Pre-1.0 Golden G1-G3 and P1-P3), and `sigkill_recovery_test.go` (real child-process `SIGKILL` recovery and multi-process `lockScope: "session"` tests).
+- `scripts/check-package.py --mcp`: builds isolated Go consumer modules outside the repository tree under `GOWORK=off`, verifying public API execution, absence of `modelcontextprotocol/go-sdk` in core `go list -m all`, 6 compile-time negative checks (including compiler rejection of `go/internal/...`), and live stdio MCP roundtrips with `--mcp`.
+
+---
+
+## Quickstart
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"time"
+
+	solarisagent "github.com/LordCasser/solaris-agent/go"
+)
+
+func main() {
+	ctx := context.Background()
+
+	lookupStatus, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "lookup_status",
+		Description: "Check health status of a target service",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"service": map[string]any{"type": "string"},
+			},
+			"required": []any{"service"},
+		},
+		Execute: func(_ context.Context, args any, _ solarisagent.ToolContext) (any, error) {
+			m, _ := args.(map[string]any)
+			return map[string]any{"service": m["service"], "healthy": true}, nil
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	opsProfile, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "ops-assistant",
+		Instructions: "Verify service health before summarizing findings.",
+		Models: solarisagent.ProfileModelsOptions{
+			Default: "openai/gpt-4o",
+			Allowed: []string{"openai/gpt-4o"},
+		},
+		Tools:      []string{"lookup_status"},
+		Retention:  solarisagent.RetentionPersistent,
+		Completion: solarisagent.CompletionPolicy{Mode: solarisagent.CompletionModeOpen},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	server, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir: "./data/solaris",
+		Providers: []map[string]any{{
+			"id":      "openai",
+			"type":    "chat-completions",
+			"baseUrl": "https://api.openai.com/v1",
+			"auth":    map[string]any{"scheme": "bearer", "credentialRef": "OPENAI_API_KEY"},
+			"models": []any{
+				map[string]any{
+					"id":              "gpt-4o",
+					"contextTokens":   128_000,
+					"maxOutputTokens": 16_384,
+				},
+			},
+		}},
+		Profiles:        []*solarisagent.ProfileDefinition{opsProfile},
+		RegisteredTools: []*solarisagent.ToolDefinition{lookupStatus},
+		ResolveCredential: func(_ context.Context, ref string) (string, error) {
+			return os.Getenv(ref), nil
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = server.Close(context.Background()) }()
+
+	session, err := server.CreateSession(ctx, solarisagent.CreateSessionOptions{
+		ProfileID: "ops-assistant",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Close releases in-process handles; persisted sessions remain openable via OpenSession.
+	defer func() { _ = session.Close(context.Background()) }()
+
+	mainConv, err := session.Conversations().Get("main")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := mainConv.Submit(ctx, "Check the payment gateway health"); err != nil {
+		log.Fatal(err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := session.WhenIdle(waitCtx); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+---
+
+## Runtime Capabilities (`1.1.0`)
+
+- **Four-verb lifecycle & unified five-verb handle**: `Close(ctx)` exists only on resource handles (`AgentServer`, `Session`, `SessionInspector`, `SkillLoader`, `WatchStream`, `InteractionSubscription`) and never on `ConversationHandle` or `ConversationRegistry`. `Cancel(ctx)` stops in-flight work while keeping `persistent` conversations open. `Terminate(ctx)` (`Conversations().Terminate(id)`, `conv.Terminate(ctx)`, and built-in `conversation_terminate`) permanently ends a non-root subtree on the current branch via resumable `<= 512 KiB` batched commits and a `subtree-close:<targetId>` barrier (root guarded with `409 cannot-close-root`), freeing `maxOpenChildren` slots. `DeleteSession(ctx, id)` deletes idle persisted data. `ConversationHandle` exposes `Submit`/`SubmitParts`, `Steer`/`SteerMessage`, `Interrupt`, `Directive`, and `Cancel`, alongside structured `Configure(ctx, patch)` using generic tri-state `Override[T]`, foreground-default `Session.Resume(ctx, id)`, single-lock atomic `Session.ResumeAll(ctx)`, `PostToInbox`, and zero-polling per-conversation `WhenIdle(ctx)`.
+- **Three native protocols & live binding fallback**: Built-in `chat-completions`, stateless `openai-responses` (`store: false`), and `anthropic-messages` (four cache breakpoints, provider-scoped thinking signatures, and `last_pure_user_idx`), with single-provider per-model overrides (`ResolveEffectiveProvider`), optional HTTP(S) proxy (`NewDefaultProtocolWithProxy`), `Profile.Limits.ModelRetry`, closed 16-member `InvalidStreamReasons`, and protocol-aware `EstimateInputTokens`. `AgentServer.ModelDefaults()` serves an `O(1)` generation-cached secret-free snapshot (including `fallbackEffort`); `BindingFallbackPolicy` supports `Fallback`, `Strict`, and synchronous `Custom` callbacks protected against panics and reentrant surface updates (`409 reentrant-surface-update`); `AgentServer.Profiles()` returns deep copies (`503 server-closed` after shutdown); `AgentServer.UpdateSurface(ctx, patch)` narrows the active surface atomically.
+- **Schema v7 persistence & Layers 1-5**: Append-only `SessionSchemaVersion = 7` and `ImplementationDescriptorVersion = 7` (`implementationHash` v7) with rebuildable sidecar dense indexes (`index/manifest.json` + latest 2 generations) and in-memory `activeDelegationsByTurn`. Cross-platform non-blocking exclusive locks use `golang.org/x/sys` (`unix.Flock` with `O_CLOEXEC` and stale-inode retry on Unix; `windows.LockFileEx` on Windows) for both `volume` and `session` scopes. Includes 12 native `role: "event"` kinds, `SidebandCommit.RecordEvent`, 8 built-in collaboration tools (`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`), decoupled `delegation:<callRef>` waits, 5-lane `ToolScheduler`, `//go:embed` prompt assets, in-memory `SkillLoader` (`agentskills.io`), closed-unit selective compaction (`recall_context` / `read_artifact`), durable HITL `InteractionChannel`, bounded 18-family `WatchStream` with `Next(ctx)` and Go 1.24 `Events(ctx) iter.Seq2[WatchEvent, error]`, `usage-statistics@1.0.0`, and lock-free `InspectSession`.
+
+---
+
+## Opaque Handle Boundary & Public Exports
+
+All **11 stateful runtime handles** are defined opaque wrapper structs in root `package solarisagent` holding unexported pointers, so internal journals, surface snapshots, lock handles, and coordination primitives cannot escape:
+
+`AgentServer` · `Session` · `ConversationRegistry` · `ConversationHandle` · `SessionInspector` · `SkillLoader` · `InteractionChannel` · `InteractionSubscription` · `WatchStream` · `SidebandCommit` · `DefaultProtocol`
+
+- **Zero legacy aliases**: `PostEvent`, `PostEventOptions`, `ConversationHandle.Close`, `ConversationRegistry.Close`, `ConversationHandle.FollowUp`, `MaxActiveChildren`, `OverrideInherit`, `WakeMode`, `CloseConversation`, and `Journal` are not exported.
+- **Automated `go/types` audit**: [export_audit_test.go](export_audit_test.go) type-checks root `package solarisagent` and recursively inspects every reachable exported symbol to verify all 11 opaque handles, zero legacy aliases, and zero reachable forbidden internal types.
+
+---
+
+## Six-Layer Acyclic Source Architecture (`go/internal/`)
+
+All internal packages live under [internal/](internal/README.md), where the Go compiler rejects imports from external modules. [internal/dag_test.go](internal/dag_test.go) parses the AST of every package on each `go test` run to enforce zero upward imports, zero cycles, L1 zero-I/O, L3 zero `storage`/`llm` imports, and zero `internal/` imports in `go/mcp` and `go/examples`:
+
+| Layer | Packages | Responsibilities |
+| --- | --- | --- |
+| **L0** | [internal/errors/](internal/errors/README.md), [internal/util/](internal/util/README.md) | `*ServiceError`, `*ModelError`, prose-free diagnostic tables, canonical JSON, safe-integer decoding, injectable `Clock`. |
+| **L1** | [internal/definitions/](internal/definitions/README.md), [internal/records/](internal/records/README.md) | Pure declarative contracts (`Override[T]`, `Profile`, `Provider`, `Tool`, `MCP`, `Skill`) and Schema v7 orthogonal records + `usage-statistics@1.0.0` aggregation (zero I/O). |
+| **L2** | [internal/storage/](internal/storage/README.md), [internal/llm/](internal/llm/README.md) | Declarative layout, cross-platform `flock`/`LockFileEx` dual-scope locks, Schema v7 `Journal`, rebuildable sidecar index, `fork`; decoupled `projection -> wire -> {chat, responses, anthropic} -> estimate -> llm`. |
+| **L3** | [internal/surface/](internal/surface/README.md) | Immutable `HostSurfaceSnapshot`, `ModelDefaults()`, `BindingFallbackPolicy`, `SkillLoader`, `ToolPool`, `implementationHash` v7 (zero `storage`/`llm` imports). |
+| **L4** | [internal/runtime/](internal/runtime/README.md) (`prompts`, `scheduler`, `taskboard`, `tools`, `host`, `context`, `interaction`, `sideband`, `collaboration`, `execution`) | Embedded prompt assets, 5-lane tool scheduler, `TaskBoard`, `jsonschema/v6` tool gate, L4 calibration & closed-unit compaction, durable HITL channel, sideband/probe, 8 collaboration tools, 11-phase `ReActLoop`, two-phase recovery. |
+| **L5** | [internal/observation/](internal/observation/README.md) -> [internal/session/](internal/session/README.md) -> [internal/server/](internal/server/README.md) | Read-only trajectory/usage queries & 18-family `WatchStream`; private-journal session control plane & 5-verb handles; `AgentServer` lifecycle, singleflight `Close`, and atomic `UpdateSurface`. |
+
+---
+
+## Subdirectory Index & Root Package Files
+
+### Subdirectories
+
+- [internal/](internal/README.md): Compiler-enforced 6-layer acyclic internal implementation and AST DAG guard.
+- [mcp/](mcp/README.md): Standalone optional stdio MCP sub-module (`github.com/LordCasser/solaris-agent/go/mcp`, `package solarismcp`).
+- [examples/](examples/README.md): Minimal standard-library `net/http` HTTP/SSE reference server (zero `internal/` imports, outside SDK contract).
+- [scripts/](scripts/README.md): Out-of-tree Go consumer verification script ([scripts/check-package.py](scripts/check-package.py)).
+- [openspec/](openspec/README.md): Go native runtime OpenSpec constraints ([native-runtime/spec.md](openspec/specs/native-runtime/spec.md)).
+
+### Root Package Files
+
+| File | Description |
+| --- | --- |
+| [doc.go](doc.go) | Package-level documentation for `package solarisagent`, summarizing the 5 runtime layers, 11 opaque handles, and `go/mcp` boundary. |
+| [errors.go](errors.go) | `*ServiceError`, `*ModelError`, frozen model error taxonomies, prose-free diagnostic tables, and error helpers. |
+| [definitions.go](definitions.go) | `SessionSchemaVersion = 7`, frozen constants, 11 tool-output sizing constants/resolvers, tri-state `Override[T]`, declarative factories (`DefineProfile`, `DefineTool`, `DefineMCPTools`, `ValidateProvider`, `DiscoverSkills`, `EstimateInputTokens`, `UseClock`), and pure DTO re-exports. |
+| [server.go](server.go) | Opaque handles `AgentServer` (`AgentServerOptions`, `CreateAgentServer`), `SkillLoader` (`CreateSkillLoader`), and `DefaultProtocol` (`NewDefaultProtocol`, `NewDefaultProtocolWithProxy`). |
+| [session.go](session.go) | Opaque handles `Session`, `SessionInspector`, and `SidebandCommit`, plus root-boundary `SidebandOptions` and `PostToInboxResult`. |
+| [conversation.go](conversation.go) | Opaque handles `ConversationRegistry` (no `Close`) and `ConversationHandle` (unified 5 verbs, `Configure`, `Terminate`, `PostToInbox`, `WhenIdle`, `Sideband`, `Probe`, `Compact`, `Watch`, scoped read-only queries; no `Close`/`FollowUp`). |
+| [streams.go](streams.go) | Opaque handles `WatchStream`, `InteractionChannel` (with `OpenInteractionRequest`), and `InteractionSubscription`. |
+| [export_audit_test.go](export_audit_test.go) | Automated `go/types` public export audit (11 opaque handles, zero legacy aliases, zero forbidden internal leaks), constant/factory checks, and root E2E smoke test. |
+| [protocols_e2e_test.go](protocols_e2e_test.go) | Live local `httptest` E2E tests for `chat-completions`, stateless `openai-responses`, `anthropic-messages`, and single-provider multi-protocol overrides with `route_handoff`. |
+| [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 Golden G1-G3 and P1-P3 conformance suites, multi-conversation collaboration, HITL + zero-polling `WhenIdle`, `SkillLoader` live reload + `UpdateSurface` + `BindingFallback`, timeline/usage/cold-reopen checks, and review regressions. |
+| [sigkill_recovery_test.go](sigkill_recovery_test.go) | Real child-process `SIGKILL` crash recovery mid-tool/orphan-attempt two-phase recovery and multi-process `lockScope: "session"` concurrency + read-only historical `ForkSession` tests. |
+
+---
+
+## Versioning & License
+
+- **Version**: `1.1.0` (Go sub-module tags follow `go/v1.1.0` and `go/mcp/v1.1.0`; SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **License**: Proprietary / All rights reserved. See [LICENSE](LICENSE).

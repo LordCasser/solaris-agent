@@ -1,0 +1,3011 @@
+package solarisagent_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	solarisagent "github.com/LordCasser/solaris-agent/go"
+)
+
+// ==================== Local Deterministic Protocol Helpers ====================
+
+type advStaticStream struct {
+	events []solarisagent.ModelEvent
+	idx    int
+}
+
+func (s *advStaticStream) Next(context.Context) (solarisagent.ModelEvent, error) {
+	if s.idx >= len(s.events) {
+		return solarisagent.ModelEvent{}, io.EOF
+	}
+	ev := s.events[s.idx]
+	s.idx++
+	return ev, nil
+}
+
+func (s *advStaticStream) Close() error { return nil }
+
+type advFuncProtocol struct {
+	fn func(ctx context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error)
+}
+
+func (p *advFuncProtocol) Stream(ctx context.Context, req solarisagent.ModelRequest) (solarisagent.ModelStream, error) {
+	evs, err := p.fn(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &advStaticStream{events: evs}, nil
+}
+
+func textEvents(text string, inTok, outTok uint64) []solarisagent.ModelEvent {
+	return []solarisagent.ModelEvent{
+		{Kind: solarisagent.EventTextDelta, Text: text, BlockIndex: 0},
+		{
+			Kind:        solarisagent.EventDone,
+			Text:        text,
+			StopReason:  "stop",
+			Blocks:      []map[string]any{{"type": "text", "text": text}},
+			Usage:       &solarisagent.Usage{Input: &inTok, Output: &outTok},
+			FinalFields: []string{"input", "output"},
+		},
+	}
+}
+
+func toolCallEvents(calls []solarisagent.ModelToolCall, inTok, outTok uint64) []solarisagent.ModelEvent {
+	evs := make([]solarisagent.ModelEvent, 0, len(calls)+1)
+	for i := range calls {
+		tc := calls[i]
+		evs = append(evs, solarisagent.ModelEvent{
+			Kind:       solarisagent.EventToolCall,
+			BlockIndex: -1,
+			ToolCall:   &tc,
+		})
+	}
+	evs = append(evs, solarisagent.ModelEvent{
+		Kind:        solarisagent.EventDone,
+		Text:        "",
+		StopReason:  "tools",
+		Blocks:      []map[string]any{},
+		ToolCalls:   calls,
+		Usage:       &solarisagent.Usage{Input: &inTok, Output: &outTok},
+		FinalFields: []string{"input", "output"},
+	})
+	return evs
+}
+
+func findFirstUserText(req solarisagent.ModelRequest) string {
+	for _, m := range req.Messages {
+		if m["role"] == "user" {
+			if s, ok := m["content"].(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func findLastMessageText(req solarisagent.ModelRequest) (role, content string) {
+	if len(req.Messages) == 0 {
+		return "", ""
+	}
+	last := req.Messages[len(req.Messages)-1]
+	role, _ = last["role"].(string)
+	content, _ = last["content"].(string)
+	return role, content
+}
+
+func waitChan(t *testing.T, ctx context.Context, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for %s: %v", label, ctx.Err())
+	}
+}
+
+func standardProvider(models ...map[string]any) map[string]any {
+	rawModels := make([]any, len(models))
+	for i, m := range models {
+		rawModels[i] = m
+	}
+	return map[string]any{
+		"id":      "prov",
+		"type":    "chat-completions",
+		"baseUrl": "https://example.invalid/v1",
+		"auth": map[string]any{
+			"scheme":        "bearer",
+			"credentialRef": "TEST_KEY",
+		},
+		"models": rawModels,
+	}
+}
+
+// ==================== Golden Freeze Test G1 ====================
+
+func TestGoldenG1SingleEffortOmitsWireEffortAndReportsFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var (
+		mu              sync.Mutex
+		capturedEfforts []string
+	)
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			mu.Lock()
+			capturedEfforts = append(capturedEfforts, req.ReasoningEffort)
+			mu.Unlock()
+			return textEvents("g1-ok", 10, 4), nil
+		},
+	}
+
+	provider := standardProvider(map[string]any{
+		"id":               "single-high",
+		"contextTokens":    32_000,
+		"maxOutputTokens":  4_096,
+		"reasoningEfforts": []any{"high"},
+	})
+	profile, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Golden G1 single effort test.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/single-high"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "golden-g1")
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          dataDir,
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{profile},
+		DefaultProfileID: "main",
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-g1", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+
+	// Verify server.ModelDefaults() exposes defaultEffort == nil AND fallbackEffort == "high"!
+	md, err := srv.ModelDefaults()
+	if err != nil {
+		t.Fatalf("ModelDefaults: %v", err)
+	}
+	mainMD, ok := md.Profiles["main"]
+	if !ok {
+		t.Fatalf("ModelDefaults missing profile 'main': %+v", md.Profiles)
+	}
+	if mainMD.DefaultEffort != nil {
+		t.Fatalf("ModelDefaults.Profiles[main].DefaultEffort = %v, want nil", *mainMD.DefaultEffort)
+	}
+	if mainMD.FallbackEffort == nil || *mainMD.FallbackEffort != "high" {
+		t.Fatalf("ModelDefaults.Profiles[main].FallbackEffort = %v, want 'high'", mainMD.FallbackEffort)
+	}
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "g1-sess"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	mainConv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+	snap, err := mainConv.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	ab, _ := snap["activeBinding"].(map[string]any)
+	if _, hasEffort := ab["effort"]; hasEffort {
+		t.Fatalf("CreateSession MUST omit activeBinding.effort when defaultEffort unset, got %v", ab)
+	}
+
+	if _, err := mainConv.Submit(ctx, "hello g1 turn 1"); err != nil {
+		t.Fatalf("Submit Turn 1: %v", err)
+	}
+	if err := mainConv.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle Turn 1: %v", err)
+	}
+
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("Session.Close: %v", err)
+	}
+	if err := srv.Close(ctx); err != nil {
+		t.Fatalf("AgentServer.Close: %v", err)
+	}
+
+	// Cold reopen + Turn 2: effort MUST STILL be omitted both in persisted binding and on the wire!
+	srv2, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          dataDir,
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{profile},
+		DefaultProfileID: "main",
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-g1", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer reopen: %v", err)
+	}
+	defer func() { _ = srv2.Close(context.Background()) }()
+
+	sess2, err := srv2.OpenSession(ctx, "g1-sess", solarisagent.OpenSessionOptions{})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = sess2.Close(context.Background()) }()
+
+	mainConv2, err := sess2.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main) reopen: %v", err)
+	}
+	snap2, err := mainConv2.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot reopen: %v", err)
+	}
+	if ab2, _ := snap2["activeBinding"].(map[string]any); ab2["effort"] != nil {
+		t.Fatalf("cold reopen MUST NOT auto-inject activeBinding.effort, got %v", ab2)
+	}
+	if _, err := mainConv2.Submit(ctx, "hello g1 turn 2"); err != nil {
+		t.Fatalf("Submit Turn 2: %v", err)
+	}
+	if err := mainConv2.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle Turn 2: %v", err)
+	}
+
+	mu.Lock()
+	effs := slices.Clone(capturedEfforts)
+	mu.Unlock()
+	if len(effs) != 2 || effs[0] != "" || effs[1] != "" {
+		t.Fatalf("wire ReasoningEffort across 2 turns = %q, want [\"\" \"\"] (omitted)", effs)
+	}
+}
+
+// ==================== Golden Freeze Test G2 ====================
+
+func TestGoldenG2ResumeForegroundDefaultAndAtomicResumeAll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	mainEntered := make(chan struct{})
+	mainRelease := make(chan struct{})
+	wAEntered := make(chan struct{})
+	wARelease := make(chan struct{})
+
+	var mainCalls, wACalls, wBCalls atomic.Int64
+
+	gateTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "pause_gate",
+		Description: "Signals entry and waits for release",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"who": map[string]any{"type": "string"},
+			},
+		},
+		Execute: func(tctx context.Context, args any, _ solarisagent.ToolContext) (any, error) {
+			m, _ := args.(map[string]any)
+			switch m["who"] {
+			case "main":
+				close(mainEntered)
+				select {
+				case <-mainRelease:
+				case <-tctx.Done():
+					return nil, tctx.Err()
+				}
+			case "worker_a":
+				close(wAEntered)
+				select {
+				case <-wARelease:
+				case <-tctx.Done():
+					return nil, tctx.Err()
+				}
+			}
+			return map[string]any{"done": true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool pause_gate: %v", err)
+	}
+	fastTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "fast_step",
+		Description: "Immediate step tool",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(context.Context, any, solarisagent.ToolContext) (any, error) {
+			return map[string]any{"step": 1}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool fast_step: %v", err)
+	}
+
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			first := findFirstUserText(req)
+			switch {
+			case first == "RUN_MAIN":
+				if mainCalls.Add(1) == 1 {
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "cm1", Name: "pause_gate", Arguments: `{"who":"main"}`},
+					}, 30, 10), nil
+				}
+				return textEvents("main-resumed-done", 15, 5), nil
+			case first == "RUN_WA":
+				if wACalls.Add(1) == 1 {
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "ca1", Name: "pause_gate", Arguments: `{"who":"worker_a"}`},
+					}, 30, 10), nil
+				}
+				return textEvents("worker_a-resumed-done", 15, 5), nil
+			case first == "RUN_WB":
+				if wBCalls.Add(1) == 1 {
+					// Consumes 1100 confirmed tokens -> breaches worker_b's MaxSessionTokens=1000!
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "cb1", Name: "fast_step", Arguments: `{}`},
+					}, 800, 300), nil
+				}
+				return textEvents("worker_b-resumed-done", 20, 5), nil
+			default:
+				return textEvents("ok", 5, 2), nil
+			}
+		},
+	}
+
+	provider := standardProvider(
+		map[string]any{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 4_096},
+		map[string]any{"id": "alt", "contextTokens": 32_000, "maxOutputTokens": 4_096},
+	)
+	pMain, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Main profile",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/fast"},
+		Tools:        []string{"pause_gate", "fast_step"},
+		Delegation: &solarisagent.DelegationOptions{
+			AllowedProfiles: []string{"worker_host", "worker_quota"},
+			MaxDepth:        2,
+			MaxOpenChildren: 4,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile main: %v", err)
+	}
+	pWorkerHost, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker_host",
+		Instructions: "Worker host pause",
+		Models: solarisagent.ProfileModelsOptions{
+			Default: "prov/fast",
+			Allowed: []string{"prov/fast", "prov/alt"},
+		},
+		Tools: []string{"pause_gate"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile worker_host: %v", err)
+	}
+	pWorkerQuota, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker_quota",
+		Instructions: "Worker quota pause",
+		Models: solarisagent.ProfileModelsOptions{
+			Default: "prov/fast",
+			Allowed: []string{"prov/fast", "prov/alt"},
+		},
+		Tools:  []string{"fast_step"},
+		Limits: solarisagent.ProfileLimits{MaxSessionTokens: u64Ptr(1_000)},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile worker_quota: %v", err)
+	}
+
+	var rejectExecFallback atomic.Bool
+	customPolicy := solarisagent.CustomBindingFallbackPolicy(func(fbCtx solarisagent.BindingFallbackContext) (solarisagent.BindingFallbackDecision, error) {
+		if fbCtx.Phase == solarisagent.PhaseExecution && rejectExecFallback.Load() {
+			return solarisagent.RejectDecision(), nil
+		}
+		return solarisagent.FallbackDecision(), nil
+	})
+	dataDir := filepath.Join(t.TempDir(), "golden-g2")
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          dataDir,
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{pMain, pWorkerHost, pWorkerQuota},
+		DefaultProfileID: "main",
+		RegisteredTools:  []*solarisagent.ToolDefinition{gateTool, fastTool},
+		Protocol:         proto,
+		BindingFallback:  &customPolicy,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-g2", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "g2-sess"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	mainConv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+	workerA, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "worker_a",
+		ParentID:       "main",
+		ProfileID:      "worker_host",
+	})
+	if err != nil {
+		t.Fatalf("Create worker_a: %v", err)
+	}
+	workerB, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "worker_b",
+		ParentID:       "main",
+		ProfileID:      "worker_quota",
+	})
+	if err != nil {
+		t.Fatalf("Create worker_b: %v", err)
+	}
+
+	// Pause worker_a via empty interrupt (`user_interrupt`).
+	if _, err := workerA.Submit(ctx, "RUN_WA"); err != nil {
+		t.Fatalf("workerA.Submit: %v", err)
+	}
+	waitChan(t, ctx, wAEntered, "wAEntered")
+	if _, err := workerA.Interrupt(ctx, solarisagent.InterruptOptions{}); err != nil {
+		t.Fatalf("workerA.Interrupt: %v", err)
+	}
+	close(wARelease)
+	if err := workerA.WhenIdle(ctx); err != nil {
+		t.Fatalf("workerA.WhenIdle: %v", err)
+	}
+
+	// Pause worker_b via `quota_paused`.
+	if _, err := workerB.Submit(ctx, "RUN_WB"); err != nil {
+		t.Fatalf("workerB.Submit: %v", err)
+	}
+	if err := workerB.WhenIdle(ctx); err != nil {
+		t.Fatalf("workerB.WhenIdle: %v", err)
+	}
+	wbSnap, err := workerB.Snapshot()
+	if err != nil || wbSnap["lifecycle"] != string(solarisagent.LifecyclePaused) || wbSnap["pauseReason"] != string(solarisagent.PauseReasonQuotaPaused) {
+		t.Fatalf("expected worker_b paused(quota_paused), got %v err=%v", wbSnap, err)
+	}
+
+	// 1. When foreground `main` is idle and workers are paused, `session.Resume(ctx, "")` MUST inspect ONLY foreground
+	//    and return `409 not-paused { conversationId: "main", lifecycle: "idle" }` without touching workers!
+	if _, err := sess.Resume(ctx, ""); err == nil {
+		t.Fatalf("expected 409 not-paused when foreground main is idle")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 409 || se.Code != "not-paused" || se.Details["conversationId"] != "main" {
+		t.Fatalf("unexpected error for Resume(\"\") on idle foreground: %#v", err)
+	}
+
+	// 2. Now pause foreground `main` too -> `session.Resume(ctx, "")` MUST resume ONLY foreground `main`,
+	//    returning *ResumeResult and leaving BOTH `worker_a` and `worker_b` paused!
+	if _, err := mainConv.Submit(ctx, "RUN_MAIN"); err != nil {
+		t.Fatalf("mainConv.Submit: %v", err)
+	}
+	waitChan(t, ctx, mainEntered, "mainEntered")
+	if _, err := mainConv.Interrupt(ctx, solarisagent.InterruptOptions{}); err != nil {
+		t.Fatalf("mainConv.Interrupt: %v", err)
+	}
+	close(mainRelease)
+	if err := mainConv.WhenIdle(ctx); err != nil {
+		t.Fatalf("mainConv.WhenIdle: %v", err)
+	}
+
+	fgRes, err := sess.Resume(ctx, "")
+	if err != nil {
+		t.Fatalf("Resume(\"\") on paused foreground main: %v", err)
+	}
+	if fgRes.ConversationID != "main" || fgRes.Lifecycle != "active" || fgRes.TurnID == "" {
+		t.Fatalf("unexpected Resume(\"\") result: %+v", fgRes)
+	}
+	if err := mainConv.WhenIdle(ctx); err != nil {
+		t.Fatalf("mainConv.WhenIdle after resume: %v", err)
+	}
+	if resp, err := mainConv.Response(); err != nil || resp["output"] != "main-resumed-done" {
+		t.Fatalf("mainConv Response = %v err=%v", resp, err)
+	}
+	// Verify worker_a and worker_b remained untouched (`paused`).
+	for _, h := range []*solarisagent.ConversationHandle{workerA, workerB} {
+		s, err := h.Snapshot()
+		if err != nil || s["lifecycle"] != string(solarisagent.LifecyclePaused) {
+			t.Fatalf("Resume(\"\") must leave %s paused, got %v err=%v", h.ID(), s, err)
+		}
+	}
+
+	// 3. Atomic `ResumeAll(ctx)` FAILURE case (quota): `worker_b` breaches quota (1000) ->
+	//    ENTIRE batch fails with `429 session-token-quota-reached`, and ZERO conversations are mutated!
+	if _, err := sess.ResumeAll(ctx); err == nil {
+		t.Fatalf("expected ResumeAll to fail with 429 session-token-quota-reached")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 429 || se.Code != "session-token-quota-reached" {
+		t.Fatalf("unexpected ResumeAll quota error: %#v", err)
+	}
+	for _, h := range []*solarisagent.ConversationHandle{workerA, workerB} {
+		s, err := h.Snapshot()
+		if err != nil || s["lifecycle"] != string(solarisagent.LifecyclePaused) {
+			t.Fatalf("atomic ResumeAll failure MUST leave %s paused, got %v err=%v", h.ID(), s, err)
+		}
+	}
+
+	// 4. Atomic `ResumeAll(ctx)` FAILURE case (`bindingFallback` rejection):
+	//    Raise quota, configure paused `worker_b` non-waking to `prov/alt`, shrink `worker_quota` allowed models
+	//    back to `["prov/fast"]`, then reject `bindingFallback` on `PhaseExecution` -> MUST fail atomically leaving
+	//    BOTH `worker_a` and `worker_b` paused!
+	if _, err := sess.UpdateLimits(ctx, map[string]any{"maxSessionTokens": 100_000}); err != nil {
+		t.Fatalf("UpdateLimits: %v", err)
+	}
+	cfgWB, err := workerB.Configure(ctx, solarisagent.ConfigureConversationPatch{Model: "prov/alt"})
+	if err != nil || cfgWB.Applied != "immediate" || cfgWB.Lifecycle != string(solarisagent.LifecyclePaused) {
+		t.Fatalf("non-waking Configure on paused worker_b failed: %+v err=%v", cfgWB, err)
+	}
+	pWorkerQuotaShrunk, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker_quota",
+		Instructions: "Worker quota pause",
+		Models: solarisagent.ProfileModelsOptions{
+			Default: "prov/fast",
+			Allowed: []string{"prov/fast"},
+		},
+		Tools:  []string{"fast_step"},
+		Limits: solarisagent.ProfileLimits{MaxSessionTokens: u64Ptr(1_000)},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile worker_quota shrunk: %v", err)
+	}
+	if _, err := srv.UpdateSurface(ctx, solarisagent.UpdateSurfacePatch{
+		HasProfiles: true,
+		Profiles:    []*solarisagent.ProfileDefinition{pMain, pWorkerHost, pWorkerQuotaShrunk},
+	}); err != nil {
+		t.Fatalf("UpdateSurface shrink worker_quota: %v", err)
+	}
+
+	rejectExecFallback.Store(true)
+	if _, err := sess.ResumeAll(ctx); err == nil {
+		t.Fatalf("expected ResumeAll to fail atomically when worker_b bindingFallback rejects")
+	}
+	for _, h := range []*solarisagent.ConversationHandle{workerA, workerB} {
+		s, err := h.Snapshot()
+		if err != nil || s["lifecycle"] != string(solarisagent.LifecyclePaused) {
+			t.Fatalf("atomic ResumeAll bindingFallback failure MUST leave %s paused, got %v err=%v", h.ID(), s, err)
+		}
+	}
+
+	// 5. Allow bindingFallback -> `ResumeAll(ctx)` atomically falls back `worker_b` to `prov/fast` AND
+	//    resumes BOTH `worker_a` and `worker_b` in strict ASCII ascending order!
+	rejectExecFallback.Store(false)
+	allRes, err := sess.ResumeAll(ctx)
+	if err != nil {
+		t.Fatalf("ResumeAll success case: %v", err)
+	}
+	if len(allRes) != 2 || allRes[0].ConversationID != "worker_a" || allRes[1].ConversationID != "worker_b" {
+		t.Fatalf("ResumeAll expected strict ASCII order [worker_a, worker_b], got %+v", allRes)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle after ResumeAll: %v", err)
+	}
+	if rA, err := workerA.Response(); err != nil || rA["output"] != "worker_a-resumed-done" {
+		t.Fatalf("worker_a Response = %v err=%v", rA, err)
+	}
+	if rB, err := workerB.Response(); err != nil || rB["output"] != "worker_b-resumed-done" {
+		t.Fatalf("worker_b Response = %v err=%v", rB, err)
+	}
+	// Idempotent second ResumeAll with 0 paused targets returns empty slice `[]`.
+	emptyRes, err := sess.ResumeAll(ctx)
+	if err != nil || len(emptyRes) != 0 {
+		t.Fatalf("second ResumeAll expected [], got %+v err=%v", emptyRes, err)
+	}
+}
+
+// ==================== Golden Freeze Test G3 ====================
+
+func TestGoldenG3CancelPreservesPersistentAndTerminateFreesMaxOpenChildren(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	gcEntered := make(chan struct{})
+	gcBlocked := make(chan struct{})
+
+	slowTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "slow_work",
+		Description: "Blocks until cancelled",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(tctx context.Context, _ any, _ solarisagent.ToolContext) (any, error) {
+			select {
+			case <-gcEntered:
+			default:
+				close(gcEntered)
+			}
+			select {
+			case <-tctx.Done():
+				return nil, tctx.Err()
+			case <-gcBlocked:
+				return map[string]any{"done": true}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool: %v", err)
+	}
+
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			_, last := findLastMessageText(req)
+			if strings.Contains(last, "BLOCK_NOW") {
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "sw1", Name: "slow_work", Arguments: `{}`},
+				}, 10, 5), nil
+			}
+			return textEvents("reply:"+last, 10, 5), nil
+		},
+	}
+
+	provider := standardProvider(map[string]any{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 4_096})
+	pMain, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Root",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/fast"},
+		Tools:        []string{"slow_work"},
+		Delegation: &solarisagent.DelegationOptions{
+			AllowedProfiles: []string{"worker"},
+			MaxDepth:        3,
+			MaxOpenChildren: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile main: %v", err)
+	}
+	pWorker, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker",
+		Instructions: "Persistent worker",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/fast"},
+		Tools:        []string{"slow_work"},
+		Retention:    solarisagent.RetentionPersistent,
+		Delegation: &solarisagent.DelegationOptions{
+			AllowedProfiles: []string{"worker"},
+			MaxDepth:        2,
+			MaxOpenChildren: 2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile worker: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "golden-g3"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{pMain, pWorker},
+		DefaultProfileID: "main",
+		RegisteredTools:  []*solarisagent.ToolDefinition{slowTool},
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-g3", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// Verify reserved tool names and built-in tool ordering (`conversation_terminate` right after `conversation_cancel`).
+	if !solarisagent.IsReservedToolName("conversation_terminate") || !solarisagent.IsReservedToolName("conversation_close") {
+		t.Fatalf("expected both conversation_terminate and historical conversation_close to be reserved")
+	}
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "g3-sess"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	mainTools, err := sess.ListTools("main", nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	toolNames := make([]string, len(mainTools))
+	for i, entry := range mainTools {
+		toolNames[i] = entry.Name
+	}
+	if slices.Contains(toolNames, "conversation_close") {
+		t.Fatalf("legacy tool conversation_close MUST NOT be mounted: %v", toolNames)
+	}
+	cancelIdx := slices.Index(toolNames, "conversation_cancel")
+	if cancelIdx < 0 || cancelIdx+1 >= len(toolNames) || toolNames[cancelIdx+1] != "conversation_terminate" {
+		t.Fatalf("expected conversation_terminate immediately after conversation_cancel, got %v", toolNames)
+	}
+
+	// Create persistent child `c1` under `main` (fills MaxOpenChildren = 1) and grandchild `gc1` under `c1`.
+	c1, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "c1",
+		ParentID:       "main",
+		ProfileID:      "worker",
+	})
+	if err != nil {
+		t.Fatalf("Create c1: %v", err)
+	}
+	gc1, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "gc1",
+		ParentID:       "c1",
+		ProfileID:      "worker",
+	})
+	if err != nil {
+		t.Fatalf("Create gc1: %v", err)
+	}
+
+	// Attempting to create `c2` under `main` MUST fail with `409 max-open-children { parentId: "main", limit: 1 }`.
+	if _, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "c2",
+		ParentID:       "main",
+		ProfileID:      "worker",
+	}); err == nil {
+		t.Fatalf("expected 409 max-open-children for c2")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 409 || se.Code != "max-open-children" {
+		t.Fatalf("unexpected max-open-children error: %#v", err)
+	}
+
+	// Start active blocking work on `gc1`, then `c1.Cancel(ctx, CascadeChildren: true)`:
+	// MUST stop `gc1` without closing persistent `c1` or `gc1`!
+	if _, err := gc1.Submit(ctx, "BLOCK_NOW"); err != nil {
+		t.Fatalf("gc1.Submit: %v", err)
+	}
+	select {
+	case <-gcEntered:
+	case <-ctx.Done():
+		turns, _ := gc1.Turns()
+		facts, _ := gc1.ToolFacts()
+		t.Fatalf("timed out waiting for gcEntered; turns=%v facts=%v", turns, facts)
+	}
+	if _, err := c1.Cancel(ctx, solarisagent.CancelOptions{CascadeChildren: boolPtr(true)}); err != nil {
+		t.Fatalf("c1.Cancel: %v", err)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle after Cancel: %v", err)
+	}
+	c1Snap, err := c1.Snapshot()
+	if err != nil || c1Snap["lifecycle"] != string(solarisagent.LifecycleIdle) {
+		t.Fatalf("Cancel MUST preserve persistent c1 as idle, got %v err=%v", c1Snap, err)
+	}
+	gc1Snap, err := gc1.Snapshot()
+	if err != nil || gc1Snap["lifecycle"] != string(solarisagent.LifecycleIdle) {
+		t.Fatalf("Cancel cascade MUST preserve persistent gc1 as idle, got %v err=%v", gc1Snap, err)
+	}
+
+	// Persistent `c1` can still accept new submissions after Cancel!
+	if _, err := c1.Submit(ctx, "alive-after-cancel"); err != nil {
+		t.Fatalf("c1.Submit after Cancel: %v", err)
+	}
+	if err := c1.WhenIdle(ctx); err != nil {
+		t.Fatalf("c1.WhenIdle after resubmit: %v", err)
+	}
+	if r, err := c1.Response(); err != nil || r["output"] != "reply:alive-after-cancel" {
+		t.Fatalf("c1 Response after Cancel = %v err=%v", r, err)
+	}
+
+	// Calling `Terminate` on root `"main"` MUST return `409 cannot-close-root`!
+	mainConv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+	if _, err := mainConv.Terminate(ctx); err == nil {
+		t.Fatalf("expected 409 cannot-close-root on main.Terminate")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 409 || se.Code != "cannot-close-root" {
+		t.Fatalf("unexpected root Terminate error: %#v", err)
+	}
+
+	// `c1.Terminate(ctx)` closes the entire subtree (`c1` + `gc1`), rejects future submit,
+	// AND frees `maxOpenChildren` slot so `c2` immediately spawns!
+	termRes, err := c1.Terminate(ctx)
+	if err != nil {
+		t.Fatalf("c1.Terminate: %v", err)
+	}
+	if termRes.Lifecycle != "closed" || termRes.ClosedSubtreeCount != 2 || termRes.ClosedAt == "" || termRes.AlreadyClosed {
+		t.Fatalf("unexpected TerminateResult: %+v", termRes)
+	}
+	if _, err := c1.Submit(ctx, "after-terminate"); err == nil {
+		t.Fatalf("expected 409 conversation-closed on Submit after Terminate")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 409 || se.Code != "conversation-closed" {
+		t.Fatalf("unexpected Submit-after-Terminate error: %#v", err)
+	}
+
+	c2, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "c2",
+		ParentID:       "main",
+		ProfileID:      "worker",
+	})
+	if err != nil {
+		t.Fatalf("Create c2 after Terminate freed slot: %v", err)
+	}
+	if c2.ID() != "c2" {
+		t.Fatalf("c2.ID() = %q, want c2", c2.ID())
+	}
+	close(gcBlocked)
+}
+
+// ==================== Multi-Conversation Collaboration Suite ====================
+
+var p1RefRegex = regexp.MustCompile(`p1\.[0-9a-f]{64}`)
+
+func TestE2EMultiConversationCollaborationFullSuite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	var (
+		mu              sync.Mutex
+		artifactRefSeen string
+		mainSteps       atomic.Int64
+		idleChildSteps  atomic.Int64
+		cancelEntered   = make(chan struct{})
+		wIdleAskDone    = make(chan struct{})
+		cyc1Entered     = make(chan struct{})
+		cyc2Entered     = make(chan struct{})
+		cycDeadlockSeen atomic.Bool
+	)
+
+	bigTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "emit_large_report",
+		Description: "Produces an oversized report offloaded to p1.<sha256> artifact",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(context.Context, any, solarisagent.ToolContext) (any, error) {
+			return map[string]any{
+				"a_marker": "SECRET_ARTIFACT_PAYLOAD_MARKER_999",
+				"body":     strings.Repeat("0123456789abcdef", 1200), // ~19.2 KiB > 12,800 B limit on 32k model!
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool emit_large_report: %v", err)
+	}
+	blockTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "hold_for_cancel",
+		Description: "Blocks until cancelled by conversation_cancel",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(tctx context.Context, _ any, _ solarisagent.ToolContext) (any, error) {
+			select {
+			case <-cancelEntered:
+			default:
+				close(cancelEntered)
+			}
+			<-tctx.Done()
+			return nil, tctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool hold_for_cancel: %v", err)
+	}
+
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			firstUser := findFirstUserText(req)
+			lastRole, lastContent := findLastMessageText(req)
+			allJSON := mustJSON(t, req.Messages)
+
+			// Detect sideband `conversation_ask` calls strictly by the peer consultation prompt envelope.
+			if strings.Contains(lastContent, "<peer_consultation") && strings.Contains(lastContent, "ASK_MAIN_CONTEXT") {
+				return textEvents("MAIN_ANSWER_FROM_SIDEBAND", 10, 5), nil
+			}
+
+			switch {
+			// Orchestrator (`main`) driving spawn (with & without prompt), configure, delegate, observe, send+artifact, cancel, terminate.
+			case strings.Contains(firstUser, "ORCHESTRATE_ALL"):
+				n := mainSteps.Add(1)
+				switch n {
+				case 1:
+					// Produce oversized report -> p1.<sha256>, spawn idle child `w_idle` (no prompt), and spawn prompted child `w_prompt`.
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "tc_big", Name: "emit_large_report", Arguments: `{}`},
+						{ID: "tc_sp_idle", Name: "conversation_spawn", Arguments: `{"profileId":"worker","conversationId":"w_idle","retention":"persistent"}`},
+						{ID: "tc_sp_prompt", Name: "conversation_spawn", Arguments: `{"profileId":"worker","conversationId":"w_prompt","retention":"persistent","prompt":"PROMPTED_CHILD_TASK"}`},
+					}, 20, 10), nil
+				case 2:
+					// Extract the p1.<sha256> ref from the tool receipt of `emit_large_report`.
+					ref := p1RefRegex.FindString(allJSON)
+					if ref == "" {
+						return textEvents("ERROR_NO_P1_REF", 10, 5), nil
+					}
+					mu.Lock()
+					artifactRefSeen = ref
+					mu.Unlock()
+					// Configure `w_idle`, formally delegate a task to `w_idle` (which will ask `main` without deadlock!),
+					// and observe `w_prompt` (wait=true).
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "tc_cfg", Name: "conversation_configure", Arguments: `{"targetId":"w_idle","model":"prov/alt","effort":"low"}`},
+						{ID: "tc_del", Name: "conversation_delegate", Arguments: `{"targetId":"w_idle","prompt":"DELEGATED_ASK_PARENT"}`},
+						{ID: "tc_obs_p", Name: "conversation_observe", Arguments: `{"conversationIds":["w_prompt"],"wait":true,"timeoutMs":5000}`},
+					}, 20, 10), nil
+				case 3:
+					// Wait until w_idle has completed its read-only conversation_ask on main (releasing ask lease),
+					// then observe w_idle (wait=true) to confirm delegated turn settlement cleanly!
+					select {
+					case <-wIdleAskDone:
+					case <-time.After(3 * time.Second):
+					}
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "tc_obs_i", Name: "conversation_observe", Arguments: `{"conversationIds":["w_idle"],"wait":true,"timeoutMs":5000}`},
+					}, 20, 10), nil
+				case 4:
+					// Transfer `p1.<sha256>` artifact to `w_idle` via `conversation_send(autoWake: true)`,
+					// AND spawn `w_cancel` to test `conversation_cancel` & `conversation_terminate`.
+					mu.Lock()
+					ref := artifactRefSeen
+					mu.Unlock()
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "tc_send", Name: "conversation_send", Arguments: fmt.Sprintf(`{"targetId":"w_idle","content":"READ_THE_ARTIFACT %s","autoWake":true,"artifactRefs":[%q]}`, ref, ref)},
+						{ID: "tc_sp_cancel", Name: "conversation_spawn", Arguments: `{"profileId":"worker","conversationId":"w_cancel","retention":"persistent","prompt":"BLOCK_FOR_CANCEL"}`},
+					}, 20, 10), nil
+				case 5:
+					// Wait until w_cancel enters hold_for_cancel, then call conversation_cancel followed by wait for w_idle!
+					select {
+					case <-cancelEntered:
+					case <-time.After(3 * time.Second):
+					}
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "tc_can", Name: "conversation_cancel", Arguments: `{"targetId":"w_cancel"}`},
+						{ID: "tc_obs2", Name: "conversation_observe", Arguments: `{"conversationIds":["w_idle"],"wait":true,"timeoutMs":5000}`},
+					}, 20, 10), nil
+				case 6:
+					// Terminate `w_prompt` permanently via `conversation_terminate`!
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "tc_term", Name: "conversation_terminate", Arguments: `{"targetId":"w_prompt"}`},
+					}, 20, 10), nil
+				default:
+					return textEvents("ORCHESTRATION_COMPLETE", 15, 5), nil
+				}
+
+			case strings.Contains(firstUser, "PROMPTED_CHILD_TASK"):
+				return textEvents("PROMPTED_CHILD_DONE", 10, 5), nil
+
+			case strings.Contains(firstUser, "BLOCK_FOR_CANCEL"):
+				if lastRole == "tool" {
+					return textEvents("CANCEL_STOPPED", 5, 2), nil
+				}
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "tc_blk", Name: "hold_for_cancel", Arguments: `{}`},
+				}, 10, 5), nil
+
+			// `w_idle`: Turn 1 is delegated (`DELEGATED_ASK_PARENT`) -> calls `conversation_ask` on `main` without deadlock!
+			//           Turn 2 is inbox wake (`READ_THE_ARTIFACT p1.<sha256>`) -> calls `read_artifact` on transferred ref!
+			case strings.Contains(allJSON, "READ_THE_ARTIFACT"):
+				if lastRole == "tool" && strings.Contains(lastContent, "SECRET_ARTIFACT_PAYLOAD_MARKER_999") {
+					return textEvents("ARTIFACT_VERIFIED_OK", 10, 5), nil
+				}
+				ref := p1RefRegex.FindString(allJSON)
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "tc_ra", Name: "read_artifact", Arguments: fmt.Sprintf(`{"artifactRef":%q,"offset":0,"limit":256}`, ref)},
+				}, 10, 5), nil
+
+			case strings.Contains(allJSON, "DELEGATED_ASK_PARENT"):
+				if idleChildSteps.Add(1) == 1 {
+					return toolCallEvents([]solarisagent.ModelToolCall{
+						{ID: "tc_ask", Name: "conversation_ask", Arguments: `{"targetId":"main","question":"ASK_MAIN_CONTEXT"}`},
+					}, 10, 5), nil
+				}
+				select {
+				case <-wIdleAskDone:
+				default:
+					close(wIdleAskDone)
+				}
+				if strings.Contains(allJSON, "MAIN_ANSWER_FROM_SIDEBAND") {
+					return textEvents("DELEGATED_GOT_MAIN_ANSWER", 10, 5), nil
+				}
+				return textEvents("DELEGATED_MISSING_ANSWER", 10, 5), nil
+
+			// Deadlock cycle test: `w_cyc1` and `w_cyc2` mutually call `conversation_observe(wait=true)`.
+			case strings.Contains(firstUser, "CYCLE_1"):
+				if lastRole == "tool" {
+					if strings.Contains(lastContent, "deadlock-detected") {
+						cycDeadlockSeen.Store(true)
+					}
+					return textEvents("CYCLE_1_DONE", 5, 2), nil
+				}
+				select {
+				case <-cyc1Entered:
+				default:
+					close(cyc1Entered)
+				}
+				<-cyc2Entered
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "tc_c1", Name: "conversation_observe", Arguments: `{"conversationIds":["w_cyc2"],"wait":true,"timeoutMs":5000}`},
+				}, 10, 5), nil
+
+			case strings.Contains(firstUser, "CYCLE_2"):
+				if lastRole == "tool" {
+					if strings.Contains(lastContent, "deadlock-detected") {
+						cycDeadlockSeen.Store(true)
+					}
+					return textEvents("CYCLE_2_DONE", 5, 2), nil
+				}
+				select {
+				case <-cyc2Entered:
+				default:
+					close(cyc2Entered)
+				}
+				<-cyc1Entered
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "tc_c2", Name: "conversation_observe", Arguments: `{"conversationIds":["w_cyc1"],"wait":true,"timeoutMs":5000}`},
+				}, 10, 5), nil
+
+			default:
+				return textEvents("fallback-ok", 5, 2), nil
+			}
+		},
+	}
+
+	// 32,000-token context window: ResolveSingleToolOutputLimit == 12,800 bytes -> 19.2 KiB report offloads cleanly to p1.<sha256>.
+	provider := standardProvider(
+		map[string]any{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 4_096, "reasoningEfforts": []any{"low", "high"}},
+		map[string]any{"id": "alt", "contextTokens": 32_000, "maxOutputTokens": 4_096, "reasoningEfforts": []any{"low", "high"}},
+	)
+	pMain, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Collaboration orchestrator",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/fast", Allowed: []string{"prov/fast", "prov/alt"}},
+		Tools:        []string{"emit_large_report", "hold_for_cancel"},
+		Delegation: &solarisagent.DelegationOptions{
+			AllowedProfiles:    []string{"worker"},
+			MaxDepth:           3,
+			MaxOpenChildren:    6,
+			AllowCommunication: boolPtr(true),
+			AllowConfigure:     boolPtr(true),
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile main: %v", err)
+	}
+	pWorker, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker",
+		Instructions: "Collaboration worker",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/fast", Allowed: []string{"prov/fast", "prov/alt"}},
+		Tools:        []string{"hold_for_cancel"},
+		Retention:    solarisagent.RetentionPersistent,
+		Delegation: &solarisagent.DelegationOptions{
+			AllowedProfiles:    []string{"worker"},
+			MaxDepth:           2,
+			MaxOpenChildren:    4,
+			AllowCommunication: boolPtr(true),
+			AllowConfigure:     boolPtr(true),
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile worker: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "collab-e2e"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{pMain, pWorker},
+		DefaultProfileID: "main",
+		RegisteredTools:  []*solarisagent.ToolDefinition{bigTool, blockTool},
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-collab", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "collab-1"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	if _, err := sess.Submit(ctx, "main", "ORCHESTRATE_ALL"); err != nil {
+		t.Fatalf("Submit ORCHESTRATE_ALL: %v", err)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle ORCHESTRATE_ALL: %v", err)
+	}
+
+	// Verify main orchestration completed cleanly.
+	mainResp, err := sess.LastResponse("main")
+	if err != nil || mainResp["output"] != "ORCHESTRATION_COMPLETE" {
+		turns, _ := sess.Turns("main")
+		facts, _ := sess.ToolFacts("main")
+		t.Fatalf("main LastResponse = %v err=%v\nturns=%v\nfacts=%v", mainResp, err, turns, facts)
+	}
+
+	// Verify `w_idle` got configured to `prov/alt` + `low`, executed dedicated delegated Turn 1 (asking parent without deadlock!)
+	// AND inbox-woken Turn 2 reading transferred `p1.<sha256>` artifact!
+	wIdle, err := sess.Conversation("w_idle")
+	if err != nil {
+		t.Fatalf("Conversation(w_idle): %v", err)
+	}
+	wIdleSnap, err := wIdle.Snapshot()
+	if err != nil {
+		t.Fatalf("w_idle Snapshot: %v", err)
+	}
+	wIdleBinding, _ := wIdleSnap["activeBinding"].(map[string]any)
+	if wIdleBinding["model"] != "prov/alt" || wIdleBinding["effort"] != "low" {
+		t.Fatalf("w_idle activeBinding after conversation_configure = %v", wIdleBinding)
+	}
+	wIdleTurns, err := wIdle.Turns()
+	if err != nil || len(wIdleTurns) < 2 {
+		mainFacts, _ := sess.ToolFacts("main")
+		wIdleMsgs, _ := wIdle.Messages()
+		t.Fatalf("expected >= 2 dedicated turns on w_idle (1 delegation + 1 inbox wake), got %d err=%v\nmainFacts=%v\nwIdleTurns=%v\nwIdleMsgs=%v",
+			len(wIdleTurns), err, mainFacts, wIdleTurns, wIdleMsgs)
+	}
+	if wIdleTurns[0]["output"] != "DELEGATED_GOT_MAIN_ANSWER" {
+		t.Fatalf("w_idle delegated Turn 0 output = %v, want DELEGATED_GOT_MAIN_ANSWER", wIdleTurns[0]["output"])
+	}
+	if wIdleTurns[len(wIdleTurns)-1]["output"] != "ARTIFACT_VERIFIED_OK" {
+		wIdleFacts, _ := wIdle.ToolFacts()
+		t.Fatalf("w_idle artifact read Turn output = %v, want ARTIFACT_VERIFIED_OK\nwIdleTurns=%v\nwIdleFacts=%v",
+			wIdleTurns[len(wIdleTurns)-1]["output"], wIdleTurns, wIdleFacts)
+	}
+
+	// Verify `w_cancel` was cancelled without being closed (remains persistent `idle`).
+	wCancel, err := sess.Conversation("w_cancel")
+	if err != nil {
+		t.Fatalf("Conversation(w_cancel): %v", err)
+	}
+	if s, err := wCancel.Snapshot(); err != nil || s["lifecycle"] != string(solarisagent.LifecycleIdle) {
+		t.Fatalf("w_cancel after conversation_cancel = %v err=%v, want idle", s, err)
+	}
+
+	// Verify `w_prompt` was permanently terminated via `conversation_terminate` (`lifecycle == "closed"`).
+	wPrompt, err := sess.Conversation("w_prompt")
+	if err != nil {
+		t.Fatalf("Conversation(w_prompt): %v", err)
+	}
+	if s, err := wPrompt.Snapshot(); err != nil || s["lifecycle"] != string(solarisagent.LifecycleClosed) {
+		t.Fatalf("w_prompt after conversation_terminate = %v err=%v, want closed", s, err)
+	}
+
+	// Now verify mutual `conversation_observe(wait=true)` cycle triggers `409 deadlock-detected`!
+	wCyc1, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "w_cyc1",
+		ParentID:       "main",
+		ProfileID:      "worker",
+	})
+	if err != nil {
+		t.Fatalf("Create w_cyc1: %v", err)
+	}
+	wCyc2, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "w_cyc2",
+		ParentID:       "main",
+		ProfileID:      "worker",
+	})
+	if err != nil {
+		t.Fatalf("Create w_cyc2: %v", err)
+	}
+	if _, err := wCyc1.Submit(ctx, "CYCLE_1"); err != nil {
+		t.Fatalf("wCyc1.Submit: %v", err)
+	}
+	if _, err := wCyc2.Submit(ctx, "CYCLE_2"); err != nil {
+		t.Fatalf("wCyc2.Submit: %v", err)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle after deadlock cycle: %v", err)
+	}
+	if !cycDeadlockSeen.Load() {
+		t.Fatalf("expected mutual conversation_observe(wait=true) cycle to fail with deadlock-detected")
+	}
+}
+
+// ==================== HITL ask_user + tool_approval & Zero-Polling WhenIdle ====================
+
+func TestE2EHITLInteractionsAndZeroPollingWhenIdle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	var (
+		approvedRan atomic.Int64
+		mainSteps   atomic.Int64
+		busyEntered = make(chan struct{})
+		busyRelease = make(chan struct{})
+	)
+
+	riskyTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:           "deploy_prod",
+		Description:    "Requires human approval",
+		Parameters:     map[string]any{"type": "object"},
+		ApprovalPolicy: solarisagent.ApprovalPolicyAlways,
+		Execute: func(context.Context, any, solarisagent.ToolContext) (any, error) {
+			approvedRan.Add(1)
+			return map[string]any{"deployed": "v1.0.0"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool deploy_prod: %v", err)
+	}
+	busyTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "busy_sibling_tool",
+		Description: "Holds sibling busy while main checks WhenIdle",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(tctx context.Context, _ any, _ solarisagent.ToolContext) (any, error) {
+			close(busyEntered)
+			select {
+			case <-busyRelease:
+				return map[string]any{"ok": true}, nil
+			case <-tctx.Done():
+				return nil, tctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool busy_sibling_tool: %v", err)
+	}
+
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			first := findFirstUserText(req)
+			if first == "BUSY_SIBLING" {
+				lastRole, _ := findLastMessageText(req)
+				if lastRole == "tool" {
+					return textEvents("sibling-done", 10, 5), nil
+				}
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "sb1", Name: "busy_sibling_tool", Arguments: `{}`},
+				}, 10, 5), nil
+			}
+			n := mainSteps.Add(1)
+			switch n {
+			case 1:
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "au1", Name: "ask_user", Arguments: `{"question":"Proceed with deploy?"}`},
+				}, 10, 5), nil
+			case 2:
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "dp1", Name: "deploy_prod", Arguments: `{}`},
+				}, 10, 5), nil
+			default:
+				all := mustJSON(t, req.Messages)
+				if strings.Contains(all, "YES_SHIP_IT") && strings.Contains(all, "v1.0.0") {
+					return textEvents("HITL_BOTH_RESOLVED", 10, 5), nil
+				}
+				return textEvents("HITL_MISSING_DATA", 10, 5), nil
+			}
+		},
+	}
+
+	provider := standardProvider(map[string]any{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 4_096})
+	pMain, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "HITL test",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/fast"},
+		Tools:        []string{"deploy_prod", "busy_sibling_tool"},
+		HumanInteraction: &solarisagent.HumanInteractionOptions{
+			AllowAskUser:      true,
+			AskTimeoutMS:      u64Ptr(30_000),
+			ApprovalTimeoutMS: u64Ptr(30_000),
+		},
+		Delegation: &solarisagent.DelegationOptions{
+			AllowedProfiles: []string{"main"},
+			MaxDepth:        2,
+			MaxOpenChildren: 2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "hitl-e2e"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{pMain},
+		DefaultProfileID: "main",
+		RegisteredTools:  []*solarisagent.ToolDefinition{riskyTool, busyTool},
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-hitl", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "hitl-1"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	// Subscribe to InteractionChannel using Go 1.24 `Events(ctx)` iter.Seq2 and resolve both `ask_user` & `tool_approval`!
+	sub, err := sess.Interactions().Subscribe(ctx, solarisagent.InteractionSubscribeOptions{ReplayPending: true})
+	if err != nil {
+		t.Fatalf("Interactions.Subscribe: %v", err)
+	}
+	var (
+		resolvedCount atomic.Int64
+		subErrCh      = make(chan error, 1)
+	)
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+	go func() {
+		for rec, err := range sub.Events(subCtx) {
+			if err != nil {
+				if subCtx.Err() == nil {
+					subErrCh <- err
+				}
+				return
+			}
+			if rec.Status != solarisagent.InteractionStatusPending {
+				continue
+			}
+			switch rec.Kind {
+			case solarisagent.InteractionKindAskUser:
+				if _, rErr := sess.Interactions().Resolve(ctx, rec.InteractionID, solarisagent.InteractionResolution{
+					"answer": "YES_SHIP_IT",
+				}); rErr != nil {
+					subErrCh <- rErr
+					return
+				}
+				resolvedCount.Add(1)
+			case solarisagent.InteractionKindToolApproval:
+				if _, rErr := sess.Interactions().Resolve(ctx, rec.InteractionID, solarisagent.InteractionResolution{
+					"approved": true,
+				}); rErr != nil {
+					subErrCh <- rErr
+					return
+				}
+				resolvedCount.Add(1)
+			}
+		}
+	}()
+
+	if _, err := sess.Submit(ctx, "main", "Run ask_user and deploy_prod"); err != nil {
+		t.Fatalf("Submit HITL turn: %v", err)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle HITL turn: %v", err)
+	}
+	subCancel()
+	_ = sub.Close()
+	select {
+	case sErr := <-subErrCh:
+		t.Fatalf("interaction subscriber error: %v", sErr)
+	default:
+	}
+
+	if resolvedCount.Load() != 2 || approvedRan.Load() != 1 {
+		t.Fatalf("expected 2 HITL resolutions and 1 approved tool run, got resolved=%d ran=%d", resolvedCount.Load(), approvedRan.Load())
+	}
+	if r, err := sess.LastResponse("main"); err != nil || r["output"] != "HITL_BOTH_RESOLVED" {
+		t.Fatalf("HITL LastResponse = %v err=%v", r, err)
+	}
+
+	// Zero-polling `WhenIdle` timeout (`408 timeout` wrapping `context.DeadlineExceeded`) + sibling isolation!
+	busyChild, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ConversationID: "worker_busy",
+		ParentID:       "main",
+		ProfileID:      "main",
+	})
+	if err != nil {
+		t.Fatalf("Create worker_busy: %v", err)
+	}
+	if _, err := busyChild.Submit(ctx, "BUSY_SIBLING"); err != nil {
+		t.Fatalf("busyChild.Submit: %v", err)
+	}
+	waitChan(t, ctx, busyEntered, "busyEntered")
+
+	// 1. Session-wide WhenIdle with short timeout MUST return `408 timeout` wrapping `context.DeadlineExceeded`!
+	shortCtx, shortCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer shortCancel()
+	waitErr := sess.WhenIdle(shortCtx)
+	if waitErr == nil {
+		t.Fatalf("expected WhenIdle timeout error while worker_busy is running")
+	}
+	if !errors.Is(waitErr, context.DeadlineExceeded) {
+		t.Fatalf("expected WhenIdle timeout error to wrap context.DeadlineExceeded, got %v", waitErr)
+	}
+	if se, ok := solarisagent.AsServiceError(waitErr); !ok || se.Status != 408 || se.Code != "timeout" {
+		t.Fatalf("expected 408 timeout ServiceError, got %#v", waitErr)
+	}
+
+	// 2. Per-conversation `mainConv.WhenIdle` & `sess.WhenConversationIdle("main")` MUST return IMMEDIATELY
+	//    despite busy sibling `worker_busy`!
+	mainConv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+	fastCtx, fastCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer fastCancel()
+	if err := mainConv.WhenIdle(fastCtx); err != nil {
+		t.Fatalf("mainConv.WhenIdle blocked by busy sibling: %v", err)
+	}
+	if err := sess.WhenConversationIdle(fastCtx, "main"); err != nil {
+		t.Fatalf("WhenConversationIdle(main) blocked by busy sibling: %v", err)
+	}
+
+	close(busyRelease)
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle after releasing sibling: %v", err)
+	}
+}
+
+// ==================== SkillLoader Live Reload + Surface Shrink & BindingFallback ====================
+
+func writeSkillMD(t *testing.T, root, relDir, name, desc, body string) {
+	t.Helper()
+	dir := filepath.Join(root, relDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir skill dir: %v", err)
+	}
+	content := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", name, desc, body)
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+}
+
+func TestE2ESkillLoaderLiveReloadAndSurfaceShrinkBindingFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// --- Part A: SkillLoader live directory reload + 409 skill-loader-managed + search_skills / load_skill ---
+	skillRoot := filepath.Join(t.TempDir(), "skills")
+	writeSkillMD(t, skillRoot, "ops-deploy", "ops-deploy", "Production deployment checklist", "Step 1: Verify smoke tests.")
+
+	loader, err := solarisagent.CreateSkillLoader(solarisagent.SkillLoaderOptions{
+		Roots: []string{skillRoot},
+	})
+	if err != nil {
+		t.Fatalf("CreateSkillLoader: %v", err)
+	}
+	defer func() { _ = loader.Close(context.Background()) }()
+
+	var skillSteps atomic.Int64
+	skillProto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			switch skillSteps.Add(1) {
+			case 1:
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "ss1", Name: "search_skills", Arguments: `{"query":"deployment"}`},
+				}, 10, 5), nil
+			case 2:
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "ls1", Name: "load_skill", Arguments: `{"id":"ops-deploy"}`},
+				}, 10, 5), nil
+			default:
+				all := mustJSON(t, req.Messages)
+				if strings.Contains(all, "Step 1: Verify smoke tests.") {
+					return textEvents("SKILL_LOADED_OK", 10, 5), nil
+				}
+				return textEvents("SKILL_MISSING_BODY", 10, 5), nil
+			}
+		},
+	}
+
+	provider := standardProvider(
+		map[string]any{"id": "primary", "contextTokens": 32_000, "maxOutputTokens": 4_096},
+		map[string]any{"id": "secondary", "contextTokens": 32_000, "maxOutputTokens": 4_096},
+	)
+	pSkill, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Skill loader test",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/primary"},
+		Knowledge: &solarisagent.KnowledgeOptions{
+			AllowedSkills: []string{"*"},
+			Disclosure:    solarisagent.SkillDisclosureSearchOnly,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile skill: %v", err)
+	}
+
+	srvLoader, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "skill-loader-srv"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{pSkill},
+		DefaultProfileID: "main",
+		SkillLoader:      loader,
+		Protocol:         skillProto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-skill", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer with SkillLoader: %v", err)
+	}
+	defer func() { _ = srvLoader.Close(context.Background()) }()
+
+	// External UpdateSurface patching Skills MUST fail with `409 skill-loader-managed`!
+	if _, err := srvLoader.UpdateSurface(ctx, solarisagent.UpdateSurfacePatch{
+		HasSkills: true,
+		Skills:    []solarisagent.SkillDefinition{{ID: "external-sk", Description: "nope", Body: "nope"}},
+	}); err == nil {
+		t.Fatalf("expected 409 skill-loader-managed on external Skills patch")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 409 || se.Code != "skill-loader-managed" {
+		t.Fatalf("unexpected skill-loader-managed error: %#v", err)
+	}
+
+	sessLoader, err := srvLoader.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "skill-1"})
+	if err != nil {
+		t.Fatalf("CreateSession skill-1: %v", err)
+	}
+	defer func() { _ = sessLoader.Close(context.Background()) }()
+
+	watchSkill, err := sessLoader.Watch(ctx, solarisagent.WatchOptions{})
+	if err != nil {
+		t.Fatalf("Watch skill-1: %v", err)
+	}
+	skillWC := startWatchCollector(ctx, watchSkill)
+
+	// Run `search_skills` + `load_skill` live in a turn!
+	if _, err := sessLoader.Submit(ctx, "main", "Find and load deploy skill"); err != nil {
+		t.Fatalf("Submit skill turn: %v", err)
+	}
+	if err := sessLoader.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle skill turn: %v", err)
+	}
+	if r, err := sessLoader.LastResponse("main"); err != nil || r["output"] != "SKILL_LOADED_OK" {
+		t.Fatalf("skill turn LastResponse = %v err=%v", r, err)
+	}
+
+	// Add a brand-new SKILL.md on disk and live reload!
+	writeSkillMD(t, skillRoot, "ops-rollback", "ops-rollback", "Emergency rollback guide", "Revert immediately.")
+	reloadRes, err := loader.Reload(ctx)
+	if err != nil {
+		t.Fatalf("SkillLoader.Reload: %v", err)
+	}
+	if !reloadRes.Changed || !slices.Contains(reloadRes.Added, "ops-rollback") {
+		t.Fatalf("unexpected SkillReloadResult: %+v", reloadRes)
+	}
+	if list, err := srvLoader.ListSkills(""); err != nil || len(list) != 2 {
+		t.Fatalf("ListSkills after reload = %+v err=%v", list, err)
+	}
+
+	skillWC.waitUntil(ctx, func(evs []solarisagent.WatchEvent) bool {
+		for _, ev := range evs {
+			if ev["type"] == solarisagent.WatchEventTypeSkillsChanged {
+				return true
+			}
+		}
+		return false
+	})
+	skillEvents, wErr := skillWC.stop()
+	if wErr != nil {
+		t.Fatalf("WatchStream error: %v", wErr)
+	}
+	var sawLoaderSkillsChanged bool
+	for _, ev := range skillEvents {
+		if ev["type"] == solarisagent.WatchEventTypeSkillsChanged {
+			sawLoaderSkillsChanged = true
+		}
+	}
+	if !sawLoaderSkillsChanged {
+		t.Fatalf("expected skills_changed WatchEvent on SkillLoader.Reload, got %d events", len(skillEvents))
+	}
+
+	// --- Part B: Non-loader UpdateSurface live shrink + BindingFallback (Fallback vs Strict) + tools_changed & skills_changed ---
+	t1, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "tool_keep",
+		Description: "Kept tool",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(context.Context, any, solarisagent.ToolContext) (any, error) {
+			return map[string]any{"ok": true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool tool_keep: %v", err)
+	}
+	t2, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "tool_drop",
+		Description: "Dropped tool",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(context.Context, any, solarisagent.ToolContext) (any, error) {
+			return map[string]any{"ok": true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool tool_drop: %v", err)
+	}
+
+	makeShrinkProfile := func(allowed []string, toolNames []string) *solarisagent.ProfileDefinition {
+		p, pErr := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+			ID:           "main",
+			Instructions: "Shrink test",
+			Models: solarisagent.ProfileModelsOptions{
+				Default: "prov/primary",
+				Allowed: allowed,
+			},
+			Tools: toolNames,
+			Knowledge: &solarisagent.KnowledgeOptions{
+				AllowedSkills: []string{"*"},
+			},
+		})
+		if pErr != nil {
+			t.Fatalf("DefineProfile shrink: %v", pErr)
+		}
+		return p
+	}
+
+	// 1. Strict policy rejects shrinking away `prov/secondary` while open session conversation is bound to `prov/secondary`!
+	strictPol := solarisagent.StrictBindingFallbackPolicy()
+	srvStrict, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "shrink-strict"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{makeShrinkProfile([]string{"prov/primary", "prov/secondary"}, []string{"tool_keep", "tool_drop"})},
+		DefaultProfileID: "main",
+		RegisteredTools:  []*solarisagent.ToolDefinition{t1, t2},
+		BindingFallback:  &strictPol,
+		Protocol: &advFuncProtocol{fn: func(context.Context, solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			return textEvents("ok", 5, 2), nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer strict: %v", err)
+	}
+	defer func() { _ = srvStrict.Close(context.Background()) }()
+
+	sessStrict, err := srvStrict.CreateSession(ctx, solarisagent.CreateSessionOptions{
+		SessionID: "strict-1",
+		Model:     "prov/secondary",
+		HasModel:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession strict-1: %v", err)
+	}
+	defer func() { _ = sessStrict.Close(context.Background()) }()
+
+	genBefore := srvStrict.Generation()
+	if _, err := srvStrict.UpdateSurface(ctx, solarisagent.UpdateSurfacePatch{
+		HasProfiles: true,
+		Profiles:    []*solarisagent.ProfileDefinition{makeShrinkProfile([]string{"prov/primary"}, []string{"tool_keep", "tool_drop"})},
+	}); err == nil {
+		t.Fatalf("Strict UpdateSurface shrinking bound model MUST fail")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 409 {
+		t.Fatalf("expected 409 error on strict surface shrink, got %#v", err)
+	}
+	if srvStrict.Generation() != genBefore {
+		t.Fatalf("failed strict UpdateSurface mutated generation from %d to %d", genBefore, srvStrict.Generation())
+	}
+
+	// 2. Fallback policy permits shrinking `prov/secondary` + removing `tool_drop` & `sk-drop`,
+	//    emits BOTH `tools_changed` & `skills_changed` on `WatchStream.Events(ctx)`, and falls back binding cleanly!
+	var observedModel atomic.Value
+	fallbackPol := solarisagent.DefaultBindingFallbackPolicy()
+	srvFB, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "shrink-fallback"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{makeShrinkProfile([]string{"prov/primary", "prov/secondary"}, []string{"tool_keep", "tool_drop"})},
+		DefaultProfileID: "main",
+		RegisteredTools:  []*solarisagent.ToolDefinition{t1, t2},
+		Skills: []solarisagent.SkillDefinition{
+			{ID: "sk-keep", Description: "keep", Body: "keep body"},
+			{ID: "sk-drop", Description: "drop", Body: "drop body"},
+		},
+		HasSkills:       true,
+		BindingFallback: &fallbackPol,
+		Protocol: &advFuncProtocol{
+			fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+				observedModel.Store(req.Model)
+				return textEvents("fell-back-ok", 5, 2), nil
+			},
+		},
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-fb", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer fallback: %v", err)
+	}
+	defer func() { _ = srvFB.Close(context.Background()) }()
+
+	sessFB, err := srvFB.CreateSession(ctx, solarisagent.CreateSessionOptions{
+		SessionID: "fb-1",
+		Model:     "prov/secondary",
+		HasModel:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession fb-1: %v", err)
+	}
+	defer func() { _ = sessFB.Close(context.Background()) }()
+
+	watchFB, err := sessFB.Watch(ctx, solarisagent.WatchOptions{})
+	if err != nil {
+		t.Fatalf("Watch fb-1: %v", err)
+	}
+	fbWC := startWatchCollector(ctx, watchFB)
+
+	upRes, err := srvFB.UpdateSurface(ctx, solarisagent.UpdateSurfacePatch{
+		HasProfiles:        true,
+		Profiles:           []*solarisagent.ProfileDefinition{makeShrinkProfile([]string{"prov/primary"}, []string{"tool_keep"})},
+		HasRegisteredTools: true,
+		RegisteredTools:    []*solarisagent.ToolDefinition{t1},
+		HasSkills:          true,
+		Skills:             []solarisagent.SkillDefinition{{ID: "sk-keep", Description: "keep", Body: "keep body"}},
+	})
+	if err != nil || !upRes.Changed {
+		t.Fatalf("Fallback UpdateSurface failed: res=%+v err=%v", upRes, err)
+	}
+
+	// Executing a turn on the session whose binding was `prov/secondary` MUST fall back cleanly to `prov/primary`!
+	if _, err := sessFB.Submit(ctx, "main", "run after fallback shrink"); err != nil {
+		t.Fatalf("Submit after fallback shrink: %v", err)
+	}
+	if err := sessFB.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle after fallback shrink: %v", err)
+	}
+	if gotModel, _ := observedModel.Load().(string); gotModel != "primary" {
+		t.Fatalf("fallback model = %q, want 'primary'", gotModel)
+	}
+
+	fbWC.waitUntil(ctx, func(evs []solarisagent.WatchEvent) bool {
+		var tc, sc bool
+		for _, ev := range evs {
+			switch ev["type"] {
+			case solarisagent.WatchEventTypeToolsChanged:
+				tc = true
+			case solarisagent.WatchEventTypeSkillsChanged:
+				sc = true
+			}
+		}
+		return tc && sc
+	})
+	fbEvents, fbWatchErr := fbWC.stop()
+	if fbWatchErr != nil {
+		t.Fatalf("WatchStream fb-1 error: %v", fbWatchErr)
+	}
+	var sawToolsChanged, sawSkillsChanged bool
+	for _, ev := range fbEvents {
+		switch ev["type"] {
+		case solarisagent.WatchEventTypeToolsChanged:
+			sawToolsChanged = true
+		case solarisagent.WatchEventTypeSkillsChanged:
+			sawSkillsChanged = true
+		}
+	}
+	if !sawToolsChanged || !sawSkillsChanged {
+		t.Fatalf("expected BOTH tools_changed=%v and skills_changed=%v on WatchStream", sawToolsChanged, sawSkillsChanged)
+	}
+}
+
+// ==================== Metadata, Limits, Rewind, Rebind, Summaries, Inspector, UsageQuery & Cold Reopen ====================
+
+func TestE2EMetadataLimitsRewindRebindInspectionSummariesUsageAndColdReopen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	var turnSeq atomic.Int64
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			n := turnSeq.Add(1)
+			_, last := findLastMessageText(req)
+			return textEvents(fmt.Sprintf("turn-%d:%s", n, last), 300, 100), nil
+		},
+	}
+
+	provider := standardProvider(map[string]any{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 4_096})
+	makeProfile := func(instructions string) *solarisagent.ProfileDefinition {
+		p, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+			ID:           "main",
+			Instructions: instructions,
+			Models:       solarisagent.ProfileModelsOptions{Default: "prov/fast"},
+			Limits:       solarisagent.ProfileLimits{MaxSessionTokens: u64Ptr(500)},
+		})
+		if err != nil {
+			t.Fatalf("DefineProfile: %v", err)
+		}
+		return p
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "state-e2e")
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          dataDir,
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{makeProfile("Version 1 instructions")},
+		DefaultProfileID: "main",
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-meta", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "sess-ok"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// 1. UpdateMetadata: top-level merge-patch, top-level null delete (nested null preserved),
+	//    > 16_384 B rejection, and ZERO WatchStream events!
+	metaWatch, err := sess.Watch(ctx, solarisagent.WatchOptions{})
+	if err != nil {
+		t.Fatalf("Watch meta: %v", err)
+	}
+	// Consume initial snapshot frame before running UpdateMetadata.
+	snapEv, err := metaWatch.Next(ctx)
+	if err != nil || snapEv["type"] != solarisagent.WatchEventTypeSnapshot {
+		t.Fatalf("expected initial snapshot, got %v err=%v", snapEv, err)
+	}
+	metaWC := startWatchCollector(ctx, metaWatch)
+
+	m1, err := sess.UpdateMetadata(ctx, map[string]any{
+		"env":  "prod",
+		"drop": "remove-me",
+		"nested": map[string]any{
+			"keepNull": nil,
+			"tag":      "v1",
+		},
+	})
+	if err != nil || m1["env"] != "prod" || m1["drop"] != "remove-me" {
+		t.Fatalf("UpdateMetadata 1 = %v err=%v", m1, err)
+	}
+	m2, err := sess.UpdateMetadata(ctx, map[string]any{"drop": nil})
+	if err != nil {
+		t.Fatalf("UpdateMetadata delete top-level null: %v", err)
+	}
+	if _, stillHasDrop := m2["drop"]; stillHasDrop {
+		t.Fatalf("top-level null MUST delete key 'drop', got %v", m2)
+	}
+	if nested, ok := m2["nested"].(map[string]any); !ok {
+		t.Fatalf("nested object missing: %v", m2)
+	} else if val, exists := nested["keepNull"]; !exists || val != nil {
+		t.Fatalf("nested null MUST be preserved verbatim, got %v", nested)
+	}
+
+	// Oversized metadata (> 16_384 B) MUST fail with 400 invalid-input.
+	if _, err := sess.UpdateMetadata(ctx, map[string]any{"huge": strings.Repeat("x", solarisagent.MaxSessionMetadataBytes+10)}); err == nil {
+		t.Fatalf("expected 400 invalid-input for oversized metadata")
+	} else if se, ok := solarisagent.AsServiceError(err); !ok || se.Status != 400 || se.Code != "invalid-input" {
+		t.Fatalf("unexpected oversized metadata error: %#v", err)
+	}
+
+	metaEvents, mWatchErr := metaWC.stop()
+	if mWatchErr != nil {
+		t.Fatalf("meta WatchStream err: %v", mWatchErr)
+	}
+	if len(metaEvents) != 0 {
+		t.Fatalf("UpdateMetadata MUST emit ZERO WatchStream events, got %d: %v", len(metaEvents), metaEvents)
+	}
+
+	// 2. UpdateLimits(`maxSessionTokens: nil`) clears profile quota (500) AND persists across cold reopen!
+	if _, err := sess.UpdateLimits(ctx, map[string]any{"maxSessionTokens": nil}); err != nil {
+		t.Fatalf("UpdateLimits(maxSessionTokens: nil): %v", err)
+	}
+
+	// Run Turn 1 (400 tokens) and Turn 2 (400 tokens -> total 800 > old profile limit 500, must NOT pause!).
+	if _, err := sess.Submit(ctx, "main", "ALPHA"); err != nil {
+		t.Fatalf("Submit Turn 1: %v", err)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle Turn 1: %v", err)
+	}
+	spAfterT1, err := sess.ListSafePoints(solarisagent.SafePointsOptions{})
+	if err != nil || len(spAfterT1.Items) < 2 {
+		t.Fatalf("ListSafePoints after Turn 1 = %+v err=%v", spAfterT1, err)
+	}
+	turn1PointID := spAfterT1.Items[len(spAfterT1.Items)-1].PointID
+
+	if _, err := sess.Submit(ctx, "main", "BETA"); err != nil {
+		t.Fatalf("Submit Turn 2: %v", err)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle Turn 2: %v", err)
+	}
+	if r, err := sess.LastResponse("main"); err != nil || r["output"] != "turn-2:BETA" {
+		t.Fatalf("Turn 2 LastResponse = %v err=%v", r, err)
+	}
+
+	// 3. Rewind to SafePoint 1 -> creates new branch without Turn 2, preserving original branch!
+	rewindRes, err := sess.Rewind(ctx, solarisagent.RewindOptions{PointID: turn1PointID})
+	if err != nil {
+		t.Fatalf("Rewind to Turn 1 SafePoint: %v", err)
+	}
+	if rewindRes.PointID != turn1PointID || rewindRes.BranchID == "" {
+		t.Fatalf("unexpected RewindResult: %+v", rewindRes)
+	}
+	branches, err := sess.Branches()
+	if err != nil || len(branches) != 2 {
+		t.Fatalf("expected 2 branches after Rewind, got %d err=%v", len(branches), err)
+	}
+	if rAfterRewind, err := sess.LastResponse("main"); err != nil || rAfterRewind["output"] != "turn-1:ALPHA" {
+		t.Fatalf("LastResponse after Rewind = %v err=%v", rAfterRewind, err)
+	}
+
+	// 4. Lock-free InspectSession (EXACT 11-field view omitting `implementation`) + UsageQuery!
+	ins, err := srv.InspectSession(ctx, "sess-ok")
+	if err != nil {
+		t.Fatalf("InspectSession: %v", err)
+	}
+	insView, err := ins.View()
+	if err != nil {
+		t.Fatalf("SessionInspector.View: %v", err)
+	}
+	insMap := insView.ToMap()
+	if len(insMap) != 11 {
+		t.Fatalf("InspectorSessionView MUST have exactly 11 fields, got %d: %v", len(insMap), insMap)
+	}
+	if _, hasImpl := insMap["implementation"]; hasImpl {
+		t.Fatalf("InspectorSessionView MUST omit 'implementation'")
+	}
+
+	// UsageQuery filtered by conversationId & purpose on BOTH live Session and lock-free SessionInspector.
+	liveTurns, err := sess.Turns("main")
+	if err != nil || len(liveTurns) != 1 {
+		t.Fatalf("expected 1 turn on rewound branch, got %d err=%v", len(liveTurns), err)
+	}
+	tid1, _ := liveTurns[0]["turnId"].(string)
+	uq := solarisagent.UsageQuery{ConversationID: "main", TurnID: tid1, Purpose: "turn"}
+	uSess, err := sess.UsageQuery(uq)
+	if err != nil {
+		t.Fatalf("Session.UsageQuery: %v", err)
+	}
+	uIns, err := ins.UsageQuery(uq)
+	if err != nil {
+		t.Fatalf("SessionInspector.UsageQuery: %v", err)
+	}
+	if uSess.Totals.Attempts != 1 || uIns.Totals.Attempts != 1 ||
+		uSess.Totals.Tokens.Total == nil || *uSess.Totals.Tokens.Total != 400 ||
+		uIns.Totals.Tokens.Total == nil || *uIns.Totals.Tokens.Total != 400 {
+		t.Fatalf("unexpected UsageQuery mismatch: live=%+v ins=%+v", uSess.Totals, uIns.Totals)
+	}
+	if err := ins.Close(); err != nil {
+		t.Fatalf("SessionInspector.Close: %v", err)
+	}
+
+	// 5. Fault-tolerant ListSessionSummaries (`ok`, `unsupported_schema`, `corrupt`)!
+	// Craft synthetic unsupported_schema (schemaVersion: 99) and corrupt JSONL session directories on disk.
+	unsupDir := filepath.Join(dataDir, "sessions", "sess-unsup")
+	if err := os.MkdirAll(unsupDir, 0o755); err != nil {
+		t.Fatalf("mkdir sess-unsup: %v", err)
+	}
+	unsupLine := `{"version":1,"seq":1,"changes":[{"id":"session:meta","value":{"sessionId":"sess-unsup","schemaVersion":99,"createdAt":"2026-01-01T00:00:00.000Z"}}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(unsupDir, "journal.jsonl"), []byte(unsupLine), 0o644); err != nil {
+		t.Fatalf("write sess-unsup journal: %v", err)
+	}
+	corruptDir := filepath.Join(dataDir, "sessions", "sess-corrupt")
+	if err := os.MkdirAll(corruptDir, 0o755); err != nil {
+		t.Fatalf("mkdir sess-corrupt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "journal.jsonl"), []byte("{not-valid-json\n"), 0o644); err != nil {
+		t.Fatalf("write sess-corrupt journal: %v", err)
+	}
+
+	summaries, err := srv.ListSessionSummaries(ctx)
+	if err != nil {
+		t.Fatalf("ListSessionSummaries: %v", err)
+	}
+	statusByID := make(map[string]solarisagent.SessionSummaryStatus, len(summaries))
+	for _, sm := range summaries {
+		statusByID[sm.SessionID] = sm.Status
+	}
+	if statusByID["sess-ok"] != solarisagent.SessionSummaryStatusOK ||
+		statusByID["sess-unsup"] != solarisagent.SessionSummaryStatusUnsupportedSchema ||
+		statusByID["sess-corrupt"] != solarisagent.SessionSummaryStatusCorrupt {
+		t.Fatalf("ListSessionSummaries statuses = %v, want ok/unsupported_schema/corrupt", statusByID)
+	}
+
+	// Close server & session, then cold reopen against a structurally drifted provider baseUrl
+	// -> verify metadata, `maxSessionTokens: null`, branches, AND Rebind!
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("Session.Close: %v", err)
+	}
+	if err := srv.Close(ctx); err != nil {
+		t.Fatalf("AgentServer.Close: %v", err)
+	}
+
+	driftedProvider := standardProvider(map[string]any{"id": "fast", "contextTokens": 32_000, "maxOutputTokens": 4_096})
+	driftedProvider["baseUrl"] = "https://drifted.example.invalid/v2"
+	srv2, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          dataDir,
+		Providers:        []map[string]any{driftedProvider},
+		Profiles:         []*solarisagent.ProfileDefinition{makeProfile("Version 1 instructions")},
+		DefaultProfileID: "main",
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-meta", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer reopen: %v", err)
+	}
+	defer func() { _ = srv2.Close(context.Background()) }()
+
+	sess2, err := srv2.OpenSession(ctx, "sess-ok", solarisagent.OpenSessionOptions{})
+	if err != nil {
+		t.Fatalf("OpenSession cold reopen: %v", err)
+	}
+	defer func() { _ = sess2.Close(context.Background()) }()
+
+	// Verify metadata & `maxSessionTokens: null` survived cold reopen verbatim!
+	view2, err := sess2.View()
+	if err != nil {
+		t.Fatalf("View after cold reopen: %v", err)
+	}
+	if view2.MaxSessionTokens != nil {
+		t.Fatalf("maxSessionTokens: null MUST survive cold reopen, got %d", *view2.MaxSessionTokens)
+	}
+	if view2.Metadata["env"] != "prod" {
+		t.Fatalf("metadata.env lost across cold reopen: %v", view2.Metadata)
+	}
+	if _, hasDrop := view2.Metadata["drop"]; hasDrop {
+		t.Fatalf("deleted metadata key 'drop' reappeared after cold reopen: %v", view2.Metadata)
+	}
+	if br2, err := sess2.Branches(); err != nil || len(br2) != 2 {
+		t.Fatalf("branches after cold reopen = %d err=%v, want 2", len(br2), err)
+	}
+
+	// Verify drifted implementation blocks Submit until Rebind, then Rebind restores compatibility and allows Turn 3!
+	implBefore, err := sess2.ImplementationInfo()
+	if err != nil || implBefore.Compatible {
+		t.Fatalf("expected Compatible=false on drifted cold reopen, got %+v err=%v", implBefore, err)
+	}
+	implAfter, err := sess2.Rebind(ctx, solarisagent.RebindOptions{})
+	if err != nil || !implAfter.Compatible {
+		t.Fatalf("Rebind expected Compatible=true, got %+v err=%v", implAfter, err)
+	}
+	// Turn 3 after Rebind consumes another 400 tokens (well past old 500 profile limit) -> MUST complete cleanly (proving maxSessionTokens: null persisted!).
+	if _, err := sess2.Submit(ctx, "main", "GAMMA"); err != nil {
+		t.Fatalf("Submit Turn 3 after Rebind: %v", err)
+	}
+	if err := sess2.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle Turn 3 after Rebind: %v", err)
+	}
+	if r3, err := sess2.LastResponse("main"); err != nil || r3["output"] != "turn-3:GAMMA" {
+		t.Fatalf("Turn 3 LastResponse = %v err=%v", r3, err)
+	}
+}
+
+// ==================== Golden Pillar 1 / Pillar 2 / Pillar 3 Parity ====================
+
+func TestGoldenP1P2P3VerbsConfigureInboxAndEstimateInputTokens(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	holdEntered := make(chan struct{})
+	holdRelease := make(chan struct{})
+	var modelCalls atomic.Int64
+
+	holdTool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "hold_p1",
+		Description: "Holds turn open for Steer/SteerMessage verification",
+		Parameters:  map[string]any{"type": "object"},
+		Execute: func(tctx context.Context, _ any, _ solarisagent.ToolContext) (any, error) {
+			close(holdEntered)
+			select {
+			case <-holdRelease:
+				return map[string]any{"ok": true}, nil
+			case <-tctx.Done():
+				return nil, tctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool: %v", err)
+	}
+
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			if modelCalls.Add(1) == 1 {
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "hp1", Name: "hold_p1", Arguments: `{}`},
+				}, 10, 5), nil
+			}
+			_, last := findLastMessageText(req)
+			return textEvents("saw:"+last, 10, 5), nil
+		},
+	}
+
+	provider := standardProvider(
+		map[string]any{"id": "a", "contextTokens": 32_000, "maxOutputTokens": 4_096, "reasoningEfforts": []any{"low", "high"}},
+		map[string]any{"id": "b", "contextTokens": 32_000, "maxOutputTokens": 2_048, "reasoningEfforts": []any{"low", "high"}},
+	)
+	pNoMax, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "no_max",
+		Instructions: "P1/P2 no max",
+		Models: solarisagent.ProfileModelsOptions{
+			Default:       "prov/a",
+			Allowed:       []string{"prov/a", "prov/b"},
+			DefaultEffort: "low",
+		},
+		Tools: []string{"hold_p1"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile no_max: %v", err)
+	}
+	pWithMax, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "with_max",
+		Instructions: "P2 with max",
+		Models: solarisagent.ProfileModelsOptions{
+			Default:         "prov/a",
+			Allowed:         []string{"prov/a", "prov/b"},
+			MaxOutputTokens: u64Ptr(4_096),
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile with_max: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "golden-p123"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{pWithMax, pNoMax},
+		DefaultProfileID: "no_max",
+		RegisteredTools:  []*solarisagent.ToolDefinition{holdTool},
+		Protocol:         proto,
+		ResolveCredential: func(context.Context, string) (string, error) {
+			return "sk-p123", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// Pillar 2: AgentServer.Profiles() returns deep-cloned profiles sorted ascending by ASCII ID.
+	profs, err := srv.Profiles()
+	if err != nil || len(profs) != 2 || profs[0].ID != "no_max" || profs[1].ID != "with_max" {
+		t.Fatalf("Profiles() sorted ascending = %+v err=%v", profs, err)
+	}
+	if srv.IsClosed() {
+		t.Fatalf("expected live server IsClosed() == false")
+	}
+
+	// Pillar 1: ConversationHandle 5 verbs (Submit, SteerMessage, Steer, Interrupt, Directive, Cancel) + PostToInbox idempotency!
+	s1, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "p1-s1", ProfileID: "no_max"})
+	if err != nil {
+		t.Fatalf("CreateSession p1-s1: %v", err)
+	}
+	defer func() { _ = s1.Close(context.Background()) }()
+
+	mainH, err := s1.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+
+	if _, err := mainH.Submit(ctx, "start-p1"); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	waitChan(t, ctx, holdEntered, "holdEntered")
+
+	stMsgRes, err := mainH.SteerMessage(ctx, "focus-delta", solarisagent.SteerOptions{RequestID: "steer-msg-1"})
+	if err != nil || stMsgRes.Control != solarisagent.DirectiveSteer {
+		t.Fatalf("SteerMessage = %+v err=%v", stMsgRes, err)
+	}
+	stCfgRes, err := mainH.Steer(ctx, solarisagent.SteerOptions{
+		RequestID: "steer-cfg-1",
+		Behaviors: []solarisagent.DirectiveBehavior{solarisagent.BehaviorEffort(solarisagent.Set("high"))},
+	})
+	if err != nil || stCfgRes.Control != solarisagent.DirectiveSteer {
+		t.Fatalf("Steer = %+v err=%v", stCfgRes, err)
+	}
+	close(holdRelease)
+	if err := mainH.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle after steer: %v", err)
+	}
+	if snap, err := mainH.Snapshot(); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	} else if ab, _ := snap["activeBinding"].(map[string]any); ab["effort"] != "high" {
+		t.Fatalf("expected activeBinding.effort='high' after Steer, got %v", ab)
+	}
+	if r, err := mainH.Response(); err != nil || r["output"] != "saw:focus-delta" {
+		t.Fatalf("Response after SteerMessage = %v err=%v", r, err)
+	}
+
+	// PostToInbox idempotency via ConversationHandle.
+	inbOpts := solarisagent.PostToInboxOptions{
+		Source:    "webhook",
+		Content:   "deploy-ready",
+		RequestID: "inb-req-1",
+		Wake:      solarisagent.PostToInboxWakeNever,
+	}
+	p1, err := mainH.PostToInbox(ctx, inbOpts)
+	if err != nil || p1.Delivery != solarisagent.PostToInboxDeliveryQueued || p1.Replayed {
+		t.Fatalf("PostToInbox 1 = %+v err=%v", p1, err)
+	}
+	p2, err := mainH.PostToInbox(ctx, inbOpts)
+	if err != nil || !p2.Replayed || p2.MessageID != p1.MessageID {
+		t.Fatalf("PostToInbox 2 idempotent replay = %+v err=%v", p2, err)
+	}
+
+	// Pillar 2: Host Configure() omit-on-none vs clamped integer rules!
+	cfgSet, err := mainH.Configure(ctx, solarisagent.ConfigureConversationPatch{
+		MaxOutputTokens: solarisagent.Set[uint64](1_024),
+	})
+	if err != nil || cfgSet.Applied != "immediate" || cfgSet.MaxOutputTokens == nil || *cfgSet.MaxOutputTokens != 1_024 || cfgSet.Effort != "high" {
+		t.Fatalf("Configure set = %+v err=%v", cfgSet, err)
+	}
+	cfgClear, err := mainH.Configure(ctx, solarisagent.ConfigureConversationPatch{
+		Effort:          solarisagent.Clear[string](),
+		MaxOutputTokens: solarisagent.Clear[uint64](),
+	})
+	if err != nil {
+		t.Fatalf("Configure clear: %v", err)
+	}
+	clearMap := cfgClear.ToMap()
+	if _, hasEff := clearMap["effort"]; hasEff {
+		t.Fatalf("cleared effort MUST be omitted (never null): %v", clearMap)
+	}
+	if _, hasMax := clearMap["maxOutputTokens"]; hasMax {
+		t.Fatalf("cleared maxOutputTokens without profile default MUST be omitted: %v", clearMap)
+	}
+
+	// Profile WITH maxOutputTokens=4096 switched to `prov/b` (entry max 2048): Clear MUST return clamped 2048!
+	s2, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "p2-s2", ProfileID: "with_max"})
+	if err != nil {
+		t.Fatalf("CreateSession p2-s2: %v", err)
+	}
+	defer func() { _ = s2.Close(context.Background()) }()
+	m2, err := s2.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main) s2: %v", err)
+	}
+	if _, err := m2.Configure(ctx, solarisagent.ConfigureConversationPatch{
+		Model:           "prov/b",
+		MaxOutputTokens: solarisagent.Set[uint64](512),
+	}); err != nil {
+		t.Fatalf("Configure prov/b 512: %v", err)
+	}
+	cfgClamped, err := m2.Configure(ctx, solarisagent.ConfigureConversationPatch{
+		MaxOutputTokens: solarisagent.Clear[uint64](),
+	})
+	if err != nil || cfgClamped.MaxOutputTokens == nil || *cfgClamped.MaxOutputTokens != 2_048 {
+		t.Fatalf("Configure clear clamped = %+v err=%v, want 2048", cfgClamped, err)
+	}
+
+	// Pillar 3: Protocol-aware EstimateInputTokens (`openai-responses` `reasoningSummary` growth)!
+	respEntry := map[string]any{"id": "o4-mini", "contextTokens": 128_000, "maxOutputTokens": 4_096}
+	respProv := map[string]any{"id": "oai", "type": "openai-responses", "baseUrl": "https://example.invalid/v1", "models": []any{respEntry}}
+	hResp, err := solarisagent.ModelBindingHash("oai/o4-mini", respProv, respEntry)
+	if err != nil {
+		t.Fatalf("ModelBindingHash: %v", err)
+	}
+	baseReq := solarisagent.ModelRequest{
+		Provider:               respProv,
+		Entry:                  respEntry,
+		Model:                  "o4-mini",
+		ActiveModelKey:         "oai/o4-mini",
+		ActiveModelBindingHash: hResp,
+		MaxOutputTokens:        4_096,
+		Messages: []map[string]any{
+			{"role": "user", "content": "Solve step by step"},
+			{
+				"role":             "assistant",
+				"content":          "Done",
+				"model":            "oai/o4-mini",
+				"modelBindingHash": hResp,
+				"blocks": []any{
+					map[string]any{
+						"type":            "reasoning",
+						"text":            "short reasoning",
+						"reasoningFormat": solarisagent.ReasoningFormatContent,
+					},
+					map[string]any{"type": "text", "text": "Done"},
+				},
+			},
+			{"role": "user", "content": "Next question"},
+		},
+	}
+	estShort, err := solarisagent.EstimateInputTokens(baseReq)
+	if err != nil {
+		t.Fatalf("EstimateInputTokens short: %v", err)
+	}
+	bigSummaryReq := baseReq
+	bigSummaryReq.Messages = []map[string]any{
+		{"role": "user", "content": "Solve step by step"},
+		{
+			"role":             "assistant",
+			"content":          "Done",
+			"model":            "oai/o4-mini",
+			"modelBindingHash": hResp,
+			"blocks": []any{
+				map[string]any{
+					"type":             "reasoning",
+					"text":             "short reasoning",
+					"reasoningFormat":  solarisagent.ReasoningFormatContent,
+					"reasoningSummary": strings.Repeat("detailed reasoning summary token growth; ", 60),
+				},
+				map[string]any{"type": "text", "text": "Done"},
+			},
+		},
+		{"role": "user", "content": "Next question"},
+	}
+	estLong, err := solarisagent.EstimateInputTokens(bigSummaryReq)
+	if err != nil {
+		t.Fatalf("EstimateInputTokens long: %v", err)
+	}
+	if estLong <= estShort+200 {
+		t.Fatalf("protocol-aware EstimateInputTokens did not reflect openai-responses reasoningSummary growth: short=%d long=%d", estShort, estLong)
+	}
+}
+
+// ==================== P1-2: CancelOptions{ReclaimQueuedInputs: false} ====================
+
+func TestP1_2_CancelWithReclaimQueuedInputsFalseExecutesQueuedFollowUp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	turn1Entered := make(chan struct{})
+	var (
+		mu              sync.Mutex
+		seenUserPrompts []string
+		callCount       int
+	)
+	proto := &advFuncProtocol{
+		fn: func(reqCtx context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			mu.Lock()
+			callCount++
+			n := callCount
+			_, lastContent := findLastMessageText(req)
+			seenUserPrompts = append(seenUserPrompts, lastContent)
+			mu.Unlock()
+			if n == 1 {
+				close(turn1Entered)
+				<-reqCtx.Done()
+				return nil, reqCtx.Err()
+			}
+			return textEvents("followup-executed-after-cancel", 15, 6), nil
+		},
+	}
+
+	provider := standardProvider(map[string]any{
+		"id":              "m1",
+		"contextTokens":   32_000,
+		"maxOutputTokens": 2_048,
+	})
+	prof, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Cancel reclaimQueuedInputs=false test.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:           filepath.Join(t.TempDir(), "p1-2"),
+		Providers:         []map[string]any{provider},
+		Profiles:          []*solarisagent.ProfileDefinition{prof},
+		DefaultProfileID:  "main",
+		Protocol:          proto,
+		ResolveCredential: func(context.Context, string) (string, error) { return "sk-test", nil },
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "sess-p1-2"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	conv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+
+	// Start Turn 1 and wait until it blocks inside the model stream.
+	r1, err := conv.Submit(ctx, "turn-1-to-cancel")
+	if err != nil {
+		t.Fatalf("Submit turn 1: %v", err)
+	}
+	waitChan(t, ctx, turn1Entered, "turn 1 model stream")
+
+	// Queue a followUp directive AND a steer directive while Turn 1 is active!
+	rFollowUp, err := conv.Submit(ctx, "queued-followup-must-run")
+	if err != nil {
+		t.Fatalf("Submit followUp: %v", err)
+	}
+	if !rFollowUp.Queued {
+		t.Fatalf("expected followUp to be queued while Turn 1 is active")
+	}
+	if _, err := conv.Steer(ctx, solarisagent.SteerOptions{
+		Behaviors: []solarisagent.DirectiveBehavior{solarisagent.BehaviorMessage("queued-steer-must-be-reclaimed")},
+	}); err != nil {
+		t.Fatalf("Steer: %v", err)
+	}
+
+	// Cancel Turn 1 with ReclaimQueuedInputs = false!
+	boolFalse := false
+	if _, err := conv.Cancel(ctx, solarisagent.CancelOptions{
+		ReclaimQueuedInputs: &boolFalse,
+	}); err != nil {
+		t.Fatalf("Cancel(reclaimQueuedInputs=false): %v", err)
+	}
+
+	if err := conv.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle: %v", err)
+	}
+
+	// Inspect turns & messages: Turn 1 MUST be cancelled; queued followUp MUST have run & completed; steer MUST NOT appear!
+	turns, err := conv.Turns()
+	if err != nil {
+		t.Fatalf("Turns: %v", err)
+	}
+	var turn1Status, turn2Status string
+	for _, tm := range turns {
+		tid, _ := tm["turnId"].(string)
+		st, _ := tm["status"].(string)
+		if tid == r1.TurnID {
+			turn1Status = st
+		} else {
+			turn2Status = st
+		}
+	}
+	if turn1Status != "cancelled" {
+		t.Fatalf("Turn 1 status = %q, want cancelled (turns=%v)", turn1Status, turns)
+	}
+	if turn2Status != "completed" {
+		t.Fatalf("Queued followUp Turn 2 status = %q, want completed (turns=%v)", turn2Status, turns)
+	}
+
+	msgs, err := conv.Messages()
+	if err != nil {
+		t.Fatalf("Messages: %v", err)
+	}
+	var sawFollowUpReply, sawReclaimedSteer bool
+	for _, m := range msgs {
+		content, _ := m["content"].(string)
+		if m["role"] == "assistant" && content == "followup-executed-after-cancel" {
+			sawFollowUpReply = true
+		}
+		if strings.Contains(content, "queued-steer-must-be-reclaimed") {
+			sawReclaimedSteer = true
+		}
+	}
+	if !sawFollowUpReply {
+		t.Fatalf("expected queued followUp reply persisted in messages; msgs=%v", msgs)
+	}
+	if sawReclaimedSteer {
+		t.Fatalf("queued steer MUST be reclaimed on cancel(reclaimQueuedInputs=false), found in msgs=%v", msgs)
+	}
+}
+
+func TestP1_2b_CascadedCancelWithReclaimQueuedInputsFalsePreservesActiveChildFollowUp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	parentBlocked := make(chan struct{})
+	childBlocked := make(chan struct{})
+	var parentOnce, childOnce sync.Once
+
+	proto := &advFuncProtocol{
+		fn: func(callCtx context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			_, last := findLastMessageText(req)
+			switch {
+			case strings.Contains(last, "parent-active-turn"):
+				parentOnce.Do(func() { close(parentBlocked) })
+				<-callCtx.Done()
+				return nil, callCtx.Err()
+			case strings.Contains(last, "child-active-turn"):
+				childOnce.Do(func() { close(childBlocked) })
+				<-callCtx.Done()
+				return nil, callCtx.Err()
+			case strings.Contains(last, "child-queued-followup"):
+				return textEvents("child-followup-ran-after-cascade-cancel", 10, 5), nil
+			case strings.Contains(last, "child-post-cancel-turn"):
+				return textEvents("child-post-cancel-ok", 10, 4), nil
+			default:
+				return textEvents("ok:"+last, 10, 4), nil
+			}
+		},
+	}
+
+	provider := standardProvider(map[string]any{
+		"id":              "m1",
+		"contextTokens":   32_000,
+		"maxOutputTokens": 2_048,
+	})
+	rootProf, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Parent root.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile root: %v", err)
+	}
+	workerProf, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker",
+		Instructions: "Persistent worker child.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile worker: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:           filepath.Join(t.TempDir(), "p1-2b"),
+		Providers:         []map[string]any{provider},
+		Profiles:          []*solarisagent.ProfileDefinition{rootProf, workerProf},
+		DefaultProfileID:  "main",
+		Protocol:          proto,
+		ResolveCredential: func(context.Context, string) (string, error) { return "sk-test", nil },
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "sess-p1-2b"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	parentConv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+	childConv, err := sess.Conversations().Create(ctx, solarisagent.CreateConversationOptions{
+		ParentID:  "main",
+		ProfileID: "worker",
+		Retention: string(solarisagent.RetentionPersistent),
+	})
+	if err != nil {
+		t.Fatalf("Conversations().Create child: %v", err)
+	}
+
+	// Start active blocking turns on BOTH parent and persistent child.
+	if _, err := parentConv.Submit(ctx, "parent-active-turn"); err != nil {
+		t.Fatalf("Submit parent: %v", err)
+	}
+	childTurn1, err := childConv.Submit(ctx, "child-active-turn")
+	if err != nil {
+		t.Fatalf("Submit child turn 1: %v", err)
+	}
+	waitChan(t, ctx, parentBlocked, "parent blocked")
+	waitChan(t, ctx, childBlocked, "child blocked")
+
+	// Queue BOTH a followUp (MUST survive) and a steer (MUST be reclaimed) on active child!
+	childFollowUp, err := childConv.Submit(ctx, "child-queued-followup")
+	if err != nil || !childFollowUp.Queued {
+		t.Fatalf("Submit child queued followUp: res=%+v err=%v", childFollowUp, err)
+	}
+	if _, err := childConv.Steer(ctx, solarisagent.SteerOptions{
+		Behaviors: []solarisagent.DirectiveBehavior{solarisagent.BehaviorMessage("child-steer-must-be-reclaimed")},
+	}); err != nil {
+		t.Fatalf("Steer child: %v", err)
+	}
+
+	// Cascaded cancel from parent with ReclaimQueuedInputs = false!
+	boolTrue := true
+	boolFalse := false
+	if _, err := parentConv.Cancel(ctx, solarisagent.CancelOptions{
+		CascadeChildren:     &boolTrue,
+		ReclaimQueuedInputs: &boolFalse,
+	}); err != nil {
+		t.Fatalf("parent.Cancel(cascade=true, reclaim=false): %v", err)
+	}
+
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatalf("sess.WhenIdle: %v", err)
+	}
+
+	// Verify child's Turn 1 was cancelled AND queued followUp executed & completed!
+	childTurns, err := childConv.Turns()
+	if err != nil {
+		t.Fatalf("child.Turns: %v", err)
+	}
+	var cTurn1Status, cTurn2Status string
+	for _, tm := range childTurns {
+		tid, _ := tm["turnId"].(string)
+		st, _ := tm["status"].(string)
+		if tid == childTurn1.TurnID {
+			cTurn1Status = st
+		} else {
+			cTurn2Status = st
+		}
+	}
+	if cTurn1Status != "cancelled" {
+		t.Fatalf("child Turn 1 status = %q, want cancelled (turns=%v)", cTurn1Status, childTurns)
+	}
+	if cTurn2Status != "completed" {
+		t.Fatalf("child queued followUp Turn 2 status = %q, want completed (turns=%v)", cTurn2Status, childTurns)
+	}
+
+	childMsgs, err := childConv.Messages()
+	if err != nil {
+		t.Fatalf("child.Messages: %v", err)
+	}
+	var sawChildFollowUpReply, sawChildSteer bool
+	for _, m := range childMsgs {
+		content, _ := m["content"].(string)
+		if m["role"] == "assistant" && content == "child-followup-ran-after-cascade-cancel" {
+			sawChildFollowUpReply = true
+		}
+		if strings.Contains(content, "child-steer-must-be-reclaimed") {
+			sawChildSteer = true
+		}
+	}
+	if !sawChildFollowUpReply {
+		t.Fatalf("expected active child's queued followUp to run after cascaded cancel; msgs=%v", childMsgs)
+	}
+	if sawChildSteer {
+		t.Fatalf("expected active child's queued steer to be reclaimed; msgs=%v", childMsgs)
+	}
+
+	// Verify child driver's cancel signal was cleanly reset by submitting another turn afterwards!
+	if _, err := childConv.Submit(ctx, "child-post-cancel-turn"); err != nil {
+		t.Fatalf("Submit post-cancel turn on child: %v", err)
+	}
+	if err := childConv.WhenIdle(ctx); err != nil {
+		t.Fatalf("child.WhenIdle after post-cancel turn: %v", err)
+	}
+	childMsgsAfter, err := childConv.Messages()
+	if err != nil {
+		t.Fatalf("child.Messages after: %v", err)
+	}
+	var sawPostCancel bool
+	for _, m := range childMsgsAfter {
+		if m["role"] == "assistant" && m["content"] == "child-post-cancel-ok" {
+			sawPostCancel = true
+		}
+	}
+	if !sawPostCancel {
+		t.Fatalf("child failed to complete turn after cascaded cancel (cancel signal not reset?); msgs=%v", childMsgsAfter)
+	}
+}
+
+// ==================== P1-4: execLease Held Until Hung Timed-Out Execute Returns ====================
+
+func TestP1_4_UpdateSurfaceRetiredWaitsUntilHungTimedOutExecuteReturns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	toolStarted := make(chan struct{})
+	releaseHungTool := make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseHungTool:
+		default:
+			close(releaseHungTool)
+		}
+	}()
+
+	boolTrue := true
+	stubbornV1, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "stubborn_tool",
+		Description: "Ignores ctx cancellation briefly while timing out",
+		Parameters:  map[string]any{"type": "object"},
+		Idempotent:  &boolTrue,
+		Execute: func(_ context.Context, _ any, _ solarisagent.ToolContext) (any, error) {
+			close(toolStarted)
+			// Intentionally ignore ctx.Done() until test releases us!
+			<-releaseHungTool
+			return map[string]any{"late": true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool v1: %v", err)
+	}
+	stubbornV2, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "stubborn_tool",
+		Description: "Replacement v2 implementation",
+		Parameters:  map[string]any{"type": "object"},
+		Idempotent:  &boolTrue,
+		Execute: func(_ context.Context, _ any, _ solarisagent.ToolContext) (any, error) {
+			return map[string]any{"v": 2}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool v2: %v", err)
+	}
+
+	var step atomic.Int32
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, _ solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			if step.Add(1) == 1 {
+				return toolCallEvents([]solarisagent.ModelToolCall{
+					{ID: "tc_stubborn", Name: "stubborn_tool", Arguments: `{}`},
+				}, 15, 8), nil
+			}
+			return textEvents("after-timeout", 15, 6), nil
+		},
+	}
+
+	timeoutMS := uint64(60)
+	provider := standardProvider(map[string]any{
+		"id":              "m1",
+		"contextTokens":   32_000,
+		"maxOutputTokens": 2_048,
+	})
+	prof, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "P1-4 execLease test.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+		Tools:        []string{"stubborn_tool"},
+		Limits:       solarisagent.ProfileLimits{ToolExecutionTimeoutMS: &timeoutMS},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:           filepath.Join(t.TempDir(), "p1-4"),
+		Providers:         []map[string]any{provider},
+		Profiles:          []*solarisagent.ProfileDefinition{prof},
+		DefaultProfileID:  "main",
+		RegisteredTools:   []*solarisagent.ToolDefinition{stubbornV1},
+		Protocol:          proto,
+		ResolveCredential: func(context.Context, string) (string, error) { return "sk-test", nil },
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "sess-p1-4"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	conv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation: %v", err)
+	}
+	if _, err := conv.Submit(ctx, "call stubborn tool"); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	waitChan(t, ctx, toolStarted, "stubborn_tool started")
+
+	// Wait for turn to finish (tool timed out with tool-timeout while stubbornV1 goroutine is STILL hung!).
+	if err := conv.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle: %v", err)
+	}
+
+	// Replace stubborn_tool via UpdateSurface while hung Execute goroutine is STILL running!
+	updRes, err := srv.UpdateSurface(ctx, solarisagent.UpdateSurfacePatch{
+		RegisteredTools:    []*solarisagent.ToolDefinition{stubbornV2},
+		HasRegisteredTools: true,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSurface: %v", err)
+	}
+
+	// Retired MUST NOT resolve while stubbornV1's goroutine has not yet returned!
+	select {
+	case <-updRes.Retired:
+		t.Fatalf("UpdateSurfaceResult.Retired resolved prematurely while hung Execute goroutine is still running!")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Now release the hung goroutine -> Retired MUST resolve promptly!
+	close(releaseHungTool)
+	waitChan(t, ctx, updRes.Retired, "UpdateSurfaceResult.Retired after hung Execute returns")
+}
+
+// ==================== P1-5: Typed `[]map[string]any` Provider Mutation Isolation Under -race ====================
+
+func TestP1_5_ProviderTypedModelsSliceMutationIsolationUnderRace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Pass typed `[]map[string]any` directly for "models" (common Go caller idiom!).
+	callerModels := []map[string]any{
+		{
+			"id":               "m1",
+			"contextTokens":    32_000,
+			"maxOutputTokens":  2_048,
+			"reasoningEfforts": []string{"low", "high"},
+		},
+	}
+	callerProvider := map[string]any{
+		"id":      "prov",
+		"type":    "chat-completions",
+		"baseUrl": "https://example.invalid/v1",
+		"auth": map[string]any{
+			"scheme":        "bearer",
+			"credentialRef": "TEST_KEY",
+		},
+		"models": callerModels,
+	}
+
+	prof, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "P1-5 mutation isolation.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "p1-5"),
+		Providers:        []map[string]any{callerProvider},
+		Profiles:         []*solarisagent.ProfileDefinition{prof},
+		DefaultProfileID: "main",
+		Protocol: &advFuncProtocol{
+			fn: func(_ context.Context, _ solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+				return textEvents("ok", 10, 4), nil
+			},
+		},
+		ResolveCredential: func(context.Context, string) (string, error) { return "sk-test", nil },
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// Concurrently mutate caller's input AND srv.Providers() output while reading srv.Providers()!
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			callerModels[0]["id"] = fmt.Sprintf("caller-corrupted-%d", i)
+			callerModels[0]["maxOutputTokens"] = i
+			callerModels[0]["reasoningEfforts"].([]string)[0] = "corrupted"
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			provs, pErr := srv.Providers()
+			if pErr != nil || len(provs) == 0 {
+				continue
+			}
+			switch ms := provs[0]["models"].(type) {
+			case []map[string]any:
+				ms[0]["id"] = fmt.Sprintf("out-corrupted-%d", i)
+			case []any:
+				if m, ok := ms[0].(map[string]any); ok {
+					m["id"] = fmt.Sprintf("out-corrupted-%d", i)
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			provs, pErr := srv.Providers()
+			if pErr != nil {
+				t.Errorf("Providers(): %v", pErr)
+				return
+			}
+			var gotID any
+			switch ms := provs[0]["models"].(type) {
+			case []map[string]any:
+				gotID = ms[0]["id"]
+			case []any:
+				gotID = ms[0].(map[string]any)["id"]
+			}
+			if gotID != "m1" {
+				t.Errorf("live HostSurfaceSnapshot mutated! model id = %v, want m1", gotID)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	// Also verify UpdateSurface with typed []map[string]any isolates caller mutations!
+	updModels := []map[string]any{
+		{"id": "m1", "contextTokens": 64_000, "maxOutputTokens": 4_096},
+	}
+	updProv := map[string]any{
+		"id":      "prov",
+		"type":    "chat-completions",
+		"baseUrl": "https://example.invalid/v1",
+		"auth":    map[string]any{"scheme": "bearer", "credentialRef": "TEST_KEY"},
+		"models":  updModels,
+	}
+	if _, err := srv.UpdateSurface(ctx, solarisagent.UpdateSurfacePatch{
+		Providers:    []map[string]any{updProv},
+		HasProviders: true,
+	}); err != nil {
+		t.Fatalf("UpdateSurface: %v", err)
+	}
+	updModels[0]["id"] = "MUTATED-AFTER-UPDATE"
+
+	provs, err := srv.Providers()
+	if err != nil {
+		t.Fatalf("Providers after update: %v", err)
+	}
+	var gotID any
+	switch ms := provs[0]["models"].(type) {
+	case []map[string]any:
+		gotID = ms[0]["id"]
+	case []any:
+		gotID = ms[0].(map[string]any)["id"]
+	}
+	if gotID != "m1" {
+		t.Fatalf("UpdateSurface failed to clone typed []map[string]any: got %v, want m1", gotID)
+	}
+}
+
+// ==================== P2-1: Typed-Nil / Zero-Value *DefaultProtocol ====================
+
+func TestP2_1_CreateAgentServerHandlesTypedNilAndZeroDefaultProtocol(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Minimal chat-completions SSE server so we verify the fallback default protocol actually works end-to-end!
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"default-proto-ok\"},\"finish_reason\":null}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer ts.Close()
+
+	provider := map[string]any{
+		"id":      "prov",
+		"type":    "chat-completions",
+		"baseUrl": ts.URL + "/v1",
+		"auth":    map[string]any{"scheme": "bearer", "credentialRef": "TEST_KEY"},
+		"models": []any{
+			map[string]any{"id": "m1", "contextTokens": 32_000, "maxOutputTokens": 2_048},
+		},
+	}
+	prof, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "P2-1 default protocol fallback.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		proto solarisagent.Protocol
+	}{
+		{name: "TypedNilDefaultProtocol", proto: (*solarisagent.DefaultProtocol)(nil)},
+		{name: "ZeroValueDefaultProtocol", proto: &solarisagent.DefaultProtocol{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+				DataDir:           filepath.Join(t.TempDir(), tc.name),
+				Providers:         []map[string]any{provider},
+				Profiles:          []*solarisagent.ProfileDefinition{prof},
+				DefaultProfileID:  "main",
+				Protocol:          tc.proto,
+				ResolveCredential: func(context.Context, string) (string, error) { return "sk-test", nil },
+			})
+			if err != nil {
+				t.Fatalf("CreateAgentServer(%s): %v", tc.name, err)
+			}
+			defer func() { _ = srv.Close(context.Background()) }()
+
+			sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-" + tc.name})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			defer func() { _ = sess.Close(context.Background()) }()
+
+			conv, err := sess.Conversation("main")
+			if err != nil {
+				t.Fatalf("Conversation: %v", err)
+			}
+			if _, err := conv.Submit(ctx, "ping default protocol"); err != nil {
+				t.Fatalf("Submit: %v", err)
+			}
+			if err := conv.WhenIdle(ctx); err != nil {
+				t.Fatalf("WhenIdle: %v", err)
+			}
+			msgs, err := conv.Messages()
+			if err != nil {
+				t.Fatalf("Messages: %v", err)
+			}
+			var sawReply bool
+			for _, m := range msgs {
+				if m["role"] == "assistant" && m["content"] == "default-proto-ok" {
+					sawReply = true
+				}
+			}
+			if !sawReply {
+				t.Fatalf("%s: expected real SSE reply via fallback default protocol, got msgs=%v", tc.name, msgs)
+			}
+		})
+	}
+}

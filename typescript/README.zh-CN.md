@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（TypeScript，`1.0.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
+`solaris-agent`（TypeScript，`1.1.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
 
 宿主通过包根入口声明模型目录、领域工具、`Agent Skills` 与 `Profile` 策略，即可在进程内自由装配单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，TypeScript 原生约束见 [typescript/openspec/](openspec/README.md)。
 
@@ -80,7 +80,7 @@ try {
 
 ---
 
-## 核心能力（`1.0.0`）
+## 核心能力（`1.1.0`）
 
 - **四动词正交生命周期与统一五动词句柄**：`close()` 仅释放进程内资源句柄（`AgentServer` / `Session` / `SessionInspector` / `SkillLoader` / `VolumeLock`），`ConversationHandle` 不暴露 `close()`；`cancel()` 停止在途工作并保留 `persistent` 对话可用；`terminate()`（`conversations.terminate(id)` / `conv.terminate()` / 内置工具 `conversation_terminate`）经 `<= 512 KiB` 分批落盘与 `subtree-close:<targetId>` 屏障终结当前分支非根子树（根对话受 `409 cannot-close-root` 保护）并释放 `maxOpenChildren` 槽位；`deleteSession()` 删除静止会话数据。`ConversationHandle` 统一暴露 `submit` / `steer` / `interrupt` / `directive` / `cancel`，另配结构化 `configure()`、前台缺省 `session.resume(id?)`、单锁原子 `session.resumeAll()`、`postToInbox()` 与零轮询 `whenIdle()`。
 - **三协议流式接入与实时回落**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存与同源签名隔离），支持单逻辑 Provider 按模型覆写传输（`resolveEffectiveProvider`）、可选 HTTP(S) 代理 `createDefaultProtocol({ proxy })`、`Profile.limits.modelRetry`、封闭 16 枚举 `INVALID_STREAM_REASONS` 及协议感知 `estimateInputTokens`。`server.modelDefaults()` 提供 O(1) 无密钥冻结快照（含 `fallbackEffort`）；`bindingFallback` 支持 `'fallback'` / `'strict'` / 自定义同步回调；`server.profiles()` 在关服态返回 `503 server-closed`；`server.updateSurface(patch)` 支持原子热收窄。
@@ -126,5 +126,5 @@ try {
 
 ## 版本与许可证
 
-- **当前版本**：`1.0.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`1.1.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Proprietary / All rights reserved，详见 [LICENSE](LICENSE)。

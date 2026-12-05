@@ -19,7 +19,7 @@ L5  observation/  session/  server/     只读视图/产物切片、usage-statis
 
 ## 文件说明
 
-- `__init__.py`：包根唯一公开导出面（含 `__version__ = "1.0.0"`、`SESSION_SCHEMA_VERSION = 7`、`REASONING_EFFORTS`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`SidebandCommit`、`McpToolSource`、`define_mcp_tools`、`DEFAULT_BINDING_FALLBACK` 及全部 `BindingFallback*` 类型、`resolve_effective_provider`、`resolve_single_tool_output_limit`、`resolve_tool_output_limit`、全部 10 项工具输出上限常量、`DefaultProtocol`、`ProxyConfig`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及三态 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 或 `surface/` 内部快照/投影实现）。
+- `__init__.py`：包根唯一公开导出面（含 `__version__ = "1.1.0"`、`SESSION_SCHEMA_VERSION = 7`、`REASONING_EFFORTS`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`SidebandCommit`、`McpToolSource`、`define_mcp_tools`、`DEFAULT_BINDING_FALLBACK` 及全部 `BindingFallback*` 类型、`resolve_effective_provider`、`resolve_single_tool_output_limit`、`resolve_tool_output_limit`、全部 10 项工具输出上限常量、`DefaultProtocol`、`ProxyConfig`、服务/会话/无锁检视 `SessionInspector` 入口、声明工厂、统一内存 `SkillLoader` / `create_skill_loader`、`agentskills.io` 独立发现解析器及三态 `SpawnResolution`，直接从各规范模块聚合，不暴露 `storage/` 或 `surface/` 内部快照/投影实现）。
 - `errors.py`（L0）：结构化异常契约 `ServiceError`（自动经 `util/codes.py` 映射 HTTP-neutral `status`）与 `ModelError`（由 `llm/` 抛出、`runtime/execution/sampling.py` 与 `runtime/sideband.py` 决定步内退避重试或收敛）。
 
 ## 子模块

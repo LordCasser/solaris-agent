@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Solaris Agent** is an in-process agent runtime substrate shipped natively in **TypeScript**, **Python**, and **Rust**. All three SDKs share one set of behavioral contracts and common schemas (`1.0.0`), while staying idiomatic in each language.
+**Solaris Agent** is an in-process agent runtime substrate shipped natively in **TypeScript**, **Python**, **Rust**, and **Go**. All four SDKs share one set of behavioral contracts and common schemas (`1.0.0`), while staying idiomatic in each language.
 
 Host applications assemble their own prompts, domain tools, model catalog, authentication, and delivery layer (HTTP/SSE, CLI, desktop, queue worker, or RPC) above the SDK. Solaris owns the hard runtime mechanics underneath: durable session journals, crash recovery, multi-conversation scheduling, prefix KV-cache-safe mid-turn signals, context compaction, human-in-the-loop pause/resume, and structured observation.
 
@@ -36,7 +36,7 @@ Solaris deliberately stops at the in-process SDK boundary. It does not bundle an
 
 Rather than hiding orchestration behind opaque callbacks, Solaris stacks six clear responsibility bands:
 
-- **Storage, Locking, and Protocol Surface (Base)**: Append-only `SessionJournal` (Schema v7) with sidecar dense indexes for `O(working_set)` cold open, exclusive lease locks (`node:sqlite` in TypeScript, OS file lock in Python and Rust) to prevent split-brain writes, three built-in streaming protocols (`chat-completions`, stateless `openai-responses`, `anthropic-messages`), pluggable custom `Protocol` adapters, and optional stdio MCP tool sources.
+- **Storage, Locking, and Protocol Surface (Base)**: Append-only `SessionJournal` (Schema v7) with sidecar dense indexes for `O(working_set)` cold open, exclusive lease locks (`node:sqlite` in TypeScript, OS file locks in Python, Rust, and Go via `flock` / `LockFileEx`) to prevent split-brain writes, three built-in streaming protocols (`chat-completions`, stateless `openai-responses`, `anthropic-messages`), pluggable custom `Protocol` adapters, and optional stdio MCP tool sources (including Go's standalone `go/mcp` sub-module).
 - **Conversation Core and Lifecycle Contracts (L1)**: One `Conversation` abstraction covers both root and child agents. Lifecycle operations are split into four non-overlapping verbs so hosts cannot accidentally destroy durable state:
   - `close()` releases in-process handles (`AgentServer`, `Session`, `SessionInspector`, `SkillLoader`); persisted data stays intact and can be reopened. `ConversationHandle` does not expose `close()`.
   - `cancel()` stops in-flight work; persistent conversations stay open for subsequent turns.
@@ -66,17 +66,17 @@ Solaris eliminates those races by funneling every durable state transition throu
 
 ---
 
-## Three-Language Source Architecture (Strict L5 -> L0 DAG)
+## Four-Language Source Architecture (Strict L5 -> L0 DAG)
 
 ![Solaris Agent six-layer strict acyclic source DAG](docs/diagrams/source-dag.svg)
 
 *Source: [docs/diagrams/source-dag.html](docs/diagrams/source-dag.html)*
 
-TypeScript, Python, and Rust each follow native idioms rather than translating another language line-for-line, yet all three enforce the same 6-layer acyclic dependency hierarchy verified by automated static checks:
+TypeScript, Python, Rust, and Go each follow native idioms rather than translating another language line-for-line, yet all four enforce the same 6-layer acyclic dependency hierarchy verified by automated static checks:
 
 - **Zero upward imports, zero strongly connected components (SCCs)** from `L5` down to `L0`.
 - **L2 / L4 decoupling**: `storage/` and `llm/` stay pure infrastructure (journal records, lease locks, streaming codecs, raw token estimators). Context calibration, compaction heuristics, and execution orchestration belong strictly to `L4 runtime/`.
-- **Strict encapsulation at L5**: `server/ -> session/ -> observation/` has no reverse edges. Internal journals, surface snapshots, and lock handles remain private (`_journal` in Python, crate-private modules in Rust, non-exported internals in TypeScript); downstream applications depend solely on the public package root.
+- **Strict encapsulation at L5**: `server/ -> session/ -> observation/` has no reverse edges. Internal journals, surface snapshots, and lock handles remain private (`_journal` in Python, crate-private modules in Rust, non-exported internals in TypeScript, compiler-enforced `go/internal/` with 11 opaque handles in Go); downstream applications depend solely on the public package root.
 
 ---
 
@@ -89,19 +89,20 @@ Because Solaris provides durable execution rather than a fixed UI or prompt temp
 - **Deep Research & Document Synthesis**: Parent coordinators spawning specialized sub-conversations with distinct models and reasoning effort (`configure()`), selective closed-unit compaction keeping long multi-document traces within token budgets, and `read_artifact` / `recall_context` preventing silent context loss.
 - **Enterprise Workflow & Compliance Operations**: Declarative `Profile` allowlists for models, tools, and `Agent Skills` (`agentskills.io`), hot surface narrowing via atomic `server.updateSurface()`, persistent human sign-off queues (`session.interactions`) that survive restarts, and per-session `usage-statistics@1.0.0` accounting.
 - **Security Triage & Data Investigation**: Isolated `sideband` / `probe` inspections that analyze intermediate findings without polluting main conversation history or breaking Prefix KV cache, paired with deterministic `SessionInspector` replay for post-incident review.
-- **Embedded Product Copilots**: Zero required runtime dependencies in TypeScript and Python (`dependencies = []`), flexible feature gates in Rust (`--no-default-features`, `rustls-no-provider`, `mcp`), and clean in-process embedding inside existing backend services.
+- **Embedded Product Copilots**: Zero required runtime dependencies in TypeScript and Python (`dependencies = []`), feature-gated builds in Rust (`--no-default-features`, `rustls-no-provider`, `mcp`), and minimal core dependencies with a standalone optional `go/mcp` sub-module in Go, keeping in-process embedding lightweight across backend stacks.
 
 ---
 
 ## Native SDKs & Quickstart
 
-All three packages are published under the package name `solaris-agent` (Python import name `solaris_agent`, Rust crate `solaris_agent`):
+TypeScript, Python, and Rust publish under `solaris-agent` (Python import `solaris_agent`, Rust crate `solaris_agent`); Go publishes as `github.com/LordCasser/solaris-agent/go` (`package solarisagent`) with standalone optional sub-module `github.com/LordCasser/solaris-agent/go/mcp`:
 
 | Language | Package Entry | Runtime Baseline | Core Runtime Deps | Documentation |
 | --- | --- | --- | --- | --- |
 | **TypeScript** | [typescript/](typescript/README.md) | Node.js `>= 24.0.0`, native ESM | Zero required (`@modelcontextprotocol/sdk` optional peer) | [EN](typescript/README.md) · [中文](typescript/README.zh-CN.md) |
 | **Python** | [python/](python/README.md) | Python `>= 3.12`, native `asyncio` | Zero required (`[aiohttp]`, `[mcp]` optional extras) | [EN](python/README.md) · [中文](python/README.zh-CN.md) |
 | **Rust** | [rust/](rust/README.md) | Rust `>= 1.89`, Edition 2024, `tokio` | Feature-gated (`default-tls`, `rustls-no-provider`, `mcp`) | [EN](rust/README.md) · [中文](rust/README.zh-CN.md) |
+| **Go** | [go/](go/README.md) | Go `>= 1.24.0`, stdlib concurrency | Minimal core deps (`github.com/LordCasser/solaris-agent/go/mcp` optional sub-module) | [EN](go/README.md) · [中文](go/README.zh-CN.md) |
 
 ### Minimal TypeScript Example
 
@@ -154,40 +155,43 @@ try {
 }
 ```
 
-See [typescript/README.md](typescript/README.md), [python/README.md](python/README.md), and [rust/README.md](rust/README.md) for full language-specific examples and exported API tables.
+See [typescript/README.md](typescript/README.md), [python/README.md](python/README.md), [rust/README.md](rust/README.md), and [go/README.md](go/README.md) for full language-specific examples and exported API tables.
 
 ---
 
 ## Versioning and Compatibility
 
-Current release version: **`1.0.0`**
+Current release version: **`1.1.0`**
 
-- Starting at **`1.0.0`**, Solaris Agent follows strict Semantic Versioning across all three SDK packages and all 12 common schemas: minor and patch releases (`1.x.y`) maintain backward compatibility; breaking changes wait for the next major version (`2.0.0`).
-- All three language packages increment together on official releases. Each common schema carries an independent version and only bumps when its wire structure or observable semantics change.
+- Starting at **`1.0.0`**, Solaris Agent follows strict Semantic Versioning across all four SDK packages and all 12 common schemas: minor and patch releases (`1.x.y`) maintain backward compatibility; breaking changes wait for the next major version (`2.0.0`).
+- All four language packages increment together on official releases. Each common schema carries an independent version and only bumps when its wire structure or observable semantics change.
 - For full release history, `0.x` upgrade notes, and historical version-to-schema mappings, see [CHANGELOG.md](CHANGELOG.md) and [docs/release.md](docs/release.md).
 
 ### Package Version Mapping
 
-| Release | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) |
-| --- | --- | --- | --- |
-| `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` |
+| Release | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) | Go (`.../go` & `.../go/mcp`) |
+| --- | --- | --- | --- | --- |
+| `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` |
+| `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` | `—` |
+
+Go sub-module tags follow `go/v1.1.0` and `go/mcp/v1.1.0`.
 
 ### Common Schema Version Mapping
 
 | Release | Schema ID | Schema Version | Specification |
 | --- | --- | --- | --- |
-| `1.0.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
-| `1.0.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
-| `1.0.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
-| `1.0.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
-| `1.0.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
-| `1.0.0` | `model-catalog` | `1.0.0` | [spec](openspec/specs/model-catalog/spec.md) |
-| `1.0.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
-| `1.0.0` | `session-service` | `1.0.0` | [spec](openspec/specs/session-service/spec.md) |
-| `1.0.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
-| `1.0.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
-| `1.0.0` | `tool-conversations` | `1.0.0` | [spec](openspec/specs/tool-conversations/spec.md) |
-| `1.0.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
+| `1.1.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
+| `1.1.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
+| `1.1.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
+| `1.1.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
+| `1.1.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
+| `1.1.0` | `model-catalog` | `1.0.0` | [spec](openspec/specs/model-catalog/spec.md) |
+| `1.1.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
+| `1.1.0` | `session-service` | `1.0.0` | [spec](openspec/specs/session-service/spec.md) |
+| `1.1.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
+| `1.1.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
+| `1.1.0` | `tool-conversations` | `1.0.0` | [spec](openspec/specs/tool-conversations/spec.md) |
+| `1.1.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
 
 ---
 
@@ -212,6 +216,9 @@ cd python && .venv/bin/python -m pytest -q tests
 
 # Rust (clean rust/target/ after verification while preserving Cargo.lock)
 cd rust && cargo test --locked --all-targets && cargo test --all-features
+
+# Go (GOWORK=off validates core module isolation without go/mcp)
+cd go && GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./... && GOTOOLCHAIN=local go test -race -count=1 ./mcp/...
 ```
 
 ## License

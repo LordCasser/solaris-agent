@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**Solaris Agent** 是一套原生覆盖 **TypeScript**、**Python** 和 **Rust** 的进程内 Agent 运行时底座。三端共享同一套行为合同与共同 Schema（`1.0.0`），同时遵循各自语言的工程习惯，不照搬另一门语言的结构。
+**Solaris Agent** 是一套原生覆盖 **TypeScript**、**Python**、**Rust** 和 **Go** 的进程内 Agent 运行时底座。四端共享同一套行为合同与共同 Schema（`1.0.0`），同时遵循各自语言的工程习惯，不照搬另一门语言的结构。
 
 宿主应用在 SDK 之上自行装配 prompt、领域工具、模型目录、鉴权体系和外部通道（HTTP/SSE、CLI、桌面端、消息队列或 RPC）。Solaris 负责底层最容易出错的运行时机制：追加式会话日志、崩溃恢复、多对话调度、保护 Prefix KV cache 的轮中旁路信号、上下文压缩、人机协同挂起与恢复，以及结构化可观测性。
 
@@ -36,7 +36,7 @@ Solaris 明确止步于进程内 SDK 边界，不捆绑 HTTP 服务器、业务 
 
 运行时按职责自底向上划分为六个层次：
 
-- **存储、排他锁与协议接入（Base）**：基于 Schema v7 的追加式 `SessionJournal` 配合派生密集索引，冷启动只需 `O(working_set)` 扫描；双粒度排他租约锁（TypeScript 使用 `node:sqlite`，Python 与 Rust 使用 OS 文件锁）防止多进程并发写穿；内置三种原生流式协议（`chat-completions`、无状态 `openai-responses`、`anthropic-messages`），支持自定义 `Protocol` 适配器和按需接入的 stdio MCP 工具源。
+- **存储、排他锁与协议接入（Base）**：基于 Schema v7 的追加式 `SessionJournal` 配合派生密集索引，冷启动只需 `O(working_set)` 扫描；双粒度排他租约锁（TypeScript 使用 `node:sqlite`，Python、Rust 与 Go 使用 OS 文件锁，Go 经 `flock` / `LockFileEx` 实现）防止多进程并发写穿；内置三种原生流式协议（`chat-completions`、无状态 `openai-responses`、`anthropic-messages`），支持自定义 `Protocol` 适配器和按需接入的 stdio MCP 工具源（Go 拆在独立可选子模块 `go/mcp` 中）。
 - **统一对话核心与生命周期契约（L1）**：根对话与子对话共用一套 `Conversation` 抽象。生命周期拆成四个互不重叠的动词，避免清理句柄时误伤持久化数据：
   - `close()` 只释放进程内资源句柄（`AgentServer`、`Session`、`SessionInspector`、`SkillLoader`），磁盘数据保留并可重新 `openSession()`；`ConversationHandle` 不提供 `close()`。
   - `cancel()` 只停止当前在途工作；`persistent` 对话保留开放，后续仍可提交新轮次。
@@ -66,17 +66,17 @@ Solaris 通过单一串行提交口 **`BoundaryCommit`** 收敛所有持久状�
 
 ---
 
-## 三语言统一源码架构（严格 L5 -> L0 无环 DAG）
+## 四语言统一源码架构（严格 L5 -> L0 无环 DAG）
 
 ![Solaris Agent 六层严格无环源码依赖 DAG](docs/diagrams/source-dag.svg)
 
 *源文件：[docs/diagrams/source-dag.html](docs/diagrams/source-dag.html)*
 
-TypeScript、Python 和 Rust 各自采用符合本语言习惯的并发原语与类型系统，但源码目录共同遵守同一套由静态测试强制校验的六层单向依赖架构：
+TypeScript、Python、Rust 和 Go 各自采用符合本语言习惯的并发原语与类型系统，但源码目录共同遵守同一套由静态测试强制校验的六层单向依赖架构：
 
 - **零向上依赖、零强连通分量（SCC）**：所有内部依赖严格从 `L5` 指向 `L0`。
 - **L2 与 L4 职责隔离**：`storage/` 与 `llm/` 只承担底层存储、租约锁、流式协议编解码和原始 token 估算；上下文校准、压缩策略与轮次编排完全留在 `L4 runtime/`。
-- **L5 封装边界**：顶层内部保持 `server/ -> session/ -> observation/` 单向链路。底层 `Journal`、表面快照与锁句柄对外完全隐藏（TypeScript 不导出内部实现、Python 私有化 `_journal`、Rust 设为 crate 私有模块），下游应用只依赖公开包入口。
+- **L5 封装边界**：顶层内部保持 `server/ -> session/ -> observation/` 单向链路。底层 `Journal`、表面快照与锁句柄对外完全隐藏（TypeScript 不导出内部实现、Python 私有化 `_journal`、Rust 设为 crate 私有模块、Go 由编译器强封装 `go/internal/` 并以 11 个不透明句柄收口），下游应用只依赖公开包入口。
 
 ---
 
@@ -89,19 +89,20 @@ Solaris 交付的是可嵌入、可恢复的运行时内核，适用于对可靠
 - **深度研究与长文档分析**：主控对话派生多组不同模型与推理 effort 档位的调研子对话（`configure()`），长上下文由闭合单元压缩控制在预算内，细节通过 `read_artifact` / `recall_context` 随时回溯。
 - **企业流程与合规运营**：通过声明式 `Profile` 收紧可用模型、工具与 `Agent Skills`（`agentskills.io`）白名单，支持 `server.updateSurface()` 原子热收窄能力面；人工审批队列持久化在 `session.interactions`，并按 `usage-statistics@1.0.0` 精确核算 token 与调用量。
 - **安全研判与数据调查**：利用 `sideband` / `probe` 在不污染主历史、不破坏 Prefix KV cache 的情况下执行旁路核验，结合无锁 `SessionInspector` 支持事后复盘与离线回放。
-- **嵌入式产品 Copilot**：TypeScript 与 Python 核心包零必选第三方运行时依赖（`dependencies = []`），Rust 支持 `--no-default-features`、`rustls-no-provider`、`mcp` 等细粒度特性门控，可直接嵌入既有业务后端进程。
+- **嵌入式产品 Copilot**：TypeScript 与 Python 核心包零必选第三方运行时依赖（`dependencies = []`），Rust 支持 `--no-default-features`、`rustls-no-provider`、`mcp` 等特性门控，Go 核心模块保持极简依赖并将 stdio MCP 隔离在独立可选子模块 `go/mcp` 中，可直接嵌入既有业务后端进程。
 
 ---
 
-## 三语言原生 SDK 与快速开始
+## 四语言原生 SDK 与快速开始
 
-三种语言统一以 `solaris-agent` 发布（Python 导入名 `solaris_agent`，Rust crate 名 `solaris_agent`）：
+TypeScript、Python、Rust 统一以 `solaris-agent` 发布（Python 导入名 `solaris_agent`，Rust crate 名 `solaris_agent`）；Go 发布为主模块 `github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`）与独立可选子模块 `github.com/LordCasser/solaris-agent/go/mcp`：
 
 | 语言 | 包目录 | 运行基线 | 核心运行时依赖 | 文档 |
 | --- | --- | --- | --- | --- |
 | **TypeScript** | [typescript/](typescript/README.md) | Node.js `>= 24.0.0`，原生 ESM | 零必选（`@modelcontextprotocol/sdk` 按需 peer） | [English](typescript/README.md) · [简体中文](typescript/README.zh-CN.md) |
 | **Python** | [python/](python/README.md) | Python `>= 3.12`，原生 `asyncio` | 零必选（`[aiohttp]`、`[mcp]` 按需 extra） | [English](python/README.md) · [简体中文](python/README.zh-CN.md) |
 | **Rust** | [rust/](rust/README.md) | Rust `>= 1.89`，Edition 2024，`tokio` | 按特性门控（`default-tls`、`rustls-no-provider`、`mcp`） | [English](rust/README.md) · [简体中文](rust/README.zh-CN.md) |
+| **Go** | [go/](go/README.md) | Go `>= 1.24.0`，标准库并发 | 极简核心依赖（`github.com/LordCasser/solaris-agent/go/mcp` 独立可选子模块） | [English](go/README.md) · [简体中文](go/README.zh-CN.md) |
 
 ### TypeScript 最小示例
 
@@ -154,40 +155,43 @@ try {
 }
 ```
 
-Python 与 Rust 的完整快速上手示例及公开 API 表，见 [typescript/README.zh-CN.md](typescript/README.zh-CN.md)、[python/README.zh-CN.md](python/README.zh-CN.md) 和 [rust/README.zh-CN.md](rust/README.zh-CN.md)。
+Python、Rust 与 Go 的完整快速上手示例及公开 API 表，见 [typescript/README.zh-CN.md](typescript/README.zh-CN.md)、[python/README.zh-CN.md](python/README.zh-CN.md)、[rust/README.zh-CN.md](rust/README.zh-CN.md) 和 [go/README.zh-CN.md](go/README.zh-CN.md)。
 
 ---
 
 ## 版本与兼容性
 
-当前整体版本为 **`1.0.0`**
+当前整体版本为 **`1.1.0`**
 
-- 自 **`1.0.0`** 起，三语言公开 SDK 与全部 12 项共同 Schema 遵守严格语义化版本约定：`1.x.y` 主版本内保持向后兼容，常规破坏性变更延期至下一个主版本边界（`2.0.0`）。
-- 正式发布时三语言包版本统一递增；共同 Schema 独立编号，仅在结构或可观察语义变化时升版。
+- 自 **`1.0.0`** 起，四语言公开 SDK 与全部 12 项共同 Schema 遵守严格语义化版本约定：`1.x.y` 主版本内保持向后兼容，常规破坏性变更延期至下一个主版本边界（`2.0.0`）。
+- 正式发布时四语言包版本统一递增；共同 Schema 独立编号，仅在结构或可观察语义变化时升版。
 - 完整发布历史、`0.x` 演进记录与历史版本映射请查阅 [CHANGELOG.md](CHANGELOG.md) 和 [docs/release.md](docs/release.md)。
 
-### 三语言包版本映射
+### 四语言包版本映射
 
-| 整体版本 | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) |
-| --- | --- | --- | --- |
-| `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` |
+| 整体版本 | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) | Go (`.../go` & `.../go/mcp`) |
+| --- | --- | --- | --- | --- |
+| `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` |
+| `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` | `—` |
+
+Go 子模块标签遵循 `go/v1.1.0` 与 `go/mcp/v1.1.0`。
 
 ### 共同 Schema 版本映射
 
 | 整体版本 | 共同 Schema 标识 | Schema 版本 | 规范文档 |
 | --- | --- | --- | --- |
-| `1.0.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
-| `1.0.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
-| `1.0.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
-| `1.0.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
-| `1.0.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
-| `1.0.0` | `model-catalog` | `1.0.0` | [spec](openspec/specs/model-catalog/spec.md) |
-| `1.0.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
-| `1.0.0` | `session-service` | `1.0.0` | [spec](openspec/specs/session-service/spec.md) |
-| `1.0.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
-| `1.0.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
-| `1.0.0` | `tool-conversations` | `1.0.0` | [spec](openspec/specs/tool-conversations/spec.md) |
-| `1.0.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
+| `1.1.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
+| `1.1.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
+| `1.1.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
+| `1.1.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
+| `1.1.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
+| `1.1.0` | `model-catalog` | `1.0.0` | [spec](openspec/specs/model-catalog/spec.md) |
+| `1.1.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
+| `1.1.0` | `session-service` | `1.0.0` | [spec](openspec/specs/session-service/spec.md) |
+| `1.1.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
+| `1.1.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
+| `1.1.0` | `tool-conversations` | `1.0.0` | [spec](openspec/specs/tool-conversations/spec.md) |
+| `1.1.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
 
 ---
 
@@ -212,6 +216,9 @@ cd python && .venv/bin/python -m pytest -q tests
 
 # Rust（验证后请清理本项目 rust/target/，保留 Cargo.lock）
 cd rust && cargo test --locked --all-targets && cargo test --all-features
+
+# Go（GOWORK=off 校验核心模块零 MCP 依赖隔离）
+cd go && GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./... && GOTOOLCHAIN=local go test -race -count=1 ./mcp/...
 ```
 
 ## 许可证

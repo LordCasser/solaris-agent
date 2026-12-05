@@ -6,7 +6,7 @@
 
 | 脚本 | 用途 | 运行命令 |
 |---|---|---|
-| [check-release.py](check-release.py) | 核对根 `README.md` 与 `README.zh-CN.md` 版本与共同 schema 映射一致、三语言 manifest 与锁文件版本、各 spec 的 schema 声明及 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v1.0.0]` |
+| [check-release.py](check-release.py) | 核对根 `README.md` 与 `README.zh-CN.md` 版本与共同 schema 映射一致、四语言（TypeScript / Python / Rust / Go 含 `go/mcp`）manifest 与锁文件版本、各 spec 的 schema 声明及 5 目录 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v1.1.0]` |
 | [check-http-contract.py](check-http-contract.py) | 启动三语言 `examples/` 中的参考 HTTP 服务，对拍 17 组 HTTP/SSE 与进程恢复结果，覆盖同轮原位打断、手动压缩与控制互斥 | `PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust` |
 | [submitter-mcp-fixture.py](submitter-mcp-fixture.py) | 回归用 stdio MCP 端点。`register` 核验提交者断言并在 sqlite 事务中记录一条明细；`echo` 确认默认调用没有身份注入 | `python3 scripts/submitter-mcp-fixture.py <db-path>` |
 
@@ -39,6 +39,7 @@ cd .. && PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py pyt
 | TypeScript | `PATH=/opt/homebrew/bin:$PATH npm --prefix typescript run test:package` | `npm pack` 产物白名单、临时目录安装、ESM 运行时调用、`tsc --noEmit --strict` 类型声明解析 |
 | Python | `python/.venv/bin/python python/scripts/check-package.py [--mcp]` | wheel 构建与元数据校验、独立 venv 安装、默认无 `mcp` 依赖与 `--mcp` 扩展声明、冷开幂等重放 |
 | Rust | `python/.venv/bin/python rust/scripts/check-package.py` | `cargo package --locked` 白名单校验、解包 `.crate`、源码外独立 consumer crate 编译与运行 |
+| Go | `python3 go/scripts/check-package.py [--mcp]` | 源码外独立 Go 模块消费验证（`GOWORK=off` 核心零 MCP 依赖隔离、编译期拒绝 `go/internal/...` 与 5 项遗留符号，以及 `--mcp` 可选 `go/mcp` 子模块消费） |
 
 ## 已退役的历史契约脚本（重写前基线）
 

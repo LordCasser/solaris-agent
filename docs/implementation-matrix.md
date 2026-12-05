@@ -1,11 +1,20 @@
 # 跨语言实施与验收矩阵
 
-本文档记录 Solaris Agent 在 TypeScript、Rust、Python 三套原生实现上的功能补齐进度、阶段验收证据与历史审计记录。
+本文档记录 Solaris Agent 在 TypeScript、Rust、Python、Go 四套原生实现上的功能补齐进度、阶段验收证据与历史审计记录。
 
 阅读说明：
 
-- **当前验收基线（v1.0.0 GA 候选）**：三语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`）、源码外实际分发包消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py)）共同验证。
-- **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入三语言原生测试套件。
+- **当前验收基线（v1.1.0 四语言本地收敛）**：四语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`、`go/`）、源码外实际分发包/独立模块消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py) 与 `go/examples/http_server`）共同验证。
+- **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入各语言原生测试套件。
+
+## 2026-12-06 `v1.1.0` 原生 Go SDK 全特性齐平与四语言同步
+
+新增原生 Go SDK（`github.com/LordCasser/solaris-agent/go`，根包 `package solarisagent`，Go `>= 1.24.0`）与独立可选 stdio MCP 子模块（`github.com/LordCasser/solaris-agent/go/mcp`，`package solarismcp`），完整兑现 Layers 1–5、`SESSION_SCHEMA_VERSION = 7`、`implementationHash` v7、三内置流式协议（`chat-completions`、无状态 `openai-responses`、`anthropic-messages`）、11 个不透明句柄、Go 编译器强封装的 6 层无环 `go/internal/` DAG、全库零 `unsafe` 以及全部 12 项 `@1.0.0` 共同 Schema。Go 实现经 3 轮独立 `software-architect` 深度审查，清零全部 `3 P0 / 8 P1 / 3 P2` 及残余 `P1-2b` 后达到 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**。同步将 TypeScript、Python、Rust、Go 四语言整体版本收敛至 **`1.1.0`**（零破坏性变更，12 项共同 Schema 保持 `@1.0.0`，拟定多模块标签 `v1.1.0` / `go/v1.1.0` / `go/mcp/v1.1.0`，待用户审阅后执行打标发布）：
+
+| 语言 | 原生测试与静态守卫 | 源码外消费与跨平台验证 | 独立审查与同步状态 |
+|---|---|---|---|
+| **Go** (`>= 1.24.0`) | 全部 29 个核心模块包（根包、`examples/http_server` 与 27 个 `internal` 包）及 `go/mcp` 通过 `go test -race -count=1`、`go vet`、`staticcheck`、`go/types` 导出审计（11 不透明句柄、零遗留别名）、6 层 AST DAG 守卫（L1 零 I/O、L3 零 `storage`/`llm`、`go/mcp` 零 `internal/`）、真实子进程 `SIGKILL` 与多进程 `lockScope: "session"`、Pre-1.0 黄金冻结验收 G1–G3 / P1–P3、三协议本地 `httptest` 及审查回归（`P1-2`/`P1-2b`/`P1-4`/`P1-5`/`P2-1`） | `GOWORK=off` 下 `linux/amd64` + `windows/amd64` 跨平台编译通过；`python3 go/scripts/check-package.py --mcp` 通过（核心模块零 MCP 依赖隔离 + 6 项编译期负向冻结断言 + 独立 `go/mcp` 真实 stdio MCP 往返） | 3 轮独立 `software-architect` 审查 **APPROVED (`0 P0 / 0 P1 / 0 P2`)**（清零 3 P0 / 8 P1 / 3 P2 + 残余 P1-2b） |
+| **TypeScript / Python / Rust** | 同步包版本至 `1.1.0`（零运行期语义改动，承继 `1.0.0` 全套验收基线，全部 12 项共同 Schema 保持 `@1.0.0`） | 随 `v1.1.0` 四语言发布门禁统一核验（`check-release.py`、五目录 `openspec validate` 与各语言源码外打包检查） | 承继 `v1.0.0` 独立审查 **APPROVED (`0 P0 / 0 P1 / 0 P2`)** |
 
 ## 2026-12-05 1.0.0 正式稳定主版本发布准备（GA 候选：12 项共同 Schema 晋升 1.0.0 与全量文档体系重构）
 

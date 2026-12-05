@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v1.0.0)'
+        description: 'Release tag to build and publish (e.g. v1.1.0)'
         required: true
         type: string
 
@@ -50,6 +50,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: |
+            go/go.sum
+            go/mcp/go.sum
       - name: Prepare runtimes and dependencies
         run: |
           rustup toolchain install stable --profile minimal
@@ -64,7 +70,7 @@ jobs:
         run: |
           python scripts/check-release.py --tag "$RELEASE_TAG"
           npm install --global @fission-ai/openspec@1.11.0
-          for directory in . typescript python rust; do
+          for directory in . typescript python rust go; do
             (cd "$directory" && openspec validate --all --strict --no-interactive)
           done
       - name: Verify TypeScript SDK and tarball consumer
@@ -87,7 +93,12 @@ jobs:
           cargo test --locked --all-targets
           cargo test --locked --all-features
           ../python/.venv/bin/python scripts/check-package.py
-      - name: Build official three-language distribution artifacts
+      - name: Verify Go SDK, MCP sub-module and module consumer
+        run: |
+          (cd go && GOWORK=off GOTOOLCHAIN=local go vet ./... && GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./...)
+          (cd go && GOTOOLCHAIN=local go vet ./mcp/... && GOTOOLCHAIN=local go test -race -count=1 ./mcp/...)
+          python3 go/scripts/check-package.py --mcp
+      - name: Build official distribution artifacts (TypeScript, Python, Rust)
         run: |
           mkdir -p dist/sdk
           npm pack ./typescript --pack-destination dist/sdk
@@ -174,7 +185,7 @@ jobs:
           cat > release-notes.md <<EOF
           ## Solaris Agent ${RELEASE_TAG}
 
-          Private release containing all three native SDK distribution packages (TypeScript, Python, Rust) aligned on schema baseline \`1.0.0\` (\`SESSION_SCHEMA_VERSION = 7\`).
+          Private release containing all four native SDKs (TypeScript, Python, Rust, and Go) aligned on schema baseline \`1.0.0\` (\`SESSION_SCHEMA_VERSION = 7\`).
 
           See [CHANGELOG.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/CHANGELOG.md) and [docs/release.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/docs/release.md) for full details.
 
@@ -199,6 +210,14 @@ jobs:
           \`\`\`toml
           [dependencies]
           solaris-agent = { git = "https://github.com/LordCasser/solaris-agent.git", tag = "${RELEASE_TAG}" }
+          \`\`\`
+
+          #### Go (Private Go Multi-Module Tags)
+          *(Consume directly via Go multi-module tags \`go/v${RELEASE_VERSION}\` and optional \`go/mcp/v${RELEASE_VERSION}\` with \`GOPRIVATE\` configured.)*
+          \`\`\`sh
+          GOPRIVATE=github.com/LordCasser/solaris-agent go get github.com/LordCasser/solaris-agent/go@v${RELEASE_VERSION}
+          # Optional stdio MCP sub-module (requires tag go/mcp/v${RELEASE_VERSION}):
+          GOPRIVATE=github.com/LordCasser/solaris-agent go get github.com/LordCasser/solaris-agent/go/mcp@v${RELEASE_VERSION}
           \`\`\`
 
           ### Artifacts & SHA-256 Checksums

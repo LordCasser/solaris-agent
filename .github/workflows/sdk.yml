@@ -23,6 +23,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: |
+            go/go.sum
+            go/mcp/go.sum
       - name: Prepare runtimes and dependencies
         run: |
           rustup toolchain install stable --profile minimal
@@ -36,7 +42,7 @@ jobs:
       - name: Validate specifications
         run: |
           npm install --global @fission-ai/openspec@1.11.0
-          for directory in . typescript python rust; do
+          for directory in . typescript python rust go; do
             (cd "$directory" && openspec validate --all --strict --no-interactive)
           done
       - name: Check release tag
@@ -66,11 +72,17 @@ jobs:
           cargo check --locked --all-features --examples
           cargo build --locked --example http_server
           ../python/.venv/bin/python scripts/check-package.py
+      - name: Go regression, MCP sub-module and module consumers
+        run: |
+          (cd go && GOWORK=off GOTOOLCHAIN=local go vet ./... && GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./...)
+          (cd go && GOTOOLCHAIN=local go vet ./mcp/... && GOTOOLCHAIN=local go test -race -count=1 ./mcp/...)
+          python3 go/scripts/check-package.py --mcp
       - name: Verify reference HTTP examples
         run: |
           npm --prefix typescript run build
           PYTHONPATH=python/src python/.venv/bin/python -c "import sys; sys.path.insert(0, 'python/examples'); import http_server"
           cargo build --locked --manifest-path rust/Cargo.toml --example http_server
+          (cd go && GOWORK=off GOTOOLCHAIN=local go build ./examples/http_server)
       - name: Build distribution artifacts
         run: |
           mkdir -p dist/sdk

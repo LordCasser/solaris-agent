@@ -1,0 +1,212 @@
+# Solaris Agent for Go
+
+[English](README.md) | 简体中文
+
+`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.1.0`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
+
+可选的 stdio MCP 工具源能力拆在独立子模块 `github.com/LordCasser/solaris-agent/go/mcp`（`package solarismcp`，基于官方 `github.com/modelcontextprotocol/go-sdk`）中。不接入 MCP 的业务方只依赖主模块即可，不会引入任何 MCP 依赖。
+
+宿主通过 `package solarisagent` 声明模型目录、领域工具、`Agent Skills` 和 `Profile` 策略，按需装配单次结构化 Worker、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体架构图与适用场景见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Go 原生实现约束见 [go/openspec/specs/native-runtime/spec.md](openspec/specs/native-runtime/spec.md)。
+
+---
+
+## 运行环境与本地验证
+
+- **Go 工具链**：要求 `>= 1.24.0`（用于泛型三态 `Override[T]` 的 `json:",omitzero"`、`iter.Seq2` 事件流以及 `testing.T.Context`）。
+- **核心模块隔离**：校验核心模块时显式带上 `GOWORK=off GOTOOLCHAIN=local`，防止工具链读取 `go/go.work` 引入 `go/mcp` 或自动拉取其他版本的 Go。
+- **可选 MCP 子模块**：`github.com/LordCasser/solaris-agent/go/mcp` 仅导入公开 `package solarisagent`、官方 `github.com/modelcontextprotocol/go-sdk` 和标准库，不触碰任何 `go/internal/...`。传入未绑定 `Connection` 且未配置 `Connector` 的 `MCPToolSource` 时，`CreateAgentServer` 直接返回 `400 unsupported-capability { capability: "mcp" }`。
+
+```sh
+cd go
+
+# 核心模块静态检查与竞态检测全量测试（GOWORK=off 证明零 MCP 依赖）
+GOWORK=off GOTOOLCHAIN=local go vet ./...
+GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./...
+
+# 可选 stdio MCP 子模块校验（经由 go/go.work）
+GOTOOLCHAIN=local go vet ./mcp/...
+GOTOOLCHAIN=local go test -race -count=1 ./mcp/...
+
+# 跨平台编译检查（验证 Linux 与 Windows 排他文件锁后端）
+GOWORK=off GOTOOLCHAIN=local GOOS=linux GOARCH=amd64 go build ./...
+GOWORK=off GOTOOLCHAIN=local GOOS=windows GOARCH=amd64 go build ./...
+
+# 源码外独立消费模块校验（核心依赖隔离 + 6 项编译期负向冻结 + 可选 MCP）
+python3 scripts/check-package.py --mcp
+```
+
+- `go test -race -count=1 ./...`：在竞态检测下运行全部核心包测试，覆盖 `internal/dag_test.go`（AST 六层无环 DAG 与 L1 零 I/O 守卫）、`export_audit_test.go`（`go/types` 公开导出面审计）、`protocols_e2e_test.go`（本地 `httptest` 三协议实网往返）、`adversarial_e2e_test.go`（Pre-1.0 黄金验收 G1-G3 与 P1-P3）以及 `sigkill_recovery_test.go`（真实子进程 `SIGKILL` 恢复与多进程 `lockScope: "session"` 并发测试）。
+- `scripts/check-package.py --mcp`：在仓库目录外的临时模块中以 `GOWORK=off` 执行消费验证，确认公开入口端到端可用、核心 `go list -m all` 不含 `modelcontextprotocol/go-sdk`、6 项编译期负向封装校验生效（包含 Go 编译器拒绝导入 `go/internal/...`），并在 `--mcp` 模式下跑通独立模块的 stdio MCP 往返。
+
+---
+
+## 快速上手
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"time"
+
+	solarisagent "github.com/LordCasser/solaris-agent/go"
+)
+
+func main() {
+	ctx := context.Background()
+
+	lookupStatus, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+		Name:        "lookup_status",
+		Description: "查询目标服务健康状态",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"service": map[string]any{"type": "string"},
+			},
+			"required": []any{"service"},
+		},
+		Execute: func(_ context.Context, args any, _ solarisagent.ToolContext) (any, error) {
+			m, _ := args.(map[string]any)
+			return map[string]any{"service": m["service"], "healthy": true}, nil
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	opsProfile, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "ops-assistant",
+		Instructions: "先核实服务状态，再给出简明结论。",
+		Models: solarisagent.ProfileModelsOptions{
+			Default: "openai/gpt-4o",
+			Allowed: []string{"openai/gpt-4o"},
+		},
+		Tools:      []string{"lookup_status"},
+		Retention:  solarisagent.RetentionPersistent,
+		Completion: solarisagent.CompletionPolicy{Mode: solarisagent.CompletionModeOpen},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	server, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir: "./data/solaris",
+		Providers: []map[string]any{{
+			"id":      "openai",
+			"type":    "chat-completions",
+			"baseUrl": "https://api.openai.com/v1",
+			"auth":    map[string]any{"scheme": "bearer", "credentialRef": "OPENAI_API_KEY"},
+			"models": []any{
+				map[string]any{
+					"id":              "gpt-4o",
+					"contextTokens":   128_000,
+					"maxOutputTokens": 16_384,
+				},
+			},
+		}},
+		Profiles:        []*solarisagent.ProfileDefinition{opsProfile},
+		RegisteredTools: []*solarisagent.ToolDefinition{lookupStatus},
+		ResolveCredential: func(_ context.Context, ref string) (string, error) {
+			return os.Getenv(ref), nil
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = server.Close(context.Background()) }()
+
+	session, err := server.CreateSession(ctx, solarisagent.CreateSessionOptions{
+		ProfileID: "ops-assistant",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Close 只释放进程内句柄，持久化会话可随时通过 OpenSession 重开。
+	defer func() { _ = session.Close(context.Background()) }()
+
+	mainConv, err := session.Conversations().Get("main")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := mainConv.Submit(ctx, "检查支付网关当前健康状态"); err != nil {
+		log.Fatal(err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := session.WhenIdle(waitCtx); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+---
+
+## 核心能力（`1.1.0`）
+
+- **四动词生命周期与统一五动词句柄**：`Close(ctx)` 仅存在于资源句柄（`AgentServer`、`Session`、`SessionInspector`、`SkillLoader`、`WatchStream`、`InteractionSubscription`），`ConversationHandle` 与 `ConversationRegistry` 不提供 `Close()`。`Cancel(ctx)` 停止在途工作并保留 `persistent` 对话开放；`Terminate(ctx)`（`Conversations().Terminate(id)`、`conv.Terminate(ctx)` 及内置 `conversation_terminate`）经可恢复的 `<= 512 KiB` 分批提交与 `subtree-close:<targetId>` 屏障终结当前分支非根子树（根对话受 `409 cannot-close-root` 保护）并释放 `maxOpenChildren` 槽位；`DeleteSession(ctx, id)` 删除静止会话存储。`ConversationHandle` 统一暴露 `Submit`/`SubmitParts`、`Steer`/`SteerMessage`、`Interrupt`、`Directive`、`Cancel`，配套基于泛型三态 `Override[T]` 的 `Configure(ctx, patch)`、前台缺省 `Session.Resume(ctx, id)`、单锁原子 `Session.ResumeAll(ctx)`、`PostToInbox` 与零轮询单对话 `WhenIdle(ctx)`。
+- **三协议流式引擎与实时回落**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存、同源签名隔离与 `last_pure_user_idx`），支持单 Provider 按模型覆写传输（`ResolveEffectiveProvider`）、可选 HTTP(S) 代理（`NewDefaultProtocolWithProxy`）、`Profile.Limits.ModelRetry`、封闭 16 枚举 `InvalidStreamReasons` 及协议感知 `EstimateInputTokens`。`AgentServer.ModelDefaults()` 返回 O(1) 按代次缓存的无密钥只读快照（含 `fallbackEffort`）；`BindingFallbackPolicy` 支持 `Fallback`、`Strict` 和同步 `Custom` 回调，并在短锁内防护回调 panic 与重入更新（`409 reentrant-surface-update`）；`AgentServer.Profiles()` 返回深拷贝隔离副本（关服后返回 `503 server-closed`）；`AgentServer.UpdateSurface(ctx, patch)` 原子热收窄当前能力面。
+- **Schema v7 持久化与 Layers 1–5**：采用追加式 `SessionSchemaVersion = 7` 与 `ImplementationDescriptorVersion = 7`（`implementationHash` v7），配合可重建侧车密集索引（`index/manifest.json` 保留最近 2 代）和内存 `activeDelegationsByTurn`。排他文件锁经 `golang.org/x/sys` 直接调用 OS 原语（Unix 使用 `unix.Flock` + `O_CLOEXEC` + 过期 inode 重试，Windows 使用 `windows.LockFileEx`），支持 `volume` 与 `session` 双粒度。涵盖 12 类原生 `role: "event"`、`SidebandCommit.RecordEvent`、8 个内置协作工具（`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`）、与监督树解耦的 `delegation:<callRef>` 等待、五车道 `ToolScheduler`、`//go:embed` 内嵌提示词、内存 `SkillLoader`（`agentskills.io`）、闭合单元选择性压缩（`recall_context` / `read_artifact`）、持久化 HITL `InteractionChannel`、支持 `Next(ctx)` 与 Go 1.24 `Events(ctx) iter.Seq2[WatchEvent, error]` 的 18 事件族有界 `WatchStream`、`usage-statistics@1.0.0` 以及无锁只读 `InspectSession`。
+
+---
+
+## 不透明句柄边界与公开导出
+
+根包 `package solarisagent` 将全部 **11 个有状态运行时句柄**封装为独立不透明结构体，仅持有未导出的私有指针，底层日志、表面快照、锁句柄与内部协调方法不会泄漏到公共边界：
+
+`AgentServer` · `Session` · `ConversationRegistry` · `ConversationHandle` · `SessionInspector` · `SkillLoader` · `InteractionChannel` · `InteractionSubscription` · `WatchStream` · `SidebandCommit` · `DefaultProtocol`
+
+- **零遗留别名**：不导出 `PostEvent`、`PostEventOptions`、`ConversationHandle.Close`、`ConversationRegistry.Close`、`ConversationHandle.FollowUp`、`MaxActiveChildren`、`OverrideInherit`、`WakeMode`、`CloseConversation` 或 `Journal`。
+- **`go/types` 自动化导出审计**：[export_audit_test.go](export_audit_test.go) 使用标准库 `go/types` 对根包执行类型检查并递归遍历全部公开符号，确认 11 个不透明句柄完整、零遗留别名且无受禁内部类型可达。
+
+---
+
+## 六层无环源码架构（`go/internal/`）
+
+全部内部实现位于 [internal/](internal/README.md)，由 Go 编译器阻止外部模块直接导入。[internal/dag_test.go](internal/dag_test.go) 在每次 `go test` 时通过 `go/parser` 解析全部源码 AST，守卫零向上依赖、零循环依赖、L1 零 I/O、L3 零 `storage`/`llm` 依赖以及 `go/mcp` 和 `go/examples` 零 `internal/` 导入：
+
+| 层级 | 包目录 | 核心职责 |
+| --- | --- | --- |
+| **L0** | [internal/errors/](internal/errors/README.md)、[internal/util/](internal/util/README.md) | `*ServiceError`、`*ModelError`、无散文诊断表、规范 JSON、安全整数解码与可注入 `Clock`。 |
+| **L1** | [internal/definitions/](internal/definitions/README.md)、[internal/records/](internal/records/README.md) | 纯声明式契约（`Override[T]`、`Profile`、`Provider`、`Tool`、`MCP`、`Skill`）与 Schema v7 正交记录及 `usage-statistics@1.0.0` 聚合（零 I/O）。 |
+| **L2** | [internal/storage/](internal/storage/README.md)、[internal/llm/](internal/llm/README.md) | 声明式布局、跨平台 `flock`/`LockFileEx` 双粒度锁、Schema v7 `Journal`、可重建侧车索引与 `fork`；解耦式 `projection -> wire -> {chat, responses, anthropic} -> estimate -> llm`。 |
+| **L3** | [internal/surface/](internal/surface/README.md) | 不可变 `HostSurfaceSnapshot`、`ModelDefaults()`、`BindingFallbackPolicy`、`SkillLoader`、`ToolPool` 与 `implementationHash` v7（零 `storage`/`llm` 导入）。 |
+| **L4** | [internal/runtime/](internal/runtime/README.md)（含 `prompts`、`scheduler`、`taskboard`、`tools`、`host`、`context`、`interaction`、`sideband`、`collaboration`、`execution`） | 编译期内嵌提示词、五车道工具调度、`TaskBoard`、`jsonschema/v6` 工具校验、L4 输入校准与闭合单元压缩、持久化 HITL 通道、旁路采样、8 个内置协作工具、11 相位 `ReActLoop` 与两阶段恢复。 |
+| **L5** | [internal/observation/](internal/observation/README.md) -> [internal/session/](internal/session/README.md) -> [internal/server/](internal/server/README.md) | 只读轨迹/用量查询与 18 事件族 `WatchStream`；私有日志会话控制面与 5 动词句柄；`AgentServer` 生命周期、singleflight `Close` 与原子 `UpdateSurface`。 |
+
+---
+
+## 子目录索引与根包文件说明
+
+### 子目录
+
+- [internal/](internal/README.md)：Go 编译器强制封装的六层无环内部实现与 AST DAG 守卫。
+- [mcp/](mcp/README.md)：独立可选 stdio MCP 客户端子模块（`github.com/LordCasser/solaris-agent/go/mcp`，`package solarismcp`）。
+- [examples/](examples/README.md)：基于标准库 `net/http` 的最小 HTTP/SSE 参考服务端（零 `internal/` 导入，不属 SDK 契约）。
+- [scripts/](scripts/README.md)：源码目录外独立 Go 消费模块校验脚本（[scripts/check-package.py](scripts/check-package.py)）。
+- [openspec/](openspec/README.md)：Go 原生运行时实现规格与约束（[native-runtime/spec.md](openspec/specs/native-runtime/spec.md)）。
+
+### 根包文件
+
+| 文件 | 功能说明 |
+| --- | --- |
+| [doc.go](doc.go) | `package solarisagent` 包级文档，概述五层运行时能力、11 个不透明句柄与可选 `go/mcp` 边界。 |
+| [errors.go](errors.go) | `*ServiceError`、`*ModelError`、冻结模型错误码、无散文诊断表及错误辅助函数。 |
+| [definitions.go](definitions.go) | `SessionSchemaVersion = 7`、冻结常量表、11 项工具输出限幅常量与解析函数、泛型三态 `Override[T]`、声明工厂（`DefineProfile`、`DefineTool`、`DefineMCPTools`、`ValidateProvider`、`DiscoverSkills`、`EstimateInputTokens`、`UseClock`）及纯 DTO 重导出。 |
+| [server.go](server.go) | 不透明句柄 `AgentServer`（含 `AgentServerOptions`、`CreateAgentServer`）、`SkillLoader`（含 `CreateSkillLoader`）与 `DefaultProtocol`（含 `NewDefaultProtocol`、`NewDefaultProtocolWithProxy`）。 |
+| [session.go](session.go) | 不透明句柄 `Session`、`SessionInspector`、`SidebandCommit`，以及根边界 `SidebandOptions` 与 `PostToInboxResult`。 |
+| [conversation.go](conversation.go) | 不透明句柄 `ConversationRegistry`（无 `Close`）与 `ConversationHandle`（统一五动词、`Configure`、`Terminate`、`PostToInbox`、`WhenIdle`、`Sideband`、`Probe`、`Compact`、`Watch` 及作用域只读查询；无 `Close`/`FollowUp`）。 |
+| [streams.go](streams.go) | 不透明句柄 `WatchStream`、`InteractionChannel`（含 `OpenInteractionRequest`）与 `InteractionSubscription`。 |
+| [export_audit_test.go](export_audit_test.go) | 基于 `go/types` 的自动化公开导出审计（11 个不透明句柄、零遗留别名、零受禁内部类型泄漏）、常量/工厂校验及根包端到端冒烟测试。 |
+| [protocols_e2e_test.go](protocols_e2e_test.go) | 基于本地 `httptest` 的三协议端到端测试，覆盖 `chat-completions`、`openai-responses`、`anthropic-messages` 及单 Provider 多协议覆写与 `route_handoff`。 |
+| [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 黄金冻结验收 G1-G3 与 P1-P3、多对话协作、HITL 与零轮询 `WhenIdle`、`SkillLoader` 热重载 + `UpdateSurface` + `BindingFallback`、时间线/用量/冷重开测试及审查回归用例。 |
+| [sigkill_recovery_test.go](sigkill_recovery_test.go) | 真实子进程 `SIGKILL` 崩溃两阶段恢复（工具执行途中与孤儿尝试）以及多进程 `lockScope: "session"` 并发、无锁 `InspectSession` 与历史只读 `ForkSession` 测试。 |
+
+---
+
+## 版本与许可证
+
+- **当前版本**：`1.1.0`（Go 子模块标签为 `go/v1.1.0` 与 `go/mcp/v1.1.0`；`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **许可证**：Proprietary / All rights reserved，详见 [LICENSE](LICENSE)。

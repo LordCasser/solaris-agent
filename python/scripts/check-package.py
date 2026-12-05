@@ -281,7 +281,7 @@ async def main():
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
         # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
-        assert __version__ == "1.0.0"
+        assert __version__ == "1.1.0"
         assert REASONING_EFFORTS == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         assert "conversation_terminate" in RESERVED_TOOL_NAMES
         assert "conversation_close" not in RESERVED_TOOL_NAMES

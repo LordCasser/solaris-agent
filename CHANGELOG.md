@@ -2,6 +2,21 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 1.1.0 — 原生 Go SDK 全特性交付与四语言同步次版本（2026-12-06）
+
+本版本为 `1.x` 主版本下的首个兼容次版本（零破坏性变更，全部 12 项跨语言共同 Schema 保持 `@1.0.0`），引入原生 Go SDK 并将 TypeScript、Python、Rust、Go 四语言整体版本统一递增至 **`1.1.0`**（Go 多模块标签为 `go/v1.1.0` 与 `go/mcp/v1.1.0`）。
+
+- **ADDED · 原生 Go SDK（`github.com/LordCasser/solaris-agent/go`，`package solarisagent`，Go `>= 1.24.0`）**：
+  - **全栈运行时与协议齐平**：完整实现 Layers 1–5 运行时能力、追加式 `SessionSchemaVersion = 7` 日志与可重建侧车密集索引、`implementationHash` v7、跨平台排他文件锁（Unix `unix.Flock` + `O_CLOEXEC` + 过期 inode 重试，Windows `windows.LockFileEx`，支持 `volume` 与 `session` 双粒度）、三内置流式协议（`chat-completions`、无状态 `openai-responses`、`anthropic-messages`）及单 Provider 多协议模型覆写与 `route_handoff`、五车道 `ToolScheduler`、11 相位 `ReActLoop`、两阶段崩溃恢复、12 类原生 `role: "event"`、8 个内置协作工具与 `delegation:<callRef>` 解耦等待、闭合单元选择性压缩、`//go:embed` 内嵌提示词、内存实时 `SkillLoader`、持久化 HITL `InteractionChannel`、支持 `Next(ctx)` 与 Go 1.24 `Events(ctx) iter.Seq2` 的 18 事件族有界 `WatchStream`、`usage-statistics@1.0.0` 及无锁只读 `InspectSession`。
+  - **强封装架构与极简依赖**：全库零 `unsafe`，核心模块仅保留四个必要直接依赖（`uuid`、`golang.org/x/sys`、`jsonschema/v6`、`gopkg.in/yaml.v3`）；11 个有状态运行时句柄在根包中以不透明结构体收口，全部内部实现位于由 Go 编译器强封装的 `go/internal/` 严格 6 层无环 DAG 中，并由 `go/parser` AST 守卫与 `go/types` 公开导出审计守住零遗留别名与零内部类型泄漏。
+  - **独立可选 MCP 子模块与配套工程**：将官方 `github.com/modelcontextprotocol/go-sdk` stdio 客户端拆至独立子模块 `github.com/LordCasser/solaris-agent/go/mcp`（仅导入公开根包，核心模块零 MCP 依赖），附带基于 Go 标准库 `net/http` 的最小 HTTP/SSE 参考服务端（`go/examples/http_server`）与源码外独立消费校验脚本（`go/scripts/check-package.py --mcp`）。
+- **CHANGED · 四语言版本收敛与文档同步**：
+  - 整体版本及 TypeScript、Python、Rust、Go 四语言包同步至 **`1.1.0`**，全部 12 项共同 Schema 维持 **`1.0.0`** 不变，现有 `1.0.0` 宿主代码与 Schema v7 会话卷无需迁移；
+  - 新增双语 [go/README.md](go/README.md) 与 [go/README.zh-CN.md](go/README.zh-CN.md)，同步更新根双语 README、`AGENTS.md`、各语言包 README 及 `docs/{README,development,release,implementation-matrix}.md`。
+- **验证与独立审查证据**：
+  - Go 全部 29 个核心模块包（根包、`examples/http_server` 与 27 个 `internal` 包）及 `go/mcp` 通过 `go test -race -count=1`、`go vet`、`staticcheck`、`go/types` 导出审计、6 层 AST DAG 守卫、真实子进程 `SIGKILL` 与多进程 `lockScope: "session"` 测试、Pre-1.0 黄金冻结验收 G1–G3 / P1–P3、三协议本地 `httptest`、`linux/amd64` + `windows/amd64` 跨平台编译及 `go/scripts/check-package.py --mcp` 源码外消费验证；
+  - Go 实现经 3 轮独立 `software-architect` 审查清零 3 P0 / 8 P1 / 3 P2 及残余 P1-2b 后获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**。
+
 ## 1.0.0 — 正式稳定主版本发布准备（GA 候选）：通用 Agent 运行时底座冻结、全量 1.0.0 Schema 晋升与文档体系重构（2026-12-05）
 
 本版本为 Solaris Agent **首个正式稳定主版本（`1.0.0` GA）**：完整承继 `0.20.0` Pre-1.0 冻结公开 API、严格 6 层无环 DAG 源码架构与 `SESSION_SCHEMA_VERSION = 7` / 按位稳定 `implementationHash` v7（**零破坏性变更、零新增第三方依赖、与 `0.19.0` / `0.20.0` v7 数据卷 100% 平滑兼容**），正式启用 `1.x` 大版本向后兼容性承诺。
