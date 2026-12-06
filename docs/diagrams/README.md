@@ -2,6 +2,8 @@
 
 本目录存放 `README.md` 与 `README.zh-CN.md` 使用的三张架构图：每张图以独立 `.html` 文件作为源（遵循 editorial 配色 `#f6f4ef` / `#1c2331` / `#d95b26` 与 4px 网格），同时导出独立 `.svg` 供 GitHub Markdown 直接内嵌渲染。
 
+三页沿用同一套字体。Instrument Serif 用于页标题，Geist Mono 用于版本、路径和图中技术标记。HTML 在窄屏上允许图框横向滚动，标题和版本仍按页面宽度换行。更新图中文字或几何位置时，同步对应的 SVG 导出。
+
 | 源文件 | 导出图 | 类型 | 说明 |
 | --- | --- | --- | --- |
 | [runtime-layers.html](runtime-layers.html) | [runtime-layers.svg](runtime-layers.svg) | Layer stack (6 层) | 宿主应用与 Solaris 运行时能力分层 |

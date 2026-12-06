@@ -30,16 +30,16 @@
       padding: 3rem 2rem;
     }
 
-    .frame { max-width: 1280px; width: 100%; }
+    .frame { max-width: 1280px; min-width: 0; width: 100%; }
 
-    .eyebrow {
+    .figure-meta {
       font-family: var(--font-mono);
-      font-size: 0.66rem;
+      font-size: 0.75rem;
       font-weight: 500;
       letter-spacing: 0.18em;
       text-transform: uppercase;
       color: var(--color-muted);
-      margin-bottom: 0.5rem;
+      margin-bottom: 1.5rem;
     }
 
     h1 {
@@ -49,17 +49,19 @@
       letter-spacing: -0.02em;
       line-height: 1.15;
       color: var(--color-ink);
-      margin-bottom: 1.5rem;
+      margin-bottom: 0.5rem;
     }
 
-    svg { width: 100%; min-width: 900px; display: block; }
+    .diagram { overflow-x: auto; }
+    svg { width: 100%; min-width: 1184px; display: block; }
   </style>
 </head>
 <body>
   <div class="frame">
-    <p class="eyebrow">Layer Stack · Solaris Agent v1.0.0</p>
     <h1>Universal Agent Substrate · Runtime Capability Layers</h1>
+    <p class="figure-meta">Layer Stack · Solaris Agent v1.0.0</p>
 
+    <div class="diagram" role="region" aria-labelledby="solaris-runtime-layers-title" tabindex="0">
     <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="solaris-runtime-layers-title solaris-runtime-layers-desc">
       <title id="solaris-runtime-layers-title">Solaris Agent runtime capability layer stack</title>
       <desc id="solaris-runtime-layers-desc">Six-layer stack showing how host applications assemble agent patterns on top of Solaris context and observation, sideband and delegation, the focal ReAct engine and five-lane tool scheduler, conversation lifecycle core, and storage and protocol foundations.</desc>
@@ -132,6 +134,7 @@
       <text x="184" y="644" fill="#d95b26" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" letter-spacing="0.14em">FOCAL LAYER</text>
       <text x="312" y="644" fill="#4e5d73" font-size="16" font-family="'Instrument Serif', Georgia, serif" font-style="italic">One ReAct kernel and 5-lane scheduler power every Conversation; host apps plug in prompts, tools, and policies above.</text>
     </svg>
+    </div>
   </div>
 </body>
 </html>

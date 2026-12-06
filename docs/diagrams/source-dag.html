@@ -30,16 +30,16 @@
       padding: 3rem 2rem;
     }
 
-    .frame { max-width: 1280px; width: 100%; }
+    .frame { max-width: 1280px; min-width: 0; width: 100%; }
 
-    .eyebrow {
+    .figure-meta {
       font-family: var(--font-mono);
-      font-size: 0.66rem;
+      font-size: 0.75rem;
       font-weight: 500;
       letter-spacing: 0.18em;
       text-transform: uppercase;
       color: var(--color-muted);
-      margin-bottom: 0.5rem;
+      margin-bottom: 1.5rem;
     }
 
     h1 {
@@ -49,17 +49,19 @@
       letter-spacing: -0.02em;
       line-height: 1.15;
       color: var(--color-ink);
-      margin-bottom: 1.5rem;
+      margin-bottom: 0.5rem;
     }
 
-    svg { width: 100%; min-width: 900px; display: block; }
+    .diagram { overflow-x: auto; }
+    svg { width: 100%; min-width: 1184px; display: block; }
   </style>
 </head>
 <body>
   <div class="frame">
-    <p class="eyebrow">Layer Stack · Solaris Agent v1.0.0</p>
     <h1>Three-Language Source Architecture · Strict L5 → L0 Acyclic DAG</h1>
+    <p class="figure-meta">Layer Stack · Solaris Agent v1.0.0</p>
 
+    <div class="diagram" role="region" aria-labelledby="solaris-source-dag-title" tabindex="0">
     <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="solaris-source-dag-title solaris-source-dag-desc">
       <title id="solaris-source-dag-title">Solaris Agent six-layer strict acyclic source dependency hierarchy</title>
       <desc id="solaris-source-dag-desc">Six-layer dependency hierarchy shared across TypeScript, Python, and Rust showing imports flowing strictly downward from L5 server, session, and observation through the focal L4 runtime kernel, L3 surface, L2 storage and llm, and L1 definitions and records to L0 errors and util with zero cycles.</desc>
@@ -134,6 +136,7 @@
       <text x="184" y="644" fill="#d95b26" font-size="12" font-weight="600" font-family="'Geist Mono', monospace" letter-spacing="0.14em">BOUNDARY RULE</text>
       <text x="328" y="644" fill="#4e5d73" font-size="16" font-family="'Instrument Serif', serif" font-style="italic">Verified across TypeScript, Python, and Rust: every import points downward (L5 → L0) with zero cycles and zero cross-layer backdoors.</text>
     </svg>
+    </div>
   </div>
 </body>
 </html>

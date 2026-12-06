@@ -14,5 +14,6 @@ __pycache__/
 target/
 build/
 .playwright-mcp/
+.impeccable/
 /fixtures/
 .solaris-agent.lock*
