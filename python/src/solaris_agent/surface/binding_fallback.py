@@ -22,7 +22,6 @@ from ..errors import ServiceError
 from ..util.json_copy import clone
 from .snapshot import (
     HostSurfaceSnapshot,
-    clone_model_defaults_snapshot,
     resolve_fallback_effort,
 )
 
@@ -82,8 +81,8 @@ def _lookup_catalog_entry(
 
 
 def project_model_defaults(surface: HostSurfaceSnapshot) -> dict[str, Any]:
-    """Return a mutation-isolated copy of the precomputed per-generation ``model_defaults`` snapshot."""
-    return clone_model_defaults_snapshot(surface.model_defaults)
+    """Return the pre-frozen per-generation ``model_defaults`` snapshot in O(1) time and zero allocation."""
+    return surface.model_defaults
 
 
 def _resolved_max_out_for(
@@ -210,7 +209,7 @@ def resolve_binding_with_fallback(
 
     # Custom synchronous resolver callback
     live_defaults = (
-        clone_model_defaults_snapshot(live_defaults_cache)
+        live_defaults_cache
         if live_defaults_cache is not None
         else project_model_defaults(surface)
     )

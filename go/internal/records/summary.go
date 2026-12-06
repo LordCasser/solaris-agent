@@ -374,5 +374,8 @@ func ShouldKeepInWorkingSet(key string, val any) bool {
 	if strings.HasPrefix(key, SubtreeClosePrefix) {
 		return status == "closing"
 	}
+	if strings.HasPrefix(key, SubtreeReparentPrefix) {
+		return status == string(SubtreeReparentReparenting)
+	}
 	return true
 }

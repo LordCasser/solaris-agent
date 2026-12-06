@@ -12,6 +12,7 @@ from ...records.conversation import (
     conversation_change,
     conversation_key,
     find_open_subtree_close_targets,
+    find_open_subtree_reparents,
     inbox_change,
     load_conversation_messages,
     load_conversation_turns,
@@ -23,6 +24,7 @@ from ...records.conversation import (
     pending_directive_change,
     pending_directive_key,
     subtree_close_clear_change,
+    subtree_reparent_clear_change,
     turn_change,
     turn_key,
 )
@@ -50,7 +52,7 @@ from ..interaction import (
     ask_user_timeout_receipt,
 )
 from ..tools.records import call_change, error_content, is_call_idempotent
-from .commit_batches import commit_bounded_settlement_batches
+from .commit_batches import commit_bounded_changes, commit_bounded_settlement_batches
 
 
 def pair_unpaired_calls_locked(host: Any, cid: str, turn_id: str, request_id: str) -> None:
@@ -199,6 +201,102 @@ async def recover_session(host: Any) -> dict[str, Any]:
             if sec is not None
             else [k for k in host._journal.records if k.startswith(CONVERSATION_PREFIX)]
         )
+
+        # Converge any interrupted chunked `subtree-reparent:<targetId>` intent BEFORE
+        # main recovery so all descendants have exact tightened depth/remainingDepth.
+        open_reparents = find_open_subtree_reparents(host._journal.records)
+        reparent_recovered_cids: list[str] = []
+        if open_reparents:
+            children_by_parent: dict[str, list[str]] = {}
+            for key in conv_keys:
+                val = host._journal.records.get(key)
+                if not isinstance(val, dict):
+                    continue
+                p_id = val.get("parentId")
+                if isinstance(p_id, str) and p_id:
+                    children_by_parent.setdefault(p_id, []).append(val["conversationId"])
+            for kids in children_by_parent.values():
+                kids.sort()
+
+            for target_id, rep_rec in sorted(open_reparents.items()):
+                sub_ids: list[str] = []
+                scan_q: list[str] = [target_id]
+                scan_seen: set[str] = set()
+                while scan_q:
+                    cur_s = scan_q.pop(0)
+                    if cur_s in scan_seen:
+                        continue
+                    scan_seen.add(cur_s)
+                    sub_ids.append(cur_s)
+                    scan_q.extend(children_by_parent.get(cur_s, ()))
+                if set(sub_ids) & skip_cids:
+                    continue
+
+                target_conv = host._journal.records.get(conversation_key(target_id))
+                reparent_changes: list[dict[str, Any]] = []
+                if isinstance(target_conv, dict):
+                    exp_parent = rep_rec.get("newParentId")
+                    exp_depth = rep_rec.get("newDepth")
+                    exp_rem = rep_rec.get("newRemainingDepth")
+                    eff_depth = exp_depth if type(exp_depth) is int else target_conv["depth"]
+                    eff_rem = exp_rem if type(exp_rem) is int else target_conv["remainingDepth"]
+                    eff_parent = exp_parent if isinstance(exp_parent, str) else target_conv.get("parentId")
+                    if (
+                        target_conv.get("parentId") != eff_parent
+                        or target_conv.get("depth") != eff_depth
+                        or target_conv.get("remainingDepth") != eff_rem
+                    ):
+                        upd_t = clone(target_conv)
+                        upd_t["parentId"] = eff_parent
+                        upd_t["depth"] = eff_depth
+                        upd_t["remainingDepth"] = eff_rem
+                        upd_t["updatedAt"] = stamp
+                        reparent_changes.append(conversation_change(upd_t))
+                        if target_id not in reparent_recovered_cids:
+                            reparent_recovered_cids.append(target_id)
+
+                    bfs_q: list[tuple[str, int, int]] = [(target_id, eff_rem, eff_depth)]
+                    bfs_seen: set[str] = {target_id}
+                    while bfs_q:
+                        cur_cid, parent_rem, parent_depth = bfs_q.pop(0)
+                        for child_id in children_by_parent.get(cur_cid, ()):
+                            if child_id in bfs_seen:
+                                continue
+                            bfs_seen.add(child_id)
+                            child_rec = host._journal.records.get(conversation_key(child_id))
+                            if not isinstance(child_rec, dict):
+                                continue
+                            child_prof = host._surface.profiles.get(child_rec["profileKey"])
+                            own_max = (
+                                (child_prof.delegation or {}).get("maxDepth", 0)
+                                if child_prof is not None
+                                else child_rec["remainingDepth"]
+                            )
+                            next_depth = parent_depth + 1
+                            next_rem = min(child_rec["remainingDepth"], max(0, parent_rem - 1), own_max)
+                            if (
+                                child_rec.get("depth") != next_depth
+                                or child_rec.get("remainingDepth") != next_rem
+                            ):
+                                upd_c = clone(child_rec)
+                                upd_c["depth"] = next_depth
+                                upd_c["remainingDepth"] = next_rem
+                                upd_c["updatedAt"] = stamp
+                                reparent_changes.append(conversation_change(upd_c))
+                                if child_id not in reparent_recovered_cids:
+                                    reparent_recovered_cids.append(child_id)
+                            bfs_q.append((child_id, next_rem, next_depth))
+
+                if target_id not in reparent_recovered_cids:
+                    reparent_recovered_cids.append(target_id)
+                commit_bounded_changes(
+                    host,
+                    reparent_changes,
+                    tail_changes=[subtree_reparent_clear_change(target_id)],
+                    emit_safe_point=True,
+                    kind="conversation-turn",
+                )
+
         open_subtree_targets = find_open_subtree_close_targets(host._journal.records)
         subtree_close_cids: set[str] = set()
         subtree_members_by_target: dict[str, set[str]] = {t: {t} for t in open_subtree_targets}
@@ -439,7 +537,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                     if full_att.get("conversationId") in closed_cids_on_disk:
                         closed_swept_cids.add(full_att["conversationId"])
 
-        recovered_convs: list[str] = []
+        recovered_convs: list[str] = list(reparent_recovered_cids)
         ephemeral_closed_ids: set[str] = set()
         settled_delegation_refs: set[str] = set()
         cancelled_pd_keys: set[str] = set()
@@ -1005,7 +1103,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
             )
 
         return {
-            "recoveredConversations": recovered_convs,
+            "recoveredConversations": list(dict.fromkeys(recovered_convs)),
             "expiredInteractions": [r["interactionId"] for r in expired_hitl_recs],
             "resumedInteractions": [
                 r["interactionId"]

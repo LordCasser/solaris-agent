@@ -29,10 +29,12 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 
 ## Quickstart
 
+> Note: The snippet below uses the unscoped package name `'solaris-agent'` (for the release `.tgz` tarball). If you install from private GitHub Packages (`@lordcasser/solaris-agent`), import from `'@lordcasser/solaris-agent'` instead.
+
 ```ts
 import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
 
-const lookupStatus = defineTool({
+const lookupStatus = defineTool<{ service: string }>({
   name: 'lookup_status',
   description: 'Check health status of a target service',
   parameters: {

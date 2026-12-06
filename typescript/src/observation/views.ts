@@ -375,7 +375,7 @@ export function projectMessageView(
     ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
     ...(message.blocks === undefined ? {} : { blocks: clone(message.blocks) as ContentBlock[] }),
     ...(message.responseRef === undefined ? {} : { responseRef: message.responseRef }),
-    ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls.map(c => ({ ...c })) }),
+    ...(message.toolCalls === undefined ? {} : { toolCalls: clone(message.toolCalls) as StoredToolCallEntry[] }),
   };
 }
 
@@ -422,7 +422,7 @@ export function projectMessageViewDirect(message: StoredMessage): MessageView | 
     ...(message.turnId === undefined ? {} : { turnId: message.turnId }),
     ...(message.blocks === undefined ? {} : { blocks: clone(message.blocks) as ContentBlock[] }),
     ...(message.responseRef === undefined ? {} : { responseRef: message.responseRef }),
-    ...(message.toolCalls === undefined ? {} : { toolCalls: message.toolCalls.map(c => ({ ...c })) }),
+    ...(message.toolCalls === undefined ? {} : { toolCalls: clone(message.toolCalls) as StoredToolCallEntry[] }),
   };
 }
 

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::errors::{Error, Result};
 use crate::records::binding::BINDING_KEY;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, parse_compaction_key, parse_turn_key,
-    session_meta_change,
+    CONVERSATION_PREFIX, SESSION_META_KEY, SUBTREE_REPARENT_PREFIX, parse_compaction_key,
+    parse_turn_key, session_meta_change,
 };
 use crate::records::task_board::parse_task_board_key;
 use crate::records::timeline::{
@@ -370,6 +370,7 @@ pub(crate) fn rewrite_fork_journal(
                 || id == CURRENT_KEY
                 || id.starts_with("rewind:")
                 || id.starts_with("rewind-op:")
+                || id.starts_with(SUBTREE_REPARENT_PREFIX)
             {
                 continue;
             }

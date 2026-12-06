@@ -9,6 +9,7 @@ from ..records.conversation import (
     build_cancelled_pending_directive_tombstone,
     conversation_change,
     directive_change,
+    directive_key,
     inbox_change,
     load_conversation_messages,
     load_conversation_turns,
@@ -44,15 +45,18 @@ def collect_conversation_stop_settlement_locked(
     *,
     closing: bool,
     stamp: str,
+    reclaim_queued_inputs: bool = True,
 ) -> dict[str, Any]:
     """Build phase-structured stop/terminate settlement changes for ``tid`` under ``_commit_lock``.
 
     Uses compact cancel tombstones for ``inbox:*`` & ``pending-directive:*``, enforces the
-    ``ephemeral`` root guard (``tid != root_conversation_id``), and separates Phase 1 close
-    markers, Phase 2 atomic ``(msg, messageCount)`` bundles, and Phase 3 remaining settlements
-    so callers can commit in a single batch (``<= 512 KiB``) or resumable ``<= 512 KiB`` batches.
+    ``ephemeral`` root guard (``tid != root_conversation_id``), honors ``reclaim_queued_inputs``
+    on non-closing cancels (preserving queued ``followUp`` directives when ``False``), and
+    separates Phase 1 close markers, Phase 2 atomic ``(msg, messageCount)`` bundles, and
+    Phase 3 remaining settlements so callers can commit in a single batch (``<= 512 KiB``)
+    or resumable ``<= 512 KiB`` batches.
     """
-    conv = session.get_conversation(tid)
+    conv = session._peek_conversation(tid) if hasattr(session, "_peek_conversation") else session.get_conversation(tid)
     if conv is None:
         return {
             "phase1_close_change": None,
@@ -63,6 +67,8 @@ def collect_conversation_stop_settlement_locked(
             "became_closed": False,
             "reclaimed_pds": [],
             "cancelled_running_tids": [],
+            "has_preserved_follow_up": False,
+            "final_lifecycle": "closed",
         }
 
     root_id = session.root_conversation_id()
@@ -80,6 +86,7 @@ def collect_conversation_stop_settlement_locked(
     had_business_settlement = False
     reclaimed_pds: list[dict[str, Any]] = []
     cancelled_running_tids: list[str] = []
+    has_preserved_follow_up = False
 
     h_ch, h_recs = session.interactions.build_cancel_changes_for_conversation(tid)
     if h_ch:
@@ -88,13 +95,16 @@ def collect_conversation_stop_settlement_locked(
         had_business_settlement = True
 
     for pd in load_pending_directives(session._journal.records, tid, only_queued=True):
-        phase3.append(
-            pending_directive_change(
-                build_cancelled_pending_directive_tombstone(pd, cancelled_at=stamp)
+        if will_be_closed or reclaim_queued_inputs or pd.get("control") != "followUp":
+            phase3.append(
+                pending_directive_change(
+                    build_cancelled_pending_directive_tombstone(pd, cancelled_at=stamp)
+                )
             )
-        )
-        reclaimed_pds.append(pd)
-        had_business_settlement = True
+            reclaimed_pds.append(pd)
+            had_business_settlement = True
+        else:
+            has_preserved_follow_up = True
 
     if will_be_closed:
         for im in load_queued_inbox(session._journal.records, tid):
@@ -310,12 +320,12 @@ def collect_conversation_stop_settlement_locked(
 
     staged = list(upd.get("stagedEvents") or [])
     had_staged = bool(staged)
-    if will_be_closed:
-        drv = session.drivers.get(tid)
-        if drv is not None:
-            drv._steer_queue.clear()
-            drv._interrupt_queue.clear()
-            drv._interrupt_event.clear()
+    drv = session.drivers.get(tid)
+    if drv is not None:
+        drv._steer_queue.clear()
+        drv._interrupt_queue.clear()
+        drv._interrupt_event.clear()
+        if will_be_closed:
             drv._inbox_wake_pending = False
 
     phase1_close_change: dict[str, Any] | None = None
@@ -376,6 +386,8 @@ def collect_conversation_stop_settlement_locked(
         "became_closed": became_closed,
         "reclaimed_pds": reclaimed_pds,
         "cancelled_running_tids": cancelled_running_tids,
+        "has_preserved_follow_up": has_preserved_follow_up,
+        "final_lifecycle": upd.get("lifecycle", "closed"),
     }
 
 
@@ -385,10 +397,15 @@ def settle_conversation_for_stop_locked(
     *,
     closing: bool,
     stamp: str,
+    reclaim_queued_inputs: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, bool, list[dict[str, Any]], list[str]]:
     """Flat compatibility wrapper over ``collect_conversation_stop_settlement_locked``."""
     info = collect_conversation_stop_settlement_locked(
-        session, tid, closing=closing, stamp=stamp
+        session,
+        tid,
+        closing=closing,
+        stamp=stamp,
+        reclaim_queued_inputs=reclaim_queued_inputs,
     )
     changes: list[dict[str, Any]] = []
     if info["phase1_close_change"] is not None:
@@ -416,6 +433,7 @@ async def cancel_session_conversation(
     cid: str,
     *,
     cascade_children: bool = True,
+    reclaim_queued_inputs: bool = True,
     request_id: str | None = None,
     fingerprint: str | None = None,
     required_ancestor: str | None = None,
@@ -424,10 +442,32 @@ async def cancel_session_conversation(
     session._ensure_open()
     cancelled_hitl: list[dict[str, Any]] = []
     ephemeral_closed_ids: list[str] = []
+    drain_targets: list[str] = []
+
+    resolved_fp = (
+        fingerprint
+        if fingerprint is not None
+        else (
+            canonical_directive_fingerprint(
+                "cancel",
+                [],
+                {
+                    "cascadeChildren": cascade_children,
+                    "reclaimQueuedInputs": reclaim_queued_inputs,
+                },
+            )
+            if request_id is not None
+            else None
+        )
+    )
 
     while True:
         def _step_locked() -> tuple[str, list[str], dict[str, Any] | None]:
-            conv = session.get_conversation(cid)
+            conv = (
+                session._peek_conversation(cid)
+                if hasattr(session, "_peek_conversation")
+                else session.get_conversation(cid)
+            )
             if conv is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
             if required_ancestor is not None:
@@ -436,6 +476,22 @@ async def cancel_session_conversation(
                         "not-descendant",
                         403,
                         {"callerId": required_ancestor, "targetId": cid},
+                    )
+            if request_id is not None:
+                existing_d = session._journal.records.get(directive_key(cid, request_id))
+                if isinstance(existing_d, dict):
+                    if existing_d.get("fingerprint") != resolved_fp:
+                        raise ServiceError("request-id-conflict", 409, {"requestId": request_id})
+                    return (
+                        "replayed",
+                        [],
+                        {
+                            "requestId": request_id,
+                            "conversationId": cid,
+                            "control": "cancel",
+                            "commitSeq": existing_d["commitSeq"],
+                            "replayed": True,
+                        },
                     )
 
             if cascade_children:
@@ -464,12 +520,21 @@ async def cancel_session_conversation(
             closed_ephemeral: set[str] = set()
             all_reclaimed_pds: list[dict[str, Any]] = []
             cancelled_turns_by_cid: list[tuple[str, str]] = []
+            step_drain_targets: list[str] = []
 
             for tid in all_ids:
-                t_conv = session.get_conversation(tid)
+                t_conv = (
+                    session._peek_conversation(tid)
+                    if hasattr(session, "_peek_conversation")
+                    else session.get_conversation(tid)
+                )
                 was_closed = t_conv is None or t_conv.get("lifecycle") == "closed"
                 info = collect_conversation_stop_settlement_locked(
-                    session, tid, closing=False, stamp=stamp
+                    session,
+                    tid,
+                    closing=False,
+                    stamp=stamp,
+                    reclaim_queued_inputs=reclaim_queued_inputs,
                 )
                 has_any_change = bool(
                     info["phase1_close_change"] is not None
@@ -492,6 +557,8 @@ async def cancel_session_conversation(
                     cancelled_convs.append(tid)
                 if info["became_closed"]:
                     closed_ephemeral.add(tid)
+                elif info["has_preserved_follow_up"] and info["final_lifecycle"] == "idle":
+                    step_drain_targets.append(tid)
 
             # Settle delegations atomically in exact precedence order:
             # 1. Cancelled running turns -> status "cancelled" (real terminal outcome beats ephemeral close).
@@ -555,11 +622,8 @@ async def cancel_session_conversation(
 
             final_receipt_builder = None
             if request_id is not None:
-                fp = (
-                    fingerprint
-                    if fingerprint is not None
-                    else canonical_directive_fingerprint("cancel", [], {"cascadeChildren": cascade_children})
-                )
+                assert resolved_fp is not None
+                fp = resolved_fp
 
                 def _build_cancel_receipt(commit_seq: int) -> list[dict[str, Any]]:
                     return [
@@ -591,6 +655,7 @@ async def cancel_session_conversation(
                 seq = session._journal.seq
             if wg_remove_refs:
                 session.wait_graph.remove_delegations(list(dict.fromkeys(wg_remove_refs)))
+            drain_targets.extend(step_drain_targets)
             return (
                 "done",
                 all_ids,
@@ -603,6 +668,9 @@ async def cancel_session_conversation(
             )
 
         action, ids_snapshot, res = await session.run_with_commit_lock(_step_locked)
+        if action == "replayed":
+            assert res is not None
+            return res
         if action == "done":
             assert res is not None
             break
@@ -618,6 +686,8 @@ async def cancel_session_conversation(
     session.notify_state_change()
     if ephemeral_closed_ids:
         await session._stop_background_tasks_shielded(ephemeral_closed_ids)
+    for tid in drain_targets:
+        session.schedule_post_turn_drain(tid)
     return res
 
 

@@ -161,6 +161,7 @@ func TestExportAuditOpaqueHandlesAndZeroLeaks(t *testing.T) {
 		"EmitSkillsChangedDiffLocked",
 		"EmitToolsChangedDiffLocked",
 		"IsBusyLocked",
+		"IsInMemoryBusyLocked",
 	}
 
 	for _, name := range requiredHandles {

@@ -296,7 +296,11 @@ def normalize_and_validate_directive(
     has_image_input = False
     pool_boundary: set[str] | None = None
     live_skills = surface.skills if surface is not None else {}
-    declared_skills = set(resolve_profile_allowed_skill_ids(profile, live_skills))
+    declared_skills = (
+        set(resolve_profile_allowed_skill_ids(profile, live_skills))
+        if profile is not None
+        else set()
+    )
 
     for item in behaviors:
         if not isinstance(item, dict) or not isinstance(item.get("type"), str):

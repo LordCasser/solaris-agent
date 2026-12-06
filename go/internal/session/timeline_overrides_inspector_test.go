@@ -314,18 +314,19 @@ func TestRewindSafePointsReintroducesEntityAndDelegationTombstones(t *testing.T)
 			{
 				ID: records.DelegationKey("del-post-1"),
 				Value: map[string]any{
-					"delegationRef":         "del-post-1",
+					"delegationRef":           "del-post-1",
 					"delegatorConversationId": "main",
-					"targetConversationId":  "post_child",
-					"status":                "queued",
+					"targetConversationId":    "post_child",
+					"status":                  string(records.DelegationStatusCompleted),
 				},
 			},
 			{
 				ID: records.SubtreeCloseKey("post_child"),
 				Value: records.SubtreeCloseRecord{
 					TargetConversationID: "post_child",
-					Status:               records.SubtreeCloseClosing,
+					Status:               records.SubtreeCloseCompleted,
 					StartedAt:            "2026-01-01T00:00:00.000Z",
+					CompletedAt:          "2026-01-01T00:00:01.000Z",
 				},
 			},
 		}, host.CommitOptions{})
@@ -871,4 +872,162 @@ func TestRecoverProbeSkillsChangedAndCloseUnregisteredSync(t *testing.T) {
 		t.Fatalf("expected VolumeLock released after CloseUnregisteredSync: %v", err)
 	}
 	_ = reLock.Release()
+}
+
+func TestP1_3_RewindAndRebindRejectUnfinishedJournalWorkBeforeRecover(t *testing.T) {
+	env := newTestSessionEnv(t, testSessionOpts{sessionID: "sess-crash-rewind"})
+	mainH, _ := env.session.Conversation("main")
+
+	// Complete Turn 1 cleanly so we have a valid safe point to rewind to.
+	if _, err := mainH.Submit(t.Context(), "turn one before crash"); err != nil {
+		t.Fatalf("Submit turn 1: %v", err)
+	}
+	if err := env.session.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("WhenIdle turn 1: %v", err)
+	}
+	pts, err := env.session.SafePoints("")
+	if err != nil || len(pts) < 2 {
+		t.Fatalf("expected >= 2 safe points, got %+v err=%v", pts, err)
+	}
+	turn1PointID := pts[len(pts)-1].PointID
+
+	// Simulate an abrupt process crash mid-turn with an active conversation, running turn,
+	// unpaired assistant toolCall, and running call record persisted in the journal.
+	if err := env.session.Core().WithState(t.Context(), func(st *host.SessionState) error {
+		conv := st.GetConversation("main")
+		cursor, _ := u64Field(conv, "messageCount")
+		stamp := "2026-01-02T00:00:00.000Z"
+
+		updConv := cloneMap(conv)
+		updConv["lifecycle"] = string(records.LifecycleActive)
+		updConv["activeTurnId"] = "turn-crashed"
+		updConv["messageCount"] = cursor + 2
+		updConv["updatedAt"] = stamp
+
+		_, cErr := env.session.Core().CommitWithTimelineLocked(st, []storage.Change{
+			{ID: records.ConversationKey("main"), Value: updConv},
+			{
+				ID: records.TurnKey("main", "turn-crashed"),
+				Value: map[string]any{
+					"turnId":         "turn-crashed",
+					"conversationId": "main",
+					"requestId":      "req-crashed",
+					"status":         "running",
+					"createdAt":      stamp,
+				},
+			},
+			{
+				ID: records.MessageKey("main", cursor),
+				Value: map[string]any{
+					"index":     cursor,
+					"role":      "user",
+					"content":   "crash mid-tool",
+					"turnId":    "turn-crashed",
+					"requestId": "req-crashed",
+					"createdAt": stamp,
+				},
+			},
+			{
+				ID: records.MessageKey("main", cursor+1),
+				Value: map[string]any{
+					"index":   cursor + 1,
+					"role":    "assistant",
+					"content": "",
+					"model":   "p/m1",
+					"toolCalls": []any{
+						map[string]any{
+							"id":        "tc_crash",
+							"callRef":   "cref-crash",
+							"name":      "echo_tool",
+							"arguments": `{"value":"lost"}`,
+						},
+					},
+					"turnId":    "turn-crashed",
+					"requestId": "req-crashed",
+					"createdAt": stamp,
+				},
+			},
+			{
+				ID: records.CallKey("cref-crash"),
+				Value: map[string]any{
+					"callRef":         "cref-crash",
+					"callId":          "tc_crash",
+					"conversationId":  "main",
+					"name":            "echo_tool",
+					"rawArguments":    `{"value":"lost"}`,
+					"status":          "running",
+					"dispatchStarted": true,
+					"turnId":          "turn-crashed",
+					"requestId":       "req-crashed",
+					"createdAt":       stamp,
+				},
+			},
+		}, host.CommitOptions{})
+		return cErr
+	}); err != nil {
+		t.Fatalf("seed crashed turn: %v", err)
+	}
+
+	// Close original session handle and cold-reopen from disk (zero in-memory drivers!).
+	if err := env.session.Close(t.Context()); err != nil {
+		t.Fatalf("Close before cold reopen: %v", err)
+	}
+
+	j2, err := storage.OpenJournal(env.journalPath, storage.JournalOpenOptions{
+		SessionID:    env.sessionID,
+		ArtifactsDir: env.artifactsDir,
+		IndexDir:     env.indexDir,
+	})
+	if err != nil {
+		t.Fatalf("cold reopen OpenJournal: %v", err)
+	}
+	sess2, err := NewSession(SessionConfig{
+		CoreConfig: host.SessionCoreConfig{
+			SessionID:         env.sessionID,
+			DataDir:           env.dir,
+			ArtifactsDir:      env.artifactsDir,
+			Journal:           j2,
+			Surface:           env.surface,
+			BindingFallback:   surface.DefaultBindingFallbackPolicy(),
+			Protocol:          newScriptProtocol(),
+			ResolveCredential: func(context.Context, string) (string, error) { return "secret-key", nil },
+		},
+	})
+	if err != nil {
+		_ = j2.Close()
+		t.Fatalf("cold reopen NewSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess2.Close(context.Background()) })
+
+	// 1. WhenIdle MUST use IsInMemoryBusyLocked and return immediately (NEVER hang on crashed unrecovered work!).
+	idleCtx, idleCancel := context.WithTimeout(t.Context(), time.Second)
+	defer idleCancel()
+	if err := sess2.WhenIdle(idleCtx); err != nil {
+		t.Fatalf("WhenIdle on crashed cold-reopened session hung/failed: %v", err)
+	}
+
+	// 2. BEFORE Recover(): Rewind MUST fail with 409 rewind-busy and Rebind MUST fail with 409 session-busy!
+	_, rewErr := sess2.Rewind(t.Context(), RewindOptions{PointID: turn1PointID})
+	assertServiceErr(t, rewErr, "rewind-busy", 409)
+
+	_, rebindErr := sess2.Rebind(t.Context(), RebindOptions{})
+	assertServiceErr(t, rebindErr, "session-busy", 409)
+
+	// 3. Run Recover() to settle crashed turn & unpaired tool call.
+	recRes, err := sess2.Recover(t.Context())
+	if err != nil || !recRes.Compatible {
+		t.Fatalf("Recover after crash reopen: res=%+v err=%v", recRes, err)
+	}
+	if err := sess2.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("WhenIdle after Recover: %v", err)
+	}
+
+	// 4. AFTER Recover(): Rebind AND Rewind MUST succeed cleanly!
+	if _, err := sess2.Rebind(t.Context(), RebindOptions{}); err != nil {
+		t.Fatalf("Rebind after Recover failed: %v", err)
+	}
+	rewRes, err := sess2.Rewind(t.Context(), RewindOptions{PointID: turn1PointID})
+	if err != nil || rewRes.PointID != turn1PointID {
+		t.Fatalf("Rewind after Recover failed: res=%+v err=%v", rewRes, err)
+	}
 }

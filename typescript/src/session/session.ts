@@ -48,12 +48,20 @@ import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '
 import {
   activeSubtreeCloseTargetIds,
   assertStrictMetadataPatch,
+  CLOSE_CHUNK_BUDGET_BYTES,
+  CONVERSATION_PREFIX,
+  conversationChange,
+  estimateChangesBytes,
   hasActiveSubtreeCloseIntent,
+  hasActiveSubtreeReparentIntent,
   loadConversationMessages,
   loadSessionOverrides,
   MAX_CONVERSATION_METADATA_BYTES,
+  packChangeGroupsIntoChunks,
   SESSION_SCHEMA_VERSION,
   sessionMetaChange,
+  subtreeReparentChange,
+  subtreeReparentTombstoneChange,
   type ActiveBinding,
   type CompactionViewRecord,
   type ConversationRecord,
@@ -62,6 +70,7 @@ import {
   type SessionMetaRecord,
   type SessionOverridesPatch,
   type SessionOverridesView,
+  type SubtreeReparentIntentRecord,
 } from '../records/conversation.js';
 import { maxIsoTimestamp } from '../records/metaIndex.js';
 import { loadTaskBoard, type TaskBoardItemInput, type TaskBoardRecord } from '../records/taskBoard.js';
@@ -400,6 +409,10 @@ export class Session {
       onInteraction: deps.onInteraction,
       commitChanges: changes => this.commitInternal(changes),
       runWithLock: fn => this.commitMutex.run(fn),
+      isConversationClosedOrClosing: cid => {
+        const conv = this.registry.peek(cid);
+        return conv?.lifecycle === 'closed' || this.isClosing(cid);
+      },
       onChanged: cid => this.registry.waitGraph.notify(cid),
     });
 
@@ -728,6 +741,12 @@ export class Session {
     this.requireOpen();
     await this.commitMutex.run(async () => {
       this.requireOpen();
+      if (hasActiveSubtreeReparentIntent(this.branchRecords)) {
+        throw new ServiceError('invalid-reparent', 409, {
+          conversationId,
+          reason: 'reparent-recovery-pending',
+        });
+      }
       if (this.isClosing(conversationId)) {
         throw new ServiceError('conversation-closed', 409, { conversationId });
       }
@@ -745,10 +764,58 @@ export class Session {
         this.pendingSpawnCountsByParent.get(newParentId) ?? 0,
       );
       if (prepared.changes.length === 0) return;
-      this.commitInternal(prepared.changes);
-      for (const updated of prepared.updatedRecords) {
-        this.registry.adoptConversation(updated);
+
+      if (estimateChangesBytes(prepared.changes) <= CLOSE_CHUNK_BUDGET_BYTES) {
+        this.commitInternal(prepared.changes);
+        for (const updated of prepared.updatedRecords) {
+          this.registry.adoptConversation(updated);
+        }
+      } else {
+        // Chunked resumable `subtree-reparent:<targetId>` barrier inside ONE `commitMutex` critical section:
+        // Batch 1 commits durable intent + updated target atomically; Batch 2..N-1 commit BFS descendant chunks <= 512 KiB;
+        // Final Batch commits remaining descendants + tombstones `subtree-reparent:<targetId>` (`null`).
+        const stamp = now();
+        const targetUpdated = prepared.updatedRecords[0]!;
+        const descendantRecords = prepared.updatedRecords.slice(1);
+        const intentStart: SubtreeReparentIntentRecord = {
+          targetId: conversationId,
+          newParentId,
+          newDepth: targetUpdated.depth,
+          newRemainingDepth: targetUpdated.remainingDepth,
+          maxDepthCeiling: targetUpdated.maxDepthCeiling,
+          status: 'reparenting',
+          updatedAt: stamp,
+        };
+        const batch1: Change[] = [
+          subtreeReparentChange(intentStart),
+          conversationChange(targetUpdated),
+        ];
+        const descendantChunks = packChangeGroupsIntoChunks(
+          descendantRecords.map(rec => [conversationChange(rec)]),
+        );
+        const tombstone = subtreeReparentTombstoneChange(conversationId);
+        const batches: Change[][] = [batch1, ...descendantChunks];
+        if (batches.length > 1) {
+          const last = batches[batches.length - 1]!;
+          if (estimateChangesBytes([...last, tombstone]) <= CLOSE_CHUNK_BUDGET_BYTES) {
+            batches[batches.length - 1] = [...last, tombstone];
+          } else {
+            batches.push([tombstone]);
+          }
+        } else {
+          batches.push([tombstone]);
+        }
+
+        for (const batch of batches) {
+          this.commitInternal(batch);
+          for (const ch of batch) {
+            if (ch.id.startsWith(CONVERSATION_PREFIX) && isJsonObject(ch.value)) {
+              this.registry.adoptConversation(ch.value as unknown as ConversationRecord);
+            }
+          }
+        }
       }
+
       if (prepared.oldParentId !== null) {
         this.drivers.get(prepared.oldParentId)?.notifyBoundary();
         this.registry.waitGraph.notify(prepared.oldParentId);

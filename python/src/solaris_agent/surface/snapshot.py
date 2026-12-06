@@ -95,6 +95,82 @@ def clone_preserving_callables(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+class _FrozenDict(dict[Any, Any]):
+    """Lightweight read-only dict view (``isinstance(..., dict)`` and C ``json.dumps`` compatible)."""
+
+    __slots__ = ()
+
+    def _readonly(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError("model_defaults snapshot is read-only; call .copy() for a mutable copy")
+
+    __setitem__ = _readonly
+    __delitem__ = _readonly
+    clear = _readonly
+    pop = _readonly
+    popitem = _readonly
+    setdefault = _readonly
+    update = _readonly
+    __ior__ = _readonly
+
+    def copy(self) -> dict[Any, Any]:
+        return _thaw(self)
+
+    def __copy__(self) -> dict[Any, Any]:
+        return _thaw(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[Any, Any]:
+        return _thaw(self)
+
+
+class _FrozenList(list[Any]):
+    """Lightweight read-only list view (``isinstance(..., list)`` and C ``json.dumps`` compatible)."""
+
+    __slots__ = ()
+
+    def _readonly(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError("model_defaults snapshot is read-only; call .copy() for a mutable copy")
+
+    __setitem__ = _readonly
+    __delitem__ = _readonly
+    append = _readonly
+    clear = _readonly
+    extend = _readonly
+    insert = _readonly
+    pop = _readonly
+    remove = _readonly
+    reverse = _readonly
+    sort = _readonly
+    __iadd__ = _readonly
+    __imul__ = _readonly
+
+    def copy(self) -> list[Any]:
+        return _thaw(self)
+
+    def __copy__(self) -> list[Any]:
+        return _thaw(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[Any]:
+        return _thaw(self)
+
+
+def _freeze(value: Any) -> Any:
+    """Recursively freeze dicts/lists into read-only ``_FrozenDict`` / ``_FrozenList`` views."""
+    if isinstance(value, dict):
+        return _FrozenDict((k, _freeze(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return _FrozenList(_freeze(v) for v in value)
+    return value
+
+
+def _thaw(value: Any) -> Any:
+    """Recursively convert frozen or plain dicts/lists into fresh mutable plain ``dict`` / ``list`` copies."""
+    if isinstance(value, dict):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_thaw(v) for v in value]
+    return value
+
+
 @dataclass(frozen=True)
 class ToolGroupState:
     """Normalized immutable state of one dynamic tool group (group != 'default')."""
@@ -180,16 +256,16 @@ def _build_model_defaults_snapshot(
             "allowedModels": allowed_models,
         }
 
-    return {
+    return _freeze({
         "generation": int(generation),
         "defaultProfileId": default_profile_id,
         "profiles": profiles_out,
         "models": models_out,
-    }
+    })
 
 
 def clone_model_defaults_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
-    """Return a fast mutation-isolated copy of a precomputed ``model_defaults`` snapshot."""
+    """Return a thawed plain mutable copy of a precomputed ``model_defaults`` snapshot."""
     return {
         "generation": snap["generation"],
         "defaultProfileId": snap["defaultProfileId"],
@@ -321,8 +397,13 @@ def _normalize_group_update(group_id: str, raw: Any) -> ToolGroupState:
             )
 
     norm_tools = tuple(
-        t if (t.kind == resolved_kind and t.group == group_id) else replace(t, kind=resolved_kind, group=group_id)
+        (
+            t_cloned
+            if (t_cloned.kind == resolved_kind and t_cloned.group == group_id)
+            else replace(t_cloned, kind=resolved_kind, group=group_id)
+        )
         for t in validated_tools
+        for t_cloned in (clone_preserving_callables(t),)
     )
     return ToolGroupState(
         group=group_id,
@@ -526,11 +607,12 @@ def build_surface_snapshot(
                 409,
                 {"tool": name, "existingGroup": DEFAULT_TOOL_GROUP, "incomingGroup": DEFAULT_TOOL_GROUP},
             )
-        eff_kind = tdef.kind if tdef.kind is not None else "mcp"
+        t_cloned = clone_preserving_callables(tdef)
+        eff_kind = t_cloned.kind if t_cloned.kind is not None else "mcp"
         mcp_core[name] = (
-            tdef
-            if (tdef.kind == eff_kind and tdef.group == DEFAULT_TOOL_GROUP)
-            else replace(tdef, kind=eff_kind, group=DEFAULT_TOOL_GROUP)
+            t_cloned
+            if (t_cloned.kind == eff_kind and t_cloned.group == DEFAULT_TOOL_GROUP)
+            else replace(t_cloned, kind=eff_kind, group=DEFAULT_TOOL_GROUP)
         )
 
     static_core: dict[str, ToolDefinition] = {}
@@ -553,11 +635,12 @@ def build_surface_snapshot(
                 409,
                 {"tool": tdef.name, "existingGroup": DEFAULT_TOOL_GROUP, "incomingGroup": DEFAULT_TOOL_GROUP},
             )
-        eff_static_kind = tdef.kind if tdef.kind is not None else DEFAULT_TOOL_KIND
-        static_core[tdef.name] = (
-            tdef
-            if (tdef.kind == eff_static_kind and tdef.group == DEFAULT_TOOL_GROUP)
-            else replace(tdef, kind=eff_static_kind, group=DEFAULT_TOOL_GROUP)
+        t_cloned = clone_preserving_callables(tdef)
+        eff_static_kind = t_cloned.kind if t_cloned.kind is not None else DEFAULT_TOOL_KIND
+        static_core[t_cloned.name] = (
+            t_cloned
+            if (t_cloned.kind == eff_static_kind and t_cloned.group == DEFAULT_TOOL_GROUP)
+            else replace(t_cloned, kind=eff_static_kind, group=DEFAULT_TOOL_GROUP)
         )
 
     core_tools: dict[str, ToolDefinition] = {**mcp_core, **static_core}
@@ -617,6 +700,7 @@ def build_surface_snapshot(
             raise ServiceError("invalid-profile", 400)
         if prof.id in profile_map:
             raise ServiceError("invalid-profile", 400, {"duplicate": prof.id})
+        prof = clone_preserving_callables(prof)
         validated_limits = read_limits(prof.limits)
         validated_context = read_context(prof.context)
         validated_delegation = read_delegation(prof.delegation)

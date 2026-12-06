@@ -316,8 +316,20 @@ class InteractionChannel:
         self._host.notify_state_change()
         return clone(record), settled_fut
 
+    def _is_conversation_closed_or_closing(self, cid: str) -> bool:
+        conv = (
+            self._host._peek_conversation(cid)
+            if hasattr(self._host, "_peek_conversation")
+            else self._host.get_conversation(cid)
+        )
+        if conv is None or conv.get("lifecycle") == "closed":
+            return True
+        if hasattr(self._host, "is_closing") and self._host.is_closing(cid):
+            return True
+        return False
+
     async def resolve(self, interaction_id: str, resolution: dict[str, Any]) -> dict[str, Any]:
-        """Resolve a pending interaction durably; idempotent on exact replay, 409 on conflict/settled."""
+        """Resolve a pending interaction durably; idempotent on exact replay, 409 on conflict/settled/closed."""
         if not isinstance(resolution, dict):
             raise ServiceError("invalid-resolution", 400)
 
@@ -339,6 +351,14 @@ class InteractionChannel:
                     "interaction-already-settled",
                     409,
                     {"interactionId": interaction_id, "status": existing["status"]},
+                )
+
+            cid = existing.get("conversationId")
+            if isinstance(cid, str) and cid and self._is_conversation_closed_or_closing(cid):
+                raise ServiceError(
+                    "conversation-closed",
+                    409,
+                    {"conversationId": cid, "interactionId": interaction_id},
                 )
 
             if expired(existing["expiresAt"]):
@@ -383,6 +403,9 @@ class InteractionChannel:
         def _commit() -> dict[str, Any] | None:
             existing = self._host._journal.records.get(interaction_key(interaction_id))
             if not isinstance(existing, dict) or existing.get("status") != "pending":
+                return None
+            cid = existing.get("conversationId")
+            if isinstance(cid, str) and cid and self._is_conversation_closed_or_closing(cid):
                 return None
             if not expired(existing["expiresAt"]):
                 self._arm_timer(interaction_id, existing["expiresAt"])

@@ -8,6 +8,7 @@ import {
   conversationChange,
   estimateChangesBytes,
   loadActiveSubtreeCloseIntents,
+  loadActiveSubtreeReparentIntents,
   loadConversationMessages,
   loadQueuedPendingDirectives,
   maybeResetForegroundOnClose,
@@ -20,6 +21,7 @@ import {
   SIDEBAND_PREFIX,
   sidebandChange,
   subtreeCloseChange,
+  subtreeReparentTombstoneChange,
   turnChange,
   type ConversationRecord,
   type SessionMetaRecord,
@@ -205,6 +207,90 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       });
     } else {
       convUpdates.set(conv.conversationId, conv);
+    }
+  }
+
+  // Discover interrupted multi-chunk `subtree-reparent:<targetId>` intents and converge all open descendants idempotently via BFS.
+  const activeReparentIntents = loadActiveSubtreeReparentIntents(ctx.branchRecords);
+  const reparentRecoveredIds = new Set<string>();
+  if (activeReparentIntents.length > 0) {
+    const surface = ctx.getSurface();
+    const childrenByParent = new Map<string, string[]>();
+    for (const conv of convUpdates.values()) {
+      if (conv.parentId !== null) {
+        const list = childrenByParent.get(conv.parentId) ?? [];
+        list.push(conv.conversationId);
+        childrenByParent.set(conv.parentId, list);
+      }
+    }
+    for (const intent of activeReparentIntents) {
+      const targetConv = convUpdates.get(intent.targetId);
+      if (targetConv === undefined || targetConv.lifecycle === 'closed') continue;
+      const newParent = convUpdates.get(intent.newParentId);
+      const targetDepth = intent.newDepth;
+      const targetRemaining = intent.newRemainingDepth;
+      const targetCeiling = intent.maxDepthCeiling
+        ?? (newParent !== undefined ? Math.min(newParent.maxDepthCeiling, targetDepth + targetRemaining) : targetConv.maxDepthCeiling);
+
+      if (
+        targetConv.parentId !== intent.newParentId
+        || targetConv.depth !== targetDepth
+        || targetConv.remainingDepth !== targetRemaining
+        || targetConv.maxDepthCeiling !== targetCeiling
+      ) {
+        convUpdates.set(intent.targetId, {
+          ...targetConv,
+          parentId: intent.newParentId,
+          depth: targetDepth,
+          remainingDepth: targetRemaining,
+          maxDepthCeiling: targetCeiling,
+        });
+        reparentRecoveredIds.add(intent.targetId);
+      }
+
+      const depthById = new Map<string, number>([[intent.targetId, targetDepth]]);
+      const remById = new Map<string, number>([[intent.targetId, targetRemaining]]);
+      const ceilById = new Map<string, number>([[intent.targetId, targetCeiling]]);
+      const seen = new Set<string>([intent.targetId]);
+      const queue: string[] = [...(childrenByParent.get(intent.targetId) ?? [])];
+      while (queue.length > 0) {
+        const curId = queue.shift()!;
+        if (seen.has(curId)) continue;
+        seen.add(curId);
+        const node = convUpdates.get(curId);
+        if (node === undefined || node.parentId === null) continue;
+        const parentDepth = depthById.get(node.parentId);
+        const parentRem = remById.get(node.parentId);
+        const parentCeil = ceilById.get(node.parentId);
+        if (parentDepth === undefined || parentRem === undefined || parentCeil === undefined) continue;
+
+        const nextDepth = parentDepth + 1;
+        const nodeProfile = surface.profiles.get(node.profileKey);
+        const ownMax = nodeProfile === undefined
+          ? node.remainingDepth
+          : (nodeProfile.delegation?.maxDepth ?? 0);
+        const nextRemaining = Math.min(node.remainingDepth, Math.max(0, parentRem - 1), ownMax);
+        const nextCeiling = Math.min(parentCeil, nextDepth + nextRemaining);
+        depthById.set(curId, nextDepth);
+        remById.set(curId, nextRemaining);
+        ceilById.set(curId, nextCeiling);
+
+        if (
+          node.lifecycle !== 'closed'
+          && (node.depth !== nextDepth || node.remainingDepth !== nextRemaining || node.maxDepthCeiling !== nextCeiling)
+        ) {
+          convUpdates.set(curId, {
+            ...node,
+            depth: nextDepth,
+            remainingDepth: nextRemaining,
+            maxDepthCeiling: nextCeiling,
+          });
+          reparentRecoveredIds.add(curId);
+        }
+        for (const childId of childrenByParent.get(curId) ?? []) {
+          queue.push(childId);
+        }
+      }
     }
   }
 
@@ -725,6 +811,9 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       }
     } else if (!isDeepStrictEqual(conv, ctx.peekConversation(cid))) {
       changes.push(conversationChange(conv));
+      if (reparentRecoveredIds.has(cid) && !recoveredConversations.includes(cid)) {
+        recoveredConversations.push(cid);
+      }
     }
   }
 
@@ -816,13 +905,16 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
     }
   }
 
-  const intentDoneChanges: Change[] = activeCloseIntents.map(intent =>
-    subtreeCloseChange({
-      ...intent,
-      status: 'completed',
-      completedAt: stamp,
-    }),
-  );
+  const intentDoneChanges: Change[] = [
+    ...activeCloseIntents.map(intent =>
+      subtreeCloseChange({
+        ...intent,
+        status: 'completed',
+        completedAt: stamp,
+      }),
+    ),
+    ...activeReparentIntents.map(intent => subtreeReparentTombstoneChange(intent.targetId)),
+  ];
 
   const allSingleBatch: Change[] = [...changes, ...intentDoneChanges];
   if (allSingleBatch.length > 0) {

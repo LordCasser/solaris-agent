@@ -36,7 +36,7 @@ python3 scripts/check-package.py --mcp
 ```
 
 - `go test -race -count=1 ./...`: runs unit and integration suites across all core packages, including `internal/dag_test.go` (AST 6-layer DAG & L1 zero-I/O guard), `export_audit_test.go` (`go/types` public export audit), `protocols_e2e_test.go` (live `httptest` 3-protocol roundtrips), `adversarial_e2e_test.go` (Pre-1.0 Golden G1-G3 and P1-P3), and `sigkill_recovery_test.go` (real child-process `SIGKILL` recovery and multi-process `lockScope: "session"` tests).
-- `scripts/check-package.py --mcp`: builds isolated Go consumer modules outside the repository tree under `GOWORK=off`, verifying public API execution, absence of `modelcontextprotocol/go-sdk` in core `go list -m all`, 6 compile-time negative checks (including compiler rejection of `go/internal/...`), and live stdio MCP roundtrips with `--mcp`.
+- `scripts/check-package.py --mcp`: builds isolated Go consumer modules outside the repository tree under `GOWORK=off`, verifying public API execution, absence of `modelcontextprotocol/go-sdk` in core `go list -m all`, `go vet` + `go build` compilation of all Quickstart blocks in `go/README.md` and `go/README.zh-CN.md`, 6 compile-time negative checks (including compiler rejection of `go/internal/...`), and live stdio MCP roundtrips with `--mcp`.
 
 ---
 

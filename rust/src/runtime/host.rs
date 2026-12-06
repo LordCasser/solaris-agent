@@ -25,6 +25,7 @@ use crate::records::conversation::{
     is_under_active_subtree_close, load_pending_directives, load_queued_inbox, message_change,
     pending_directive_change, root_conversation_id_from_meta, session_meta_change,
     subtree_close_completed_change, subtree_close_intent_change, subtree_close_key,
+    subtree_reparent_intent_change, subtree_reparent_tombstone_change,
 };
 use crate::records::timeline::{
     BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX, branch_record, checked_timeline,
@@ -540,6 +541,74 @@ impl SessionState {
             } else {
                 self.commit_changes(&chunk)?
             };
+        }
+        Ok(last_seq)
+    }
+
+    /// Commit a `reparent` operation as ONE atomic batch whenever total serialized bytes fit
+    /// within `<= 512 KiB` (`BOUNDED_SETTLEMENT_CHUNK_BYTES - TIMELINE_ENVELOPE_OVERHEAD_BYTES`),
+    /// or otherwise as deterministic recoverable `<= 512 KiB` chunks inside the caller's single
+    /// [`SessionState`] lock:
+    /// - Batch 1: `subtree-reparent:<targetId>` (`status: "reparenting"`) + `conversation:<targetId>`
+    /// - Batch 2..N-1: BFS-ordered descendant `conversation:<cid>` chunks (`<= payload_budget`)
+    /// - Final Batch: final descendant chunk + tombstone `subtree-reparent:<targetId> = null`
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_bounded_reparent(
+        &mut self,
+        target_id: &str,
+        new_parent_id: &str,
+        new_depth: u64,
+        new_remaining_depth: u64,
+        updated_at: &str,
+        root_change: Value,
+        descendant_changes: Vec<Value>,
+    ) -> Result<u64> {
+        let payload_budget =
+            BOUNDED_SETTLEMENT_CHUNK_BYTES.saturating_sub(TIMELINE_ENVELOPE_OVERHEAD_BYTES);
+        let total_bytes = serialized_change_bytes(&root_change)
+            + descendant_changes
+                .iter()
+                .map(serialized_change_bytes)
+                .sum::<usize>();
+        if total_bytes <= payload_budget {
+            let mut single = Vec::with_capacity(1 + descendant_changes.len());
+            single.push(root_change);
+            single.extend(descendant_changes);
+            return self.commit_changes(&single);
+        }
+
+        // Batch 1: durable barrier intent + updated target root conversation record.
+        let batch1 = vec![
+            subtree_reparent_intent_change(
+                target_id,
+                new_parent_id,
+                new_depth,
+                new_remaining_depth,
+                updated_at,
+            ),
+            root_change,
+        ];
+        let mut last_seq = self.commit_changes(&batch1)?;
+
+        // Batch 2..N: BFS-ordered descendant chunks (<= 512 KiB) + final tombstone.
+        let mut chunks: Vec<Vec<Value>> = Vec::new();
+        pack_into_chunks(descendant_changes, payload_budget, &mut chunks);
+        let tombstone = subtree_reparent_tombstone_change(target_id);
+        let tomb_bytes = serialized_change_bytes(&tombstone);
+        let fits_last = chunks.last().is_some_and(|last| {
+            let last_bytes: usize = last.iter().map(serialized_change_bytes).sum();
+            last_bytes.saturating_add(tomb_bytes) <= payload_budget
+        });
+        if fits_last {
+            if let Some(last) = chunks.last_mut() {
+                last.push(tombstone);
+            }
+        } else {
+            chunks.push(vec![tombstone]);
+        }
+
+        for chunk in chunks {
+            last_seq = self.commit_changes(&chunk)?;
         }
         Ok(last_seq)
     }

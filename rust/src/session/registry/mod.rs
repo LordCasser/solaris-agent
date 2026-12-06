@@ -16,8 +16,8 @@ use crate::definitions::{
 };
 use crate::errors::{Error, Result};
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, conversation_change,
-    session_meta_change, turn_change,
+    CONVERSATION_PREFIX, ConversationToolPool, SESSION_META_KEY, active_subtree_reparents,
+    conversation_change, session_meta_change, turn_change,
 };
 use crate::records::task_board::{build_initial_task_board, load_task_board, task_board_change};
 use crate::runtime::collaboration::inbox::has_pending_ask_user;
@@ -525,6 +525,12 @@ impl ConversationRegistry {
 
         let updated = self.session.with_state(|st| -> Result<Value> {
             let records = st.journal.working_set();
+            if !active_subtree_reparents(records).is_empty() {
+                return Err(Error::new("session-busy", 409).with_details(json!({
+                    "conversationId": conversation_id,
+                    "reason": "subtree-reparent-pending",
+                })));
+            }
             let target = st.get_conversation(conversation_id).ok_or_else(|| {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": conversation_id}))
@@ -593,7 +599,7 @@ impl ConversationRegistry {
                 }
             }
 
-            // Collect entire subtree to verify depth fit and full-subtree closing barrier
+            // Collect entire subtree to verify full-subtree closing barrier, open-only nodes, and depth fit
             let mut subtree: Vec<Value> = Vec::new();
             let mut q = VecDeque::from([conversation_id.to_owned()]);
             let mut seen = HashSet::new();
@@ -614,6 +620,16 @@ impl ConversationRegistry {
                     }
                 }
             }
+            for node in &subtree {
+                if node["lifecycle"].as_str() == Some("closed") {
+                    let closed_cid = node["conversationId"].as_str().unwrap_or_default();
+                    return Err(Error::new("invalid-reparent", 409).with_details(json!({
+                        "conversationId": conversation_id,
+                        "closedDescendantId": closed_cid,
+                        "reason": "subtree-contains-closed",
+                    })));
+                }
+            }
 
             let target_depth = target["depth"].as_u64().unwrap_or(0);
             let max_rel_depth = subtree
@@ -632,8 +648,8 @@ impl ConversationRegistry {
                 np_rem,
                 new_parent["depth"].as_u64().unwrap_or(0),
             )]);
-            let mut changes = Vec::new();
-            let mut root_updated: Option<Value> = None;
+            let mut descendant_changes = Vec::new();
+            let mut root_updated: Option<(Value, u64, u64)> = None;
 
             while let Some((cid, parent_rem, parent_depth)) = bfs.pop_front() {
                 let Some(node) = st.get_conversation(&cid) else {
@@ -659,9 +675,10 @@ impl ConversationRegistry {
                 upd["remainingDepth"] = json!(new_rem);
                 upd["updatedAt"] = json!(stamp);
                 if cid == conversation_id {
-                    root_updated = Some(upd.clone());
+                    root_updated = Some((upd, new_depth, new_rem));
+                } else {
+                    descendant_changes.push(conversation_change(upd));
                 }
-                changes.push(conversation_change(upd));
                 for child in children_of_in_records(records, &cid, true) {
                     if let Some(ch_id) = child["conversationId"].as_str() {
                         bfs.push_back((ch_id.to_owned(), new_rem, new_depth));
@@ -669,8 +686,20 @@ impl ConversationRegistry {
                 }
             }
 
-            st.commit_changes(&changes)?;
-            Ok(root_updated.unwrap_or(target))
+            let (root_rec, root_depth, root_rem) = match root_updated {
+                Some(entry) => entry,
+                None => return Ok(target),
+            };
+            st.commit_bounded_reparent(
+                conversation_id,
+                new_parent_id,
+                root_depth,
+                root_rem,
+                &stamp,
+                conversation_change(root_rec.clone()),
+                descendant_changes,
+            )?;
+            Ok(root_rec)
         })?;
 
         self.session.notify_state_change();

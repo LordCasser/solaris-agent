@@ -25,8 +25,8 @@ use crate::runtime::execution::turn_driver::{
 use crate::runtime::interaction::InteractionChannel;
 use crate::session::Session;
 use crate::session::directive::{
-    DirectiveOptions, apply_persisted_images, normalize_and_validate_directive,
-    persist_directive_images,
+    DirectiveOptions, NormalizedDirective, apply_persisted_images, canonical_directive_fingerprint,
+    normalize_and_validate_directive, persist_directive_images,
 };
 use crate::surface::{BindingFallbackPhase, resolve_baseline_before_explicit_behaviors};
 use crate::util::ids::{is_valid_request_id, new_ref};
@@ -62,6 +62,26 @@ impl Session {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": cid}))
             })?;
+            if control == "cancel" {
+                if !behaviors.is_empty() {
+                    return Err(Error::new("invalid-directive", 400)
+                        .with_details(json!({"reason": "cancel-forbids-behaviors"})));
+                }
+                let fingerprint = canonical_directive_fingerprint(
+                    "cancel",
+                    &[],
+                    options.cancel_running_tools,
+                    options.cascade_children,
+                    reclaim,
+                );
+                return Ok(NormalizedDirective {
+                    behaviors: Vec::new(),
+                    cancel_running_tools: options.cancel_running_tools,
+                    cascade_children: options.cascade_children,
+                    has_message: false,
+                    fingerprint,
+                });
+            }
             let eff_surface = self.effective_surface_for_directive_locked(&cid, &conv, control);
             let pk = conv["profileKey"].as_str().unwrap_or_default();
             let prof = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {

@@ -14,6 +14,7 @@ pub(crate) const SESSION_OVERRIDES_KEY: &str = "session:overrides";
 pub(crate) const CONVERSATION_PREFIX: &str = "conversation:";
 pub(crate) const DIRECTIVE_PREFIX: &str = "directive:";
 pub(crate) const SUBTREE_CLOSE_PREFIX: &str = "subtree-close:";
+pub(crate) const SUBTREE_REPARENT_PREFIX: &str = "subtree-reparent:";
 
 /// Canonical session root conversation ID from `session:meta`, with pre-v0.17.0 v6 disk fallback `"main"`.
 pub(crate) fn root_conversation_id_from_meta(meta: &Value) -> &str {
@@ -208,6 +209,42 @@ pub(crate) fn subtree_close_completed_change(target_id: &str, completed_at: &str
             "status": "completed",
             "completedAt": completed_at,
         }
+    })
+}
+
+pub(crate) fn subtree_reparent_key(target_id: &str) -> String {
+    format!("{SUBTREE_REPARENT_PREFIX}{target_id}")
+}
+
+pub(crate) fn parse_subtree_reparent_key(key: &str) -> Option<&str> {
+    key.strip_prefix(SUBTREE_REPARENT_PREFIX)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn subtree_reparent_intent_change(
+    target_id: &str,
+    new_parent_id: &str,
+    new_depth: u64,
+    new_remaining_depth: u64,
+    updated_at: &str,
+) -> Value {
+    json!({
+        "id": subtree_reparent_key(target_id),
+        "value": {
+            "targetId": target_id,
+            "newParentId": new_parent_id,
+            "newDepth": new_depth,
+            "newRemainingDepth": new_remaining_depth,
+            "status": "reparenting",
+            "updatedAt": updated_at,
+        }
+    })
+}
+
+pub(crate) fn subtree_reparent_tombstone_change(target_id: &str) -> Value {
+    json!({
+        "id": subtree_reparent_key(target_id),
+        "value": Value::Null,
     })
 }
 
@@ -484,6 +521,24 @@ pub(crate) fn is_under_active_subtree_close(
     roots
         .iter()
         .any(|r| r == cid || is_descendant_in_records(records, r, cid))
+}
+
+/// Return all active (`status == "reparenting"`) durable `subtree-reparent:<targetId>` records.
+pub(crate) fn active_subtree_reparents(records: &BTreeMap<String, Value>) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    for (k, v) in records {
+        if let Some(key_target) = parse_subtree_reparent_key(k)
+            && v.is_object()
+            && v["status"].as_str() == Some("reparenting")
+        {
+            let tid = v["targetId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(key_target);
+            out.push((tid.to_owned(), v.clone()));
+        }
+    }
+    out
 }
 
 /// Pure helper: return direct children of `parent_id` in the persisted conversation records.

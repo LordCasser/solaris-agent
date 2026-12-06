@@ -160,6 +160,41 @@ function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** Recursively deep-clone and freeze plain JSON objects/arrays while preserving function and class-instance identities. */
+export function deepCloneAndFreeze<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (value === null || typeof value !== 'object') return value;
+  const existing = seen.get(value as object);
+  if (existing !== undefined) return existing as T;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (let i = 0; i < value.length; i += 1) {
+      out.push(deepCloneAndFreeze(value[i], seen));
+    }
+    return Object.freeze(out) as unknown as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    return value;
+  }
+  const out: Record<string, unknown> = {};
+  seen.set(value as object, out);
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = deepCloneAndFreeze(v, seen);
+  }
+  return Object.freeze(out) as unknown as T;
+}
+
+/** Deep-clone and recursively freeze a `ProfileDefinition` (preserving function callbacks) so host callers cannot mutate live surface state. */
+export function cloneAndFreezeProfile(profile: ProfileDefinition): ProfileDefinition {
+  return deepCloneAndFreeze(profile);
+}
+
+/** Deep-clone and recursively freeze a `ToolDefinition` (preserving `execute`/`parse`/`toModel`/`toModelParts`/`dynamicApproval` callbacks). */
+export function cloneAndFreezeTool(tool: ToolDefinition): ToolDefinition {
+  return deepCloneAndFreeze(tool);
+}
+
 function validateDomainToolBasics(raw: unknown): ToolDefinition {
   if (!isJsonObject(raw)) throw new ServiceError('invalid-tool', 400);
   if (typeof raw.name !== 'string' || !TOOL_NAME.test(raw.name)) {
@@ -267,11 +302,11 @@ function normalizeToolGroup(groupId: string, spec: unknown): ToolGroupSnapshot {
         incomingGroup: groupId,
       });
     }
-    const normalized: ToolDefinition = {
+    const normalized: ToolDefinition = cloneAndFreezeTool({
       ...tool,
       kind: tool.kind ?? groupKind,
       group: groupId,
-    };
+    });
     toolsMap.set(normalized.name, normalized);
   }
 
@@ -409,7 +444,7 @@ export function buildHostSurfaceSnapshot(params: {
         }
       }
     }
-    profileMap.set(profile.id, profile);
+    profileMap.set(profile.id, cloneAndFreezeProfile(profile));
   }
   for (const profile of profileMap.values()) {
     for (const targetId of profile.delegation?.allowedProfiles ?? []) {
@@ -439,10 +474,11 @@ export function buildHostSurfaceSnapshot(params: {
       });
     }
     const resolvedKind = tool.kind ?? 'mcp';
-    const normalized: ToolDefinition =
+    const normalized: ToolDefinition = cloneAndFreezeTool(
       tool.kind === resolvedKind && tool.group === DEFAULT_TOOL_GROUP
         ? tool
-        : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP };
+        : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP },
+    );
     normalizedStartupMcp.push(normalized);
     coreTools.set(normalized.name, normalized);
   }
@@ -465,10 +501,11 @@ export function buildHostSurfaceSnapshot(params: {
       });
     }
     const resolvedKind = tool.kind ?? DEFAULT_TOOL_KIND;
-    const normalized: ToolDefinition =
+    const normalized: ToolDefinition = cloneAndFreezeTool(
       tool.kind === resolvedKind && tool.group === DEFAULT_TOOL_GROUP
         ? tool
-        : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP };
+        : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP },
+    );
     normalizedStatic.push(normalized);
     coreTools.set(normalized.name, normalized);
   }

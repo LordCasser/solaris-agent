@@ -22,6 +22,7 @@ from ..records.conversation import (
     SESSION_META_KEY,
     SESSION_SCHEMA_VERSION,
     SUBTREE_CLOSE_PREFIX,
+    SUBTREE_REPARENT_PREFIX,
     message_key,
     parse_message_key,
     parse_pending_directive_key,
@@ -1445,6 +1446,21 @@ class Journal:
         for k, oval in overlay.items():
             if k.startswith(SUBTREE_CLOSE_PREFIX):
                 if isinstance(oval, dict) and oval.get("status") == "closing":
+                    return False
+
+        # 5d. Open durable subtree-reparent intents (mid-reparent crash barrier)
+        for srkey in sec.active_subtree_reparent_keys:
+            if srkey in overlay:
+                oval = overlay[srkey]
+                if isinstance(oval, dict) and oval.get("status") == "reparenting":
+                    return False
+            else:
+                val = self.records.get(srkey)
+                if isinstance(val, dict) and val.get("status") == "reparenting":
+                    return False
+        for k, oval in overlay.items():
+            if k.startswith(SUBTREE_REPARENT_PREFIX):
+                if isinstance(oval, dict) and oval.get("status") == "reparenting":
                     return False
 
         # 6. Unpaired assistant toolCalls per conversation (0 historical preads!)

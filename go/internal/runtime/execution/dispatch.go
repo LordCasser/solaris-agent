@@ -492,6 +492,11 @@ func (d *ConversationTurnDriver) executeToolBatch(
 	}
 
 	if len(bctx.scheduled) > 0 {
+		if schedTurn != nil {
+			for _, task := range bctx.scheduled {
+				schedTurn.MarkRunning(task.CallRef)
+			}
+		}
 		if err := schedTurn.Scheduler().Admit(bctx.scheduled); err != nil {
 			return err
 		}
@@ -1495,12 +1500,17 @@ func (d *ConversationTurnDriver) commitBatchReceipts(
 			}
 			ackContent, _ := util.MarshalNoEscape(map[string]any{"status": ack})
 			if schedulingEnabled && rawCall != nil {
-				if sched := cloneMap(mapField(rawCall, "schedule")); sched != nil {
-					updCall := cloneMap(rawCall)
-					sched["ack"] = ack
-					updCall["schedule"] = sched
-					ackCallChanges = append(ackCallChanges, tools.CallChange(updCall))
+				sched := cloneMap(mapField(rawCall, "schedule"))
+				if sched == nil {
+					sched = map[string]any{
+						"batchRef": bctx.responseRef,
+						"callId":   entry.CallID,
+					}
 				}
+				updCall := cloneMap(rawCall)
+				sched["ack"] = ack
+				updCall["schedule"] = sched
+				ackCallChanges = append(ackCallChanges, tools.CallChange(updCall))
 			}
 			if bctx.schedTurn != nil {
 				bctx.schedTurn.MarkAckSent(entry.CallRef, ack)

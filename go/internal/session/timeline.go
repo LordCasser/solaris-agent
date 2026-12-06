@@ -258,6 +258,7 @@ func isBranchScopedKey(key string) bool {
 	if strings.HasPrefix(key, records.ConversationPrefix) ||
 		strings.HasPrefix(key, records.DelegationPrefix) ||
 		strings.HasPrefix(key, records.SubtreeClosePrefix) ||
+		strings.HasPrefix(key, records.SubtreeReparentPrefix) ||
 		strings.HasPrefix(key, records.CallPrefix) ||
 		strings.HasPrefix(key, records.InteractionPrefix) {
 		return true
@@ -305,7 +306,7 @@ func expectedHeadEqual(a, b map[string]any) bool {
 // explicit `forkNode`, enforcing operationId idempotency (BEFORE CAS), busy checks (`409 rewind-busy`),
 // expectedHead CAS (`409 stale-branch`), target referential integrity + `bindingFallback(PhaseRewind)`,
 // the `reintroduces_entity` guard, closed-conversation immutability, and full branch-scoped
-// record restoration/tombstoning (including `delegation:*` and `subtree-close:*`).
+// record restoration/tombstoning (including `delegation:*`, `subtree-close:*`, and `subtree-reparent:*`).
 func (s *Session) Rewind(ctx context.Context, opts RewindOptions) (*RewindResult, error) {
 	if ctx == nil {
 		ctx = context.Background()

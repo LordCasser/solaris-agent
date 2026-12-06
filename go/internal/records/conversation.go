@@ -23,15 +23,16 @@ const (
 	MaxConversationMetadataBytes = 16 * 1024
 
 	// Orthogonal journal record keys and prefixes.
-	SessionPrefix       = "session:"
-	SessionMetaKey      = "session:meta"
-	SessionOverridesKey = "session:overrides"
-	BindingKey          = "binding"
-	ConversationPrefix  = "conversation:"
-	ConvPrefix          = "conv:"
-	DirectivePrefix     = "directive:"
-	SidebandPrefix      = "sideband:"
-	SubtreeClosePrefix  = "subtree-close:"
+	SessionPrefix         = "session:"
+	SessionMetaKey        = "session:meta"
+	SessionOverridesKey   = "session:overrides"
+	BindingKey            = "binding"
+	ConversationPrefix    = "conversation:"
+	ConvPrefix            = "conv:"
+	DirectivePrefix       = "directive:"
+	SidebandPrefix        = "sideband:"
+	SubtreeClosePrefix    = "subtree-close:"
+	SubtreeReparentPrefix = "subtree-reparent:"
 )
 
 // ConversationLifecycle is the durable lifecycle state of one conversation.

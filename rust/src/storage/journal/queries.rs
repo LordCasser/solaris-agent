@@ -12,9 +12,9 @@ use crate::records::attempt::{
 };
 use crate::records::binding::BINDING_KEY;
 use crate::records::conversation::{
-    CONVERSATION_PREFIX, SESSION_META_KEY, SUBTREE_CLOSE_PREFIX, conversation_key,
-    foreground_conversation_id_from_meta, parse_message_key, parse_pending_directive_key,
-    parse_turn_key, root_conversation_id_from_meta,
+    CONVERSATION_PREFIX, SESSION_META_KEY, SUBTREE_CLOSE_PREFIX, SUBTREE_REPARENT_PREFIX,
+    conversation_key, foreground_conversation_id_from_meta, parse_message_key,
+    parse_pending_directive_key, parse_turn_key, root_conversation_id_from_meta,
 };
 use crate::records::delegation::is_delegation_unsettled;
 use crate::records::summary::{
@@ -1234,6 +1234,10 @@ fn check_point_ready_non_msg_entry(
         }
     } else if key.starts_with(SUBTREE_CLOSE_PREFIX) {
         if val["status"].as_str() == Some("closing") {
+            return false;
+        }
+    } else if key.starts_with(SUBTREE_REPARENT_PREFIX) {
+        if val["status"].as_str() == Some("reparenting") {
             return false;
         }
     } else if parse_pending_directive_key(key).is_some()

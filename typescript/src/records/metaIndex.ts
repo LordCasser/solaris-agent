@@ -32,6 +32,7 @@ import {
   parseTurnKey,
   SIDEBAND_PREFIX,
   SUBTREE_CLOSE_PREFIX,
+  SUBTREE_REPARENT_PREFIX,
 } from './conversation.js';
 import { INTERACTION_PREFIX } from './interaction.js';
 
@@ -600,6 +601,19 @@ export function extractRowMeta(
       lifecycle.push({
         id: ch.id,
         kind: 'subtree-close',
+        cid: targetCid,
+        status: typeof val.status === 'string' ? val.status : '',
+      });
+      continue;
+    }
+
+    if (ch.id.startsWith(SUBTREE_REPARENT_PREFIX)) {
+      const targetCid = typeof val.targetId === 'string' && val.targetId.length > 0
+        ? val.targetId
+        : ch.id.slice(SUBTREE_REPARENT_PREFIX.length);
+      lifecycle.push({
+        id: ch.id,
+        kind: 'subtree-reparent',
         cid: targetCid,
         status: typeof val.status === 'string' ? val.status : '',
       });

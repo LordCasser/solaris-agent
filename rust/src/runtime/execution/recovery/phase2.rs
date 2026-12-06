@@ -12,8 +12,8 @@ use crate::errors::Result;
 use crate::records::conversation::{
     CONVERSATION_PREFIX, compact_cancelled_pending_directive, conversation_change,
     conversation_key, load_conversation_turns, load_pending_directives, message_change,
-    parse_message_key, pending_directive_change, subtree_close_completed_change, turn_change,
-    turn_key,
+    parse_message_key, pending_directive_change, subtree_close_completed_change,
+    subtree_reparent_tombstone_change, turn_change, turn_key,
 };
 use crate::records::delegation::{
     build_terminal_delegation_outcome, collect_active_delegation_edges, delegation_change,
@@ -50,6 +50,9 @@ pub(super) fn run_recovery_phase2_locked(
     let Phase1RecoveryState {
         incomplete_close_roots,
         forced_close_cids,
+        incomplete_reparent_ids,
+        reparent_updates,
+        reparent_bfs_order,
         unexpired_by_cid,
         updated_calls,
     } = phase1;
@@ -70,7 +73,28 @@ pub(super) fn run_recovery_phase2_locked(
             continue;
         }
         let cid = val["conversationId"].as_str().unwrap_or_default().to_owned();
+        let reparent_patch = reparent_updates.get(&cid);
+        let reparent_dirty = reparent_patch.is_some();
+        let patched_val: Value;
+        let val = if let Some((new_parent_opt, new_depth, new_rem)) = reparent_patch {
+            let mut v = val.clone();
+            if let Some(np) = new_parent_opt {
+                v["parentId"] = json!(np);
+            }
+            v["depth"] = json!(*new_depth);
+            v["remainingDepth"] = json!(*new_rem);
+            patched_val = v;
+            &patched_val
+        } else {
+            val
+        };
         if live_running_cids.contains(&cid) {
+            if reparent_dirty {
+                let mut upd = val.clone();
+                upd["updatedAt"] = json!(stamp);
+                changes.push(conversation_change(upd));
+                recovered_convs.push(cid);
+            }
             continue;
         }
         let is_forced_close = forced_close_cids.contains(&cid);
@@ -226,7 +250,7 @@ pub(super) fn run_recovery_phase2_locked(
                         }
                     }
                 }
-                if non_drift_paired {
+                if non_drift_paired || reparent_dirty {
                     let mut upd = val.clone();
                     upd["messageCount"] = json!(paused_cursor);
                     upd["updatedAt"] = json!(stamp);
@@ -309,6 +333,7 @@ pub(super) fn run_recovery_phase2_locked(
                     }
                 }
                 if live_paired
+                    || reparent_dirty
                     || val["lifecycle"].as_str() != Some("active")
                     || val.get("pauseReason").is_some_and(|v| !v.is_null())
                     || val.get("pauseNote").is_some_and(|v| !v.is_null())
@@ -434,6 +459,7 @@ pub(super) fn run_recovery_phase2_locked(
                 }
             }
             if drift_paired
+                || reparent_dirty
                 || val["lifecycle"].as_str() != Some("paused")
                 || val["pauseReason"].as_str() != Some("implementation-drift")
             {
@@ -534,8 +560,8 @@ pub(super) fn run_recovery_phase2_locked(
             let was_unclosed = val["lifecycle"].as_str() != Some("closed");
             let mut upd = val.clone();
             upd["messageCount"] = json!(cursor);
-            let mut conv_dirty = added_receipts;
-            let mut cleaned_closed = added_receipts;
+            let mut conv_dirty = added_receipts || reparent_dirty;
+            let mut cleaned_closed = added_receipts || reparent_dirty;
 
             if was_unclosed {
                 upd["lifecycle"] = json!("closed");
@@ -603,7 +629,7 @@ pub(super) fn run_recovery_phase2_locked(
             && compatible
         {
             let rt_tid = rt["turnId"].as_str().unwrap_or_default().to_owned();
-            if added_receipts || is_drift_paused {
+            if added_receipts || is_drift_paused || reparent_dirty {
                 let mut upd = val.clone();
                 upd["messageCount"] = json!(cursor);
                 upd["lifecycle"] = json!("active");
@@ -698,7 +724,7 @@ pub(super) fn run_recovery_phase2_locked(
                 );
                 materialized_idle = true;
             }
-            if added_receipts || materialized_idle {
+            if added_receipts || materialized_idle || reparent_dirty {
                 upd["updatedAt"] = json!(stamp);
                 changes.push(conversation_change(upd));
                 recovered_convs.push(cid.clone());
@@ -847,7 +873,10 @@ pub(super) fn run_recovery_phase2_locked(
         }
     }
 
-    if !changes.is_empty() || !incomplete_close_roots.is_empty() {
+    if !changes.is_empty()
+        || !incomplete_close_roots.is_empty()
+        || !incomplete_reparent_ids.is_empty()
+    {
         let mut msg_by_cid: HashMap<String, Vec<Value>> = HashMap::new();
         let mut conv_by_cid: HashMap<String, Value> = HashMap::new();
         let mut other_changes: Vec<Value> = Vec::new();
@@ -879,6 +908,17 @@ pub(super) fn run_recovery_phase2_locked(
                 other_changes.extend(msgs);
             }
         }
+        // Emit reparent-converged conversations in BFS order before remaining updates so even a
+        // mid-recovery crash converges shallower descendants first.
+        for rcid in &reparent_bfs_order {
+            if let Some(conv_val) = conv_by_cid.remove(rcid) {
+                if forced_close_cids.contains(rcid) {
+                    phase1_seals.push(conversation_change(conv_val));
+                } else {
+                    other_changes.push(conversation_change(conv_val));
+                }
+            }
+        }
         for (ccid, conv_val) in conv_by_cid {
             if forced_close_cids.contains(&ccid) {
                 phase1_seals.push(conversation_change(conv_val));
@@ -893,6 +933,10 @@ pub(super) fn run_recovery_phase2_locked(
         for close_root in &incomplete_close_roots {
             plan.final_only_changes
                 .push(subtree_close_completed_change(close_root, stamp));
+        }
+        for reparent_root in &incomplete_reparent_ids {
+            plan.final_only_changes
+                .push(subtree_reparent_tombstone_change(reparent_root));
         }
         st.commit_bounded_settlement(plan)?;
     }

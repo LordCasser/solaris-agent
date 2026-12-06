@@ -40,6 +40,7 @@ const VALID_LIFECYCLE_KINDS = new Set([
   'conversation',
   'delegation',
   'subtree-close',
+  'subtree-reparent',
 ]);
 
 export type IndexRow = {

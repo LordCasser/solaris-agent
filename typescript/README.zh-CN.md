@@ -29,10 +29,12 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 
 ## 快速上手
 
+> 说明：以下示例使用正式发布 `.tgz` tarball 的无作用域包名 `'solaris-agent'`；若从私有 GitHub Packages 安装 `@lordcasser/solaris-agent`，请将导入路径改为 `'@lordcasser/solaris-agent'`。
+
 ```ts
 import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
 
-const lookupStatus = defineTool({
+const lookupStatus = defineTool<{ service: string }>({
   name: 'lookup_status',
   description: '查询目标服务健康状态',
   parameters: {

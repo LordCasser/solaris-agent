@@ -65,6 +65,7 @@ import {
   submitDriverFollowUp,
   submitDriverInterrupt,
   submitDriverSteer,
+  trySchedulePreservedDrain,
 } from './driverControl.js';
 import {
   drainDriverFollowUpsLocked,
@@ -431,8 +432,21 @@ export class ConversationTurnDriver implements DriverDrainContext {
     requestId: string,
     buildExtraChanges?: (conv: ConversationRecord) => readonly Change[],
     reclaimQueuedInputs = true,
+    options?: { readonly deferDrain?: boolean },
   ): Promise<{ cancelledInteractions: number }> {
-    return await submitDriverCancel(this, requestId, buildExtraChanges, reclaimQueuedInputs);
+    return await submitDriverCancel(
+      this,
+      requestId,
+      buildExtraChanges,
+      reclaimQueuedInputs,
+      options?.deferDrain ?? false,
+    );
+  }
+
+  schedulePreservedDrainAfterCancel(): void {
+    if (trySchedulePreservedDrain(this)) {
+      this.host.onStateChanged?.();
+    }
   }
 
   scheduleDrain(): void {

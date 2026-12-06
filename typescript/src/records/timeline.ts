@@ -8,6 +8,7 @@ import {
   parseTurnKey,
   SIDEBAND_PREFIX,
   SUBTREE_CLOSE_PREFIX,
+  SUBTREE_REPARENT_PREFIX,
   type CompactionViewRecord,
 } from './conversation.js';
 import { INTERACTION_PREFIX } from './interaction.js';
@@ -65,6 +66,7 @@ export type OpenWork = {
   pendingEvents: number;
   openDelegations: number;
   closing: boolean;
+  reparenting?: boolean;
 };
 
 const NODE_FIELDS: readonly string[] = ['nodeId', 'parent', 'seq', 'depth'];
@@ -130,7 +132,8 @@ export function hasOpenWork(work: OpenWork): boolean {
     || work.inFlightSidebands !== 0
     || work.pendingEvents !== 0
     || work.openDelegations !== 0
-    || work.closing;
+    || work.closing
+    || work.reparenting === true;
 }
 
 function checkedNode(key: string, value: unknown): TimelineNode {
@@ -331,6 +334,9 @@ export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
     for (const slot of metaView.lifecycleByKind('subtree-close')) {
       if (slot.meta.status === 'closing') return false;
     }
+    for (const slot of metaView.lifecycleByKind('subtree-reparent')) {
+      if (slot.meta.status === 'reparenting') return false;
+    }
     const calls = new Set<string>();
     const receipts = new Set<string>();
     for (const slot of metaView.allMessages()) {
@@ -358,10 +364,11 @@ export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
     const isSideband = !isConv && !isTurn && !isCall && !isAttempt && !isInter && id.startsWith(SIDEBAND_PREFIX);
     const isDelegation = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && id.startsWith('delegation:');
     const isSubtreeClose = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && id.startsWith(SUBTREE_CLOSE_PREFIX);
-    const isInbox = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && id.includes(':inbox:');
-    const isDirective = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isInbox && id.includes(':pending-directive:');
-    const isMsg = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isInbox && !isDirective && parseMessageKey(id) !== null;
-    if (!isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isInbox && !isDirective && !isMsg) continue;
+    const isSubtreeReparent = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && id.startsWith(SUBTREE_REPARENT_PREFIX);
+    const isInbox = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isSubtreeReparent && id.includes(':inbox:');
+    const isDirective = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isSubtreeReparent && !isInbox && id.includes(':pending-directive:');
+    const isMsg = !isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isSubtreeReparent && !isInbox && !isDirective && parseMessageKey(id) !== null;
+    if (!isConv && !isTurn && !isCall && !isAttempt && !isInter && !isSideband && !isDelegation && !isSubtreeClose && !isSubtreeReparent && !isInbox && !isDirective && !isMsg) continue;
     const value = records.get(id);
     if (!isJsonObject(value)) continue;
     if (isConv) {
@@ -381,6 +388,8 @@ export function pointReady(records: ReadonlyMap<string, unknown>): boolean {
       if (value.status === 'queued' || value.status === 'running') return false;
     } else if (isSubtreeClose) {
       if (value.status === 'closing') return false;
+    } else if (isSubtreeReparent) {
+      if (value.status === 'reparenting') return false;
     } else if (isInbox) {
       if (value.status === 'queued') return false;
     } else if (isDirective) {

@@ -138,6 +138,14 @@ type TimelineIndex struct {
 	Current  *CurrentMarker
 }
 
+// CurrentTimelineHead holds the active timeline pointer, its head node, and its active unfrozen
+// branch record validated in O(1) via direct map lookups (no full working-set iteration).
+type CurrentTimelineHead struct {
+	Current CurrentMarker
+	Head    TimelineNodeRecord
+	Branch  BranchRecord
+}
+
 // VisibleRange resolves a branch + optional head into its authoritative commit seq set.
 type VisibleRange struct {
 	BranchID string
@@ -298,6 +306,54 @@ func CheckedTimeline(records map[string]any) (*TimelineIndex, error) {
 		}
 	}
 	return idx, nil
+}
+
+// LoadCurrentTimelineHead performs O(1) validation of the active timeline head using strictly
+// 3 direct map lookups (`ws[CurrentKey]`, `ws[NodePrefix+cur.Head]`, `ws[BranchPrefix+cur.BranchID]`).
+// Returns `(nil, nil)` when `CurrentKey` is absent (first commit on a new session), and returns
+// `503 corrupt-session` on any malformed or missing current marker, head node, or active branch.
+func LoadCurrentTimelineHead(ws map[string]any) (*CurrentTimelineHead, error) {
+	rawCur, exists := ws[CurrentKey]
+	if !exists {
+		return nil, nil
+	}
+	cur, err := checkedCurrent(rawCur)
+	if err != nil {
+		return nil, err
+	}
+
+	rawHead, ok := ws[NodePrefix+cur.Head]
+	if !ok {
+		return nil, corruptSessionErr()
+	}
+	headNode, err := checkedNode(cur.Head, rawHead)
+	if err != nil {
+		return nil, err
+	}
+	if headNode.Parent == nil && headNode.Depth != 1 {
+		return nil, corruptSessionErr()
+	}
+
+	rawBranch, ok := ws[BranchPrefix+cur.BranchID]
+	if !ok {
+		return nil, corruptSessionErr()
+	}
+	curBranch, err := checkedBranch(cur.BranchID, rawBranch)
+	if err != nil {
+		return nil, err
+	}
+	if curBranch.Frozen || curBranch.Head != cur.Head {
+		return nil, corruptSessionErr()
+	}
+	if curBranch.BaseHead == headNode.NodeID && headNode.Seq > curBranch.CreatedSeq {
+		return nil, corruptSessionErr()
+	}
+
+	return &CurrentTimelineHead{
+		Current: cur,
+		Head:    headNode,
+		Branch:  curBranch,
+	}, nil
 }
 
 // Chain walks parent links from head back to root and returns the root-first node ID path.

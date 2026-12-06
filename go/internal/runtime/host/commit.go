@@ -93,6 +93,7 @@ func (p BoundedSettlementPlan) IsEmpty() bool {
 //   - ZERO queued `conv:*:inbox:*` records with `wake == "always"` (or omitted default wake);
 //   - ZERO `delegation:*` records with `status ∈ {"queued", "running"}`;
 //   - ZERO `subtree-close:*` records with `status == "closing"`;
+//   - ZERO `subtree-reparent:*` records with `status == "reparenting"`;
 //   - ZERO `interaction:*` records with `status == "pending"`;
 //   - ZERO running `conv:*:turn:*`, running `call:*`, pending `attempt:*`, running `sideband:*`;
 //   - ZERO unpaired `assistant.toolCalls` across active-branch conversations.
@@ -237,6 +238,10 @@ func checkPointReadyEntry(key string, val map[string]any, convIDs map[string]str
 		}
 	case strings.HasPrefix(key, records.SubtreeClosePrefix):
 		if status == string(records.SubtreeCloseClosing) {
+			return false
+		}
+	case strings.HasPrefix(key, records.SubtreeReparentPrefix):
+		if status == string(records.SubtreeReparentReparenting) {
 			return false
 		}
 	case strings.HasPrefix(key, records.InteractionPrefix):
@@ -395,7 +400,7 @@ func (c *SessionCore) CommitWithTimelineLocked(
 		}
 	}
 
-	idx, err := records.CheckedTimeline(st.Journal.WorkingSet())
+	head, err := records.LoadCurrentTimelineHead(st.Journal.WorkingSet())
 	if err != nil {
 		return nil, err
 	}
@@ -403,30 +408,23 @@ func (c *SessionCore) CommitWithTimelineLocked(
 	nodeID := util.NewUUID()
 
 	extra := make([]storage.Change, 0, 4)
-	if idx.Current != nil {
-		parentNode, ok := idx.Nodes[idx.Current.Head]
-		if !ok {
-			return nil, errors.NewService("corrupt-session", 503, "", nil)
-		}
+	if head != nil {
+		parentNode := head.Head
 		node, err := records.NewTimelineNode(nodeID, &parentNode, nextSeq, "")
 		if err != nil {
 			return nil, err
 		}
-		curBranch, ok := idx.Branches[idx.Current.BranchID]
-		if !ok {
-			return nil, errors.NewService("corrupt-session", 503, "", nil)
-		}
-		branch, err := records.WithBranchHead(curBranch, nodeID)
+		branch, err := records.WithBranchHead(head.Branch, nodeID)
 		if err != nil {
 			return nil, err
 		}
 		curMarker := records.CurrentMarker{
-			BranchID: idx.Current.BranchID,
+			BranchID: head.Current.BranchID,
 			Head:     nodeID,
 		}
 		extra = append(extra,
 			storage.Change{ID: records.NodePrefix + nodeID, Value: node},
-			storage.Change{ID: records.BranchPrefix + idx.Current.BranchID, Value: branch},
+			storage.Change{ID: records.BranchPrefix + head.Current.BranchID, Value: branch},
 			storage.Change{ID: records.CurrentKey, Value: curMarker},
 		)
 	} else {
@@ -794,6 +792,104 @@ func (c *SessionCore) CommitBoundedSettlementLocked(
 			}
 		}
 		batch, err := c.CommitWithTimelineLocked(st, dedupChangesKeepLast(chunk), opts)
+		if err != nil {
+			return batches, err
+		}
+		batches = append(batches, batch)
+	}
+	return batches, nil
+}
+
+// CommitBoundedReparentLocked commits a subtree reparent as ONE atomic batch whenever the
+// serialized root + descendant changes fit within `BoundedSettlementChunkBytes - BoundedSettlementOverheadReserve`
+// (writing zero `subtree-reparent:*` records), or otherwise commits deterministic recoverable
+// `<= 512 KiB` chunks inside the caller's single SessionCore.mu hold:
+//   - Batch 1: `subtree-reparent:<targetId>` (`status: "reparenting"`) + `conversation:<targetId>`
+//   - Batch 2..N-1: BFS-ordered descendant `conversation:<cid>` chunks (`<= payloadBudget`)
+//   - Final Batch: final descendant chunk + tombstone `subtree-reparent:<targetId> = nil`
+func (c *SessionCore) CommitBoundedReparentLocked(
+	st *SessionState,
+	targetID string,
+	newParentID string,
+	newDepth uint64,
+	newRemainingDepth uint64,
+	updatedAt string,
+	rootChange storage.Change,
+	descendantChanges []storage.Change,
+) ([]*storage.CommitBatch, error) {
+	if st == nil || st.Journal == nil {
+		return nil, errors.NewService("session-closed", 503, "", nil)
+	}
+	const payloadBudget = BoundedSettlementChunkBytes - BoundedSettlementOverheadReserve
+
+	rootBytes, err := serializedChangeBytes(rootChange)
+	if err != nil {
+		return nil, err
+	}
+	descBytes, err := sumSerializedChangeBytes(descendantChanges)
+	if err != nil {
+		return nil, err
+	}
+	if rootBytes+descBytes <= payloadBudget {
+		single := make([]storage.Change, 0, 1+len(descendantChanges))
+		single = append(single, rootChange)
+		single = append(single, descendantChanges...)
+		batch, err := c.CommitWithTimelineLocked(st, single, CommitOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return []*storage.CommitBatch{batch}, nil
+	}
+
+	// Batch 1: atomically commit durable `subtree-reparent:<targetId>` barrier + moved root.
+	intentCh := storage.Change{
+		ID: records.SubtreeReparentKey(targetID),
+		Value: records.SubtreeReparentRecord{
+			TargetID:          targetID,
+			NewParentID:       newParentID,
+			NewDepth:          newDepth,
+			NewRemainingDepth: newRemainingDepth,
+			Status:            records.SubtreeReparentReparenting,
+			UpdatedAt:         updatedAt,
+		},
+	}
+	batch1, err := c.CommitWithTimelineLocked(st, []storage.Change{intentCh, rootChange}, CommitOptions{})
+	if err != nil {
+		return nil, err
+	}
+	batches := []*storage.CommitBatch{batch1}
+
+	// Batch 2..N: BFS-ordered descendant chunks (`<= payloadBudget`) + tombstone on final batch.
+	var chunks [][]storage.Change
+	if err := packChangesIntoChunks(descendantChanges, payloadBudget, &chunks); err != nil {
+		return batches, err
+	}
+	tombstone := storage.Change{
+		ID:    records.SubtreeReparentKey(targetID),
+		Value: nil,
+	}
+	tombBytes, err := serializedChangeBytes(tombstone)
+	if err != nil {
+		return batches, err
+	}
+	fitsLast := false
+	if len(chunks) > 0 {
+		lastBytes, err := sumSerializedChangeBytes(chunks[len(chunks)-1])
+		if err != nil {
+			return batches, err
+		}
+		if lastBytes+tombBytes <= payloadBudget {
+			fitsLast = true
+		}
+	}
+	if fitsLast {
+		chunks[len(chunks)-1] = append(chunks[len(chunks)-1], tombstone)
+	} else {
+		chunks = append(chunks, []storage.Change{tombstone})
+	}
+
+	for _, chunk := range chunks {
+		batch, err := c.CommitWithTimelineLocked(st, chunk, CommitOptions{})
 		if err != nil {
 			return batches, err
 		}

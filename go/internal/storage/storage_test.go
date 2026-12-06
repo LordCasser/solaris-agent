@@ -1896,3 +1896,58 @@ func TestForkJournalHeadHistoricalPointAndArtifactVerification(t *testing.T) {
 		t.Fatalf("expected standalone rebind binding preserved, got %v", flatBind)
 	}
 }
+
+func TestP1_1_RemoveEmptyDirOnlyNeverUnlinksRegularFileOrSymlink(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Regular file must NEVER be unlinked.
+	regFile := filepath.Join(dir, "foo.jsonl")
+	if err := os.WriteFile(regFile, []byte("keep-me\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := RemoveEmptyDirOnly(regFile); err == nil {
+		t.Fatalf("RemoveEmptyDirOnly on regular file succeeded; must fail without unlinking")
+	}
+	raw, err := os.ReadFile(regFile)
+	if err != nil || string(raw) != "keep-me\n" {
+		t.Fatalf("regular file was damaged/removed: data=%q err=%v", string(raw), err)
+	}
+
+	// 2. Non-empty directory must NEVER be removed.
+	nonEmptyDir := filepath.Join(dir, "nonempty")
+	if err := os.MkdirAll(nonEmptyDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nonEmptyDir, "child.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("WriteFile child: %v", err)
+	}
+	if err := RemoveEmptyDirOnly(nonEmptyDir); err == nil {
+		t.Fatalf("RemoveEmptyDirOnly on non-empty dir succeeded; must fail")
+	}
+
+	// 3. Symlink to an empty directory must NEVER be unlinked.
+	targetDir := filepath.Join(dir, "real-empty")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll target: %v", err)
+	}
+	linkPath := filepath.Join(dir, "link-to-empty")
+	if err := os.Symlink(targetDir, linkPath); err == nil {
+		if err := RemoveEmptyDirOnly(linkPath); err == nil {
+			t.Fatalf("RemoveEmptyDirOnly on symlink succeeded; must fail without unlinking")
+		}
+		if _, err := os.Lstat(linkPath); err != nil {
+			t.Fatalf("symlink was unexpectedly removed: %v", err)
+		}
+		if _, err := os.Stat(targetDir); err != nil {
+			t.Fatalf("symlink target dir was unexpectedly removed: %v", err)
+		}
+	}
+
+	// 4. Genuine empty directory IS removed cleanly.
+	if err := RemoveEmptyDirOnly(targetDir); err != nil {
+		t.Fatalf("RemoveEmptyDirOnly on empty dir failed: %v", err)
+	}
+	if _, err := os.Lstat(targetDir); !stderrors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty dir removed, got err=%v", err)
+	}
+}

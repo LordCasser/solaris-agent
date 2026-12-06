@@ -215,14 +215,23 @@ func RemoveDirUnderLock(dirPath string, lock *VolumeLock) error {
 		return nil
 	}
 
-	// Fallback (e.g. Windows mandatory lock preventing directory rename): remove entries
-	// while still holding the lock, release lock, clean up lock file on non-Unix, and
-	// attempt non-recursive os.Remove(dirPath) so a concurrently recreated dir is never destroyed.
+	// Fallback (e.g. Windows mandatory lock preventing directory rename, or EACCES on parent):
+	// remove entries while still holding the lock, release lock, clean up lock file on non-Unix,
+	// and attempt empty-dir-only removal so a concurrently recreated dir or regular file is never destroyed.
 	var lockPath string
 	if lock != nil {
 		lockPath = lock.LockPath()
 	}
-	if entries, err := os.ReadDir(dirPath); err == nil {
+	var removeErr error
+	recordRemoveErr := func(err error) {
+		if err != nil && !stderrors.Is(err, os.ErrNotExist) && removeErr == nil {
+			removeErr = err
+		}
+	}
+	entries, readErr := os.ReadDir(dirPath)
+	if readErr != nil {
+		recordRemoveErr(readErr)
+	} else {
 		for _, entry := range entries {
 			child := filepath.Join(dirPath, entry.Name())
 			if lockPath != "" {
@@ -230,7 +239,7 @@ func RemoveDirUnderLock(dirPath string, lock *VolumeLock) error {
 					continue
 				}
 			}
-			_ = os.RemoveAll(child)
+			recordRemoveErr(os.RemoveAll(child))
 		}
 	}
 	var releaseErr error
@@ -240,6 +249,9 @@ func RemoveDirUnderLock(dirPath string, lock *VolumeLock) error {
 	if lockPath != "" {
 		cleanupLockFile(lockPath)
 	}
-	_ = os.Remove(dirPath)
+	_ = RemoveEmptyDirOnly(dirPath)
+	if removeErr != nil {
+		return removeErr
+	}
 	return releaseErr
 }

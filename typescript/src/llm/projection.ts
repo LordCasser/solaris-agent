@@ -148,6 +148,12 @@ export type LiveImagePart = {
   readonly height?: number;
 };
 
+export type EstimableImagePart = {
+  readonly mediaType: string;
+  readonly width?: number;
+  readonly height?: number;
+};
+
 export type ProjectedContentPart =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'image'; readonly image: LiveImagePart };
@@ -184,6 +190,36 @@ export function hasLiveImagePart(parts: readonly ModelMessagePart[] | undefined)
   if (parts === undefined || parts.length === 0) return false;
   for (const part of parts) {
     if (liveImagePart(part) !== null) return true;
+  }
+  return false;
+}
+
+/** Narrow one `ModelMessagePart` to an estimable image requiring non-empty `mediaType` and EITHER
+ *  non-empty inline `data` OR non-empty offloaded `artifactRef` (matching dispatch modality hydration). */
+export function estimableImagePart(part: ModelMessagePart): EstimableImagePart | null {
+  if (
+    part.type === 'image'
+    && typeof part.mediaType === 'string'
+    && part.mediaType.length > 0
+    && (
+      (typeof part.data === 'string' && part.data.length > 0)
+      || (typeof part.artifactRef === 'string' && part.artifactRef.length > 0)
+    )
+  ) {
+    return {
+      mediaType: part.mediaType,
+      ...(part.width === undefined ? {} : { width: part.width }),
+      ...(part.height === undefined ? {} : { height: part.height }),
+    };
+  }
+  return null;
+}
+
+/** Whether `parts` contains at least one estimable image (`mediaType` + non-empty `data` or `artifactRef`). */
+export function hasEstimableImagePart(parts: readonly ModelMessagePart[] | undefined): boolean {
+  if (parts === undefined || parts.length === 0) return false;
+  for (const part of parts) {
+    if (estimableImagePart(part) !== null) return true;
   }
   return false;
 }

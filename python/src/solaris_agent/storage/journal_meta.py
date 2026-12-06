@@ -6,6 +6,7 @@ from typing import Any
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SUBTREE_CLOSE_PREFIX,
+    SUBTREE_REPARENT_PREFIX,
     parse_compaction_key,
     parse_inbox_key,
     parse_message_key,
@@ -81,6 +82,7 @@ class SecondaryMetaIndex:
         # Working-set & timeline tracking
         self.active_conversation_keys: set[str] = set()
         self.active_subtree_close_keys: set[str] = set()
+        self.active_subtree_reparent_keys: set[str] = set()
         self.turns_meta_at: dict[tuple[str, str, int], dict[str, Any]] = {}
         self.active_turns: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
         self.active_running_turns: dict[str, set[str]] = {}
@@ -153,6 +155,8 @@ class SecondaryMetaIndex:
                     self.active_conversation_keys.add(identifier)
                 elif identifier.startswith(SUBTREE_CLOSE_PREFIX):
                     self.active_subtree_close_keys.add(identifier)
+                elif identifier.startswith(SUBTREE_REPARENT_PREFIX):
+                    self.active_subtree_reparent_keys.add(identifier)
 
         for tl_pair in tl_entries:
             self.timeline_latest[tl_pair[0]] = tl_pair[1]
@@ -429,6 +433,9 @@ class SecondaryMetaIndex:
             return
         if identifier.startswith(SUBTREE_CLOSE_PREFIX):
             self.active_subtree_close_keys.discard(identifier)
+            return
+        if identifier.startswith(SUBTREE_REPARENT_PREFIX):
+            self.active_subtree_reparent_keys.discard(identifier)
             return
         if identifier.startswith(CALL_PREFIX):
             cref = identifier[len(CALL_PREFIX):]

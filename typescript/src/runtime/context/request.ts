@@ -7,7 +7,7 @@ import {
   type ToolDefinition,
 } from '../../definitions/tool.js';
 import { estimateInputTokens } from '../../llm/estimate.js';
-import type { ContentBlock, ModelMessage, ModelTool } from '../../llm/types.js';
+import type { ContentBlock, ModelMessage, ModelResponseFormat, ModelTool } from '../../llm/types.js';
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import type { CompactionViewRecord } from '../../records/conversation.js';
 import { newRef } from '../../util/ids.js';
@@ -15,6 +15,7 @@ import { clone, isJsonObject } from '../../util/json.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
 import { providerToolReceiptMessages, type LogicalModelMessage } from './messages.js';
 import { schedulingMessages, type ScheduleHistoryEntry, type ScheduleProjection } from '../scheduler/scheduleProjection.js';
+import { resolveModelMessagesModalities } from '../tools/imageArtifact.js';
 
 export type RequestPurpose = 'turn' | 'sideband' | 'probe' | 'compaction' | 'recall';
 
@@ -382,6 +383,7 @@ export function computeBudgetWithRaw(params: {
   readonly messages: ModelMessage[];
   readonly tools?: readonly ModelTool[];
   readonly toolChoice?: 'auto' | 'none';
+  readonly responseFormat?: ModelResponseFormat;
   readonly effort?: ReasoningEffort;
   readonly activeModelKey?: string;
   readonly activeModelBindingHash?: string;
@@ -395,6 +397,7 @@ export function computeBudgetWithRaw(params: {
     messages,
     tools,
     toolChoice,
+    responseFormat,
     effort,
     activeModelKey,
     activeModelBindingHash,
@@ -402,14 +405,22 @@ export function computeBudgetWithRaw(params: {
   } = params;
   const headroomTokens = resolveHeadroomTokens(entry.contextTokens, headroomOverride);
   const availableInputBudget = Math.max(1, entry.contextTokens - maxOutputTokens - headroomTokens);
+  // Apply the exact same modality rule as dispatch (`resolveModelMessagesModalities`) without reading disk base64:
+  // - `!supportsImage`: project image parts (`data` OR `artifactRef`) to omitted-image placeholders before encoding.
+  // - `supportsImage`: `estimateInputTokens` counts both inline (`data`) and offloaded (`artifactRef`) image tiles.
+  const supportsImage = (entry.inputModalities ?? ['text']).includes('image');
+  const budgetMessages = supportsImage
+    ? messages
+    : resolveModelMessagesModalities(messages, false);
   const rawEstimatedInputTokens = estimateInputTokens(
     {
       model: entry.wireModelId ?? entry.id,
       ...(activeModelKey === undefined ? {} : { activeModelKey }),
       ...(activeModelBindingHash === undefined ? {} : { activeModelBindingHash }),
-      messages,
+      messages: budgetMessages,
       ...(tools === undefined ? {} : { tools }),
       ...(toolChoice === undefined ? {} : { toolChoice }),
+      ...(responseFormat === undefined ? {} : { responseFormat }),
       maxOutputTokens,
       ...(effort === undefined ? {} : { effort }),
     },
@@ -446,6 +457,7 @@ export function computeContextBudget(params: {
   readonly messages: ModelMessage[];
   readonly tools?: readonly ModelTool[];
   readonly toolChoice?: 'auto' | 'none';
+  readonly responseFormat?: ModelResponseFormat;
   readonly effort?: ReasoningEffort;
   readonly activeModelKey?: string;
   readonly activeModelBindingHash?: string;

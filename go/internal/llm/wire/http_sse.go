@@ -19,6 +19,29 @@ import (
 
 var errInternalIdleTimeout = stderrors.New("wire: stream-idle-timeout")
 
+type idleResetContextKey struct{}
+
+// WithIdleReset attaches an idle-timeout activity callback to ctx so underlying streaming
+// transports (such as sseModelStream) can reset an outer attempt-level streamIdleTimeoutMs
+// watchdog whenever valid wire progress arrives (e.g. tool-call argument deltas or SSE
+// keepalive comments) before a complete ModelEvent is emitted.
+func WithIdleReset(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, idleResetContextKey{}, fn)
+}
+
+// NotifyIdleActivity invokes any idle-reset callback attached to ctx via WithIdleReset.
+func NotifyIdleActivity(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(idleResetContextKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
+
 // RequestURLWithSuffix resolves the effective POST URL from provider["endpoint"]["url"]
 // or provider["baseUrl"] + defaultSuffix, appending any provider["endpoint"]["query"] entries.
 func RequestURLWithSuffix(provider map[string]any, defaultSuffix string) (*url.URL, error) {
@@ -402,6 +425,7 @@ func (s *sseModelStream) Next(ctx context.Context) (ModelEvent, error) {
 				// Drain any events produced prior to the error (e.g. usage before response.failed).
 				continue
 			}
+			NotifyIdleActivity(ctx)
 		}
 
 		if readErr != nil {

@@ -209,3 +209,176 @@ func TestTimelineVisibilityAndSubtreeClose(t *testing.T) {
 		t.Fatalf("expected invalid-content-block, got %v", err)
 	}
 }
+
+func TestP2_5_LoadCurrentTimelineHeadMatchesCheckedTimeline(t *testing.T) {
+	// 1. Initial empty workingSet (CurrentKey absent) -> (nil, nil), matching CheckedTimeline.
+	emptyWS := map[string]any{}
+	headEmpty, err := LoadCurrentTimelineHead(emptyWS)
+	if err != nil || headEmpty != nil {
+		t.Fatalf("LoadCurrentTimelineHead(empty) = (%+v, %v), want (nil, nil)", headEmpty, err)
+	}
+	idxEmpty, err := CheckedTimeline(emptyWS)
+	if err != nil || idxEmpty.Current != nil {
+		t.Fatalf("CheckedTimeline(empty) = (%+v, %v), want Current=nil", idxEmpty, err)
+	}
+
+	// 2. Valid multi-node timeline with many extra unrelated records -> exact parity with CheckedTimeline.
+	validWS := map[string]any{
+		CurrentKey: map[string]any{
+			"branchId": "br-1",
+			"head":     "n-2",
+		},
+		NodePrefix + "n-1": map[string]any{
+			"nodeId": "n-1",
+			"parent": nil,
+			"seq":    float64(1),
+			"depth":  float64(1),
+		},
+		NodePrefix + "n-2": map[string]any{
+			"nodeId": "n-2",
+			"parent": "n-1",
+			"seq":    float64(2),
+			"depth":  float64(2),
+		},
+		BranchPrefix + "br-1": map[string]any{
+			"branchId":   "br-1",
+			"head":       "n-2",
+			"baseHead":   "n-1",
+			"createdSeq": float64(1),
+		},
+	}
+	for i := range 200 {
+		validWS[MessageKey("main", uint64(i))] = map[string]any{"index": float64(i), "role": "user", "content": "x"}
+	}
+
+	headValid, err := LoadCurrentTimelineHead(validWS)
+	if err != nil || headValid == nil {
+		t.Fatalf("LoadCurrentTimelineHead(valid) = (%+v, %v)", headValid, err)
+	}
+	idxValid, err := CheckedTimeline(validWS)
+	if err != nil || idxValid.Current == nil {
+		t.Fatalf("CheckedTimeline(valid) = (%+v, %v)", idxValid, err)
+	}
+	if headValid.Current != *idxValid.Current {
+		t.Fatalf("Current mismatch: got %+v, want %+v", headValid.Current, *idxValid.Current)
+	}
+	if headValid.Head.NodeID != idxValid.Nodes["n-2"].NodeID ||
+		headValid.Head.Seq != idxValid.Nodes["n-2"].Seq ||
+		headValid.Head.Depth != idxValid.Nodes["n-2"].Depth ||
+		headValid.Head.Parent == nil || *headValid.Head.Parent != "n-1" {
+		t.Fatalf("Head mismatch: got %+v, want %+v", headValid.Head, idxValid.Nodes["n-2"])
+	}
+	if headValid.Branch != idxValid.Branches["br-1"] {
+		t.Fatalf("Branch mismatch: got %+v, want %+v", headValid.Branch, idxValid.Branches["br-1"])
+	}
+
+	// 3. Corrupt cases: EVERY case MUST return 503 corrupt-session matching CheckedTimeline!
+	corruptCases := []struct {
+		name string
+		ws   map[string]any
+	}{
+		{
+			name: "ExplicitNilCurrent",
+			ws:   map[string]any{CurrentKey: nil},
+		},
+		{
+			name: "MalformedCurrentExtraField",
+			ws: map[string]any{
+				CurrentKey: map[string]any{"branchId": "br-1", "head": "n-1", "extra": true},
+			},
+		},
+		{
+			name: "MissingHeadNode",
+			ws: map[string]any{
+				CurrentKey:            map[string]any{"branchId": "br-1", "head": "n-missing"},
+				BranchPrefix + "br-1": map[string]any{"branchId": "br-1", "head": "n-missing", "baseHead": "n-missing", "createdSeq": float64(1)},
+			},
+		},
+		{
+			name: "RootNodeInvalidDepth",
+			ws: map[string]any{
+				CurrentKey:            map[string]any{"branchId": "br-1", "head": "n-1"},
+				NodePrefix + "n-1":    map[string]any{"nodeId": "n-1", "parent": nil, "seq": float64(1), "depth": float64(2)},
+				BranchPrefix + "br-1": map[string]any{"branchId": "br-1", "head": "n-1", "baseHead": "n-1", "createdSeq": float64(1)},
+			},
+		},
+		{
+			name: "MissingCurrentBranch",
+			ws: map[string]any{
+				CurrentKey:         map[string]any{"branchId": "br-missing", "head": "n-1"},
+				NodePrefix + "n-1": map[string]any{"nodeId": "n-1", "parent": nil, "seq": float64(1), "depth": float64(1)},
+			},
+		},
+		{
+			name: "FrozenCurrentBranch",
+			ws: map[string]any{
+				CurrentKey:            map[string]any{"branchId": "br-1", "head": "n-1"},
+				NodePrefix + "n-1":    map[string]any{"nodeId": "n-1", "parent": nil, "seq": float64(1), "depth": float64(1)},
+				BranchPrefix + "br-1": map[string]any{"branchId": "br-1", "head": "n-1", "baseHead": "n-1", "createdSeq": float64(1), "frozen": true},
+			},
+		},
+		{
+			name: "BranchHeadMismatch",
+			ws: map[string]any{
+				CurrentKey:            map[string]any{"branchId": "br-1", "head": "n-1"},
+				NodePrefix + "n-1":    map[string]any{"nodeId": "n-1", "parent": nil, "seq": float64(1), "depth": float64(1)},
+				BranchPrefix + "br-1": map[string]any{"branchId": "br-1", "head": "n-other", "baseHead": "n-1", "createdSeq": float64(1)},
+			},
+		},
+	}
+
+	for _, tc := range corruptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, fastErr := LoadCurrentTimelineHead(tc.ws)
+			if !errors.IsCode(fastErr, "corrupt-session") {
+				t.Fatalf("LoadCurrentTimelineHead(%s) err = %v, want 503 corrupt-session", tc.name, fastErr)
+			}
+			_, fullErr := CheckedTimeline(tc.ws)
+			if !errors.IsCode(fullErr, "corrupt-session") {
+				t.Fatalf("CheckedTimeline(%s) err = %v, want 503 corrupt-session", tc.name, fullErr)
+			}
+		})
+	}
+}
+
+func TestSubtreeReparentKeysOrderingAndWorkingSetRetention(t *testing.T) {
+	if got := SubtreeReparentKey("P"); got != "subtree-reparent:P" {
+		t.Fatalf("SubtreeReparentKey = %q, want subtree-reparent:P", got)
+	}
+	if id, ok := ParseSubtreeReparentKey("subtree-reparent:P"); !ok || id != "P" {
+		t.Fatalf("ParseSubtreeReparentKey valid = (%q, %v)", id, ok)
+	}
+	if _, ok := ParseSubtreeReparentKey("subtree-reparent:"); ok {
+		t.Fatalf("ParseSubtreeReparentKey empty suffix should return false")
+	}
+
+	ws := map[string]any{
+		SubtreeReparentKey("b"): map[string]any{
+			"targetId": "b", "newParentId": "main", "newDepth": uint64(2), "newRemainingDepth": uint64(3),
+			"status": string(SubtreeReparentReparenting),
+		},
+		SubtreeReparentKey("a"): map[string]any{
+			"targetId": "a", "newParentId": "main", "newDepth": uint64(1), "newRemainingDepth": uint64(4),
+			"status": string(SubtreeReparentReparenting),
+		},
+		SubtreeReparentKey("done"): map[string]any{
+			"targetId": "done", "status": "completed",
+		},
+	}
+	if !HasActiveSubtreeReparent(ws) {
+		t.Fatalf("HasActiveSubtreeReparent = false, want true")
+	}
+	active := ActiveSubtreeReparents(ws)
+	if len(active) != 2 || active[0].TargetID != "a" || active[1].TargetID != "b" {
+		t.Fatalf("ActiveSubtreeReparents = %+v, want [a, b] sorted by (newDepth ASC, targetId ASC)", active)
+	}
+	if !ShouldKeepInWorkingSet(SubtreeReparentKey("a"), ws[SubtreeReparentKey("a")]) {
+		t.Fatalf("ShouldKeepInWorkingSet must keep status==reparenting")
+	}
+	if ShouldKeepInWorkingSet(SubtreeReparentKey("done"), ws[SubtreeReparentKey("done")]) {
+		t.Fatalf("ShouldKeepInWorkingSet must drop non-reparenting status")
+	}
+	if ShouldKeepInWorkingSet(SubtreeReparentKey("a"), nil) {
+		t.Fatalf("ShouldKeepInWorkingSet must drop nil tombstone")
+	}
+}

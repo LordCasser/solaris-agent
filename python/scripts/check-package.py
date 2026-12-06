@@ -1028,6 +1028,70 @@ asyncio.run(main())
 print("CONSUMER_OK")
 '''
 
+README_QUICKSTART_CHECKER = r'''
+import ast
+import importlib
+import re
+import sys
+from pathlib import Path
+
+import solaris_agent
+
+PACKAGE_FILE = Path(solaris_agent.__file__).resolve()
+PREFIX = Path(sys.prefix).resolve()
+assert PREFIX in PACKAGE_FILE.parents and "site-packages" in PACKAGE_FILE.parts, f"wrong import: {PACKAGE_FILE}"
+
+FENCE_RE = re.compile(r"^```(?:python|py)[ \t]*\r?\n(.*?)^```[ \t]*$", re.MULTILINE | re.DOTALL)
+
+total_blocks = 0
+total_symbols = 0
+
+for raw_path in sys.argv[1:]:
+    readme_path = Path(raw_path)
+    text = readme_path.read_text(encoding="utf-8")
+    blocks = FENCE_RE.findall(text)
+    if not blocks:
+        raise SystemExit(f"no Python fenced code blocks found in {readme_path}")
+    file_symbols = 0
+    for idx, code in enumerate(blocks, start=1):
+        filename = f"{readme_path.name}:block{idx}"
+        tree = ast.parse(code, filename=filename)
+        compile(tree, filename, "exec")
+        total_blocks += 1
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "solaris_agent" or alias.name.startswith("solaris_agent."):
+                        mod = importlib.import_module(alias.name)
+                        mfile = Path(getattr(mod, "__file__", "")).resolve()
+                        assert PREFIX in mfile.parents and "site-packages" in mfile.parts, f"wrong import: {mfile}"
+                        file_symbols += 1
+                        total_symbols += 1
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module and (
+                    node.module == "solaris_agent" or node.module.startswith("solaris_agent.")
+                ):
+                    mod = importlib.import_module(node.module)
+                    mfile = Path(getattr(mod, "__file__", "")).resolve()
+                    assert PREFIX in mfile.parents and "site-packages" in mfile.parts, f"wrong import: {mfile}"
+                    for alias in node.names:
+                        if alias.name == "*":
+                            raise SystemExit(f"wildcard import not allowed in {filename}")
+                        if not hasattr(mod, alias.name):
+                            try:
+                                importlib.import_module(f"{node.module}.{alias.name}")
+                            except ImportError as exc:
+                                raise SystemExit(
+                                    f"missing symbol {alias.name!r} from {node.module!r} in {filename}: {exc}"
+                                ) from exc
+                        file_symbols += 1
+                        total_symbols += 1
+    if file_symbols == 0:
+        raise SystemExit(f"no solaris_agent imports verified in {readme_path}")
+
+print(f"README_QUICKSTARTS_OK blocks={total_blocks} symbols={total_symbols}")
+'''
+
 
 class PackageCheckError(RuntimeError):
     pass
@@ -1171,12 +1235,23 @@ def main(argv: list[str] | None = None) -> int:
             out = _run([str(vpy), "-c", CONSUMER, "mcp" if args.mcp else "default"], cwd=root, env=env)
             if "CONSUMER_OK" not in out.stdout:
                 raise PackageCheckError("consumer did not report CONSUMER_OK")
+            readme_paths = [PROJECT_ROOT / "README.md", PROJECT_ROOT / "README.zh-CN.md"]
+            for rp in readme_paths:
+                if not rp.is_file():
+                    raise PackageCheckError(f"missing README for quickstart verification: {rp}")
+            rq_out = _run(
+                [str(vpy), "-c", README_QUICKSTART_CHECKER, *(str(rp) for rp in readme_paths)],
+                cwd=root,
+                env=env,
+            )
+            if "README_QUICKSTARTS_OK" not in rq_out.stdout:
+                raise PackageCheckError("README quickstart verification did not report README_QUICKSTARTS_OK")
     except PackageCheckError as exc:
         print(f"package-check: FAILED: {exc}", file=sys.stderr)
         return 1
     print(
         f"package-check: OK {wheel.name} version={facts['version']} "
-        f"entries={facts['entries']} prompts={facts['prompts']} out-of-tree consumer verified"
+        f"entries={facts['entries']} prompts={facts['prompts']} out-of-tree consumer & README quickstarts verified"
     )
     return 0
 

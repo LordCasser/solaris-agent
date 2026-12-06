@@ -999,6 +999,10 @@ func checkPointReadyNonMsgEntry(key string, val map[string]any, convIDs map[stri
 		if status == string(records.SubtreeCloseClosing) {
 			return false
 		}
+	case strings.HasPrefix(key, records.SubtreeReparentPrefix):
+		if status == string(records.SubtreeReparentReparenting) {
+			return false
+		}
 	default:
 		if _, _, ok := records.ParsePendingDirectiveKey(key); ok && status == string(records.PendingDirectiveQueued) {
 			return false

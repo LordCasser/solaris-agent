@@ -218,15 +218,22 @@ class Session:
         if self._closed:
             raise ServiceError("session-closed", 503)
 
-    def get_profile(self, profile_id: str) -> Any:
+    def _peek_profile(self, profile_id: str) -> Any:
         prof = self._surface.profiles.get(profile_id)
         if prof is None:
             raise ServiceError("profile-not-found", 404, {"profileId": profile_id})
         return prof
 
-    def get_conversation(self, cid: str) -> dict[str, Any] | None:
+    def get_profile(self, profile_id: str) -> Any:
+        return clone_preserving_callables(self._peek_profile(profile_id))
+
+    def _peek_conversation(self, cid: str) -> dict[str, Any] | None:
         val = self._journal.records.get(conversation_key(cid))
         return val if isinstance(val, dict) else None
+
+    def get_conversation(self, cid: str) -> dict[str, Any] | None:
+        val = self._peek_conversation(cid)
+        return clone(val) if val is not None else None
 
     def root_conversation_id(self) -> str:
         return resolve_root_conversation_id(self._journal.records)
@@ -868,15 +875,26 @@ class Session:
         cid: str,
         *,
         cascade_children: bool = True,
+        reclaim_queued_inputs: bool = True,
         request_id: str | None = None,
         fingerprint: str | None = None,
         required_ancestor: str | None = None,
     ) -> dict[str, Any]:
         """Universal cancel: allowed even when drifted, commits HITL/turns/calls/directives in ONE batch."""
+        if request_id is not None and fingerprint is None and required_ancestor is None:
+            return await self.directive(
+                "cancel",
+                [],
+                conversation_id=cid,
+                request_id=request_id,
+                cascade_children=cascade_children,
+                reclaim_queued_inputs=reclaim_queued_inputs,
+            )
         return await cancel_session_conversation(
             self,
             cid,
             cascade_children=cascade_children,
+            reclaim_queued_inputs=reclaim_queued_inputs,
             request_id=request_id,
             fingerprint=fingerprint,
             required_ancestor=required_ancestor,

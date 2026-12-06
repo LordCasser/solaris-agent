@@ -40,3 +40,18 @@ func verifyLockedInode(f *os.File, lockPath string) bool {
 
 // cleanupLockFile is intentionally a no-op on POSIX: NEVER unlink an active lock path after unlock.
 func cleanupLockFile(string) {}
+
+// RemoveEmptyDirOnly atomically removes dirPath ONLY when it is an empty directory via POSIX rmdir(2).
+// Regular files and symlinks are never unlinked (returns unix.ENOTDIR / error with zero TOCTOU).
+func RemoveEmptyDirOnly(dirPath string) error {
+	for {
+		err := unix.Rmdir(dirPath)
+		if err == nil {
+			return nil
+		}
+		if stderrors.Is(err, unix.EINTR) {
+			continue
+		}
+		return &os.PathError{Op: "rmdir", Path: dirPath, Err: err}
+	}
+}

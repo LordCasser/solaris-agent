@@ -7,8 +7,9 @@ use serde_json::{Map, Value, json};
 
 use super::binding::BINDING_KEY;
 use super::conversation::{
-    CONVERSATION_PREFIX, DIRECTIVE_PREFIX, SUBTREE_CLOSE_PREFIX, parse_compaction_key,
-    parse_inbox_key, parse_message_key, parse_pending_directive_key, parse_turn_key,
+    CONVERSATION_PREFIX, DIRECTIVE_PREFIX, SUBTREE_CLOSE_PREFIX, SUBTREE_REPARENT_PREFIX,
+    parse_compaction_key, parse_inbox_key, parse_message_key, parse_pending_directive_key,
+    parse_turn_key,
 };
 use super::task_board::parse_task_board_key;
 use super::timeline::{BRANCH_PREFIX, CURRENT_KEY, NODE_PREFIX, POINT_PREFIX};
@@ -264,6 +265,9 @@ pub(crate) fn should_keep_in_working_set(key: &str, value: &Value) -> bool {
     }
     if key.starts_with(SUBTREE_CLOSE_PREFIX) {
         return value["status"].as_str() == Some("closing");
+    }
+    if key.starts_with(SUBTREE_REPARENT_PREFIX) {
+        return value["status"].as_str() == Some("reparenting");
     }
     true
 }

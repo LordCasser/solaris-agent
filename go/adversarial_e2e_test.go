@@ -2,6 +2,7 @@ package solarisagent_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -3008,4 +3009,668 @@ func TestP2_1_CreateAgentServerHandlesTypedNilAndZeroDefaultProtocol(t *testing.
 			}
 		})
 	}
+}
+
+// ==================== v1.0.0 Review Parity Regressions (Items #1, #9, #10) ====================
+
+func asU64(t *testing.T, v any) uint64 {
+	t.Helper()
+	switch n := v.(type) {
+	case uint64:
+		return n
+	case int64:
+		if n < 0 {
+			t.Fatalf("unexpected negative int64 %d", n)
+		}
+		return uint64(n)
+	case int:
+		if n < 0 {
+			t.Fatalf("unexpected negative int %d", n)
+		}
+		return uint64(n)
+	case float64:
+		if n < 0 {
+			t.Fatalf("unexpected negative float64 %v", n)
+		}
+		return uint64(n)
+	case json.Number:
+		u, err := n.Int64()
+		if err != nil || u < 0 {
+			t.Fatalf("unexpected json.Number %q: %v", n, err)
+		}
+		return uint64(u)
+	default:
+		t.Fatalf("unexpected numeric type %T (%v)", v, v)
+		return 0
+	}
+}
+
+func TestV1_0_0ReviewItem1_CancelReplayPreservesCommitSeqAndProtectsActiveTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	streamStarted := make(chan struct{})
+	streamRelease := make(chan struct{})
+	var streamCancelled atomic.Bool
+
+	proto := &advFuncProtocol{
+		fn: func(sctx context.Context, _ solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			close(streamStarted)
+			select {
+			case <-streamRelease:
+				return textEvents("active-turn-survived", 12, 6), nil
+			case <-sctx.Done():
+				streamCancelled.Store(true)
+				return nil, sctx.Err()
+			}
+		},
+	}
+
+	provider := standardProvider(map[string]any{
+		"id":              "m1",
+		"contextTokens":   64_000,
+		"maxOutputTokens": 4_096,
+	})
+	prof, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "main",
+		Instructions: "Cancel replay parity test.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "item1-cancel-replay")
+	buildSrv := func(p solarisagent.Protocol) *solarisagent.AgentServer {
+		srv, sErr := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+			DataDir:           dataDir,
+			Providers:         []map[string]any{provider},
+			Profiles:          []*solarisagent.ProfileDefinition{prof},
+			DefaultProfileID:  "main",
+			Protocol:          p,
+			ResolveCredential: func(context.Context, string) (string, error) { return "sk-item1", nil },
+		})
+		if sErr != nil {
+			t.Fatalf("CreateAgentServer: %v", sErr)
+		}
+		return srv
+	}
+
+	srv := buildSrv(proto)
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-cancel-replay"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	conv, err := sess.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+
+	// 1. Cancel on idle conversation with fixed requestId -> record exact CommitSeq (> 0).
+	firstRes, err := conv.Cancel(ctx, solarisagent.CancelOptions{RequestID: "cancel-req-1"})
+	if err != nil {
+		t.Fatalf("first Cancel: %v", err)
+	}
+	if firstRes.Replayed {
+		t.Fatalf("first Cancel must not be Replayed")
+	}
+	if firstRes.CommitSeq == 0 {
+		t.Fatalf("first Cancel CommitSeq = 0, want > 0")
+	}
+
+	// 2. Start a brand-new active turn blocking inside the model stream.
+	if _, err := conv.Submit(ctx, "do important work"); err != nil {
+		t.Fatalf("Submit active turn: %v", err)
+	}
+	waitChan(t, ctx, streamStarted, "model stream started")
+
+	// 3. Replay identical Cancel(RequestID: "cancel-req-1") while active turn is in-flight:
+	//    MUST return Replayed == true AND identical CommitSeq, without cancelling the active turn!
+	replayRes, err := conv.Cancel(ctx, solarisagent.CancelOptions{RequestID: "cancel-req-1"})
+	if err != nil {
+		t.Fatalf("replay Cancel: %v", err)
+	}
+	if !replayRes.Replayed {
+		t.Fatalf("replay Cancel Replayed = false, want true")
+	}
+	if replayRes.CommitSeq != firstRes.CommitSeq {
+		t.Fatalf("replay Cancel CommitSeq = %d, want %d", replayRes.CommitSeq, firstRes.CommitSeq)
+	}
+	if streamCancelled.Load() {
+		t.Fatalf("replayed Cancel must NOT cancel the later active turn")
+	}
+
+	// 4. Replay same requestId with DIFFERENT options -> MUST fail with 409 request-id-conflict!
+	boolFalse := false
+	_, conflictErr := conv.Cancel(ctx, solarisagent.CancelOptions{
+		RequestID:           "cancel-req-1",
+		ReclaimQueuedInputs: &boolFalse,
+	})
+	se, ok := solarisagent.AsServiceError(conflictErr)
+	if !ok || se.Status != 409 || se.Code != "request-id-conflict" {
+		t.Fatalf("conflicting replay Cancel err = %v, want 409 request-id-conflict", conflictErr)
+	}
+
+	// 5. Release the blocked active turn -> MUST complete cleanly with real assistant output!
+	close(streamRelease)
+	if err := conv.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle active turn: %v", err)
+	}
+	if streamCancelled.Load() {
+		t.Fatalf("active turn stream was cancelled unexpectedly")
+	}
+	resp, err := conv.Response()
+	if err != nil || resp["output"] != "active-turn-survived" {
+		t.Fatalf("active turn Response = %v err=%v, want active-turn-survived", resp, err)
+	}
+
+	// 6. Cold reopen MUST preserve persisted commitSeq on replay!
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("sess.Close: %v", err)
+	}
+	if err := srv.Close(ctx); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+
+	srv2 := buildSrv(&advFuncProtocol{
+		fn: func(_ context.Context, _ solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			return nil, errors.New("unexpected model call after cold reopen")
+		},
+	})
+	defer func() { _ = srv2.Close(context.Background()) }()
+
+	sess2, err := srv2.OpenSession(ctx, "s-cancel-replay", solarisagent.OpenSessionOptions{})
+	if err != nil {
+		t.Fatalf("OpenSession cold: %v", err)
+	}
+	defer func() { _ = sess2.Close(context.Background()) }()
+
+	conv2, err := sess2.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main) cold: %v", err)
+	}
+	coldReplay, err := conv2.Cancel(ctx, solarisagent.CancelOptions{RequestID: "cancel-req-1"})
+	if err != nil {
+		t.Fatalf("cold replay Cancel: %v", err)
+	}
+	if !coldReplay.Replayed || coldReplay.CommitSeq != firstRes.CommitSeq {
+		t.Fatalf("cold replay Cancel = %+v, want Replayed=true CommitSeq=%d", coldReplay, firstRes.CommitSeq)
+	}
+}
+
+func TestV1_0_0ReviewItem9_ReparentRejectsSubtreeWithClosedDescendant(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	provider := standardProvider(map[string]any{
+		"id":              "m1",
+		"contextTokens":   64_000,
+		"maxOutputTokens": 4_096,
+	})
+	prof, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker",
+		Instructions: "Reparent closed-descendant validation test.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+		Delegation: &solarisagent.DelegationOptions{
+			MaxDepth:        5,
+			MaxOpenChildren: 16,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+		DataDir:          filepath.Join(t.TempDir(), "item9-reparent-closed"),
+		Providers:        []map[string]any{provider},
+		Profiles:         []*solarisagent.ProfileDefinition{prof},
+		DefaultProfileID: "worker",
+		Protocol: &advFuncProtocol{fn: func(context.Context, solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			return textEvents("ok", 5, 2), nil
+		}},
+		ResolveCredential: func(context.Context, string) (string, error) { return "sk-item9", nil },
+	})
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-item9"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	defer func() { _ = sess.Close(context.Background()) }()
+
+	reg := sess.Conversations()
+	pH, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P", ParentID: "main", ProfileID: "worker"})
+	if err != nil {
+		t.Fatalf("Create P: %v", err)
+	}
+	p2H, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P2", ParentID: "main", ProfileID: "worker"})
+	if err != nil {
+		t.Fatalf("Create P2: %v", err)
+	}
+	cH, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "C", ParentID: pH.ID(), ProfileID: "worker"})
+	if err != nil {
+		t.Fatalf("Create C: %v", err)
+	}
+
+	// Terminate leaf descendant C while P and P2 remain open.
+	if _, err := reg.Terminate(ctx, cH.ID()); err != nil {
+		t.Fatalf("Terminate C: %v", err)
+	}
+
+	// Reparent P -> P2 MUST fail with 409 invalid-reparent (subtree-contains-closed).
+	_, repErr := reg.Reparent(ctx, pH.ID(), p2H.ID())
+	se, ok := solarisagent.AsServiceError(repErr)
+	if !ok || se.Status != 409 || se.Code != "invalid-reparent" {
+		t.Fatalf("Reparent(P, P2) err = %v, want 409 invalid-reparent", repErr)
+	}
+	if se.Details["reason"] != "subtree-contains-closed" || se.Details["closedDescendantId"] != "C" {
+		t.Fatalf("Reparent(P, P2) details = %v, want reason=subtree-contains-closed closedDescendantId=C", se.Details)
+	}
+
+	// Same-parent Reparent(P, main) MUST ALSO reject closed descendant!
+	_, sameErr := reg.Reparent(ctx, pH.ID(), "main")
+	seSame, ok := solarisagent.AsServiceError(sameErr)
+	if !ok || seSame.Status != 409 || seSame.Code != "invalid-reparent" {
+		t.Fatalf("Reparent(P, main) err = %v, want 409 invalid-reparent", sameErr)
+	}
+
+	// Tree state MUST be completely untouched: P.parentId == "main", P.depth == 1, C.depth == 2.
+	pSnap, err := pH.Snapshot()
+	if err != nil {
+		t.Fatalf("P.Snapshot: %v", err)
+	}
+	if pSnap["parentId"] != "main" || asU64(t, pSnap["depth"]) != 1 {
+		t.Fatalf("P mutated after rejected reparent: parentId=%v depth=%v", pSnap["parentId"], pSnap["depth"])
+	}
+	cSnap, err := cH.Snapshot()
+	if err != nil {
+		t.Fatalf("C.Snapshot: %v", err)
+	}
+	if cSnap["parentId"] != "P" || asU64(t, cSnap["depth"]) != 2 || cSnap["lifecycle"] != "closed" {
+		t.Fatalf("C mutated after rejected reparent: parentId=%v depth=%v lifecycle=%v", cSnap["parentId"], cSnap["depth"], cSnap["lifecycle"])
+	}
+}
+
+func TestV1_0_0ReviewItem10_WideSubtreeChunkedReparentAndBatch1CrashRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	provider := standardProvider(map[string]any{
+		"id":              "m1",
+		"contextTokens":   64_000,
+		"maxOutputTokens": 4_096,
+	})
+	prof, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID:           "worker",
+		Instructions: "Wide subtree chunked reparent test.",
+		Models:       solarisagent.ProfileModelsOptions{Default: "prov/m1"},
+		Delegation: &solarisagent.DelegationOptions{
+			MaxDepth:        5,
+			MaxOpenChildren: 100,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	proto := &advFuncProtocol{
+		fn: func(_ context.Context, _ solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+			return textEvents("ready", 10, 4), nil
+		},
+	}
+
+	makeServer := func(t *testing.T, dataDir string) *solarisagent.AgentServer {
+		t.Helper()
+		srv, sErr := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+			DataDir:           dataDir,
+			Providers:         []map[string]any{provider},
+			Profiles:          []*solarisagent.ProfileDefinition{prof},
+			DefaultProfileID:  "worker",
+			Protocol:          proto,
+			ResolveCredential: func(context.Context, string) (string, error) { return "sk-item10", nil },
+		})
+		if sErr != nil {
+			t.Fatalf("CreateAgentServer: %v", sErr)
+		}
+		return srv
+	}
+
+	const childCount = 75
+	const maxRowBytes = 524_288
+	blob15K := strings.Repeat("x", 15*1024)
+
+	t.Run("NormalSmallReparentWritesZeroSubtreeReparentBarrier", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "small-reparent")
+		srv := makeServer(t, dataDir)
+		defer func() { _ = srv.Close(context.Background()) }()
+
+		sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-small"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		reg := sess.Conversations()
+		if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P", ParentID: "main", ProfileID: "worker"}); err != nil {
+			t.Fatalf("Create P: %v", err)
+		}
+		if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P2", ParentID: "main", ProfileID: "worker"}); err != nil {
+			t.Fatalf("Create P2: %v", err)
+		}
+		if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "C1", ParentID: "P", ProfileID: "worker"}); err != nil {
+			t.Fatalf("Create C1: %v", err)
+		}
+
+		if _, err := reg.Reparent(ctx, "P", "P2"); err != nil {
+			t.Fatalf("Reparent small: %v", err)
+		}
+		journalRaw, err := os.ReadFile(filepath.Join(dataDir, "sessions", "s-small", "journal.jsonl"))
+		if err != nil {
+			t.Fatalf("ReadFile journal.jsonl: %v", err)
+		}
+		if strings.Contains(string(journalRaw), "subtree-reparent:") {
+			t.Fatalf("normal <=512KiB reparent MUST NOT write subtree-reparent:* barrier")
+		}
+	})
+
+	t.Run("WideOpenSubtree75x15KiBChunkedReparentAndFork", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "wide-reparent")
+		srv := makeServer(t, dataDir)
+
+		sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-wide"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		reg := sess.Conversations()
+		if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P", ParentID: "main", ProfileID: "worker"}); err != nil {
+			t.Fatalf("Create P: %v", err)
+		}
+		if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P2", ParentID: "main", ProfileID: "worker"}); err != nil {
+			t.Fatalf("Create P2: %v", err)
+		}
+		for i := range childCount {
+			cid := fmt.Sprintf("c%02d", i)
+			if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{
+				ConversationID: cid,
+				ParentID:       "P",
+				ProfileID:      "worker",
+				Metadata:       map[string]any{"payload": blob15K, "idx": i},
+			}); err != nil {
+				t.Fatalf("Create %s: %v", cid, err)
+			}
+		}
+
+		// Wide reparent (> 1.125 MiB) MUST succeed via <= 512 KiB chunks with zero 413 record-too-large!
+		updP, err := reg.Reparent(ctx, "P", "P2")
+		if err != nil {
+			t.Fatalf("wide Reparent(P, P2) failed: %v", err)
+		}
+		if updP["parentId"] != "P2" || asU64(t, updP["depth"]) != 2 || asU64(t, updP["remainingDepth"]) != 3 {
+			t.Fatalf("reparented P = parentId:%v depth:%v rem:%v, want P2/2/3", updP["parentId"], updP["depth"], updP["remainingDepth"])
+		}
+
+		// Verify all 75 children updated cleanly in-process.
+		for i := range childCount {
+			cid := fmt.Sprintf("c%02d", i)
+			ch, gErr := reg.Get(cid)
+			if gErr != nil {
+				t.Fatalf("Get(%s): %v", cid, gErr)
+			}
+			snap, sErr := ch.Snapshot()
+			if sErr != nil {
+				t.Fatalf("Snapshot(%s): %v", cid, sErr)
+			}
+			if asU64(t, snap["depth"]) != 3 || asU64(t, snap["remainingDepth"]) != 2 {
+				t.Fatalf("child %s = depth:%v rem:%v, want 3/2", cid, snap["depth"], snap["remainingDepth"])
+			}
+		}
+
+		// Verify every JSONL row <= 512 KiB AND subtree-reparent barrier was written and tombstoned.
+		journalPath := filepath.Join(dataDir, "sessions", "s-wide", "journal.jsonl")
+		rawBytes, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("ReadFile journal: %v", err)
+		}
+		sawOpenBarrier := false
+		sawTombstone := false
+		for idx, line := range strings.Split(strings.TrimSpace(string(rawBytes)), "\n") {
+			if len(line) > maxRowBytes {
+				t.Fatalf("journal line %d exceeded 512 KiB: %d bytes", idx+1, len(line))
+			}
+			if strings.Contains(line, `"id":"subtree-reparent:P"`) {
+				if strings.Contains(line, `"status":"reparenting"`) {
+					sawOpenBarrier = true
+				}
+				if strings.Contains(line, `"value":null`) {
+					sawTombstone = true
+				}
+			}
+		}
+		if !sawOpenBarrier || !sawTombstone {
+			t.Fatalf("expected chunked reparent barrier open+tombstone in journal, sawOpen=%v sawTomb=%v", sawOpenBarrier, sawTombstone)
+		}
+
+		// Verify IsPointReady == true (head ForkSession succeeds cleanly & fork is also point-ready!).
+		forked, err := srv.ForkSession(ctx, "s-wide", solarisagent.ForkSessionOptions{NewSessionID: "s-wide-fork"})
+		if err != nil {
+			t.Fatalf("ForkSession head after wide reparent (verifies IsPointReady): %v", err)
+		}
+		fc, err := forked.Conversations().Get("c74")
+		if err != nil {
+			t.Fatalf("forked Get(c74): %v", err)
+		}
+		if fSnap, err := fc.Snapshot(); err != nil || asU64(t, fSnap["depth"]) != 3 || asU64(t, fSnap["remainingDepth"]) != 2 {
+			t.Fatalf("forked c74 snapshot = %v err=%v, want depth=3 rem=2", fSnap, err)
+		}
+		if err := forked.Close(ctx); err != nil {
+			t.Fatalf("forked.Close: %v", err)
+		}
+		// Deleting forked session also requires IsPointReady() == true (proving fork didn't leak active barrier)!
+		if err := srv.DeleteSession(ctx, "s-wide-fork"); err != nil {
+			t.Fatalf("DeleteSession(s-wide-fork) failed (must be point-ready): %v", err)
+		}
+
+		if err := sess.Close(ctx); err != nil {
+			t.Fatalf("sess.Close: %v", err)
+		}
+		if err := srv.Close(ctx); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+
+		// Cold reopen MUST preserve all 75 children's converged depth/remainingDepth and point readiness!
+		srv2 := makeServer(t, dataDir)
+		defer func() { _ = srv2.Close(context.Background()) }()
+		sess2, err := srv2.OpenSession(ctx, "s-wide", solarisagent.OpenSessionOptions{})
+		if err != nil {
+			t.Fatalf("cold OpenSession: %v", err)
+		}
+		defer func() { _ = sess2.Close(context.Background()) }()
+		for i := range childCount {
+			cid := fmt.Sprintf("c%02d", i)
+			ch, gErr := sess2.Conversations().Get(cid)
+			if gErr != nil {
+				t.Fatalf("cold Get(%s): %v", cid, gErr)
+			}
+			if snap, sErr := ch.Snapshot(); sErr != nil || asU64(t, snap["depth"]) != 3 || asU64(t, snap["remainingDepth"]) != 2 {
+				t.Fatalf("cold child %s = depth:%v rem:%v err=%v, want 3/2", cid, snap["depth"], snap["remainingDepth"], sErr)
+			}
+		}
+	})
+
+	t.Run("SimulatedBatch1CrashBlocksRewindUntilRecoverConvergesIdentically", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "batch1-crash")
+		srv := makeServer(t, dataDir)
+
+		sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-crash"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		mainConv, err := sess.Conversation("main")
+		if err != nil {
+			t.Fatalf("Conversation(main): %v", err)
+		}
+		if _, err := mainConv.Submit(ctx, "establish safe point"); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if err := mainConv.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle: %v", err)
+		}
+		sps, err := sess.SafePoints("")
+		if err != nil || len(sps) == 0 {
+			t.Fatalf("SafePoints = %v err=%v, want >= 1", sps, err)
+		}
+		safePointID := sps[len(sps)-1].PointID
+
+		reg := sess.Conversations()
+		if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P", ParentID: "main", ProfileID: "worker"}); err != nil {
+			t.Fatalf("Create P: %v", err)
+		}
+		if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{ConversationID: "P2", ParentID: "main", ProfileID: "worker"}); err != nil {
+			t.Fatalf("Create P2: %v", err)
+		}
+		for i := range childCount {
+			cid := fmt.Sprintf("c%02d", i)
+			if _, err := reg.Create(ctx, solarisagent.CreateConversationOptions{
+				ConversationID: cid,
+				ParentID:       "P",
+				ProfileID:      "worker",
+				Metadata:       map[string]any{"payload": blob15K, "idx": i},
+			}); err != nil {
+				t.Fatalf("Create %s: %v", cid, err)
+			}
+		}
+
+		// Execute real chunked Reparent, then close and truncate journal right after Batch 1!
+		if _, err := reg.Reparent(ctx, "P", "P2"); err != nil {
+			t.Fatalf("Reparent: %v", err)
+		}
+		if err := sess.Close(ctx); err != nil {
+			t.Fatalf("sess.Close: %v", err)
+		}
+		if err := srv.Close(ctx); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+
+		sessionDir := filepath.Join(dataDir, "sessions", "s-crash")
+		journalPath := filepath.Join(sessionDir, "journal.jsonl")
+		rawBytes, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("ReadFile journal: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawBytes)), "\n")
+		batch1Idx := -1
+		for i, line := range lines {
+			if strings.Contains(line, `"id":"subtree-reparent:P"`) && strings.Contains(line, `"status":"reparenting"`) {
+				batch1Idx = i
+				break
+			}
+		}
+		if batch1Idx < 0 || batch1Idx >= len(lines)-1 {
+			t.Fatalf("expected Batch-1 subtree-reparent:P line before final batch, found idx=%d total=%d", batch1Idx, len(lines))
+		}
+		truncated := strings.Join(lines[:batch1Idx+1], "\n") + "\n"
+		if err := os.WriteFile(journalPath, []byte(truncated), 0o600); err != nil {
+			t.Fatalf("WriteFile truncated journal: %v", err)
+		}
+		_ = os.RemoveAll(filepath.Join(sessionDir, "index"))
+
+		// Cold reopen into the post-Batch-1 crashed state!
+		srv2 := makeServer(t, dataDir)
+		defer func() { _ = srv2.Close(context.Background()) }()
+		sess2, err := srv2.OpenSession(ctx, "s-crash", solarisagent.OpenSessionOptions{})
+		if err != nil {
+			t.Fatalf("OpenSession post-crash: %v", err)
+		}
+		defer func() { _ = sess2.Close(context.Background()) }()
+
+		// Verify pre-Recover state: P is updated (depth 2 under P2), children still stale (depth 2).
+		pSnap, err := func() (map[string]any, error) {
+			h, hErr := sess2.Conversations().Get("P")
+			if hErr != nil {
+				return nil, hErr
+			}
+			return h.Snapshot()
+		}()
+		if err != nil || pSnap["parentId"] != "P2" || asU64(t, pSnap["depth"]) != 2 {
+			t.Fatalf("post-crash P = %v err=%v, want parentId=P2 depth=2", pSnap, err)
+		}
+		c0H, err := sess2.Conversations().Get("c00")
+		if err != nil {
+			t.Fatalf("post-crash Get(c00): %v", err)
+		}
+		if c0Snap, err := c0H.Snapshot(); err != nil || asU64(t, c0Snap["depth"]) != 2 {
+			t.Fatalf("expected stale pre-Recover child c00 depth==2, got %v err=%v", c0Snap, err)
+		}
+
+		// Rewind BEFORE Recover() MUST reject with 409 rewind-busy!
+		_, rwErr := sess2.Rewind(ctx, solarisagent.RewindOptions{PointID: safePointID})
+		seRW, ok := solarisagent.AsServiceError(rwErr)
+		if !ok || seRW.Status != 409 || seRW.Code != "rewind-busy" {
+			t.Fatalf("Rewind before Recover() err = %v, want 409 rewind-busy", rwErr)
+		}
+
+		// Nested Reparent BEFORE Recover() MUST reject with 409 session-busy!
+		_, nestedRepErr := sess2.Conversations().Reparent(ctx, "P", "main")
+		seNR, ok := solarisagent.AsServiceError(nestedRepErr)
+		if !ok || seNR.Status != 409 || seNR.Code != "session-busy" {
+			t.Fatalf("Reparent before Recover() err = %v, want 409 session-busy", nestedRepErr)
+		}
+
+		// Head ForkSession BEFORE Recover() MUST reject (not point-ready)!
+		if _, forkErr := srv2.ForkSession(ctx, "s-crash", solarisagent.ForkSessionOptions{NewSessionID: "s-crash-fork-denied"}); forkErr == nil {
+			t.Fatalf("ForkSession head before Recover() unexpectedly succeeded")
+		}
+
+		// Explicit Recover() converges every descendant identically and tombstones subtree-reparent:P!
+		recRes, err := sess2.Recover(ctx)
+		if err != nil {
+			t.Fatalf("Recover() failed: %v", err)
+		}
+		if len(recRes.RecoveredConversations) != childCount {
+			t.Fatalf("Recover() RecoveredConversations len = %d, want %d", len(recRes.RecoveredConversations), childCount)
+		}
+		for i := range childCount {
+			cid := fmt.Sprintf("c%02d", i)
+			ch, gErr := sess2.Conversations().Get(cid)
+			if gErr != nil {
+				t.Fatalf("post-Recover Get(%s): %v", cid, gErr)
+			}
+			snap, sErr := ch.Snapshot()
+			if sErr != nil {
+				t.Fatalf("post-Recover Snapshot(%s): %v", cid, sErr)
+			}
+			if asU64(t, snap["depth"]) != 3 || asU64(t, snap["remainingDepth"]) != 2 {
+				t.Fatalf("post-Recover child %s = depth:%v rem:%v, want 3/2", cid, snap["depth"], snap["remainingDepth"])
+			}
+		}
+
+		// Second Recover() is a 100% idempotent no-op!
+		recRes2, err := sess2.Recover(ctx)
+		if err != nil {
+			t.Fatalf("second Recover(): %v", err)
+		}
+		if len(recRes2.RecoveredConversations) != 0 {
+			t.Fatalf("second Recover() should be idempotent no-op, got %v", recRes2.RecoveredConversations)
+		}
+
+		// Every journal line written during recovery must stay strictly <= 512 KiB!
+		postRaw, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("ReadFile post-Recover journal: %v", err)
+		}
+		for idx, line := range strings.Split(strings.TrimSpace(string(postRaw)), "\n") {
+			if len(line) > maxRowBytes {
+				t.Fatalf("post-Recover journal line %d exceeded 512 KiB: %d bytes", idx+1, len(line))
+			}
+		}
+
+		// Rewind AFTER Recover() MUST succeed cleanly (barrier removed & IsPointReady == true)!
+		rwRes, err := sess2.Rewind(ctx, solarisagent.RewindOptions{PointID: safePointID})
+		if err != nil || rwRes.PointID != safePointID {
+			t.Fatalf("Rewind after Recover() = %+v err=%v, want success", rwRes, err)
+		}
+	})
 }

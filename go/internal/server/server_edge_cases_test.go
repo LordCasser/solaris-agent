@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -854,5 +855,174 @@ func TestOpenSessionMultiWaiterPartialCancelAndMidOpenRollback(t *testing.T) {
 	}
 	if err := first.Close(ctx); err != nil {
 		t.Fatalf("Close converged session: %v", err)
+	}
+}
+
+func TestP1_1_FlatDeleteSessionNeverUnlinksSiblingJournal(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	opts := baseServerOptions(t, dir)
+	opts.Storage = &storage.StorageOptions{
+		Layout:    storage.LayoutFlat,
+		LockScope: storage.LockScopeSession,
+	}
+
+	srv, err := CreateAgentServer(ctx, opts)
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// Create flat session "foo" -> journal `<sessionsRoot>/foo.jsonl`.
+	sFoo, err := srv.CreateSession(ctx, CreateSessionOptions{SessionID: "foo"})
+	if err != nil {
+		t.Fatalf("CreateSession(foo): %v", err)
+	}
+	if _, err := sFoo.Submit(ctx, "main", "hello foo"); err != nil {
+		t.Fatalf("Submit(foo): %v", err)
+	}
+	if err := sFoo.WhenIdle(ctx); err != nil {
+		t.Fatalf("WhenIdle(foo): %v", err)
+	}
+	if err := sFoo.Close(ctx); err != nil {
+		t.Fatalf("Close(foo): %v", err)
+	}
+
+	// Create flat session "foo.jsonl" -> journal `<sessionsRoot>/foo.jsonl.jsonl`.
+	// Its legacy dir candidate `<sessionsRoot>/<sessionId>` collides with session "foo"'s regular journal file `foo.jsonl`!
+	sFooJSONL, err := srv.CreateSession(ctx, CreateSessionOptions{SessionID: "foo.jsonl"})
+	if err != nil {
+		t.Fatalf("CreateSession(foo.jsonl): %v", err)
+	}
+	if err := sFooJSONL.Close(ctx); err != nil {
+		t.Fatalf("Close(foo.jsonl): %v", err)
+	}
+
+	sessionsRoot := filepath.Join(dir, storage.DefaultSessionsDir)
+	fooJournal := filepath.Join(sessionsRoot, "foo.jsonl")
+	fooJSONLJournal := filepath.Join(sessionsRoot, "foo.jsonl.jsonl")
+
+	// Delete "foo.jsonl" (cold path) -> MUST delete `foo.jsonl.jsonl` and NEVER touch `foo.jsonl`!
+	if err := srv.DeleteSession(ctx, "foo.jsonl"); err != nil {
+		t.Fatalf("DeleteSession(foo.jsonl): %v", err)
+	}
+	if _, err := os.Stat(fooJSONLJournal); !os.IsNotExist(err) {
+		t.Fatalf("expected foo.jsonl.jsonl deleted, got err=%v", err)
+	}
+	if fi, err := os.Stat(fooJournal); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("flat DeleteSession(foo.jsonl) corrupted/unlinked session foo's journal %s: fi=%v err=%v", fooJournal, fi, err)
+	}
+
+	// Reopen "foo" and verify its persisted turn history is completely intact!
+	reopenedFoo, err := srv.OpenSession(ctx, "foo", OpenSessionOptions{})
+	if err != nil {
+		t.Fatalf("reopen foo after deleting foo.jsonl: %v", err)
+	}
+	mainH, err := reopenedFoo.Conversation("main")
+	if err != nil {
+		t.Fatalf("Conversation(main): %v", err)
+	}
+	resp, err := mainH.Response()
+	if err != nil || resp["output"] != "ok" {
+		t.Fatalf("reopened foo response = %v err=%v; want output=ok", resp, err)
+	}
+	if err := reopenedFoo.Close(ctx); err != nil {
+		t.Fatalf("Close reopened foo: %v", err)
+	}
+
+	// Also verify online delete of "foo.jsonl" never unlinks "foo.jsonl" journal, while a genuine empty legacy dir IS cleaned up.
+	sBar, err := srv.CreateSession(ctx, CreateSessionOptions{SessionID: "bar"})
+	if err != nil {
+		t.Fatalf("CreateSession(bar): %v", err)
+	}
+	legacyBarDir := filepath.Join(sessionsRoot, "bar")
+	if err := os.MkdirAll(legacyBarDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll legacy bar dir: %v", err)
+	}
+	if err := srv.DeleteSession(ctx, "bar"); err != nil {
+		t.Fatalf("DeleteSession(bar): %v", err)
+	}
+	_ = sBar.Close(ctx)
+	if _, err := os.Stat(legacyBarDir); !os.IsNotExist(err) {
+		t.Fatalf("expected genuine empty legacy dir %s removed, got err=%v", legacyBarDir, err)
+	}
+}
+
+func TestP2_4_DeleteSessionPropagatesJournalRemovalError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory chmod 0555 permission semantics are Unix-specific")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses Unix 0555 directory permission checks")
+	}
+
+	ctx := t.Context()
+	dir := t.TempDir()
+	opts := baseServerOptions(t, dir)
+	opts.Storage = &storage.StorageOptions{
+		Layout:    storage.LayoutFlat,
+		LockScope: storage.LockScopeVolume,
+	}
+
+	srv, err := CreateAgentServer(ctx, opts)
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// Create two flat sessions: one closed (cold delete path) and one kept open (online delete path).
+	sCold, err := srv.CreateSession(ctx, CreateSessionOptions{SessionID: "ro-cold"})
+	if err != nil {
+		t.Fatalf("CreateSession(ro-cold): %v", err)
+	}
+	if err := sCold.Close(ctx); err != nil {
+		t.Fatalf("Close(ro-cold): %v", err)
+	}
+
+	if _, err := srv.CreateSession(ctx, CreateSessionOptions{SessionID: "ro-online"}); err != nil {
+		t.Fatalf("CreateSession(ro-online): %v", err)
+	}
+
+	sessionsRoot := filepath.Join(dir, storage.DefaultSessionsDir)
+	coldJournal := filepath.Join(sessionsRoot, "ro-cold.jsonl")
+	onlineJournal := filepath.Join(sessionsRoot, "ro-online.jsonl")
+
+	// Make sessionsRoot read-only (0555) so os.Remove(journalPath) fails with EACCES!
+	if err := os.Chmod(sessionsRoot, 0o555); err != nil {
+		t.Fatalf("Chmod 0555: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(sessionsRoot, 0o755)
+	})
+
+	// Cold path MUST propagate 503 storage-failed (NEVER return nil!).
+	coldErr := srv.DeleteSession(ctx, "ro-cold")
+	assertServiceErrCode(t, coldErr, "storage-failed", 503)
+	if _, err := os.Stat(coldJournal); err != nil {
+		t.Fatalf("expected ro-cold.jsonl to remain after EACCES failure, err=%v", err)
+	}
+
+	// Online path MUST also propagate 503 storage-failed (NEVER return nil!).
+	onlineErr := srv.DeleteSession(ctx, "ro-online")
+	assertServiceErrCode(t, onlineErr, "storage-failed", 503)
+	if _, err := os.Stat(onlineJournal); err != nil {
+		t.Fatalf("expected ro-online.jsonl to remain after EACCES failure, err=%v", err)
+	}
+
+	// Restore 0755 permissions -> both deletions MUST now succeed cleanly!
+	if err := os.Chmod(sessionsRoot, 0o755); err != nil {
+		t.Fatalf("Chmod 0755: %v", err)
+	}
+	if err := srv.DeleteSession(ctx, "ro-cold"); err != nil {
+		t.Fatalf("DeleteSession(ro-cold) after restoring chmod: %v", err)
+	}
+	if err := srv.DeleteSession(ctx, "ro-online"); err != nil {
+		t.Fatalf("DeleteSession(ro-online) after restoring chmod: %v", err)
+	}
+	if _, err := os.Stat(coldJournal); !os.IsNotExist(err) {
+		t.Fatalf("expected ro-cold.jsonl removed after retry, err=%v", err)
+	}
+	if _, err := os.Stat(onlineJournal); !os.IsNotExist(err) {
+		t.Fatalf("expected ro-online.jsonl removed after retry, err=%v", err)
 	}
 }

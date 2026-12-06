@@ -313,9 +313,12 @@ impl ConversationHandle {
         cascade_children: bool,
         request_id: Option<&str>,
     ) -> Result<Value> {
-        self.session
-            .cancel_conversation(&self.id, cascade_children, request_id)
-            .await
+        let mut options = DirectiveOptions::new();
+        options.conversation_id = Some(self.id.clone());
+        options.cascade_children = cascade_children;
+        options.request_id = request_id.map(str::to_owned);
+        options.reclaim_queued_inputs = Some(true);
+        self.session.directive("cancel", Vec::new(), options).await
     }
 
     pub async fn resume(&self) -> Result<Value> {

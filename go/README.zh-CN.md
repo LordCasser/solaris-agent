@@ -36,7 +36,7 @@ python3 scripts/check-package.py --mcp
 ```
 
 - `go test -race -count=1 ./...`：在竞态检测下运行全部核心包测试，覆盖 `internal/dag_test.go`（AST 六层无环 DAG 与 L1 零 I/O 守卫）、`export_audit_test.go`（`go/types` 公开导出面审计）、`protocols_e2e_test.go`（本地 `httptest` 三协议实网往返）、`adversarial_e2e_test.go`（Pre-1.0 黄金验收 G1-G3 与 P1-P3）以及 `sigkill_recovery_test.go`（真实子进程 `SIGKILL` 恢复与多进程 `lockScope: "session"` 并发测试）。
-- `scripts/check-package.py --mcp`：在仓库目录外的临时模块中以 `GOWORK=off` 执行消费验证，确认公开入口端到端可用、核心 `go list -m all` 不含 `modelcontextprotocol/go-sdk`、6 项编译期负向封装校验生效（包含 Go 编译器拒绝导入 `go/internal/...`），并在 `--mcp` 模式下跑通独立模块的 stdio MCP 往返。
+- `scripts/check-package.py --mcp`：在仓库目录外的临时模块中以 `GOWORK=off` 执行消费验证，确认公开入口端到端可用、核心 `go list -m all` 不含 `modelcontextprotocol/go-sdk`、`go/README.md` 与 `go/README.zh-CN.md` 中全部 Quickstart 代码块通过 `go vet` 与 `go build`、6 项编译期负向封装校验生效（包含 Go 编译器拒绝导入 `go/internal/...`），并在 `--mcp` 模式下跑通独立模块的 stdio MCP 往返。
 
 ---
 

@@ -8,8 +8,8 @@ use crate::errors::{Error, Result};
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, SESSION_OVERRIDES_KEY, SUBTREE_CLOSE_PREFIX,
-    compaction_change, compaction_key, conversation_change, load_compaction_view,
-    parse_compaction_key, parse_message_key, parse_turn_key,
+    SUBTREE_REPARENT_PREFIX, compaction_change, compaction_key, conversation_change,
+    load_compaction_view, parse_compaction_key, parse_message_key, parse_turn_key,
 };
 use crate::records::delegation::collect_active_delegation_edges;
 use crate::records::summary::DELEGATION_PREFIX;
@@ -94,6 +94,7 @@ fn is_branch_scoped_key(key: &str) -> bool {
         || key.starts_with(CONVERSATION_PREFIX)
         || key.starts_with(DELEGATION_PREFIX)
         || key.starts_with(SUBTREE_CLOSE_PREFIX)
+        || key.starts_with(SUBTREE_REPARENT_PREFIX)
         || key.starts_with("call:")
         || key.starts_with("interaction:")
         || parse_message_key(key).is_some()

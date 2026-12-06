@@ -34,7 +34,7 @@ internal/llm/chat  internal/llm/responses  internal/llm/anthropic  (subRank 2，
 ## 职责边界
 
 - **多协议路由器（`default_protocol.go`）**：`DefaultProtocol`（`NewDefaultProtocol` / `NewDefaultProtocolWithProxy`）通过 `definitions.ResolveEffectiveProvider` 解析有效 Provider 与能力条目，直接调用时经 `wire.UniqueWireModel` 拒绝共享 `wireModelId` 歧义（`400 invalid-model`），并发安全（直连客户端通过 `sync.Once` 懒初始化，Env/Custom 代理客户端在构造时急切校验）。
-- **单次尝试执行与看门狗（`attempt.go`）**：`RunModelAttempt` 在单次流上执行连接与帧间 `StreamIdleTimeoutMS` 看门狗、语义输出字节上限、`EventDone` 与 `Blocks` 严格校验，并在中途失败、超时或上下文取消时在 `AttemptOutcome` 中保留已观测的局部五维 `Usage` 与 `FinalFields`；默认零 `stderr` 写入。
+- **单次尝试执行与看门狗（`attempt.go`）**：`RunModelAttempt` 在单次流上通过可重置代数看门狗（`wire.WithIdleReset`，流式工具参数分片与 SSE 保活注释续期且自定义 `Protocol` 同样受保护）执行连接与帧间 `StreamIdleTimeoutMS` 看门狗、语义输出字节上限、`EventDone` 与 `Blocks` 严格校验，并在中途失败、超时或上下文取消时在 `AttemptOutcome` 中保留已观测的局部五维 `Usage` 与 `FinalFields`；默认零 `stderr` 写入。
 
 ## 文件说明
 

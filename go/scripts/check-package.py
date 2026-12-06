@@ -9,8 +9,9 @@ with `GOWORK=off` and `GOTOOLCHAIN=local`.
 Checks executed:
   1. Core consumer build & runtime verification via public `package solarisagent`.
   2. Core module dependency isolation (`github.com/modelcontextprotocol/go-sdk` absent).
-  3. Compile-time encapsulation (`go/internal/...`) and zero-legacy-alias negative checks.
-  4. Optional `--mcp` consumer verification (`go/mcp` + `StdioConnector` + `go-sdk`).
+  3. README Quickstart `go vet` + `go build` compilation checks (`go/README.md` + `go/README.zh-CN.md`).
+  4. Compile-time encapsulation (`go/internal/...`) and zero-legacy-alias negative checks.
+  5. Optional `--mcp` consumer verification (`go/mcp` + `StdioConnector` + `go-sdk`).
 
 Usage:
     python3 go/scripts/check-package.py
@@ -22,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -643,6 +645,11 @@ NEGATIVE_CHECKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+def _extract_go_code_blocks(markdown_path: Path) -> list[str]:
+    text = markdown_path.read_text(encoding="utf-8")
+    return re.findall(r"```go\r?\n(.*?)\r?\n```", text, flags=re.DOTALL)
+
+
 def _check_core_consumer(
     work_root: Path,
     version: str,
@@ -688,7 +695,44 @@ def _check_core_consumer(
         f"[PASS] Core dependency isolation (`{MCP_SDK_MODULE}` absent from `go list -m all`)"
     )
 
-    # 3. Compile-time encapsulation & zero-legacy negative checks.
+    # 3. Compile & vet every Go Quickstart block from BOTH go/README.md and go/README.zh-CN.md.
+    quickstart_count = 0
+    for lang, md_path in (
+        ("en", GO_ROOT / "README.md"),
+        ("zh", GO_ROOT / "README.zh-CN.md"),
+    ):
+        if not md_path.is_file():
+            raise CheckError(f"missing README for quickstart check: {md_path}")
+        blocks = _extract_go_code_blocks(md_path)
+        if not blocks:
+            raise CheckError(f"expected at least 1 ```go Quickstart block in {md_path}")
+        for idx, src in enumerate(blocks):
+            pkg_name = f"quickstart_{lang}_{idx}"
+            qs_dir = core_dir / pkg_name
+            qs_dir.mkdir()
+            (qs_dir / "main.go").write_text(src.rstrip() + "\n", encoding="utf-8")
+            bin_name = "quickstart.exe" if os.name == "nt" else "quickstart"
+            try:
+                _run_ok(
+                    ["go", "vet", f"./{pkg_name}"],
+                    cwd=core_dir,
+                    env=env,
+                    label=f"README ({lang}) quickstart #{idx} go vet",
+                )
+                _run_ok(
+                    ["go", "build", "-o", str(qs_dir / bin_name), f"./{pkg_name}"],
+                    cwd=core_dir,
+                    env=env,
+                    label=f"README ({lang}) quickstart #{idx} go build",
+                )
+            finally:
+                shutil.rmtree(qs_dir, ignore_errors=True)
+            quickstart_count += 1
+    results.append(
+        f"[PASS] README Quickstart compilation & vet checks (go/README.md + go/README.zh-CN.md, {quickstart_count} blocks)"
+    )
+
+    # 4. Compile-time encapsulation & zero-legacy negative checks.
     for name, src, expected_tokens in NEGATIVE_CHECKS:
         neg_dir = core_dir / f"neg_{name}"
         neg_dir.mkdir()

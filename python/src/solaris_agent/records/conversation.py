@@ -27,6 +27,7 @@ SESSION_META_KEY = "session:meta"
 SESSION_OVERRIDES_KEY = "session:overrides"
 CONVERSATION_PREFIX = "conversation:"
 SUBTREE_CLOSE_PREFIX = "subtree-close:"
+SUBTREE_REPARENT_PREFIX = "subtree-reparent:"
 DIRECTIVE_PREFIX = "directive:"
 POST_EVENT_PREFIX = "post-event:"
 MAX_CONVERSATION_METADATA_BYTES = 16_384
@@ -117,6 +118,64 @@ def is_in_open_subtree_close(records: Mapping[str, Any], cid: str) -> bool:
         parent = conv.get("parentId")
         cur = parent if isinstance(parent, str) and parent else None
     return False
+
+
+def subtree_reparent_key(target_cid: str) -> str:
+    return f"{SUBTREE_REPARENT_PREFIX}{target_cid}"
+
+
+def subtree_reparent_change(
+    target_cid: str,
+    *,
+    new_parent_id: str,
+    new_depth: int,
+    new_remaining_depth: int,
+    updated_at: str,
+) -> dict[str, Any]:
+    return {
+        "id": subtree_reparent_key(target_cid),
+        "value": {
+            "targetId": target_cid,
+            "newParentId": new_parent_id,
+            "newDepth": new_depth,
+            "newRemainingDepth": new_remaining_depth,
+            "status": "reparenting",
+            "updatedAt": updated_at,
+        },
+    }
+
+
+def subtree_reparent_clear_change(target_cid: str) -> dict[str, Any]:
+    return {"id": subtree_reparent_key(target_cid), "value": None}
+
+
+def find_open_subtree_reparents(records: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return ``{targetId: record}`` for all active ``status == 'reparenting'`` ``subtree-reparent:*`` intents."""
+    journal = getattr(records, "_journal", None)
+    sec = getattr(journal, "secondary_meta", None) if journal is not None else None
+    if sec is not None and hasattr(sec, "active_subtree_reparent_keys"):
+        keys = sec.active_subtree_reparent_keys
+        if not keys:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for key in list(keys):
+            val = records.get(key)
+            if isinstance(val, dict) and val.get("status") == "reparenting":
+                tid = val.get("targetId")
+                target_id = tid if isinstance(tid, str) and tid else key[len(SUBTREE_REPARENT_PREFIX):]
+                out[target_id] = val
+        return out
+
+    out = {}
+    for key in records:
+        if not key.startswith(SUBTREE_REPARENT_PREFIX):
+            continue
+        val = records.get(key)
+        if isinstance(val, dict) and val.get("status") == "reparenting":
+            tid = val.get("targetId")
+            target_id = tid if isinstance(tid, str) and tid else key[len(SUBTREE_REPARENT_PREFIX):]
+            out[target_id] = val
+    return out
 
 
 def message_key(cid: str, index: int) -> str:

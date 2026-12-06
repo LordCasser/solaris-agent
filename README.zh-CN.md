@@ -106,10 +106,12 @@ TypeScript、Python、Rust 统一以 `solaris-agent` 发布（Python 导入名 `
 
 ### TypeScript 最小示例
 
+*（如通过私有 GitHub Packages npm 安装，请将导入路径 `'solaris-agent'` 替换为 `'@lordcasser/solaris-agent'`；直接安装 Release 附带的 `.tgz` 包时使用 `'solaris-agent'`。）*
+
 ```ts
 import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
 
-const lookupStatus = defineTool({
+const lookupStatus = defineTool<{ service: string }>({
   name: 'lookup_status',
   description: '查询目标服务健康状态',
   parameters: {

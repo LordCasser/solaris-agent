@@ -49,7 +49,7 @@ import {
   extractActiveBranchImplementationSeeds,
   type ActiveBranchImplementationSeeds,
 } from '../surface/implementation.js';
-import type { HostSurfaceSnapshot } from '../surface/snapshot.js';
+import { cloneAndFreezeProfile, type HostSurfaceSnapshot } from '../surface/snapshot.js';
 import { newRef } from '../util/ids.js';
 import { isJsonObject, onlyKeys } from '../util/json.js';
 import type { SurfaceReadWriteGate } from './surfaceUpdate.js';
@@ -83,26 +83,7 @@ export function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function deepCloneAndFreeze<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    return Object.freeze(value.map(item => deepCloneAndFreeze(item))) as unknown as T;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    return value;
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = deepCloneAndFreeze(v);
-  }
-  return Object.freeze(out) as unknown as T;
-}
-
-/** Deep-clone and recursively freeze a `ProfileDefinition` (preserving function callbacks) so host callers cannot mutate live surface state. */
-export function cloneAndFreezeProfile(profile: ProfileDefinition): ProfileDefinition {
-  return deepCloneAndFreeze(profile);
-}
+export { cloneAndFreezeProfile };
 
 /** Stable on-disk identity for a journal file (guards against case-insensitive FS aliasing on macOS/Windows). */
 export function fileIdentityOf(path: string): string | null {

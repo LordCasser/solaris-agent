@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
@@ -1988,11 +1989,13 @@ func (s *Session) executeCancelDirective(
 
 	// Cancel target cid itself via driver.SubmitCancel, atomically committing directive receipt.
 	stamp := util.NowISO()
+	var committedSeq atomic.Uint64
 	drv := s.DriverFor(cid)
 	cancelErr := drv.SubmitCancel(ctx, execution.PendingCancelState{
 		RequestID:           reqID,
 		ReclaimQueuedInputs: &reclaimQueued,
-		BuildExtraChanges: func(_ map[string]any) []storage.Change {
+		BuildExtraChanges: func(_ map[string]any, commitSeq uint64) []storage.Change {
+			committedSeq.Store(commitSeq)
 			return []storage.Change{{
 				ID: records.DirectiveKey(cid, reqID),
 				Value: map[string]any{
@@ -2000,6 +2003,7 @@ func (s *Session) executeCancelDirective(
 					"requestId":      reqID,
 					"control":        string(execution.DirectiveCancel),
 					"fingerprint":    fp,
+					"commitSeq":      commitSeq,
 					"branchId":       curBranchID,
 					"createdAt":      stamp,
 				},
@@ -2016,12 +2020,16 @@ func (s *Session) executeCancelDirective(
 	var result DirectiveResult
 	_ = s.core.WithState(ctx, func(st *host.SessionState) error {
 		conv := st.GetConversation(cid)
+		seq := committedSeq.Load()
+		if seq == 0 {
+			seq = st.Journal.Seq()
+		}
 		result = DirectiveResult{
 			Control:        execution.DirectiveCancel,
 			ConversationID: cid,
 			RequestID:      reqID,
 			BranchID:       curBranchID,
-			CommitSeq:      st.Journal.Seq(),
+			CommitSeq:      seq,
 			Accepted:       true,
 			Lifecycle:      strField(conv, "lifecycle"),
 			Binding:        cloneMap(mapField(conv, "activeBinding")),

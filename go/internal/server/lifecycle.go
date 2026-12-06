@@ -484,7 +484,9 @@ func (s *AgentServer) DeleteSession(ctx context.Context, sessionID string) error
 				"sessionId": sessionID,
 			})
 		}
-		storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, paths, takenLock, true)
+		if err := storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, paths, takenLock, true); err != nil {
+			return err
+		}
 		cleanupLegacyFlatSessionDir(s.layout.SessionsRoot, paths)
 		return nil
 	}
@@ -583,7 +585,9 @@ func (s *AgentServer) DeleteSession(ctx context.Context, sessionID string) error
 
 	lkToClean := heldLock
 	heldLock = nil
-	storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, paths, lkToClean, true)
+	if err := storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, paths, lkToClean, true); err != nil {
+		return err
+	}
 	cleanupLegacyFlatSessionDir(s.layout.SessionsRoot, paths)
 	return nil
 }
@@ -592,8 +596,10 @@ func cleanupLegacyFlatSessionDir(sessionsRoot string, paths storage.SessionPaths
 	if paths.Layout != storage.LayoutFlat {
 		return
 	}
-	// Best-effort removal of an empty legacy `<sid>/` dir; os.Remove refuses non-empty dirs.
-	_ = os.Remove(filepath.Join(sessionsRoot, paths.SessionID))
+	// Best-effort removal of an empty legacy `<sid>/` directory ONLY.
+	// MUST NEVER unlink regular files (e.g. session `"foo"`'s journal `foo.jsonl`
+	// when deleting flat session `"foo.jsonl"`).
+	_ = storage.RemoveEmptyDirOnly(filepath.Join(sessionsRoot, paths.SessionID))
 }
 
 // Close performs singleflight, idempotent, orderly server shutdown:

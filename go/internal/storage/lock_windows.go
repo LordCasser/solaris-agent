@@ -44,3 +44,23 @@ func verifyLockedInode(_ *os.File, _ string) bool {
 func cleanupLockFile(lockPath string) {
 	_ = os.Remove(lockPath)
 }
+
+// RemoveEmptyDirOnly removes dirPath ONLY when it is an empty non-symlink directory.
+// Regular files and symlinks are never unlinked.
+func RemoveEmptyDirOnly(dirPath string) error {
+	fi, err := os.Lstat(dirPath)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return &os.PathError{Op: "rmdir", Path: dirPath, Err: windows.ERROR_DIRECTORY}
+	}
+	pathPtr, err := windows.UTF16PtrFromString(dirPath)
+	if err != nil {
+		return &os.PathError{Op: "rmdir", Path: dirPath, Err: err}
+	}
+	if err := windows.RemoveDirectory(pathPtr); err != nil {
+		return &os.PathError{Op: "rmdir", Path: dirPath, Err: err}
+	}
+	return nil
+}

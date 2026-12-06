@@ -8,6 +8,7 @@ import {
   CONVERSATION_PREFIX,
   conversationChange,
   hasActiveSubtreeCloseIntent,
+  hasActiveSubtreeReparentIntent,
   loadQueuedPendingDirectives,
   parseConversationRecord,
   parseSessionMeta,
@@ -850,6 +851,7 @@ export function computeSessionOpenWork(params: {
   for (const driver of drivers.values()) {
     if (driver.compaction.isInFlight()) inFlightCompactions += 1;
   }
+  const reparenting = hasActiveSubtreeReparentIntent(branchRecords);
   return {
     activeConversations,
     unpairedCalls,
@@ -859,5 +861,6 @@ export function computeSessionOpenWork(params: {
     pendingEvents,
     openDelegations,
     closing: closed || hasClosingConversations || hasActiveSubtreeCloseIntent(branchRecords),
+    ...(reparenting ? { reparenting: true } : {}),
   };
 }

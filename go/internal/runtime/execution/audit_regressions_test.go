@@ -1321,3 +1321,221 @@ func reopenTestHarnessFromDir(t *testing.T, dir string, opts testHarnessOpts) *t
 	})
 	return h
 }
+
+// ==================== P1-2: CompletionGate Drains Live Scheduled Parallel Tools ====================
+
+func TestP1_2_CompletionGateDrainsLiveScheduledParallelToolWithoutCancelling(t *testing.T) {
+	t.Run("DrainsSlowParallelToolAndResamplesWithLateResult", func(t *testing.T) {
+		boolTrue := true
+		maxConc := uint64(2)
+
+		slowStarted := make(chan struct{})
+		slowRelease := make(chan struct{})
+		prematureSent := make(chan struct{})
+		var slowCancelled atomic.Bool
+		var sawAckRunning atomic.Bool
+		var sawLateResultInModelReq atomic.Bool
+		var modelStep atomic.Int32
+
+		fastTool, err := definitions.DefineTool(definitions.ToolOptions{
+			Name:        "fast_sched_tool",
+			Description: "Completes immediately to trigger coalescing window",
+			Parameters:  map[string]any{"type": "object"},
+			Idempotent:  &boolTrue,
+			Execute: func(_ context.Context, _ any, _ definitions.ToolContext) (any, error) {
+				return map[string]any{"fast": "ok"}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("DefineTool fast_sched_tool: %v", err)
+		}
+
+		slowTool, err := definitions.DefineTool(definitions.ToolOptions{
+			Name:        "slow_sched_tool",
+			Description: "Runs beyond coalesce window and settles while CompletionGate drains",
+			Parameters:  map[string]any{"type": "object"},
+			Idempotent:  &boolTrue,
+			Execute: func(ctx context.Context, _ any, _ definitions.ToolContext) (any, error) {
+				close(slowStarted)
+				select {
+				case <-slowRelease:
+					return map[string]any{"secret": "slow-secret-42"}, nil
+				case <-ctx.Done():
+					slowCancelled.Store(true)
+					return nil, ctx.Err()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("DefineTool slow_sched_tool: %v", err)
+		}
+
+		h := newTestHarness(t, testHarnessOpts{
+			extraTools: []*definitions.ToolDefinition{fastTool, slowTool},
+			rootProfileOpts: func(o *definitions.ProfileOptions) {
+				o.ToolScheduling = &definitions.ToolSchedulingOptions{
+					MaxConcurrentTools: &maxConc,
+				}
+			},
+			handlers: []streamHandler{
+				// Step 1: emit fast + slow parallel tools together.
+				func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+					modelStep.Add(1)
+					return toolCallsStream([]wire.ModelToolCall{
+						{ID: "tc_fast", Name: "fast_sched_tool", Arguments: `{}`},
+						{ID: "tc_slow", Name: "slow_sched_tool", Arguments: `{}`},
+					}, 30, 10), nil
+				},
+				// Step 2: receives interim {"status":"running"} ACK for tc_slow and emits a premature text reply!
+				func(_ context.Context, req wire.ModelRequest) (wire.ModelStream, error) {
+					modelStep.Add(1)
+					for _, m := range req.Messages {
+						if strField(m, "role") == "tool" && strField(m, "content") == `{"status":"running"}` {
+							sawAckRunning.Store(true)
+						}
+					}
+					close(prematureSent)
+					return textReplyStream("premature-reply-before-slow-done", 25, 10), nil
+				},
+				// Step 3: re-sampled AFTER CompletionGate drained slow_sched_tool and BoundaryCommit materialized tool_scheduling_results!
+				func(_ context.Context, req wire.ModelRequest) (wire.ModelStream, error) {
+					modelStep.Add(1)
+					raw, _ := json.Marshal(req.Messages)
+					if strings.Contains(string(raw), "slow-secret-42") {
+						sawLateResultInModelReq.Store(true)
+					}
+					return textReplyStream("final-answer-with-slow-secret-42", 25, 10), nil
+				},
+			},
+		})
+
+		adm := h.SendUserMessage(t, "main", "run parallel tools", DirectiveFollowUp)
+
+		// Wait until slow_sched_tool has started AND Step 2 emitted its premature reply.
+		select {
+		case <-slowStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for slow_sched_tool to start")
+		}
+		select {
+		case <-prematureSent:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Step 2 premature reply")
+		}
+
+		// Wait for CompletionGate Step 1 to enter PhaseSuspendedWait draining slow_sched_tool.
+		drv := h.DriverFor("main")
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if drv.Phase() == PhaseSuspendedWait {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if drv.Phase() != PhaseSuspendedWait {
+			t.Fatalf("expected CompletionGate to enter PhaseSuspendedWait draining slow_sched_tool, got phase=%v (slowCancelled=%v)",
+				drv.Phase(), slowCancelled.Load())
+		}
+		if slowCancelled.Load() {
+			t.Fatalf("CompletionGate MUST NOT cancel live slow_sched_tool while draining!")
+		}
+
+		// Release slow_sched_tool so it completes cleanly and wakes CompletionGate!
+		close(slowRelease)
+		h.WaitAllIdle(t, 5*time.Second)
+
+		if slowCancelled.Load() {
+			t.Fatalf("slow_sched_tool was cancelled instead of drained cleanly")
+		}
+		if !sawAckRunning.Load() {
+			t.Fatalf("Step 2 model request did not receive interim {\"status\":\"running\"} ACK for slow_sched_tool")
+		}
+		if got := modelStep.Load(); got != 3 {
+			t.Fatalf("model steps = %d, want 3 (batch -> premature reply -> re-sample with tool_scheduling_results)", got)
+		}
+		if !sawLateResultInModelReq.Load() {
+			t.Fatalf("Step 3 model request did not include late tool_scheduling_results payload (slow-secret-42)")
+		}
+
+		turn := h.GetTurn(t, "main", adm.Outcome.TurnID)
+		if got := strField(turn, "status"); got != "completed" {
+			t.Fatalf("turn status = %q, want completed (turn=%v)", got, turn)
+		}
+
+		msgs := h.GetMessages(t, "main")
+		var sawSchedEvent, sawFinalReply bool
+		for _, m := range msgs {
+			if strField(m, "role") == "event" &&
+				strField(m, "event") == records.EventToolSchedulingResults &&
+				strings.Contains(strField(m, "content"), "slow-secret-42") {
+				sawSchedEvent = true
+			}
+			if strField(m, "role") == "assistant" && strField(m, "content") == "final-answer-with-slow-secret-42" {
+				sawFinalReply = true
+			}
+		}
+		if !sawSchedEvent {
+			t.Fatalf("missing persisted tool_scheduling_results event with slow-secret-42; msgs=%v", msgs)
+		}
+		if !sawFinalReply {
+			t.Fatalf("missing final assistant reply after late tool delivery; msgs=%v", msgs)
+		}
+	})
+
+	t.Run("CommitBatchReceiptsInitializesNilScheduleOnInterimAck", func(t *testing.T) {
+		h := newTestHarness(t, testHarnessOpts{})
+		drv := h.DriverFor("main")
+
+		// Seed a running call record WITHOUT a "schedule" sub-object.
+		const callRef = "cref-nil-sched"
+		if err := h.core.WithState(t.Context(), func(st *host.SessionState) error {
+			_, err := h.core.CommitWithTimelineLocked(st, []storage.Change{
+				tools.CallChange(map[string]any{
+					"callRef":         callRef,
+					"callId":          "tc_nil_sched",
+					"conversationId":  "main",
+					"name":            "echo_tool",
+					"rawArguments":    `{}`,
+					"status":          string(CallStatusRunning),
+					"dispatchStarted": true,
+					"turnId":          "turn-ack-nil",
+					"requestId":       "req-ack-nil",
+					"createdAt":       util.NowISO(),
+				}),
+			}, host.CommitOptions{})
+			return err
+		}); err != nil {
+			t.Fatalf("seed call without schedule: %v", err)
+		}
+
+		bctx := &batchDispatchContext{
+			driver:            drv,
+			turnID:            "turn-ack-nil",
+			requestID:         "req-ack-nil",
+			responseRef:       "resp-ack-nil",
+			schedulingEnabled: true,
+			terminal:          map[string]TerminalReceipt{},
+			nonAckRefs:        map[string]struct{}{},
+		}
+		entries := []BatchEntry{{
+			CallRef: callRef,
+			CallID:  "tc_nil_sched",
+			Name:    "echo_tool",
+		}}
+		if err := drv.commitBatchReceipts(t.Context(), "turn-ack-nil", "req-ack-nil", entries, bctx, true); err != nil {
+			t.Fatalf("commitBatchReceipts: %v", err)
+		}
+
+		_ = h.core.WithState(t.Context(), func(st *host.SessionState) error {
+			raw, _ := st.Journal.GetRecord(tools.CallKey(callRef))
+			rec := asMap(raw)
+			sched := mapField(rec, "schedule")
+			if sched == nil || strField(sched, "ack") != "running" ||
+				strField(sched, "batchRef") != "resp-ack-nil" ||
+				strField(sched, "callId") != "tc_nil_sched" {
+				t.Fatalf("expected initialized schedule with ack=running, got %#v", sched)
+			}
+			return nil
+		})
+	})
+}

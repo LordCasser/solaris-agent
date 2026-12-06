@@ -629,6 +629,19 @@ export class ConversationRegistry {
       throw new ServiceError('reparent-cycle', 409, { conversationId, newParentId });
     }
 
+    const subtree = this.subtreeIds(conversationId);
+    for (const id of subtree) {
+      if (id === conversationId) continue;
+      const node = this.map.get(id)!;
+      if (node.lifecycle === 'closed') {
+        throw new ServiceError('invalid-reparent', 409, {
+          conversationId,
+          closedDescendantId: node.conversationId,
+          reason: 'subtree-contains-closed',
+        });
+      }
+    }
+
     // No-op reparent to same parent succeeds cleanly without mutating.
     if (target.parentId === newParentId) {
       return { oldParentId: target.parentId, updatedRecords: [], changes: [] };
@@ -636,7 +649,6 @@ export class ConversationRegistry {
 
     // Invariant 3: Depth bound & maxOpenChildren (reparent never checks implicit parent->child wait edges
     // and never alters in-flight delegation delegatorConversationId/delegatorTurnId ownership).
-    const subtree = this.subtreeIds(conversationId);
     let maxRelativeDepth = 0;
     for (const id of subtree) {
       const node = this.map.get(id)!;

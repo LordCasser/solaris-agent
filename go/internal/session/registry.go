@@ -293,6 +293,12 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			return err
 		}
 		ws := st.Journal.WorkingSet()
+		if records.HasActiveSubtreeReparent(ws) {
+			return errors.NewService("session-busy", 409, "", map[string]any{
+				"conversationId": conversationID,
+				"reason":         "subtree-reparent-pending",
+			})
+		}
 
 		// 1. Target existence.
 		target := st.GetConversation(conversationID)
@@ -371,7 +377,8 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			}
 		}
 
-		// Traverse entire subtree to check full-subtree closing barrier and compute max relative depth.
+		// Traverse entire subtree to check full-subtree closing barrier, closed descendants,
+		// and compute max relative depth (runs even when target.parentId == newParentID).
 		subtreeIDs := collaboration.SubtreeIDsInRecords(ws, conversationID, true)
 		targetDepth, _ := u64Field(target, "depth")
 		var maxRelDepth uint64
@@ -382,6 +389,13 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 				})
 			}
 			if subRec := st.GetConversation(subCID); subRec != nil {
+				if strField(subRec, "lifecycle") == string(records.LifecycleClosed) {
+					return errors.NewService("invalid-reparent", 409, "", map[string]any{
+						"conversationId":     conversationID,
+						"closedDescendantId": subCID,
+						"reason":             "subtree-contains-closed",
+					})
+				}
 				sd, _ := u64Field(subRec, "depth")
 				if sd > targetDepth && sd-targetDepth > maxRelDepth {
 					maxRelDepth = sd - targetDepth
@@ -411,7 +425,13 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 		}}
 		seen := make(map[string]struct{}, len(subtreeIDs))
 		stamp := util.NowISO()
-		var changes []storage.Change
+		var (
+			rootChange        storage.Change
+			hasRootChange     bool
+			rootDepth         uint64
+			rootRem           uint64
+			descendantChanges []storage.Change
+		)
 
 		for len(queue) > 0 {
 			cur := queue[0]
@@ -450,13 +470,19 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			upd["remainingDepth"] = newRem
 			upd["updatedAt"] = stamp
 
-			if cur.cid == conversationID {
-				updated = cloneMap(upd)
-			}
-			changes = append(changes, storage.Change{
+			ch := storage.Change{
 				ID:    records.ConversationKey(cur.cid),
 				Value: upd,
-			})
+			}
+			if cur.cid == conversationID {
+				updated = cloneMap(upd)
+				rootChange = ch
+				hasRootChange = true
+				rootDepth = newDepth
+				rootRem = newRem
+			} else {
+				descendantChanges = append(descendantChanges, ch)
+			}
 
 			for _, child := range collaboration.ChildrenOfInRecords(ws, cur.cid, true) {
 				if childCID := strField(child, "conversationId"); childCID != "" {
@@ -469,8 +495,19 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			}
 		}
 
-		if _, err := r.session.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
-			return err
+		if hasRootChange {
+			if _, err := r.session.core.CommitBoundedReparentLocked(
+				st,
+				conversationID,
+				newParentID,
+				rootDepth,
+				rootRem,
+				stamp,
+				rootChange,
+				descendantChanges,
+			); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -566,9 +603,9 @@ func (s *Session) WakePeerConversation(targetID string, mode collaboration.WakeM
 		return false
 	}
 	var (
-		launch        func()
-		shouldNotify  bool
-		woke          bool
+		launch       func()
+		shouldNotify bool
+		woke         bool
 	)
 	err := s.core.WithState(context.Background(), func(st *host.SessionState) error {
 		conv := st.GetConversation(targetID)

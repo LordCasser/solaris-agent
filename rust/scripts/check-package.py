@@ -88,6 +88,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_19_0_pillar4_model_defaults_fallback_and_hardening.rs",
     "tests/v0_19_0_review_fixes.rs",
     "tests/v0_20_0_pre_1_0_api_freeze.rs",
+    "tests/v1_0_0_review_regressions.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -1140,6 +1141,11 @@ def package_fields(manifest: Path) -> dict:
     return pkgs[0]
 
 
+def extract_rust_code_blocks(markdown_path: Path) -> list[str]:
+    text = markdown_path.read_text(encoding="utf-8")
+    return re.findall(r"```rust\r?\n(.*?)\r?\n```", text, flags=re.DOTALL)
+
+
 def verify() -> int:
     manifest = CRATE_ROOT / "Cargo.toml"
     pkg = package_fields(manifest)
@@ -1187,6 +1193,7 @@ def verify() -> int:
         require(meta.get("readme") == "README.md" and meta.get("license_file") == "LICENSE", "missing readme/license-file")
         require(meta.get("license") is None, "SPDX license must not be set alongside license-file")
 
+        quickstart_count = 0
         for label, extra_deps, serde_json_spec in (
             ("default", "", '"1"'),
             (
@@ -1217,6 +1224,31 @@ def verify() -> int:
                 f"consumer ({label}) test failed:\n{c_res.stdout}\n{c_res.stderr}",
             )
             if label == "default":
+                # Compile every Rust Quickstart fenced block from BOTH packaged README.md and README.zh-CN.md!
+                (consumer / "examples").mkdir(parents=True, exist_ok=True)
+                qs_env = dict(c_env)
+                qs_env["RUSTFLAGS"] = "-D warnings"
+                for lang, md_path in (
+                    ("en", crate_dir / "README.md"),
+                    ("zh", CRATE_ROOT / "README.zh-CN.md"),
+                ):
+                    require(md_path.is_file(), f"missing README for quickstart check: {md_path}")
+                    blocks = extract_rust_code_blocks(md_path)
+                    require(
+                        len(blocks) >= 1,
+                        f"expected at least 1 ```rust Quickstart block in {md_path}",
+                    )
+                    for idx, src in enumerate(blocks):
+                        ex_name = f"quickstart_{lang}_{idx}"
+                        ex_file = consumer / "examples" / f"{ex_name}.rs"
+                        ex_file.write_text(src + "\n", encoding="utf-8")
+                        qs_res = run(["cargo", "check", "--example", ex_name], consumer, qs_env)
+                        require(
+                            qs_res.returncode == 0,
+                            f"README ({lang}) quickstart block #{idx} failed to compile against unpacked .crate:\n{qs_res.stderr}",
+                        )
+                        quickstart_count += 1
+
                 # Negative freeze checks: ALL Pillar 1 removed/renamed APIs MUST NOT compile!
                 for neg_name, neg_src, expected_err in (
                     (
@@ -1269,7 +1301,8 @@ def verify() -> int:
         )
         print(
             f"package-check: OK {crate_file.name} version={version} "
-            f"entries={len(members)} prompts={prompts} out-of-tree consumer (default + preserve_order) verified"
+            f"entries={len(members)} prompts={prompts} quickstarts={quickstart_count} "
+            f"out-of-tree consumer (default + preserve_order) verified"
         )
         return 0
     finally:

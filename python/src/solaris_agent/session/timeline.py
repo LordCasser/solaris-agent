@@ -12,6 +12,7 @@ from ..records.conversation import (
     SESSION_META_KEY,
     SESSION_OVERRIDES_KEY,
     SUBTREE_CLOSE_PREFIX,
+    SUBTREE_REPARENT_PREFIX,
     compaction_change,
     compaction_key,
     conversation_change,
@@ -167,6 +168,7 @@ def _is_branch_scoped_key(key: str) -> bool:
         or key == SESSION_OVERRIDES_KEY
         or key.startswith(CONVERSATION_PREFIX)
         or key.startswith(SUBTREE_CLOSE_PREFIX)
+        or key.startswith(SUBTREE_REPARENT_PREFIX)
         or key.startswith(DELEGATION_PREFIX)
         or key.startswith("call:")
         or key.startswith("interaction:")

@@ -2428,18 +2428,33 @@ def test_pre_release_p2_5_model_defaults_per_generation_cache_isolation(tmp_path
             cached_ref = srv._surface.model_defaults
             assert cached_ref["generation"] == 1
             snap_a = srv.model_defaults()
-            assert snap_a is not cached_ref
+            assert snap_a is cached_ref
+            assert isinstance(snap_a, dict)
+            assert isinstance(snap_a["profiles"]["root"]["allowedModels"], list)
             assert snap_a["models"]["prov/m1"]["protocol"] == "chat-completions"
             assert snap_a["models"]["prov/m2"]["protocol"] == "anthropic-messages"
             assert snap_a["profiles"]["root"]["defaultEffort"] is None
             assert snap_a["profiles"]["root"]["fallbackEffort"] == "medium"
             assert "effectiveDefaultEffort" not in snap_a["profiles"]["root"]
+            assert json.loads(json.dumps(snap_a)) == snap_a
 
-            # Mutating returned snapshot MUST NOT corrupt cached surface snapshot
-            snap_a["generation"] = 999
-            snap_a["profiles"]["root"]["allowedModels"].append("CORRUPTED")
-            snap_a["models"]["prov/m2"]["reasoningEfforts"].clear()
+            # In-place mutation on the frozen O(1) view MUST raise TypeError without corrupting cached surface
+            with pytest.raises(TypeError):
+                snap_a["generation"] = 999
+            with pytest.raises(TypeError):
+                snap_a["profiles"]["root"]["allowedModels"].append("CORRUPTED")
+            with pytest.raises(TypeError):
+                snap_a["models"]["prov/m2"]["reasoningEfforts"].clear()
+
+            # .copy() returns an isolated plain mutable deep copy
+            mutable_copy = snap_a.copy()
+            assert type(mutable_copy) is dict
+            mutable_copy["generation"] = 999
+            mutable_copy["profiles"]["root"]["allowedModels"].append("CORRUPTED")
+            mutable_copy["models"]["prov/m2"]["reasoningEfforts"].clear()
+
             snap_b = srv.model_defaults()
+            assert snap_b is cached_ref
             assert snap_b["generation"] == 1
             assert snap_b["profiles"]["root"]["allowedModels"] == ["prov/m1", "prov/m2"]
             assert snap_b["models"]["prov/m2"]["reasoningEfforts"] == ["medium"]

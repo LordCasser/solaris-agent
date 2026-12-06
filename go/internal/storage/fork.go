@@ -415,7 +415,8 @@ func RewriteForkJournal(
 				strings.HasPrefix(id, records.BranchPrefix) ||
 				id == records.CurrentKey ||
 				strings.HasPrefix(id, records.RewindPrefix) ||
-				strings.HasPrefix(id, records.RewindOpPrefix) {
+				strings.HasPrefix(id, records.RewindOpPrefix) ||
+				strings.HasPrefix(id, records.SubtreeReparentPrefix) {
 				continue
 			}
 

@@ -6,6 +6,7 @@ from typing import Any
 from .conversation import (
     CONVERSATION_PREFIX,
     SUBTREE_CLOSE_PREFIX,
+    SUBTREE_REPARENT_PREFIX,
     load_conversation_messages,
     load_pending_directives,
     parse_message_key,
@@ -89,6 +90,10 @@ def point_ready(
         elif key.startswith(SUBTREE_CLOSE_PREFIX):
             val = _get(key)
             if isinstance(val, dict) and val.get("status") == "closing":
+                return False
+        elif key.startswith(SUBTREE_REPARENT_PREFIX):
+            val = _get(key)
+            if isinstance(val, dict) and val.get("status") == "reparenting":
                 return False
 
     for cid in conv_ids:

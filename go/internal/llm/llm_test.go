@@ -1711,3 +1711,187 @@ func TestUsageAdversarialAndProtocolTerminals(t *testing.T) {
 		t.Fatalf("expected invalid-content-block, got %+v", misErr)
 	}
 }
+
+func TestP2_3_StreamingToolArgumentChunksResetIdleTimeout(t *testing.T) {
+	t.Run("TenToolArgumentChunksAcrossIdleWindowSucceed", func(t *testing.T) {
+		chunks := []string{
+			`{"part1":`,
+			`"alpha",`,
+			`"part2":`,
+			`"bravo",`,
+			`"part3":`,
+			`"charlie",`,
+			`"part4":`,
+			`"delta",`,
+			`"part5":`,
+			`"echo"}`,
+		}
+		wantArgs := strings.Join(chunks, "")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+
+			// Initial tool_call header frame.
+			_, _ = fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"slow_args_tool","arguments":""}}]}}]}`+"\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+
+			// Stream 10 argument chunks spaced 30ms apart (> 300ms total > 100ms StreamIdleTimeoutMS),
+			// plus an SSE keepalive comment in the middle.
+			for i, piece := range chunks {
+				time.Sleep(30 * time.Millisecond)
+				if i == 5 {
+					_, _ = fmt.Fprint(w, ": keepalive\n\n")
+					if fl != nil {
+						fl.Flush()
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+				escaped, _ := json.Marshal(piece)
+				_, _ = fmt.Fprintf(w, `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":%s}}]}}]}`+"\n\n", string(escaped))
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+
+			time.Sleep(20 * time.Millisecond)
+			_, _ = fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":15,"completion_tokens":25}}`+"\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		req := wire.ModelRequest{
+			Provider: map[string]any{
+				"id":      "mock",
+				"type":    "chat-completions",
+				"baseUrl": srv.URL,
+				"auth":    map[string]any{"scheme": "bearer", "credentialRef": "k"},
+			},
+			Entry: map[string]any{
+				"id":              "gpt-stream",
+				"contextTokens":   128_000,
+				"maxOutputTokens": 4_096,
+			},
+			Model:               "gpt-stream",
+			MaxOutputTokens:     256,
+			Credential:          "sk-test",
+			Messages:            []map[string]any{{"role": "user", "content": "call tool"}},
+			StreamIdleTimeoutMS: 100,
+		}
+
+		proto := llm.NewDefaultProtocol()
+		out, err := llm.RunModelAttempt(t.Context(), proto, req, nil)
+		if err != nil {
+			t.Fatalf("RunModelAttempt with active 30ms tool-arg chunks failed (should reset idle timeout): %v", err)
+		}
+		if out.StopReason != "tools" || len(out.ToolCalls) != 1 {
+			t.Fatalf("unexpected outcome: stop=%q toolCalls=%+v", out.StopReason, out.ToolCalls)
+		}
+		if out.ToolCalls[0].Name != "slow_args_tool" || out.ToolCalls[0].Arguments != wantArgs {
+			t.Fatalf("tool call = %+v, want name=slow_args_tool args=%s", out.ToolCalls[0], wantArgs)
+		}
+	})
+
+	t.Run("StalledStreamBetweenChunksStillFailsWithStreamIdleTimeout", func(t *testing.T) {
+		unblock := make(chan struct{})
+		defer close(unblock)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+
+			_, _ = fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_stall","type":"function","function":{"name":"stall_tool","arguments":"{\"a\":"}}]}}]}`+"\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			time.Sleep(25 * time.Millisecond)
+			_, _ = fmt.Fprint(w, `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1"}}]}}]}`+"\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+
+			// Stall > 150ms (> 100ms StreamIdleTimeoutMS) between chunks.
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			case <-time.After(400 * time.Millisecond):
+			}
+		}))
+		defer srv.Close()
+
+		req := wire.ModelRequest{
+			Provider: map[string]any{
+				"id":      "mock",
+				"type":    "chat-completions",
+				"baseUrl": srv.URL,
+				"auth":    map[string]any{"scheme": "bearer", "credentialRef": "k"},
+			},
+			Entry: map[string]any{
+				"id":              "gpt-stall",
+				"contextTokens":   128_000,
+				"maxOutputTokens": 4_096,
+			},
+			Model:               "gpt-stall",
+			MaxOutputTokens:     256,
+			Credential:          "sk-test",
+			Messages:            []map[string]any{{"role": "user", "content": "stall"}},
+			StreamIdleTimeoutMS: 100,
+		}
+
+		proto := llm.NewDefaultProtocol()
+		_, err := llm.RunModelAttempt(t.Context(), proto, req, nil)
+		me, ok := errors.AsModelError(err)
+		if !ok || me.Code != "stream-idle-timeout" || !me.Retryable {
+			t.Fatalf("expected retryable ModelError(stream-idle-timeout), got %#v", err)
+		}
+	})
+
+	t.Run("CustomProtocolStillEnforcesStreamIdleTimeout", func(t *testing.T) {
+		customProto := customBlockingProtocol{blockFor: 300 * time.Millisecond}
+		req := wire.ModelRequest{
+			Entry: map[string]any{
+				"id":              "custom-model",
+				"contextTokens":   128_000,
+				"maxOutputTokens": 4_096,
+			},
+			Model:               "custom-model",
+			MaxOutputTokens:     256,
+			StreamIdleTimeoutMS: 80,
+		}
+		_, err := llm.RunModelAttempt(t.Context(), customProto, req, nil)
+		me, ok := errors.AsModelError(err)
+		if !ok || me.Code != "stream-idle-timeout" || !me.Retryable {
+			t.Fatalf("expected custom protocol idle timeout ModelError(stream-idle-timeout), got %#v", err)
+		}
+	})
+}
+
+type customBlockingProtocol struct {
+	blockFor time.Duration
+}
+
+func (p customBlockingProtocol) Stream(context.Context, wire.ModelRequest) (wire.ModelStream, error) {
+	return &customBlockingStream{blockFor: p.blockFor}, nil
+}
+
+type customBlockingStream struct {
+	blockFor time.Duration
+}
+
+func (s *customBlockingStream) Next(ctx context.Context) (wire.ModelEvent, error) {
+	select {
+	case <-ctx.Done():
+		return wire.ModelEvent{}, ctx.Err()
+	case <-time.After(s.blockFor):
+		return wire.ModelEvent{Kind: wire.EventDone, StopReason: "stop", Text: "too late"}, nil
+	}
+}
+
+func (s *customBlockingStream) Close() error { return nil }

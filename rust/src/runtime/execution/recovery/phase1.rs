@@ -1,6 +1,6 @@
-//! Crash recovery Phase 1 (locked): incomplete `subtree-close:*` BFS scan, pending HITL
-//! offline-expiration/cancellation partitioning, orphaned running `call:*` 3-way classification,
-//! and orphaned pending `attempt:*` failure settlement.
+//! Crash recovery Phase 1 (locked): incomplete `subtree-close:*` & `subtree-reparent:*` BFS scans,
+//! pending HITL offline-expiration/cancellation partitioning, orphaned running `call:*` 3-way
+//! classification, and orphaned pending `attempt:*` failure settlement.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::errors::Result;
 use crate::records::attempt::attempt_change;
 use crate::records::conversation::{
-    active_subtree_close_roots, children_of_in_records, conversation_key,
+    active_subtree_close_roots, active_subtree_reparents, children_of_in_records, conversation_key,
 };
 use crate::records::interaction::{interaction_change, load_interactions};
 use crate::runtime::host::{SessionCore, SessionState};
@@ -24,6 +24,9 @@ use super::hitl::load_interaction_record;
 pub(super) struct Phase1RecoveryState {
     pub incomplete_close_roots: Vec<String>,
     pub forced_close_cids: HashSet<String>,
+    pub incomplete_reparent_ids: Vec<String>,
+    pub reparent_updates: HashMap<String, (Option<String>, u64, u64)>,
+    pub reparent_bfs_order: Vec<String>,
     pub unexpired_by_cid: HashMap<String, Vec<Value>>,
     pub updated_calls: HashMap<String, Value>,
 }
@@ -57,6 +60,100 @@ pub(super) fn run_recovery_phase1_locked(
                     && seen_sub.insert(chid.to_owned())
                 {
                     q.push_back(chid.to_owned());
+                }
+            }
+        }
+    }
+
+    // 0.5. Scan incomplete durable `subtree-reparent:<targetId>` barriers (`status == "reparenting"`)
+    // left by a crash after Batch 1 before Final Batch, running idempotent BFS depth/remainingDepth
+    // tightening over all descendants (skipping already-matching nodes).
+    let mut active_reparents = active_subtree_reparents(records_snap);
+    active_reparents.sort_by(|a, b| {
+        (a.1["newDepth"].as_u64().unwrap_or(0), &a.0)
+            .cmp(&(b.1["newDepth"].as_u64().unwrap_or(0), &b.0))
+    });
+    let mut incomplete_reparent_ids: Vec<String> = Vec::with_capacity(active_reparents.len());
+    let mut reparent_updates: HashMap<String, (Option<String>, u64, u64)> = HashMap::new();
+    let mut reparent_bfs_order: Vec<String> = Vec::new();
+    if !active_reparents.is_empty() {
+        let surface_snap = core.surface_snapshot();
+        let mut effective_rem: HashMap<String, u64> = HashMap::new();
+        for (target_id, intent) in active_reparents {
+            incomplete_reparent_ids.push(target_id.clone());
+            let Some(target_rec) = records_snap
+                .get(&conversation_key(&target_id))
+                .filter(|v| v.is_object())
+            else {
+                continue;
+            };
+            let new_parent_id = intent["newParentId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let target_depth = intent["newDepth"]
+                .as_u64()
+                .unwrap_or_else(|| target_rec["depth"].as_u64().unwrap_or(0));
+            let target_rem = intent["newRemainingDepth"]
+                .as_u64()
+                .unwrap_or_else(|| target_rec["remainingDepth"].as_u64().unwrap_or(0));
+            effective_rem.insert(target_id.clone(), target_rem);
+
+            let cur_parent = target_rec["parentId"].as_str().map(str::to_owned);
+            let target_parent_differs = new_parent_id.is_some() && cur_parent != new_parent_id;
+            if target_parent_differs
+                || target_rec["depth"].as_u64() != Some(target_depth)
+                || target_rec["remainingDepth"].as_u64() != Some(target_rem)
+            {
+                if !reparent_updates.contains_key(&target_id) {
+                    reparent_bfs_order.push(target_id.clone());
+                }
+                reparent_updates.insert(
+                    target_id.clone(),
+                    (new_parent_id.clone(), target_depth, target_rem),
+                );
+            }
+
+            let mut bfs = VecDeque::from([(target_id.clone(), target_rem, target_depth)]);
+            let mut seen_rep = HashSet::from([target_id]);
+            while let Some((cur_id, parent_rem, parent_depth)) = bfs.pop_front() {
+                for child in children_of_in_records(records_snap, &cur_id, true) {
+                    let Some(ch_id) = child["conversationId"].as_str() else {
+                        continue;
+                    };
+                    if !seen_rep.insert(ch_id.to_owned()) {
+                        continue;
+                    }
+                    let pk = child["profileKey"].as_str().unwrap_or_default();
+                    let own_max = surface_snap.profiles.get(pk).map(|p| {
+                        p.delegation
+                            .as_ref()
+                            .map(|d| d.max_depth as u64)
+                            .unwrap_or(0)
+                    });
+                    let new_depth = parent_depth + 1;
+                    let old_rem = effective_rem
+                        .get(ch_id)
+                        .copied()
+                        .unwrap_or_else(|| child["remainingDepth"].as_u64().unwrap_or(0));
+                    let mut new_rem = old_rem.min(parent_rem.saturating_sub(1));
+                    if let Some(om) = own_max {
+                        new_rem = new_rem.min(om);
+                    }
+                    effective_rem.insert(ch_id.to_owned(), new_rem);
+
+                    if child["depth"].as_u64() != Some(new_depth)
+                        || child["remainingDepth"].as_u64() != Some(new_rem)
+                    {
+                        let keep_parent =
+                            reparent_updates.get(ch_id).and_then(|(p, _, _)| p.clone());
+                        if !reparent_updates.contains_key(ch_id) {
+                            reparent_bfs_order.push(ch_id.to_owned());
+                        }
+                        reparent_updates
+                            .insert(ch_id.to_owned(), (keep_parent, new_depth, new_rem));
+                    }
+                    bfs.push_back((ch_id.to_owned(), new_rem, new_depth));
                 }
             }
         }
@@ -236,6 +333,9 @@ pub(super) fn run_recovery_phase1_locked(
     Ok(Phase1RecoveryState {
         incomplete_close_roots,
         forced_close_cids,
+        incomplete_reparent_ids,
+        reparent_updates,
+        reparent_bfs_order,
         unexpired_by_cid,
         updated_calls,
     })

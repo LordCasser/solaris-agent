@@ -11,7 +11,10 @@ from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
     conversation_change,
+    find_open_subtree_reparents,
     session_meta_change,
+    subtree_reparent_change,
+    subtree_reparent_clear_change,
     validate_conversation_metadata,
     validate_tool_pool_record,
 )
@@ -19,6 +22,12 @@ from ..records.task_board import build_initial_task_board, task_board_change
 from ..runtime.context.selection import (
     UNSET_BINDING_FIELD,
     resolve_initial_binding,
+)
+from ..runtime.execution.commit_batches import (
+    CLOSE_BATCH_CAP_BYTES,
+    _TIMELINE_ENVELOPE_OVERHEAD_BYTES,
+    _serialized_row_bytes,
+    commit_bounded_changes,
 )
 from ..surface.tool_pool import derive_child_tool_pool
 from ..util.ids import new_ref
@@ -80,8 +89,7 @@ class ConversationRegistry:
         out.sort(key=lambda c: (c.get("createdAt", ""), c["conversationId"]))
         return out
 
-    def children_of(self, parent_id: str, *, include_closed: bool = False) -> list[dict[str, Any]]:
-        self._session._ensure_open()
+    def _children_of_raw(self, parent_id: str, *, include_closed: bool = False) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for key in self._session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
             val = self._session._journal.records.get(key)
@@ -91,12 +99,16 @@ class ConversationRegistry:
                         out.append(val)
         return out
 
+    def children_of(self, parent_id: str, *, include_closed: bool = False) -> list[dict[str, Any]]:
+        self._session._ensure_open()
+        return [clone(val) for val in self._children_of_raw(parent_id, include_closed=include_closed)]
+
     def is_descendant(self, ancestor_id: str, target_id: str) -> bool:
         """True iff ``target_id`` is a STRICT descendant of ``ancestor_id``."""
         self._session._ensure_open()
         if ancestor_id == target_id:
             return False
-        cur = self._session.get_conversation(target_id)
+        cur = self._session._peek_conversation(target_id)
         seen: set[str] = set()
         while cur is not None:
             pid = cur.get("parentId")
@@ -105,7 +117,7 @@ class ConversationRegistry:
             if pid is None or pid in seen:
                 return False
             seen.add(pid)
-            cur = self._session.get_conversation(pid)
+            cur = self._session._peek_conversation(pid)
         return False
 
     def _subtree_nodes(self, root_id: str) -> list[dict[str, Any]]:
@@ -117,11 +129,11 @@ class ConversationRegistry:
             if cid in seen:
                 continue
             seen.add(cid)
-            rec = self._session.get_conversation(cid)
+            rec = self._session._peek_conversation(cid)
             if rec is None:
                 continue
             result.append(rec)
-            for child in self.children_of(cid, include_closed=True):
+            for child in self._children_of_raw(cid, include_closed=True):
                 queue.append(child["conversationId"])
         return result
 
@@ -332,17 +344,19 @@ class ConversationRegistry:
         return ConversationHandle(self._session, cid)
 
     async def reparent(self, conversation_id: str, new_parent_id: str) -> dict[str, Any]:
-        """Atomically reparent ``conversation_id`` under ``new_parent_id`` enforcing all 4 structural invariants."""
+        """Atomically reparent ``conversation_id`` under ``new_parent_id`` enforcing all structural invariants (chunked ``<= 512 KiB`` resumable barrier when wide)."""
         self._session.ensure_compatible()
 
         def _commit() -> dict[str, Any]:
-            target = self._session.get_conversation(conversation_id)
+            if find_open_subtree_reparents(self._session._journal.records):
+                raise ServiceError("session-busy", 409, {"reason": "subtree-reparent-pending"})
+            target = self._session._peek_conversation(conversation_id)
             if target is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
             root_id = self._session.root_conversation_id()
             if conversation_id == root_id or target.get("parentId") is None:
                 raise ServiceError("invalid-reparent", 409, {"conversationId": conversation_id, "reason": "cannot-reparent-root"})
-            new_parent = self._session.get_conversation(new_parent_id)
+            new_parent = self._session._peek_conversation(new_parent_id)
             if new_parent is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": new_parent_id})
             subtree = self._subtree_nodes(conversation_id)
@@ -366,15 +380,27 @@ class ConversationRegistry:
                     409,
                     {"conversationId": conversation_id, "newParentId": new_parent_id, "reason": "target-or-parent-closed"},
                 )
+            for node in subtree:
+                nid = node["conversationId"]
+                if node.get("lifecycle") == "closed":
+                    raise ServiceError(
+                        "invalid-reparent",
+                        409,
+                        {
+                            "conversationId": conversation_id,
+                            "closedDescendantId": nid,
+                            "reason": "subtree-contains-closed",
+                        },
+                    )
             if new_parent_id == conversation_id or self.is_descendant(conversation_id, new_parent_id):
                 raise ServiceError("reparent-cycle", 409, {"conversationId": conversation_id, "newParentId": new_parent_id})
 
             if target.get("parentId") != new_parent_id:
-                np_profile = self._session.get_profile(new_parent["profileKey"])
+                np_profile = self._session._peek_profile(new_parent["profileKey"])
                 np_deleg = np_profile.delegation
                 if np_deleg is not None:
                     limit = np_deleg.get("maxOpenChildren", 0)
-                    non_closed = len(self.children_of(new_parent_id, include_closed=False))
+                    non_closed = len(self._children_of_raw(new_parent_id, include_closed=False))
                     pending_spawns = self._session._pending_spawn_counts_by_parent.get(new_parent_id, 0)
                     if non_closed + pending_spawns >= limit:
                         raise ServiceError("max-open-children", 409, {"parentId": new_parent_id, "limit": limit})
@@ -386,13 +412,14 @@ class ConversationRegistry:
             stamp = now()
             updated_map: dict[str, dict[str, Any]] = {}
             queue = [(conversation_id, new_parent["remainingDepth"], new_parent["depth"])]
-            changes: list[dict[str, Any]] = []
+            target_change: dict[str, Any] | None = None
+            descendant_changes: list[dict[str, Any]] = []
             while queue:
                 cid, parent_rem, parent_depth = queue.pop(0)
-                node = self._session.get_conversation(cid)
+                node = self._session._peek_conversation(cid)
                 if node is None:
                     continue
-                node_prof = self._session.get_profile(node["profileKey"])
+                node_prof = self._session._peek_profile(node["profileKey"])
                 own_max = (node_prof.delegation or {}).get("maxDepth", 0)
                 upd = clone(node)
                 if cid == conversation_id:
@@ -401,11 +428,40 @@ class ConversationRegistry:
                 upd["remainingDepth"] = min(node["remainingDepth"], max(0, parent_rem - 1), own_max)
                 upd["updatedAt"] = stamp
                 updated_map[cid] = upd
-                changes.append(conversation_change(upd))
-                for child in self.children_of(cid, include_closed=True):
+                ch = conversation_change(upd)
+                if cid == conversation_id:
+                    target_change = ch
+                else:
+                    descendant_changes.append(ch)
+                for child in sorted(
+                    self._children_of_raw(cid, include_closed=True),
+                    key=lambda c: c["conversationId"],
+                ):
                     queue.append((child["conversationId"], upd["remainingDepth"], upd["depth"]))
 
-            self._session.commit_changes(changes)
+            assert target_change is not None
+            all_changes = [target_change, *descendant_changes]
+            payload_cap = max(1, CLOSE_BATCH_CAP_BYTES - _TIMELINE_ENVELOPE_OVERHEAD_BYTES)
+            if _serialized_row_bytes(all_changes) <= payload_cap:
+                self._session.commit_changes(all_changes)
+            else:
+                upd_target = updated_map[conversation_id]
+                intent_open = subtree_reparent_change(
+                    conversation_id,
+                    new_parent_id=new_parent_id,
+                    new_depth=upd_target["depth"],
+                    new_remaining_depth=upd_target["remainingDepth"],
+                    updated_at=stamp,
+                )
+                # Batch 1: atomically publish durable subtree-reparent barrier + moved root target.
+                self._session.commit_changes([intent_open, target_change])
+                # Batch 2..N: BFS descendant chunks (<= 512 KiB) + tombstone barrier on final batch.
+                commit_bounded_changes(
+                    self._session,
+                    descendant_changes,
+                    tail_changes=[subtree_reparent_clear_change(conversation_id)],
+                    emit_safe_point=False,
+                )
             return clone(updated_map[conversation_id])
 
         res = await self._session.run_with_commit_lock(_commit)

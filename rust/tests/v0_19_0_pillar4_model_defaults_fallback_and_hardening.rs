@@ -1540,7 +1540,7 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
         "recover() MUST cancel pending HITL on already-closed conversation, NEVER resume it"
     );
 
-    // Healthy reparent works cleanly when no node in subtree is closing:
+    // Subtree with closed descendant rejects `409 invalid-reparent`; healthy open subtree reparents cleanly:
     let mut co_m1 = CreateConversationOptions::new("worker");
     co_m1.conversation_id = Some("mid1".into());
     co_m1.parent_id = Some("main".into());
@@ -1554,14 +1554,38 @@ async fn p4_chunked_bounded_close_compact_tombstones_recover_closed_and_reparent
     co_l2.parent_id = Some("mid1".into());
     let h_l2 = sess_rec.conversations().create(co_l2).await.unwrap();
     h_l2.terminate().await.unwrap();
-    sess_rec
+    let closed_desc_err = sess_rec
         .conversations()
         .reparent("mid1", "mid2")
+        .await
+        .unwrap_err();
+    assert_eq!(closed_desc_err.status, 409);
+    assert_eq!(closed_desc_err.code, "invalid-reparent");
+    assert_eq!(
+        closed_desc_err.details,
+        Some(json!({
+            "conversationId": "mid1",
+            "closedDescendantId": "leaf2",
+            "reason": "subtree-contains-closed",
+        }))
+    );
+
+    let mut co_m3 = CreateConversationOptions::new("worker");
+    co_m3.conversation_id = Some("mid3".into());
+    co_m3.parent_id = Some("main".into());
+    let _h_m3 = sess_rec.conversations().create(co_m3).await.unwrap();
+    let mut co_l3 = CreateConversationOptions::new("worker");
+    co_l3.conversation_id = Some("leaf3".into());
+    co_l3.parent_id = Some("mid3".into());
+    let _h_l3 = sess_rec.conversations().create(co_l3).await.unwrap();
+    sess_rec
+        .conversations()
+        .reparent("mid3", "mid2")
         .await
         .unwrap();
     assert_eq!(
         sess_rec
-            .conversation("mid1")
+            .conversation("mid3")
             .unwrap()
             .record()
             .unwrap()["parentId"],

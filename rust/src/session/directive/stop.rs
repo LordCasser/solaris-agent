@@ -24,7 +24,7 @@ use crate::runtime::host::{BoundedSettlementPlan, SessionCore, SessionState};
 use crate::runtime::interaction::InteractionChannel;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::session::Session;
-use crate::session::directive::canonical_directive_fingerprint;
+use crate::session::directive::{DirectiveOptions, canonical_directive_fingerprint};
 use crate::session::registry::children_of_in_records;
 use crate::util::time::now;
 
@@ -45,8 +45,12 @@ impl Session {
         cascade_children: bool,
         request_id: Option<&str>,
     ) -> Result<Value> {
-        self.cancel_conversation_internal(cid, cascade_children, true, request_id, None, None)
-            .await
+        let mut options = DirectiveOptions::new();
+        options.conversation_id = Some(cid.to_owned());
+        options.cascade_children = cascade_children;
+        options.request_id = request_id.map(str::to_owned);
+        options.reclaim_queued_inputs = Some(true);
+        self.directive("cancel", Vec::new(), options).await
     }
 
     pub(crate) async fn cancel_conversation_internal(

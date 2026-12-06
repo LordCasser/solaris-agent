@@ -71,11 +71,11 @@ async def execute_directive_entry(
     }
 
     if control == "cancel":
-        conv_snap = session.get_conversation(cid)
+        conv_snap = session._peek_conversation(cid) if hasattr(session, "_peek_conversation") else session.get_conversation(cid)
         if conv_snap is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-        prof_snap = session.get_profile(conv_snap["profileKey"])
         surf_snap = session._surface
+        prof_snap = surf_snap.profiles.get(conv_snap["profileKey"])
         parsed_cancel = normalize_and_validate_directive(
             control="cancel",
             behaviors=behaviors,
@@ -85,6 +85,7 @@ async def execute_directive_entry(
             surface=surf_snap,
             options=dir_opts,
         )
+        eff_reclaim_cancel = bool(parsed_cancel["options"]["reclaimQueuedInputs"])
         sf_key = (cid, req_id)
         existing_flight = session._in_flight_directives.get(sf_key)
         if existing_flight is not None:
@@ -126,6 +127,7 @@ async def execute_directive_entry(
             res = await session.cancel_conversation(
                 cid,
                 cascade_children=cascade_children,
+                reclaim_queued_inputs=eff_reclaim_cancel,
                 request_id=req_id,
                 fingerprint=parsed_cancel["fingerprint"],
             )

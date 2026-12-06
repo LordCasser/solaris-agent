@@ -2,6 +2,7 @@
 import type { CompactionViewRecord, StoredMessage } from '../records/conversation.js';
 import { deriveContextUnits, type ContextUnit } from '../runtime/context/units.js';
 import type { ContextBudgetSnapshot } from '../runtime/context/request.js';
+import { clone } from '../util/json.js';
 
 export type ContextView = {
   readonly conversationId: string;
@@ -23,7 +24,7 @@ export function projectContextView(params: {
     conversationId: params.conversationId,
     commitSeq: params.commitSeq,
     budget: params.budget,
-    activeCompactionView: params.activeCompactionView,
-    closedUnits: snapshot.units,
+    activeCompactionView: params.activeCompactionView === null ? null : clone(params.activeCompactionView),
+    closedUnits: clone(snapshot.units),
   };
 }

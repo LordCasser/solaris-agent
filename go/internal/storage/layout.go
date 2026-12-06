@@ -579,27 +579,59 @@ func VerifyReadOnlyMetaFromPath(journalPath, expectedSessionID string) error {
 
 // LockedCleanupSessionPaths atomically removes session artifacts and releases lock without any
 // post-unlock recursive deletion or POSIX lock-file unlink race against concurrent creators.
-func LockedCleanupSessionPaths(sessionsRoot string, paths SessionPaths, lock *VolumeLock, ownsSessionDir bool) {
+// Always releases lock cleanly even if removal fails; returns `503 storage-failed` when removing
+// the journal or core session data fails (ignoring `os.ErrNotExist`).
+func LockedCleanupSessionPaths(sessionsRoot string, paths SessionPaths, lock *VolumeLock, ownsSessionDir bool) error {
 	if paths.Layout == LayoutPerSessionDir && paths.SessionDir != "" {
 		if ownsSessionDir {
-			_ = RemoveDirUnderLock(paths.SessionDir, lock)
-			return
+			if err := RemoveDirUnderLock(paths.SessionDir, lock); err != nil && !stderrors.Is(err, os.ErrNotExist) {
+				if _, isSvc := errors.AsServiceError(err); isSvc {
+					return err
+				}
+				return storageFailedError(err)
+			}
+			return nil
 		}
 		// Pre-existing directory we did not create: remove only our data and stage-rename lock while locked.
-		_ = os.Remove(paths.JournalPath)
+		var firstErr error
+		recordErr := func(err error) {
+			if err != nil && !stderrors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
+			}
+		}
+		recordErr(os.Remove(paths.JournalPath))
 		_ = os.Remove(filepath.Join(paths.SessionDir, "skills.json"))
-		_ = os.RemoveAll(paths.ArtifactsDir)
-		_ = RemoveIndexDirectoryAt(paths.IndexDir)
+		recordErr(os.RemoveAll(paths.ArtifactsDir))
+		recordErr(RemoveIndexDirectoryAt(paths.IndexDir))
 		releaseAndCleanupLock(paths.LockDir, paths.LockPath, lock)
-		return
+		if firstErr != nil {
+			if _, isSvc := errors.AsServiceError(firstErr); isSvc {
+				return firstErr
+			}
+			return storageFailedError(firstErr)
+		}
+		return nil
 	}
 
 	// Flat layout: remove ONLY <sid>.jsonl, legacy <sid>.skills.json, <sid>.artifacts, <sid>.index.
-	_ = os.Remove(paths.JournalPath)
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && !stderrors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	recordErr(os.Remove(paths.JournalPath))
 	_ = os.Remove(filepath.Join(sessionsRoot, paths.SessionID+".skills.json"))
-	_ = os.RemoveAll(paths.ArtifactsDir)
-	_ = RemoveIndexDirectoryAt(paths.IndexDir)
+	recordErr(os.RemoveAll(paths.ArtifactsDir))
+	recordErr(RemoveIndexDirectoryAt(paths.IndexDir))
 	releaseAndCleanupLock(paths.LockDir, paths.LockPath, lock)
+	if firstErr != nil {
+		if _, isSvc := errors.AsServiceError(firstErr); isSvc {
+			return firstErr
+		}
+		return storageFailedError(firstErr)
+	}
+	return nil
 }
 
 func releaseAndCleanupLock(lockDir, lockPath string, lock *VolumeLock) {

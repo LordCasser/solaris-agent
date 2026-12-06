@@ -1511,3 +1511,52 @@ func TestCloseCleanupPairUnpairedAndEffectiveLimits(t *testing.T) {
 		t.Fatalf("WithState: %v", err)
 	}
 }
+
+func TestP2_5_CommitWithTimelineLockedUsesO1TimelineHead(t *testing.T) {
+	snap := defaultTestSurface(t)
+	core, _, _ := seedSessionCore(t, snap, surface.DefaultBindingFallbackPolicy(), "p/m1")
+
+	// Append 25 sequential commits and verify exact depth/seq/branch progression matching CheckedTimeline.
+	if err := core.WithState(t.Context(), func(st *SessionState) error {
+		for i := range 25 {
+			if _, err := core.CommitWithTimelineLocked(st, []storage.Change{
+				{
+					ID: records.MessageKey("main", uint64(i)),
+					Value: map[string]any{
+						"index":     uint64(i),
+						"role":      "user",
+						"content":   "msg",
+						"createdAt": "2026-01-01T00:00:00.000Z",
+					},
+				},
+			}, CommitOptions{}); err != nil {
+				return err
+			}
+		}
+
+		ws := st.Journal.WorkingSet()
+		fastHead, err := records.LoadCurrentTimelineHead(ws)
+		if err != nil || fastHead == nil {
+			t.Fatalf("LoadCurrentTimelineHead: head=%+v err=%v", fastHead, err)
+		}
+		fullIdx, err := records.CheckedTimeline(ws)
+		if err != nil || fullIdx.Current == nil {
+			t.Fatalf("CheckedTimeline: idx=%+v err=%v", fullIdx, err)
+		}
+		if fastHead.Current != *fullIdx.Current || fastHead.Head.Depth != fullIdx.Nodes[fullIdx.Current.Head].Depth {
+			t.Fatalf("timeline head diverged: fast=%+v full=%+v", fastHead, fullIdx.Current)
+		}
+
+		// Corrupt current marker -> CommitWithTimelineLocked MUST reject with 503 corrupt-session!
+		ws[records.CurrentKey] = map[string]any{"branchId": fastHead.Current.BranchID, "head": "nonexistent-node"}
+		_, corruptErr := core.CommitWithTimelineLocked(st, []storage.Change{
+			{ID: records.MessageKey("main", 99), Value: map[string]any{"index": uint64(99), "role": "user", "content": "fail"}},
+		}, CommitOptions{})
+		if !errors.IsCode(corruptErr, "corrupt-session") {
+			t.Fatalf("expected 503 corrupt-session on missing current head node, got %v", corruptErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithState: %v", err)
+	}
+}

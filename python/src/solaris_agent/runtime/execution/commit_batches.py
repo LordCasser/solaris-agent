@@ -206,3 +206,54 @@ def commit_bounded_settlement_batches(
         return last_seq
 
     return _commit_final(last_batch)
+
+
+def commit_bounded_changes(
+    host: Any,
+    changes: list[dict[str, Any]],
+    *,
+    tail_changes: list[dict[str, Any]] | None = None,
+    emit_safe_point: bool = False,
+    kind: str = "conversation-turn",
+    cap_bytes: int = CLOSE_BATCH_CAP_BYTES,
+) -> int:
+    """Commit ``changes`` in strictly ordered ``<= cap_bytes`` batches, committing ``tail_changes`` ONLY in the final batch."""
+    payload_cap = max(1, cap_bytes - _TIMELINE_ENVELOPE_OVERHEAD_BYTES)
+    tail = _dedup_changes_last_wins(list(tail_changes or ()))
+
+    def _commit_final(batch: list[dict[str, Any]]) -> int:
+        if emit_safe_point:
+            return int(host.commit_with_timeline_point(batch, kind=kind))
+        return int(host.commit_changes(batch))
+
+    if not changes:
+        if tail:
+            return _commit_final(tail)
+        return int(host._journal.seq)
+
+    chunks: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_bytes = _ROW_ENVELOPE_OVERHEAD_BYTES
+    for ch in changes:
+        item_b = _serialized_change_bytes(ch)
+        if cur and (cur_bytes + item_b) > payload_cap:
+            chunks.append(_dedup_changes_last_wins(cur))
+            cur = [ch]
+            cur_bytes = _ROW_ENVELOPE_OVERHEAD_BYTES + item_b
+        else:
+            cur.append(ch)
+            cur_bytes += item_b
+    if cur:
+        chunks.append(_dedup_changes_last_wins(cur))
+
+    for chunk in chunks[:-1]:
+        host.commit_changes(chunk)
+
+    last_chunk = chunks[-1]
+    if tail:
+        merged_last = _dedup_changes_last_wins([*last_chunk, *tail])
+        if _serialized_row_bytes(merged_last) <= payload_cap:
+            return _commit_final(merged_last)
+        host.commit_changes(last_chunk)
+        return _commit_final(tail)
+    return _commit_final(last_chunk)

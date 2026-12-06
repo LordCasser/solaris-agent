@@ -370,7 +370,7 @@ type PendingCancelState struct {
 	RequestID             string
 	ReclaimQueuedInputs   *bool
 	DeferPostTurnDrain    bool
-	BuildExtraChanges     func(conv map[string]any) []storage.Change
+	BuildExtraChanges     func(conv map[string]any, commitSeq uint64) []storage.Change
 	ExtraCommitted        bool
 	Settled               bool
 	BecameClosed          bool

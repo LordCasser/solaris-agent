@@ -9,7 +9,9 @@ import (
 	"image/color"
 	"image/png"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
@@ -397,13 +399,17 @@ func TestResumeForegroundDefaultAndSingleLockAtomicResumeAll(t *testing.T) {
 		}
 	}
 
-	// Pause all 3 children (`conv_a`, `conv_b`, `conv_c`).
+	// Pause all 3 children (`conv_a` & `conv_c` via user_interrupt, `conv_b` via quota_paused).
 	if err := env.session.Core().WithState(t.Context(), func(st *host.SessionState) error {
 		var changes []storage.Change
 		for _, cid := range []string{"conv_a", "conv_b", "conv_c"} {
 			conv := st.GetConversation(cid)
 			conv["lifecycle"] = string(records.LifecyclePaused)
-			conv["pauseReason"] = string(records.PauseReasonUserInterrupt)
+			if cid == "conv_b" {
+				conv["pauseReason"] = string(records.PauseReasonQuotaPaused)
+			} else {
+				conv["pauseReason"] = string(records.PauseReasonUserInterrupt)
+			}
 			changes = append(changes, storage.Change{ID: records.ConversationKey(cid), Value: conv})
 		}
 		_, err := env.session.Core().CommitWithTimelineLocked(st, changes, host.CommitOptions{})
@@ -482,4 +488,488 @@ func TestP1_3_DirectiveOversizedMaxOutputTokensReturnsInvalidSampling(t *testing
 		},
 	})
 	assertServiceErr(t, err, "invalid-sampling", 400)
+}
+
+func TestP2_1_ResumeAndResumeAllDrainIdleDirectivesAndWakeableInbox(t *testing.T) {
+	t.Run("SingleResumeDrainsIdlePendingDirectiveAndWakeableInbox", func(t *testing.T) {
+		env := newTestSessionEnv(t, testSessionOpts{
+			handlers: []streamHandler{
+				func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+					return textReplyStream("drained-directive-reply", 20, 8), nil
+				},
+				func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+					return textReplyStream("drained-inbox-reply", 20, 8), nil
+				},
+			},
+		})
+		reg := env.session.Conversations()
+
+		// 1. Plain idle conversation with no queued work -> 409 not-paused.
+		_, err := env.session.Resume(t.Context(), "main")
+		assertServiceErr(t, err, "not-paused", 409)
+
+		// 2. Idle conversation with queued pending-directive -> Resume returns Status="draining", Lifecycle="idle" and drains it!
+		if err := env.session.Core().WithState(t.Context(), func(st *host.SessionState) error {
+			_, cErr := env.session.Core().CommitWithTimelineLocked(st, []storage.Change{
+				{
+					ID: records.PendingDirectiveKey("main", "req-idle-dir-1"),
+					Value: map[string]any{
+						"conversationId": "main",
+						"requestId":      "req-idle-dir-1",
+						"control":        string(execution.DirectiveFollowUp),
+						"sequence":       uint64(1),
+						"status":         string(records.PendingDirectiveQueued),
+						"behaviors": []any{
+							map[string]any{"type": "message", "content": "queued directive on idle"},
+						},
+						"createdAt": "2026-01-01T00:00:00.000Z",
+					},
+				},
+			}, host.CommitOptions{})
+			return cErr
+		}); err != nil {
+			t.Fatalf("seed queued pending-directive: %v", err)
+		}
+
+		resDir, err := env.session.Resume(t.Context(), "main")
+		if err != nil {
+			t.Fatalf("Resume on idle with pending-directive: %v", err)
+		}
+		if resDir.ConversationID != "main" || resDir.Status != "draining" || resDir.Lifecycle != string(records.LifecycleIdle) {
+			t.Fatalf("unexpected Resume draining result: %+v", resDir)
+		}
+		if m := resDir.ToMap(); m["status"] != "draining" || m["lifecycle"] != "idle" || m["conversationId"] != "main" {
+			t.Fatalf("unexpected ToMap for draining result: %+v", m)
+		}
+		if err := env.session.WhenIdle(t.Context()); err != nil {
+			t.Fatalf("WhenIdle after draining directive: %v", err)
+		}
+		mainH, _ := reg.Get("main")
+		resp, err := mainH.Response()
+		if err != nil || resp["output"] != "drained-directive-reply" {
+			t.Fatalf("expected drained-directive-reply, got %v err=%v", resp, err)
+		}
+
+		// 3. Idle conversation with wake=="always" inbox AND pending ask_user -> 409 not-paused!
+		if _, err := reg.Create(t.Context(), CreateConversationOptions{
+			ConversationID: "idle_ask_blocked",
+			ParentID:       "main",
+			ProfileID:      "worker",
+		}); err != nil {
+			t.Fatalf("Create idle_ask_blocked: %v", err)
+		}
+		if err := env.session.Core().WithState(t.Context(), func(st *host.SessionState) error {
+			_, cErr := env.session.Core().CommitWithTimelineLocked(st, []storage.Change{
+				{
+					ID: records.InboxKey("idle_ask_blocked", "inb-blocked"),
+					Value: map[string]any{
+						"messageId":      "inb-blocked",
+						"conversationId": "idle_ask_blocked",
+						"source":         "host",
+						"content":        "wake me if not blocked by ask_user",
+						"wake":           string(records.PostToInboxWakeAlways),
+						"status":         "queued",
+						"createdAt":      "2026-01-01T00:00:00.000Z",
+					},
+				},
+				{
+					ID: records.InteractionKey("int-ask-block"),
+					Value: map[string]any{
+						"interactionId":   "int-ask-block",
+						"conversationId":  "idle_ask_blocked",
+						"turnId":          "turn-old",
+						"callRef":         "cref-old",
+						"kind":            string(records.InteractionKindAskUser),
+						"status":          string(records.InteractionStatusPending),
+						"timeoutBehavior": string(records.InteractionTimeoutReturnNotice),
+						"createdAt":       "2026-01-01T00:00:00.000Z",
+						"expiresAt":       "2099-01-01T00:00:00.000Z",
+					},
+				},
+			}, host.CommitOptions{})
+			return cErr
+		}); err != nil {
+			t.Fatalf("seed blocked inbox + ask_user: %v", err)
+		}
+		_, err = env.session.Resume(t.Context(), "idle_ask_blocked")
+		assertServiceErr(t, err, "not-paused", 409)
+
+		// 4. Idle conversation with wake=="always" inbox (no pending ask_user) -> Status="draining" and drains!
+		if _, err := reg.Create(t.Context(), CreateConversationOptions{
+			ConversationID: "idle_inbox",
+			ParentID:       "main",
+			ProfileID:      "worker",
+		}); err != nil {
+			t.Fatalf("Create idle_inbox: %v", err)
+		}
+		if err := env.session.Core().WithState(t.Context(), func(st *host.SessionState) error {
+			_, cErr := env.session.Core().CommitWithTimelineLocked(st, []storage.Change{
+				{
+					ID: records.InboxKey("idle_inbox", "inb-wake-1"),
+					Value: map[string]any{
+						"messageId":      "inb-wake-1",
+						"conversationId": "idle_inbox",
+						"source":         "host",
+						"content":        "wake idle_inbox",
+						"wake":           string(records.PostToInboxWakeAlways),
+						"status":         "queued",
+						"createdAt":      "2026-01-01T00:00:00.000Z",
+					},
+				},
+			}, host.CommitOptions{})
+			return cErr
+		}); err != nil {
+			t.Fatalf("seed idle_inbox: %v", err)
+		}
+		resInbox, err := env.session.Resume(t.Context(), "idle_inbox")
+		if err != nil {
+			t.Fatalf("Resume on idle_inbox: %v", err)
+		}
+		if resInbox.ConversationID != "idle_inbox" || resInbox.Status != "draining" || resInbox.Lifecycle != string(records.LifecycleIdle) {
+			t.Fatalf("unexpected idle_inbox Resume result: %+v", resInbox)
+		}
+		if err := env.session.WhenIdle(t.Context()); err != nil {
+			t.Fatalf("WhenIdle after idle_inbox drain: %v", err)
+		}
+		inboxH, _ := reg.Get("idle_inbox")
+		respInbox, err := inboxH.Response()
+		if err != nil || respInbox["output"] != "drained-inbox-reply" {
+			t.Fatalf("expected drained-inbox-reply, got %v err=%v", respInbox, err)
+		}
+	})
+
+	t.Run("ResumeAllIncludesPausedAndDrainableIdleInASCIIOrder", func(t *testing.T) {
+		env := newTestSessionEnv(t, testSessionOpts{})
+		env.proto.fallback = func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+			return textReplyStream("resumed-or-drained", 15, 5), nil
+		}
+		reg := env.session.Conversations()
+
+		for _, cid := range []string{"conv_d", "conv_b", "conv_a", "conv_c"} {
+			if _, err := reg.Create(t.Context(), CreateConversationOptions{
+				ConversationID: cid,
+				ParentID:       "main",
+				ProfileID:      "worker",
+			}); err != nil {
+				t.Fatalf("Create %s: %v", cid, err)
+			}
+		}
+
+		// Seed:
+		// - conv_a: idle + queued pending-directive (drainable)
+		// - conv_b: paused(user_interrupt) (resumable)
+		// - conv_c: idle + wake=="always" inbox (drainable)
+		// - conv_d: idle + wake=="always" inbox + pending ask_user (NOT drainable -> skipped)
+		// - main:   plain idle (skipped)
+		if err := env.session.Core().WithState(t.Context(), func(st *host.SessionState) error {
+			convB := st.GetConversation("conv_b")
+			convB["lifecycle"] = string(records.LifecyclePaused)
+			convB["pauseReason"] = string(records.PauseReasonUserInterrupt)
+
+			_, cErr := env.session.Core().CommitWithTimelineLocked(st, []storage.Change{
+				{ID: records.ConversationKey("conv_b"), Value: convB},
+				{
+					ID: records.PendingDirectiveKey("conv_a", "req-a-1"),
+					Value: map[string]any{
+						"conversationId": "conv_a",
+						"requestId":      "req-a-1",
+						"control":        string(execution.DirectiveFollowUp),
+						"sequence":       uint64(1),
+						"status":         string(records.PendingDirectiveQueued),
+						"behaviors": []any{
+							map[string]any{"type": "message", "content": "drain conv_a"},
+						},
+						"createdAt": "2026-01-01T00:00:00.000Z",
+					},
+				},
+				{
+					ID: records.InboxKey("conv_c", "inb-c-1"),
+					Value: map[string]any{
+						"messageId":      "inb-c-1",
+						"conversationId": "conv_c",
+						"source":         "host",
+						"content":        "drain conv_c",
+						"wake":           string(records.PostToInboxWakeAlways),
+						"status":         "queued",
+						"createdAt":      "2026-01-01T00:00:00.000Z",
+					},
+				},
+				{
+					ID: records.InboxKey("conv_d", "inb-d-1"),
+					Value: map[string]any{
+						"messageId":      "inb-d-1",
+						"conversationId": "conv_d",
+						"source":         "host",
+						"content":        "blocked by ask_user",
+						"wake":           string(records.PostToInboxWakeAlways),
+						"status":         "queued",
+						"createdAt":      "2026-01-01T00:00:00.000Z",
+					},
+				},
+				{
+					ID: records.InteractionKey("int-d-ask"),
+					Value: map[string]any{
+						"interactionId":   "int-d-ask",
+						"conversationId":  "conv_d",
+						"turnId":          "t-d",
+						"callRef":         "c-d",
+						"kind":            string(records.InteractionKindAskUser),
+						"status":          string(records.InteractionStatusPending),
+						"timeoutBehavior": string(records.InteractionTimeoutReturnNotice),
+						"createdAt":       "2026-01-01T00:00:00.000Z",
+						"expiresAt":       "2099-01-01T00:00:00.000Z",
+					},
+				},
+			}, host.CommitOptions{})
+			return cErr
+		}); err != nil {
+			t.Fatalf("seed mixed ResumeAll states: %v", err)
+		}
+
+		resAll, err := env.session.ResumeAll(t.Context())
+		if err != nil {
+			t.Fatalf("ResumeAll: %v", err)
+		}
+		if len(resAll) != 3 {
+			t.Fatalf("ResumeAll len = %d, want 3 ([conv_a, conv_b, conv_c]): %+v", len(resAll), resAll)
+		}
+		if resAll[0].ConversationID != "conv_a" || resAll[0].Status != "draining" || resAll[0].Lifecycle != string(records.LifecycleIdle) {
+			t.Fatalf("resAll[0] = %+v, want conv_a draining/idle", resAll[0])
+		}
+		if resAll[1].ConversationID != "conv_b" || resAll[1].Status != "resumed" || resAll[1].Lifecycle != string(records.LifecycleActive) || resAll[1].TurnID == "" {
+			t.Fatalf("resAll[1] = %+v, want conv_b resumed/active", resAll[1])
+		}
+		if resAll[2].ConversationID != "conv_c" || resAll[2].Status != "draining" || resAll[2].Lifecycle != string(records.LifecycleIdle) {
+			t.Fatalf("resAll[2] = %+v, want conv_c draining/idle", resAll[2])
+		}
+
+		if err := env.session.WhenIdle(t.Context()); err != nil {
+			t.Fatalf("WhenIdle after ResumeAll: %v", err)
+		}
+		for _, cid := range []string{"conv_a", "conv_b", "conv_c"} {
+			h, _ := reg.Get(cid)
+			resp, rErr := h.Response()
+			if rErr != nil || resp["output"] != "resumed-or-drained" {
+				t.Fatalf("conversation %s expected output=resumed-or-drained, got %v err=%v", cid, resp, rErr)
+			}
+		}
+	})
+}
+
+func TestP2_2_ResumeAndResumeAllCheckQuotaOnlyWhenQuotaPaused(t *testing.T) {
+	capTokens := uint64(50)
+	var hostPauseActive atomic.Bool
+	hostPauseActive.Store(true)
+
+	hostPauseQuotaProf, err := definitions.DefineProfile(definitions.ProfileOptions{
+		ID:           "host_pause_quota_worker",
+		Instructions: "Worker with maxSessionTokens=50 and OnBeforeSettle host_pause.",
+		Models: definitions.ProfileModelsOptions{
+			Default: "p/m1",
+			Allowed: []string{"p/m1"},
+		},
+		Tools: []string{"echo_tool"},
+		Limits: definitions.ProfileLimits{
+			MaxSessionTokens: &capTokens,
+		},
+		Completion: definitions.CompletionPolicy{
+			Mode: definitions.CompletionModeOpen,
+			OnBeforeSettle: func(_ context.Context, _ definitions.TurnSettleContext) (definitions.SettleDecision, error) {
+				if hostPauseActive.Load() {
+					return definitions.SettleDecision{
+						Action: definitions.SettleActionPause,
+						Reason: "await host check",
+					}, nil
+				}
+				return definitions.SettleDecision{Action: definitions.SettleActionSettle}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile host_pause_quota_worker: %v", err)
+	}
+
+	intEntered := make(chan struct{}, 1)
+	intRelease := make(chan struct{})
+	var step atomic.Int32
+
+	env := newTestSessionEnv(t, testSessionOpts{
+		rootProfileOpts: func(o *definitions.ProfileOptions) {
+			o.Delegation.AllowedProfiles = append(o.Delegation.AllowedProfiles, "host_pause_quota_worker")
+		},
+		extraProfiles: []*definitions.ProfileDefinition{hostPauseQuotaProf},
+		handlers: []streamHandler{
+			// 1. Trigger host_pause on conv_host BEFORE burning tokens (burns 30 tokens < 50 cap).
+			func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+				step.Add(1)
+				return textReplyStream("host-pause-candidate", 20, 10), nil
+			},
+			// 2. Start conv_int (which will be interrupted via empty Interrupt into user_interrupt while tokens < 50).
+			func(ctx context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+				step.Add(1)
+				select {
+				case intEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-intRelease:
+					return textReplyStream("int-aborted", 10, 5), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+			// 3. Burn 80 tokens on main -> total confirmed session tokens now >= 110 > 50 cap!
+			func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+				step.Add(1)
+				return textReplyStream("burn-over-quota", 60, 20), nil
+			},
+		},
+	})
+	env.proto.fallback = func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+		return textReplyStream("resumed-reply", 10, 5), nil
+	}
+
+	reg := env.session.Conversations()
+	convHost, err := reg.Create(t.Context(), CreateConversationOptions{
+		ConversationID: "conv_host",
+		ParentID:       "main",
+		ProfileID:      "host_pause_quota_worker",
+	})
+	if err != nil {
+		t.Fatalf("Create conv_host: %v", err)
+	}
+	convInt, err := reg.Create(t.Context(), CreateConversationOptions{
+		ConversationID: "conv_int",
+		ParentID:       "main",
+		ProfileID:      "quota_worker",
+	})
+	if err != nil {
+		t.Fatalf("Create conv_int: %v", err)
+	}
+	convQuota, err := reg.Create(t.Context(), CreateConversationOptions{
+		ConversationID: "conv_quota",
+		ParentID:       "main",
+		ProfileID:      "quota_worker",
+	})
+	if err != nil {
+		t.Fatalf("Create conv_quota: %v", err)
+	}
+
+	// Step A: Pause conv_host genuinely via OnBeforeSettle (`pauseReason == "host_pause"`).
+	if _, err := convHost.Submit(t.Context(), "trigger host_pause"); err != nil {
+		t.Fatalf("convHost.Submit: %v", err)
+	}
+	if err := convHost.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("convHost.WhenIdle: %v", err)
+	}
+	snapHost, _ := convHost.Snapshot()
+	if strField(snapHost, "lifecycle") != string(records.LifecyclePaused) || strField(snapHost, "pauseReason") != string(records.PauseReasonHostPause) {
+		t.Fatalf("expected conv_host paused(host_pause), got %v", snapHost)
+	}
+
+	// Step B: Pause conv_int genuinely via empty Interrupt (`pauseReason == "user_interrupt"`).
+	if _, err := convInt.Submit(t.Context(), "trigger user_interrupt"); err != nil {
+		t.Fatalf("convInt.Submit: %v", err)
+	}
+	select {
+	case <-intEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for conv_int stream")
+	}
+	if _, err := convInt.Interrupt(t.Context(), InterruptOptions{}); err != nil {
+		t.Fatalf("convInt.Interrupt: %v", err)
+	}
+	close(intRelease)
+	if err := convInt.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("convInt.WhenIdle: %v", err)
+	}
+	snapInt, _ := convInt.Snapshot()
+	if strField(snapInt, "lifecycle") != string(records.LifecyclePaused) || strField(snapInt, "pauseReason") != string(records.PauseReasonUserInterrupt) {
+		t.Fatalf("expected conv_int paused(user_interrupt), got %v", snapInt)
+	}
+
+	// Step C: Burn tokens on main so confirmed session tokens > 50 (`maxSessionTokens` of both profiles!).
+	mainH, _ := reg.Get("main")
+	if _, err := mainH.Submit(t.Context(), "burn tokens over 50"); err != nil {
+		t.Fatalf("main.Submit: %v", err)
+	}
+	if err := mainH.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("main.WhenIdle: %v", err)
+	}
+
+	// Step D: Trigger genuine `quota_paused` on conv_quota (BoundaryCommit checks quota -> pauses immediately!).
+	if _, err := convQuota.Submit(t.Context(), "hit quota"); err != nil {
+		t.Fatalf("convQuota.Submit: %v", err)
+	}
+	if err := convQuota.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("convQuota.WhenIdle: %v", err)
+	}
+	snapQuota, _ := convQuota.Snapshot()
+	if strField(snapQuota, "lifecycle") != string(records.LifecyclePaused) || strField(snapQuota, "pauseReason") != string(records.PauseReasonQuotaPaused) {
+		t.Fatalf("expected conv_quota paused(quota_paused), got %v", snapQuota)
+	}
+
+	// 1. Single Resume on `quota_paused` MUST still reject with 429 session-token-quota-reached!
+	_, qErr := env.session.Resume(t.Context(), "conv_quota")
+	assertServiceErr(t, qErr, "session-token-quota-reached", 429)
+
+	// 2. Single Resume on `user_interrupt` MUST NOT reject with 429 even though session tokens >= 50!
+	resInt, err := env.session.Resume(t.Context(), "conv_int")
+	if err != nil {
+		t.Fatalf("Resume(user_interrupt) MUST NOT fail with quota error, got: %v", err)
+	}
+	if resInt.Status != "resumed" || resInt.Lifecycle != string(records.LifecycleActive) {
+		t.Fatalf("unexpected Resume(conv_int): %+v", resInt)
+	}
+	if err := convInt.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("convInt.WhenIdle after resume: %v", err)
+	}
+
+	// 3. Single Resume on `host_pause` MUST NOT reject with 429 even though session tokens >= 50!
+	// (Note: BoundaryCommit skips re-sampling when cached settle candidate settles via OnBeforeSettle!)
+	hostPauseActive.Store(false)
+	resHost, err := env.session.Resume(t.Context(), "conv_host")
+	if err != nil {
+		t.Fatalf("Resume(host_pause) MUST NOT fail with quota error, got: %v", err)
+	}
+	if resHost.Status != "resumed" || resHost.Lifecycle != string(records.LifecycleActive) {
+		t.Fatalf("unexpected Resume(conv_host): %+v", resHost)
+	}
+	if err := convHost.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("convHost.WhenIdle after resume: %v", err)
+	}
+
+	// 4. ResumeAll with ONLY `user_interrupt` + `host_pause` (no `quota_paused`) MUST SUCCEED
+	//    even while confirmed session tokens exceed `maxSessionTokens`!
+	// First clear conv_quota back to idle (cancel) so only user_interrupt + host_pause are paused.
+	if _, err := convQuota.Cancel(t.Context()); err != nil {
+		t.Fatalf("convQuota.Cancel: %v", err)
+	}
+	if err := env.session.Core().WithState(t.Context(), func(st *host.SessionState) error {
+		c1 := st.GetConversation("conv_int")
+		c1["lifecycle"] = string(records.LifecyclePaused)
+		c1["pauseReason"] = string(records.PauseReasonUserInterrupt)
+		c2 := st.GetConversation("conv_host")
+		c2["lifecycle"] = string(records.LifecyclePaused)
+		c2["pauseReason"] = string(records.PauseReasonHostPause)
+		_, cErr := env.session.Core().CommitWithTimelineLocked(st, []storage.Change{
+			{ID: records.ConversationKey("conv_int"), Value: c1},
+			{ID: records.ConversationKey("conv_host"), Value: c2},
+		}, host.CommitOptions{})
+		return cErr
+	}); err != nil {
+		t.Fatalf("re-pause conv_int and conv_host: %v", err)
+	}
+
+	allRes, err := env.session.ResumeAll(t.Context())
+	if err != nil {
+		t.Fatalf("ResumeAll on user_interrupt + host_pause MUST NOT fail with 429, got: %v", err)
+	}
+	if len(allRes) != 2 || allRes[0].ConversationID != "conv_host" || allRes[1].ConversationID != "conv_int" ||
+		allRes[0].Status != "resumed" || allRes[1].Status != "resumed" {
+		t.Fatalf("unexpected ResumeAll result: %+v", allRes)
+	}
+	if err := env.session.WhenIdle(t.Context()); err != nil {
+		t.Fatalf("WhenIdle after ResumeAll: %v", err)
+	}
 }

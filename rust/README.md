@@ -26,7 +26,7 @@ python3 scripts/check-package.py
 cargo clean   # clean local target/ while preserving Cargo.lock
 ```
 
-- `scripts/check-package.py`: runs `cargo package --locked` in an isolated `CARGO_TARGET_DIR`, verifies the `.crate` whitelist and all 8 prompt assets, and compiles out-of-tree consumer crates under both default features and `serde_json/preserve_order` (including 7 compile-time negative freeze assertions).
+- `scripts/check-package.py`: runs `cargo package --locked` in an isolated `CARGO_TARGET_DIR`, verifies the `.crate` whitelist and all 8 prompt assets, compiles the Rust Quickstart blocks extracted from both `README.md` (inside `.crate`) and `README.zh-CN.md`, and compiles out-of-tree consumer crates under both default features and `serde_json/preserve_order` (including 7 compile-time negative freeze assertions).
 
 ---
 
@@ -35,34 +35,35 @@ cargo clean   # clean local target/ while preserving Cargo.lock
 ```rust
 use serde_json::json;
 use solaris_agent::{
-    create_agent_server, define_profile, define_tool, AgentServerOptions, CreateSessionOptions,
-    ProfileOptions, ToolOptions,
+    AgentServerOptions, CreateSessionOptions, ProfileOptions, ToolOptions, create_agent_server,
+    define_profile, define_tool,
 };
 use std::sync::Arc;
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> solaris_agent::Result<()> {
-    let lookup_status = define_tool(
-        ToolOptions::new(
-            "lookup_status",
-            "Check health status of a target service",
-            json!({
-                "type": "object",
-                "properties": { "service": { "type": "string" } },
-                "required": ["service"]
-            }),
-            Arc::new(|args, _ctx| {
-                Box::pin(async move { Ok(json!({ "service": args["service"], "healthy": true })) })
-            }),
-        ),
-    )?;
+    let lookup_status = define_tool(ToolOptions::new(
+        "lookup_status",
+        "Check health status of a target service",
+        json!({
+            "type": "object",
+            "properties": { "service": { "type": "string" } },
+            "required": ["service"]
+        }),
+        Arc::new(|args, _ctx| {
+            Box::pin(async move { Ok(json!({ "service": args["service"], "healthy": true })) })
+        }),
+    ))?;
 
-    let profile = define_profile(
-        ProfileOptions::new("ops-assistant", "Verify service health before summarizing findings.", "openai/gpt-4o")
-            .with_allowed_models(["openai/gpt-4o"])
-            .with_tools(["lookup_status"]),
-    )?;
+    let mut profile_opts = ProfileOptions::new(
+        "ops-assistant",
+        "Verify service health before summarizing findings.",
+        "openai/gpt-4o",
+    );
+    profile_opts.models.allowed = Some(vec!["openai/gpt-4o".into()]);
+    profile_opts.tools = vec!["lookup_status".into()];
+    let profile = define_profile(profile_opts)?;
 
     let provider = json!({
         "id": "openai",
@@ -80,15 +81,19 @@ async fn main() -> solaris_agent::Result<()> {
     }));
 
     let server = create_agent_server(opts)?;
-    let session = server.create_session(CreateSessionOptions::new("ops-assistant")).await?;
+    let session = server
+        .create_session(CreateSessionOptions::new("ops-assistant"))
+        .await?;
 
-    let main_conv = session.conversations().get("main")?;
-    main_conv.submit("Check the payment gateway health", None).await?;
+    let main_conv = session.conversations().foreground()?;
+    main_conv
+        .submit("Check the payment gateway health", None)
+        .await?;
     session.when_idle(Some(Duration::from_secs(30))).await?;
 
     // close() releases in-process handles; persisted sessions remain openable via open_session()
-    session.close().await?;
-    server.close().await?;
+    session.close().await;
+    server.close().await;
     Ok(())
 }
 ```

@@ -560,12 +560,34 @@ export function submitDriverInterrupt(
   return applied;
 }
 
+/** Schedule post-cancel FIFO drain when preserved queued `followUp` directives remain on an idle conversation. */
+export function trySchedulePreservedDrain(ctx: DriverDrainContext): boolean {
+  const latest = ctx.host.getConversation(ctx.host.conversationId);
+  const shouldDrain =
+    latest !== undefined
+    && latest.lifecycle === 'idle'
+    && !ctx.host.sessionSignal.aborted
+    && ctx.pendingCancel === null
+    && !ctx.host.isClosing(ctx.host.conversationId)
+    && ctx.host.isCompatible()
+    && (
+      ctx.followUpQueue.length > 0
+      || loadQueuedPendingDirectives(ctx.host.records, latest.conversationId).length > 0
+    );
+  if (shouldDrain) {
+    scheduleDriverDrain(ctx);
+    return true;
+  }
+  return false;
+}
+
 /** Apply a `cancel` directive on this conversation (aborts stream + tools + turns; never closes `persistent` conversations). */
 export async function submitDriverCancel(
   ctx: DriverDrainContext,
   requestId: string,
   buildExtraChanges?: (conv: ConversationRecord) => readonly Change[],
   reclaimQueuedInputs = true,
+  deferDrain = false,
 ): Promise<{ cancelledInteractions: number }> {
   const conv = ctx.host.getConversation(ctx.host.conversationId);
   if (conv === undefined || ctx.host.isClosing(ctx.host.conversationId)) {
@@ -851,8 +873,11 @@ export async function submitDriverCancel(
 
   const cancelledInteractions = ctx.lastCancelledInteractions;
   ctx.pendingCancel = null;
+  const scheduledDrain = !deferDrain && !reclaimQueuedInputs && trySchedulePreservedDrain(ctx);
   ctx.host.onStateChanged?.();
-  ctx.wakeIdleWaiters();
+  if (!scheduledDrain) {
+    ctx.wakeIdleWaiters();
+  }
   return { cancelledInteractions };
 }
 

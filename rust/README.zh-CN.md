@@ -26,7 +26,7 @@ python3 scripts/check-package.py
 cargo clean   # 清理本项目 target/，保留 Cargo.lock
 ```
 
-- `scripts/check-package.py`：在独立 `CARGO_TARGET_DIR` 执行 `cargo package --locked`，校验 `.crate` 白名单与 8 份提示词资产，并在源码外分别以默认特性与 `serde_json/preserve_order` 特性构建独立 consumer crate（含 7 项编译期负向冻结断言）。
+- `scripts/check-package.py`：在独立 `CARGO_TARGET_DIR` 执行 `cargo package --locked`，校验 `.crate` 白名单与 8 份提示词资产，自动提取并编译 `.crate` 内 `README.md` 与 `README.zh-CN.md` 的快速上手代码块，并在源码外分别以默认特性与 `serde_json/preserve_order` 特性构建独立 consumer crate（含 7 项编译期负向冻结断言）。
 
 ---
 
@@ -35,34 +35,35 @@ cargo clean   # 清理本项目 target/，保留 Cargo.lock
 ```rust
 use serde_json::json;
 use solaris_agent::{
-    create_agent_server, define_profile, define_tool, AgentServerOptions, CreateSessionOptions,
-    ProfileOptions, ToolOptions,
+    AgentServerOptions, CreateSessionOptions, ProfileOptions, ToolOptions, create_agent_server,
+    define_profile, define_tool,
 };
 use std::sync::Arc;
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> solaris_agent::Result<()> {
-    let lookup_status = define_tool(
-        ToolOptions::new(
-            "lookup_status",
-            "查询目标服务健康状态",
-            json!({
-                "type": "object",
-                "properties": { "service": { "type": "string" } },
-                "required": ["service"]
-            }),
-            Arc::new(|args, _ctx| {
-                Box::pin(async move { Ok(json!({ "service": args["service"], "healthy": true })) })
-            }),
-        ),
-    )?;
+    let lookup_status = define_tool(ToolOptions::new(
+        "lookup_status",
+        "查询目标服务健康状态",
+        json!({
+            "type": "object",
+            "properties": { "service": { "type": "string" } },
+            "required": ["service"]
+        }),
+        Arc::new(|args, _ctx| {
+            Box::pin(async move { Ok(json!({ "service": args["service"], "healthy": true })) })
+        }),
+    ))?;
 
-    let profile = define_profile(
-        ProfileOptions::new("ops-assistant", "先核实服务状态，再给出简明结论。", "openai/gpt-4o")
-            .with_allowed_models(["openai/gpt-4o"])
-            .with_tools(["lookup_status"]),
-    )?;
+    let mut profile_opts = ProfileOptions::new(
+        "ops-assistant",
+        "先核实服务状态，再给出简明结论。",
+        "openai/gpt-4o",
+    );
+    profile_opts.models.allowed = Some(vec!["openai/gpt-4o".into()]);
+    profile_opts.tools = vec!["lookup_status".into()];
+    let profile = define_profile(profile_opts)?;
 
     let provider = json!({
         "id": "openai",
@@ -80,15 +81,17 @@ async fn main() -> solaris_agent::Result<()> {
     }));
 
     let server = create_agent_server(opts)?;
-    let session = server.create_session(CreateSessionOptions::new("ops-assistant")).await?;
+    let session = server
+        .create_session(CreateSessionOptions::new("ops-assistant"))
+        .await?;
 
-    let main_conv = session.conversations().get("main")?;
+    let main_conv = session.conversations().foreground()?;
     main_conv.submit("检查支付网关当前健康状态", None).await?;
     session.when_idle(Some(Duration::from_secs(30))).await?;
 
     // close() 仅释放进程内资源句柄，持久会话可随时通过 open_session() 重开
-    session.close().await?;
-    server.close().await?;
+    session.close().await;
+    server.close().await;
     Ok(())
 }
 ```

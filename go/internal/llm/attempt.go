@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,91 @@ import (
 )
 
 var errAttemptIdleTimeout = stderrors.New("llm: attempt stream-idle-timeout")
+
+// idleWatchdog enforces a single resettable streamIdleTimeoutMs timer across protocol.Stream
+// and stream.Next calls with monotonic generation guards so stale timer callbacks never fire
+// after Stop or Reset.
+type idleWatchdog struct {
+	mu       sync.Mutex
+	timeout  time.Duration
+	cancel   context.CancelCauseFunc
+	timer    *time.Timer
+	gen      uint64
+	active   bool
+	timedOut atomic.Bool
+}
+
+func newIdleWatchdog(timeoutMS uint64, cancel context.CancelCauseFunc) *idleWatchdog {
+	return &idleWatchdog{
+		timeout: time.Duration(timeoutMS) * time.Millisecond,
+		cancel:  cancel,
+	}
+}
+
+func (w *idleWatchdog) Start() {
+	if w == nil || w.timeout <= 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.gen++
+	gen := w.gen
+	w.active = true
+	w.timer = time.AfterFunc(w.timeout, func() { w.onFire(gen) })
+}
+
+func (w *idleWatchdog) Reset() {
+	if w == nil || w.timeout <= 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.active {
+		return
+	}
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.gen++
+	gen := w.gen
+	w.timer = time.AfterFunc(w.timeout, func() { w.onFire(gen) })
+}
+
+func (w *idleWatchdog) Stop() {
+	if w == nil || w.timeout <= 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.active = false
+	w.gen++
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+}
+
+func (w *idleWatchdog) onFire(gen uint64) {
+	w.mu.Lock()
+	if !w.active || w.gen != gen {
+		w.mu.Unlock()
+		return
+	}
+	w.active = false
+	w.timedOut.Store(true)
+	w.mu.Unlock()
+	w.cancel(errAttemptIdleTimeout)
+}
+
+func (w *idleWatchdog) TimedOut() bool {
+	if w == nil {
+		return false
+	}
+	return w.timedOut.Load()
+}
 
 // PartialUsage tracks cumulative 5-field usage and confirmed finalFields observed during
 // one streaming attempt so mid-stream failures, timeouts, and cancellations preserve partial usage.
@@ -143,25 +229,15 @@ func RunModelAttempt(
 	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 	defer cancelAttempt(nil)
 
-	armIdle := func() (*time.Timer, *atomic.Bool) {
-		var timedOut atomic.Bool
-		if req.StreamIdleTimeoutMS == 0 {
-			return nil, &timedOut
-		}
-		t := time.AfterFunc(time.Duration(req.StreamIdleTimeoutMS)*time.Millisecond, func() {
-			timedOut.Store(true)
-			cancelAttempt(errAttemptIdleTimeout)
-		})
-		return t, &timedOut
-	}
+	watchdog := newIdleWatchdog(req.StreamIdleTimeoutMS, cancelAttempt)
+	defer watchdog.Stop()
+	attemptCtx = wire.WithIdleReset(attemptCtx, watchdog.Reset)
 
-	openTimer, openTimedOut := armIdle()
+	watchdog.Start()
 	stream, err := protocol.Stream(attemptCtx, req)
-	if openTimer != nil {
-		openTimer.Stop()
-	}
+	watchdog.Stop()
 	if err != nil {
-		if openTimedOut.Load() || stderrors.Is(context.Cause(attemptCtx), errAttemptIdleTimeout) {
+		if watchdog.TimedOut() || stderrors.Is(context.Cause(attemptCtx), errAttemptIdleTimeout) {
 			if _, isModel := errors.AsModelError(err); isModel {
 				return partialOutcome(), err
 			}
@@ -179,16 +255,14 @@ func RunModelAttempt(
 	var doneEv *wire.ModelEvent
 
 	for {
-		nextTimer, nextTimedOut := armIdle()
+		watchdog.Start()
 		ev, nextErr := stream.Next(attemptCtx)
-		if nextTimer != nil {
-			nextTimer.Stop()
-		}
+		watchdog.Stop()
 		if nextErr != nil {
 			if stderrors.Is(nextErr, io.EOF) {
 				break
 			}
-			if nextTimedOut.Load() || stderrors.Is(context.Cause(attemptCtx), errAttemptIdleTimeout) {
+			if watchdog.TimedOut() || stderrors.Is(context.Cause(attemptCtx), errAttemptIdleTimeout) {
 				if _, isModel := errors.AsModelError(nextErr); isModel {
 					return partialOutcome(), nextErr
 				}

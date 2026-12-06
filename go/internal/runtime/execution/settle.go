@@ -1204,7 +1204,7 @@ func (d *ConversationTurnDriver) cancelTurn(turnID string, requestID string) err
 
 		if pc != nil && pc.BuildExtraChanges != nil && !pc.ExtraCommitted {
 			updatedConv := st.GetConversation(d.cid)
-			if extras := pc.BuildExtraChanges(updatedConv); len(extras) > 0 {
+			if extras := pc.BuildExtraChanges(updatedConv, st.Journal.Seq()+1); len(extras) > 0 {
 				if _, err := d.core.CommitWithTimelineLocked(st, extras, host.CommitOptions{}); err != nil {
 					return err
 				}

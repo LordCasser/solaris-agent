@@ -620,7 +620,7 @@ func (s *AgentServer) CreateSession(ctx context.Context, opts CreateSessionOptio
 		} else if j != nil {
 			_ = j.CloseWithoutPublish()
 		}
-		storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, paths, acquiredLock, dirCreated)
+		_ = storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, paths, acquiredLock, dirCreated)
 		acquiredLock = nil
 	}
 
@@ -1382,7 +1382,7 @@ func (s *AgentServer) ForkSession(
 		var snapshotOffset uint64
 		stateErr := existingSource.Core().WithState(ctx, func(st *host.SessionState) error {
 			// ZERO disk I/O inside WithState: resolve cut + snapshot offset purely from workingSet.
-			liveBusy := existingSource.IsBusyLocked(st) || st.HasAnyClosingConversations()
+			liveBusy := existingSource.IsInMemoryBusyLocked(st) || st.HasAnyClosingConversations()
 			ws := st.Journal.WorkingSet()
 			srcColdDrifted := st.ColdOpenDrifted
 			phase := surface.PhaseExecution
@@ -1687,7 +1687,7 @@ func (s *AgentServer) ForkSession(
 		if sess != nil {
 			_ = sess.CloseUnregisteredSync()
 		}
-		storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, destPaths, destLock, destDirCreated)
+		_ = storage.LockedCleanupSessionPaths(s.layout.SessionsRoot, destPaths, destLock, destDirCreated)
 		destLock = nil
 	}
 

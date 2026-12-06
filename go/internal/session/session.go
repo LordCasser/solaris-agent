@@ -372,11 +372,12 @@ func (s *Session) snapshotDrivers() []*execution.ConversationTurnDriver {
 
 // ==================== Zero-Polling Idle Awaiting ====================
 
-// IsBusyLocked reports whether the session currently has any active driver, background drain,
-// compaction, in-memory close barrier, in-flight sideband/probe, or active spawn reservation.
-// NEVER treats persisted unrecovered `subtree-close:*` records as in-memory busy work.
+// IsInMemoryBusyLocked reports whether the session currently has any active in-memory driver,
+// background drain, compaction, in-memory close barrier, in-flight sideband/probe, or active
+// spawn reservation.
+// NEVER treats persisted unrecovered records or `paused` conversations as in-memory busy work.
 // Caller MUST hold SessionCore.mu (`SessionCore.mu -> driversMu -> driver.mu`).
-func (s *Session) IsBusyLocked(st *host.SessionState) bool {
+func (s *Session) IsInMemoryBusyLocked(st *host.SessionState) bool {
 	if st == nil {
 		return false
 	}
@@ -401,6 +402,21 @@ func (s *Session) IsBusyLocked(st *host.SessionState) bool {
 	}
 	s.driversMu.Unlock()
 	return false
+}
+
+// IsBusyLocked reports whether the session currently has ANY active in-memory work, any closing
+// conversation barrier (in-memory or durable `subtree-close:*`), or any durable unfinished
+// journal work (`!IsPointReadyWithOverlayLocked(st, nil)`).
+// Used by quiescent-only mutations (`Rewind`, `Rebind`, online `DeleteSession`).
+// Caller MUST hold SessionCore.mu (`SessionCore.mu -> driversMu -> driver.mu`).
+func (s *Session) IsBusyLocked(st *host.SessionState) bool {
+	if st == nil {
+		return false
+	}
+	if s.IsInMemoryBusyLocked(st) || st.HasAnyClosingConversations() {
+		return true
+	}
+	return !s.core.IsPointReadyWithOverlayLocked(st, nil)
 }
 
 // isConversationBusyLocked reports whether a SINGLE conversation cid has active in-memory work
@@ -443,7 +459,7 @@ func (s *Session) WhenIdle(ctx context.Context) error {
 
 		var busy bool
 		err := s.core.WithState(ctx, func(st *host.SessionState) error {
-			busy = s.IsBusyLocked(st)
+			busy = s.IsInMemoryBusyLocked(st)
 			return nil
 		})
 		if err != nil {

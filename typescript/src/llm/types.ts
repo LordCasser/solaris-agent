@@ -45,6 +45,12 @@ export type ModelMessage =
 
 export type ModelTool = { name: string; description: string; parameters: unknown };
 
+export type ModelResponseFormat = {
+  readonly type: 'json_schema';
+  readonly name: string;
+  readonly schema: Record<string, unknown>;
+};
+
 export type ModelPayload = {
   model: string;
   /** Optional catalog model key (`<providerId>/<modelId>`) for unified same-origin reasoning gating across protocols & token estimation. */
@@ -56,11 +62,7 @@ export type ModelPayload = {
   /** Explicit tool choice override (`'none'` used by `conversation.sideband` to preserve Prefix KV Cache). */
   toolChoice?: 'auto' | 'none';
   /** Optional JSON Schema response format constraint for structured sideband / compaction outputs. */
-  responseFormat?: {
-    readonly type: 'json_schema';
-    readonly name: string;
-    readonly schema: Record<string, unknown>;
-  };
+  responseFormat?: ModelResponseFormat;
   maxOutputTokens: number;
   effort?: ReasoningEffort;
 };

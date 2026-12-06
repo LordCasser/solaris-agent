@@ -31,7 +31,7 @@ class ConversationHandle:
         rec = self._session.get_conversation(self.id)
         if rec is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": self.id})
-        return clone(rec)
+        return rec
 
     def messages(self) -> list[dict[str, Any]]:
         self._session._ensure_open()
@@ -215,11 +215,20 @@ class ConversationHandle:
             reclaim_queued_inputs=reclaim_queued_inputs,
         )
 
-    async def cancel(self, *, cascade_children: bool = True, request_id: str | None = None) -> dict[str, Any]:
-        return await self._session.cancel_conversation(
-            self.id,
-            cascade_children=cascade_children,
+    async def cancel(
+        self,
+        *,
+        cascade_children: bool = True,
+        reclaim_queued_inputs: bool = True,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._session.directive(
+            "cancel",
+            [],
+            conversation_id=self.id,
             request_id=request_id,
+            cascade_children=cascade_children,
+            reclaim_queued_inputs=reclaim_queued_inputs,
         )
 
     async def resume(self) -> dict[str, Any]:

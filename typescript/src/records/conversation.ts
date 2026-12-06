@@ -985,3 +985,107 @@ export function loadActiveSubtreeCloseIntents(records: ReadonlyMap<string, unkno
   }
   return out;
 }
+
+export const SUBTREE_REPARENT_PREFIX = 'subtree-reparent:';
+
+export type SubtreeReparentIntentStatus = 'reparenting' | 'completed';
+
+export type SubtreeReparentIntentRecord = {
+  readonly targetId: string;
+  readonly newParentId: string;
+  readonly newDepth: number;
+  readonly newRemainingDepth: number;
+  readonly maxDepthCeiling?: number;
+  readonly status: SubtreeReparentIntentStatus;
+  readonly updatedAt: string;
+};
+
+export function subtreeReparentKey(targetId: string): string {
+  return `${SUBTREE_REPARENT_PREFIX}${targetId}`;
+}
+
+export function subtreeReparentChange(record: SubtreeReparentIntentRecord): Change {
+  return { id: subtreeReparentKey(record.targetId), value: clone(record) };
+}
+
+export function subtreeReparentTombstoneChange(targetId: string): Change {
+  return { id: subtreeReparentKey(targetId), value: null };
+}
+
+export function parseSubtreeReparentRecord(
+  targetId: string,
+  value: unknown,
+): SubtreeReparentIntentRecord | null {
+  if (!isJsonObject(value)) return null;
+  if (value.status !== 'reparenting' && value.status !== 'completed') return null;
+  if (typeof value.newParentId !== 'string' || value.newParentId.length === 0) return null;
+  if (typeof value.newDepth !== 'number' || !Number.isSafeInteger(value.newDepth) || value.newDepth < 0) return null;
+  if (
+    typeof value.newRemainingDepth !== 'number'
+    || !Number.isSafeInteger(value.newRemainingDepth)
+    || value.newRemainingDepth < 0
+  ) {
+    return null;
+  }
+  if (
+    value.maxDepthCeiling !== undefined
+    && (typeof value.maxDepthCeiling !== 'number' || !Number.isSafeInteger(value.maxDepthCeiling) || value.maxDepthCeiling < 0)
+  ) {
+    return null;
+  }
+  if (typeof value.updatedAt !== 'string' || value.updatedAt.length === 0) return null;
+  const target = typeof value.targetId === 'string' && value.targetId.length > 0
+    ? value.targetId
+    : targetId;
+  if (target.length === 0) return null;
+  return {
+    targetId: target,
+    newParentId: value.newParentId,
+    newDepth: value.newDepth,
+    newRemainingDepth: value.newRemainingDepth,
+    ...(value.maxDepthCeiling === undefined ? {} : { maxDepthCeiling: value.maxDepthCeiling }),
+    status: value.status,
+    updatedAt: value.updatedAt,
+  };
+}
+
+/** O(1) index-backed check for any active (`status === 'reparenting'`) durable `subtree-reparent:*` intent on the branch. */
+export function hasActiveSubtreeReparentIntent(records: ReadonlyMap<string, unknown>): boolean {
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('subtree-reparent')) {
+      if (slot.meta.status === 'reparenting') return true;
+    }
+    return false;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith(SUBTREE_REPARENT_PREFIX)) continue;
+    const raw = records.get(key);
+    if (isJsonObject(raw) && raw.status === 'reparenting') return true;
+  }
+  return false;
+}
+
+/** Load all active (`status === 'reparenting'`) `SubtreeReparentIntentRecord`s on the branch. */
+export function loadActiveSubtreeReparentIntents(records: ReadonlyMap<string, unknown>): SubtreeReparentIntentRecord[] {
+  const out: SubtreeReparentIntentRecord[] = [];
+  const metaView = getBranchMetaView(records);
+  if (metaView !== undefined) {
+    for (const slot of metaView.lifecycleByKind('subtree-reparent')) {
+      if (slot.meta.status !== 'reparenting') continue;
+      const parsed = parseSubtreeReparentRecord(slot.meta.cid, records.get(slot.meta.id));
+      if (parsed !== null && parsed.status === 'reparenting') {
+        out.push(parsed);
+      }
+    }
+    return out;
+  }
+  for (const key of records.keys()) {
+    if (!key.startsWith(SUBTREE_REPARENT_PREFIX)) continue;
+    const parsed = parseSubtreeReparentRecord(key.slice(SUBTREE_REPARENT_PREFIX.length), records.get(key));
+    if (parsed !== null && parsed.status === 'reparenting') {
+      out.push(parsed);
+    }
+  }
+  return out;
+}

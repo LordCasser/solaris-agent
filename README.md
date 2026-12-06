@@ -106,10 +106,12 @@ TypeScript, Python, and Rust publish under `solaris-agent` (Python import `solar
 
 ### Minimal TypeScript Example
 
+*(When installed from the private GitHub Packages npm registry, replace `'solaris-agent'` with `'@lordcasser/solaris-agent'`; when installed from the release `.tgz` tarball, import `'solaris-agent'` directly.)*
+
 ```ts
 import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
 
-const lookupStatus = defineTool({
+const lookupStatus = defineTool<{ service: string }>({
   name: 'lookup_status',
   description: 'Check health status of a target service',
   parameters: {

@@ -14,7 +14,7 @@
 
 | 文件 | 功能说明 |
 | --- | --- |
-| [layout.go](layout.go) | `StorageLockScope`/`StorageLayout`/`StorageOptions`/`ResolvedStorageLayout`/`SessionPaths`、`ValidateAndResolveStorage`、`DetectStorageLayoutMismatch`、`ListSessionEntries`、有界首行预检及持锁清理 `LockedCleanupSessionPaths` |
+| [layout.go](layout.go) | `StorageLockScope`/`StorageLayout`/`StorageOptions`/`ResolvedStorageLayout`/`SessionPaths`、`ValidateAndResolveStorage`、`DetectStorageLayoutMismatch`、`ListSessionEntries`、有界首行预检及持锁清理 `LockedCleanupSessionPaths`（始终释锁并向上传播日志/核心数据删除错误为 `503 storage-failed`） |
 | [file_id_unix.go](file_id_unix.go) | Unix 平台基于 `syscall.Stat_t` `(Dev, Ino)` 的 `FileIdentity` 与 `ComputeFileIdentity` |
 | [file_id_other.go](file_id_other.go) | 非 Unix 平台基于规范小写路径的 `FileIdentity` 与 `ComputeFileIdentity` |
 | [sync_unix.go](sync_unix.go) | Unix 平台目录落盘原语 `SyncDir` |
@@ -25,15 +25,15 @@
 | [open_unix.go](open_unix.go) | 非 Windows 平台共享只读句柄打开辅助 `openReadOnlyShared` |
 | [open_windows.go](open_windows.go) | Windows 平台 `FILE_SHARE_READ \| WRITE \| DELETE` 共享只读句柄打开辅助 `openReadOnlyShared` |
 | [lock.go](lock.go) | `VolumeLock`、`AcquireLock`（双粒度 + 进程全局规范所有者表 + 8 次过期 inode 重试 + `createDir=false` 返 404）、幂等 `Release` 与持锁原子删目录 `RemoveDirUnderLock` |
-| [lock_unix.go](lock_unix.go) | Unix 平台 `SyscallConn()` + `unix.Flock(LOCK_EX\|LOCK_NB)` 与 `os.SameFile` 校验（POSIX 永不删活锁路径） |
-| [lock_windows.go](lock_windows.go) | Windows 平台 `SyscallConn()` + `windows.LockFileEx` 非阻塞排他锁 |
-| [lock_other.go](lock_other.go) | 兜底非 Unix/非 Windows 平台锁实现 |
+| [lock_unix.go](lock_unix.go) | Unix 平台 `SyscallConn()` + `unix.Flock(LOCK_EX\|LOCK_NB)`、`os.SameFile` 校验（POSIX 永不删活锁路径）与原子空目录删除 `RemoveEmptyDirOnly`（`unix.Rmdir` 绝不误删常规文件或符号链接） |
+| [lock_windows.go](lock_windows.go) | Windows 平台 `SyscallConn()` + `windows.LockFileEx` 非阻塞排他锁与仅删空目录 `RemoveEmptyDirOnly`（`os.Lstat` + `windows.RemoveDirectory`） |
+| [lock_other.go](lock_other.go) | 兜底非 Unix/非 Windows 平台锁实现与仅删空目录 `RemoveEmptyDirOnly` |
 | [response.go](response.go) | 内容寻址附件原子写与防符号链接 SHA-256 验签读（`WriteVerifiedArtifact`/`ReadVerifiedArtifact`/`ReadVerifiedArtifactFile`）、`ValidateContentBlock`、响应去重编解码与 O(1) 浅水合 `ReadRequestResult` |
 | [journal_codec.go](journal_codec.go) | `MaxRecordBytes`（1 MiB）、`Change`/`JournalLine`/`CommitBatch`、变更校验与值规范化、单行编码/严格解码、v7 首行资格判定及响应引用闭包提取 |
 | [journal_index.go](journal_index.go) | 可重建 v9 侧车索引（`IndexVersion = 9`、`ValidationFamily = "journal-v9"`、`RetainGenerations = 2`）、`RowMeta` 抽取与序列化、`manifest.json` 与 `g/<sha256>.idx` 分类/校验/发布/轮换清理及定位 `ReadAt` 辅助 |
 | [journal_meta.go](journal_meta.go) | 统一内存二级索引 `SecondaryMetaIndex`、纯存储无策略 `CalibrationSlot`、`MsgSlot` 与 O(本轮委派) `ActiveDelegationsByTurn` 增量维护 |
-| [journal_queries.go](journal_queries.go) | 零 `pread` 索引查询：`LoadTurnDelegations`、`LatestConfirmedTurnAttemptSample`、`ActiveCompactionCommitSeq`、`ResolveBranchCallsMeta`/`ResolveBranchRequestsMeta`/`ResolveAllBranchMessagesMeta`、`DeriveAdmittedDeferredOrder`、`FindLastCommittedTurnAnnouncedPoolJSON`、`LatestAttemptStatus`、`ProjectUsage`、`ComputeSummary` 与 `IsPointReadyWithOverlay` |
+| [journal_queries.go](journal_queries.go) | 零 `pread` 索引查询：`LoadTurnDelegations`、`LatestConfirmedTurnAttemptSample`、`ActiveCompactionCommitSeq`、`ResolveBranchCallsMeta`/`ResolveBranchRequestsMeta`/`ResolveAllBranchMessagesMeta`、`DeriveAdmittedDeferredOrder`、`FindLastCommittedTurnAnnouncedPoolJSON`、`LatestAttemptStatus`、`ProjectUsage`、`ComputeSummary` 与 `IsPointReadyWithOverlay`（含 `subtree-close:*` 与 `subtree-reparent:*` 活跃屏障阻断） |
 | [journal_replay.go](journal_replay.go) | 64 KiB 流式冷/尾重放、Schema v7 零副作用预检、暖前缀安装与 `GenerationMissing` 1 次重试、单行 SHA-256 校验 `ReadRecordAtSeq`（中段篡改返 `503` / 索引漂移自动 `fallbackToDense()` 自愈）、可写尾行修复与周期/强制派生发布 |
 | [journal.go](journal.go) | `Journal` 与 `JournalOpenOptions` 门面：`OpenJournal`、`OpenPinnedReadOnly`、`OpenPinnedReadOnlyFile`、`Append`（单行 `Write + Sync`）、校准槽位与委派桶同步以及 `Close` |
-| [fork.go](fork.go) | 存储层原子分叉：`ForkJournal`、`ResolveForkCut`、`RewriteForkJournal`、`MaterializeForkFiles`、`IsQuiescentWorkingSet` 与 `ReadFilePrefix` |
+| [fork.go](fork.go) | 存储层原子分叉：`ForkJournal`、`ResolveForkCut`、`RewriteForkJournal`（剥离 `subtree-reparent:*` 瞬态分块屏障防历史分叉残留）、`MaterializeForkFiles`、`IsQuiescentWorkingSet` 与 `ReadFilePrefix` |
 | [storage_test.go](storage_test.go) | 布局校验/错配/文件身份、双粒度锁（含真实子进程 flock 争用与并发删目录重试）、Schema v7 预检、CAS 防符号链接与篡改、日志篡改 `503`/暖索引漂移自愈/O(本轮委派)零 `pread`/无策略校准样本、只读半尾免疫及原子分叉全套单元测试 |

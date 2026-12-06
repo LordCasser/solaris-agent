@@ -271,6 +271,7 @@ export type InteractionStorePort = {
   readonly onInteraction?: InteractionHook;
   commitChanges(changes: readonly Change[]): number;
   runWithLock<T>(fn: () => Promise<T>): Promise<T>;
+  isConversationClosedOrClosing?(conversationId: string): boolean;
   onSettled?(record: InteractionRecord): void;
   onChanged?(conversationId: string): void;
 };
@@ -629,6 +630,13 @@ export class InteractionChannelImpl implements InteractionChannel {
         });
       }
 
+      if (this.port.isConversationClosedOrClosing?.(current.conversationId) === true) {
+        throw new ServiceError('conversation-closed', 409, {
+          conversationId: current.conversationId,
+          interactionId,
+        });
+      }
+
       if (expired(current.expiresAt)) {
         const expiredRecord: InteractionRecord = {
           ...current,
@@ -754,6 +762,9 @@ export class InteractionChannelImpl implements InteractionChannel {
   private armTimer(record: InteractionRecord): void {
     if (this.closed) return;
     this.clearTimer(record.interactionId);
+    if (this.port.isConversationClosedOrClosing?.(record.conversationId) === true) {
+      return;
+    }
     const remaining = millisecondsUntil(record.expiresAt);
     if (remaining <= 0) {
       void runDetachedFromCommitLock(() => this.expireInteraction(record.interactionId));
@@ -798,6 +809,10 @@ export class InteractionChannelImpl implements InteractionChannel {
         if (this.closed) return;
         const current = this.records.get(interactionId);
         if (current === undefined || current.status !== 'pending') return;
+        if (this.port.isConversationClosedOrClosing?.(current.conversationId) === true) {
+          this.clearTimer(interactionId);
+          return;
+        }
         if (!expired(current.expiresAt)) {
           this.armTimer(current);
           return;

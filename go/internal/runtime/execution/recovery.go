@@ -27,6 +27,9 @@ import (
 //   - Converges incomplete `subtree-close:<targetId>` barriers via BFS (STRICTLY preserving
 //     `persistent` children of an auto-closed `ephemeral` parent, while converging explicit
 //     `subtree-close:<targetId>` subtrees!).
+//   - Converges incomplete `subtree-reparent:<targetId>` barriers via idempotent BFS semilattice
+//     tightening (`newDepth = parentDepth + 1`, `newRem = min(oldRem, parentRem - 1, ownMax)`),
+//     skipping already-matching nodes and tombstoning the barrier strictly in the final batch.
 //   - Partitions pending `interaction:*` records: closed -> cancelled, overdue -> expired, alive -> preserved.
 //   - Classifies orphan running `call:*` records (3-state):
 //   - `!dispatchStarted` -> `not-executed` (`interrupted-by-crash`);
@@ -132,6 +135,124 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 				cid := cmp.Or(strField(obj, "conversationId"), strings.TrimPrefix(key, records.ConversationPrefix))
 				if cid != "" {
 					allClosedOrClosing[cid] = struct{}{}
+				}
+			}
+		}
+
+		// 1a.5. Discover incomplete durable `subtree-reparent:<targetId>` barriers (`status == "reparenting"`)
+		// left by a crash after Batch 1 before Final Batch, running 100% idempotent BFS semilattice
+		// tightening (`newDepth = parentDepth + 1`, `newRem = min(oldRem, parentRem - 1, ownMax)`),
+		// skipping any node whose depth/remainingDepth already match.
+		type reparentPatch struct {
+			newParentID string
+			hasParent   bool
+			newDepth    uint64
+			newRem      uint64
+		}
+		activeReparents := records.ActiveSubtreeReparents(ws)
+		incompleteReparentIDs := make([]string, 0, len(activeReparents))
+		reparentUpdates := make(map[string]reparentPatch)
+		var reparentBFSOrder []string
+		if len(activeReparents) > 0 {
+			type repBFSItem struct {
+				cid         string
+				parentRem   uint64
+				parentDepth uint64
+			}
+			effectiveRem := make(map[string]uint64)
+			for _, entry := range activeReparents {
+				targetID := entry.TargetID
+				incompleteReparentIDs = append(incompleteReparentIDs, targetID)
+				targetRec := st.GetConversation(targetID)
+				if targetRec == nil {
+					continue
+				}
+				newParentID := strField(entry.Record, "newParentId")
+				targetDepth, okDepth := u64Field(entry.Record, "newDepth")
+				if !okDepth {
+					targetDepth, _ = u64Field(targetRec, "depth")
+				}
+				targetRem, okRem := u64Field(entry.Record, "newRemainingDepth")
+				if !okRem {
+					targetRem, _ = u64Field(targetRec, "remainingDepth")
+				}
+				effectiveRem[targetID] = targetRem
+
+				curParent := strField(targetRec, "parentId")
+				curDepth, _ := u64Field(targetRec, "depth")
+				curRem, _ := u64Field(targetRec, "remainingDepth")
+				if (newParentID != "" && curParent != newParentID) || curDepth != targetDepth || curRem != targetRem {
+					if _, existed := reparentUpdates[targetID]; !existed {
+						reparentBFSOrder = append(reparentBFSOrder, targetID)
+					}
+					reparentUpdates[targetID] = reparentPatch{
+						newParentID: newParentID,
+						hasParent:   newParentID != "",
+						newDepth:    targetDepth,
+						newRem:      targetRem,
+					}
+				}
+
+				queue := []repBFSItem{{
+					cid:         targetID,
+					parentRem:   targetRem,
+					parentDepth: targetDepth,
+				}}
+				seenRep := map[string]struct{}{targetID: {}}
+				for len(queue) > 0 {
+					cur := queue[0]
+					queue = queue[1:]
+					for _, child := range collaboration.ChildrenOfInRecords(ws, cur.cid, true) {
+						chID := strField(child, "conversationId")
+						if chID == "" {
+							continue
+						}
+						if _, dup := seenRep[chID]; dup {
+							continue
+						}
+						seenRep[chID] = struct{}{}
+
+						newDepth := cur.parentDepth + 1
+						oldRem, hasEff := effectiveRem[chID]
+						if !hasEff {
+							oldRem, _ = u64Field(child, "remainingDepth")
+						}
+						var parentBudget uint64
+						if cur.parentRem > 0 {
+							parentBudget = cur.parentRem - 1
+						}
+						newRem := min(oldRem, parentBudget)
+						if st.Surface != nil {
+							if prof := st.Surface.ProfileMap[strField(child, "profileKey")]; prof != nil {
+								var ownMax uint64
+								if prof.Delegation != nil {
+									ownMax = uint64(prof.Delegation.MaxDepth)
+								}
+								newRem = min(newRem, ownMax)
+							}
+						}
+						effectiveRem[chID] = newRem
+
+						chDepth, _ := u64Field(child, "depth")
+						chRem, _ := u64Field(child, "remainingDepth")
+						if chDepth != newDepth || chRem != newRem {
+							prev, existed := reparentUpdates[chID]
+							if !existed {
+								reparentBFSOrder = append(reparentBFSOrder, chID)
+							}
+							reparentUpdates[chID] = reparentPatch{
+								newParentID: prev.newParentID,
+								hasParent:   prev.hasParent,
+								newDepth:    newDepth,
+								newRem:      newRem,
+							}
+						}
+						queue = append(queue, repBFSItem{
+							cid:         chID,
+							parentRem:   newRem,
+							parentDepth: newDepth,
+						})
+					}
 				}
 			}
 		}
@@ -308,22 +429,51 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 			recoveryClosedTargets[cid] = struct{}{}
 		}
 
-		// Iterate deterministically over all conversations in workingSet.
-		var convIDs []string
+		// Iterate deterministically over all conversations in workingSet, placing reparent-converged
+		// nodes first in strict BFS order so even a mid-recovery crash converges shallower nodes first.
+		var rawConvIDs []string
+		convIDSet := make(map[string]struct{})
 		for key := range ws {
 			if cid, ok := strings.CutPrefix(key, records.ConversationPrefix); ok && cid != "" {
+				rawConvIDs = append(rawConvIDs, cid)
+				convIDSet[cid] = struct{}{}
+			}
+		}
+		slices.Sort(rawConvIDs)
+		convIDs := make([]string, 0, len(rawConvIDs))
+		addedConvIDs := make(map[string]struct{}, len(rawConvIDs))
+		for _, rcid := range reparentBFSOrder {
+			if _, exists := convIDSet[rcid]; exists {
+				if _, dup := addedConvIDs[rcid]; !dup {
+					convIDs = append(convIDs, rcid)
+					addedConvIDs[rcid] = struct{}{}
+				}
+			}
+		}
+		for _, cid := range rawConvIDs {
+			if _, dup := addedConvIDs[cid]; !dup {
 				convIDs = append(convIDs, cid)
 			}
 		}
-		slices.Sort(convIDs)
 
 		for _, cid := range convIDs {
+			patch, hasReparent := reparentUpdates[cid]
 			if _, isLive := liveRunning[cid]; isLive {
 				if conv := st.GetConversation(cid); conv != nil {
 					if strField(conv, "lifecycle") == string(records.LifecycleActive) {
 						if tid := strField(conv, "activeTurnId"); tid != "" {
 							liveDelegatorTurns[[2]string{cid, tid}] = struct{}{}
 						}
+					}
+					if hasReparent {
+						if patch.hasParent {
+							conv["parentId"] = patch.newParentID
+						}
+						conv["depth"] = patch.newDepth
+						conv["remainingDepth"] = patch.newRem
+						conv["updatedAt"] = stamp
+						phase3Settlements = append(phase3Settlements, conversationChange(conv))
+						recoveredConvSet[cid] = struct{}{}
 					}
 				}
 				continue
@@ -332,6 +482,17 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 			conv := st.GetConversation(cid)
 			if conv == nil {
 				continue
+			}
+			convChanged := false
+			if hasReparent {
+				if patch.hasParent {
+					conv["parentId"] = patch.newParentID
+				}
+				conv["depth"] = patch.newDepth
+				conv["remainingDepth"] = patch.newRem
+				conv["updatedAt"] = stamp
+				convChanged = true
+				recoveredConvSet[cid] = struct{}{}
 			}
 
 			origLC := records.ConversationLifecycle(strField(conv, "lifecycle"))
@@ -374,7 +535,6 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 			}
 
 			hasPaired := len(pairedMsgs) > 0
-			convChanged := false
 			if hasPaired {
 				convChanged = true
 				recoveredConvSet[cid] = struct{}{}
@@ -638,6 +798,15 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 					StartedAt:            cmp.Or(strField(existing, "startedAt"), stamp),
 					CompletedAt:          stamp,
 				},
+			})
+		}
+
+		// Tombstone all lingering durable `subtree-reparent:<targetId>` barriers strictly in FinalOnlyChanges
+		// AFTER all BFS descendant updates have been durably committed in <= 512 KiB chunks!
+		for _, reparentTarget := range incompleteReparentIDs {
+			finalOnlyChanges = append(finalOnlyChanges, storage.Change{
+				ID:    records.SubtreeReparentKey(reparentTarget),
+				Value: nil,
 			})
 		}
 

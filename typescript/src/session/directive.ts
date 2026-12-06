@@ -151,37 +151,48 @@ export async function executeSessionDirective(
       }
 
       // Cancel strict descendants bottom-up when `cascadeChildren` is enabled (default true) without closing persistent descendants.
-      if (cascadeChildren) {
-        const descendants = ctx.registry.subtreeIds(conversationId).filter(id => id !== conversationId).reverse();
-        for (const cid of descendants) {
-          const rec = ctx.registry.peek(cid);
-          if (rec === undefined || rec.lifecycle === 'closed' || ctx.isClosing(cid)) continue;
-          await ctx.ensureDriver(cid).submitCancel(newRef(), undefined, true);
+      const deferredDrainDrivers: ConversationTurnDriver[] = [];
+      let capturedOutcome: DirectiveResult | null = null;
+      try {
+        if (cascadeChildren) {
+          const descendants = ctx.registry.subtreeIds(conversationId).filter(id => id !== conversationId).reverse();
+          for (const cid of descendants) {
+            const rec = ctx.registry.peek(cid);
+            if (rec === undefined || rec.lifecycle === 'closed' || ctx.isClosing(cid)) continue;
+            const driver = ctx.ensureDriver(cid);
+            await driver.submitCancel(newRef(), undefined, reclaimQueued, { deferDrain: !reclaimQueued });
+            if (!reclaimQueued) {
+              deferredDrainDrivers.push(driver);
+            }
+          }
+        }
+
+        // Cancel target conversation AND persist directive idempotency record in ONE atomic commit batch.
+        await ctx.ensureDriver(conversationId).submitCancel(
+          requestId,
+          nextConv => {
+            const res: DirectiveResult = {
+              control,
+              conversationId,
+              requestId,
+              branchId: nextConv.activeBranchId,
+              accepted: true,
+              lifecycle: nextConv.lifecycle,
+              binding: nextConv.activeBinding,
+            };
+            capturedOutcome = res;
+            return [{
+              id: idemKey,
+              value: { requestId, control, fingerprint, result: res, createdAt: now() },
+            }];
+          },
+          reclaimQueued,
+        );
+      } finally {
+        for (const driver of deferredDrainDrivers) {
+          driver.schedulePreservedDrainAfterCancel();
         }
       }
-
-      // Cancel target conversation AND persist directive idempotency record in ONE atomic commit batch.
-      let capturedOutcome: DirectiveResult | null = null;
-      await ctx.ensureDriver(conversationId).submitCancel(
-        requestId,
-        nextConv => {
-          const res: DirectiveResult = {
-            control,
-            conversationId,
-            requestId,
-            branchId: nextConv.activeBranchId,
-            accepted: true,
-            lifecycle: nextConv.lifecycle,
-            binding: nextConv.activeBinding,
-          };
-          capturedOutcome = res;
-          return [{
-            id: idemKey,
-            value: { requestId, control, fingerprint, result: res, createdAt: now() },
-          }];
-        },
-        reclaimQueued,
-      );
       if (capturedOutcome !== null) return capturedOutcome;
       const latest = ctx.registry.get(conversationId)!;
       return {

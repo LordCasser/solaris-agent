@@ -6,7 +6,7 @@
 import type { ProviderType } from '../definitions/provider.js';
 import { wireAnthropicMessagesInput } from './anthropicMessages.js';
 import { wireOpenaiResponsesInput } from './openaiResponses.js';
-import { hasLiveImagePart, liveImagePart } from './projection.js';
+import { estimableImagePart, hasEstimableImagePart } from './projection.js';
 import { wireInput } from './protocol.js';
 import type { ModelMessage, ModelPayload } from './types.js';
 
@@ -42,24 +42,24 @@ export function estimateInputTokens(
   protocol: ProviderType = 'chat-completions',
 ): number {
   let imageTokens = 0;
-  let sawLiveImage = false;
+  let sawEstimableImage = false;
   for (const msg of payload.messages) {
-    if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasLiveImagePart(msg.parts)) {
-      sawLiveImage = true;
+    if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasEstimableImagePart(msg.parts)) {
+      sawEstimableImage = true;
       for (const part of msg.parts!) {
-        const img = liveImagePart(part);
+        const img = estimableImagePart(part);
         if (img !== null) {
           imageTokens += estimateImagePartTokens(img.width, img.height);
         }
       }
     }
   }
-  const effectivePayload: ModelPayload = !sawLiveImage
+  const effectivePayload: ModelPayload = !sawEstimableImage
     ? payload
     : {
         ...payload,
         messages: payload.messages.map((msg): ModelMessage => {
-          if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasLiveImagePart(msg.parts)) {
+          if ((msg.role === 'user' || msg.role === 'tool' || msg.role === 'event') && hasEstimableImagePart(msg.parts)) {
             const { parts: _parts, ...rest } = msg;
             return rest as ModelMessage;
           }

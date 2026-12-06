@@ -1085,6 +1085,16 @@ function listTarEntries(tgzPath) {
   return names;
 }
 
+function extractTypeScriptBlocks(markdown) {
+  const blocks = [];
+  const fenceRe = /```(?:ts|typescript)\r?\n([\s\S]*?)```/g;
+  let match;
+  while ((match = fenceRe.exec(markdown)) !== null) {
+    blocks.push(match[1]);
+  }
+  return blocks;
+}
+
 const workDir = mkdtempSync(join(tmpdir(), 'solaris-pkg-check-'));
 try {
   const packOut = run('npm', ['pack', '--pack-destination', workDir], packageDir).trim();
@@ -1137,6 +1147,56 @@ try {
   const tscBin = join(packageDir, 'node_modules', '.bin', 'tsc');
   run(tscBin, ['-p', join(consumerDir, 'tsconfig.json'), '--noEmit'], consumerDir);
 
+  // Compile every TypeScript Quickstart block shipped inside the tarball's README.md & README.zh-CN.md
+  // (plus root monorepo README.md & README.zh-CN.md when present) under `--strict`.
+  const readmeFiles = [];
+  const installedPkgRoot = join(consumerDir, 'node_modules', 'solaris-agent');
+  const readmeTargets = [
+    ['pkg-readme-en', join(installedPkgRoot, 'README.md'), true],
+    ['pkg-readme-zh', join(installedPkgRoot, 'README.zh-CN.md'), true],
+  ];
+  const repoRoot = resolve(packageDir, '..');
+  for (const [label, fileName] of [
+    ['root-readme-en', 'README.md'],
+    ['root-readme-zh', 'README.zh-CN.md'],
+  ]) {
+    const candidate = join(repoRoot, fileName);
+    if (existsSync(candidate)) {
+      readmeTargets.push([label, candidate, false]);
+    }
+  }
+  for (const [label, filePath, required] of readmeTargets) {
+    const md = readFileSync(filePath, 'utf8');
+    const blocks = extractTypeScriptBlocks(md).filter(
+      code => code.includes("'solaris-agent'") || code.includes('"solaris-agent"'),
+    );
+    if (required) {
+      assert.ok(blocks.length >= 1, `expected at least one TypeScript Quickstart block importing 'solaris-agent' in ${filePath}`);
+    }
+    for (let i = 0; i < blocks.length; i += 1) {
+      const outName = `${label}-${i + 1}.ts`;
+      writeFileSync(join(consumerDir, outName), blocks[i]);
+      readmeFiles.push(outName);
+    }
+  }
+  writeFileSync(
+    join(consumerDir, 'tsconfig.readme.json'),
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2024',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        strict: true,
+        noEmit: true,
+        skipLibCheck: true,
+        types: ['node'],
+        typeRoots: [join(packageDir, 'node_modules', '@types')],
+      },
+      include: readmeFiles,
+    }),
+  );
+  run(tscBin, ['-p', join(consumerDir, 'tsconfig.readme.json'), '--noEmit'], consumerDir);
+
   const indexDts = readFileSync(join(consumerDir, 'node_modules', 'solaris-agent', 'dist', 'src', 'index.d.ts'), 'utf8');
   for (const forbiddenExport of [
     'CreateConversationOptions',
@@ -1154,7 +1214,7 @@ try {
     assert.equal(new RegExp(`\\b${forbiddenExport}\\b`).test(indexDts), false, `index.d.ts MUST NOT export internal/legacy symbol: ${forbiddenExport}`);
   }
 
-  console.log(`package-check passed (${entries.length} tarball entries, ${REQUIRED_PROMPT_ASSETS.length} prompt assets, ESM + strict TS consumer verified)`);
+  console.log(`package-check passed (${entries.length} tarball entries, ${REQUIRED_PROMPT_ASSETS.length} prompt assets, ${readmeFiles.length} packaged README TS blocks, ESM + strict TS consumer verified)`);
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

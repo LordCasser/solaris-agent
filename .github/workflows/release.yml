@@ -144,12 +144,21 @@ jobs:
           cp typescript/README.md typescript/README.zh-CN.md typescript/LICENSE "$STAGE_DIR/"
           node -e '
             const fs = require("node:fs");
+            const stageDir = process.argv[1];
             const pkg = JSON.parse(fs.readFileSync("typescript/package.json", "utf8"));
             pkg.name = "@lordcasser/solaris-agent";
             pkg.publishConfig = { registry: "https://npm.pkg.github.com" };
             delete pkg.scripts;
             delete pkg.devDependencies;
-            fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
+            fs.writeFileSync(stageDir + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
+            for (const readme of ["README.md", "README.zh-CN.md"]) {
+              const p = stageDir + "/" + readme;
+              const content = fs.readFileSync(p, "utf8").replaceAll(
+                "from '\''solaris-agent'\''",
+                "from '\''@lordcasser/solaris-agent'\''",
+              );
+              fs.writeFileSync(p, content);
+            }
           ' "$STAGE_DIR"
           test -f "$STAGE_DIR/dist/src/index.js"
           test -f "$STAGE_DIR/dist/src/index.d.ts"
@@ -227,14 +236,97 @@ jobs:
           \`\`\`
           EOF
           cat release-notes.md
-      - name: Create or update private GitHub Release
+      - name: Create or verify private GitHub Release (immutable assets)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build-and-verify.outputs.release_tag }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/sdk/* --clobber
-            gh release edit "$RELEASE_TAG" --title "Solaris Agent ${RELEASE_TAG}" --notes-file release-notes.md
+            python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          tag = os.environ["RELEASE_TAG"]
+          local_dir = Path("dist/sdk")
+          local_files = sorted(p for p in local_dir.iterdir() if p.is_file())
+          assert local_files, "dist/sdk is empty"
+
+          def sha256_file(path: Path) -> str:
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "assets"],
+                  text=True,
+              )
+          )
+          remote_assets = {a["name"]: a for a in meta.get("assets", [])}
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_dir = Path(tmp)
+              published_manifest: dict[str, str] | None = None
+              if "SHA256SUMS.txt" in remote_assets:
+                  subprocess.check_call(
+                      ["gh", "release", "download", tag, "-p", "SHA256SUMS.txt", "-D", str(tmp_dir)]
+                  )
+                  published_manifest = {}
+                  for line in (tmp_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+                      line = line.strip()
+                      if not line:
+                          continue
+                      digest, fname = line.split(None, 1)
+                      published_manifest[fname.lstrip("*").strip()] = digest.lower()
+
+              def remote_sha256(name: str) -> str:
+                  raw_digest = remote_assets[name].get("digest") or ""
+                  if raw_digest.startswith("sha256:"):
+                      return raw_digest.removeprefix("sha256:").lower()
+                  dl_dir = tmp_dir / "dl"
+                  dl_dir.mkdir(exist_ok=True)
+                  subprocess.check_call(
+                      ["gh", "release", "download", tag, "-p", name, "-D", str(dl_dir), "--clobber"]
+                  )
+                  return sha256_file(dl_dir / name)
+
+              to_upload: list[Path] = []
+              for local_path in local_files:
+                  name = local_path.name
+                  local_digest = sha256_file(local_path)
+                  if name in remote_assets:
+                      existing_digest = remote_sha256(name)
+                      if existing_digest != local_digest:
+                          sys.stderr.write(
+                              f"ERROR: Refusing to overwrite immutable release asset {name!r} on {tag}: "
+                              f"published={existing_digest} != rebuilt={local_digest}. "
+                              "Re-run recovery must reuse original artifacts or bump to a new version.\n"
+                          )
+                          sys.exit(1)
+                      print(f"SKIP {name}: already published on {tag} with identical SHA-256 ({existing_digest})")
+                      continue
+
+                  if published_manifest is not None:
+                      expected = published_manifest.get(name)
+                      if expected is None or expected != local_digest:
+                          sys.stderr.write(
+                              f"ERROR: Refusing to upload missing asset {name!r} on {tag}: "
+                              f"manifest_expected={expected!r} != rebuilt={local_digest}.\n"
+                          )
+                          sys.exit(1)
+                  to_upload.append(local_path)
+
+              if to_upload:
+                  subprocess.check_call(
+                      ["gh", "release", "upload", tag, *(str(p) for p in to_upload)]
+                  )
+                  print(f"UPLOADED missing immutable assets on {tag}: {[p.name for p in to_upload]}")
+              else:
+                  print(f"OK: Release {tag} already has all assets verified; nothing overwritten.")
+          PY
           else
             gh release create "$RELEASE_TAG" dist/sdk/* \
               --title "Solaris Agent ${RELEASE_TAG}" \

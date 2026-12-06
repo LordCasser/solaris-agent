@@ -31,6 +31,7 @@ import {
 import { computeBudgetWithRaw } from '../context/request.js';
 import type { ContextUnit } from '../context/units.js';
 import {
+  buildSidebandResponseFormat,
   runConversationSideband,
   type SidebandExplicitFlags,
   type SidebandPort,
@@ -214,6 +215,7 @@ function fitCompactionSnapshotToBudget(params: {
   );
   const hasTools = toolsMode === 'inherit' && snapshot.lockedTools.length > 0;
   const bindingHash = modelBindingHash(modelChoice.model, modelChoice.provider, modelChoice.entry);
+  const responseFormat = buildSidebandResponseFormat('compaction', COMPACTION_PLAN_SCHEMA);
 
   const testPrefix = (k: number): { readonly fits: boolean; readonly messages: readonly ModelMessage[] } => {
     const prefixUnits = snapshot.units.slice(0, k);
@@ -228,6 +230,7 @@ function fitCompactionSnapshotToBudget(params: {
       headroomOverride: port.headroomTokens,
       messages,
       ...(hasTools ? { tools: snapshot.lockedTools, toolChoice: 'none' as const } : {}),
+      ...(responseFormat === undefined ? {} : { responseFormat }),
       ...(modelChoice.effort === undefined ? {} : { effort: modelChoice.effort }),
       activeModelKey: modelChoice.model,
       activeModelBindingHash: bindingHash,

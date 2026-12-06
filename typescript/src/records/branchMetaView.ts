@@ -79,7 +79,8 @@ export type LifecycleMetaKind =
   | 'pending-directive'
   | 'conversation'
   | 'delegation'
-  | 'subtree-close';
+  | 'subtree-close'
+  | 'subtree-reparent';
 
 export type LifecycleMeta = {
   readonly id: string;

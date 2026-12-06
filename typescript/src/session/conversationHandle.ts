@@ -157,7 +157,7 @@ export function createConversationHandle(
     toolFactsByRefs: (callRefs, options) => ctx.toolFactsByRefs(conversationId, callRefs, options),
     rawMessages: () => {
       ctx.requireOpen();
-      return loadConversationMessages(ctx.getBranchRecords(), conversationId);
+      return clone(loadConversationMessages(ctx.getBranchRecords(), conversationId));
     },
     turns: () => ctx.turns(conversationId),
     activity: () => ctx.activity(conversationId),
@@ -170,7 +170,8 @@ export function createConversationHandle(
     listTools: filter => ctx.listTools(conversationId, filter),
     activeCompactionView: () => {
       ctx.requireOpen();
-      return ctx.activeCompactionViewOf(conversationId);
+      const view = ctx.activeCompactionViewOf(conversationId);
+      return view === null ? null : clone(view);
     },
     whenIdle: () => ctx.waitConversationIdle(conversationId),
     resume: () => ctx.resume(conversationId),

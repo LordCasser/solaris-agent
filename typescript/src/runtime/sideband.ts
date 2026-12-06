@@ -15,7 +15,7 @@ import {
   runAttempt,
   succeededAttempt,
 } from '../llm/attempt.js';
-import type { ModelMessage, ModelResult, ModelTool, ProviderProtocol, Usage } from '../llm/types.js';
+import type { ModelMessage, ModelResponseFormat, ModelResult, ModelTool, ProviderProtocol, Usage } from '../llm/types.js';
 import type { Change } from '../records/change.js';
 import {
   compactionViewChange,
@@ -49,6 +49,19 @@ import { resolveModelMessagesModalities } from './tools/imageArtifact.js';
 import { argumentViolation, type Schema } from './tools/schema.js';
 
 export { foldToolHistoryToPlainText };
+
+/** Build the wire `responseFormat` shared identically by sideband budget estimation, compaction prefix fitting, and dispatch. */
+export function buildSidebandResponseFormat(
+  kind: string,
+  outputSchema: Record<string, unknown> | undefined,
+): ModelResponseFormat | undefined {
+  if (outputSchema === undefined) return undefined;
+  return {
+    type: 'json_schema',
+    name: kind.replace(/[^A-Za-z0-9_-]/g, '_') || 'sideband_output',
+    schema: clone(outputSchema),
+  };
+}
 
 // ==================== Sealed Single-Use SidebandCommit ====================
 
@@ -412,6 +425,7 @@ export async function runConversationSideband<TOutput = string>(
         ? 'probe'
         : 'sideband';
     const bindingHash = modelBindingHash(modelChoice.model, modelChoice.provider, modelChoice.entry);
+    const responseFormat = buildSidebandResponseFormat(spec.kind, spec.outputSchema);
     const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
       entry: modelChoice.entry,
       protocol: modelChoice.provider.type,
@@ -419,6 +433,7 @@ export async function runConversationSideband<TOutput = string>(
       headroomOverride: port.headroomTokens,
       messages,
       ...(hasTools ? { tools: snapshot.lockedTools, toolChoice: 'none' as const } : {}),
+      ...(responseFormat === undefined ? {} : { responseFormat }),
       ...(modelChoice.effort === undefined ? {} : { effort: modelChoice.effort }),
       activeModelKey: modelChoice.model,
       activeModelBindingHash: bindingHash,
@@ -441,15 +456,7 @@ export async function runConversationSideband<TOutput = string>(
       ...(modelChoice.effort === undefined ? {} : { effort: modelChoice.effort }),
       messages,
       ...(hasTools ? { tools: snapshot.lockedTools, toolChoice: 'none' as const } : {}),
-      ...(spec.outputSchema === undefined
-        ? {}
-        : {
-            responseFormat: {
-              type: 'json_schema' as const,
-              name: spec.kind.replace(/[^A-Za-z0-9_-]/g, '_') || 'sideband_output',
-              schema: clone(spec.outputSchema),
-            },
-          }),
+      ...(responseFormat === undefined ? {} : { responseFormat }),
       budget,
       compactionViewId: snapshot.activeCompactionView?.viewId ?? null,
       createdAt: startedAt,

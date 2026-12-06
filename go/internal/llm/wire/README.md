@@ -21,5 +21,5 @@
 | [diagnostics.go](diagnostics.go) | 纯 no-op 默认诊断槽、`AttachTransportError`、`IncompleteStreamError`、`StreamIdleTimeoutError` 与零依赖 `ParseRetryAfterMS` |
 | [proxy.go](proxy.go) | `ProxyMode`/`CustomProxyConfig`/`ProxyConfig`（脱敏格式化）、`ValidateProxyURL`、统一 `MatchNoProxy`、`ResolveEnvProxy` 与 `BuildHTTPClient` |
 | [wire.go](wire.go) | 共享流式上限、`StreamLimits`、`UniqueWireModel`、`TokenClasses`、`IsContextOverflow`、统一错误信封提取与分类、`SSEStreamDecoder` 接口 |
-| [http_sse.go](http_sse.go) | `RequestURLWithSuffix`、共享 `OpenSSEResponse`（鉴权/头合并/非 2xx/非 SSE/空闲超时）与 `RunSSEStream` 通用驱动（`atomic.Bool` 并发安全关闭状态） |
+| [http_sse.go](http_sse.go) | `RequestURLWithSuffix`、上下文空闲重置钩子 `WithIdleReset`/`NotifyIdleActivity`、共享 `OpenSSEResponse`（鉴权/头合并/非 2xx/非 SSE/空闲超时）与 `RunSSEStream` 通用驱动（有效 SSE 分片/保活注释自动重置空闲计时、`atomic.Bool` 并发安全关闭状态） |
 | [http_sse_test.go](http_sse_test.go) | `sseModelStream` 并发 `Next()`/`Close()` `-race` 回归测试 |

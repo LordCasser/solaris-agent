@@ -1,8 +1,11 @@
 package records
 
 import (
+	"cmp"
 	"slices"
 	"strings"
+
+	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
 
 // SubtreeCloseStatus is the durable barrier state of a `subtree-close:<targetId>` record.
@@ -93,4 +96,89 @@ func IsUnderActiveSubtreeClose(records map[string]any, cid string) bool {
 		}
 	}
 	return false
+}
+
+// SubtreeReparentStatus is the durable barrier state of a `subtree-reparent:<targetId>` record.
+type SubtreeReparentStatus string
+
+const (
+	SubtreeReparentReparenting SubtreeReparentStatus = "reparenting"
+)
+
+// SubtreeReparentRecord is the durable `subtree-reparent:<targetId>` barrier record for chunked
+// wide-subtree reparenting (`> 512 KiB`). Tombstoned (`null`) on the final batch once all
+// descendants converge.
+type SubtreeReparentRecord struct {
+	TargetID          string                `json:"targetId"`
+	NewParentID       string                `json:"newParentId"`
+	NewDepth          uint64                `json:"newDepth"`
+	NewRemainingDepth uint64                `json:"newRemainingDepth"`
+	Status            SubtreeReparentStatus `json:"status"` // "reparenting"
+	UpdatedAt         string                `json:"updatedAt"`
+}
+
+// SubtreeReparentKey returns the canonical journal key `subtree-reparent:<targetId>`.
+func SubtreeReparentKey(targetID string) string {
+	return SubtreeReparentPrefix + targetID
+}
+
+// ParseSubtreeReparentKey extracts targetID from `subtree-reparent:<targetId>`.
+func ParseSubtreeReparentKey(key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, SubtreeReparentPrefix)
+	if !ok || rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
+// ActiveSubtreeReparentEntry represents one active (`status == "reparenting"`) durable
+// `subtree-reparent:<targetId>` barrier in a working set.
+type ActiveSubtreeReparentEntry struct {
+	TargetID string
+	Record   map[string]any
+}
+
+// HasActiveSubtreeReparent reports whether ws contains any active (`status == "reparenting"`)
+// durable `subtree-reparent:<targetId>` barrier.
+func HasActiveSubtreeReparent(ws map[string]any) bool {
+	for k, v := range ws {
+		if _, ok := ParseSubtreeReparentKey(k); !ok {
+			continue
+		}
+		if obj, ok := v.(map[string]any); ok && obj["status"] == string(SubtreeReparentReparenting) {
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveSubtreeReparents returns all active (`status == "reparenting"`) durable
+// `subtree-reparent:<targetId>` entries sorted deterministically by `(newDepth ASC, targetId ASC)`.
+func ActiveSubtreeReparents(ws map[string]any) []ActiveSubtreeReparentEntry {
+	var out []ActiveSubtreeReparentEntry
+	for k, v := range ws {
+		keyTarget, ok := ParseSubtreeReparentKey(k)
+		if !ok {
+			continue
+		}
+		obj, ok := v.(map[string]any)
+		if !ok || obj["status"] != string(SubtreeReparentReparenting) {
+			continue
+		}
+		tid, _ := obj["targetId"].(string)
+		tid = cmp.Or(tid, keyTarget)
+		out = append(out, ActiveSubtreeReparentEntry{
+			TargetID: tid,
+			Record:   obj,
+		})
+	}
+	slices.SortFunc(out, func(a, b ActiveSubtreeReparentEntry) int {
+		da, _ := util.ParseSafeNonNegInt(a.Record["newDepth"])
+		db, _ := util.ParseSafeNonNegInt(b.Record["newDepth"])
+		if c := cmp.Compare(da, db); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.TargetID, b.TargetID)
+	})
+	return out
 }

@@ -11,7 +11,7 @@
 
 | 文件 | 功能说明 |
 | --- | --- |
-| [check-package.py](check-package.py) | 源码外 Go 模块消费自检脚本，依次执行：(1) 核心模块正向端到端运行（`CreateAgentServer`、`CreateSession`、`Conversations().Foreground().Submit`、`WhenIdle`、`Watch`、`InspectSession`、`Close`、冷 `OpenSession` 与 `DeleteSession`）；(2) `go list -m all` 核心依赖隔离断言（不含 `github.com/modelcontextprotocol/go-sdk`）；(3) 6 项编译期负向封装与零遗留检查（拒绝导入 `go/internal/storage`、拒绝 `ConversationHandle.Close` / `ConversationRegistry.Close` 与未定义符号 `PostEvent` / `OverrideInherit` / `MaxActiveChildren`）；(4) 开启 `--mcp` 时在第二套独立临时模块验证 `go/mcp`（`solarismcp.StdioConnector` + `DefineMCPTools` + `CreateAgentServer` 真实 stdio MCP 往返及 `go-sdk` 依赖解析） |
+| [check-package.py](check-package.py) | 源码外 Go 模块消费自检脚本，依次执行：(1) 核心模块正向端到端运行（`CreateAgentServer`、`CreateSession`、`Conversations().Foreground().Submit`、`WhenIdle`、`Watch`、`InspectSession`、`Close`、冷 `OpenSession` 与 `DeleteSession`）；(2) `go list -m all` 核心依赖隔离断言（不含 `github.com/modelcontextprotocol/go-sdk`）；(3) 提取并编译检查 `go/README.md` 与 `go/README.zh-CN.md` 中全部 ```` ```go ```` Quickstart 代码块（`go vet` + `go build`）；(4) 6 项编译期负向封装与零遗留检查（拒绝导入 `go/internal/storage`、拒绝 `ConversationHandle.Close` / `ConversationRegistry.Close` 与未定义符号 `PostEvent` / `OverrideInherit` / `MaxActiveChildren`）；(5) 开启 `--mcp` 时在第二套独立临时模块验证 `go/mcp`（`solarismcp.StdioConnector` + `DefineMCPTools` + `CreateAgentServer` 真实 stdio MCP 往返及 `go-sdk` 依赖解析） |
 
 ## 运行方式
 
