@@ -5,6 +5,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -24,7 +25,28 @@ const (
 	DefaultBackgroundWaitTimeoutMS uint64 = 30_000
 	// MaxBackgroundProgressChars caps progress summaries pushed via ReportProgress (512 codepoints).
 	MaxBackgroundProgressChars = 512
+
+	// maxBackgroundDurationMS caps millisecond-to-time.Duration conversions to prevent int64 overflow.
+	maxBackgroundDurationMS uint64 = uint64(math.MaxInt64 / int64(time.Millisecond))
 )
+
+var maxBackgroundRFC3339 = time.Date(9999, time.December, 31, 23, 59, 59, 999_000_000, time.UTC)
+
+func clampMSDuration(ms uint64) time.Duration {
+	if ms >= maxBackgroundDurationMS {
+		return time.Duration(maxBackgroundDurationMS) * time.Millisecond
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+func safeBackgroundExpiresAt(nowTime time.Time, lifeMS uint64) string {
+	d := clampMSDuration(lifeMS)
+	exp := nowTime.UTC().Add(d)
+	if exp.After(maxBackgroundRFC3339) {
+		exp = maxBackgroundRFC3339
+	}
+	return util.FormatISO(exp)
+}
 
 // BackgroundTaskStatus is the observable lifecycle status of a managed background task.
 type BackgroundTaskStatus string
@@ -145,6 +167,7 @@ type backgroundTask struct {
 	published    bool
 	detached     bool
 	progress     string
+	progressSeq  uint64
 	hasResult    bool
 	resultValue  any
 	errorCode    string
@@ -293,7 +316,7 @@ func (m *BackgroundTaskManager) Start(req BackgroundStartRequest) (*StartedBackg
 	clock := m.effectiveClock()
 	nowTime := clock.Now()
 	createdAt := util.FormatISO(nowTime)
-	expiresAt := util.FormatISO(nowTime.Add(time.Duration(lifeMS) * time.Millisecond))
+	expiresAt := safeBackgroundExpiresAt(nowTime, lifeMS)
 
 	taskCtx, taskCancel := context.WithCancelCause(context.Background())
 	doneCh := make(chan struct{})
@@ -355,6 +378,7 @@ func (m *BackgroundTaskManager) Start(req BackgroundStartRequest) (*StartedBackg
 		m.mu.Lock()
 		if cur, ok := m.tasks[req.TaskID]; ok && cur == task && cur.status == BackgroundStatusRunning {
 			cur.progress = truncated
+			cur.progressSeq++
 			shouldEmit = true
 		}
 		m.mu.Unlock()
@@ -394,7 +418,7 @@ func (m *BackgroundTaskManager) Start(req BackgroundStartRequest) (*StartedBackg
 
 		// If cancelled/removed before entering Work, finalize cleanly without invoking host Work.
 		if taskCtx.Err() != nil {
-			m.finalizeTask(task, nil, errors.NewService("cancelled", 499, "Background task was cancelled.", nil), false)
+			m.finalizeTask(task, nil, errors.NewService("cancelled", 499, "Background task was cancelled.", nil), false, true)
 			return
 		}
 
@@ -406,7 +430,7 @@ func (m *BackgroundTaskManager) Start(req BackgroundStartRequest) (*StartedBackg
 
 		go func() {
 			defer close(watchDone)
-			timerCh := clock.After(time.Duration(lifeMS) * time.Millisecond)
+			timerCh := clock.After(clampMSDuration(lifeMS))
 			select {
 			case <-timerCh:
 				lifeCancel(errLifetime)
@@ -437,17 +461,15 @@ func (m *BackgroundTaskManager) Start(req BackgroundStartRequest) (*StartedBackg
 
 		cause := context.Cause(lifeCtx)
 		timedOut := stderrors.Is(cause, errLifetime)
-		if !timedOut && taskCtx.Err() != nil && workErr == nil {
-			workErr = errors.NewService("cancelled", 499, "Background task was cancelled.", nil)
-		}
-		m.finalizeTask(task, val, workErr, timedOut)
+		cancelled := !timedOut && taskCtx.Err() != nil
+		m.finalizeTask(task, val, workErr, timedOut, cancelled)
 	}()
 
 	waitFG := func(ctx context.Context) ForegroundOutcome {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		fgTimer := clock.After(time.Duration(fgMS) * time.Millisecond)
+		fgTimer := clock.After(clampMSDuration(fgMS))
 		for {
 			notifyCh := m.notify.WaitChan()
 
@@ -558,7 +580,7 @@ func (m *BackgroundTaskManager) RegisterHandle(taskID string, abortFn func()) bo
 	return true
 }
 
-func (m *BackgroundTaskManager) finalizeTask(task *backgroundTask, val any, workErr error, timedOut bool) {
+func (m *BackgroundTaskManager) finalizeTask(task *backgroundTask, val any, workErr error, timedOut, cancelled bool) {
 	m.mu.Lock()
 	if !task.done {
 		switch {
@@ -566,6 +588,10 @@ func (m *BackgroundTaskManager) finalizeTask(task *backgroundTask, val any, work
 			task.status = BackgroundStatusTimedOut
 			task.errorCode = "tool-timeout"
 			task.errorMessage = "Background task exceeded maxLifetimeMs."
+		case cancelled || task.aborted:
+			task.status = BackgroundStatusCancelled
+			task.errorCode = "cancelled"
+			task.errorMessage = "Background task was cancelled."
 		case workErr != nil:
 			if se, ok := errors.AsServiceError(workErr); ok {
 				if se.Code == "cancelled" {
@@ -642,7 +668,8 @@ func (m *BackgroundTaskManager) CancelTask(ctx context.Context, taskID string) e
 	}
 }
 
-// StopTurn cancels and drains all non-detached tasks belonging to (cid, turnID).
+// StopTurn cancels, removes, and drains all non-detached tasks belonging to (cid, turnID) so
+// subsequent turns' default list/wait calls never observe leaked tasks from prior turns.
 // Detached tasks continue running under their own maxLifetimeMs.
 func (m *BackgroundTaskManager) StopTurn(ctx context.Context, cid, turnID string) error {
 	if ctx == nil {
@@ -653,8 +680,9 @@ func (m *BackgroundTaskManager) StopTurn(ctx context.Context, cid, turnID string
 	var dones []<-chan struct{}
 
 	m.mu.Lock()
-	for _, t := range m.tasks {
+	for id, t := range m.tasks {
 		if t.conversationID == cid && t.turnID == turnID && !t.detached {
+			delete(m.tasks, id)
 			t.aborted = true
 			cancels = append(cancels, t.cancel)
 			abortHooks = append(abortHooks, t.abortHooks...)
@@ -676,7 +704,9 @@ func (m *BackgroundTaskManager) StopTurn(ctx context.Context, cid, turnID string
 		m.notify.Broadcast()
 	}
 
-	return m.waitDones(ctx, dones)
+	err := m.waitDones(ctx, dones)
+	m.compactDraining()
+	return err
 }
 
 // StopConversation cancel-safely stops, removes, and drains ALL background tasks
@@ -939,6 +969,14 @@ func (m *BackgroundTaskManager) HandleBuiltinAction(ctx context.Context, cid, ac
 			m.mu.Unlock()
 			return nil, errors.NewService("background-detach-not-allowed", 403, "", map[string]any{"taskId": tid})
 		}
+		if t.done || t.status != BackgroundStatusRunning {
+			status := string(t.status)
+			m.mu.Unlock()
+			return nil, errors.NewService("invalid-state", 409, "cannot detach an already-terminal background task", map[string]any{
+				"taskId": tid,
+				"status": status,
+			})
+		}
 		t.detached = true
 		view := t.viewLocked()
 		m.mu.Unlock()
@@ -1049,6 +1087,7 @@ func (m *BackgroundTaskManager) handleWaitAction(ctx context.Context, cid string
 	}
 
 	var targetIDs []string
+	var progressBaseline map[string]uint64
 	switch {
 	case hasTaskIDs:
 		parsed, err := parseTaskIDSlice(args["taskIds"])
@@ -1065,13 +1104,14 @@ func (m *BackgroundTaskManager) handleWaitAction(ctx context.Context, cid string
 	default:
 		m.mu.Lock()
 		type pair struct {
-			createdAt string
-			taskID    string
+			createdAt   string
+			taskID      string
+			progressSeq uint64
 		}
 		var owned []pair
 		for _, t := range m.tasks {
 			if t.published && t.conversationID == cid {
-				owned = append(owned, pair{createdAt: t.createdAt, taskID: t.taskID})
+				owned = append(owned, pair{createdAt: t.createdAt, taskID: t.taskID, progressSeq: t.progressSeq})
 			}
 		}
 		m.mu.Unlock()
@@ -1082,8 +1122,14 @@ func (m *BackgroundTaskManager) handleWaitAction(ctx context.Context, cid string
 			return cmp.Compare(a.taskID, b.taskID)
 		})
 		targetIDs = make([]string, len(owned))
+		if until == "progress" {
+			progressBaseline = make(map[string]uint64, len(owned))
+		}
 		for i, o := range owned {
 			targetIDs[i] = o.taskID
+			if progressBaseline != nil {
+				progressBaseline[o.taskID] = o.progressSeq
+			}
 		}
 	}
 
@@ -1094,8 +1140,22 @@ func (m *BackgroundTaskManager) handleWaitAction(ctx context.Context, cid string
 		}, nil
 	}
 
+	if until == "progress" && progressBaseline == nil {
+		progressBaseline = make(map[string]uint64, len(targetIDs))
+		m.mu.Lock()
+		for _, tid := range targetIDs {
+			t, ok := m.tasks[tid]
+			if !ok || !t.published || t.conversationID != cid {
+				m.mu.Unlock()
+				return nil, errors.NewService("background-task-not-found", 404, "", map[string]any{"taskId": tid})
+			}
+			progressBaseline[tid] = t.progressSeq
+		}
+		m.mu.Unlock()
+	}
+
 	clock := m.effectiveClock()
-	waitTimer := clock.After(time.Duration(timeoutMS) * time.Millisecond)
+	waitTimer := clock.After(clampMSDuration(timeoutMS))
 
 	for {
 		notifyCh := m.notify.WaitChan()
@@ -1104,7 +1164,7 @@ func (m *BackgroundTaskManager) handleWaitAction(ctx context.Context, cid string
 			return nil, errors.NewService("cancelled", 499, "", nil).WithCause(ctx.Err())
 		}
 
-		settled, views, lookupErr := m.evaluateWaitTargets(cid, targetIDs, mode, until)
+		settled, views, lookupErr := m.evaluateWaitTargets(cid, targetIDs, mode, until, progressBaseline)
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
@@ -1120,7 +1180,7 @@ func (m *BackgroundTaskManager) handleWaitAction(ctx context.Context, cid string
 			return nil, errors.NewService("cancelled", 499, "", nil).WithCause(ctx.Err())
 		case <-notifyCh:
 		case <-waitTimer:
-			doneNow, finalViews, err := m.evaluateWaitTargets(cid, targetIDs, mode, until)
+			doneNow, finalViews, err := m.evaluateWaitTargets(cid, targetIDs, mode, until, progressBaseline)
 			if err != nil {
 				return nil, err
 			}
@@ -1136,7 +1196,12 @@ func (m *BackgroundTaskManager) handleWaitAction(ctx context.Context, cid string
 	}
 }
 
-func (m *BackgroundTaskManager) evaluateWaitTargets(cid string, targetIDs []string, mode, until string) (bool, []map[string]any, error) {
+func (m *BackgroundTaskManager) evaluateWaitTargets(
+	cid string,
+	targetIDs []string,
+	mode, until string,
+	progressBaseline map[string]uint64,
+) (bool, []map[string]any, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1147,7 +1212,7 @@ func (m *BackgroundTaskManager) evaluateWaitTargets(cid string, targetIDs []stri
 		if !ok || !t.published || t.conversationID != cid {
 			return false, nil, errors.NewService("background-task-not-found", 404, "", map[string]any{"taskId": tid})
 		}
-		qualifies := t.status != BackgroundStatusRunning || (until == "progress" && t.progress != "")
+		qualifies := t.status != BackgroundStatusRunning || (until == "progress" && t.progressSeq > progressBaseline[tid])
 		if qualifies {
 			matchedCount++
 		}

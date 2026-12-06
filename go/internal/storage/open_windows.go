@@ -8,9 +8,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// openReadOnlyShared opens path with FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+// OpenReadOnlyShared opens path with FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 // so concurrent live writers and deleters never fail with sharing violations on Windows.
-func openReadOnlyShared(path string) (*os.File, error) {
+func OpenReadOnlyShared(path string) (*os.File, error) {
 	pathPtr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -29,4 +29,8 @@ func openReadOnlyShared(path string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(h), path), nil
+}
+
+func openReadOnlyShared(path string) (*os.File, error) {
+	return OpenReadOnlyShared(path)
 }

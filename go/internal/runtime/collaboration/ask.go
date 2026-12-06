@@ -61,7 +61,7 @@ func ParseAskArgs(raw any) (AskArgs, error) {
 		Question: strings.TrimSpace(rawQuestion),
 	}
 
-	if rawModel, exists := obj["model"]; exists && rawModel != nil {
+	if rawModel, exists := obj["model"]; exists {
 		s, ok := rawModel.(string)
 		if !ok || len(s) == 0 {
 			return AskArgs{}, errors.NewService("invalid-arguments", 400, "", map[string]any{"field": "model"})
@@ -70,7 +70,7 @@ func ParseAskArgs(raw any) (AskArgs, error) {
 		args.Model = s
 	}
 
-	if rawEffort, exists := obj["effort"]; exists && rawEffort != nil {
+	if rawEffort, exists := obj["effort"]; exists {
 		s, ok := rawEffort.(string)
 		if !ok || len(s) == 0 {
 			return AskArgs{}, errors.NewService("invalid-arguments", 400, "", map[string]any{"field": "effort"})
@@ -209,7 +209,7 @@ func ExecuteAsk(
 		Prompt:         prompt,
 		Model:          args.Model,
 		Effort:         effortOverride,
-		ToolsMode:      definitions.SidebandToolsDisabled,
+		ToolsMode:      definitions.SidebandToolsInherit,
 		AllowClosed:    true,
 		OnComplete:     onComplete,
 	})

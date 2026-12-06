@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -1405,9 +1406,9 @@ func TestPrepareToolArgumentsParsePassthroughAndJournalResolve(t *testing.T) {
 		t.Fatalf("expected invalid-arguments for float n, got %v", err)
 	}
 
-	// Oversized raw arguments rejected with arguments-too-large.
-	if _, err := PrepareToolArguments(tool, `{"n":"`+strings.Repeat("a", MaxArgumentBytes)+`"}`); !errors.IsCode(err, "arguments-too-large") {
-		t.Fatalf("expected arguments-too-large, got %v", err)
+	// Oversized raw arguments rejected with tool-arguments-too-large.
+	if _, err := PrepareToolArguments(tool, `{"n":"`+strings.Repeat("a", MaxArgumentBytes)+`"}`); !errors.IsCode(err, "tool-arguments-too-large") {
+		t.Fatalf("expected tool-arguments-too-large, got %v", err)
 	}
 
 	// Journal-backed ResolveEffectiveTools derives admitted deferred tools and monotonic descendants.
@@ -1550,6 +1551,166 @@ func TestP0_1_OutputValidateAndProjectionPanicRecovery(t *testing.T) {
 	_, projErr = ProjectToolResult(toModelPartsPanicTool, map[string]any{"k": "v"}, 4096, dir, "s1", "c2")
 	if !errors.IsCode(projErr, "invalid-tool-projection") || !strings.Contains(projErr.Error(), "boom-to-model-parts") {
 		t.Fatalf("expected invalid-tool-projection from panicking ToModelParts, got %v", projErr)
+	}
+}
+
+// ==================== 7. Wave 1C Regression Tests (B-P1-30, B-P1-32, B-P1-33, B-P2-9, B-P2-10) ====================
+
+func TestEvaluateTurnOutputCancellationAndConciseAcceptedReceipt(t *testing.T) {
+	prof, err := definitions.DefineProfile(definitions.ProfileOptions{
+		ID:           "strict-cancel",
+		Instructions: "test",
+		Models:       definitions.ProfileModelsOptions{Default: "p/m1"},
+		Completion: definitions.CompletionPolicy{
+			Mode: definitions.CompletionModeStrict,
+			OutputSchema: map[string]any{
+				"type":       "object",
+				"required":   []any{"blob"},
+				"properties": map[string]any{"blob": map[string]any{"type": "string"}},
+			},
+			OutputValidate: func(ctx context.Context, candidate any, _ definitions.TurnValidationContext) (definitions.ValidationVerdict, error) {
+				<-ctx.Done()
+				return definitions.ValidationVerdict{}, ctx.Err()
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	// 1. Parent context cancellation (NOT validation timeout) MUST classify as "cancelled".
+	parentCtx, cancelParent := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancelParent()
+	}()
+	longTimeout := uint64(5_000)
+	evCancel := EvaluateTurnOutput(parentCtx, prof, `{"blob":"hello"}`, definitions.TurnValidationContext{}, &longTimeout)
+	if evCancel.Accepted || evCancel.Code != "cancelled" {
+		t.Fatalf("expected cancelled on parent ctx cancel, got %+v", evCancel)
+	}
+
+	// 2. Large accepted output (~700 KiB) MUST keep ReceiptContent concise (`{"accepted":true}`),
+	// never blowing past MaxRecordBytes.
+	prof.Completion.OutputValidate = nil
+	bigBlob := strings.Repeat("x", 700_000)
+	evBig := EvaluateTurnOutput(t.Context(), prof, `{"blob":"`+bigBlob+`"}`, definitions.TurnValidationContext{}, nil)
+	if !evBig.Accepted {
+		t.Fatalf("expected large valid output accepted, got %+v", evBig)
+	}
+	if evBig.ReceiptContent != `{"accepted":true}` {
+		t.Fatalf("expected concise accepted receipt, got len=%d content=%q", len(evBig.ReceiptContent), evBig.ReceiptContent[:min(64, len(evBig.ReceiptContent))])
+	}
+	if len(evBig.Output.(map[string]any)["blob"].(string)) != len(bigBlob) {
+		t.Fatalf("accepted Output payload must still preserve full output")
+	}
+}
+
+func TestRecallContextCanonicalSchema(t *testing.T) {
+	rc := BuildRecallContextTool()
+	params := rc.Parameters
+	req, _ := params["required"].([]any)
+	if len(req) != 2 || req[0] != "startUnitId" || req[1] != "endUnitId" {
+		t.Fatalf("expected required=[startUnitId, endUnitId], got %#v", req)
+	}
+	props, _ := params["properties"].(map[string]any)
+	wantKeys := []string{"endUnitId", "question", "startUnitId"}
+	gotKeys := slices.Sorted(maps.Keys(props))
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Fatalf("recall_context properties = %v, want %v", gotKeys, wantKeys)
+	}
+	if err := ValidateAgainstSchema(params, map[string]any{
+		"startUnitId": "u_1",
+		"endUnitId":   "u_3",
+		"question":    "what failed?",
+	}); err != nil {
+		t.Fatalf("valid recall_context args rejected: %v", err)
+	}
+	if err := ValidateAgainstSchema(params, map[string]any{"query": "missing coords"}); err == nil {
+		t.Fatal("recall_context schema MUST require startUnitId and endUnitId")
+	}
+}
+
+func TestResolvePreparedReferenceCorruptJSONReturnsArtifactUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	// Write a > 64 KiB non-JSON payload via storage.WriteVerifiedArtifact so SHA-256 & byte length match,
+	// exercising the JSON decode failure branch specifically.
+	badPayload := append([]byte("{not-json:"), bytes.Repeat([]byte("a"), InlineArgumentBytes+128)...)
+	sha, err := storage.WriteVerifiedArtifact(dir, ".json", badPayload)
+	if err != nil {
+		t.Fatalf("WriteVerifiedArtifact: %v", err)
+	}
+	stub := map[string]any{
+		"artifactRef": sha,
+		"bytes":       len(badPayload),
+	}
+	_, err = ResolvePreparedReference(dir, stub)
+	se, ok := errors.AsServiceError(err)
+	if !ok || se.Code != "artifact-unavailable" || se.Status != 503 {
+		t.Fatalf("expected 503 artifact-unavailable on corrupt offloaded JSON, got %v", err)
+	}
+}
+
+func TestNonFiniteJSONNumbersAndPreparedOversizedCode(t *testing.T) {
+	// 1. Overflow JSON number (1e999) in SummarizeToolArguments MUST classify as _invalidJsonArguments.
+	for _, raw := range []string{`{"x":1e999}`, `{"nested":[-1e999],"ok":"v"}`, `1e999`} {
+		s := SummarizeToolArguments(raw, false, "")
+		obj := mustDecodeObj(t, s)
+		if obj["_invalidJsonArguments"] != true {
+			t.Fatalf("raw %q: expected _invalidJsonArguments=true, got %s", raw, s)
+		}
+	}
+
+	// 2. PrepareToolArguments rejects non-finite JSON numbers with 400 invalid-arguments.
+	tool, err := definitions.DefineTool(definitions.ToolOptions{
+		Name:        "num_tool",
+		Description: "Tests non-finite number & parse expansion",
+		Parameters:  map[string]any{"type": "object"},
+		Parse: func(raw any) (any, error) {
+			obj := raw.(map[string]any)
+			if obj["expand"] == true {
+				return map[string]any{"big": strings.Repeat("z", MaxArgumentBytes+10)}, nil
+			}
+			return obj, nil
+		},
+		Execute: func(ctx context.Context, args any, toolCtx definitions.ToolContext) (any, error) {
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineTool: %v", err)
+	}
+	if _, err := PrepareToolArguments(tool, `{"n":1e999}`); !errors.IsCode(err, "invalid-arguments") {
+		t.Fatalf("expected invalid-arguments for 1e999, got %v", err)
+	}
+
+	// 3. Parse-expanded oversized prepared arguments MUST fail with 400 tool-arguments-too-large.
+	_, err = PrepareToolArguments(tool, `{"expand":true}`)
+	if se, ok := errors.AsServiceError(err); !ok || se.Code != "tool-arguments-too-large" || se.Status != 400 {
+		t.Fatalf("expected 400 tool-arguments-too-large on expanded prepared args, got %v", err)
+	}
+}
+
+func TestCollaborationErrorReceiptFromErrorEmptyToolName(t *testing.T) {
+	// Nil error + empty toolName must NOT produce leading-space " failed".
+	out := CollaborationErrorReceiptFromError(nil, "", false)
+	msg, _ := out.Error["message"].(string)
+	if msg != "collaboration tool failed" {
+		t.Fatalf("expected %q, got %q", "collaboration tool failed", msg)
+	}
+
+	// ServiceError with empty message + empty toolName.
+	outSvc := CollaborationErrorReceiptFromError(errors.NewService("target-not-found", 404, "", nil), "   ", false)
+	msgSvc, _ := outSvc.Error["message"].(string)
+	if msgSvc != "collaboration tool failed (target-not-found)." {
+		t.Fatalf("expected clean fallback message, got %q", msgSvc)
+	}
+
+	// ModelError with empty message + empty toolName.
+	outMod := CollaborationErrorReceiptFromError(errors.NewModel("upstream-error", true, "", nil), "", false)
+	msgMod, _ := outMod.Error["message"].(string)
+	if msgMod != "collaboration tool model call failed (upstream-error)." {
+		t.Fatalf("expected clean model fallback message, got %q", msgMod)
 	}
 }
 

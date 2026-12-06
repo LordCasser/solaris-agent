@@ -1,7 +1,10 @@
 package rtcontext_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"math"
 	"os"
@@ -11,6 +14,7 @@ import (
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/internal/llm/estimate"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/prompts"
@@ -1389,5 +1393,414 @@ func TestCollectUndeliveredLateSettledAndDeliveryPreview(t *testing.T) {
 	}
 	if len(payload["settled"].([]any)) != 2 || len(payload["active"].([]any)) != 1 {
 		t.Fatalf("expected 2 settled and 1 active in preview, got %+v", payload)
+	}
+}
+
+func makeLargeTestPNG(width, height uint32, padBytes int) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	_ = binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.WriteString("IHDR")
+	_ = binary.Write(&buf, binary.BigEndian, width)
+	_ = binary.Write(&buf, binary.BigEndian, height)
+	buf.Write([]byte{8, 2, 0, 0, 0})
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
+	if padBytes > 0 {
+		buf.Write(bytes.Repeat([]byte{'X'}, padBytes))
+	}
+	return buf.Bytes()
+}
+
+func TestB_P1_31_ImageTokenEstimationAndUnlockedHydration(t *testing.T) {
+	// 1. EstimateMessagesTokens preserves ALL non-image text parts across messages AND counts BOTH
+	//    inline `data` and offloaded `artifactRef` images via dimensions/fallback with ZERO disk I/O.
+	companionText1 := strings.Repeat("companion-text-one ", 40)
+	otherMsgText := strings.Repeat("other-message-text-part ", 40)
+	toolNoteText := strings.Repeat("tool-companion-note ", 30)
+
+	withImages := []map[string]any{
+		{
+			"role":    "user",
+			"content": "",
+			"parts": []map[string]any{
+				{"type": "text", "text": companionText1},
+				{"type": "image", "mediaType": "image/png", "data": strings.Repeat("A", 100_000), "width": 1024, "height": 1024},
+			},
+		},
+		{
+			"role":    "user",
+			"content": "",
+			"parts": []map[string]any{
+				{"type": "text", "text": otherMsgText},
+			},
+		},
+		{
+			"role":    "tool",
+			"callId":  "c1",
+			"content": "ok",
+			"parts": []map[string]any{
+				{"type": "text", "text": toolNoteText},
+				{"type": "image", "mediaType": "image/png", "artifactRef": strings.Repeat("a", 64), "width": 512, "height": 512},
+			},
+		},
+		{
+			"role":    "event",
+			"event":   records.EventToolSchedulingResults,
+			"content": "event body",
+			"parts": []map[string]any{
+				{"type": "image", "mediaType": "image/png", "artifactRef": strings.Repeat("b", 64)},
+			},
+		},
+	}
+
+	textOnlyBaseline := []map[string]any{
+		{
+			"role":    "user",
+			"content": "",
+			"parts":   []map[string]any{{"type": "text", "text": companionText1}},
+		},
+		{
+			"role":    "user",
+			"content": "",
+			"parts":   []map[string]any{{"type": "text", "text": otherMsgText}},
+		},
+		{
+			"role":    "tool",
+			"callId":  "c1",
+			"content": "ok",
+			"parts":   []map[string]any{{"type": "text", "text": toolNoteText}},
+		},
+		{
+			"role":    "event",
+			"event":   records.EventToolSchedulingResults,
+			"content": "event body",
+		},
+	}
+
+	expectedVision := estimate.EstimateImagePartTokens(map[string]any{"width": 1024, "height": 1024}) +
+		estimate.EstimateImagePartTokens(map[string]any{"width": 512, "height": 512}) +
+		estimate.DefaultVisionFallbackTokens // 765 + 255 + 1600 = 2620
+	gotWithImages := rtcontext.EstimateMessagesTokens(withImages)
+	gotBaseline := rtcontext.EstimateMessagesTokens(textOnlyBaseline)
+	if gotWithImages != gotBaseline+expectedVision {
+		t.Fatalf("EstimateMessagesTokens = %d, want baseline(%d) + vision(%d) = %d",
+			gotWithImages, gotBaseline, expectedVision, gotBaseline+expectedVision)
+	}
+	// Dropping otherMsgText must reduce the estimate (proving text parts on non-image messages were NOT stripped!).
+	reducedBaseline := append([]map[string]any(nil), textOnlyBaseline...)
+	reducedBaseline[1] = map[string]any{"role": "user", "content": ""}
+	if rtcontext.EstimateMessagesTokens(reducedBaseline) >= gotBaseline {
+		t.Fatalf("expected non-image message text parts to contribute to EstimateMessagesTokens")
+	}
+
+	// 2. AssembleModelRequest(SkipImageHydration: true) performs ZERO disk I/O while accurately
+	//    estimating vision tokens, and HydrateModelMessages hydrates outside lock identically to eager mode.
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts")
+	rawPNG := makeLargeTestPNG(1024, 512, 10_000) // > 8 KiB -> offloads to <sha256>.bin
+	expectedB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	storedImg, err := tools.PersistImagePart(artifactsDir, definitions.ContentPart{
+		Type:      "image",
+		MediaType: "image/png",
+		Data:      expectedB64,
+	})
+	if err != nil {
+		t.Fatalf("PersistImagePart: %v", err)
+	}
+	if storedImg.ArtifactRef == "" || storedImg.Data != "" {
+		t.Fatalf("expected >8 KiB image offloaded to artifactRef, got %+v", storedImg)
+	}
+
+	visionProvider := map[string]any{
+		"id":      "vis",
+		"type":    "chat-completions",
+		"baseUrl": "https://api.vis.example/v1",
+		"auth":    map[string]any{"scheme": "bearer", "credentialRef": "vis-key"},
+		"models": []any{
+			map[string]any{
+				"id":              "vision-1",
+				"contextTokens":   128_000,
+				"maxOutputTokens": 4_096,
+				"inputModalities": []any{"text", "image"},
+			},
+		},
+	}
+	prof, err := definitions.DefineProfile(definitions.ProfileOptions{
+		ID:           "vis-prof",
+		Instructions: "Vision helper.",
+		Models: definitions.ProfileModelsOptions{
+			Default: "vis/vision-1",
+			Allowed: []string{"vis/vision-1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+	snap, err := surface.BuildSurfaceSnapshot(surface.BuildSurfaceOptions{
+		Generation: 1,
+		Providers:  []map[string]any{visionProvider},
+		Profiles:   []*definitions.ProfileDefinition{prof},
+	})
+	if err != nil {
+		t.Fatalf("BuildSurfaceSnapshot: %v", err)
+	}
+
+	rawMsgs := []map[string]any{
+		{
+			"index":   uint64(0),
+			"role":    "user",
+			"content": "inspect screenshot",
+			"parts": []map[string]any{
+				{"type": "text", "text": "inspect screenshot"},
+				{
+					"type":        "image",
+					"mediaType":   storedImg.MediaType,
+					"bytes":       storedImg.Bytes,
+					"artifactRef": storedImg.ArtifactRef,
+					"width":       storedImg.Width,
+					"height":      storedImg.Height,
+				},
+			},
+		},
+	}
+	textOnlyMsgs := []map[string]any{
+		{
+			"index":   uint64(0),
+			"role":    "user",
+			"content": "inspect screenshot",
+		},
+	}
+
+	// Point SkipImageHydration at a NON-EXISTENT artifactsDir -> MUST succeed with zero disk I/O!
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	reqDeferred, budgetDeferred, err := rtcontext.AssembleModelRequest(rtcontext.AssembleRequestInput{
+		Snapshot:           snap,
+		Profile:            prof,
+		ModelKey:           "vis/vision-1",
+		RawMessages:        rawMsgs,
+		ArtifactsDir:       missingDir,
+		SkipImageHydration: true,
+	})
+	if err != nil {
+		t.Fatalf("AssembleModelRequest(SkipImageHydration=true) must not touch disk: %v", err)
+	}
+	_, budgetTextOnly, err := rtcontext.AssembleModelRequest(rtcontext.AssembleRequestInput{
+		Snapshot:           snap,
+		Profile:            prof,
+		ModelKey:           "vis/vision-1",
+		RawMessages:        textOnlyMsgs,
+		ArtifactsDir:       missingDir,
+		SkipImageHydration: true,
+	})
+	if err != nil {
+		t.Fatalf("AssembleModelRequest(text-only): %v", err)
+	}
+	wantImgTok := estimate.EstimateImagePartTokens(map[string]any{"width": 1024, "height": 512})
+	if budgetDeferred.RawEstimate != budgetTextOnly.RawEstimate+wantImgTok {
+		t.Fatalf("deferred estimate %d != textOnly(%d) + vision(%d)",
+			budgetDeferred.RawEstimate, budgetTextOnly.RawEstimate, wantImgTok)
+	}
+
+	// Unlocked HydrateModelMessages must produce byte-for-byte identical messages to eager assembly
+	// and must not mutate reqDeferred.Messages in place.
+	hydrated, err := rtcontext.HydrateModelMessages(reqDeferred.Messages, artifactsDir)
+	if err != nil {
+		t.Fatalf("HydrateModelMessages: %v", err)
+	}
+	reqEager, budgetEager, err := rtcontext.AssembleModelRequest(rtcontext.AssembleRequestInput{
+		Snapshot:           snap,
+		Profile:            prof,
+		ModelKey:           "vis/vision-1",
+		RawMessages:        rawMsgs,
+		ArtifactsDir:       artifactsDir,
+		SkipImageHydration: false,
+	})
+	if err != nil {
+		t.Fatalf("AssembleModelRequest(eager): %v", err)
+	}
+	if budgetDeferred.RawEstimate != budgetEager.RawEstimate {
+		t.Fatalf("deferred RawEstimate(%d) != eager RawEstimate(%d)", budgetDeferred.RawEstimate, budgetEager.RawEstimate)
+	}
+	hydratedJSON, _ := util.MarshalNoEscape(hydrated)
+	eagerJSON, _ := util.MarshalNoEscape(reqEager.Messages)
+	if string(hydratedJSON) != string(eagerJSON) {
+		t.Fatalf("hydrated messages differ from eager messages:\nhydrated=%s\neager=%s", hydratedJSON, eagerJSON)
+	}
+	// Original deferred message still retains artifactRef and empty data (zero in-place mutation).
+	origImgPart := reqDeferred.Messages[0]["parts"].([]map[string]any)[1]
+	if origImgPart["artifactRef"] != storedImg.ArtifactRef || origImgPart["data"] != nil {
+		t.Fatalf("HydrateModelMessages mutated original deferred part: %+v", origImgPart)
+	}
+
+	// Missing artifact during unlocked hydration fails cleanly with 503 artifact-unavailable.
+	if _, err := rtcontext.HydrateModelMessages(reqDeferred.Messages, missingDir); !errors.IsCode(err, "artifact-unavailable") {
+		t.Fatalf("expected 503 artifact-unavailable on missing artifact, got %v", err)
+	}
+
+	// Also verify toolsMode == disabled preserves offloaded artifactRef through FoldToolHistoryToText
+	// and hydrates cleanly outside lock!
+	toolImgMsgs := []map[string]any{
+		{
+			"index": uint64(0),
+			"role":  "assistant",
+			"toolCalls": []any{
+				map[string]any{"id": "tc1", "callRef": "cr1", "name": "screenshot", "arguments": "{}"},
+			},
+		},
+		{
+			"index":   uint64(1),
+			"role":    "tool",
+			"callId":  "tc1",
+			"callRef": "cr1",
+			"content": "captured",
+			"parts": []map[string]any{
+				{"type": "text", "text": "captured"},
+				{
+					"type":        "image",
+					"mediaType":   storedImg.MediaType,
+					"bytes":       storedImg.Bytes,
+					"artifactRef": storedImg.ArtifactRef,
+					"width":       storedImg.Width,
+					"height":      storedImg.Height,
+				},
+			},
+		},
+	}
+	reqDisabled, _, err := rtcontext.AssembleModelRequest(rtcontext.AssembleRequestInput{
+		Snapshot:           snap,
+		Profile:            prof,
+		ModelKey:           "vis/vision-1",
+		ToolsMode:          definitions.SidebandToolsDisabled,
+		RawMessages:        toolImgMsgs,
+		ArtifactsDir:       missingDir,
+		SkipImageHydration: true,
+	})
+	if err != nil {
+		t.Fatalf("AssembleModelRequest(disabled, SkipImageHydration=true): %v", err)
+	}
+	hydratedDisabled, err := rtcontext.HydrateModelMessages(reqDisabled.Messages, artifactsDir)
+	if err != nil {
+		t.Fatalf("HydrateModelMessages(disabled): %v", err)
+	}
+	foldedToolParts := hydratedDisabled[1]["parts"].([]map[string]any)
+	if foldedToolParts[1]["data"] != expectedB64 {
+		t.Fatalf("expected hydrated base64 in disabled folded tool result, got %+v", foldedToolParts[1])
+	}
+}
+
+func TestB_P1_32_RecallArgumentsValidationAndBuildVerbatimExcerpt(t *testing.T) {
+	// 1. ParseRecallArguments accepts { startUnitId, endUnitId, question? } and rejects unknown/invalid fields.
+	s, e, q, err := rtcontext.ParseRecallArguments(map[string]any{
+		"startUnitId": "u_1",
+		"endUnitId":   "u_3",
+	})
+	if err != nil || s != "u_1" || e != "u_3" || q != "" {
+		t.Fatalf("unexpected parse result: (%q, %q, %q, %v)", s, e, q, err)
+	}
+
+	s, e, q, err = rtcontext.ParseRecallArguments(map[string]any{
+		"startUnitId": "c_1",
+		"endUnitId":   "u_4",
+		"question":    "  exact patch diff?  ",
+	})
+	if err != nil || s != "c_1" || e != "u_4" || q != "exact patch diff?" {
+		t.Fatalf("unexpected parse with question: (%q, %q, %q, %v)", s, e, q, err)
+	}
+
+	// Whitespace-only question normalizes to "" (pure coordinate mode).
+	_, _, q, err = rtcontext.ParseRecallArguments(map[string]any{
+		"startUnitId": "u_1",
+		"endUnitId":   "u_2",
+		"question":    "   \t\n ",
+	})
+	if err != nil || q != "" {
+		t.Fatalf("expected whitespace-only question normalized to empty, got q=%q err=%v", q, err)
+	}
+
+	for _, bad := range []struct {
+		name string
+		raw  map[string]any
+	}{
+		{"nil", nil},
+		{"missing_end", map[string]any{"startUnitId": "u_1"}},
+		{"blank_start", map[string]any{"startUnitId": "   ", "endUnitId": "u_2"}},
+		{"blank_end", map[string]any{"startUnitId": "u_1", "endUnitId": ""}},
+		{"non_string_question", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "question": 123}},
+		{"unknown_legacy_query", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "query": "foo"}},
+		{"unknown_summaryId", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "summaryId": "c_1"}},
+		{"unknown_extra_key", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "extra": true}},
+	} {
+		t.Run("Reject_"+bad.name, func(t *testing.T) {
+			if _, _, _, err := rtcontext.ParseRecallArguments(bad.raw); !errors.IsCode(err, "invalid-arguments") {
+				t.Fatalf("%s: expected 400 invalid-arguments, got %v", bad.name, err)
+			}
+		})
+	}
+
+	// 2. BuildVerbatimRecallExcerpt extracts deterministic verbatim excerpts across u_* and c_* coordinates
+	//    with ZERO model sampling, preserving native role:"event" + event and toolCalls.
+	indexed := []rtcontext.IndexedMessage{
+		{Index: 2, CommitSeq: 4, Message: map[string]any{"index": uint64(2), "role": "event", "event": records.EventDelegationSettled, "content": `{"ok":true}`}},
+		{Index: 0, CommitSeq: 2, Message: map[string]any{"index": uint64(0), "role": "user", "content": "first prompt"}},
+		{Index: 1, CommitSeq: 3, Message: map[string]any{"index": uint64(1), "role": "assistant", "content": "first answer"}},
+		{Index: 3, CommitSeq: 5, Message: map[string]any{"index": uint64(3), "role": "user", "content": "second prompt"}},
+	}
+	compView := &records.CompactionViewRecord{
+		ViewID:                 "cv_1",
+		CoveredThroughSeq:      4,
+		CoveredThroughMsgIndex: 2,
+		Entries: []records.CompactionViewEntry{
+			{
+				Action:        "compact",
+				FromUnitID:    "u_1",
+				ToUnitID:      "u_3",
+				SummaryUnitID: "c_1",
+				StartMsgIndex: 0,
+				EndMsgIndex:   2,
+				Summary:       "folded u_1..u_3",
+				UnitRanges: []records.CompactionUnitRange{
+					{UnitID: "u_1", StartMsgIndex: 0, EndMsgIndex: 0},
+					{UnitID: "u_2", StartMsgIndex: 1, EndMsgIndex: 1},
+					{UnitID: "u_3", StartMsgIndex: 2, EndMsgIndex: 2},
+					{UnitID: "c_1", StartMsgIndex: 0, EndMsgIndex: 2},
+				},
+			},
+		},
+	}
+
+	res, serialized, err := rtcontext.BuildVerbatimRecallExcerpt("u_1", "u_3", indexed, compView)
+	if err != nil {
+		t.Fatalf("BuildVerbatimRecallExcerpt(u_1..u_3): %v", err)
+	}
+	if res.Mode != "verbatim" || res.Synthesized || res.StartMsgIndex != 0 || res.EndMsgIndex != 2 {
+		t.Fatalf("unexpected verbatim result metadata: %+v", res)
+	}
+	if len(res.Messages) != 3 {
+		t.Fatalf("expected 3 messages in ascending index order, got %d", len(res.Messages))
+	}
+	if res.Messages[0]["index"] != uint64(0) || res.Messages[1]["index"] != uint64(1) || res.Messages[2]["index"] != uint64(2) {
+		t.Fatalf("messages not sorted by ascending physical index: %+v", res.Messages)
+	}
+	if res.Messages[2]["role"] != "event" || res.Messages[2]["event"] != records.EventDelegationSettled {
+		t.Fatalf("native role:event metadata lost in verbatim excerpt: %+v", res.Messages[2])
+	}
+	if serialized == "" || !strings.Contains(serialized, "delegation_settled") {
+		t.Fatalf("unexpected serialized verbatim excerpt: %q", serialized)
+	}
+
+	// Exact coordinate read with omitted question MUST remain verbatim even with synthesis=true & huge size!
+	if !rtcontext.ShouldUseVerbatimRecall(true, "", rtcontext.InlineRecallMaxChars*5, 100, 100_000) {
+		t.Fatal("pure coordinate read with empty question MUST always stay verbatim (zero model sampling)")
+	}
+
+	// Inverted physical range rejected with 400 invalid-arguments (inverted-unit-range).
+	_, _, err = rtcontext.BuildVerbatimRecallExcerpt("u_3", "u_1", indexed, compView)
+	se, ok := errors.AsServiceError(err)
+	if !ok || se.Code != "invalid-arguments" || se.Details["reason"] != "inverted-unit-range" {
+		t.Fatalf("expected 400 invalid-arguments(inverted-unit-range), got %v", err)
+	}
+
+	// Unknown unit ID rejected with 404 recall-not-found.
+	if _, _, err := rtcontext.BuildVerbatimRecallExcerpt("u_1", "u_99", indexed, compView); !errors.IsCode(err, "recall-not-found") {
+		t.Fatalf("expected 404 recall-not-found, got %v", err)
 	}
 }

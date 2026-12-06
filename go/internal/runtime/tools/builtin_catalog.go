@@ -85,25 +85,19 @@ func BuildReadArtifactTool() *definitions.ToolDefinition {
 	)
 }
 
-// BuildRecallContextTool constructs the built-in `recall_context` definition supporting
-// coordinate unit reads (`startUnitId`/`endUnitId` or `unitIds`), lexical search (`query`/`cursor`),
-// optional synthesis (`question`), and byte-paged reference reads (`ref`/`offset`/`limit`).
+// BuildRecallContextTool constructs the built-in `recall_context` definition aligned with the
+// canonical coordinate recall schema (`required: ["startUnitId", "endUnitId"]`, optional `question`).
 func BuildRecallContextTool() *definitions.ToolDefinition {
 	return builtinSystemStub(
 		RecallContextToolName,
 		"Recover verbatim or synthesized details from previously compacted context units.",
 		map[string]any{
-			"type": "object",
+			"type":     "object",
+			"required": []any{"startUnitId", "endUnitId"},
 			"properties": map[string]any{
-				"query":       map[string]any{"type": "string"},
-				"cursor":      map[string]any{"type": "string"},
 				"startUnitId": map[string]any{"type": "string", "minLength": 1},
 				"endUnitId":   map[string]any{"type": "string", "minLength": 1},
-				"unitIds":     map[string]any{"type": "array", "items": map[string]any{"type": "string", "minLength": 1}},
 				"question":    map[string]any{"type": "string"},
-				"ref":         map[string]any{"type": "string"},
-				"offset":      map[string]any{"type": "integer", "minimum": 0},
-				"limit":       map[string]any{"type": "integer", "minimum": 1},
 			},
 		},
 		"recall",

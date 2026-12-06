@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
 	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
@@ -67,9 +68,7 @@ func ExecuteRecallContext(
 	}
 
 	var (
-		startIdx         uint64
-		endIdx           uint64
-		verbatim         []map[string]any
+		result           rtcontext.RecallResult
 		serialized       string
 		synthesisEnabled bool
 		artifactsDir     string
@@ -84,48 +83,17 @@ func ExecuteRecallContext(
 		compView := loadActiveCompactionView(st.Journal.WorkingSet(), cid)
 		indexed := toIndexedMessages(st.Journal, cid, rawMsgs)
 
-		startStart, _, okS := rtcontext.ResolveUnitPhysicalRange(args.StartUnitID, indexed, compView)
-		_, endEnd, okE := rtcontext.ResolveUnitPhysicalRange(args.EndUnitID, indexed, compView)
-		if !okS || !okE {
-			return errors.NewService("recall-not-found", 404, "", map[string]any{
-				"startUnitId": args.StartUnitID,
-				"endUnitId":   args.EndUnitID,
-			})
-		}
-		// Validate ordering strictly by physical message indices (NEVER numeric suffix!).
-		if endEnd < startStart {
-			return errors.NewService("invalid-arguments", 400, "", map[string]any{
-				"reason":      "inverted-unit-range",
-				"startUnitId": args.StartUnitID,
-				"endUnitId":   args.EndUnitID,
-			})
-		}
-
-		var sliceMsgs []map[string]any
-		for _, m := range rawMsgs {
-			idx, ok := u64Field(m, "index")
-			if !ok {
-				continue
-			}
-			if idx >= startStart && idx <= endEnd {
-				sliceMsgs = append(sliceMsgs, m)
-			}
-		}
-		if len(sliceMsgs) == 0 {
-			return errors.NewService("recall-not-found", 404, "", map[string]any{
-				"startUnitId": args.StartUnitID,
-				"endUnitId":   args.EndUnitID,
-			})
-		}
-
-		verbatim = rtcontext.RenderVerbatimMessages(sliceMsgs)
-		encoded, err := util.MarshalNoEscape(verbatim)
+		verbatimRes, encodedVerbatim, err := rtcontext.BuildVerbatimRecallExcerpt(
+			args.StartUnitID,
+			args.EndUnitID,
+			indexed,
+			compView,
+		)
 		if err != nil {
 			return err
 		}
-		serialized = string(encoded)
-		startIdx = startStart
-		endIdx = endEnd
+		result = verbatimRes
+		serialized = encodedVerbatim
 
 		if conv := st.GetConversation(cid); conv != nil {
 			pk := strField(conv, "profileKey")
@@ -141,27 +109,18 @@ func ExecuteRecallContext(
 		return rtcontext.RecallFormattedReceipt{}, "", err
 	}
 
-	result := rtcontext.RecallResult{
-		Mode:          "verbatim",
-		StartUnitID:   args.StartUnitID,
-		EndUnitID:     args.EndUnitID,
-		StartMsgIndex: startIdx,
-		EndMsgIndex:   endIdx,
-		Messages:      verbatim,
-		Synthesized:   false,
-	}
-
 	recallRequestRef := ""
-	serializedRunes := utf8.RuneCountInString(serialized)
-	if synthesisEnabled && strings.TrimSpace(args.Question) != "" && serializedRunes > rtcontext.InlineRecallMaxChars {
+	trimmedQuestion := strings.TrimSpace(args.Question)
+	// Pure coordinate/range read (`question == ""`) ALWAYS serves verbatim with ZERO model sampling.
+	if trimmedQuestion != "" && synthesisEnabled && utf8.RuneCountInString(serialized) > rtcontext.InlineRecallMaxChars {
 		snippet := util.TruncateUTF8Codepoints(serialized, recallSynthesisSnippetMaxRunes)
 		directive := fmt.Sprintf(
 			"Recall synthesis request over archived messages [%d..%d] (%s..%s).\nQuestion: %s\n\nArchived verbatim records:\n%s",
-			startIdx,
-			endIdx,
+			result.StartMsgIndex,
+			result.EndMsgIndex,
 			args.StartUnitID,
 			args.EndUnitID,
-			strings.TrimSpace(args.Question),
+			trimmedQuestion,
 			snippet,
 		)
 
@@ -169,12 +128,12 @@ func ExecuteRecallContext(
 			ConversationID:    cid,
 			Purpose:           "recall",
 			Prompt:            directive,
+			ToolsMode:         definitions.SidebandToolsDisabled,
 			AbortIfOverBudget: true,
 		})
 		if sbErr != nil {
-			// Propagate cancellation immediately; on non-cancel model/budget errors degrade gracefully?
-			// Match Rust parity: propagate sideband error (including ctx cancel), while OverBudget
-			// returns (sbRes with OverBudget=true, nil) for graceful 0-call verbatim fallback.
+			// Propagate sideband errors (including ctx cancel), while OverBudget returns
+			// (sbRes with OverBudget=true, nil) for graceful 0-call verbatim fallback.
 			return rtcontext.RecallFormattedReceipt{}, "", sbErr
 		}
 		if sbRes != nil && !sbRes.OverBudget {
@@ -182,8 +141,8 @@ func ExecuteRecallContext(
 				Mode:          "synthesized",
 				StartUnitID:   args.StartUnitID,
 				EndUnitID:     args.EndUnitID,
-				StartMsgIndex: startIdx,
-				EndMsgIndex:   endIdx,
+				StartMsgIndex: result.StartMsgIndex,
+				EndMsgIndex:   result.EndMsgIndex,
 				Answer:        sbRes.Output.Text,
 				Synthesized:   true,
 				RequestRef:    sbRes.RequestRef,

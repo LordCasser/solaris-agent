@@ -1169,8 +1169,10 @@ func EvaluateConversationTools(input ToolPoolEvalInput) ToolPoolEvalResult {
 
 	var schedulingLimit *uint64
 	if profile.ToolScheduling != nil {
-		lim := uint64(8)
-		if profile.ToolScheduling.MaxConcurrentTools != nil {
+		// Per openspec/specs/async-execution-engine/spec.md & tool-conversations/spec.md,
+		// Profile.toolScheduling.maxConcurrentTools defaults to 1 when omitted.
+		lim := uint64(1)
+		if profile.ToolScheduling.MaxConcurrentTools != nil && *profile.ToolScheduling.MaxConcurrentTools > 0 {
 			lim = *profile.ToolScheduling.MaxConcurrentTools
 		}
 		schedulingLimit = &lim

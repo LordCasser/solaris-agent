@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
@@ -127,6 +128,67 @@ func MinimalArgumentSummary(totalBytes int, isOversized bool, artifactRef string
 	return canonicalCompactJSON(out)
 }
 
+func decodeStrictFiniteJSON(raw []byte) (any, error) {
+	decoded, err := util.DecodeStrictJSON(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !hasOnlyFiniteJSONNumbers(decoded) {
+		return nil, errors.NewService("invalid-json", 400, "non-finite json number", nil)
+	}
+	return decoded, nil
+}
+
+func hasOnlyFiniteJSONNumbers(v any) bool {
+	switch x := v.(type) {
+	case json.Number:
+		return isFiniteJSONNumber(x)
+	case float64:
+		return !math.IsNaN(x) && !math.IsInf(x, 0)
+	case float32:
+		return !math.IsNaN(float64(x)) && !math.IsInf(float64(x), 0)
+	case []any:
+		for _, item := range x {
+			if !hasOnlyFiniteJSONNumbers(item) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		for _, item := range x {
+			if !hasOnlyFiniteJSONNumbers(item) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func isFiniteJSONNumber(num json.Number) bool {
+	s := string(num)
+	if s == "" {
+		return false
+	}
+	if _, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return true
+	}
+	if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return true
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		// Underflow to 0.0 is finite in IEEE-754 / JS JSON.parse; only overflow/NaN is non-finite.
+		if f == 0 && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			_, canonErr := util.CanonicalJSONBytes(num)
+			return canonErr == nil
+		}
+		return false
+	}
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
 // SummarizeToolArguments builds a deterministic Tier-1 valid JSON summary strictly bounded by
 // util.SerializedInnerJSONBytes(summary) <= MaxSummaryBytes (8,192 B), preserving top-level
 // short scalar fields in UTF-8 lexicographical order, recording omitted keys up to
@@ -138,7 +200,7 @@ func SummarizeToolArguments(rawArguments string, isOversized bool, artifactRef s
 		return MinimalArgumentSummary(totalBytes, isOversized, artifactRef)
 	}
 
-	parsed, err := util.DecodeStrictJSON([]byte(rawArguments))
+	parsed, err := decodeStrictFiniteJSON([]byte(rawArguments))
 	if err != nil {
 		preview := SerializedPrefix(rawArguments, MaxPreviewBytes)
 		out := map[string]any{
@@ -464,7 +526,7 @@ func ResolvePreparedReference(artifactsDir string, value any) (any, error) {
 	}
 	decoded, err := util.DecodeStrictJSON(raw)
 	if err != nil {
-		return nil, errors.NewService("corrupt-session", 503, "", nil).WithCause(err)
+		return nil, errors.NewService("artifact-unavailable", 503, "", map[string]any{"artifactRef": aref}).WithCause(err)
 	}
 	return decoded, nil
 }
@@ -503,12 +565,12 @@ func PrepareToolArguments(tool *definitions.ToolDefinition, rawArguments string)
 		return nil, errors.NewService("invalid-tool", 400, "", nil)
 	}
 	if IsOversizedRawArguments(rawArguments) {
-		return nil, errors.NewService("arguments-too-large", 400, "tool arguments exceed maximum byte limit", map[string]any{
+		return nil, errors.NewService("tool-arguments-too-large", 400, "tool arguments exceed maximum byte limit", map[string]any{
 			"maxBytes": MaxArgumentBytes,
 			"bytes":    len(rawArguments),
 		})
 	}
-	decoded, err := util.DecodeStrictJSON([]byte(rawArguments))
+	decoded, err := decodeStrictFiniteJSON([]byte(rawArguments))
 	if err != nil {
 		return nil, errors.NewService("invalid-arguments", 400, "arguments: expected valid JSON", map[string]any{"field": "$"}).WithCause(err)
 	}
@@ -533,7 +595,7 @@ func PrepareToolArguments(tool *definitions.ToolDefinition, rawArguments string)
 		return nil, errors.NewService("invalid-arguments", 400, "prepared arguments are not persistable JSON", map[string]any{"field": "$"}).WithCause(err)
 	}
 	if len(canon) > MaxArgumentBytes {
-		return nil, errors.NewService("arguments-too-large", 400, "prepared arguments exceed maximum byte limit", map[string]any{
+		return nil, errors.NewService("tool-arguments-too-large", 400, "prepared arguments exceed maximum byte limit", map[string]any{
 			"maxBytes": MaxArgumentBytes,
 			"bytes":    len(canon),
 		})

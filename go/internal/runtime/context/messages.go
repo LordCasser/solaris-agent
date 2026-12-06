@@ -225,6 +225,7 @@ func projectPartsForWire(
 	parts []map[string]any,
 	artifactsDir string,
 	supportsImage bool,
+	skipImageHydration bool,
 ) (string, []map[string]any, error) {
 	hasImage := false
 	for _, p := range parts {
@@ -234,6 +235,19 @@ func projectPartsForWire(
 		}
 	}
 	if !hasImage {
+		if baseContent == "" && len(parts) > 0 {
+			var segs []string
+			for _, p := range parts {
+				if projection.StringField(p, "type") == "text" {
+					if t := projection.StringField(p, "text"); t != "" {
+						segs = append(segs, t)
+					}
+				}
+			}
+			if len(segs) > 0 {
+				return strings.Join(segs, "\n"), nil, nil
+			}
+		}
 		return baseContent, nil, nil
 	}
 	if !supportsImage {
@@ -266,21 +280,38 @@ func projectPartsForWire(
 			})
 		case "image":
 			sp := storedPartFromMap(p)
-			var b64 string
-			if artifactsDir != "" {
-				var err error
-				b64, err = tools.LoadStoredImageBase64(artifactsDir, sp)
-				if err != nil {
-					return "", nil, err
-				}
-			} else {
-				b64 = sp.Data
-			}
 			imgVal := map[string]any{
 				"type":      "image",
 				"mediaType": sp.MediaType,
 				"bytes":     sp.Bytes,
-				"data":      b64,
+			}
+			if skipImageHydration {
+				// Defer disk I/O & SHA-256 verification to unlocked HydrateModelMessages:
+				// preserve inline data verbatim and retain offloaded artifactRef so L2
+				// estimate.EstimateInputTokens counts vision tokens with zero disk I/O.
+				if sp.Data != "" {
+					imgVal["data"] = sp.Data
+				} else if sp.ArtifactRef != "" {
+					imgVal["artifactRef"] = sp.ArtifactRef
+				}
+			} else {
+				var b64 string
+				if sp.Data != "" {
+					b64 = sp.Data
+				} else if artifactsDir != "" {
+					var err error
+					b64, err = tools.LoadStoredImageBase64(artifactsDir, sp)
+					if err != nil {
+						return "", nil, err
+					}
+				}
+				if b64 != "" {
+					imgVal["data"] = b64
+				} else if sp.ArtifactRef != "" {
+					imgVal["artifactRef"] = sp.ArtifactRef
+				} else {
+					imgVal["data"] = ""
+				}
 			}
 			if ref := cmp.Or(sp.ArtifactRef, sp.SHA256); ref != "" {
 				imgVal["ref"] = ref
@@ -293,6 +324,83 @@ func projectPartsForWire(
 		}
 	}
 	return baseContent, resolved, nil
+}
+
+// ProjectOptions configures ProjectMessagesForModelWithOptions.
+type ProjectOptions struct {
+	ArtifactsDir           string
+	SupportsImage          bool
+	SkipImageHydration     bool
+	ActiveModelKey         string
+	ActiveModelBindingHash string
+}
+
+func partNeedsImageHydration(p map[string]any) bool {
+	if p == nil || projection.StringField(p, "type") != "image" {
+		return false
+	}
+	return projection.StringField(p, "data") == ""
+}
+
+func msgNeedsImageHydration(msg map[string]any) bool {
+	for _, p := range projection.ExtractParts(msg) {
+		if partNeedsImageHydration(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// HydrateModelMessages loads any unhydrated offloaded image parts (`type == "image"` with empty
+// `data`) from artifactsDir via tools.LoadStoredImageBase64 (verifying symlink absence, byte
+// length, and SHA-256). Designed to execute strictly OUTSIDE SessionCore.mu after assembling a
+// request with `SkipImageHydration: true`. Does not mutate input message or part maps in place.
+func HydrateModelMessages(messages []map[string]any, artifactsDir string) ([]map[string]any, error) {
+	if len(messages) == 0 {
+		return messages, nil
+	}
+	needsAny := false
+	for _, msg := range messages {
+		if msgNeedsImageHydration(msg) {
+			needsAny = true
+			break
+		}
+	}
+	if !needsAny {
+		return messages, nil
+	}
+
+	out := make([]map[string]any, len(messages))
+	for i, msg := range messages {
+		if !msgNeedsImageHydration(msg) {
+			out[i] = msg
+			continue
+		}
+		clonedMsg := maps.Clone(msg)
+		parts := projection.ExtractParts(msg)
+		hydratedParts := make([]map[string]any, len(parts))
+		for j, p := range parts {
+			if !partNeedsImageHydration(p) {
+				hydratedParts[j] = p
+				continue
+			}
+			sp := storedPartFromMap(p)
+			b64, err := tools.LoadStoredImageBase64(artifactsDir, sp)
+			if err != nil {
+				return nil, err
+			}
+			hp := maps.Clone(p)
+			hp["data"] = b64
+			if ref := cmp.Or(sp.ArtifactRef, sp.SHA256); ref != "" {
+				hp["ref"] = ref
+			}
+			delete(hp, "artifactRef")
+			hydratedParts[j] = hp
+		}
+		clonedMsg["parts"] = hydratedParts
+		out[i] = clonedMsg
+	}
+	return out, nil
 }
 
 func filterBlocksForTargetModel(raw any, sameOrigin bool) []map[string]any {
@@ -338,6 +446,22 @@ func ProjectMessagesForModel(
 	activeModelKey string,
 	activeModelBindingHash string,
 ) ([]map[string]any, error) {
+	return ProjectMessagesForModelWithOptions(messages, ProjectOptions{
+		ArtifactsDir:           artifactsDir,
+		SupportsImage:          supportsImage,
+		SkipImageHydration:     false,
+		ActiveModelKey:         activeModelKey,
+		ActiveModelBindingHash: activeModelBindingHash,
+	})
+}
+
+// ProjectMessagesForModelWithOptions projects logical history messages into outbound model-ready
+// messages using explicit ProjectOptions (including optional `SkipImageHydration` to defer disk
+// reads and SHA-256 verification to unlocked `HydrateModelMessages`).
+func ProjectMessagesForModelWithOptions(
+	messages []map[string]any,
+	opts ProjectOptions,
+) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(messages))
 	for _, m := range messages {
 		if m == nil {
@@ -348,7 +472,7 @@ func ProjectMessagesForModel(
 		case "event":
 			base := projection.StringField(m, "content")
 			parts := projection.ExtractParts(m)
-			contentStr, wireParts, err := projectPartsForWire(base, parts, artifactsDir, supportsImage)
+			contentStr, wireParts, err := projectPartsForWire(base, parts, opts.ArtifactsDir, opts.SupportsImage, opts.SkipImageHydration)
 			if err != nil {
 				return nil, err
 			}
@@ -365,7 +489,7 @@ func ProjectMessagesForModel(
 		case "tool":
 			base := projection.StringField(m, "content")
 			parts := projection.ExtractParts(m)
-			contentStr, wireParts, err := projectPartsForWire(base, parts, artifactsDir, supportsImage)
+			contentStr, wireParts, err := projectPartsForWire(base, parts, opts.ArtifactsDir, opts.SupportsImage, opts.SkipImageHydration)
 			if err != nil {
 				return nil, err
 			}
@@ -383,7 +507,7 @@ func ProjectMessagesForModel(
 			out = append(out, entry)
 
 		case "assistant":
-			sameOrigin := projection.IsSameOriginModel(m, activeModelKey, activeModelBindingHash)
+			sameOrigin := projection.IsSameOriginModel(m, opts.ActiveModelKey, opts.ActiveModelBindingHash)
 			blocks := filterBlocksForTargetModel(m["blocks"], sameOrigin)
 			entry := map[string]any{
 				"role":    "assistant",
@@ -412,7 +536,7 @@ func ProjectMessagesForModel(
 		default:
 			base := projection.StringField(m, "content")
 			parts := projection.ExtractParts(m)
-			contentStr, wireParts, err := projectPartsForWire(base, parts, artifactsDir, supportsImage)
+			contentStr, wireParts, err := projectPartsForWire(base, parts, opts.ArtifactsDir, opts.SupportsImage, opts.SkipImageHydration)
 			if err != nil {
 				return nil, err
 			}

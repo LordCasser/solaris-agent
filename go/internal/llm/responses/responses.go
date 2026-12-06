@@ -281,27 +281,42 @@ func BuildWireBody(req wire.ModelRequest) (map[string]any, error) {
 	}
 
 	if req.ResponseFormat != nil {
-		js, _ := projection.MapField(req.ResponseFormat, "json_schema")
-		name := cmp.Or(
-			projection.StringField(js, "name"),
-			projection.StringField(req.ResponseFormat, "name"),
-			"structured_output",
-		)
-		var schema map[string]any
-		if s, ok := projection.MapField(js, "schema"); ok {
-			schema, _ = util.DeepCloneJSON(s).(map[string]any)
-		} else if s, ok := projection.MapField(req.ResponseFormat, "schema"); ok {
-			schema, _ = util.DeepCloneJSON(s).(map[string]any)
-		} else {
-			schema = map[string]any{"type": "object"}
-		}
-		body["text"] = map[string]any{
-			"format": map[string]any{
-				"type":   "json_schema",
-				"name":   name,
-				"schema": schema,
-				"strict": true,
-			},
+		switch rfType := projection.StringField(req.ResponseFormat, "type"); rfType {
+		case "json_object", "text":
+			body["text"] = map[string]any{
+				"format": map[string]any{
+					"type": rfType,
+				},
+			}
+		default:
+			js, _ := projection.MapField(req.ResponseFormat, "json_schema")
+			name := cmp.Or(
+				projection.StringField(js, "name"),
+				projection.StringField(req.ResponseFormat, "name"),
+				"structured_output",
+			)
+			var schema map[string]any
+			if s, ok := projection.MapField(js, "schema"); ok {
+				schema, _ = util.DeepCloneJSON(s).(map[string]any)
+			} else if s, ok := projection.MapField(req.ResponseFormat, "schema"); ok {
+				schema, _ = util.DeepCloneJSON(s).(map[string]any)
+			} else {
+				schema = map[string]any{"type": "object"}
+			}
+			strict := true
+			if s, ok := projection.BoolField(js, "strict"); ok {
+				strict = s
+			} else if s, ok := projection.BoolField(req.ResponseFormat, "strict"); ok {
+				strict = s
+			}
+			body["text"] = map[string]any{
+				"format": map[string]any{
+					"type":   "json_schema",
+					"name":   name,
+					"schema": schema,
+					"strict": strict,
+				},
+			}
 		}
 	}
 
@@ -1268,17 +1283,34 @@ func (d *ResponsesStreamDecoder) Push(ev wire.SSEEvent, out *[]wire.ModelEvent) 
 					if itemID != "" {
 						if idx, ok := d.itemIDToIdx[itemID]; ok {
 							if _, used := matchedToolSlots[idx]; !used {
-								outIdx = idx
-								matched = true
+								if _, isCall := d.calls[idx]; isCall {
+									outIdx = idx
+									matched = true
+								}
 							}
 						}
 					}
-					if !matched && callID != "" {
+					if !matched && (callID != "" || itemID != "") {
 						for _, idx := range slices.Sorted(maps.Keys(d.calls)) {
-							if _, used := matchedToolSlots[idx]; !used && d.calls[idx].callID == callID {
+							if _, used := matchedToolSlots[idx]; used {
+								continue
+							}
+							c := d.calls[idx]
+							if (callID != "" && c.callID == callID) || (itemID != "" && c.itemID == itemID) {
 								outIdx = idx
 								matched = true
 								break
+							}
+						}
+					}
+					if !matched {
+						cand := uint64(i)
+						if _, used := matchedToolSlots[cand]; !used {
+							if c, ok := d.calls[cand]; ok &&
+								(callID == "" || c.callID == "" || c.callID == callID) &&
+								(itemID == "" || c.itemID == "" || c.itemID == itemID) {
+								outIdx = cand
+								matched = true
 							}
 						}
 					}

@@ -1,11 +1,14 @@
 package sideband
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	stderrors "errors"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +22,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
 	"github.com/LordCasser/solaris-agent/go/internal/storage"
 	"github.com/LordCasser/solaris-agent/go/internal/surface"
 	"github.com/LordCasser/solaris-agent/go/internal/util"
@@ -636,11 +640,20 @@ func TestSidebandOrderingUnlockedOnCompleteSealAndPanicRecovery(t *testing.T) {
 				if !ok || status != "succeeded" {
 					t.Errorf("attempt(succeeded) MUST be committed BEFORE OnComplete runs; got ok=%v status=%q", ok, status)
 				}
-				// Verify no running sideband remains in workingSet so idle RecordEvent can emit safePoint!
-				for k := range st.Journal.WorkingSet() {
+				// Stage 3a MUST keep sideband:<cid>:<runId> in "running" until Stage 3c settles it
+				// atomically alongside buffered SidebandCommit mutations (no premature "completed"!).
+				runningSidebands := 0
+				for k, v := range st.Journal.WorkingSet() {
 					if strings.HasPrefix(k, records.SidebandPrefix) {
-						t.Errorf("sideband record %q should already be settled out of workingSet before OnComplete", k)
+						obj, _ := v.(map[string]any)
+						if obj["status"] != "running" {
+							t.Errorf("sideband record %q during OnComplete must be 'running', got %v", k, obj["status"])
+						}
+						runningSidebands++
 					}
+				}
+				if runningSidebands != 1 {
+					t.Errorf("expected exactly 1 running sideband in workingSet during OnComplete, got %d", runningSidebands)
 				}
 				return nil
 			}); err != nil {
@@ -654,6 +667,17 @@ func TestSidebandOrderingUnlockedOnCompleteSealAndPanicRecovery(t *testing.T) {
 	}
 	if !res.Committed {
 		t.Fatalf("expected Committed=true")
+	}
+	// After Stage 3c returns, zero running sideband residue remains in workingSet.
+	if err := core.WithState(t.Context(), func(st *host.SessionState) error {
+		for k := range st.Journal.WorkingSet() {
+			if strings.HasPrefix(k, records.SidebandPrefix) {
+				t.Errorf("expected zero running sideband residue after Stage 3c, found %q", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("inspect after Stage 3c: %v", err)
 	}
 	if escapedCommit == nil {
 		t.Fatalf("expected escapedCommit captured")
@@ -883,7 +907,7 @@ func TestSidebandCommitRecordEventWhitelistAndLifecycleInvariants(t *testing.T) 
 	}
 
 	// 3. Closed target conversation: AllowClosed=false rejected in Phase 1; AllowClosed=true allows read-only
-	//    sampling while SidebandCommit writeback rejects with 409 conversation-closed!
+	//    sampling while SidebandCommit writeback silently skips as a no-op (zero orphan writes, WritebackSkippedClosed=true)!
 	cClosed, _, protoClosed := buildTestHarness(t, harnessOpts{
 		convLifecycle: records.LifecycleClosed,
 	})
@@ -898,19 +922,19 @@ func TestSidebandCommitRecordEventWhitelistAndLifecycleInvariants(t *testing.T) 
 		t.Fatalf("expected 0 model calls on rejected closed conversation")
 	}
 
-	_, err = RunSideband(t.Context(), cClosed, SidebandOptions{
+	resClosed, err := RunSideband(t.Context(), cClosed, SidebandOptions{
 		ConversationID: "main",
 		Prompt:         "Read-only on closed",
 		AllowClosed:    true,
 		OnComplete: func(_ context.Context, _ SidebandOutput, commit *SidebandCommit) error {
-			if e := commit.RecordEvent(records.RuntimeEventSpec{Event: records.EventConversationConsulted, Content: "x"}); !errors.IsCode(e, "conversation-closed") {
-				t.Errorf("RecordEvent on closed must return 409 conversation-closed, got %v", e)
+			if e := commit.RecordEvent(records.RuntimeEventSpec{Event: records.EventConversationConsulted, Content: "x"}); e != nil {
+				t.Errorf("RecordEvent on closed must silently skip (nil err), got %v", e)
 			}
-			if e := commit.SetConversationMeta(map[string]any{"k": "v"}); !errors.IsCode(e, "conversation-closed") {
-				t.Errorf("SetConversationMeta on closed must return 409 conversation-closed, got %v", e)
+			if e := commit.SetConversationMeta(map[string]any{"k": "v"}); e != nil {
+				t.Errorf("SetConversationMeta on closed must silently skip (nil err), got %v", e)
 			}
-			if e := commit.CommitCompactionView(records.CompactionViewRecord{ViewID: "cv1", CoveredThroughSeq: 1}); !errors.IsCode(e, "conversation-closed") {
-				t.Errorf("CommitCompactionView on closed must return 409 conversation-closed, got %v", e)
+			if e := commit.CommitCompactionView(records.CompactionViewRecord{ViewID: "cv1", CoveredThroughSeq: 1}); e != nil {
+				t.Errorf("CommitCompactionView on closed must silently skip (nil err), got %v", e)
 			}
 			return nil
 		},
@@ -918,8 +942,26 @@ func TestSidebandCommitRecordEventWhitelistAndLifecycleInvariants(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read-only AllowClosed=true sideband should succeed, got %v", err)
 	}
+	if resClosed.Committed || !resClosed.WritebackSkippedClosed {
+		t.Fatalf("expected Committed=false and WritebackSkippedClosed=true on closed target, got %+v", resClosed)
+	}
 	if len(protoClosed.calls()) != 1 {
 		t.Fatalf("expected 1 read-only model call on closed conversation")
+	}
+	if err := cClosed.WithState(t.Context(), func(st *host.SessionState) error {
+		conv := st.GetConversation("main")
+		if cnt, _ := util.ParseSafeNonNegInt(conv["messageCount"]); cnt != 0 {
+			t.Fatalf("closed target must receive zero event messages, got messageCount=%d", cnt)
+		}
+		if _, hasMeta := conv["metadata"]; hasMeta {
+			t.Fatalf("closed target must receive zero metadata writes, got %v", conv["metadata"])
+		}
+		if _, hasView := conv["activeCompactionViewId"]; hasView {
+			t.Fatalf("closed target must receive zero compaction views, got %v", conv["activeCompactionViewId"])
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("inspect closed target: %v", err)
 	}
 }
 
@@ -2060,3 +2102,678 @@ func (s *shutdownOnDoneStream) Next(_ context.Context) (wire.ModelEvent, error) 
 }
 
 func (s *shutdownOnDoneStream) Close() error { return nil }
+
+func readJournalSidebandTransitions(t *testing.T, journalPath, sidebandKey string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", journalPath, err)
+	}
+	var statuses []string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var batch struct {
+			Seq     uint64 `json:"seq"`
+			Changes []struct {
+				ID    string         `json:"id"`
+				Value map[string]any `json:"value"`
+			} `json:"changes"`
+		}
+		if err := json.Unmarshal([]byte(line), &batch); err != nil {
+			t.Fatalf("unmarshal journal line: %v", err)
+		}
+		for _, ch := range batch.Changes {
+			if ch.ID == sidebandKey && ch.Value != nil {
+				if st, ok := ch.Value["status"].(string); ok {
+					statuses = append(statuses, st)
+				}
+			}
+		}
+	}
+	return statuses
+}
+
+func findJournalChangeSeq(t *testing.T, journalPath, changeID string) (uint64, []string) {
+	t.Helper()
+	raw, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", journalPath, err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var batch struct {
+			Seq     uint64 `json:"seq"`
+			Changes []struct {
+				ID string `json:"id"`
+			} `json:"changes"`
+		}
+		if err := json.Unmarshal([]byte(line), &batch); err != nil {
+			t.Fatalf("unmarshal journal line: %v", err)
+		}
+		ids := make([]string, len(batch.Changes))
+		found := false
+		for i, ch := range batch.Changes {
+			ids[i] = ch.ID
+			if ch.ID == changeID {
+				found = true
+			}
+		}
+		if found {
+			return batch.Seq, ids
+		}
+	}
+	return 0, nil
+}
+
+func makeLargeSidebandPNG(width, height uint32, padBytes int) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	_ = binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.WriteString("IHDR")
+	_ = binary.Write(&buf, binary.BigEndian, width)
+	_ = binary.Write(&buf, binary.BigEndian, height)
+	buf.Write([]byte{8, 2, 0, 0, 0})
+	_ = binary.Write(&buf, binary.BigEndian, uint32(0))
+	if padBytes > 0 {
+		buf.Write(bytes.Repeat([]byte{'Q'}, padBytes))
+	}
+	return buf.Bytes()
+}
+
+func TestB_P0_3_CompactionModelOutsideAllowedExplicitAndImplicit(t *testing.T) {
+	models := []map[string]any{
+		{"id": "m1", "contextTokens": 128_000, "maxOutputTokens": 16_384},
+		{"id": "comp-dedicated", "contextTokens": 200_000, "maxOutputTokens": 32_768},
+		{"id": "other-unallowed", "contextTokens": 128_000, "maxOutputTokens": 16_384},
+	}
+	profOpts := &definitions.ProfileOptions{
+		ID:           "default",
+		Instructions: "Compaction model outside allowed test.",
+		Models: definitions.ProfileModelsOptions{
+			Default: "p/m1",
+			Allowed: []string{"p/m1"}, // deliberately excludes p/comp-dedicated and p/other-unallowed!
+		},
+		Context: &definitions.ContextOptions{
+			Compaction: &definitions.CompactionOptions{
+				Model: "p/comp-dedicated",
+			},
+		},
+	}
+	core, _, proto := buildTestHarness(t, harnessOpts{
+		models:      models,
+		profileOpts: profOpts,
+	})
+
+	// 1. Implicit compaction model inherits profile.context.compaction.model outside Allowed.
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID: "main",
+		Purpose:        "compaction",
+		Prompt:         "implicit compaction model",
+	}); err != nil {
+		t.Fatalf("implicit compaction with profile compaction.model outside Allowed failed: %v", err)
+	}
+
+	// 2. Explicit manual compaction passing Model == profile.context.compaction.model MUST ALSO succeed!
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID: "main",
+		Purpose:        "compaction",
+		Model:          "p/comp-dedicated",
+		Prompt:         "explicit compaction model",
+	}); err != nil {
+		t.Fatalf("explicit compaction with Model == compaction.model outside Allowed failed: %v", err)
+	}
+
+	calls := proto.calls()
+	if len(calls) != 2 || calls[0].ActiveModelKey != "p/comp-dedicated" || calls[1].ActiveModelKey != "p/comp-dedicated" {
+		t.Fatalf("expected both calls to route to p/comp-dedicated, got %+v", calls)
+	}
+
+	// 3. Explicit compaction passing some OTHER unallowed model MUST still be rejected with 400 model-not-allowed.
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID: "main",
+		Purpose:        "compaction",
+		Model:          "p/other-unallowed",
+		Prompt:         "unauthorized model",
+	}); !errors.IsCode(err, "model-not-allowed") {
+		t.Fatalf("expected 400 model-not-allowed for other unallowed model, got %v", err)
+	}
+}
+
+func TestB_P1_27_OverrideSidebandDoesNotLeakStagedEvents(t *testing.T) {
+	const secretStaged = "LIVE-STAGED-EVENT-MUST-NOT-LEAK"
+	core, _, proto := buildTestHarness(t, harnessOpts{
+		convLifecycle: records.LifecycleActive,
+		seedMessages: []map[string]any{
+			{"role": "user", "content": "closed message 0"},
+			{"role": "assistant", "model": "p/m1", "content": "closed reply 1", "blocks": []any{map[string]any{"type": "text", "text": "closed reply 1"}}},
+		},
+		convStaged: []any{
+			map[string]any{
+				"event":     records.EventConversationConsulted,
+				"content":   secretStaged,
+				"createdAt": util.NowISO(),
+			},
+		},
+	})
+
+	overrideMsgs := []map[string]any{
+		{"index": uint64(0), "role": "user", "content": "override-prefix-only"},
+	}
+
+	// 1. Direct ProjectedMessagesOverride MUST NOT leak convRec.StagedEvents.
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID:            "main",
+		Purpose:                   "compaction",
+		Prompt:                    "compact prefix",
+		ProjectedMessagesOverride: overrideMsgs,
+	}); err != nil {
+		t.Fatalf("RunSideband(ProjectedMessagesOverride): %v", err)
+	}
+
+	// 2. DirectiveBuilder returning projectedOverride + EstimateWireTokens MUST NOT leak convRec.StagedEvents.
+	var estWithStagedBypass, estWithoutStaged uint64
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID: "main",
+		Purpose:        "compaction",
+		DirectiveBuilder: func(snap *SnapshotView) (string, []map[string]any, bool, error) {
+			var err error
+			estWithStagedBypass, err = snap.EstimateWireTokens(overrideMsgs, "compact prefix")
+			if err != nil {
+				return "", nil, false, err
+			}
+			estWithoutStaged, err = snap.EstimateWireTokens(overrideMsgs, "compact prefix")
+			if err != nil {
+				return "", nil, false, err
+			}
+			return "compact via builder", overrideMsgs, true, nil
+		},
+	}); err != nil {
+		t.Fatalf("RunSideband(DirectiveBuilder override): %v", err)
+	}
+	if estWithStagedBypass != estWithoutStaged || estWithStagedBypass == 0 {
+		t.Fatalf("unexpected EstimateWireTokens values: %d vs %d", estWithStagedBypass, estWithoutStaged)
+	}
+
+	// 3. Normal non-override sideband MUST still overlay convRec.StagedEvents.
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID: "main",
+		Prompt:         "normal sideband sees staged",
+	}); err != nil {
+		t.Fatalf("RunSideband(normal): %v", err)
+	}
+
+	calls := proto.calls()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 model calls, got %d", len(calls))
+	}
+	for i := range 2 {
+		encoded, _ := util.MarshalNoEscape(calls[i].Messages)
+		if strings.Contains(string(encoded), secretStaged) {
+			t.Fatalf("override sideband call %d leaked live StagedEvents into outbound payload: %s", i, encoded)
+		}
+	}
+	normalEncoded, _ := util.MarshalNoEscape(calls[2].Messages)
+	if !strings.Contains(string(normalEncoded), secretStaged) {
+		t.Fatalf("normal non-override sideband must still include StagedEvents, got %s", normalEncoded)
+	}
+}
+
+func TestB_P1_28_WritebackSkippedOnClosingTargetDuringStage3c(t *testing.T) {
+	core, _, _ := buildTestHarness(t, harnessOpts{
+		seedMessages: []map[string]any{
+			{"role": "user", "content": "u0"},
+			{"role": "assistant", "model": "p/m1", "content": "a1", "blocks": []any{map[string]any{"type": "text", "text": "a1"}}},
+		},
+	})
+
+	// Target starts open in Phase 1, then enters closing barrier during OnComplete before Stage 3c!
+	var releaseBarrier func()
+	defer func() {
+		if releaseBarrier != nil {
+			releaseBarrier()
+		}
+	}()
+
+	res, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID: "main",
+		Prompt:         "race close barrier during OnComplete",
+		OnComplete: func(_ context.Context, out SidebandOutput, commit *SidebandCommit) error {
+			if err := commit.RecordEvent(records.RuntimeEventSpec{
+				Event:   records.EventConversationConsulted,
+				Content: "should-be-skipped",
+			}); err != nil {
+				return err
+			}
+			if err := commit.SetConversationMeta(map[string]any{"skipped": true}); err != nil {
+				return err
+			}
+			if err := commit.CommitCompactionView(records.CompactionViewRecord{
+				ViewID:                 "cv_skipped",
+				ConversationID:         "main",
+				BranchID:               commit.BranchID(),
+				CoveredThroughSeq:      out.SnapshotSeq,
+				CoveredThroughMsgIndex: 1,
+			}); err != nil {
+				return err
+			}
+			// Enter close barrier AFTER buffering mutations, BEFORE Stage 3c acquires SessionCore.mu!
+			releaseBarrier = core.EnterCloseBarrier([]string{"main"})
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected nil error when target enters closing barrier before Stage 3c, got %v", err)
+	}
+	if res.Committed || !res.WritebackSkippedClosed || res.CompactionCommitSeq != 0 {
+		t.Fatalf("expected Committed=false, WritebackSkippedClosed=true, CompactionCommitSeq=0; got %+v", res)
+	}
+
+	if err := core.WithState(t.Context(), func(st *host.SessionState) error {
+		conv := st.GetConversation("main")
+		if cnt, _ := util.ParseSafeNonNegInt(conv["messageCount"]); cnt != 2 {
+			t.Fatalf("closing target must have zero new messages, got messageCount=%d", cnt)
+		}
+		if _, hasMeta := conv["metadata"]; hasMeta {
+			t.Fatalf("closing target must have zero metadata updates, got %v", conv["metadata"])
+		}
+		if _, hasView := conv["activeCompactionViewId"]; hasView {
+			t.Fatalf("closing target must have zero compaction views, got %v", conv["activeCompactionViewId"])
+		}
+		for k := range st.Journal.WorkingSet() {
+			if strings.HasPrefix(k, records.SidebandPrefix) {
+				t.Fatalf("expected zero running sideband residue, found %q", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("inspect after closing skip: %v", err)
+	}
+}
+
+func TestB_P1_29_And_P2_5_AtomicStage3CommitRollbackAndCommitSeq(t *testing.T) {
+	t.Run("SingleAtomicBatchAndExactCommitSeq", func(t *testing.T) {
+		core, _, _ := buildTestHarness(t, harnessOpts{
+			seedMessages: []map[string]any{
+				{"role": "user", "content": "turn 1 user"},
+				{"role": "assistant", "model": "p/m1", "content": "turn 1 reply", "blocks": []any{map[string]any{"type": "text", "text": "turn 1 reply"}}},
+			},
+		})
+
+		var journalPath string
+		_ = core.WithState(t.Context(), func(st *host.SessionState) error {
+			journalPath = st.Journal.Path()
+			return nil
+		})
+
+		res, err := RunSideband(t.Context(), core, SidebandOptions{
+			ConversationID: "main",
+			Purpose:        "compaction",
+			Prompt:         "atomic stage 3",
+			OnComplete: func(cbCtx context.Context, out SidebandOutput, commit *SidebandCommit) error {
+				if err := commit.RecordEvent(records.RuntimeEventSpec{
+					Event:   records.EventConversationConsulted,
+					Content: "atomic-event",
+				}); err != nil {
+					return err
+				}
+				if err := commit.SetConversationMeta(map[string]any{"atomic": "yes"}); err != nil {
+					return err
+				}
+				if err := commit.CommitCompactionView(records.CompactionViewRecord{
+					ViewID:                 "cv_atomic",
+					ConversationID:         "main",
+					BranchID:               commit.BranchID(),
+					CoveredThroughSeq:      out.SnapshotSeq,
+					CoveredThroughMsgIndex: 1,
+					Entries: []records.CompactionViewEntry{
+						{
+							Action:        "compact",
+							FromUnitID:    "u_1",
+							ToUnitID:      "u_2",
+							SummaryUnitID: "c_1",
+							StartMsgIndex: 0,
+							EndMsgIndex:   1,
+							Summary:       "atomic summary",
+						},
+					},
+				}); err != nil {
+					return err
+				}
+
+				// While STILL inside OnComplete, ZERO buffered mutations may have committed yet!
+				return core.WithState(cbCtx, func(st *host.SessionState) error {
+					conv := st.GetConversation("main")
+					if cnt, _ := util.ParseSafeNonNegInt(conv["messageCount"]); cnt != 2 {
+						t.Errorf("RecordEvent must buffer until Stage 3c; messageCount=%d during OnComplete", cnt)
+					}
+					if _, hasMeta := conv["metadata"]; hasMeta {
+						t.Errorf("SetConversationMeta must buffer until Stage 3c; found %v during OnComplete", conv["metadata"])
+					}
+					if _, hasView := conv["activeCompactionViewId"]; hasView {
+						t.Errorf("CommitCompactionView must buffer until Stage 3c; found %v during OnComplete", conv["activeCompactionViewId"])
+					}
+					return nil
+				})
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunSideband(atomic): %v", err)
+		}
+		if !res.Committed || res.CommitSeq == 0 || res.CompactionCommitSeq != res.CommitSeq {
+			t.Fatalf("expected Committed=true and CompactionCommitSeq == CommitSeq > 0, got %+v", res)
+		}
+
+		// Advance journal with an unrelated write AFTER RunSideband to prove CompactionCommitSeq
+		// is the exact historical commit batch seq rather than a raced live st.Journal.Seq()!
+		_ = core.WithState(t.Context(), func(st *host.SessionState) error {
+			_, err := core.CommitAccountingChangesLocked(st, []storage.Change{
+				{ID: "request:post-race", Value: map[string]any{"requestRef": "post-race", "conversationId": "main", "purpose": "probe", "model": "p/m1"}},
+			})
+			return err
+		})
+
+		sidebandKey := records.SidebandKey("main", res.RunID)
+		transitions := readJournalSidebandTransitions(t, journalPath, sidebandKey)
+		if !slices.Equal(transitions, []string{"running", "completed"}) {
+			t.Fatalf("expected sideband transitions [running, completed], got %v", transitions)
+		}
+
+		// Verify ALL buffered mutations + sideband(completed) landed in ONE SINGLE journal batch at res.CompactionCommitSeq!
+		compKey := records.CompactionViewKey("main", "cv_atomic")
+		foundSeq, batchIDs := findJournalChangeSeq(t, journalPath, compKey)
+		if foundSeq != res.CompactionCommitSeq {
+			t.Fatalf("CompactionCommitSeq=%d != actual journal batch seq=%d", res.CompactionCommitSeq, foundSeq)
+		}
+		for _, wantID := range []string{
+			records.MessageKey("main", 2),
+			compKey,
+			records.ConversationKey("main"),
+			sidebandKey,
+		} {
+			if !slices.Contains(batchIDs, wantID) {
+				t.Fatalf("expected %q in single atomic Stage 3c batch %v", wantID, batchIDs)
+			}
+		}
+	})
+
+	t.Run("ErrorAndPanicDiscardBufferedMutationsAndNeverEmitCompleted", func(t *testing.T) {
+		for _, mode := range []string{"error", "panic"} {
+			t.Run(mode, func(t *testing.T) {
+				core, _, _ := buildTestHarness(t, harnessOpts{
+					seedMessages: []map[string]any{
+						{"role": "user", "content": "u0"},
+					},
+				})
+				var journalPath string
+				_ = core.WithState(t.Context(), func(st *host.SessionState) error {
+					journalPath = st.Journal.Path()
+					return nil
+				})
+
+				var observedRunKey string
+				_, err := RunSideband(t.Context(), core, SidebandOptions{
+					ConversationID: "main",
+					Prompt:         "rollback " + mode,
+					OnComplete: func(cbCtx context.Context, out SidebandOutput, commit *SidebandCommit) error {
+						_ = core.WithState(cbCtx, func(st *host.SessionState) error {
+							for k := range st.Journal.WorkingSet() {
+								if strings.HasPrefix(k, records.SidebandPrefix) {
+									observedRunKey = k
+								}
+							}
+							return nil
+						})
+						if err := commit.RecordEvent(records.RuntimeEventSpec{
+							Event:   records.EventConversationConsulted,
+							Content: "must-be-rolled-back",
+						}); err != nil {
+							return err
+						}
+						if err := commit.SetConversationMeta(map[string]any{"rollback": true}); err != nil {
+							return err
+						}
+						if mode == "panic" {
+							panic("boom-rollback")
+						}
+						return errors.NewService("custom-oncomplete-err", 500, "abort", nil)
+					},
+				})
+				if err == nil {
+					t.Fatalf("expected error in %s mode", mode)
+				}
+				if observedRunKey == "" {
+					t.Fatalf("expected running sideband key observed during OnComplete")
+				}
+
+				transitions := readJournalSidebandTransitions(t, journalPath, observedRunKey)
+				if !slices.Equal(transitions, []string{"running", "failed"}) {
+					t.Fatalf("%s mode: expected direct [running, failed] transitions (NEVER completed!), got %v", mode, transitions)
+				}
+
+				if err := core.WithState(t.Context(), func(st *host.SessionState) error {
+					conv := st.GetConversation("main")
+					if cnt, _ := util.ParseSafeNonNegInt(conv["messageCount"]); cnt != 1 {
+						t.Fatalf("%s mode: buffered RecordEvent leaked into journal (messageCount=%d)", mode, cnt)
+					}
+					if _, hasMeta := conv["metadata"]; hasMeta {
+						t.Fatalf("%s mode: buffered SetConversationMeta leaked into journal (%v)", mode, conv["metadata"])
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("inspect after rollback: %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestB_P2_3_CompactionMaxOutputTokensClearVsUnset(t *testing.T) {
+	models := []map[string]any{
+		{"id": "big", "contextTokens": 200_000, "maxOutputTokens": 65_536},
+	}
+	profMax := uint64(2_048)
+	profOpts := &definitions.ProfileOptions{
+		ID:           "default",
+		Instructions: "Compaction maxOutputTokens clear vs unset.",
+		Models: definitions.ProfileModelsOptions{
+			Default: "p/big",
+			Allowed: []string{"p/big"},
+		},
+		Context: &definitions.ContextOptions{
+			Compaction: &definitions.CompactionOptions{
+				MaxOutputTokens: &profMax,
+			},
+		},
+	}
+	core, _, proto := buildTestHarness(t, harnessOpts{
+		models:      models,
+		profileOpts: profOpts,
+	})
+
+	// 1. Unspecified inherits profile.context.compaction.maxOutputTokens (2,048).
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID:  "main",
+		Purpose:         "compaction",
+		Prompt:          "unset maxOutputTokens",
+		MaxOutputTokens: definitions.Unspecified[uint64](),
+	}); err != nil {
+		t.Fatalf("RunSideband(Unspecified): %v", err)
+	}
+
+	// 2. Clear[uint64]() clears profile.context.compaction.maxOutputTokens and uses spec default
+	//    DefaultCompactionMaxOutputTokens = min(32_768, 65_536, max(1_024, 200_000/4)) = 32_768!
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID:  "main",
+		Purpose:         "compaction",
+		Prompt:          "clear maxOutputTokens",
+		MaxOutputTokens: definitions.Clear[uint64](),
+	}); err != nil {
+		t.Fatalf("RunSideband(Clear): %v", err)
+	}
+
+	// 3. Explicit Set[uint64](8_192) overrides both.
+	if _, err := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID:  "main",
+		Purpose:         "compaction",
+		Prompt:          "set maxOutputTokens",
+		MaxOutputTokens: definitions.Set[uint64](8_192),
+	}); err != nil {
+		t.Fatalf("RunSideband(Set): %v", err)
+	}
+
+	calls := proto.calls()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 calls, got %d", len(calls))
+	}
+	if calls[0].MaxOutputTokens != 2_048 {
+		t.Fatalf("Unspecified MaxOutputTokens = %d, want 2048", calls[0].MaxOutputTokens)
+	}
+	if calls[1].MaxOutputTokens != 32_768 {
+		t.Fatalf("Clear MaxOutputTokens = %d, want 32768 (DefaultCompactionMaxOutputTokens)", calls[1].MaxOutputTokens)
+	}
+	if calls[2].MaxOutputTokens != 8_192 {
+		t.Fatalf("Set MaxOutputTokens = %d, want 8192", calls[2].MaxOutputTokens)
+	}
+}
+
+func TestB_P1_31_SidebandUnlockedImageHydration(t *testing.T) {
+	visionModels := []map[string]any{
+		{
+			"id":              "m1",
+			"contextTokens":   128_000,
+			"maxOutputTokens": 4_096,
+			"inputModalities": []any{"text", "image"},
+		},
+	}
+	profOpts := &definitions.ProfileOptions{
+		ID:           "default",
+		Instructions: "Vision sideband test.",
+		Models: definitions.ProfileModelsOptions{
+			Default: "p/m1",
+			Allowed: []string{"p/m1"},
+		},
+	}
+
+	rawPNG := makeLargeSidebandPNG(1024, 1024, 10_000) // > 8 KiB -> offloads to <sha256>.bin
+	expectedB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	sha := util.SHA256Hex(rawPNG)
+
+	seedImgMsgs := []map[string]any{
+		{
+			"role":    "user",
+			"content": "analyze diagram",
+			"parts": []any{
+				map[string]any{"type": "text", "text": "analyze diagram"},
+				map[string]any{
+					"type":        "image",
+					"mediaType":   "image/png",
+					"bytes":       uint64(len(rawPNG)),
+					"artifactRef": sha,
+					"width":       1024,
+					"height":      1024,
+				},
+			},
+		},
+	}
+
+	// Subtest 1: EstimateWireTokens & Phase 1 assembly succeed with ZERO disk I/O even when the
+	// .bin file is NOT on disk yet; once persisted, Phase 2 hydrates outside SessionCore.mu!
+	t.Run("ZeroDiskIOUnderLockAndHydratedBeforeModelAttempt", func(t *testing.T) {
+		core, _, proto := buildTestHarness(t, harnessOpts{
+			models:       visionModels,
+			profileOpts:  profOpts,
+			seedMessages: seedImgMsgs,
+		})
+		var artifactsDir string
+		_ = core.WithState(t.Context(), func(st *host.SessionState) error {
+			artifactsDir = st.ArtifactsDir
+			return nil
+		})
+
+		// Deliberately do NOT write <artifactsDir>/<sha>.bin yet until AFTER EstimateWireTokens runs!
+		var estWithImg, estWithoutImg uint64
+		_, err := RunSideband(t.Context(), core, SidebandOptions{
+			ConversationID: "main",
+			Purpose:        "compaction",
+			DirectiveBuilder: func(snap *SnapshotView) (string, []map[string]any, bool, error) {
+				var err error
+				estWithImg, err = snap.EstimateWireTokens(snap.ClosedMessages, "check img")
+				if err != nil {
+					return "", nil, false, err
+				}
+				estWithoutImg, err = snap.EstimateWireTokens([]map[string]any{
+					{"index": uint64(0), "role": "user", "content": "analyze diagram"},
+				}, "check img")
+				if err != nil {
+					return "", nil, false, err
+				}
+				// Now persist the actual .bin file so Phase 2 unlocked hydration succeeds!
+				if _, pErr := tools.PersistImagePart(artifactsDir, definitions.ContentPart{
+					Type:      "image",
+					MediaType: "image/png",
+					Data:      expectedB64,
+				}); pErr != nil {
+					return "", nil, false, pErr
+				}
+				return "hydrated directive", nil, true, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunSideband(unlocked hydration): %v", err)
+		}
+		// 1024x1024 -> 2*2*170 + 85 = 765 vision tokens counted with ZERO disk I/O!
+		if estWithImg != estWithoutImg+765 {
+			t.Fatalf("expected EstimateWireTokens with offloaded 1024x1024 image = %d + 765 = %d, got %d",
+				estWithoutImg, estWithoutImg+765, estWithImg)
+		}
+
+		calls := proto.calls()
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 model call, got %d", len(calls))
+		}
+		parts, ok := calls[0].Messages[0]["parts"].([]map[string]any)
+		if !ok || len(parts) != 2 {
+			t.Fatalf("expected 2 hydrated parts on outbound message, got %+v", calls[0].Messages[0])
+		}
+		if parts[1]["data"] != expectedB64 {
+			t.Fatalf("expected outbound image hydrated with base64 data before RunModelAttempt")
+		}
+		if _, hasRef := parts[1]["artifactRef"]; hasRef {
+			t.Fatalf("hydrated outbound image part must not retain raw artifactRef, got %+v", parts[1])
+		}
+	})
+
+	// Subtest 2: Missing artifact during unlocked Phase 2 hydration returns 503 artifact-unavailable
+	// and settles sideband:<cid>:<runId> cleanly (zero running residue in workingSet).
+	t.Run("MissingArtifactInPhase2SettlesSidebandFailed", func(t *testing.T) {
+		core, _, proto := buildTestHarness(t, harnessOpts{
+			models:       visionModels,
+			profileOpts:  profOpts,
+			seedMessages: seedImgMsgs,
+		})
+		_, err := RunSideband(t.Context(), core, SidebandOptions{
+			ConversationID: "main",
+			Prompt:         "fail unlocked hydration",
+		})
+		if !errors.IsCode(err, "artifact-unavailable") {
+			t.Fatalf("expected 503 artifact-unavailable, got %v", err)
+		}
+		if len(proto.calls()) != 0 {
+			t.Fatalf("expected 0 model calls when hydration fails, got %d", len(proto.calls()))
+		}
+		if err := core.WithState(t.Context(), func(st *host.SessionState) error {
+			for k := range st.Journal.WorkingSet() {
+				if strings.HasPrefix(k, records.SidebandPrefix) {
+					t.Fatalf("expected zero running sideband residue after hydration failure, found %q", k)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("inspect after hydration failure: %v", err)
+		}
+	})
+}

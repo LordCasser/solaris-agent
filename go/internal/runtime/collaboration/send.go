@@ -103,7 +103,7 @@ func ParseSendArgs(raw any) (SendArgs, error) {
 			}
 			trimmed := strings.TrimSpace(rawRef)
 			if !tools.IsValidArtifactOrContinuationRef(trimmed) {
-				return SendArgs{}, errors.NewService("invalid-arguments", 400, "", map[string]any{
+				return SendArgs{}, errors.NewService("invalid-input", 400, "", map[string]any{
 					"field":       "artifactRefs",
 					"artifactRef": rawRef,
 				})

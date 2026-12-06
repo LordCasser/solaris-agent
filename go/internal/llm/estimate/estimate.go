@@ -3,12 +3,14 @@
 //
 // Enforces the strict L2 intra-layer DAG:
 // projection -> wire -> {chat, responses, anthropic} -> estimate.
-// Uniformly strips live image payloads across all 3 protocols, computes conservative
-// tile-based vision token costs, and delegates wire encoding to the effective protocol adapter.
+// Uniformly strips estimable image payloads (inline data and offloaded artifactRef, zero disk I/O)
+// across all 3 protocols, computes conservative tile-based vision token costs, and delegates wire
+// encoding to the effective protocol adapter.
 package estimate
 
 import (
 	"maps"
+	"strings"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/llm/anthropic"
@@ -60,12 +62,31 @@ func satAdd(a, b uint64) uint64 {
 	return a + b
 }
 
-func stripLiveImagesFromMessages(messages []map[string]any) ([]map[string]any, uint64) {
+func isMultimodalRole(role string) bool {
+	return role == "user" || role == "tool" || role == "event"
+}
+
+func joinTextParts(parts []map[string]any) string {
+	var segs []string
+	for _, p := range parts {
+		if projection.StringField(p, "type") == "text" {
+			if t := projection.StringField(p, "text"); t != "" {
+				segs = append(segs, t)
+			}
+		}
+	}
+	return strings.Join(segs, "\n\n")
+}
+
+func stripEstimableImagesFromMessages(messages []map[string]any) ([]map[string]any, uint64) {
 	var visionTokens uint64
 	hasImages := false
 	for _, msg := range messages {
+		if !isMultimodalRole(projection.StringField(msg, "role")) {
+			continue
+		}
 		for _, p := range projection.ExtractParts(msg) {
-			if _, _, ok := projection.LiveImagePart(p); ok {
+			if _, ok := projection.EstimableImagePart(p); ok {
 				hasImages = true
 				visionTokens = satAdd(visionTokens, EstimateImagePartTokens(p))
 			}
@@ -76,7 +97,7 @@ func stripLiveImagesFromMessages(messages []map[string]any) ([]map[string]any, u
 	}
 	stripped := make([]map[string]any, len(messages))
 	for i, msg := range messages {
-		if !projection.HasLiveImagePart(msg) {
+		if !isMultimodalRole(projection.StringField(msg, "role")) || !projection.HasEstimableImagePart(msg) {
 			stripped[i] = msg
 			continue
 		}
@@ -84,8 +105,13 @@ func stripLiveImagesFromMessages(messages []map[string]any) ([]map[string]any, u
 		parts := projection.ExtractParts(msg)
 		nonImage := make([]map[string]any, 0, len(parts))
 		for _, p := range parts {
-			if _, _, ok := projection.LiveImagePart(p); !ok {
+			if _, ok := projection.EstimableImagePart(p); !ok {
 				nonImage = append(nonImage, p)
+			}
+		}
+		if projection.StringField(cloned, "content") == "" {
+			if hoisted := joinTextParts(nonImage); hoisted != "" {
+				cloned["content"] = hoisted
 			}
 		}
 		if len(nonImage) == 0 {
@@ -107,14 +133,15 @@ func resolveProtocolType(req wire.ModelRequest) string {
 }
 
 // EstimateInputTokens computes the protocol-aware static input token estimate for req:
-//  1. Sums conservative tile-based vision tokens for all valid live image parts and strips
-//     their base64 payloads uniformly across all 3 protocols.
+//  1. Sums conservative tile-based vision tokens for all estimable image parts (inline `data` and
+//     offloaded `artifactRef`, zero disk I/O), strips image parts uniformly across all 3 protocols,
+//     and hoists any remaining text parts into `content` when `content == ""`.
 //  2. Delegates wire encoding to chat.BuildWireInput / responses.BuildWireBody / anthropic.BuildWireBody
 //     so protocol-specific wire overhead (e.g. OpenAI Responses `reasoningSummary` and Anthropic blocks)
 //     is accurately accounted for.
 //  3. Returns `ceil(utf8Bytes(encodedJSON) / 3) + sum(imageTokens)`.
 func EstimateInputTokens(req wire.ModelRequest) (uint64, error) {
-	strippedMsgs, visionTokens := stripLiveImagesFromMessages(req.Messages)
+	strippedMsgs, visionTokens := stripEstimableImagesFromMessages(req.Messages)
 	effectiveReq := req
 	effectiveReq.Messages = strippedMsgs
 

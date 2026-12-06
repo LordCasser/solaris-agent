@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 	"hash"
 	"maps"
@@ -488,10 +489,13 @@ func (l *SkillLoader) executeSingleReload(ctx context.Context, fromWatcher bool)
 	nextSkills, diags, scanErr := loadBatchSync(&l.cfg)
 	if scanErr != nil {
 		l.mu.Lock()
-		l.diagnostics = slices.Clone(diags)
+		closed := l.closed
+		if !closed {
+			l.diagnostics = slices.Clone(diags)
+		}
 		l.mu.Unlock()
 		releaseSem()
-		if fromWatcher {
+		if fromWatcher && !closed {
 			l.invokeOnReload(SkillReloadEvent{
 				Changed:     false,
 				Added:       []string{},
@@ -513,6 +517,10 @@ func (l *SkillLoader) executeSingleReload(ctx context.Context, fromWatcher bool)
 
 	if !changed {
 		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return nil, errors.NewService("loader-closed", 503, "", nil)
+		}
 		l.diagnostics = slices.Clone(diags)
 		l.mu.Unlock()
 		releaseSem()
@@ -560,7 +568,14 @@ func (l *SkillLoader) executeSingleReload(ctx context.Context, fromWatcher bool)
 		l.mu.Unlock()
 
 		appliedSink = true
-		applyRes, applyErr := sink.ApplySkills(WithoutCommitLock(ctx), cloneSkillDefs(nextDefs))
+		// Watcher reloads must not inherit the cancellable watchCtx into sink.ApplySkills,
+		// so server.Close() / loader.Close() resolves cleanly or returns 503 server-closed
+		// instead of triggering a spurious 499 operation-cancelled OnReload error.
+		applyCtx := ctx
+		if fromWatcher {
+			applyCtx = context.Background()
+		}
+		applyRes, applyErr := sink.ApplySkills(WithoutCommitLock(applyCtx), cloneSkillDefs(nextDefs))
 		if applyErr == nil {
 			sinkSucceeded = true
 			if applyRes.Changed {
@@ -579,10 +594,15 @@ func (l *SkillLoader) executeSingleReload(ctx context.Context, fromWatcher bool)
 		}
 
 		l.mu.Lock()
-		l.diagnostics = slices.Clone(diags)
+		closed := l.closed
+		if !closed {
+			l.diagnostics = slices.Clone(diags)
+		}
 		l.mu.Unlock()
 		releaseSem()
-		if fromWatcher {
+		isShutdownCancel := fromWatcher && ctx.Err() != nil &&
+			(errors.IsCode(applyErr, "operation-cancelled") || stderrors.Is(applyErr, context.Canceled))
+		if fromWatcher && !closed && !isShutdownCancel {
 			l.invokeOnReload(SkillReloadEvent{
 				Changed:     false,
 				Added:       []string{},
@@ -993,12 +1013,13 @@ func fingerprintDirRecursive(
 
 	if skillMDPresent {
 		resCount := 0
-		maxResDepth := max(maxDepth-depth, 0)
+		// Resource traversal uses maxDepth relative to skillDir (matching TS skillLoader.ts & spec),
+		// so a skill discovered at depth == maxDepth still hashes its references/, scripts/, assets/.
 		fingerprintSkillResources(
 			dir,
 			relDir,
 			0,
-			maxResDepth,
+			maxDepth,
 			ignoreSet,
 			maxResources,
 			maxDirectories,

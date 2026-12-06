@@ -118,6 +118,7 @@ type CompletedCall struct {
 type RoundWaitOptions struct {
 	BatchRefs       []string
 	NonAckRefs      map[string]struct{}
+	IsNonAck        func(callRef string) bool
 	IsTerminal      func(callRef string) bool
 	IsError         func(callRef string) bool
 	RemainingBudget func() *time.Duration
@@ -170,16 +171,17 @@ type SchedulingTurn struct {
 	coalesce      CoalesceConfig
 	schedulerOpts []ToolSchedulerOption
 
-	mu                sync.Mutex
-	running           map[string]time.Time
-	completed         map[string]CompletedCall
-	deferredResults   map[string]CompletedCall
-	ackSent           map[string]string
-	delivered         map[string]struct{}
-	nonAckRefs        map[string]struct{}
-	activeWaits       int
-	nextTerminalOrder uint64
-	observedModelMS   *float64
+	mu                   sync.Mutex
+	running              map[string]time.Time
+	completed            map[string]CompletedCall
+	deferredResults      map[string]CompletedCall
+	ackSent              map[string]string
+	delivered            map[string]struct{}
+	nonAckRefs           map[string]struct{}
+	awaitingApprovalRefs map[string]struct{}
+	activeWaits          int
+	nextTerminalOrder    uint64
+	observedModelMS      *float64
 }
 
 // NewSchedulingTurn creates a SchedulingTurn owning a five-lane ToolScheduler sharing a
@@ -193,17 +195,18 @@ func NewSchedulingTurn(turnID string, maxConcurrentTools int, serialTools []stri
 		}
 	}
 	st := &SchedulingTurn{
-		turnID:          turnID,
-		limit:           max(1, maxConcurrentTools),
-		serialTools:     serialSet,
-		notify:          notify,
-		coalesce:        DefaultCoalesceConfig(),
-		running:         make(map[string]time.Time),
-		completed:       make(map[string]CompletedCall),
-		deferredResults: make(map[string]CompletedCall),
-		ackSent:         make(map[string]string),
-		delivered:       make(map[string]struct{}),
-		nonAckRefs:      make(map[string]struct{}),
+		turnID:               turnID,
+		limit:                max(1, maxConcurrentTools),
+		serialTools:          serialSet,
+		notify:               notify,
+		coalesce:             DefaultCoalesceConfig(),
+		running:              make(map[string]time.Time),
+		completed:            make(map[string]CompletedCall),
+		deferredResults:      make(map[string]CompletedCall),
+		ackSent:              make(map[string]string),
+		delivered:            make(map[string]struct{}),
+		nonAckRefs:           make(map[string]struct{}),
+		awaitingApprovalRefs: make(map[string]struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -314,6 +317,55 @@ func (st *SchedulingTurn) MarkNonAck(callRefs ...string) {
 		}
 	}
 	st.mu.Unlock()
+	st.notify.Broadcast()
+}
+
+// ClearNonAck removes callRefs from the turn's dynamic non-ACK set and wakes waiters.
+func (st *SchedulingTurn) ClearNonAck(callRefs ...string) {
+	st.mu.Lock()
+	for _, ref := range callRefs {
+		delete(st.nonAckRefs, ref)
+	}
+	st.mu.Unlock()
+	st.notify.Broadcast()
+}
+
+// MarkAwaitingApproval records that callRef is dynamically suspended awaiting HITL approval,
+// blocking premature interim ACKs in WaitForRoundWithOptions until cleared or settled.
+func (st *SchedulingTurn) MarkAwaitingApproval(callRef string) {
+	if callRef == "" {
+		return
+	}
+	st.mu.Lock()
+	st.awaitingApprovalRefs[callRef] = struct{}{}
+	st.mu.Unlock()
+	st.notify.Broadcast()
+}
+
+// ClearAwaitingApproval clears callRef's dynamic awaiting-approval state and wakes waiters.
+func (st *SchedulingTurn) ClearAwaitingApproval(callRef string) {
+	if callRef == "" {
+		return
+	}
+	st.mu.Lock()
+	delete(st.awaitingApprovalRefs, callRef)
+	st.mu.Unlock()
+	st.notify.Broadcast()
+}
+
+// IsAwaitingApproval reports whether callRef is currently awaiting HITL approval either via
+// explicit MarkAwaitingApproval tracking or via the underlying ToolScheduler.
+func (st *SchedulingTurn) IsAwaitingApproval(callRef string) bool {
+	if callRef == "" {
+		return false
+	}
+	st.mu.Lock()
+	_, ok := st.awaitingApprovalRefs[callRef]
+	st.mu.Unlock()
+	if ok {
+		return true
+	}
+	return st.scheduler != nil && st.scheduler.IsAwaitingApproval(callRef)
 }
 
 // MarkAckSent records that an interim ACK ("queued" or "running") was paired for callRef.
@@ -346,6 +398,7 @@ func (st *SchedulingTurn) RecordCompleted(res CompletedCall) {
 	}
 	st.mu.Lock()
 	delete(st.running, res.CallRef)
+	delete(st.awaitingApprovalRefs, res.CallRef)
 	if res.TerminalOrder == 0 {
 		st.nextTerminalOrder++
 		res.TerminalOrder = st.nextTerminalOrder
@@ -491,11 +544,17 @@ func (st *SchedulingTurn) WaitForRoundWithOptions(ctx context.Context, opts Roun
 		isError = st.IsError
 	}
 	isNonAck := func(ref string) bool {
-		if opts.NonAckRefs != nil {
-			_, ok := opts.NonAckRefs[ref]
-			return ok
+		if opts.IsNonAck != nil && opts.IsNonAck(ref) {
+			return true
 		}
-		return st.isNonAck(ref)
+		if opts.NonAckRefs != nil {
+			if _, ok := opts.NonAckRefs[ref]; ok {
+				return true
+			}
+		} else if st.isNonAck(ref) {
+			return true
+		}
+		return st.IsAwaitingApproval(ref)
 	}
 
 	var firstTerminalAt *time.Time
@@ -598,7 +657,18 @@ func (st *SchedulingTurn) WaitForRoundWithOptions(ctx context.Context, opts Roun
 		var waitDur *time.Duration
 		if !blockingNonAck {
 			if sawErrorAt != nil {
-				d := max(cfg.MinWait, cfg.ErrorWindow-now.Sub(*sawErrorAt))
+				errRem := cfg.ErrorWindow - now.Sub(*sawErrorAt)
+				rem := errRem
+				if firstTerminalAt != nil {
+					mRem := cfg.MaxWindow - now.Sub(*firstTerminalAt)
+					rem = min(rem, mRem)
+				}
+				d := max(time.Duration(0), rem)
+				if d > 0 && d < cfg.MinWait {
+					if firstTerminalAt == nil || now.Add(cfg.MinWait).Sub(*firstTerminalAt) <= cfg.MaxWindow {
+						d = cfg.MinWait
+					}
+				}
 				waitDur = &d
 			} else if firstTerminalAt != nil && lastTerminalAt != nil {
 				qRem := cfg.QuietWindow - now.Sub(*lastTerminalAt)

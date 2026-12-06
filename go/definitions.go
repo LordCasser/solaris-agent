@@ -811,10 +811,10 @@ const (
 	UnitKindCompaction   = rtcontext.UnitKindCompaction
 	UnitKindEvent        = rtcontext.UnitKindEvent
 
-	PostToInboxDeliveryQueued       = collaboration.PostToInboxDeliveryQueued
-	PostToInboxDeliveryCoalesced    = collaboration.PostToInboxDeliveryCoalesced
-	PostToInboxDeliveryWokeTurn     = collaboration.PostToInboxDeliveryWokeTurn
-	PostToInboxDeliveryQueuedPaused = collaboration.PostToInboxDeliveryQueuedPaused
+	PostToInboxDeliveryWokeIdleTurn     = collaboration.PostToInboxDeliveryWokeIdleTurn
+	PostToInboxDeliveryQueuedActiveTurn = collaboration.PostToInboxDeliveryQueuedActiveTurn
+	PostToInboxDeliveryQueuedIdle       = collaboration.PostToInboxDeliveryQueuedIdle
+	PostToInboxDeliveryQueuedPaused     = collaboration.PostToInboxDeliveryQueuedPaused
 
 	SessionSummaryStatusOK                = observation.SessionSummaryStatusOK
 	SessionSummaryStatusUnsupportedSchema = observation.SessionSummaryStatusUnsupportedSchema

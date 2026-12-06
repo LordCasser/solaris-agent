@@ -1536,3 +1536,475 @@ func TestOverridesValidationToolsChangedAndPendingDirectiveIntegrity(t *testing.
 		t.Fatalf("expected 409 implementation-incompatible, got %v", ie)
 	}
 }
+
+func TestA_P1_1_CheckActiveBranchReferentialIntegrityQueuedDirectives(t *testing.T) {
+	prov := baseProvider("p",
+		map[string]any{
+			"id":               "m1",
+			"contextTokens":    32768,
+			"maxOutputTokens":  4096,
+			"reasoningEfforts": []any{"low", "high"},
+		},
+		map[string]any{
+			"id":               "m2",
+			"contextTokens":    32768,
+			"maxOutputTokens":  4096,
+			"reasoningEfforts": []any{"low"},
+		},
+	)
+	prof := mustProfile(t, definitions.ProfileOptions{
+		ID:           "main",
+		Instructions: "base",
+		InstructionPresets: map[string]string{
+			"ok_inst": "ok",
+		},
+		Models: definitions.ProfileModelsOptions{
+			Default: "p/m1",
+			Allowed: []string{"p/m1", "p/m2"},
+		},
+		Completion: definitions.CompletionPolicy{
+			Mode: definitions.CompletionModeOpen,
+			SettlePresets: map[string]definitions.SettlePolicyFn{
+				"ok_settle": func(context.Context, definitions.TurnSettleContext) (definitions.SettleDecision, error) {
+					return definitions.SettleDecision{Action: definitions.SettleActionSettle}, nil
+				},
+			},
+		},
+	})
+	snap, err := BuildSurfaceSnapshot(BuildSurfaceOptions{
+		Providers:        []map[string]any{prov},
+		Profiles:         []*definitions.ProfileDefinition{prof},
+		DefaultProfileID: "main",
+	})
+	if err != nil {
+		t.Fatalf("BuildSurfaceSnapshot: %v", err)
+	}
+
+	strict := BindingFallbackPolicy{Mode: BindingFallbackModeStrict}
+
+	// 1. Reduced behaviors missing instructionPreset & settlePreset MUST be caught.
+	t.Run("reduced-behaviors-missing-presets", func(t *testing.T) {
+		branch := map[string]any{
+			records.SessionMetaKey: map[string]any{"rootProfileId": "main"},
+			"conversation:main": map[string]any{
+				"conversationId": "main",
+				"profileKey":     "main",
+				"lifecycle":      "active",
+				"activeBinding":  map[string]any{"model": "p/m1"},
+			},
+			"conv:main:pending-directive:r1": map[string]any{
+				"requestId":      "r1",
+				"conversationId": "main",
+				"control":        "followUp",
+				"status":         "queued",
+				"sequence":       uint64(1),
+				"reduced": map[string]any{
+					"behaviors": []any{
+						map[string]any{"type": "instructions", "preset": "gone_inst"},
+						map[string]any{"type": "settlePolicy", "preset": "gone_settle"},
+					},
+				},
+			},
+		}
+		rep := CheckActiveBranchReferentialIntegrity(branch, snap, strict, "s1", PhaseOpen)
+		if len(rep.MissingInstructionPresets) != 1 || rep.MissingInstructionPresets[0]["preset"] != "gone_inst" {
+			t.Fatalf("expected missing instruction preset gone_inst, got %+v", rep.MissingInstructionPresets)
+		}
+		if len(rep.MissingSettlePresets) != 1 || rep.MissingSettlePresets[0]["preset"] != "gone_settle" {
+			t.Fatalf("expected missing settle preset gone_settle, got %+v", rep.MissingSettlePresets)
+		}
+	})
+
+	// 2. nextBinding missing instructionPreset & settlePreset (even with no behaviors) MUST be caught.
+	t.Run("nextBinding-missing-presets", func(t *testing.T) {
+		branch := map[string]any{
+			records.SessionMetaKey: map[string]any{"rootProfileId": "main"},
+			"conversation:main": map[string]any{
+				"conversationId": "main",
+				"profileKey":     "main",
+				"lifecycle":      "active",
+				"activeBinding":  map[string]any{"model": "p/m1"},
+			},
+			"conv:main:pending-directive:r1": map[string]any{
+				"requestId":      "r1",
+				"conversationId": "main",
+				"control":        "steer",
+				"status":         "queued",
+				"sequence":       uint64(1),
+				"nextBinding": map[string]any{
+					"model":             "p/m1",
+					"instructionPreset": "nb_missing_inst",
+					"settlePreset":      "nb_missing_settle",
+				},
+			},
+		}
+		rep := CheckActiveBranchReferentialIntegrity(branch, snap, strict, "s1", PhaseOpen)
+		if len(rep.MissingInstructionPresets) != 1 || rep.MissingInstructionPresets[0]["preset"] != "nb_missing_inst" {
+			t.Fatalf("expected missing instruction preset from nextBinding, got %+v", rep.MissingInstructionPresets)
+		}
+		if len(rep.MissingSettlePresets) != 1 || rep.MissingSettlePresets[0]["preset"] != "nb_missing_settle" {
+			t.Fatalf("expected missing settle preset from nextBinding, got %+v", rep.MissingSettlePresets)
+		}
+	})
+
+	// 3. Queued conversation_configure (reduced.behaviors switching p/m1 -> p/m2) followed by queued
+	//    followUp (effort: "high") MUST project effort: "high" against p/m2 (NOT stale p/m1).
+	t.Run("reduced-behaviors-model-switch-projects-subsequent-effort", func(t *testing.T) {
+		branch := map[string]any{
+			records.SessionMetaKey: map[string]any{"rootProfileId": "main"},
+			"conversation:main": map[string]any{
+				"conversationId": "main",
+				"profileKey":     "main",
+				"lifecycle":      "active",
+				"activeBinding":  map[string]any{"model": "p/m1"},
+			},
+			"conv:main:pending-directive:cfg1": map[string]any{
+				"requestId":      "cfg1",
+				"conversationId": "main",
+				"control":        "steer",
+				"status":         "queued",
+				"sequence":       uint64(1),
+				"reduced": map[string]any{
+					"behaviors": []any{
+						map[string]any{"type": "model", "model": "p/m2"},
+					},
+				},
+				"nextBinding": map[string]any{"model": "p/m2"},
+			},
+			"conv:main:pending-directive:fu2": map[string]any{
+				"requestId":      "fu2",
+				"conversationId": "main",
+				"control":        "followUp",
+				"status":         "queued",
+				"sequence":       uint64(2),
+				"reduced": map[string]any{
+					"behaviors": []any{
+						map[string]any{"type": "effort", "effort": "high"},
+					},
+				},
+			},
+		}
+		rep := CheckActiveBranchReferentialIntegrity(branch, snap, strict, "s1", PhaseOpen)
+		if len(rep.InvalidEfforts) != 1 {
+			t.Fatalf("expected 1 invalid effort on p/m2, got %+v", rep.InvalidEfforts)
+		}
+		if rep.InvalidEfforts[0]["model"] != "p/m2" || rep.InvalidEfforts[0]["effort"] != "high" {
+			t.Fatalf("unexpected invalid effort entry: %+v", rep.InvalidEfforts[0])
+		}
+	})
+
+	// 4. Queued directive with ONLY nextBinding (no explicit delta behaviors) advances projected
+	//    binding to p/m2 so subsequent effort: "high" projects against p/m2, NOT stale p/m1.
+	t.Run("nextBinding-only-advances-projected-for-subsequent-directive", func(t *testing.T) {
+		branch := map[string]any{
+			records.SessionMetaKey: map[string]any{"rootProfileId": "main"},
+			"conversation:main": map[string]any{
+				"conversationId": "main",
+				"profileKey":     "main",
+				"lifecycle":      "active",
+				"activeBinding":  map[string]any{"model": "p/m1"},
+			},
+			"conv:main:pending-directive:nb1": map[string]any{
+				"requestId":      "nb1",
+				"conversationId": "main",
+				"control":        "steer",
+				"status":         "queued",
+				"sequence":       uint64(1),
+				"nextBinding":    map[string]any{"model": "p/m2"},
+			},
+			"conv:main:pending-directive:fu2": map[string]any{
+				"requestId":      "fu2",
+				"conversationId": "main",
+				"control":        "followUp",
+				"status":         "queued",
+				"sequence":       uint64(2),
+				"behaviors": []any{
+					map[string]any{"type": "effort", "effort": "high"},
+				},
+			},
+		}
+		rep := CheckActiveBranchReferentialIntegrity(branch, snap, strict, "s1", PhaseOpen)
+		if len(rep.InvalidEfforts) != 1 {
+			t.Fatalf("expected 1 invalid effort projected against nextBinding p/m2, got %+v", rep.InvalidEfforts)
+		}
+		if rep.InvalidEfforts[0]["model"] != "p/m2" || rep.InvalidEfforts[0]["effort"] != "high" {
+			t.Fatalf("unexpected invalid effort entry: %+v", rep.InvalidEfforts[0])
+		}
+	})
+}
+
+func TestA_P2_6_SkillWatcherTracksBundledResourcesAtMaxDepth(t *testing.T) {
+	root := t.TempDir()
+	alphaDir := filepath.Join(root, "alpha")
+	refDir := filepath.Join(alphaDir, "references")
+	if err := os.MkdirAll(refDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skillMD := "---\nname: alpha\ndescription: Alpha skill\n---\nAlpha body.\n"
+	if err := os.WriteFile(filepath.Join(alphaDir, "SKILL.md"), []byte(skillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guidePath := filepath.Join(refDir, "guide.md")
+	if err := os.WriteFile(guidePath, []byte("v1 guide"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fingerprint MUST change when bundled resources change even when alpha is at depth == MaxDepth == 1.
+	discOpts, err := resolveDiscoverOptions(definitions.DiscoverSkillsOptions{MaxDepth: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp1 := computeRootsFingerprint([]string{root}, discOpts)
+	if err := os.WriteFile(guidePath, []byte("v2 guide with extra content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp2 := computeRootsFingerprint([]string{root}, discOpts)
+	if fp1 == fp2 {
+		t.Fatalf("computeRootsFingerprint ignored edit to references/guide.md at depth == MaxDepth == 1")
+	}
+
+	// 2. End-to-end watcher MUST detect adding a new bundled resource under MaxDepth: 1.
+	reloaded := make(chan SkillReloadEvent, 4)
+	loader, err := CreateSkillLoader(SkillLoaderOptions{
+		Roots:           []string{root},
+		DiscoverOptions: definitions.DiscoverSkillsOptions{MaxDepth: 1},
+		Watch: SkillWatchOptions{
+			Enabled:        true,
+			PollIntervalMS: u64Ptr(50),
+			DebounceMS:     u64Ptr(10),
+		},
+		OnReload: func(ev SkillReloadEvent) {
+			if ev.Changed {
+				select {
+				case reloaded <- ev:
+				default:
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSkillLoader: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = loader.Close(context.Background())
+	})
+
+	extraPath := filepath.Join(refDir, "extra.md")
+	if err := os.WriteFile(extraPath, []byte("extra ref"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev := <-reloaded:
+		if !slices.Contains(ev.Updated, "alpha") {
+			t.Fatalf("expected alpha in Updated, got %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("watcher failed to detect bundled resource addition at depth == MaxDepth == 1")
+	}
+
+	sk, ok := loader.Get("alpha")
+	if !ok {
+		t.Fatalf("expected alpha in loader")
+	}
+	foundExtra := false
+	for _, r := range sk.Resources {
+		if r.Path == "references/extra.md" {
+			foundExtra = true
+			break
+		}
+	}
+	if !foundExtra {
+		t.Fatalf("expected references/extra.md in alpha resources, got %+v", sk.Resources)
+	}
+}
+
+type shutdownTestSink struct {
+	entered     chan struct{}
+	release     chan struct{}
+	ctxErrSeen  atomic.Value // stores string ("<nil>" or err.Error())
+	returnErr   error
+	enteredOnce sync.Once
+}
+
+func (s *shutdownTestSink) ApplySkills(ctx context.Context, _ []definitions.SkillDefinition) (SkillSurfaceApplyResult, error) {
+	s.enteredOnce.Do(func() { close(s.entered) })
+	<-s.release
+	if err := ctx.Err(); err != nil {
+		s.ctxErrSeen.Store(err.Error())
+		return SkillSurfaceApplyResult{}, errors.NewService("operation-cancelled", 499, "", nil)
+	}
+	s.ctxErrSeen.Store("<nil>")
+	if s.returnErr != nil {
+		return SkillSurfaceApplyResult{}, s.returnErr
+	}
+	return SkillSurfaceApplyResult{Changed: true, Generation: 2}, nil
+}
+
+func TestA_P2_7_SkillWatcherShutdownNoSpuriousCancelledOnReload(t *testing.T) {
+	runCase := func(t *testing.T, mode string) {
+		root := t.TempDir()
+		alphaDir := filepath.Join(root, "alpha")
+		if err := os.MkdirAll(alphaDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mdPath := filepath.Join(alphaDir, "SKILL.md")
+		if err := os.WriteFile(mdPath, []byte("---\nname: alpha\ndescription: v1\n---\nBody v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var errEvents []error
+		var evMu sync.Mutex
+		loader, err := CreateSkillLoader(SkillLoaderOptions{
+			Roots: []string{root},
+			Watch: SkillWatchOptions{
+				Enabled:        true,
+				PollIntervalMS: u64Ptr(50),
+				DebounceMS:     u64Ptr(10),
+			},
+			OnReload: func(ev SkillReloadEvent) {
+				if ev.Error != nil {
+					evMu.Lock()
+					errEvents = append(errEvents, ev.Error)
+					evMu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateSkillLoader: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = loader.Close(context.Background())
+		})
+
+		retErr := errors.NewService("server-closed", 503, "", nil)
+		if mode == "loader-close" {
+			retErr = errors.NewService("storage-failed", 503, "boom during close", nil)
+		}
+		sink := &shutdownTestSink{
+			entered:   make(chan struct{}),
+			release:   make(chan struct{}),
+			returnErr: retErr,
+		}
+		if _, err := loader.Bind(sink); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+
+		// Trigger watcher reload.
+		if err := os.WriteFile(mdPath, []byte("---\nname: alpha\ndescription: v2\n---\nBody v2 modified\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-sink.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("watcher did not invoke sink.ApplySkills")
+		}
+
+		// Concurrently initiate shutdown (which cancels watchCtx) while ApplySkills is in flight!
+		closeDone := make(chan error, 1)
+		go func() {
+			if mode == "server-close" {
+				closeDone <- loader.StopAndDrainForServerClose(context.Background())
+			} else {
+				closeDone <- loader.Close(context.Background())
+			}
+		}()
+
+		// Give shutdown goroutine time to cancel watchCtx before releasing ApplySkills.
+		time.Sleep(40 * time.Millisecond)
+		close(sink.release)
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("shutdown returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("shutdown timed out")
+		}
+
+		if got, _ := sink.ctxErrSeen.Load().(string); got != "<nil>" {
+			t.Fatalf("ApplySkills received cancelled watchCtx (%s); watcher reloads must pass non-watcher ctx", got)
+		}
+		evMu.Lock()
+		gotErrs := slices.Clone(errEvents)
+		evMu.Unlock()
+		if len(gotErrs) != 0 {
+			t.Fatalf("expected zero OnReload error events during %s shutdown, got %+v", mode, gotErrs)
+		}
+	}
+
+	t.Run("StopAndDrainForServerClose", func(t *testing.T) {
+		runCase(t, "server-close")
+	})
+	t.Run("LoaderClose", func(t *testing.T) {
+		runCase(t, "loader-close")
+	})
+}
+
+func TestB_P1_24_ToolPoolSchedulingLimitDefaults(t *testing.T) {
+	prov := baseProvider("p")
+	toolA := mustTool(t, definitions.ToolOptions{Name: "tool_a"})
+
+	evalFor := func(t *testing.T, sched *definitions.ToolSchedulingOptions) ToolPoolEvalResult {
+		t.Helper()
+		prof := mustProfile(t, definitions.ProfileOptions{
+			ID:             "main",
+			Instructions:   "base",
+			Models:         definitions.ProfileModelsOptions{Default: "p/m1"},
+			Tools:          []string{"tool_a"},
+			ToolScheduling: sched,
+		})
+		snap, err := BuildSurfaceSnapshot(BuildSurfaceOptions{
+			Providers:        []map[string]any{prov},
+			Profiles:         []*definitions.ProfileDefinition{prof},
+			RegisteredTools:  []*definitions.ToolDefinition{toolA},
+			DefaultProfileID: "main",
+		})
+		if err != nil {
+			t.Fatalf("BuildSurfaceSnapshot: %v", err)
+		}
+		conv := &records.ConversationRecord{
+			ConversationID: "main",
+			ProfileKey:     "main",
+			Lifecycle:      records.LifecycleIdle,
+			ActiveBinding:  records.ActiveBinding{Model: "p/m1"},
+			ToolPool: records.ConversationToolPool{
+				Mode:  "locked",
+				Tools: []string{"tool_a"},
+			},
+		}
+		return EvaluateConversationTools(ToolPoolEvalInput{
+			Snapshot:     snap,
+			Profile:      prof,
+			Conversation: conv,
+		})
+	}
+
+	// 1. ToolScheduling == nil -> SchedulingLimit is nil (serial = 1, no <tool_scheduling> prompt).
+	resNil := evalFor(t, nil)
+	if resNil.SchedulingLimit != nil {
+		t.Fatalf("ToolScheduling==nil => SchedulingLimit=%d, want nil", *resNil.SchedulingLimit)
+	}
+
+	// 2. ToolScheduling != nil && MaxConcurrentTools == nil -> canonical spec default = 1.
+	resDefault := evalFor(t, &definitions.ToolSchedulingOptions{})
+	if resDefault.SchedulingLimit == nil || *resDefault.SchedulingLimit != 1 {
+		var got any
+		if resDefault.SchedulingLimit != nil {
+			got = *resDefault.SchedulingLimit
+		}
+		t.Fatalf("ToolScheduling!=nil with nil MaxConcurrentTools => SchedulingLimit=%v, want 1", got)
+	}
+
+	// 3. Explicit MaxConcurrentTools = 5 -> SchedulingLimit = 5.
+	resExplicit := evalFor(t, &definitions.ToolSchedulingOptions{MaxConcurrentTools: u64Ptr(5)})
+	if resExplicit.SchedulingLimit == nil || *resExplicit.SchedulingLimit != 5 {
+		var got any
+		if resExplicit.SchedulingLimit != nil {
+			got = *resExplicit.SchedulingLimit
+		}
+		t.Fatalf("explicit MaxConcurrentTools=5 => SchedulingLimit=%v, want 5", got)
+	}
+}

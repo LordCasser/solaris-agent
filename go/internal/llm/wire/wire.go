@@ -463,9 +463,24 @@ func statusNumber(v any) (int, bool) {
 	return int(n), true
 }
 
+func isNumericJSONCode(v any) bool {
+	switch v.(type) {
+	case json.Number, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return true
+	default:
+		return false
+	}
+}
+
 func isOverflowEligibleErrorObject(errObj map[string]any, isFlatEnvelope bool) bool {
 	if st, ok := statusNumber(errObj["code"]); ok && (st == 401 || st == 403 || st == 429 || st >= 500) {
 		return false
+	}
+	if isNumericJSONCode(errObj["code"]) {
+		u, ok := util.ParseSafeNonNegInt(errObj["code"])
+		if !ok || (u != 400 && u != 413) {
+			return false
+		}
 	}
 	candidates := [3]string{
 		projection.StringField(errObj, "code"),
@@ -479,7 +494,7 @@ func isOverflowEligibleErrorObject(errObj map[string]any, isFlatEnvelope bool) b
 		if cand == "" || cand == "400" || cand == "413" {
 			continue
 		}
-		if !slices.Contains(genericOverflowErrorTypes, cand) {
+		if !slices.Contains(genericOverflowErrorTypes, strings.ToLower(cand)) {
 			return false
 		}
 	}

@@ -392,11 +392,31 @@ func buildActivityViewInternal(st *host.SessionState, filterCID string) (map[str
 		}
 	}
 
-	// Group attempts by requestRef via UniqueAttemptForms (fallback gracefully if corrupt).
-	rawAttempts := make([]*records.AttemptMeta, 0, len(sec.LatestAttempts))
+	// Resolve requests visible on the active branch (0 pread) so rewound-away turns and
+	// discarded child conversations never leak into ActivityView.Requests or inflate modelCalls.
+	var activeRequests []storage.BranchRequestMeta
+	if resolved, rErr := resolveBranchView(st.Journal, ""); rErr == nil {
+		activeRequests = st.Journal.ResolveBranchRequestsMeta(resolved.timeline, resolved.branchID, resolved.visSeqs)
+	} else {
+		activeRequests = st.Journal.ResolveBranchRequestsMeta(nil, "", nil)
+	}
+	activeReqRefs := make(map[string]struct{}, len(activeRequests))
+	for _, br := range activeRequests {
+		if br.Meta.RequestRef != "" {
+			activeReqRefs[br.Meta.RequestRef] = struct{}{}
+		}
+	}
+
+	// Group active-branch attempts by requestRef via UniqueAttemptForms (fallback gracefully if corrupt).
+	rawAttempts := make([]*records.AttemptMeta, 0, len(activeReqRefs))
 	for _, att := range sec.LatestAttempts {
-		cp := att
-		rawAttempts = append(rawAttempts, &cp)
+		if att.RequestRef == "" {
+			continue
+		}
+		if _, visible := activeReqRefs[att.RequestRef]; !visible {
+			continue
+		}
+		rawAttempts = append(rawAttempts, &att)
 	}
 	uniqueAttempts, err := records.UniqueAttemptForms(rawAttempts)
 	if err != nil {
@@ -423,28 +443,21 @@ func buildActivityViewInternal(st *host.SessionState, filterCID string) (map[str
 		})
 	}
 
-	// Project requests and count model calls per conversation.
-	type reqSortItem struct {
-		seq        uint64
-		requestRef string
-		item       map[string]any
-	}
+	// Project active-branch requests (already sorted by commitSeq ASC, requestRef ASCII ASC)
+	// and count model calls per conversation.
 	modelCallsByConv := make(map[string]int)
-	reqItems := make([]reqSortItem, 0, len(sec.LatestRequests))
-	for reqKey, rm := range sec.LatestRequests {
+	requests := make([]map[string]any, 0, len(activeRequests))
+	for _, br := range activeRequests {
+		rm := br.Meta
 		atts := attemptsByReq[rm.RequestRef]
 		if rm.ConversationID != "" {
 			modelCallsByConv[rm.ConversationID] += len(atts)
 		}
 
 		status := "pending"
-		hasSucceeded := false
-		for _, a := range atts {
-			if a.status == "succeeded" {
-				hasSucceeded = true
-				break
-			}
-		}
+		hasSucceeded := slices.ContainsFunc(atts, func(a attemptBrief) bool {
+			return a.status == "succeeded"
+		})
 		if hasSucceeded || rm.HasResult {
 			status = "completed"
 		} else if len(atts) > 0 {
@@ -467,27 +480,13 @@ func buildActivityViewInternal(st *host.SessionState, filterCID string) (map[str
 			if rm.ConversationID != "" {
 				cidVal = rm.ConversationID
 			}
-			reqItems = append(reqItems, reqSortItem{
-				seq:        sec.LatestRequestSeq[reqKey],
-				requestRef: rm.RequestRef,
-				item: map[string]any{
-					"requestRef":     rm.RequestRef,
-					"purpose":        cmp.Or(rm.Purpose, "turn"),
-					"status":         status,
-					"conversationId": cidVal,
-				},
+			requests = append(requests, map[string]any{
+				"requestRef":     rm.RequestRef,
+				"purpose":        cmp.Or(rm.Purpose, "turn"),
+				"status":         status,
+				"conversationId": cidVal,
 			})
 		}
-	}
-	slices.SortFunc(reqItems, func(a, b reqSortItem) int {
-		if c := cmp.Compare(a.seq, b.seq); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.requestRef, b.requestRef)
-	})
-	requests := make([]map[string]any, len(reqItems))
-	for i, r := range reqItems {
-		requests[i] = r.item
 	}
 
 	// Count active tool calls per conversation (0 pread).

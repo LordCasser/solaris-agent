@@ -76,33 +76,45 @@ func rawMessagesFromIndexed(items []IndexedMessage) []map[string]any {
 }
 
 // EstimateMessagesTokens estimates the token footprint of a slice of logical messages using the
-// cross-language ceil(utf8JSONBytes / 3) + vision tile token heuristic (stripping inline image
-// payloads so base64 bytes never inflate estimates).
+// cross-language ceil(utf8JSONBytes / 3) + vision tile token heuristic. Counts BOTH inline `data`
+// and offloaded `artifactRef` images via `projection.EstimableImagePart` (zero disk I/O), strips
+// ONLY estimable image parts so base64 payloads never inflate text token estimates, and preserves
+// all non-image text `parts` across every message.
 func EstimateMessagesTokens(messages []map[string]any) uint64 {
 	if len(messages) == 0 {
 		return 0
 	}
 	var vision uint64
-	hasInlineImg := false
+	hasImages := false
 	for _, m := range messages {
 		for _, p := range projection.ExtractParts(m) {
-			if projection.StringField(p, "type") == "image" {
+			if _, ok := projection.EstimableImagePart(p); ok {
+				hasImages = true
 				vision += estimate.EstimateImagePartTokens(p)
-				if _, hasData := p["data"]; hasData {
-					hasInlineImg = true
-				}
 			}
 		}
 	}
 	toEncode := messages
-	if hasInlineImg {
+	if hasImages {
 		stripped := make([]map[string]any, len(messages))
 		for i, m := range messages {
-			if m == nil {
+			if m == nil || !projection.HasEstimableImagePart(m) {
+				stripped[i] = m
 				continue
 			}
 			cp := maps.Clone(m)
-			delete(cp, "parts")
+			parts := projection.ExtractParts(m)
+			nonImage := make([]map[string]any, 0, len(parts))
+			for _, p := range parts {
+				if _, ok := projection.EstimableImagePart(p); !ok {
+					nonImage = append(nonImage, p)
+				}
+			}
+			if len(nonImage) == 0 {
+				delete(cp, "parts")
+			} else {
+				cp["parts"] = nonImage
+			}
 			stripped[i] = cp
 		}
 		toEncode = stripped

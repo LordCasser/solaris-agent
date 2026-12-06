@@ -5,10 +5,10 @@
 ## 职责边界
 
 - **跨平台声明式布局与零写探测**：校验并解析 `StorageOptions`（默认 `lockScope = "volume"`、`lockFile = ".lock"`、`layout = "per-session-dir"`、`sessionsDir = "sessions"`、`journalFile = "journal.jsonl"`，支持 `flat` 与显式空 `sessionsDir`），在任何触盘操作前同步拦截长度超限、保留名、SQLite sidecar 冲突、Windows 非法字符与保留设备名（`400 invalid-server-config { reason: "reserved-device-name" }`）；支持零写布局错配探测（`409 storage-layout-mismatch`）与底层 `FileIdentity`（Unix `(dev, ino)` / 非 Unix 规范小写路径）。
-- **双粒度跨平台排他锁**：`VolumeLock` 结合进程全局规范所有者表与 OS 非阻塞排他文件锁（Unix `unix.Flock` + `O_CLOEXEC` + 加锁后 `os.SameFile` 防过期 inode 脑裂 8 次有界重试；Windows `windows.LockFileEx`），支持 `volume`（`409 volume-already-open`）与 `session`（`409 session-already-open`），`createDir = false` 不复活空目录，POSIX 下绝不在释放锁后 `unlink` 活锁路径，提供持锁暂存重命名原子删除 `RemoveDirUnderLock`。
+- **双粒度跨平台排他锁**：`VolumeLock` 结合进程全局规范所有者表与 OS 非阻塞排他文件锁（Unix `unix.Flock` + `O_CLOEXEC` + 加锁后 `os.SameFile` 防过期 inode 脑裂 8 次有界重试；Windows `windows.LockFileEx`），支持 `volume`（`409 volume-already-open`）与 `session`（`409 session-already-open`），`createDir = false` 不复活空目录，POSIX 下绝不在释放锁后 `unlink` 活锁路径，提供持锁暂存重命名原子删除 `RemoveDirUnderLock`（降级逐项清理路径按 `os.SameFile` 与规范路径识别活锁，在符号链接父目录下亦绝不误删活锁）。
 - **内容寻址附件与响应去重**：`WriteVerifiedArtifact` / `ReadVerifiedArtifact` 强制 `os.Lstat` 拒绝符号链接、校验常规文件与 `os.SameFile` 并先完整校验 SHA-256（损坏或缺失返 `503 artifact-unavailable`），写入采用 `.tmp + Write + Sync + Close + os.Rename`（Windows 安全）及 Unix `SyncDir`；`ValidateContentBlock` 严守 `reasoning` 字段白名单与 `"content" | "summary"` `reasoningFormat`（违规返 `503 corrupt-session`）；`ReadRequestResult` 仅读 1 行日志与至多 1 份外部 `resultBody` 附件，永不展开 `request.messages`。
 - **Schema v7 日志、可重建 v9 侧车索引与无业务策略二级索引**：打开前零副作用预检 `schemaVersion == 7`（不符返 `409 session-schema-unsupported { found, supported: 7 }`）；单行硬限 `1 MiB`（`413 record-too-large`），原子 `Write + Sync` 追加；`OpenPinnedReadOnly` 钉死单共享只读句柄于 `lastNL`，忽略未换行半尾行、零建目录/零修尾/零写索引并对 `GenerationMissing` 做 1 次有界重试；内存 `SecondaryMetaIndex` 维护 O(本轮委派) 零历史 `pread` 的 `ActiveDelegationsByTurn`、纯物理单调 `CalibrationSlot`（不含 `4096` 阈值或 `2.5` 夹紧，业务策略归 L4 `runtime/context`）与 `ActiveCompactionCommitSeq`；`ReadRecordAtSeq` 先校验原始行 SHA-256（中段篡改立返 `503 corrupt-session`），原始行完好而暖索引摘要漂移时自动 `fallbackToDense()` 全量重放并在可写 `Close()` 时自愈发布 `index/`（保留最新 2 代 `index/g/<sha256>.idx`）。
-- **原子单分支分叉**：`ForkJournal` 经钉死只读快照重写目标分支（支持对活跃源历史安全点零副作用分叉），保留 `rebind` 绑定与 `limitOverrides`，仅覆写 `session:meta.metadata`（绝不触碰 `conversation:main.metadata`），重映射 `request.owner.snapshotSeq`，严格验签并仅硬链/复制实际引用的 64-hex 附件（缺失 `continuation.digest + ".json"` 立返 `503 artifact-unavailable` 并清理残留）。
+- **原子单分支分叉**：`ForkJournal` 经钉死只读快照重写目标分支（支持对活跃源历史安全点零副作用分叉），保留 `rebind` 绑定、`limitOverrides` 与活态 `maxSessionTokens`（含显式 `null` 清空与键删除对账），仅覆写 `session:meta.metadata`（绝不触碰 `conversation:main.metadata`），重映射 `request.owner.snapshotSeq`，严格验签并仅硬链/复制实际引用的 64-hex 附件（缺失 `continuation.digest + ".json"` 立返 `503 artifact-unavailable` 并清理残留）。
 
 ## 文件说明
 
@@ -22,8 +22,8 @@
 | [stat_bsd.go](stat_bsd.go) | macOS/BSD 平台纳秒级 `mtime`/`ctime` 提取辅助 |
 | [stat_linux.go](stat_linux.go) | Linux 平台纳秒级 `mtime`/`ctime` 提取辅助 |
 | [stat_other.go](stat_other.go) | 非 Unix 平台 `ModTime` 提取辅助（`ctime` 为 `nil`） |
-| [open_unix.go](open_unix.go) | 非 Windows 平台共享只读句柄打开辅助 `openReadOnlyShared` |
-| [open_windows.go](open_windows.go) | Windows 平台 `FILE_SHARE_READ \| WRITE \| DELETE` 共享只读句柄打开辅助 `openReadOnlyShared` |
+| [open_unix.go](open_unix.go) | 非 Windows 平台共享只读句柄打开辅助 `OpenReadOnlyShared`（及包内委托） |
+| [open_windows.go](open_windows.go) | Windows 平台 `FILE_SHARE_READ \| WRITE \| DELETE` 共享只读句柄打开辅助 `OpenReadOnlyShared`（及包内委托） |
 | [lock.go](lock.go) | `VolumeLock`、`AcquireLock`（双粒度 + 进程全局规范所有者表 + 8 次过期 inode 重试 + `createDir=false` 返 404）、幂等 `Release` 与持锁原子删目录 `RemoveDirUnderLock` |
 | [lock_unix.go](lock_unix.go) | Unix 平台 `SyscallConn()` + `unix.Flock(LOCK_EX\|LOCK_NB)`、`os.SameFile` 校验（POSIX 永不删活锁路径）与原子空目录删除 `RemoveEmptyDirOnly`（`unix.Rmdir` 绝不误删常规文件或符号链接） |
 | [lock_windows.go](lock_windows.go) | Windows 平台 `SyscallConn()` + `windows.LockFileEx` 非阻塞排他锁与仅删空目录 `RemoveEmptyDirOnly`（`os.Lstat` + `windows.RemoveDirectory`） |

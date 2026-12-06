@@ -5,6 +5,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -136,10 +137,25 @@ func EvaluateTurnOutput(
 		return acceptedTurnOutput(decoded)
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		msg := "Output validation cancelled."
+		return TurnOutputEvaluation{
+			Accepted:       false,
+			Code:           "cancelled",
+			Feedback:       msg,
+			ReceiptContent: ErrorContent("cancelled", msg, nil),
+		}
+	}
+
 	valRunCtx := ctx
 	var cancel context.CancelFunc
 	if timeoutMS != nil && *timeoutMS > 0 {
-		valRunCtx, cancel = context.WithTimeout(ctx, time.Duration(*timeoutMS)*time.Millisecond)
+		const maxDurationMS = uint64(math.MaxInt64 / int64(time.Millisecond))
+		clampedMS := min(*timeoutMS, maxDurationMS)
+		valRunCtx, cancel = context.WithTimeout(ctx, time.Duration(clampedMS)*time.Millisecond)
 		defer cancel()
 	}
 
@@ -155,8 +171,17 @@ func EvaluateTurnOutput(
 		}()
 		verdict, valErr = profile.Completion.OutputValidate(valRunCtx, util.DeepCloneJSON(decoded), valCtx)
 	}()
+	if ctx.Err() != nil {
+		msg := "Output validation cancelled."
+		return TurnOutputEvaluation{
+			Accepted:       false,
+			Code:           "cancelled",
+			Feedback:       msg,
+			ReceiptContent: ErrorContent("cancelled", msg, nil),
+		}
+	}
 	if valErr != nil {
-		if timeoutMS != nil && *timeoutMS > 0 && stderrors.Is(valRunCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		if timeoutMS != nil && *timeoutMS > 0 && stderrors.Is(valRunCtx.Err(), context.DeadlineExceeded) {
 			msg := "Output validator timed out."
 			return TurnOutputEvaluation{
 				Accepted:       false,
@@ -220,17 +245,12 @@ func EvaluateTurnOutput(
 }
 
 func acceptedTurnOutput(output any) TurnOutputEvaluation {
-	receiptBytes, err := util.MarshalNoEscape(map[string]any{
-		"accepted": true,
-		"output":   output,
-	})
-	receipt := `{"accepted":true}`
-	if err == nil {
-		receipt = string(receiptBytes)
-	}
+	// Keep the tool receipt concise (`{"accepted":true}`, matching TS submitTurnOutput.ts:66,130)
+	// so large accepted structured outputs never blow past MaxRecordBytes (1 MiB) when persisted
+	// inside the paired tool message.
 	return TurnOutputEvaluation{
 		Accepted:       true,
 		Output:         output,
-		ReceiptContent: receipt,
+		ReceiptContent: `{"accepted":true}`,
 	}
 }

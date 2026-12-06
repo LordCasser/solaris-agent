@@ -9,6 +9,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/execution"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/internal/storage"
 	"github.com/LordCasser/solaris-agent/go/internal/surface"
 	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
@@ -147,13 +148,14 @@ func (s *Session) Resume(ctx context.Context, conversationID string) (*ResumeRes
 			if resolved.UpdatedActiveBinding != nil {
 				nextBinding = resolved.UpdatedActiveBinding
 			}
+			var fbStr string
 			if resolved.FallbackReason != nil {
-				st.EnsureMapsInitialized()
-				st.PendingBindingFallbackReasons[cid] = string(*resolved.FallbackReason)
+				fbStr = string(*resolved.FallbackReason)
 			}
 
 			outcome, cErr := drv.CommitPausedResumeLocked(st, execution.ResumeOptions{
-				NextBinding: nextBinding,
+				NextBinding:    nextBinding,
+				FallbackReason: fbStr,
 			})
 			if cErr != nil {
 				if resolved.FallbackReason != nil {
@@ -211,13 +213,6 @@ func (s *Session) ResumeAll(ctx context.Context) ([]ResumeResult, error) {
 		isPaused bool
 	}
 
-	type preflightEntry struct {
-		cid            string
-		drv            *execution.ConversationTurnDriver
-		nextBinding    map[string]any
-		fallbackReason *surface.BindingFallbackReason
-	}
-
 	for {
 		var (
 			waitDrivers []*execution.ConversationTurnDriver
@@ -267,9 +262,13 @@ func (s *Session) ResumeAll(ctx context.Context) ([]ResumeResult, error) {
 				return nil
 			}
 
-			// PHASE 1: Whole-batch ALL-OR-NOTHING preflight for ALL paused targets before mutating ANY!
+			// PHASE 1: Whole-batch ALL-OR-NOTHING pure preflight & preparation for ALL paused targets
+			// (ZERO journal writes, ZERO in-memory overrides, ZERO driver reservations yet).
 			stamp := util.NowISO()
-			pausedPlans := make(map[string]preflightEntry)
+			preparedByCID := make(map[string]*execution.PreparedPausedResume)
+			var batchChanges []storage.Change
+			fallbackReasons := make(map[string]string)
+
 			for _, target := range targets {
 				if !target.isPaused {
 					continue
@@ -306,27 +305,51 @@ func (s *Session) ResumeAll(ctx context.Context) ([]ResumeResult, error) {
 					return fbErr
 				}
 
-				// 3. Unpaired HITL plan preflight (pure read-only computation, zero journal writes).
-				if _, hitlErr := execution.PreparePausedUnpairedHitlForResumeLocked(st, cid, false, stamp); hitlErr != nil {
-					return hitlErr
-				}
-
 				nextBinding := cloneMap(mapField(conv, "activeBinding"))
 				if resolved.UpdatedActiveBinding != nil {
 					nextBinding = resolved.UpdatedActiveBinding
 				}
-				pausedPlans[cid] = preflightEntry{
-					cid:            cid,
-					drv:            s.DriverFor(cid),
-					nextBinding:    nextBinding,
-					fallbackReason: resolved.FallbackReason,
+				var fbStr string
+				if resolved.FallbackReason != nil {
+					fbStr = string(*resolved.FallbackReason)
+				}
+
+				// 3. Pure preparation (validates unpaired HITL & builds durable changes without mutating state).
+				prep, prepErr := s.DriverFor(cid).PreparePausedResumeLocked(st, execution.ResumeOptions{
+					NextBinding:    nextBinding,
+					FallbackReason: fbStr,
+					Stamp:          stamp,
+				})
+				if prepErr != nil {
+					return prepErr
+				}
+				preparedByCID[cid] = prep
+				batchChanges = append(batchChanges, prep.Changes...)
+				if fbStr != "" {
+					fallbackReasons[cid] = fbStr
 				}
 			}
 
-			// PHASE 2: Commit every preflighted paused conversation and collect drainable idle targets
-			// under this SAME single lock in strict ASCII ascending order!
+			// PHASE 2: Commit ALL prepared paused resumptions in ONE single atomic journal batch!
+			if len(batchChanges) > 0 {
+				var fbOpts map[string]string
+				if len(fallbackReasons) > 0 {
+					fbOpts = fallbackReasons
+				}
+				if _, cErr := s.core.CommitWithTimelineLocked(st, batchChanges, host.CommitOptions{
+					FallbackReasons: fbOpts,
+				}); cErr != nil {
+					for cid := range fallbackReasons {
+						delete(st.PendingBindingFallbackReasons, cid)
+					}
+					return cErr
+				}
+				s.waitGraph.SyncDelegationEdgesFromState(st)
+			}
+
+			// Activate drivers and collect launch closures / idle drains STRICTLY AFTER the atomic commit succeeds!
 			results = make([]ResumeResult, 0, len(targets))
-			launches = make([]func(), 0, len(pausedPlans))
+			launches = make([]func(), 0, len(preparedByCID))
 			for _, target := range targets {
 				if !target.isPaused {
 					results = append(results, ResumeResult{
@@ -337,22 +360,10 @@ func (s *Session) ResumeAll(ctx context.Context) ([]ResumeResult, error) {
 					drainCIDs = append(drainCIDs, target.cid)
 					continue
 				}
-				entry := pausedPlans[target.cid]
-				if entry.fallbackReason != nil {
-					st.EnsureMapsInitialized()
-					st.PendingBindingFallbackReasons[entry.cid] = string(*entry.fallbackReason)
-				}
-				outcome, cErr := entry.drv.CommitPausedResumeLocked(st, execution.ResumeOptions{
-					NextBinding: entry.nextBinding,
-				})
-				if cErr != nil {
-					if entry.fallbackReason != nil {
-						delete(st.PendingBindingFallbackReasons, entry.cid)
-					}
-					return cErr
-				}
+				prep := preparedByCID[target.cid]
+				outcome := prep.ActivateLocked(st)
 				results = append(results, ResumeResult{
-					ConversationID: entry.cid,
+					ConversationID: target.cid,
 					Status:         "resumed",
 					TurnID:         outcome.TurnID,
 					RequestID:      outcome.RequestID,

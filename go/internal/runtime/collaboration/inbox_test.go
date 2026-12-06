@@ -2,6 +2,7 @@ package collaboration
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 
@@ -45,14 +46,15 @@ func TestInboxIdempotencyCoalesceAndMultiHopArtifactTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PostToInbox 1: %v", err)
 	}
-	if res1.Replayed || res1.Coalesced || res1.Delivery != PostToInboxDeliveryQueued {
+	if res1.Replayed || res1.Coalesced || res1.Delivery != PostToInboxDeliveryQueuedIdle ||
+		res1.Status != "queued" || res1.Woke || res1.CoalesceCount != 1 || res1.CommitSeq == 0 || res1.RequestID != "req-idem-1" {
 		t.Fatalf("unexpected res1: %+v", res1)
 	}
 	if len(wakes) != 0 {
 		t.Fatalf("expected wake=never to trigger 0 wakes, got %v", wakes)
 	}
 
-	// Exact replay returns Replayed: true with identical messageId and zero extra wakes.
+	// Exact replay returns Replayed: true with identical receipt fields and zero extra wakes.
 	resReplay, err := ExecutePostToInbox(t.Context(), env.core, hooks, PostToInboxOptions{
 		ToConversationID: "child-b",
 		Source:           "webhook",
@@ -67,8 +69,11 @@ func TestInboxIdempotencyCoalesceAndMultiHopArtifactTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PostToInbox replay: %v", err)
 	}
-	if !resReplay.Replayed || resReplay.MessageID != res1.MessageID {
-		t.Fatalf("expected idempotent replay with msgId=%q, got %+v", res1.MessageID, resReplay)
+	if !resReplay.Replayed || resReplay.MessageID != res1.MessageID ||
+		resReplay.Delivery != PostToInboxDeliveryQueuedIdle || resReplay.Status != "queued" ||
+		resReplay.Woke || resReplay.CoalesceCount != 1 || resReplay.CommitSeq != res1.CommitSeq ||
+		resReplay.RequestID != "req-idem-1" {
+		t.Fatalf("expected idempotent replay matching res1=%+v, got %+v", res1, resReplay)
 	}
 
 	// Same requestId with different payload -> 409 request-id-conflict!
@@ -81,8 +86,8 @@ func TestInboxIdempotencyCoalesceAndMultiHopArtifactTransfer(t *testing.T) {
 	})
 	assertServiceErrorCode(t, err, "request-id-conflict", 409)
 
-	// 2. Coalesce in-place by coalesceKey: elevates wake (never -> always), increments coalesceCount,
-	//    and merges multi-hop artifactRefs + artifactOrigins without losing p1A's origin!
+	// 2. Coalesce in-place by coalesceKey on idle target: elevates wake (never -> always), increments
+	//    coalesceCount, merges multi-hop artifactRefs + artifactOrigins, and atomically wakes idle turn!
 	resCoal, err := ExecutePostToInbox(t.Context(), env.core, hooks, PostToInboxOptions{
 		ToConversationID: "child-b",
 		Source:           "webhook",
@@ -100,6 +105,9 @@ func TestInboxIdempotencyCoalesceAndMultiHopArtifactTransfer(t *testing.T) {
 	if !resCoal.Coalesced || resCoal.MessageID != res1.MessageID || resCoal.CoalesceCount != 2 {
 		t.Fatalf("expected in-place coalesce count=2 msgId=%q, got %+v", res1.MessageID, resCoal)
 	}
+	if resCoal.Delivery != PostToInboxDeliveryWokeIdleTurn || resCoal.Status != "woken" || !resCoal.Woke || resCoal.TurnID == "" || resCoal.CommitSeq == 0 {
+		t.Fatalf("expected atomic woke_idle_turn receipt on coalesce wake upgrade, got %+v", resCoal)
+	}
 	if resCoal.Wake != records.PostToInboxWakeAlways {
 		t.Fatalf("expected monotonic wake elevation to always, got %q", resCoal.Wake)
 	}
@@ -108,8 +116,9 @@ func TestInboxIdempotencyCoalesceAndMultiHopArtifactTransfer(t *testing.T) {
 	}
 
 	// 3. DrainInboxToEventChanges -> SINGLE native role:"event" message + delivered tombstone preserving origins!
-	// Also post a second no-artifact inbox item so we verify workingSet eviction vs retention.
-	_, err = ExecutePostToInbox(t.Context(), env.core, hooks, PostToInboxOptions{
+	// Also post a second no-artifact inbox item (now while child-b is active from the atomic wake)
+	// so we verify queued_active_turn + CoalesceCount==1 without coalesceKey + workingSet eviction vs retention.
+	resPlain, err := ExecutePostToInbox(t.Context(), env.core, hooks, PostToInboxOptions{
 		ToConversationID: "child-b",
 		Source:           "timer",
 		Content:          "plain message without artifacts",
@@ -117,6 +126,9 @@ func TestInboxIdempotencyCoalesceAndMultiHopArtifactTransfer(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("PostToInbox plain: %v", err)
+	}
+	if resPlain.Delivery != PostToInboxDeliveryQueuedActiveTurn || resPlain.Status != "queued" || resPlain.Woke || resPlain.CoalesceCount != 1 {
+		t.Fatalf("expected queued_active_turn with coalesceCount=1 and woke=false for wake=never on active target, got %+v", resPlain)
 	}
 
 	var drained DrainedInbox
@@ -218,7 +230,7 @@ func TestInboxClosedBarrierPausedAndPendingAskUserProtection(t *testing.T) {
 		t.Fatalf("expected queued_paused without wake, got %+v woke=%v", resPaused, wokeAny)
 	}
 
-	// 2. Idle target with pending ask_user: queued WITHOUT auto-wake!
+	// 2. Idle target with pending ask_user: queued_idle WITHOUT auto-wake!
 	resAsk, err := ExecutePostToInbox(t.Context(), env.core, hooks, PostToInboxOptions{
 		ToConversationID: "askuser-c",
 		Source:           "host",
@@ -228,8 +240,8 @@ func TestInboxClosedBarrierPausedAndPendingAskUserProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PostToInbox ask_user: %v", err)
 	}
-	if resAsk.Delivery != PostToInboxDeliveryQueued || wokeAny {
-		t.Fatalf("expected queued without wake while pending ask_user, got %+v woke=%v", resAsk, wokeAny)
+	if resAsk.Delivery != PostToInboxDeliveryQueuedIdle || resAsk.Status != "queued" || resAsk.Woke || wokeAny {
+		t.Fatalf("expected queued_idle without wake while pending ask_user, got %+v woke=%v", resAsk, wokeAny)
 	}
 
 	// 3. Closed target -> 409 conversation-closed (host) OR 409 target-closed (peer).
@@ -281,4 +293,236 @@ func TestInboxClosedBarrierPausedAndPendingAskUserProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify cancel tombstones: %v", err)
 	}
+}
+
+func TestInboxValidationDriftedReplayAndAtomicIdleWake(t *testing.T) {
+	env := newCollabTestEnv(t, collabEnvOpts{})
+	env.seedConversation("idle-wake", "main", "worker", "persistent", records.LifecycleIdle, "")
+	env.seedConversation("active-tgt", "main", "worker", "persistent", records.LifecycleActive, "t-act-1")
+
+	// 1. ValidatePostToInboxInput requires non-whitespace content EVEN when data != nil.
+	_, err := ValidatePostToInboxInput(PostToInboxOptions{
+		ToConversationID: "idle-wake",
+		Source:           "webhook",
+		Content:          "   \t\n ",
+		Data:             map[string]any{"ok": true},
+	})
+	assertServiceErrorCode(t, err, "invalid-input", 400)
+
+	// 2. ValidatePostToInboxInput enforces 64 KiB serialized UTF-8 byte cap on data.
+	oversized := map[string]any{"blob": strings.Repeat("x", MaxPostToInboxDataBytes)}
+	_, err = ValidatePostToInboxInput(PostToInboxOptions{
+		ToConversationID: "idle-wake",
+		Source:           "webhook",
+		Content:          "valid content",
+		Data:             oversized,
+	})
+	assertServiceErrorCode(t, err, "invalid-input", 400)
+
+	// Exact <= 64 KiB data succeeds.
+	withinCap := map[string]any{"blob": strings.Repeat("x", MaxPostToInboxDataBytes-20)}
+	if _, err := ValidatePostToInboxInput(PostToInboxOptions{
+		ToConversationID: "idle-wake",
+		Source:           "webhook",
+		Content:          "valid content",
+		Data:             withinCap,
+	}); err != nil {
+		t.Fatalf("expected <= 64 KiB data to pass, got %v", err)
+	}
+
+	// 3. Active target delivery classification: wake=always/if_active -> queued_active_turn + woken;
+	//    wake=never -> queued_active_turn + queued.
+	var notified []string
+	activeHooks := &CollaborationHost{
+		NotifyBoundary: func(cid string) { notified = append(notified, cid) },
+	}
+	resActAlways, err := ExecutePostToInbox(t.Context(), env.core, activeHooks, PostToInboxOptions{
+		ToConversationID: "active-tgt",
+		Source:           "webhook",
+		Content:          "ping active",
+		Wake:             records.PostToInboxWakeIfActive,
+	})
+	if err != nil {
+		t.Fatalf("active if_active: %v", err)
+	}
+	if resActAlways.Delivery != PostToInboxDeliveryQueuedActiveTurn || resActAlways.Status != "woken" ||
+		!resActAlways.Woke || resActAlways.CoalesceCount != 1 || resActAlways.CommitSeq == 0 {
+		t.Fatalf("unexpected active if_active receipt: %+v", resActAlways)
+	}
+	if len(notified) != 1 || notified[0] != "active-tgt" {
+		t.Fatalf("expected NotifyBoundary on active if_active, got %v", notified)
+	}
+
+	resActNever, err := ExecutePostToInbox(t.Context(), env.core, activeHooks, PostToInboxOptions{
+		ToConversationID: "active-tgt",
+		Source:           "webhook",
+		Content:          "silent active",
+		Wake:             records.PostToInboxWakeNever,
+	})
+	if err != nil {
+		t.Fatalf("active never: %v", err)
+	}
+	if resActNever.Delivery != PostToInboxDeliveryQueuedActiveTurn || resActNever.Status != "queued" ||
+		resActNever.Woke || resActNever.CoalesceCount != 1 || len(notified) != 1 {
+		t.Fatalf("unexpected active never receipt: %+v notified=%v", resActNever, notified)
+	}
+
+	// 4. Atomic idle-wake inside PostToInboxLocked:
+	//    - Seed a leading binding-only FIFO pending-directive (switching model to p/m2 + maxSessionTokens: 9000)
+	//      followed by a queued message pending-directive (must stay queued!).
+	stamp := util.NowISO()
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		_, err := env.core.CommitWithTimelineLocked(st, []storage.Change{
+			{
+				ID: records.PendingDirectiveKey("idle-wake", "pd-lead-bind"),
+				Value: map[string]any{
+					"requestId":      "pd-lead-bind",
+					"conversationId": "idle-wake",
+					"control":        "followUp",
+					"status":         string(records.PendingDirectiveQueued),
+					"order":          uint64(1),
+					"sequence":       uint64(1),
+					"behaviors": []any{
+						map[string]any{"type": "model", "model": "p/m2"},
+						map[string]any{"type": "maxSessionTokens", "maxSessionTokens": uint64(9000)},
+					},
+					"createdAt": stamp,
+				},
+			},
+			{
+				ID: records.PendingDirectiveKey("idle-wake", "pd-later-msg"),
+				Value: map[string]any{
+					"requestId":      "pd-later-msg",
+					"conversationId": "idle-wake",
+					"control":        "followUp",
+					"status":         string(records.PendingDirectiveQueued),
+					"order":          uint64(2),
+					"sequence":       uint64(2),
+					"behaviors": []any{
+						map[string]any{"type": "message", "content": "queued later"},
+					},
+					"createdAt": stamp,
+				},
+			},
+		}, host.CommitOptions{})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed pending directives on idle-wake: %v", err)
+	}
+
+	var (
+		attachedLocked bool
+		launchedUnlock bool
+		prunedIDs      map[string]struct{}
+	)
+	wakeHooks := &CollaborationHost{
+		PruneAbsorbedDirectivesLocked: func(_ string, ids map[string]struct{}) {
+			prunedIDs = ids
+		},
+		AttachWokenTurnLocked: func(_ *host.SessionState, cid, turnID, reqID string) func() {
+			attachedLocked = cid == "idle-wake" && turnID != "" && reqID == "req-atomic-wake"
+			return func() {
+				launchedUnlock = true
+			}
+		},
+	}
+
+	resWake, err := ExecutePostToInbox(t.Context(), env.core, wakeHooks, PostToInboxOptions{
+		ToConversationID: "idle-wake",
+		Source:           "cron",
+		Content:          "wake atomically",
+		Wake:             records.PostToInboxWakeAlways,
+		RequestID:        "req-atomic-wake",
+		HasRequestID:     true,
+		CheckCompatible:  true,
+	})
+	if err != nil {
+		t.Fatalf("ExecutePostToInbox atomic wake: %v", err)
+	}
+	if resWake.Delivery != PostToInboxDeliveryWokeIdleTurn || resWake.Status != "woken" ||
+		!resWake.Woke || resWake.TurnID == "" || resWake.CommitSeq == 0 ||
+		resWake.CoalesceCount != 1 || resWake.RequestID != "req-atomic-wake" || resWake.Replayed {
+		t.Fatalf("unexpected atomic wake receipt: %+v", resWake)
+	}
+	if !attachedLocked || !launchedUnlock {
+		t.Fatalf("expected AttachWokenTurnLocked + unlocked launch invoked, got attached=%v launched=%v", attachedLocked, launchedUnlock)
+	}
+	if _, ok := prunedIDs["pd-lead-bind"]; !ok || len(prunedIDs) != 1 {
+		t.Fatalf("expected only pd-lead-bind absorbed & pruned, got %v", prunedIDs)
+	}
+
+	// Verify single-batch durable state: conversation active with p/m2, turn has branchId & startedAt,
+	// session:meta + limitOverrides + st.LimitOverrides synced to 9000, and pd-later-msg still queued!
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		ws := st.Journal.WorkingSet()
+		conv := st.GetConversation("idle-wake")
+		if strField(conv, "lifecycle") != string(records.LifecycleActive) || strField(conv, "activeTurnId") != resWake.TurnID {
+			t.Fatalf("expected idle-wake active on turn %q, got lifecycle=%v activeTurnId=%v", resWake.TurnID, conv["lifecycle"], conv["activeTurnId"])
+		}
+		ab := conv["activeBinding"].(map[string]any)
+		if strField(ab, "model") != "p/m2" {
+			t.Fatalf("expected absorbed binding model=p/m2, got %v", ab["model"])
+		}
+		turnObj, ok := ws[records.TurnKey("idle-wake", resWake.TurnID)].(map[string]any)
+		if !ok || turnObj == nil {
+			t.Fatalf("expected turn record %q committed atomically", resWake.TurnID)
+		}
+		if strField(turnObj, "branchId") == "" || strField(turnObj, "startedAt") == "" || strField(turnObj, "status") != "running" {
+			t.Fatalf("expected turn record with branchId/startedAt/running, got %+v", turnObj)
+		}
+		meta := ws[records.SessionMetaKey].(map[string]any)
+		if n, ok := util.ParseSafeNonNegInt(meta["maxSessionTokens"]); !ok || n != 9000 {
+			t.Fatalf("expected session:meta.maxSessionTokens=9000, got %v", meta["maxSessionTokens"])
+		}
+		lo := meta["limitOverrides"].(map[string]any)
+		if n, ok := util.ParseSafeNonNegInt(lo["maxSessionTokens"]); !ok || n != 9000 {
+			t.Fatalf("expected session:meta.limitOverrides.maxSessionTokens=9000, got %v", lo["maxSessionTokens"])
+		}
+		if st.LimitOverrides["maxSessionTokens"] == nil || *st.LimitOverrides["maxSessionTokens"] != 9000 {
+			t.Fatalf("expected st.LimitOverrides[maxSessionTokens]=9000, got %v", st.LimitOverrides["maxSessionTokens"])
+		}
+		remaining := LoadQueuedPendingDirectives(ws, "idle-wake")
+		if len(remaining) != 1 || strField(remaining[0], "requestId") != "pd-later-msg" {
+			t.Fatalf("expected pd-later-msg to stay queued, got %v", remaining)
+		}
+		// Simulate session drift (`Compatible = false`) for idempotency replay check below!
+		st.Compatible = false
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify atomic wake state: %v", err)
+	}
+
+	// 5. Idempotency replay BEFORE EnsureCompatibleLocked: valid replay on drifted session MUST succeed
+	//    and return cached TurnID/CommitSeq/Status/Woke/Delivery without triggering another wake!
+	launchedUnlock = false
+	resDriftedReplay, err := ExecutePostToInbox(t.Context(), env.core, wakeHooks, PostToInboxOptions{
+		ToConversationID: "idle-wake",
+		Source:           "cron",
+		Content:          "wake atomically",
+		Wake:             records.PostToInboxWakeAlways,
+		RequestID:        "req-atomic-wake",
+		HasRequestID:     true,
+		CheckCompatible:  true,
+	})
+	if err != nil {
+		t.Fatalf("valid replay on drifted session MUST succeed, got err=%v", err)
+	}
+	if !resDriftedReplay.Replayed || resDriftedReplay.TurnID != resWake.TurnID ||
+		resDriftedReplay.CommitSeq != resWake.CommitSeq || resDriftedReplay.Delivery != PostToInboxDeliveryWokeIdleTurn ||
+		resDriftedReplay.Status != "woken" || !resDriftedReplay.Woke || launchedUnlock {
+		t.Fatalf("unexpected drifted replay receipt: %+v launched=%v", resDriftedReplay, launchedUnlock)
+	}
+
+	// A brand-new request on the drifted session with CheckCompatible=true MUST still be rejected!
+	_, err = ExecutePostToInbox(t.Context(), env.core, wakeHooks, PostToInboxOptions{
+		ToConversationID: "idle-wake",
+		Source:           "cron",
+		Content:          "brand new on drifted",
+		RequestID:        "req-drifted-new",
+		HasRequestID:     true,
+		CheckCompatible:  true,
+	})
+	assertServiceErrorCode(t, err, "implementation-incompatible", 409)
 }

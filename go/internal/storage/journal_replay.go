@@ -116,7 +116,7 @@ func (j *Journal) load(initialData []byte, cancelFlag *atomic.Bool) error {
 					return err
 				}
 			}
-		} else if rawFileLen > 0 && rawFileLen <= MaxRecordBytes {
+		} else if rawFileLen > 0 && rawFileLen < MaxRecordBytes {
 			// Also preflight a single-line torn file before touching/repairing it.
 			tail := make([]byte, rawFileLen)
 			n, _ := readExactAtFull(existingFile, tail, 0)
@@ -180,7 +180,7 @@ func (j *Journal) load(initialData []byte, cancelFlag *atomic.Bool) error {
 
 	if rawFileLen > completeOffset {
 		tailLen := rawFileLen - completeOffset
-		if tailLen > MaxRecordBytes {
+		if tailLen >= MaxRecordBytes {
 			if err := j.truncateTail(completeOffset); err != nil {
 				j.closeAllOnErr()
 				return err

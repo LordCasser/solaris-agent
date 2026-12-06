@@ -331,12 +331,16 @@ func collaborationErrorReceiptForTool(code, message string, details map[string]a
 func CollaborationErrorReceiptFromError(err error, toolName string, canSpawn bool) BoundedErrorOutcome {
 	code := "tool-error"
 	var details map[string]any
-	msg := cmp.Or(toolName+" failed", "tool failed")
+	label := strings.TrimSpace(toolName)
+	if label == "" {
+		label = "collaboration tool"
+	}
+	msg := label + " failed"
 
 	if me, ok := errors.AsModelError(err); ok {
 		code = me.Code
 		details = errors.PublicDiagnostics(me.Code, me.Details)
-		msg = cmp.Or(me.Message, fmt.Sprintf("%s model call failed (%s).", toolName, code))
+		msg = cmp.Or(me.Message, fmt.Sprintf("%s model call failed (%s).", label, code))
 	} else if se, ok := errors.AsServiceError(err); ok {
 		code = se.Code
 		if se.IsModelError {
@@ -344,7 +348,7 @@ func CollaborationErrorReceiptFromError(err error, toolName string, canSpawn boo
 		} else if se.Details != nil {
 			details = maps.Clone(se.Details)
 		}
-		msg = cmp.Or(se.Message, fmt.Sprintf("%s failed (%s).", toolName, code))
+		msg = cmp.Or(se.Message, fmt.Sprintf("%s failed (%s).", label, code))
 	} else if err != nil && err.Error() != "" {
 		msg = err.Error()
 	}

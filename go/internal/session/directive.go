@@ -740,7 +740,10 @@ func ReduceBehaviorSet(behaviors []DirectiveBehavior) (execution.ReducedBehavior
 			seen := make(map[string]struct{}, len(b.Skills))
 			for _, sid := range b.Skills {
 				if !definitions.IsValidSkillID(sid) {
-					return red, nil, errors.NewService("invalid-input", 400, "", map[string]any{"field": "skills", "skillId": sid})
+					return red, nil, errors.NewService("invalid-skill-id", 400, "", map[string]any{
+						"slot":    "skills",
+						"skillId": sid,
+					})
 				}
 				if _, dup := seen[sid]; !dup {
 					seen[sid] = struct{}{}
@@ -967,6 +970,20 @@ func computeDirectiveFingerprint(
 	return fp, fp
 }
 
+func hasImageDirectiveInput(reduced execution.ReducedBehaviorSet, validatedParts []validatedDirectivePart) bool {
+	for _, vp := range validatedParts {
+		if vp.isImage {
+			return true
+		}
+	}
+	for _, mp := range reduced.MessageParts {
+		if mp.Type == "image" {
+			return true
+		}
+	}
+	return false
+}
+
 // PreflightDirectiveBinding validates and projects reduced behaviors onto baseBinding against
 // snap & profile using ResolveBaselineBeforeExplicitBehaviors(PhaseExecution).
 func PreflightDirectiveBinding(
@@ -977,6 +994,7 @@ func PreflightDirectiveBinding(
 	convMap map[string]any,
 	baseBinding map[string]any,
 	reduced execution.ReducedBehaviorSet,
+	hasImage bool,
 ) (map[string]any, *surface.BindingFallbackReason, error) {
 	behaviors := reduced.ToBehaviors()
 	resolvedBase, fbReason, err := surface.ResolveBaselineBeforeExplicitBehaviors(
@@ -1003,9 +1021,14 @@ func PreflightDirectiveBinding(
 	}
 	if reduced.Model != nil {
 		if !surface.ProfileAllowsModel(profile, *reduced.Model) {
+			allowedModels := []string{profile.Models.Default}
+			if profile.Models.Allowed != nil {
+				allowedModels = slices.Clone(profile.Models.Allowed)
+			}
 			return nil, nil, errors.NewService("model-not-allowed", 400, "", map[string]any{
-				"profileId": profile.ID,
-				"model":     *reduced.Model,
+				"profileId":     profile.ID,
+				"model":         *reduced.Model,
+				"allowedModels": allowedModels,
 			})
 		}
 	}
@@ -1019,16 +1042,29 @@ func PreflightDirectiveBinding(
 		supported := surface.EntryReasoningEfforts(modelEntry)
 		if !slices.Contains(supported, eff) {
 			return nil, nil, errors.NewService("effort-not-allowed", 400, "", map[string]any{
-				"model":  targetModel,
-				"effort": eff,
+				"model":            targetModel,
+				"effort":           eff,
+				"supportedEfforts": supported,
 			})
 		}
 	} else if eff := surface.BindingEffectiveEffort(projected); eff != nil {
 		supported := surface.EntryReasoningEfforts(modelEntry)
 		if !slices.Contains(supported, *eff) {
 			return nil, nil, errors.NewService("effort-not-allowed", 400, "", map[string]any{
-				"model":  targetModel,
-				"effort": *eff,
+				"model":            targetModel,
+				"effort":           *eff,
+				"supportedEfforts": supported,
+			})
+		}
+	}
+
+	// Validate multimodal image input against the resolved target model's inputModalities (default ["text"]).
+	if hasImage || hasImageDirectiveInput(reduced, nil) {
+		supportedModalities := surface.EntryInputModalities(modelEntry)
+		if !slices.Contains(supportedModalities, "image") {
+			return nil, nil, errors.NewService("modality-not-supported", 400, "", map[string]any{
+				"model":    targetModel,
+				"modality": "image",
 			})
 		}
 	}
@@ -1072,9 +1108,11 @@ func PreflightDirectiveBinding(
 			boundary := surface.ConversationPoolBoundaryTools(convRec, profile, effSurface)
 			for _, t := range toolList {
 				if _, allowed := boundary[t]; !allowed {
-					return nil, nil, errors.NewService("tool-not-allowed", 400, "", map[string]any{
-						"tool": t,
-					})
+					details := map[string]any{"tool": t}
+					if convRec.ToolPool.Mode != "" {
+						details["poolMode"] = convRec.ToolPool.Mode
+					}
+					return nil, nil, errors.NewService("tool-outside-pool", 403, "", details)
 				}
 			}
 		}
@@ -1083,7 +1121,8 @@ func PreflightDirectiveBinding(
 	// Validate explicit allowAskUser against profile.HumanInteraction.AllowAskUser.
 	if reduced.AllowAskUser != nil && *reduced.AllowAskUser {
 		if profile.HumanInteraction == nil || !profile.HumanInteraction.AllowAskUser {
-			return nil, nil, errors.NewService("ask-user-not-allowed", 400, "", map[string]any{
+			return nil, nil, errors.NewService("invalid-directive", 400, "", map[string]any{
+				"slot":      "allowAskUser",
 				"profileId": profile.ID,
 			})
 		}
@@ -1268,7 +1307,9 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 		return finalRes, finalErr
 	}
 
-	// Stage 2b: Preflight under short lock (idempotency -> compat -> quota -> binding projection).
+	hasImage := hasImageDirectiveInput(reduced, validatedParts)
+
+	// Stage 2b: Preflight under short lock (idempotency -> compat -> quota -> binding & modality projection).
 	var (
 		replayedRes  *DirectiveResult
 		artifactsDir string
@@ -1297,7 +1338,7 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 		if err != nil {
 			return err
 		}
-		if err := s.preflightDirectiveLocked(st, cid, conv, profile, flags, reduced); err != nil {
+		if err := s.preflightDirectiveLocked(st, cid, conv, profile, flags, reduced, hasImage); err != nil {
 			return err
 		}
 		artifactsDir = st.ArtifactsDir
@@ -1378,7 +1419,7 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 			if err != nil {
 				return err
 			}
-			if err := s.preflightDirectiveLocked(st, cid, conv, profile, flags, reduced); err != nil {
+			if err := s.preflightDirectiveLocked(st, cid, conv, profile, flags, reduced, hasImage); err != nil {
 				return err
 			}
 
@@ -1386,7 +1427,13 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 			stamp := util.NowISO()
 			behaviors := reduced.ToBehaviors()
 
-			buildDirectiveReceipt := func(turnID string) storage.Change {
+			buildDirectiveReceipt := func(
+				turnID string,
+				queued bool,
+				lifecycle string,
+				pauseReason string,
+				binding map[string]any,
+			) storage.Change {
 				rec := map[string]any{
 					"conversationId": cid,
 					"requestId":      reqID,
@@ -1399,6 +1446,18 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 				if turnID != "" {
 					rec["turnId"] = turnID
 				}
+				if queued {
+					rec["queued"] = true
+				}
+				if lifecycle != "" {
+					rec["lifecycle"] = lifecycle
+				}
+				if pauseReason != "" {
+					rec["pauseReason"] = pauseReason
+				}
+				if binding != nil {
+					rec["binding"] = cloneMap(binding)
+				}
 				return storage.Change{
 					ID:    records.DirectiveKey(cid, reqID),
 					Value: rec,
@@ -1408,7 +1467,7 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 			// ==================== CASE 2: PAUSED ====================
 			if lc == records.LifecyclePaused {
 				res, lfn, rRefs, cErr := s.commitPausedDirectiveLocked(
-					st, drv, cid, conv, profile, reqID, fp, payloadHash, branchID, stamp, flags, reduced, behaviors, buildDirectiveReceipt,
+					st, drv, cid, conv, profile, reqID, fp, payloadHash, branchID, stamp, flags, reduced, hasImage, behaviors, buildDirectiveReceipt,
 				)
 				if cErr != nil {
 					return cErr
@@ -1426,17 +1485,29 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 
 				// Empty interrupt on idle -> stays idle, optionally reclaims queued inputs, records receipt.
 				if flags.control == execution.DirectiveInterrupt && reduced.IsEmpty() {
-					var changes []storage.Change
+					var (
+						changes     []storage.Change
+						idleRecRefs []string
+					)
 					if flags.reclaimQueuedInputs {
 						rChanges, rRefs := reclaimQueuedDirectivesLocked(ws, cid, stamp)
 						changes = append(changes, rChanges...)
-						removeRefs = append(removeRefs, rRefs...)
-						drv.ClearPendingQueuesLocked()
+						idleRecRefs = append(idleRecRefs, rRefs...)
 					}
-					changes = append(changes, buildDirectiveReceipt(""))
+					changes = append(changes, buildDirectiveReceipt(
+						"",
+						false,
+						string(records.LifecycleIdle),
+						"",
+						mapField(conv, "activeBinding"),
+					))
 					batch, cErr := s.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{})
 					if cErr != nil {
 						return cErr
+					}
+					if flags.reclaimQueuedInputs {
+						drv.ClearPendingQueuesLocked()
+						removeRefs = append(removeRefs, idleRecRefs...)
 					}
 					result = &DirectiveResult{
 						Control:        flags.control,
@@ -1451,20 +1522,28 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 					return nil
 				}
 
-				var idleReclaimChanges []storage.Change
-				var baseBinding map[string]any
-				if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs && len(queued) > 0 {
-					rChanges, rRefs := reclaimQueuedDirectivesLocked(ws, cid, stamp)
-					idleReclaimChanges = append(idleReclaimChanges, rChanges...)
-					removeRefs = append(removeRefs, rRefs...)
-					drv.ClearPendingQueuesLocked()
+				var (
+					idleReclaimChanges []storage.Change
+					idleReclaimRefs    []string
+					baseBinding        map[string]any
+				)
+				if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs {
+					if len(queued) > 0 {
+						rChanges, rRefs := reclaimQueuedDirectivesLocked(ws, cid, stamp)
+						idleReclaimChanges = append(idleReclaimChanges, rChanges...)
+						idleReclaimRefs = append(idleReclaimRefs, rRefs...)
+					}
 					baseBinding = mapField(conv, "activeBinding")
 				} else {
-					baseBinding = projectQueuedBindingForIdleFIFO(ws, cid, mapField(conv, "activeBinding"), profile, st.Surface.ProviderMap)
+					var projErr error
+					baseBinding, projErr = projectQueuedBindingForIdleFIFO(st, st.Surface, cid, mapField(conv, "activeBinding"), profile)
+					if projErr != nil {
+						return projErr
+					}
 				}
 
 				nextBinding, fbReason, pErr := PreflightDirectiveBinding(
-					st, st.Surface, profile, cid, conv, baseBinding, reduced,
+					st, st.Surface, profile, cid, conv, baseBinding, reduced, hasImage,
 				)
 				if pErr != nil {
 					return pErr
@@ -1474,6 +1553,7 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 					st.PendingBindingFallbackReasons[cid] = string(*fbReason)
 				}
 
+				willQueue := len(queued) > 0
 				admOpts := execution.DirectiveAdmissionOptions{
 					RequestID:               reqID,
 					Behaviors:               behaviors,
@@ -1485,10 +1565,16 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 					DiscardUncommittedDraft: flags.discardUncommittedDraft,
 					Fingerprint:             fp,
 					PayloadHash:             payloadHash,
-					BuildExtraChanges: func(_ map[string]any, turnID string) []storage.Change {
+					BuildExtraChanges: func(updatedConv map[string]any, turnID string) []storage.Change {
 						extras := make([]storage.Change, 0, len(idleReclaimChanges)+1)
 						extras = append(extras, idleReclaimChanges...)
-						extras = append(extras, buildDirectiveReceipt(turnID))
+						extras = append(extras, buildDirectiveReceipt(
+							turnID,
+							willQueue,
+							strField(updatedConv, "lifecycle"),
+							strField(updatedConv, "pauseReason"),
+							mapField(updatedConv, "activeBinding"),
+						))
 						return extras
 					},
 				}
@@ -1503,7 +1589,14 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 					admRes, err = drv.SubmitFollowUpLocked(st, admOpts)
 				}
 				if err != nil {
+					if fbReason != nil {
+						delete(st.PendingBindingFallbackReasons, cid)
+					}
 					return err
+				}
+				if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs {
+					drv.SyncPendingDirectivesFromWorkingSetLocked(st.Journal.WorkingSet())
+					removeRefs = append(removeRefs, idleReclaimRefs...)
 				}
 				launch = admRes.Launch
 				result = &DirectiveResult{
@@ -1523,6 +1616,7 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 			}
 
 			// ==================== CASE 3: ACTIVE ====================
+			ws := st.Journal.WorkingSet()
 			pinnedSnap := st.Surface
 			if pinned := drv.ActivePinnedCore(); pinned != nil {
 				pinnedSnap = pinned
@@ -1531,14 +1625,31 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 			if pp, ok := pinnedSnap.ProfileMap[strField(conv, "profileKey")]; ok && pp != nil {
 				pinnedProfile = pp
 			}
-			projectedBase := projectQueuedBindingForActive(st.Journal.WorkingSet(), cid, mapField(conv, "activeBinding"), pinnedProfile, pinnedSnap.ProviderMap, flags.control)
+			var projectedBase map[string]any
+			if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs {
+				projectedBase = mapField(conv, "activeBinding")
+			} else {
+				var projErr error
+				projectedBase, projErr = projectQueuedBindingForActive(st, pinnedSnap, cid, mapField(conv, "activeBinding"), pinnedProfile, flags.control)
+				if projErr != nil {
+					return projErr
+				}
+			}
 			var nextBinding map[string]any
 			if !reduced.IsEmpty() {
-				nb, _, pErr := PreflightDirectiveBinding(st, pinnedSnap, pinnedProfile, cid, conv, projectedBase, reduced)
+				nb, _, pErr := PreflightDirectiveBinding(st, pinnedSnap, pinnedProfile, cid, conv, projectedBase, reduced, hasImage)
 				if pErr != nil {
 					return pErr
 				}
 				nextBinding = nb
+			}
+
+			var (
+				activeReclaimChanges []storage.Change
+				activeReclaimRefs    []string
+			)
+			if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs {
+				activeReclaimChanges, activeReclaimRefs = reclaimQueuedDirectivesLocked(ws, cid, stamp)
 			}
 
 			admOpts := execution.DirectiveAdmissionOptions{
@@ -1552,8 +1663,17 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 				DiscardUncommittedDraft: flags.discardUncommittedDraft,
 				Fingerprint:             fp,
 				PayloadHash:             payloadHash,
-				BuildExtraChanges: func(_ map[string]any, turnID string) []storage.Change {
-					return []storage.Change{buildDirectiveReceipt(turnID)}
+				BuildExtraChanges: func(updatedConv map[string]any, turnID string) []storage.Change {
+					extras := make([]storage.Change, 0, len(activeReclaimChanges)+1)
+					extras = append(extras, activeReclaimChanges...)
+					extras = append(extras, buildDirectiveReceipt(
+						turnID,
+						true,
+						strField(updatedConv, "lifecycle"),
+						strField(updatedConv, "pauseReason"),
+						mapField(updatedConv, "activeBinding"),
+					))
+					return extras
 				},
 			}
 
@@ -1568,6 +1688,10 @@ func (s *Session) Directive(ctx context.Context, conversationID string, opts Dir
 			}
 			if err != nil {
 				return err
+			}
+			if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs {
+				drv.SyncPendingDirectivesFromWorkingSetLocked(st.Journal.WorkingSet())
+				removeRefs = append(removeRefs, activeReclaimRefs...)
 			}
 			launch = admRes.Launch
 			result = &DirectiveResult{
@@ -1616,6 +1740,7 @@ func (s *Session) preflightDirectiveLocked(
 	profile *definitions.ProfileDefinition,
 	flags validatedControlFlags,
 	reduced execution.ReducedBehaviorSet,
+	hasImage bool,
 ) error {
 	lc := records.ConversationLifecycle(strField(conv, "lifecycle"))
 	ws := st.Journal.WorkingSet()
@@ -1661,13 +1786,22 @@ func (s *Session) preflightDirectiveLocked(
 		return nil
 	}
 
+	skipQueuedProjection := flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs
+
 	// Project base binding according to lifecycle:
-	// - idle: strict persisted FIFO replay over ALL queued pending-directives;
-	// - active: interrupt > steer priority projection + dual-surface validation (pinned + live);
+	// - idle: strict persisted FIFO replay over ALL queued pending-directives (skipped when reclaiming);
+	// - active: interrupt > steer priority projection (skipped when reclaiming) + dual-surface validation (pinned + live);
 	// - paused: direct base binding.
 	if lc == records.LifecycleIdle {
-		base := projectQueuedBindingForIdleFIFO(ws, cid, mapField(conv, "activeBinding"), profile, st.Surface.ProviderMap)
-		_, _, err := PreflightDirectiveBinding(st, st.Surface, profile, cid, conv, base, reduced)
+		base := mapField(conv, "activeBinding")
+		if !skipQueuedProjection {
+			var projErr error
+			base, projErr = projectQueuedBindingForIdleFIFO(st, st.Surface, cid, base, profile)
+			if projErr != nil {
+				return projErr
+			}
+		}
+		_, _, err := PreflightDirectiveBinding(st, st.Surface, profile, cid, conv, base, reduced, hasImage)
 		return err
 	}
 	if lc == records.LifecycleActive {
@@ -1681,20 +1815,34 @@ func (s *Session) preflightDirectiveLocked(
 		if !ok || pinnedProfile == nil {
 			return errors.NewService("profile-not-found", 404, "", map[string]any{"profileId": strField(conv, "profileKey")})
 		}
-		basePinned := projectQueuedBindingForActive(ws, cid, mapField(conv, "activeBinding"), pinnedProfile, pinnedSnap.ProviderMap, flags.control)
-		if _, _, err := PreflightDirectiveBinding(st, pinnedSnap, pinnedProfile, cid, conv, basePinned, reduced); err != nil {
+		basePinned := mapField(conv, "activeBinding")
+		if !skipQueuedProjection {
+			var projErr error
+			basePinned, projErr = projectQueuedBindingForActive(st, pinnedSnap, cid, basePinned, pinnedProfile, flags.control)
+			if projErr != nil {
+				return projErr
+			}
+		}
+		if _, _, err := PreflightDirectiveBinding(st, pinnedSnap, pinnedProfile, cid, conv, basePinned, reduced, hasImage); err != nil {
 			return err
 		}
 		if pinnedSnap != st.Surface {
-			baseLive := projectQueuedBindingForActive(ws, cid, mapField(conv, "activeBinding"), profile, st.Surface.ProviderMap, flags.control)
-			if _, _, err := PreflightDirectiveBinding(st, st.Surface, profile, cid, conv, baseLive, reduced); err != nil {
+			baseLive := mapField(conv, "activeBinding")
+			if !skipQueuedProjection {
+				var projErr error
+				baseLive, projErr = projectQueuedBindingForActive(st, st.Surface, cid, baseLive, profile, flags.control)
+				if projErr != nil {
+					return projErr
+				}
+			}
+			if _, _, err := PreflightDirectiveBinding(st, st.Surface, profile, cid, conv, baseLive, reduced, hasImage); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	_, _, err := PreflightDirectiveBinding(st, st.Surface, profile, cid, conv, mapField(conv, "activeBinding"), reduced)
+	_, _, err := PreflightDirectiveBinding(st, st.Surface, profile, cid, conv, mapField(conv, "activeBinding"), reduced, hasImage)
 	return err
 }
 
@@ -1711,8 +1859,9 @@ func (s *Session) commitPausedDirectiveLocked(
 	stamp string,
 	flags validatedControlFlags,
 	reduced execution.ReducedBehaviorSet,
+	hasImage bool,
 	behaviors []map[string]any,
-	buildReceipt func(turnID string) storage.Change,
+	buildReceipt func(turnID string, queued bool, lifecycle string, pauseReason string, binding map[string]any) storage.Change,
 ) (*DirectiveResult, func(), []string, error) {
 	ws := st.Journal.WorkingSet()
 
@@ -1740,7 +1889,6 @@ func (s *Session) commitPausedDirectiveLocked(
 			rChanges, rRefs := reclaimQueuedDirectivesLocked(ws, cid, stamp)
 			changes = append(changes, rChanges...)
 			removeRefs = append(removeRefs, rRefs...)
-			drv.ClearPendingQueuesLocked()
 		}
 		if strField(upd, "pauseReason") == string(records.PauseReasonImplementationDrift) {
 			upd["pauseReason"] = string(records.PauseReasonUserInterrupt)
@@ -1752,11 +1900,20 @@ func (s *Session) commitPausedDirectiveLocked(
 			ID:    records.ConversationKey(cid),
 			Value: upd,
 		})
-		changes = append(changes, buildReceipt(strField(upd, "activeTurnId")))
+		changes = append(changes, buildReceipt(
+			strField(upd, "activeTurnId"),
+			false,
+			string(records.LifecyclePaused),
+			strField(upd, "pauseReason"),
+			mapField(upd, "activeBinding"),
+		))
 
 		batch, err := s.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{})
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if flags.reclaimQueuedInputs {
+			drv.ClearPendingQueuesLocked()
 		}
 		return &DirectiveResult{
 			Control:        flags.control,
@@ -1774,7 +1931,7 @@ func (s *Session) commitPausedDirectiveLocked(
 
 	// Subcase 2b: Waking directive on paused conversation -> atomically resume (`paused -> active`)!
 	nextBinding, fbReason, err := PreflightDirectiveBinding(
-		st, st.Surface, profile, cid, conv, mapField(conv, "activeBinding"), reduced,
+		st, st.Surface, profile, cid, conv, mapField(conv, "activeBinding"), reduced, hasImage,
 	)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1786,7 +1943,6 @@ func (s *Session) commitPausedDirectiveLocked(
 		rChanges, rRefs := reclaimQueuedDirectivesLocked(ws, cid, stamp)
 		extraPre = append(extraPre, rChanges...)
 		removeRefs = append(removeRefs, rRefs...)
-		drv.ClearPendingQueuesLocked()
 	}
 
 	// Inspect paused HITL BEFORE deciding whether message can be appended directly or must be queued!
@@ -1796,15 +1952,17 @@ func (s *Session) commitPausedDirectiveLocked(
 		return nil, nil, nil, err
 	}
 
+	var fbStr string
 	if fbReason != nil {
-		st.EnsureMapsInitialized()
-		st.PendingBindingFallbackReasons[cid] = string(*fbReason)
+		fbStr = string(*fbReason)
 	}
 
 	// CRITICAL HITL SAFETY: If surviving unexpired HITL calls remain AND directive carries a message,
 	// NEVER append `role: "user"` directly after unpaired `assistant(toolCalls)`!
-	// Instead queue the directive as durable `pending-directive` and resume the HITL turn without
-	// writing `role: "user"` yet; BoundaryCommit will absorb the queued directive once tool receipts pair!
+	// Instead apply `nextBinding` and `NextMaxSessionTokens` atomically on the `paused -> active`
+	// commit (with `SkipDirectMessage: true` so the resumed turn never re-pauses on stale quota)
+	// and queue the directive as durable `pending-directive` (preserving `nextMaxSessionTokens`)
+	// so BoundaryCommit / post-turn drain delivers the message cleanly after HITL receipts pair!
 	if len(hitlPreview.SurvivingCalls) > 0 && reduced.HasMessage() {
 		st.PendingDirectiveSeq++
 		seq := st.PendingDirectiveSeq
@@ -1825,31 +1983,68 @@ func (s *Session) commitPausedDirectiveLocked(
 			"payloadHash": payloadHash,
 			"createdAt":   stamp,
 		}
+		if reduced.MaxSessionTokens.State() == definitions.OverrideClear {
+			pdRec["nextMaxSessionTokens"] = nil
+		} else if v, ok := reduced.MaxSessionTokens.Value(); ok {
+			pdRec["nextMaxSessionTokens"] = v
+		}
+		if flags.reclaimQueuedInputs {
+			pdRec["reclaimQueuedInputs"] = true
+		}
+		if flags.cancelRunningTools {
+			pdRec["cancelRunningTools"] = true
+		}
+		if flags.discardUncommittedDraft {
+			pdRec["discardUncommittedDraft"] = true
+		}
+
 		resumeOpts := execution.ResumeOptions{
-			RequestID:          reqID,
-			CancelRunningTools: cancelHitl,
-			BuildExtraChanges: func(_ map[string]any, turnID string) []storage.Change {
+			RequestID:            reqID,
+			Behaviors:            behaviors,
+			Reduced:              reduced,
+			NextBinding:          nextBinding,
+			NextMaxSessionTokens: reduced.MaxSessionTokens,
+			CancelRunningTools:   cancelHitl,
+			SkipDirectMessage:    true,
+			FallbackReason:       fbStr,
+			Stamp:                stamp,
+			BuildExtraChanges: func(updatedConv map[string]any, turnID string) []storage.Change {
 				extras := make([]storage.Change, 0, len(extraPre)+2)
 				extras = append(extras, extraPre...)
 				extras = append(extras, storage.Change{
 					ID:    records.PendingDirectiveKey(cid, reqID),
 					Value: pdRec,
 				})
-				extras = append(extras, buildReceipt(turnID))
+				extras = append(extras, buildReceipt(
+					turnID,
+					true,
+					string(records.LifecycleActive),
+					"",
+					mapField(updatedConv, "activeBinding"),
+				))
 				return extras
 			},
 		}
 		outcome, rErr := drv.CommitPausedResumeLocked(st, resumeOpts)
 		if rErr != nil {
+			if fbReason != nil {
+				delete(st.PendingBindingFallbackReasons, cid)
+			}
 			return nil, nil, nil, rErr
 		}
+		if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs {
+			drv.ClearPendingQueuesLocked()
+		}
 		item := execution.PendingDirectiveItem{
-			RequestID:            reqID,
-			Control:              flags.control,
-			Behaviors:            behaviors,
-			Reduced:              reduced,
-			NextBinding:          cloneMap(nextBinding),
-			NextMaxSessionTokens: reduced.MaxSessionTokens,
+			RequestID:               reqID,
+			Control:                 flags.control,
+			Behaviors:               behaviors,
+			Reduced:                 reduced,
+			NextBinding:             cloneMap(nextBinding),
+			NextMaxSessionTokens:    reduced.MaxSessionTokens,
+			ReclaimQueuedInputs:     flags.reclaimQueuedInputs,
+			CancelRunningTools:      flags.cancelRunningTools,
+			DiscardUncommittedDraft: flags.discardUncommittedDraft,
 		}
 		switch flags.control {
 		case execution.DirectiveInterrupt:
@@ -1874,21 +2069,36 @@ func (s *Session) commitPausedDirectiveLocked(
 	}
 
 	resumeOpts := execution.ResumeOptions{
-		RequestID:          reqID,
-		Behaviors:          behaviors,
-		Reduced:            reduced,
-		NextBinding:        nextBinding,
-		CancelRunningTools: cancelHitl,
-		BuildExtraChanges: func(_ map[string]any, turnID string) []storage.Change {
+		RequestID:            reqID,
+		Behaviors:            behaviors,
+		Reduced:              reduced,
+		NextBinding:          nextBinding,
+		NextMaxSessionTokens: reduced.MaxSessionTokens,
+		CancelRunningTools:   cancelHitl,
+		FallbackReason:       fbStr,
+		Stamp:                stamp,
+		BuildExtraChanges: func(updatedConv map[string]any, turnID string) []storage.Change {
 			extras := make([]storage.Change, 0, len(extraPre)+1)
 			extras = append(extras, extraPre...)
-			extras = append(extras, buildReceipt(turnID))
+			extras = append(extras, buildReceipt(
+				turnID,
+				false,
+				string(records.LifecycleActive),
+				"",
+				mapField(updatedConv, "activeBinding"),
+			))
 			return extras
 		},
 	}
 	outcome, rErr := drv.CommitPausedResumeLocked(st, resumeOpts)
 	if rErr != nil {
+		if fbReason != nil {
+			delete(st.PendingBindingFallbackReasons, cid)
+		}
 		return nil, nil, nil, rErr
+	}
+	if flags.control == execution.DirectiveInterrupt && flags.reclaimQueuedInputs {
+		drv.ClearPendingQueuesLocked()
 	}
 	return &DirectiveResult{
 		Control:        flags.control,
@@ -1994,19 +2204,29 @@ func (s *Session) executeCancelDirective(
 	cancelErr := drv.SubmitCancel(ctx, execution.PendingCancelState{
 		RequestID:           reqID,
 		ReclaimQueuedInputs: &reclaimQueued,
-		BuildExtraChanges: func(_ map[string]any, commitSeq uint64) []storage.Change {
+		BuildExtraChanges: func(updatedConv map[string]any, commitSeq uint64) []storage.Change {
 			committedSeq.Store(commitSeq)
+			rec := map[string]any{
+				"conversationId": cid,
+				"requestId":      reqID,
+				"control":        string(execution.DirectiveCancel),
+				"fingerprint":    fp,
+				"commitSeq":      commitSeq,
+				"branchId":       curBranchID,
+				"createdAt":      stamp,
+			}
+			if lc := strField(updatedConv, "lifecycle"); lc != "" {
+				rec["lifecycle"] = lc
+			}
+			if pr := strField(updatedConv, "pauseReason"); pr != "" {
+				rec["pauseReason"] = pr
+			}
+			if ab := mapField(updatedConv, "activeBinding"); ab != nil {
+				rec["binding"] = cloneMap(ab)
+			}
 			return []storage.Change{{
-				ID: records.DirectiveKey(cid, reqID),
-				Value: map[string]any{
-					"conversationId": cid,
-					"requestId":      reqID,
-					"control":        string(execution.DirectiveCancel),
-					"fingerprint":    fp,
-					"commitSeq":      commitSeq,
-					"branchId":       curBranchID,
-					"createdAt":      stamp,
-				},
+				ID:    records.DirectiveKey(cid, reqID),
+				Value: rec,
 			}}
 		},
 	})
@@ -2069,7 +2289,22 @@ func checkDirectiveReplayLocked(
 		})
 	}
 	seq, _ := u64Field(prior, "commitSeq")
-	conv := st.GetConversation(cid)
+	queued, _ := prior["queued"].(bool)
+	lifecycle := strField(prior, "lifecycle")
+	pauseReason := strField(prior, "pauseReason")
+	binding := cloneMap(mapField(prior, "binding"))
+	if lifecycle == "" || binding == nil {
+		conv := st.GetConversation(cid)
+		if lifecycle == "" {
+			lifecycle = strField(conv, "lifecycle")
+			if pauseReason == "" {
+				pauseReason = strField(conv, "pauseReason")
+			}
+		}
+		if binding == nil {
+			binding = cloneMap(mapField(conv, "activeBinding"))
+		}
+	}
 	return &DirectiveResult{
 		Control:        execution.DirectiveControl(strField(prior, "control")),
 		ConversationID: cid,
@@ -2078,9 +2313,10 @@ func checkDirectiveReplayLocked(
 		CommitSeq:      seq,
 		TurnID:         strField(prior, "turnId"),
 		Accepted:       true,
-		Lifecycle:      strField(conv, "lifecycle"),
-		PauseReason:    strField(conv, "pauseReason"),
-		Binding:        cloneMap(mapField(conv, "activeBinding")),
+		Queued:         queued,
+		Lifecycle:      lifecycle,
+		PauseReason:    pauseReason,
+		Binding:        binding,
 		Replayed:       true,
 	}, true, nil
 }
@@ -2109,60 +2345,110 @@ func verifyDirectiveBranchLocked(st *host.SessionState, expectedBranchID string)
 	return nil
 }
 
+func replayQueuedDirectiveBinding(
+	st *host.SessionState,
+	snap *surface.HostSurfaceSnapshot,
+	profile *definitions.ProfileDefinition,
+	cid string,
+	current map[string]any,
+	pd map[string]any,
+) (map[string]any, error) {
+	if bs := extractDirectiveBehaviorsFromPD(pd); len(bs) > 0 {
+		resolvedBase, _, err := surface.ResolveBaselineBeforeExplicitBehaviors(
+			snap,
+			st.BindingFallback,
+			surface.PhaseExecution,
+			st.SessionID,
+			cid,
+			profile,
+			current,
+			bs,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return collaboration.ApplyBindingBehaviors(resolvedBase, bs, profile, snap.ProviderMap), nil
+	}
+	if nb := mapField(pd, "nextBinding"); nb != nil {
+		candidate := cloneMap(nb)
+		res, err := surface.ResolveBindingWithFallback(
+			snap,
+			st.BindingFallback,
+			surface.PhaseExecution,
+			st.SessionID,
+			cid,
+			profile,
+			candidate,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if res.UpdatedActiveBinding != nil {
+			return res.UpdatedActiveBinding, nil
+		}
+		return candidate, nil
+	}
+	return current, nil
+}
+
 func projectQueuedBindingForIdleFIFO(
-	ws map[string]any,
+	st *host.SessionState,
+	snap *surface.HostSurfaceSnapshot,
 	cid string,
 	base map[string]any,
 	profile *definitions.ProfileDefinition,
-	providers map[string]map[string]any,
-) map[string]any {
+) (map[string]any, error) {
 	projected := cloneMap(base)
+	ws := st.Journal.WorkingSet()
 	// Strict persisted FIFO order on idle (no control-type reordering).
 	for _, pd := range collaboration.LoadQueuedPendingDirectives(ws, cid) {
-		if nb := mapField(pd, "nextBinding"); nb != nil {
-			projected = cloneMap(nb)
-			continue
-		}
-		if bs := extractDirectiveBehaviorsFromPD(pd); len(bs) > 0 {
-			projected = collaboration.ApplyBindingBehaviors(projected, bs, profile, providers)
+		var err error
+		projected, err = replayQueuedDirectiveBinding(st, snap, profile, cid, projected, pd)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return projected
+	return projected, nil
 }
 
 func projectQueuedBindingForActive(
-	ws map[string]any,
+	st *host.SessionState,
+	snap *surface.HostSurfaceSnapshot,
 	cid string,
 	base map[string]any,
 	profile *definitions.ProfileDefinition,
-	providers map[string]map[string]any,
 	incomingControl execution.DirectiveControl,
-) map[string]any {
+) (map[string]any, error) {
 	projected := cloneMap(base)
-	queued := collaboration.LoadQueuedPendingDirectives(ws, cid)
-	applyCtrl := func(ctrl string) {
+	queued := collaboration.LoadQueuedPendingDirectives(st.Journal.WorkingSet(), cid)
+	applyCtrl := func(ctrl string) error {
 		for _, pd := range queued {
 			if strField(pd, "control") != ctrl {
 				continue
 			}
-			if nb := mapField(pd, "nextBinding"); nb != nil {
-				projected = cloneMap(nb)
-				continue
-			}
-			if bs := extractDirectiveBehaviorsFromPD(pd); len(bs) > 0 {
-				projected = collaboration.ApplyBindingBehaviors(projected, bs, profile, providers)
+			var err error
+			projected, err = replayQueuedDirectiveBinding(st, snap, profile, cid, projected, pd)
+			if err != nil {
+				return err
 			}
 		}
+		return nil
 	}
 	// Active priority order: interrupt > steer > followUp.
-	applyCtrl("interrupt")
+	if err := applyCtrl("interrupt"); err != nil {
+		return nil, err
+	}
 	if incomingControl == execution.DirectiveSteer || incomingControl == execution.DirectiveFollowUp {
-		applyCtrl("steer")
+		if err := applyCtrl("steer"); err != nil {
+			return nil, err
+		}
 	}
 	if incomingControl == execution.DirectiveFollowUp {
-		applyCtrl("followUp")
+		if err := applyCtrl("followUp"); err != nil {
+			return nil, err
+		}
 	}
-	return projected
+	return projected, nil
 }
 
 func reclaimQueuedDirectivesLocked(ws map[string]any, cid, stamp string) ([]storage.Change, []string) {

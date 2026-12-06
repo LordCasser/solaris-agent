@@ -117,24 +117,43 @@ func conversationRecordFromMap(convMap map[string]any) *records.ConversationReco
 	return &rec
 }
 
-func loadActiveCompactionView(ws map[string]any, cid string) (*records.CompactionViewRecord, map[string]any) {
+func loadActiveCompactionView(ws map[string]any, cid string) (*records.CompactionViewRecord, map[string]any, string) {
 	if ws == nil || cid == "" {
-		return nil, nil
+		return nil, nil, ""
 	}
-	raw, ok := ws[records.CompactionKey(cid)].(map[string]any)
-	if !ok || raw == nil {
-		return nil, nil
+	var (
+		raw  map[string]any
+		ckey string
+	)
+	if conv, ok := ws[records.ConversationKey(cid)].(map[string]any); ok && conv != nil {
+		if viewID := strField(conv, "activeCompactionViewId"); viewID != "" {
+			vkey := records.CompactionViewKey(cid, viewID)
+			if v, exists := ws[vkey].(map[string]any); exists && v != nil {
+				raw = v
+				ckey = vkey
+			}
+		}
+	}
+	if raw == nil {
+		legacyKey := records.CompactionKey(cid)
+		if v, exists := ws[legacyKey].(map[string]any); exists && v != nil {
+			raw = v
+			ckey = legacyKey
+		}
+	}
+	if raw == nil {
+		return nil, nil, ""
 	}
 	cloned := cloneMap(raw)
 	b, err := json.Marshal(raw)
 	if err != nil {
-		return nil, cloned
+		return nil, cloned, ckey
 	}
 	var rec records.CompactionViewRecord
 	if err := json.Unmarshal(b, &rec); err != nil {
-		return nil, cloned
+		return nil, cloned, ckey
 	}
-	return &rec, cloned
+	return &rec, cloned, ckey
 }
 
 func hasCompactEntry(view *records.CompactionViewRecord) bool {
@@ -311,7 +330,7 @@ func projectContextBudgetLocked(
 	strippedEntry := definitions.StripModelTransportOverrides(rawEntry)
 
 	ws := st.Journal.WorkingSet()
-	compRec, compMap := loadActiveCompactionView(ws, cid)
+	compRec, compMap, _ := loadActiveCompactionView(ws, cid)
 	convRec := conversationRecordFromMap(convMap)
 	if convRec == nil {
 		return ContextBudgetView{}, nil, nil, errors.NewService("corrupt-session", 503, "", nil)

@@ -209,15 +209,15 @@ func TestProjectionHelpers(t *testing.T) {
 			t.Fatalf("expected _value wrap for non-object JSON, got obj=%#v enc=%q", obj2, enc2)
 		}
 
-		// Invalid/truncated JSON -> {"_raw": TruncateUTF8Codepoints(raw, 8192)}, NEVER silent "{}".
+		// Invalid/truncated JSON -> {"_raw": TruncateUTF8Bytes(raw, 8192)}, NEVER silent "{}".
 		hugeInvalid := "{" + strings.Repeat("你", 9_000)
 		obj3, enc3 := projection.SanitizeWireToolArguments(hugeInvalid)
 		rawField, ok := obj3["_raw"].(string)
 		if !ok || rawField == "" {
 			t.Fatalf("expected non-empty _raw fallback, got obj=%#v enc=%q", obj3, enc3)
 		}
-		if len([]rune(rawField)) != 8_192 {
-			t.Fatalf("expected 8192 codepoints in _raw, got %d", len([]rune(rawField)))
+		if len(rawField) > projection.WireRawArgumentsFallbackBytes || len(rawField) != 8_191 {
+			t.Fatalf("expected <= 8192 UTF-8 bytes (8191 for '{'+2730*'你') in _raw, got %d bytes", len(rawField))
 		}
 		if enc3 == "{}" {
 			t.Fatal("invalid JSON must NEVER silently degrade to {}")

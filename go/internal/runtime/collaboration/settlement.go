@@ -890,12 +890,12 @@ func BuildDelegationSettledDeliveries(
 }
 
 // MarkObservedDelegationsChanges builds `delegation:<ref>` updates setting `observedByDelegator = true`
-// ONLY for settled delegations owned by `(callerCID, callerTurnID)` whose exact `targetTurnId` is
-// demonstrably shown as settled in observeItems (i.e. `item.LastTurnID == *d.TargetTurnID` and
-// `item.LastTurnStatus != "running" || item.Lifecycle == "paused"`).
+// ONLY for settled delegations owned by `(callerCID, callerTurnID)` with a non-empty `targetTurnId`
+// whose exact `targetTurnId` is demonstrably shown as settled in observeItems (i.e.
+// `item.LastTurnID == *d.TargetTurnID` and `item.LastTurnStatus != "running" || item.Lifecycle == "paused"`).
 //
-// Delegations without `targetTurnId` (e.g., settled while queued) are marked when the observed
-// target item is non-active (`idle` / `paused` / `closed`).
+// Delegations without `targetTurnId` (e.g., settled while queued) are NEVER marked here and remain
+// for `BoundaryCommit` `delegation_settled` delivery (per conversation-delegation spec).
 // Callers MUST NOT invoke this on timed-out or cancelled observe receipts.
 func MarkObservedDelegationsChanges(
 	j *storage.Journal,
@@ -919,20 +919,15 @@ func MarkObservedDelegationsChanges(
 	ws := j.WorkingSet()
 	var changes []storage.Change
 	for _, d := range unseen {
+		if d.TargetTurnID == nil || *d.TargetTurnID == "" {
+			continue
+		}
 		item, ok := byTarget[d.TargetConversationID]
 		if !ok {
 			continue
 		}
-		matched := false
-		if d.TargetTurnID != nil && *d.TargetTurnID != "" {
-			if item.LastTurnID == *d.TargetTurnID &&
-				(item.LastTurnStatus != "running" || item.Lifecycle == string(records.LifecyclePaused)) {
-				matched = true
-			}
-		} else if item.Lifecycle != string(records.LifecycleActive) {
-			matched = true
-		}
-		if !matched {
+		if item.LastTurnID != *d.TargetTurnID ||
+			(item.LastTurnStatus == "running" && item.Lifecycle != string(records.LifecyclePaused)) {
 			continue
 		}
 		upd := delegationRecordWithFlags(ws, d, d.DeliveredToDelegator, true)

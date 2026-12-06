@@ -85,7 +85,8 @@ func (s *Session) SetOverrides(
 		case surface.OverrideScopeMemory:
 			afterMem = beforeMem.Clone()
 			afterMem.ApplyPatch(patch)
-			st.MemoryOverrides = &afterMem
+			memStored := afterMem.Clone()
+			st.MemoryOverrides = &memStored
 			afterSess = beforeSess
 		case surface.OverrideScopeSession:
 			afterSess = beforeSess.Clone()
@@ -111,8 +112,8 @@ func (s *Session) SetOverrides(
 
 		view = surface.SessionOverridesView{
 			Rev:       st.OverridesRev,
-			Session:   afterSess,
-			Memory:    afterMem,
+			Session:   afterSess.Clone(),
+			Memory:    afterMem.Clone(),
 			Effective: surface.MergeOverridesLayers(afterSess, afterMem),
 		}
 		return nil
@@ -167,7 +168,7 @@ func (s *Session) ListTools(conversationID string, filter *surface.ToolListFilte
 		}
 		effSurface := surface.SingleEffectiveSurface(st.Surface)
 		ws := st.Journal.WorkingSet()
-		compRec, _ := loadActiveCompactionView(ws, cid)
+		compRec, _, _ := loadActiveCompactionView(ws, cid)
 		hasBG := st.Background != nil && st.Background.HasActiveForConversation(cid)
 		memOv := surface.EmptyOverridesLayer()
 		if st.MemoryOverrides != nil {
@@ -277,7 +278,6 @@ func (s *Session) UpdateLimits(ctx context.Context, patch map[string]any) (map[s
 
 		for _, k := range slices.Sorted(maps.Keys(parsed)) {
 			v := parsed[k]
-			st.LimitOverrides[k] = cloneUint64Ptr(v)
 			if v == nil {
 				overrides[k] = nil
 				if k == "maxSessionTokens" {
@@ -298,6 +298,9 @@ func (s *Session) UpdateLimits(ctx context.Context, patch map[string]any) (map[s
 			Value: meta,
 		}}, host.CommitOptions{EmitSafePoint: false}); cErr != nil {
 			return cErr
+		}
+		for _, k := range slices.Sorted(maps.Keys(parsed)) {
+			st.LimitOverrides[k] = cloneUint64Ptr(parsed[k])
 		}
 		result = cloneMap(overrides)
 		return nil

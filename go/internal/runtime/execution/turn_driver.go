@@ -15,6 +15,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
 	"github.com/LordCasser/solaris-agent/go/internal/surface"
 	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
@@ -38,30 +39,34 @@ type ConversationTurnDriver struct {
 	inDelegationGateWait atomic.Bool
 	activeSuspendCount   atomic.Int32
 
-	abortMu sync.Mutex
+	cancelMu sync.Mutex
+	abortMu  sync.Mutex
 
-	mu                     sync.Mutex
-	runGen                 uint64
-	launchedGen            uint64
-	phase                  TurnPhase
-	activeTurnID           string
-	activeRequestID        string
-	pinnedCoreSurface      *surface.HostSurfaceSnapshot
-	schedulingTurn         *scheduler.SchedulingTurn
-	activeStreamCancel     context.CancelCauseFunc
-	activeBatchAbort       func()
-	followUpQueue          []PendingDirectiveItem
-	steerQueue             []PendingDirectiveItem
-	interruptQueue         []PendingDirectiveItem
-	pendingCancel          *PendingCancelState
-	nextDirectiveOrder     uint64
-	hasAcceptedContract    bool
-	acceptedContractOutput any
-	pendingSettleCandidate *turnSettleCandidate
-	seenFailedCallRefs     map[string]struct{}
-	settleBounceCount      int
-	cleanBoardRemindedRev  *uint64
-	activeToolCallRefs     map[string]struct{}
+	mu                          sync.Mutex
+	runGen                      uint64
+	launchedGen                 uint64
+	phase                       TurnPhase
+	activeTurnID                string
+	activeRequestID             string
+	pinnedCoreSurface           *surface.HostSurfaceSnapshot
+	schedulingTurn              *scheduler.SchedulingTurn
+	activeStreamCancel          context.CancelCauseFunc
+	activeBatchAbort            func()
+	followUpQueue               []PendingDirectiveItem
+	steerQueue                  []PendingDirectiveItem
+	interruptQueue              []PendingDirectiveItem
+	pendingCancel               *PendingCancelState
+	nextDirectiveOrder          uint64
+	hasAcceptedContract         bool
+	acceptedContractOutput      any
+	acceptedContractModel       string
+	acceptedContractBindingHash string
+	acceptedContractResponseRef string
+	pendingSettleCandidate      *turnSettleCandidate
+	seenFailedCallRefs          map[string]struct{}
+	settleBounceCount           int
+	cleanBoardRemindedRev       *uint64
+	activeToolCallRefs          map[string]struct{}
 
 	cancelChVal     chan struct{}
 	cancelClosed    bool
@@ -310,6 +315,9 @@ func (d *ConversationTurnDriver) prepareTurnState(
 	if !isResume {
 		d.hasAcceptedContract = false
 		d.acceptedContractOutput = nil
+		d.acceptedContractModel = ""
+		d.acceptedContractBindingHash = ""
+		d.acceptedContractResponseRef = ""
 		d.pendingSettleCandidate = nil
 		d.seenFailedCallRefs = make(map[string]struct{})
 		d.settleBounceCount = 0
@@ -331,19 +339,54 @@ func (d *ConversationTurnDriver) prepareTurnState(
 	}
 	d.mu.Unlock()
 
-	// Rehydrate paused candidate on resume and initialize/resume quota tracker clock.
+	// Rehydrate paused candidate & persisted active compute clock on resume.
+	var (
+		persistedComputeMS *uint64
+		offloadEvidence    *records.CallEvidence
+		offloadArtifacts   string
+	)
 	_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
 		conv := st.GetConversation(d.cid)
 		if conv == nil {
 			return nil
 		}
-		if isResume && d.pendingSettleCandidate == nil && !d.hasAcceptedContract {
-			d.rehydrateResumeCandidateLocked(st, turnID)
+		if isResume {
+			ws := st.Journal.WorkingSet()
+			rawTurn, _ := ws[records.TurnKey(d.cid, turnID)].(map[string]any)
+			if rawTurn == nil {
+				if loaded, err := st.Journal.GetRecord(records.TurnKey(d.cid, turnID)); err == nil {
+					rawTurn, _ = loaded.(map[string]any)
+				}
+			}
+			if ms, ok := u64Field(rawTurn, "activeComputeMs"); ok {
+				v := ms
+				persistedComputeMS = &v
+			}
+			if !d.hasCachedSettleCandidate() {
+				offloadEvidence, offloadArtifacts = d.rehydrateResumeCandidateLocked(st, turnID)
+			}
 		}
 		return nil
 	})
 
+	// Hydrate any offloaded submit_turn_output contract evidence strictly outside SessionCore.mu.
+	if offloadEvidence != nil && offloadEvidence.ArtifactRef != "" {
+		if val, err := tools.LoadEvidenceValue(offloadArtifacts, offloadEvidence); err == nil {
+			d.mu.Lock()
+			if d.hasAcceptedContract {
+				d.acceptedContractOutput = util.DeepCloneJSON(val)
+			}
+			if d.pendingSettleCandidate != nil && d.pendingSettleCandidate.Kind == definitions.SettleCandidateContract {
+				d.pendingSettleCandidate.Output = util.DeepCloneJSON(val)
+			}
+			d.mu.Unlock()
+		}
+	}
+
 	if isResume {
+		if persistedComputeMS != nil {
+			d.quotaTracker.RestoreElapsedComputeMS(*persistedComputeMS)
+		}
 		d.quotaTracker.ResumeClock()
 	} else {
 		d.quotaTracker.ResetForFreshTurn()
@@ -351,36 +394,139 @@ func (d *ConversationTurnDriver) prepareTurnState(
 }
 
 // rehydrateResumeCandidateLocked inspects the tail message of a resumed paused turn so a
-// `host_pause` or `user_interrupt` after a reply or accepted contract can settle cleanly
-// without forcing a duplicate model call when no new user input was supplied.
-func (d *ConversationTurnDriver) rehydrateResumeCandidateLocked(st *host.SessionState, turnID string) {
+// `host_pause` or `user_interrupt` after a reply OR accepted `submit_turn_output` contract
+// can settle cleanly across cold restarts without forcing a duplicate model call when no
+// new user input was supplied.
+// Returns an offloaded CallEvidence + artifactsDir if contract evidence must be hydrated off-lock.
+func (d *ConversationTurnDriver) rehydrateResumeCandidateLocked(st *host.SessionState, turnID string) (*records.CallEvidence, string) {
 	if st == nil || st.Journal == nil {
-		return
+		return nil, ""
 	}
 	slots := st.Journal.ActiveConversationMessagesMeta(d.cid)
 	if len(slots) == 0 {
-		return
+		return nil, ""
 	}
 	tail := slots[len(slots)-1]
-	if tail.Meta.Role != "assistant" || tail.Meta.HasToolCalls {
-		return
+	if tail.Meta.Role == "assistant" && !tail.Meta.HasToolCalls {
+		msg, err := st.Journal.ReadMessageAtSeq(d.cid, tail.Meta.Index, tail.Seq)
+		if err != nil || msg == nil || strField(msg, "turnId") != turnID {
+			return nil, ""
+		}
+		cand := &turnSettleCandidate{
+			Kind:             definitions.SettleCandidateReply,
+			Text:             strField(msg, "content"),
+			Model:            strField(msg, "model"),
+			ModelBindingHash: strField(msg, "modelBindingHash"),
+			Blocks:           sliceOfMaps(msg["blocks"]),
+			ResponseRef:      strField(msg, "responseRef"),
+			AlreadyCommitted: true,
+		}
+		d.mu.Lock()
+		d.pendingSettleCandidate = cand
+		d.mu.Unlock()
+		return nil, ""
 	}
-	msg, err := st.Journal.ReadMessageAtSeq(d.cid, tail.Meta.Index, tail.Seq)
-	if err != nil || msg == nil || strField(msg, "turnId") != turnID {
-		return
+
+	// Check for accepted `submit_turn_output` tool receipt at the tail of this paused turn.
+	if tail.Meta.Role != "tool" {
+		return nil, ""
 	}
+	tailMsg, err := st.Journal.ReadMessageAtSeq(d.cid, tail.Meta.Index, tail.Seq)
+	if err != nil || tailMsg == nil || strField(tailMsg, "turnId") != turnID {
+		return nil, ""
+	}
+	if strField(tailMsg, "name") != tools.SubmitTurnOutputToolName || boolField(tailMsg, "isError") {
+		return nil, ""
+	}
+	callRef := strField(tailMsg, "callRef")
+	if callRef == "" {
+		callRef = tail.Meta.CallRef
+	}
+	if callRef == "" {
+		return nil, ""
+	}
+	rawCall, err := st.Journal.GetRecord(records.CallKey(callRef))
+	if err != nil {
+		return nil, ""
+	}
+	callObj, ok := rawCall.(map[string]any)
+	if !ok || callObj == nil || strField(callObj, "status") != string(CallStatusSucceeded) ||
+		strField(callObj, "turnId") != turnID {
+		return nil, ""
+	}
+
+	// Recover model, modelBindingHash, and responseRef from the immediately preceding assistant message.
+	var (
+		modelKey    string
+		bindingHash string
+		responseRef string
+	)
+	if len(slots) >= 2 {
+		prev := slots[len(slots)-2]
+		if prev.Meta.Role == "assistant" && prev.Meta.HasToolCalls {
+			if asstMsg, aErr := st.Journal.ReadMessageAtSeq(d.cid, prev.Meta.Index, prev.Seq); aErr == nil && asstMsg != nil &&
+				strField(asstMsg, "turnId") == turnID {
+				modelKey = strField(asstMsg, "model")
+				bindingHash = strField(asstMsg, "modelBindingHash")
+				responseRef = strField(asstMsg, "responseRef")
+			}
+		}
+	}
+
+	var (
+		contractOut any
+		offloadEv   *records.CallEvidence
+	)
+	if evMap := mapField(callObj, "evidence"); evMap != nil {
+		if artRef := strField(evMap, "artifactRef"); artRef != "" {
+			bytesVal, _ := u64Field(evMap, "bytes")
+			offloadEv = &records.CallEvidence{
+				ArtifactRef: artRef,
+				Bytes:       bytesVal,
+			}
+		} else if val, exists := evMap["value"]; exists {
+			contractOut = util.DeepCloneJSON(val)
+		}
+	}
+
 	cand := &turnSettleCandidate{
-		Kind:             definitions.SettleCandidateReply,
-		Text:             strField(msg, "content"),
-		Model:            strField(msg, "model"),
-		ModelBindingHash: strField(msg, "modelBindingHash"),
-		Blocks:           sliceOfMaps(msg["blocks"]),
-		ResponseRef:      strField(msg, "responseRef"),
+		Kind:             definitions.SettleCandidateContract,
+		Output:           util.DeepCloneJSON(contractOut),
+		Model:            modelKey,
+		ModelBindingHash: bindingHash,
+		ResponseRef:      responseRef,
 		AlreadyCommitted: true,
 	}
 	d.mu.Lock()
+	d.hasAcceptedContract = true
+	d.acceptedContractOutput = util.DeepCloneJSON(contractOut)
+	d.acceptedContractModel = modelKey
+	d.acceptedContractBindingHash = bindingHash
+	d.acceptedContractResponseRef = responseRef
 	d.pendingSettleCandidate = cand
 	d.mu.Unlock()
+	if offloadEv != nil {
+		return offloadEv, st.ArtifactsDir
+	}
+	return nil, ""
+}
+
+// stopActiveBatchAndScheduler aborts any live tool batch and closes/drains the turn's SchedulingTurn
+// strictly outside SessionCore.mu so no live tool goroutines keep mutating state during/after failTurn.
+func (d *ConversationTurnDriver) stopActiveBatchAndScheduler() {
+	d.mu.Lock()
+	batchAbort := d.activeBatchAbort
+	sturn := d.schedulingTurn
+	d.activeBatchAbort = nil
+	d.schedulingTurn = nil
+	d.mu.Unlock()
+
+	if batchAbort != nil {
+		batchAbort()
+	}
+	if sturn != nil {
+		_ = sturn.Close(context.Background())
+	}
 }
 
 // runTurnLoop is the top-level goroutine body managing turn lifecycle, panic containment,
@@ -400,6 +546,7 @@ func (d *ConversationTurnDriver) runTurnLoop(
 
 	defer func() {
 		if r := recover(); r != nil {
+			d.stopActiveBatchAndScheduler()
 			panicErr := errors.NewService("internal-error", 500, fmt.Sprintf("turn driver panicked: %v", r), nil)
 			_ = d.failTurn(turnID, requestID, panicErr)
 			shouldDrainAfter = d.isIdleNotClosed()
@@ -436,15 +583,15 @@ func (d *ConversationTurnDriver) runTurnLoop(
 		d.mu.Unlock()
 		unlock()
 
-		d.doneBroadcaster.Broadcast()
-		d.core.NotifyStateChange()
-		d.host.OnIdleChange()
-
-		// Check if conversation returned to idle and has queued directives / wakeable inbox.
+		// Schedule post-turn drain BEFORE notifying WhenIdle waiters so queued work sets drainRunning=true first.
 		// Skip draining here while SubmitCancel is still in progress (SubmitCancel schedules drain after settling).
 		if shouldDrainAfter && !d.isCancelled() {
 			d.host.SchedulePostTurnDrain(d.cid)
 		}
+
+		d.doneBroadcaster.Broadcast()
+		d.core.NotifyStateChange()
+		d.host.OnIdleChange()
 	}()
 
 	// If resuming surviving HITL calls (from RecoverSessionState or Resume), complete and pair them first.
@@ -454,6 +601,7 @@ func (d *ConversationTurnDriver) runTurnLoop(
 			if d.isCancelled() {
 				_ = d.cancelTurn(turnID, requestID)
 			} else {
+				d.stopActiveBatchAndScheduler()
 				_ = d.failTurn(turnID, requestID, err)
 			}
 			shouldDrainAfter = d.isIdleNotClosed()
@@ -473,6 +621,7 @@ func (d *ConversationTurnDriver) runTurnLoop(
 		if d.isCancelled() || errors.IsCode(err, "cancelled") {
 			_ = d.cancelTurn(turnID, requestID)
 		} else {
+			d.stopActiveBatchAndScheduler()
 			_ = d.failTurn(turnID, requestID, err)
 		}
 	} else if d.isCancelled() {
@@ -491,18 +640,21 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 	curRequestID := requestID
 
 	ensureSchedTurn := func(prof *definitions.ProfileDefinition) (*scheduler.SchedulingTurn, bool) {
-		schedulingEnabled := prof != nil && prof.ToolScheduling != nil
+		var (
+			toolSchedOpts *definitions.ToolSchedulingOptions
+			serial        []string
+		)
+		if prof != nil {
+			toolSchedOpts = prof.ToolScheduling
+			if toolSchedOpts != nil {
+				serial = toolSchedOpts.SerialTools
+			}
+		}
+		schedulingEnabled := toolSchedOpts != nil
 		d.mu.Lock()
 		sturn := d.schedulingTurn
 		if sturn == nil {
-			maxConc := 4
-			var serial []string
-			if prof != nil && prof.ToolScheduling != nil {
-				if prof.ToolScheduling.MaxConcurrentTools != nil && *prof.ToolScheduling.MaxConcurrentTools > 0 {
-					maxConc = int(*prof.ToolScheduling.MaxConcurrentTools)
-				}
-				serial = prof.ToolScheduling.SerialTools
-			}
+			maxConc := scheduler.ResolveMaxConcurrentTools(toolSchedOpts)
 			sturn = scheduler.NewSchedulingTurn(turnID, maxConc, serial)
 			d.schedulingTurn = sturn
 		}
@@ -511,7 +663,10 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 	}
 
 	for {
-		if d.isCancelled() || ctx.Err() != nil {
+		if d.isCancelled() {
+			return errors.NewService("cancelled", 499, "", nil)
+		}
+		if ctx.Err() != nil {
 			return nil
 		}
 
@@ -529,7 +684,7 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 			d.setPhase(PhasePaused)
 			return nil
 		case BoundaryCancelled:
-			return nil
+			return errors.NewService("cancelled", 499, "", nil)
 		}
 
 		if bRes.HasNewWork {
@@ -568,7 +723,7 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 		}
 		switch sOut.kind {
 		case stepSamplingCancelled:
-			return nil
+			return errors.NewService("cancelled", 499, "", nil)
 		case stepSamplingRetryBoundary:
 			continue
 		case stepSamplingReply:
@@ -615,7 +770,7 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 				return batchErr
 			}
 			if d.isCancelled() {
-				return nil
+				return errors.NewService("cancelled", 499, "", nil)
 			}
 
 			// Check if Lane 5 `submit_turn_output` was accepted during this batch!
@@ -634,6 +789,9 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 					AlreadyCommitted: true,
 				}
 				d.mu.Lock()
+				d.acceptedContractModel = sOut.replyModel
+				d.acceptedContractBindingHash = sOut.replyBindingHash
+				d.acceptedContractResponseRef = sOut.reqRef
 				d.pendingSettleCandidate = &cand
 				d.mu.Unlock()
 
@@ -658,15 +816,22 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 func (d *ConversationTurnDriver) takeOrPeekCachedSettleCandidate() (turnSettleCandidate, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.pendingSettleCandidate != nil {
+		cp := *d.pendingSettleCandidate
+		if cp.Output != nil {
+			cp.Output = util.DeepCloneJSON(cp.Output)
+		}
+		return cp, true
+	}
 	if d.hasAcceptedContract {
 		return turnSettleCandidate{
 			Kind:             definitions.SettleCandidateContract,
 			Output:           util.DeepCloneJSON(d.acceptedContractOutput),
+			Model:            d.acceptedContractModel,
+			ModelBindingHash: d.acceptedContractBindingHash,
+			ResponseRef:      d.acceptedContractResponseRef,
 			AlreadyCommitted: true,
 		}, true
-	}
-	if d.pendingSettleCandidate != nil {
-		return *d.pendingSettleCandidate, true
 	}
 	return turnSettleCandidate{}, false
 }
@@ -675,6 +840,9 @@ func (d *ConversationTurnDriver) clearCachedSettleCandidate() {
 	d.mu.Lock()
 	d.hasAcceptedContract = false
 	d.acceptedContractOutput = nil
+	d.acceptedContractModel = ""
+	d.acceptedContractBindingHash = ""
+	d.acceptedContractResponseRef = ""
 	d.pendingSettleCandidate = nil
 	d.mu.Unlock()
 }
@@ -791,6 +959,9 @@ func (d *ConversationTurnDriver) MarkClosedSynchronized() {
 	d.pendingCancel = nil
 	d.hasAcceptedContract = false
 	d.acceptedContractOutput = nil
+	d.acceptedContractModel = ""
+	d.acceptedContractBindingHash = ""
+	d.acceptedContractResponseRef = ""
 	d.pendingSettleCandidate = nil
 	d.activeTurnID = ""
 	d.activeRequestID = ""
@@ -839,6 +1010,9 @@ func (d *ConversationTurnDriver) ClearSteerQueueLocked() {
 // NotifyBoundary wakes any goroutine waiting on Coalescing, SuspendedWait, or CompletionGate.
 func (d *ConversationTurnDriver) NotifyBoundary() {
 	d.boundaryBroadcaster.Broadcast()
+	if st := d.currentSchedulingTurn(); st != nil {
+		st.Notify()
+	}
 }
 
 // NotifyIdleChange propagates idle-state notifications to the ExecutionHost.
@@ -1179,32 +1353,19 @@ func (d *ConversationTurnDriver) awaitAskUserOrInterrupt(
 	return rec
 }
 
-// awaitToolApprovalOrCancelTools waits for a recovered pending `tool_approval` interaction
-// bound strictly to turn cancel (`ctx` / `d.cancelCh()`) and `cancelRunningTools: true`
-// interrupts (via `d.activeBatchAbort`), matching live execution in dispatch.go so plain
-// `steer` and non-tool-cancelling `interrupt` directives NEVER cancel a pending tool approval.
-func (d *ConversationTurnDriver) awaitToolApprovalOrCancelTools(
+// awaitToolApprovalWithAbort waits for a recovered pending `tool_approval` interaction
+// bound strictly to turn cancel (`ctx` / `d.cancelCh()`) and the shared `batchAbortCh`
+// (`cancelRunningTools: true` interrupts), so plain `steer` and non-tool-cancelling
+// `interrupt` directives NEVER cancel a pending tool approval.
+func (d *ConversationTurnDriver) awaitToolApprovalWithAbort(
 	callCtx context.Context,
 	interactionID string,
+	batchAbortCh <-chan struct{},
 ) *records.InteractionRecord {
 	interactions := d.host.Interactions()
 	if interactions == nil {
 		return nil
 	}
-	batchAbortCh := make(chan struct{})
-	var abortOnce sync.Once
-	abortBatch := func() {
-		abortOnce.Do(func() {
-			close(batchAbortCh)
-		})
-	}
-	d.setActiveBatchAbort(abortBatch)
-	defer d.clearActiveBatchAbort()
-
-	if d.hasCancelRunningToolsInterrupt() {
-		abortBatch()
-	}
-
 	monCtx, monCancel := d.deriveCallContext(callCtx, batchAbortCh)
 	defer monCancel()
 

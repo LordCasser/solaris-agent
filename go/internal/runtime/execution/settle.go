@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
@@ -16,6 +17,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
 	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/taskboard"
@@ -458,7 +460,8 @@ func (d *ConversationTurnDriver) evaluateSettlePolicy(
 	d.setActiveStreamCancel(settleCancel)
 	defer d.clearActiveStreamCancel(settleCancel)
 
-	// Watch cancel / interrupt / turnDurationMs in a bounded watcher goroutine.
+	// Watch cancel / interrupt / interruptive steer / wakeable inbox / turnDurationMs in a bounded watcher goroutine.
+	var boundaryPreempted atomic.Bool
 	stopWatch := make(chan struct{})
 	watchDone := make(chan struct{})
 	go func() {
@@ -466,19 +469,27 @@ func (d *ConversationTurnDriver) evaluateSettlePolicy(
 		remCh := d.turnDurationTimer()
 		for {
 			bCh := d.boundaryWaitCh()
+			if d.isCancelled() || d.isInterrupted() || d.hasInterruptiveBoundaryOrInbox() {
+				boundaryPreempted.Store(true)
+				settleCancel(errors.NewService("cancelled", 499, "", nil))
+				return
+			}
 			select {
 			case <-stopWatch:
 				return
 			case <-settleCtx.Done():
 				return
 			case <-d.cancelCh():
+				boundaryPreempted.Store(true)
 				settleCancel(errors.NewService("cancelled", 499, "", nil))
 				return
 			case <-d.interruptCh():
+				boundaryPreempted.Store(true)
 				settleCancel(errors.NewService("cancelled", 499, "", nil))
 				return
 			case <-bCh:
 				if d.hasInterruptiveBoundaryOrInbox() {
+					boundaryPreempted.Store(true)
 					settleCancel(errors.NewService("cancelled", 499, "", nil))
 					return
 				}
@@ -510,12 +521,12 @@ func (d *ConversationTurnDriver) evaluateSettlePolicy(
 	}
 
 	pubCand := definitions.SettleCandidate{
-		Kind: cand.Kind,
+		Kind:        cand.Kind,
+		Model:       cand.Model,
+		ResponseRef: cand.ResponseRef,
 	}
 	if cand.Kind == definitions.SettleCandidateReply {
 		pubCand.Text = cand.Text
-		pubCand.Model = cand.Model
-		pubCand.ResponseRef = cand.ResponseRef
 	} else {
 		pubCand.Output = util.DeepCloneJSON(cand.Output)
 	}
@@ -603,7 +614,7 @@ func (d *ConversationTurnDriver) evaluateSettlePolicy(
 	<-watchDone
 
 	if cbErr != nil {
-		if d.isCancelled() || d.isInterrupted() || ctx.Err() != nil {
+		if d.isCancelled() || d.isInterrupted() || ctx.Err() != nil || boundaryPreempted.Load() || d.hasInterruptiveBoundaryOrInbox() {
 			return gateOutcomeKeepCandidate, nil, nil
 		}
 		if cause := context.Cause(settleCtx); errors.IsCode(cause, "turn-duration-exceeded") {
@@ -767,6 +778,13 @@ func (d *ConversationTurnDriver) commitHostPause(
 		conv["messageCount"] = cursor
 		conv["updatedAt"] = stamp
 
+		if rawTurn, ok := ws[records.TurnKey(d.cid, turnID)].(map[string]any); ok && rawTurn != nil &&
+			strField(rawTurn, "status") == "running" {
+			updTurn := cloneMap(rawTurn)
+			updTurn["activeComputeMs"] = d.quotaTracker.ElapsedComputeMS()
+			changes = append(changes, turnChange(d.cid, turnID, updTurn))
+		}
+
 		changes = append(changes, pausedDels.AllChanges()...)
 		changes = append(changes, conversationChange(conv))
 
@@ -789,6 +807,7 @@ func (d *ConversationTurnDriver) commitHostPause(
 		return err
 	}
 	if paused {
+		d.quotaTracker.PauseClock()
 		d.pruneFollowUpIDs(reclaimedIDs)
 		d.setPhase(PhasePaused)
 		d.notifyDelegatorsUnlocked(affectedDelegators)
@@ -822,13 +841,13 @@ func (d *ConversationTurnDriver) completeTurn(
 		}
 
 		stamp := util.NowISO()
-		cursor, _ := u64Field(conv, "messageCount")
+		origMsgCount, _ := u64Field(conv, "messageCount")
+		cursor := origMsgCount
 		var msgChanges []storage.Change
 		if cand.Kind == definitions.SettleCandidateReply && !cand.AlreadyCommitted {
 			msgChanges = append(msgChanges, messageChange(d.cid, buildAssistantCandidateMsg(cursor, cand, turnID, requestID, stamp)))
 			cursor++
 		}
-		conv["messageCount"] = cursor
 
 		updTurn := cloneMap(rawTurn)
 		updTurn["status"] = "completed"
@@ -856,19 +875,18 @@ func (d *ConversationTurnDriver) completeTurn(
 			}
 		}
 
-		// Build real terminal delegation outcome BEFORE any ephemeral auto-close.
-		delOutcome := records.DelegationOutcome{
-			Status: records.DelegationStatusCompleted,
-		}
-		if cand.Kind == definitions.SettleCandidateContract || resolvedOutput != nil {
-			delOutcome.Output = util.DeepCloneJSON(resolvedOutput)
-		}
-		if cand.Kind == definitions.SettleCandidateReply {
-			delOutcome.Summary = truncateDelegationSummary(cand.Text)
+		// Build bounded terminal delegation outcome BEFORE any ephemeral auto-close.
+		var delOutcome records.DelegationOutcome
+		if cand.Kind == definitions.SettleCandidateContract {
+			delOutcome = records.BuildCompletedDelegationOutcome("contract", cand.Text, resolvedOutput)
 		} else if resolvedOutput != nil {
-			if b, mErr := util.MarshalNoEscape(resolvedOutput); mErr == nil {
-				delOutcome.Summary = truncateDelegationSummary(string(b))
+			if outStr, ok := resolvedOutput.(string); ok {
+				delOutcome = records.BuildCompletedDelegationOutcome("reply", outStr, nil)
+			} else {
+				delOutcome = records.BuildCompletedDelegationOutcome("contract", cand.Text, resolvedOutput)
 			}
+		} else {
+			delOutcome = records.BuildCompletedDelegationOutcome("reply", cand.Text, nil)
 		}
 
 		runningDelBatch := collaboration.SettleTargetRunningDelegationChanges(
@@ -890,6 +908,8 @@ func (d *ConversationTurnDriver) completeTurn(
 
 		if isEphemeral {
 			// Auto-close non-root ephemeral via bounded settlement plan (`<= 512 KiB` chunks).
+			// Keep `messageCount` at `origMsgCount` in Phase1CloseSeals so that when chunked,
+			// `messageCount` advances strictly in the same atomic commit as `msgChanges` (Phase2).
 			closingSet := map[string]struct{}{d.cid: {}}
 			downBatch := collaboration.SettleClosedSubtreeDelegationsChanges(ws, closingSet, alreadySettledRefs, stamp)
 
@@ -899,6 +919,7 @@ func (d *ConversationTurnDriver) completeTurn(
 			delete(closedConv, "pauseReason")
 			delete(closedConv, "pauseNote")
 			closedConv["stagedEvents"] = []any{}
+			closedConv["messageCount"] = origMsgCount
 			closedConv["closedAt"] = stamp
 			closedConv["updatedAt"] = stamp
 
@@ -906,18 +927,26 @@ func (d *ConversationTurnDriver) completeTurn(
 			phase1 = append(phase1, conversationChange(closedConv))
 			d.core.MaybeResetForegroundOnCloseLocked(st, closingSet, &phase1)
 
+			var phase2 []host.PairedReceiptGroup
+			if len(msgChanges) > 0 {
+				phase2 = append(phase2, host.PairedReceiptGroup{
+					Receipts:             msgChanges,
+					ConversationTemplate: cloneMap(closedConv),
+				})
+			}
+
 			var phase3 []storage.Change
-			phase3 = append(phase3, msgChanges...)
 			phase3 = append(phase3, turnChange(d.cid, turnID, updTurn))
 			phase3 = append(phase3, runningDelBatch.Changes...)
 			phase3 = append(phase3, downBatch.Changes...)
 			host.AppendCloseCleanupLocked(ws, d.cid, stamp, &phase3)
 
 			plan := host.BoundedSettlementPlan{
-				Phase1CloseSeals:  phase1,
-				Phase3Settlements: phase3,
-				EmitSafePoint:     true,
-				PointReason:       records.PointKindConversationTurn,
+				Phase1CloseSeals:          phase1,
+				Phase2PairedReceiptGroups: phase2,
+				Phase3Settlements:         phase3,
+				EmitSafePoint:             true,
+				PointReason:               records.PointKindConversationTurn,
 			}
 			if _, err := d.core.CommitBoundedSettlementLocked(st, plan); err != nil {
 				return err
@@ -937,6 +966,7 @@ func (d *ConversationTurnDriver) completeTurn(
 		}
 
 		// Persistent or root conversation: return to `idle` and materialize any `stagedEvents`.
+		conv["messageCount"] = cursor
 		changes := make([]storage.Change, 0, len(msgChanges)+len(runningDelBatch.Changes)+4)
 		changes = append(changes, msgChanges...)
 		collaboration.MaterializeStagedEventsIntoChanges(d.cid, conv, turnID, requestID, stamp, &changes)
@@ -1033,12 +1063,57 @@ func (d *ConversationTurnDriver) failTurn(turnID string, requestID string, cause
 			return nil
 		}
 
-		// Ensure no unpaired assistant toolCalls remain before transitioning to terminal idle/closed.
-		_ = d.core.PairUnpairedCallsLocked(st, d.cid, turnID, requestID)
-		conv = st.GetConversation(d.cid)
-		ws = st.Journal.WorkingSet()
-
 		stamp := util.NowISO()
+		origMsgCount, _ := u64Field(conv, "messageCount")
+		msgCursor := origMsgCount
+
+		// 1. Cancel all pending HITL interactions, stray pending turn/compaction/recall attempts,
+		//    and running compaction/recall sidebands so IsPointReadyWithOverlayLocked returns true.
+		var failSettlementChanges []storage.Change
+		interaction.CancelByConversationsLocked(st, map[string]struct{}{d.cid: {}}, "cancelled", &failSettlementChanges)
+		failSettlementChanges = append(failSettlementChanges, collectStopAttemptsForConvLocked(st, d.cid, "failed", stamp)...)
+		failSettlementChanges = append(failSettlementChanges, collectStopSidebandsForConvLocked(st, d.cid, "failed", stamp)...)
+
+		// 2. Transition ALL open `"running"` `call:*` records belonging to this conversation to
+		//    `"failed"` atomically alongside chunked receipt pairing.
+		settledRunningCalls := make(map[string]map[string]any)
+		for _, key := range slices.Sorted(maps.Keys(ws)) {
+			if !strings.HasPrefix(key, records.CallPrefix) {
+				continue
+			}
+			callObj, ok := ws[key].(map[string]any)
+			if !ok || callObj == nil {
+				continue
+			}
+			if strField(callObj, "conversationId") != d.cid || strField(callObj, "status") != "running" {
+				continue
+			}
+			cref := strings.TrimPrefix(key, records.CallPrefix)
+			updCall := buildFailedRunningCallForTurnFailure(st, callObj, code, errMsg)
+			settledRunningCalls[cref] = updCall
+			failSettlementChanges = append(failSettlementChanges, storage.Change{
+				ID:    key,
+				Value: updCall,
+			})
+		}
+
+		// 3. Pair all unpaired `assistant.toolCalls` using newly settled calls (or existing terminal calls).
+		pairedReceipts, extraCallChanges, err := collectUnpairedReceiptsForFailureLocked(
+			st,
+			d.cid,
+			turnID,
+			requestID,
+			code,
+			errMsg,
+			settledRunningCalls,
+			&msgCursor,
+			stamp,
+		)
+		if err != nil {
+			return err
+		}
+		failSettlementChanges = append(failSettlementChanges, extraCallChanges...)
+
 		errObj := map[string]any{
 			"code":    code,
 			"message": errMsg,
@@ -1079,6 +1154,7 @@ func (d *ConversationTurnDriver) failTurn(turnID string, requestID string, cause
 			delete(closedConv, "pauseReason")
 			delete(closedConv, "pauseNote")
 			closedConv["stagedEvents"] = []any{}
+			closedConv["messageCount"] = origMsgCount
 			closedConv["closedAt"] = stamp
 			closedConv["updatedAt"] = stamp
 
@@ -1086,17 +1162,27 @@ func (d *ConversationTurnDriver) failTurn(turnID string, requestID string, cause
 			phase1 = append(phase1, conversationChange(closedConv))
 			d.core.MaybeResetForegroundOnCloseLocked(st, closingSet, &phase1)
 
+			var phase2 []host.PairedReceiptGroup
+			if len(pairedReceipts) > 0 {
+				phase2 = append(phase2, host.PairedReceiptGroup{
+					Receipts:             pairedReceipts,
+					ConversationTemplate: cloneMap(closedConv),
+				})
+			}
+
 			var phase3 []storage.Change
+			phase3 = append(phase3, failSettlementChanges...)
 			phase3 = append(phase3, turnChange(d.cid, turnID, updTurn))
 			phase3 = append(phase3, runningDelBatch.Changes...)
 			phase3 = append(phase3, downBatch.Changes...)
 			host.AppendCloseCleanupLocked(ws, d.cid, stamp, &phase3)
 
 			plan := host.BoundedSettlementPlan{
-				Phase1CloseSeals:  phase1,
-				Phase3Settlements: phase3,
-				EmitSafePoint:     true,
-				PointReason:       records.PointKindConversationTurn,
+				Phase1CloseSeals:          phase1,
+				Phase2PairedReceiptGroups: phase2,
+				Phase3Settlements:         phase3,
+				EmitSafePoint:             true,
+				PointReason:               records.PointKindConversationTurn,
 			}
 			if _, err := d.core.CommitBoundedSettlementLocked(st, plan); err != nil {
 				return err
@@ -1115,23 +1201,50 @@ func (d *ConversationTurnDriver) failTurn(turnID string, requestID string, cause
 			return nil
 		}
 
-		var changes []storage.Change
-		collaboration.MaterializeStagedEventsIntoChanges(d.cid, conv, turnID, requestID, stamp, &changes)
+		// Persistent or root conversation: materialize stagedEvents alongside paired receipts
+		// and commit via BoundedSettlementPlan so large batches stay <= 512 KiB while small
+		// batches land in ONE atomic commit with safe point.
+		convTemplate := cloneMap(conv)
+		convTemplate["messageCount"] = origMsgCount
+		convTemplate["updatedAt"] = stamp
 
-		conv["lifecycle"] = string(records.LifecycleIdle)
-		conv["activeTurnId"] = nil
-		delete(conv, "pauseReason")
-		delete(conv, "pauseNote")
-		conv["updatedAt"] = stamp
+		finalConv := cloneMap(conv)
+		finalConv["messageCount"] = msgCursor
+		var stagedChanges []storage.Change
+		collaboration.MaterializeStagedEventsIntoChanges(d.cid, finalConv, turnID, requestID, stamp, &stagedChanges)
+		if len(stagedChanges) > 0 {
+			pairedReceipts = append(pairedReceipts, stagedChanges...)
+			msgCursor, _ = u64Field(finalConv, "messageCount")
+		}
+		finalConv["lifecycle"] = string(records.LifecycleIdle)
+		finalConv["activeTurnId"] = nil
+		delete(finalConv, "pauseReason")
+		delete(finalConv, "pauseNote")
+		finalConv["stagedEvents"] = []any{}
+		finalConv["messageCount"] = msgCursor
+		finalConv["updatedAt"] = stamp
 
-		changes = append(changes, turnChange(d.cid, turnID, updTurn))
-		changes = append(changes, runningDelBatch.Changes...)
-		changes = append(changes, conversationChange(conv))
+		var phase2 []host.PairedReceiptGroup
+		if len(pairedReceipts) > 0 {
+			phase2 = append(phase2, host.PairedReceiptGroup{
+				Receipts:             pairedReceipts,
+				ConversationTemplate: convTemplate,
+			})
+		}
 
-		if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
-			EmitSafePoint: true,
-			PointReason:   records.PointKindConversationTurn,
-		}); err != nil {
+		var phase3 []storage.Change
+		phase3 = append(phase3, failSettlementChanges...)
+		phase3 = append(phase3, turnChange(d.cid, turnID, updTurn))
+		phase3 = append(phase3, runningDelBatch.Changes...)
+
+		plan := host.BoundedSettlementPlan{
+			Phase2PairedReceiptGroups: phase2,
+			Phase3Settlements:         phase3,
+			FinalOnlyChanges:          []storage.Change{conversationChange(finalConv)},
+			EmitSafePoint:             true,
+			PointReason:               records.PointKindConversationTurn,
+		}
+		if _, err := d.core.CommitBoundedSettlementLocked(st, plan); err != nil {
 			return err
 		}
 
@@ -1164,7 +1277,7 @@ func (d *ConversationTurnDriver) failTurn(turnID string, requestID string, cause
 
 // cancelTurn atomically settles a cancelled turn without ever closing `persistent` conversations
 // (while auto-closing non-root `ephemeral` conversations), preserving real `cancelled` delegation
-// outcomes and executing any pending cancel BuildExtraChanges cleanly.
+// outcomes and committing any pending cancel BuildExtraChanges atomically in the final settlement batch.
 func (d *ConversationTurnDriver) cancelTurn(turnID string, requestID string) error {
 	d.mu.Lock()
 	pc := d.pendingCancel
@@ -1185,14 +1298,22 @@ func (d *ConversationTurnDriver) cancelTurn(turnID string, requestID string) err
 		if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
 			return nil
 		}
-		summary, err := collaboration.SettleConversationForStopLocked(
-			d.core,
+		// Only attach pc.BuildExtraChanges if pc is still the active pendingCancel (never if
+		// SubmitCancel already timed out on AbortForCancel and cleared d.pendingCancel).
+		d.mu.Lock()
+		activePC := d.pendingCancel
+		var buildExtra func(conv map[string]any, commitSeq uint64) []storage.Change
+		if pc != nil && activePC == pc && !pc.ExtraCommitted {
+			buildExtra = pc.BuildExtraChanges
+		}
+		d.mu.Unlock()
+
+		summary, extraCommitted, err := d.settleConversationForCancelLocked(
 			st,
 			wg,
 			collabHost,
-			d.cid,
-			false,
 			reclaimQueued,
+			buildExtra,
 			util.NowISO(),
 		)
 		if err != nil {
@@ -1202,19 +1323,15 @@ func (d *ConversationTurnDriver) cancelTurn(turnID string, requestID string) err
 		hasPreservedFollowUps = summary.HasPreservedFollowUps
 		committed = true
 
-		if pc != nil && pc.BuildExtraChanges != nil && !pc.ExtraCommitted {
-			updatedConv := st.GetConversation(d.cid)
-			if extras := pc.BuildExtraChanges(updatedConv, st.Journal.Seq()+1); len(extras) > 0 {
-				if _, err := d.core.CommitWithTimelineLocked(st, extras, host.CommitOptions{}); err != nil {
-					return err
-				}
+		if pc != nil {
+			d.mu.Lock()
+			if extraCommitted {
 				pc.ExtraCommitted = true
 			}
-		}
-		if pc != nil {
 			pc.Settled = true
 			pc.BecameClosed = becameClosed
 			pc.HasPreservedFollowUps = hasPreservedFollowUps
+			d.mu.Unlock()
 		}
 		return nil
 	})
@@ -1238,7 +1355,850 @@ func (d *ConversationTurnDriver) cancelTurn(turnID string, requestID string) err
 	return nil
 }
 
-// ==================== Settle Helpers ====================
+// settleConversationForCancelLocked settles a single conversation for `cancel` (`closePermanently=false`)
+// under SessionCore.mu. When buildExtra is non-nil (e.g. carrying `directive:<cid>:<reqId>`), its
+// returned changes are placed atomically inside the final commit batch of `CommitBoundedSettlementLocked`
+// (`FinalDirectiveReceipt` / `FinalOnlyChanges`) so the idempotency receipt and safe point commit atomically.
+func (d *ConversationTurnDriver) settleConversationForCancelLocked(
+	st *host.SessionState,
+	wg *collaboration.DependencyWaitGraph,
+	collabHost *collaboration.CollaborationHost,
+	reclaimQueued bool,
+	buildExtra func(conv map[string]any, commitSeq uint64) []storage.Change,
+	stamp string,
+) (collaboration.StopSettleSummary, bool, error) {
+	if stamp == "" {
+		stamp = util.NowISO()
+	}
+	if buildExtra == nil {
+		summary, err := collaboration.SettleConversationForStopLocked(
+			d.core,
+			st,
+			wg,
+			collabHost,
+			d.cid,
+			false,
+			reclaimQueued,
+			stamp,
+		)
+		return summary, false, err
+	}
+
+	ws := st.Journal.WorkingSet()
+	conv := st.GetConversation(d.cid)
+	if conv == nil {
+		return collaboration.StopSettleSummary{ConversationID: d.cid}, false, nil
+	}
+
+	rootID := d.core.RootConversationIDLocked(st)
+	retention := cmp.Or(strField(conv, "retention"), string(definitions.RetentionPersistent))
+	prevLifecycle := records.ConversationLifecycle(strField(conv, "lifecycle"))
+	becomesClosed := retention == string(definitions.RetentionEphemeral) && d.cid != rootID
+
+	reason := "cancelled"
+	if becomesClosed {
+		reason = "conversation-closed"
+	}
+
+	var (
+		phase3Changes         []storage.Change
+		settledDelegationRefs []string
+		outboundOpenRefs      []string
+		cancelledInteractions int
+		hasBusinessSettlement bool
+		hasPreservedFollowUps bool
+	)
+	alreadySettledRefs := make(map[string]struct{})
+
+	// 1. Pending HITL interactions.
+	cancelledHitl := interaction.CancelByConversationsLocked(st, map[string]struct{}{d.cid: {}}, reason, &phase3Changes)
+	if len(cancelledHitl) > 0 {
+		cancelledInteractions = len(cancelledHitl)
+		hasBusinessSettlement = true
+	}
+
+	// 2. Orphan pending `attempt:*` ONLY for purpose ∈ {"turn", "compaction", "recall"}.
+	if attChanges := collectStopAttemptsForConvLocked(st, d.cid, "cancelled", stamp); len(attChanges) > 0 {
+		phase3Changes = append(phase3Changes, attChanges...)
+		hasBusinessSettlement = true
+	}
+
+	// 3. Orphan running `sideband:*` ONLY for purpose ∈ {"compaction", "recall"}.
+	if sbChanges := collectStopSidebandsForConvLocked(st, d.cid, "cancelled", stamp); len(sbChanges) > 0 {
+		phase3Changes = append(phase3Changes, sbChanges...)
+		hasBusinessSettlement = true
+	}
+
+	// 4. Queued `pending-directive:*` tombstones + settlement of queued delegations they carried.
+	effectiveReclaim := becomesClosed || reclaimQueued
+	queuedDirectives := collaboration.LoadQueuedPendingDirectives(ws, d.cid)
+	if len(queuedDirectives) > 0 {
+		var reclaimedDirectives []map[string]any
+		for _, pd := range queuedDirectives {
+			if !effectiveReclaim && strField(pd, "control") == "followUp" {
+				hasPreservedFollowUps = true
+				continue
+			}
+			reclaimedDirectives = append(reclaimedDirectives, pd)
+			reqID := strField(pd, "requestId")
+			tombstone := collaboration.CompactCancelledPendingDirectiveMap(pd, stamp, reason)
+			phase3Changes = append(phase3Changes, storage.Change{
+				ID:    records.PendingDirectiveKey(d.cid, reqID),
+				Value: tombstone,
+			})
+		}
+		if len(reclaimedDirectives) > 0 {
+			hasBusinessSettlement = true
+			reclaimedDels := collaboration.SettleReclaimedDelegationDirectivesChanges(ws, reclaimedDirectives, alreadySettledRefs, stamp)
+			if len(reclaimedDels.Changes) > 0 {
+				phase3Changes = append(phase3Changes, reclaimedDels.Changes...)
+				for _, ref := range reclaimedDels.SettledCallRefs {
+					alreadySettledRefs[ref] = struct{}{}
+					settledDelegationRefs = append(settledDelegationRefs, ref)
+				}
+			}
+		}
+	}
+
+	// 5. Queued `inbox:*` compact tombstones when closing or reclaiming queued inputs.
+	if effectiveReclaim {
+		if inboxCancels := collaboration.CancelQueuedInboxChanges(ws, d.cid, stamp); len(inboxCancels) > 0 {
+			phase3Changes = append(phase3Changes, inboxCancels...)
+			hasBusinessSettlement = true
+		}
+	}
+
+	// 6. Outbound open delegation refs owned by cid's active turn.
+	activeTurnID := strField(conv, "activeTurnId")
+	if activeTurnID != "" {
+		outboundOpenRefs = collaboration.CollectDelegatorTurnOpenCallRefs(st.Journal, d.cid, activeTurnID)
+	}
+
+	// 7. Running `conv:<cid>:turn:*` cancellation + target running delegation settlement.
+	settledTurnIDs := make(map[string]struct{})
+	cancelRunningTurn := func(turnObj map[string]any) {
+		tid := strField(turnObj, "turnId")
+		if tid == "" {
+			return
+		}
+		if _, dup := settledTurnIDs[tid]; dup {
+			return
+		}
+		settledTurnIDs[tid] = struct{}{}
+		updTurn := cloneMap(turnObj)
+		updTurn["status"] = "cancelled"
+		updTurn["error"] = map[string]any{"code": "cancelled"}
+		updTurn["finishedAt"] = stamp
+		phase3Changes = append(phase3Changes, storage.Change{
+			ID:    records.TurnKey(d.cid, tid),
+			Value: updTurn,
+		})
+		hasBusinessSettlement = true
+
+		delBatch := collaboration.SettleTargetRunningDelegationChanges(
+			ws,
+			d.cid,
+			tid,
+			records.DelegationStatusCancelled,
+			records.BuildTerminalDelegationOutcome(records.DelegationStatusCancelled, "cancelled", "", ""),
+			stamp,
+		)
+		for _, ch := range delBatch.Changes {
+			ref := strings.TrimPrefix(ch.ID, records.DelegationPrefix)
+			if _, skip := alreadySettledRefs[ref]; skip {
+				continue
+			}
+			alreadySettledRefs[ref] = struct{}{}
+			phase3Changes = append(phase3Changes, ch)
+			settledDelegationRefs = append(settledDelegationRefs, ref)
+		}
+	}
+	if activeTurnID != "" {
+		if rawTurn, ok := ws[records.TurnKey(d.cid, activeTurnID)].(map[string]any); ok && rawTurn != nil &&
+			strField(rawTurn, "status") == "running" {
+			cancelRunningTurn(rawTurn)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(ws)) {
+		tCID, _, ok := records.ParseTurnKey(key)
+		if !ok || tCID != d.cid {
+			continue
+		}
+		if rawTurn, ok := ws[key].(map[string]any); ok && rawTurn != nil &&
+			strField(rawTurn, "status") == "running" {
+			cancelRunningTurn(rawTurn)
+		}
+	}
+
+	// 8. Unpaired `assistant.toolCalls` + running `call:*` settlement with paired receipts.
+	origMsgCount, _ := u64Field(conv, "messageCount")
+	msgCursor := origMsgCount
+
+	pairedReceipts, callChanges, hadCalls, err := collectCancelCallsAndReceiptsLocked(st, d.cid, becomesClosed, &msgCursor, stamp)
+	if err != nil {
+		return collaboration.StopSettleSummary{}, false, err
+	}
+	if hadCalls {
+		hasBusinessSettlement = true
+	}
+	phase3Changes = append(phase3Changes, callChanges...)
+
+	// 9. Build initial close/stop conversation template and final conversation record.
+	stagedLen := 0
+	if staged, ok := conv["stagedEvents"].([]any); ok {
+		stagedLen = len(staged)
+	}
+	if stagedLen > 0 {
+		hasBusinessSettlement = true
+	}
+
+	initialSeal := cloneMap(conv)
+	delete(initialSeal, "pauseReason")
+	delete(initialSeal, "pauseNote")
+	initialSeal["activeTurnId"] = nil
+	initialSeal["updatedAt"] = stamp
+	if becomesClosed {
+		initialSeal["lifecycle"] = string(records.LifecycleClosed)
+		initialSeal["stagedEvents"] = []any{}
+		if strField(initialSeal, "closedAt") == "" {
+			initialSeal["closedAt"] = stamp
+		}
+	} else {
+		initialSeal["lifecycle"] = string(records.LifecycleIdle)
+	}
+
+	finalConv := cloneMap(initialSeal)
+	finalConv["messageCount"] = msgCursor
+	if !becomesClosed && stagedLen > 0 {
+		var stagedMsgChanges []storage.Change
+		if materialized := collaboration.MaterializeStagedEventsIntoChanges(d.cid, finalConv, activeTurnID, "", stamp, &stagedMsgChanges); materialized > 0 {
+			pairedReceipts = append(pairedReceipts, stagedMsgChanges...)
+			msgCursor, _ = u64Field(finalConv, "messageCount")
+		}
+	}
+
+	isNewlyClosed := becomesClosed && prevLifecycle != records.LifecycleClosed
+	needsCleanup := prevLifecycle == records.LifecycleActive ||
+		prevLifecycle == records.LifecyclePaused ||
+		activeTurnID != "" ||
+		strField(conv, "pauseReason") != "" ||
+		strField(conv, "pauseNote") != "" ||
+		stagedLen > 0 ||
+		msgCursor != origMsgCount
+	if isNewlyClosed {
+		hasBusinessSettlement = true
+	}
+
+	var plan host.BoundedSettlementPlan
+	if becomesClosed {
+		closingSet := map[string]struct{}{d.cid: {}}
+		downBatch := collaboration.SettleClosedSubtreeDelegationsChanges(ws, closingSet, alreadySettledRefs, stamp)
+		if len(downBatch.Changes) > 0 {
+			phase3Changes = append(phase3Changes, downBatch.Changes...)
+			settledDelegationRefs = append(settledDelegationRefs, downBatch.SettledCallRefs...)
+			hasBusinessSettlement = true
+		}
+		if isNewlyClosed || needsCleanup {
+			plan.Phase1CloseSeals = append(plan.Phase1CloseSeals, storage.Change{
+				ID:    records.ConversationKey(d.cid),
+				Value: initialSeal,
+			})
+		}
+		d.core.MaybeResetForegroundOnCloseLocked(st, closingSet, &plan.Phase1CloseSeals)
+	}
+
+	if len(pairedReceipts) > 0 {
+		plan.Phase2PairedReceiptGroups = append(plan.Phase2PairedReceiptGroups, host.PairedReceiptGroup{
+			Receipts:             pairedReceipts,
+			ConversationTemplate: cloneMap(initialSeal),
+		})
+	}
+	plan.Phase3Settlements = append(plan.Phase3Settlements, phase3Changes...)
+	if isNewlyClosed || needsCleanup {
+		plan.Phase3Settlements = append(plan.Phase3Settlements, storage.Change{
+			ID:    records.ConversationKey(d.cid),
+			Value: finalConv,
+		})
+	}
+	plan.EmitSafePoint = hasBusinessSettlement
+
+	// Attach BuildExtraChanges (including `directive:<cid>:<reqId>` idempotency receipt) strictly
+	// onto the FINAL batch so idempotency receipt and safe point commit atomically.
+	convForExtra := conv
+	if isNewlyClosed || needsCleanup {
+		convForExtra = finalConv
+	}
+	extras := buildExtra(cloneMap(convForExtra), st.Journal.Seq()+1)
+	extraCommitted := false
+	for _, ch := range extras {
+		if plan.FinalDirectiveReceipt == nil && strings.HasPrefix(ch.ID, records.DirectivePrefix) {
+			cp := ch
+			plan.FinalDirectiveReceipt = &cp
+		} else {
+			plan.FinalOnlyChanges = append(plan.FinalOnlyChanges, ch)
+		}
+	}
+
+	if !plan.IsEmpty() {
+		if _, err := d.core.CommitBoundedSettlementLocked(st, plan); err != nil {
+			return collaboration.StopSettleSummary{}, false, err
+		}
+		if len(extras) > 0 {
+			extraCommitted = true
+		}
+	}
+
+	if collabHost != nil {
+		if effectiveReclaim {
+			if collabHost.ClearDriverQueuesLocked != nil {
+				collabHost.ClearDriverQueuesLocked(d.cid)
+			}
+		} else if collabHost.ClearDriverSteerQueuesLocked != nil {
+			collabHost.ClearDriverSteerQueuesLocked(d.cid)
+		}
+	}
+
+	removeRefs := make([]string, 0, len(settledDelegationRefs)+len(outboundOpenRefs))
+	removeRefs = append(removeRefs, settledDelegationRefs...)
+	removeRefs = append(removeRefs, outboundOpenRefs...)
+	if wg != nil && len(removeRefs) > 0 {
+		wg.RemoveDelegationEdges(removeRefs)
+	}
+
+	return collaboration.StopSettleSummary{
+		ConversationID:        d.cid,
+		Closed:                becomesClosed,
+		CancelledInteractions: cancelledInteractions,
+		SettledDelegationRefs: settledDelegationRefs,
+		OutboundOpenRefs:      outboundOpenRefs,
+		HasBusinessSettlement: hasBusinessSettlement,
+		HasPreservedFollowUps: hasPreservedFollowUps,
+	}, extraCommitted, nil
+}
+
+// ==================== Settle / Failure / Cancel Helpers ====================
+
+var stopAttemptPurposes = map[string]struct{}{
+	"turn":       {},
+	"compaction": {},
+	"recall":     {},
+}
+
+var stopSidebandPurposes = map[string]struct{}{
+	"compaction": {},
+	"recall":     {},
+}
+
+func collectStopAttemptsForConvLocked(st *host.SessionState, cid, terminalStatus, stamp string) []storage.Change {
+	ws := st.Journal.WorkingSet()
+	var changes []storage.Change
+	for _, key := range slices.Sorted(maps.Keys(ws)) {
+		if !strings.HasPrefix(key, records.AttemptPrefix) {
+			continue
+		}
+		att, ok := ws[key].(map[string]any)
+		if !ok || att == nil || strField(att, "status") != "pending" {
+			continue
+		}
+		attCID := strField(att, "conversationId")
+		attPurpose := strField(att, "purpose")
+		if reqRef := strField(att, "requestRef"); reqRef != "" && (attCID == "" || attPurpose == "") {
+			if rawReq, err := st.Journal.GetRecord(records.RequestKey(reqRef)); err == nil {
+				if reqObj, ok := rawReq.(map[string]any); ok && reqObj != nil {
+					attCID = cmp.Or(attCID, strField(reqObj, "conversationId"))
+					attPurpose = cmp.Or(attPurpose, strField(reqObj, "purpose"))
+				}
+			}
+		}
+		if attCID != cid {
+			continue
+		}
+		if _, allowed := stopAttemptPurposes[attPurpose]; !allowed {
+			continue
+		}
+		upd := cloneMap(att)
+		upd["status"] = terminalStatus
+		upd["finishedAt"] = stamp
+		changes = append(changes, storage.Change{ID: key, Value: upd})
+	}
+	return changes
+}
+
+func collectStopSidebandsForConvLocked(st *host.SessionState, cid, terminalStatus, stamp string) []storage.Change {
+	ws := st.Journal.WorkingSet()
+	var changes []storage.Change
+	for _, key := range slices.Sorted(maps.Keys(ws)) {
+		if !strings.HasPrefix(key, records.SidebandPrefix) {
+			continue
+		}
+		run, ok := ws[key].(map[string]any)
+		if !ok || run == nil || strField(run, "status") != "running" {
+			continue
+		}
+		if strField(run, "conversationId") != cid {
+			continue
+		}
+		purpose := strField(run, "purpose")
+		if purpose == "" {
+			if reqRef := strField(run, "requestRef"); reqRef != "" {
+				if rawReq, err := st.Journal.GetRecord(records.RequestKey(reqRef)); err == nil {
+					if reqObj, ok := rawReq.(map[string]any); ok && reqObj != nil {
+						purpose = strField(reqObj, "purpose")
+					}
+				}
+			}
+		}
+		purpose = cmp.Or(purpose, strField(run, "kind"))
+		if _, allowed := stopSidebandPurposes[purpose]; !allowed {
+			continue
+		}
+		upd := cloneMap(run)
+		upd["status"] = terminalStatus
+		upd["finishedAt"] = stamp
+		changes = append(changes, storage.Change{ID: key, Value: upd})
+	}
+	return changes
+}
+
+func buildFailedRunningCallForTurnFailure(st *host.SessionState, callObj map[string]any, code, errMsg string) map[string]any {
+	name := strField(callObj, "name")
+	dispatchStarted, _ := callObj["dispatchStarted"].(bool)
+	var def *definitions.ToolDefinition
+	if st != nil && st.Surface != nil {
+		def = st.Surface.RegisteredTools[name]
+		if def == nil {
+			def = st.Surface.CoreTools[name]
+		}
+	}
+	isUncertain := dispatchStarted && (def == nil || (!def.Idempotent && def.System == ""))
+	callCode := cmp.Or(code, "internal-error")
+	callMsg := cmp.Or(errMsg, fmt.Sprintf(`Tool %q failed because turn failed.`, name))
+	if isUncertain {
+		callMsg = fmt.Sprintf(`Tool %q aborted after dispatch started (%s); external effect is uncertain.`, name, callCode)
+	}
+	bounded := tools.BoundedErrorReceiptAndRecord(callCode, callMsg, nil, 0)
+	errRec := cloneMap(bounded.Error)
+	if isUncertain {
+		errRec["effectUncertain"] = true
+	}
+
+	upd := cloneMap(callObj)
+	upd["status"] = "failed"
+	upd["receiptContent"] = bounded.Content
+	upd["receiptIsError"] = true
+	upd["error"] = errRec
+	if isUncertain {
+		upd["effectUncertain"] = true
+	}
+	if sched, ok := upd["schedule"].(map[string]any); ok && sched != nil && strField(sched, "ack") != "" {
+		sched["delivered"] = true
+	}
+	return upd
+}
+
+func collectUnpairedReceiptsForFailureLocked(
+	st *host.SessionState,
+	cid string,
+	turnID string,
+	requestID string,
+	code string,
+	errMsg string,
+	settledRunningCalls map[string]map[string]any,
+	msgCursor *uint64,
+	stamp string,
+) ([]storage.Change, []storage.Change, error) {
+	unpaired := st.Journal.UnpairedAssistantMsgIndices(cid)
+	if len(unpaired) == 0 {
+		return nil, nil, nil
+	}
+	pairedRefs := make(map[string]struct{})
+	for _, slot := range st.Journal.ActiveConversationMessagesMeta(cid) {
+		if slot.Meta.Role == "tool" {
+			if ref := cmp.Or(slot.Meta.CallRef, slot.Meta.CallID); ref != "" {
+				pairedRefs[ref] = struct{}{}
+			}
+		}
+	}
+
+	var receipts []storage.Change
+	var extraCallChanges []storage.Change
+	for _, pair := range unpaired {
+		msg, err := st.Journal.ReadMessageAtSeq(cid, pair[0], pair[1])
+		if err != nil {
+			return nil, nil, err
+		}
+		if msg == nil || msg["role"] != "assistant" {
+			continue
+		}
+		tcs, ok := msg["toolCalls"].([]any)
+		if !ok {
+			continue
+		}
+		msgTurnID := strField(msg, "turnId")
+		msgReqID := strField(msg, "requestId")
+		for _, rawTC := range tcs {
+			tc, ok := rawTC.(map[string]any)
+			if !ok || tc == nil {
+				continue
+			}
+			callRef := cmp.Or(strField(tc, "callRef"), strField(tc, "id"))
+			callID := cmp.Or(strField(tc, "id"), callRef)
+			name := strField(tc, "name")
+			if callRef == "" {
+				continue
+			}
+			if _, already := pairedRefs[callRef]; already {
+				continue
+			}
+			pairedRefs[callRef] = struct{}{}
+
+			callObj := settledRunningCalls[callRef]
+			fromSettled := callObj != nil
+			if callObj == nil {
+				if raw, err := st.Journal.GetRecord(records.CallKey(callRef)); err != nil {
+					return nil, nil, err
+				} else if obj, ok := raw.(map[string]any); ok {
+					callObj = obj
+				}
+			}
+
+			var receiptContent string
+			var isErr bool
+			var parts any
+			if callObj != nil && strField(callObj, "status") != "running" {
+				receiptContent = strField(callObj, "receiptContent")
+				if receiptContent == "" {
+					bounded := tools.BoundedErrorReceiptAndRecord(cmp.Or(code, "internal-error"), cmp.Or(errMsg, "Turn failed."), nil, 0)
+					receiptContent = bounded.Content
+				}
+				if b, ok := callObj["receiptIsError"].(bool); ok {
+					isErr = b
+				} else {
+					stStr := strField(callObj, "status")
+					isErr = stStr == "failed" || stStr == "not-executed"
+				}
+				if !isErr {
+					if rp, exists := callObj["receiptParts"]; exists && rp != nil {
+						parts = util.DeepCloneJSON(rp)
+					}
+				}
+				if !fromSettled {
+					if sched, ok := callObj["schedule"].(map[string]any); ok && sched != nil {
+						ack := strField(sched, "ack")
+						delivered, _ := sched["delivered"].(bool)
+						if (ack == "running" || ack == "queued") && !delivered {
+							updCall := cloneMap(callObj)
+							if us, ok := updCall["schedule"].(map[string]any); ok {
+								us["delivered"] = true
+							}
+							extraCallChanges = append(extraCallChanges, tools.CallChange(updCall))
+						}
+					}
+				}
+			} else {
+				bounded := tools.BoundedErrorReceiptAndRecord(cmp.Or(code, "internal-error"), cmp.Or(errMsg, fmt.Sprintf(`Tool %q failed because turn failed.`, name)), nil, 0)
+				receiptContent = bounded.Content
+				isErr = true
+			}
+
+			mrec := map[string]any{
+				"index":     *msgCursor,
+				"role":      "tool",
+				"content":   receiptContent,
+				"callRef":   callRef,
+				"callId":    callID,
+				"name":      name,
+				"isError":   isErr,
+				"turnId":    cmp.Or(msgTurnID, turnID),
+				"requestId": cmp.Or(msgReqID, requestID),
+				"createdAt": stamp,
+			}
+			if parts != nil {
+				mrec["parts"] = parts
+			}
+			receipts = append(receipts, storage.Change{
+				ID:    records.MessageKey(cid, *msgCursor),
+				Value: mrec,
+			})
+			*msgCursor++
+		}
+	}
+	return receipts, extraCallChanges, nil
+}
+
+func collectCancelCallsAndReceiptsLocked(
+	st *host.SessionState,
+	cid string,
+	becomesClosed bool,
+	msgCursor *uint64,
+	stamp string,
+) ([]storage.Change, []storage.Change, bool, error) {
+	ws := st.Journal.WorkingSet()
+	pairedRefs := make(map[string]struct{})
+	for _, slot := range st.Journal.ActiveConversationMessagesMeta(cid) {
+		if slot.Meta.Role == "tool" {
+			if ref := cmp.Or(slot.Meta.CallRef, slot.Meta.CallID); ref != "" {
+				pairedRefs[ref] = struct{}{}
+			}
+		}
+	}
+
+	type unpairedDecl struct {
+		callRef   string
+		callID    string
+		name      string
+		turnID    string
+		requestID string
+	}
+	var unpairedDecls []unpairedDecl
+	callIDByRef := make(map[string]string)
+
+	for _, pair := range st.Journal.UnpairedAssistantMsgIndices(cid) {
+		msg, err := st.Journal.ReadMessageAtSeq(cid, pair[0], pair[1])
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if msg == nil {
+			continue
+		}
+		msgTurnID := strField(msg, "turnId")
+		msgReqID := strField(msg, "requestId")
+		if tcs, ok := msg["toolCalls"].([]any); ok {
+			for _, rawTC := range tcs {
+				tc, ok := rawTC.(map[string]any)
+				if !ok || tc == nil {
+					continue
+				}
+				cref := cmp.Or(strField(tc, "callRef"), strField(tc, "id"))
+				cidVal := cmp.Or(strField(tc, "id"), cref)
+				name := strField(tc, "name")
+				if cref == "" {
+					continue
+				}
+				callIDByRef[cref] = cidVal
+				if _, paired := pairedRefs[cref]; !paired {
+					unpairedDecls = append(unpairedDecls, unpairedDecl{
+						callRef:   cref,
+						callID:    cidVal,
+						name:      name,
+						turnID:    msgTurnID,
+						requestID: msgReqID,
+					})
+				}
+			}
+		}
+	}
+
+	settleRunningCall := func(call map[string]any) (updCall map[string]any, receipt string) {
+		name := strField(call, "name")
+		dispatchStarted, _ := call["dispatchStarted"].(bool)
+		var def *definitions.ToolDefinition
+		if st.Surface != nil {
+			def = st.Surface.RegisteredTools[name]
+			if def == nil {
+				def = st.Surface.CoreTools[name]
+			}
+		}
+		notStarted := !dispatchStarted
+		isUncertain := !notStarted && (def == nil || (!def.Idempotent && def.System == ""))
+		code := "cancelled"
+		status := "failed"
+		if notStarted {
+			status = "not-executed"
+		}
+		var msg string
+		if isUncertain {
+			code = "result-unknown"
+			if becomesClosed {
+				msg = fmt.Sprintf(`Tool %q cancelled because conversation closed after dispatch started; external effect is uncertain.`, name)
+			} else {
+				msg = fmt.Sprintf(`Tool %q cancelled after dispatch started; external effect is uncertain.`, name)
+			}
+		} else if becomesClosed {
+			msg = fmt.Sprintf(`Tool %q cancelled because conversation closed.`, name)
+		} else {
+			msg = fmt.Sprintf(`Tool %q cancelled.`, name)
+		}
+		bounded := tools.BoundedErrorReceiptAndRecord(code, msg, nil, 0)
+		receipt = bounded.Content
+		errObj := cloneMap(bounded.Error)
+		if isUncertain {
+			errObj["effectUncertain"] = true
+		}
+
+		updCall = cloneMap(call)
+		updCall["status"] = status
+		updCall["receiptContent"] = receipt
+		updCall["receiptIsError"] = true
+		if isUncertain {
+			updCall["effectUncertain"] = true
+		}
+		updCall["error"] = errObj
+		if sched, ok := updCall["schedule"].(map[string]any); ok && sched != nil && strField(sched, "ack") != "" {
+			sched["delivered"] = true
+		}
+		return updCall, receipt
+	}
+
+	buildReceiptMsg := func(idx uint64, callRef, callID, name, content string, parts any, isErr bool, turnID, reqID string) map[string]any {
+		m := map[string]any{
+			"index":     idx,
+			"role":      "tool",
+			"content":   content,
+			"callRef":   callRef,
+			"callId":    callID,
+			"name":      name,
+			"isError":   isErr,
+			"createdAt": stamp,
+		}
+		if parts != nil {
+			m["parts"] = parts
+		}
+		if turnID != "" {
+			m["turnId"] = turnID
+		}
+		if reqID != "" {
+			m["requestId"] = reqID
+		}
+		return m
+	}
+
+	var pairedReceipts []storage.Change
+	var callChanges []storage.Change
+	hadBusiness := false
+	processedCallRefs := make(map[string]struct{}, len(unpairedDecls))
+
+	for _, decl := range unpairedDecls {
+		processedCallRefs[decl.callRef] = struct{}{}
+		rawCall, _ := ws[records.CallKey(decl.callRef)].(map[string]any)
+		if rawCall == nil {
+			if loaded, err := st.Journal.GetRecord(records.CallKey(decl.callRef)); err == nil {
+				rawCall, _ = loaded.(map[string]any)
+			}
+		}
+
+		if rawCall == nil {
+			cancelMsg := fmt.Sprintf(`Tool %q cancelled.`, decl.name)
+			if becomesClosed {
+				cancelMsg = fmt.Sprintf(`Tool %q cancelled because conversation closed.`, decl.name)
+			}
+			receipt := tools.BoundedErrorReceiptAndRecord("cancelled", cancelMsg, nil, 0).Content
+			pairedReceipts = append(pairedReceipts, storage.Change{
+				ID:    records.MessageKey(cid, *msgCursor),
+				Value: buildReceiptMsg(*msgCursor, decl.callRef, decl.callID, decl.name, receipt, nil, true, decl.turnID, decl.requestID),
+			})
+			*msgCursor++
+			pairedRefs[decl.callRef] = struct{}{}
+			hadBusiness = true
+			continue
+		}
+
+		if strField(rawCall, "status") == "running" {
+			updCall, receipt := settleRunningCall(rawCall)
+			callChanges = append(callChanges, storage.Change{
+				ID:    records.CallKey(decl.callRef),
+				Value: updCall,
+			})
+			pairedReceipts = append(pairedReceipts, storage.Change{
+				ID: records.MessageKey(cid, *msgCursor),
+				Value: buildReceiptMsg(
+					*msgCursor, decl.callRef, decl.callID, cmp.Or(strField(rawCall, "name"), decl.name),
+					receipt, nil, true,
+					cmp.Or(strField(rawCall, "turnId"), decl.turnID),
+					cmp.Or(strField(rawCall, "requestId"), decl.requestID),
+				),
+			})
+			*msgCursor++
+			pairedRefs[decl.callRef] = struct{}{}
+			hadBusiness = true
+			continue
+		}
+
+		receipt := strField(rawCall, "receiptContent")
+		if receipt == "" {
+			cancelMsg := fmt.Sprintf(`Tool %q cancelled.`, cmp.Or(strField(rawCall, "name"), decl.name))
+			if becomesClosed {
+				cancelMsg = fmt.Sprintf(`Tool %q cancelled because conversation closed.`, cmp.Or(strField(rawCall, "name"), decl.name))
+			}
+			receipt = tools.BoundedErrorReceiptAndRecord("cancelled", cancelMsg, nil, 0).Content
+		}
+		isErr := strField(rawCall, "status") != "succeeded"
+		if b, ok := rawCall["receiptIsError"].(bool); ok {
+			isErr = b
+		}
+		var parts any
+		if !isErr {
+			if rp, exists := rawCall["receiptParts"]; exists && rp != nil {
+				parts = util.DeepCloneJSON(rp)
+			}
+		}
+		if sched, ok := rawCall["schedule"].(map[string]any); ok && sched != nil && strField(sched, "ack") != "" {
+			if deliv, _ := sched["delivered"].(bool); !deliv {
+				updCall := cloneMap(rawCall)
+				if us, ok := updCall["schedule"].(map[string]any); ok {
+					us["delivered"] = true
+				}
+				callChanges = append(callChanges, storage.Change{
+					ID:    records.CallKey(decl.callRef),
+					Value: updCall,
+				})
+			}
+		}
+		pairedReceipts = append(pairedReceipts, storage.Change{
+			ID: records.MessageKey(cid, *msgCursor),
+			Value: buildReceiptMsg(
+				*msgCursor, decl.callRef, decl.callID, cmp.Or(strField(rawCall, "name"), decl.name),
+				receipt, parts, isErr,
+				cmp.Or(strField(rawCall, "turnId"), decl.turnID),
+				cmp.Or(strField(rawCall, "requestId"), decl.requestID),
+			),
+		})
+		*msgCursor++
+		pairedRefs[decl.callRef] = struct{}{}
+		hadBusiness = true
+	}
+
+	// Stray running `call:*` records belonging to cid not listed in unpairedDecls.
+	for _, key := range slices.Sorted(maps.Keys(ws)) {
+		if !strings.HasPrefix(key, records.CallPrefix) {
+			continue
+		}
+		cref := strings.TrimPrefix(key, records.CallPrefix)
+		if _, done := processedCallRefs[cref]; done {
+			continue
+		}
+		callObj, ok := ws[key].(map[string]any)
+		if !ok || callObj == nil {
+			continue
+		}
+		if strField(callObj, "conversationId") != cid || strField(callObj, "status") != "running" {
+			continue
+		}
+		updCall, receipt := settleRunningCall(callObj)
+		callChanges = append(callChanges, storage.Change{
+			ID:    key,
+			Value: updCall,
+		})
+		if _, paired := pairedRefs[cref]; !paired {
+			cidVal := cmp.Or(callIDByRef[cref], strField(callObj, "callId"), cref)
+			if sched, ok := callObj["schedule"].(map[string]any); ok && sched != nil {
+				cidVal = cmp.Or(callIDByRef[cref], strField(callObj, "callId"), strField(sched, "callId"), cref)
+			}
+			pairedReceipts = append(pairedReceipts, storage.Change{
+				ID: records.MessageKey(cid, *msgCursor),
+				Value: buildReceiptMsg(
+					*msgCursor, cref, cidVal, strField(callObj, "name"),
+					receipt, nil, true, strField(callObj, "turnId"), strField(callObj, "requestId"),
+				),
+			})
+			*msgCursor++
+			pairedRefs[cref] = struct{}{}
+		}
+		hadBusiness = true
+	}
+
+	return pairedReceipts, callChanges, hadBusiness, nil
+}
 
 func (d *ConversationTurnDriver) shouldPreemptCompletionGate(ctx context.Context) bool {
 	if ctx.Err() != nil {
@@ -1315,9 +2275,15 @@ func resolveEffectiveSettlePolicy(
 		maxBounces = *profile.Completion.MaxSettleBounces
 	}
 	if ab := mapField(conv, "activeBinding"); ab != nil {
-		if p := strField(ab, "settlePreset"); p != "" {
-			if presetFn, ok := profile.Completion.SettlePresets[p]; ok && presetFn != nil {
-				return p, presetFn, maxBounces
+		if rawPreset, hasPreset := ab["settlePreset"]; hasPreset {
+			if rawPreset == nil {
+				// Explicit `settlePreset: nil` disables profile default `OnBeforeSettle`.
+				return "", nil, maxBounces
+			}
+			if p, ok := rawPreset.(string); ok && p != "" {
+				if presetFn, ok := profile.Completion.SettlePresets[p]; ok && presetFn != nil {
+					return p, presetFn, maxBounces
+				}
 			}
 		}
 	}
@@ -1384,6 +2350,14 @@ func buildTaskBoardSettleReminderEvent(rem *taskboard.SettleReminder, stamp stri
 	}
 }
 
+type completionSettleFeedbackPayload struct {
+	Action      string `json:"action"`
+	Feedback    string `json:"feedback"`
+	BounceCount int    `json:"bounceCount"`
+	MaxBounces  int    `json:"maxBounces"`
+	Preset      string `json:"preset,omitempty"`
+}
+
 func buildCompletionSettleFeedbackEvent(
 	feedback string,
 	bounceCount int,
@@ -1402,25 +2376,24 @@ func buildCompletionSettleFeedbackEvent(
 	if preset != "" {
 		meta["preset"] = preset
 	}
+	payload := completionSettleFeedbackPayload{
+		Action:      "continue",
+		Feedback:    feedback,
+		BounceCount: bounceCount,
+		MaxBounces:  maxBounces,
+		Preset:      preset,
+	}
+	content := feedback
+	if raw, err := util.MarshalNoEscape(payload); err == nil {
+		content = string(raw)
+	}
 	return map[string]any{
 		"role":      "event",
 		"event":     records.EventCompletionSettleFeedback,
-		"content":   feedback,
+		"content":   content,
 		"meta":      meta,
 		"createdAt": stamp,
 	}
-}
-
-func truncateDelegationSummary(text string) string {
-	trimmed := strings.TrimSpace(text)
-	if len(trimmed) <= 1024 {
-		return trimmed
-	}
-	runes := []rune(trimmed)
-	if len(runes) <= 512 {
-		return trimmed
-	}
-	return string(runes[:512]) + "..."
 }
 
 func mergeStringSets(a, b map[string]struct{}) map[string]struct{} {

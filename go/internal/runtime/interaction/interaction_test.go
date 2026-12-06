@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1411,5 +1412,239 @@ func TestRecoveryArmPendingTimersExtraChangesAndAwaitCancellation(t *testing.T) 
 		}
 	case <-time.After(time.Second):
 		t.Fatal("AwaitResolution did not unblock on ch.Close()")
+	}
+}
+
+// ==================== 8. Wave 1C Regression Tests (B-P0-2, B-P2-1, B-P2-2) ====================
+
+func TestAwaitResolutionNoLivelockOnClosingOverdueInteraction(t *testing.T) {
+	ctx := t.Context()
+	fakeClock := newTestFakeClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
+	restore := util.UseClock(fakeClock)
+	defer restore()
+
+	core, prof := newTestSessionCore(t, &definitions.HumanInteractionOptions{AllowAskUser: true})
+	ch := NewInteractionChannel(core, nil)
+	defer ch.Close()
+
+	rec, err := ch.OpenPending(ctx, OpenInteractionRequest{
+		ConversationID: "main",
+		TurnID:         "t-overdue",
+		CallRef:        "c-overdue",
+		Kind:           records.InteractionKindAskUser,
+		Payload:        map[string]any{"question": "Proceed?"},
+		TimeoutMS:      u64Ptr(1_000),
+		Profile:        prof,
+	})
+	if err != nil {
+		t.Fatalf("OpenPending: %v", err)
+	}
+
+	// Activate close barrier on "main", then advance clock past ExpiresAt so expireOne returns (nil, nil).
+	releaseBarrier := core.EnterCloseBarrier([]string{"main"})
+	defer releaseBarrier()
+	fakeClock.Advance(5 * time.Second)
+	if !util.Expired(rec.ExpiresAt) {
+		t.Fatalf("expected interaction to be overdue")
+	}
+
+	// 1) AwaitResolution with cancellable ctx blocks cleanly (no livelock) and exits on ctx cancel.
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := ch.AwaitResolution(waitCtx, rec.InteractionID)
+		cancelDone <- err
+	}()
+
+	// 2) Second AwaitResolution waits for the close barrier to commit cancellation.
+	settledCh := make(chan *records.InteractionRecord, 1)
+	settledErrCh := make(chan error, 1)
+	go func() {
+		r, err := ch.AwaitResolution(ctx, rec.InteractionID)
+		if err != nil {
+			settledErrCh <- err
+			return
+		}
+		settledCh <- r
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancelWait()
+	select {
+	case err := <-cancelDone:
+		if !errors.IsCode(err, "cancelled") {
+			t.Fatalf("expected 499 cancelled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("AwaitResolution did not unblock promptly on ctx cancel")
+	}
+
+	// Commit close-barrier cancellation -> second AwaitResolution wakes with status=cancelled.
+	if err := core.WithState(ctx, func(st *host.SessionState) error {
+		var changes []storage.Change
+		CancelByConversationsLocked(st, map[string]struct{}{"main": {}}, "conversation-closing", &changes)
+		_, err := core.CommitWithTimelineLocked(st, changes, host.CommitOptions{})
+		return err
+	}); err != nil {
+		t.Fatalf("commit cancel: %v", err)
+	}
+
+	select {
+	case err := <-settledErrCh:
+		t.Fatalf("second AwaitResolution error: %v", err)
+	case r := <-settledCh:
+		if r == nil || r.Status != records.InteractionStatusCancelled {
+			t.Fatalf("expected cancelled interaction, got %+v", r)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second AwaitResolution did not wake on close-barrier cancellation")
+	}
+}
+
+func TestAskUserResolutionValidationEdgeCases(t *testing.T) {
+	ctx := t.Context()
+	core, prof := newTestSessionCore(t, &definitions.HumanInteractionOptions{AllowAskUser: true})
+	ch := NewInteractionChannel(core, nil)
+	defer ch.Close()
+
+	openQuestion := func(callRef string, multiSelect, allowFreeText bool) *records.InteractionRecord {
+		t.Helper()
+		rec, err := ch.OpenPending(ctx, OpenInteractionRequest{
+			ConversationID: "main",
+			TurnID:         "t-val",
+			CallRef:        callRef,
+			Kind:           records.InteractionKindAskUser,
+			Payload: map[string]any{
+				"question": "Pick target",
+				"options": []any{
+					map[string]any{"id": "staging", "label": "Staging"},
+					map[string]any{"id": "prod", "label": "Production"},
+				},
+				"multiSelect":   multiSelect,
+				"allowFreeText": allowFreeText,
+			},
+			Profile: prof,
+		})
+		if err != nil {
+			t.Fatalf("OpenPending %s: %v", callRef, err)
+		}
+		return rec
+	}
+
+	// Case A: allowFreeText=false, multiSelect=false.
+	recStrict := openQuestion("c-strict", false, false)
+	rejectCases := []records.InteractionResolution{
+		{"answer": "   "},
+		{"answer": "   ", "selectedOptionIds": []string{}},
+		{"answer": "", "selected": []string{}},
+		{"selectedOptionIds": []string{}},
+		{"answer": "custom text", "selectedOptionIds": []string{"staging"}},
+		{"answer": "custom text", "data": map[string]any{"k": 1}},
+		{"selectedOption": "staging", "selectedOptionIds": []string{"prod"}},
+		{"selectedOption": "staging", "selected": []string{"prod"}},
+		{"selectedOptionIds": []string{"staging", "prod"}},
+	}
+	for i, bad := range rejectCases {
+		if _, err := ch.Resolve(ctx, recStrict.InteractionID, bad); !errors.IsCode(err, "invalid-interaction-resolution") {
+			t.Fatalf("strict case %d (%v): expected 400 invalid-interaction-resolution, got %v", i, bad, err)
+		}
+	}
+
+	// Duplicate single option + whitespace-only answer MUST canonicalize/deduplicate BEFORE multiSelect check and succeed!
+	resolvedStrict, err := ch.Resolve(ctx, recStrict.InteractionID, records.InteractionResolution{
+		"answer":            "   ",
+		"selectedOption":    "staging",
+		"selectedOptionIds": []string{"staging", "staging"},
+	})
+	if err != nil {
+		t.Fatalf("expected deduplicated single option to pass: %v", err)
+	}
+	if _, hasAns := resolvedStrict.Resolution["answer"]; hasAns {
+		t.Fatalf("whitespace-only answer should be omitted from normalized resolution: %+v", resolvedStrict.Resolution)
+	}
+	gotIDs, ok := resolvedStrict.Resolution["selectedOptionIds"].([]any)
+	if !ok {
+		if strIDs, okStr := resolvedStrict.Resolution["selectedOptionIds"].([]string); okStr {
+			if len(strIDs) != 1 || strIDs[0] != "staging" {
+				t.Fatalf("expected deduplicated [staging], got %v", strIDs)
+			}
+		} else {
+			t.Fatalf("expected selectedOptionIds, got %#v", resolvedStrict.Resolution)
+		}
+	} else if len(gotIDs) != 1 || gotIDs[0] != "staging" {
+		t.Fatalf("expected deduplicated [staging], got %v", gotIDs)
+	}
+
+	// Case B: allowFreeText=true, multiSelect=true -> empty answer + empty selectedOptionIds still rejected,
+	// while duplicate multi-select options deduplicate cleanly preserving order.
+	recMulti := openQuestion("c-multi", true, true)
+	if _, err := ch.Resolve(ctx, recMulti.InteractionID, records.InteractionResolution{
+		"answer":            " \t\n ",
+		"selectedOptionIds": []string{},
+	}); !errors.IsCode(err, "invalid-interaction-resolution") {
+		t.Fatalf("expected 400 invalid-interaction-resolution for whitespace answer + empty selectedOptionIds, got %v", err)
+	}
+	resolvedMulti, err := ch.Resolve(ctx, recMulti.InteractionID, records.InteractionResolution{
+		"selectedOptionIds": []string{"prod", "staging", "prod"},
+		"answer":            "both please",
+	})
+	if err != nil {
+		t.Fatalf("expected multiSelect resolve to pass: %v", err)
+	}
+	if resolvedMulti.Resolution["answer"] != "both please" {
+		t.Fatalf("expected answer preserved, got %+v", resolvedMulti.Resolution)
+	}
+	wantOrder := []string{"prod", "staging"}
+	switch ids := resolvedMulti.Resolution["selectedOptionIds"].(type) {
+	case []string:
+		if !slices.Equal(ids, wantOrder) {
+			t.Fatalf("expected deduplicated %v, got %v", wantOrder, ids)
+		}
+	case []any:
+		if len(ids) != 2 || ids[0] != "prod" || ids[1] != "staging" {
+			t.Fatalf("expected deduplicated %v, got %v", wantOrder, ids)
+		}
+	default:
+		t.Fatalf("unexpected selectedOptionIds type: %#v", resolvedMulti.Resolution["selectedOptionIds"])
+	}
+}
+
+func TestOpenPendingHugeSafeIntTimeoutDoesNotExpireImmediately(t *testing.T) {
+	ctx := t.Context()
+	core, prof := newTestSessionCore(t, &definitions.HumanInteractionOptions{AllowAskUser: true})
+	ch := NewInteractionChannel(core, nil)
+	defer ch.Close()
+
+	huge := util.MaxSafeInt
+	rec, err := ch.OpenPending(ctx, OpenInteractionRequest{
+		ConversationID: "main",
+		TurnID:         "t-huge",
+		CallRef:        "c-huge",
+		Kind:           records.InteractionKindAskUser,
+		Payload:        map[string]any{"question": "Long wait?"},
+		TimeoutMS:      &huge,
+		Profile:        prof,
+	})
+	if err != nil {
+		t.Fatalf("OpenPending huge timeout: %v", err)
+	}
+	if rec.ExpiresAt != maxRFC3339ISO {
+		t.Fatalf("expected capped ExpiresAt %q, got %q", maxRFC3339ISO, rec.ExpiresAt)
+	}
+	if util.Expired(rec.ExpiresAt) {
+		t.Fatalf("huge safe-int timeout MUST NOT be expired immediately: %q", rec.ExpiresAt)
+	}
+	if step := remainingStepDuration(rec.ExpiresAt); step <= 0 {
+		t.Fatalf("expected positive remainingStepDuration, got %v", step)
+	}
+
+	// Give background expiry timer a chance to run; interaction MUST remain pending!
+	time.Sleep(40 * time.Millisecond)
+	fetched, err := ch.Get(ctx, rec.InteractionID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if fetched.Status != records.InteractionStatusPending {
+		t.Fatalf("brand-new huge-timeout interaction expired prematurely: %+v", fetched)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
@@ -128,26 +129,48 @@ func hexNibble(b byte) (byte, bool) {
 	}
 }
 
-func validateUserinfoPercentEncoding(rawUserinfo string) bool {
-	decoded := make([]byte, 0, len(rawUserinfo))
-	for i := 0; i < len(rawUserinfo); {
-		if rawUserinfo[i] == '%' {
-			if i+2 >= len(rawUserinfo) {
-				return false
+func decodeStrictUserinfoComponent(raw string) (string, bool) {
+	decoded := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] == '%' {
+			if i+2 >= len(raw) {
+				return "", false
 			}
-			hi, ok1 := hexNibble(rawUserinfo[i+1])
-			lo, ok2 := hexNibble(rawUserinfo[i+2])
+			hi, ok1 := hexNibble(raw[i+1])
+			lo, ok2 := hexNibble(raw[i+2])
 			if !ok1 || !ok2 {
-				return false
+				return "", false
 			}
 			decoded = append(decoded, (hi<<4)|lo)
 			i += 3
 		} else {
-			decoded = append(decoded, rawUserinfo[i])
+			decoded = append(decoded, raw[i])
 			i++
 		}
 	}
-	return utf8.Valid(decoded)
+	if !utf8.Valid(decoded) {
+		return "", false
+	}
+	return string(decoded), true
+}
+
+func parseStrictUserinfo(rawUserinfo string) (*url.Userinfo, bool) {
+	if rawUserinfo == "" || strings.IndexByte(rawUserinfo, '@') >= 0 {
+		return nil, false
+	}
+	if rawUser, rawPass, hasColon := strings.Cut(rawUserinfo, ":"); hasColon {
+		user, ok1 := decodeStrictUserinfoComponent(rawUser)
+		pass, ok2 := decodeStrictUserinfoComponent(rawPass)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		return url.UserPassword(user, pass), true
+	}
+	user, ok := decodeStrictUserinfoComponent(rawUserinfo)
+	if !ok {
+		return nil, false
+	}
+	return url.User(user), true
 }
 
 func parsePortStrict(s string) (int, bool) {
@@ -162,23 +185,24 @@ func parsePortStrict(s string) (int, bool) {
 }
 
 // ValidateProxyURL strictly validates a proxy URL string (`http://` or `https://` only,
-// non-empty host, valid `%XX` UTF-8 userinfo, empty or `/` raw path, no `?query`/`#fragment`,
+// non-empty host, valid `%XX` or raw UTF-8 userinfo, empty or `/` raw path, no `?query`/`#fragment`,
 // no whitespace/control/backslash characters, valid non-zero port if present).
 func ValidateProxyURL(raw, field string) (*url.URL, error) {
-	if raw == "" {
+	if raw == "" || !utf8.ValidString(raw) {
 		return nil, invalidProxy(field)
 	}
-	for i := range len(raw) {
-		b := raw[i]
-		if b <= 0x20 || b == 0x7f || b == '\\' {
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r) {
 			return nil, invalidProxy(field)
 		}
 	}
-	var afterScheme string
+	var schemeLower, afterScheme string
 	switch {
 	case len(raw) >= 7 && strings.EqualFold(raw[:7], "http://"):
+		schemeLower = "http"
 		afterScheme = raw[7:]
 	case len(raw) >= 8 && strings.EqualFold(raw[:8], "https://"):
+		schemeLower = "https"
 		afterScheme = raw[8:]
 	default:
 		return nil, invalidProxy(field)
@@ -197,11 +221,14 @@ func ValidateProxyURL(raw, field string) (*url.URL, error) {
 		return nil, invalidProxy(field)
 	}
 	rawHostPort := rawAuthority
+	var parsedUser *url.Userinfo
 	if at := strings.LastIndexByte(rawAuthority, '@'); at >= 0 {
 		rawUserinfo := rawAuthority[:at]
-		if !validateUserinfoPercentEncoding(rawUserinfo) {
+		uinfo, ok := parseStrictUserinfo(rawUserinfo)
+		if !ok {
 			return nil, invalidProxy(field)
 		}
+		parsedUser = uinfo
 		rawHostPort = rawAuthority[at+1:]
 	}
 	if rawHostPort == "" {
@@ -209,11 +236,12 @@ func ValidateProxyURL(raw, field string) (*url.URL, error) {
 	}
 	if strings.HasPrefix(rawHostPort, "[") {
 		closeIdx := strings.IndexByte(rawHostPort, ']')
-		if closeIdx < 0 {
+		if closeIdx <= 1 {
 			return nil, invalidProxy(field)
 		}
 		ipStr := rawHostPort[1:closeIdx]
-		if _, err := netip.ParseAddr(ipStr); err != nil {
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
 			return nil, invalidProxy(field)
 		}
 		rest := rawHostPort[closeIdx+1:]
@@ -230,21 +258,21 @@ func ValidateProxyURL(raw, field string) (*url.URL, error) {
 		if strings.ContainsAny(rawHostPort, "[]") {
 			return nil, invalidProxy(field)
 		}
-		if _, portStr, hasColon := strings.Cut(rawHostPort, ":"); hasColon {
+		if hostPart, portStr, hasColon := strings.Cut(rawHostPort, ":"); hasColon {
+			if hostPart == "" || strings.Contains(portStr, ":") {
+				return nil, invalidProxy(field)
+			}
 			if _, ok := parsePortStrict(portStr); !ok {
 				return nil, invalidProxy(field)
 			}
 		}
 	}
 
-	parsed, err := url.Parse(raw)
+	parsed, err := url.Parse(schemeLower + "://" + rawHostPort + rawTail)
 	if err != nil {
 		return nil, invalidProxy(field)
 	}
-	schemeLower := strings.ToLower(parsed.Scheme)
-	if schemeLower != "http" && schemeLower != "https" {
-		return nil, invalidProxy(field)
-	}
+	parsed.User = parsedUser
 	parsed.Scheme = schemeLower
 	if parsed.Hostname() == "" {
 		return nil, invalidProxy(field)
@@ -677,8 +705,24 @@ func DefaultDirectClient() *http.Client {
 	return defaultDirectClientOnce()
 }
 
-// BuildHTTPClient eagerly validates cfg (returning 400 invalid-proxy on invalid custom settings)
-// and builds a pooled *http.Client with redirects disabled:
+func rejectNonZeroCustomProxy(c CustomProxyConfig) error {
+	switch {
+	case c.URL != "":
+		return invalidProxy("url")
+	case c.HTTPProxy != "":
+		return invalidProxy("http")
+	case c.HTTPSProxy != "":
+		return invalidProxy("https")
+	case len(c.NoProxy) > 0:
+		return invalidProxy("noProxy")
+	default:
+		return nil
+	}
+}
+
+// BuildHTTPClient eagerly validates cfg (returning 400 invalid-proxy on invalid custom settings
+// or non-zero Custom fields in ProxyNone/ProxyEnv/empty modes) and builds a pooled *http.Client
+// with redirects disabled:
 //   - ProxyNone (or empty Mode): ignores all environment variables and OS proxies.
 //   - ProxyEnv: resolves env vars per request and fails closed on unsupported schemes (e.g. socks5://).
 //   - ProxyCustom: enforces validated HTTP/HTTPS proxy URLs and unified NoProxy bypass rules.
@@ -689,6 +733,9 @@ func BuildHTTPClient(cfg ProxyConfig) (*http.Client, error) {
 	}
 	switch mode {
 	case ProxyNone:
+		if err := rejectNonZeroCustomProxy(cfg.Custom); err != nil {
+			return nil, err
+		}
 		tr := cloneBaseTransport()
 		tr.Proxy = nil
 		return &http.Client{
@@ -696,6 +743,9 @@ func BuildHTTPClient(cfg ProxyConfig) (*http.Client, error) {
 			CheckRedirect: noAutoRedirect,
 		}, nil
 	case ProxyEnv:
+		if err := rejectNonZeroCustomProxy(cfg.Custom); err != nil {
+			return nil, err
+		}
 		tr := cloneBaseTransport()
 		tr.Proxy = func(r *http.Request) (*url.URL, error) {
 			return ResolveEnvProxy(r.URL)

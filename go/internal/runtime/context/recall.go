@@ -263,16 +263,24 @@ func RenderVerbatimMessages(messages []map[string]any) []map[string]any {
 	return out
 }
 
-// ParseRecallArguments parses and validates coordinate-based `recall_context` arguments
-// (`startUnitId`, `endUnitId`, optional trimmed `question`).
+// ParseRecallArguments strictly parses and validates coordinate-based `recall_context` arguments
+// (`{ startUnitId, endUnitId, question? }`), rejecting unknown keys or invalid field types/values
+// with `400 invalid-arguments`. An omitted or whitespace-only `question` normalizes to `""`
+// (pure coordinate/range verbatim mode with zero model sampling).
 func ParseRecallArguments(raw map[string]any) (startUnitID, endUnitID, question string, err error) {
 	if raw == nil {
 		return "", "", "", errors.NewService("invalid-arguments", 400, "", nil)
 	}
+	if err := util.OnlyKeys(raw, []string{"startUnitId", "endUnitId", "question"}, "invalid-arguments"); err != nil {
+		return "", "", "", err
+	}
 	startID, okS := raw["startUnitId"].(string)
+	if !okS || strings.TrimSpace(startID) == "" {
+		return "", "", "", errors.NewService("invalid-arguments", 400, "", map[string]any{"field": "startUnitId"})
+	}
 	endID, okE := raw["endUnitId"].(string)
-	if !okS || startID == "" || !okE || endID == "" {
-		return "", "", "", errors.NewService("invalid-arguments", 400, "", nil)
+	if !okE || strings.TrimSpace(endID) == "" {
+		return "", "", "", errors.NewService("invalid-arguments", 400, "", map[string]any{"field": "endUnitId"})
 	}
 	if qRaw, exists := raw["question"]; exists && qRaw != nil {
 		qs, ok := qRaw.(string)
@@ -282,6 +290,95 @@ func ParseRecallArguments(raw map[string]any) (startUnitID, endUnitID, question 
 		question = strings.TrimSpace(qs)
 	}
 	return startID, endID, question, nil
+}
+
+// BuildVerbatimRecallExcerpt deterministically extracts and projects the verbatim RecallResult
+// (`Mode: "verbatim"`, `Synthesized: false`, zero model sampling) for the inclusive physical unit
+// coordinate range `[startUnitID .. endUnitID]` over indexed messages and optional compactionView.
+//
+// Returns the verbatim RecallResult and its compact canonical JSON message serialization.
+// Rejects unknown or empty ranges with `404 recall-not-found` and inverted physical ranges
+// (`endEnd < startStart`) with `400 invalid-arguments` (`reason: "inverted-unit-range"`).
+func BuildVerbatimRecallExcerpt(
+	startUnitID string,
+	endUnitID string,
+	indexed []IndexedMessage,
+	compactionView *records.CompactionViewRecord,
+) (RecallResult, string, error) {
+	units, _, _ := BuildLogicalUnits(indexed, compactionView)
+
+	lookupRange := func(unitID string) (uint64, uint64, bool) {
+		for _, u := range units {
+			if u.UnitID == unitID {
+				return u.StartMsgIndex, u.EndMsgIndex, true
+			}
+			if r, found := u.UnitRanges[unitID]; found {
+				return r[0], r[1], true
+			}
+		}
+		return 0, 0, false
+	}
+
+	startStart, _, okS := lookupRange(startUnitID)
+	_, endEnd, okE := lookupRange(endUnitID)
+	if !okS || !okE {
+		return RecallResult{}, "", errors.NewService("recall-not-found", 404, "", map[string]any{
+			"startUnitId": startUnitID,
+			"endUnitId":   endUnitID,
+		})
+	}
+	if endEnd < startStart {
+		return RecallResult{}, "", errors.NewService("invalid-arguments", 400, "", map[string]any{
+			"reason":      "inverted-unit-range",
+			"startUnitId": startUnitID,
+			"endUnitId":   endUnitID,
+		})
+	}
+
+	type idxMsg struct {
+		idx uint64
+		msg map[string]any
+	}
+	matched := make([]idxMsg, 0, len(indexed))
+	for _, im := range indexed {
+		if im.Message == nil {
+			continue
+		}
+		idx := msgIndexOf(im)
+		if idx >= startStart && idx <= endEnd {
+			matched = append(matched, idxMsg{idx: idx, msg: im.Message})
+		}
+	}
+	if len(matched) == 0 {
+		return RecallResult{}, "", errors.NewService("recall-not-found", 404, "", map[string]any{
+			"startUnitId": startUnitID,
+			"endUnitId":   endUnitID,
+		})
+	}
+
+	slices.SortFunc(matched, func(a, b idxMsg) int {
+		return cmp.Compare(a.idx, b.idx)
+	})
+	rawSlice := make([]map[string]any, len(matched))
+	for i, item := range matched {
+		rawSlice[i] = item.msg
+	}
+
+	verbatim := RenderVerbatimMessages(rawSlice)
+	encoded, err := util.MarshalNoEscape(verbatim)
+	if err != nil {
+		return RecallResult{}, "", err
+	}
+
+	return RecallResult{
+		Mode:          "verbatim",
+		StartUnitID:   startUnitID,
+		EndUnitID:     endUnitID,
+		StartMsgIndex: startStart,
+		EndMsgIndex:   endEnd,
+		Messages:      verbatim,
+		Synthesized:   false,
+	}, string(encoded), nil
 }
 
 func recallResultToMap(res RecallResult) map[string]any {

@@ -537,7 +537,27 @@ func TestMarkObservedDelegationsBoundary(t *testing.T) {
 			t.Fatalf("expected 0 changes when target moved to newer turn, got %d (err=%v)", len(chNoMatch), err)
 		}
 
-		// Target shows exact settled turn "t-c1-done" -> MUST mark observedByDelegator = true!
+		// Delegation settled while queued (TargetTurnID == nil) MUST NOT be marked observed
+		// even when target is idle/paused/closed (must wait for BoundaryCommit delegation_settled).
+		_, err = env.core.CommitWithTimelineLocked(st, []storage.Change{{
+			ID: records.DelegationKey("d-queued-settled"),
+			Value: records.DelegationRecord{
+				DelegationRef:           "d-queued-settled",
+				Kind:                    records.DelegationKindDelegate,
+				DelegatorConversationID: "main",
+				DelegatorTurnID:         "t-main",
+				TargetConversationID:    "c1",
+				TargetTurnID:            nil,
+				Status:                  records.DelegationStatusCancelled,
+				CreatedAt:               stamp,
+				SettledAt:               &stamp,
+			},
+		}}, host.CommitOptions{})
+		if err != nil {
+			return err
+		}
+
+		// Target shows exact settled turn "t-c1-done" -> marks ONLY d-obs (NOT d-queued-settled)!
 		chMatch, err := MarkObservedDelegationsChanges(st.Journal, "main", "t-main", []ObserveItem{{
 			ConversationID: "c1",
 			Lifecycle:      "idle",
@@ -545,11 +565,43 @@ func TestMarkObservedDelegationsBoundary(t *testing.T) {
 			LastTurnStatus: "completed",
 		}})
 		if err != nil || len(chMatch) != 1 {
-			t.Fatalf("expected 1 observed change, got %d (err=%v)", len(chMatch), err)
+			t.Fatalf("expected exactly 1 observed change (d-obs only, not nil targetTurnId), got %d (err=%v)", len(chMatch), err)
+		}
+		if chMatch[0].ID != records.DelegationKey("d-obs") {
+			t.Fatalf("expected d-obs marked, got %s", chMatch[0].ID)
 		}
 		upd := chMatch[0].Value.(map[string]any)
 		if obs, _ := upd["observedByDelegator"].(bool); !obs {
 			t.Fatalf("expected observedByDelegator == true, got %v", upd["observedByDelegator"])
+		}
+
+		// Paused target whose running turn matches TargetTurnID MUST also match (WUNTRACED paused delegation)!
+		tPaused := "t-c1-paused"
+		_, err = env.core.CommitWithTimelineLocked(st, []storage.Change{{
+			ID: records.DelegationKey("d-paused-match"),
+			Value: records.DelegationRecord{
+				DelegationRef:           "d-paused-match",
+				Kind:                    records.DelegationKindDelegate,
+				DelegatorConversationID: "main",
+				DelegatorTurnID:         "t-main",
+				TargetConversationID:    "c1",
+				TargetTurnID:            &tPaused,
+				Status:                  records.DelegationStatusPaused,
+				CreatedAt:               stamp,
+				SettledAt:               &stamp,
+			},
+		}}, host.CommitOptions{})
+		if err != nil {
+			return err
+		}
+		chPaused, err := MarkObservedDelegationsChanges(st.Journal, "main", "t-main", []ObserveItem{{
+			ConversationID: "c1",
+			Lifecycle:      "paused",
+			LastTurnID:     "t-c1-paused",
+			LastTurnStatus: "running",
+		}})
+		if err != nil || len(chPaused) != 1 || chPaused[0].ID != records.DelegationKey("d-paused-match") {
+			t.Fatalf("expected d-paused-match marked on paused target, got %+v err=%v", chPaused, err)
 		}
 		return nil
 	})

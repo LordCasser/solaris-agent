@@ -7,22 +7,27 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
 	"github.com/LordCasser/solaris-agent/go/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/internal/surface"
 	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
+
+// MaxPostToInboxDataBytes is the strict serialized UTF-8 byte ceiling (64 KiB) for PostToInboxOptions.Data.
+const MaxPostToInboxDataBytes = 64 * 1024
 
 // PostToInboxDelivery classifies the observable delivery effect of a durable inbox write.
 type PostToInboxDelivery string
 
 const (
-	PostToInboxDeliveryQueued       PostToInboxDelivery = "queued"
-	PostToInboxDeliveryCoalesced    PostToInboxDelivery = "coalesced"
-	PostToInboxDeliveryWokeTurn     PostToInboxDelivery = "woke_turn"
-	PostToInboxDeliveryQueuedPaused PostToInboxDelivery = "queued_paused"
+	PostToInboxDeliveryWokeIdleTurn     PostToInboxDelivery = "woke_idle_turn"
+	PostToInboxDeliveryQueuedActiveTurn PostToInboxDelivery = "queued_active_turn"
+	PostToInboxDeliveryQueuedIdle       PostToInboxDelivery = "queued_idle"
+	PostToInboxDeliveryQueuedPaused     PostToInboxDelivery = "queued_paused"
 )
 
 // PostToInboxOptions configures a durable host or peer inbox write (`conv:<cid>:inbox:<msgId>`).
@@ -46,8 +51,14 @@ type PostToInboxOptions struct {
 	// (strict `{conversationId, retention, canAsk: true, closedAt?}`) instead of `409 conversation-closed`.
 	RejectWithTargetClosed bool
 
-	// CheckCompatible enforces `core.EnsureCompatibleLocked(st)` before accepting the write.
+	// CheckCompatible enforces `core.EnsureCompatibleLocked(st)` before accepting the write
+	// (strictly AFTER idempotency replay check so valid replays on drifted sessions still succeed).
 	CheckCompatible bool
+
+	// AttachWokenTurnLocked optionally attaches and reserves the woken conversation's driver
+	// under `SessionCore.mu` right after an atomic idle-wake commit, returning an unlocked
+	// launch closure. Falls back to `hostHooks.AttachWokenTurnLocked` when nil.
+	AttachWokenTurnLocked func(st *host.SessionState, cid, turnID, requestID string) func()
 }
 
 // ValidatedPostToInboxInput holds the normalized, validated fields of a PostToInboxOptions request.
@@ -66,16 +77,23 @@ type ValidatedPostToInboxInput struct {
 
 // PostToInboxResult is the durable receipt returned by PostToInboxLocked / ExecutePostToInbox.
 type PostToInboxResult struct {
-	MessageID      string                      `json:"messageId"`
-	ConversationID string                      `json:"conversationId"`
-	Delivery       PostToInboxDelivery         `json:"delivery"`
-	Coalesced      bool                        `json:"coalesced"`
-	Replayed       bool                        `json:"replayed,omitzero"`
-	CoalesceCount  int                         `json:"coalesceCount,omitzero"`
-	Wake           records.PostToInboxWakeMode `json:"wake,omitempty"`
-	WakeAction     WakeMode                    `json:"-"`
-	ShouldWakeIdle bool                        `json:"-"`
-	ShouldNotify   bool                        `json:"-"`
+	MessageID       string                      `json:"messageId"`
+	ConversationID  string                      `json:"conversationId"`
+	Status          string                      `json:"status"` // "woken" | "queued"
+	Delivery        PostToInboxDelivery         `json:"delivery"`
+	Woke            bool                        `json:"woke"`
+	Coalesced       bool                        `json:"coalesced"`
+	CoalesceCount   int                         `json:"coalesceCount"`
+	CommitSeq       uint64                      `json:"commitSeq"`
+	Replayed        bool                        `json:"replayed"`
+	RequestID       string                      `json:"requestId,omitempty"`
+	TurnID          string                      `json:"turnId,omitempty"`
+	Wake            records.PostToInboxWakeMode `json:"wake,omitempty"`
+	WakeAction      WakeMode                    `json:"-"`
+	ShouldWakeIdle  bool                        `json:"-"`
+	ShouldNotify    bool                        `json:"-"`
+	TurnRequestID   string                      `json:"-"`
+	LaunchWokenTurn func()                      `json:"-"`
 }
 
 // ArtifactTransferRecord describes the resolved origin provenance of one transferred artifact reference.
@@ -127,13 +145,23 @@ func ValidatePostToInboxInput(opts PostToInboxOptions) (ValidatedPostToInboxInpu
 		})
 	}
 
-	hasContent := strings.TrimSpace(opts.Content) != ""
+	if strings.TrimSpace(opts.Content) == "" {
+		return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
+			"field": "content",
+		})
+	}
 	var cleanData map[string]any
 	if opts.Data != nil {
 		raw, err := util.CanonicalJSONBytes(opts.Data)
 		if err != nil {
 			return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
 				"field": "data",
+			})
+		}
+		if len(raw) > MaxPostToInboxDataBytes {
+			return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
+				"field":    "data",
+				"maxBytes": MaxPostToInboxDataBytes,
 			})
 		}
 		decoded, err := util.DecodeStrictJSON(raw)
@@ -150,22 +178,26 @@ func ValidatePostToInboxInput(opts PostToInboxOptions) (ValidatedPostToInboxInpu
 		}
 		cleanData = obj
 	}
-	if !hasContent && cleanData == nil {
-		return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
-			"field":  "content",
-			"reason": "content-or-data-required",
-		})
-	}
 
-	if opts.HasCoalesceKey && strings.TrimSpace(opts.CoalesceKey) == "" {
-		return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
-			"field": "coalesceKey",
-		})
+	var cleanCoalesceKey string
+	if opts.HasCoalesceKey || opts.CoalesceKey != "" {
+		trimmed := strings.TrimSpace(opts.CoalesceKey)
+		if trimmed == "" {
+			return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
+				"field": "coalesceKey",
+			})
+		}
+		cleanCoalesceKey = trimmed
 	}
-	if opts.HasRequestID && strings.TrimSpace(opts.RequestID) == "" {
-		return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
-			"field": "requestId",
-		})
+	var cleanRequestID string
+	if opts.HasRequestID || opts.RequestID != "" {
+		trimmed := strings.TrimSpace(opts.RequestID)
+		if trimmed == "" {
+			return ValidatedPostToInboxInput{}, errors.NewService("invalid-input", 400, "", map[string]any{
+				"field": "requestId",
+			})
+		}
+		cleanRequestID = trimmed
 	}
 
 	wake := opts.Wake
@@ -202,14 +234,14 @@ func ValidatePostToInboxInput(opts PostToInboxOptions) (ValidatedPostToInboxInpu
 	return ValidatedPostToInboxInput{
 		ToConversationID:   opts.ToConversationID,
 		FromConversationID: opts.FromConversationID,
-		Source:             opts.Source,
+		Source:             strings.TrimSpace(opts.Source),
 		SenderCallRef:      opts.SenderCallRef,
 		Content:            opts.Content,
 		Data:               cleanData,
 		ArtifactRefs:       refs,
-		CoalesceKey:        opts.CoalesceKey,
+		CoalesceKey:        cleanCoalesceKey,
 		Wake:               wake,
-		RequestID:          opts.RequestID,
+		RequestID:          cleanRequestID,
 	}, nil
 }
 
@@ -710,9 +742,9 @@ func BuildOrCoalesceExternalInboxRecord(
 			}
 		}
 	}
+	rec["coalesceCount"] = 1
 	if input.CoalesceKey != "" {
 		rec["coalesceKey"] = input.CoalesceKey
-		rec["coalesceCount"] = 1
 	}
 	if input.RequestID != "" {
 		rec["requestId"] = input.RequestID
@@ -748,12 +780,18 @@ func computePostToInboxFingerprint(input ValidatedPostToInboxInput) (string, err
 	return util.SHA256Hex(canon), nil
 }
 
-// PostToInboxLocked validates, checks idempotency (`conv:<cid>:event-req:<requestId>`), rejects
-// closed/closing targets, verifies artifactRefs, coalesces or inserts `conv:<cid>:inbox:<msgId>`,
-// and commits atomically under `SessionCore.mu`.
+// PostToInboxLocked validates, checks idempotency (`conv:<cid>:event-req:<requestId>`) BEFORE
+// compatibility gating, rejects closed/closing targets, verifies artifactRefs, coalesces or
+// inserts `conv:<cid>:inbox:<msgId>`, and commits atomically under `SessionCore.mu`.
 //
-// Callers MUST invoke any resulting wake/notify action (`res.ShouldWakeIdle` / `res.ShouldNotify`)
-// strictly OUTSIDE `SessionCore.mu`.
+// When waking an `idle` non-protected target (`wake: "always"` on compatible session with no
+// running driver and no pending `ask_user`), absorbs any leading binding-only FIFO
+// `pending-directive`s, creates the running `turn:*` (with `branchId` and `startedAt`),
+// transitions `conversation` -> `active`, and commits `inbox:*` + `event-req:*` in the exact
+// same atomic `CommitWithTimelineLocked` batch.
+//
+// Callers MUST invoke any resulting wake/notify action (`res.LaunchWokenTurn` /
+// `res.ShouldWakeIdle` / `res.ShouldNotify`) strictly OUTSIDE `SessionCore.mu`.
 func PostToInboxLocked(
 	core *host.SessionCore,
 	st *host.SessionState,
@@ -763,11 +801,6 @@ func PostToInboxLocked(
 	if core == nil || st == nil || st.Journal == nil {
 		return PostToInboxResult{}, errors.NewService("session-closed", 503, "", nil)
 	}
-	if opts.CheckCompatible {
-		if err := core.EnsureCompatibleLocked(st); err != nil {
-			return PostToInboxResult{}, err
-		}
-	}
 
 	input, err := ValidatePostToInboxInput(opts)
 	if err != nil {
@@ -775,13 +808,9 @@ func PostToInboxLocked(
 	}
 
 	cid := input.ToConversationID
-	conv := st.GetConversation(cid)
-	if conv == nil {
-		return PostToInboxResult{}, errors.NewService("conversation-not-found", 404, "", map[string]any{
-			"conversationId": cid,
-		})
-	}
 
+	// Check idempotency replay STRICTLY BEFORE EnsureCompatibleLocked so valid replays on
+	// drifted/incompatible sessions still return their cached durable receipt.
 	var fingerprint string
 	if input.RequestID != "" {
 		fingerprint, err = computePostToInboxFingerprint(input)
@@ -799,21 +828,47 @@ func PostToInboxLocked(
 					"requestId":      input.RequestID,
 				})
 			}
-			cc := 0
-			if n, ok := util.ParseSafeNonNegInt(existing["coalesceCount"]); ok {
+			cc := 1
+			if n, ok := util.ParseSafeNonNegInt(existing["coalesceCount"]); ok && n >= 1 {
 				cc = int(n)
 			}
 			coalesced, _ := existing["coalesced"].(bool)
+			wokeVal, hasWoke := existing["woke"].(bool)
+			delivery := normalizeReplayInboxDelivery(strField(existing, "delivery"), wokeVal, hasWoke)
+			if !hasWoke {
+				wokeVal = delivery == PostToInboxDeliveryWokeIdleTurn
+			}
+			status := strField(existing, "status")
+			if status == "" {
+				if wokeVal {
+					status = "woken"
+				} else {
+					status = "queued"
+				}
+			}
+			commitSeq, _ := util.ParseSafeNonNegInt(existing["commitSeq"])
 			return PostToInboxResult{
 				MessageID:      strField(existing, "messageId"),
 				ConversationID: cid,
-				Delivery:       PostToInboxDelivery(cmp.Or(strField(existing, "delivery"), string(PostToInboxDeliveryQueued))),
+				Status:         status,
+				Delivery:       delivery,
+				Woke:           wokeVal,
 				Coalesced:      coalesced,
-				Replayed:       true,
 				CoalesceCount:  cc,
+				CommitSeq:      commitSeq,
+				Replayed:       true,
+				RequestID:      cmp.Or(strField(existing, "requestId"), input.RequestID),
+				TurnID:         strField(existing, "turnId"),
 				Wake:           records.PostToInboxWakeMode(cmp.Or(strField(existing, "wake"), string(input.Wake))),
 			}, nil
 		}
+	}
+
+	conv := st.GetConversation(cid)
+	if conv == nil {
+		return PostToInboxResult{}, errors.NewService("conversation-not-found", 404, "", map[string]any{
+			"conversationId": cid,
+		})
 	}
 
 	if opts.RejectWithTargetClosed {
@@ -822,6 +877,12 @@ func PostToInboxLocked(
 		}
 	} else {
 		if err := core.IsConversationBlockedLocked(st, cid); err != nil {
+			return PostToInboxResult{}, err
+		}
+	}
+
+	if opts.CheckCompatible {
+		if err := core.EnsureCompatibleLocked(st); err != nil {
 			return PostToInboxResult{}, err
 		}
 	}
@@ -862,65 +923,208 @@ func PostToInboxLocked(
 	lifecycle := records.ConversationLifecycle(strField(conv, "lifecycle"))
 	driverRunning := hostHooks.isDriverRunningLocked(st, cid)
 	hasAskUser := HasPendingAskUser(ws, cid)
+	isProtectedHumanWait := lifecycle == records.LifecyclePaused || hasAskUser
+	canWakeIdle := lifecycle == records.LifecycleIdle &&
+		!driverRunning &&
+		!isProtectedHumanWait &&
+		effectiveWake == records.PostToInboxWakeAlways &&
+		st.Compatible
 
-	delivery := PostToInboxDeliveryQueued
-	var wakeAction WakeMode
-	shouldWakeIdle := false
-	shouldNotify := false
+	var (
+		delivery       PostToInboxDelivery
+		woke           bool
+		status         string
+		wakeAction     WakeMode
+		shouldWakeIdle bool
+		shouldNotify   bool
+	)
 
 	switch {
+	case canWakeIdle:
+		delivery = PostToInboxDeliveryWokeIdleTurn
+		woke = true
+		status = "woken"
+		shouldWakeIdle = true
+		wakeAction = WakeModeAutoWake
 	case lifecycle == records.LifecyclePaused:
 		delivery = PostToInboxDeliveryQueuedPaused
-	case coalesced:
-		delivery = PostToInboxDeliveryCoalesced
-		if !hasAskUser {
-			if (lifecycle == records.LifecycleActive || driverRunning) && effectiveWake != records.PostToInboxWakeNever {
-				shouldNotify = true
-				wakeAction = WakeModeNotify
-			} else if lifecycle == records.LifecycleIdle && !driverRunning && effectiveWake == records.PostToInboxWakeAlways {
-				shouldWakeIdle = true
-				wakeAction = WakeModeAutoWake
-			}
-		}
-	case lifecycle == records.LifecycleActive || driverRunning:
-		delivery = PostToInboxDeliveryQueued
-		if !hasAskUser && effectiveWake != records.PostToInboxWakeNever {
+		woke = false
+		status = "queued"
+	case lifecycle == records.LifecycleIdle && !driverRunning:
+		delivery = PostToInboxDeliveryQueuedIdle
+		woke = false
+		status = "queued"
+	default:
+		delivery = PostToInboxDeliveryQueuedActiveTurn
+		woke = !isProtectedHumanWait && effectiveWake != records.PostToInboxWakeNever
+		if woke {
+			status = "woken"
 			shouldNotify = true
 			wakeAction = WakeModeNotify
-		}
-	case lifecycle == records.LifecycleIdle:
-		if !hasAskUser && effectiveWake == records.PostToInboxWakeAlways {
-			delivery = PostToInboxDeliveryWokeTurn
-			shouldWakeIdle = true
-			wakeAction = WakeModeAutoWake
 		} else {
-			delivery = PostToInboxDeliveryQueued
+			status = "queued"
 		}
 	}
 
-	cc := 0
-	if n, ok := util.ParseSafeNonNegInt(inboxRec["coalesceCount"]); ok {
+	cc := 1
+	if n, ok := util.ParseSafeNonNegInt(inboxRec["coalesceCount"]); ok && n >= 1 {
 		cc = int(n)
 	}
 
-	changes := make([]storage.Change, 0, 2)
+	changes := make([]storage.Change, 0, 6)
 	changes = append(changes, storage.Change{
 		ID:    records.InboxKey(cid, msgID),
 		Value: inboxRec,
 	})
+
+	var (
+		turnID                 string
+		turnReqID              string
+		absorbedIDs            map[string]struct{}
+		hasMaxSessionTokensUpd bool
+		maxSessionTokensVal    any
+		fbMap                  map[string]string
+	)
+
+	if canWakeIdle {
+		updatedConv := cloneMap(conv)
+		baseBinding, _ := updatedConv["activeBinding"].(map[string]any)
+		projected := cloneMap(baseBinding)
+		var lastFallback *surface.BindingFallbackReason
+
+		var liveProfile *definitions.ProfileDefinition
+		if st.Surface != nil {
+			if pk := strField(updatedConv, "profileKey"); pk != "" {
+				liveProfile = st.Surface.ProfileMap[pk]
+			}
+		}
+		if st.Surface != nil && liveProfile != nil {
+			initRes, fbErr := surface.ResolveBindingWithFallback(
+				st.Surface, st.BindingFallback, surface.PhaseExecution, st.SessionID, cid, liveProfile, projected,
+			)
+			if fbErr != nil {
+				return PostToInboxResult{}, fbErr
+			}
+			if initRes.UpdatedActiveBinding != nil {
+				projected = initRes.UpdatedActiveBinding
+			}
+			if initRes.FallbackReason != nil {
+				lastFallback = initRes.FallbackReason
+			}
+		}
+
+		// Absorb any leading binding-only FIFO `pending-directive`s in strict persisted order,
+		// stopping at the first directive carrying a user message or formal delegation.
+		durableQueued := LoadQueuedPendingDirectives(ws, cid)
+		var nextMeta map[string]any
+		for _, pd := range durableQueued {
+			if pendingDirectiveHasMessageOrDelegation(pd) {
+				break
+			}
+			if st.Surface != nil && liveProfile != nil {
+				var fb *surface.BindingFallbackReason
+				projected, fb, err = replaySingleQueuedDirectiveBinding(
+					st, st.Surface, liveProfile, cid, projected, pd,
+				)
+				if err != nil {
+					return PostToInboxResult{}, err
+				}
+				if fb != nil {
+					lastFallback = fb
+				}
+			} else if pdBehaviors := extractDirectiveBehaviors(pd); len(pdBehaviors) > 0 {
+				projected = ApplyBindingBehaviors(projected, pdBehaviors, liveProfile, nil)
+			}
+			if rawMax, hasMax := extractMaxSessionTokensFromPendingDirective(pd); hasMax {
+				if nextMeta == nil {
+					if m, ok := ws[records.SessionMetaKey].(map[string]any); ok && m != nil {
+						nextMeta = cloneMap(m)
+					} else {
+						nextMeta = map[string]any{}
+					}
+				}
+				applySessionMetaMaxSessionTokens(nextMeta, rawMax, stamp)
+				hasMaxSessionTokensUpd = true
+				maxSessionTokensVal = rawMax
+			}
+			pdReqID := strField(pd, "requestId")
+			settledPD := cloneMap(pd)
+			settledPD["status"] = string(records.PendingDirectiveIncluded)
+			settledPD["settledAt"] = stamp
+			changes = append(changes, storage.Change{
+				ID:    records.PendingDirectiveKey(cid, pdReqID),
+				Value: settledPD,
+			})
+			if absorbedIDs == nil {
+				absorbedIDs = make(map[string]struct{})
+			}
+			absorbedIDs[pdReqID] = struct{}{}
+		}
+		if nextMeta != nil {
+			changes = append(changes, storage.Change{
+				ID:    records.SessionMetaKey,
+				Value: nextMeta,
+			})
+		}
+
+		branchID := strField(updatedConv, "activeBranchId")
+		if branchID == "" {
+			if cur, ok := ws[records.CurrentKey].(map[string]any); ok && cur != nil {
+				branchID = strField(cur, "branchId")
+			}
+		}
+		if branchID == "" {
+			branchID = "main"
+		}
+
+		turnID = util.NewUUID()
+		turnReqID = cmp.Or(input.RequestID, "inbox_"+util.NewUUID()[:12])
+
+		if projected != nil {
+			updatedConv["activeBinding"] = projected
+		}
+		updatedConv["lifecycle"] = string(records.LifecycleActive)
+		updatedConv["activeTurnId"] = turnID
+		delete(updatedConv, "pauseReason")
+		delete(updatedConv, "pauseNote")
+		updatedConv["updatedAt"] = stamp
+
+		turnRec := map[string]any{
+			"turnId":         turnID,
+			"conversationId": cid,
+			"requestId":      turnReqID,
+			"branchId":       branchID,
+			"status":         "running",
+			"startedAt":      stamp,
+			"createdAt":      stamp,
+		}
+		changes = append(changes,
+			storage.Change{ID: records.TurnKey(cid, turnID), Value: turnRec},
+			storage.Change{ID: records.ConversationKey(cid), Value: updatedConv},
+		)
+		if lastFallback != nil {
+			fbMap = map[string]string{cid: string(*lastFallback)}
+		}
+	}
+
+	predictedSeq := st.Journal.Seq() + 1
 	if input.RequestID != "" {
 		receipt := map[string]any{
 			"requestId":      input.RequestID,
 			"conversationId": cid,
 			"messageId":      msgID,
 			"fingerprint":    fingerprint,
+			"status":         status,
 			"delivery":       string(delivery),
+			"woke":           woke,
 			"coalesced":      coalesced,
+			"coalesceCount":  cc,
+			"commitSeq":      predictedSeq,
 			"wake":           string(effectiveWake),
 			"createdAt":      stamp,
 		}
-		if cc > 0 {
-			receipt["coalesceCount"] = cc
+		if turnID != "" {
+			receipt["turnId"] = turnID
 		}
 		changes = append(changes, storage.Change{
 			ID:    EventReqKey(cid, input.RequestID),
@@ -928,22 +1132,70 @@ func PostToInboxLocked(
 		})
 	}
 
-	if _, err := core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
+	batch, err := core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
+		FallbackReasons: fbMap,
+	})
+	if err != nil {
 		return PostToInboxResult{}, err
 	}
 
+	if hasMaxSessionTokensUpd {
+		syncStateLimitOverrideMaxSessionTokens(st, maxSessionTokensVal)
+	}
+	if len(absorbedIDs) > 0 && hostHooks != nil && hostHooks.PruneAbsorbedDirectivesLocked != nil {
+		hostHooks.PruneAbsorbedDirectivesLocked(cid, absorbedIDs)
+	}
+
+	var launchFn func()
+	if canWakeIdle && turnID != "" {
+		if opts.AttachWokenTurnLocked != nil {
+			launchFn = opts.AttachWokenTurnLocked(st, cid, turnID, turnReqID)
+		} else if hostHooks != nil && hostHooks.AttachWokenTurnLocked != nil {
+			launchFn = hostHooks.AttachWokenTurnLocked(st, cid, turnID, turnReqID)
+		}
+	}
+
+	commitSeq := predictedSeq
+	if batch != nil {
+		commitSeq = batch.Seq
+	}
+
 	return PostToInboxResult{
-		MessageID:      msgID,
-		ConversationID: cid,
-		Delivery:       delivery,
-		Coalesced:      coalesced,
-		Replayed:       false,
-		CoalesceCount:  cc,
-		Wake:           effectiveWake,
-		WakeAction:     wakeAction,
-		ShouldWakeIdle: shouldWakeIdle,
-		ShouldNotify:   shouldNotify,
+		MessageID:       msgID,
+		ConversationID:  cid,
+		Status:          status,
+		Delivery:        delivery,
+		Woke:            woke,
+		Coalesced:       coalesced,
+		CoalesceCount:   cc,
+		CommitSeq:       commitSeq,
+		Replayed:        false,
+		RequestID:       input.RequestID,
+		TurnID:          turnID,
+		Wake:            effectiveWake,
+		WakeAction:      wakeAction,
+		ShouldWakeIdle:  shouldWakeIdle,
+		ShouldNotify:    shouldNotify,
+		TurnRequestID:   turnReqID,
+		LaunchWokenTurn: launchFn,
 	}, nil
+}
+
+func normalizeReplayInboxDelivery(raw string, woke bool, hasWoke bool) PostToInboxDelivery {
+	switch PostToInboxDelivery(raw) {
+	case PostToInboxDeliveryWokeIdleTurn,
+		PostToInboxDeliveryQueuedActiveTurn,
+		PostToInboxDeliveryQueuedIdle,
+		PostToInboxDeliveryQueuedPaused:
+		return PostToInboxDelivery(raw)
+	case "woke_turn":
+		return PostToInboxDeliveryWokeIdleTurn
+	default:
+		if hasWoke && woke {
+			return PostToInboxDeliveryWokeIdleTurn
+		}
+		return PostToInboxDeliveryQueuedIdle
+	}
 }
 
 // ExecutePostToInbox commits a durable inbox entry via PostToInboxLocked under SessionCore.mu
@@ -981,10 +1233,18 @@ func ExecutePostToInbox(
 }
 
 func dispatchPostToInboxWakeUnlocked(hostHooks *CollaborationHost, res PostToInboxResult) {
+	if res.LaunchWokenTurn != nil {
+		res.LaunchWokenTurn()
+		return
+	}
 	if hostHooks == nil {
 		return
 	}
 	if res.ShouldWakeIdle {
+		if res.TurnID != "" && hostHooks.StartTurn != nil {
+			hostHooks.StartTurn(res.ConversationID, res.TurnID, res.TurnRequestID)
+			return
+		}
 		if hostHooks.WakePeer != nil {
 			hostHooks.WakePeer(res.ConversationID, WakeModeAutoWake)
 		} else if hostHooks.ScheduleDrain != nil {

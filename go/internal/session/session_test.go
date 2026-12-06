@@ -522,7 +522,7 @@ func TestPostToInboxIdempotencyCoalesceWakeAndClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PostToInbox 1: %v", err)
 	}
-	if r1.Delivery != collaboration.PostToInboxDeliveryQueued || r1.Replayed {
+	if r1.Delivery != collaboration.PostToInboxDeliveryQueuedIdle || r1.Replayed || r1.Status != "queued" || r1.Woke || r1.CommitSeq == 0 {
 		t.Fatalf("unexpected r1: %+v", r1)
 	}
 
@@ -534,7 +534,7 @@ func TestPostToInboxIdempotencyCoalesceWakeAndClosed(t *testing.T) {
 		Wake:        records.PostToInboxWakeIfActive,
 		RequestID:   "evt-req-1",
 	})
-	if err != nil || !r1Replay.Replayed || r1Replay.MessageID != r1.MessageID {
+	if err != nil || !r1Replay.Replayed || r1Replay.MessageID != r1.MessageID || r1Replay.CommitSeq != r1.CommitSeq {
 		t.Fatalf("expected idempotent replay, got %+v err=%v", r1Replay, err)
 	}
 
@@ -555,11 +555,11 @@ func TestPostToInboxIdempotencyCoalesceWakeAndClosed(t *testing.T) {
 		Wake:        records.PostToInboxWakeNever,
 		RequestID:   "evt-req-2",
 	})
-	if err != nil || !rCoalesced.Coalesced || rCoalesced.Delivery != collaboration.PostToInboxDeliveryCoalesced {
+	if err != nil || !rCoalesced.Coalesced || rCoalesced.CoalesceCount != 2 || rCoalesced.Delivery != collaboration.PostToInboxDeliveryQueuedIdle {
 		t.Fatalf("expected coalesced inbox write, got %+v err=%v", rCoalesced, err)
 	}
 
-	// 5. wake=always wakes an idle target and runs its turn!
+	// 5. wake=always wakes an idle target atomically in ONE commit and runs its turn!
 	rWake, err := child.PostToInbox(t.Context(), PostToInboxOptions{
 		Source:  "scheduler",
 		Content: "wake up now",
@@ -568,8 +568,8 @@ func TestPostToInboxIdempotencyCoalesceWakeAndClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PostToInbox wake=always: %v", err)
 	}
-	if rWake.Delivery != collaboration.PostToInboxDeliveryWokeTurn {
-		t.Fatalf("expected delivery=woke_turn, got %+v", rWake)
+	if rWake.Delivery != collaboration.PostToInboxDeliveryWokeIdleTurn || rWake.Status != "woken" || !rWake.Woke || rWake.TurnID == "" {
+		t.Fatalf("expected delivery=woke_idle_turn with turnId, got %+v", rWake)
 	}
 	if err := child.WhenIdle(t.Context()); err != nil {
 		t.Fatalf("child.WhenIdle after inbox wake: %v", err)

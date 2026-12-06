@@ -16,6 +16,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -39,7 +40,15 @@ const (
 	// maxTimerStepMS bounds individual timer sleep steps to 24 hours so large safe-int
 	// deadlines never overflow int64 time.Duration nanoseconds.
 	maxTimerStepMS int64 = 24 * 60 * 60 * 1000
+
+	// maxDurationMS caps millisecond-to-time.Duration conversions to prevent int64 overflow.
+	maxDurationMS int64 = math.MaxInt64 / int64(time.Millisecond)
+
+	// maxRFC3339ISO is the maximum valid 4-digit RFC 3339 millisecond UTC timestamp.
+	maxRFC3339ISO = "9999-12-31T23:59:59.999Z"
 )
+
+var maxRFC3339EpochMS = time.Date(9999, time.December, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli()
 
 // OpenInteractionRequest describes a new durable pending HITL interaction to persist.
 type OpenInteractionRequest struct {
@@ -263,7 +272,7 @@ func (ch *InteractionChannel) OpenPending(ctx context.Context, req OpenInteracti
 
 		iid := util.NewUUID()
 		createdAt := util.NowISO()
-		expiresAt := util.DeadlineAfterMS(timeoutMS)
+		expiresAt := safeDeadlineAfterMS(timeoutMS)
 
 		payload := clonePayloadMap(req.Payload)
 		rec := records.InteractionRecord{
@@ -601,6 +610,12 @@ func (ch *InteractionChannel) AwaitResolution(ctx context.Context, interactionID
 	defer ch.releaseWaiter(interactionID, waiter)
 
 	for {
+		if ch.closeCtx.Err() != nil {
+			return nil, errors.NewService("session-closed", 503, "", nil)
+		}
+		if ctx.Err() != nil {
+			return nil, contextCancelError(ctx)
+		}
 		// Capture close-and-replace wait channel BEFORE inspecting state to avoid missed wakeups.
 		waitCh := waiter.broadcaster.WaitChan()
 
@@ -620,7 +635,20 @@ func (ch *InteractionChannel) AwaitResolution(ctx context.Context, interactionID
 			if settled != nil && settled.Status.IsTerminal() {
 				return settled, nil
 			}
-			continue
+			if settled != nil && !util.Expired(settled.ExpiresAt) {
+				rec = settled
+			} else {
+				// Avoid busy-spinning when expireOne defers to a closed/closing conversation's
+				// close barrier: block until state changes, channel closes, or caller cancels.
+				select {
+				case <-waitCh:
+				case <-ch.closeCtx.Done():
+					return nil, errors.NewService("session-closed", 503, "", nil)
+				case <-ctx.Done():
+					return nil, contextCancelError(ctx)
+				}
+				continue
+			}
 		}
 
 		remDur := remainingStepDuration(rec.ExpiresAt)
@@ -1531,76 +1559,127 @@ func validateAndNormalizeResolution(
 		freeTextDisallowed = true
 	}
 
+	var ans string
+	nonEmptyAnswer := false
 	if hasAnswer {
-		ans, ok := raw["answer"].(string)
+		var ok bool
+		ans, ok = raw["answer"].(string)
 		if !ok {
 			return nil, errors.NewService("invalid-interaction-resolution", 400, "answer must be a string", map[string]any{
 				"interactionId": rec.InteractionID,
 				"field":         "answer",
 			})
 		}
-		if strings.TrimSpace(ans) == "" && !hasSelectedOption && !hasSelectedOptionIDs && !hasSelected && !hasData {
-			return nil, errors.NewService("invalid-interaction-resolution", 400, "answer must not be empty", map[string]any{
-				"interactionId": rec.InteractionID,
-				"field":         "answer",
-			})
-		}
-		if freeTextDisallowed && !hasSelectedOption && !hasSelectedOptionIDs && !hasSelected && !hasData {
+		nonEmptyAnswer = strings.TrimSpace(ans) != ""
+		if freeTextDisallowed && nonEmptyAnswer {
 			return nil, errors.NewService("invalid-interaction-resolution", 400, "free-text answer is disallowed for this question", map[string]any{
 				"interactionId": rec.InteractionID,
 				"field":         "answer",
 				"reason":        "free-text-not-allowed",
 			})
 		}
-		out["answer"] = ans
+	}
+
+	var canonicalSelected []string
+	seenSelected := make(map[string]struct{})
+	addSelected := func(field, id string) error {
+		if hasOptions {
+			if _, valid := validOpts[id]; !valid {
+				return errors.NewService("invalid-interaction-resolution", 400, "unknown option id", map[string]any{
+					"interactionId":   rec.InteractionID,
+					"field":           field,
+					"invalidOptionId": id,
+				})
+			}
+		}
+		if _, dup := seenSelected[id]; !dup {
+			seenSelected[id] = struct{}{}
+			canonicalSelected = append(canonicalSelected, id)
+		}
+		return nil
 	}
 
 	if hasSelectedOption {
 		sel, ok := raw["selectedOption"].(string)
-		if !ok || sel == "" {
+		if !ok || strings.TrimSpace(sel) == "" {
 			return nil, errors.NewService("invalid-interaction-resolution", 400, "selectedOption must be a non-empty string", map[string]any{
 				"interactionId": rec.InteractionID,
 				"field":         "selectedOption",
 			})
 		}
-		if hasOptions {
-			if _, valid := validOpts[sel]; !valid {
-				return nil, errors.NewService("invalid-interaction-resolution", 400, "selectedOption is not a valid option", map[string]any{
-					"interactionId":   rec.InteractionID,
-					"field":           "selectedOption",
-					"invalidOptionId": sel,
-				})
-			}
+		if err := addSelected("selectedOption", sel); err != nil {
+			return nil, err
 		}
-		out["selectedOption"] = sel
 	}
 
 	if hasSelectedOptionIDs {
 		ids, ok := parseNonEmptyStringSlice(raw["selectedOptionIds"])
-		if !ok || (len(ids) == 0 && !hasAnswer && !hasSelectedOption && !hasSelected && !hasData) {
+		if !ok {
 			return nil, errors.NewService("invalid-interaction-resolution", 400, "selectedOptionIds must be an array of non-empty strings", map[string]any{
 				"interactionId": rec.InteractionID,
 				"field":         "selectedOptionIds",
 			})
 		}
-		if err := validateSelectedIDs(rec.InteractionID, "selectedOptionIds", ids, validOpts, hasOptions, multiSelect); err != nil {
-			return nil, err
+		for _, id := range ids {
+			if err := addSelected("selectedOptionIds", id); err != nil {
+				return nil, err
+			}
 		}
-		out["selectedOptionIds"] = slices.Clone(ids)
 	}
 
 	if hasSelected {
 		ids, ok := parseNonEmptyStringSlice(raw["selected"])
-		if !ok || (len(ids) == 0 && !hasAnswer && !hasSelectedOption && !hasSelectedOptionIDs && !hasData) {
+		if !ok {
 			return nil, errors.NewService("invalid-interaction-resolution", 400, "selected must be an array of non-empty strings", map[string]any{
 				"interactionId": rec.InteractionID,
 				"field":         "selected",
 			})
 		}
-		if err := validateSelectedIDs(rec.InteractionID, "selected", ids, validOpts, hasOptions, multiSelect); err != nil {
-			return nil, err
+		for _, id := range ids {
+			if err := addSelected("selected", id); err != nil {
+				return nil, err
+			}
 		}
-		out["selected"] = slices.Clone(ids)
+	}
+
+	if !multiSelect && len(canonicalSelected) > 1 {
+		return nil, errors.NewService("invalid-interaction-resolution", 400, "multi-select is not allowed", map[string]any{
+			"interactionId": rec.InteractionID,
+			"field":         "selectedOptionIds",
+			"reason":        "multi-select-not-allowed",
+		})
+	}
+
+	if !nonEmptyAnswer && len(canonicalSelected) == 0 && !hasData {
+		switch {
+		case hasAnswer:
+			return nil, errors.NewService("invalid-interaction-resolution", 400, "answer must not be empty", map[string]any{
+				"interactionId": rec.InteractionID,
+				"field":         "answer",
+			})
+		case hasSelectedOptionIDs:
+			return nil, errors.NewService("invalid-interaction-resolution", 400, "selectedOptionIds must not be empty", map[string]any{
+				"interactionId": rec.InteractionID,
+				"field":         "selectedOptionIds",
+			})
+		case hasSelected:
+			return nil, errors.NewService("invalid-interaction-resolution", 400, "selected must not be empty", map[string]any{
+				"interactionId": rec.InteractionID,
+				"field":         "selected",
+			})
+		default:
+			return nil, errors.NewService("invalid-interaction-resolution", 400, "ask_user resolution requires answer, selectedOption, selectedOptionIds, selected, or data", map[string]any{
+				"interactionId": rec.InteractionID,
+				"reason":        "empty-resolution",
+			})
+		}
+	}
+
+	if nonEmptyAnswer {
+		out["answer"] = ans
+	}
+	if len(canonicalSelected) > 0 {
+		out["selectedOptionIds"] = canonicalSelected
 	}
 
 	if hasData {
@@ -1630,36 +1709,6 @@ func validateAndNormalizeResolution(
 	}
 
 	return out, nil
-}
-
-func validateSelectedIDs(
-	interactionID string,
-	field string,
-	ids []string,
-	validOpts map[string]struct{},
-	hasOptions bool,
-	multiSelect bool,
-) error {
-	if !hasOptions {
-		return nil
-	}
-	for _, id := range ids {
-		if _, ok := validOpts[id]; !ok {
-			return errors.NewService("invalid-interaction-resolution", 400, "unknown option id", map[string]any{
-				"interactionId":   interactionID,
-				"field":           field,
-				"invalidOptionId": id,
-			})
-		}
-	}
-	if !multiSelect && len(ids) > 1 {
-		return errors.NewService("invalid-interaction-resolution", 400, "multi-select is not allowed", map[string]any{
-			"interactionId": interactionID,
-			"field":         field,
-			"reason":        "multi-select-not-allowed",
-		})
-	}
-	return nil
 }
 
 func extractValidOptionIDs(payload map[string]any) (map[string]struct{}, bool) {
@@ -1709,7 +1758,7 @@ func parseNonEmptyStringSlice(raw any) ([]string, bool) {
 	switch list := raw.(type) {
 	case []string:
 		for _, s := range list {
-			if s == "" {
+			if strings.TrimSpace(s) == "" {
 				return nil, false
 			}
 		}
@@ -1718,7 +1767,7 @@ func parseNonEmptyStringSlice(raw any) ([]string, bool) {
 		out := make([]string, len(list))
 		for i, item := range list {
 			s, ok := item.(string)
-			if !ok || s == "" {
+			if !ok || strings.TrimSpace(s) == "" {
 				return nil, false
 			}
 			out[i] = s
@@ -1953,16 +2002,42 @@ func isValidTimeoutBehaviorForKind(kind records.InteractionKind, b records.Inter
 	}
 }
 
+// safeDeadlineAfterMS computes a bounded RFC 3339 millisecond UTC expiry timestamp that never
+// overflows int64 or exceeds year 9999 (`9999-12-31T23:59:59.999Z`), ensuring huge safe-int
+// timeouts never collapse into unparsable timestamps that immediately expire.
+func safeDeadlineAfterMS(timeoutMS uint64) string {
+	nowMS := util.NowMS()
+	if nowMS >= maxRFC3339EpochMS {
+		return maxRFC3339ISO
+	}
+	var maxDelta uint64
+	if nowMS >= 0 {
+		maxDelta = uint64(maxRFC3339EpochMS - nowMS)
+	} else {
+		maxDelta = uint64(maxRFC3339EpochMS) + uint64(-(nowMS + 1)) + 1
+	}
+	if timeoutMS >= maxDelta {
+		return maxRFC3339ISO
+	}
+	return util.ISOAtMS(nowMS + int64(timeoutMS))
+}
+
 func remainingStepDuration(expiresAt string) time.Duration {
 	expMS, ok := util.EpochMS(expiresAt)
 	if !ok {
 		return 0
 	}
-	remMS := expMS - util.NowMS()
-	if remMS <= 0 {
+	nowMS := util.NowMS()
+	if expMS <= nowMS {
 		return 0
 	}
-	stepMS := min(remMS, maxTimerStepMS)
+	var remMS int64
+	if nowMS < 0 && expMS > math.MaxInt64+nowMS {
+		remMS = maxDurationMS
+	} else {
+		remMS = expMS - nowMS
+	}
+	stepMS := min(remMS, maxTimerStepMS, maxDurationMS)
 	return time.Duration(stepMS) * time.Millisecond
 }
 

@@ -1560,3 +1560,176 @@ func TestP2_5_CommitWithTimelineLockedUsesO1TimelineHead(t *testing.T) {
 		t.Fatalf("WithState: %v", err)
 	}
 }
+
+func TestB_P1_34_PairUnpairedCallsLockedChunkedLargeBatch(t *testing.T) {
+	runCase := func(t *testing.T, withDeliveredCalls bool, emitSafePoint bool) {
+		t.Helper()
+		snap := defaultTestSurface(t)
+		core, sink, _ := seedSessionCore(t, snap, surface.DefaultBindingFallbackPolicy(), "p/m1")
+		stamp := util.NowISO()
+
+		// 30 unpaired tool calls × ~40 KiB receiptContent = ~1.2 MiB (> 1 MiB MaxRecordBytes and
+		// > 512 KiB BoundedSettlementChunkBytes), guaranteeing an unbounded single-batch commit
+		// would fail with 413 record-too-large!
+		const numCalls = 30
+		largePayload := strings.Repeat("Z", 40_000)
+
+		err := core.WithState(t.Context(), func(st *SessionState) error {
+			toolCalls := make([]any, 0, numCalls)
+			for i := range numCalls {
+				callRef := fmt.Sprintf("cref-big-%02d", i)
+				callID := fmt.Sprintf("call-big-%02d", i)
+				toolCalls = append(toolCalls, map[string]any{
+					"id":      callID,
+					"callRef": callRef,
+					"name":    "big_tool",
+				})
+				callVal := map[string]any{
+					"callRef":        callRef,
+					"conversationId": "main",
+					"status":         "succeeded",
+					"receiptContent": fmt.Sprintf(`{"idx":%d,"data":"%s"}`, i, largePayload),
+					"receiptIsError": false,
+				}
+				if withDeliveredCalls && i%2 == 0 {
+					callVal["schedule"] = map[string]any{
+						"batchRef":  "b-big",
+						"callId":    callID,
+						"ack":       "running",
+						"delivered": false,
+					}
+				}
+				if _, err := core.CommitWithTimelineLocked(st, []storage.Change{
+					{ID: records.CallKey(callRef), Value: callVal},
+				}, CommitOptions{}); err != nil {
+					return err
+				}
+			}
+
+			conv := st.GetConversation("main")
+			conv["messageCount"] = uint64(1)
+			if _, err := core.CommitWithTimelineLocked(st, []storage.Change{
+				{ID: records.MessageKey("main", 0), Value: map[string]any{
+					"index":     uint64(0),
+					"role":      "assistant",
+					"turnId":    "turn-big",
+					"requestId": "req-big",
+					"toolCalls": toolCalls,
+					"createdAt": stamp,
+				}},
+				{ID: records.ConversationKey("main"), Value: conv},
+			}, CommitOptions{}); err != nil {
+				return err
+			}
+
+			sink.mu.Lock()
+			commitsBefore := len(sink.commits)
+			sink.mu.Unlock()
+
+			var pairErr error
+			if emitSafePoint {
+				pairErr = core.PairUnpairedCallsWithOptionsLocked(st, "main", "turn-big", "req-big", CommitOptions{
+					EmitSafePoint: true,
+					PointReason:   records.PointKindConversationTurn,
+				})
+			} else {
+				pairErr = core.PairUnpairedCallsLocked(st, "main", "turn-big", "req-big")
+			}
+			if pairErr != nil {
+				return pairErr
+			}
+
+			sink.mu.Lock()
+			pairCommits := append([]commitDelivery(nil), sink.commits[commitsBefore:]...)
+			sink.mu.Unlock()
+
+			if len(pairCommits) < 3 {
+				t.Fatalf("expected >= 3 bounded chunks for ~1.2 MiB unpaired batch, got %d", len(pairCommits))
+			}
+
+			var prevMsgCount uint64 = 1
+			for ci, deliv := range pairCommits {
+				isFinal := ci+1 == len(pairCommits)
+				if deliv.batch.Length > BoundedSettlementChunkBytes {
+					t.Fatalf("chunk %d physical JSONL length %d exceeds 512 KiB budget %d",
+						ci, deliv.batch.Length, BoundedSettlementChunkBytes)
+				}
+				hasMsg := false
+				hasConv := false
+				hasPoint := false
+				var maxMsgIdx uint64
+				var convMsgCount uint64
+				for _, ch := range deliv.batch.Changes {
+					if cid, idx, ok := records.ParseMessageKey(ch.ID); ok && cid == "main" {
+						if !hasMsg || idx > maxMsgIdx {
+							maxMsgIdx = idx
+						}
+						hasMsg = true
+					}
+					if ch.ID == records.ConversationKey("main") {
+						hasConv = true
+						if obj, ok := ch.Value.(map[string]any); ok {
+							convMsgCount, _ = util.ParseSafeNonNegInt(obj["messageCount"])
+						}
+					}
+					if strings.HasPrefix(ch.ID, records.PointPrefix) {
+						hasPoint = true
+					}
+				}
+				if hasMsg {
+					if !hasConv {
+						t.Fatalf("chunk %d wrote tool receipts without paired conversation:<cid>.messageCount update", ci)
+					}
+					if convMsgCount != maxMsgIdx+1 || convMsgCount <= prevMsgCount {
+						t.Fatalf("chunk %d messageCount=%d did not monotonically match maxMsgIdx+1=%d (prev=%d)",
+							ci, convMsgCount, maxMsgIdx+1, prevMsgCount)
+					}
+					prevMsgCount = convMsgCount
+				}
+				if !isFinal && hasPoint {
+					t.Fatalf("non-final chunk %d MUST NOT emit safe point", ci)
+				}
+				if isFinal && emitSafePoint && !hasPoint {
+					t.Fatalf("final chunk %d expected safe point when EmitSafePoint=true", ci)
+				}
+				if !emitSafePoint && hasPoint {
+					t.Fatalf("chunk %d must not emit safe point when EmitSafePoint=false", ci)
+				}
+			}
+
+			if len(st.Journal.UnpairedAssistantMsgIndices("main")) != 0 {
+				t.Fatal("expected 0 unpaired assistant messages after chunked pairing")
+			}
+			liveConv := st.GetConversation("main")
+			if cnt, _ := util.ParseSafeNonNegInt(liveConv["messageCount"]); cnt != 1+numCalls {
+				t.Fatalf("expected final messageCount=%d, got %d", 1+numCalls, cnt)
+			}
+			if withDeliveredCalls {
+				for i := 0; i < numCalls; i += 2 {
+					raw, err := st.Journal.GetRecord(records.CallKey(fmt.Sprintf("cref-big-%02d", i)))
+					if err != nil {
+						return err
+					}
+					sched, _ := raw.(map[string]any)["schedule"].(map[string]any)
+					if sched["delivered"] != true {
+						t.Fatalf("call %d expected schedule.delivered == true, got %+v", i, sched)
+					}
+				}
+			}
+			if !core.IsPointReadyWithOverlayLocked(st, nil) {
+				t.Fatal("expected session pointReady == true after chunked pairing")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("WithState: %v", err)
+		}
+	}
+
+	t.Run("LargeReceiptsWithDeliveredCallUpdatesAndSafePoint", func(t *testing.T) {
+		runCase(t, true, true)
+	})
+	t.Run("LargeReceiptsWithoutDeliveredCallUpdates", func(t *testing.T) {
+		runCase(t, false, false)
+	})
+}

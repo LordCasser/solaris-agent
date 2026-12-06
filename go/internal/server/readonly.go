@@ -164,7 +164,7 @@ func (s *AgentServer) InspectSession(ctx context.Context, sessionID string) (*se
 	}
 	defer releaseOp()
 
-	f, err := os.Open(paths.JournalPath)
+	f, err := storage.OpenReadOnlyShared(paths.JournalPath)
 	if err != nil {
 		if stderrors.Is(err, os.ErrNotExist) {
 			return nil, errors.NewService("session-not-found", 404, "", map[string]any{
@@ -317,7 +317,7 @@ type verifiedManifest struct {
 }
 
 func summarizeUnopenedSession(paths storage.SessionPaths, sessionID string) (observation.SessionSummary, bool) {
-	f, err := os.Open(paths.JournalPath)
+	f, err := storage.OpenReadOnlyShared(paths.JournalPath)
 	if err != nil {
 		if stderrors.Is(err, os.ErrNotExist) {
 			return observation.SessionSummary{}, false
@@ -439,7 +439,7 @@ func verifyManifestForSummary(
 	if indexDir == "" {
 		return nil, false
 	}
-	manifestBytes, err := os.ReadFile(filepath.Join(indexDir, "manifest.json"))
+	manifestBytes, err := readFileShared(filepath.Join(indexDir, "manifest.json"))
 	if err != nil {
 		return nil, false
 	}
@@ -498,15 +498,21 @@ func verifyManifestForSummary(
 		!hasMtimeKey || !hasCtimeKey {
 		return nil, false
 	}
+	var expectedMtime *string
 	if mtimeRaw != nil {
-		if _, ok := mtimeRaw.(string); !ok {
+		s, ok := mtimeRaw.(string)
+		if !ok {
 			return nil, false
 		}
+		expectedMtime = &s
 	}
+	var expectedCtime *string
 	if ctimeRaw != nil {
-		if _, ok := ctimeRaw.(string); !ok {
+		s, ok := ctimeRaw.(string)
+		if !ok {
 			return nil, false
 		}
+		expectedCtime = &s
 	}
 
 	idxObj, ok := obj["index"].(map[string]any)
@@ -543,14 +549,19 @@ func verifyManifestForSummary(
 		return nil, false
 	}
 
-	// When the file has not grown past frontierOffset, verify recorded mtimeNs stat signal.
-	if info, statErr := f.Stat(); statErr == nil && uint64(info.Size()) == fOff {
-		expectedMtime, okM := mtimeRaw.(string)
-		if !okM {
+	// When the file has not grown past frontierOffset, verify recorded mtimeNs and ctimeNs stat
+	// signals consistently with storage.classifySource (rejecting middle-tampered journals whose
+	// mtime was restored while ctime advanced).
+	info, statErr := f.Stat()
+	if statErr != nil {
+		return nil, false
+	}
+	if info.Size() >= 0 && uint64(info.Size()) == fOff {
+		actualMtime, actualCtime := fileTimestamps(info)
+		if (actualMtime != nil || expectedMtime != nil) && !sameTimestampPtr(actualMtime, expectedMtime) {
 			return nil, false
 		}
-		actualMtime := formatUnixNano(info.ModTime().Unix(), int64(info.ModTime().Nanosecond()))
-		if actualMtime != expectedMtime {
+		if actualCtime != nil && !sameTimestampPtr(actualCtime, expectedCtime) {
 			return nil, false
 		}
 	}
@@ -936,6 +947,22 @@ func readFrontierLineDigest(f *os.File, frontierOffset uint64) (string, bool) {
 		return util.SHA256Hex(buf[:winLen]), true
 	}
 	return "", false
+}
+
+func readFileShared(path string) ([]byte, error) {
+	f, err := storage.OpenReadOnlyShared(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
+}
+
+func sameTimestampPtr(observed, published *string) bool {
+	if observed == nil || published == nil {
+		return false
+	}
+	return *observed == *published
 }
 
 func formatUnixNano(sec, nsec int64) string {

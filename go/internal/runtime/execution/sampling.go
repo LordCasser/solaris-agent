@@ -13,6 +13,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/llm"
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
@@ -243,6 +244,13 @@ func (d *ConversationTurnDriver) executeSamplingStep(
 
 overflowLoop:
 	for {
+		// Hydrate offloaded image artifacts strictly OUTSIDE SessionCore.mu right before sampling!
+		hydratedMsgs, hydErr := rtcontext.HydrateModelMessages(stepBuilt.WireRequest.Messages, artifactsDir)
+		if hydErr != nil {
+			return stepSamplingOutcome{}, hydErr
+		}
+		stepBuilt.WireRequest.Messages = hydratedMsgs
+
 		reqRef = util.NewUUID()
 		var attemptNumber uint64 = 1
 
@@ -525,44 +533,48 @@ overflowLoop:
 					}
 					overflowRetried = true
 					d.setPhase(PhaseBlockingCompact)
-					var prevCoveredSeq uint64
-					_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
-						if cv := loadActiveCompactionView(st.Journal.WorkingSet(), d.cid); cv != nil {
-							prevCoveredSeq = cv.CoveredThroughSeq
-						}
-						return nil
-					})
 
-					rem, bounded := d.quotaTracker.RemainingDuration(getTurnDurationMS())
-					var (
-						compactCtx    context.Context
-						compactCancel context.CancelFunc
-					)
-					if bounded {
-						compactCtx, compactCancel = context.WithTimeout(ctx, rem)
-					} else {
-						compactCtx, compactCancel = context.WithCancel(ctx)
+					// Compare against the CompactionCoveredThroughSeq ACTUALLY used when stepBuilt
+					// built the failed request (so if background compaction committed while the
+					// request was in flight, we still retry once against the newer view!).
+					prevCoveredSeq := stepBuilt.CompactionCoveredThroughSeq
+					liveCoveredSeq := func() uint64 {
+						var cov uint64
+						_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
+							if cv := loadActiveCompactionView(st.Journal.WorkingSet(), d.cid); cv != nil {
+								cov = cv.CoveredThroughSeq
+							}
+							return nil
+						})
+						return cov
 					}
-					compRes, _ := d.host.Compactor().RunBlocking(
-						compactCtx,
-						d.core,
-						d.cid,
-						d.cancelCh(),
-						d.interruptCh(),
-						func() bool {
-							var cov uint64
-							_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
-								if cv := loadActiveCompactionView(st.Journal.WorkingSet(), d.cid); cv != nil {
-									cov = cv.CoveredThroughSeq
-								}
-								return nil
-							})
-							return cov <= prevCoveredSeq
-						},
-					)
-					compactCancel()
 
-					// Preemption precedence BEFORE inspecting compRes.Compacted.
+					var compRes CompactResult
+					if liveCoveredSeq() <= prevCoveredSeq {
+						rem, bounded := d.quotaTracker.RemainingDuration(getTurnDurationMS())
+						var (
+							compactCtx    context.Context
+							compactCancel context.CancelFunc
+						)
+						if bounded {
+							compactCtx, compactCancel = context.WithTimeout(ctx, rem)
+						} else {
+							compactCtx, compactCancel = context.WithCancel(ctx)
+						}
+						compRes, _ = d.host.Compactor().RunBlocking(
+							compactCtx,
+							d.core,
+							d.cid,
+							d.cancelCh(),
+							d.interruptCh(),
+							func() bool {
+								return liveCoveredSeq() <= prevCoveredSeq
+							},
+						)
+						compactCancel()
+					}
+
+					// Preemption precedence BEFORE inspecting compRes.Compacted / live view.
 					if d.isCancelled() {
 						return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
 					}
@@ -573,7 +585,7 @@ overflowLoop:
 						return stepSamplingOutcome{}, err
 					}
 
-					if compRes.Compacted {
+					if compRes.Compacted || liveCoveredSeq() > prevCoveredSeq {
 						var postLimits definitions.ProfileLimits
 						_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
 							postLimits = st.EffectiveLimits(profile)
@@ -601,7 +613,7 @@ overflowLoop:
 				if rem <= 0 {
 					return stepSamplingOutcome{}, d.turnDurationExceededErr(getTurnDurationMS)
 				}
-				if rem <= time.Duration(delayMS)*time.Millisecond {
+				if rem <= util.SafeDurationMS(delayMS) {
 					// Insufficient turnDurationMs left for backoff + retry: surface real model error.
 					return stepSamplingOutcome{}, modelErr
 				}
@@ -637,7 +649,7 @@ overflowLoop:
 				sleepDone := make(chan struct{})
 				var timer *time.Timer
 				var timerCh <-chan time.Time
-				dur := time.Duration(delayMS) * time.Millisecond
+				dur := util.SafeDurationMS(delayMS)
 				if _, isSys := util.CurrentClock().(util.SystemClock); isSys {
 					timer = time.NewTimer(dur)
 					timerCh = timer.C

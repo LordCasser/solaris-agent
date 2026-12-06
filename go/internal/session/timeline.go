@@ -619,29 +619,36 @@ func (s *Session) Rewind(ctx context.Context, opts RewindOptions) (*RewindResult
 			}
 
 			msgCount, _ := u64Field(upd, "messageCount")
+
+			// Inherit & trim active CompactionView (versioned `conv:<cid>:compaction:<viewId>`
+			// or legacy `conv:<cid>:compaction`) to rewound messageCount - 1.
+			snapCompRec, _, ckey := loadActiveCompactionView(snap, cid)
+			maxIdx := int64(msgCount) - 1
+			trimmed := rtcontext.TrimCompactionViewToMessages(snapCompRec, maxIdx)
+			if trimmed == nil {
+				delete(upd, "activeCompactionViewId")
+			}
+
 			changes = append(changes, storage.Change{
 				ID:    key,
 				Value: upd,
 			})
 			handled[key] = struct{}{}
 
-			// Inherit & trim CompactionView to rewound messageCount - 1.
-			ckey := records.CompactionKey(cid)
-			snapCompRec, _ := loadActiveCompactionView(snap, cid)
-			maxIdx := int64(msgCount) - 1
-			trimmed := rtcontext.TrimCompactionViewToMessages(snapCompRec, maxIdx)
-			if trimmed != nil {
-				changes = append(changes, storage.Change{
-					ID:    ckey,
-					Value: trimmed,
-				})
-			} else if rawLive, exists := liveWS[ckey]; exists && rawLive != nil {
-				changes = append(changes, storage.Change{
-					ID:    ckey,
-					Value: nil,
-				})
+			if ckey != "" {
+				if trimmed != nil {
+					changes = append(changes, storage.Change{
+						ID:    ckey,
+						Value: trimmed,
+					})
+				} else if rawLive, exists := liveWS[ckey]; exists && rawLive != nil {
+					changes = append(changes, storage.Change{
+						ID:    ckey,
+						Value: nil,
+					})
+				}
+				handled[ckey] = struct{}{}
 			}
-			handled[ckey] = struct{}{}
 		}
 
 		// 10. Restore EVERY other branch-scoped record in snap (msg, turn, call, interaction,

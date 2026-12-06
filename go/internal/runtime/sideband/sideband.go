@@ -92,7 +92,10 @@ type SidebandOptions struct {
 	// DirectiveBuilder optionally constructs the prompt and optional projected override atomically
 	// from the captured Phase 1 snapshot. Returning ok=false aborts cleanly with zero model calls.
 	DirectiveBuilder func(snap *SnapshotView) (prompt string, projectedOverride []map[string]any, ok bool, err error)
-	// OnComplete executes unlocked after Phase 2 commits request.result + attempt(succeeded) + sideband.
+	// OnComplete executes unlocked after Stage 3a commits request.result + attempt(succeeded)
+	// while sideband:<cid>:<runId> remains "running". Buffered SidebandCommit mutations are
+	// applied atomically with sideband:<cid>:<runId> ("completed") in Stage 3c once OnComplete
+	// returns nil.
 	OnComplete func(ctx context.Context, output SidebandOutput, commit *SidebandCommit) error
 }
 
@@ -127,36 +130,46 @@ type SidebandResult struct {
 	Output     SidebandOutput
 	Committed  bool
 	OverBudget bool
+	// CommitSeq is the exact journal commit sequence of the Stage 3 terminal commit
+	// (`sideband:<cid>:<runId>` settled to "completed" alongside any atomic writebacks).
+	CommitSeq uint64
+	// CompactionCommitSeq is the exact journal commit sequence of the Stage 3 atomic commit
+	// when a buffered CommitCompactionView was actually persisted (0 otherwise).
+	CompactionCommitSeq uint64
+	// WritebackSkippedClosed is true when OnComplete buffered one or more writeback mutations
+	// that were silently skipped as a no-op because the target conversation was closed/closing.
+	WritebackSkippedClosed bool
 }
 
-// ==================== SidebandCommit (Sealed Single-Use CAS Handle) ====================
+// ==================== SidebandCommit (Sealed Single-Use Buffered CAS Handle) ====================
 
-// SidebandCommit is the controlled CAS writeback handle passed exclusively to SidebandOptions.OnComplete.
-// Every mutating method executes outside any outer commit lock via short-locked atomic CAS checks.
+// SidebandCommit is the controlled writeback handle passed exclusively to SidebandOptions.OnComplete.
+// Every mutating method validates arguments and seal state immediately and buffers its mutations in
+// memory (never committing eagerly in separate transactions). After OnComplete returns nil, RunSideband
+// acquires SessionCore.mu ONCE in Stage 3c to atomically apply all buffered mutations (silently skipping
+// closed/closing targets) alongside transitioning `sideband:<cid>:<runId>` to `"completed"` in a single
+// commit batch. If OnComplete returns an error or panics, all buffered mutations are discarded and
+// `sideband:<cid>:<runId>` transitions directly from `"running"` to `"failed"`.
 // Once OnComplete returns (or fails/panics), SidebandCommit is permanently sealed and any subsequent
 // call fails immediately with `409 sideband-sealed`.
 type SidebandCommit struct {
-	core           *host.SessionCore
-	ctx            context.Context
 	cid            string
 	branchID       string
 	activeBranchID string
 	snapshotSeq    uint64
 
-	mu        sync.Mutex
-	sealed    bool
-	committed bool
+	mu             sync.Mutex
+	sealed         bool
+	events         []records.RuntimeEventSpec
+	compactionView *records.CompactionViewRecord
+	metaPatches    []map[string]any
 }
 
 func newSidebandCommit(
-	core *host.SessionCore,
-	ctx context.Context,
 	cid, branchID, activeBranchID string,
 	snapshotSeq uint64,
 ) *SidebandCommit {
 	return &SidebandCommit{
-		core:           core,
-		ctx:            ctx,
 		cid:            cid,
 		branchID:       branchID,
 		activeBranchID: activeBranchID,
@@ -170,11 +183,22 @@ func (c *SidebandCommit) seal() {
 	c.mu.Unlock()
 }
 
-func (c *SidebandCommit) hasCommitted() bool {
+func (c *SidebandCommit) takeMutations() (
+	events []records.RuntimeEventSpec,
+	compView *records.CompactionViewRecord,
+	metaPatches []map[string]any,
+	hasAny bool,
+) {
 	c.mu.Lock()
-	v := c.committed
+	events = c.events
+	compView = c.compactionView
+	metaPatches = c.metaPatches
+	c.events = nil
+	c.compactionView = nil
+	c.metaPatches = nil
 	c.mu.Unlock()
-	return v
+	hasAny = len(events) > 0 || compView != nil || len(metaPatches) > 0
+	return events, compView, metaPatches, hasAny
 }
 
 // SnapshotSeq returns the journal commit sequence captured in Phase 1.
@@ -188,11 +212,12 @@ func (c *SidebandCommit) BranchID() string {
 }
 
 // RecordEvent validates spec against the closed 9-kind persistent runtime event whitelist
-// (`records.PersistentRuntimeEventKinds`), rejects closed/closing targets (`409 conversation-closed`),
-// and preserves the global Schema v7 invariant `lifecycle == "idle" => stagedEvents == []`:
+// (`records.PersistentRuntimeEventKinds`) and buffers it for atomic Stage 3c commit.
+// During Stage 3c commit:
+//   - Closed/closing targets silently skip writeback as a no-op (zero orphan writes);
 //   - On `idle` targets: materializes directly into `conv:<cid>:msg:<next>` (`role: "event"`),
 //     advances `messageCount`, keeps `stagedEvents == []`, and emits a safe point when
-//     `IsPointReadyWithOverlayLocked` holds.
+//     `IsPointReadyWithOverlayLocked` holds;
 //   - On `active` or `paused` targets: appends to `conversation:<cid>.stagedEvents` so subsequent
 //     sideband snapshots observe it immediately and the next BoundaryCommit/idle materializes it.
 func (c *SidebandCommit) RecordEvent(spec records.RuntimeEventSpec) error {
@@ -212,84 +237,27 @@ func (c *SidebandCommit) RecordEvent(spec records.RuntimeEventSpec) error {
 		}
 	}
 
-	wrote := false
-	err = c.core.WithState(c.ctx, func(st *host.SessionState) error {
-		live := st.GetConversation(c.cid)
-		if live == nil {
-			return errors.NewService("conversation-not-found", 404, "", map[string]any{"conversationId": c.cid})
-		}
-		if err := c.core.IsConversationBlockedLocked(st, c.cid); err != nil {
-			return err
-		}
-		if !c.matchesLiveBranchLocked(st, live) {
-			return nil
-		}
-
-		stamp := util.NowISO()
-		lc, _ := live["lifecycle"].(string)
-		if lc == string(records.LifecycleIdle) {
-			msgCount, _ := util.ParseSafeNonNegInt(live["messageCount"])
-			msg := buildDurableEventMessage(msgCount, validated, stamp)
-			live["messageCount"] = msgCount + 1
-			live["stagedEvents"] = []any{}
-			live["updatedAt"] = stamp
-
-			changes := []storage.Change{
-				{ID: records.MessageKey(c.cid, msgCount), Value: msg},
-				{ID: records.ConversationKey(c.cid), Value: live},
-			}
-			if _, err := c.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
-				EmitSafePoint: true,
-				PointReason:   records.PointKindConversationTurn,
-			}); err != nil {
-				return err
-			}
-			wrote = true
-			return nil
-		}
-
-		staged := extractAnySlice(live["stagedEvents"])
-		stagedEntry := map[string]any{
-			"event":     validated.Event,
-			"content":   validated.Content,
-			"createdAt": stamp,
-		}
-		if len(validated.Meta) > 0 {
-			stagedEntry["meta"] = validated.Meta
-		}
-		if len(validated.Parts) > 0 {
-			stagedEntry["parts"] = storedPartsToAnySlice(validated.Parts)
-		}
-		staged = append(staged, stagedEntry)
-		live["stagedEvents"] = staged
-		live["updatedAt"] = stamp
-
-		if _, err := c.core.CommitWithTimelineLocked(st, []storage.Change{
-			{ID: records.ConversationKey(c.cid), Value: live},
-		}, host.CommitOptions{
-			EmitSafePoint: false,
-		}); err != nil {
-			return err
-		}
-		wrote = true
-		return nil
-	})
-	if err != nil {
-		return err
+	cloned := records.RuntimeEventSpec{
+		Event:   validated.Event,
+		Content: validated.Content,
 	}
-	if wrote {
-		c.committed = true
+	if len(validated.Meta) > 0 {
+		cloned.Meta, _ = util.DeepCloneJSON(validated.Meta).(map[string]any)
 	}
+	if len(validated.Parts) > 0 {
+		cloned.Parts = slices.Clone(validated.Parts)
+	}
+	c.events = append(c.events, cloned)
 	return nil
 }
 
-// CommitCompactionView atomically persists `conv:<cid>:compaction:<viewId>` and updates
-// `conversation:<cid>.activeCompactionViewId` via CAS, preserving any concurrent tail messages
-// beyond `view.CoveredThroughMsgIndex` lock-free.
+// CommitCompactionView validates view and buffers it for atomic Stage 3c CAS persistence of
+// `conv:<cid>:compaction:<viewId>` and `conversation:<cid>.activeCompactionViewId`, preserving
+// any concurrent tail messages beyond `view.CoveredThroughMsgIndex` lock-free.
 //
-// Rejects closed/closing conversations with `409 conversation-closed`, and silently discards
-// stale candidates (branch changed, `view.CoveredThroughSeq <= existing.CoveredThroughSeq`,
-// or `view.CoveredThroughMsgIndex >= live.messageCount`).
+// During Stage 3c commit, closed/closing targets and stale candidates (branch changed,
+// `view.CoveredThroughSeq <= existing.CoveredThroughSeq`, or
+// `view.CoveredThroughMsgIndex >= live.messageCount`) are silently skipped as no-ops.
 func (c *SidebandCommit) CommitCompactionView(view records.CompactionViewRecord) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -312,68 +280,15 @@ func (c *SidebandCommit) CommitCompactionView(view records.CompactionViewRecord)
 		view.CreatedAt = util.NowISO()
 	}
 
-	wrote := false
-	err := c.core.WithState(c.ctx, func(st *host.SessionState) error {
-		live := st.GetConversation(c.cid)
-		if live == nil {
-			return errors.NewService("conversation-not-found", 404, "", map[string]any{"conversationId": c.cid})
-		}
-		if err := c.core.IsConversationBlockedLocked(st, c.cid); err != nil {
-			return err
-		}
-		if !c.matchesLiveBranchLocked(st, live) {
-			return nil
-		}
-		if view.BranchID != "" && c.branchID != "" && view.BranchID != c.branchID {
-			return nil
-		}
-
-		curView, _ := loadActiveCompactionView(st.Journal.WorkingSet(), c.cid, live)
-		if curView != nil && view.CoveredThroughSeq <= curView.CoveredThroughSeq {
-			return nil
-		}
-		liveMsgCount, _ := util.ParseSafeNonNegInt(live["messageCount"])
-		if liveMsgCount == 0 || view.CoveredThroughMsgIndex >= liveMsgCount {
-			return nil
-		}
-
-		var changes []storage.Change
-		if oldViewID, _ := live["activeCompactionViewId"].(string); oldViewID != "" && oldViewID != view.ViewID {
-			changes = append(changes, storage.Change{
-				ID:    records.CompactionViewKey(c.cid, oldViewID),
-				Value: nil,
-			})
-		}
-
-		live["activeCompactionViewId"] = view.ViewID
-		live["updatedAt"] = util.NowISO()
-
-		changes = append(changes,
-			storage.Change{ID: records.CompactionViewKey(c.cid, view.ViewID), Value: view},
-			storage.Change{ID: records.ConversationKey(c.cid), Value: live},
-		)
-		if _, err := c.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
-			EmitSafePoint: true,
-			PointReason:   records.PointKindConversationTurn,
-		}); err != nil {
-			return err
-		}
-		wrote = true
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if wrote {
-		c.committed = true
-	}
+	cloned := cloneCompactionViewRecord(view)
+	c.compactionView = &cloned
 	return nil
 }
 
-// SetConversationMeta performs a bounded (`<= 16_384` UTF-8 bytes) top-level merge-patch
-// on `conversation:<cid>.metadata`: top-level nil deletes the key, nested nil values are
-// preserved verbatim, and an empty resulting map omits `metadata`. Rejects closed/closing
-// targets with `409 conversation-closed`.
+// SetConversationMeta validates a bounded (`<= 16_384` UTF-8 bytes) top-level merge-patch
+// on `conversation:<cid>.metadata` and buffers it for atomic Stage 3c commit: top-level nil
+// deletes the key, nested nil values are preserved verbatim, and an empty resulting map omits
+// `metadata`. Closed/closing targets silently skip writeback during Stage 3c.
 func (c *SidebandCommit) SetConversationMeta(patch map[string]any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -387,76 +302,81 @@ func (c *SidebandCommit) SetConversationMeta(patch map[string]any) error {
 		return errors.NewService("invalid-input", 400, "", map[string]any{"field": "metadata"})
 	}
 
-	wrote := false
-	err := c.core.WithState(c.ctx, func(st *host.SessionState) error {
-		live := st.GetConversation(c.cid)
-		if live == nil {
-			return errors.NewService("conversation-not-found", 404, "", map[string]any{"conversationId": c.cid})
-		}
-		if err := c.core.IsConversationBlockedLocked(st, c.cid); err != nil {
-			return err
-		}
-		if !c.matchesLiveBranchLocked(st, live) {
-			return nil
-		}
-
-		merged := make(map[string]any)
-		if existing, ok := live["metadata"].(map[string]any); ok && existing != nil {
-			for k, v := range existing {
-				merged[k] = util.DeepCloneJSON(v)
-			}
-		}
-		for k, v := range patch {
-			if v == nil {
-				delete(merged, k)
-			} else {
-				merged[k] = util.DeepCloneJSON(v)
-			}
-		}
-
-		if len(merged) == 0 {
-			delete(live, "metadata")
-		} else {
-			encoded, err := util.MarshalNoEscape(merged)
-			if err != nil {
-				return errors.NewService("invalid-input", 400, "", map[string]any{"field": "metadata"})
-			}
-			if len(encoded) > records.MaxConversationMetadataBytes {
-				return errors.NewService("invalid-input", 400, "", map[string]any{
-					"field":    "metadata",
-					"maxBytes": records.MaxConversationMetadataBytes,
-				})
-			}
-			live["metadata"] = merged
-		}
-		live["updatedAt"] = util.NowISO()
-
-		if _, err := c.core.CommitWithTimelineLocked(st, []storage.Change{
-			{ID: records.ConversationKey(c.cid), Value: live},
-		}, host.CommitOptions{
-			EmitSafePoint: false,
-		}); err != nil {
-			return err
-		}
-		wrote = true
-		return nil
-	})
-	if err != nil {
-		return err
+	// Pre-validate cumulative buffered metadata size immediately so oversized patches fail
+	// synchronously inside OnComplete without corrupting previously buffered patches.
+	candidate := make(map[string]any)
+	for _, prev := range c.metaPatches {
+		applyMetaPatchInPlace(candidate, prev)
 	}
-	if wrote {
-		c.committed = true
+	clonedPatch, _ := util.DeepCloneJSON(patch).(map[string]any)
+	if clonedPatch == nil {
+		clonedPatch = map[string]any{}
 	}
+	applyMetaPatchInPlace(candidate, clonedPatch)
+	if len(candidate) > 0 {
+		encoded, err := util.MarshalNoEscape(candidate)
+		if err != nil {
+			return errors.NewService("invalid-input", 400, "", map[string]any{"field": "metadata"})
+		}
+		if len(encoded) > records.MaxConversationMetadataBytes {
+			return errors.NewService("invalid-input", 400, "", map[string]any{
+				"field":    "metadata",
+				"maxBytes": records.MaxConversationMetadataBytes,
+			})
+		}
+	}
+
+	c.metaPatches = append(c.metaPatches, clonedPatch)
 	return nil
 }
 
-func (c *SidebandCommit) matchesLiveBranchLocked(st *host.SessionState, live map[string]any) bool {
+func applyMetaPatchInPlace(dst map[string]any, patch map[string]any) {
+	for k, v := range patch {
+		if v == nil {
+			delete(dst, k)
+		} else {
+			dst[k] = util.DeepCloneJSON(v)
+		}
+	}
+}
+
+func cloneCompactionViewRecord(v records.CompactionViewRecord) records.CompactionViewRecord {
+	cp := v
+	if v.ParentViewID != nil {
+		s := *v.ParentViewID
+		cp.ParentViewID = &s
+	}
+	if v.NextUnitOrdinal != nil {
+		n := *v.NextUnitOrdinal
+		cp.NextUnitOrdinal = &n
+	}
+	if v.NextSummaryOrdinal != nil {
+		n := *v.NextSummaryOrdinal
+		cp.NextSummaryOrdinal = &n
+	}
+	if len(v.Entries) > 0 {
+		cp.Entries = make([]records.CompactionViewEntry, len(v.Entries))
+		for i, e := range v.Entries {
+			ec := e
+			if len(e.PreservedRefs) > 0 {
+				ec.PreservedRefs = slices.Clone(e.PreservedRefs)
+			}
+			if len(e.UnitRanges) > 0 {
+				ec.UnitRanges = slices.Clone(e.UnitRanges)
+			}
+			cp.Entries[i] = ec
+		}
+	}
+	return cp
+}
+
+func matchesLiveBranchLocked(st *host.SessionState, live map[string]any, branchID, activeBranchID string) bool {
 	liveBranch := activeBranchIDFromWS(st.Journal.WorkingSet())
-	if c.branchID != "" && liveBranch != c.branchID {
+	if branchID != "" && liveBranch != branchID {
 		return false
 	}
 	liveActiveBranch, _ := live["activeBranchId"].(string)
-	if c.activeBranchID != "" && liveActiveBranch != c.activeBranchID {
+	if activeBranchID != "" && liveActiveBranch != activeBranchID {
 		return false
 	}
 	return true
@@ -682,6 +602,7 @@ type sidebandSnapshot struct {
 	chosenModel      string
 	modelBindingHash string
 	credRef          string
+	artifactsDir     string
 	protocol         wire.Protocol
 	wireReq          wire.ModelRequest
 	reqRecord        map[string]any
@@ -697,15 +618,22 @@ type sidebandSnapshot struct {
 //   - Phase 1 (short commit lock): validates existence/compatibility/closed status, captures a
 //     closed-boundary snapshot + `stagedEvents` overlay, resolves effective model/effort/maxOutputTokens
 //     purely in memory without mutating disk, assembles the dual-mode (`inherit` | `disabled`)
-//     `wire.ModelRequest` with zero Layer 7 notices, enforces optional `AbortIfOverBudget` preflight,
-//     and persists `request:<ref>` + `sideband:<cid>:<runId> (running)` via `CommitAccountingChangesLocked`.
-//   - Phase 2 (unlocked): runs single-request bounded retry sampling (`Profile.limits.modelRetry`)
-//     with per-attempt credential re-resolution, partial usage capture, equal-jitter backoff +
-//     `Retry-After`, 0ms cancel preemption, `attempt_retry` emission after failed commit, armed
-//     cancel guard, and atomic commit of `request.result` + `attempt(succeeded)` + `sideband(completed)`
-//     STRICTLY BEFORE invoking `OnComplete`.
-//   - Phase 3 (unlocked): invokes `opts.OnComplete(surface.WithoutCommitLock(ctx), output, commit)`
-//     with `defer recover()` and immediate `commit.seal()`.
+//     `wire.ModelRequest` with `SkipImageHydration: true` (zero disk I/O under lock) and zero Layer 7
+//     notices, enforces optional `AbortIfOverBudget` preflight, and persists `request:<ref>` +
+//     `sideband:<cid>:<runId> (running)` via `CommitAccountingChangesLocked`.
+//   - Phase 2 (unlocked): hydrates offloaded image artifacts outside `SessionCore.mu` via
+//     `rtcontext.HydrateModelMessages`, then runs single-request bounded retry sampling
+//     (`Profile.limits.modelRetry`) with per-attempt credential re-resolution, partial usage capture,
+//     equal-jitter backoff + `Retry-After`, 0ms cancel preemption, `attempt_retry` emission after
+//     failed commit, and armed cancel guard.
+//   - Phase 3 (atomic Stage 3a/3b/3c): when `OnComplete != nil`, Stage 3a commits `request.result` +
+//     `attempt(succeeded)` BEFORE running `OnComplete` outside `SessionCore.mu` while keeping
+//     `sideband:<cid>:<runId>` `"running"`; Stage 3b executes `OnComplete(surface.WithoutCommitLock(ctx),
+//     output, commit)` with `defer recover()` and immediate `commit.seal()`, buffering validated
+//     `SidebandCommit` mutations in memory; Stage 3c acquires `SessionCore.mu` ONCE to atomically
+//     apply buffered mutations (silently skipping closed/closing targets) alongside settling
+//     `sideband:<cid>:<runId>` to `"completed"` in a single commit batch (or discards all buffered
+//     mutations and transitions `"running" -> "failed"` if `OnComplete` errors or panics).
 func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptions) (*SidebandResult, error) {
 	if core == nil {
 		return nil, errors.NewService("session-closed", 503, "", nil)
@@ -919,13 +847,14 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 				Layer7Notices:       nil, // Sideband NEVER carries Layer 7 notices!
 				TrailingMessages:    []map[string]any{trailing},
 				ArtifactsDir:        st.ArtifactsDir,
+				SkipImageHydration:  true, // Zero disk I/O under SessionCore.mu; hydrate unlocked in Phase 2!
 				Journal:             st.Journal,
 				BranchID:            branchID,
 			}
 			if useOverride {
 				asmInput.RawMessages = projectedOverride
 				asmInput.CompactionView = nil
-				asmInput.StagedEvents = nil
+				asmInput.StagedEvents = []records.RuntimeEventRecord{} // non-nil empty slice prevents fallback to convRec.StagedEvents
 				if compView != nil {
 					asmInput.CalibrationRatio = rtcontext.ResolveInputTokenCalibrationRatio(
 						st.Journal,
@@ -1122,6 +1051,7 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 			chosenModel:      resolvedModel.modelKey,
 			modelBindingHash: resolvedModel.bindingHash,
 			credRef:          credRef,
+			artifactsDir:     st.ArtifactsDir,
 			protocol:         st.Protocol,
 			wireReq:          wireReq,
 			reqRecord:        reqRecord,
@@ -1140,7 +1070,7 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		return nil, err
 	}
 
-	// ==================== Phase 2: Unlocked Sampling with Bounded Retry ====================
+	// ==================== Phase 2: Unlocked Hydration & Sampling with Bounded Retry ====================
 	guard := &sidebandCancelGuard{
 		core:      core,
 		reqRef:    snap.reqRef,
@@ -1152,6 +1082,19 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 	}
 	guard.sidebandLive.Store(true)
 	defer guard.cleanupOnExit()
+
+	if runCtx.Err() != nil {
+		guard.settleSidebandShutdown("cancelled")
+		return nil, errors.NewService("cancelled", 499, "", nil).WithCause(runCtx.Err())
+	}
+
+	// Hydrate any offloaded image artifacts strictly OUTSIDE SessionCore.mu before RunModelAttempt.
+	hydratedMsgs, hydErr := rtcontext.HydrateModelMessages(snap.wireReq.Messages, snap.artifactsDir)
+	if hydErr != nil {
+		guard.settleSidebandShutdown("failed")
+		return nil, hydErr
+	}
+	snap.wireReq.Messages = hydratedMsgs
 
 	var (
 		outcome             llm.AttemptOutcome
@@ -1418,10 +1361,15 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		parsedOutput, schemaErr = parseAndValidateOutput(resultText, opts.OutputSchema, outcome.StopReason)
 	}
 
-	// CRITICAL ORDERING: Atomically commit request.result + attempt(succeeded) + sideband
-	// via WithStateForShutdown + CommitAccountingChangesLocked BEFORE invoking OnComplete,
-	// disarming guard strictly AFTER commit succeeds so concurrent Session.Close() never
-	// orphans a `"pending"` attempt or loses confirmed usage!
+	// CRITICAL ORDERING:
+	// - When schemaErr != nil or opts.OnComplete == nil: atomically commit request.result +
+	//   attempt(succeeded) + sideband(failed|completed) via WithStateForShutdown +
+	//   CommitAccountingChangesLocked.
+	// - When opts.OnComplete != nil: Stage 3a atomically commits request.result + attempt(succeeded)
+	//   BEFORE invoking OnComplete outside SessionCore.mu, keeping sideband:<cid>:<runId> "running"
+	//   (NO premature "completed" commit and NO premature safe point!). Stage 3c then atomically
+	//   commits all buffered SidebandCommit mutations + sideband:<cid>:<runId> ("completed") in a
+	//   SINGLE commit batch (or transitions directly "running" -> "failed" if OnComplete errors/panics).
 	finishedAt := util.NowISO()
 	completedReq, _ := util.DeepCloneJSON(snap.reqRecord).(map[string]any)
 	completedReq["result"] = map[string]any{
@@ -1449,31 +1397,6 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		outcome.StopReason,
 	)
 
-	termSideband := snap.runningRecord
-	if schemaErr != nil {
-		termSideband.Status = "failed"
-	} else {
-		termSideband.Status = "completed"
-	}
-	termSideband.FinishedAt = finishedAt
-
-	if err := core.WithStateForShutdown(func(st *host.SessionState) error {
-		_, err := core.CommitAccountingChangesLocked(st, []storage.Change{
-			{ID: records.RequestKey(snap.reqRef), Value: completedReq},
-			{ID: records.AttemptKey(snap.reqRef, succeededAttemptNum), Value: succeededAtt},
-			{ID: records.SidebandKey(snap.conversationID, snap.runID), Value: termSideband},
-		})
-		return err
-	}); err != nil {
-		return nil, err
-	}
-	guard.disarm()
-	guard.sidebandLive.Store(false)
-
-	if schemaErr != nil {
-		return nil, schemaErr
-	}
-
 	output := SidebandOutput{
 		RequestRef:   snap.reqRef,
 		Attempt:      succeededAttemptNum,
@@ -1486,21 +1409,62 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		ParsedOutput: parsedOutput,
 	}
 
-	// ==================== Phase 3: Unlocked OnComplete + Panic Recovery + Seal ====================
-	if opts.OnComplete == nil {
+	if schemaErr != nil || opts.OnComplete == nil {
+		termSideband := snap.runningRecord
+		if schemaErr != nil {
+			termSideband.Status = "failed"
+		} else {
+			termSideband.Status = "completed"
+		}
+		termSideband.FinishedAt = finishedAt
+
+		var terminalCommitSeq uint64
+		if err := core.WithStateForShutdown(func(st *host.SessionState) error {
+			batch, err := core.CommitAccountingChangesLocked(st, []storage.Change{
+				{ID: records.RequestKey(snap.reqRef), Value: completedReq},
+				{ID: records.AttemptKey(snap.reqRef, succeededAttemptNum), Value: succeededAtt},
+				{ID: records.SidebandKey(snap.conversationID, snap.runID), Value: termSideband},
+			})
+			if err != nil {
+				return err
+			}
+			terminalCommitSeq = batch.Seq
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		guard.disarm()
+		guard.sidebandLive.Store(false)
+
+		if schemaErr != nil {
+			return nil, schemaErr
+		}
 		return &SidebandResult{
 			RunID:      snap.runID,
 			RequestRef: snap.reqRef,
 			Output:     output,
 			Committed:  false,
 			OverBudget: false,
+			CommitSeq:  terminalCommitSeq,
 		}, nil
 	}
 
+	// Stage 3a: Atomically persist request.result + attempt(succeeded) BEFORE invoking OnComplete,
+	// keeping sideband:<cid>:<runId> in "running" state until Stage 3c settles it terminally.
+	if err := core.WithStateForShutdown(func(st *host.SessionState) error {
+		_, err := core.CommitAccountingChangesLocked(st, []storage.Change{
+			{ID: records.RequestKey(snap.reqRef), Value: completedReq},
+			{ID: records.AttemptKey(snap.reqRef, succeededAttemptNum), Value: succeededAtt},
+		})
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	guard.disarm()
+
+	// ==================== Phase 3b: Unlocked OnComplete + Panic Recovery + Seal ====================
 	unlockedCtx := surface.WithoutCommitLock(runCtx)
 	commit := newSidebandCommit(
-		core,
-		unlockedCtx,
 		snap.conversationID,
 		snap.branchID,
 		snap.activeBranchID,
@@ -1524,25 +1488,226 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 	}()
 
 	if cbErr != nil {
-		// Settle sideband:<cid>:<runId> to failed while keeping request.result + attempt(succeeded) intact.
+		// Discard ALL buffered mutations and settle sideband:<cid>:<runId> directly
+		// "running" -> "failed" (preserving already-committed request.result + attempt(succeeded)).
+		_, _, _, _ = commit.takeMutations()
 		failedRec := snap.runningRecord
 		failedRec.Status = "failed"
 		failedRec.FinishedAt = util.NowISO()
-		_ = core.WithStateForShutdown(func(st *host.SessionState) error {
+		if settleErr := core.WithStateForShutdown(func(st *host.SessionState) error {
 			_, err := core.CommitAccountingChangesLocked(st, []storage.Change{
 				{ID: records.SidebandKey(snap.conversationID, snap.runID), Value: failedRec},
 			})
 			return err
-		})
+		}); settleErr == nil {
+			guard.sidebandLive.Store(false)
+		}
 		return nil, cbErr
 	}
 
+	// ==================== Phase 3c: Single Atomic Stage 3 Writeback + Sideband Terminal Commit ====================
+	events, compView, metaPatches, hasMutations := commit.takeMutations()
+
+	var (
+		committed              bool
+		commitSeq              uint64
+		compactionCommitSeq    uint64
+		writebackSkippedClosed bool
+	)
+
+	if err := core.WithStateForShutdown(func(st *host.SessionState) error {
+		stamp := util.NowISO()
+		if st.Closed || st.ResourcesClosing || st.ResourcesClosed || runCtx.Err() != nil {
+			cancelRec := snap.runningRecord
+			cancelRec.Status = "cancelled"
+			cancelRec.FinishedAt = stamp
+			if _, cErr := core.CommitAccountingChangesLocked(st, []storage.Change{
+				{ID: records.SidebandKey(snap.conversationID, snap.runID), Value: cancelRec},
+			}); cErr == nil {
+				guard.sidebandLive.Store(false)
+			}
+			if runCtx.Err() != nil {
+				return errors.NewService("cancelled", 499, "", nil).WithCause(runCtx.Err())
+			}
+			return errors.NewService("session-closed", 503, "", nil)
+		}
+
+		var (
+			writebackChanges    []storage.Change
+			convDirty           bool
+			emitSafePoint       bool
+			didCommitCompaction bool
+		)
+
+		if hasMutations {
+			live := st.GetConversation(snap.conversationID)
+			switch {
+			case live == nil:
+				// Target absent: silent no-op writeback.
+			case st.IsConvRecordClosedOrClosing(snap.conversationID, live):
+				// Target closed or closing: silently skip writeback as no-op (zero orphan writes).
+				writebackSkippedClosed = true
+			case matchesLiveBranchLocked(st, live, snap.branchID, snap.activeBranchID):
+				origLiveMsgCount, _ := util.ParseSafeNonNegInt(live["messageCount"])
+
+				// 1. Buffered RecordEvent mutations.
+				if len(events) > 0 {
+					lc, _ := live["lifecycle"].(string)
+					if lc == string(records.LifecycleIdle) {
+						cursor := origLiveMsgCount
+						for _, ev := range events {
+							msg := buildDurableEventMessage(cursor, ev, stamp)
+							writebackChanges = append(writebackChanges, storage.Change{
+								ID:    records.MessageKey(snap.conversationID, cursor),
+								Value: msg,
+							})
+							cursor++
+						}
+						live["messageCount"] = cursor
+						live["stagedEvents"] = []any{}
+						convDirty = true
+						emitSafePoint = true
+					} else {
+						staged := extractAnySlice(live["stagedEvents"])
+						for _, ev := range events {
+							stagedEntry := map[string]any{
+								"event":     ev.Event,
+								"content":   ev.Content,
+								"createdAt": stamp,
+							}
+							if len(ev.Meta) > 0 {
+								stagedEntry["meta"] = ev.Meta
+							}
+							if len(ev.Parts) > 0 {
+								stagedEntry["parts"] = storedPartsToAnySlice(ev.Parts)
+							}
+							staged = append(staged, stagedEntry)
+						}
+						live["stagedEvents"] = staged
+						convDirty = true
+					}
+				}
+
+				// 2. Buffered CommitCompactionView CAS mutation.
+				if compView != nil {
+					branchOK := compView.BranchID == "" || snap.branchID == "" || compView.BranchID == snap.branchID
+					curView, _ := loadActiveCompactionView(st.Journal.WorkingSet(), snap.conversationID, live)
+					seqOK := curView == nil || compView.CoveredThroughSeq > curView.CoveredThroughSeq
+					idxOK := origLiveMsgCount > 0 && compView.CoveredThroughMsgIndex < origLiveMsgCount
+					if branchOK && seqOK && idxOK {
+						if oldViewID, _ := live["activeCompactionViewId"].(string); oldViewID != "" && oldViewID != compView.ViewID {
+							writebackChanges = append(writebackChanges, storage.Change{
+								ID:    records.CompactionViewKey(snap.conversationID, oldViewID),
+								Value: nil,
+							})
+						}
+						live["activeCompactionViewId"] = compView.ViewID
+						writebackChanges = append(writebackChanges, storage.Change{
+							ID:    records.CompactionViewKey(snap.conversationID, compView.ViewID),
+							Value: *compView,
+						})
+						convDirty = true
+						emitSafePoint = true
+						didCommitCompaction = true
+					}
+				}
+
+				// 3. Buffered SetConversationMeta merge-patches.
+				if len(metaPatches) > 0 {
+					merged := make(map[string]any)
+					if existing, ok := live["metadata"].(map[string]any); ok && existing != nil {
+						for k, v := range existing {
+							merged[k] = util.DeepCloneJSON(v)
+						}
+					}
+					for _, patch := range metaPatches {
+						applyMetaPatchInPlace(merged, patch)
+					}
+					if len(merged) == 0 {
+						delete(live, "metadata")
+					} else {
+						encoded, mErr := util.MarshalNoEscape(merged)
+						if mErr != nil || len(encoded) > records.MaxConversationMetadataBytes {
+							// Discard all buffered mutations and settle sideband directly to "failed".
+							failedRec := snap.runningRecord
+							failedRec.Status = "failed"
+							failedRec.FinishedAt = stamp
+							if _, sErr := core.CommitAccountingChangesLocked(st, []storage.Change{
+								{ID: records.SidebandKey(snap.conversationID, snap.runID), Value: failedRec},
+							}); sErr == nil {
+								guard.sidebandLive.Store(false)
+							}
+							if mErr != nil {
+								return errors.NewService("invalid-input", 400, "", map[string]any{"field": "metadata"})
+							}
+							return errors.NewService("invalid-input", 400, "", map[string]any{
+								"field":    "metadata",
+								"maxBytes": records.MaxConversationMetadataBytes,
+							})
+						}
+						live["metadata"] = merged
+					}
+					convDirty = true
+				}
+
+				if convDirty {
+					live["updatedAt"] = stamp
+					writebackChanges = append(writebackChanges, storage.Change{
+						ID:    records.ConversationKey(snap.conversationID),
+						Value: live,
+					})
+				}
+			}
+		}
+
+		completedRec := snap.runningRecord
+		completedRec.Status = "completed"
+		completedRec.FinishedAt = stamp
+		sidebandCh := storage.Change{
+			ID:    records.SidebandKey(snap.conversationID, snap.runID),
+			Value: completedRec,
+		}
+
+		if len(writebackChanges) > 0 {
+			allChanges := make([]storage.Change, 0, len(writebackChanges)+1)
+			allChanges = append(allChanges, writebackChanges...)
+			allChanges = append(allChanges, sidebandCh)
+			batch, err := core.CommitWithTimelineLocked(st, allChanges, host.CommitOptions{
+				EmitSafePoint: emitSafePoint,
+				PointReason:   records.PointKindConversationTurn,
+			})
+			if err != nil {
+				return err
+			}
+			committed = true
+			commitSeq = batch.Seq
+			if didCommitCompaction {
+				compactionCommitSeq = batch.Seq
+			}
+			guard.sidebandLive.Store(false)
+			return nil
+		}
+
+		batch, err := core.CommitAccountingChangesLocked(st, []storage.Change{sidebandCh})
+		if err != nil {
+			return err
+		}
+		commitSeq = batch.Seq
+		guard.sidebandLive.Store(false)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
 	return &SidebandResult{
-		RunID:      snap.runID,
-		RequestRef: snap.reqRef,
-		Output:     output,
-		Committed:  commit.hasCommitted(),
-		OverBudget: false,
+		RunID:                  snap.runID,
+		RequestRef:             snap.reqRef,
+		Output:                 output,
+		Committed:              committed,
+		OverBudget:             false,
+		CommitSeq:              commitSeq,
+		CompactionCommitSeq:    compactionCommitSeq,
+		WritebackSkippedClosed: writebackSkippedClosed,
 	}, nil
 }
 
@@ -1628,7 +1793,7 @@ func resolveSidebandModelLocked(
 			chosenModel = res.Model
 		}
 
-		isProfileCompModel := explicitModel == "" && compOverrideModel != "" && chosenModel == compOverrideModel
+		isProfileCompModel := compOverrideModel != "" && chosenModel == compOverrideModel
 		if isProfileCompModel {
 			rawProv, rawEntry, err = definitions.LookupCatalogModel(st.Surface.ProviderMap, chosenModel)
 		} else {
@@ -1671,6 +1836,10 @@ func resolveSidebandModelLocked(
 				})
 			}
 			resolvedMax = m
+		case definitions.OverrideClear:
+			// Explicitly cleared: ignore profile.context.compaction.maxOutputTokens and use the
+			// spec default compaction output budget (already clamped to entryMax).
+			resolvedMax = rtcontext.DefaultCompactionMaxOutputTokens(rawEntry)
 		default:
 			if compCfg != nil && compCfg.MaxOutputTokens != nil {
 				resolvedMax = max(min(*compCfg.MaxOutputTokens, entryMax), uint64(1))

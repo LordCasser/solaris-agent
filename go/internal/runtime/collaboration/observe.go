@@ -12,6 +12,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/taskboard"
+	"github.com/LordCasser/solaris-agent/go/internal/storage"
 	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
 
@@ -49,40 +50,103 @@ const (
 
 // ObserveItem is the zero-sampling structured snapshot of one conversation returned by `conversation_observe`.
 type ObserveItem struct {
-	ConversationID       string                   `json:"conversationId"`
-	ParentID             *string                  `json:"parentId"`
-	ProfileKey           string                   `json:"profileKey"`
-	Retention            string                   `json:"retention"`
-	Model                string                   `json:"model"`
-	Effort               string                   `json:"effort,omitempty"`
-	Lifecycle            string                   `json:"lifecycle"`
-	AcceptsSend          bool                     `json:"acceptsSend"`
-	ClosedAt             string                   `json:"closedAt,omitempty"`
-	PauseReason          string                   `json:"pauseReason,omitempty"`
-	PauseNote            string                   `json:"pauseNote,omitempty"`
-	ActiveTurnID         *string                  `json:"activeTurnId"`
-	LastTurnID           string                   `json:"lastTurnId,omitempty"`
-	LastTurnStatus       string                   `json:"lastTurnStatus,omitempty"`
-	LastTurnOutput       any                      `json:"lastTurnOutput,omitempty"`
-	LastTurnError        map[string]any           `json:"lastTurnError,omitempty"`
-	LastAssistantPreview string                   `json:"lastAssistantPreview,omitempty"`
-	ActiveHeadline       *string                  `json:"activeHeadline,omitempty"`
+	ConversationID       string                    `json:"conversationId"`
+	ParentID             *string                   `json:"parentId"`
+	ProfileKey           string                    `json:"profileKey"`
+	Retention            string                    `json:"retention"`
+	Model                string                    `json:"model"`
+	Effort               string                    `json:"effort,omitempty"`
+	Lifecycle            string                    `json:"lifecycle"`
+	AcceptsSend          bool                      `json:"acceptsSend"`
+	ClosedAt             string                    `json:"closedAt,omitempty"`
+	PauseReason          string                    `json:"pauseReason,omitempty"`
+	PauseNote            string                    `json:"pauseNote,omitempty"`
+	ActiveTurnID         *string                   `json:"activeTurnId"`
+	LastTurnID           string                    `json:"lastTurnId,omitempty"`
+	LastTurnStatus       string                    `json:"lastTurnStatus,omitempty"`
+	LastTurnOutput       any                       `json:"lastTurnOutput,omitempty"`
+	LastTurnError        map[string]any            `json:"lastTurnError,omitempty"`
+	LastAssistantPreview string                    `json:"lastAssistantPreview,omitempty"`
+	ActiveHeadline       *string                   `json:"activeHeadline,omitempty"`
 	TaskBoard            *records.TaskBoardSummary `json:"taskBoard,omitempty"`
+}
+
+// MarshalJSON omits `activeHeadline` when no TaskBoard is visible (`TaskBoard == nil`),
+// while emitting explicit `"activeHeadline": null` whenever a visible TaskBoard has no
+// `in_progress` item.
+func (it ObserveItem) MarshalJSON() ([]byte, error) {
+	type observeItemBase struct {
+		ConversationID       string         `json:"conversationId"`
+		ParentID             *string        `json:"parentId"`
+		ProfileKey           string         `json:"profileKey"`
+		Retention            string         `json:"retention"`
+		Model                string         `json:"model"`
+		Effort               string         `json:"effort,omitempty"`
+		Lifecycle            string         `json:"lifecycle"`
+		AcceptsSend          bool           `json:"acceptsSend"`
+		ClosedAt             string         `json:"closedAt,omitempty"`
+		PauseReason          string         `json:"pauseReason,omitempty"`
+		PauseNote            string         `json:"pauseNote,omitempty"`
+		ActiveTurnID         *string        `json:"activeTurnId"`
+		LastTurnID           string         `json:"lastTurnId,omitempty"`
+		LastTurnStatus       string         `json:"lastTurnStatus,omitempty"`
+		LastTurnOutput       any            `json:"lastTurnOutput,omitempty"`
+		LastTurnError        map[string]any `json:"lastTurnError,omitempty"`
+		LastAssistantPreview string         `json:"lastAssistantPreview,omitempty"`
+	}
+	base := observeItemBase{
+		ConversationID:       it.ConversationID,
+		ParentID:             it.ParentID,
+		ProfileKey:           it.ProfileKey,
+		Retention:            it.Retention,
+		Model:                it.Model,
+		Effort:               it.Effort,
+		Lifecycle:            it.Lifecycle,
+		AcceptsSend:          it.AcceptsSend,
+		ClosedAt:             it.ClosedAt,
+		PauseReason:          it.PauseReason,
+		PauseNote:            it.PauseNote,
+		ActiveTurnID:         it.ActiveTurnID,
+		LastTurnID:           it.LastTurnID,
+		LastTurnStatus:       it.LastTurnStatus,
+		LastTurnOutput:       it.LastTurnOutput,
+		LastTurnError:        it.LastTurnError,
+		LastAssistantPreview: it.LastAssistantPreview,
+	}
+	if it.TaskBoard == nil {
+		return util.MarshalNoEscape(base)
+	}
+	type observeItemWithBoard struct {
+		observeItemBase
+		ActiveHeadline *string                   `json:"activeHeadline"`
+		TaskBoard      *records.TaskBoardSummary `json:"taskBoard"`
+	}
+	return util.MarshalNoEscape(observeItemWithBoard{
+		observeItemBase: base,
+		ActiveHeadline:  it.ActiveHeadline,
+		TaskBoard:       it.TaskBoard,
+	})
 }
 
 // ObserveResult is the structured JSON receipt returned by `conversation_observe`.
 type ObserveResult struct {
-	Reason        ObserveWakeReason `json:"reason"`
-	Conversations []ObserveItem     `json:"conversations"`
+	Reason          ObserveWakeReason `json:"reason"`
+	Conversations   []ObserveItem     `json:"conversations"`
+	ObservedChanges []storage.Change  `json:"-"`
 }
 
-// ObserveOptions supplies caller identity, optional pre-acquired wait lease, and external boundary hooks.
+// ObserveOptions supplies caller identity, optional pre-acquired wait lease, external boundary hooks,
+// and whether `observedByDelegator` mutations should be deferred for atomic PairReceipts commit.
 type ObserveOptions struct {
 	CallerID            string
 	CallerTurnID        string
 	PreAcquiredLease    *WaitLease
 	HasExternalBoundary func() bool
 	BoundaryNotifyCh    func() <-chan struct{}
+	// DeferObservedCommit returns computed `MarkObservedDelegationsChanges` on
+	// `ObserveResult.ObservedChanges` instead of committing them inside ExecuteObserve
+	// so callers (e.g. PairReceipts) can commit them atomically with the tool receipt.
+	DeferObservedCommit bool
 }
 
 // ParseObserveArgs strictly validates `conversation_observe` arguments.
@@ -99,7 +163,7 @@ func ParseObserveArgs(raw any) (ObserveArgs, error) {
 		TimeoutMS: DefaultObserveTimeoutMS,
 	}
 
-	if rawIDs, exists := obj["conversationIds"]; exists && rawIDs != nil {
+	if rawIDs, exists := obj["conversationIds"]; exists {
 		var list []string
 		switch arr := rawIDs.(type) {
 		case []string:
@@ -134,7 +198,7 @@ func ParseObserveArgs(raw any) (ObserveArgs, error) {
 		args.ConversationIDs = dedup
 	}
 
-	if rawWait, exists := obj["wait"]; exists && rawWait != nil {
+	if rawWait, exists := obj["wait"]; exists {
 		b, ok := rawWait.(bool)
 		if !ok {
 			return ObserveArgs{}, errors.NewService("invalid-arguments", 400, "", map[string]any{"field": "wait"})
@@ -142,7 +206,7 @@ func ParseObserveArgs(raw any) (ObserveArgs, error) {
 		args.Wait = b
 	}
 
-	if rawTimeout, exists := obj["timeoutMs"]; exists && rawTimeout != nil {
+	if rawTimeout, exists := obj["timeoutMs"]; exists {
 		n, ok := util.ParseSafeNonNegInt(rawTimeout)
 		if !ok || n < 1 || n > MaxObserveTimeoutMS {
 			return ObserveArgs{}, errors.NewService("invalid-arguments", 400, "", map[string]any{"field": "timeoutMs"})
@@ -321,8 +385,9 @@ func ExecuteObserve(
 
 	// Phase 1: resolve targets and validate existence + initial snapshot under short commit lock.
 	var (
-		targetIDs    []string
-		initialItems []ObserveItem
+		targetIDs              []string
+		initialItems           []ObserveItem
+		initialObservedChanges []storage.Change
 	)
 	err := core.WithState(ctx, func(st *host.SessionState) error {
 		ws := st.Journal.WorkingSet()
@@ -337,10 +402,16 @@ func ExecuteObserve(
 			}
 			initialItems = append(initialItems, *snap)
 		}
-		// Immediate snapshot path can mark observed delegations right inside the same lock!
+		// Immediate snapshot path computes observed delegations right inside the same lock!
 		if (!args.Wait || len(targetIDs) == 0) && opts.CallerTurnID != "" && len(initialItems) > 0 {
-			if changes, err := MarkObservedDelegationsChanges(st.Journal, opts.CallerID, opts.CallerTurnID, initialItems); err == nil && len(changes) > 0 {
-				if _, err := core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
+			changes, mErr := MarkObservedDelegationsChanges(st.Journal, opts.CallerID, opts.CallerTurnID, initialItems)
+			if mErr != nil {
+				return mErr
+			}
+			if len(changes) > 0 {
+				if opts.DeferObservedCommit {
+					initialObservedChanges = changes
+				} else if _, err := core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
 					return err
 				}
 			}
@@ -359,8 +430,9 @@ func ExecuteObserve(
 			opts.PreAcquiredLease.Release()
 		}
 		return ObserveResult{
-			Reason:        ObserveReasonSnapshot,
-			Conversations: initialItems,
+			Reason:          ObserveReasonSnapshot,
+			Conversations:   initialItems,
+			ObservedChanges: initialObservedChanges,
 		}, nil
 	}
 
@@ -402,9 +474,10 @@ func ExecuteObserve(
 		}
 
 		var (
-			done   bool
-			reason ObserveWakeReason
-			items  []ObserveItem
+			done            bool
+			reason          ObserveWakeReason
+			items           []ObserveItem
+			observedChanges []storage.Change
 		)
 		err := core.WithState(ctx, func(st *host.SessionState) error {
 			if err := checkCallerCancelled(ctx, core.InternalContext()); err != nil {
@@ -457,8 +530,14 @@ func ExecuteObserve(
 
 			// Mark `observedByDelegator = true` ONLY on non-timeout / non-cancelled observe receipts!
 			if done && reason != ObserveReasonTimeout && opts.CallerTurnID != "" && len(items) > 0 {
-				if changes, err := MarkObservedDelegationsChanges(st.Journal, opts.CallerID, opts.CallerTurnID, items); err == nil && len(changes) > 0 {
-					if _, err := core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
+				changes, mErr := MarkObservedDelegationsChanges(st.Journal, opts.CallerID, opts.CallerTurnID, items)
+				if mErr != nil {
+					return mErr
+				}
+				if len(changes) > 0 {
+					if opts.DeferObservedCommit {
+						observedChanges = changes
+					} else if _, err := core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
 						return err
 					}
 				}
@@ -470,8 +549,9 @@ func ExecuteObserve(
 		}
 		if done {
 			return ObserveResult{
-				Reason:        reason,
-				Conversations: items,
+				Reason:          reason,
+				Conversations:   items,
+				ObservedChanges: observedChanges,
 			}, nil
 		}
 

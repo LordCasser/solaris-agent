@@ -528,6 +528,44 @@ func CheckActiveBranchReferentialIntegrity(
 		}
 	}
 
+	recordMissingInstPreset := func(cid, pk, preset string) {
+		dk := cid + "\x00" + pk + "\x00" + preset
+		if _, dup := seenInstPresets[dk]; !dup {
+			seenInstPresets[dk] = struct{}{}
+			report.MissingInstructionPresets = append(report.MissingInstructionPresets, map[string]any{
+				"conversationId": cid,
+				"profileId":      pk,
+				"preset":         preset,
+			})
+		}
+	}
+	recordMissingSettlePreset := func(cid, pk, preset string) {
+		dk := cid + "\x00" + pk + "\x00" + preset
+		if _, dup := seenSettlePresets[dk]; !dup {
+			seenSettlePresets[dk] = struct{}{}
+			report.MissingSettlePresets = append(report.MissingSettlePresets, map[string]any{
+				"conversationId": cid,
+				"profileId":      pk,
+				"preset":         preset,
+			})
+		}
+	}
+	checkBindingPresets := func(cid, pk string, prof *definitions.ProfileDefinition, binding map[string]any) {
+		if binding == nil || prof == nil {
+			return
+		}
+		if preset, ok := binding["instructionPreset"].(string); ok && preset != "" {
+			if _, exists := prof.InstructionPresets[preset]; !exists {
+				recordMissingInstPreset(cid, pk, preset)
+			}
+		}
+		if sp, ok := binding["settlePreset"].(string); ok && sp != "" {
+			if _, exists := prof.Completion.SettlePresets[sp]; !exists {
+				recordMissingSettlePreset(cid, pk, sp)
+			}
+		}
+	}
+
 	for _, key := range slices.Sorted(maps.Keys(branchRecords)) {
 		if !strings.HasPrefix(key, records.ConversationPrefix) {
 			continue
@@ -574,34 +612,7 @@ func CheckActiveBranchReferentialIntegrity(
 			recordBindingErr(cid, pk, prof, activeBinding, err)
 		}
 
-		if activeBinding != nil {
-			if preset, ok := activeBinding["instructionPreset"].(string); ok && preset != "" {
-				if _, exists := prof.InstructionPresets[preset]; !exists {
-					dk := pk + "\x00" + preset
-					if _, dup := seenInstPresets[dk]; !dup {
-						seenInstPresets[dk] = struct{}{}
-						report.MissingInstructionPresets = append(report.MissingInstructionPresets, map[string]any{
-							"conversationId": cid,
-							"profileId":      pk,
-							"preset":         preset,
-						})
-					}
-				}
-			}
-			if sp, ok := activeBinding["settlePreset"].(string); ok && sp != "" {
-				if _, exists := prof.Completion.SettlePresets[sp]; !exists {
-					dk := pk + "\x00" + sp
-					if _, dup := seenSettlePresets[dk]; !dup {
-						seenSettlePresets[dk] = struct{}{}
-						report.MissingSettlePresets = append(report.MissingSettlePresets, map[string]any{
-							"conversationId": cid,
-							"profileId":      pk,
-							"preset":         sp,
-						})
-					}
-				}
-			}
-		}
+		checkBindingPresets(cid, pk, prof, activeBinding)
 	}
 
 	// Group queued PendingDirectives per conversation in execution order:
@@ -665,63 +676,68 @@ func CheckActiveBranchReferentialIntegrity(
 		}
 
 		for _, pd := range pds {
+			var resolvedNB map[string]any
 			if nb, ok := pd["nextBinding"].(map[string]any); ok && nb != nil {
-				if _, err := ResolveBindingWithFallback(surface, policy, phase, sessionID, cid, prof, nb); err != nil {
-					recordBindingErr(cid, pk, prof, nb, err)
+				checkBindingPresets(cid, pk, prof, nb)
+				nbRes, nbErr := ResolveBindingWithFallback(surface, policy, phase, sessionID, cid, prof, nb)
+				if nbErr != nil {
+					recordBindingErr(cid, pk, prof, nb, nbErr)
+					resolvedNB, _ = util.DeepCloneJSON(nb).(map[string]any)
+				} else if nbRes.UpdatedActiveBinding != nil {
+					resolvedNB = nbRes.UpdatedActiveBinding
+				} else {
+					resolvedNB, _ = util.DeepCloneJSON(nb).(map[string]any)
 				}
 			}
-			behaviors := extractMapSlice(pd["behaviors"])
-			if len(behaviors) > 0 {
-				hasBindingDelta := false
-				for _, b := range behaviors {
-					switch btype, _ := b["type"].(string); btype {
-					case "model", "effort", "maxOutputTokens":
-						hasBindingDelta = true
-					case "instructions":
-						if preset, ok := b["preset"].(string); ok && preset != "" {
-							if _, exists := prof.InstructionPresets[preset]; !exists {
-								dk := pk + "\x00" + preset
-								if _, dup := seenInstPresets[dk]; !dup {
-									seenInstPresets[dk] = struct{}{}
-									report.MissingInstructionPresets = append(report.MissingInstructionPresets, map[string]any{
-										"conversationId": cid,
-										"profileId":      pk,
-										"preset":         preset,
-									})
-								}
-							}
+			behaviors := extractPendingDirectiveBehaviors(pd)
+			hasBindingDelta := false
+			for _, b := range behaviors {
+				switch btype, _ := b["type"].(string); btype {
+				case "model", "effort", "maxOutputTokens":
+					hasBindingDelta = true
+				case "instructions":
+					if preset, ok := b["preset"].(string); ok && preset != "" {
+						if _, exists := prof.InstructionPresets[preset]; !exists {
+							recordMissingInstPreset(cid, pk, preset)
 						}
-					case "settlePolicy":
-						if sp, ok := b["preset"].(string); ok && sp != "" {
-							if _, exists := prof.Completion.SettlePresets[sp]; !exists {
-								dk := pk + "\x00" + sp
-								if _, dup := seenSettlePresets[dk]; !dup {
-									seenSettlePresets[dk] = struct{}{}
-									report.MissingSettlePresets = append(report.MissingSettlePresets, map[string]any{
-										"conversationId": cid,
-										"profileId":      pk,
-										"preset":         sp,
-									})
-								}
-							}
+					}
+				case "settlePolicy":
+					if sp, ok := b["preset"].(string); ok && sp != "" {
+						if _, exists := prof.Completion.SettlePresets[sp]; !exists {
+							recordMissingSettlePreset(cid, pk, sp)
 						}
 					}
 				}
-				if hasBindingDelta {
-					projected = ProjectBindingDeltaL3(projected, behaviors, prof, providers)
-					res, err := ResolveBindingWithFallback(surface, policy, phase, sessionID, cid, prof, projected)
-					if err != nil {
-						recordBindingErr(cid, pk, prof, projected, err)
-					} else if res.UpdatedActiveBinding != nil {
-						projected = res.UpdatedActiveBinding
-					}
+			}
+			if hasBindingDelta {
+				projected = ProjectBindingDeltaL3(projected, behaviors, prof, providers)
+				res, err := ResolveBindingWithFallback(surface, policy, phase, sessionID, cid, prof, projected)
+				if err != nil {
+					recordBindingErr(cid, pk, prof, projected, err)
+				} else if res.UpdatedActiveBinding != nil {
+					projected = res.UpdatedActiveBinding
 				}
+			} else if resolvedNB != nil {
+				projected = resolvedNB
 			}
 		}
 	}
 
 	report.MissingProfiles = slices.Sorted(maps.Keys(missingProfilesSet))
 	return report
+}
+
+func extractPendingDirectiveBehaviors(pd map[string]any) []map[string]any {
+	if pd == nil {
+		return nil
+	}
+	if b := extractMapSlice(pd["behaviors"]); len(b) > 0 {
+		return b
+	}
+	if red, ok := pd["reduced"].(map[string]any); ok && red != nil {
+		return extractMapSlice(red["behaviors"])
+	}
+	return nil
 }
 
 func extractMapSlice(raw any) []map[string]any {

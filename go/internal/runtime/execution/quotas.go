@@ -158,6 +158,15 @@ func (t *TurnQuotaTracker) PauseClock() {
 	t.mu.Unlock()
 }
 
+// RestoreElapsedComputeMS restores persisted active compute elapsed milliseconds from a paused
+// turn record (leaving the clock stopped until ResumeClock is called).
+func (t *TurnQuotaTracker) RestoreElapsedComputeMS(ms uint64) {
+	t.mu.Lock()
+	t.activeElapsed = util.SafeDurationMS(ms)
+	t.runningSince = nil
+	t.mu.Unlock()
+}
+
 // EnterHitlWait freezes `turnDurationMs` accumulation until the returned guard is released.
 func (t *TurnQuotaTracker) EnterHitlWait() *HitlWaitGuard {
 	now := util.CurrentClock().Now()
@@ -231,7 +240,7 @@ func (t *TurnQuotaTracker) RemainingDuration(turnDurationMS *uint64) (time.Durat
 			elapsed += delta
 		}
 	}
-	limit := time.Duration(*turnDurationMS) * time.Millisecond
+	limit := util.SafeDurationMS(*turnDurationMS)
 	if elapsed >= limit {
 		return 0, true
 	}
@@ -520,7 +529,7 @@ func NewToolWatchdog(parentCtx context.Context, timeoutMS *uint64) *ToolWatchdog
 	}
 	if limitCopy != nil {
 		w.wg.Add(1)
-		go w.run(time.Duration(*limitCopy) * time.Millisecond)
+		go w.run(util.SafeDurationMS(*limitCopy))
 	}
 	return w
 }
@@ -630,9 +639,13 @@ func (w *StreamIdleWatchdog) TimedOut() bool {
 	return w != nil && w.inner != nil && w.inner.TimedOut()
 }
 
-// Error returns a classified retryable `stream-idle-timeout` ModelError with bounded diagnostics.
+const maxStreamIdleElapsedMS uint64 = 86_400_000
+
+// Error returns a classified retryable `stream-idle-timeout` ModelError with bounded diagnostics
+// (`elapsedMs` clamped to `[0, 86_400_000]` per openspec/specs/conversation-runtime/spec.md:120).
 func (w *StreamIdleWatchdog) Error() *errors.ModelError {
-	elapsed := uint64(max(int64(0), util.CurrentClock().Now().Sub(w.startedAt).Milliseconds()))
+	rawMS := max(int64(0), util.CurrentClock().Now().Sub(w.startedAt).Milliseconds())
+	elapsed := min(uint64(rawMS), maxStreamIdleElapsedMS)
 	return errors.NewModel("stream-idle-timeout", true, "", map[string]any{
 		"limit":     w.timeoutMS,
 		"elapsedMs": elapsed,

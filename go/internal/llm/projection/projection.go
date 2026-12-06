@@ -8,6 +8,7 @@ package projection
 import (
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -18,7 +19,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
 
-// WireRawArgumentsFallbackBytes is the maximum character budget for malformed/truncated
+// WireRawArgumentsFallbackBytes is the maximum UTF-8 byte budget for malformed/truncated
 // historical tool call arguments wrapped in `{"_raw": ...}` on outbound wire requests.
 const WireRawArgumentsFallbackBytes = 8_192
 
@@ -103,6 +104,34 @@ func LiveImagePart(part map[string]any) (mediaType, data string, ok bool) {
 func HasLiveImagePart(msg map[string]any) bool {
 	for _, part := range ExtractParts(msg) {
 		if _, _, ok := LiveImagePart(part); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// EstimableImagePart validates a single estimable image content part, requiring
+// `type == "image"`, non-empty `mediaType`, and either non-empty inline `data`
+// or non-empty offloaded `artifactRef` (mirroring dispatch modality hydration without I/O).
+func EstimableImagePart(part map[string]any) (mediaType string, ok bool) {
+	if part == nil || StringField(part, "type") != "image" {
+		return "", false
+	}
+	mediaType = StringField(part, "mediaType")
+	if mediaType == "" {
+		return "", false
+	}
+	if StringField(part, "data") == "" && StringField(part, "artifactRef") == "" {
+		return "", false
+	}
+	return mediaType, true
+}
+
+// HasEstimableImagePart reports whether msg's `parts` slice contains at least one estimable
+// image part (`type == "image"`, non-empty `mediaType`, and non-empty `data` or `artifactRef`).
+func HasEstimableImagePart(msg map[string]any) bool {
+	for _, part := range ExtractParts(msg) {
+		if _, ok := EstimableImagePart(part); ok {
 			return true
 		}
 	}
@@ -274,12 +303,26 @@ func MapWireToolID(rawID string, toolIDMap map[string]string) string {
 	return rawID
 }
 
+func wrapRawToolArguments(text string) (map[string]any, string) {
+	safeRaw := util.TruncateUTF8Bytes(strings.ToValidUTF8(text, "\uFFFD"), WireRawArgumentsFallbackBytes)
+	wrapped := map[string]any{"_raw": safeRaw}
+	enc, _ := util.MarshalNoEscape(wrapped)
+	return wrapped, string(enc)
+}
+
+func rawTextForToolArguments(v any) string {
+	if b, err := json.Marshal(v); err == nil {
+		return string(b)
+	}
+	return fmt.Sprint(v)
+}
+
 // SanitizeWireToolArguments non-destructively sanitizes a raw tool call arguments string for
 // strict outbound wire transmission:
 //   - Empty/whitespace -> `({}, "{}")`
 //   - Valid strict finite RFC 8259 JSON object -> `(parsedObj, raw)` (verbatim passthrough)
 //   - Valid strict finite non-object JSON -> `({"_value": parsed}, encoded)`
-//   - Invalid/truncated/non-finite JSON -> `({"_raw": TruncateUTF8Codepoints(validUTF8, 8192)}, encoded)`
+//   - Invalid/truncated/non-finite JSON -> `({"_raw": TruncateUTF8Bytes(validUTF8, 8192)}, encoded)`
 //
 // Invalid non-empty JSON NEVER silently degrades to `{}`.
 func SanitizeWireToolArguments(raw string) (obj map[string]any, encoded string) {
@@ -297,10 +340,7 @@ func SanitizeWireToolArguments(raw string) (obj map[string]any, encoded string) 
 			}
 		}
 	}
-	safeRaw := util.TruncateUTF8Codepoints(strings.ToValidUTF8(raw, "\uFFFD"), WireRawArgumentsFallbackBytes)
-	wrapped := map[string]any{"_raw": safeRaw}
-	b, _ := util.MarshalNoEscape(wrapped)
-	return wrapped, string(b)
+	return wrapRawToolArguments(raw)
 }
 
 // SanitizeWireToolArgumentsAny normalizes an arbitrary JSON-typed `toolCalls[].arguments` field
@@ -321,15 +361,7 @@ func SanitizeWireToolArgumentsAny(raw any) (obj map[string]any, encoded string) 
 				return cloned, string(b)
 			}
 		}
-		b, err := json.Marshal(v)
-		text := ""
-		if err == nil {
-			text = string(b)
-		}
-		safeRaw := util.TruncateUTF8Codepoints(strings.ToValidUTF8(text, "\uFFFD"), WireRawArgumentsFallbackBytes)
-		wrapped := map[string]any{"_raw": safeRaw}
-		enc, _ := util.MarshalNoEscape(wrapped)
-		return wrapped, string(enc)
+		return wrapRawToolArguments(rawTextForToolArguments(v))
 	default:
 		if hasOnlyFiniteNumbers(v) {
 			wrapped := map[string]any{"_value": util.DeepCloneJSON(v)}
@@ -337,7 +369,7 @@ func SanitizeWireToolArgumentsAny(raw any) (obj map[string]any, encoded string) 
 				return wrapped, string(b)
 			}
 		}
-		return map[string]any{}, "{}"
+		return wrapRawToolArguments(rawTextForToolArguments(v))
 	}
 }
 

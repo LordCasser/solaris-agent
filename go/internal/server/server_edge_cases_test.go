@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -1024,5 +1025,176 @@ func TestP2_4_DeleteSessionPropagatesJournalRemovalError(t *testing.T) {
 	}
 	if _, err := os.Stat(onlineJournal); !os.IsNotExist(err) {
 		t.Fatalf("expected ro-online.jsonl removed after retry, err=%v", err)
+	}
+}
+
+func TestA_P2_8_ListSessionSummariesDetectsMiddleTamperWithRestoredMtime(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	srv, err := CreateAgentServer(ctx, baseServerOptions(t, dir))
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// Create a session with 2 completed turns so journal.jsonl has >= 3 committed lines
+	// (init line, middle commit lines, and final frontier line), then close to publish manifest.json.
+	sess, err := srv.CreateSession(ctx, CreateSessionOptions{SessionID: "s-ctime-tamper"})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for _, prompt := range []string{"turn one", "turn two"} {
+		if _, err := sess.Submit(ctx, "main", prompt); err != nil {
+			t.Fatalf("Submit(%q): %v", prompt, err)
+		}
+		if err := sess.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle(%q): %v", prompt, err)
+		}
+	}
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	paths, err := srv.layout.SessionPathsFor("s-ctime-tamper")
+	if err != nil {
+		t.Fatalf("SessionPathsFor: %v", err)
+	}
+
+	// Baseline: ListSessionSummaries is ok and verifyManifestForSummary accepts the published manifest.
+	sumsBefore, err := srv.ListSessionSummaries(ctx)
+	if err != nil || len(sumsBefore) != 1 || sumsBefore[0].Status != observation.SessionSummaryStatusOK {
+		t.Fatalf("baseline ListSessionSummaries: err=%v sums=%+v", err, sumsBefore)
+	}
+	f0, err := storage.OpenReadOnlyShared(paths.JournalPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyShared baseline: %v", err)
+	}
+	lastNL0, err := findLastNewline(f0)
+	if err != nil {
+		_ = f0.Close()
+		t.Fatalf("findLastNewline baseline: %v", err)
+	}
+	vm0, retry0 := verifyManifestForSummary(f0, paths.IndexDir, "s-ctime-tamper", lastNL0)
+	_ = f0.Close()
+	if vm0 == nil || retry0 {
+		t.Fatalf("expected baseline verifyManifestForSummary to accept manifest (retryable=%v)", retry0)
+	}
+
+	origBytes, err := os.ReadFile(paths.JournalPath)
+	if err != nil {
+		t.Fatalf("ReadFile journal: %v", err)
+	}
+	origInfo, err := os.Stat(paths.JournalPath)
+	if err != nil {
+		t.Fatalf("Stat journal: %v", err)
+	}
+	origMtime, origCtime := fileTimestamps(origInfo)
+	if origCtime == nil {
+		t.Skip("platform does not expose ctime stat signal")
+	}
+
+	// Locate a middle line strictly between line 1 (init) and the final frontier line.
+	firstNL := bytes.IndexByte(origBytes, '\n')
+	if firstNL < 0 || firstNL+1 >= len(origBytes) {
+		t.Fatalf("expected multi-line journal, len=%d", len(origBytes))
+	}
+	prevLastNL := bytes.LastIndexByte(origBytes[:len(origBytes)-1], '\n')
+	if prevLastNL <= firstNL {
+		t.Fatalf("expected >= 3 lines in journal (firstNL=%d prevLastNL=%d)", firstNL, prevLastNL)
+	}
+	midStart := firstNL + 1
+	midEnd := bytes.IndexByte(origBytes[midStart:prevLastNL+1], '\n')
+	if midEnd < 8 {
+		t.Fatalf("expected middle line >= 8 bytes, got %d", midEnd)
+	}
+
+	// Sleep briefly so ctime strictly advances when we overwrite the middle bytes and restore mtime.
+	time.Sleep(15 * time.Millisecond)
+
+	// Corrupt middle line with invalid JSON bytes of the EXACT same length, preserving:
+	// - total byte length,
+	// - line-1 initializationCommitDigest,
+	// - final frontier lineDigest,
+	// - and restoring mtime via os.Chtimes (which advances ctime on POSIX).
+	tampered := bytes.Clone(origBytes)
+	copy(tampered[midStart:midStart+8], []byte("%%%%%%%%"))
+	if len(tampered) != len(origBytes) {
+		t.Fatalf("tampered length mismatch: %d vs %d", len(tampered), len(origBytes))
+	}
+	if err := os.WriteFile(paths.JournalPath, tampered, 0o600); err != nil {
+		t.Fatalf("WriteFile tampered journal: %v", err)
+	}
+	if err := os.Chtimes(paths.JournalPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatalf("Chtimes restore mtime: %v", err)
+	}
+
+	afterInfo, err := os.Stat(paths.JournalPath)
+	if err != nil {
+		t.Fatalf("Stat after tamper: %v", err)
+	}
+	afterMtime, afterCtime := fileTimestamps(afterInfo)
+	if afterInfo.Size() != origInfo.Size() {
+		t.Fatalf("expected identical size (%d vs %d)", afterInfo.Size(), origInfo.Size())
+	}
+	if !sameTimestampPtr(afterMtime, origMtime) {
+		t.Fatalf("expected restored mtime (%v vs %v)", afterMtime, origMtime)
+	}
+	if sameTimestampPtr(afterCtime, origCtime) {
+		t.Fatalf("expected ctime to advance after tamper+chtimes (%v vs %v)", afterCtime, origCtime)
+	}
+
+	// verifyManifestForSummary MUST reject the stale manifest because ctimeNs changed!
+	f1, err := storage.OpenReadOnlyShared(paths.JournalPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyShared tampered: %v", err)
+	}
+	lastNL1, err := findLastNewline(f1)
+	if err != nil {
+		_ = f1.Close()
+		t.Fatalf("findLastNewline tampered: %v", err)
+	}
+	vm1, retry1 := verifyManifestForSummary(f1, paths.IndexDir, "s-ctime-tamper", lastNL1)
+	_ = f1.Close()
+	if vm1 != nil || retry1 {
+		t.Fatalf("expected verifyManifestForSummary to reject middle-tampered journal on ctimeNs change, got vm=%+v retry=%v", vm1, retry1)
+	}
+
+	// ListSessionSummaries MUST reject the stale manifest, fall back to full replay, and report status="corrupt"!
+	sumsAfter, err := srv.ListSessionSummaries(ctx)
+	if err != nil || len(sumsAfter) != 1 {
+		t.Fatalf("ListSessionSummaries after tamper: err=%v sums=%+v", err, sumsAfter)
+	}
+	if sumsAfter[0].Status != observation.SessionSummaryStatusCorrupt ||
+		sumsAfter[0].ErrorCode == nil || *sumsAfter[0].ErrorCode != "corrupt-session" {
+		t.Fatalf("expected status=corrupt (corrupt-session) after middle tamper with restored mtime, got %+v", sumsAfter[0])
+	}
+
+	// InspectSession MUST agree (503 corrupt-session).
+	if _, err := srv.InspectSession(ctx, "s-ctime-tamper"); !assertServiceErrCode(t, err, "corrupt-session", 503) {
+		t.Fatalf("expected InspectSession to agree on 503 corrupt-session")
+	}
+
+	// Null ctimeNs in manifest.json on a ctime-capable platform MUST also be rejected consistently with storage.classifySource.
+	manifestPath := filepath.Join(paths.IndexDir, "manifest.json")
+	mBytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("ReadFile manifest: %v", err)
+	}
+	var mObj map[string]any
+	if err := json.Unmarshal(mBytes, &mObj); err != nil {
+		t.Fatalf("Unmarshal manifest: %v", err)
+	}
+	mObj["frontier"].(map[string]any)["ctimeNs"] = nil
+	patchedManifest, err := json.Marshal(mObj)
+	if err != nil {
+		t.Fatalf("Marshal patched manifest: %v", err)
+	}
+	if err := os.WriteFile(manifestPath, patchedManifest, 0o600); err != nil {
+		t.Fatalf("WriteFile patched manifest: %v", err)
+	}
+
+	sumsNullCtime, err := srv.ListSessionSummaries(ctx)
+	if err != nil || len(sumsNullCtime) != 1 || sumsNullCtime[0].Status != observation.SessionSummaryStatusCorrupt {
+		t.Fatalf("expected status=corrupt when manifest ctimeNs is null on ctime-capable platform, got err=%v sums=%+v", err, sumsNullCtime)
 	}
 }

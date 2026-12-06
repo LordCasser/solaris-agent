@@ -273,6 +273,9 @@ func (s *Session) BuildCollaborationHost() *collaboration.CollaborationHost {
 		StartTurn: func(cid, turnID, reqID string) {
 			s.DriverFor(cid).StartTurn(turnID, reqID)
 		},
+		AttachWokenTurnLocked: func(st *host.SessionState, cid, turnID, requestID string) func() {
+			return s.DriverFor(cid).AttachRunningTurnLocked(st, turnID, requestID, false)
+		},
 		NotifyBoundary: func(cid string) {
 			if d := s.DriverIfExists(cid); d != nil {
 				d.NotifyBoundary()
@@ -905,7 +908,7 @@ func (s *Session) CaptureToolWatchStatesLocked(st *host.SessionState) map[string
 		if convRec == nil {
 			continue
 		}
-		compRec, _ := loadActiveCompactionView(ws, cid)
+		compRec, _, _ := loadActiveCompactionView(ws, cid)
 		hasBG := st.Background != nil && st.Background.HasActiveForConversation(cid)
 		eval := tools.ResolveEffectiveTools(tools.ResolveToolsInput{
 			Surface:           effSurface,

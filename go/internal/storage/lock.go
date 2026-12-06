@@ -188,6 +188,23 @@ func (l *VolumeLock) LockPath() string {
 	return l.lockPath
 }
 
+func (l *VolumeLock) statFile() os.FileInfo {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	f := l.file
+	l.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
 // RemoveDirUnderLock atomically renames dirPath to a sibling staging directory while still
 // holding lock, releases lock, and then removes the staging directory. This prevents POSIX
 // lock-path unlink races against concurrent creators.
@@ -219,9 +236,24 @@ func RemoveDirUnderLock(dirPath string, lock *VolumeLock) error {
 	// remove entries while still holding the lock, release lock, clean up lock file on non-Unix,
 	// and attempt empty-dir-only removal so a concurrently recreated dir or regular file is never destroyed.
 	var lockPath string
+	var lockInfo os.FileInfo
 	if lock != nil {
 		lockPath = lock.LockPath()
+		lockInfo = lock.statFile()
+		if lockInfo == nil && lockPath != "" {
+			lockInfo, _ = os.Stat(lockPath)
+		}
 	}
+	var canonicalDir string
+	if absDir, err := filepath.Abs(dirPath); err == nil {
+		if evalDir, err := filepath.EvalSymlinks(absDir); err == nil {
+			canonicalDir = evalDir
+		} else {
+			canonicalDir = absDir
+		}
+	}
+	lockInDir := lockPath != "" && canonicalDir != "" && filepath.Dir(lockPath) == canonicalDir
+	lockBase := filepath.Base(lockPath)
 	var removeErr error
 	recordRemoveErr := func(err error) {
 		if err != nil && !stderrors.Is(err, os.ErrNotExist) && removeErr == nil {
@@ -234,10 +266,8 @@ func RemoveDirUnderLock(dirPath string, lock *VolumeLock) error {
 	} else {
 		for _, entry := range entries {
 			child := filepath.Join(dirPath, entry.Name())
-			if lockPath != "" {
-				if absChild, err := filepath.Abs(child); err == nil && absChild == lockPath {
-					continue
-				}
+			if isHeldLockEntry(child, entry, lockPath, lockBase, lockInDir, lockInfo) {
+				continue
 			}
 			recordRemoveErr(os.RemoveAll(child))
 		}
@@ -254,4 +284,35 @@ func RemoveDirUnderLock(dirPath string, lock *VolumeLock) error {
 		return removeErr
 	}
 	return releaseErr
+}
+
+// isHeldLockEntry reports whether child represents the active held lock file under dirPath,
+// handling symlinked parent paths (such as macOS /tmp -> /private/tmp or /var -> /private/var)
+// via inode identity (os.SameFile), canonical path resolution, and same-directory basename match.
+func isHeldLockEntry(
+	child string,
+	entry os.DirEntry,
+	lockPath string,
+	lockBase string,
+	lockInDir bool,
+	lockInfo os.FileInfo,
+) bool {
+	if lockPath == "" {
+		return false
+	}
+	if lockInDir && entry.Name() == lockBase {
+		return true
+	}
+	if lockInfo != nil {
+		if childInfo, err := entry.Info(); err == nil && os.SameFile(childInfo, lockInfo) {
+			return true
+		}
+	}
+	if evalChild, err := filepath.EvalSymlinks(child); err == nil && evalChild == lockPath {
+		return true
+	}
+	if absChild, err := filepath.Abs(child); err == nil && absChild == lockPath {
+		return true
+	}
+	return false
 }

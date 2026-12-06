@@ -66,32 +66,92 @@ func (d *ConversationTurnDriver) DrainFollowUpsLocked(st *host.SessionState) (Dr
 	effSurface := surface.SingleEffectiveSurface(st.Surface)
 	stamp := util.NowISO()
 
+	origModel := strField(mapField(conv, "activeBinding"), "model")
 	var (
 		changes         []storage.Change
 		absorbedIDs     = make(map[string]struct{})
+		fallbackReason  *surface.BindingFallbackReason
 		turnDirective   map[string]any
 		turnDelegation  map[string]any
 		turnMessageText *string
 		turnMessagePart []records.StoredMessagePart
 	)
 
-	// Walk strict persisted FIFO order: absorb leading binding-only directives, stop at first
-	// directive carrying a user message or a formal delegation.
+	// Walk strict persisted FIFO order: absorb leading binding-only directives, skip stale
+	// terminal/missing delegations without starting ghost turns, and stop at the first live
+	// directive carrying a user message or an unsettled formal delegation.
 	for _, pd := range queued {
 		reqID := strField(pd, "requestId")
-		behaviors := sliceOfMaps(pd["behaviors"])
-		red := ReducedBehaviorSetFromBehaviors(behaviors)
 		delRef := collaboration.PendingDirectiveDelegationRef(pd)
+		if delRef != "" {
+			rawDel, _ := ws[records.DelegationKey(delRef)].(map[string]any)
+			if rawDel == nil || !records.IsDelegationUnsettled(records.DelegationStatus(strField(rawDel, "status"))) {
+				// Stale delegation (already cancelled/failed/completed or missing): drop tombstone
+				// without applying binding changes or opening a ghost turn.
+				tombstone := collaboration.CompactCancelledPendingDirectiveMap(pd, stamp, "stale-delegation")
+				changes = append(changes, storage.Change{
+					ID:    records.PendingDirectiveKey(d.cid, reqID),
+					Value: tombstone,
+				})
+				absorbedIDs[reqID] = struct{}{}
+				continue
+			}
+		}
 
-		// Apply binding delta & maxSessionTokens sequentially for every absorbed directive.
-		if nb := mapField(pd, "nextBinding"); nb != nil {
-			conv["activeBinding"] = cloneMap(nb)
-		} else if len(behaviors) > 0 {
+		behaviors := extractPendingDirectiveBehaviors(pd)
+		red := ReducedBehaviorSetFromBehaviors(behaviors)
+
+		// Replay delta behaviors sequentially onto current conv["activeBinding"] + bindingFallback
+		// (falling back to pd["nextBinding"] only when a legacy record carries no behaviors).
+		if len(behaviors) > 0 {
 			nextAB, pErr := projectDirectiveBindingLocked(st, effSurface, conv, profile, behaviors)
 			if pErr != nil {
 				return DrainFollowUpsResult{}, pErr
 			}
-			conv["activeBinding"] = nextAB
+			res, fbErr := surface.ResolveBindingWithFallback(
+				st.Surface,
+				st.BindingFallback,
+				surface.PhaseExecution,
+				st.SessionID,
+				d.cid,
+				profile,
+				nextAB,
+			)
+			if fbErr != nil {
+				return DrainFollowUpsResult{}, fbErr
+			}
+			if res.UpdatedActiveBinding != nil {
+				conv["activeBinding"] = res.UpdatedActiveBinding
+			} else {
+				conv["activeBinding"] = nextAB
+			}
+			if res.FallbackReason != nil {
+				r := *res.FallbackReason
+				fallbackReason = &r
+			}
+		} else if nb := mapField(pd, "nextBinding"); nb != nil {
+			candidate := cloneMap(nb)
+			res, fbErr := surface.ResolveBindingWithFallback(
+				st.Surface,
+				st.BindingFallback,
+				surface.PhaseExecution,
+				st.SessionID,
+				d.cid,
+				profile,
+				candidate,
+			)
+			if fbErr != nil {
+				return DrainFollowUpsResult{}, fbErr
+			}
+			if res.UpdatedActiveBinding != nil {
+				conv["activeBinding"] = res.UpdatedActiveBinding
+			} else {
+				conv["activeBinding"] = candidate
+			}
+			if res.FallbackReason != nil {
+				r := *res.FallbackReason
+				fallbackReason = &r
+			}
 		}
 		if red.MaxSessionTokens.State() != definitions.OverrideUnspecified {
 			applyMaxSessionTokensOverrideLocked(st, red.MaxSessionTokens, &changes)
@@ -127,7 +187,15 @@ func (d *ConversationTurnDriver) DrainFollowUpsLocked(st *host.SessionState) (Dr
 		}
 	}
 
-	// Case A: Only leading binding-only directives and NO wakeable always-inbox -> commit without ghost turn!
+	var fbMap map[string]string
+	if fallbackReason != nil {
+		fbMap = map[string]string{d.cid: string(*fallbackReason)}
+	}
+	if strField(mapField(conv, "activeBinding"), "model") != origModel {
+		d.core.AppendReconciledBindingIfNeededLocked(st, &changes, stamp)
+	}
+
+	// Case A: Only leading binding-only / stale directives and NO wakeable always-inbox -> commit without ghost turn!
 	if turnDirective == nil && !hasAlwaysInbox {
 		if len(changes) == 0 {
 			return DrainFollowUpsResult{}, nil
@@ -135,8 +203,9 @@ func (d *ConversationTurnDriver) DrainFollowUpsLocked(st *host.SessionState) (Dr
 		conv["updatedAt"] = stamp
 		changes = append(changes, conversationChange(conv))
 		if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
-			EmitSafePoint: true,
-			PointReason:   records.PointKindConversationTurn,
+			EmitSafePoint:   true,
+			PointReason:     records.PointKindConversationTurn,
+			FallbackReasons: fbMap,
 		}); err != nil {
 			return DrainFollowUpsResult{}, err
 		}
@@ -231,7 +300,9 @@ func (d *ConversationTurnDriver) DrainFollowUpsLocked(st *host.SessionState) (Dr
 	changes = append(changes, turnChange(d.cid, turnID, turnRec))
 	changes = append(changes, conversationChange(conv))
 
-	if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
+	if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{
+		FallbackReasons: fbMap,
+	}); err != nil {
 		return DrainFollowUpsResult{}, err
 	}
 
@@ -267,20 +338,27 @@ func (d *ConversationTurnDriver) ScheduleDrain() {
 	}
 	d.drainRunning = true
 	d.drainNeedsRescan = false
-	doneCh := make(chan struct{})
-	d.drainDone = doneCh
+	d.drainDone = make(chan struct{})
 	d.mu.Unlock()
 
 	go func() {
+		// Panic-safety cleanup: normal exit clears drainRunning/drainDone atomically below.
 		defer func() {
 			d.mu.Lock()
-			d.drainRunning = false
-			d.drainNeedsRescan = false
-			close(doneCh)
-			d.drainDone = nil
+			if d.drainRunning {
+				d.drainRunning = false
+				d.drainNeedsRescan = false
+				ch := d.drainDone
+				d.drainDone = nil
+				d.mu.Unlock()
+				if ch != nil {
+					close(ch)
+				}
+				d.core.NotifyStateChange()
+				d.host.OnIdleChange()
+				return
+			}
 			d.mu.Unlock()
-			d.core.NotifyStateChange()
-			d.host.OnIdleChange()
 		}()
 
 		for {
@@ -298,12 +376,20 @@ func (d *ConversationTurnDriver) ScheduleDrain() {
 			}
 
 			d.mu.Lock()
-			rescan := d.drainNeedsRescan
-			d.drainNeedsRescan = false
-			d.mu.Unlock()
-			if !rescan {
+			if !d.drainNeedsRescan {
+				d.drainRunning = false
+				ch := d.drainDone
+				d.drainDone = nil
+				d.mu.Unlock()
+				if ch != nil {
+					close(ch)
+				}
+				d.core.NotifyStateChange()
+				d.host.OnIdleChange()
 				return
 			}
+			d.drainNeedsRescan = false
+			d.mu.Unlock()
 		}
 	}()
 }
@@ -365,7 +451,7 @@ func (d *ConversationTurnDriver) SyncPendingDirectivesFromWorkingSetLocked(ws ma
 			maxOrder = ord
 		}
 		ctrl := DirectiveControl(cmp.Or(strField(pd, "control"), string(DirectiveFollowUp)))
-		behaviors := sliceOfMaps(pd["behaviors"])
+		behaviors := extractPendingDirectiveBehaviors(pd)
 		item := PendingDirectiveItem{
 			RequestID:               strField(pd, "requestId"),
 			Control:                 ctrl,
@@ -415,4 +501,20 @@ func (d *ConversationTurnDriver) SyncPendingDirectivesFromWorkingSetLocked(ws ma
 		d.resetInterruptSignalLocked()
 	}
 	d.mu.Unlock()
+}
+
+// extractPendingDirectiveBehaviors reads directive behaviors from both top-level `pd["behaviors"]`
+// and nested `pd["reduced"]["behaviors"]` so records written by either execution or session/collaboration
+// replay identically.
+func extractPendingDirectiveBehaviors(pd map[string]any) []map[string]any {
+	if pd == nil {
+		return nil
+	}
+	if top := sliceOfMaps(pd["behaviors"]); len(top) > 0 {
+		return top
+	}
+	if red := mapField(pd, "reduced"); red != nil {
+		return sliceOfMaps(red["behaviors"])
+	}
+	return nil
 }

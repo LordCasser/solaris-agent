@@ -16,10 +16,15 @@ import (
 type PostToInboxResult struct {
 	MessageID      string              `json:"messageId"`
 	ConversationID string              `json:"conversationId"`
+	Status         string              `json:"status"` // "woken" | "queued"
 	Delivery       PostToInboxDelivery `json:"delivery"`
+	Woke           bool                `json:"woke"`
 	Coalesced      bool                `json:"coalesced"`
+	CoalesceCount  int                 `json:"coalesceCount"`
+	CommitSeq      uint64              `json:"commitSeq"`
 	Replayed       bool                `json:"replayed,omitzero"`
-	CoalesceCount  int                 `json:"coalesceCount,omitzero"`
+	RequestID      string              `json:"requestId,omitempty"`
+	TurnID         string              `json:"turnId,omitempty"`
 	Wake           PostToInboxWakeMode `json:"wake,omitempty"`
 }
 
@@ -30,10 +35,15 @@ func wrapPostToInboxResult(res *collaboration.PostToInboxResult) *PostToInboxRes
 	return &PostToInboxResult{
 		MessageID:      res.MessageID,
 		ConversationID: res.ConversationID,
+		Status:         res.Status,
 		Delivery:       res.Delivery,
+		Woke:           res.Woke,
 		Coalesced:      res.Coalesced,
-		Replayed:       res.Replayed,
 		CoalesceCount:  res.CoalesceCount,
+		CommitSeq:      res.CommitSeq,
+		Replayed:       res.Replayed,
+		RequestID:      res.RequestID,
+		TurnID:         res.TurnID,
 		Wake:           res.Wake,
 	}
 }

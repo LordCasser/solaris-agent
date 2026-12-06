@@ -40,21 +40,23 @@ type BoundaryResult struct {
 // active domain tool index, announced tool pool, declaration fingerprints, and Layer 7 notices
 // for one reasoning step.
 type FrozenStepPayload struct {
-	WireRequest       wire.ModelRequest
-	Budget            rtcontext.ContextBudgetProjection
-	ByName            map[string]*definitions.ToolDefinition
-	ToolEval          surface.ToolPoolEvalResult
-	AnnouncedToolPool surface.AnnouncedToolPool
-	ToolFingerprints  map[string]string
-	Layer7Notices     []rtcontext.Layer7Notice
-	ModelKey          string
-	ModelBindingHash  string
-	ProviderID        string
-	Provider          map[string]any
-	ModelEntry        map[string]any
-	CredentialRef     string
-	MaxOutputTokens   uint64
-	Effort            *string
+	WireRequest                 wire.ModelRequest
+	Budget                      rtcontext.ContextBudgetProjection
+	ByName                      map[string]*definitions.ToolDefinition
+	ToolEval                    surface.ToolPoolEvalResult
+	AnnouncedToolPool           surface.AnnouncedToolPool
+	ToolFingerprints            map[string]string
+	Layer7Notices               []rtcontext.Layer7Notice
+	ModelKey                    string
+	ModelBindingHash            string
+	ProviderID                  string
+	Provider                    map[string]any
+	ModelEntry                  map[string]any
+	CredentialRef               string
+	MaxOutputTokens             uint64
+	Effort                      *string
+	CompactionCoveredThroughSeq uint64
+	ArtifactsDir                string
 }
 
 // EffectiveSurfaceForLocked builds the conversation's effective surface combining its turn-pinned
@@ -259,12 +261,10 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 			return nil
 		}
 
-		// Step 0: Resolve persisted activeBinding under live bindingFallback.
-		if err := resolveBindingInBoundary(); err != nil {
-			return err
-		}
-
-		// Step 1: Drain interruptQueue (highest priority) -> steerQueue (NEVER drain followUp mid-turn!).
+		// Step 1: Drain interruptQueue (highest priority) -> steerQueue (NEVER drain followUp mid-turn!)
+		// BEFORE resolving activeBinding under bindingFallback, so a steer/interrupt carrying
+		// `{type: "model", model: "valid"}` recovers a conversation whose old model was retired
+		// under `bindingFallback: "strict"`.
 		d.mu.Lock()
 		pendingInts := d.interruptQueue
 		d.interruptQueue = nil
@@ -280,6 +280,7 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 		d.mu.Unlock()
 
 		shouldPauseInterrupt := false
+		var appliedBehaviors [][]map[string]any
 		applyDirectiveItem := func(item PendingDirectiveItem) error {
 			pdKey := records.PendingDirectiveKey(d.cid, item.RequestID)
 			pdRaw, err := st.Journal.GetRecord(pdKey)
@@ -305,10 +306,7 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 					profile,
 					pinnedCore.ProviderMap,
 				)
-				applyMaxSessionTokensBehaviorLocked(st, behaviors, &changes)
-				if err := resolveBindingInBoundary(); err != nil {
-					return err
-				}
+				appliedBehaviors = append(appliedBehaviors, behaviors)
 				for _, b := range behaviors {
 					if strField(b, "type") != "message" {
 						continue
@@ -351,6 +349,14 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 					return err
 				}
 			}
+			// Step 1a: Resolve effective activeBinding under live bindingFallback AFTER applying
+			// interrupt/steer binding deltas.
+			if err := resolveBindingInBoundary(); err != nil {
+				return err
+			}
+		}
+		for _, bs := range appliedBehaviors {
+			applyMaxSessionTokensBehaviorLocked(st, bs, &changes)
 		}
 
 		// Step 1b: Handle empty `interrupt([])` -> POSIX WUNTRACED pause (`Paused(user_interrupt)`).
@@ -369,6 +375,13 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 			updated["pauseReason"] = string(records.PauseReasonUserInterrupt)
 			delete(updated, "pauseNote")
 			updated["updatedAt"] = stamp
+
+			if rawTurn, ok := ws[records.TurnKey(d.cid, turnID)].(map[string]any); ok && rawTurn != nil &&
+				strField(rawTurn, "status") == "running" {
+				updTurn := cloneMap(rawTurn)
+				updTurn["activeComputeMs"] = d.quotaTracker.ElapsedComputeMS()
+				changes = append(changes, turnChange(d.cid, turnID, updTurn))
+			}
 
 			changes = append(changes, pausedDels.AllChanges()...)
 			changes = append(changes, conversationChange(updated))
@@ -473,11 +486,7 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 
 		// Invalidate cached settle candidates whenever new messages arrived at this boundary.
 		if cursor > initialCursor {
-			d.mu.Lock()
-			d.hasAcceptedContract = false
-			d.acceptedContractOutput = nil
-			d.pendingSettleCandidate = nil
-			d.mu.Unlock()
+			d.clearCachedSettleCandidate()
 		}
 
 		// Step 3: Tier 3 cumulative `maxSessionTokens` confirmed lower bound -> `Paused(quota_paused)` (WUNTRACED).
@@ -499,6 +508,13 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 			updated["pauseReason"] = string(records.PauseReasonQuotaPaused)
 			delete(updated, "pauseNote")
 			updated["updatedAt"] = stamp
+
+			if rawTurn, ok := ws[records.TurnKey(d.cid, turnID)].(map[string]any); ok && rawTurn != nil &&
+				strField(rawTurn, "status") == "running" {
+				updTurn := cloneMap(rawTurn)
+				updTurn["activeComputeMs"] = d.quotaTracker.ElapsedComputeMS()
+				changes = append(changes, turnChange(d.cid, turnID, updTurn))
+			}
 
 			changes = append(changes, pausedDels.AllChanges()...)
 			changes = append(changes, conversationChange(updated))
@@ -703,8 +719,10 @@ func (d *ConversationTurnDriver) buildStepPayload(
 
 		ws := st.Journal.WorkingSet()
 		compView := loadActiveCompactionView(ws, d.cid)
+		var compCoveredSeq uint64
 		hasCompact := false
 		if compView != nil {
+			compCoveredSeq = compView.CoveredThroughSeq
 			for _, e := range compView.Entries {
 				if e.Action == "compact" {
 					hasCompact = true
@@ -791,6 +809,7 @@ func (d *ConversationTurnDriver) buildStepPayload(
 			ArtifactsDir:        st.ArtifactsDir,
 			Journal:             st.Journal,
 			BranchID:            convRec.ActiveBranchID,
+			SkipImageHydration:  true,
 		})
 		if err != nil {
 			return err
@@ -808,21 +827,23 @@ func (d *ConversationTurnDriver) buildStepPayload(
 		}
 
 		built = &FrozenStepPayload{
-			WireRequest:       wireReq,
-			Budget:            budget,
-			ByName:            byName,
-			ToolEval:          toolEval,
-			AnnouncedToolPool: toolEval.AnnouncedToolPool,
-			ToolFingerprints:  maps.Clone(toolEval.ToolFingerprints),
-			Layer7Notices:     layer7Notices,
-			ModelKey:          modelKey,
-			ModelBindingHash:  bindingHash,
-			ProviderID:        strField(effProvider, "id"),
-			Provider:          effProvider,
-			ModelEntry:        strippedEntry,
-			CredentialRef:     credRef,
-			MaxOutputTokens:   maxOut,
-			Effort:            effBind.Effort,
+			WireRequest:                 wireReq,
+			Budget:                      budget,
+			ByName:                      byName,
+			ToolEval:                    toolEval,
+			AnnouncedToolPool:           toolEval.AnnouncedToolPool,
+			ToolFingerprints:            maps.Clone(toolEval.ToolFingerprints),
+			Layer7Notices:               layer7Notices,
+			ModelKey:                    modelKey,
+			ModelBindingHash:            bindingHash,
+			ProviderID:                  strField(effProvider, "id"),
+			Provider:                    effProvider,
+			ModelEntry:                  strippedEntry,
+			CredentialRef:               credRef,
+			MaxOutputTokens:             maxOut,
+			Effort:                      effBind.Effort,
+			CompactionCoveredThroughSeq: compCoveredSeq,
+			ArtifactsDir:                st.ArtifactsDir,
 		}
 		return nil
 	})

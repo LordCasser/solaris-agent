@@ -44,6 +44,11 @@ type CollaborationHost struct {
 	// Always invoked strictly OUTSIDE `SessionCore.mu`.
 	StartTurn func(cid, turnID, requestID string)
 
+	// AttachWokenTurnLocked optionally attaches and reserves cid's turn driver under `SessionCore.mu`
+	// right after an atomic idle-wake commit (e.g. `PostToInboxLocked`), returning an unlocked launch
+	// closure to invoke strictly OUTSIDE `SessionCore.mu` for linearizable close-vs-start ordering.
+	AttachWokenTurnLocked func(st *host.SessionState, cid, turnID, requestID string) func()
+
 	// NotifyBoundary wakes an active driver's Coalescing / SuspendedWait / CompletionGate loop.
 	// Always invoked strictly OUTSIDE `SessionCore.mu`.
 	NotifyBoundary func(cid string)
@@ -457,7 +462,13 @@ func PrepareConversationLocked(
 		}
 
 		parentRem, _ := util.ParseSafeNonNegInt(parent["remainingDepth"])
-		if (fromDelegation || parentDeleg != nil) && parentRem == 0 {
+		parentDepth, _ := util.ParseSafeNonNegInt(parent["depth"])
+		parentCeiling, hasParentCeiling := util.ParseSafeNonNegInt(parent["maxDepthCeiling"])
+		if !hasParentCeiling {
+			parentCeiling = parentDepth + parentRem
+		}
+		hasParentCap := fromDelegation || parentDeleg != nil
+		if hasParentCap && (parentRem == 0 || parentDepth+1 > parentCeiling) {
 			return nil, errors.NewService("max-depth-exceeded", 409, "", map[string]any{"parentId": opts.ParentID})
 		}
 
@@ -471,17 +482,24 @@ func PrepareConversationLocked(
 			}
 		}
 
-		parentDepth, _ := util.ParseSafeNonNegInt(parent["depth"])
 		depth = parentDepth + 1
-		if parentRem > 0 {
-			remainingDepth = min(parentRem-1, ownMaxDepth)
+		if hasParentCap {
+			if parentRem > 0 {
+				remainingDepth = min(parentRem-1, ownMaxDepth)
+			} else {
+				remainingDepth = 0
+			}
+			if remainingDepthCap != nil {
+				remainingDepth = min(remainingDepth, *remainingDepthCap)
+			}
+			maxDepthCeiling = min(parentCeiling, depth+remainingDepth)
 		} else {
-			remainingDepth = 0
+			remainingDepth = ownMaxDepth
+			if remainingDepthCap != nil {
+				remainingDepth = min(remainingDepth, *remainingDepthCap)
+			}
+			maxDepthCeiling = depth + remainingDepth
 		}
-		if remainingDepthCap != nil {
-			remainingDepth = min(remainingDepth, *remainingDepthCap)
-		}
-		maxDepthCeiling = remainingDepth
 
 		if !fromDelegation && opts.ToolPool != nil {
 			if err := validateHostCustomToolPool(*opts.ToolPool); err != nil {
@@ -751,8 +769,14 @@ func conversationRecordForPool(conv map[string]any) *records.ConversationRecord 
 	return rec
 }
 
-// ApplyBindingBehaviors projects directive behaviors onto a copy of binding using Layer-3
-// model/effort/maxOutputTokens delta rules plus optional preset/tools/allowAskUser/turnDurationMs deltas.
+// ApplyBindingBehaviors projects canonical directive behaviors (as emitted by
+// `execution.ReducedBehaviorSet.ToBehaviors()`, plus legacy alias types) onto a copy of binding
+// using Layer-3 model/effort/maxOutputTokens delta rules plus instructions/settlePolicy/tools/
+// allowAskUser/skills/timeout deltas.
+//
+// Explicit `null` clears for `settlePolicy` (`settlePreset: nil`) and `timeout` (`turnDurationMs: nil`)
+// are preserved as explicit `nil` entries rather than deleted so downstream resolvers distinguish
+// explicit clearing from inherited profile defaults.
 func ApplyBindingBehaviors(
 	binding map[string]any,
 	behaviors []map[string]any,
@@ -761,36 +785,86 @@ func ApplyBindingBehaviors(
 ) map[string]any {
 	nextB := surface.ProjectBindingDeltaL3(binding, behaviors, profile, providers)
 	for _, b := range behaviors {
+		if b == nil {
+			continue
+		}
 		btype := strField(b, "type")
 		switch btype {
-		case "instructionPreset":
-			if b["preset"] == nil {
-				delete(nextB, "instructionPreset")
-			} else if p, ok := b["preset"].(string); ok {
-				nextB["instructionPreset"] = p
-				delete(nextB, "instructions")
+		case "instructions":
+			if rawPreset, hasPreset := b["preset"]; hasPreset {
+				if rawPreset == nil {
+					delete(nextB, "instructionPreset")
+				} else if p, ok := rawPreset.(string); ok {
+					nextB["instructionPreset"] = p
+					delete(nextB, "instructions")
+				}
 			}
-		case "settlePreset":
-			if b["preset"] == nil {
-				delete(nextB, "settlePreset")
-			} else if p, ok := b["preset"].(string); ok {
-				nextB["settlePreset"] = p
+			if rawInst, hasInst := b["instructions"]; hasInst {
+				if rawInst == nil {
+					delete(nextB, "instructions")
+				} else if s, ok := rawInst.(string); ok {
+					nextB["instructions"] = s
+					delete(nextB, "instructionPreset")
+				}
+			}
+		case "instructionPreset":
+			if rawPreset, hasPreset := b["preset"]; hasPreset {
+				if rawPreset == nil {
+					delete(nextB, "instructionPreset")
+				} else if p, ok := rawPreset.(string); ok {
+					nextB["instructionPreset"] = p
+					delete(nextB, "instructions")
+				}
+			}
+		case "settlePolicy", "settlePreset":
+			if rawPreset, hasPreset := b["preset"]; hasPreset {
+				if rawPreset == nil {
+					nextB["settlePreset"] = nil
+				} else if p, ok := rawPreset.(string); ok {
+					nextB["settlePreset"] = p
+				}
+			} else if btype == "settlePreset" {
+				if rawSP, hasSP := b["settlePreset"]; hasSP {
+					if rawSP == nil {
+						nextB["settlePreset"] = nil
+					} else if p, ok := rawSP.(string); ok {
+						nextB["settlePreset"] = p
+					}
+				}
 			}
 		case "tools":
-			if b["tools"] == nil {
-				delete(nextB, "tools")
-			} else {
-				nextB["tools"] = util.DeepCloneJSON(b["tools"])
+			if rawTools, exists := b["tools"]; exists {
+				if rawTools == nil {
+					delete(nextB, "tools")
+				} else {
+					nextB["tools"] = util.DeepCloneJSON(rawTools)
+				}
 			}
 		case "allowAskUser":
 			if v, ok := b["allowAskUser"].(bool); ok {
 				nextB["allowAskUser"] = v
 			}
-		case "turnDurationMs":
-			if b["turnDurationMs"] == nil {
-				delete(nextB, "turnDurationMs")
-			} else if n, ok := util.ParseSafeNonNegInt(b["turnDurationMs"]); ok {
-				nextB["turnDurationMs"] = n
+		case "skills":
+			if rawSkills, exists := b["skills"]; exists {
+				if rawSkills == nil {
+					nextB["loadedSkills"] = []string{}
+				} else if sArr, ok := rawSkills.([]string); ok {
+					if len(sArr) == 0 {
+						nextB["loadedSkills"] = []string{}
+					} else {
+						nextB["loadedSkills"] = slices.Clone(sArr)
+					}
+				} else if skills := extractStringSlice(rawSkills); skills != nil {
+					nextB["loadedSkills"] = skills
+				}
+			}
+		case "timeout", "turnDurationMs":
+			if rawTimeout, exists := b["turnDurationMs"]; exists {
+				if rawTimeout == nil {
+					nextB["turnDurationMs"] = nil
+				} else if n, ok := util.ParseSafeNonNegInt(rawTimeout); ok {
+					nextB["turnDurationMs"] = n
+				}
 			}
 		}
 	}

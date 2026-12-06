@@ -32,7 +32,7 @@ import (
 //     skipping already-matching nodes and tombstoning the barrier strictly in the final batch.
 //   - Partitions pending `interaction:*` records: closed -> cancelled, overdue -> expired, alive -> preserved.
 //   - Classifies orphan running `call:*` records (3-state):
-//   - `!dispatchStarted` -> `not-executed` (`interrupted-by-crash`);
+//   - `!dispatchStarted` -> `not-executed` (`not-executed`);
 //   - `replay == "safe"` / `def.Idempotent` / system tool -> `failed` (`interrupted-by-crash`);
 //   - non-idempotent post-dispatch -> `failed` (`interrupted-unknown` + `effectUncertain: true`).
 //   - Settles orphan pending `attempt:*` -> `failed(interrupted-by-crash)` and orphan running
@@ -64,11 +64,6 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 	interactions := h.Interactions()
 	wg := h.WaitGraph()
 
-	liveRunning := h.LiveRunningCIDs()
-	if liveRunning == nil {
-		liveRunning = make(map[string]struct{})
-	}
-
 	type pendingLaunch struct {
 		drv       *ConversationTurnDriver
 		gen       uint64
@@ -89,6 +84,16 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 	err := core.WithState(ctx, func(st *host.SessionState) error {
 		if st == nil || st.Journal == nil {
 			return errors.NewService("session-closed", 503, "", nil)
+		}
+
+		// Snapshot live running drivers INSIDE SessionCore.mu, unioned with st.ActiveDrivers,
+		// so concurrent starts reserving st.ActiveDrivers are never clobbered by recovery.
+		liveRunning := make(map[string]struct{}, len(st.ActiveDrivers))
+		for cid := range h.LiveRunningCIDs() {
+			liveRunning[cid] = struct{}{}
+		}
+		for cid := range st.ActiveDrivers {
+			liveRunning[cid] = struct{}{}
 		}
 
 		// Refresh implementation compatibility status first.
@@ -366,8 +371,10 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 			}
 		}
 
-		// 1e. Classify orphan running `call:*` records (3-state classification).
+		// 1e. Classify orphan running `call:*` records (3-state classification + settled HITL lookup).
 		settledCallsByRef := make(map[string]map[string]any)
+		pausedResolvedCallRefs := make(map[string]records.InteractionRecord)
+		pausedResolvedByCID := make(map[string][]records.InteractionRecord)
 		for _, key := range slices.Sorted(maps.Keys(ws)) {
 			if !strings.HasPrefix(key, records.CallPrefix) {
 				continue
@@ -390,23 +397,69 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 				}
 			}
 
-			// If this call was attached to a just-expired or just-cancelled HITL interaction, format its receipt!
+			// Look up attached `interaction:<iid>` from Phase 1b settlements OR directly from journal
+			// (because `records.ShouldKeepInWorkingSet` evicts settled `interaction:*` records).
 			iid := strField(callObj, "interactionId")
 			if iid != "" {
-				if settledInter, found := settledInteractionByID[iid]; found {
-					updCall := settleCallForSettledInteraction(callObj, settledInter, stamp)
-					phase3Settlements = append(phase3Settlements, tools.CallChange(updCall))
-					settledCallsByRef[callRef] = updCall
-					settledCallsCount++
-					if cid != "" {
-						recoveredConvSet[cid] = struct{}{}
+				settledInter, found := settledInteractionByID[iid]
+				if !found {
+					loadedInter, loadedOK, lErr := loadInteractionRecordLocked(st, ws, iid)
+					if lErr != nil {
+						return lErr
 					}
-					continue
+					if loadedOK {
+						settledInter = loadedInter
+						found = true
+					}
+				}
+				if found {
+					_, isClosing := allClosedOrClosing[cid]
+					callConvObj, _ := ws[records.ConversationKey(cid)].(map[string]any)
+					callConvPaused := !isClosing && callConvObj != nil &&
+						strField(callConvObj, "lifecycle") == string(records.LifecyclePaused)
+
+					// Paused conversation + already-resolved HITL interaction: preserve call as
+					// `running` (and add to survivingCallRefSet) so Resume delivers/executes it!
+					if callConvPaused && settledInter.Status == records.InteractionStatusResolved {
+						pausedResolvedCallRefs[callRef] = settledInter
+						pausedResolvedByCID[cid] = append(pausedResolvedByCID[cid], settledInter)
+						continue
+					}
+
+					// Crashed active (or closed/non-paused) conversation with settled interaction:
+					// settle `ask_user` or denied/expired/cancelled `tool_approval` via
+					// `settleCallForSettledInteraction`, while approved `tool_approval` falls
+					// through to `classifyCrashedRunningCall` (`dispatchStarted`).
+					if settledInter.Kind == records.InteractionKindAskUser {
+						updCall := settleCallForSettledInteraction(callObj, settledInter, stamp)
+						phase3Settlements = append(phase3Settlements, tools.CallChange(updCall))
+						settledCallsByRef[callRef] = updCall
+						settledCallsCount++
+						if cid != "" {
+							recoveredConvSet[cid] = struct{}{}
+						}
+						continue
+					}
+					if settledInter.Kind == records.InteractionKindToolApproval {
+						appOut, _ := interaction.FormatApprovalOutcome(&settledInter)
+						if !appOut.Approved {
+							updCall := settleCallForSettledInteraction(callObj, settledInter, stamp)
+							phase3Settlements = append(phase3Settlements, tools.CallChange(updCall))
+							settledCallsByRef[callRef] = updCall
+							settledCallsCount++
+							if cid != "" {
+								recoveredConvSet[cid] = struct{}{}
+							}
+							continue
+						}
+						// Approved `tool_approval` on a crashed active conversation classifies via
+						// `dispatchStarted` below (`not-executed` / `interrupted-by-crash` / `interrupted-unknown`).
+					}
 				}
 			}
 
 			// Standard 3-state crash classification for orphan running calls:
-			//  1. !dispatchStarted -> `not-executed` (`interrupted-by-crash`);
+			//  1. !dispatchStarted -> `not-executed` (`not-executed`, effectUncertain: false);
 			//  2. replay == "safe" || def.Idempotent || system tool -> `failed` (`interrupted-by-crash`);
 			//  3. post-dispatch non-idempotent -> `failed` (`interrupted-unknown` + `effectUncertain: true`).
 			updCall := classifyCrashedRunningCall(st.Surface, callObj, stamp)
@@ -460,7 +513,8 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 			patch, hasReparent := reparentUpdates[cid]
 			if _, isLive := liveRunning[cid]; isLive {
 				if conv := st.GetConversation(cid); conv != nil {
-					if strField(conv, "lifecycle") == string(records.LifecycleActive) {
+					lc := strField(conv, "lifecycle")
+					if lc == string(records.LifecycleActive) || lc == string(records.LifecyclePaused) {
 						if tid := strField(conv, "activeTurnId"); tid != "" {
 							liveDelegatorTurns[[2]string{cid, tid}] = struct{}{}
 						}
@@ -503,15 +557,21 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 				isUnderSubtreeClose = true
 			}
 
-			// Collect surviving alive HITL calls for this conversation (zero full-history pread).
+			// Collect surviving HITL calls (pending OR paused+resolved) for this conversation (zero full-history pread).
 			var survivingCalls []RecoveredPendingCall
-			if origLC != records.LifecycleClosed && !isUnderSubtreeClose && len(survivingPendingByCID[cid]) > 0 {
+			if origLC != records.LifecycleClosed && !isUnderSubtreeClose &&
+				(len(survivingPendingByCID[cid]) > 0 || len(pausedResolvedByCID[cid]) > 0) {
 				allUnpairedHitl, hErr := CollectUnpairedHitlCallsForConversation(st, cid)
 				if hErr != nil {
 					return hErr
 				}
 				for _, item := range allUnpairedHitl {
-					if _, keep := survivingPendingByCallRef[strField(item.Call, "callRef")]; keep {
+					cref := strField(item.Call, "callRef")
+					if _, keepPending := survivingPendingByCallRef[cref]; keepPending {
+						survivingCalls = append(survivingCalls, item)
+						continue
+					}
+					if _, keepPausedResolved := pausedResolvedCallRefs[cref]; keepPausedResolved {
 						survivingCalls = append(survivingCalls, item)
 					}
 				}
@@ -521,8 +581,9 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 				survivingCallRefSet[strField(sc.Call, "callRef")] = struct{}{}
 			}
 
-			// Pair any remaining non-surviving unpaired `assistant.toolCalls` for this conversation!
-			pairedMsgs, nextCursor, err := buildRecoveryPairedReceiptsLocked(
+			// Pair any remaining non-surviving unpaired `assistant.toolCalls` for this conversation
+			// and mark `schedule.delivered = true` on acked `toolScheduling` calls!
+			pairedMsgs, deliveredCallChanges, nextCursor, err := buildRecoveryPairedReceiptsLocked(
 				st,
 				cid,
 				conv,
@@ -532,6 +593,9 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 			)
 			if err != nil {
 				return err
+			}
+			if len(deliveredCallChanges) > 0 {
+				phase3Settlements = append(phase3Settlements, deliveredCallChanges...)
 			}
 
 			hasPaired := len(pairedMsgs) > 0
@@ -619,6 +683,9 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 						convChanged = true
 						driftPausedTargets[cid] = string(records.PauseReasonImplementationDrift)
 						recoveredConvSet[cid] = struct{}{}
+					}
+					if activeTurnID != "" {
+						liveDelegatorTurns[[2]string{cid, activeTurnID}] = struct{}{}
 					}
 					if convChanged {
 						phase3Settlements = append(phase3Settlements, conversationChange(conv))
@@ -760,6 +827,9 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 			}
 
 			// Case 5: Paused conversation (not drift-paused with surviving HITL).
+			if activeTurnID != "" {
+				liveDelegatorTurns[[2]string{cid, activeTurnID}] = struct{}{}
+			}
 			if hasPaired {
 				phase2ReceiptGroups = append(phase2ReceiptGroups, host.PairedReceiptGroup{
 					Receipts:             pairedMsgs,
@@ -942,7 +1012,7 @@ func classifyCrashedRunningCall(
 	switch {
 	case !dispatchStarted:
 		status = CallStatusNotExecuted
-		code = "interrupted-by-crash"
+		code = "not-executed"
 		msg = fmt.Sprintf("Tool %q did not start before process crash.", name)
 	case replaySafe:
 		status = CallStatusFailed
@@ -1029,11 +1099,11 @@ func buildRecoveryPairedReceiptsLocked(
 	settledCallsByRef map[string]map[string]any,
 	skipCallRefs map[string]struct{},
 	stamp string,
-) ([]storage.Change, uint64, error) {
+) ([]storage.Change, []storage.Change, uint64, error) {
 	cursor, _ := u64Field(conv, "messageCount")
 	unpaired := st.Journal.UnpairedAssistantMsgIndices(cid)
 	if len(unpaired) == 0 {
-		return nil, cursor, nil
+		return nil, nil, cursor, nil
 	}
 
 	pairedRefs := make(map[string]struct{})
@@ -1046,10 +1116,11 @@ func buildRecoveryPairedReceiptsLocked(
 	}
 
 	var receipts []storage.Change
+	var deliveredCallChanges []storage.Change
 	for _, pair := range unpaired {
 		msg, err := st.Journal.ReadMessageAtSeq(cid, pair[0], pair[1])
 		if err != nil {
-			return nil, cursor, err
+			return nil, nil, cursor, err
 		}
 		if msg == nil || strField(msg, "role") != "assistant" {
 			continue
@@ -1102,6 +1173,22 @@ func buildRecoveryPairedReceiptsLocked(
 				isErr = true
 			}
 
+			// Mark `schedule.delivered = true` on acked `toolScheduling` calls when recovery pairs
+			// their terminal receipt so the next BoundaryCommit never emits duplicate `tool_scheduling_results`.
+			if callObj != nil {
+				if sched, ok := callObj["schedule"].(map[string]any); ok && sched != nil {
+					ack := strField(sched, "ack")
+					if (ack == "running" || ack == "queued") && !boolField(sched, "delivered") {
+						updCall := cloneMap(callObj)
+						if us, ok := updCall["schedule"].(map[string]any); ok {
+							us["delivered"] = true
+						}
+						settledCallsByRef[callRef] = updCall
+						deliveredCallChanges = append(deliveredCallChanges, tools.CallChange(updCall))
+					}
+				}
+			}
+
 			mrec := map[string]any{
 				"index":     cursor,
 				"role":      "tool",
@@ -1122,7 +1209,7 @@ func buildRecoveryPairedReceiptsLocked(
 		}
 	}
 
-	return receipts, cursor, nil
+	return receipts, deliveredCallChanges, cursor, nil
 }
 
 func hasNonEmptyAnySlice(v any) bool {

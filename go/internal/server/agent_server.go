@@ -215,10 +215,10 @@ func CreateAgentServer(ctx context.Context, opts AgentServerOptions) (*AgentServ
 
 	// Connect optional MCP tool sources ONLY AFTER config, lock, and layout checks succeed.
 	var (
-		managedMCPConns  []*definitions.MCPConnection
-		openedByUsConns  []*definitions.MCPConnection
-		startupMCPTools  []*definitions.ToolDefinition
-		currentSurface   *surface.HostSurfaceSnapshot
+		managedMCPConns []*definitions.MCPConnection
+		openedByUsConns []*definitions.MCPConnection
+		startupMCPTools []*definitions.ToolDefinition
+		currentSurface  *surface.HostSurfaceSnapshot
 	)
 	rollbackStartup := func() {
 		for _, conn := range openedByUsConns {
@@ -1424,7 +1424,7 @@ func (s *AgentServer) ForkSession(
 		if err := ctx.Err(); err != nil {
 			return nil, cancelledError(err)
 		}
-		f, fErr := os.Open(sourcePaths.JournalPath)
+		f, fErr := storage.OpenReadOnlyShared(sourcePaths.JournalPath)
 		if fErr != nil {
 			if stderrors.Is(fErr, os.ErrNotExist) {
 				return nil, errors.NewService("session-not-found", 404, "", map[string]any{
@@ -1470,7 +1470,7 @@ func (s *AgentServer) ForkSession(
 			sourceLock = lk
 		}
 
-		srcFile, fErr := os.Open(sourcePaths.JournalPath)
+		srcFile, fErr := storage.OpenReadOnlyShared(sourcePaths.JournalPath)
 		if fErr != nil {
 			if stderrors.Is(fErr, os.ErrNotExist) {
 				return nil, errors.NewService("session-not-found", 404, "", map[string]any{

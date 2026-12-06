@@ -17,14 +17,16 @@ import (
 
 // ForkCutInfo describes the resolved single-branch visibility cut for a session fork.
 type ForkCutInfo struct {
-	Nodes              []string
-	Seqs               map[uint64]struct{}
-	UpperSeq           uint64
-	LiveLimitOverrides map[string]any
-	LiveBinding        map[string]any
-	SrcIsCompatible    bool
-	SrcActiveSeeds     map[string]struct{}
-	SrcActiveModels    map[string]struct{}
+	Nodes                   []string
+	Seqs                    map[uint64]struct{}
+	UpperSeq                uint64
+	LiveLimitOverrides      map[string]any
+	HasLiveMaxSessionTokens bool
+	LiveMaxSessionTokens    any
+	LiveBinding             map[string]any
+	SrcIsCompatible         bool
+	SrcActiveSeeds          map[string]struct{}
+	SrcActiveModels         map[string]struct{}
 }
 
 // ForkPayload holds the rewritten single-branch JSONL payload and its artifact dependency sets.
@@ -115,9 +117,15 @@ func ResolveForkCut(
 	srcActiveModels map[string]struct{},
 ) (*ForkCutInfo, error) {
 	var liveLimitOverrides map[string]any
+	var hasLiveMaxSessionTokens bool
+	var liveMaxSessionTokens any
 	if meta, ok := workingSet[records.SessionMetaKey].(map[string]any); ok && meta != nil {
 		if lim, ok := meta["limitOverrides"].(map[string]any); ok && lim != nil {
 			liveLimitOverrides, _ = util.DeepCloneJSON(lim).(map[string]any)
+		}
+		if rawMax, exists := meta["maxSessionTokens"]; exists {
+			hasLiveMaxSessionTokens = true
+			liveMaxSessionTokens = util.DeepCloneJSON(rawMax)
 		}
 	}
 	var liveBinding map[string]any
@@ -182,14 +190,16 @@ func ResolveForkCut(
 		}
 	}
 	return &ForkCutInfo{
-		Nodes:              nodes,
-		Seqs:               seqs,
-		UpperSeq:           latestSeq,
-		LiveLimitOverrides: liveLimitOverrides,
-		LiveBinding:        liveBinding,
-		SrcIsCompatible:    srcIsCompatible,
-		SrcActiveSeeds:     srcActiveSeeds,
-		SrcActiveModels:    srcActiveModels,
+		Nodes:                   nodes,
+		Seqs:                    seqs,
+		UpperSeq:                latestSeq,
+		LiveLimitOverrides:      liveLimitOverrides,
+		HasLiveMaxSessionTokens: hasLiveMaxSessionTokens,
+		LiveMaxSessionTokens:    liveMaxSessionTokens,
+		LiveBinding:             liveBinding,
+		SrcIsCompatible:         srcIsCompatible,
+		SrcActiveSeeds:          srcActiveSeeds,
+		SrcActiveModels:         srcActiveModels,
 	}, nil
 }
 
@@ -586,10 +596,32 @@ func RewriteForkJournal(
 	}
 
 	nodeChanges := rewrittenBatches[lastNodeBatchIdx].changes
-	if cut.LiveLimitOverrides != nil && effectiveMeta != nil {
-		if !jsonValuesEqual(effectiveMeta["limitOverrides"], cut.LiveLimitOverrides) {
-			clonedMeta, _ := util.DeepCloneJSON(effectiveMeta).(map[string]any)
-			clonedMeta["limitOverrides"] = util.DeepCloneJSON(cut.LiveLimitOverrides)
+	if pointID == "" && effectiveMeta != nil {
+		metaDirty := false
+		clonedMeta, _ := util.DeepCloneJSON(effectiveMeta).(map[string]any)
+		if clonedMeta == nil {
+			clonedMeta = map[string]any{}
+		}
+		if cut.LiveLimitOverrides != nil {
+			if !jsonValuesEqual(effectiveMeta["limitOverrides"], cut.LiveLimitOverrides) {
+				clonedMeta["limitOverrides"] = util.DeepCloneJSON(cut.LiveLimitOverrides)
+				metaDirty = true
+			}
+		} else if _, effHasLO := effectiveMeta["limitOverrides"]; effHasLO {
+			delete(clonedMeta, "limitOverrides")
+			metaDirty = true
+		}
+		effMax, effHasMax := effectiveMeta["maxSessionTokens"]
+		if cut.HasLiveMaxSessionTokens {
+			if !effHasMax || !jsonValuesEqual(effMax, cut.LiveMaxSessionTokens) {
+				clonedMeta["maxSessionTokens"] = util.DeepCloneJSON(cut.LiveMaxSessionTokens)
+				metaDirty = true
+			}
+		} else if effHasMax {
+			delete(clonedMeta, "maxSessionTokens")
+			metaDirty = true
+		}
+		if metaDirty {
 			nodeChanges = slices.DeleteFunc(nodeChanges, func(c Change) bool {
 				return c.ID == records.SessionMetaKey
 			})

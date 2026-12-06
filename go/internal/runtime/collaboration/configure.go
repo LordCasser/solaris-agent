@@ -32,14 +32,15 @@ type ConfigureArgs struct {
 
 // ConfigureResult is the full outcome returned by ExecuteConfigureLocked / ExecuteConfigure.
 type ConfigureResult struct {
-	ConversationID  string         `json:"conversationId"`
-	Lifecycle       string         `json:"lifecycle"`
-	Applied         string         `json:"applied"` // "immediate" | "queued"
-	Model           string         `json:"model"`
-	Effort          string         `json:"effort,omitempty"`
-	MaxOutputTokens *uint64        `json:"maxOutputTokens,omitempty"`
-	Projected       map[string]any `json:"-"`
-	Conversation    map[string]any `json:"-"`
+	ConversationID      string         `json:"conversationId"`
+	Lifecycle           string         `json:"lifecycle"`
+	Applied             string         `json:"applied"` // "immediate" | "queued"
+	Model               string         `json:"model"`
+	Effort              string         `json:"effort,omitempty"`
+	MaxOutputTokens     *uint64        `json:"maxOutputTokens,omitempty"`
+	Projected           map[string]any `json:"-"`
+	Conversation        map[string]any `json:"-"`
+	ShouldScheduleDrain bool           `json:"-"`
 }
 
 // ConfigureToolResult is the exact canonical JSON receipt returned by `conversation_configure`.
@@ -132,8 +133,10 @@ func ConfigurePatchFromArgs(args ConfigureArgs) definitions.ConversationConfigur
 // built-in `conversation_configure` when requiredAncestor != "" and host `handle.Configure`
 // when requiredAncestor == "").
 //
-// When targetID is `paused` while its driver is still unwinding, waits unlocked via
+// When targetID is `paused` or `idle` while its driver is still unwinding, waits unlocked via
 // `hostHooks.WaitDriverStopped` and retries until the driver has settled.
+// When queueing a config-only `followUp` behind an existing `idle` backlog, triggers
+// `hostHooks.ScheduleDrain` strictly OUTSIDE `SessionCore.mu` so compatible idle queues never stall.
 func ExecuteConfigure(
 	ctx context.Context,
 	core *host.SessionCore,
@@ -159,10 +162,13 @@ func ExecuteConfigure(
 		)
 		err := core.WithState(ctx, func(st *host.SessionState) error {
 			conv := st.GetConversation(targetID)
-			if conv != nil && strField(conv, "lifecycle") == string(records.LifecyclePaused) &&
-				hostHooks != nil && hostHooks.isDriverRunningLocked(st, targetID) && hostHooks.WaitDriverStopped != nil {
-				waitUnwindID = targetID
-				return nil
+			if conv != nil {
+				lc := records.ConversationLifecycle(strField(conv, "lifecycle"))
+				if (lc == records.LifecyclePaused || lc == records.LifecycleIdle) &&
+					hostHooks != nil && hostHooks.isDriverRunningLocked(st, targetID) && hostHooks.WaitDriverStopped != nil {
+					waitUnwindID = targetID
+					return nil
+				}
 			}
 			r, err := ExecuteConfigureLocked(core, st, hostHooks, targetID, patch, requiredAncestor)
 			if err != nil {
@@ -179,6 +185,9 @@ func ExecuteConfigure(
 				return ConfigureResult{}, err
 			}
 			continue
+		}
+		if result.ShouldScheduleDrain && hostHooks != nil && hostHooks.ScheduleDrain != nil {
+			hostHooks.ScheduleDrain(targetID)
 		}
 		return result, nil
 	}
@@ -260,19 +269,40 @@ func ExecuteConfigureLocked(
 			})
 		}
 
-		// Project any persisted queued interrupt/steer directives onto baseBinding first.
+		// Project persisted queued directives in `interrupt` before `steer` priority order
+		// using delta behaviors + `bindingFallback` (never blind `nextBinding` clobber).
+		allQueued := LoadQueuedPendingDirectives(ws, targetID)
+		orderedQueued := make([]map[string]any, 0, len(allQueued))
+		for _, pd := range allQueued {
+			if strField(pd, "control") == "interrupt" {
+				orderedQueued = append(orderedQueued, pd)
+			}
+		}
+		for _, pd := range allQueued {
+			if strField(pd, "control") == "steer" {
+				orderedQueued = append(orderedQueued, pd)
+			}
+		}
+
 		projected := cloneMap(baseBinding)
-		for _, pd := range LoadQueuedPendingDirectives(ws, targetID) {
-			ctrl := strField(pd, "control")
-			if ctrl != "interrupt" && ctrl != "steer" {
-				continue
+		if len(orderedQueued) > 0 {
+			initRes, fbErr := surface.ResolveBindingWithFallback(
+				pinnedSnap, st.BindingFallback, surface.PhaseExecution, st.SessionID, targetID, pinnedProfile, projected,
+			)
+			if fbErr != nil {
+				return ConfigureResult{}, fbErr
 			}
-			if nb, ok := pd["nextBinding"].(map[string]any); ok && nb != nil {
-				projected = cloneMap(nb)
-				continue
+			if initRes.UpdatedActiveBinding != nil {
+				projected = initRes.UpdatedActiveBinding
 			}
-			if pdBehaviors := extractDirectiveBehaviors(pd); len(pdBehaviors) > 0 {
-				projected = ApplyBindingBehaviors(projected, pdBehaviors, pinnedProfile, pinnedSnap.ProviderMap)
+			for _, pd := range orderedQueued {
+				var rErr error
+				projected, _, rErr = replaySingleQueuedDirectiveBinding(
+					st, pinnedSnap, pinnedProfile, targetID, projected, pd,
+				)
+				if rErr != nil {
+					return ConfigureResult{}, rErr
+				}
 			}
 		}
 
@@ -292,6 +322,7 @@ func ExecuteConfigureLocked(
 		st.PendingDirectiveSeq++
 		seq := st.PendingDirectiveSeq
 		stamp := util.NowISO()
+		rawBehaviors := behaviorsToAnySlice(behaviors)
 		pdRec := map[string]any{
 			"requestId":      reqID,
 			"conversationId": targetID,
@@ -299,8 +330,9 @@ func ExecuteConfigureLocked(
 			"status":         string(records.PendingDirectiveQueued),
 			"order":          seq,
 			"sequence":       seq,
+			"behaviors":      rawBehaviors,
 			"reduced": map[string]any{
-				"behaviors":  behaviors,
+				"behaviors":  behaviorsToAnySlice(behaviors),
 				"hasMessage": false,
 			},
 			"nextBinding": nextPinned,
@@ -400,19 +432,15 @@ func ExecuteConfigureLocked(
 		if pendingDirectiveHasMessageOrDelegation(pd) {
 			hasAnyMessageOrDelegation = true
 		}
-		if nb, ok := pd["nextBinding"].(map[string]any); ok && nb != nil {
-			projected = cloneMap(nb)
-		} else if pdBehaviors := extractDirectiveBehaviors(pd); len(pdBehaviors) > 0 {
-			resBase, fb, err := surface.ResolveBaselineBeforeExplicitBehaviors(
-				liveSnap, st.BindingFallback, surface.PhaseExecution, st.SessionID, targetID, liveProfile, projected, pdBehaviors,
-			)
-			if err != nil {
-				return ConfigureResult{}, err
-			}
-			if fb != nil {
-				lastFallback = fb
-			}
-			projected = ApplyBindingBehaviors(resBase, pdBehaviors, liveProfile, liveSnap.ProviderMap)
+		var fb *surface.BindingFallbackReason
+		projected, fb, err = replaySingleQueuedDirectiveBinding(
+			st, liveSnap, liveProfile, targetID, projected, pd,
+		)
+		if err != nil {
+			return ConfigureResult{}, err
+		}
+		if fb != nil {
+			lastFallback = fb
 		}
 	}
 
@@ -432,19 +460,24 @@ func ExecuteConfigureLocked(
 		changes := make([]storage.Change, 0, len(durableQueued)+2)
 		absorbedIDs := make(map[string]struct{}, len(durableQueued))
 
-		var nextMeta map[string]any
+		var (
+			nextMeta               map[string]any
+			hasMaxSessionTokensUpd bool
+			maxSessionTokensVal    any
+		)
 		for _, pd := range durableQueued {
 			reqID := strField(pd, "requestId")
-			if rawMax, exists := pd["nextMaxSessionTokens"]; exists {
+			if rawMax, hasMax := extractMaxSessionTokensFromPendingDirective(pd); hasMax {
 				if nextMeta == nil {
 					if m, ok := ws[records.SessionMetaKey].(map[string]any); ok && m != nil {
 						nextMeta = cloneMap(m)
+					} else {
+						nextMeta = map[string]any{}
 					}
 				}
-				if nextMeta != nil {
-					nextMeta["maxSessionTokens"] = util.DeepCloneJSON(rawMax)
-					nextMeta["updatedAt"] = stamp
-				}
+				applySessionMetaMaxSessionTokens(nextMeta, rawMax, stamp)
+				hasMaxSessionTokensUpd = true
+				maxSessionTokensVal = rawMax
 			}
 			settledPD := cloneMap(pd)
 			settledPD["status"] = string(records.PendingDirectiveIncluded)
@@ -484,6 +517,9 @@ func ExecuteConfigureLocked(
 		}); err != nil {
 			return ConfigureResult{}, err
 		}
+		if hasMaxSessionTokensUpd {
+			syncStateLimitOverrideMaxSessionTokens(st, maxSessionTokensVal)
+		}
 		if hostHooks != nil && hostHooks.PruneAbsorbedDirectivesLocked != nil {
 			hostHooks.PruneAbsorbedDirectivesLocked(targetID, absorbedIDs)
 		}
@@ -502,8 +538,9 @@ func ExecuteConfigureLocked(
 		"status":         string(records.PendingDirectiveQueued),
 		"order":          seq,
 		"sequence":       seq,
+		"behaviors":      behaviorsToAnySlice(behaviors),
 		"reduced": map[string]any{
-			"behaviors":  behaviors,
+			"behaviors":  behaviorsToAnySlice(behaviors),
 			"hasMessage": false,
 		},
 		"nextBinding": nextBinding,
@@ -515,7 +552,9 @@ func ExecuteConfigureLocked(
 	}}, host.CommitOptions{}); err != nil {
 		return ConfigureResult{}, err
 	}
-	return formatConfigureResult(targetID, string(records.LifecycleIdle), "queued", nextBinding, liveProfile, conv), nil
+	res := formatConfigureResult(targetID, string(records.LifecycleIdle), "queued", nextBinding, liveProfile, conv)
+	res.ShouldScheduleDrain = st.Compatible
+	return res, nil
 }
 
 func buildConfigureBehaviors(patch definitions.ConversationConfigurePatch) ([]map[string]any, error) {
@@ -645,22 +684,160 @@ func formatConfigureResult(
 	}
 }
 
-func extractDirectiveBehaviors(pd map[string]any) []map[string]any {
-	reduced, ok := pd["reduced"].(map[string]any)
-	if !ok || reduced == nil {
-		return nil
-	}
-	rawList, ok := reduced["behaviors"].([]any)
-	if !ok || len(rawList) == 0 {
-		return nil
-	}
-	out := make([]map[string]any, 0, len(rawList))
-	for _, item := range rawList {
-		if m, ok := item.(map[string]any); ok && m != nil {
-			out = append(out, m)
-		}
+func behaviorsToAnySlice(behaviors []map[string]any) []any {
+	out := make([]any, len(behaviors))
+	for i, b := range behaviors {
+		out[i] = cloneMap(b)
 	}
 	return out
+}
+
+func extractBehaviorList(raw any) []map[string]any {
+	switch list := raw.(type) {
+	case []map[string]any:
+		if len(list) == 0 {
+			return nil
+		}
+		out := make([]map[string]any, 0, len(list))
+		for _, m := range list {
+			if m != nil {
+				out = append(out, m)
+			}
+		}
+		return out
+	case []any:
+		if len(list) == 0 {
+			return nil
+		}
+		out := make([]map[string]any, 0, len(list))
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok && m != nil {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func extractDirectiveBehaviors(pd map[string]any) []map[string]any {
+	if pd == nil {
+		return nil
+	}
+	if top := extractBehaviorList(pd["behaviors"]); len(top) > 0 {
+		return top
+	}
+	if reduced, ok := pd["reduced"].(map[string]any); ok && reduced != nil {
+		return extractBehaviorList(reduced["behaviors"])
+	}
+	return nil
+}
+
+// replaySingleQueuedDirectiveBinding replays one queued pending-directive onto current using
+// its delta behaviors + `bindingFallback` (never blindly overwriting with stale `nextBinding`).
+// Only falls back to `pd["nextBinding"]` through `ResolveBindingWithFallback` when a legacy
+// record carries no `behaviors`.
+func replaySingleQueuedDirectiveBinding(
+	st *host.SessionState,
+	snap *surface.HostSurfaceSnapshot,
+	profile *definitions.ProfileDefinition,
+	cid string,
+	current map[string]any,
+	pd map[string]any,
+) (map[string]any, *surface.BindingFallbackReason, error) {
+	if pdBehaviors := extractDirectiveBehaviors(pd); len(pdBehaviors) > 0 {
+		merged := ApplyBindingBehaviors(current, pdBehaviors, profile, snap.ProviderMap)
+		res, err := surface.ResolveBindingWithFallback(
+			snap, st.BindingFallback, surface.PhaseExecution, st.SessionID, cid, profile, merged,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		if res.UpdatedActiveBinding != nil {
+			return res.UpdatedActiveBinding, res.FallbackReason, nil
+		}
+		return merged, res.FallbackReason, nil
+	}
+	if nb, ok := pd["nextBinding"].(map[string]any); ok && nb != nil {
+		candidate := cloneMap(nb)
+		res, err := surface.ResolveBindingWithFallback(
+			snap, st.BindingFallback, surface.PhaseExecution, st.SessionID, cid, profile, candidate,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		if res.UpdatedActiveBinding != nil {
+			return res.UpdatedActiveBinding, res.FallbackReason, nil
+		}
+		return candidate, res.FallbackReason, nil
+	}
+	return current, nil, nil
+}
+
+// extractMaxSessionTokensFromPendingDirective inspects BOTH `behaviors` (`maxSessionTokens` /
+// `sessionQuota`) AND top-level `nextMaxSessionTokens` on a queued pending-directive.
+func extractMaxSessionTokensFromPendingDirective(pd map[string]any) (any, bool) {
+	var (
+		found bool
+		val   any
+	)
+	for _, b := range extractDirectiveBehaviors(pd) {
+		bt := strField(b, "type")
+		if bt == "maxSessionTokens" || bt == "sessionQuota" {
+			if raw, exists := b["maxSessionTokens"]; exists {
+				found = true
+				val = util.DeepCloneJSON(raw)
+			}
+		}
+	}
+	if found {
+		return val, true
+	}
+	if rawMax, exists := pd["nextMaxSessionTokens"]; exists {
+		return util.DeepCloneJSON(rawMax), true
+	}
+	return nil, false
+}
+
+func applySessionMetaMaxSessionTokens(meta map[string]any, rawVal any, stamp string) {
+	if meta == nil {
+		return
+	}
+	overrides, _ := meta["limitOverrides"].(map[string]any)
+	if overrides == nil {
+		overrides = map[string]any{}
+	} else {
+		overrides = cloneMap(overrides)
+	}
+	if rawVal == nil {
+		meta["maxSessionTokens"] = nil
+		overrides["maxSessionTokens"] = nil
+	} else if n, ok := util.ParseSafeNonNegInt(rawVal); ok {
+		meta["maxSessionTokens"] = n
+		overrides["maxSessionTokens"] = n
+	} else {
+		cloned := util.DeepCloneJSON(rawVal)
+		meta["maxSessionTokens"] = cloned
+		overrides["maxSessionTokens"] = util.DeepCloneJSON(rawVal)
+	}
+	meta["limitOverrides"] = overrides
+	meta["updatedAt"] = stamp
+}
+
+func syncStateLimitOverrideMaxSessionTokens(st *host.SessionState, rawVal any) {
+	if st == nil {
+		return
+	}
+	st.EnsureMapsInitialized()
+	if rawVal == nil {
+		st.LimitOverrides["maxSessionTokens"] = nil
+		return
+	}
+	if n, ok := util.ParseSafeNonNegInt(rawVal); ok {
+		v := n
+		st.LimitOverrides["maxSessionTokens"] = &v
+	}
 }
 
 func pendingDirectiveHasMessageOrDelegation(pd map[string]any) bool {
@@ -670,18 +847,19 @@ func pendingDirectiveHasMessageOrDelegation(pd map[string]any) bool {
 	if PendingDirectiveDelegationRef(pd) != "" || pd["delegation"] != nil {
 		return true
 	}
-	reduced, ok := pd["reduced"].(map[string]any)
-	if !ok || reduced == nil {
-		return false
-	}
-	if hasMsg, _ := reduced["hasMessage"].(bool); hasMsg {
-		return true
-	}
-	if msg, ok := reduced["message"].(string); ok && strings.TrimSpace(msg) != "" {
-		return true
-	}
-	if parts, ok := reduced["parts"].([]any); ok && len(parts) > 0 {
-		return true
+	if reduced, ok := pd["reduced"].(map[string]any); ok && reduced != nil {
+		if hasMsg, _ := reduced["hasMessage"].(bool); hasMsg {
+			return true
+		}
+		if msg, ok := reduced["message"].(string); ok && strings.TrimSpace(msg) != "" {
+			return true
+		}
+		if parts, ok := reduced["parts"].([]any); ok && len(parts) > 0 {
+			return true
+		}
+		if parts, ok := reduced["messageParts"].([]any); ok && len(parts) > 0 {
+			return true
+		}
 	}
 	for _, b := range extractDirectiveBehaviors(pd) {
 		if strField(b, "type") == "message" {

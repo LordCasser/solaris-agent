@@ -44,8 +44,8 @@ func NewDefaultProtocol() *DefaultProtocol {
 }
 
 // NewDefaultProtocolWithProxy constructs a DefaultProtocol with explicit wire.ProxyConfig.
-// Eagerly validates ProxyCustom settings (returning `400 invalid-proxy` on invalid URLs or
-// NoProxy rules) and builds a reusable pooled *http.Client.
+// Eagerly validates ProxyConfig (returning `400 invalid-proxy` on invalid URLs, NoProxy rules,
+// or non-zero Custom fields in ProxyNone/ProxyEnv/empty modes) and builds a reusable pooled *http.Client.
 func NewDefaultProtocolWithProxy(cfg wire.ProxyConfig) (*DefaultProtocol, error) {
 	mode := cfg.Mode
 	if mode == "" {
@@ -53,6 +53,11 @@ func NewDefaultProtocolWithProxy(cfg wire.ProxyConfig) (*DefaultProtocol, error)
 		cfg.Mode = mode
 	}
 	if mode == wire.ProxyNone {
+		if cfg.Custom.URL != "" || cfg.Custom.HTTPProxy != "" || cfg.Custom.HTTPSProxy != "" || len(cfg.Custom.NoProxy) > 0 {
+			if _, err := wire.BuildHTTPClient(cfg); err != nil {
+				return nil, err
+			}
+		}
 		return NewDefaultProtocol(), nil
 	}
 	client, err := wire.BuildHTTPClient(cfg)

@@ -237,8 +237,11 @@ func RunModelAttempt(
 	stream, err := protocol.Stream(attemptCtx, req)
 	watchdog.Stop()
 	if err != nil {
+		if ctx.Err() != nil {
+			return partialOutcome(), ctx.Err()
+		}
 		if watchdog.TimedOut() || stderrors.Is(context.Cause(attemptCtx), errAttemptIdleTimeout) {
-			if _, isModel := errors.AsModelError(err); isModel {
+			if me, ok := errors.AsModelError(err); ok && me.Code == "stream-idle-timeout" {
 				return partialOutcome(), err
 			}
 			return partialOutcome(), wire.StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)
@@ -262,8 +265,11 @@ func RunModelAttempt(
 			if stderrors.Is(nextErr, io.EOF) {
 				break
 			}
+			if ctx.Err() != nil {
+				return partialOutcome(), ctx.Err()
+			}
 			if watchdog.TimedOut() || stderrors.Is(context.Cause(attemptCtx), errAttemptIdleTimeout) {
-				if _, isModel := errors.AsModelError(nextErr); isModel {
+				if me, ok := errors.AsModelError(nextErr); ok && me.Code == "stream-idle-timeout" {
 					return partialOutcome(), nextErr
 				}
 				return partialOutcome(), wire.StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)

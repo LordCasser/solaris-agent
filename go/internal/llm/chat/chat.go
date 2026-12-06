@@ -198,8 +198,24 @@ func normalizeChatResponseFormat(rf map[string]any) map[string]any {
 	if rf == nil {
 		return nil
 	}
+	if rfType := projection.StringField(rf, "type"); rfType == "json_object" || rfType == "text" {
+		cloned, _ := util.DeepCloneJSON(rf).(map[string]any)
+		return cloned
+	}
 	if _, hasNested := projection.MapField(rf, "json_schema"); hasNested {
 		cloned, _ := util.DeepCloneJSON(rf).(map[string]any)
+		if projection.StringField(cloned, "type") == "" {
+			cloned["type"] = "json_schema"
+		}
+		if clonedJS, ok := projection.MapField(cloned, "json_schema"); ok {
+			if _, hasStrict := projection.BoolField(clonedJS, "strict"); !hasStrict {
+				if topStrict, hasTopStrict := projection.BoolField(rf, "strict"); hasTopStrict {
+					clonedJS["strict"] = topStrict
+				} else {
+					clonedJS["strict"] = true
+				}
+			}
+		}
 		return cloned
 	}
 	name := cmp.Or(projection.StringField(rf, "name"), "structured_output")
@@ -209,14 +225,36 @@ func normalizeChatResponseFormat(rf map[string]any) map[string]any {
 	} else {
 		schema, _ = util.DeepCloneJSON(schema).(map[string]any)
 	}
+	strict := true
+	if s, ok := projection.BoolField(rf, "strict"); ok {
+		strict = s
+	}
 	return map[string]any{
 		"type": "json_schema",
 		"json_schema": map[string]any{
 			"name":   name,
 			"schema": schema,
-			"strict": true,
+			"strict": strict,
 		},
 	}
+}
+
+func chatFallbackText(content string, parts []map[string]any) string {
+	if content != "" || len(parts) == 0 {
+		return content
+	}
+	var segs []string
+	for _, p := range parts {
+		if projection.StringField(p, "type") == "text" {
+			if t := projection.StringField(p, "text"); t != "" {
+				segs = append(segs, t)
+			}
+		}
+	}
+	if len(segs) == 0 {
+		return content
+	}
+	return strings.Join(segs, "\n\n")
 }
 
 // BuildWireInput builds the Chat Completions wire input object (`messages`, `tools`,
@@ -255,7 +293,7 @@ func BuildWireInput(req wire.ModelRequest) map[string]any {
 				if projection.HasLiveImagePart(msg) {
 					pushChatUserBlocks(&messages, chatUserMultimodalContentBlocks(contentStr, parts))
 				} else {
-					pushChatUserText(&messages, contentStr)
+					pushChatUserText(&messages, chatFallbackText(contentStr, parts))
 				}
 			} else {
 				wrapped := projection.ProjectRuntimeEventText(msg)
@@ -336,7 +374,7 @@ func BuildWireInput(req wire.ModelRequest) map[string]any {
 			if projection.HasLiveImagePart(msg) {
 				pushChatUserBlocks(&messages, chatUserMultimodalContentBlocks(contentStr, parts))
 			} else {
-				pushChatUserText(&messages, contentStr)
+				pushChatUserText(&messages, chatFallbackText(contentStr, parts))
 			}
 		default:
 			messages = append(messages, map[string]any{

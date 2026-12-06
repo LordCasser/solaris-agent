@@ -9,6 +9,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"sync"
 
@@ -89,16 +91,35 @@ func normalizeLane(l Lane) Lane {
 	}
 }
 
+// DefaultMaxConcurrentTools is the canonical ConcurrentPool concurrency cap when
+// Profile.ToolScheduling is enabled (non-nil) without an explicit MaxConcurrentTools override
+// (per openspec/specs/async-execution-engine/spec.md:38 & tool-conversations/spec.md:20,
+// matching go/internal/surface/tool_pool.go; maxConcurrentTools defaults to 1 when omitted).
+const DefaultMaxConcurrentTools = 1
+
 // ResolveMaxConcurrentTools resolves the effective ConcurrentPool concurrency cap
-// from optional ToolSchedulingOptions (defaults to 1).
+// from optional ToolSchedulingOptions:
+//   - opts == nil: serial by default (1)
+//   - opts != nil && opts.MaxConcurrentTools == nil: DefaultMaxConcurrentTools (1)
+//   - opts != nil && opts.MaxConcurrentTools != nil: max(1, *opts.MaxConcurrentTools)
 func ResolveMaxConcurrentTools(opts *definitions.ToolSchedulingOptions) int {
-	if opts == nil || opts.MaxConcurrentTools == nil || *opts.MaxConcurrentTools < 1 {
+	if opts == nil {
 		return 1
+	}
+	if opts.MaxConcurrentTools == nil {
+		return DefaultMaxConcurrentTools
+	}
+	if *opts.MaxConcurrentTools < 1 {
+		return 1
+	}
+	if *opts.MaxConcurrentTools > uint64(math.MaxInt) {
+		return math.MaxInt
 	}
 	return int(*opts.MaxConcurrentTools)
 }
 
 // ClassifyToolLane maps a ToolDefinition and Profile ToolSchedulingOptions onto its concurrency lane.
+// When opts == nil (Profile.ToolScheduling not enabled), domain tools run serially on LaneExclusive.
 func ClassifyToolLane(def *definitions.ToolDefinition, opts *definitions.ToolSchedulingOptions, isSuspendWait bool) Lane {
 	if def == nil {
 		return LaneUnclassified
@@ -121,7 +142,10 @@ func ClassifyToolLane(def *definitions.ToolDefinition, opts *definitions.ToolSch
 			return LaneBuiltin
 		}
 	}
-	if opts != nil && slices.Contains(opts.SerialTools, def.Name) {
+	if opts == nil {
+		return LaneExclusive
+	}
+	if slices.Contains(opts.SerialTools, def.Name) {
 		return LaneExclusive
 	}
 	return LaneRead
@@ -455,14 +479,18 @@ func (s *ToolScheduler) QueuedCount() int {
 	return n
 }
 
-// SuspendForApproval immediately releases callRef's ConcurrentPool or Exclusive slot while
-// the call awaits HITL approval, pumping queued sibling calls into the freed slot.
-func (s *ToolScheduler) SuspendForApproval(callRef string) bool {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+// IsAwaitingApproval reports whether callRef is currently suspended awaiting HITL approval.
+func (s *ToolScheduler) IsAwaitingApproval(callRef string) bool {
+	if callRef == "" {
 		return false
 	}
+	s.mu.Lock()
+	_, ok := s.awaitingApproval[callRef]
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *ToolScheduler) suspendSlotLocked(callRef string) bool {
 	if slot, ok := s.runningPool[callRef]; ok {
 		delete(s.runningPool, callRef)
 		slot.released = true
@@ -478,8 +506,6 @@ func (s *ToolScheduler) SuspendForApproval(callRef string) bool {
 			s.states[callRef] = snap
 		}
 		s.pumpLocked()
-		s.mu.Unlock()
-		s.notify.Broadcast()
 		return true
 	}
 	if s.runningExclusive != nil && s.runningExclusive.callRef == callRef {
@@ -498,12 +524,59 @@ func (s *ToolScheduler) SuspendForApproval(callRef string) bool {
 			s.states[callRef] = snap
 		}
 		s.pumpLocked()
-		s.mu.Unlock()
-		s.notify.Broadcast()
 		return true
 	}
-	s.mu.Unlock()
 	return false
+}
+
+// SuspendForApproval immediately releases callRef's ConcurrentPool or Exclusive slot while
+// the call awaits HITL approval, pumping queued sibling calls into the freed slot.
+func (s *ToolScheduler) SuspendForApproval(callRef string) bool {
+	s.mu.Lock()
+	if s.closed || !s.suspendSlotLocked(callRef) {
+		s.mu.Unlock()
+		return false
+	}
+	s.mu.Unlock()
+	s.notify.Broadcast()
+	return true
+}
+
+// SuspendAndSpawnApprovalMonitor atomically releases callRef's concurrency slot into
+// awaitingApproval AND registers/spawns its WaitGroup-tracked approval monitor goroutine
+// under a single ToolScheduler.mu lock, eliminating the cancel/stop race window between
+// SuspendForApproval and SpawnApprovalMonitor.
+func (s *ToolScheduler) SuspendAndSpawnApprovalMonitor(callRef string, fn func(ctx context.Context)) bool {
+	if callRef == "" || fn == nil {
+		return false
+	}
+	var prevHook func()
+	s.mu.Lock()
+	if s.closed || !s.suspendSlotLocked(callRef) {
+		s.mu.Unlock()
+		return false
+	}
+	monCtx, monCancel := context.WithCancel(context.Background())
+	if prev, exists := s.approvalMonitors[callRef]; exists {
+		prevHook = prev.cancel
+	}
+	s.nextMonitorID++
+	myID := s.nextMonitorID
+	s.approvalMonitors[callRef] = approvalMonitorEntry{
+		id:     myID,
+		cancel: monCancel,
+	}
+	onPanic := s.onPanic
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	if prevHook != nil {
+		safeInvokeHook(prevHook)
+	}
+
+	s.launchApprovalMonitor(callRef, myID, monCtx, monCancel, onPanic, fn)
+	s.notify.Broadcast()
+	return true
 }
 
 // TrackApprovalMonitor registers a cancellation hook for a detached HITL approval monitor
@@ -542,7 +615,8 @@ func (s *ToolScheduler) UntrackApprovalMonitor(callRef string) {
 
 // SpawnApprovalMonitor starts a WaitGroup-tracked, panic-recovered approval monitor goroutine
 // bound to a derived context and automatically registers its cancel hook in approvalMonitors.
-// Returns false without running fn if the scheduler is already closed.
+// Returns false without running fn if the scheduler is closed or callRef is no longer in
+// awaitingApproval (e.g. cancelled between SuspendForApproval and SpawnApprovalMonitor).
 func (s *ToolScheduler) SpawnApprovalMonitor(callRef string, fn func(ctx context.Context)) bool {
 	if callRef == "" || fn == nil {
 		return false
@@ -550,6 +624,10 @@ func (s *ToolScheduler) SpawnApprovalMonitor(callRef string, fn func(ctx context
 	var prevHook func()
 	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	if _, awaiting := s.awaitingApproval[callRef]; !awaiting {
 		s.mu.Unlock()
 		return false
 	}
@@ -571,6 +649,18 @@ func (s *ToolScheduler) SpawnApprovalMonitor(callRef string, fn func(ctx context
 		safeInvokeHook(prevHook)
 	}
 
+	s.launchApprovalMonitor(callRef, myID, monCtx, monCancel, onPanic, fn)
+	return true
+}
+
+func (s *ToolScheduler) launchApprovalMonitor(
+	callRef string,
+	myID uint64,
+	monCtx context.Context,
+	monCancel context.CancelFunc,
+	onPanic PanicFn,
+	fn func(ctx context.Context),
+) {
 	go func() {
 		defer s.wg.Done()
 		defer monCancel()
@@ -586,7 +676,6 @@ func (s *ToolScheduler) SpawnApprovalMonitor(callRef string, fn func(ctx context
 		}()
 		fn(monCtx)
 	}()
-	return true
 }
 
 // ResumeApproved re-enqueues an approved call at the FRONT of the queue (high-priority slot reclaim).
@@ -722,6 +811,13 @@ func (s *ToolScheduler) Cancel(callRef string, reason string) bool {
 			snap.Err = cancelErr
 			s.states[callRef] = snap
 		}
+		if aw.onNotExecuted != nil {
+			notExec = append(notExec, pendingNotExecuted{
+				callRef: callRef,
+				fn:      aw.onNotExecuted,
+				err:     cancelErr,
+			})
+		}
 		matched = true
 	}
 
@@ -784,7 +880,8 @@ func (s *ToolScheduler) CancelAllLive(reason string) {
 	clear(s.queue)
 	s.queue = s.queue[:0]
 
-	for callRef, aw := range s.awaitingApproval {
+	for _, callRef := range slices.Sorted(maps.Keys(s.awaitingApproval)) {
+		aw := s.awaitingApproval[callRef]
 		if aw.cancel != nil {
 			cancels = append(cancels, aw.cancel)
 		}
@@ -793,6 +890,13 @@ func (s *ToolScheduler) CancelAllLive(reason string) {
 			snap.Reason = cmp.Or(reason, "cancelled")
 			snap.Err = cancelErr
 			s.states[callRef] = snap
+		}
+		if aw.onNotExecuted != nil {
+			notExec = append(notExec, pendingNotExecuted{
+				callRef: callRef,
+				fn:      aw.onNotExecuted,
+				err:     cancelErr,
+			})
 		}
 		delete(s.awaitingApproval, callRef)
 	}
@@ -855,7 +959,8 @@ func (s *ToolScheduler) Stop(ctx context.Context) error {
 	clear(s.queue)
 	s.queue = s.queue[:0]
 
-	for callRef, aw := range s.awaitingApproval {
+	for _, callRef := range slices.Sorted(maps.Keys(s.awaitingApproval)) {
+		aw := s.awaitingApproval[callRef]
 		if aw.cancel != nil {
 			cancels = append(cancels, aw.cancel)
 		}
@@ -864,6 +969,13 @@ func (s *ToolScheduler) Stop(ctx context.Context) error {
 			snap.Reason = "scheduler stopped"
 			snap.Err = cancelErr
 			s.states[callRef] = snap
+		}
+		if aw.onNotExecuted != nil {
+			notExec = append(notExec, pendingNotExecuted{
+				callRef: callRef,
+				fn:      aw.onNotExecuted,
+				err:     cancelErr,
+			})
 		}
 		delete(s.awaitingApproval, callRef)
 	}

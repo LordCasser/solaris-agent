@@ -38,6 +38,7 @@ type inFlightCompaction struct {
 	runID     uint64
 	trigger   CompactionTrigger
 	configKey string
+	runCtx    context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
 
@@ -314,51 +315,59 @@ func (c *ConversationCompactor) CompactNow(
 		return CompactResult{}, err
 	}
 
-	for {
-		c.mu.Lock()
-		existing := c.inFlight[cid]
-		c.mu.Unlock()
-		if existing == nil {
-			break
-		}
-		if existing.trigger == CompactionTriggerBackground && existing.configKey != targetConfigKey {
-			existing.cancel()
-			<-existing.done
-			continue
-		}
-		select {
-		case <-existing.done:
-			res, runErr := existing.outcome()
-			if runErr != nil {
-				return CompactResult{}, runErr
-			}
-			if !res.Compacted {
-				if err := assertConversationOpen(ctx, core, cid); err != nil {
-					return CompactResult{}, err
-				}
-			}
-			res.ReusedInFlight = true
-			return res, nil
-		case <-ctx.Done():
-			return CompactResult{}, errors.NewService("cancelled", 499, "", nil)
-		}
-	}
-
-	if err := assertConversationOpen(ctx, core, cid); err != nil {
-		return CompactResult{}, err
-	}
-
 	var optsCopy *CompactOptions
 	if opts != nil {
 		cp := *opts
 		optsCopy = &cp
 	}
-	entry, launched := c.startOrJoin(core, cid, CompactionTriggerManual, optsCopy, targetConfigKey)
+
+	var (
+		entry    *inFlightCompaction
+		launched bool
+	)
+	for {
+		if ctx.Err() != nil {
+			return CompactResult{}, errors.NewService("cancelled", 499, "", nil)
+		}
+		c.mu.Lock()
+		existing := c.inFlight[cid]
+		if existing == nil {
+			// Atomically reserve & install the manual slot under c.mu BEFORE unlocking so no
+			// mismatched background compaction can sneak in between preemption and launch.
+			entry = c.installEntryLocked(core, cid, CompactionTriggerManual, targetConfigKey)
+			launched = true
+			c.mu.Unlock()
+			c.launchEntry(core, cid, entry, optsCopy)
+			break
+		}
+		if existing.trigger == CompactionTriggerBackground && existing.configKey != targetConfigKey {
+			cancelFn := existing.cancel
+			doneCh := existing.done
+			c.mu.Unlock()
+			cancelFn()
+			select {
+			case <-doneCh:
+				continue
+			case <-ctx.Done():
+				return CompactResult{}, errors.NewService("cancelled", 499, "", nil)
+			}
+		}
+		entry = existing
+		launched = false
+		c.mu.Unlock()
+		break
+	}
+
 	select {
 	case <-entry.done:
 		res, runErr := entry.outcome()
 		if runErr != nil {
 			return CompactResult{}, runErr
+		}
+		if !res.Compacted {
+			if err := assertConversationOpen(ctx, core, cid); err != nil {
+				return CompactResult{}, err
+			}
 		}
 		if !launched {
 			res.ReusedInFlight = true
@@ -373,18 +382,12 @@ func (c *ConversationCompactor) CompactNow(
 	}
 }
 
-func (c *ConversationCompactor) startOrJoin(
+func (c *ConversationCompactor) installEntryLocked(
 	core *host.SessionCore,
 	cid string,
 	trigger CompactionTrigger,
-	manualOpts *CompactOptions,
 	configKey string,
-) (*inFlightCompaction, bool) {
-	c.mu.Lock()
-	if existing := c.inFlight[cid]; existing != nil {
-		c.mu.Unlock()
-		return existing, false
-	}
+) *inFlightCompaction {
 	runID := c.nextRunID.Add(1)
 	parentCtx := core.InternalContext()
 	if parentCtx == nil {
@@ -395,14 +398,26 @@ func (c *ConversationCompactor) startOrJoin(
 		runID:     runID,
 		trigger:   trigger,
 		configKey: configKey,
+		runCtx:    runCtx,
 		cancel:    cancel,
 		done:      make(chan struct{}),
 	}
 	c.inFlight[cid] = entry
-	c.mu.Unlock()
+	return entry
+}
 
+func (c *ConversationCompactor) launchEntry(
+	core *host.SessionCore,
+	cid string,
+	entry *inFlightCompaction,
+	manualOpts *CompactOptions,
+) {
 	// Track in-flight compaction on SessionCore BEFORE spawning goroutine so WhenIdle() sees it synchronously.
 	releaseCoreCompaction := core.EnterInFlightCompaction(cid)
+	runID := entry.runID
+	trigger := entry.trigger
+	runCtx := entry.runCtx
+	cancel := entry.cancel
 
 	core.Go(func(_ context.Context) {
 		var (
@@ -435,7 +450,24 @@ func (c *ConversationCompactor) startOrJoin(
 			err = nil
 		}
 	})
+}
 
+func (c *ConversationCompactor) startOrJoin(
+	core *host.SessionCore,
+	cid string,
+	trigger CompactionTrigger,
+	manualOpts *CompactOptions,
+	configKey string,
+) (*inFlightCompaction, bool) {
+	c.mu.Lock()
+	if existing := c.inFlight[cid]; existing != nil {
+		c.mu.Unlock()
+		return existing, false
+	}
+	entry := c.installEntryLocked(core, cid, trigger, configKey)
+	c.mu.Unlock()
+
+	c.launchEntry(core, cid, entry, manualOpts)
 	return entry, true
 }
 
@@ -688,9 +720,8 @@ func executeCompactionOnce(
 		if profile.Context != nil {
 			compCfg = profile.Context.Compaction
 		}
-		if chosenModel == "" && compCfg != nil && compCfg.Model != "" {
-			chosenModel = compCfg.Model
-		}
+		// Only pass manually supplied opts.Model into sideband.RunSideband; leave empty
+		// otherwise so sideband.resolveSidebandModelLocked resolves compCfg.Model cleanly.
 		if toolsMode == "" {
 			if compCfg != nil && compCfg.ToolsMode != "" {
 				toolsMode = compCfg.ToolsMode
@@ -753,6 +784,9 @@ func executeCompactionOnce(
 
 	directiveBuilder := func(snap *sideband.SnapshotView) (string, []map[string]any, bool, error) {
 		if snap.TargetClosed {
+			if trigger == CompactionTriggerManual {
+				return "", nil, false, errors.NewService("conversation-closed", 409, "", map[string]any{"conversationId": cid})
+			}
 			return "", nil, false, nil
 		}
 		units := snap.Units
@@ -990,11 +1024,10 @@ func executeCompactionOnce(
 	stopReason := sbRes.Output.StopReason
 
 	if pKind == "committed" && matView != nil && sbRes.Committed {
-		var commitSeq uint64
-		_ = core.WithState(context.Background(), func(st *host.SessionState) error {
-			commitSeq = st.Journal.Seq()
-			return nil
-		})
+		commitSeq := sbRes.CompactionCommitSeq
+		if commitSeq == 0 {
+			commitSeq = sbRes.CommitSeq
+		}
 		if wasStarted {
 			stateMu.Lock()
 			settledEmitted = true
@@ -1010,6 +1043,27 @@ func executeCompactionOnce(
 			AfterTokens:       matView.AfterTokens,
 			StopReason:        stopReason,
 			View:              matView,
+		}, nil
+	}
+
+	if sbRes.WritebackSkippedClosed {
+		if wasStarted {
+			stateMu.Lock()
+			settledEmitted = true
+			stateMu.Unlock()
+			emitCompactionSettled(core, cid, trigger, false, rtcontext.CompactionStatusFailed, "conversation-closed", stopReason, nil, 0)
+		}
+		if trigger == CompactionTriggerManual {
+			return CompactResult{
+				Compacted:  false,
+				Reason:     "conversation-closed",
+				StopReason: stopReason,
+			}, errors.NewService("conversation-closed", 409, "", map[string]any{"conversationId": cid})
+		}
+		return CompactResult{
+			Compacted:  false,
+			Reason:     "conversation-closed",
+			StopReason: stopReason,
 		}, nil
 	}
 

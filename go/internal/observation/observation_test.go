@@ -1805,3 +1805,328 @@ func TestUsageQueryProjectionAndErrors(t *testing.T) {
 		t.Fatalf("expected 503 corrupt-session, got %v", err)
 	}
 }
+
+func TestA_P1_3_BuildActivityViewAndWatchSnapshotExcludeRewoundRequests(t *testing.T) {
+	j, _, artDir := openTestJournal(t, "sess-rewind-activity")
+	appendWithTimeline(t, j, baseSessionChanges("sess-rewind-activity", "p/m1", "", nil), "branch-a")
+	tlInit, err := j.Timeline()
+	if err != nil {
+		t.Fatalf("Timeline init: %v", err)
+	}
+	initNodeID := tlInit.Current.Head
+
+	// Turn 1 on branch-a: main request + attempt + call, plus a spawned child conversation with its own request/attempt/call.
+	appendWithTimeline(t, j, []storage.Change{
+		{ID: records.RequestKey("req-main-t1"), Value: map[string]any{
+			"requestRef": "req-main-t1",
+			"owner":      map[string]any{"conversationId": "main", "turnId": "t1"},
+			"model":      "p/m1",
+			"purpose":    "turn",
+			"result": map[string]any{
+				"text":   "turn 1 reply",
+				"blocks": []any{map[string]any{"type": "text", "text": "turn 1 reply"}},
+				"stop":   "stop",
+			},
+		}},
+		{ID: records.AttemptKey("req-main-t1", 1), Value: map[string]any{
+			"requestRef":     "req-main-t1",
+			"number":         1,
+			"conversationId": "main",
+			"turnId":         "t1",
+			"model":          "p/m1",
+			"purpose":        "turn",
+			"status":         "succeeded",
+			"usage":          map[string]any{"input": 50, "output": 20},
+			"finalFields":    []any{"input", "output"},
+		}},
+		{ID: records.CallKey("call-main-1"), Value: map[string]any{
+			"callRef":         "call-main-1",
+			"callId":          "tc-main-1",
+			"conversationId":  "main",
+			"turnId":          "t1",
+			"requestId":       "r-main-1",
+			"name":            "spawn_child",
+			"status":          "succeeded",
+			"dispatchStarted": true,
+		}},
+		{ID: records.ConversationKey("child-1"), Value: map[string]any{
+			"conversationId":  "child-1",
+			"parentId":        "main",
+			"depth":           1,
+			"remainingDepth":  1,
+			"maxDepthCeiling": 2,
+			"profileKey":      "worker",
+			"createdBy":       map[string]any{"kind": "delegate"},
+			"toolPool":        map[string]any{"mode": "locked", "tools": []any{}},
+			"retention":       "persistent",
+			"activeBinding":   map[string]any{"model": "p/m1", "allowAskUser": false, "loadedSkills": []any{}},
+			"lifecycle":       "closed",
+			"activeTurnId":    nil,
+			"activeBranchId":  "branch-a",
+			"messageCount":    0,
+			"stagedEvents":    []any{},
+			"createdAt":       "2026-01-01T00:00:01.000Z",
+		}},
+		{ID: records.RequestKey("req-child-t1"), Value: map[string]any{
+			"requestRef": "req-child-t1",
+			"owner":      map[string]any{"conversationId": "child-1", "turnId": "t-child-1"},
+			"model":      "p/m1",
+			"purpose":    "turn",
+			"result": map[string]any{
+				"text":   "child reply",
+				"blocks": []any{map[string]any{"type": "text", "text": "child reply"}},
+				"stop":   "stop",
+			},
+		}},
+		{ID: records.AttemptKey("req-child-t1", 1), Value: map[string]any{
+			"requestRef":     "req-child-t1",
+			"number":         1,
+			"conversationId": "child-1",
+			"turnId":         "t-child-1",
+			"model":          "p/m1",
+			"purpose":        "turn",
+			"status":         "succeeded",
+			"usage":          map[string]any{"input": 30, "output": 10},
+			"finalFields":    []any{"input", "output"},
+		}},
+		{ID: records.CallKey("call-child-1"), Value: map[string]any{
+			"callRef":         "call-child-1",
+			"callId":          "tc-child-1",
+			"conversationId":  "child-1",
+			"turnId":          "t-child-1",
+			"requestId":       "r-child-1",
+			"name":            "read_file",
+			"status":          "succeeded",
+			"dispatchStarted": true,
+		}},
+	}, "branch-a")
+
+	// Also commit an accounting-only (no timeline node) request/attempt on branch-a.
+	if _, err := j.Append([]storage.Change{
+		{ID: records.RequestKey("req-main-t1-acct"), Value: map[string]any{
+			"requestRef": "req-main-t1-acct",
+			"owner":      map[string]any{"conversationId": "main", "turnId": "t1"},
+			"model":      "p/m1",
+			"purpose":    "sideband",
+			"result": map[string]any{
+				"text":   "ok",
+				"blocks": []any{map[string]any{"type": "text", "text": "ok"}},
+				"stop":   "stop",
+			},
+		}},
+		{ID: records.AttemptKey("req-main-t1-acct", 1), Value: map[string]any{
+			"requestRef":     "req-main-t1-acct",
+			"number":         1,
+			"conversationId": "main",
+			"turnId":         "t1",
+			"model":          "p/m1",
+			"purpose":        "sideband",
+			"status":         "succeeded",
+			"usage":          map[string]any{"input": 15, "output": 5},
+			"finalFields":    []any{"input", "output"},
+		}},
+	}); err != nil {
+		t.Fatalf("Append accounting request: %v", err)
+	}
+
+	core, err := host.NewSessionCore(host.SessionCoreConfig{
+		SessionID:    "sess-rewind-activity",
+		ArtifactsDir: artDir,
+		Journal:      j,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionCore: %v", err)
+	}
+
+	assertView := func(label string, wantConvs map[string][2]int, wantReqRefs []string) {
+		t.Helper()
+		j.ResetPreadCount()
+		var act map[string]any
+		var snapAll map[string]any
+		var snapMain map[string]any
+		if err := core.WithState(t.Context(), func(st *host.SessionState) error {
+			act = observation.BuildActivityView(st)
+			var sErr error
+			snapAll, sErr = observation.BuildWatchSnapshot(st, "")
+			if sErr != nil {
+				return sErr
+			}
+			snapMain, sErr = observation.BuildWatchSnapshot(st, "main")
+			return sErr
+		}); err != nil {
+			t.Fatalf("%s: WithState/BuildWatchSnapshot: %v", label, err)
+		}
+		if j.PreadCount() != 0 {
+			t.Fatalf("%s: expected 0 preads, got %d", label, j.PreadCount())
+		}
+
+		for _, pair := range []struct {
+			name string
+			view map[string]any
+		}{
+			{"BuildActivityView", act},
+			{"BuildWatchSnapshot(session)", snapAll},
+		} {
+			convs := pair.view["conversations"].([]map[string]any)
+			if len(convs) != len(wantConvs) {
+				t.Fatalf("%s/%s: expected %d conversations, got %d: %+v", label, pair.name, len(wantConvs), len(convs), convs)
+			}
+			for _, c := range convs {
+				cid := c["conversationId"].(string)
+				want, ok := wantConvs[cid]
+				if !ok {
+					t.Fatalf("%s/%s: unexpected conversation %q in %+v", label, pair.name, cid, convs)
+				}
+				if c["modelCalls"] != want[0] || c["toolCalls"] != want[1] {
+					t.Fatalf("%s/%s: conv %q expected (modelCalls=%d, toolCalls=%d), got (%v, %v)",
+						label, pair.name, cid, want[0], want[1], c["modelCalls"], c["toolCalls"])
+				}
+			}
+			reqs := pair.view["requests"].([]map[string]any)
+			gotRefs := make([]string, 0, len(reqs))
+			for _, r := range reqs {
+				gotRefs = append(gotRefs, r["requestRef"].(string))
+			}
+			if !slices.Equal(gotRefs, wantReqRefs) {
+				t.Fatalf("%s/%s: expected requests %v, got %v (full=%+v)", label, pair.name, wantReqRefs, gotRefs, reqs)
+			}
+		}
+
+		// Conversation-scoped WatchSnapshot for "main" must also match main's counts and requests.
+		mainConvs := snapMain["conversations"].([]map[string]any)
+		if len(mainConvs) != 1 || mainConvs[0]["conversationId"] != "main" {
+			t.Fatalf("%s/WatchSnapshot(main): unexpected conversations %+v", label, mainConvs)
+		}
+		wantMain := wantConvs["main"]
+		if mainConvs[0]["modelCalls"] != wantMain[0] || mainConvs[0]["toolCalls"] != wantMain[1] {
+			t.Fatalf("%s/WatchSnapshot(main): expected (modelCalls=%d, toolCalls=%d), got (%v, %v)",
+				label, wantMain[0], wantMain[1], mainConvs[0]["modelCalls"], mainConvs[0]["toolCalls"])
+		}
+		for _, r := range snapMain["requests"].([]map[string]any) {
+			if r["conversationId"] != "main" {
+				t.Fatalf("%s/WatchSnapshot(main): leaked non-main request %+v", label, r)
+			}
+		}
+	}
+
+	// Before rewind: branch-a has 2 main requests + 1 child-1 request.
+	assertView(
+		"before-rewind",
+		map[string][2]int{
+			"main":    {2, 1},
+			"child-1": {1, 1},
+		},
+		[]string{"req-child-t1", "req-main-t1", "req-main-t1-acct"},
+	)
+
+	// Rewind to initNodeID (past Turn 1 and child-1), creating branch-b.
+	rewindJournalToNode(
+		t,
+		j,
+		initNodeID,
+		"branch-b",
+		[]string{
+			records.ConversationKey("child-1"),
+			records.CallKey("call-main-1"),
+			records.CallKey("call-child-1"),
+		},
+		nil,
+	)
+
+	// After rewind: main must have modelCalls=0, toolCalls=0, and ZERO rewound requests (neither main nor discarded child-1).
+	assertView(
+		"after-rewind-to-init",
+		map[string][2]int{
+			"main": {0, 0},
+		},
+		[]string{},
+	)
+
+	// Discarded child-1 must return 404 conversation-not-found on conversation-scoped snapshot.
+	if err := core.WithState(t.Context(), func(st *host.SessionState) error {
+		_, sErr := observation.BuildWatchSnapshot(st, "child-1")
+		return sErr
+	}); !errors.IsCode(err, "conversation-not-found") {
+		t.Fatalf("expected 404 conversation-not-found for rewound child-1, got %v", err)
+	}
+
+	// Execute a fresh turn on branch-b with 2 attempts + 1 accounting request -> ONLY branch-b requests appear.
+	appendWithTimeline(t, j, []storage.Change{
+		{ID: records.RequestKey("req-main-b2"), Value: map[string]any{
+			"requestRef": "req-main-b2",
+			"owner":      map[string]any{"conversationId": "main", "turnId": "t-b2"},
+			"model":      "p/m1",
+			"purpose":    "turn",
+			"result": map[string]any{
+				"text":   "branch-b reply",
+				"blocks": []any{map[string]any{"type": "text", "text": "branch-b reply"}},
+				"stop":   "stop",
+			},
+		}},
+		{ID: records.AttemptKey("req-main-b2", 1), Value: map[string]any{
+			"requestRef":     "req-main-b2",
+			"number":         1,
+			"conversationId": "main",
+			"turnId":         "t-b2",
+			"model":          "p/m1",
+			"purpose":        "turn",
+			"status":         "failed",
+			"usage":          map[string]any{"input": 25},
+			"finalFields":    []any{"input"},
+		}},
+		{ID: records.AttemptKey("req-main-b2", 2), Value: map[string]any{
+			"requestRef":     "req-main-b2",
+			"number":         2,
+			"conversationId": "main",
+			"turnId":         "t-b2",
+			"model":          "p/m1",
+			"purpose":        "turn",
+			"status":         "succeeded",
+			"usage":          map[string]any{"input": 25, "output": 12},
+			"finalFields":    []any{"input", "output"},
+		}},
+	}, "branch-b")
+	if _, err := j.Append([]storage.Change{
+		{ID: records.RequestKey("req-main-b2-acct"), Value: map[string]any{
+			"requestRef": "req-main-b2-acct",
+			"owner":      map[string]any{"conversationId": "main", "turnId": "t-b2"},
+			"model":      "p/m1",
+			"purpose":    "sideband",
+			"result": map[string]any{
+				"text":   "ok",
+				"blocks": []any{map[string]any{"type": "text", "text": "ok"}},
+				"stop":   "stop",
+			},
+		}},
+		{ID: records.AttemptKey("req-main-b2-acct", 1), Value: map[string]any{
+			"requestRef":     "req-main-b2-acct",
+			"number":         1,
+			"conversationId": "main",
+			"turnId":         "t-b2",
+			"model":          "p/m1",
+			"purpose":        "sideband",
+			"status":         "succeeded",
+			"usage":          map[string]any{"input": 10, "output": 4},
+			"finalFields":    []any{"input", "output"},
+		}},
+	}); err != nil {
+		t.Fatalf("Append branch-b accounting request: %v", err)
+	}
+
+	assertView(
+		"after-branch-b-turn",
+		map[string][2]int{
+			"main": {3, 0},
+		},
+		[]string{"req-main-b2", "req-main-b2-acct"},
+	)
+
+	// Physical session usage MUST still retain all 6 physical attempts across frozen branch-a and active branch-b.
+	usage, err := observation.UsageQuery(j, records.UsageQuery{})
+	if err != nil {
+		t.Fatalf("UsageQuery: %v", err)
+	}
+	if usage.Totals.Attempts != 6 {
+		t.Fatalf("expected physical UsageQuery to retain all 6 attempts, got %d", usage.Totals.Attempts)
+	}
+}

@@ -25,22 +25,23 @@ import (
 // admitSubmitTurnOutput admits Lane 5 ExclusiveTerminal `submit_turn_output`.
 func (d *ConversationTurnDriver) admitSubmitTurnOutput(bctx *batchDispatchContext, entry BatchEntry) {
 	bctx.markNonAck(entry.CallRef)
-	doneCh := bctx.trackCall()
+	closeDone := bctx.trackCall()
 
 	bctx.scheduled = append(bctx.scheduled, scheduler.ScheduledCall{
 		CallRef: entry.CallRef,
 		Lane:    scheduler.LaneExclusive,
 		Start: func(callCtx context.Context) {
-			defer close(doneCh)
+			defer closeDone()
 			defer bctx.unmarkNonAck(entry.CallRef)
 
 			if callCtx.Err() != nil || isClosed(bctx.batchAbortCh) || d.isCancelled() {
 				if !d.isCancelled() {
-					bctx.commitTerminal(entry, CallTerminalUpdate{
+					bounded := tools.BoundedErrorReceiptAndRecord("cancelled", "Tool call cancelled before execution started.", nil, definitions.ErrorContentMaxBytes)
+					_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 						Status:          CallStatusNotExecuted,
-						Content:         tools.ErrorContent("cancelled", "Tool call cancelled before execution started.", nil),
+						Content:         bounded.Content,
 						IsError:         true,
-						Error:           map[string]any{"code": "cancelled"},
+						Error:           bounded.Error,
 						DispatchStarted: boolPtr(false),
 					})
 				}
@@ -56,11 +57,12 @@ func (d *ConversationTurnDriver) admitSubmitTurnOutput(bctx *batchDispatchContex
 				})
 				if hasLate {
 					msg := "Earlier scheduled tool calls have now settled; review their results before submitting final output."
-					bctx.commitTerminal(entry, CallTerminalUpdate{
+					bounded := tools.BoundedErrorReceiptAndRecord("pending-tool-results", msg, nil, definitions.ErrorContentMaxBytes)
+					_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 						Status:          CallStatusFailed,
-						Content:         tools.ErrorContent("pending-tool-results", msg, nil),
+						Content:         bounded.Content,
 						IsError:         true,
-						Error:           map[string]any{"code": "pending-tool-results"},
+						Error:           bounded.Error,
 						DispatchStarted: boolPtr(true),
 					})
 					return
@@ -69,18 +71,23 @@ func (d *ConversationTurnDriver) admitSubmitTurnOutput(bctx *batchDispatchContex
 
 			policy := bctx.profile.Completion
 			if policy.Mode != definitions.CompletionModeStrict && policy.Mode != definitions.CompletionModeCollaborative {
-				bctx.commitTerminal(entry, CallTerminalUpdate{
+				bounded := tools.BoundedErrorReceiptAndRecord("invalid-tool", "submit_turn_output is not enabled on this profile.", nil, definitions.ErrorContentMaxBytes)
+				_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 					Status:          CallStatusFailed,
-					Content:         tools.ErrorContent("invalid-tool", "submit_turn_output is not enabled on this profile.", nil),
+					Content:         bounded.Content,
 					IsError:         true,
-					Error:           map[string]any{"code": "invalid-tool"},
+					Error:           bounded.Error,
 					DispatchStarted: boolPtr(false),
 				})
 				return
 			}
 
-			var valCtx definitions.TurnValidationContext
+			var (
+				valCtx       definitions.TurnValidationContext
+				artifactsDir string
+			)
 			_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
+				artifactsDir = st.ArtifactsDir
 				conv := st.GetConversation(d.cid)
 				var parentPtr *string
 				if pid := strField(conv, "parentId"); pid != "" {
@@ -100,31 +107,66 @@ func (d *ConversationTurnDriver) admitSubmitTurnOutput(bctx *batchDispatchContex
 				return nil
 			})
 
-			evalCtx := surface.WithoutCommitLock(callCtx)
+			evalCtx, evalCancel := d.deriveCallContext(callCtx, bctx.batchAbortCh)
 			eval := tools.EvaluateTurnOutput(evalCtx, bctx.profile, entry.RawArguments, valCtx, bctx.limits.ToolExecutionTimeoutMS)
+			evalCancel()
+
+			if callCtx.Err() != nil || isClosed(bctx.batchAbortCh) || d.isCancelled() {
+				if !d.isCancelled() {
+					bounded := tools.BoundedErrorReceiptAndRecord("cancelled", "submit_turn_output cancelled during evaluation.", nil, definitions.ErrorContentMaxBytes)
+					_ = bctx.commitTerminal(entry, CallTerminalUpdate{
+						Status:          CallStatusFailed,
+						Content:         bounded.Content,
+						IsError:         true,
+						Error:           bounded.Error,
+						DispatchStarted: boolPtr(true),
+					})
+				}
+				return
+			}
+
 			if eval.Accepted {
-				d.mu.Lock()
-				d.hasAcceptedContract = true
-				d.acceptedContractOutput = util.DeepCloneJSON(eval.Output)
-				d.mu.Unlock()
-				bctx.commitTerminal(entry, CallTerminalUpdate{
+				// Bound/offload contract Evidence via StoreEvidence so large contracts never trigger 413 record-too-large!
+				ev, evErr := tools.StoreEvidence(artifactsDir, d.core.SessionID(), entry.CallRef, eval.Output)
+				if evErr != nil {
+					code := "tool-error"
+					if se, ok := errors.AsServiceError(evErr); ok && se.Code != "" {
+						code = se.Code
+					}
+					bounded := tools.BoundedErrorReceiptAndRecord(code, "Failed to store submit_turn_output evidence.", nil, definitions.ErrorContentMaxBytes)
+					_ = bctx.commitTerminal(entry, CallTerminalUpdate{
+						Status:          CallStatusFailed,
+						Content:         bounded.Content,
+						IsError:         true,
+						Error:           bounded.Error,
+						DispatchStarted: boolPtr(true),
+					})
+					return
+				}
+				if cErr := bctx.commitTerminal(entry, CallTerminalUpdate{
 					Status:          CallStatusSucceeded,
 					Content:         eval.ReceiptContent,
 					IsError:         false,
-					Evidence:        &records.CallEvidence{Value: util.DeepCloneJSON(eval.Output)},
+					Evidence:        &ev,
 					DispatchStarted: boolPtr(true),
-				})
+				}); cErr == nil {
+					d.mu.Lock()
+					d.hasAcceptedContract = true
+					d.acceptedContractOutput = util.DeepCloneJSON(eval.Output)
+					d.mu.Unlock()
+				}
 				return
 			}
-			bctx.commitTerminal(entry, CallTerminalUpdate{
+			bounded := tools.BoundedErrorReceiptAndRecord(eval.Code, eval.Feedback, nil, definitions.ErrorContentMaxBytes)
+			_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 				Status:          CallStatusFailed,
 				Content:         eval.ReceiptContent,
 				IsError:         true,
-				Error:           map[string]any{"code": eval.Code, "message": eval.Feedback},
+				Error:           bounded.Error,
 				DispatchStarted: boolPtr(true),
 			})
 		},
-		OnNotExecuted: bctx.makeOnNotExecuted(entry, nil, doneCh, nil),
+		OnNotExecuted: bctx.makeOnNotExecuted(entry, nil, closeDone, nil),
 	})
 }
 
@@ -154,13 +196,13 @@ func (d *ConversationTurnDriver) admitAskUser(bctx *batchDispatchContext, entry 
 	}
 
 	bctx.markNonAck(entry.CallRef)
-	doneCh := bctx.trackCall()
+	closeDone := bctx.trackCall()
 
 	bctx.scheduled = append(bctx.scheduled, scheduler.ScheduledCall{
 		CallRef: entry.CallRef,
 		Lane:    scheduler.LaneSuspend,
 		Start: func(callCtx context.Context) {
-			defer close(doneCh)
+			defer closeDone()
 			defer bctx.unmarkNonAck(entry.CallRef)
 
 			releaseWait := bctx.schedTurn.BeginWait()
@@ -321,9 +363,9 @@ func (d *ConversationTurnDriver) admitAskUser(bctx *batchDispatchContext, entry 
 			} else if formatted.Value != nil {
 				upd.Evidence = &records.CallEvidence{Value: util.DeepCloneJSON(formatted.Value)}
 			}
-			bctx.commitTerminal(entry, upd)
+			_ = bctx.commitTerminal(entry, upd)
 		},
-		OnNotExecuted: bctx.makeOnNotExecuted(entry, askArgs, doneCh, nil),
+		OnNotExecuted: bctx.makeOnNotExecuted(entry, askArgs, closeDone, nil),
 	})
 }
 
@@ -351,22 +393,23 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 		}
 		if !obsArgs.Wait {
 			bctx.markNonAck(entry.CallRef)
-			doneCh := bctx.trackCall()
+			closeDone := bctx.trackCall()
 			bctx.scheduled = append(bctx.scheduled, scheduler.ScheduledCall{
 				CallRef: entry.CallRef,
 				Lane:    scheduler.LaneBuiltin,
 				Start: func(callCtx context.Context) {
-					defer close(doneCh)
+					defer closeDone()
 					defer bctx.unmarkNonAck(entry.CallRef)
 					if callCtx.Err() != nil || isClosed(bctx.batchAbortCh) || d.isCancelled() {
 						if !d.isCancelled() {
-							bctx.commitTerminal(entry, CallTerminalUpdate{
+							bounded := tools.BoundedErrorReceiptAndRecord("cancelled", "Cancelled before execution.", nil, definitions.ErrorContentMaxBytes)
+							_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 								Status:          CallStatusNotExecuted,
-								Content:         tools.ErrorContent("cancelled", "Cancelled before execution.", nil),
+								Content:         bounded.Content,
 								IsError:         true,
 								HasPrepared:     true,
 								Prepared:        obsArgs,
-								Error:           map[string]any{"code": "cancelled"},
+								Error:           bounded.Error,
 								DispatchStarted: boolPtr(false),
 							})
 						}
@@ -377,13 +420,14 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 						CallerTurnID:        bctx.turnID,
 						HasExternalBoundary: func() bool { return d.hasInterruptiveBoundary() },
 						BoundaryNotifyCh:    func() <-chan struct{} { return d.boundaryWaitCh() },
+						DeferObservedCommit: true,
 					}, obsArgs)
 					if d.isCancelled() {
 						return
 					}
 					if runErr != nil {
 						out := tools.CollaborationErrorReceiptFromError(runErr, entry.Name, callerCanSpawn)
-						bctx.commitTerminal(entry, CallTerminalUpdate{
+						_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 							Status:          CallStatusFailed,
 							Content:         out.Content,
 							IsError:         true,
@@ -394,8 +438,14 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 						})
 						return
 					}
+					if len(res.ObservedChanges) > 0 &&
+						res.Reason != collaboration.ObserveReasonTimeout &&
+						res.Reason != collaboration.ObserveReasonBoundary &&
+						res.Reason != "cancelled" {
+						bctx.recordObservedChanges(res.ObservedChanges)
+					}
 					rawJSON, _ := util.MarshalNoEscape(res)
-					bctx.commitTerminal(entry, CallTerminalUpdate{
+					_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 						Status:          CallStatusSucceeded,
 						Content:         string(rawJSON),
 						IsError:         false,
@@ -405,7 +455,7 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 						DispatchStarted: boolPtr(true),
 					})
 				},
-				OnNotExecuted: bctx.makeOnNotExecuted(entry, obsArgs, doneCh, nil),
+				OnNotExecuted: bctx.makeOnNotExecuted(entry, obsArgs, closeDone, nil),
 			})
 			return
 		}
@@ -442,12 +492,12 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 		}
 
 		bctx.markNonAck(entry.CallRef)
-		doneCh := bctx.trackCall()
+		closeDone := bctx.trackCall()
 		bctx.scheduled = append(bctx.scheduled, scheduler.ScheduledCall{
 			CallRef: entry.CallRef,
 			Lane:    scheduler.LaneSuspend,
 			Start: func(callCtx context.Context) {
-				defer close(doneCh)
+				defer closeDone()
 				defer bctx.unmarkNonAck(entry.CallRef)
 				defer func() {
 					if preLease != nil {
@@ -462,13 +512,14 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 
 				if callCtx.Err() != nil || isClosed(bctx.batchAbortCh) || d.isCancelled() {
 					if !d.isCancelled() {
-						bctx.commitTerminal(entry, CallTerminalUpdate{
+						bounded := tools.BoundedErrorReceiptAndRecord("cancelled", "Cancelled before execution.", nil, definitions.ErrorContentMaxBytes)
+						_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 							Status:          CallStatusNotExecuted,
-							Content:         tools.ErrorContent("cancelled", "Cancelled before execution.", nil),
+							Content:         bounded.Content,
 							IsError:         true,
 							HasPrepared:     true,
 							Prepared:        obsArgs,
-							Error:           map[string]any{"code": "cancelled"},
+							Error:           bounded.Error,
 							DispatchStarted: boolPtr(false),
 						})
 					}
@@ -487,13 +538,14 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 					HasExternalBoundary: func() bool { return d.hasInterruptiveBoundary() },
 					BoundaryNotifyCh:    func() <-chan struct{} { return d.boundaryWaitCh() },
 					PreAcquiredLease:    leaseToUse,
+					DeferObservedCommit: true,
 				}, obsArgs)
 				if d.isCancelled() {
 					return
 				}
 				if runErr != nil {
 					out := tools.CollaborationErrorReceiptFromError(runErr, entry.Name, callerCanSpawn)
-					bctx.commitTerminal(entry, CallTerminalUpdate{
+					_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 						Status:          CallStatusFailed,
 						Content:         out.Content,
 						IsError:         true,
@@ -504,8 +556,14 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 					})
 					return
 				}
+				if len(res.ObservedChanges) > 0 &&
+					res.Reason != collaboration.ObserveReasonTimeout &&
+					res.Reason != collaboration.ObserveReasonBoundary &&
+					res.Reason != "cancelled" {
+					bctx.recordObservedChanges(res.ObservedChanges)
+				}
 				rawJSON, _ := util.MarshalNoEscape(res)
-				bctx.commitTerminal(entry, CallTerminalUpdate{
+				_ = bctx.commitTerminal(entry, CallTerminalUpdate{
 					Status:          CallStatusSucceeded,
 					Content:         string(rawJSON),
 					IsError:         false,
@@ -515,7 +573,7 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 					DispatchStarted: boolPtr(true),
 				})
 			},
-			OnNotExecuted: bctx.makeOnNotExecuted(entry, obsArgs, doneCh, func() {
+			OnNotExecuted: bctx.makeOnNotExecuted(entry, obsArgs, closeDone, func() {
 				if preLease != nil {
 					preLease.Release()
 				}
@@ -555,12 +613,12 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 	if isAsk {
 		lane = scheduler.LaneRead
 	}
-	doneCh := bctx.trackCall()
+	closeDone := bctx.trackCall()
 	bctx.scheduled = append(bctx.scheduled, scheduler.ScheduledCall{
 		CallRef: entry.CallRef,
 		Lane:    lane,
 		Start: func(callCtx context.Context) {
-			defer close(doneCh)
+			defer closeDone()
 			defer bctx.unmarkNonAck(entry.CallRef)
 			defer func() {
 				if preAskLease != nil {
@@ -673,7 +731,7 @@ func (d *ConversationTurnDriver) admitCollaborationTool(bctx *batchDispatchConte
 				DispatchStarted: boolPtr(true),
 			})
 		},
-		OnNotExecuted: bctx.makeOnNotExecuted(entry, rawParsed, doneCh, func() {
+		OnNotExecuted: bctx.makeOnNotExecuted(entry, rawParsed, closeDone, func() {
 			if preAskLease != nil {
 				preAskLease.Release()
 			}
@@ -702,13 +760,13 @@ func (d *ConversationTurnDriver) admitSystemBuiltin(
 	}
 
 	bctx.markNonAck(entry.CallRef)
-	doneCh := bctx.trackCall()
+	closeDone := bctx.trackCall()
 
 	bctx.scheduled = append(bctx.scheduled, scheduler.ScheduledCall{
 		CallRef: entry.CallRef,
 		Lane:    lane,
 		Start: func(callCtx context.Context) {
-			defer close(doneCh)
+			defer closeDone()
 			defer bctx.unmarkNonAck(entry.CallRef)
 
 			if isBGWait {
@@ -769,9 +827,9 @@ func (d *ConversationTurnDriver) admitSystemBuiltin(
 			outcome.HasPrepared = true
 			outcome.Prepared = rawParsed
 			outcome.DispatchStarted = boolPtr(true)
-			bctx.commitTerminal(entry, outcome)
+			_ = bctx.commitTerminal(entry, outcome)
 		},
-		OnNotExecuted: bctx.makeOnNotExecuted(entry, rawParsed, doneCh, nil),
+		OnNotExecuted: bctx.makeOnNotExecuted(entry, rawParsed, closeDone, nil),
 	})
 }
 
@@ -1091,9 +1149,13 @@ func (d *ConversationTurnDriver) executeSystemBuiltin(
 		if !ok || obj == nil {
 			return CallTerminalUpdate{}, errors.NewService("invalid-arguments", 400, "", nil)
 		}
-		var bgMgr *scheduler.BackgroundTaskManager
+		var (
+			bgMgr        *scheduler.BackgroundTaskManager
+			artifactsDir string
+		)
 		_ = d.core.WithState(ctx, func(st *host.SessionState) error {
 			bgMgr = st.Background
+			artifactsDir = st.ArtifactsDir
 			return nil
 		})
 		if bgMgr == nil {
@@ -1103,10 +1165,27 @@ func (d *ConversationTurnDriver) executeSystemBuiltin(
 		if err != nil {
 			return CallTerminalUpdate{}, err
 		}
-		encoded, _ := util.MarshalNoEscape(res)
+		// Bound background task resultValue via standard StoreEvidence + ProjectToolResult so
+		// large background task results offload cleanly via p1.<sha256> instead of 413 record-too-large!
+		ev, evErr := tools.StoreEvidence(artifactsDir, d.core.SessionID(), entry.CallRef, res)
+		if evErr != nil {
+			return CallTerminalUpdate{}, evErr
+		}
+		proj, projErr := tools.ProjectToolResult(
+			nil,
+			res,
+			bctx.effectiveLimit,
+			artifactsDir,
+			d.core.SessionID(),
+			entry.CallRef,
+		)
+		if projErr != nil {
+			return CallTerminalUpdate{}, projErr
+		}
 		return CallTerminalUpdate{
-			Content:  string(encoded),
-			Evidence: &records.CallEvidence{Value: res},
+			Content:      proj.Content,
+			Evidence:     &ev,
+			Continuation: proj.Continuation,
 		}, nil
 
 	case "task-board":

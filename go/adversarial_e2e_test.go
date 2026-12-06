@@ -2204,7 +2204,7 @@ func TestGoldenP1P2P3VerbsConfigureInboxAndEstimateInputTokens(t *testing.T) {
 		Wake:      solarisagent.PostToInboxWakeNever,
 	}
 	p1, err := mainH.PostToInbox(ctx, inbOpts)
-	if err != nil || p1.Delivery != solarisagent.PostToInboxDeliveryQueued || p1.Replayed {
+	if err != nil || p1.Delivery != solarisagent.PostToInboxDeliveryQueuedIdle || p1.Replayed || p1.Status != "queued" || p1.Woke || p1.CommitSeq == 0 {
 		t.Fatalf("PostToInbox 1 = %+v err=%v", p1, err)
 	}
 	p2, err := mainH.PostToInbox(ctx, inbOpts)

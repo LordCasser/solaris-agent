@@ -294,7 +294,7 @@ func BuildWireBody(req wire.ModelRequest) (map[string]any, error) {
 				})
 			}
 			if len(ablocks) == 0 {
-				ablocks = append(ablocks, map[string]any{"type": "text", "text": " "})
+				continue
 			}
 			firstType := projection.StringField(ablocks[0], "type")
 			thisAsstSigned := sameOrigin && (firstType == "thinking" || firstType == "redacted_thinking")
@@ -539,13 +539,8 @@ func NewAnthropicStreamDecoder(semanticLimit uint64, disallowTools bool) *Anthro
 func (d *AnthropicStreamDecoder) closeBlock(cidx uint64, slot *blockSlot) {
 	switch slot.kind {
 	case slotThinking:
-		if sig := slot.signature.String(); sig != "" {
-			pos := slot.blockPos
-			if pos < 0 {
-				pos = len(d.blocks)
-				d.blocks = append(d.blocks, map[string]any{"type": "reasoning", "text": ""})
-			}
-			d.blocks[pos]["signature"] = sig
+		if sig := slot.signature.String(); sig != "" && slot.blockPos >= 0 && slot.blockPos < len(d.blocks) {
+			d.blocks[slot.blockPos]["signature"] = sig
 		}
 	case slotToolUse:
 		var args string
@@ -662,6 +657,13 @@ func (d *AnthropicStreamDecoder) Push(ev wire.SSEEvent, out *[]wire.ModelEvent) 
 			if derr != nil {
 				return derr
 			}
+			if initTh != "" {
+				nextSem, err := wire.AddSemantic(d.semantic, initTh, d.semanticLimit)
+				if err != nil {
+					return wire.NewDecoderInvalid(err)
+				}
+				d.semantic = nextSem
+			}
 			if sig != "" {
 				nextSem, err := wire.AddSemantic(d.semantic, sig, d.semanticLimit)
 				if err != nil {
@@ -669,15 +671,13 @@ func (d *AnthropicStreamDecoder) Push(ev wire.SSEEvent, out *[]wire.ModelEvent) 
 				}
 				d.semantic = nextSem
 			}
-			pos := -1
+			block := map[string]any{"type": "reasoning", "text": initTh}
+			if sig != "" {
+				block["signature"] = sig
+			}
+			pos := len(d.blocks)
+			d.blocks = append(d.blocks, block)
 			if initTh != "" {
-				nextSem, err := wire.AddSemantic(d.semantic, initTh, d.semanticLimit)
-				if err != nil {
-					return wire.NewDecoderInvalid(err)
-				}
-				d.semantic = nextSem
-				pos = len(d.blocks)
-				d.blocks = append(d.blocks, map[string]any{"type": "reasoning", "text": initTh})
 				*out = append(*out, wire.ModelEvent{
 					Kind:       wire.EventReasoningDelta,
 					Text:       initTh,
@@ -941,11 +941,6 @@ func (d *AnthropicStreamDecoder) Push(ev wire.SSEEvent, out *[]wire.ModelEvent) 
 			}
 		}
 
-		// Check `toolChoice == "none"` BEFORE `stop == "length"` clears tool calls.
-		if d.disallowTools && len(d.completedToolCalls) > 0 {
-			return wire.NewDecoderInvalid(errors.InvalidStreamError("disallowed-tool-call"))
-		}
-
 		u, finalFields, nErr := d.usageState.ToNormalized()
 		if nErr != nil {
 			return wire.NewDecoderInvalid(nErr)
@@ -958,6 +953,11 @@ func (d *AnthropicStreamDecoder) Push(ev wire.SSEEvent, out *[]wire.ModelEvent) 
 				Usage:       &uCopy,
 				FinalFields: wire.CloneFinalFields(finalFields),
 			})
+		}
+
+		// Check `toolChoice == "none"` BEFORE `stop == "length"` clears tool calls.
+		if d.disallowTools && len(d.completedToolCalls) > 0 {
+			return wire.NewDecoderInvalid(errors.InvalidStreamError("disallowed-tool-call"))
 		}
 
 		stop := d.stopReason

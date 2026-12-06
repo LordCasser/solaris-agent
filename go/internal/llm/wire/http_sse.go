@@ -19,6 +19,80 @@ import (
 
 var errInternalIdleTimeout = stderrors.New("wire: stream-idle-timeout")
 
+type idleTimer struct {
+	mu       sync.Mutex
+	timeout  time.Duration
+	cancel   context.CancelCauseFunc
+	timer    *time.Timer
+	gen      uint64
+	active   bool
+	timedOut atomic.Bool
+}
+
+func startIdleTimer(timeoutMS uint64, cancel context.CancelCauseFunc) *idleTimer {
+	if timeoutMS == 0 {
+		return nil
+	}
+	t := &idleTimer{
+		timeout: time.Duration(timeoutMS) * time.Millisecond,
+		cancel:  cancel,
+		active:  true,
+		gen:     1,
+	}
+	t.timer = time.AfterFunc(t.timeout, func() { t.onFire(1) })
+	return t
+}
+
+func (t *idleTimer) onFire(gen uint64) {
+	t.mu.Lock()
+	if !t.active || t.gen != gen {
+		t.mu.Unlock()
+		return
+	}
+	t.active = false
+	t.timedOut.Store(true)
+	t.mu.Unlock()
+	t.cancel(errInternalIdleTimeout)
+}
+
+func (t *idleTimer) Reset() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.active {
+		return
+	}
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+	t.gen++
+	gen := t.gen
+	t.timer = time.AfterFunc(t.timeout, func() { t.onFire(gen) })
+}
+
+func (t *idleTimer) Stop() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.active = false
+	t.gen++
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+}
+
+func (t *idleTimer) TimedOut() bool {
+	if t == nil {
+		return false
+	}
+	return t.timedOut.Load()
+}
+
 type idleResetContextKey struct{}
 
 // WithIdleReset attaches an idle-timeout activity callback to ctx so underlying streaming
@@ -180,32 +254,24 @@ func OpenSSEResponse(
 		httpReq.Header.Set(hdrName, req.Credential)
 	}
 
-	var timedOut atomic.Bool
-	var timer *time.Timer
-	if req.StreamIdleTimeoutMS > 0 {
-		timer = time.AfterFunc(time.Duration(req.StreamIdleTimeoutMS)*time.Millisecond, func() {
-			timedOut.Store(true)
-			cancelReq(errInternalIdleTimeout)
-		})
-	}
+	timer := startIdleTimer(req.StreamIdleTimeoutMS, cancelReq)
 
 	resp, doErr := client.Do(httpReq)
-	if timer != nil {
-		timer.Stop()
-	}
 	if doErr != nil {
+		timer.Stop()
 		cancelReq(nil)
-		if timedOut.Load() || stderrors.Is(context.Cause(reqCtx), errInternalIdleTimeout) {
-			return nil, StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)
-		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if timer.TimedOut() || stderrors.Is(context.Cause(reqCtx), errInternalIdleTimeout) {
+			return nil, StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)
 		}
 		return nil, AttachTransportError("send-exception", started, nil, nil)
 	}
 
 	status := resp.StatusCode
 	if status < 200 || status >= 300 {
+		defer timer.Stop()
 		defer resp.Body.Close()
 		defer cancelReq(nil)
 
@@ -220,8 +286,26 @@ func OpenSSEResponse(
 			}
 		}
 
-		bodyBuf, _ := readBounded(resp.Body, NonOKErrorBodyLimit+1)
-		contextCode := ExtractNon2xxContextCode(status, bodyBuf)
+		timer.Reset()
+		NotifyIdleActivity(ctx)
+		bodyBuf, readErr := readBounded(resp.Body, NonOKErrorBodyLimit+1, func() {
+			timer.Reset()
+			NotifyIdleActivity(ctx)
+		})
+		timer.Stop()
+		var contextCode string
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if timer.TimedOut() || stderrors.Is(context.Cause(reqCtx), errInternalIdleTimeout) {
+				return nil, StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)
+			}
+			// Non-cancel, non-idle transport read error on non-2xx error body:
+			// fall back safely to HTTP status classification without trusting partial body bytes.
+		} else {
+			contextCode = ExtractNon2xxContextCode(status, bodyBuf)
+		}
 		failure := ClassifyResponseError(status, contextCode)
 
 		if failure.Code == "transport" {
@@ -241,11 +325,24 @@ func OpenSSEResponse(
 	}
 
 	if !IsSSEContentType(resp.Header.Get("Content-Type")) {
+		defer timer.Stop()
 		defer resp.Body.Close()
 		defer cancelReq(nil)
 
-		sample, readErr := readBounded(resp.Body, NonSSELimit+1)
+		timer.Reset()
+		NotifyIdleActivity(ctx)
+		sample, readErr := readBounded(resp.Body, NonSSELimit+1, func() {
+			timer.Reset()
+			NotifyIdleActivity(ctx)
+		})
+		timer.Stop()
 		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if timer.TimedOut() || stderrors.Is(context.Cause(reqCtx), errInternalIdleTimeout) {
+				return nil, StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)
+			}
 			n := uint64(len(sample))
 			return nil, AttachTransportError("stream-read-exception", started, &n, nil)
 		}
@@ -253,6 +350,8 @@ func OpenSSEResponse(
 		return nil, ClassifyNonSSEError(status, sample, truncated, started, uint64(len(sample)))
 	}
 
+	timer.Stop()
+	NotifyIdleActivity(ctx)
 	return &OpenedSSEResponse{
 		Response:  resp,
 		ReqCtx:    reqCtx,
@@ -281,7 +380,7 @@ func extractHeaderStrings(ep map[string]any) map[string]string {
 	}
 }
 
-func readBounded(r io.Reader, maxBytes int) ([]byte, error) {
+func readBounded(r io.Reader, maxBytes int, onChunk func()) ([]byte, error) {
 	if maxBytes <= 0 {
 		return nil, nil
 	}
@@ -295,6 +394,9 @@ func readBounded(r io.Reader, maxBytes int) ([]byte, error) {
 		n, err := r.Read(tmp)
 		if n > 0 {
 			buf = append(buf, tmp[:n]...)
+			if onChunk != nil {
+				onChunk()
+			}
 		}
 		if err != nil {
 			if stderrors.Is(err, io.EOF) {
@@ -395,14 +497,7 @@ func (s *sseModelStream) Next(ctx context.Context) (ModelEvent, error) {
 		}
 
 		// Read one bounded sub-chunk (<= StreamChunk = 8 KiB) with per-chunk idle timeout & ctx watch.
-		var timedOut atomic.Bool
-		var timer *time.Timer
-		if s.idleTimeoutMS > 0 {
-			timer = time.AfterFunc(time.Duration(s.idleTimeoutMS)*time.Millisecond, func() {
-				timedOut.Store(true)
-				s.cancelReq(errInternalIdleTimeout)
-			})
-		}
+		timer := startIdleTimer(s.idleTimeoutMS, s.cancelReq)
 		var stopNext func() bool
 		if ctx != s.reqCtx && ctx.Done() != nil {
 			stopNext = context.AfterFunc(ctx, func() {
@@ -412,9 +507,7 @@ func (s *sseModelStream) Next(ctx context.Context) (ModelEvent, error) {
 
 		n, readErr := s.resp.Body.Read(s.readBuf)
 
-		if timer != nil {
-			timer.Stop()
-		}
+		timer.Stop()
 		if stopNext != nil {
 			stopNext()
 		}
@@ -436,15 +529,18 @@ func (s *sseModelStream) Next(ctx context.Context) (ModelEvent, error) {
 				}
 				continue
 			}
-			_ = s.Close()
-			if timedOut.Load() || stderrors.Is(context.Cause(s.reqCtx), errInternalIdleTimeout) {
-				return ModelEvent{}, StreamIdleTimeoutError(s.idleTimeoutMS, s.started)
-			}
+			var termErr error
 			if ctx.Err() != nil {
-				return ModelEvent{}, ctx.Err()
+				termErr = ctx.Err()
+			} else if timer.TimedOut() || stderrors.Is(context.Cause(s.reqCtx), errInternalIdleTimeout) {
+				termErr = StreamIdleTimeoutError(s.idleTimeoutMS, s.started)
+			} else {
+				tb := s.parser.TotalBytes()
+				termErr = AttachTransportError("stream-read-exception", s.started, &tb, nil)
 			}
-			tb := s.parser.TotalBytes()
-			return ModelEvent{}, AttachTransportError("stream-read-exception", s.started, &tb, nil)
+			s.pendingErr = termErr
+			_ = s.Close()
+			continue
 		}
 	}
 }

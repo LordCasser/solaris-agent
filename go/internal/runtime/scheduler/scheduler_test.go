@@ -12,6 +12,7 @@ import (
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
 
 func boolPtr(v bool) *bool    { return &v }
@@ -1196,6 +1197,672 @@ func TestBackgroundTaskManagerCapacityActionsStopRaceAndDrainAll(t *testing.T) {
 		fg2, life2, detach2, _ := ResolveToolBackgroundPolicy(&definitions.ToolBackground{AllowDetach: boolPtr(true)}, nil)
 		if fg2 != definitions.DefaultToolForegroundTimeoutMS || life2 != definitions.DefaultToolMaxLifetimeMS || !detach2 {
 			t.Fatalf("defaults mismatch: fg=%d life=%d detach=%v", fg2, life2, detach2)
+		}
+	})
+}
+
+// ==================== Wave 1C Regression Tests (B-P1-22, B-P2-8, B-P1-24, B-P1-25, B-P1-26, B-P2-7) ====================
+
+type recordingFakeClock struct {
+	mu          sync.Mutex
+	now         time.Time
+	afterCalls  []time.Duration
+	pendingChs  []chan time.Time
+	pendingWhen []time.Time
+}
+
+func newRecordingFakeClock(start time.Time) *recordingFakeClock {
+	return &recordingFakeClock{now: start.UTC()}
+}
+
+func (c *recordingFakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *recordingFakeClock) NowISO() string {
+	return util.FormatISO(c.Now())
+}
+
+func (c *recordingFakeClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.afterCalls = append(c.afterCalls, d)
+	ch := make(chan time.Time, 1)
+	if d <= 0 {
+		ch <- c.now
+		return ch
+	}
+	c.pendingChs = append(c.pendingChs, ch)
+	c.pendingWhen = append(c.pendingWhen, c.now.Add(d))
+	return ch
+}
+
+func (c *recordingFakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	var keptChs []chan time.Time
+	var keptWhen []time.Time
+	var fire []chan time.Time
+	for i, when := range c.pendingWhen {
+		if !when.After(now) {
+			fire = append(fire, c.pendingChs[i])
+		} else {
+			keptChs = append(keptChs, c.pendingChs[i])
+			keptWhen = append(keptWhen, when)
+		}
+	}
+	c.pendingChs = keptChs
+	c.pendingWhen = keptWhen
+	c.mu.Unlock()
+
+	for _, ch := range fire {
+		select {
+		case ch <- now:
+		default:
+		}
+	}
+}
+
+func TestSchedulingTurnLiveAwaitingApprovalAndErrorGraceCappedByMaxWindow(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("Live MarkAwaitingApproval and IsNonAck override frozen NonAckRefs", func(t *testing.T) {
+		st := NewSchedulingTurn("t-live-nonack", 2, nil, WithCoalesceConfig(CoalesceConfig{
+			QuietWindow: 25 * time.Millisecond,
+			MaxWindow:   60 * time.Millisecond,
+			ErrorWindow: 20 * time.Millisecond,
+			MinWait:     5 * time.Millisecond,
+		}))
+		defer func() { _ = st.Close(ctx) }()
+
+		// c1 finishes immediately; c2 dynamically enters awaiting-approval (not in frozen NonAckRefs!).
+		st.MarkRunning("c1")
+		st.MarkRunning("c2")
+		st.MarkAwaitingApproval("c2")
+		st.RecordCompleted(CompletedCall{CallRef: "c1", Status: "succeeded"})
+
+		waitDone := make(chan RoundWaitReason, 1)
+		go func() {
+			reason, _ := st.WaitForRoundWithOptions(ctx, RoundWaitOptions{
+				BatchRefs:  []string{"c1", "c2"},
+				NonAckRefs: map[string]struct{}{}, // frozen empty snapshot!
+			})
+			waitDone <- reason
+		}()
+
+		// Even after > MaxWindow (90ms > 60ms), WaitForRound MUST remain blocked while c2 awaits approval.
+		select {
+		case r := <-waitDone:
+			t.Fatalf("WaitForRound returned prematurely (%s) while c2 was dynamically awaiting approval", r)
+		case <-time.After(90 * time.Millisecond):
+		}
+
+		// Clearing approval allows coalescing to proceed and return cleanly.
+		st.ClearAwaitingApproval("c2")
+		select {
+		case r := <-waitDone:
+			if r != RoundWaitCoalesced {
+				t.Fatalf("expected RoundWaitCoalesced after ClearAwaitingApproval, got %s", r)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("WaitForRound did not finish after ClearAwaitingApproval")
+		}
+
+		// Also verify dynamic IsNonAck predicate works live.
+		var liveHold atomic.Bool
+		liveHold.Store(true)
+		st2 := NewSchedulingTurn("t-live-pred", 2, nil, WithCoalesceConfig(CoalesceConfig{
+			QuietWindow: 20 * time.Millisecond,
+			MaxWindow:   40 * time.Millisecond,
+			ErrorWindow: 15 * time.Millisecond,
+			MinWait:     5 * time.Millisecond,
+		}))
+		defer func() { _ = st2.Close(ctx) }()
+		st2.RecordCompleted(CompletedCall{CallRef: "a1", Status: "succeeded"})
+		st2.MarkRunning("a2")
+
+		predDone := make(chan RoundWaitReason, 1)
+		go func() {
+			r, _ := st2.WaitForRoundWithOptions(ctx, RoundWaitOptions{
+				BatchRefs: []string{"a1", "a2"},
+				IsNonAck: func(ref string) bool {
+					return ref == "a2" && liveHold.Load()
+				},
+			})
+			predDone <- r
+		}()
+		select {
+		case r := <-predDone:
+			t.Fatalf("expected live IsNonAck to block WaitForRound, got %s", r)
+		case <-time.After(70 * time.Millisecond):
+		}
+		liveHold.Store(false)
+		st2.Notify()
+		select {
+		case r := <-predDone:
+			if r != RoundWaitCoalesced {
+				t.Fatalf("expected RoundWaitCoalesced after IsNonAck cleared, got %s", r)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("WaitForRound did not finish after live IsNonAck cleared")
+		}
+	})
+
+	t.Run("Error grace timer capped strictly at MaxWindow (B-P2-8)", func(t *testing.T) {
+		fc := newRecordingFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+		st := NewSchedulingTurn("t-cap", 4, nil, WithClock(fc), WithCoalesceConfig(CoalesceConfig{
+			QuietWindow: 500 * time.Millisecond,
+			MaxWindow:   100 * time.Millisecond, // normalized to max(MaxWindow, QuietWindow)=500ms if < Quiet, so keep Quiet <= Max!
+			ErrorWindow: 200 * time.Millisecond,
+			MinWait:     5 * time.Millisecond,
+		}))
+		defer func() { _ = st.Close(ctx) }()
+		// Override exact windows where ErrorWindow (200ms) can exceed remaining MaxWindow (100ms).
+		st.coalesce = CoalesceConfig{
+			QuietWindow: 80 * time.Millisecond,
+			MaxWindow:   100 * time.Millisecond,
+			ErrorWindow: 200 * time.Millisecond,
+			MinWait:     5 * time.Millisecond,
+		}
+
+		// c1 succeeds at t=0 -> firstTerminalAt=0, maxWindowDeadline=100ms.
+		st.MarkRunning("c1")
+		st.MarkRunning("c2")
+		st.MarkRunning("c3")
+		st.RecordCompleted(CompletedCall{CallRef: "c1", Status: "succeeded"})
+
+		done := make(chan RoundWaitReason, 1)
+		go func() {
+			r, _ := st.WaitForRoundWithOptions(ctx, RoundWaitOptions{
+				BatchRefs: []string{"c1", "c2", "c3"},
+			})
+			done <- r
+		}()
+
+		// Wait for initial QuietWindow timer (80ms) to register.
+		for range 50 {
+			fc.mu.Lock()
+			n := len(fc.afterCalls)
+			fc.mu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		// At t=70ms, c2 fails (sawErrorAt=70ms, graceDeadline=270ms > maxWindowDeadline=100ms!).
+		fc.Advance(70 * time.Millisecond)
+		st.RecordCompleted(CompletedCall{CallRef: "c2", Status: "failed", IsError: true})
+
+		// Wait for the capped timer after error to register.
+		var lastAfter time.Duration
+		for range 50 {
+			fc.mu.Lock()
+			if len(fc.afterCalls) >= 2 {
+				lastAfter = fc.afterCalls[len(fc.afterCalls)-1]
+			}
+			fc.mu.Unlock()
+			if lastAfter > 0 {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		// Remaining MaxWindow is 30ms (100ms - 70ms); timer MUST NOT oversleep to 200ms!
+		if lastAfter != 30*time.Millisecond {
+			t.Fatalf("expected error grace timer capped at remaining MaxWindow (30ms), got %v", lastAfter)
+		}
+
+		// Advancing 30ms reaches exact MaxWindow (100ms) and exits with RoundWaitCoalesced!
+		fc.Advance(30 * time.Millisecond)
+		select {
+		case r := <-done:
+			if r != RoundWaitCoalesced {
+				t.Fatalf("expected RoundWaitCoalesced at MaxWindow cap, got %s", r)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("WaitForRound did not return at capped MaxWindow")
+		}
+	})
+}
+
+func TestResolveMaxConcurrentToolsAndSerialDefault(t *testing.T) {
+	// ToolScheduling == nil -> serial default (1) and domain tools classified LaneExclusive.
+	if got := ResolveMaxConcurrentTools(nil); got != 1 {
+		t.Fatalf("ResolveMaxConcurrentTools(nil) = %d, want 1", got)
+	}
+	if got := ClassifyToolLane(&definitions.ToolDefinition{Name: "fetch_doc"}, nil, false); got != LaneExclusive {
+		t.Fatalf("ClassifyToolLane(domain, nil) = %s, want exclusive", got)
+	}
+	// Built-ins keep their zero-slot lanes even when ToolScheduling == nil.
+	if got := ClassifyToolLane(&definitions.ToolDefinition{Name: "task_board", System: "task-board"}, nil, false); got != LaneBuiltin {
+		t.Fatalf("ClassifyToolLane(task_board, nil) = %s, want builtin", got)
+	}
+
+	// ToolScheduling != nil && MaxConcurrentTools == nil -> canonical default (DefaultMaxConcurrentTools = 1 per OpenSpec).
+	enabledOpts := &definitions.ToolSchedulingOptions{}
+	if got := ResolveMaxConcurrentTools(enabledOpts); got != DefaultMaxConcurrentTools {
+		t.Fatalf("ResolveMaxConcurrentTools(enabled, nil cap) = %d, want %d", got, DefaultMaxConcurrentTools)
+	}
+	if got := ClassifyToolLane(&definitions.ToolDefinition{Name: "fetch_doc"}, enabledOpts, false); got != LaneRead {
+		t.Fatalf("ClassifyToolLane(domain, enabled) = %s, want read", got)
+	}
+}
+
+func TestToolSchedulerAtomicSuspendAndAwaitingApprovalOnNotExecuted(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("SuspendAndSpawnApprovalMonitor and SpawnApprovalMonitor guard after cancel", func(t *testing.T) {
+		sched := NewToolScheduler(1)
+		defer func() { _ = sched.Stop(ctx) }()
+
+		monStarted := make(chan struct{})
+		monCancelled := make(chan struct{})
+		sibRan := make(chan struct{})
+		var notExecCalled atomic.Int32
+		var c1StateInCallback CallState
+
+		if err := sched.Admit([]ScheduledCall{
+			{
+				CallRef: "c1",
+				Lane:    LaneRead,
+				Start: func(c context.Context) {
+					ok := sched.SuspendAndSpawnApprovalMonitor("c1", func(mctx context.Context) {
+						close(monStarted)
+						<-mctx.Done()
+						close(monCancelled)
+					})
+					if !ok {
+						t.Errorf("SuspendAndSpawnApprovalMonitor returned false")
+					}
+				},
+				OnNotExecuted: func(callRef string, err error) {
+					// Calling StateOf inside OnNotExecuted proves s.mu is NOT held (zero deadlock).
+					if snap, ok := sched.StateOf(callRef); ok {
+						c1StateInCallback = snap.State
+					}
+					notExecCalled.Add(1)
+				},
+			},
+			{
+				CallRef: "c2-sibling",
+				Lane:    LaneRead,
+				Start: func(c context.Context) {
+					close(sibRan)
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+
+		// Sibling MUST run immediately after c1 releases slot, and monitor MUST be active.
+		select {
+		case <-sibRan:
+		case <-time.After(time.Second):
+			t.Fatal("sibling did not acquire freed slot")
+		}
+		select {
+		case <-monStarted:
+		case <-time.After(time.Second):
+			t.Fatal("approval monitor did not start")
+		}
+		if !sched.IsAwaitingApproval("c1") {
+			t.Fatal("expected IsAwaitingApproval(c1) == true")
+		}
+
+		// Cancel("c1") MUST cancel monitor AND invoke aw.onNotExecuted cleanly outside s.mu!
+		if !sched.Cancel("c1", "user-cancelled") {
+			t.Fatal("expected Cancel(c1) to return true")
+		}
+		select {
+		case <-monCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("approval monitor was not cancelled")
+		}
+		if notExecCalled.Load() != 1 || c1StateInCallback != CallStateNotExecuted {
+			t.Fatalf("expected aw.onNotExecuted called once with state=not-executed, got calls=%d state=%s", notExecCalled.Load(), c1StateInCallback)
+		}
+
+		// Late SpawnApprovalMonitor after c1 is no longer awaiting MUST return false without running fn!
+		var lateRan atomic.Bool
+		if sched.SpawnApprovalMonitor("c1", func(context.Context) { lateRan.Store(true) }) {
+			t.Fatal("SpawnApprovalMonitor MUST return false when callRef is not in awaitingApproval")
+		}
+		if lateRan.Load() {
+			t.Fatal("late monitor fn MUST NOT run")
+		}
+	})
+
+	t.Run("CancelAllLive and Stop invoke onNotExecuted for awaitingApproval entries", func(t *testing.T) {
+		// 1. CancelAllLive
+		sched1 := NewToolScheduler(2)
+		defer func() { _ = sched1.Stop(ctx) }()
+		suspended1 := make(chan struct{})
+		var called1 atomic.Int32
+		if err := sched1.Admit([]ScheduledCall{{
+			CallRef: "aw-live",
+			Lane:    LaneRead,
+			Start: func(c context.Context) {
+				if sched1.SuspendForApproval("aw-live") {
+					close(suspended1)
+				}
+			},
+			OnNotExecuted: func(callRef string, err error) {
+				_, _ = sched1.StateOf(callRef)
+				called1.Add(1)
+			},
+		}}); err != nil {
+			t.Fatalf("Admit sched1: %v", err)
+		}
+		<-suspended1
+		sched1.CancelAllLive("turn-cancelled")
+		if called1.Load() != 1 {
+			t.Fatalf("CancelAllLive MUST invoke aw.onNotExecuted once, got %d", called1.Load())
+		}
+
+		// 2. Stop
+		sched2 := NewToolScheduler(2)
+		suspended2 := make(chan struct{})
+		var called2 atomic.Int32
+		if err := sched2.Admit([]ScheduledCall{{
+			CallRef: "aw-stop",
+			Lane:    LaneRead,
+			Start: func(c context.Context) {
+				if sched2.SuspendForApproval("aw-stop") {
+					close(suspended2)
+				}
+			},
+			OnNotExecuted: func(callRef string, err error) {
+				_, _ = sched2.StateOf(callRef)
+				called2.Add(1)
+			},
+		}}); err != nil {
+			t.Fatalf("Admit sched2: %v", err)
+		}
+		<-suspended2
+		if err := sched2.Stop(ctx); err != nil {
+			t.Fatalf("Stop sched2: %v", err)
+		}
+		if called2.Load() != 1 {
+			t.Fatalf("Stop MUST invoke aw.onNotExecuted once, got %d", called2.Load())
+		}
+	})
+}
+
+func TestBackgroundTaskManagerWave1CRegressions(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("Context-cancelled task returning custom error classifies as cancelled", func(t *testing.T) {
+		mgr := NewBackgroundTaskManager(4)
+		defer func() { _ = mgr.DrainAll(ctx) }()
+
+		sb, err := mgr.Start(BackgroundStartRequest{
+			TaskID:              "cancel-custom-err",
+			ConversationID:      "c1",
+			TurnID:              "t1",
+			ToolName:            "shell",
+			ForegroundTimeoutMS: 10,
+			MaxLifetimeMS:       5_000,
+			Work: func(bgCtx BackgroundWorkContext) (any, error) {
+				<-bgCtx.Ctx.Done()
+				// Return a non-context.Canceled error (like subprocess SIGKILL error).
+				return nil, stderrors.New("signal: killed")
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		sb.Publish()
+
+		view, err := mgr.HandleBuiltinAction(ctx, "c1", "cancel", map[string]any{"taskId": "cancel-custom-err"})
+		if err != nil {
+			t.Fatalf("cancel action: %v", err)
+		}
+		if view["status"] != string(BackgroundStatusCancelled) {
+			t.Fatalf("expected status=cancelled on cancelled task returning custom error, got %+v", view)
+		}
+		errObj, _ := view["error"].(map[string]any)
+		if errObj["code"] != "cancelled" {
+			t.Fatalf("expected error.code=cancelled, got %+v", view)
+		}
+	})
+
+	t.Run("StopTurn removes non-detached tasks so next turn default wait never leaks them", func(t *testing.T) {
+		mgr := NewBackgroundTaskManager(4)
+		defer func() { _ = mgr.DrainAll(ctx) }()
+
+		sb, err := mgr.Start(BackgroundStartRequest{
+			TaskID:              "turn1-task",
+			ConversationID:      "c1",
+			TurnID:              "turn-1",
+			ToolName:            "worker",
+			AllowDetach:         false,
+			ForegroundTimeoutMS: 10,
+			MaxLifetimeMS:       5_000,
+			Work: func(bgCtx BackgroundWorkContext) (any, error) {
+				<-bgCtx.Ctx.Done()
+				return nil, bgCtx.Ctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		sb.Publish()
+
+		if err := mgr.StopTurn(ctx, "c1", "turn-1"); err != nil {
+			t.Fatalf("StopTurn: %v", err)
+		}
+
+		// Default wait (no taskIds) on next turn MUST return empty (NOT settled with leaked turn-1 task!).
+		waitRes, err := mgr.HandleBuiltinAction(ctx, "c1", "wait", map[string]any{"timeoutMs": 50})
+		if err != nil {
+			t.Fatalf("default wait after StopTurn: %v", err)
+		}
+		if waitRes["status"] != "empty" {
+			t.Fatalf("expected empty after StopTurn removed non-detached tasks, got %+v", waitRes)
+		}
+	})
+
+	t.Run("Detach rejects already-terminal tasks with 409 invalid-state", func(t *testing.T) {
+		mgr := NewBackgroundTaskManager(4)
+		defer func() { _ = mgr.DrainAll(ctx) }()
+
+		sb, err := mgr.Start(BackgroundStartRequest{
+			TaskID:              "done-task",
+			ConversationID:      "c1",
+			TurnID:              "t1",
+			ToolName:            "quick",
+			AllowDetach:         true,
+			ForegroundTimeoutMS: 500,
+			MaxLifetimeMS:       5_000,
+			Work: func(bgCtx BackgroundWorkContext) (any, error) {
+				return map[string]any{"ok": true}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if fg := sb.WaitForeground(ctx); fg.Kind != ForegroundFinished {
+			t.Fatalf("expected ForegroundFinished, got %+v", fg)
+		}
+		sb.Publish()
+
+		_, detErr := mgr.HandleBuiltinAction(ctx, "c1", "detach", map[string]any{"taskId": "done-task"})
+		if se, ok := errors.AsServiceError(detErr); !ok || se.Code != "invalid-state" || se.Status != 409 {
+			t.Fatalf("expected 409 invalid-state when detaching terminal task, got %v", detErr)
+		}
+		stView, err := mgr.HandleBuiltinAction(ctx, "c1", "status", map[string]any{"taskId": "done-task"})
+		if err != nil || stView["detached"] != false {
+			t.Fatalf("terminal task detached flag must stay false, got %+v err=%v", stView, err)
+		}
+	})
+
+	t.Run("wait(until=progress) baselines against progressSeq so stale progress does not spin", func(t *testing.T) {
+		mgr := NewBackgroundTaskManager(4)
+		defer func() { _ = mgr.DrainAll(ctx) }()
+
+		firstReported := make(chan struct{})
+		emitSecond := make(chan struct{})
+		finishTask := make(chan struct{})
+
+		sb, err := mgr.Start(BackgroundStartRequest{
+			TaskID:              "prog-task",
+			ConversationID:      "c1",
+			TurnID:              "t1",
+			ToolName:            "builder",
+			ForegroundTimeoutMS: 10,
+			MaxLifetimeMS:       5_000,
+			Work: func(bgCtx BackgroundWorkContext) (any, error) {
+				bgCtx.ReportProgress("step 1")
+				close(firstReported)
+				select {
+				case <-emitSecond:
+					bgCtx.ReportProgress("step 2")
+				case <-bgCtx.Ctx.Done():
+					return nil, bgCtx.Ctx.Err()
+				}
+				select {
+				case <-finishTask:
+					return "done", nil
+				case <-bgCtx.Ctx.Done():
+					return nil, bgCtx.Ctx.Err()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		sb.Publish()
+		<-firstReported
+
+		// Prior "step 1" progress is ALREADY stale before wait begins -> wait MUST time out, NOT spin immediately!
+		res1, err := mgr.HandleBuiltinAction(ctx, "c1", "wait", map[string]any{
+			"taskIds":   []string{"prog-task"},
+			"until":     "progress",
+			"timeoutMs": 30,
+		})
+		if err != nil {
+			t.Fatalf("wait(until=progress) with stale progress: %v", err)
+		}
+		if res1["status"] != "timed_out" {
+			t.Fatalf("expected timed_out when only stale progress exists, got %+v", res1)
+		}
+
+		// Emitting NEW progress ("step 2") during wait MUST wake wait(until=progress) with settled!
+		waitDone := make(chan map[string]any, 1)
+		waitErr := make(chan error, 1)
+		go func() {
+			r, e := mgr.HandleBuiltinAction(ctx, "c1", "wait", map[string]any{
+				"taskIds":   []string{"prog-task"},
+				"until":     "progress",
+				"timeoutMs": 2_000,
+			})
+			if e != nil {
+				waitErr <- e
+				return
+			}
+			waitDone <- r
+		}()
+		time.Sleep(20 * time.Millisecond)
+		close(emitSecond)
+		select {
+		case e := <-waitErr:
+			t.Fatalf("wait(until=progress) error: %v", e)
+		case res2 := <-waitDone:
+			if res2["status"] != "settled" {
+				t.Fatalf("expected settled on new progress, got %+v", res2)
+			}
+			tasks := res2["tasks"].([]map[string]any)
+			if len(tasks) != 1 || tasks[0]["progress"] != "step 2" {
+				t.Fatalf("expected progress='step 2', got %+v", tasks)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("wait(until=progress) did not wake on new progress")
+		}
+		close(finishTask)
+	})
+
+	t.Run("Huge safe-int timeoutMs, MaxLifetimeMS, ForegroundTimeoutMS clamp safely without 0ms overflow", func(t *testing.T) {
+		fc := newRecordingFakeClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+		mgr := NewBackgroundTaskManager(4, WithBackgroundClock(fc))
+		defer func() { _ = mgr.DrainAll(ctx) }()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		sb, err := mgr.Start(BackgroundStartRequest{
+			TaskID:              "huge-timeouts",
+			ConversationID:      "c1",
+			TurnID:              "t1",
+			ToolName:            "long",
+			ForegroundTimeoutMS: util.MaxSafeInt,
+			MaxLifetimeMS:       util.MaxSafeInt,
+			Work: func(bgCtx BackgroundWorkContext) (any, error) {
+				close(started)
+				select {
+				case <-release:
+					return "ok", nil
+				case <-bgCtx.Ctx.Done():
+					return nil, bgCtx.Ctx.Err()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start huge timeouts: %v", err)
+		}
+		<-started
+		sb.Publish()
+
+		// WaitForeground with huge ForegroundTimeoutMS MUST NOT immediately handoff or timeout!
+		fgDone := make(chan ForegroundOutcome, 1)
+		go func() {
+			fgDone <- sb.WaitForeground(ctx)
+		}()
+		// wait(timeoutMs = MaxSafeInt) MUST NOT immediately time out!
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		waitErr := make(chan error, 1)
+		go func() {
+			_, e := mgr.HandleBuiltinAction(waitCtx, "c1", "wait", map[string]any{
+				"taskIds":   []string{"huge-timeouts"},
+				"timeoutMs": util.MaxSafeInt,
+			})
+			waitErr <- e
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		select {
+		case out := <-fgDone:
+			t.Fatalf("WaitForeground overflowed and returned early: %+v", out)
+		default:
+		}
+		select {
+		case e := <-waitErr:
+			t.Fatalf("wait(timeoutMs=MaxSafeInt) overflowed and returned early: %v", e)
+		default:
+		}
+
+		// Verify every clock.After call received a strictly positive clamped duration.
+		fc.mu.Lock()
+		for i, d := range fc.afterCalls {
+			if d <= 0 {
+				t.Fatalf("afterCalls[%d] = %v <= 0 (int64 overflow!)", i, d)
+			}
+		}
+		fc.mu.Unlock()
+
+		cancelWait()
+		if err := <-waitErr; !errors.IsCode(err, "cancelled") {
+			t.Fatalf("expected cancelled after waitCtx cancel, got %v", err)
+		}
+		close(release)
+		select {
+		case out := <-fgDone:
+			if out.Kind != ForegroundFinished {
+				t.Fatalf("expected ForegroundFinished, got %+v", out)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("WaitForeground did not finish after release")
 		}
 	})
 }

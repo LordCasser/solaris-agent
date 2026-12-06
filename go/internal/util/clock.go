@@ -1,6 +1,7 @@
 package util
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -8,6 +9,17 @@ import (
 
 // ISO8601Millis is the UTC RFC 3339 millisecond timestamp layout used across persisted records.
 const ISO8601Millis = "2006-01-02T15:04:05.000Z"
+
+// MaxRFC3339ISO is the maximum RFC 3339 millisecond timestamp representable with a 4-digit year.
+const MaxRFC3339ISO = "9999-12-31T23:59:59.999Z"
+
+// MaxSafeDurationMS is the largest millisecond count representable as a non-overflowing time.Duration.
+const MaxSafeDurationMS uint64 = uint64(math.MaxInt64 / int64(time.Millisecond))
+
+var (
+	maxRFC3339Time = time.Date(9999, time.December, 31, 23, 59, 59, 999_000_000, time.UTC)
+	maxRFC3339MS   = maxRFC3339Time.UnixMilli()
+)
 
 // Clock supplies wall-clock timestamps and timer channels for persisted records and timeouts.
 type Clock interface {
@@ -81,13 +93,31 @@ func NowMS() int64 {
 	return CurrentClock().Now().UnixMilli()
 }
 
-// FormatISO formats t as a UTC RFC 3339 millisecond string.
-func FormatISO(t time.Time) string {
-	return t.UTC().Format(ISO8601Millis)
+// SafeDurationMS converts a millisecond count into time.Duration without int64 overflow,
+// clamping values above math.MaxInt64/int64(time.Millisecond) to that maximum millisecond duration.
+func SafeDurationMS(ms uint64) time.Duration {
+	if ms >= MaxSafeDurationMS {
+		return time.Duration(MaxSafeDurationMS) * time.Millisecond
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
-// ISOAtMS converts Unix epoch milliseconds into a UTC RFC 3339 millisecond string.
+// FormatISO formats t as a UTC RFC 3339 millisecond string, capping instants beyond
+// 9999-12-31T23:59:59.999Z so formatted timestamps always parse cleanly as RFC 3339.
+func FormatISO(t time.Time) string {
+	utc := t.UTC()
+	if utc.After(maxRFC3339Time) {
+		return MaxRFC3339ISO
+	}
+	return utc.Format(ISO8601Millis)
+}
+
+// ISOAtMS converts Unix epoch milliseconds into a UTC RFC 3339 millisecond string,
+// capping instants beyond 9999-12-31T23:59:59.999Z to MaxRFC3339ISO.
 func ISOAtMS(ms int64) string {
+	if ms >= maxRFC3339MS {
+		return MaxRFC3339ISO
+	}
 	return time.UnixMilli(ms).UTC().Format(ISO8601Millis)
 }
 
@@ -109,9 +139,37 @@ func EpochMS(s string) (int64, bool) {
 	return t.UnixMilli(), true
 }
 
-// DeadlineAfterMS returns an ISO-8601 UTC deadline ms milliseconds after CurrentClock().Now().
+// AddMillisISO returns an ISO-8601 UTC timestamp ms milliseconds after base, capping
+// overflow and timestamps beyond 9999-12-31T23:59:59.999Z to MaxRFC3339ISO so huge
+// safe-integer timeouts never emit >4-digit years that RFC 3339 parsers reject.
+func AddMillisISO(base time.Time, ms uint64) string {
+	baseMS := base.UTC().UnixMilli()
+	if baseMS >= maxRFC3339MS {
+		return MaxRFC3339ISO
+	}
+	if baseMS >= 0 {
+		remaining := uint64(maxRFC3339MS - baseMS)
+		if ms >= remaining {
+			return MaxRFC3339ISO
+		}
+		return ISOAtMS(baseMS + int64(ms))
+	}
+	// baseMS < 0: avoid signed overflow even for math.MinInt64.
+	distToZero := uint64(-(baseMS + 1)) + 1
+	if ms >= distToZero {
+		afterZero := ms - distToZero
+		if afterZero >= uint64(maxRFC3339MS) {
+			return MaxRFC3339ISO
+		}
+		return ISOAtMS(int64(afterZero))
+	}
+	return ISOAtMS(baseMS + int64(ms))
+}
+
+// DeadlineAfterMS returns an ISO-8601 UTC deadline ms milliseconds after CurrentClock().Now(),
+// capped at 9999-12-31T23:59:59.999Z so huge safe-integer timeouts remain valid RFC 3339.
 func DeadlineAfterMS(ms uint64) string {
-	return ISOAtMS(NowMS() + int64(ms))
+	return AddMillisISO(CurrentClock().Now(), ms)
 }
 
 // Expired reports whether a non-empty persisted ISO-8601 deadline has been reached or is unparsable.

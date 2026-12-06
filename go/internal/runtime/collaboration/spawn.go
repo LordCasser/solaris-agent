@@ -311,6 +311,30 @@ func ExecuteSpawn(
 			}
 		}
 
+		// Resolve parent's live effective (model, effort) through bindingFallback BEFORE reserving
+		// child slots so stale persisted parent bindings after updateSurface reflect live effective
+		// values (and strict/invalid custom fallbacks fail cleanly with zero leaked reservations).
+		parentModel, parentEffPtr, _ := EffectiveBindingValues(parentConv, parentProfile)
+		if parentProfile != nil && snap != nil {
+			parentAB, _ := parentConv["activeBinding"].(map[string]any)
+			fbRes, fbErr := surface.ResolveBindingWithFallback(
+				snap,
+				st.BindingFallback,
+				surface.PhaseExecution,
+				st.SessionID,
+				callerID,
+				parentProfile,
+				parentAB,
+			)
+			if fbErr != nil {
+				return fbErr
+			}
+			if fbRes != nil {
+				parentModel = fbRes.Model
+				parentEffPtr = fbRes.Effort
+			}
+		}
+
 		dryModel, dryEffort, _ := EffectiveBindingValues(dryConv, childProfile)
 		rel, err := core.ReserveSpawnLocked(st, childCID, callerID, host.PendingSpawnBinding{
 			ProfileKey: args.ProfileID,
@@ -323,7 +347,6 @@ func ExecuteSpawn(
 		releaseSpawn = rel
 		resolveFn = st.ResolveSpawn
 
-		parentModel, parentEffPtr, _ := EffectiveBindingValues(parentConv, parentProfile)
 		parentEff := ""
 		if parentEffPtr != nil {
 			parentEff = *parentEffPtr
@@ -371,8 +394,9 @@ func ExecuteSpawn(
 	// Unlocked phase: invoke host ResolveSpawn raced against caller ctx + session InternalContext.
 	var resolution *definitions.SpawnResolution
 	if resolveFn != nil {
-		raceCtx, raceCancel := deriveSpawnRaceContext(ctx, core.InternalContext())
-		resolved, raceErr := invokeResolveSpawn(raceCtx, resolveFn, resolveCtxData)
+		sessionCtx := core.InternalContext()
+		raceCtx, raceCancel := deriveSpawnRaceContext(ctx, sessionCtx)
+		resolved, raceErr := invokeResolveSpawn(raceCtx, sessionCtx, resolveFn, resolveCtxData)
 		raceCancel()
 		if raceErr != nil {
 			return SpawnResult{}, raceErr
@@ -528,8 +552,14 @@ func ExecuteSpawn(
 		stamp := util.NowISO()
 		var boardChange *storage.Change
 		if len(initialTasks) > 0 {
+			if liveChildProfile.TaskBoard == nil {
+				return errors.NewService("invalid-input", 400, "", map[string]any{
+					"field":  "initialTasks",
+					"reason": "task-board-disabled",
+				})
+			}
 			maxItems := definitions.DefaultTaskBoardMaxItems
-			if liveChildProfile.TaskBoard != nil && liveChildProfile.TaskBoard.MaxItems != nil {
+			if liveChildProfile.TaskBoard.MaxItems != nil {
 				maxItems = *liveChildProfile.TaskBoard.MaxItems
 			}
 			board, err := taskboard.BuildInitialTaskBoard(childCID, initialTasks, maxItems, st.Journal.Seq()+1, stamp)
@@ -697,6 +727,7 @@ func deriveSpawnRaceContext(callerCtx, sessionCtx context.Context) (context.Cont
 
 func invokeResolveSpawn(
 	ctx context.Context,
+	sessionCtx context.Context,
 	fn definitions.ResolveSpawnFn,
 	spawnCtx definitions.SpawnResolveContext,
 ) (*definitions.SpawnResolution, error) {
@@ -722,8 +753,14 @@ func invokeResolveSpawn(
 	}()
 	select {
 	case out := <-ch:
+		if out.err != nil && sessionCtx != nil && sessionCtx.Err() != nil {
+			return nil, errors.NewService("session-closed", 503, "", nil)
+		}
 		return out.res, out.err
 	case <-ctx.Done():
+		if sessionCtx != nil && sessionCtx.Err() != nil {
+			return nil, errors.NewService("session-closed", 503, "", nil)
+		}
 		return nil, errors.NewService("cancelled", 499, "", nil)
 	}
 }

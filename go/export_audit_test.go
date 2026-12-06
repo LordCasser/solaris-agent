@@ -696,16 +696,25 @@ func TestRootPackageEndToEndSmoke(t *testing.T) {
 		t.Fatalf("InteractionSubscription.Close: %v", err)
 	}
 
-	// Verify PostToInbox returns translated *solarisagent.PostToInboxResult without WakeMode leak.
+	// Verify PostToInbox returns translated *solarisagent.PostToInboxResult with all spec-frozen delivery values & fields.
+	if solarisagent.PostToInboxDeliveryWokeIdleTurn != "woke_idle_turn" ||
+		solarisagent.PostToInboxDeliveryQueuedActiveTurn != "queued_active_turn" ||
+		solarisagent.PostToInboxDeliveryQueuedIdle != "queued_idle" ||
+		solarisagent.PostToInboxDeliveryQueuedPaused != "queued_paused" {
+		t.Fatal("unexpected PostToInboxDelivery constant values")
+	}
 	inboxRes, err := fg.PostToInbox(ctx, solarisagent.PostToInboxOptions{
-		Source:  "host",
-		Content: "ping",
-		Wake:    solarisagent.PostToInboxWakeNever,
+		Source:    "host",
+		Content:   "ping",
+		RequestID: "audit-inb-1",
+		Wake:      solarisagent.PostToInboxWakeNever,
 	})
 	if err != nil {
 		t.Fatalf("ConversationHandle.PostToInbox: %v", err)
 	}
-	if inboxRes.MessageID == "" || inboxRes.Delivery != solarisagent.PostToInboxDeliveryQueued {
+	if inboxRes.MessageID == "" || inboxRes.Delivery != solarisagent.PostToInboxDeliveryQueuedIdle ||
+		inboxRes.Status != "queued" || inboxRes.Woke || inboxRes.CommitSeq == 0 ||
+		inboxRes.CoalesceCount != 1 || inboxRes.RequestID != "audit-inb-1" || inboxRes.TurnID != "" {
 		t.Fatalf("unexpected PostToInboxResult: %+v", inboxRes)
 	}
 

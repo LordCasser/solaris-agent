@@ -313,3 +313,57 @@ func TestP1_5_DeepCloneJSONTypedSlicesAndMaps(t *testing.T) {
 		t.Fatalf("cloned array mismatch: %v", got)
 	}
 }
+
+func TestB_P2_2_ClockSafeDurationAndRFC3339UpperBound(t *testing.T) {
+	// 1. SafeDurationMS: normal values, exact boundary, MaxSafeInt, and math.MaxUint64 never overflow.
+	if got := SafeDurationMS(0); got != 0 {
+		t.Fatalf("SafeDurationMS(0) = %v, want 0", got)
+	}
+	if got := SafeDurationMS(1_500); got != 1500*time.Millisecond {
+		t.Fatalf("SafeDurationMS(1500) = %v, want 1.5s", got)
+	}
+	wantMaxDur := time.Duration(math.MaxInt64/int64(time.Millisecond)) * time.Millisecond
+	for _, huge := range []uint64{MaxSafeDurationMS, MaxSafeDurationMS + 1, MaxSafeInt, math.MaxInt64, math.MaxUint64} {
+		got := SafeDurationMS(huge)
+		if got <= 0 || got != wantMaxDur {
+			t.Fatalf("SafeDurationMS(%d) = %v, want %v (> 0)", huge, got, wantMaxDur)
+		}
+	}
+
+	// 2. DeadlineAfterMS / AddMillisISO / ISOAtMS / FormatISO cap at 9999-12-31T23:59:59.999Z
+	//    so huge safe-integer timeouts (<= 9_007_199_254_740_991) round-trip through ParseISO/EpochMS
+	//    and Expired NEVER falsely reports them as already expired!
+	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	restore := UseClock(&fakeClock{now: fixed})
+	t.Cleanup(restore)
+
+	for _, timeoutMS := range []uint64{MaxSafeInt, MaxSafeInt - 1, math.MaxInt64, math.MaxUint64} {
+		deadline := DeadlineAfterMS(timeoutMS)
+		if deadline != MaxRFC3339ISO {
+			t.Fatalf("DeadlineAfterMS(%d) = %q, want %q", timeoutMS, deadline, MaxRFC3339ISO)
+		}
+		if _, ok := ParseISO(deadline); !ok {
+			t.Fatalf("ParseISO(%q) failed", deadline)
+		}
+		if Expired(deadline) {
+			t.Fatalf("Expired(DeadlineAfterMS(%d)) = true, want false (deadline=%q)", timeoutMS, deadline)
+		}
+	}
+
+	// ISOAtMS & FormatISO cap instants past 9999-12-31T23:59:59.999Z.
+	if got := ISOAtMS(math.MaxInt64); got != MaxRFC3339ISO {
+		t.Fatalf("ISOAtMS(MaxInt64) = %q, want %q", got, MaxRFC3339ISO)
+	}
+	if got := FormatISO(time.Date(12_345, 1, 2, 3, 4, 5, 0, time.UTC)); got != MaxRFC3339ISO {
+		t.Fatalf("FormatISO(year 12345) = %q, want %q", got, MaxRFC3339ISO)
+	}
+
+	// Pre-epoch base + huge timeout also clamps cleanly without signed overflow.
+	preEpoch := time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := AddMillisISO(preEpoch, MaxSafeInt); got != MaxRFC3339ISO {
+		t.Fatalf("AddMillisISO(1960, MaxSafeInt) = %q, want %q", got, MaxRFC3339ISO)
+	}
+	if got := AddMillisISO(preEpoch, 1_000); got != "1960-01-01T00:00:01.000Z" {
+		t.Fatalf("AddMillisISO(1960, 1000) = %q, want 1960-01-01T00:00:01.000Z", got)
+	}
+}

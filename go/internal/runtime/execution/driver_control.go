@@ -41,20 +41,46 @@ type DirectiveAdmissionResult struct {
 
 // ResumeOptions configures atomic paused-conversation resumption (`Session.Resume` / `ResumeAll`).
 type ResumeOptions struct {
-	RequestID          string
-	Behaviors          []map[string]any
-	Reduced            ReducedBehaviorSet
-	NextBinding        map[string]any
-	CancelRunningTools bool
-	BuildExtraChanges  func(conv map[string]any, turnID string) []storage.Change
+	RequestID            string
+	Behaviors            []map[string]any
+	Reduced              ReducedBehaviorSet
+	NextBinding          map[string]any
+	NextMaxSessionTokens definitions.Override[uint64]
+	CancelRunningTools   bool
+	// SkipDirectMessage suppresses appending a direct `role: "user"` message during resume even
+	// when `Reduced`/`Behaviors` carry a message (used when surviving unpaired HITL calls exist
+	// so the caller can deliver the message after HITL pairing without breaking transcript order).
+	SkipDirectMessage bool
+	// FallbackReason, when non-empty, is emitted as the binding fallback reason on commit.
+	FallbackReason string
+	// Stamp optionally pins the ISO timestamp shared across atomic multi-conversation ResumeAll.
+	Stamp             string
+	BuildExtraChanges func(conv map[string]any, turnID string) []storage.Change
 }
 
 // ResumeOutcome returns the committed turn ID and unlocked Launch function for Resume.
 type ResumeOutcome struct {
-	TurnID    string
-	RequestID string
-	Lifecycle records.ConversationLifecycle
-	Launch    func()
+	TurnID           string
+	RequestID        string
+	Lifecycle        records.ConversationLifecycle
+	HasSurvivingHitl bool
+	Launch           func()
+}
+
+// PreparedPausedResume holds the pure, uncommitted durable changes and post-commit activation
+// plan produced by PreparePausedResumeLocked so Session.ResumeAll can atomically commit
+// multiple paused conversations in ONE `CommitWithTimelineLocked` batch before activating drivers.
+type PreparedPausedResume struct {
+	Driver                   *ConversationTurnDriver
+	ConversationID           string
+	TurnID                   string
+	RequestID                string
+	IsNewTurn                bool
+	SurvivingCalls           []RecoveredPendingCall
+	Changes                  []storage.Change
+	UpdatedConversation      map[string]any
+	MaxSessionTokensOverride definitions.Override[uint64]
+	FallbackReason           string
 }
 
 // SubmitFollowUpLocked admits a `followUp` directive under SessionCore.mu:
@@ -361,41 +387,43 @@ func (d *ConversationTurnDriver) ApplyIdleBindingOnlyLocked(
 	}, nil
 }
 
-// CommitPausedResumeLocked atomically transitions a `paused` conversation back to `active` under
-// SessionCore.mu (for Session.Resume / ResumeAll), handling any paused unpaired HITL interactions
-// via PreparePausedUnpairedHitlForResumeLocked, applying optional resume behaviors, and returning
-// an unlocked Launch() closure that resumes the turn driver loop (or pending HITL resumption).
-func (d *ConversationTurnDriver) CommitPausedResumeLocked(
+// PreparePausedResumeLocked validates a `paused` conversation and builds all durable resume
+// mutations purely (without committing or mutating in-memory `st.LimitOverrides` / driver run
+// state) so callers such as `Session.ResumeAll` can commit multiple paused conversations in ONE
+// atomic `CommitWithTimelineLocked` batch and then call `(*PreparedPausedResume).ActivateLocked`
+// for each prepared entry.
+func (d *ConversationTurnDriver) PreparePausedResumeLocked(
 	st *host.SessionState,
 	opts ResumeOptions,
-) (ResumeOutcome, error) {
+) (*PreparedPausedResume, error) {
 	if st == nil || st.Journal == nil {
-		return ResumeOutcome{}, errors.NewService("session-closed", 503, "", nil)
+		return nil, errors.NewService("session-closed", 503, "", nil)
 	}
 	if err := d.core.EnsureCompatibleLocked(st); err != nil {
-		return ResumeOutcome{}, err
+		return nil, err
 	}
-	conv := st.GetConversation(d.cid)
-	if conv == nil {
-		return ResumeOutcome{}, errors.NewService("conversation-not-found", 404, "", map[string]any{"conversationId": d.cid})
+	rawConv := st.GetConversation(d.cid)
+	if rawConv == nil {
+		return nil, errors.NewService("conversation-not-found", 404, "", map[string]any{"conversationId": d.cid})
 	}
-	if st.IsConvRecordClosedOrClosing(d.cid, conv) {
-		return ResumeOutcome{}, errors.NewService("conversation-closed", 409, "", map[string]any{"conversationId": d.cid})
+	if st.IsConvRecordClosedOrClosing(d.cid, rawConv) {
+		return nil, errors.NewService("conversation-closed", 409, "", map[string]any{"conversationId": d.cid})
 	}
-	lc := records.ConversationLifecycle(strField(conv, "lifecycle"))
+	lc := records.ConversationLifecycle(strField(rawConv, "lifecycle"))
 	if lc != records.LifecyclePaused {
-		return ResumeOutcome{}, errors.NewService("not-paused", 409, "", map[string]any{
+		return nil, errors.NewService("not-paused", 409, "", map[string]any{
 			"conversationId": d.cid,
 			"lifecycle":      string(lc),
 		})
 	}
 	if d.IsRunning() || st.IsDriverActive(d.cid) {
-		return ResumeOutcome{}, errors.NewService("turn-already-active", 409, "", map[string]any{
+		return nil, errors.NewService("turn-already-active", 409, "", map[string]any{
 			"conversationId": d.cid,
 		})
 	}
 
-	stamp := util.NowISO()
+	conv := cloneMap(rawConv)
+	stamp := cmp.Or(opts.Stamp, util.NowISO())
 	turnID := strField(conv, "activeTurnId")
 	reqID := cmp.Or(opts.RequestID, util.NewUUID())
 	isNewTurn := false
@@ -416,7 +444,7 @@ func (d *ConversationTurnDriver) CommitPausedResumeLocked(
 	// Prepare any paused unpaired HITL interactions cleanly before transitioning back to active.
 	hitlPlan, err := PreparePausedUnpairedHitlForResumeLocked(st, d.cid, opts.CancelRunningTools, stamp)
 	if err != nil {
-		return ResumeOutcome{}, err
+		return nil, err
 	}
 
 	var changes []storage.Change
@@ -437,7 +465,7 @@ func (d *ConversationTurnDriver) CommitPausedResumeLocked(
 	} else if len(opts.Behaviors) > 0 || !red.IsEmpty() {
 		profile, err := d.core.GetProfileLocked(st, strField(conv, "profileKey"))
 		if err != nil {
-			return ResumeOutcome{}, err
+			return nil, err
 		}
 		effSurface := surface.SingleEffectiveSurface(st.Surface)
 		behaviors := opts.Behaviors
@@ -446,12 +474,19 @@ func (d *ConversationTurnDriver) CommitPausedResumeLocked(
 		}
 		nextAB, err := projectDirectiveBindingLocked(st, effSurface, conv, profile, behaviors)
 		if err != nil {
-			return ResumeOutcome{}, err
+			return nil, err
 		}
 		conv["activeBinding"] = nextAB
 	}
-	if red.MaxSessionTokens.State() != definitions.OverrideUnspecified {
-		applyMaxSessionTokensOverrideLocked(st, red.MaxSessionTokens, &changes)
+
+	var maxTokensOv definitions.Override[uint64]
+	if opts.NextMaxSessionTokens.State() != definitions.OverrideUnspecified {
+		maxTokensOv = opts.NextMaxSessionTokens
+	} else if red.MaxSessionTokens.State() != definitions.OverrideUnspecified {
+		maxTokensOv = red.MaxSessionTokens
+	}
+	if maxTokensOv.State() != definitions.OverrideUnspecified {
+		buildMaxSessionTokensMetaChangeLocked(st, maxTokensOv, &changes)
 	}
 
 	if isNewTurn {
@@ -466,7 +501,11 @@ func (d *ConversationTurnDriver) CommitPausedResumeLocked(
 		changes = append(changes, turnChange(d.cid, turnID, turnRec))
 	}
 
-	if red.HasMessage() {
+	// Never append a direct `role: "user"` message when surviving unpaired HITL calls exist
+	// (doing so would place a user message between `assistant.toolCalls` and its `role: "tool"`
+	// receipts). Callers inspecting `SurvivingCalls` / `HasSurvivingHitl` deliver the message
+	// after HITL pairing (e.g., via steer/interrupt queue).
+	if red.HasMessage() && !opts.SkipDirectMessage && len(hitlPlan.SurvivingCalls) == 0 {
 		userMsg := map[string]any{
 			"index":     cursor,
 			"role":      "user",
@@ -494,7 +533,88 @@ func (d *ConversationTurnDriver) CommitPausedResumeLocked(
 		changes = append(changes, opts.BuildExtraChanges(conv, turnID)...)
 	}
 
-	if _, err := d.core.CommitWithTimelineLocked(st, changes, host.CommitOptions{}); err != nil {
+	return &PreparedPausedResume{
+		Driver:                   d,
+		ConversationID:           d.cid,
+		TurnID:                   turnID,
+		RequestID:                reqID,
+		IsNewTurn:                isNewTurn,
+		SurvivingCalls:           hitlPlan.SurvivingCalls,
+		Changes:                  changes,
+		UpdatedConversation:      conv,
+		MaxSessionTokensOverride: maxTokensOv,
+		FallbackReason:           opts.FallbackReason,
+	}, nil
+}
+
+// ActivateLocked applies post-commit in-memory overrides and synchronously reserves the driver
+// under SessionCore.mu after `p.Changes` have been durably committed.
+func (p *PreparedPausedResume) ActivateLocked(st *host.SessionState) ResumeOutcome {
+	if p == nil || p.Driver == nil {
+		return ResumeOutcome{}
+	}
+	if st != nil && p.MaxSessionTokensOverride.State() != definitions.OverrideUnspecified {
+		if st.LimitOverrides == nil {
+			st.LimitOverrides = make(map[string]*uint64)
+		}
+		switch p.MaxSessionTokensOverride.State() {
+		case definitions.OverrideClear:
+			st.LimitOverrides["maxSessionTokens"] = nil
+		case definitions.OverrideSet:
+			if v, ok := p.MaxSessionTokensOverride.Value(); ok {
+				cp := v
+				st.LimitOverrides["maxSessionTokens"] = &cp
+			}
+		}
+	}
+
+	surviving := p.SurvivingCalls
+	turnIDCopy := p.TurnID
+	reqIDCopy := p.RequestID
+	isResumeExisting := !p.IsNewTurn
+
+	// Reserve driver active state synchronously while still under SessionCore.mu.
+	gen, reserved := p.Driver.ReserveRunLocked(st)
+	pinnedSnap := st.Surface
+
+	var launch func()
+	if reserved {
+		launch = func() {
+			if len(surviving) > 0 {
+				p.Driver.launchRecoveredHitlTurn(gen, turnIDCopy, reqIDCopy, pinnedSnap, surviving)
+			} else {
+				p.Driver.launchCommittedTurn(gen, turnIDCopy, reqIDCopy, pinnedSnap, isResumeExisting)
+			}
+		}
+	}
+
+	return ResumeOutcome{
+		TurnID:           p.TurnID,
+		RequestID:        p.RequestID,
+		Lifecycle:        records.LifecycleActive,
+		HasSurvivingHitl: len(surviving) > 0,
+		Launch:           launch,
+	}
+}
+
+// CommitPausedResumeLocked atomically transitions a `paused` conversation back to `active` under
+// SessionCore.mu (for Session.Resume / ResumeAll), handling any paused unpaired HITL interactions
+// via PreparePausedUnpairedHitlForResumeLocked, applying optional resume behaviors, and returning
+// an unlocked Launch() closure that resumes the turn driver loop (or pending HITL resumption).
+func (d *ConversationTurnDriver) CommitPausedResumeLocked(
+	st *host.SessionState,
+	opts ResumeOptions,
+) (ResumeOutcome, error) {
+	prep, err := d.PreparePausedResumeLocked(st, opts)
+	if err != nil {
+		return ResumeOutcome{}, err
+	}
+
+	var commitOpts host.CommitOptions
+	if prep.FallbackReason != "" {
+		commitOpts.FallbackReasons = map[string]string{d.cid: prep.FallbackReason}
+	}
+	if _, err := d.core.CommitWithTimelineLocked(st, prep.Changes, commitOpts); err != nil {
 		return ResumeOutcome{}, err
 	}
 
@@ -503,41 +623,21 @@ func (d *ConversationTurnDriver) CommitPausedResumeLocked(
 		wg.SyncDelegationEdgesFromState(st)
 	}
 
-	surviving := hitlPlan.SurvivingCalls
-	turnIDCopy := turnID
-	reqIDCopy := reqID
-	isResumeExisting := !isNewTurn
-
-	// Reserve driver active state synchronously while still under SessionCore.mu.
-	gen, reserved := d.ReserveRunLocked(st)
-	pinnedSnap := st.Surface
-
-	var launch func()
-	if reserved {
-		launch = func() {
-			if len(surviving) > 0 {
-				d.launchRecoveredHitlTurn(gen, turnIDCopy, reqIDCopy, pinnedSnap, surviving)
-			} else {
-				d.launchCommittedTurn(gen, turnIDCopy, reqIDCopy, pinnedSnap, isResumeExisting)
-			}
-		}
-	}
-
-	return ResumeOutcome{
-		TurnID:    turnID,
-		RequestID: reqID,
-		Lifecycle: records.LifecycleActive,
-		Launch:    launch,
-	}, nil
+	return prep.ActivateLocked(st), nil
 }
 
 // SubmitCancel cancels active work on this conversation without EVER closing `persistent`
 // conversations (auto-closing non-root `ephemeral` conversations). Safe to call outside
 // SessionCore.mu; coordinates live stream/tool abort before settling durable state.
+// Concurrent calls on the same driver are serialized via `d.cancelMu` so overlapping cancels
+// cannot clobber `d.pendingCancel` or accidentally cancel a newly drained preserved `followUp`.
 func (d *ConversationTurnDriver) SubmitCancel(ctx context.Context, state PendingCancelState) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	d.cancelMu.Lock()
+	defer d.cancelMu.Unlock()
 
 	reclaimQueued := state.ShouldReclaimQueuedInputs()
 
@@ -554,6 +654,12 @@ func (d *ConversationTurnDriver) SubmitCancel(ctx context.Context, state Pending
 
 	// Abort any running driver loop and wait for clean unwind strictly outside SessionCore.mu.
 	if err := d.AbortForCancel(ctx); err != nil {
+		d.mu.Lock()
+		if d.pendingCancel == &state {
+			d.pendingCancel = nil
+			d.resetCancelSignalLocked()
+		}
+		d.mu.Unlock()
 		return err
 	}
 
@@ -565,12 +671,17 @@ func (d *ConversationTurnDriver) SubmitCancel(ctx context.Context, state Pending
 
 	wg := d.host.WaitGraph()
 	collabHost := d.host.BuildCollaborationHost()
+
+	d.mu.Lock()
+	alreadySettled := state.Settled
 	becameClosed := state.BecameClosed
 	hasPreservedFollowUps := state.HasPreservedFollowUps
+	extraCommitted := state.ExtraCommitted
+	d.mu.Unlock()
 
 	// Settle durable conversation state ONLY if cancelTurn did not already commit it during unwind
 	// (preventing a redundant stop settlement from clobbering a preserved followUp!).
-	if !state.Settled {
+	if !alreadySettled {
 		err := d.core.WithState(ctx, func(st *host.SessionState) error {
 			conv := st.GetConversation(d.cid)
 			if conv == nil {
@@ -579,14 +690,16 @@ func (d *ConversationTurnDriver) SubmitCancel(ctx context.Context, state Pending
 			if st.IsConvRecordClosedOrClosing(d.cid, conv) {
 				return errors.NewService("conversation-closed", 409, "", map[string]any{"conversationId": d.cid})
 			}
-			summary, err := collaboration.SettleConversationForStopLocked(
-				d.core,
+			var buildExtra func(conv map[string]any, commitSeq uint64) []storage.Change
+			if !extraCommitted {
+				buildExtra = state.BuildExtraChanges
+			}
+			summary, didExtra, err := d.settleConversationForCancelLocked(
 				st,
 				wg,
 				collabHost,
-				d.cid,
-				false,
 				reclaimQueued,
+				buildExtra,
 				util.NowISO(),
 			)
 			if err != nil {
@@ -594,16 +707,14 @@ func (d *ConversationTurnDriver) SubmitCancel(ctx context.Context, state Pending
 			}
 			becameClosed = summary.Closed
 			hasPreservedFollowUps = summary.HasPreservedFollowUps
-			if state.BuildExtraChanges != nil && !state.ExtraCommitted {
-				updatedConv := st.GetConversation(d.cid)
-				if extras := state.BuildExtraChanges(updatedConv, st.Journal.Seq()+1); len(extras) > 0 {
-					if _, err := d.core.CommitWithTimelineLocked(st, extras, host.CommitOptions{}); err != nil {
-						return err
-					}
-					state.ExtraCommitted = true
-				}
+			d.mu.Lock()
+			if didExtra {
+				state.ExtraCommitted = true
 			}
 			state.Settled = true
+			state.BecameClosed = becameClosed
+			state.HasPreservedFollowUps = hasPreservedFollowUps
+			d.mu.Unlock()
 			return nil
 		})
 		if err != nil {
@@ -635,17 +746,17 @@ func (d *ConversationTurnDriver) SubmitCancel(ctx context.Context, state Pending
 		d.setPhase(PhaseIdle)
 	}
 	d.stopConversationBackgroundTasksUnlocked()
+
+	// Schedule preserved post-turn drain BEFORE waking WhenIdle waiters so WaitUntilIdle
+	// never observes a false idle window while a preserved followUp is about to start.
+	if !becameClosed && !state.DeferPostTurnDrain && (!reclaimQueued || hasPreservedFollowUps) {
+		d.host.SchedulePostTurnDrain(d.cid)
+	}
 	if wg != nil {
 		wg.Notify()
 	}
 	d.core.NotifyStateChange()
 	d.host.OnIdleChange()
-
-	// When returning to idle with `reclaimQueuedInputs: false` (or preserved followUps),
-	// immediately trigger post-turn drain unless the caller deferred drain until cascade finishes.
-	if !becameClosed && !state.DeferPostTurnDrain && (!reclaimQueued || hasPreservedFollowUps) {
-		d.host.SchedulePostTurnDrain(d.cid)
-	}
 	return nil
 }
 
@@ -893,6 +1004,43 @@ func derefStr(p *string) string {
 	return *p
 }
 
+func buildMaxSessionTokensMetaChangeLocked(
+	st *host.SessionState,
+	ov definitions.Override[uint64],
+	changes *[]storage.Change,
+) {
+	if st == nil || st.Journal == nil || ov.State() == definitions.OverrideUnspecified {
+		return
+	}
+	var meta map[string]any
+	for _, ch := range *changes {
+		if ch.ID == records.SessionMetaKey {
+			if m, ok := ch.Value.(map[string]any); ok {
+				meta = cloneMap(m)
+			}
+		}
+	}
+	if meta == nil {
+		if raw, ok := st.Journal.WorkingSet()[records.SessionMetaKey].(map[string]any); ok && raw != nil {
+			meta = cloneMap(raw)
+		} else {
+			meta = map[string]any{}
+		}
+	}
+	switch ov.State() {
+	case definitions.OverrideClear:
+		meta["maxSessionTokens"] = nil
+	case definitions.OverrideSet:
+		if v, ok := ov.Value(); ok {
+			meta["maxSessionTokens"] = v
+		}
+	}
+	upsertChange(changes, storage.Change{
+		ID:    records.SessionMetaKey,
+		Value: meta,
+	})
+}
+
 func applyMaxSessionTokensOverrideLocked(
 	st *host.SessionState,
 	ov definitions.Override[uint64],
@@ -909,7 +1057,9 @@ func applyMaxSessionTokensOverrideLocked(
 }
 
 // projectDirectiveBindingLocked applies a slice of canonical directive behavior maps onto
-// conv's activeBinding using `collaboration.ApplyBindingBehaviors` / `surface.ProjectBindingDeltaL3`.
+// conv's activeBinding using `collaboration.ApplyBindingBehaviors` (covering canonical model,
+// effort, maxOutputTokens, tools, allowAskUser, instructions, settlePolicy, skills, and timeout
+// deltas while preserving explicit `nil` clears).
 func projectDirectiveBindingLocked(
 	st *host.SessionState,
 	effSurface *surface.EffectiveSurface,
@@ -930,6 +1080,6 @@ func projectDirectiveBindingLocked(
 	} else if st != nil && st.Surface != nil {
 		providers = st.Surface.ProviderMap
 	}
-	nextAB := surface.ProjectBindingDeltaL3(curAB, behaviors, profile, providers)
+	nextAB := collaboration.ApplyBindingBehaviors(curAB, behaviors, profile, providers)
 	return nextAB, nil
 }

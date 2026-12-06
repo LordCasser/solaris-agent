@@ -24,9 +24,6 @@ const (
 	// plus timeline `node:*` / `branch:*` / `current` / `point:*` / `binding` records so
 	// every emitted JSONL line remains strictly <= BoundedSettlementChunkBytes.
 	BoundedSettlementOverheadReserve = 4_096
-
-	pairRowCapBytes   = 768 * 1024
-	callChunkCapBytes = 512 * 1024
 )
 
 // CommitOptions configures CommitWithTimelineLocked.
@@ -667,62 +664,9 @@ func (c *SessionCore) CommitBoundedSettlementLocked(
 
 	// Invariant 2: Each paired tool receipt batch atomically advances `conversation:<tid>.messageCount`.
 	for _, grp := range plan.Phase2PairedReceiptGroups {
-		if len(grp.Receipts) == 0 {
-			continue
+		if err := packPairedReceiptGroupChunks(grp, payloadBudget, &chunks); err != nil {
+			return nil, err
 		}
-		convSample, hasConv := buildPairedConversationChange(grp.ConversationTemplate, grp.Receipts, nil)
-		convOverhead := 64
-		if hasConv {
-			sz, err := serializedChangeBytes(convSample)
-			if err != nil {
-				return nil, err
-			}
-			convOverhead = sz + 64
-		}
-		receiptBudget := max(payloadBudget-convOverhead, 4_096)
-
-		var curMsgs []storage.Change
-		curBytes := 0
-		var maxIdx uint64
-		hasMaxIdx := false
-
-		flushMsgs := func() {
-			if len(curMsgs) == 0 {
-				return
-			}
-			if hasConv {
-				var countPtr *uint64
-				if hasMaxIdx {
-					nextCount := maxIdx + 1
-					countPtr = &nextCount
-				}
-				if convCh, ok := buildPairedConversationChange(grp.ConversationTemplate, curMsgs, countPtr); ok {
-					curMsgs = append(curMsgs, convCh)
-				}
-			}
-			chunks = append(chunks, dedupChangesKeepLast(curMsgs))
-			curMsgs = nil
-			curBytes = 0
-		}
-
-		for _, r := range grp.Receipts {
-			sz, err := serializedChangeBytes(r)
-			if err != nil {
-				return nil, err
-			}
-			if len(curMsgs) > 0 && curBytes+sz > receiptBudget {
-				flushMsgs()
-			}
-			if idx, ok := extractReceiptIndex(r); ok {
-				if !hasMaxIdx || idx > maxIdx {
-					maxIdx = idx
-					hasMaxIdx = true
-				}
-			}
-			curBytes += sz
-			curMsgs = append(curMsgs, r)
-		}
-		flushMsgs()
 	}
 
 	// Phase 3: Remaining settlements (turns, calls, attempts, delegations, HITL, compact tombstones).
@@ -942,12 +886,26 @@ func AppendCloseCleanupLocked(
 
 // PairUnpairedCallsLocked synchronously pairs any unpaired `assistant.toolCalls` for cid
 // with terminal or `interrupted-by-crash` tool receipts, setting `schedule.delivered = true`
-// on calls carrying `schedule.ack ∈ {"running", "queued"}` and chunking `<= 768 KiB` / `512 KiB`.
+// on calls carrying `schedule.ack ∈ {"running", "queued"}` and chunking both call updates
+// and paired receipt messages within `<= BoundedSettlementChunkBytes` (512 KiB).
 func (c *SessionCore) PairUnpairedCallsLocked(
 	st *SessionState,
 	cid string,
 	turnID string,
 	requestID string,
+) error {
+	return c.PairUnpairedCallsWithOptionsLocked(st, cid, turnID, requestID, CommitOptions{})
+}
+
+// PairUnpairedCallsWithOptionsLocked pairs any unpaired `assistant.toolCalls` for cid using
+// bounded `<= BoundedSettlementChunkBytes` (512 KiB) chunks, advancing `conversation:<cid>.messageCount`
+// atomically on every receipt chunk and emitting any requested safe point strictly on the final chunk.
+func (c *SessionCore) PairUnpairedCallsWithOptionsLocked(
+	st *SessionState,
+	cid string,
+	turnID string,
+	requestID string,
+	opts CommitOptions,
 ) error {
 	if st == nil || st.Journal == nil {
 		return errors.NewService("session-closed", 503, "", nil)
@@ -969,7 +927,7 @@ func (c *SessionCore) PairUnpairedCallsLocked(
 	}
 
 	var deliveredCallChanges []storage.Change
-	var msgChanges []storage.Change
+	var receiptChanges []storage.Change
 	cursor, _ := util.ParseSafeNonNegInt(conv["messageCount"])
 	stamp := util.NowISO()
 
@@ -1057,7 +1015,7 @@ func (c *SessionCore) PairUnpairedCallsLocked(
 					mrec["parts"] = util.DeepCloneJSON(rp)
 				}
 			}
-			msgChanges = append(msgChanges, storage.Change{
+			receiptChanges = append(receiptChanges, storage.Change{
 				ID:    records.MessageKey(cid, cursor),
 				Value: mrec,
 			})
@@ -1065,47 +1023,125 @@ func (c *SessionCore) PairUnpairedCallsLocked(
 		}
 	}
 
-	if len(msgChanges) == 0 {
+	if len(receiptChanges) == 0 {
 		return nil
 	}
 
-	conv["messageCount"] = cursor
-	conv["updatedAt"] = stamp
-	msgChanges = append(msgChanges, storage.Change{
-		ID:    records.ConversationKey(cid),
-		Value: conv,
-	})
+	const payloadBudget = BoundedSettlementChunkBytes - BoundedSettlementOverheadReserve
 
-	callBytes, err := sumSerializedChangeBytes(deliveredCallChanges)
+	convTemplate := cloneMap(conv)
+	convTemplate["updatedAt"] = stamp
+
+	finalConv, hasConv := buildPairedConversationChange(convTemplate, receiptChanges, &cursor)
+	single := make([]storage.Change, 0, len(deliveredCallChanges)+len(receiptChanges)+1)
+	single = append(single, deliveredCallChanges...)
+	single = append(single, receiptChanges...)
+	if hasConv {
+		single = append(single, finalConv)
+	}
+	dedupSingle := dedupChangesKeepLast(single)
+	totalBytes, err := sumSerializedChangeBytes(dedupSingle)
 	if err != nil {
 		return err
 	}
-	msgBytes, err := sumSerializedChangeBytes(msgChanges)
-	if err != nil {
-		return err
-	}
-	if len(deliveredCallChanges) == 0 || callBytes+msgBytes <= pairRowCapBytes {
-		all := make([]storage.Change, 0, len(deliveredCallChanges)+len(msgChanges))
-		all = append(all, deliveredCallChanges...)
-		all = append(all, msgChanges...)
-		_, err = c.CommitWithTimelineLocked(st, all, CommitOptions{})
+	if totalBytes <= payloadBudget {
+		_, err = c.CommitWithTimelineLocked(st, dedupSingle, opts)
 		return err
 	}
 
-	var callChunks [][]storage.Change
-	if err := packChangesIntoChunks(deliveredCallChanges, callChunkCapBytes, &callChunks); err != nil {
+	var chunks [][]storage.Change
+	if err := packChangesIntoChunks(dedupChangesKeepLast(deliveredCallChanges), payloadBudget, &chunks); err != nil {
 		return err
 	}
-	for _, chunk := range callChunks {
-		if _, err := c.CommitWithTimelineLocked(st, chunk, CommitOptions{}); err != nil {
+	if err := packPairedReceiptGroupChunks(PairedReceiptGroup{
+		Receipts:             receiptChanges,
+		ConversationTemplate: convTemplate,
+	}, payloadBudget, &chunks); err != nil {
+		return err
+	}
+
+	for i, chunk := range chunks {
+		isFinal := i+1 == len(chunks)
+		chunkOpts := CommitOptions{
+			NoTimelineNode:  opts.NoTimelineNode,
+			InitialBranchID: opts.InitialBranchID,
+			SkipBindingSync: opts.SkipBindingSync,
+		}
+		if isFinal {
+			chunkOpts = opts
+		}
+		if _, err := c.CommitWithTimelineLocked(st, dedupChangesKeepLast(chunk), chunkOpts); err != nil {
 			return err
 		}
 	}
-	_, err = c.CommitWithTimelineLocked(st, msgChanges, CommitOptions{})
-	return err
+	return nil
 }
 
 // ==================== Internal Commit & Packing Helpers ====================
+
+func packPairedReceiptGroupChunks(
+	grp PairedReceiptGroup,
+	payloadBudget int,
+	chunks *[][]storage.Change,
+) error {
+	if len(grp.Receipts) == 0 {
+		return nil
+	}
+	convSample, hasConv := buildPairedConversationChange(grp.ConversationTemplate, grp.Receipts, nil)
+	convOverhead := 64
+	if hasConv {
+		sz, err := serializedChangeBytes(convSample)
+		if err != nil {
+			return err
+		}
+		convOverhead = sz + 64
+	}
+	receiptBudget := max(payloadBudget-convOverhead, 4_096)
+
+	var curMsgs []storage.Change
+	curBytes := 0
+	var maxIdx uint64
+	hasMaxIdx := false
+
+	flushMsgs := func() {
+		if len(curMsgs) == 0 {
+			return
+		}
+		if hasConv {
+			var countPtr *uint64
+			if hasMaxIdx {
+				nextCount := maxIdx + 1
+				countPtr = &nextCount
+			}
+			if convCh, ok := buildPairedConversationChange(grp.ConversationTemplate, curMsgs, countPtr); ok {
+				curMsgs = append(curMsgs, convCh)
+			}
+		}
+		*chunks = append(*chunks, dedupChangesKeepLast(curMsgs))
+		curMsgs = nil
+		curBytes = 0
+	}
+
+	for _, r := range grp.Receipts {
+		sz, err := serializedChangeBytes(r)
+		if err != nil {
+			return err
+		}
+		if len(curMsgs) > 0 && curBytes+sz > receiptBudget {
+			flushMsgs()
+		}
+		if idx, ok := extractReceiptIndex(r); ok {
+			if !hasMaxIdx || idx > maxIdx {
+				maxIdx = idx
+				hasMaxIdx = true
+			}
+		}
+		curBytes += sz
+		curMsgs = append(curMsgs, r)
+	}
+	flushMsgs()
+	return nil
+}
 
 func serializedChangeBytes(ch storage.Change) (int, error) {
 	raw, err := util.MarshalNoEscape(ch)

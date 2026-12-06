@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
@@ -90,11 +91,10 @@ func CollectUnpairedHitlCallsForConversation(
 			if iid == "" {
 				continue
 			}
-			rawInter, ok := ws[records.InteractionKey(iid)].(map[string]any)
-			if !ok || rawInter == nil {
-				continue
+			interRec, ok, err := loadInteractionRecordLocked(st, ws, iid)
+			if err != nil {
+				return nil, err
 			}
-			interRec, ok := parseInteractionMap(iid, rawInter)
 			if !ok {
 				continue
 			}
@@ -108,10 +108,44 @@ func CollectUnpairedHitlCallsForConversation(
 	return out, nil
 }
 
+// loadInteractionRecordLocked looks up `interaction:<iid>` from workingSet first, falling back
+// to `st.Journal.GetRecord` because `records.ShouldKeepInWorkingSet` evicts settled interactions
+// as soon as `status != "pending"`.
+func loadInteractionRecordLocked(
+	st *host.SessionState,
+	ws map[string]any,
+	iid string,
+) (records.InteractionRecord, bool, error) {
+	if iid == "" {
+		return records.InteractionRecord{}, false, nil
+	}
+	key := records.InteractionKey(iid)
+	if ws != nil {
+		if rawInter, ok := ws[key].(map[string]any); ok && rawInter != nil {
+			rec, ok := parseInteractionMap(iid, rawInter)
+			return rec, ok, nil
+		}
+	}
+	if st == nil || st.Journal == nil {
+		return records.InteractionRecord{}, false, nil
+	}
+	loaded, err := st.Journal.GetRecord(key)
+	if err != nil {
+		return records.InteractionRecord{}, false, err
+	}
+	rawInter, ok := loaded.(map[string]any)
+	if !ok || rawInter == nil {
+		return records.InteractionRecord{}, false, nil
+	}
+	rec, ok := parseInteractionMap(iid, rawInter)
+	return rec, ok, nil
+}
+
 // PreparePausedUnpairedHitlForResumeLocked prepares any unpaired HITL calls attached to a
 // paused conversation being resumed:
-//   - When `cancelRunningTools == true`: cancels every pending interaction and pairs every
-//     unpaired HITL call immediately with a `cancelled` error receipt.
+//   - When `cancelRunningTools == true`: preserves already-resolved (`status == "resolved"`)
+//     `ask_user` interactions and delivers their accepted answers; cancels still-pending
+//     interactions and unexecuted `tool_approval` dispatches immediately with `cancelled` receipts.
 //   - Offline-expired interactions: transitions to `expired` and formats `ask_user` / `tool_approval`
 //     timeout receipt immediately.
 //   - Already-cancelled or denied/rejected interactions: pairs error receipt immediately.
@@ -156,6 +190,12 @@ func PreparePausedUnpairedHitlForResumeLocked(
 		if evVal != nil {
 			updCall["evidence"] = map[string]any{"value": util.DeepCloneJSON(evVal)}
 		}
+		if sched, ok := updCall["schedule"].(map[string]any); ok && sched != nil {
+			ack := strField(sched, "ack")
+			if ack == "running" || ack == "queued" {
+				sched["delivered"] = true
+			}
+		}
 		plan.Changes = append(plan.Changes, tools.CallChange(updCall))
 
 		mrec := map[string]any{
@@ -177,6 +217,25 @@ func PreparePausedUnpairedHitlForResumeLocked(
 	for _, item := range items {
 		inter := item.Interaction
 		if cancelRunningTools {
+			// Preserve already-resolved `ask_user` answers even when cancelling running tools.
+			if inter.Kind == records.InteractionKindAskUser && inter.Status == records.InteractionStatusResolved {
+				formatted, fErr := interaction.FormatAskUserOutcome(&inter, inter.TimeoutBehavior)
+				status := CallStatusSucceeded
+				errCode := ""
+				if formatted.IsError {
+					status = CallStatusFailed
+					errCode = strField(formatted.ErrorObj, "code")
+					if errCode == "" {
+						if se, ok := errors.AsServiceError(fErr); ok && se.Code != "" {
+							errCode = se.Code
+						} else {
+							errCode = "ask-user-timed-out"
+						}
+					}
+				}
+				appendPairedReceipt(item, status, formatted.Content, formatted.IsError, errCode, formatted.Value)
+				continue
+			}
 			if inter.Status == records.InteractionStatusPending {
 				updInter := inter
 				updInter.Status = records.InteractionStatusCancelled
@@ -185,7 +244,8 @@ func PreparePausedUnpairedHitlForResumeLocked(
 				plan.Changes = append(plan.Changes, interactionChange(updInter))
 			}
 			msg := fmt.Sprintf("Tool %q cancelled on resume.", strField(item.Call, "name"))
-			appendPairedReceipt(item, CallStatusNotExecuted, tools.ErrorContent("cancelled", msg, nil), true, "cancelled", nil)
+			bounded := tools.BoundedErrorReceiptAndRecord("cancelled", msg, nil, 0)
+			appendPairedReceipt(item, CallStatusNotExecuted, bounded.Content, true, "cancelled", nil)
 			continue
 		}
 
@@ -245,11 +305,12 @@ func PreparePausedUnpairedHitlForResumeLocked(
 	return plan, nil
 }
 
-// ResumeDriverRecoveredPendingInteractions awaits surviving pending HITL interactions recovered
-// from a crash or paused resume, runs Point 3 atomic `CheckToolDispatchAllowedLocked` before
-// setting `dispatchStarted: true` + `InFlightTools.Register` for approved tools, executes approved
-// tools with `ToolWatchdog` + `StoreEvidence` + `ProjectToolResult`, and pairs all receipts via
-// `core.PairUnpairedCallsLocked` before returning control to `runTurnBody`.
+// ResumeDriverRecoveredPendingInteractions concurrently awaits surviving pending HITL interactions
+// recovered from a crash or paused resume (eliminating head-of-line blocking with proper HITL
+// refcount freezing), runs Point 3 atomic `CheckToolDispatchAllowedLocked` before setting
+// `dispatchStarted: true` + `InFlightTools.Register` for approved tools, executes approved tools
+// with `batchAbortCh`, `ToolWatchdog`, `StoreEvidence`, and `ProjectToolResult` (budgeted by real
+// batch size `len(recovered)`), and pairs all receipts via `core.PairUnpairedCallsLocked`.
 func ResumeDriverRecoveredPendingInteractions(
 	ctx context.Context,
 	d *ConversationTurnDriver,
@@ -274,239 +335,324 @@ func ResumeDriverRecoveredPendingInteractions(
 	sessionArtifactsDir := stRaw.ArtifactsDir
 	unlockRaw()
 
-	// Process each recovered pending call (bounded concurrently or deterministically).
-	for _, item := range recovered {
-		if d.isCancelled() || ctx.Err() != nil {
-			return false, nil
+	// Share ONE batchAbortCh wired to `activeBatchAbort` so `interrupt(cancelRunningTools: true)`
+	// cancels pending tool_approval waits AND running recovered approved tools immediately.
+	batchAbortCh := make(chan struct{})
+	abortBatch := sync.OnceFunc(func() { close(batchAbortCh) })
+	d.setActiveBatchAbort(abortBatch)
+	defer d.clearActiveBatchAbort()
+	if d.hasCancelRunningToolsInterrupt() {
+		abortBatch()
+	}
+
+	// Acquire HITL wait freeze refcounts synchronously for ALL pending interactions BEFORE
+	// launching worker goroutines so turnDurationMs remains frozen until all pending waits settle.
+	guards := make([]*HitlWaitGuard, len(recovered))
+	for i, item := range recovered {
+		if item.Interaction.Status == records.InteractionStatusPending {
+			guards[i] = d.quotaTracker.EnterHitlWait()
 		}
+	}
 
-		callRef := strField(item.Call, "callRef")
-		toolName := strField(item.Call, "name")
-		inter := item.Interaction
+	batchSize := max(1, len(recovered))
 
-		// Wait if still pending (freezing turnDurationMs via HitlWaitGuard!).
-		// `ask_user` cancels on steer / interrupt; `tool_approval` cancels ONLY on turn cancel
-		// or `interrupt(cancelRunningTools: true)` (matching live dispatch.go:863-876).
-		if inter.Status == records.InteractionStatusPending {
-			hitlGuard := d.quotaTracker.EnterHitlWait()
-			var settled *records.InteractionRecord
-			if inter.Kind == records.InteractionKindAskUser {
-				settled = d.awaitAskUserOrInterrupt(ctx, inter.InteractionID, nil)
-			} else {
-				settled = d.awaitToolApprovalOrCancelTools(ctx, inter.InteractionID)
-			}
-			hitlGuard.Release()
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+
+	for idx, item := range recovered {
+		guard := guards[idx]
+		wg.Add(1)
+		go func(item RecoveredPendingCall, hitlGuard *HitlWaitGuard) {
+			defer wg.Done()
+			defer func() {
+				if hitlGuard != nil {
+					hitlGuard.Release()
+				}
+			}()
 
 			if d.isCancelled() || ctx.Err() != nil {
-				return false, nil
+				return
 			}
-			if settled == nil {
-				// Interrupted by host -> atomically cancel pending interaction unless already settled!
-				var err error
-				settled, err = interactions.CancelOne(inter.InteractionID, "interrupted")
-				if err != nil && settled == nil {
-					return false, err
+
+			callRef := strField(item.Call, "callRef")
+			toolName := strField(item.Call, "name")
+			inter := item.Interaction
+
+			// Wait if still pending (releasing hitlGuard immediately upon settlement).
+			// `ask_user` cancels on steer / interrupt; `tool_approval` cancels ONLY on turn cancel
+			// or `interrupt(cancelRunningTools: true)` (via shared batchAbortCh).
+			if inter.Status == records.InteractionStatusPending {
+				var settled *records.InteractionRecord
+				if inter.Kind == records.InteractionKindAskUser {
+					settled = d.awaitAskUserOrInterrupt(ctx, inter.InteractionID, batchAbortCh)
+				} else {
+					settled = d.awaitToolApprovalWithAbort(ctx, inter.InteractionID, batchAbortCh)
+				}
+				if hitlGuard != nil {
+					hitlGuard.Release()
+				}
+
+				if d.isCancelled() || ctx.Err() != nil {
+					return
+				}
+				if settled == nil {
+					// Interrupted by host -> atomically cancel pending interaction unless already settled!
+					var err error
+					settled, err = interactions.CancelOne(inter.InteractionID, "interrupted")
+					if err != nil && settled == nil {
+						recordErr(err)
+						return
+					}
+				}
+				if settled != nil {
+					inter = *settled
 				}
 			}
-			if settled != nil {
-				inter = *settled
-			}
-		}
 
-		// Handle `ask_user` terminal settlement.
-		if inter.Kind == records.InteractionKindAskUser {
-			formatted, fErr := interaction.FormatAskUserOutcome(&inter, inter.TimeoutBehavior)
-			status := CallStatusSucceeded
-			var errObj map[string]any
-			if formatted.IsError {
-				status = CallStatusFailed
-				if len(formatted.ErrorObj) > 0 {
-					errObj = cloneMap(formatted.ErrorObj)
-				} else {
-					code := "ask-user-timed-out"
-					if se, ok := errors.AsServiceError(fErr); ok && se.Code != "" {
+			// Handle `ask_user` terminal settlement.
+			if inter.Kind == records.InteractionKindAskUser {
+				formatted, fErr := interaction.FormatAskUserOutcome(&inter, inter.TimeoutBehavior)
+				status := CallStatusSucceeded
+				var errObj map[string]any
+				if formatted.IsError {
+					status = CallStatusFailed
+					if len(formatted.ErrorObj) > 0 {
+						errObj = cloneMap(formatted.ErrorObj)
+					} else {
+						code := "ask-user-timed-out"
+						if se, ok := errors.AsServiceError(fErr); ok && se.Code != "" {
+							code = se.Code
+						}
+						errObj = map[string]any{"code": code}
+					}
+				}
+				var ev *records.CallEvidence
+				if !formatted.IsError && formatted.Value != nil {
+					ev = &records.CallEvidence{Value: util.DeepCloneJSON(formatted.Value)}
+				}
+				if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
+					Status:        status,
+					Content:       formatted.Content,
+					IsError:       formatted.IsError,
+					Error:         errObj,
+					Evidence:      ev,
+					InteractionID: inter.InteractionID,
+				}); err != nil {
+					recordErr(err)
+				}
+				return
+			}
+
+			// Handle `tool_approval`.
+			appOut, appErr := interaction.FormatApprovalOutcome(&inter)
+			if !appOut.Approved {
+				errObj := cloneMap(appOut.ErrorObj)
+				if len(errObj) == 0 {
+					code := "approval-denied"
+					if se, ok := errors.AsServiceError(appErr); ok && se.Code != "" {
 						code = se.Code
 					}
 					errObj = map[string]any{"code": code}
 				}
+				if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
+					Status:        CallStatusNotExecuted,
+					Content:       appOut.Content,
+					IsError:       true,
+					Error:         errObj,
+					InteractionID: inter.InteractionID,
+				}); err != nil {
+					recordErr(err)
+				}
+				return
 			}
-			var ev *records.CallEvidence
-			if !formatted.IsError && formatted.Value != nil {
-				ev = &records.CallEvidence{Value: util.DeepCloneJSON(formatted.Value)}
-			}
-			if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
-				Status:        status,
-				Content:       formatted.Content,
-				IsError:       formatted.IsError,
-				Error:         errObj,
-				Evidence:      ev,
-				InteractionID: inter.InteractionID,
-			}); err != nil {
-				return false, err
-			}
-			continue
-		}
 
-		// Handle `tool_approval`.
-		appOut, appErr := interaction.FormatApprovalOutcome(&inter)
-		if !appOut.Approved {
-			errObj := cloneMap(appOut.ErrorObj)
-			if len(errObj) == 0 {
-				code := "approval-denied"
-				if se, ok := errors.AsServiceError(appErr); ok && se.Code != "" {
+			// If `interrupt(cancelRunningTools: true)` fired before dispatch started, cancel cleanly without executing.
+			if isClosed(batchAbortCh) {
+				msg := fmt.Sprintf("Tool %q cancelled before dispatch started.", toolName)
+				bounded := tools.BoundedErrorReceiptAndRecord("cancelled", msg, nil, 0)
+				if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
+					Status:          CallStatusNotExecuted,
+					Content:         bounded.Content,
+					IsError:         true,
+					Error:           bounded.Error,
+					InteractionID:   inter.InteractionID,
+					DispatchStarted: boolPtr(false),
+				}); err != nil {
+					recordErr(err)
+				}
+				return
+			}
+
+			// Hydrate any offloaded CAS `prepared` stub (> 64 KiB) strictly outside SessionCore.mu
+			// BEFORE persisting `dispatchStarted: true` or invoking `def.Execute`.
+			hydratedPrepared, prepErr := tools.ResolvePreparedReference(sessionArtifactsDir, item.Call["prepared"])
+			if prepErr != nil {
+				code := "artifact-unavailable"
+				if se, ok := errors.AsServiceError(prepErr); ok && se.Code != "" {
 					code = se.Code
 				}
-				errObj = map[string]any{"code": code}
+				msg := cmp.Or(prepErr.Error(), fmt.Sprintf("Failed to hydrate prepared arguments for tool %q.", toolName))
+				bounded := tools.BoundedErrorReceiptAndRecord(code, msg, nil, 0)
+				if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
+					Status:          CallStatusFailed,
+					Content:         bounded.Content,
+					IsError:         true,
+					Error:           bounded.Error,
+					InteractionID:   inter.InteractionID,
+					DispatchStarted: boolPtr(false),
+				}); err != nil {
+					recordErr(err)
+				}
+				return
 			}
-			if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
-				Status:        CallStatusNotExecuted,
-				Content:       appOut.Content,
-				IsError:       true,
-				Error:         errObj,
-				InteractionID: inter.InteractionID,
-			}); err != nil {
-				return false, err
-			}
-			continue
-		}
 
-		// Hydrate any offloaded CAS `prepared` stub (> 64 KiB) strictly outside SessionCore.mu
-		// BEFORE persisting `dispatchStarted: true` or invoking `def.Execute`.
-		hydratedPrepared, prepErr := tools.ResolvePreparedReference(sessionArtifactsDir, item.Call["prepared"])
-		if prepErr != nil {
-			code := "artifact-unavailable"
-			if se, ok := errors.AsServiceError(prepErr); ok && se.Code != "" {
-				code = se.Code
-			}
-			msg := cmp.Or(prepErr.Error(), fmt.Sprintf("Failed to hydrate prepared arguments for tool %q.", toolName))
-			if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
-				Status:          CallStatusFailed,
-				Content:         tools.ErrorContent(code, msg, nil),
-				IsError:         true,
-				Error:           map[string]any{"code": code, "message": msg},
-				InteractionID:   inter.InteractionID,
-				DispatchStarted: boolPtr(false),
-			}); err != nil {
-				return false, err
-			}
-			continue
-		}
+			// Point 3 atomic pre-dispatch recheck under SessionCore.mu + dispatchStarted: true + InFlightTools lease!
+			var (
+				liveDef        *definitions.ToolDefinition
+				execLease      *surface.InFlightCallLease
+				recheckBlocked bool
+				blockCode      string
+				blockMsg       string
+				artifactsDir   string
+				sessionID      string
+				limits         definitions.ProfileLimits
+				effectiveLimit int
+				convMeta       map[string]any
+				parentID       *string
+				depth          uint32
+				profileKey     string
+			)
+			err := d.core.WithState(ctx, func(st *host.SessionState) error {
+				if isClosed(batchAbortCh) {
+					recheckBlocked = true
+					blockCode = "cancelled"
+					blockMsg = fmt.Sprintf("Tool %q cancelled before dispatch started.", toolName)
+					return nil
+				}
+				conv := st.GetConversation(d.cid)
+				if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
+					recheckBlocked = true
+					blockCode = "conversation-closed"
+					blockMsg = "Conversation closed before approved tool could start."
+					return nil
+				}
+				sessionID = st.SessionID
+				artifactsDir = st.ArtifactsDir
+				profileKey = strField(conv, "profileKey")
+				prof, pErr := d.core.GetProfileLocked(st, profileKey)
+				if pErr != nil {
+					return pErr
+				}
+				limits = st.EffectiveLimits(prof)
+				if pid := strField(conv, "parentId"); pid != "" {
+					parentID = &pid
+				}
+				if dn, ok := u64Field(conv, "depth"); ok {
+					depth = uint32(dn)
+				}
+				convMeta = cloneMap(mapField(conv, "metadata"))
+				effectiveLimit = computeRecoveredToolLimitLocked(d.core, st, d.cid, prof, batchSize)
 
-		// Point 3 atomic pre-dispatch recheck under SessionCore.mu + dispatchStarted: true + InFlightTools lease!
-		var (
-			liveDef        *definitions.ToolDefinition
-			execLease      *surface.InFlightCallLease
-			recheckBlocked bool
-			blockCode      string
-			blockMsg       string
-			artifactsDir   string
-			sessionID      string
-			limits         definitions.ProfileLimits
-			effectiveLimit int
-			convMeta       map[string]any
-			parentID       *string
-			depth          uint32
-			profileKey     string
-		)
-		err := d.core.WithState(ctx, func(st *host.SessionState) error {
-			conv := st.GetConversation(d.cid)
-			if conv == nil || st.IsConvRecordClosedOrClosing(d.cid, conv) {
-				recheckBlocked = true
-				blockCode = "conversation-closed"
-				blockMsg = "Conversation closed before approved tool could start."
+				origFP := strField(item.Call, "toolFingerprint")
+				chk, execToken := d.CheckToolDispatchAllowedLocked(st, d.ActivePinnedCore(), toolName, origFP)
+				if !chk.Allowed || chk.Def == nil {
+					recheckBlocked = true
+					blockCode = cmp.Or(chk.Code, "tool-disabled")
+					blockMsg = cmp.Or(chk.Message, fmt.Sprintf("Tool %q is no longer allowed for dispatch.", toolName))
+					return nil
+				}
+				liveDef = chk.Def
+
+				// Atomically persist `dispatchStarted: true` and acquire `InFlightTools` lease inside SessionCore.mu!
+				if st.InFlightTools != nil {
+					execLease = st.InFlightTools.Register(toolName, execToken)
+				}
+				updCall := cloneMap(item.Call)
+				updCall["dispatchStarted"] = true
+				if _, cErr := d.core.CommitWithTimelineLocked(st, []storage.Change{tools.CallChange(updCall)}, host.CommitOptions{}); cErr != nil {
+					if execLease != nil {
+						execLease.Release()
+						execLease = nil
+					}
+					return cErr
+				}
 				return nil
-			}
-			sessionID = st.SessionID
-			artifactsDir = st.ArtifactsDir
-			profileKey = strField(conv, "profileKey")
-			prof, pErr := d.core.GetProfileLocked(st, profileKey)
-			if pErr != nil {
-				return pErr
-			}
-			limits = st.EffectiveLimits(prof)
-			if pid := strField(conv, "parentId"); pid != "" {
-				parentID = &pid
-			}
-			if dn, ok := u64Field(conv, "depth"); ok {
-				depth = uint32(dn)
-			}
-			convMeta = cloneMap(mapField(conv, "metadata"))
-			effectiveLimit = computeRecoveredToolLimitLocked(d.core, st, d.cid, prof)
-
-			origFP := strField(item.Call, "toolFingerprint")
-			chk, execToken := d.CheckToolDispatchAllowedLocked(st, d.ActivePinnedCore(), toolName, origFP)
-			if !chk.Allowed || chk.Def == nil {
-				recheckBlocked = true
-				blockCode = cmp.Or(chk.Code, "tool-disabled")
-				blockMsg = cmp.Or(chk.Message, fmt.Sprintf("Tool %q is no longer allowed for dispatch.", toolName))
-				return nil
-			}
-			liveDef = chk.Def
-
-			// Atomically persist `dispatchStarted: true` and acquire `InFlightTools` lease inside SessionCore.mu!
-			if st.InFlightTools != nil {
-				execLease = st.InFlightTools.Register(toolName, execToken)
-			}
-			updCall := cloneMap(item.Call)
-			updCall["dispatchStarted"] = true
-			if _, cErr := d.core.CommitWithTimelineLocked(st, []storage.Change{tools.CallChange(updCall)}, host.CommitOptions{}); cErr != nil {
+			})
+			if err != nil {
 				if execLease != nil {
 					execLease.Release()
-					execLease = nil
 				}
-				return cErr
+				recordErr(err)
+				return
 			}
-			return nil
-		})
-		if err != nil {
-			if execLease != nil {
-				execLease.Release()
-			}
-			return false, err
-		}
 
-		if recheckBlocked {
-			if execLease != nil {
-				execLease.Release()
+			if recheckBlocked {
+				if execLease != nil {
+					execLease.Release()
+				}
+				bounded := tools.BoundedErrorReceiptAndRecord(blockCode, blockMsg, nil, 0)
+				if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
+					Status:        CallStatusNotExecuted,
+					Content:       bounded.Content,
+					IsError:       true,
+					Error:         bounded.Error,
+					InteractionID: inter.InteractionID,
+				}); err != nil {
+					recordErr(err)
+				}
+				return
 			}
-			if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, CallTerminalUpdate{
-				Status:        CallStatusNotExecuted,
-				Content:       tools.ErrorContent(blockCode, blockMsg, nil),
-				IsError:       true,
-				Error:         map[string]any{"code": blockCode, "message": blockMsg},
-				InteractionID: inter.InteractionID,
-			}); err != nil {
-				return false, err
-			}
-			continue
-		}
 
-		// Execute approved domain tool outside SessionCore.mu with ToolWatchdog + StoreEvidence + ProjectToolResult.
-		upd := d.executeRecoveredApprovedTool(
-			ctx,
-			turnID,
-			callRef,
-			item.CallID,
-			toolName,
-			liveDef,
-			hydratedPrepared,
-			execLease,
-			sessionID,
-			artifactsDir,
-			limits,
-			effectiveLimit,
-			parentID,
-			depth,
-			profileKey,
-			convMeta,
-			inter.InteractionID,
-		)
-		if d.isCancelled() {
-			return false, nil
-		}
-		if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, upd); err != nil {
-			return false, err
-		}
+			// Execute approved domain tool outside SessionCore.mu with batchAbortCh + ToolWatchdog + StoreEvidence + ProjectToolResult.
+			upd := d.executeRecoveredApprovedTool(
+				ctx,
+				batchAbortCh,
+				turnID,
+				callRef,
+				item.CallID,
+				toolName,
+				liveDef,
+				hydratedPrepared,
+				execLease,
+				sessionID,
+				artifactsDir,
+				limits,
+				effectiveLimit,
+				parentID,
+				depth,
+				profileKey,
+				convMeta,
+				inter.InteractionID,
+			)
+			if d.isCancelled() {
+				return
+			}
+			if err := commitRecoveredCallTerminal(ctx, d.core, d.cid, callRef, upd); err != nil {
+				recordErr(err)
+			}
+		}(item, guard)
+	}
+
+	wg.Wait()
+
+	if d.isCancelled() || ctx.Err() != nil {
+		return false, nil
+	}
+	if firstErr != nil {
+		return false, firstErr
 	}
 
 	// Pair all newly settled tool call receipts atomically via PairUnpairedCallsLocked.
@@ -525,6 +671,7 @@ func ResumeDriverRecoveredPendingInteractions(
 
 func (d *ConversationTurnDriver) executeRecoveredApprovedTool(
 	ctx context.Context,
+	batchAbortCh <-chan struct{},
 	turnID string,
 	callRef string,
 	callID string,
@@ -542,24 +689,22 @@ func (d *ConversationTurnDriver) executeRecoveredApprovedTool(
 	convMeta map[string]any,
 	interactionID string,
 ) CallTerminalUpdate {
-	defer func() {
+	if def == nil || def.Execute == nil {
 		if execLease != nil {
 			execLease.Release()
 		}
-	}()
-
-	if def == nil || def.Execute == nil {
+		bounded := tools.BoundedErrorReceiptAndRecord("tool-not-found", fmt.Sprintf("Tool %q has no executable handler.", toolName), nil, effectiveLimit)
 		return CallTerminalUpdate{
 			Status:          CallStatusFailed,
-			Content:         tools.ErrorContent("tool-not-found", fmt.Sprintf("Tool %q has no executable handler.", toolName), nil),
+			Content:         bounded.Content,
 			IsError:         true,
-			Error:           map[string]any{"code": "tool-not-found"},
+			Error:           bounded.Error,
 			InteractionID:   interactionID,
 			DispatchStarted: boolPtr(true),
 		}
 	}
 
-	execCtx, execCancel := d.deriveCancelContext(ctx)
+	execCtx, execCancel := d.deriveCallContext(ctx, batchAbortCh)
 	defer execCancel()
 
 	wd := NewToolWatchdog(execCtx, limits.ToolExecutionTimeoutMS)
@@ -596,44 +741,77 @@ func (d *ConversationTurnDriver) executeRecoveredApprovedTool(
 		},
 	}
 
+	type execOutcome struct {
+		result any
+		err    error
+	}
+	done := make(chan execOutcome, 1)
+	leaseForGoroutine := execLease
+	go func() {
+		defer func() {
+			if leaseForGoroutine != nil {
+				leaseForGoroutine.Release()
+			}
+		}()
+		var out execOutcome
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					out.err = errors.NewService("tool-execution-failed", 500, fmt.Sprintf("tool %q panicked: %v", toolName, r), nil)
+				}
+			}()
+			out.result, out.err = def.Execute(surface.WithoutCommitLock(wd.Context()), util.DeepCloneJSON(prepared), tctx)
+		}()
+		done <- out
+	}()
+
 	var (
 		rawResult any
 		runErr    error
 	)
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				runErr = errors.NewService("tool-execution-failed", 500, fmt.Sprintf("tool %q panicked: %v", toolName, r), nil)
-			}
-		}()
-		rawResult, runErr = def.Execute(surface.WithoutCommitLock(wd.Context()), util.DeepCloneJSON(prepared), tctx)
-	}()
+	select {
+	case out := <-done:
+		rawResult, runErr = out.result, out.err
+	case <-wd.Context().Done():
+		runErr = wd.Context().Err()
+	}
 
 	if runErr != nil {
 		if wd.TimedOut() {
 			msg := fmt.Sprintf("Tool %q exceeded execution timeout.", toolName)
+			bounded := tools.BoundedErrorReceiptAndRecord("tool-timeout", msg, nil, effectiveLimit)
+			errObj := cloneMap(bounded.Error)
+			uncertain := !def.Idempotent
+			if uncertain {
+				errObj["effectUncertain"] = true
+			}
 			return CallTerminalUpdate{
 				Status:          CallStatusFailed,
-				Content:         tools.ErrorContent("tool-timeout", msg, nil),
+				Content:         bounded.Content,
 				IsError:         true,
-				Error:           map[string]any{"code": "tool-timeout", "message": msg},
+				Error:           errObj,
 				InteractionID:   interactionID,
 				DispatchStarted: boolPtr(true),
-				EffectUncertain: !def.Idempotent,
+				EffectUncertain: uncertain,
 			}
 		}
-		if d.isCancelled() || stderrors.Is(runErr, context.Canceled) {
+		if d.isCancelled() || isClosed(batchAbortCh) || stderrors.Is(runErr, context.Canceled) {
 			code := "cancelled"
 			uncertain := !def.Idempotent
 			if uncertain {
 				code = "result-unknown"
 			}
 			msg := fmt.Sprintf("Tool %q cancelled after dispatch started.", toolName)
+			bounded := tools.BoundedErrorReceiptAndRecord(code, msg, nil, effectiveLimit)
+			errObj := cloneMap(bounded.Error)
+			if uncertain {
+				errObj["effectUncertain"] = true
+			}
 			return CallTerminalUpdate{
 				Status:          CallStatusFailed,
-				Content:         tools.ErrorContent(code, msg, nil),
+				Content:         bounded.Content,
 				IsError:         true,
-				Error:           map[string]any{"code": code, "message": msg},
+				Error:           errObj,
 				InteractionID:   interactionID,
 				DispatchStarted: boolPtr(true),
 				EffectUncertain: uncertain,
@@ -756,12 +934,16 @@ func computeRecoveredToolLimitLocked(
 	st *host.SessionState,
 	cid string,
 	profile *definitions.ProfileDefinition,
+	batchSize int,
 ) int {
+	if batchSize < 1 {
+		batchSize = 1
+	}
 	res, err := core.ResolveActiveBindingWithFallbackLocked(st, cid, surface.PhaseExecution, false)
 	if err != nil {
-		return rtcontext.ResolveConversationToolOutputLimit(profile, nil, 1)
+		return rtcontext.ResolveConversationToolOutputLimit(profile, nil, batchSize)
 	}
-	return rtcontext.ResolveConversationToolOutputLimit(profile, res.CatalogModel.Entry, 1)
+	return rtcontext.ResolveConversationToolOutputLimit(profile, res.CatalogModel.Entry, batchSize)
 }
 
 func parseInteractionMap(iid string, obj map[string]any) (records.InteractionRecord, bool) {

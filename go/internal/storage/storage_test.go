@@ -1951,3 +1951,532 @@ func TestP1_1_RemoveEmptyDirOnlyNeverUnlinksRegularFileOrSymlink(t *testing.T) {
 		t.Fatalf("expected empty dir removed, got err=%v", err)
 	}
 }
+
+func TestA_P1_2_ForkReconcilesLiveMaxSessionTokens(t *testing.T) {
+	dataDir := t.TempDir()
+	layout, err := ValidateAndResolveStorage(dataDir, StorageOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeBaseMeta := func(sid string) map[string]any {
+		return map[string]any{
+			"sessionId":                sid,
+			"schemaVersion":            7,
+			"rootConversationId":       "main",
+			"rootProfileId":            "p_root",
+			"foregroundConversationId": "main",
+			"createdAt":                "2026-12-01T00:00:00.000Z",
+		}
+	}
+	makeMainConv := func() map[string]any {
+		return map[string]any{
+			"conversationId": "main",
+			"parentId":       nil,
+			"profileKey":     "p_root",
+			"lifecycle":      "idle",
+			"activeBranchId": "b1",
+			"activeBinding":  map[string]any{"model": "prov/m1"},
+			"stagedEvents":   []any{},
+			"createdAt":      "2026-12-01T00:00:00.000Z",
+		}
+	}
+
+	// Case A: n1 has maxSessionTokens=100; subsequent non-node commit explicitly clears maxSessionTokens=nil
+	//         alongside limitOverrides. Head fork MUST preserve explicit nil; historical pt1 fork MUST keep 100.
+	t.Run("explicit-nil-clear-and-historical-point", func(t *testing.T) {
+		srcPaths, err := layout.SessionPathsFor("SRC_MAX_A")
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := OpenJournal(srcPaths.JournalPath, JournalOpenOptions{
+			SessionID:    "SRC_MAX_A",
+			ArtifactsDir: srcPaths.ArtifactsDir,
+			IndexDir:     srcPaths.IndexDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta1 := makeBaseMeta("SRC_MAX_A")
+		meta1["maxSessionTokens"] = 100
+		if _, err := j.Append([]Change{
+			{ID: records.SessionMetaKey, Value: meta1},
+			{ID: records.ConversationKey("main"), Value: makeMainConv()},
+			{ID: "node:n1", Value: map[string]any{"nodeId": "n1", "parent": nil, "seq": 1, "depth": 1}},
+			{ID: "point:pt1", Value: map[string]any{"pointId": "pt1", "nodeId": "n1", "kind": "session-start"}},
+			{ID: "branch:b1", Value: map[string]any{"branchId": "b1", "head": "n1", "baseHead": "n1", "createdSeq": 1}},
+			{ID: "current", Value: map[string]any{"branchId": "b1", "head": "n1"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Non-node batch updates live session:meta clearing maxSessionTokens to explicit nil.
+		meta2 := makeBaseMeta("SRC_MAX_A")
+		meta2["limitOverrides"] = map[string]any{"maxSessionTokens": nil, "maxTurnSteps": 12}
+		meta2["maxSessionTokens"] = nil
+		if _, err := j.Append([]Change{
+			{ID: records.SessionMetaKey, Value: meta2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Head fork must reconcile BOTH limitOverrides AND explicit maxSessionTokens: nil.
+		headRes, err := ForkJournal(ForkJournalOptions{
+			Layout:          layout,
+			SourceSessionID: "SRC_MAX_A",
+			DestSessionID:   "DST_MAX_A_HEAD",
+		})
+		if err != nil {
+			t.Fatalf("ForkJournal head: %v", err)
+		}
+		jHead, err := OpenPinnedReadOnly(headRes.DestPaths.JournalPath, JournalOpenOptions{
+			SessionID:    "DST_MAX_A_HEAD",
+			ArtifactsDir: headRes.DestPaths.ArtifactsDir,
+			IndexDir:     headRes.DestPaths.IndexDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer jHead.Close()
+		headMeta := jHead.WorkingSet()[records.SessionMetaKey].(map[string]any)
+		val, hasMax := headMeta["maxSessionTokens"]
+		if !hasMax || val != nil {
+			t.Fatalf("head fork expected explicit maxSessionTokens=nil (present=true), got present=%v val=%#v", hasMax, val)
+		}
+		lo, ok := headMeta["limitOverrides"].(map[string]any)
+		if !ok {
+			t.Fatalf("head fork expected limitOverrides map, got %#v", headMeta["limitOverrides"])
+		}
+		loMax, hasLoMax := lo["maxSessionTokens"]
+		if !hasLoMax || loMax != nil {
+			t.Fatalf("head fork expected limitOverrides.maxSessionTokens=nil, got present=%v val=%#v", hasLoMax, loMax)
+		}
+		if n, ok := util.ParseSafeNonNegInt(lo["maxTurnSteps"]); !ok || n != 12 {
+			t.Fatalf("head fork expected limitOverrides.maxTurnSteps=12, got %#v", lo["maxTurnSteps"])
+		}
+
+		// Historical point fork must preserve pt1's maxSessionTokens=100.
+		ptRes, err := ForkJournal(ForkJournalOptions{
+			Layout:          layout,
+			SourceSessionID: "SRC_MAX_A",
+			DestSessionID:   "DST_MAX_A_PT1",
+			PointID:         "pt1",
+		})
+		if err != nil {
+			t.Fatalf("ForkJournal pt1: %v", err)
+		}
+		jPt, err := OpenPinnedReadOnly(ptRes.DestPaths.JournalPath, JournalOpenOptions{
+			SessionID:    "DST_MAX_A_PT1",
+			ArtifactsDir: ptRes.DestPaths.ArtifactsDir,
+			IndexDir:     ptRes.DestPaths.IndexDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer jPt.Close()
+		ptMeta := jPt.WorkingSet()[records.SessionMetaKey].(map[string]any)
+		if n, ok := util.ParseSafeNonNegInt(ptMeta["maxSessionTokens"]); !ok || n != 100 {
+			t.Fatalf("pt1 fork expected maxSessionTokens=100, got %#v", ptMeta["maxSessionTokens"])
+		}
+	})
+
+	// Case B: n1 has NO maxSessionTokens; live sets maxSessionTokens=nil with NO limitOverrides.
+	t.Run("nil-from-absent-without-limitOverrides", func(t *testing.T) {
+		srcPaths, err := layout.SessionPathsFor("SRC_MAX_B")
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := OpenJournal(srcPaths.JournalPath, JournalOpenOptions{
+			SessionID:    "SRC_MAX_B",
+			ArtifactsDir: srcPaths.ArtifactsDir,
+			IndexDir:     srcPaths.IndexDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := j.Append([]Change{
+			{ID: records.SessionMetaKey, Value: makeBaseMeta("SRC_MAX_B")},
+			{ID: records.ConversationKey("main"), Value: makeMainConv()},
+			{ID: "node:n1", Value: map[string]any{"nodeId": "n1", "parent": nil, "seq": 1, "depth": 1}},
+			{ID: "point:pt1", Value: map[string]any{"pointId": "pt1", "nodeId": "n1", "kind": "session-start"}},
+			{ID: "branch:b1", Value: map[string]any{"branchId": "b1", "head": "n1", "baseHead": "n1", "createdSeq": 1}},
+			{ID: "current", Value: map[string]any{"branchId": "b1", "head": "n1"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		meta2 := makeBaseMeta("SRC_MAX_B")
+		meta2["maxSessionTokens"] = nil
+		if _, err := j.Append([]Change{{ID: records.SessionMetaKey, Value: meta2}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := ForkJournal(ForkJournalOptions{
+			Layout:          layout,
+			SourceSessionID: "SRC_MAX_B",
+			DestSessionID:   "DST_MAX_B",
+		})
+		if err != nil {
+			t.Fatalf("ForkJournal: %v", err)
+		}
+		jDst, err := OpenPinnedReadOnly(res.DestPaths.JournalPath, JournalOpenOptions{
+			SessionID:    "DST_MAX_B",
+			ArtifactsDir: res.DestPaths.ArtifactsDir,
+			IndexDir:     res.DestPaths.IndexDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer jDst.Close()
+		dstMeta := jDst.WorkingSet()[records.SessionMetaKey].(map[string]any)
+		val, hasMax := dstMeta["maxSessionTokens"]
+		if !hasMax || val != nil {
+			t.Fatalf("expected explicit maxSessionTokens=nil preserved even when absent on n1, got present=%v val=%#v", hasMax, val)
+		}
+	})
+
+	// Case C: n1 has maxSessionTokens=100; live deletes top-level maxSessionTokens and updates limitOverrides.
+	t.Run("deleted-top-level-maxSessionTokens-reconciled", func(t *testing.T) {
+		srcPaths, err := layout.SessionPathsFor("SRC_MAX_C")
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := OpenJournal(srcPaths.JournalPath, JournalOpenOptions{
+			SessionID:    "SRC_MAX_C",
+			ArtifactsDir: srcPaths.ArtifactsDir,
+			IndexDir:     srcPaths.IndexDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta1 := makeBaseMeta("SRC_MAX_C")
+		meta1["maxSessionTokens"] = 100
+		if _, err := j.Append([]Change{
+			{ID: records.SessionMetaKey, Value: meta1},
+			{ID: records.ConversationKey("main"), Value: makeMainConv()},
+			{ID: "node:n1", Value: map[string]any{"nodeId": "n1", "parent": nil, "seq": 1, "depth": 1}},
+			{ID: "point:pt1", Value: map[string]any{"pointId": "pt1", "nodeId": "n1", "kind": "session-start"}},
+			{ID: "branch:b1", Value: map[string]any{"branchId": "b1", "head": "n1", "baseHead": "n1", "createdSeq": 1}},
+			{ID: "current", Value: map[string]any{"branchId": "b1", "head": "n1"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		meta2 := makeBaseMeta("SRC_MAX_C")
+		meta2["limitOverrides"] = map[string]any{"maxSessionTokens": 777}
+		if _, err := j.Append([]Change{{ID: records.SessionMetaKey, Value: meta2}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := ForkJournal(ForkJournalOptions{
+			Layout:          layout,
+			SourceSessionID: "SRC_MAX_C",
+			DestSessionID:   "DST_MAX_C",
+		})
+		if err != nil {
+			t.Fatalf("ForkJournal: %v", err)
+		}
+		jDst, err := OpenPinnedReadOnly(res.DestPaths.JournalPath, JournalOpenOptions{
+			SessionID:    "DST_MAX_C",
+			ArtifactsDir: res.DestPaths.ArtifactsDir,
+			IndexDir:     res.DestPaths.IndexDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer jDst.Close()
+		dstMeta := jDst.WorkingSet()[records.SessionMetaKey].(map[string]any)
+		if _, hasMax := dstMeta["maxSessionTokens"]; hasMax {
+			t.Fatalf("stale top-level maxSessionTokens MUST be deleted when absent in live meta, got %#v", dstMeta["maxSessionTokens"])
+		}
+		lo := dstMeta["limitOverrides"].(map[string]any)
+		if n, ok := util.ParseSafeNonNegInt(lo["maxSessionTokens"]); !ok || n != 777 {
+			t.Fatalf("expected limitOverrides.maxSessionTokens=777, got %#v", lo["maxSessionTokens"])
+		}
+	})
+}
+
+func TestA_P1_4_TailRepairExactMaxRecordBytesTruncatesCleanly(t *testing.T) {
+	// Helper to build a valid JSONL payload (without trailing '\n') of exact length targetLen.
+	buildExactLenLine := func(t *testing.T, seq uint64, targetLen int) []byte {
+		t.Helper()
+		prefix := fmt.Sprintf(`{"version":1,"seq":%d,"changes":[{"id":"pad","value":"`, seq)
+		suffix := `"}]}`
+		padLen := targetLen - len(prefix) - len(suffix)
+		if padLen < 0 {
+			t.Fatalf("targetLen %d too small for seq %d", targetLen, seq)
+		}
+		line := make([]byte, targetLen)
+		copy(line, prefix)
+		for i := len(prefix); i < len(prefix)+padLen; i++ {
+			line[i] = 'a'
+		}
+		copy(line[len(prefix)+padLen:], suffix)
+		if len(line) != targetLen {
+			t.Fatalf("line len = %d, want %d", len(line), targetLen)
+		}
+		if _, err := decodeLine(line, seq); err != nil {
+			t.Fatalf("constructed line must be valid JSONL: %v", err)
+		}
+		return line
+	}
+
+	// 1. Exact MaxRecordBytes unterminated tail MUST be truncated (NOT repaired by appending '\n'
+	//    into a MaxRecordBytes+1 line that would brick subsequent opens with 503 corrupt-session).
+	t.Run("exact-MaxRecordBytes-tail-truncated", func(t *testing.T) {
+		dir := t.TempDir()
+		jPath := filepath.Join(dir, "journal.jsonl")
+		j, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_TAIL_EXACT"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := j.Append([]Change{{
+			ID: records.SessionMetaKey,
+			Value: map[string]any{
+				"sessionId":          "S_TAIL_EXACT",
+				"schemaVersion":      7,
+				"rootConversationId": "main",
+				"rootProfileId":      "p_root",
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Stat(jPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origSize := origInfo.Size()
+
+		// Append exact MaxRecordBytes unterminated valid JSON line (seq 2).
+		tail := buildExactLenLine(t, 2, MaxRecordBytes)
+		f, err := os.OpenFile(jPath, os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(tail); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// OpenJournal MUST truncate the MaxRecordBytes tail cleanly back to seq 1.
+		j2, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_TAIL_EXACT"})
+		if err != nil {
+			t.Fatalf("OpenJournal on exact MaxRecordBytes tail failed: %v", err)
+		}
+		if j2.Seq() != 1 {
+			_ = j2.Close()
+			t.Fatalf("Seq after truncating exact-MaxRecordBytes tail = %d, want 1", j2.Seq())
+		}
+		if err := j2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		afterInfo, err := os.Stat(jPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterInfo.Size() != origSize {
+			t.Fatalf("file size after truncation = %d, want %d", afterInfo.Size(), origSize)
+		}
+
+		// Subsequent reopen MUST succeed cleanly (NOT 503 corrupt-session).
+		j3, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_TAIL_EXACT"})
+		if err != nil {
+			t.Fatalf("subsequent OpenJournal bricked after tail truncation: %v", err)
+		}
+		if j3.Seq() != 1 {
+			_ = j3.Close()
+			t.Fatalf("Seq on reopen = %d, want 1", j3.Seq())
+		}
+		if err := j3.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// 2. Positive boundary: MaxRecordBytes-1 unterminated valid JSON line IS repaired by appending '\n'
+	//    (total 1_048_576 bytes including '\n') and subsequent reopen succeeds with Seq == 2.
+	t.Run("MaxRecordBytes-minus-1-tail-repaired", func(t *testing.T) {
+		dir := t.TempDir()
+		jPath := filepath.Join(dir, "journal.jsonl")
+		j, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_TAIL_FIT"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := j.Append([]Change{{
+			ID: records.SessionMetaKey,
+			Value: map[string]any{
+				"sessionId":          "S_TAIL_FIT",
+				"schemaVersion":      7,
+				"rootConversationId": "main",
+				"rootProfileId":      "p_root",
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		tail := buildExactLenLine(t, 2, MaxRecordBytes-1)
+		f, err := os.OpenFile(jPath, os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write(tail); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		j2, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_TAIL_FIT"})
+		if err != nil {
+			t.Fatalf("OpenJournal on MaxRecordBytes-1 tail failed: %v", err)
+		}
+		if j2.Seq() != 2 {
+			_ = j2.Close()
+			t.Fatalf("Seq after repairing MaxRecordBytes-1 tail = %d, want 2", j2.Seq())
+		}
+		if err := j2.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		j3, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_TAIL_FIT"})
+		if err != nil {
+			t.Fatalf("reopen after MaxRecordBytes-1 repair failed: %v", err)
+		}
+		if j3.Seq() != 2 {
+			_ = j3.Close()
+			t.Fatalf("Seq on reopen = %d, want 2", j3.Seq())
+		}
+		if err := j3.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// 3. Single-line torn file (completeOffset == 0) of exact MaxRecordBytes is truncated to 0 bytes cleanly.
+	t.Run("single-line-exact-MaxRecordBytes-truncated", func(t *testing.T) {
+		dir := t.TempDir()
+		jPath := filepath.Join(dir, "journal.jsonl")
+		tail := buildExactLenLine(t, 1, MaxRecordBytes)
+		if err := os.WriteFile(jPath, tail, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		j, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_SINGLE_EXACT"})
+		if err != nil {
+			t.Fatalf("OpenJournal on single-line exact MaxRecordBytes failed: %v", err)
+		}
+		if j.Seq() != 0 {
+			_ = j.Close()
+			t.Fatalf("Seq = %d, want 0", j.Seq())
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(jPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("file size = %d, want 0", info.Size())
+		}
+	})
+}
+
+func TestA_P2_5_RemoveDirUnderLockSymlinkFallbackPreservesLiveLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX read-only parent dir EACCES fallback test")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0555 directory permissions")
+	}
+
+	root := t.TempDir()
+	realParent := filepath.Join(root, "real-parent")
+	realSub := filepath.Join(realParent, "session-dir")
+	if err := os.MkdirAll(realSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(root, "link-parent")
+	if err := os.Symlink(realParent, linkParent); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	// Access the session dir strictly through the symlinked parent (just like /tmp -> /private/tmp on macOS).
+	aliasedDir := filepath.Join(linkParent, "session-dir")
+
+	lock, err := AcquireLock(aliasedDir, DefaultLockFile, LockScopeSession, "s_sym", true)
+	if err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(realParent, 0o755)
+		_ = lock.Release()
+	})
+
+	dataFile := filepath.Join(aliasedDir, "journal.jsonl")
+	if err := os.WriteFile(dataFile, []byte("data\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockBefore, err := os.Stat(lock.LockPath())
+	if err != nil {
+		t.Fatalf("Stat live lock before RemoveDirUnderLock: %v", err)
+	}
+
+	// Make realParent read-only so os.Rename(aliasedDir, staging) fails with EACCES and forces the fallback path.
+	if err := os.Chmod(realParent, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveDirUnderLock(aliasedDir, lock); err != nil {
+		t.Fatalf("RemoveDirUnderLock fallback returned error: %v", err)
+	}
+	// Restore write bit so assertions and cleanup run cleanly.
+	if err := os.Chmod(realParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Data file MUST have been removed, while the live .lock file MUST NEVER have been unlinked!
+	if _, err := os.Stat(dataFile); !stderrors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dataFile removed in fallback path, got err=%v", err)
+	}
+	lockAfter, err := os.Stat(lock.LockPath())
+	if err != nil {
+		t.Fatalf("live .lock file was unlinked during symlinked fallback removal: %v", err)
+	}
+	if !os.SameFile(lockBefore, lockAfter) {
+		t.Fatalf("live .lock inode changed during fallback removal")
+	}
+}
+
+func TestA_P2_9_OpenReadOnlySharedExported(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.jsonl")
+	if err := os.WriteFile(path, []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := OpenReadOnlyShared(path)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyShared: %v", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil || string(data) != "hello\n" {
+		t.Fatalf("unexpected read from OpenReadOnlyShared: %q err=%v", string(data), err)
+	}
+
+	if _, err := OpenReadOnlyShared(filepath.Join(dir, "missing.jsonl")); !stderrors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for missing file, got %v", err)
+	}
+}

@@ -251,9 +251,14 @@ type AssembleRequestInput struct {
 	TrailingMessages    []map[string]any
 	CustomInstructions  string
 	ArtifactsDir        string
-	Journal             *storage.Journal
-	BranchID            string
-	CalibrationRatio    float64
+	// SkipImageHydration defers loading offloaded image artifacts from ArtifactsDir so budget
+	// computation, compaction prefix fitting, and locked request assembly perform ZERO disk I/O
+	// under SessionCore.mu; callers hydrate the returned request messages unlocked via
+	// HydrateModelMessages before RunModelAttempt.
+	SkipImageHydration bool
+	Journal            *storage.Journal
+	BranchID           string
+	CalibrationRatio   float64
 }
 
 // AssembleModelRequest assembles the exact wire.ModelRequest (8-layer system prompt, compacted
@@ -414,12 +419,19 @@ func AssembleModelRequest(input AssembleRequestInput) (wire.ModelRequest, Contex
 
 	projected := ProjectEffectiveMessages(input.RawMessages, input.CompactionView, stagedEvents)
 	supportsImage := tools.ModelSupportsImage(entry)
-	wireMsgs, err := ProjectMessagesForModel(projected, input.ArtifactsDir, supportsImage, modelKey, bindingHash)
+	projOpts := ProjectOptions{
+		ArtifactsDir:           input.ArtifactsDir,
+		SupportsImage:          supportsImage,
+		SkipImageHydration:     input.SkipImageHydration,
+		ActiveModelKey:         modelKey,
+		ActiveModelBindingHash: bindingHash,
+	}
+	wireMsgs, err := ProjectMessagesForModelWithOptions(projected, projOpts)
 	if err != nil {
 		return wire.ModelRequest{}, ContextBudgetProjection{}, err
 	}
 	if len(input.SchedulingMessages) > 0 {
-		schedProjected, err := ProjectMessagesForModel(input.SchedulingMessages, input.ArtifactsDir, supportsImage, modelKey, bindingHash)
+		schedProjected, err := ProjectMessagesForModelWithOptions(input.SchedulingMessages, projOpts)
 		if err != nil {
 			return wire.ModelRequest{}, ContextBudgetProjection{}, err
 		}
@@ -429,7 +441,7 @@ func AssembleModelRequest(input AssembleRequestInput) (wire.ModelRequest, Contex
 		wireMsgs = AppendLayer7Notices(wireMsgs, input.Layer7Notices)
 	}
 	if len(input.TrailingMessages) > 0 {
-		trailingProjected, err := ProjectMessagesForModel(input.TrailingMessages, input.ArtifactsDir, supportsImage, modelKey, bindingHash)
+		trailingProjected, err := ProjectMessagesForModelWithOptions(input.TrailingMessages, projOpts)
 		if err != nil {
 			return wire.ModelRequest{}, ContextBudgetProjection{}, err
 		}

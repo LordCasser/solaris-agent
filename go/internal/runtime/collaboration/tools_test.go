@@ -1219,7 +1219,8 @@ func TestP0_1_And_P2_3_SpawnPanicWhitespaceModelAndSendArgsErrors(t *testing.T) 
 		t.Fatalf("empty model means omitted/inherit and should pass, got %v", err)
 	}
 
-	// P2-3b: ParseSendArgs rejects non-string and invalid artifactRefs elements with 400 invalid-arguments.
+	// P2-3b: ParseSendArgs rejects non-string artifactRefs elements with 400 invalid-arguments,
+	// and malformed artifactRef strings with 400 invalid-input (per conversation-delegation spec).
 	_, err := ParseSendArgs(map[string]any{
 		"targetId":     "c1",
 		"content":      "hello",
@@ -1232,7 +1233,7 @@ func TestP0_1_And_P2_3_SpawnPanicWhitespaceModelAndSendArgsErrors(t *testing.T) 
 		"content":      "hello",
 		"artifactRefs": []any{"not-a-valid-artifact-ref"},
 	})
-	assertServiceErrorCode(t, err, "invalid-arguments", 400)
+	assertServiceErrorCode(t, err, "invalid-input", 400)
 
 	// P0-1: Panicking ResolveSpawnFn translates into spawn-resolution-failed error and releases spawn reservation!
 	var shouldPanic atomic.Bool
@@ -1278,4 +1279,715 @@ func TestP0_1_And_P2_3_SpawnPanicWhitespaceModelAndSendArgsErrors(t *testing.T) 
 	if spawnRes.ConversationID != "child-1" {
 		t.Fatalf("unexpected spawn result: %+v", spawnRes)
 	}
+}
+
+// ==================== Wave 2B Verified Fixes ====================
+
+func TestApplyBindingBehaviorsCanonicalAndLegacyTypes(t *testing.T) {
+	env := newCollabTestEnv(t, collabEnvOpts{})
+	prof := env.snap.ProfileMap["worker"]
+	providers := env.snap.ProviderMap
+
+	base := map[string]any{
+		"model":             "p/m1",
+		"effort":            "medium",
+		"maxOutputTokens":   uint64(2048),
+		"instructionPreset": "strict",
+		"settlePreset":      "goal",
+		"tools":             []string{"read_data"},
+		"allowAskUser":      true,
+		"loadedSkills":      []string{"sk_a"},
+		"turnDurationMs":    uint64(30_000),
+	}
+
+	// 1. Canonical types emitted by execution.ReducedBehaviorSet.ToBehaviors():
+	//    model (m1 -> m2 clears incompatible "medium" effort to nil), instructions (custom deletes preset),
+	//    settlePolicy (preset: nil preserves EXPLICIT nil!), skills ([]any deep-cloned),
+	//    timeout (turnDurationMs: nil preserves EXPLICIT nil!), tools (nil deletes), allowAskUser (false).
+	out1 := ApplyBindingBehaviors(base, []map[string]any{
+		{"type": "model", "model": "p/m2"},
+		{"type": "instructions", "instructions": "custom prompt"},
+		{"type": "settlePolicy", "preset": nil},
+		{"type": "skills", "skills": []any{"sk_a", "sk_b"}},
+		{"type": "timeout", "turnDurationMs": nil},
+		{"type": "tools", "tools": nil},
+		{"type": "allowAskUser", "allowAskUser": false},
+	}, prof, providers)
+
+	if strField(out1, "model") != "p/m2" {
+		t.Fatalf("expected model=p/m2, got %v", out1["model"])
+	}
+	if effVal, hasEff := out1["effort"]; !hasEff || effVal != nil {
+		t.Fatalf("expected cross-model incompatible effort cleared to explicit nil, got present=%v val=%#v", hasEff, effVal)
+	}
+	if _, hasPreset := out1["instructionPreset"]; hasPreset {
+		t.Fatalf("expected custom instructions to delete instructionPreset, got %v", out1["instructionPreset"])
+	}
+	if strField(out1, "instructions") != "custom prompt" {
+		t.Fatalf("expected instructions='custom prompt', got %v", out1["instructions"])
+	}
+	if spVal, hasSP := out1["settlePreset"]; !hasSP || spVal != nil {
+		t.Fatalf("settlePolicy(preset:nil) MUST store explicit settlePreset=nil (not delete), got present=%v val=%#v", hasSP, spVal)
+	}
+	if tdVal, hasTD := out1["turnDurationMs"]; !hasTD || tdVal != nil {
+		t.Fatalf("timeout(turnDurationMs:nil) MUST store explicit turnDurationMs=nil (not delete), got present=%v val=%#v", hasTD, tdVal)
+	}
+	if _, hasTools := out1["tools"]; hasTools {
+		t.Fatalf("tools(nil) should delete tools key, got %v", out1["tools"])
+	}
+	if allow, _ := out1["allowAskUser"].(bool); allow {
+		t.Fatalf("expected allowAskUser=false")
+	}
+	if skills := extractStringSlice(out1["loadedSkills"]); !slices.Equal(skills, []string{"sk_a", "sk_b"}) {
+		t.Fatalf("expected loadedSkills=[sk_a sk_b], got %v", skills)
+	}
+
+	// 2. Canonical instructions(preset) deletes custom instructions; instructions(preset:nil) clears preset;
+	//    settlePolicy(preset:string), timeout(turnDurationMs:uint), skills([]string{}) & maxOutputTokens(nil).
+	out2 := ApplyBindingBehaviors(out1, []map[string]any{
+		{"type": "instructions", "preset": "strict"},
+		{"type": "settlePolicy", "preset": "audit"},
+		{"type": "timeout", "turnDurationMs": uint64(45_000)},
+		{"type": "skills", "skills": []string{}},
+		{"type": "effort", "effort": "high"},
+		{"type": "maxOutputTokens", "maxOutputTokens": nil},
+	}, prof, providers)
+
+	if strField(out2, "instructionPreset") != "strict" {
+		t.Fatalf("expected instructionPreset=strict, got %v", out2["instructionPreset"])
+	}
+	if _, hasInst := out2["instructions"]; hasInst {
+		t.Fatalf("expected instructionPreset to delete custom instructions, got %v", out2["instructions"])
+	}
+	if strField(out2, "settlePreset") != "audit" {
+		t.Fatalf("expected settlePreset=audit, got %v", out2["settlePreset"])
+	}
+	if td, ok := util.ParseSafeNonNegInt(out2["turnDurationMs"]); !ok || td != 45_000 {
+		t.Fatalf("expected turnDurationMs=45000, got %v", out2["turnDurationMs"])
+	}
+	if skills, ok := out2["loadedSkills"].([]string); !ok || len(skills) != 0 {
+		t.Fatalf("expected empty non-nil []string loadedSkills, got %#v", out2["loadedSkills"])
+	}
+	if strField(out2, "effort") != "high" {
+		t.Fatalf("expected effort=high, got %v", out2["effort"])
+	}
+	if _, hasMax := out2["maxOutputTokens"]; hasMax {
+		t.Fatalf("expected maxOutputTokens deleted when profile has no cap, got %v", out2["maxOutputTokens"])
+	}
+
+	// 3. Clearing instructions preset / custom instructions via canonical nil + legacy alias parity.
+	out3 := ApplyBindingBehaviors(out2, []map[string]any{
+		{"type": "instructions", "preset": nil},
+		{"type": "settlePreset", "preset": nil},
+		{"type": "turnDurationMs", "turnDurationMs": nil},
+	}, prof, providers)
+	if _, hasPreset := out3["instructionPreset"]; hasPreset {
+		t.Fatalf("expected instructions(preset:nil) to delete instructionPreset")
+	}
+	if spVal, hasSP := out3["settlePreset"]; !hasSP || spVal != nil {
+		t.Fatalf("legacy settlePreset(preset:nil) MUST preserve explicit nil, got present=%v val=%#v", hasSP, spVal)
+	}
+	if tdVal, hasTD := out3["turnDurationMs"]; !hasTD || tdVal != nil {
+		t.Fatalf("legacy turnDurationMs(nil) MUST preserve explicit nil, got present=%v val=%#v", hasTD, tdVal)
+	}
+}
+
+func TestPrepareConversationLockedMaxDepthCeiling(t *testing.T) {
+	env := newCollabTestEnv(t, collabEnvOpts{maxDepth: 3, maxOpenChildren: 8})
+
+	err := env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		// Root main: depth=0, remainingDepth=3, maxDepthCeiling=3.
+		// Child c1 (worker, ownMaxDepth=2): depth=1, remainingDepth=2, maxDepthCeiling=min(3, 1+2)=3.
+		c1, err := PrepareConversationLocked(st, CreateConversationOptions{
+			ConversationID: "c1",
+			ParentID:       "main",
+			ProfileID:      "worker",
+		}, true, nil, nil)
+		if err != nil {
+			return fmt.Errorf("prepare c1: %w", err)
+		}
+		if d, _ := util.ParseSafeNonNegInt(c1["depth"]); d != 1 {
+			t.Fatalf("c1 depth=%d, want 1", d)
+		}
+		if r, _ := util.ParseSafeNonNegInt(c1["remainingDepth"]); r != 2 {
+			t.Fatalf("c1 remainingDepth=%d, want 2", r)
+		}
+		if ceil, _ := util.ParseSafeNonNegInt(c1["maxDepthCeiling"]); ceil != 3 {
+			t.Fatalf("c1 maxDepthCeiling=%d, want 3 (min(parentCeiling=3, depth+rem=3))", ceil)
+		}
+		if _, err := env.core.CommitWithTimelineLocked(st, []storage.Change{
+			{ID: records.ConversationKey("c1"), Value: c1},
+		}, host.CommitOptions{}); err != nil {
+			return err
+		}
+
+		// Grandchild c2 under c1 (worker, ownMaxDepth=2): depth=2, remainingDepth=1, maxDepthCeiling=min(3, 2+1)=3.
+		c2, err := PrepareConversationLocked(st, CreateConversationOptions{
+			ConversationID: "c2",
+			ParentID:       "c1",
+			ProfileID:      "worker",
+		}, true, nil, nil)
+		if err != nil {
+			return fmt.Errorf("prepare c2: %w", err)
+		}
+		if d, _ := util.ParseSafeNonNegInt(c2["depth"]); d != 2 {
+			t.Fatalf("c2 depth=%d, want 2", d)
+		}
+		if r, _ := util.ParseSafeNonNegInt(c2["remainingDepth"]); r != 1 {
+			t.Fatalf("c2 remainingDepth=%d, want 1", r)
+		}
+		if ceil, _ := util.ParseSafeNonNegInt(c2["maxDepthCeiling"]); ceil != 3 {
+			t.Fatalf("c2 maxDepthCeiling=%d, want 3 (NOT raw remainingDepth=1!)", ceil)
+		}
+
+		// Capped child under main with remainingDepthCap=0: depth=1, remainingDepth=0, maxDepthCeiling=min(3, 1+0)=1.
+		zeroCap := uint64(0)
+		cCap, err := PrepareConversationLocked(st, CreateConversationOptions{
+			ConversationID: "c-cap",
+			ParentID:       "main",
+			ProfileID:      "worker",
+		}, true, &zeroCap, nil)
+		if err != nil {
+			return fmt.Errorf("prepare c-cap: %w", err)
+		}
+		if ceil, _ := util.ParseSafeNonNegInt(cCap["maxDepthCeiling"]); ceil != 1 {
+			t.Fatalf("c-cap maxDepthCeiling=%d, want 1 (min(3, 1+0))", ceil)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("TestPrepareConversationLockedMaxDepthCeiling: %v", err)
+	}
+}
+
+func TestConfigureWave2BQueueProjectionUnwindDrainAndIdleFolding(t *testing.T) {
+	env := newCollabTestEnv(t, collabEnvOpts{maxOpenChildren: 12})
+	env.seedConversation("c-act", "main", "worker", "persistent", records.LifecycleActive, "t-act")
+	env.seedConversation("c-unwind-idle", "main", "worker", "persistent", records.LifecycleIdle, "")
+	env.seedConversation("c-idle-backlog", "main", "worker", "persistent", records.LifecycleIdle, "")
+	env.seedConversation("c-idle-fold", "main", "worker", "persistent", records.LifecycleIdle, "")
+
+	stamp := util.NowISO()
+
+	// 1. Active queue projection: interrupt BEFORE steer priority + delta behaviors (NOT blind nextBinding clobber!),
+	//    and persisted pdRec carries BOTH top-level "behaviors" and "reduced.behaviors".
+	err := env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		_, err := env.core.CommitWithTimelineLocked(st, []storage.Change{
+			{
+				// Earlier steer (seq 1) with stale nextBinding referencing p/m1 + effort high!
+				ID: records.PendingDirectiveKey("c-act", "pd-steer-1"),
+				Value: map[string]any{
+					"requestId":      "pd-steer-1",
+					"conversationId": "c-act",
+					"control":        "steer",
+					"status":         string(records.PendingDirectiveQueued),
+					"order":          uint64(1),
+					"sequence":       uint64(1),
+					"behaviors":      []any{map[string]any{"type": "effort", "effort": "high"}},
+					"nextBinding":    map[string]any{"model": "p/m1", "effort": "high"},
+					"createdAt":      stamp,
+				},
+			},
+			{
+				// Later interrupt (seq 2) switching model to p/m2!
+				// Because interrupt runs BEFORE steer, effective projected binding is (model: p/m2, effort: high)!
+				ID: records.PendingDirectiveKey("c-act", "pd-int-2"),
+				Value: map[string]any{
+					"requestId":      "pd-int-2",
+					"conversationId": "c-act",
+					"control":        "interrupt",
+					"status":         string(records.PendingDirectiveQueued),
+					"order":          uint64(2),
+					"sequence":       uint64(2),
+					"behaviors":      []any{map[string]any{"type": "model", "model": "p/m2"}},
+					"nextBinding":    map[string]any{"model": "p/m2"},
+					"createdAt":      stamp,
+				},
+			},
+		}, host.CommitOptions{})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed active queue: %v", err)
+	}
+
+	// Patch ONLY maxOutputTokens -> projected model MUST be p/m2 (from interrupt) and effort MUST be high (from steer)!
+	resAct, err := ExecuteConfigure(t.Context(), env.core, nil, "c-act", definitions.ConversationConfigurePatch{
+		MaxOutputTokens: definitions.Set(uint64(4096)),
+	}, "")
+	if err != nil {
+		t.Fatalf("ExecuteConfigure active: %v", err)
+	}
+	if resAct.Applied != "queued" || resAct.Model != "p/m2" || resAct.Effort != "high" {
+		t.Fatalf("expected interrupt-before-steer delta projection (model=p/m2, effort=high), got %+v", resAct)
+	}
+	// Verify newly queued active steer pdRec persisted top-level "behaviors" as well as "reduced.behaviors"!
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		pds := LoadQueuedPendingDirectives(st.Journal.WorkingSet(), "c-act")
+		var cfgPD map[string]any
+		for _, pd := range pds {
+			if id := strField(pd, "requestId"); id != "pd-steer-1" && id != "pd-int-2" {
+				cfgPD = pd
+			}
+		}
+		if cfgPD == nil {
+			t.Fatalf("expected newly queued configure pending-directive on c-act")
+		}
+		if top := extractBehaviorList(cfgPD["behaviors"]); len(top) != 1 || strField(top[0], "type") != "maxOutputTokens" {
+			t.Fatalf("expected top-level behaviors persisted on active steer pdRec, got %#v", cfgPD["behaviors"])
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify active pdRec: %v", err)
+	}
+
+	// 2. Idle unwinding driver wait: when lifecycle == idle && driverRunning == true, ExecuteConfigure
+	//    MUST wait unlocked via WaitDriverStopped before retrying and applying immediately!
+	var unwinding atomic.Bool
+	unwinding.Store(true)
+	var waitCalls atomic.Int32
+	unwindHooks := &CollaborationHost{
+		IsDriverRunning: func(cid string) bool {
+			return cid == "c-unwind-idle" && unwinding.Load()
+		},
+		WaitDriverStopped: func(_ context.Context, cid string) error {
+			if cid == "c-unwind-idle" {
+				waitCalls.Add(1)
+				unwinding.Store(false)
+			}
+			return nil
+		},
+	}
+	resUnwind, err := ExecuteConfigure(t.Context(), env.core, unwindHooks, "c-unwind-idle", definitions.ConversationConfigurePatch{
+		Model: "p/m2",
+	}, "")
+	if err != nil {
+		t.Fatalf("ExecuteConfigure idle unwind: %v", err)
+	}
+	if waitCalls.Load() != 1 || resUnwind.Applied != "immediate" || resUnwind.Lifecycle != "idle" || resUnwind.Model != "p/m2" {
+		t.Fatalf("expected WaitDriverStopped called once then immediate idle apply, got waits=%d res=%+v", waitCalls.Load(), resUnwind)
+	}
+
+	// 3. Idle backlog with top-level-behaviors message directive: queues config followUp with top-level "behaviors"
+	//    AND schedules ScheduleDrain strictly unlocked!
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		_, err := env.core.CommitWithTimelineLocked(st, []storage.Change{{
+			ID: records.PendingDirectiveKey("c-idle-backlog", "pd-msg-top"),
+			Value: map[string]any{
+				"requestId":      "pd-msg-top",
+				"conversationId": "c-idle-backlog",
+				"control":        "followUp",
+				"status":         string(records.PendingDirectiveQueued),
+				"order":          uint64(1),
+				"sequence":       uint64(1),
+				// Top-level behaviors ONLY (as written by execution/driver_control.go), no "reduced"!
+				"behaviors": []any{map[string]any{"type": "message", "content": "queued hello"}},
+				"createdAt": stamp,
+			},
+		}}, host.CommitOptions{})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed idle backlog: %v", err)
+	}
+	var drainedCIDs []string
+	drainHooks := &CollaborationHost{
+		ScheduleDrain: func(cid string) { drainedCIDs = append(drainedCIDs, cid) },
+	}
+	resBacklog, err := ExecuteConfigure(t.Context(), env.core, drainHooks, "c-idle-backlog", definitions.ConversationConfigurePatch{
+		Model: "p/m2",
+	}, "")
+	if err != nil {
+		t.Fatalf("ExecuteConfigure idle backlog: %v", err)
+	}
+	if resBacklog.Applied != "queued" || len(drainedCIDs) != 1 || drainedCIDs[0] != "c-idle-backlog" {
+		t.Fatalf("expected queued followUp + ScheduleDrain(c-idle-backlog), got res=%+v drained=%v", resBacklog, drainedCIDs)
+	}
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		pds := LoadQueuedPendingDirectives(st.Journal.WorkingSet(), "c-idle-backlog")
+		if len(pds) != 2 {
+			t.Fatalf("expected 2 queued directives on c-idle-backlog, got %d", len(pds))
+		}
+		if top := extractBehaviorList(pds[1]["behaviors"]); len(top) != 1 || strField(top[0], "type") != "model" {
+			t.Fatalf("expected top-level behaviors persisted on idle followUp pdRec, got %#v", pds[1]["behaviors"])
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify idle followUp pdRec: %v", err)
+	}
+
+	// 4. Idle FIFO folding: replays delta behaviors + bindingFallback (NOT stale nextBinding clobber),
+	//    reads maxSessionTokens from BOTH behaviors and nextMaxSessionTokens, and syncs BOTH
+	//    session:meta.limitOverrides["maxSessionTokens"] AND st.LimitOverrides["maxSessionTokens"]!
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		_, err := env.core.CommitWithTimelineLocked(st, []storage.Change{
+			{
+				ID: records.PendingDirectiveKey("c-idle-fold", "pd-f1"),
+				Value: map[string]any{
+					"requestId":      "pd-f1",
+					"conversationId": "c-idle-fold",
+					"control":        "followUp",
+					"status":         string(records.PendingDirectiveQueued),
+					"order":          uint64(1),
+					"sequence":       uint64(1),
+					"behaviors": []any{
+						map[string]any{"type": "model", "model": "p/m2"},
+						map[string]any{"type": "maxSessionTokens", "maxSessionTokens": uint64(7777)},
+					},
+					"createdAt": stamp,
+				},
+			},
+			{
+				ID: records.PendingDirectiveKey("c-idle-fold", "pd-f2"),
+				Value: map[string]any{
+					"requestId":      "pd-f2",
+					"conversationId": "c-idle-fold",
+					"control":        "followUp",
+					"status":         string(records.PendingDirectiveQueued),
+					"order":          uint64(2),
+					"sequence":       uint64(2),
+					"behaviors":      []any{map[string]any{"type": "effort", "effort": "high"}},
+					// Deliberately stale nextBinding claiming model=p/m1: delta replay MUST keep model=p/m2!
+					"nextBinding": map[string]any{"model": "p/m1", "effort": "high"},
+					"createdAt":   stamp,
+				},
+			},
+		}, host.CommitOptions{})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed idle fold: %v", err)
+	}
+	resFold, err := ExecuteConfigure(t.Context(), env.core, nil, "c-idle-fold", definitions.ConversationConfigurePatch{
+		MaxOutputTokens: definitions.Set(uint64(2048)),
+	}, "")
+	if err != nil {
+		t.Fatalf("ExecuteConfigure idle fold: %v", err)
+	}
+	if resFold.Applied != "immediate" || resFold.Model != "p/m2" || resFold.Effort != "high" {
+		t.Fatalf("expected delta fold keeping model=p/m2 + effort=high, got %+v", resFold)
+	}
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		meta := st.Journal.WorkingSet()[records.SessionMetaKey].(map[string]any)
+		if n, ok := util.ParseSafeNonNegInt(meta["maxSessionTokens"]); !ok || n != 7777 {
+			t.Fatalf("expected session:meta.maxSessionTokens=7777, got %v", meta["maxSessionTokens"])
+		}
+		lo := meta["limitOverrides"].(map[string]any)
+		if n, ok := util.ParseSafeNonNegInt(lo["maxSessionTokens"]); !ok || n != 7777 {
+			t.Fatalf("expected session:meta.limitOverrides.maxSessionTokens=7777, got %v", lo["maxSessionTokens"])
+		}
+		if st.LimitOverrides["maxSessionTokens"] == nil || *st.LimitOverrides["maxSessionTokens"] != 7777 {
+			t.Fatalf("expected st.LimitOverrides[maxSessionTokens]=7777, got %v", st.LimitOverrides["maxSessionTokens"])
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify idle fold maxSessionTokens sync: %v", err)
+	}
+}
+
+func TestAskInheritsToolsAndRejectsNullOptionals(t *testing.T) {
+	// Explicit JSON null on non-nullable optional fields model/effort -> 400 invalid-arguments.
+	for _, field := range []string{"model", "effort"} {
+		_, err := ParseAskArgs(map[string]any{
+			"targetId": "c-open",
+			"question": "status?",
+			field:      nil,
+		})
+		assertServiceErrorCode(t, err, "invalid-arguments", 400)
+	}
+
+	env := newCollabTestEnv(t, collabEnvOpts{})
+	env.setMainActive("t-main")
+	env.seedConversation("c-open", "main", "worker", "persistent", records.LifecycleIdle, "")
+
+	args, err := ParseAskArgs(map[string]any{
+		"targetId": "c-open",
+		"question": "what tools are mounted?",
+	})
+	if err != nil {
+		t.Fatalf("ParseAskArgs: %v", err)
+	}
+	if _, err := ExecuteAsk(t.Context(), env.core, env.wg, "main", args, nil); err != nil {
+		t.Fatalf("ExecuteAsk: %v", err)
+	}
+
+	env.proto.mu.Lock()
+	defer env.proto.mu.Unlock()
+	if len(env.proto.requests) == 0 {
+		t.Fatalf("expected at least 1 model request from ExecuteAsk")
+	}
+	req := env.proto.requests[len(env.proto.requests)-1]
+	if len(req.Tools) == 0 || req.ToolChoice != "none" {
+		t.Fatalf("ExecuteAsk MUST use SidebandToolsInherit (non-empty Tools + tool_choice=none), got tools=%d toolChoice=%q", len(req.Tools), req.ToolChoice)
+	}
+}
+
+func TestObserveDeferObservedCommitNullArgsAndActiveHeadlineJSON(t *testing.T) {
+	// 1. ParseObserveArgs rejects explicit JSON null for non-nullable optional fields.
+	for _, field := range []string{"conversationIds", "wait", "timeoutMs"} {
+		_, err := ParseObserveArgs(map[string]any{field: nil})
+		assertServiceErrorCode(t, err, "invalid-arguments", 400)
+	}
+
+	// 2. ObserveItem JSON marshaling:
+	//    - No TaskBoard -> omits activeHeadline AND taskBoard;
+	//    - Visible TaskBoard with NO in_progress item -> includes "activeHeadline": null!
+	//    - Visible TaskBoard WITH in_progress item -> includes "activeHeadline": "<title>".
+	env := newCollabTestEnv(t, collabEnvOpts{})
+	env.setMainActive("t-main")
+	env.seedConversation("c-noboard", "main", "worker", "persistent", records.LifecycleIdle, "")
+	env.seedConversation("c-pending-board", "main", "worker", "persistent", records.LifecycleIdle, "")
+	env.seedConversation("c-active-board", "main", "worker", "persistent", records.LifecycleIdle, "")
+
+	stamp := util.NowISO()
+	err := env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		bPend, err := taskboard.BuildInitialTaskBoard("c-pending-board", []map[string]any{
+			{"id": "k1", "title": "Not started yet", "status": "pending"},
+		}, 10, st.Journal.Seq()+1, stamp)
+		if err != nil {
+			return err
+		}
+		bAct, err := taskboard.BuildInitialTaskBoard("c-active-board", []map[string]any{
+			{"id": "k1", "title": "Active task", "status": "in_progress"},
+		}, 10, st.Journal.Seq()+1, stamp)
+		if err != nil {
+			return err
+		}
+		_, err = env.core.CommitWithTimelineLocked(st, []storage.Change{
+			taskboard.BoardChange(bPend),
+			taskboard.BoardChange(bAct),
+		}, host.CommitOptions{})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed boards: %v", err)
+	}
+
+	resSnap, err := ExecuteObserve(t.Context(), env.core, env.wg, ObserveOptions{
+		CallerID: "main",
+	}, ObserveArgs{
+		ConversationIDs: []string{"c-noboard", "c-pending-board", "c-active-board"},
+		Wait:            false,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteObserve boards: %v", err)
+	}
+	rawBytes, err := util.MarshalNoEscape(resSnap)
+	if err != nil {
+		t.Fatalf("marshal ObserveResult: %v", err)
+	}
+	var decoded struct {
+		Conversations []map[string]any `json:"conversations"`
+	}
+	if err := json.Unmarshal(rawBytes, &decoded); err != nil {
+		t.Fatalf("unmarshal ObserveResult: %v", err)
+	}
+	byID := make(map[string]map[string]any, len(decoded.Conversations))
+	for _, c := range decoded.Conversations {
+		byID[strField(c, "conversationId")] = c
+	}
+	if _, hasAH := byID["c-noboard"]["activeHeadline"]; hasAH {
+		t.Fatalf("expected activeHeadline omitted when no task board visible, got %#v", byID["c-noboard"])
+	}
+	if _, hasTB := byID["c-noboard"]["taskBoard"]; hasTB {
+		t.Fatalf("expected taskBoard omitted when no task board visible")
+	}
+	if ahVal, hasAH := byID["c-pending-board"]["activeHeadline"]; !hasAH || ahVal != nil {
+		t.Fatalf("expected explicit activeHeadline: null when visible board has no in_progress item, got present=%v val=%#v", hasAH, ahVal)
+	}
+	if ahVal, _ := byID["c-active-board"]["activeHeadline"].(string); ahVal != "Active task" {
+		t.Fatalf("expected activeHeadline='Active task', got %#v", byID["c-active-board"]["activeHeadline"])
+	}
+
+	// 3. DeferObservedCommit: true returns ObservedChanges WITHOUT committing observedByDelegator prematurely!
+	env.seedConversation("c-del-done", "main", "worker", "persistent", records.LifecycleIdle, "")
+	tDone := "t-done-defer"
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		_, err := env.core.CommitWithTimelineLocked(st, []storage.Change{
+			{
+				ID: records.TurnKey("c-del-done", tDone),
+				Value: records.TurnRecord{
+					TurnID:         tDone,
+					ConversationID: "c-del-done",
+					RequestID:      "req-done",
+					BranchID:       "b1",
+					Status:         "completed",
+					StartedAt:      stamp,
+					FinishedAt:     stamp,
+					CreatedAt:      stamp,
+				},
+			},
+			{
+				ID: records.DelegationKey("del-defer-1"),
+				Value: records.DelegationRecord{
+					DelegationRef:           "del-defer-1",
+					Kind:                    records.DelegationKindDelegate,
+					DelegatorConversationID: "main",
+					DelegatorTurnID:         "t-main",
+					TargetConversationID:    "c-del-done",
+					TargetTurnID:            &tDone,
+					Status:                  records.DelegationStatusCompleted,
+					CreatedAt:               stamp,
+					SettledAt:               &stamp,
+				},
+			},
+		}, host.CommitOptions{})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed deferred delegation: %v", err)
+	}
+
+	// Immediate snapshot with DeferObservedCommit=true.
+	resDeferImm, err := ExecuteObserve(t.Context(), env.core, env.wg, ObserveOptions{
+		CallerID:            "main",
+		CallerTurnID:        "t-main",
+		DeferObservedCommit: true,
+	}, ObserveArgs{
+		ConversationIDs: []string{"c-del-done"},
+		Wait:            false,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteObserve deferred immediate: %v", err)
+	}
+	if len(resDeferImm.ObservedChanges) != 1 || resDeferImm.ObservedChanges[0].ID != records.DelegationKey("del-defer-1") {
+		t.Fatalf("expected 1 deferred ObservedChange for del-defer-1, got %+v", resDeferImm.ObservedChanges)
+	}
+	// Verify journal still has observedByDelegator == false (not prematurely committed)!
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		d := st.Journal.WorkingSet()[records.DelegationKey("del-defer-1")].(map[string]any)
+		if obs, _ := d["observedByDelegator"].(bool); obs {
+			t.Fatalf("DeferObservedCommit=true MUST NOT commit observedByDelegator prematurely!")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify deferred immediate: %v", err)
+	}
+
+	// Wait path with DeferObservedCommit=true.
+	resDeferWait, err := ExecuteObserve(t.Context(), env.core, env.wg, ObserveOptions{
+		CallerID:            "main",
+		CallerTurnID:        "t-main",
+		DeferObservedCommit: true,
+	}, ObserveArgs{
+		ConversationIDs: []string{"c-del-done"},
+		Wait:            true,
+		TimeoutMS:       1_000,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteObserve deferred wait: %v", err)
+	}
+	if resDeferWait.Reason != ObserveReasonSettled || len(resDeferWait.ObservedChanges) != 1 {
+		t.Fatalf("expected settled with 1 deferred ObservedChange, got reason=%q changes=%d", resDeferWait.Reason, len(resDeferWait.ObservedChanges))
+	}
+	err = env.core.WithState(t.Context(), func(st *host.SessionState) error {
+		d := st.Journal.WorkingSet()[records.DelegationKey("del-defer-1")].(map[string]any)
+		if obs, _ := d["observedByDelegator"].(bool); obs {
+			t.Fatalf("DeferObservedCommit=true on wait path MUST NOT commit observedByDelegator prematurely!")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify deferred wait: %v", err)
+	}
+}
+
+func TestSpawnSessionClosedParentFallbackAndTaskBoardDisabled(t *testing.T) {
+	// 1. Session closed while ResolveSpawn runs unlocked -> MUST return 503 session-closed (NOT 499 cancelled)!
+	startedResolve := make(chan struct{})
+	envClose := newCollabTestEnv(t, collabEnvOpts{
+		resolveSpawn: func(ctx context.Context, _ definitions.SpawnResolveContext) (*definitions.SpawnResolution, error) {
+			close(startedResolve)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	envClose.setMainActive("t-main-close")
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := ExecuteSpawn(t.Context(), envClose.core, envClose.wg, nil, "main", "t-main-close", "call-sp-close", SpawnArgs{
+			ConversationID: "child-closed-race",
+			ProfileID:      "worker",
+		})
+		errCh <- err
+	}()
+	<-startedResolve
+	envClose.core.FinalizeClosed()
+	raceErr := <-errCh
+	assertServiceErrorCode(t, raceErr, "session-closed", 503)
+
+	// 2. Parent's persisted activeBinding became stale after updateSurface (retired model + unsupported effort):
+	//    ResolveSpawn MUST receive fallback-resolved live ParentModel & ParentEffort!
+	var observedParentModel string
+	var observedParentEffort string
+	envFB := newCollabTestEnv(t, collabEnvOpts{
+		resolveSpawn: func(_ context.Context, spawnCtx definitions.SpawnResolveContext) (*definitions.SpawnResolution, error) {
+			observedParentModel = spawnCtx.ParentModel
+			observedParentEffort = spawnCtx.ParentEffort
+			return nil, nil
+		},
+	})
+	envFB.setMainActive("t-main-fb")
+	err := envFB.core.WithState(t.Context(), func(st *host.SessionState) error {
+		mainConv := cloneMap(st.GetConversation("main"))
+		mainConv["activeBinding"] = map[string]any{
+			"model":        "p/retired-model",
+			"effort":       "max",
+			"allowAskUser": false,
+			"loadedSkills": []string{"sk_a"},
+		}
+		_, err := envFB.core.CommitWithTimelineLocked(st, []storage.Change{
+			{ID: records.ConversationKey("main"), Value: mainConv},
+		}, host.CommitOptions{})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed stale parent binding: %v", err)
+	}
+	if _, err := ExecuteSpawn(t.Context(), envFB.core, envFB.wg, nil, "main", "t-main-fb", "call-sp-fb", SpawnArgs{
+		ConversationID: "child-fb",
+		ProfileID:      "worker",
+	}); err != nil {
+		t.Fatalf("ExecuteSpawn with stale parent binding: %v", err)
+	}
+	// Root profile default model is p/m1 (no DefaultEffort -> empty fallback effort).
+	if observedParentModel != "p/m1" || observedParentEffort != "" {
+		t.Fatalf("expected fallback ParentModel=p/m1 ParentEffort='', got model=%q effort=%q", observedParentModel, observedParentEffort)
+	}
+
+	// 3. TaskBoard-disabled child profile (`ephemeral_worker` has TaskBoard == nil) with non-empty
+	//    initialTasks from ResolveSpawn -> MUST reject with 400 invalid-input (task-board-disabled)!
+	envNoTB := newCollabTestEnv(t, collabEnvOpts{
+		resolveSpawn: func(_ context.Context, _ definitions.SpawnResolveContext) (*definitions.SpawnResolution, error) {
+			return &definitions.SpawnResolution{
+				InitialTasks: []map[string]any{
+					{"id": "t1", "title": "Should be rejected", "status": "pending"},
+				},
+			}, nil
+		},
+	})
+	envNoTB.setMainActive("t-main-notb")
+	_, err = ExecuteSpawn(t.Context(), envNoTB.core, envNoTB.wg, nil, "main", "t-main-notb", "call-sp-notb", SpawnArgs{
+		ConversationID: "child-notb",
+		ProfileID:      "ephemeral_worker",
+	})
+	seNoTB := assertServiceErrorCode(t, err, "invalid-input", 400)
+	if seNoTB.Details["field"] != "initialTasks" || seNoTB.Details["reason"] != "task-board-disabled" {
+		t.Fatalf("expected field=initialTasks reason=task-board-disabled, got %v", seNoTB.Details)
+	}
+	// Confirm neither conversation nor task board was persisted!
+	_ = envNoTB.core.WithState(t.Context(), func(st *host.SessionState) error {
+		if st.GetConversation("child-notb") != nil {
+			t.Fatalf("task-board-disabled rejection must not persist child conversation")
+		}
+		if b, _ := taskboard.LoadBoardFromMap(st.Journal.WorkingSet(), "child-notb"); b != nil {
+			t.Fatalf("task-board-disabled rejection must not persist task board")
+		}
+		return nil
+	})
 }

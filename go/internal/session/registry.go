@@ -195,7 +195,13 @@ func (r *ConversationRegistry) Create(ctx context.Context, opts CreateConversati
 				Value: convRec,
 			},
 		}
-		if profile.TaskBoard != nil && len(opts.InitialTasks) > 0 {
+		if len(opts.InitialTasks) > 0 {
+			if profile.TaskBoard == nil {
+				return errors.NewService("invalid-input", 400, "", map[string]any{
+					"field":  "initialTasks",
+					"reason": "task-board-disabled",
+				})
+			}
 			maxItems := definitions.DefaultTaskBoardMaxItems
 			if profile.TaskBoard.MaxItems != nil {
 				maxItems = *profile.TaskBoard.MaxItems
@@ -359,24 +365,6 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			})
 		}
 
-		// Check newParent's maxOpenChildren when changing parents.
-		if strField(target, "parentId") != newParentID {
-			npProf, err := r.session.core.GetProfileLocked(st, strField(newParent, "profileKey"))
-			if err != nil {
-				return err
-			}
-			if npProf.Delegation != nil {
-				nonClosed := len(collaboration.ChildrenOfInRecords(ws, newParentID, false)) +
-					st.PendingSpawnCountsByParent[newParentID]
-				if nonClosed >= int(npProf.Delegation.MaxOpenChildren) {
-					return errors.NewService("max-open-children", 409, "", map[string]any{
-						"parentId": newParentID,
-						"limit":    npProf.Delegation.MaxOpenChildren,
-					})
-				}
-			}
-		}
-
 		// Traverse entire subtree to check full-subtree closing barrier, closed descendants,
 		// and compute max relative depth (runs even when target.parentId == newParentID).
 		subtreeIDs := collaboration.SubtreeIDsInRecords(ws, conversationID, true)
@@ -403,25 +391,58 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			}
 		}
 
+		// Same-parent reparent is a zero-commit no-op AFTER verifying closed descendants & closing barriers
+		// (succeeds cleanly even if newParent has remainingDepth == 0 or is at maxOpenChildren).
+		if strField(target, "parentId") == newParentID {
+			updated = cloneMap(target)
+			return nil
+		}
+
+		// Check newParent's maxOpenChildren when changing parents.
+		npProf, err := r.session.core.GetProfileLocked(st, strField(newParent, "profileKey"))
+		if err != nil {
+			return err
+		}
+		if npProf.Delegation != nil {
+			nonClosed := len(collaboration.ChildrenOfInRecords(ws, newParentID, false)) +
+				st.PendingSpawnCountsByParent[newParentID]
+			if nonClosed >= int(npProf.Delegation.MaxOpenChildren) {
+				return errors.NewService("max-open-children", 409, "", map[string]any{
+					"parentId": newParentID,
+					"limit":    npProf.Delegation.MaxOpenChildren,
+				})
+			}
+		}
+
+		npDepth, _ := u64Field(newParent, "depth")
 		npRem, _ := u64Field(newParent, "remainingDepth")
-		if npRem < 1+maxRelDepth {
+		npCeiling, hasNPCeiling := u64Field(newParent, "maxDepthCeiling")
+		if !hasNPCeiling {
+			npCeiling = npDepth + npRem
+		}
+		requiredAdditionalDepth := 1 + maxRelDepth
+		if npRem < requiredAdditionalDepth || npDepth+requiredAdditionalDepth > npCeiling {
 			return errors.NewService("max-depth-exceeded", 409, "", map[string]any{
-				"conversationId": conversationID,
-				"newParentId":    newParentID,
+				"conversationId":          conversationID,
+				"newParentId":             newParentID,
+				"requiredAdditionalDepth": requiredAdditionalDepth,
+				"remainingDepth":          npRem,
+				"maxDepthCeiling":         npCeiling,
 			})
 		}
 
-		// Atomic BFS update with strict monotonic tightening of remainingDepth.
+		// Atomic BFS update with strict monotonic tightening of remainingDepth and maxDepthCeiling.
 		type bfsItem struct {
-			cid         string
-			parentRem   uint64
-			parentDepth uint64
+			cid           string
+			parentRem     uint64
+			parentDepth   uint64
+			parentCeiling uint64
 		}
-		npDepth, _ := u64Field(newParent, "depth")
 		queue := []bfsItem{{
-			cid:         conversationID,
-			parentRem:   npRem,
-			parentDepth: npDepth,
+			cid:           conversationID,
+			parentRem:     npRem,
+			parentDepth:   npDepth,
+			parentCeiling: npCeiling,
 		}}
 		seen := make(map[string]struct{}, len(subtreeIDs))
 		stamp := util.NowISO()
@@ -465,9 +486,11 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 				parentBudget = cur.parentRem - 1
 			}
 			newRem := min(oldRem, parentBudget, ownMax)
+			newCeiling := min(cur.parentCeiling, newDepth+newRem)
 
 			upd["depth"] = newDepth
 			upd["remainingDepth"] = newRem
+			upd["maxDepthCeiling"] = newCeiling
 			upd["updatedAt"] = stamp
 
 			ch := storage.Change{
@@ -487,9 +510,10 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			for _, child := range collaboration.ChildrenOfInRecords(ws, cur.cid, true) {
 				if childCID := strField(child, "conversationId"); childCID != "" {
 					queue = append(queue, bfsItem{
-						cid:         childCID,
-						parentRem:   newRem,
-						parentDepth: newDepth,
+						cid:           childCID,
+						parentRem:     newRem,
+						parentDepth:   newDepth,
+						parentCeiling: newCeiling,
 					})
 				}
 			}
@@ -631,28 +655,11 @@ func (s *Session) WakePeerConversation(targetID string, mode collaboration.WakeM
 			if !st.Compatible {
 				return nil
 			}
-			stamp := util.NowISO()
-			turnID := util.NewUUID()
-			reqID := "inbox_" + util.NewUUID()[:12]
-			upd := cloneMap(conv)
-			upd["lifecycle"] = string(records.LifecycleActive)
-			upd["activeTurnId"] = turnID
-			upd["updatedAt"] = stamp
-
-			turnRec := map[string]any{
-				"turnId":         turnID,
-				"conversationId": targetID,
-				"requestId":      reqID,
-				"status":         "running",
-				"createdAt":      stamp,
+			drainRes, dErr := drv.DrainFollowUpsLocked(st)
+			if dErr != nil {
+				return dErr
 			}
-			if _, cErr := s.core.CommitWithTimelineLocked(st, []storage.Change{
-				{ID: records.TurnKey(targetID, turnID), Value: turnRec},
-				{ID: records.ConversationKey(targetID), Value: upd},
-			}, host.CommitOptions{}); cErr != nil {
-				return cErr
-			}
-			launch = drv.AttachRunningTurnLocked(st, turnID, reqID, false)
+			launch = drainRes.Launch
 			woke = launch != nil
 			return nil
 		}
