@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.1.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
+`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.1.1`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
 
 Optional stdio MCP server connectivity lives in the standalone sub-module `github.com/LordCasser/solaris-agent/go/mcp` (`package solarismcp`, built on the official `github.com/modelcontextprotocol/go-sdk`), so callers that do not use MCP take zero MCP dependency.
 
@@ -10,7 +10,13 @@ Host applications declare their own model catalog, domain tools, `Agent Skills`,
 
 ---
 
-## Requirements & Verification
+## Installation, Requirements & Verification
+
+```sh
+go get github.com/LordCasser/solaris-agent/go@v1.1.1
+# Optional standalone stdio MCP sub-module:
+go get github.com/LordCasser/solaris-agent/go/mcp@v1.1.1
+```
 
 - **Go toolchain**: `>= 1.24.0` (uses `json:",omitzero"` for tri-state `Override[T]`, `iter.Seq2` streams, and `testing.T.Context`).
 - **Core module isolation**: pass `GOWORK=off GOTOOLCHAIN=local` when validating the core module so Go does not pick up `go/go.work` or auto-upgrade the toolchain baseline.

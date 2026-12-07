@@ -242,56 +242,52 @@ jobs:
             echo "## Solaris Agent ${RELEASE_TAG}"
             echo ""
             if [[ "$SCOPE" == "all" ]]; then
-              echo "Private aligned release covering TypeScript, Python, Rust, and Go SDKs (\`SESSION_SCHEMA_VERSION = 7\`)."
+              echo "Aligned release covering TypeScript, Python, Rust, and Go SDKs (\`Apache-2.0\`, \`SESSION_SCHEMA_VERSION = 7\`)."
             else
-              echo "Private \`${SCOPE}\` SDK release \`${RELEASE_VERSION}\` aligned to the shared root spec baseline (\`SESSION_SCHEMA_VERSION = 7\`)."
+              echo "\`${SCOPE}\` SDK release \`${RELEASE_VERSION}\` aligned to the shared root spec baseline (\`Apache-2.0\`, \`SESSION_SCHEMA_VERSION = 7\`)."
             fi
             echo ""
             echo "See [CHANGELOG.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/CHANGELOG.md) and [docs/release.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/docs/release.md) for full details."
             echo ""
-            echo "### Private Installation"
+            echo "### Installation"
             echo ""
             if [[ "$SCOPE" == "all" || "$SCOPE" == "typescript" ]]; then
               cat <<EOF
-          #### TypeScript (GitHub Packages npm)
-          Configure \`~/.npmrc\` with \`@lordcasser:registry=https://npm.pkg.github.com\` and a GitHub token with \`read:packages\`, then install:
+          #### TypeScript (npm)
           \`\`\`sh
-          npm install @lordcasser/solaris-agent@${RELEASE_VERSION}
+          npm install solaris-agent@${RELEASE_VERSION}
           \`\`\`
-          Or install directly from the attached unscoped tarball \`solaris-agent-${RELEASE_VERSION}.tgz\`.
+          *(Also mirrored to GitHub Packages as \`@lordcasser/solaris-agent@${RELEASE_VERSION}\` and attached as \`solaris-agent-${RELEASE_VERSION}.tgz\`.)*
 
           EOF
             fi
             if [[ "$SCOPE" == "all" || "$SCOPE" == "python" ]]; then
               cat <<EOF
-          #### Python (Private Git Tag or Release Wheel)
-          *(GitHub Packages does not natively host PyPI registries; consume via private git tag or the attached wheel.)*
+          #### Python (PyPI)
           \`\`\`sh
-          uv add "solaris-agent @ git+https://github.com/LordCasser/solaris-agent.git@${RELEASE_TAG}#subdirectory=python"
-          # Or download solaris_agent-${RELEASE_VERSION}-py3-none-any.whl from this Release
+          pip install solaris-agent==${RELEASE_VERSION}
+          # Optional extras: solaris-agent[aiohttp], solaris-agent[mcp]
           \`\`\`
 
           EOF
             fi
             if [[ "$SCOPE" == "all" || "$SCOPE" == "rust" ]]; then
               cat <<EOF
-          #### Rust (Private Git Tag or Release Crate)
-          *(GitHub Packages does not natively host Cargo registries; consume via private git tag or the attached \`.crate\` archive.)*
+          #### Rust (crates.io)
           \`\`\`toml
           [dependencies]
-          solaris-agent = { git = "https://github.com/LordCasser/solaris-agent.git", tag = "${RELEASE_TAG}" }
+          solaris-agent = "${RELEASE_VERSION}"
           \`\`\`
 
           EOF
             fi
             if [[ "$SCOPE" == "all" || "$SCOPE" == "go" ]]; then
               cat <<EOF
-          #### Go (Private Go Multi-Module Tags)
-          *(Consume directly via Go multi-module tags \`go/v${RELEASE_VERSION}\` and optional \`go/mcp/v${RELEASE_VERSION}\` with \`GOPRIVATE\` configured.)*
+          #### Go (Go Module Proxy)
           \`\`\`sh
-          GOPRIVATE=github.com/LordCasser/solaris-agent go get github.com/LordCasser/solaris-agent/go@v${RELEASE_VERSION}
-          # Optional stdio MCP sub-module (requires tag go/mcp/v${RELEASE_VERSION}):
-          GOPRIVATE=github.com/LordCasser/solaris-agent go get github.com/LordCasser/solaris-agent/go/mcp@v${RELEASE_VERSION}
+          go get github.com/LordCasser/solaris-agent/go@v${RELEASE_VERSION}
+          # Optional stdio MCP sub-module:
+          go get github.com/LordCasser/solaris-agent/go/mcp@v${RELEASE_VERSION}
           \`\`\`
 
           EOF

@@ -2,6 +2,20 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 1.1.1 — Apache-2.0 开源许可切换与全四语言公共仓库正式发布（2026-12-07）
+
+本版本为 `1.1.0` 根规格基线下的首个四语言同步开源公开发布补丁（根规格基线与全部 12 项共同 Schema 维持不变，`SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 零迁移），全四语言统一以 **Apache License 2.0** 许可正式发布至公共包生态（对齐标签 `v1.1.1`、`go/v1.1.1`、`go/mcp/v1.1.1`）：
+
+- **CHANGED · 许可证切换为 Apache License 2.0**：
+  - 将根仓及五处分包目录（`LICENSE`、`typescript/LICENSE`、`python/LICENSE`、`rust/LICENSE`、`go/LICENSE`、`go/mcp/LICENSE`）统一替换为官方逐字 Apache License 2.0 文本（GitHub SPDX 自动识别为 `Apache-2.0`）；
+  - 同步更新 `typescript/package.json`（`"license": "Apache-2.0"`）、`python/pyproject.toml`（PEP 639 `license = "Apache-2.0"` + `license-files = ["LICENSE"]`、`setuptools>=77`）、`rust/Cargo.toml`（`license = "Apache-2.0"`）、[scripts/check-release.py](scripts/check-release.py) 与 [rust/scripts/check-package.py](rust/scripts/check-package.py)。
+- **ADDED · 四语言公共包仓库自动发布与公开安装文档**：
+  - **TypeScript（npm）**：新增 [.github/workflows/publish-npm.yml](.github/workflows/publish-npm.yml)，通过 npm Trusted Publishing（OIDC + SLSA Provenance）无密钥自动发布公开包 `solaris-agent`（`npm install solaris-agent`），同时在 [release.yml](.github/workflows/release.yml) 保留 GitHub Packages `@lordcasser/solaris-agent` 镜像与 Release tarball；
+  - **Python（PyPI）**：新增 [.github/workflows/publish-pypi.yml](.github/workflows/publish-pypi.yml)，通过 PyPI Trusted Publishing（OIDC + PEP 740 数字证明）无密钥自动发布 `solaris-agent`（`pip install solaris-agent`）；
+  - **Rust（crates.io）**：新增 [.github/workflows/publish-crates.yml](.github/workflows/publish-crates.yml)，通过隔离环境 `crates-io` 自动化验证并发布 `solaris-agent`（`cargo add solaris-agent`）；
+  - **Go（Go Module Proxy）**：公开多模块标签 `go/v1.1.1` 与 `go/mcp/v1.1.1` 直接经官方 `proxy.golang.org` 分发（`go get github.com/LordCasser/solaris-agent/go@v1.1.1` 与 `go/mcp@v1.1.1`，无需 `GOPRIVATE`）；
+  - 同步刷新根与四语言双语 README、[docs/release.md](docs/release.md) 与 [release.yml](.github/workflows/release.yml) Release 说明。
+
 ## 1.1.0 — 原生 Go SDK 交付、上游错误诊断持久化透传、四语言审查清零与按语言独立 PATCH 治理（2026-12-07）
 
 本版本为 `1.x` 主版本下的首个兼容次版本（零破坏性变更，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，现有 `1.0.0` 数据卷零迁移）：升级 **`session-service@1.1.0`** 与 **`model-catalog@1.1.0`**（其余 10 项共同 Schema 维持 `@1.0.0`），引入原生 Go SDK，并将根规格基线与 TypeScript、Python、Rust、Go 四语言同步对齐至 **`1.1.0`**（对齐标签 `v1.1.0`、`go/v1.1.0`、`go/mcp/v1.1.0`；后续根 spec 未变时的单语言 bug 修复仅独立递增本语言 `PATCH`，通过 `<lang>/vX.Y.Z` 标签发布）。

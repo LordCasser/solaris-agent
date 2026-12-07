@@ -145,17 +145,17 @@ def _chat_sse_reply(text: str) -> bytes:
 
 
 def test_v1_1_0_version_constants_and_truncate_utf8_bytes() -> None:
-    assert __version__ == "1.1.0"
-    assert solaris_agent.__version__ == "1.1.0"
+    assert __version__ == "1.1.1"
+    assert solaris_agent.__version__ == "1.1.1"
     assert MAX_UPSTREAM_MESSAGE_BYTES == 4096
     assert "invalid_request" in _GENERIC_OVERFLOW_ERROR_TYPES
 
     py_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.0"
+    assert pyproject["project"]["version"] == "1.1.1"
     assert pyproject["project"]["dependencies"] == []
     uv_lock = (py_root / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "1.1.0"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "1.1.1"' in uv_lock
 
     # Trimming and empty/invalid bounds
     assert truncate_utf8_bytes("", 4096) is None

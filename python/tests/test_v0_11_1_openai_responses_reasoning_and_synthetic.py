@@ -60,7 +60,7 @@ def _make_png_b64(width: int = 32, height: int = 32) -> str:
 
 
 def test_v0_11_1_storage_response_reasoning_allowlist_and_format_validation(tmp_path: Path):
-    assert __version__ == "1.1.0"
+    assert __version__ == "1.1.1"
     assert SESSION_SCHEMA_VERSION == 7
 
     journal_path = tmp_path / "journal.jsonl"

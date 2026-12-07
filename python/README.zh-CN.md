@@ -2,13 +2,19 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（Python 导入名 `solaris_agent`，`1.1.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
+`solaris-agent`（Python 导入名 `solaris_agent`，`1.1.1`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
 
 业务应用通过 `solaris_agent` 公开根入口装配声明式 `Profile`、模型目录、领域工具与宿主回调，即可在进程内自由组合单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不内置 Web 框架或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Python 原生实现约束见 [python/openspec/](openspec/README.md)。
 
 ---
 
-## 运行环境、可选依赖与本地验证
+## 安装、可选依赖与本地验证
+
+```sh
+pip install solaris-agent
+# 按需启用默认异步 HTTP/SSE 传输与 MCP 客户端：
+pip install "solaris-agent[aiohttp,mcp]"
+```
 
 - **Python 版本**：`>= 3.12`。
 - **零必选核心依赖**：`pyproject.toml` 声明 `dependencies = []`；可选 extra 按需安装：

@@ -2,13 +2,19 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (`1.1.0`, Edition 2024, MSRV `1.89`) is the native Rust asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It runs on `tokio` multi-threaded executors, enforces compile-time `Send` bounds on all public `async fn` APIs, and keeps `src/llm/` completely `unsafe`-free (`0 unsafe`).
+`solaris-agent` (`1.1.1`, Edition 2024, MSRV `1.89`) is the native Rust asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It runs on `tokio` multi-threaded executors, enforces compile-time `Send` bounds on all public `async fn` APIs, and keeps `src/llm/` completely `unsafe`-free (`0 unsafe`).
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through `solaris_agent::*`, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding a web server or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [rust/openspec/](openspec/README.md) for Rust-specific implementation rules.
 
 ---
 
-## Feature Flags & Verification
+## Installation, Feature Flags & Verification
+
+```sh
+cargo add solaris-agent
+# Or enable optional stdio MCP support:
+cargo add solaris-agent --features mcp
+```
 
 `Cargo.toml` uses composable features so TLS and MCP dependencies remain opt-in:
 

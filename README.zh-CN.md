@@ -97,16 +97,16 @@ Solaris 交付的是可嵌入、可恢复的运行时内核，适用于对可靠
 
 TypeScript、Python、Rust 统一以 `solaris-agent` 发布（Python 导入名 `solaris_agent`，Rust crate 名 `solaris_agent`）；Go 发布为主模块 `github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`）与独立可选子模块 `github.com/LordCasser/solaris-agent/go/mcp`：
 
-| 语言 | 包目录 | 运行基线 | 核心运行时依赖 | 文档 |
+| 语言 | 公开包 / 安装命令 | 运行基线 | 核心运行时依赖 | 文档 |
 | --- | --- | --- | --- | --- |
-| **TypeScript** | [typescript/](typescript/README.md) | Node.js `>= 24.0.0`，原生 ESM | 零必选（`@modelcontextprotocol/sdk` 按需 peer） | [English](typescript/README.md) · [简体中文](typescript/README.zh-CN.md) |
-| **Python** | [python/](python/README.md) | Python `>= 3.12`，原生 `asyncio` | 零必选（`[aiohttp]`、`[mcp]` 按需 extra） | [English](python/README.md) · [简体中文](python/README.zh-CN.md) |
-| **Rust** | [rust/](rust/README.md) | Rust `>= 1.89`，Edition 2024，`tokio` | 按特性门控（`default-tls`、`rustls-no-provider`、`mcp`） | [English](rust/README.md) · [简体中文](rust/README.zh-CN.md) |
-| **Go** | [go/](go/README.md) | Go `>= 1.24.0`，标准库并发 | 极简核心依赖（`github.com/LordCasser/solaris-agent/go/mcp` 独立可选子模块） | [English](go/README.md) · [简体中文](go/README.zh-CN.md) |
+| **TypeScript** | `npm install solaris-agent`（[npm](https://www.npmjs.com/package/solaris-agent)） | Node.js `>= 24.0.0`，原生 ESM | 零必选（`@modelcontextprotocol/sdk` 按需 peer） | [English](typescript/README.md) · [简体中文](typescript/README.zh-CN.md) |
+| **Python** | `pip install solaris-agent`（[PyPI](https://pypi.org/project/solaris-agent/)） | Python `>= 3.12`，原生 `asyncio` | 零必选（`[aiohttp]`、`[mcp]` 按需 extra） | [English](python/README.md) · [简体中文](python/README.zh-CN.md) |
+| **Rust** | `cargo add solaris-agent`（[crates.io](https://crates.io/crates/solaris-agent)） | Rust `>= 1.89`，Edition 2024，`tokio` | 按特性门控（`default-tls`、`rustls-no-provider`、`mcp`） | [English](rust/README.md) · [简体中文](rust/README.zh-CN.md) |
+| **Go** | `go get github.com/LordCasser/solaris-agent/go@v1.1.1` | Go `>= 1.24.0`，标准库并发 | 极简核心依赖（`github.com/LordCasser/solaris-agent/go/mcp` 独立可选子模块） | [English](go/README.md) · [简体中文](go/README.zh-CN.md) |
 
 ### TypeScript 最小示例
 
-*（如通过私有 GitHub Packages npm 安装，请将导入路径 `'solaris-agent'` 替换为 `'@lordcasser/solaris-agent'`；直接安装 Release 附带的 `.tgz` 包时使用 `'solaris-agent'`。）*
+通过 `npm install solaris-agent` 安装后直接从 `'solaris-agent'` 导入：
 
 ```ts
 import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
@@ -173,10 +173,11 @@ Python、Rust 与 Go 的完整快速上手示例及公开 API 表，见 [typescr
 
 | 根规格基线 | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) | Go (`.../go` & `.../go/mcp`) |
 | --- | --- | --- | --- | --- |
+| `1.1.0` | `1.1.1` | `1.1.1` | `1.1.1` | `1.1.1` |
 | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` |
 | `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` | `—` |
 
-四语言同步对齐标签为 `v1.1.0`、`go/v1.1.0` 与 `go/mcp/v1.1.0`；后续单语言独立补丁使用 `typescript/vX.Y.Z`、`python/vX.Y.Z`、`rust/vX.Y.Z` 与 `go/vX.Y.Z` + `go/mcp/vX.Y.Z`。
+四语言同步对齐标签为 `v1.1.1`、`go/v1.1.1` 与 `go/mcp/v1.1.1`；后续单语言独立补丁使用 `typescript/vX.Y.Z`、`python/vX.Y.Z`、`rust/vX.Y.Z` 与 `go/vX.Y.Z` + `go/mcp/vX.Y.Z`。
 
 ### 共同 Schema 版本映射
 

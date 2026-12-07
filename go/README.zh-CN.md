@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.1.0`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
+`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.1.1`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
 
 可选的 stdio MCP 工具源能力拆在独立子模块 `github.com/LordCasser/solaris-agent/go/mcp`（`package solarismcp`，基于官方 `github.com/modelcontextprotocol/go-sdk`）中。不接入 MCP 的业务方只依赖主模块即可，不会引入任何 MCP 依赖。
 
@@ -10,7 +10,13 @@
 
 ---
 
-## 运行环境与本地验证
+## 安装、运行环境与本地验证
+
+```sh
+go get github.com/LordCasser/solaris-agent/go@v1.1.1
+# 可选独立 stdio MCP 子模块：
+go get github.com/LordCasser/solaris-agent/go/mcp@v1.1.1
+```
 
 - **Go 工具链**：要求 `>= 1.24.0`（用于泛型三态 `Override[T]` 的 `json:",omitzero"`、`iter.Seq2` 事件流以及 `testing.T.Context`）。
 - **核心模块隔离**：校验核心模块时显式带上 `GOWORK=off GOTOOLCHAIN=local`，防止工具链读取 `go/go.work` 引入 `go/mcp` 或自动拉取其他版本的 Go。

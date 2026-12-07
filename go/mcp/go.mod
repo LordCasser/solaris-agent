@@ -3,7 +3,7 @@ module github.com/LordCasser/solaris-agent/go/mcp
 go 1.24.0
 
 require (
-	github.com/LordCasser/solaris-agent/go v1.1.0
+	github.com/LordCasser/solaris-agent/go v1.1.1
 	github.com/modelcontextprotocol/go-sdk v1.4.0
 )
 

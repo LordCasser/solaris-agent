@@ -4,7 +4,7 @@
 
 阅读说明：
 
-- **当前验收基线（`v1.1.0` 四语言对齐）**：四语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`、`go/`）、源码外实际分发包/独立模块消费检查以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py) 与 `go/examples/http_server`）共同验证。
+- **当前验收基线（`v1.1.1` 四语言公共开源对齐，根规格基线 `1.1.0`）**：四语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`、`go/`）、源码外实际分发包/独立模块消费检查（npm / PyPI / crates.io / Go Module Proxy）以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py) 与 `go/examples/http_server`）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入各语言原生测试套件。
 
 ## 2026-12-07 `v1.1.0` 上游错误诊断持久化透传、原生 Go SDK 齐平与四语言对齐

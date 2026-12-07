@@ -97,16 +97,16 @@ Because Solaris provides durable execution rather than a fixed UI or prompt temp
 
 TypeScript, Python, and Rust publish under `solaris-agent` (Python import `solaris_agent`, Rust crate `solaris_agent`); Go publishes as `github.com/LordCasser/solaris-agent/go` (`package solarisagent`) with standalone optional sub-module `github.com/LordCasser/solaris-agent/go/mcp`:
 
-| Language | Package Entry | Runtime Baseline | Core Runtime Deps | Documentation |
+| Language | Registry / Install | Runtime Baseline | Core Runtime Deps | Documentation |
 | --- | --- | --- | --- | --- |
-| **TypeScript** | [typescript/](typescript/README.md) | Node.js `>= 24.0.0`, native ESM | Zero required (`@modelcontextprotocol/sdk` optional peer) | [EN](typescript/README.md) · [中文](typescript/README.zh-CN.md) |
-| **Python** | [python/](python/README.md) | Python `>= 3.12`, native `asyncio` | Zero required (`[aiohttp]`, `[mcp]` optional extras) | [EN](python/README.md) · [中文](python/README.zh-CN.md) |
-| **Rust** | [rust/](rust/README.md) | Rust `>= 1.89`, Edition 2024, `tokio` | Feature-gated (`default-tls`, `rustls-no-provider`, `mcp`) | [EN](rust/README.md) · [中文](rust/README.zh-CN.md) |
-| **Go** | [go/](go/README.md) | Go `>= 1.24.0`, stdlib concurrency | Minimal core deps (`github.com/LordCasser/solaris-agent/go/mcp` optional sub-module) | [EN](go/README.md) · [中文](go/README.zh-CN.md) |
+| **TypeScript** | `npm install solaris-agent` ([npm](https://www.npmjs.com/package/solaris-agent)) | Node.js `>= 24.0.0`, native ESM | Zero required (`@modelcontextprotocol/sdk` optional peer) | [EN](typescript/README.md) · [中文](typescript/README.zh-CN.md) |
+| **Python** | `pip install solaris-agent` ([PyPI](https://pypi.org/project/solaris-agent/)) | Python `>= 3.12`, native `asyncio` | Zero required (`[aiohttp]`, `[mcp]` optional extras) | [EN](python/README.md) · [中文](python/README.zh-CN.md) |
+| **Rust** | `cargo add solaris-agent` ([crates.io](https://crates.io/crates/solaris-agent)) | Rust `>= 1.89`, Edition 2024, `tokio` | Feature-gated (`default-tls`, `rustls-no-provider`, `mcp`) | [EN](rust/README.md) · [中文](rust/README.zh-CN.md) |
+| **Go** | `go get github.com/LordCasser/solaris-agent/go@v1.1.1` | Go `>= 1.24.0`, stdlib concurrency | Minimal core deps (`github.com/LordCasser/solaris-agent/go/mcp` optional sub-module) | [EN](go/README.md) · [中文](go/README.zh-CN.md) |
 
 ### Minimal TypeScript Example
 
-*(When installed from the private GitHub Packages npm registry, replace `'solaris-agent'` with `'@lordcasser/solaris-agent'`; when installed from the release `.tgz` tarball, import `'solaris-agent'` directly.)*
+Install via `npm install solaris-agent` and import from `'solaris-agent'` directly:
 
 ```ts
 import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
@@ -173,10 +173,11 @@ Current spec baseline: **`1.1.0`**
 
 | Spec Baseline | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) | Go (`.../go` & `.../go/mcp`) |
 | --- | --- | --- | --- | --- |
+| `1.1.0` | `1.1.1` | `1.1.1` | `1.1.1` | `1.1.1` |
 | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` |
 | `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` | `—` |
 
-Aligned release tags follow `v1.1.0`, `go/v1.1.0`, and `go/mcp/v1.1.0`; subsequent single-language bugfix patches use `typescript/vX.Y.Z`, `python/vX.Y.Z`, `rust/vX.Y.Z`, and `go/vX.Y.Z` + `go/mcp/vX.Y.Z`.
+Aligned release tags follow `v1.1.1`, `go/v1.1.1`, and `go/mcp/v1.1.1`; subsequent single-language bugfix patches use `typescript/vX.Y.Z`, `python/vX.Y.Z`, `rust/vX.Y.Z`, and `go/vX.Y.Z` + `go/mcp/vX.Y.Z`.
 
 ### Common Schema Version Mapping
 

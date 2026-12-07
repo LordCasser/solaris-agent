@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（TypeScript，`1.1.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
+`solaris-agent`（TypeScript，`1.1.1`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
 
 宿主通过包根入口声明模型目录、领域工具、`Agent Skills` 与 `Profile` 策略，即可在进程内自由装配单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，TypeScript 原生约束见 [typescript/openspec/](openspec/README.md)。
 
@@ -29,7 +29,13 @@ PATH=/opt/homebrew/bin:$PATH npm run test:package
 
 ## 快速上手
 
-> 说明：以下示例使用正式发布 `.tgz` tarball 的无作用域包名 `'solaris-agent'`；若从私有 GitHub Packages 安装 `@lordcasser/solaris-agent`，请将导入路径改为 `'@lordcasser/solaris-agent'`。
+从 npm 安装：
+
+```sh
+npm install solaris-agent
+# 如需接入 MCP stdio 客户端（可选 peer 依赖）：
+npm install @modelcontextprotocol/sdk
+```
 
 ```ts
 import { createAgentServer, defineProfile, defineTool } from 'solaris-agent';
