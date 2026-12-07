@@ -2,11 +2,16 @@ name: Private Release and GitHub Packages
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+      - 'typescript/v*'
+      - 'python/v*'
+      - 'rust/v*'
+      - 'go/v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v1.1.0)'
+        description: 'Release tag (e.g. v1.0.1, typescript/v1.0.1, python/v1.0.1, rust/v1.0.1, go/v1.0.1)'
         required: true
         type: string
 
@@ -20,25 +25,44 @@ jobs:
     outputs:
       release_tag: ${{ steps.meta.outputs.tag }}
       release_version: ${{ steps.meta.outputs.version }}
+      release_scope: ${{ steps.meta.outputs.scope }}
+      artifact_slug: ${{ steps.meta.outputs.artifact_slug }}
+      has_artifacts: ${{ steps.meta.outputs.has_artifacts }}
     steps:
       - name: Ensure private repository boundary
         if: github.event.repository.private != true
         run: |
           echo "Refusing to run private release workflow on a non-private repository."
           exit 1
-      - name: Resolve release tag
+      - name: Resolve release tag and target scope
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           TAG="${INPUT_TAG:-$REF_NAME}"
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag: $TAG"
+          if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            SCOPE="all"
+            VERSION="${BASH_REMATCH[1]}"
+            HAS_ARTIFACTS="true"
+          elif [[ "$TAG" =~ ^(typescript|python|rust)/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            SCOPE="${BASH_REMATCH[1]}"
+            VERSION="${BASH_REMATCH[2]}"
+            HAS_ARTIFACTS="true"
+          elif [[ "$TAG" =~ ^go/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            SCOPE="go"
+            VERSION="${BASH_REMATCH[1]}"
+            HAS_ARTIFACTS="false"
+          else
+            echo "Invalid release tag: $TAG (expected vX.Y.Z or <typescript|python|rust|go>/vX.Y.Z)"
             exit 1
           fi
+          SLUG="${TAG//\//-}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "scope=$SCOPE" >> "$GITHUB_OUTPUT"
+          echo "artifact_slug=$SLUG" >> "$GITHUB_OUTPUT"
+          echo "has_artifacts=$HAS_ARTIFACTS" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           ref: ${{ steps.meta.outputs.tag }}
@@ -51,19 +75,28 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/setup-go@v5
+        if: steps.meta.outputs.scope == 'all' || steps.meta.outputs.scope == 'go'
         with:
           go-version: '1.24'
           cache-dependency-path: |
             go/go.sum
             go/mcp/go.sum
       - name: Prepare runtimes and dependencies
+        env:
+          SCOPE: ${{ steps.meta.outputs.scope }}
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          npm ci --prefix typescript
-          python -m pip install uv
-          uv sync --project python --locked --extra dev --extra mcp --extra aiohttp
-          uv pip install --python python/.venv/bin/python pip build
+          if [[ "$SCOPE" == "all" || "$SCOPE" == "rust" ]]; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          if [[ "$SCOPE" == "all" || "$SCOPE" == "typescript" ]]; then
+            npm ci --prefix typescript
+          fi
+          if [[ "$SCOPE" == "all" || "$SCOPE" == "python" || "$SCOPE" == "rust" ]]; then
+            python -m pip install uv
+            uv sync --project python --locked --extra dev --extra mcp --extra aiohttp
+            uv pip install --python python/.venv/bin/python pip build
+          fi
       - name: Verify release baseline and OpenSpec contracts
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
@@ -74,17 +107,20 @@ jobs:
             (cd "$directory" && openspec validate --all --strict --no-interactive)
           done
       - name: Verify TypeScript SDK and tarball consumer
+        if: steps.meta.outputs.scope == 'all' || steps.meta.outputs.scope == 'typescript'
         working-directory: typescript
         run: |
           npm run check
           npm test
           npm run test:package
       - name: Verify Python SDK and wheel consumer
+        if: steps.meta.outputs.scope == 'all' || steps.meta.outputs.scope == 'python'
         run: |
           python/.venv/bin/python -m pytest -q python/tests
           python/.venv/bin/python python/scripts/check-package.py
           python/.venv/bin/python python/scripts/check-package.py --mcp
       - name: Verify Rust SDK and crate consumer
+        if: steps.meta.outputs.scope == 'all' || steps.meta.outputs.scope == 'rust'
         working-directory: rust
         env:
           RUSTFLAGS: '-D warnings'
@@ -94,28 +130,40 @@ jobs:
           cargo test --locked --all-features
           ../python/.venv/bin/python scripts/check-package.py
       - name: Verify Go SDK, MCP sub-module and module consumer
+        if: steps.meta.outputs.scope == 'all' || steps.meta.outputs.scope == 'go'
         run: |
           (cd go && GOWORK=off GOTOOLCHAIN=local go vet ./... && GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./...)
           (cd go && GOTOOLCHAIN=local go vet ./mcp/... && GOTOOLCHAIN=local go test -race -count=1 ./mcp/...)
           python3 go/scripts/check-package.py --mcp
-      - name: Build official distribution artifacts (TypeScript, Python, Rust)
+      - name: Build official distribution artifacts
+        if: steps.meta.outputs.has_artifacts == 'true'
+        env:
+          SCOPE: ${{ steps.meta.outputs.scope }}
         run: |
           mkdir -p dist/sdk
-          npm pack ./typescript --pack-destination dist/sdk
-          python/.venv/bin/python -m build python --outdir dist/sdk
-          cargo package --manifest-path rust/Cargo.toml --locked
-          cp rust/target/package/solaris-agent-*.crate dist/sdk/
-          (cd dist/sdk && sha256sum solaris-agent-*.tgz solaris_agent-*.whl solaris_agent-*.tar.gz solaris-agent-*.crate > SHA256SUMS.txt)
+          if [[ "$SCOPE" == "all" || "$SCOPE" == "typescript" ]]; then
+            npm pack ./typescript --pack-destination dist/sdk
+          fi
+          if [[ "$SCOPE" == "all" || "$SCOPE" == "python" ]]; then
+            python/.venv/bin/python -m build python --outdir dist/sdk
+          fi
+          if [[ "$SCOPE" == "all" || "$SCOPE" == "rust" ]]; then
+            cargo package --manifest-path rust/Cargo.toml --locked
+            cp rust/target/package/solaris-agent-*.crate dist/sdk/
+          fi
+          (cd dist/sdk && sha256sum * > SHA256SUMS.txt)
           ls -lh dist/sdk/
           cat dist/sdk/SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
+        if: steps.meta.outputs.has_artifacts == 'true'
         with:
-          name: release-artifacts-${{ steps.meta.outputs.tag }}
+          name: release-artifacts-${{ steps.meta.outputs.artifact_slug }}
           path: dist/sdk/*
           if-no-files-found: error
 
   publish-github-package-npm:
     needs: build-and-verify
+    if: needs.build-and-verify.outputs.release_scope == 'all' || needs.build-and-verify.outputs.release_scope == 'typescript'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -177,29 +225,39 @@ jobs:
 
   publish-github-release:
     needs: [build-and-verify, publish-github-package-npm]
+    if: always() && needs.build-and-verify.result == 'success' && (needs.publish-github-package-npm.result == 'success' || needs.publish-github-package-npm.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.build-and-verify.outputs.release_tag }}
       - uses: actions/download-artifact@v8
+        if: needs.build-and-verify.outputs.has_artifacts == 'true'
         with:
-          name: release-artifacts-${{ needs.build-and-verify.outputs.release_tag }}
+          name: release-artifacts-${{ needs.build-and-verify.outputs.artifact_slug }}
           path: dist/sdk
       - name: Generate release notes
         env:
           RELEASE_TAG: ${{ needs.build-and-verify.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.build-and-verify.outputs.release_version }}
+          SCOPE: ${{ needs.build-and-verify.outputs.release_scope }}
+          HAS_ARTIFACTS: ${{ needs.build-and-verify.outputs.has_artifacts }}
         run: |
-          cat > release-notes.md <<EOF
-          ## Solaris Agent ${RELEASE_TAG}
-
-          Private release containing all four native SDKs (TypeScript, Python, Rust, and Go) aligned on schema baseline \`1.0.0\` (\`SESSION_SCHEMA_VERSION = 7\`).
-
-          See [CHANGELOG.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/CHANGELOG.md) and [docs/release.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/docs/release.md) for full details.
-
-          ### Private Installation
-
+          {
+            echo "## Solaris Agent ${RELEASE_TAG}"
+            echo ""
+            if [[ "$SCOPE" == "all" ]]; then
+              echo "Private aligned release covering TypeScript, Python, Rust, and Go SDKs (\`SESSION_SCHEMA_VERSION = 7\`)."
+            else
+              echo "Private \`${SCOPE}\` SDK release \`${RELEASE_VERSION}\` aligned to the shared root spec baseline (\`SESSION_SCHEMA_VERSION = 7\`)."
+            fi
+            echo ""
+            echo "See [CHANGELOG.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/CHANGELOG.md) and [docs/release.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/docs/release.md) for full details."
+            echo ""
+            echo "### Private Installation"
+            echo ""
+            if [[ "$SCOPE" == "all" || "$SCOPE" == "typescript" ]]; then
+              cat <<EOF
           #### TypeScript (GitHub Packages npm)
           Configure \`~/.npmrc\` with \`@lordcasser:registry=https://npm.pkg.github.com\` and a GitHub token with \`read:packages\`, then install:
           \`\`\`sh
@@ -207,6 +265,10 @@ jobs:
           \`\`\`
           Or install directly from the attached unscoped tarball \`solaris-agent-${RELEASE_VERSION}.tgz\`.
 
+          EOF
+            fi
+            if [[ "$SCOPE" == "all" || "$SCOPE" == "python" ]]; then
+              cat <<EOF
           #### Python (Private Git Tag or Release Wheel)
           *(GitHub Packages does not natively host PyPI registries; consume via private git tag or the attached wheel.)*
           \`\`\`sh
@@ -214,6 +276,10 @@ jobs:
           # Or download solaris_agent-${RELEASE_VERSION}-py3-none-any.whl from this Release
           \`\`\`
 
+          EOF
+            fi
+            if [[ "$SCOPE" == "all" || "$SCOPE" == "rust" ]]; then
+              cat <<EOF
           #### Rust (Private Git Tag or Release Crate)
           *(GitHub Packages does not natively host Cargo registries; consume via private git tag or the attached \`.crate\` archive.)*
           \`\`\`toml
@@ -221,6 +287,10 @@ jobs:
           solaris-agent = { git = "https://github.com/LordCasser/solaris-agent.git", tag = "${RELEASE_TAG}" }
           \`\`\`
 
+          EOF
+            fi
+            if [[ "$SCOPE" == "all" || "$SCOPE" == "go" ]]; then
+              cat <<EOF
           #### Go (Private Go Multi-Module Tags)
           *(Consume directly via Go multi-module tags \`go/v${RELEASE_VERSION}\` and optional \`go/mcp/v${RELEASE_VERSION}\` with \`GOPRIVATE\` configured.)*
           \`\`\`sh
@@ -229,19 +299,28 @@ jobs:
           GOPRIVATE=github.com/LordCasser/solaris-agent go get github.com/LordCasser/solaris-agent/go/mcp@v${RELEASE_VERSION}
           \`\`\`
 
-          ### Artifacts & SHA-256 Checksums
-
-          \`\`\`text
-          $(cat dist/sdk/SHA256SUMS.txt)
-          \`\`\`
           EOF
+            fi
+            if [[ "$HAS_ARTIFACTS" == "true" ]]; then
+              echo "### Artifacts & SHA-256 Checksums"
+              echo ""
+              echo '```text'
+              cat dist/sdk/SHA256SUMS.txt
+              echo '```'
+            fi
+          } | sed 's/^          //' > release-notes.md
           cat release-notes.md
       - name: Create or verify private GitHub Release (immutable assets)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build-and-verify.outputs.release_tag }}
+          HAS_ARTIFACTS: ${{ needs.build-and-verify.outputs.has_artifacts }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if [[ "$HAS_ARTIFACTS" != "true" ]]; then
+              echo "OK: Release ${RELEASE_TAG} already exists (tag-only Go module release); nothing overwritten."
+              exit 0
+            fi
             python3 - <<'PY'
           import hashlib
           import json
@@ -328,8 +407,15 @@ jobs:
                   print(f"OK: Release {tag} already has all assets verified; nothing overwritten.")
           PY
           else
-            gh release create "$RELEASE_TAG" dist/sdk/* \
-              --title "Solaris Agent ${RELEASE_TAG}" \
-              --notes-file release-notes.md \
-              --verify-tag
+            if [[ "$HAS_ARTIFACTS" == "true" ]]; then
+              gh release create "$RELEASE_TAG" dist/sdk/* \
+                --title "Solaris Agent ${RELEASE_TAG}" \
+                --notes-file release-notes.md \
+                --verify-tag
+            else
+              gh release create "$RELEASE_TAG" \
+                --title "Solaris Agent ${RELEASE_TAG}" \
+                --notes-file release-notes.md \
+                --verify-tag
+            fi
           fi

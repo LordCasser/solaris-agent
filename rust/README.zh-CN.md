@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（Rust crate，`1.1.0`，Edition 2024，MSRV `1.89`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Rust 原生异步进程内 SDK**。运行时基于 `tokio` 多线程执行器，全部公开 `async fn` 带编译期 `Send` 守卫，`src/llm/` 全目录 `0 unsafe`。
+`solaris-agent`（Rust crate，`1.0.1`，Edition 2024，MSRV `1.89`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Rust 原生异步进程内 SDK**。运行时基于 `tokio` 多线程执行器，全部公开 `async fn` 带编译期 `Send` 守卫，`src/llm/` 全目录 `0 unsafe`。
 
 宿主通过 `solaris_agent::*` 根导出装配声明式 `Profile`、模型目录、领域工具与宿主回调，即可在进程内自由组合单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；crate 不内置 Web 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Rust 原生实现约束见 [rust/openspec/](openspec/README.md)。
 
@@ -133,5 +133,5 @@ async fn main() -> solaris_agent::Result<()> {
 
 ## 版本与许可证
 
-- **当前版本**：`1.1.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`1.0.1`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Proprietary / All rights reserved，详见 [LICENSE](LICENSE)。

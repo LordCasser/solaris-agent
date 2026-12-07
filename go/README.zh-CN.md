@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.1.0`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
+`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.0.1`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
 
 可选的 stdio MCP 工具源能力拆在独立子模块 `github.com/LordCasser/solaris-agent/go/mcp`（`package solarismcp`，基于官方 `github.com/modelcontextprotocol/go-sdk`）中。不接入 MCP 的业务方只依赖主模块即可，不会引入任何 MCP 依赖。
 
@@ -144,7 +144,7 @@ func main() {
 
 ---
 
-## 核心能力（`1.1.0`）
+## 核心能力（`1.0.1`）
 
 - **四动词生命周期与统一五动词句柄**：`Close(ctx)` 仅存在于资源句柄（`AgentServer`、`Session`、`SessionInspector`、`SkillLoader`、`WatchStream`、`InteractionSubscription`），`ConversationHandle` 与 `ConversationRegistry` 不提供 `Close()`。`Cancel(ctx)` 停止在途工作并保留 `persistent` 对话开放；`Terminate(ctx)`（`Conversations().Terminate(id)`、`conv.Terminate(ctx)` 及内置 `conversation_terminate`）经可恢复的 `<= 512 KiB` 分批提交与 `subtree-close:<targetId>` 屏障终结当前分支非根子树（根对话受 `409 cannot-close-root` 保护）并释放 `maxOpenChildren` 槽位；`DeleteSession(ctx, id)` 删除静止会话存储。`ConversationHandle` 统一暴露 `Submit`/`SubmitParts`、`Steer`/`SteerMessage`、`Interrupt`、`Directive`、`Cancel`，配套基于泛型三态 `Override[T]` 的 `Configure(ctx, patch)`、前台缺省 `Session.Resume(ctx, id)`、单锁原子 `Session.ResumeAll(ctx)`、`PostToInbox` 与零轮询单对话 `WhenIdle(ctx)`。
 - **三协议流式引擎与实时回落**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存、同源签名隔离与 `last_pure_user_idx`），支持单 Provider 按模型覆写传输（`ResolveEffectiveProvider`）、可选 HTTP(S) 代理（`NewDefaultProtocolWithProxy`）、`Profile.Limits.ModelRetry`、封闭 16 枚举 `InvalidStreamReasons` 及协议感知 `EstimateInputTokens`。`AgentServer.ModelDefaults()` 返回 O(1) 按代次缓存的无密钥只读快照（含 `fallbackEffort`）；`BindingFallbackPolicy` 支持 `Fallback`、`Strict` 和同步 `Custom` 回调，并在短锁内防护回调 panic 与重入更新（`409 reentrant-surface-update`）；`AgentServer.Profiles()` 返回深拷贝隔离副本（关服后返回 `503 server-closed`）；`AgentServer.UpdateSurface(ctx, patch)` 原子热收窄当前能力面。
@@ -208,5 +208,5 @@ func main() {
 
 ## 版本与许可证
 
-- **当前版本**：`1.1.0`（Go 子模块标签为 `go/v1.1.0` 与 `go/mcp/v1.1.0`；`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`1.0.1`（Go 子模块标签为 `go/v1.0.1` 与 `go/mcp/v1.0.1`；`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Proprietary / All rights reserved，详见 [LICENSE](LICENSE)。

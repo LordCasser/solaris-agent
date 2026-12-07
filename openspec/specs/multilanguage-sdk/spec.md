@@ -35,9 +35,13 @@
 
 ### Requirement: 分阶段版本与兼容性承诺
 
-项目 SHALL 使用 `MAJOR.MINOR.PATCH` 表达整体版本。`0.x.x` 为快速开发阶段，MAY 明确声明破坏性更新且不要求后向兼容；变更说明 SHALL 列明受影响的公开 API、共同 schema、执行语义、持久数据及必要升级动作，不要求为旧版本保留兼容层或自动迁移。
+项目 SHALL 使用原生三段式 SemVer（`MAJOR.MINOR.PATCH`）表达版本。`0.x.x` 为快速开发阶段，MAY 明确声明破坏性更新且不要求后向兼容；变更说明 SHALL 列明受影响的公开 API、共同 schema、执行语义、持久数据及必要升级动作，不要求为旧版本保留兼容层或自动迁移。
 
-`0.1.0` SHALL 是首个正式发布版本（`0.1.0` 至 `1.0.0` 历史基线涵盖 TypeScript、Python 和 Rust 三个语言包）；自 `1.1.0` 起 Go 原生 SDK 加入同步发布，正式发布时 TypeScript、Python、Rust 和 Go 四个语言包 SHALL 使用同一整体版本递增。自发布基线起，任何影响已发布产物的修改 SHALL 在下次发布时使用更高版本；已发布版本不得原地重定义。Go 模块遵循多模块子目录 tag 约定：核心模块 `github.com/LordCasser/solaris-agent/go` 使用 `go/vX.Y.Z`，可选 MCP 子模块 `github.com/LordCasser/solaris-agent/go/mcp` 使用 `go/mcp/vX.Y.Z`，与根发布 tag `vX.Y.Z` 保持同一版本。schema 版本按共同合同变化独立判断。本地构建、打包、CI 产物及独立消费验证 SHALL 不被视为 registry 发布。
+`0.1.0` SHALL 是首个正式发布版本（`0.1.0` 至 `1.0.0` 历史基线涵盖 TypeScript、Python 和 Rust 三个语言包）；在 `1.0.0` 根规格基线上 Go 原生 SDK 加入交付。自 `1.0.0` 起：
+- **`MAJOR.MINOR` 对齐根规格基线**：根整体基线版本以 `MAJOR.MINOR.0`（当前 `1.0.0`）标识跨语言共同合同基线；每当根共同合同或共同 schema 发生兼容新增或主版本破坏性变更时，TypeScript、Python、Rust 和 Go 四个语言包 SHALL 同步对齐至新的 `MAJOR.MINOR.0`（并可发布整体对齐标签 `vMAJOR.MINOR.0` 及 `go/vMAJOR.MINOR.0`、`go/mcp/vMAJOR.MINOR.0`）。
+- **`PATCH` 作为各语言独立的 bugfix 补丁计数**：当根共同合同与 12 项共同 schema 均未变化时，单个语言自身的 bug 修复、性能/稳定性修正或内部重构 SHALL 仅递增该语言包的 `PATCH`（`MAJOR.MINOR.PATCH`，保持与根基线相同的 `MAJOR.MINOR`），不得原地重定义已发布版本，亦无需强制未改动的其他语言包或根基线同步升版。单语言补丁或新增语言首次发布遵循目录前缀标签约定：`typescript/vX.Y.Z`、`python/vX.Y.Z`、`rust/vX.Y.Z`、`go/vX.Y.Z` 与 `go/mcp/vX.Y.Z`（其中 Go 核心模块 `github.com/LordCasser/solaris-agent/go` 与可选 MCP 子模块 `github.com/LordCasser/solaris-agent/go/mcp` 共享同一 Go 模块版本，且 `go/mcp/go.mod` 指向同版本 `github.com/LordCasser/solaris-agent/go vX.Y.Z`）。
+
+schema 版本按共同合同变化独立判断。本地构建、打包、CI 产物及独立消费验证 SHALL 不被视为 registry 发布。
 
 从整体版本 `1.0.0` 起，每次变更 SHALL 评估并维护上述边界的兼容性，同一大版本内默认保持兼容，常规破坏性更新 SHALL 延期到下一个大版本边界。确实无法延期的例外 SHALL 明确记录原因、影响、升级路径和兼容性验证证据，不得以小版本或 schema 升版隐藏整体版本内的破坏性变化。语言内部重构仍 SHALL 保持已承诺的公开行为。
 
@@ -45,9 +49,9 @@
 - **WHEN** 整体版本仍为 `0.x.x`，某次发布新增公开能力但不破坏既有接口或持久语义
 - **THEN** 允许按 minor 递增整体与当时交付的语言包版本，记录新增合同并完成跨语言验收
 
-#### Scenario: 首次发布后的兼容修复
-- **WHEN** `0.1.0` 已冻结，后续只修复语言内部实现且共同结构和可观察合同不变
-- **THEN** 下一次正式发布统一递增当前交付语言包的 patch 版本，schema 保持原版本；不得修改已发布的 `0.1.0` 定义
+#### Scenario: 稳定阶段根 spec 未变时的语言 bug 修复补丁
+- **WHEN** 根基线维持 `1.0.0`（12 项共同 schema 未变化），修复一个或多个语言的内部缺陷且不改变共同结构和可观察合同
+- **THEN** 根基线维持 `1.0.0`、全部共同 schema 保持 `1.0.0`；各语言包保持与根基线一致的 `MAJOR.MINOR` 并递增 `PATCH`（如四语言对齐补丁发布为 `1.0.1` 及标签 `v1.0.1`/`go/v1.0.1`/`go/mcp/v1.0.1`，后续单语言独立修复各自递增 `1.0.2`、`1.0.3` 等并通过对应语言前缀标签发布），不得原地覆盖已发布版本
 
 #### Scenario: 0.x 阶段调整公开结构
 - **WHEN** `0.1.0` 之后的 0.x 发布改变共同字段、SDK 调用方式或持久语义
@@ -57,9 +61,9 @@
 - **WHEN** 只在本地构建、打包或通过 CI 生成分布产物
 - **THEN** 不更新已发布版本映射、不创建发布记录，也不宣称 registry 已发布
 
-#### Scenario: 稳定阶段四语言同步发布与 Go 子模块 tag 对齐
-- **WHEN** `1.1.0` 及后续正式版本发布
-- **THEN** TypeScript、Python、Rust 和 Go 四个语言包统一递增至同一整体版本 `X.Y.Z`，Go 核心模块 tag `go/vX.Y.Z` 与可选 MCP 子模块 tag `go/mcp/vX.Y.Z` 同步对齐，且 `go/mcp/go.mod` 指向同一版本的 `github.com/LordCasser/solaris-agent/go vX.Y.Z`
+#### Scenario: 稳定阶段根 spec 变更触发四语言对齐发布
+- **WHEN** 根共同合同新增兼容能力或升版共同 schema，计划发布下一 `MAJOR.MINOR.0`（如 `1.1.0`）
+- **THEN** TypeScript、Python、Rust 和 Go 四个语言包同步对齐至同一 `MAJOR.MINOR.0`，Go 核心模块 tag `go/vX.Y.0` 与可选 MCP 子模块 tag `go/mcp/vX.Y.0` 同步对齐，且 `go/mcp/go.mod` 指向同一版本的 `github.com/LordCasser/solaris-agent/go vX.Y.0`
 
 #### Scenario: 稳定阶段计划删除公开字段
 - **WHEN** 整体版本已为 `1.x.x`，计划删除下游使用的字段或改变既有执行语义
@@ -87,7 +91,7 @@ schema 版本 SHALL 与整体版本、语言包版本、业务内容版本、内
 
 ### Requirement: 整体版本与 schema 的发布映射
 
-根 README SHALL 明确维护整体版本、TypeScript/Python/Rust/Go 四个语言包版本（历史 `0.1.0` 至 `1.0.0` 记录保持原三语言事实，自 `1.1.0` 起四语言对齐）及各共同 schema 版本的对应关系，并链接合同。每次发布 SHALL 记录明确映射并保留历史发布记录，历史合同链接到对应发布 tag；同一整体版本 MAY 对应多个不同版本的 schema，不能按编号相等推断兼容或实现范围。开发基线、已发布版本和未定义结构 SHALL 区分标注，不能以登记版本代替实现与验收证据。
+根 README SHALL 明确维护根规格基线版本（`MAJOR.MINOR.0`）、TypeScript/Python/Rust/Go 四个语言包各自的当前 SemVer 版本（同一 `MAJOR.MINOR` 下各语言 `PATCH` 可独立递增；历史 `0.1.0` 至 `1.0.0` 初始记录保持原三语言事实）及各共同 schema 版本的对应关系，并链接合同。每次发布 SHALL 记录明确映射并保留历史发布记录，历史合同链接到对应发布 tag；同一基线版本 MAY 对应多个不同版本的 schema，不能按编号相等推断兼容或实现范围。开发基线、已发布版本和未定义结构 SHALL 区分标注，不能以登记版本代替实现与验收证据。
 
 #### Scenario: 共同 schema 尚未全部实现
 - **WHEN** 一个目标 schema 只有部分语言实现或通过验证

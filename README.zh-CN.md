@@ -163,37 +163,37 @@ Python、Rust 与 Go 的完整快速上手示例及公开 API 表，见 [typescr
 
 ## 版本与兼容性
 
-当前整体版本为 **`1.1.0`**
+当前根规格基线版本为 **`1.0.0`**
 
-- 自 **`1.0.0`** 起，四语言公开 SDK 与全部 12 项共同 Schema 遵守严格语义化版本约定：`1.x.y` 主版本内保持向后兼容，常规破坏性变更延期至下一个主版本边界（`2.0.0`）。
-- 正式发布时四语言包版本统一递增；共同 Schema 独立编号，仅在结构或可观察语义变化时升版。
+- 自 **`1.0.0`** 起，四语言公开 SDK 与全部 12 项共同 Schema 遵守严格原生三段式 SemVer（`MAJOR.MINOR.PATCH`）：`1.x.y` 主版本内保持向后兼容，常规破坏性变更延期至下一个主版本边界（`2.0.0`）。
+- **`MAJOR.MINOR` 对齐根规格基线**（当根合同或共同 Schema 变更时，四语言同步对齐至新的 `MAJOR.MINOR.0`）；当根 Spec 未变更时，语言自身的 bug 修复仅独立递增该语言的 `PATCH`（如 `1.0.1`、`1.0.2`，不同语言的 `PATCH` 可不一致但 `MAJOR.MINOR` 保持一致；四语言同步补丁发布使用 `vX.Y.Z` + `go/vX.Y.Z` + `go/mcp/vX.Y.Z`，单语言独立补丁使用 `<lang>/vX.Y.Z`）。共同 Schema 独立编号，仅在结构或可观察语义变化时升版。
 - 完整发布历史、`0.x` 演进记录与历史版本映射请查阅 [CHANGELOG.md](CHANGELOG.md) 和 [docs/release.md](docs/release.md)。
 
 ### 四语言包版本映射
 
-| 整体版本 | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) | Go (`.../go` & `.../go/mcp`) |
+| 根规格基线 | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) | Go (`.../go` & `.../go/mcp`) |
 | --- | --- | --- | --- | --- |
-| `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` |
-| `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` | `—` |
+| `1.0.0` | `1.0.1` | `1.0.1` | `1.0.1` | `1.0.1` |
+| `1.0.0`（`v1.0.0` 初始发布） | `1.0.0` | `1.0.0` | `1.0.0` | `—` |
 
-Go 子模块标签遵循 `go/v1.1.0` 与 `go/mcp/v1.1.0`。
+四语言同步补丁标签为 `v1.0.1`、`go/v1.0.1` 与 `go/mcp/v1.0.1`；后续单语言独立补丁使用 `typescript/vX.Y.Z`、`python/vX.Y.Z`、`rust/vX.Y.Z` 与 `go/vX.Y.Z` + `go/mcp/vX.Y.Z`。
 
 ### 共同 Schema 版本映射
 
-| 整体版本 | 共同 Schema 标识 | Schema 版本 | 规范文档 |
+| 根规格基线 | 共同 Schema 标识 | Schema 版本 | 规范文档 |
 | --- | --- | --- | --- |
-| `1.1.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
-| `1.1.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
-| `1.1.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
-| `1.1.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
-| `1.1.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
-| `1.1.0` | `model-catalog` | `1.0.0` | [spec](openspec/specs/model-catalog/spec.md) |
-| `1.1.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
-| `1.1.0` | `session-service` | `1.0.0` | [spec](openspec/specs/session-service/spec.md) |
-| `1.1.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
-| `1.1.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
-| `1.1.0` | `tool-conversations` | `1.0.0` | [spec](openspec/specs/tool-conversations/spec.md) |
-| `1.1.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
+| `1.0.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
+| `1.0.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
+| `1.0.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
+| `1.0.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
+| `1.0.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
+| `1.0.0` | `model-catalog` | `1.0.0` | [spec](openspec/specs/model-catalog/spec.md) |
+| `1.0.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
+| `1.0.0` | `session-service` | `1.0.0` | [spec](openspec/specs/session-service/spec.md) |
+| `1.0.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
+| `1.0.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
+| `1.0.0` | `tool-conversations` | `1.0.0` | [spec](openspec/specs/tool-conversations/spec.md) |
+| `1.0.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
 
 ---
 

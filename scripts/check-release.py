@@ -97,7 +97,19 @@ def _check_go_modules():
     )
     mcp_sum = load_text("go/mcp/go.sum")
     assert mcp_sum.strip(), "go/mcp/go.sum: file is empty"
-    return match.group(1)
+    go_version = match.group(1)
+
+    go_work = load_text("go/go.work")
+    work_cleaned = _strip_go_mod_comments(go_work)
+    work_replaces = re.findall(
+        rf"^\s*replace\s+{re.escape(GO_CORE_MODULE)}\s+v({SEMVER})\s+=>\s+\.\s*$",
+        work_cleaned,
+        re.M,
+    )
+    assert work_replaces == [go_version], (
+        f"go/go.work: expected replace {GO_CORE_MODULE} v{go_version} => ., found {work_replaces!r}"
+    )
+    return go_version
 
 
 def required_text(mapping, field, label):
@@ -115,15 +127,21 @@ def repository_url(value):
     return ""
 
 
+def _parse_semver(version):
+    parts = version.split(".")
+    assert len(parts) == 3 and all(p.isdigit() for p in parts), f"invalid semver: {version!r}"
+    return tuple(int(p) for p in parts)
+
+
 def _extract_readme_release(path, label):
     text = path.read_text()
     overall = re.findall(
-        rf"(?:Current release version:\s*|当前整体版本为\s*)\*\*`({SEMVER})`\*\*",
+        rf"(?:Current (?:release version|spec baseline):\s*|当前(?:整体|根规格基线)版本为\s*)\*\*`({SEMVER})`\*\*",
         text,
     )
     assert len(overall) == 1, (
-        f"{label}: expected exactly one release version declaration "
-        f"('Current release version: **`X.Y.Z`**' or '当前整体版本为 **`X.Y.Z`**'), "
+        f"{label}: expected exactly one spec baseline version declaration "
+        f"('Current spec baseline: **`X.Y.Z`**' or '当前根规格基线版本为 **`X.Y.Z`**'), "
         f"found {len(overall)}"
     )
     version = overall[0]
@@ -133,22 +151,50 @@ def _extract_readme_release(path, label):
         for release, schema, revision in mappings
         if release == version and not re.fullmatch(SEMVER, schema)
     ]
-    assert schema_rows, f"{label}: no shared schema rows for overall version {version}"
+    assert schema_rows, f"{label}: no shared schema rows for spec baseline {version}"
     schemas = dict(schema_rows)
     assert len(schemas) == len(schema_rows), f"{label}: duplicate shared schema rows for {version}"
     return text, version, schemas
 
 
+def _check_tag(tag, spec_version, package_versions):
+    spec_major, spec_minor, spec_patch = _parse_semver(spec_version)
+    aligned_match = re.fullmatch(rf"v({SEMVER})", tag)
+    if aligned_match:
+        tag_ver = aligned_match.group(1)
+        tag_major, tag_minor, tag_patch = _parse_semver(tag_ver)
+        assert (tag_major, tag_minor) == (spec_major, spec_minor) and tag_patch >= spec_patch, (
+            f"aligned tag {tag!r} must share MAJOR.MINOR with root spec baseline {spec_version!r} "
+            f"and have PATCH >= {spec_patch}"
+        )
+        mismatched = {
+            lang: ver for lang, ver in package_versions.items() if ver != tag_ver
+        }
+        assert not mismatched, (
+            f"aligned tag {tag!r} requires all four languages at {tag_ver!r}, found {mismatched!r}"
+        )
+        return
+
+    lang_match = re.fullmatch(rf"(typescript|python|rust|go|go/mcp)/v({SEMVER})", tag)
+    assert lang_match is not None, (
+        f"invalid tag {tag!r}: expected vX.Y.Z or <typescript|python|rust|go|go/mcp>/vX.Y.Z"
+    )
+    scope, tag_ver = lang_match.group(1), lang_match.group(2)
+    lang = "go" if scope == "go/mcp" else scope
+    assert package_versions[lang] == tag_ver, (
+        f"tag {tag!r} does not match {lang} package version {package_versions[lang]!r}"
+    )
+
+
 def check(tag=None):
     readme, version, schemas = _extract_readme_release(ROOT / "README.md", "README.md")
-    if tag is not None:
-        assert tag == f"v{version}", f"tag {tag!r} does not match v{version}"
+    spec_major, spec_minor, spec_patch = _parse_semver(version)
 
     zh_readme_path = ROOT / "README.zh-CN.md"
     assert zh_readme_path.is_file(), "README.zh-CN.md: file missing"
     zh_readme, zh_version, zh_schemas = _extract_readme_release(zh_readme_path, "README.zh-CN.md")
     assert zh_version == version, (
-        f"README.zh-CN.md: overall version {zh_version!r} differs from README.md {version!r}"
+        f"README.zh-CN.md: spec baseline {zh_version!r} differs from README.md {version!r}"
     )
     assert zh_schemas == schemas, (
         "README.zh-CN.md: shared schema table differs from README.md"
@@ -181,9 +227,16 @@ def check(tag=None):
     package_versions = {language: package_version for language, (_, package_version) in version_sources.items()}
     for language, (manifest, package_version) in version_sources.items():
         assert re.fullmatch(SEMVER, package_version), f"{manifest}: invalid package version {package_version!r}"
-        assert package_version == version, (
-            f"{manifest}: package version {package_version!r} differs from README overall version {version!r}"
+        pkg_major, pkg_minor, pkg_patch = _parse_semver(package_version)
+        assert (pkg_major, pkg_minor) == (spec_major, spec_minor), (
+            f"{manifest}: package version {package_version!r} MAJOR.MINOR differs from "
+            f"README spec baseline {version!r}"
         )
+        assert pkg_patch >= spec_patch, (
+            f"{manifest}: package version {package_version!r} PATCH must be >= spec baseline {version!r}"
+        )
+    if tag is not None:
+        _check_tag(tag, version, package_versions)
     assert not npm.get("private", False), "typescript/package.json: private must not be true"
 
     npm_lock = load_json("typescript/package-lock.json")
@@ -304,7 +357,7 @@ def check(tag=None):
     ), "rust/Cargo.toml: [package] include must contain LICENSE"
 
     print(
-        f"SDK {version}; 包版本 typescript={package_versions['typescript']} "
+        f"Spec baseline {version}; 包版本 typescript={package_versions['typescript']} "
         f"python={package_versions['python']} rust={package_versions['rust']} "
         f"go={package_versions['go']}; "
         f"schema={len(schemas)}; 许可证=Proprietary / All rights reserved; 锁文件=一致"
@@ -313,5 +366,8 @@ def check(tag=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", help="Release tag, e.g. v1.1.0")
+    parser.add_argument(
+        "--tag",
+        help="Release tag, e.g. v1.0.1, typescript/v1.0.1, python/v1.0.1, rust/v1.0.1, go/v1.0.1",
+    )
     check(parser.parse_args().tag)

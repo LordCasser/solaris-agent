@@ -43,7 +43,7 @@ Go 静态分析与跨平台编译检查（如已安装 `staticcheck`）：
 业务项目只通过公开包入口消费 SDK，不直接引用仓库源码树或内部模块。包消费验证必须在源码目录之外安装实际打包产物（npm tarball、Python wheel、Rust `.crate` 或独立 Go consumer 模块），再通过公开导出接口运行装配、生成与冷重开幂等检查：
 
 ```sh
-python/.venv/bin/python scripts/check-release.py --tag v1.1.0
+python/.venv/bin/python scripts/check-release.py --tag v1.0.1
 PATH=/opt/homebrew/bin:$PATH npm --prefix typescript run test:package
 python/.venv/bin/python python/scripts/check-package.py
 python/.venv/bin/python python/scripts/check-package.py --mcp
@@ -53,13 +53,13 @@ python3 go/scripts/check-package.py --mcp
 
 各脚本验证范围：
 
-- [scripts/check-release.py](../scripts/check-release.py)：核对根 `README.md` 与 `README.zh-CN.md` 的整体版本、四语言包版本映射、12 项共同 schema 版本与各 `openspec/specs/*/spec.md` 声明一致，检查 `package-lock.json`、`uv.lock`、`Cargo.lock` 与 `go/go.mod`、`go/mcp/go.mod` 版本同步，并校验根与四语言目录的 `LICENSE` 及发布元数据。支持传入 `--tag vX.Y.Z` 校验拟发布标签。
+- [scripts/check-release.py](../scripts/check-release.py)：核对根 `README.md` 与 `README.zh-CN.md` 的根规格基线版本、四语言包版本映射（各语言 `MAJOR.MINOR` 与根基线对齐，`PATCH` 允许独立递增）、12 项共同 schema 版本与各 `openspec/specs/*/spec.md` 声明一致，检查 `package-lock.json`、`uv.lock`、`Cargo.lock` 与 `go/go.mod`、`go/mcp/go.mod`、`go/go.work` 版本同步，并校验根与四语言目录的 `LICENSE` 及发布元数据。支持传入 `--tag vX.Y.Z` 或 `--tag <lang>/vX.Y.Z` 校验拟发布标签。
 - [typescript/scripts/check-package.mjs](../typescript/scripts/check-package.mjs)：执行 `npm pack`（触发 `prepack` 构建 `dist/`），校验归档仅包含 `package.json`、`README.md`、`LICENSE` 与 `dist/src/**`，在临时目录安装 tarball 后运行 ESM 运行时消费与 `tsc --noEmit --strict` 类型声明解析检查。
 - [python/scripts/check-package.py](../python/scripts/check-package.py)：在临时目录构建 wheel 并安装到独立虚拟环境，验证默认安装不含可选 `mcp` 依赖、`--mcp` 模式正确安装并暴露 `define_mcp_tools`。
 - [rust/scripts/check-package.py](../rust/scripts/check-package.py)：在独立 `CARGO_TARGET_DIR` 中执行 `cargo package --locked`，校验 `.crate` 归档严格落在 `Cargo.toml` 的 `include` 白名单内，并在源码外构造独立 consumer crate 执行编译与运行验证。
 - [go/scripts/check-package.py](../go/scripts/check-package.py)：在仓库外的临时目录以 `GOWORK=off GOTOOLCHAIN=local` 构造独立 Go consumer 模块，验证根包 `package solarisagent` 端到端执行与冷重开、核查 `go list -m all` 零 MCP 依赖、执行 6 项编译期负向封装校验（包含 Go 编译器拒绝导入 `go/internal/...` 与零遗留别名），并在 `--mcp` 模式下以第二套独立模块验证 `github.com/LordCasser/solaris-agent/go/mcp` 真实 stdio MCP 往返。
 
-本地生成 npm / Python / Rust 标准分发产物的命令如下（Go 按多模块 Git 标签 `go/v1.1.0` 与 `go/mcp/v1.1.0` 分发；正式发布构建需在干净工作树上去掉 `--allow-dirty`，详见 [发布流程](release.md)）：
+本地生成 npm / Python / Rust 标准分发产物的命令如下（Go 按多模块 Git 标签 `go/v1.0.1` 与 `go/mcp/v1.0.1` 分发；正式发布构建需在干净工作树上去掉 `--allow-dirty`，详见 [发布流程](release.md)）：
 
 ```sh
 mkdir -p dist/sdk

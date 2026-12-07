@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (`1.1.0`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
+`solaris-agent` (`1.0.1`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through the package root, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding an opinionated HTTP server or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [typescript/openspec/](openspec/README.md) for TypeScript-specific implementation rules.
 
@@ -82,7 +82,7 @@ try {
 
 ---
 
-## Runtime Capabilities (`1.1.0`)
+## Runtime Capabilities (`1.0.1`)
 
 - **Four-verb lifecycle & unified five-verb handle**: `close()` releases in-process handles (`AgentServer`, `Session`, `SessionInspector`, `SkillLoader`, `VolumeLock`) and is absent on `ConversationHandle`; `cancel()` stops in-flight work while keeping `persistent` conversations open; `terminate()` (`conversations.terminate(id)` / `conv.terminate()` / builtin `conversation_terminate`) permanently ends a non-root subtree on the current branch through resumable `<= 512 KiB` batched commits and a `subtree-close:<targetId>` barrier (root guarded with `409 cannot-close-root`), freeing `maxOpenChildren` slots; `deleteSession()` deletes idle persisted data. `ConversationHandle` exposes `submit`, `steer`, `interrupt`, `directive`, and `cancel`, paired with structured `configure()`, foreground-default `session.resume(id?)`, single-lock atomic `session.resumeAll()`, `postToInbox()`, and zero-polling `whenIdle()`.
 - **Three native protocols & live binding fallback**: Built-in `chat-completions`, stateless `openai-responses` (`store: false`), and `anthropic-messages` (four cache breakpoints and provider-scoped thinking signatures), with per-model transport overrides (`resolveEffectiveProvider`), optional HTTP(S) proxy via `createDefaultProtocol({ proxy })`, `Profile.limits.modelRetry`, closed 16-member `INVALID_STREAM_REASONS`, and protocol-aware `estimateInputTokens`. `server.modelDefaults()` exposes an `O(1)` frozen secret-free snapshot (including `fallbackEffort`); `bindingFallback` supports `'fallback'`, `'strict'`, or a synchronous callback; `server.profiles()` rejects with `503 server-closed` after shutdown; `server.updateSurface(patch)` performs atomic live surface narrowing.
@@ -128,5 +128,5 @@ Supporting directories:
 
 ## Versioning & License
 
-- **Version**: `1.1.0` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `1.0.1` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Proprietary / All rights reserved. See [LICENSE](LICENSE).

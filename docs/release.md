@@ -4,7 +4,7 @@
 
 ## 当前发布概览
 
-- **本地待审基线（`1.1.0`，拟定标签 `v1.1.0`、`go/v1.1.0`、`go/mcp/v1.1.0`，尚未打标或推送）**　新增原生 Go SDK（`github.com/LordCasser/solaris-agent/go`，`package solarisagent`，Go `>= 1.24.0`，覆盖 Layers 1–5、Schema v7、`implementationHash` v7、三内置流协议、11 个不透明句柄、Go 编译器强封装的 6 层无环 `go/internal/` DAG、零 `unsafe`、独立可选 `github.com/LordCasser/solaris-agent/go/mcp` stdio 子模块与最小标准库 HTTP/SSE 示例），经 3 轮独立 `software-architect` 审查获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`** 并完成后续 `d5e01f2d` 专项 3 P1 / 5 P2 与全四分区深度对抗审计 83 项清零修复；同时四语言全量清零 `v1.0.0` 独立架构与公开 API 审查的全部 12 项发现（含句柄 `cancel` 幂等、级联 `reclaimQueuedInputs=false`、关闭屏障拦截人工答复、读门面与装配边界防突变隔离、TS 外置图片与压缩 `responseFormat` 预算、四语言 `reparent` 拒含闭后代与 `> 512 KiB` 可恢复分片 `subtree-reparent:*` 屏障、Python O(1) 冻结 `model_defaults()`、发布工作流不可变 SHA-256 核验，以及四语言 `check-package` 编译校验中英 README Quickstart）。同步将 TypeScript、Python、Rust、Go 四语言整体版本递增至 **`1.1.0`**，零破坏性变更，全部 12 项跨语言共同 Schema 维持 **`1.0.0`**。当前处于本地准备与待用户审阅状态，尚未创建或推送任何 Git 标签。[变更与升级说明](../CHANGELOG.md)
+- **本地待审基线（根规格基线 `1.0.0`，四语言统一对齐补丁 **`1.0.1`**，拟定标签 `v1.0.1`、`go/v1.0.1`、`go/mcp/v1.0.1`，尚未打标或推送）**　新增原生 Go SDK（`github.com/LordCasser/solaris-agent/go`，`package solarisagent`，Go `>= 1.24.0`，覆盖 Layers 1–5、Schema v7、`implementationHash` v7、三内置流协议、11 个不透明句柄、Go 编译器强封装的 6 层无环 `go/internal/` DAG、零 `unsafe`、独立可选 `github.com/LordCasser/solaris-agent/go/mcp` stdio 子模块与最小标准库 HTTP/SSE 示例），经 3 轮独立 `software-architect` 审查获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`** 并完成后续 `d5e01f2d` 专项 3 P1 / 5 P2 与全四分区深度对抗审计 83 项清零修复；同时四语言全量清零 `v1.0.0` 独立架构与公开 API 审查的全部 12 项发现（含句柄 `cancel` 幂等、级联 `reclaimQueuedInputs=false`、关闭屏障拦截人工答复、读门面与装配边界防突变隔离、TS 外置图片与压缩 `responseFormat` 预算、四语言 `reparent` 拒含闭后代与 `> 512 KiB` 可恢复分片 `subtree-reparent:*` 屏障、Python O(1) 冻结 `model_defaults()`、发布工作流不可变 SHA-256 核验，以及四语言 `check-package` 编译校验中英 README Quickstart）。因根共同合同与 12 项共同 Schema 均未变更，根规格基线维持 **`1.0.0`**，四语言统一对齐至补丁版本 **`1.0.1`**；后续单个语言自身的 bug 修复将独立递增该语言的 `PATCH`（如 `1.0.2`，通过 `<lang>/vX.Y.Z` 标签发布）。当前处于本地准备与待用户审阅状态，尚未创建或推送任何 Git 标签。[变更与升级说明](../CHANGELOG.md)
 - **当前已发布稳定版本（`1.0.0` GA，tag `v1.0.0`）**　Solaris Agent 首个正式稳定主版本：100% 承继 `0.20.0` Pre-1.0 冻结公开 API、严格 6 层无环 DAG 源码架构与 `SESSION_SCHEMA_VERSION = 7` / `implementationHash` v7（与 `0.19.0` / `0.20.0` 数据卷零漂移兼容，零新增第三方依赖、`python/pyproject.toml` 核心 `dependencies = []`、Rust `llm/` 零 `unsafe`）；按 [multilanguage-sdk](../openspec/specs/multilanguage-sdk/spec.md) 正式版本规范将整体版本、三语言包版本、三语言锁文件与全部 12 项跨语言共同 Schema 同步晋升至 **`1.0.0`** 纳入稳定主版本兼容性承诺；重写默认英文 `README.md` 与中文 `README.zh-CN.md`（根仓库及三语言分包均提供双语 README，不含 changelog 堆砌，附 `docs/diagrams/` 三张架构矢量图），修复 Python 3.12 下 `journal_index.py` 类型注解导入问题，并新增 [.github/workflows/release.yml](../.github/workflows/release.yml) 保持私有仓库前提下自动发布私有 GitHub Release（附带三语言产物与 `SHA256SUMS.txt`）及私有 GitHub Packages npm 包（`@lordcasser/solaris-agent@1.0.0`）。[变更与升级说明](../CHANGELOG.md)
 - **历史基线（`0.20.0`）**　Pre-1.0 公开 API 冻结、跨语言边界收口、结构重构与全量文档刷新专版（tag `v0.20.0`，沿用 `SESSION_SCHEMA_VERSION = 7` 与按位稳定 `implementationHash` v7，TS 侧车索引递进至 v7 `journal-dense-v7` 自动重建，Python/Rust 维持 v9）：五项 Pre-1.0 API 冻结（`terminate()`/`conversation_terminate`、`postToInbox()`、`resume(id?)` + 单锁原子 `resumeAll()`、`maxOpenChildren`/`409 max-open-children`、统一 5 动词 `ConversationHandle` + Rust `Unspecified`）、跨语言边界收口与 3 项黄金消费端冻结验收、O(本轮委派) 索引 + L2/L4 校准策略解耦 + L2 `llm/estimate` + 超大单体文件拆解，以及全面刷新 `docs/manual/` 10 篇与 `docs/design/` 23 篇文档（升版 8 项共同 Schema）。
 - **历史基线（`0.19.0`）**　完成 Schema v7 架构收口四大支柱与发布前精修三语言齐平交付：（1）升级 `SESSION_SCHEMA_VERSION = 7`、`implementationHash` v7 与派生索引（TS v6 / Py & Rust v9），以 12 类封闭规范原生 `role: "event"` 全面取代 `synthetic: true` 合成工具对，落地 `SidebandCommit.recordEvent`、`stagedEvents` 全退出物化、原子 `ContextUnit` `"event"` 单元与精简三协议 `llm/projection`；（2）分离监督树与委派等待，落地 `delegation:<callRef>` 与第 8 内置工具 `conversation_delegate`（`1 delegation = 1 dedicated Turn`）、`conversation_spawn(prompt?)` 单批原子落盘、`CompletionGate` Step ②（`delegation_settled` / QNX 隔离 / POSIX `WUNTRACED` / 传递 `SIGTTIN` HITL 冻表 / OTP `DOWN`）与 `activeDelegation` 精确无环等待图；（3）三语言齐平 `usage-statistics@0.4.0`（含 7 字段 `cache`、`503 usage-overflow` 与真 Unicode 标量码点排序）、`maxSessionTokens` 确认下界 + `429` 预检及统一 `effectUncertain`/错误码矩阵；（4）O(1) 缓存冻结只读 `server.modelDefaults()`（`fallbackEffort` 零旧名别名）与开放式 `bindingFallback`（默认 `'fallback'` / `'strict'` / 自定义同步回调，严格区分在线与真冷开相位）、`<= 512 KiB` 可恢复分批关闭与持久化 `subtree-close:<targetId>` 意图屏障、零正文紧凑取消墓碑、OpenAI `strict: true` 压缩规划与最长前缀拟合 `[u_1..u_k]`、严格 O(1) 单调确认输入校准、单对话 `ConversationHandle.whenIdle()` 及三语言架构与公开导出卫生收口（tag `v0.19.0`，升版 11 项共同 Schema）。
@@ -26,19 +26,21 @@
 
 ## 版本递增规则
 
-| 变更类型 | 整体版本 | 四语言包版本 | 共同 Schema 版本 |
+| 变更类型 | 根规格基线（`MAJOR.MINOR.0`） | 四语言包版本（`MAJOR.MINOR.PATCH`） | 共同 Schema 版本 |
 |---|---|---|---|
-| 语言内部重构、兼容修复或文档更新（共同合同不变） | patch | 同步递增 patch | 保持不变 |
-| `0.x` 阶段新增公开能力 | minor | 同步递增 minor | 仅受影响的 schema 递增 minor |
-| `0.x` 阶段破坏性变更 | minor | 同步递增 minor | 受影响的 schema 递增 minor |
-| `1.0.0` 起的兼容修复或兼容扩展 | patch / minor | 同步递增 patch / minor | 受影响的 schema 按兼容性递增 |
-| `1.0.0` 起的破坏性变更 | 下一个 major | 同步递增 major | 受影响的 schema 递增 major |
+| 单语言内部重构或 bug 修复（根合同不变） | 保持不变 | 仅受影响语言独立递增 `PATCH`（不同语言 `PATCH` 可不一致，但 `MAJOR.MINOR` 与根基线保持一致） | 保持不变 |
+| 四语言同步 bug 修复补丁（根合同不变） | 保持不变 | 四语言对齐递增同一 `PATCH`（如 `1.0.1`） | 保持不变 |
+| `0.x` 阶段新增公开能力或破坏性变更 | minor | 同步递增 minor | 仅受影响的 schema 递增 minor |
+| `1.0.0` 起根合同兼容扩展 | minor（`X.Y.0`） | 四语言同步对齐至新的 `X.Y.0` | 受影响的 schema 递增 minor |
+| `1.0.0` 起根合同破坏性变更 | 下一个 major（`X.0.0`） | 四语言同步对齐至新的 `X.0.0` | 受影响的 schema 递增 major |
 
 版本管理约束：
 
 - 已发布的版本号、tag 与归档记录不得原地修改。发现问题需要修正时，必须递增版本号发布新版本，并在 [CHANGELOG](../CHANGELOG.md) 中说明受影响的公开接口、schema、执行语义与升级步骤。
-- 开发过程中允许存在未发布的提交；正式发布前需一次性同步四语言清单文件（`typescript/package.json`、`python/pyproject.toml`、`rust/Cargo.toml`、`go/go.mod`、`go/mcp/go.mod`）、锁文件（`package-lock.json`、`uv.lock`、`Cargo.lock`）、根 `README.md` 与 `README.zh-CN.md` 版本映射表及 `CHANGELOG.md`。
-- Go 多模块标签约定：除仓库根发布标签 `vX.Y.Z` 外，正式发布需在相同提交上同步创建子模块标签 `go/vX.Y.Z` 与 `go/mcp/vX.Y.Z`（例如 `v1.1.0`、`go/v1.1.0`、`go/mcp/v1.1.0`），确保外部 Go 模块按子目录模块路径解析正确版本。
+- 开发过程中允许存在未发布的提交；正式发布前需同步对应语言的清单文件（`typescript/package.json`、`python/pyproject.toml`、`rust/Cargo.toml`、`go/go.mod`、`go/mcp/go.mod`、`go/go.work`）、锁文件（`package-lock.json`、`uv.lock`、`Cargo.lock`）、根 `README.md` 与 `README.zh-CN.md` 版本映射表及 `CHANGELOG.md`。
+- 发布标签约定：
+  - **四语言对齐发布**（根规格基线升版或四语言统一补丁）：在同一发布提交上创建 `vX.Y.Z`、`go/vX.Y.Z` 与 `go/mcp/vX.Y.Z`（例如 `v1.0.1`、`go/v1.0.1`、`go/mcp/v1.0.1`）。
+  - **单语言独立补丁发布**（根规格未变，仅某语言递增 `PATCH`）：按目录前缀打标 `typescript/vX.Y.Z`、`python/vX.Y.Z`、`rust/vX.Y.Z` 或 `go/vX.Y.Z` + `go/mcp/vX.Y.Z`，由 [.github/workflows/release.yml](../.github/workflows/release.yml) 仅针对对应语言执行验证与私有发布。
 - 应用声明的业务内容版本（`contentVersion`）、`implementationHash` 以及单语言内部 JSONL 的 `version` 字段均与包版本和共同 schema 版本相互独立。
 
 ## 发布前检查清单
@@ -49,7 +51,7 @@
 
 ```sh
 git status --short
-python/.venv/bin/python scripts/check-release.py --tag v1.1.0
+python/.venv/bin/python scripts/check-release.py --tag v1.0.1
 for directory in . typescript python rust go; do
   (cd "$directory" && openspec validate --all --strict --no-interactive)
 done
@@ -93,19 +95,19 @@ cp rust/target/package/solaris-agent-*.crate dist/sdk/
 shasum -a 256 dist/sdk/*
 ```
 
-构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。正式打标发布时，在同一发布提交上创建附注标签 `v1.1.0`、`go/v1.1.0` 与 `go/mcp/v1.1.0`。
+构建核验结束后，执行 `cargo clean --manifest-path rust/Cargo.toml` 清理本地编译产物。正式打标发布时，在同一发布提交上创建附注标签 `v1.0.1`、`go/v1.0.1` 与 `go/mcp/v1.0.1`（后续单语言独立补丁使用 `<lang>/vX.Y.Z`）。
 
 ## 发布记录
 
-### v1.1.0 本地发布基线（2026-12-06，待用户审阅，尚未打标或推送）
+### v1.0.1 本地发布基线（根规格基线 `1.0.0`，2026-12-07，待用户审阅，尚未打标或推送）
 
 | 项目 | 记录 |
 |---|---|
-| 整体与语言包版本 | 整体、TypeScript、Python、Rust、Go（主模块 `github.com/LordCasser/solaris-agent/go` 与独立可选子模块 `github.com/LordCasser/solaris-agent/go/mcp`）同步为 **`1.1.0`**；零破坏性变更，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 |
+| 根基线与语言包版本 | 根规格基线维持 **`1.0.0`**；TypeScript、Python、Rust、Go（主模块 `github.com/LordCasser/solaris-agent/go` 与独立可选子模块 `github.com/LordCasser/solaris-agent/go/mcp`）统一对齐为 **`1.0.1`**；零破坏性变更，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 |
 | 共同 Schema 版本 | 全部 12 项跨语言共同 Schema 维持 **`1.0.0`** 不变（`conversation-runtime@1.0.0`、`conversation-delegation@1.0.0`、`async-execution-engine@1.0.0`、`session-service@1.0.0`、`session-configuration@1.0.0`、`tool-conversations@1.0.0`、`model-catalog@1.0.0`、`sideband-and-collaboration@1.0.0`、`context-compaction@1.0.0`、`human-interaction@1.0.0`、`timeline-branches@1.0.0`、`usage-statistics@1.0.0`） |
-| Go SDK 新增内容与独立审查 | 原生 Go 1.24.0 SDK（零 `unsafe`、最小四项核心依赖 + 独立可选 `go/mcp` 官方 SDK 子模块、11 个不透明根句柄、Go 编译器强封装 6 层无环 `go/internal/` DAG、跨平台 `flock`/`LockFileEx` 双粒度锁、Schema v7 日志与侧车索引、三内置流协议、Layers 1–5 完整运行时与最小标准库 `examples/http_server`）；经 3 轮独立 `software-architect` 审查清零 3 P0 / 8 P1 / 3 P2 及残余 P1-2b 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`** |
-| Go 验证覆盖 | 全部 29 个核心模块包（根包、`examples/http_server` 与 27 个 `internal` 包）及 `go/mcp` 通过 `go test -race -count=1`、`go vet`、`staticcheck`、`go/types` 导出审计、6 层 AST DAG 守卫、真实子进程 `SIGKILL` 与多进程 `lockScope: "session"` 测试、Pre-1.0 黄金冻结验收 G1–G3 / P1–P3、三协议本地 `httptest`、`linux/amd64` + `windows/amd64` 跨平台编译及 `go/scripts/check-package.py --mcp` 源码外消费验证 |
-| 交付状态 | **本地准备完成，待用户审阅确认后再执行最终提交与多模块打标（`v1.1.0`、`go/v1.1.0`、`go/mcp/v1.1.0`）**；尚未创建 Git tag 或推送远端 |
+| Go SDK 新增内容与独立审查 | 原生 Go 1.24.0 SDK（零 `unsafe`、最小四项核心依赖 + 独立可选 `go/mcp` 官方 SDK 子模块、11 个不透明根句柄、Go 编译器强封装 6 层无环 `go/internal/` DAG、跨平台 `flock`/`LockFileEx` 双粒度锁、Schema v7 日志与侧车索引、三内置流协议、Layers 1–5 完整运行时与最小标准库 `examples/http_server`）；经 3 轮独立 `software-architect` 审查获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`** 并完成后续 `d5e01f2d` 专项 3 P1 / 5 P2 与全四分区深度审计 83 项清零修复 |
+| 四语言修复与验证覆盖 | 全四语言清零 `v1.0.0` 独立架构与公开 API 审查 12 项（TS 502/502 + 4 段 README strict 编译、Python 428 passed + 249 subtests + O(1) 冻结 `model_defaults()`、Rust 455/455/457 + `-D warnings` + README 编译、Go 29 核心包 + `go/mcp` `-race`/`staticcheck` 0 findings/`linux`+`windows` 交叉编译 + `check-package.py --mcp` 含 README 编译） |
+| 交付状态 | **本地准备完成，待用户审阅确认后再执行多模块打标（`v1.0.1`、`go/v1.0.1`、`go/mcp/v1.0.1`）**；尚未创建 Git tag 或推送远端 |
 
 ### v1.0.0 正式稳定主版本发布（2026-12-05，tag `v1.0.0`）
 
