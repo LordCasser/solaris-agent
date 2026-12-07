@@ -1,4 +1,4 @@
-name: Private Release and GitHub Packages
+name: Release and GitHub Packages
 
 on:
   push:
@@ -29,11 +29,6 @@ jobs:
       artifact_slug: ${{ steps.meta.outputs.artifact_slug }}
       has_artifacts: ${{ steps.meta.outputs.has_artifacts }}
     steps:
-      - name: Ensure private repository boundary
-        if: github.event.repository.private != true
-        run: |
-          echo "Refusing to run private release workflow on a non-private repository."
-          exit 1
       - name: Resolve release tag and target scope
         id: meta
         env:

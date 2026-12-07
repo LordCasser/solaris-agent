@@ -1,0 +1,94 @@
+name: Publish Python SDK to PyPI
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'python/v*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref (branch or tag) to build and publish to PyPI (defaults to main)'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve checkout ref
+        id: ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TARGET_REF="${INPUT_REF:-main}"
+            IS_TAG="false"
+          else
+            TARGET_REF="$GITHUB_REF_NAME"
+            IS_TAG="true"
+          fi
+          echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.ref.outputs.target_ref }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install uv and sync locked Python environment
+        run: |
+          python -m pip install uv
+          uv sync --project python --locked --extra dev --extra mcp --extra aiohttp
+          uv pip install --python python/.venv/bin/python pip build
+      - name: Verify release baseline
+        env:
+          IS_TAG: ${{ steps.ref.outputs.is_tag }}
+          TARGET_REF: ${{ steps.ref.outputs.target_ref }}
+        run: |
+          if [[ "$IS_TAG" == "true" ]]; then
+            python scripts/check-release.py --tag "$TARGET_REF"
+          else
+            python scripts/check-release.py
+          fi
+      - name: Verify Python SDK and wheel consumer
+        run: |
+          python/.venv/bin/python -m pytest -q python/tests
+          python/.venv/bin/python python/scripts/check-package.py
+          python/.venv/bin/python python/scripts/check-package.py --mcp
+      - name: Build sdist and wheel for PyPI
+        run: |
+          mkdir -p dist/pypi
+          python/.venv/bin/python -m build python --outdir dist/pypi
+          uvx --from "twine>=6.1" twine check --strict dist/pypi/*
+          ls -lh dist/pypi/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pypi-dist
+          path: dist/pypi/*
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish solaris-agent to PyPI
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/solaris-agent
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pypi-dist
+          path: dist/pypi
+      - name: Publish distributions to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/pypi
