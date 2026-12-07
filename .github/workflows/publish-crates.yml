@@ -1,0 +1,91 @@
+name: Publish Rust SDK to crates.io
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'rust/v*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref (branch or tag) to build and publish to crates.io (defaults to main)'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    outputs:
+      target_ref: ${{ steps.ref.outputs.target_ref }}
+    steps:
+      - name: Resolve checkout ref
+        id: ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TARGET_REF="${INPUT_REF:-main}"
+            IS_TAG="false"
+          else
+            TARGET_REF="$GITHUB_REF_NAME"
+            IS_TAG="true"
+          fi
+          echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.ref.outputs.target_ref }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Verify release baseline
+        env:
+          IS_TAG: ${{ steps.ref.outputs.is_tag }}
+          TARGET_REF: ${{ steps.ref.outputs.target_ref }}
+        run: |
+          if [[ "$IS_TAG" == "true" ]]; then
+            python scripts/check-release.py --tag "$TARGET_REF"
+          else
+            python scripts/check-release.py
+          fi
+      - name: Verify Rust SDK, crate consumer, and dry-run publish
+        working-directory: rust
+        env:
+          RUSTFLAGS: '-D warnings'
+        run: |
+          cargo test --no-default-features
+          cargo test --locked --all-targets
+          cargo test --locked --all-features
+          python3 scripts/check-package.py
+          cargo publish --dry-run --locked
+
+  publish-crates:
+    name: Publish solaris-agent to crates.io
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/solaris-agent
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build-and-verify.outputs.target_ref }}
+      - name: Install Rust stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Publish crate to crates.io
+        working-directory: rust
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
