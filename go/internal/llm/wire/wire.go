@@ -45,6 +45,7 @@ var (
 
 	genericOverflowErrorTypes = []string{
 		"invalid_request_error",
+		"invalid_request",
 		"request_too_large",
 		"bad_request",
 		"api_error",
@@ -154,8 +155,7 @@ var (
 	}
 )
 
-// IsContextOverflow classifies upstream error message prose in memory without ever
-// copying prose into Error.Details, logs, or Watch events.
+// IsContextOverflow classifies upstream error message prose in memory.
 // Checks OverflowExclusionTokens FIRST before high-confidence, guarded, or size-guarded phrases.
 func IsContextOverflow(msg string) bool {
 	if msg == "" {
@@ -557,77 +557,112 @@ func tokenShaped(s string) bool {
 	return true
 }
 
-func upstreamDetails(errObj map[string]any, isFlatEnvelope bool) map[string]any {
-	var token string
+func extractErrorMessage(errObj map[string]any) string {
+	if msg := errors.TruncateUpstreamMessage(projection.StringField(errObj, "message"), errors.MaxUpstreamMessageBytes); msg != "" {
+		return msg
+	}
+	return errors.TruncateUpstreamMessage(projection.StringField(errObj, "detail"), errors.MaxUpstreamMessageBytes)
+}
+
+func extractUpstream(errObj map[string]any, isFlatEnvelope bool) map[string]any {
+	if errObj == nil {
+		return nil
+	}
+	up := make(map[string]any, 3)
+
+	var typ string
 	if isFlatEnvelope {
 		if et := projection.StringField(errObj, "error_type"); tokenShaped(et) {
-			token = et
+			typ = et
 		} else if c := projection.StringField(errObj, "code"); !isAllASCIIDigits(c) && tokenShaped(c) {
-			token = c
+			typ = c
 		}
 	} else {
 		if t := projection.StringField(errObj, "type"); tokenShaped(t) {
-			token = t
+			typ = t
 		} else if et := projection.StringField(errObj, "error_type"); tokenShaped(et) {
-			token = et
+			typ = et
 		}
 	}
-	if token == "" {
+	if typ != "" {
+		up["type"] = typ
+	}
+	if c := projection.StringField(errObj, "code"); c != "" && !isAllASCIIDigits(c) && tokenShaped(c) && c != typ {
+		up["code"] = c
+	}
+	if msg := extractErrorMessage(errObj); msg != "" {
+		up["message"] = msg
+	}
+	if len(up) == 0 {
 		return nil
 	}
-	return map[string]any{"upstream": map[string]any{"type": token}}
+	return up
+}
+
+func modelErrorWithDetails(code string, retryable bool, status *int, upstream map[string]any) *errors.ModelError {
+	var raw map[string]any
+	if status != nil || len(upstream) > 0 {
+		raw = make(map[string]any, 2)
+		if status != nil {
+			raw["status"] = uint64(*status)
+		}
+		if len(upstream) > 0 {
+			raw["upstream"] = upstream
+		}
+	}
+	return errors.NewModel(code, retryable, "", errors.PublicDiagnostics(code, raw))
 }
 
 func classifyNonSSEErrorObject(status int, errObj map[string]any, isFlatEnvelope bool, started time.Time, countedBytes uint64) *errors.ModelError {
+	upstream := extractUpstream(errObj, isFlatEnvelope)
 	code, retryable, exactOK := lookupTokenClass(errObj, isFlatEnvelope)
 	if exactOK && code != "model-error" {
 		if code == "transport" {
-			return AttachTransportError("non-sse-error-token", started, &countedBytes, nil)
+			return attachTransportError("non-sse-error-token", started, &countedBytes, nil, upstream)
 		}
-		return errors.NewModel(code, retryable, "", nil)
+		return modelErrorWithDetails(code, retryable, nil, upstream)
 	}
 	if isOverflowEligibleErrorObject(errObj, isFlatEnvelope) {
-		return errors.NewModel("context-overflow", false, "", nil)
+		return modelErrorWithDetails("context-overflow", false, nil, upstream)
 	}
 	if exactOK {
-		return errors.NewModel(code, retryable, "", nil)
+		return modelErrorWithDetails(code, retryable, nil, upstream)
 	}
 	if embedded, ok := statusNumber(errObj["code"]); ok && (embedded == 401 || embedded == 403 || embedded == 429 || embedded >= 500) {
 		failure := ClassifyResponseError(embedded, "")
 		if failure.Code == "transport" {
-			return AttachTransportError("non-sse-embedded-status", started, &countedBytes, &embedded)
+			return attachTransportError("non-sse-embedded-status", started, &countedBytes, &embedded, upstream)
 		}
-		return failure
+		return modelErrorWithDetails(failure.Code, failure.Retryable, &embedded, upstream)
 	}
-	return ClassifyResponseError(status, "")
+	failure := ClassifyResponseError(status, "")
+	return modelErrorWithDetails(failure.Code, failure.Retryable, nil, upstream)
 }
 
 func classifyStreamErrorObject(errObj map[string]any, isFlatEnvelope bool, started time.Time, countedBytes uint64) *errors.ModelError {
+	upstream := extractUpstream(errObj, isFlatEnvelope)
 	code, retryable, exactOK := lookupTokenClass(errObj, isFlatEnvelope)
 	if exactOK && code != "model-error" {
 		if code == "transport" {
-			return AttachTransportError("sse-error-token", started, &countedBytes, nil)
+			return attachTransportError("sse-error-token", started, &countedBytes, nil, upstream)
 		}
-		return errors.NewModel(code, retryable, "", nil)
+		return modelErrorWithDetails(code, retryable, nil, upstream)
 	}
 	if isOverflowEligibleErrorObject(errObj, isFlatEnvelope) {
-		return errors.NewModel("context-overflow", false, "", nil)
+		return modelErrorWithDetails("context-overflow", false, nil, upstream)
 	}
 	if !exactOK {
 		if embedded, ok := statusNumber(errObj["code"]); ok && (embedded == 401 || embedded == 403 || embedded == 429 || embedded >= 500) {
 			failure := ClassifyResponseError(embedded, "")
 			if failure.Code == "transport" {
-				return AttachTransportError("sse-embedded-status", started, &countedBytes, &embedded)
+				return attachTransportError("sse-embedded-status", started, &countedBytes, &embedded, upstream)
 			}
-			return failure
+			return modelErrorWithDetails(failure.Code, failure.Retryable, &embedded, upstream)
 		}
 		code = "model-error"
 		retryable = false
 	}
-	if code != "model-error" {
-		return errors.NewModel(code, retryable, "", nil)
-	}
-	return errors.NewModel("model-error", false, "", upstreamDetails(errObj, isFlatEnvelope))
+	return modelErrorWithDetails(code, retryable, nil, upstream)
 }
 
 // ClassifySSEErrorFrame classifies a full SSE JSON error frame using unified envelope extraction.
@@ -706,15 +741,39 @@ func ClassifyNonSSEError(status int, sample []byte, truncated bool, started time
 	return invalidStreamSeen(status, parsed)
 }
 
-// ExtractNon2xxContextCode inspects up to NonOKErrorBodyLimit bytes of a non-2xx HTTP error body
-// for a context-overflow code or eligible overflow message (incl. plain-text 400/413 fallback).
-func ExtractNon2xxContextCode(status int, bodyBuf []byte) string {
+func hasASCIIFoldPrefix(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := range len(lowerPrefix) {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isHTMLPrefix(trimmed string) bool {
+	return hasASCIIFoldPrefix(trimmed, "<!doctype") || hasASCIIFoldPrefix(trimmed, "<html")
+}
+
+// InspectNon2xxBody inspects up to NonOKErrorBodyLimit bytes of a non-2xx HTTP error body
+// (excluding HTTP 407) to extract any context-overflow code and bounded upstream diagnostics.
+func InspectNon2xxBody(status int, bodyBuf []byte) (contextCode string, upstream map[string]any) {
+	if status == 407 || len(bodyBuf) == 0 {
+		return "", nil
+	}
 	if len(bodyBuf) <= NonOKErrorBodyLimit && utf8.Valid(bodyBuf) {
 		if parsed, err := util.DecodeStrictJSON(bodyBuf); err == nil {
 			errObj, isFlat, ok := ExtractErrorObject(parsed, true)
 			if !ok {
-				return ""
+				return "", nil
 			}
+			upstream = extractUpstream(errObj, isFlat)
 			candidates := [3]string{
 				projection.StringField(errObj, "code"),
 				projection.StringField(errObj, "error_type"),
@@ -725,27 +784,40 @@ func ExtractNon2xxContextCode(status int, bodyBuf []byte) string {
 			}
 			for _, cand := range candidates {
 				if cand != "" && slices.Contains(contextOverflowCodes, cand) {
-					return cand
+					return cand, upstream
 				}
 			}
 			if status == 400 || status == 413 {
 				code, _, exactOK := lookupTokenClass(errObj, isFlat)
 				isSpecificNonOverflow := exactOK && code != "model-error"
 				if !isSpecificNonOverflow && isOverflowEligibleErrorObject(errObj, isFlat) {
-					return "context_overflow"
+					return "context_overflow", upstream
 				}
 			}
-			return ""
+			return "", upstream
 		}
 	}
-	// Plain-text HTTP 400/413 body fallback (e.g. HTTP 413 "Request too large").
-	if status == 400 || status == 413 {
-		truncated := len(bodyBuf) > NonOKErrorBodyLimit
-		if txt, ok := boundedText(bodyBuf, NonOKErrorBodyLimit, truncated); ok && IsContextOverflow(txt) {
-			return "context_overflow"
+	// Non-JSON plain-text fallback (valid UTF-8 prefix from bounded buffer).
+	truncated := len(bodyBuf) > NonOKErrorBodyLimit
+	if txt, ok := boundedText(bodyBuf, NonOKErrorBodyLimit, truncated); ok {
+		if (status == 400 || status == 413) && IsContextOverflow(txt) {
+			contextCode = "context_overflow"
+		}
+		trimmed := strings.TrimSpace(txt)
+		if trimmed != "" && !isHTMLPrefix(trimmed) {
+			if msg := errors.TruncateUpstreamMessage(trimmed, errors.MaxUpstreamMessageBytes); msg != "" {
+				upstream = map[string]any{"message": msg}
+			}
 		}
 	}
-	return ""
+	return contextCode, upstream
+}
+
+// ExtractNon2xxContextCode inspects up to NonOKErrorBodyLimit bytes of a non-2xx HTTP error body
+// for a context-overflow code or eligible overflow message (incl. plain-text 400/413 fallback).
+func ExtractNon2xxContextCode(status int, bodyBuf []byte) string {
+	code, _ := InspectNon2xxBody(status, bodyBuf)
+	return code
 }
 
 // IsSSEContentType reports whether raw Content-Type has media essence `text/event-stream` before `;`.

@@ -172,13 +172,13 @@ def _make_request(
 
 
 def test_v0_16_0_version_decoupled_topology_and_sse_purity() -> None:
-    assert __version__ == "1.0.1"
+    assert __version__ == "1.1.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.1"' in pyproject
+    assert 'version = "1.1.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     llm_dir = py_root / "src" / "solaris_agent" / "llm"
@@ -512,19 +512,19 @@ def test_wire_error_envelopes_token_precedence_and_zero_gemini_special_cases() -
     assert extract_error_object({"code": "x"}, False) is None
     assert extract_error_object({"code": "x"}, True) == ({"code": "x"}, False)
 
-    # Zero Google gRPC status tokens
+    # Zero Google gRPC status tokens (non-numeric code stays in upstream.code, never mapped to transport/rate-limit)
     for grpc_tok in ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "UNAUTHENTICATED", "PERMISSION_DENIED"):
         se = _stream_error({"code": grpc_tok}, started, 10)
         assert se.code == "model-error"
         assert se.retryable is False
-        assert se.details is None
+        assert se.details == {"upstream": {"code": grpc_tok}}
 
     # Separated tokenClass vs upstream.type precedence + TOKEN_SHAPE (no '/')
     e1 = _stream_error({"code": 400}, started, 10)
     assert e1.code == "model-error" and e1.details is None
 
     e2 = _stream_error({"type": "api_error", "code": "other"}, started, 10)
-    assert e2.code == "model-error" and e2.details == {"upstream": {"type": "api_error"}}
+    assert e2.code == "model-error" and e2.details == {"upstream": {"type": "api_error", "code": "other"}}
 
     e3 = _stream_error({"type": "bad/token"}, started, 10)
     assert e3.code == "model-error" and e3.details is None
@@ -532,15 +532,15 @@ def test_wire_error_envelopes_token_precedence_and_zero_gemini_special_cases() -
     e4 = _stream_error({"error_type": "custom_err"}, started, 10)
     assert e4.code == "model-error" and e4.details == {"upstream": {"type": "custom_err"}}
 
-    # Flat envelope skips outer "error", checks error_type -> non-numeric code
+    # Flat envelope skips outer "error", checks error_type -> non-numeric code (and keeps bounded unredacted message)
     e5 = _stream_error({"type": "error", "code": "custom_code", "message": "sk-LEAK"}, started, 10, is_flat_envelope=True)
-    assert e5.code == "model-error" and e5.details == {"upstream": {"type": "custom_code"}}
+    assert e5.code == "model-error" and e5.details == {"upstream": {"type": "custom_code", "message": "sk-LEAK"}}
 
     e6 = _stream_error({"type": "error", "code": "400"}, started, 10, is_flat_envelope=True)
     assert e6.code == "model-error" and e6.details is None
 
     e7 = _stream_error({"type": "error", "error_type": "quota_err", "code": "other"}, started, 10, is_flat_envelope=True)
-    assert e7.code == "model-error" and e7.details == {"upstream": {"type": "quota_err"}}
+    assert e7.code == "model-error" and e7.details == {"upstream": {"type": "quota_err", "code": "other"}}
 
     e8 = _stream_error({"type": "error", "error_type": "rate_limit_exceeded"}, started, 10, is_flat_envelope=True)
     assert e8.code == "rate-limit" and e8.retryable is True
@@ -570,7 +570,8 @@ def test_wire_error_envelopes_token_precedence_and_zero_gemini_special_cases() -
         started,
         64,
     )
-    assert cf_err.code == "rate-limit" and cf_err.retryable is True and cf_err.details is None
+    assert cf_err.code == "rate-limit" and cf_err.retryable is True
+    assert cf_err.details == {"upstream": {"code": "rate_limit_exceeded", "message": "sk-LEAK"}}
 
     for bad_body in (
         b' {"error":{"code":"rate_limit_exceeded"}}',  # leading whitespace
@@ -1208,7 +1209,7 @@ def test_real_http_529_retry_after_and_cloudflare_200_envelope(proto_kind: str) 
             else AnthropicMessages()
         )
         try:
-            # 1) HTTP 529 + Retry-After: 4 -> transport (status: 529, retry_after_ms=4000)
+            # 1) HTTP 529 + Retry-After: 4 -> transport (status: 529, retry_after_ms=4000, bounded upstream)
             with pytest.raises(ModelError) as e1:
                 async for _ in proto.stream(_make_request(proto_kind, base_url)):
                     pass
@@ -1216,21 +1217,22 @@ def test_real_http_529_retry_after_and_cloudflare_200_envelope(proto_kind: str) 
             assert e1.value.retry_after_ms == 4000
             assert e1.value.details["transport"]["source"] == "http-response-5xx"
             assert e1.value.details["transport"]["status"] == 529
-            assert "sk-LEAK-529" not in repr(e1.value.details)
+            assert e1.value.details["upstream"] == {"type": "overloaded_error", "message": "sk-LEAK-529"}
 
-            # 2) HTTP 529 + context-overflow override strips retry_after_ms & details
+            # 2) HTTP 529 + context-overflow override strips retry_after_ms & transport, keeps bounded upstream
             with pytest.raises(ModelError) as e2:
                 async for _ in proto.stream(_make_request(proto_kind, base_url)):
                     pass
             assert e2.value.code == "context-overflow" and e2.value.retryable is False
-            assert e2.value.retry_after_ms == 0 and e2.value.details is None
+            assert e2.value.retry_after_ms == 0
+            assert e2.value.details == {"upstream": {"code": "model_context_window_exceeded"}}
 
-            # 3) HTTP 200 non-SSE Cloudflare envelope -> retryable rate-limit, zero leak
+            # 3) HTTP 200 non-SSE Cloudflare envelope -> retryable rate-limit with bounded upstream
             with pytest.raises(ModelError) as e3:
                 async for _ in proto.stream(_make_request(proto_kind, base_url)):
                     pass
             assert e3.value.code == "rate-limit" and e3.value.retryable is True
-            assert e3.value.details is None and "sk-LEAK-CF" not in repr(e3.value.__dict__)
+            assert e3.value.details == {"upstream": {"code": "rate_limit_exceeded", "message": "sk-LEAK-CF"}}
 
             # 4) HTTP 200 non-streaming JSON -> invalid-stream {status: 200} (no fallback!)
             with pytest.raises(ModelError) as e4:
@@ -1565,7 +1567,7 @@ def test_review_r1_p1_and_p2_regressions() -> None:
 
     # P1-5: python/uv.lock editable package version synced to 0.19.0
     uv_lock = (Path(__file__).resolve().parent.parent / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "1.0.1"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "1.1.0"' in uv_lock
 
     # P2-1: Anthropic duplicate content_block_start (open or closed) -> invalid-content-block,
     # AND eager semantic limit enforcement on tool_use.input at content_block_start

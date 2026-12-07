@@ -17,8 +17,8 @@ use serde_json::{Map, Value, json};
 use super::proxy::{TransportClient, resolve_env_proxy_for_url};
 use super::sse::{FRAME_LIMIT, SseError, SseEvent, SseParser};
 use super::transport_diagnostics::{
-    TransportExtra, clamp_bytes, clamp_elapsed_ms, emit_transport_diagnostic, invalid_stream_error,
-    parse_retry_after_ms,
+    TransportExtra, bound_upstream_message, clamp_bytes, clamp_elapsed_ms,
+    emit_transport_diagnostic, invalid_stream_error, parse_retry_after_ms,
 };
 use super::usage::safe_non_negative_int;
 use crate::{
@@ -48,8 +48,9 @@ const CONTEXT_OVERFLOW_CODES: [&str; 3] = [
     "model_context_window_exceeded",
 ];
 
-const GENERIC_OVERFLOW_ERROR_TYPES: [&str; 4] = [
+const GENERIC_OVERFLOW_ERROR_TYPES: [&str; 5] = [
     "invalid_request_error",
+    "invalid_request",
     "request_too_large",
     "bad_request",
     "api_error",
@@ -90,10 +91,10 @@ const OVERFLOW_EXCLUSION_GUARDS: [&str; 8] = [
     "max_completion_tokens",
 ];
 
-/// In-memory ASCII case-insensitive classifier for common upstream context-overflow error messages.
+/// ASCII case-insensitive classifier for common upstream context-overflow error messages.
 ///
-/// Strictly for internal classification — prose MUST NEVER be copied into `Error.details`, logs,
-/// or public Watch events.
+/// Classification uses the parsed in-memory message; bounded unredacted upstream diagnostics
+/// (`<= 4096` UTF-8 bytes) are attached separately via [`extract_upstream_object`].
 pub(crate) fn is_context_overflow_message(msg: &str) -> bool {
     if msg.is_empty() {
         return false;
@@ -140,8 +141,8 @@ fn is_overflow_eligible_error_object(
     error: &Map<String, Value>,
     is_flat_envelope: bool,
 ) -> bool {
-    if status_number(error.get("code"))
-        .is_some_and(|s| matches!(s, 401 | 403 | 429) || s >= 500)
+    if let Some(Value::Number(num)) = error.get("code")
+        && !matches!(num.as_u64(), Some(400 | 413))
     {
         return false;
     }
@@ -157,7 +158,8 @@ fn is_overflow_eligible_error_object(
         if cand.is_empty() || matches!(cand, "400" | "413") {
             continue;
         }
-        if !GENERIC_OVERFLOW_ERROR_TYPES.contains(&cand) {
+        let lower = cand.to_ascii_lowercase();
+        if !GENERIC_OVERFLOW_ERROR_TYPES.contains(&lower.as_str()) {
             return false;
         }
     }
@@ -506,11 +508,15 @@ fn is_all_ascii_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Separated field order for unclassified `details.upstream.type`:
-/// - `!is_flat_envelope`: `type` -> `error_type` (never writes numeric/status `code`)
-/// - `is_flat_envelope`: `error_type` -> non-all-digits string `code` (skips envelope `"error"`)
-fn upstream_details(error: &Map<String, Value>, is_flat_envelope: bool) -> Option<Value> {
-    let token = if is_flat_envelope {
+/// Extract bounded `{ type?, code?, message? }` from a parsed JSON error object.
+///
+/// - `type`: `!is_flat_envelope` reads `type` -> `error_type`; `is_flat_envelope` reads
+///   `error_type` -> non-all-digits `code` (skipping envelope `"type": "error"`).
+/// - `code`: non-all-digits string `code` matching `token_shaped` when distinct from `type`.
+/// - `message`: trimmed non-empty string `message` else `detail`, truncated safely at a
+///   UTF-8 codepoint boundary to `<= 4096` bytes with zero SDK-side redaction.
+fn extract_upstream_object(error: &Map<String, Value>, is_flat_envelope: bool) -> Option<Value> {
+    let ty = if is_flat_envelope {
         error
             .get("error_type")
             .and_then(Value::as_str)
@@ -532,8 +538,64 @@ fn upstream_details(error: &Map<String, Value>, is_flat_envelope: bool) -> Optio
                     .and_then(Value::as_str)
                     .filter(|t| token_shaped(t))
             })
-    }?;
-    Some(json!({"upstream": {"type": token}}))
+    };
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|t| !is_all_ascii_digits(t) && token_shaped(t) && Some(*t) != ty);
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .and_then(bound_upstream_message)
+        .or_else(|| {
+            error
+                .get("detail")
+                .and_then(Value::as_str)
+                .and_then(bound_upstream_message)
+        });
+    let mut out = Map::new();
+    if let Some(t) = ty {
+        out.insert("type".to_owned(), json!(t));
+    }
+    if let Some(c) = code {
+        out.insert("code".to_owned(), json!(c));
+    }
+    if let Some(m) = message {
+        out.insert("message".to_owned(), json!(m));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn attach_upstream(err: &mut Error, upstream: Value) {
+    match err.details.as_mut().and_then(Value::as_object_mut) {
+        Some(map) => {
+            map.insert("upstream".to_owned(), upstream);
+        }
+        None => {
+            err.details = Some(json!({ "upstream": upstream }));
+        }
+    }
+}
+
+fn with_optional_upstream(mut err: Error, upstream: Option<Value>) -> Error {
+    if let Some(u) = upstream {
+        attach_upstream(&mut err, u);
+    }
+    err
+}
+
+fn with_status_and_upstream(mut err: Error, status: u16, upstream: Option<Value>) -> Error {
+    let mut details = Map::new();
+    details.insert("status".to_owned(), json!(status));
+    if let Some(u) = upstream {
+        details.insert("upstream".to_owned(), u);
+    }
+    err.details = Some(Value::Object(details));
+    err
 }
 
 fn classify_non_sse_error_object(
@@ -543,36 +605,43 @@ fn classify_non_sse_error_object(
     started: Instant,
     bytes: u64,
 ) -> Error {
+    let upstream = extract_upstream_object(error, is_flat_envelope);
     let exact = token_class(error, is_flat_envelope);
     if let Some((code, retryable)) = exact
         && code != "model-error"
     {
         if code == "transport" {
-            return transport_error("non-sse-error-token", started, Some(bytes), None);
+            return with_optional_upstream(
+                transport_error("non-sse-error-token", started, Some(bytes), None),
+                upstream,
+            );
         }
-        return model_error(code, retryable);
+        return with_optional_upstream(model_error(code, retryable), upstream);
     }
     if is_overflow_eligible_error_object(error, is_flat_envelope) {
-        return model_error("context-overflow", false);
+        return with_optional_upstream(model_error("context-overflow", false), upstream);
     }
     if let Some((code, retryable)) = exact {
-        return model_error(code, retryable);
+        return with_optional_upstream(model_error(code, retryable), upstream);
     }
     if let Some(embedded) = status_number(error.get("code"))
         .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500)
     {
         let failure = response_error(embedded, None);
         if failure.code == "transport" {
-            return transport_error(
-                "non-sse-embedded-status",
-                started,
-                Some(bytes),
-                Some(embedded),
+            return with_optional_upstream(
+                transport_error(
+                    "non-sse-embedded-status",
+                    started,
+                    Some(bytes),
+                    Some(embedded),
+                ),
+                upstream,
             );
         }
-        return failure;
+        return with_status_and_upstream(failure, embedded, upstream);
     }
-    response_error(status, None)
+    with_optional_upstream(response_error(status, None), upstream)
 }
 
 #[cfg(test)]
@@ -591,46 +660,42 @@ fn classify_stream_error_object(
     started: Instant,
     bytes: u64,
 ) -> Error {
+    let upstream = extract_upstream_object(error, is_flat_envelope);
     let exact = token_class(error, is_flat_envelope);
     if let Some((code, retryable)) = exact
         && code != "model-error"
     {
         if code == "transport" {
-            return transport_error("sse-error-token", started, Some(bytes), None);
+            return with_optional_upstream(
+                transport_error("sse-error-token", started, Some(bytes), None),
+                upstream,
+            );
         }
-        return model_error(code, retryable);
+        return with_optional_upstream(model_error(code, retryable), upstream);
     }
     if is_overflow_eligible_error_object(error, is_flat_envelope) {
-        return model_error("context-overflow", false);
+        return with_optional_upstream(model_error("context-overflow", false), upstream);
     }
-    let (code, retryable) = match exact {
-        Some(placed) => placed,
-        None => {
-            if let Some(status) = status_number(error.get("code"))
-                .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500)
-            {
-                let failure = response_error(status, None);
-                if failure.code == "transport" {
-                    return transport_error(
-                        "sse-embedded-status",
-                        started,
-                        Some(bytes),
-                        Some(status),
-                    );
-                }
-                return failure;
-            }
-            ("model-error", false)
+    if exact.is_none()
+        && let Some(embedded) = status_number(error.get("code"))
+            .filter(|status| matches!(status, 401 | 403 | 429) || *status >= 500)
+    {
+        let failure = response_error(embedded, None);
+        if failure.code == "transport" {
+            return with_optional_upstream(
+                transport_error(
+                    "sse-embedded-status",
+                    started,
+                    Some(bytes),
+                    Some(embedded),
+                ),
+                upstream,
+            );
         }
-    };
-    let classified = model_error(code, retryable);
-    if code != "model-error" {
-        return classified;
+        return with_status_and_upstream(failure, embedded, upstream);
     }
-    match upstream_details(error, is_flat_envelope) {
-        Some(details) => classified.with_details(details),
-        None => classified,
-    }
+    let (code, retryable) = exact.unwrap_or(("model-error", false));
+    with_optional_upstream(model_error(code, retryable), upstream)
 }
 
 /// Classify an already-extracted inner error value (object or non-object) from an SSE error frame.
@@ -763,46 +828,90 @@ pub(crate) fn request_url_with_suffix(provider: &Value, default_suffix: &str) ->
     Ok(url)
 }
 
-fn extract_non_2xx_context_code(status: u16, body_buf: &[u8]) -> Option<String> {
-    if body_buf.len() <= 8192 {
-        if let Ok(parsed) = serde_json::from_slice::<Value>(body_buf) {
-            let extracted = extract_error_object(&parsed, true)?;
-            let candidates = [
-                extracted.obj.get("code").and_then(Value::as_str),
-                extracted.obj.get("error_type").and_then(Value::as_str),
-                extracted
-                    .obj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .filter(|t| !(extracted.is_flat_envelope && *t == "error")),
-            ];
-            for cand in candidates.into_iter().flatten() {
-                if CONTEXT_OVERFLOW_CODES.contains(&cand) {
-                    return Some(cand.to_owned());
-                }
-            }
-            if matches!(status, 400 | 413) {
-                let exact = token_class(extracted.obj, extracted.is_flat_envelope);
-                let is_specific_non_overflow =
-                    exact.is_some_and(|(code, _)| code != "model-error");
-                if !is_specific_non_overflow
-                    && is_overflow_eligible_error_object(extracted.obj, extracted.is_flat_envelope)
-                {
-                    return Some("context_overflow".to_owned());
-                }
-            }
-            return None;
-        }
+struct Non2xxBodyInfo {
+    context_code: Option<String>,
+    upstream: Option<Value>,
+}
+
+fn is_raw_html(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    (b.len() >= 9 && b[..9].eq_ignore_ascii_case(b"<!doctype"))
+        || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"<html"))
+}
+
+fn valid_utf8_prefix(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or(""),
     }
-    // Plain-text HTTP 400/413 body fallback (e.g. HTTP 413 "Request too large").
-    if matches!(status, 400 | 413) {
-        let truncated = body_buf.len() > 8192;
-        let sample = &body_buf[..body_buf.len().min(8192)];
-        if bounded_text(sample, truncated).is_some_and(is_context_overflow_message) {
-            return Some("context_overflow".to_owned());
+}
+
+fn parse_non_2xx_body(status: u16, body_buf: &[u8]) -> Non2xxBodyInfo {
+    if body_buf.len() <= 8192
+        && let Ok(parsed) = serde_json::from_slice::<Value>(body_buf)
+    {
+        let Some(extracted) = extract_error_object(&parsed, true) else {
+            return Non2xxBodyInfo {
+                context_code: None,
+                upstream: None,
+            };
+        };
+        let upstream = extract_upstream_object(extracted.obj, extracted.is_flat_envelope);
+        let candidates = [
+            extracted.obj.get("code").and_then(Value::as_str),
+            extracted.obj.get("error_type").and_then(Value::as_str),
+            extracted
+                .obj
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|t| !(extracted.is_flat_envelope && *t == "error")),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if CONTEXT_OVERFLOW_CODES.contains(&cand) {
+                return Non2xxBodyInfo {
+                    context_code: Some(cand.to_owned()),
+                    upstream,
+                };
+            }
         }
+        if matches!(status, 400 | 413) {
+            let exact = token_class(extracted.obj, extracted.is_flat_envelope);
+            let is_specific_non_overflow =
+                exact.is_some_and(|(code, _)| code != "model-error");
+            if !is_specific_non_overflow
+                && is_overflow_eligible_error_object(extracted.obj, extracted.is_flat_envelope)
+            {
+                return Non2xxBodyInfo {
+                    context_code: Some("context_overflow".to_owned()),
+                    upstream,
+                };
+            }
+        }
+        return Non2xxBodyInfo {
+            context_code: None,
+            upstream,
+        };
     }
-    None
+    // Non-JSON (or > 8 KiB) non-2xx body fallback: decode valid UTF-8 prefix.
+    let truncated = body_buf.len() > 8192;
+    let sample = &body_buf[..body_buf.len().min(8192)];
+    let context_code = if matches!(status, 400 | 413)
+        && bounded_text(sample, truncated).is_some_and(is_context_overflow_message)
+    {
+        Some("context_overflow".to_owned())
+    } else {
+        None
+    };
+    let trimmed = valid_utf8_prefix(sample).trim();
+    let upstream = if !trimmed.is_empty() && !is_raw_html(trimmed) {
+        bound_upstream_message(trimmed).map(|msg| json!({ "message": msg }))
+    } else {
+        None
+    };
+    Non2xxBodyInfo {
+        context_code,
+        upstream,
+    }
 }
 
 /// Shared SSE POST transport opener used by `chat_completions`, `openai_responses`,
@@ -894,11 +1003,14 @@ pub(crate) async fn open_sse_response(
             let room = 8193 - body_buf.len();
             body_buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
-        let context_code = extract_non_2xx_context_code(status, &body_buf);
-        let mut failure = response_error(status, context_code.as_deref());
+        let body_info = parse_non_2xx_body(status, &body_buf);
+        let mut failure = response_error(status, body_info.context_code.as_deref());
         // Only real HTTP 5xx (NOT overridden to context-overflow) gets `http-response-5xx` & 503/529 Retry-After.
         if failure.code == "transport" {
             failure = transport_error("http-response-5xx", started, None, Some(status));
+            if let Some(u) = body_info.upstream {
+                attach_upstream(&mut failure, u);
+            }
             if matches!(status, 503 | 529)
                 && let Some(ms) = retry_after_ms
             {
@@ -911,7 +1023,12 @@ pub(crate) async fn open_sse_response(
                 failure.retry_after_ms = ms;
                 details.insert("retryAfterMs".into(), json!(ms));
             }
+            if let Some(u) = body_info.upstream {
+                details.insert("upstream".into(), u);
+            }
             failure = failure.with_details(Value::Object(details));
+        } else {
+            failure = with_status_and_upstream(failure, status, body_info.upstream);
         }
         return Err(failure);
     }
@@ -1166,14 +1283,16 @@ mod tests {
     fn extract_error_object_and_envelopes_exclude_gemini_array_and_grpc_tokens() {
         let now = Instant::now();
 
-        // Cloudflare `{"errors": [{...}]}` on 2xx non-SSE -> rate-limit, zero leak.
-        let cf = json!({"errors": [{"code": "rate_limit_exceeded", "message": "sk-LEAK"}]})
+        // Cloudflare `{"errors": [{...}]}` on 2xx non-SSE -> rate-limit with bounded unredacted upstream.
+        let cf = json!({"errors": [{"code": "rate_limit_exceeded", "message": "sk-RAW-MSG"}]})
             .to_string();
         let err = non_sse_error(200, cf.as_bytes(), false, now, cf.len() as u64);
         assert_eq!(err.code, "rate-limit");
         assert!(err.retryable);
-        assert_eq!(err.details, None);
-        assert!(!format!("{err:?}").contains("sk-LEAK"));
+        assert_eq!(
+            err.details,
+            Some(json!({"upstream": {"code": "rate_limit_exceeded", "message": "sk-RAW-MSG"}}))
+        );
 
         // `{"error": [{...}]}` on 2xx non-SSE -> transport / non-sse-error-token.
         let arr_err = json!({"error": [{"type": "overloaded_error"}]}).to_string();
@@ -1264,14 +1383,17 @@ mod tests {
             assert_eq!(err.details, None, "raw={raw}");
         }
 
-        // Non-flat envelope: `upstream.type` checks `type` -> `error_type`, NEVER `code`.
+        // Non-flat envelope: `upstream.type` checks `type` -> `error_type`; distinct non-numeric `code` populates `upstream.code`.
         let e1 = classify_sse_error_frame(
             &json!({"error": {"type": "api_error", "code": "other"}}),
             now,
             10,
         );
         assert_eq!(e1.code, "model-error");
-        assert_eq!(e1.details, Some(json!({"upstream": {"type": "api_error"}})));
+        assert_eq!(
+            e1.details,
+            Some(json!({"upstream": {"type": "api_error", "code": "other"}}))
+        );
 
         let e2 = classify_sse_error_frame(&json!({"error": {"code": 400}}), now, 10);
         assert_eq!(e2.code, "model-error");
@@ -1307,7 +1429,10 @@ mod tests {
 
         let f4 = classify_sse_error_frame(&json!({"type": "error", "message": "boom"}), now, 10);
         assert_eq!(f4.code, "model-error");
-        assert_eq!(f4.details, None);
+        assert_eq!(
+            f4.details,
+            Some(json!({"upstream": {"message": "boom"}}))
+        );
     }
 
     #[test]

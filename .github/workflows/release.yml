@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.1, typescript/v1.0.1, python/v1.0.1, rust/v1.0.1, go/v1.0.1)'
+        description: 'Release tag (e.g. v1.1.0, typescript/v1.1.1, python/v1.1.1, rust/v1.1.1, go/v1.1.0)'
         required: true
         type: string
 

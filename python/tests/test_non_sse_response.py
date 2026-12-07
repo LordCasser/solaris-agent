@@ -147,16 +147,19 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
         error = await self._error(200, "application/json", body)
         self.assertEqual(error.code, "rate-limit")
         self.assertIs(error.retryable, True)
-        self.assertIsNone(getattr(error, "details", None))
+        self.assertEqual(error.details, {"upstream": {"code": "rate_limit_exceeded"}})
 
     async def test_invalid_request_type_on_200_is_not_retryable(self):
         body = json.dumps({
-            "error": {"type": "invalid_request_error", "message": "sk-LEAK-TYPE"},
+            "error": {"type": "invalid_request_error", "message": "Invalid schema for foo"},
         }).encode()
         error = await self._error(200, "application/json", body)
         self.assertEqual(error.code, "invalid-request")
         self.assertIs(error.retryable, False)
-        self._no_leak(error, "sk-LEAK-TYPE")
+        self.assertEqual(
+            error.details,
+            {"upstream": {"type": "invalid_request_error", "message": "Invalid schema for foo"}},
+        )
 
     async def test_unrecognized_shape_stays_invalid_stream_without_body(self):
         cases = (
@@ -184,7 +187,7 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
             cuts=(len(body) // 2, len(body) - 1), gap=0.05)
         self.assertEqual(error.code, "rate-limit")
         self.assertIs(error.retryable, True)
-        self.assertIsNone(getattr(error, "details", None))
+        self.assertEqual(error.details, {"upstream": {"code": "rate_limit_exceeded"}})
 
     async def test_every_body_boundary_classifies_the_same(self):
         """Where the packets happen to break never changes the classification."""
@@ -248,15 +251,15 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_2xx_classification_is_unchanged(self):
         cases = (
-            (429, {"error": {"code": "rate_limit_exceeded"}}, "rate-limit", True),
-            (429, {"error": {"type": "invalid_request_error"}}, "rate-limit", True),
-            (401, {"error": {"code": "rate_limit_exceeded"}}, "model-auth", False),
-            (429, {"error": {"code": "context_length_exceeded"}}, "context-overflow", False),
-            (400, {"error": {"code": "context_length_exceeded"}}, "context-overflow", False),
-            (500, "nope", "transport", True),
-            (400, {"error": {"type": "invalid_request_error"}}, "invalid-request", False),
+            (429, {"error": {"code": "rate_limit_exceeded"}}, "rate-limit", True, {"status": 429, "upstream": {"code": "rate_limit_exceeded"}}),
+            (429, {"error": {"type": "invalid_request_error"}}, "rate-limit", True, {"status": 429, "upstream": {"type": "invalid_request_error"}}),
+            (401, {"error": {"code": "rate_limit_exceeded"}}, "model-auth", False, {"status": 401, "upstream": {"code": "rate_limit_exceeded"}}),
+            (429, {"error": {"code": "context_length_exceeded"}}, "context-overflow", False, {"upstream": {"code": "context_length_exceeded"}}),
+            (400, {"error": {"code": "context_length_exceeded"}}, "context-overflow", False, {"status": 400, "upstream": {"code": "context_length_exceeded"}}),
+            (500, "nope", "transport", True, None),
+            (400, {"error": {"type": "invalid_request_error"}}, "invalid-request", False, {"status": 400, "upstream": {"type": "invalid_request_error"}}),
         )
-        for status, payload, code, retryable in cases:
+        for status, payload, code, retryable, expected_details in cases:
             body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             if isinstance(payload, str):
                 body = payload.encode()
@@ -264,16 +267,15 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
                 error = await self._error(status, "application/json", body)
                 self.assertEqual(error.code, code)
                 self.assertIs(error.retryable, retryable)
-                if code == "rate-limit":
-                    self.assertEqual(error.details, {"status": 429})
-                elif code == "transport":
+                if code == "transport":
                     self.assertIsInstance(error.details, dict)
                     td = error.details["transport"]
                     self.assertEqual(td["source"], "http-response-5xx")
                     self.assertEqual(td["status"], status)
                     self.assertIsInstance(td["elapsedMs"], int)
+                    self.assertEqual(error.details.get("upstream"), {"message": "nope"})
                 else:
-                    self.assertIsNone(getattr(error, "details", None))
+                    self.assertEqual(error.details, expected_details)
 
         # The non-2xx sample stays 8KiB: a context code past that window is ignored.
         hidden = b" " * 8193 + json.dumps(
@@ -281,28 +283,30 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
         error = await self._error(400, "application/json", hidden)
         self.assertEqual(error.code, "invalid-request")
         self.assertIs(error.retryable, False)
+        self.assertEqual(error.details, {"status": 400})
 
     async def test_wire_tokens_and_embedded_status_follow_response_error(self):
         cases = (
-            ({"error": {"type": "authentication_error"}}, "model-auth", False),
-            ({"error": {"code": "invalid_api_key"}}, "model-auth", False),
-            ({"error": {"type": "server_error"}}, "transport", True),
-            ({"error": {"code": "concurrency_exceeded"}}, "rate-limit", True),
-            ({"error": {"code": "context_length_exceeded"}}, "context-overflow", False),
+            ({"error": {"type": "authentication_error"}}, "model-auth", False, {"upstream": {"type": "authentication_error"}}),
+            ({"error": {"code": "invalid_api_key"}}, "model-auth", False, {"upstream": {"code": "invalid_api_key"}}),
+            ({"error": {"type": "server_error"}}, "transport", True, None),
+            ({"error": {"code": "concurrency_exceeded"}}, "rate-limit", True, {"upstream": {"code": "concurrency_exceeded"}}),
+            ({"error": {"code": "context_length_exceeded"}}, "context-overflow", False, {"upstream": {"code": "context_length_exceeded"}}),
             # `api_error` covers a transient fault and a spent budget alike:
-            # the token is kept, the code is unplaced, nothing is retried.
-            ({"error": {"type": "api_error", "message": "sk-LEAK-MSG"}},
-             "model-error", False),
-            ({"error": {"code": 429}}, "rate-limit", True),
-            ({"error": {"code": "503"}}, "transport", True),
-            ({"error": {"code": "unknown_parameter", "message": "sk-LEAK-MSG"}},
-             "invalid-request", False),
-            ({"error": {}}, "invalid-request", False),
+            # the token and bounded message are kept, nothing is retried.
+            ({"error": {"type": "api_error", "message": "upstream failure detail"}},
+             "model-error", False, {"upstream": {"type": "api_error", "message": "upstream failure detail"}}),
+            ({"error": {"code": 429}}, "rate-limit", True, {"status": 429}),
+            ({"error": {"code": "503"}}, "transport", True, None),
+            ({"error": {"code": "unknown_parameter", "message": "unknown field foo"}},
+             "invalid-request", False, {"upstream": {"code": "unknown_parameter", "message": "unknown field foo"}}),
+            ({"error": {}}, "invalid-request", False, None),
         )
-        for payload, code, retryable in cases:
+        for payload, code, retryable, expected_details in cases:
             body = json.dumps(payload).encode()
             with self.subTest(code=code, payload=payload):
                 error = await self._error(200, "application/json", body)
                 self.assertEqual(error.code, code)
                 self.assertIs(error.retryable, retryable)
-                self._no_leak(error, "sk-LEAK-MSG")
+                if code != "transport":
+                    self.assertEqual(error.details, expected_details)

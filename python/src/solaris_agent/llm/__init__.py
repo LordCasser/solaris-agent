@@ -16,10 +16,12 @@ from .proxy import ProxyConfig, ProxyMode, normalize_proxy_config, resolve_proxy
 from .transport_diagnostics import (
     INVALID_STREAM_REASONS,
     MAX_RETRY_AFTER_MS,
+    MAX_UPSTREAM_MESSAGE_BYTES,
     TRANSPORT_SOURCES,
     invalid_stream_error,
     parse_retry_after_ms,
     public_diagnostics,
+    truncate_utf8_bytes,
 )
 
 __all__ = [
@@ -28,6 +30,7 @@ __all__ = [
     "DefaultProtocol",
     "INVALID_STREAM_REASONS",
     "MAX_RETRY_AFTER_MS",
+    "MAX_UPSTREAM_MESSAGE_BYTES",
     "OpenAIResponses",
     "ProxyConfig",
     "ProxyMode",
@@ -43,4 +46,5 @@ __all__ = [
     "public_diagnostics",
     "resolve_proxy_for_url",
     "run_model_attempt",
+    "truncate_utf8_bytes",
 ]

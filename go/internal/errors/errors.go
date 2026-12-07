@@ -1,5 +1,5 @@
 // Package errors defines Solaris Go SDK's unified error contracts (*ServiceError, *ModelError),
-// closed model failure taxonomies, and prose-free bounded diagnostic sanitizers (Layer 0, stdlib only).
+// closed model failure taxonomies, and bounded diagnostic sanitizers (Layer 0, stdlib only).
 package errors
 
 import (
@@ -9,7 +9,7 @@ import (
 )
 
 // ServiceError is the stable public service error carrying an HTTP-neutral status hint
-// and bounded structured location details (never raw payloads or upstream prose).
+// and bounded structured diagnostic details.
 type ServiceError struct {
 	Code         string
 	Status       int

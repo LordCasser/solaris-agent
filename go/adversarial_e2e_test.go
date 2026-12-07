@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	solarisagent "github.com/LordCasser/solaris-agent/go"
 )
@@ -3671,6 +3672,523 @@ func TestV1_0_0ReviewItem10_WideSubtreeChunkedReparentAndBatch1CrashRecovery(t *
 		rwRes, err := sess2.Rewind(ctx, solarisagent.RewindOptions{PointID: safePointID})
 		if err != nil || rwRes.PointID != safePointID {
 			t.Fatalf("Rewind after Recover() = %+v err=%v, want success", rwRes, err)
+		}
+	})
+}
+
+// ==================== v1.1.0 Upstream Error Diagnostics & Overflow Parity E2E ====================
+
+func TestV1_1_0_UpstreamErrorDiagnosticsAndOverflowParity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	sseReply := func(w http.ResponseWriter, content string) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		chunk1, _ := json.Marshal(map[string]any{
+			"id": "chatcmpl-v110",
+			"choices": []any{map[string]any{
+				"index": 0,
+				"delta": map[string]any{"role": "assistant", "content": content},
+			}},
+		})
+		chunk2, _ := json.Marshal(map[string]any{
+			"id": "chatcmpl-v110",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         map[string]any{},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", chunk1, chunk2)
+	}
+
+	makeServer := func(t *testing.T, dataDir, baseURL string, withCompaction bool) *solarisagent.AgentServer {
+		t.Helper()
+		pOpts := solarisagent.ProfileOptions{
+			ID:           "main",
+			Instructions: "v1.1.0 E2E assistant.",
+			Models:       solarisagent.ProfileModelsOptions{Default: "live/gpt-v110"},
+			Limits: solarisagent.ProfileLimits{
+				ModelRetry: &solarisagent.ModelRetryOptions{
+					MaxAttempts:    u32Ptr(3),
+					InitialDelayMS: u64Ptr(10),
+					MaxDelayMS:     u64Ptr(50),
+				},
+			},
+		}
+		if withCompaction {
+			pOpts.Context = &solarisagent.ContextOptions{
+				Compaction: &solarisagent.CompactionOptions{
+					BackgroundTriggerRatio: f64Ptr(0.70),
+					BlockingLimitRatio:     f64Ptr(0.90),
+				},
+			}
+		}
+		prof, err := solarisagent.DefineProfile(pOpts)
+		if err != nil {
+			t.Fatalf("DefineProfile: %v", err)
+		}
+		srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
+			DataDir: dataDir,
+			Providers: []map[string]any{{
+				"id":      "live",
+				"type":    "chat-completions",
+				"baseUrl": baseURL,
+				"auth":    map[string]any{"scheme": "bearer", "credentialRef": "LIVE_KEY"},
+				"models": []any{map[string]any{
+					"id":              "gpt-v110",
+					"contextTokens":   32_000,
+					"maxOutputTokens": 4_096,
+				}},
+			}},
+			Profiles:         []*solarisagent.ProfileDefinition{prof},
+			DefaultProfileID: "main",
+			Protocol:         solarisagent.NewDefaultProtocol(),
+			ResolveCredential: func(context.Context, string) (string, error) {
+				return "sk-v110", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateAgentServer: %v", err)
+		}
+		return srv
+	}
+
+	t.Run("HTTP400InvalidRequestPersistedLiveColdAndInspectorUnredacted", func(t *testing.T) {
+		rawMsg := "Invalid schema for function foo; raw Bearer sk-live-secret-999 https://internal.example/v1 " + strings.Repeat("d", 1500)
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "invalid_schema",
+					"message": "  " + rawMsg + "  ",
+				},
+			})
+		}))
+		defer httpSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "v110-http400")
+		srv := makeServer(t, dataDir, httpSrv.URL, false)
+		sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-400"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+
+		watch, err := sess.Watch(ctx, solarisagent.WatchOptions{})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		wc := startWatchCollector(ctx, watch)
+
+		if _, err := sess.Submit(ctx, "", "trigger 400"); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if err := sess.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle: %v", err)
+		}
+
+		wc.waitUntil(ctx, func(evs []solarisagent.WatchEvent) bool {
+			for _, ev := range evs {
+				if ev["type"] == solarisagent.WatchEventTypeTurnFailed {
+					return true
+				}
+			}
+			return false
+		})
+		events, watchErr := wc.stop()
+		if watchErr != nil {
+			t.Fatalf("watchErr: %v", watchErr)
+		}
+
+		checkDetails := func(label string, det map[string]any) {
+			t.Helper()
+			if det == nil {
+				t.Fatalf("%s: details is nil", label)
+			}
+			if st, ok := asNumUint64(det["status"]); !ok || st != 400 {
+				t.Fatalf("%s: status = %v, want 400", label, det["status"])
+			}
+			up, _ := det["upstream"].(map[string]any)
+			if up["type"] != "invalid_request_error" || up["code"] != "invalid_schema" || up["message"] != rawMsg {
+				t.Fatalf("%s: unexpected upstream = %#v", label, up)
+			}
+		}
+
+		// 1. Live WatchStream turn_failed event.
+		var sawTurnFailed bool
+		for _, ev := range events {
+			if ev["type"] == solarisagent.WatchEventTypeTurnFailed {
+				sawTurnFailed = true
+				if ev["code"] != "invalid-request" {
+					t.Fatalf("turn_failed code = %v, want invalid-request", ev["code"])
+				}
+				det, _ := ev["details"].(map[string]any)
+				checkDetails("watch.turn_failed.details", det)
+				errObj, _ := ev["error"].(map[string]any)
+				errDet, _ := errObj["details"].(map[string]any)
+				checkDetails("watch.turn_failed.error.details", errDet)
+			}
+		}
+		if !sawTurnFailed {
+			t.Fatal("missing turn_failed WatchEvent")
+		}
+
+		// 2. Live Session.Turns().
+		turns, err := sess.Turns("main")
+		if err != nil || len(turns) != 1 {
+			t.Fatalf("live Turns: len=%d err=%v", len(turns), err)
+		}
+		if turns[0]["retryable"] != false {
+			t.Fatalf("expected retryable=false, got %v", turns[0]["retryable"])
+		}
+		checkDetails("live.turns.details", turns[0]["details"].(map[string]any))
+		checkDetails("live.turns.error.details", turns[0]["error"].(map[string]any)["details"].(map[string]any))
+
+		// 3. Lock-free SessionInspector.Turns().
+		ins, err := srv.InspectSession(ctx, "s-400")
+		if err != nil {
+			t.Fatalf("InspectSession: %v", err)
+		}
+		insTurns, err := ins.Turns("main")
+		if err != nil || len(insTurns) != 1 {
+			t.Fatalf("inspector Turns: len=%d err=%v", len(insTurns), err)
+		}
+		checkDetails("inspector.turns.details", insTurns[0]["details"].(map[string]any))
+		if err := ins.Close(); err != nil {
+			t.Fatalf("ins.Close: %v", err)
+		}
+
+		// 4. Persisted journal.jsonl: verify attempt.error.details and turn.error.details (and zero persisted retryable).
+		if err := sess.Close(ctx); err != nil {
+			t.Fatalf("sess.Close: %v", err)
+		}
+		if err := srv.Close(ctx); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+		journalPath := filepath.Join(dataDir, "sessions", "s-400", "journal.jsonl")
+		rawJournal, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatalf("ReadFile journal: %v", err)
+		}
+		var sawAttemptDetails, sawTurnDetails bool
+		for _, line := range strings.Split(strings.TrimSpace(string(rawJournal)), "\n") {
+			var row map[string]any
+			if err := json.Unmarshal([]byte(line), &row); err != nil {
+				continue
+			}
+			changes, _ := row["changes"].([]any)
+			for _, rawCh := range changes {
+				ch, _ := rawCh.(map[string]any)
+				id, _ := ch["id"].(string)
+				val, _ := ch["value"].(map[string]any)
+				if strings.HasPrefix(id, "attempt:") && val["status"] == "failed" {
+					errObj, _ := val["error"].(map[string]any)
+					det, _ := errObj["details"].(map[string]any)
+					checkDetails("journal.attempt.error.details", det)
+					sawAttemptDetails = true
+				}
+				if strings.HasPrefix(id, "conv:main:turn:") && val["status"] == "failed" {
+					if _, hasRetryable := val["retryable"]; hasRetryable {
+						t.Fatalf("persisted turn record must NOT store retryable: %#v", val)
+					}
+					errObj, _ := val["error"].(map[string]any)
+					det, _ := errObj["details"].(map[string]any)
+					checkDetails("journal.turn.error.details", det)
+					sawTurnDetails = true
+				}
+			}
+		}
+		if !sawAttemptDetails || !sawTurnDetails {
+			t.Fatalf("expected persisted attempt & turn error details: attempt=%v turn=%v", sawAttemptDetails, sawTurnDetails)
+		}
+
+		// 5. Cold reopen via OpenSession -> Turns().
+		srv2 := makeServer(t, dataDir, httpSrv.URL, false)
+		defer func() { _ = srv2.Close(context.Background()) }()
+		reopened, err := srv2.OpenSession(ctx, "s-400", solarisagent.OpenSessionOptions{})
+		if err != nil {
+			t.Fatalf("OpenSession cold: %v", err)
+		}
+		defer func() { _ = reopened.Close(context.Background()) }()
+		coldTurns, err := reopened.Turns("main")
+		if err != nil || len(coldTurns) != 1 {
+			t.Fatalf("cold Turns: len=%d err=%v", len(coldTurns), err)
+		}
+		if coldTurns[0]["retryable"] != false {
+			t.Fatalf("cold retryable = %v, want false", coldTurns[0]["retryable"])
+		}
+		checkDetails("cold.turns.details", coldTurns[0]["details"].(map[string]any))
+	})
+
+	t.Run("HTTP502TransportRetryIncludesUpstreamInAttemptRetry", func(t *testing.T) {
+		var calls atomic.Int32
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, `{"error":{"type":"bad_gateway","message":"upstream overloaded: try again"}}`)
+				return
+			}
+			sseReply(w, "recovered-after-502")
+		}))
+		defer httpSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "v110-http502")
+		srv := makeServer(t, dataDir, httpSrv.URL, false)
+		defer func() { _ = srv.Close(context.Background()) }()
+		sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-502"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		watch, err := sess.Watch(ctx, solarisagent.WatchOptions{})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		wc := startWatchCollector(ctx, watch)
+
+		if _, err := sess.Submit(ctx, "", "hello 502"); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if err := sess.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle: %v", err)
+		}
+		resp, err := sess.LastResponse("main")
+		if err != nil || resp["output"] != "recovered-after-502" {
+			t.Fatalf("LastResponse = %v err=%v", resp, err)
+		}
+
+		wc.waitUntil(ctx, func(evs []solarisagent.WatchEvent) bool {
+			for _, ev := range evs {
+				if ev["type"] == solarisagent.WatchEventTypeAttemptRetry {
+					return true
+				}
+			}
+			return false
+		})
+		events, watchErr := wc.stop()
+		if watchErr != nil {
+			t.Fatalf("watchErr: %v", watchErr)
+		}
+		var sawRetry bool
+		for _, ev := range events {
+			if ev["type"] == solarisagent.WatchEventTypeAttemptRetry {
+				sawRetry = true
+				det, _ := ev["details"].(map[string]any)
+				tr, _ := det["transport"].(map[string]any)
+				up, _ := det["upstream"].(map[string]any)
+				if st, ok := asNumUint64(tr["status"]); !ok || st != 502 || tr["source"] != "http-response-5xx" {
+					t.Fatalf("unexpected attempt_retry transport: %#v", tr)
+				}
+				if up["type"] != "bad_gateway" || up["message"] != "upstream overloaded: try again" {
+					t.Fatalf("unexpected attempt_retry upstream: %#v", up)
+				}
+			}
+		}
+		if !sawRetry {
+			t.Fatal("expected attempt_retry WatchEvent on HTTP 502")
+		}
+	})
+
+	t.Run("HTTP400InvalidRequestOverflowTriggersBlockingCompaction", func(t *testing.T) {
+		var (
+			overflowInjected atomic.Bool
+			compactionCalls  atomic.Int32
+		)
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rawBody, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(rawBody, &payload)
+
+			// Selective compaction request uses strict JSON schema response_format.
+			if rf, ok := payload["response_format"].(map[string]any); ok && rf["type"] == "json_schema" {
+				compactionCalls.Add(1)
+				startU, endU := extractCompactionUnitSpan(payload)
+				var endNum int
+				_, _ = fmt.Sscanf(endU, "u_%d", &endNum)
+				var spans []map[string]any
+				if endNum >= 2 {
+					spans = []map[string]any{
+						{
+							"action":        "compact",
+							"startUnitId":   startU,
+							"endUnitId":     fmt.Sprintf("u_%d", endNum-1),
+							"summary":       "Compacted summary for invalid_request overflow.",
+							"preservedRefs": nil,
+						},
+						{
+							"action":        "keep",
+							"startUnitId":   endU,
+							"endUnitId":     endU,
+							"summary":       nil,
+							"preservedRefs": nil,
+						},
+					}
+				} else {
+					spans = []map[string]any{{
+						"action":        "compact",
+						"startUnitId":   startU,
+						"endUnitId":     endU,
+						"summary":       "Compacted summary for invalid_request overflow.",
+						"preservedRefs": nil,
+					}}
+				}
+				planBytes, _ := json.Marshal(map[string]any{"spans": spans})
+				sseReply(w, string(planBytes))
+				return
+			}
+
+			msgs, _ := payload["messages"].([]any)
+			var lastContent string
+			if len(msgs) > 0 {
+				if lastMsg, ok := msgs[len(msgs)-1].(map[string]any); ok {
+					lastContent, _ = lastMsg["content"].(string)
+				}
+			}
+			switch {
+			case strings.Contains(lastContent, "TURN1_SEED"):
+				sseReply(w, "Seeded turn 1 history.")
+			case strings.Contains(lastContent, "TURN2_SEED"):
+				sseReply(w, "Seeded turn 2 history.")
+			case strings.Contains(lastContent, "TRIGGER_INVALID_REQUEST_OVERFLOW"):
+				if overflowInjected.CompareAndSwap(false, true) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":{"type":"invalid_request","message":"prompt is too long: 150000 tokens > 128000 maximum"}}`)
+					return
+				}
+				if !strings.Contains(string(rawBody), "Compacted summary for invalid_request overflow.") {
+					sseReply(w, "MISSING_COMPACTION_ANCHOR")
+					return
+				}
+				sseReply(w, "Recovered after invalid_request overflow compaction!")
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer httpSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "v110-overflow")
+		srv := makeServer(t, dataDir, httpSrv.URL, true)
+		defer func() { _ = srv.Close(context.Background()) }()
+		sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-ovf"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		pad := strings.Repeat("verbose context history payload entry; ", 35)
+		if _, err := sess.Submit(ctx, "", "TURN1_SEED: "+pad); err != nil {
+			t.Fatalf("Submit turn 1: %v", err)
+		}
+		if err := sess.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle turn 1: %v", err)
+		}
+		if _, err := sess.Submit(ctx, "", "TURN2_SEED: "+pad); err != nil {
+			t.Fatalf("Submit turn 2: %v", err)
+		}
+		if err := sess.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle turn 2: %v", err)
+		}
+
+		if _, err := sess.Submit(ctx, "", "TRIGGER_INVALID_REQUEST_OVERFLOW: run compaction now"); err != nil {
+			t.Fatalf("Submit turn 3: %v", err)
+		}
+		if err := sess.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle turn 3: %v", err)
+		}
+		resp, err := sess.LastResponse("main")
+		if err != nil || resp["output"] != "Recovered after invalid_request overflow compaction!" {
+			t.Fatalf("Turn 3 LastResponse = %v err=%v", resp, err)
+		}
+		if compactionCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 automatic blocking compaction, got compactionCalls=%d", compactionCalls.Load())
+		}
+
+		// Verify persisted failed attempt recorded context-overflow with status 400 + upstream.
+		rawJournal, err := os.ReadFile(filepath.Join(dataDir, "sessions", "s-ovf", "journal.jsonl"))
+		if err != nil {
+			t.Fatalf("ReadFile journal: %v", err)
+		}
+		var sawOverflowAttempt bool
+		for _, line := range strings.Split(strings.TrimSpace(string(rawJournal)), "\n") {
+			var row map[string]any
+			if err := json.Unmarshal([]byte(line), &row); err != nil {
+				continue
+			}
+			changes, _ := row["changes"].([]any)
+			for _, rawCh := range changes {
+				ch, _ := rawCh.(map[string]any)
+				id, _ := ch["id"].(string)
+				val, _ := ch["value"].(map[string]any)
+				if strings.HasPrefix(id, "attempt:") && val["status"] == "failed" {
+					errObj, _ := val["error"].(map[string]any)
+					if errObj["code"] == "context-overflow" {
+						det, _ := errObj["details"].(map[string]any)
+						up, _ := det["upstream"].(map[string]any)
+						if st, ok := asNumUint64(det["status"]); ok && st == 400 &&
+							det["retryAfterMs"] == nil && det["transport"] == nil &&
+							up["type"] == "invalid_request" &&
+							strings.Contains(fmt.Sprint(up["message"]), "prompt is too long") {
+							sawOverflowAttempt = true
+						}
+					}
+				}
+			}
+		}
+		if !sawOverflowAttempt {
+			t.Fatal("expected persisted failed attempt with context-overflow status=400 and upstream.type=invalid_request")
+		}
+	})
+
+	t.Run("SSEModelErrorMultiByteTruncationEndToEnd", func(t *testing.T) {
+		overMsg := "Bearer sk-sse-raw " + strings.Repeat("汉🚀", 800) // 18 + 800*7 = 5618 UTF-8 bytes
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			frame, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"type":    "api_error",
+					"code":    "output_budget",
+					"message": overMsg,
+				},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", frame)
+		}))
+		defer httpSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "v110-sse-trunc")
+		srv := makeServer(t, dataDir, httpSrv.URL, false)
+		defer func() { _ = srv.Close(context.Background()) }()
+		sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "s-sse"})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		defer func() { _ = sess.Close(context.Background()) }()
+
+		if _, err := sess.Submit(ctx, "", "trigger sse error"); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if err := sess.WhenIdle(ctx); err != nil {
+			t.Fatalf("WhenIdle: %v", err)
+		}
+
+		turns, err := sess.Turns("main")
+		if err != nil || len(turns) != 1 {
+			t.Fatalf("Turns: len=%d err=%v", len(turns), err)
+		}
+		det, _ := turns[0]["details"].(map[string]any)
+		up, _ := det["upstream"].(map[string]any)
+		msg, _ := up["message"].(string)
+		if turns[0]["retryable"] != false || up["type"] != "api_error" || up["code"] != "output_budget" ||
+			!utf8.ValidString(msg) || len(msg) > solarisagent.MaxUpstreamMessageBytes || len(msg) < 4090 ||
+			!strings.HasPrefix(msg, "Bearer sk-sse-raw 汉🚀") {
+			t.Fatalf("unexpected SSE truncated diagnostics: up=%#v len=%d valid=%v", up, len(msg), utf8.ValidString(msg))
 		}
 	})
 }

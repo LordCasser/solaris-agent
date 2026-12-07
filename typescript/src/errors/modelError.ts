@@ -34,13 +34,15 @@ export type RetryableModelCode = (typeof RETRYABLE_MODEL_CODE_LIST)[number];
 
 export const RETRYABLE_MODEL_CODES: ReadonlySet<string> = new Set(RETRYABLE_MODEL_CODE_LIST);
 
-/** What a frame no bucket placed still reports about the upstream failure. */
+/** Bounded structured upstream error attribution attached to `ModelError.details.upstream`. */
 export type UpstreamDiagnostic = {
-  /** `error.type`, only when it already looks like a code and not like prose. */
+  /** Upstream error type token when it matches the safe ASCII token shape. */
   type?: string;
-  /** `error.message` cut to 512 UTF-8 bytes on a character boundary (never persisted to public diagnostics). */
+  /** Upstream error code token when it matches the safe ASCII token shape and differs from `type`. */
+  code?: string;
+  /** Trimmed upstream error message cut to 4096 UTF-8 bytes on a UTF-8 codepoint boundary (unredacted). */
   message?: string;
-  /** Present only when the bound actually cut the message. */
+  /** Present on wire-level `ModelError` diagnostics only when the 4096-byte bound cut the message. */
   truncated?: true;
 };
 
@@ -68,8 +70,8 @@ export type InvalidStreamReason = (typeof INVALID_STREAM_REASONS)[number];
 
 export const INVALID_STREAM_REASON_SET: ReadonlySet<string> = new Set(INVALID_STREAM_REASONS);
 
-/** Wire-derived diagnostic of the failure `code` already names; it never
-    carries the response body and never changes the classification. */
+/** Wire-derived diagnostic of the failure `code` already names; bounded and never
+    changes the classification or retryability. */
 export type ModelErrorDetails = {
   upstream?: UpstreamDiagnostic;
   transport?: TransportDiagnostic;

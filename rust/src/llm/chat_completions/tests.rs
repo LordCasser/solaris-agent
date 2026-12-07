@@ -172,9 +172,9 @@ mod non_sse {
                 true,
             ),
             // `api_error` 同时指瞬时故障与确定性失败,不能据 token 判可重试;
-            // 它是独立的不可重试桶,诊断不进非 SSE 的 details。
+            // 它是独立的不可重试桶,并保留有界原样 `upstream`。
             (
-                json!({"error":{"type":"api_error","message":"sk-LEAK-MSG"}}),
+                json!({"error":{"type":"api_error","message":"sk-RAW-MSG"}}),
                 "model-error",
                 false,
             ),
@@ -218,8 +218,11 @@ mod non_sse {
                 assert!(td.get("status").is_none(), "{body}");
                 assert!(td.get("bytes").and_then(Value::as_u64).is_some(), "{body}");
                 assert!(td.get("elapsedMs").and_then(Value::as_u64).is_some(), "{body}");
-            } else {
+                assert!(error.details.as_ref().unwrap().get("upstream").is_some(), "{body}");
+            } else if body["error"].as_object().unwrap().is_empty() {
                 assert_eq!(error.details, None, "{body}");
+            } else {
+                assert!(error.details.as_ref().and_then(|d| d.get("upstream")).is_some(), "{body}");
             }
         }
     }
@@ -350,7 +353,7 @@ mod stream_error_frame {
     }
 
     #[test]
-    fn the_gateway_frame_is_unretryable_and_keeps_only_its_token() {
+    fn the_gateway_frame_is_unretryable_and_keeps_bounded_upstream() {
         let error = classify(json!({
             "message": "OpenCode Go: an empty reply, budget spent on reasoning",
             "type": "api_error"
@@ -359,7 +362,12 @@ mod stream_error_frame {
         assert!(!error.retryable);
         assert_eq!(
             error.details,
-            Some(json!({"upstream": {"type": "api_error"}}))
+            Some(json!({
+                "upstream": {
+                    "type": "api_error",
+                    "message": "OpenCode Go: an empty reply, budget spent on reasoning"
+                }
+            }))
         );
     }
 
@@ -436,8 +444,19 @@ mod stream_error_frame {
                 let td = &classified.details.as_ref().expect("transport details")["transport"];
                 assert_eq!(td["source"], "sse-error-token", "{error}");
                 assert!(td.get("status").is_none(), "{error}");
+                assert!(
+                    classified.details.as_ref().unwrap().get("upstream").is_some(),
+                    "{error}"
+                );
             } else {
-                assert_eq!(classified.details, None, "{error}");
+                assert!(
+                    classified
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("upstream"))
+                        .is_some(),
+                    "{error}"
+                );
             }
         }
     }
@@ -445,26 +464,31 @@ mod stream_error_frame {
     #[test]
     fn numeric_codes_fall_back_to_the_status_table() {
         let cases = [
-            (json!({"code":401}), "model-auth", false),
-            (json!({"code":"403"}), "model-auth", false),
-            (json!({"code":429}), "rate-limit", true),
-            (json!({"code":"429"}), "rate-limit", true),
-            (json!({"code":503}), "transport", true),
-            (json!({"code":"529"}), "transport", true),
+            (json!({"code":401}), "model-auth", false, 401u64),
+            (json!({"code":"403"}), "model-auth", false, 403),
+            (json!({"code":429}), "rate-limit", true, 429),
+            (json!({"code":"429"}), "rate-limit", true, 429),
+            (json!({"code":503}), "transport", true, 503),
+            (json!({"code":"529"}), "transport", true, 529),
         ];
-        for (error, code, retryable) in cases {
+        for (error, code, retryable, expected_status) in cases {
             let classified = classify(error.clone());
             assert_eq!(classified.code, code, "{error}");
             assert_eq!(classified.retryable, retryable, "{error}");
             if code == "transport" {
                 let td = &classified.details.as_ref().expect("transport details")["transport"];
                 assert_eq!(td["source"], "sse-embedded-status", "{error}");
-                assert!(
-                    matches!(td.get("status").and_then(Value::as_u64), Some(503 | 529)),
+                assert_eq!(
+                    td.get("status").and_then(Value::as_u64),
+                    Some(expected_status),
                     "{error}"
                 );
             } else {
-                assert_eq!(classified.details, None, "{error}");
+                assert_eq!(
+                    classified.details,
+                    Some(json!({"status": expected_status})),
+                    "{error}"
+                );
             }
         }
         // 表外状态仍是不可重试的 model-error,不是非 SSE 的 invalid-request。
@@ -477,31 +501,40 @@ mod stream_error_frame {
     }
 
     #[test]
-    fn an_unknown_token_is_model_error_with_its_token() {
+    fn an_unknown_token_is_model_error_with_its_token_and_message() {
         let error = classify(json!({"type":"weird_error","message":"boom"}));
         assert_eq!(error.code, "model-error");
         assert!(!error.retryable);
         assert_eq!(
             error.details,
-            Some(json!({"upstream":{"type":"weird_error"}}))
+            Some(json!({"upstream":{"type":"weird_error","message":"boom"}}))
         );
     }
 
-    /// 不合法 token 连整块诊断一起省略:没有可持久字段就不写半截 `upstream`。
+    /// 不合法 token 被省略; 若无 message 则不写空 `upstream`, 有 message 时仅保留 message。
     #[test]
-    fn an_illegal_token_has_no_diagnostic_at_all() {
+    fn an_illegal_token_is_stripped_while_bounded_message_survives() {
         let long = "x".repeat(65);
         for token in ["weird error", "bad/token", long.as_str(), "", "a\nb"] {
-            let error = classify(json!({"type":token,"message":"boom"}));
-            assert_eq!(error.code, "model-error", "{token:?}");
-            assert!(!error.retryable, "{token:?}");
-            assert_eq!(error.details, None, "{token:?}");
+            let err_no_msg = classify(json!({"type":token}));
+            assert_eq!(err_no_msg.code, "model-error", "{token:?}");
+            assert!(!err_no_msg.retryable, "{token:?}");
+            assert_eq!(err_no_msg.details, None, "{token:?}");
+
+            let err_with_msg = classify(json!({"type":token,"message":"boom"}));
+            assert_eq!(err_with_msg.code, "model-error", "{token:?}");
+            assert!(!err_with_msg.retryable, "{token:?}");
+            assert_eq!(
+                err_with_msg.details,
+                Some(json!({"upstream":{"message":"boom"}})),
+                "{token:?}"
+            );
         }
     }
 
-    /// 上游散文与其它字段都不复制:只有自报 token 进入诊断。
+    /// 未知键与重复 `code == type` 被剥离, 只保留受控 `upstream.{type, message}`。
     #[test]
-    fn only_the_token_is_copied() {
+    fn only_controlled_upstream_fields_are_copied() {
         let error = classify(json!({
             "type": "weird_error",
             "message": "boom",
@@ -512,9 +545,10 @@ mod stream_error_frame {
         }));
         assert_eq!(
             error.details,
-            Some(json!({"upstream":{"type":"weird_error"}}))
+            Some(json!({"upstream":{"type":"weird_error","message":"boom"}}))
         );
-        assert!(!error.details.unwrap().to_string().contains("boom"));
+        let serialized = error.details.unwrap().to_string();
+        assert!(!serialized.contains("sk-LEAK") && !serialized.contains("ignored"));
     }
 
     #[test]
@@ -541,20 +575,29 @@ mod stream_error_frame {
         assert_eq!(error.details, None);
     }
 
-    /// 任意长度的散文都不进入诊断:没有字节预算,只有 token。
+    /// `upstream.message` 在 `<= 4096` UTF-8 字节内完整保留, 超长时按安全码点边界截断。
     #[test]
-    fn no_message_is_retained_whatever_its_length() {
-        for message in [
-            "a".to_owned() + &"😀".repeat(130),
-            "汉".repeat(200),
-            "x".repeat(64 * 1024),
-        ] {
-            let error = classify(json!({"type":"weird_error","message":message.clone()}));
+    fn message_is_bounded_to_4096_utf8_bytes_at_codepoint_boundary() {
+        for intact in ["a".to_owned() + &"😀".repeat(130), "汉".repeat(200)] {
+            assert!(intact.len() > 512 && intact.len() <= 4096);
+            let error = classify(json!({"type":"weird_error","message":intact.clone()}));
             assert_eq!(
                 error.details,
-                Some(json!({"upstream":{"type":"weird_error"}})),
-                "{message:?}"
+                Some(json!({"upstream":{"type":"weird_error","message":intact}})),
             );
+        }
+        for oversized in [
+            "a".to_owned() + &"😀".repeat(1200),
+            "汉".repeat(2000),
+            "x".repeat(64 * 1024),
+        ] {
+            assert!(oversized.len() > 4096);
+            let error = classify(json!({"type":"weird_error","message":oversized.clone()}));
+            let details = error.details.expect("upstream details");
+            assert_eq!(details["upstream"]["type"], "weird_error");
+            let msg = details["upstream"]["message"].as_str().unwrap();
+            assert!(!msg.is_empty() && msg.len() <= 4096);
+            assert!(oversized.starts_with(msg));
         }
     }
 }

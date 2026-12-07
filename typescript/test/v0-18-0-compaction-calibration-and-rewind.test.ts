@@ -257,7 +257,9 @@ test('v0.18.0 Pillar 3.2: tightened zero-prose isContextOverflow (HTTP 400/413 J
     100,
   );
   assert.equal(nonSseHit.code, 'context-overflow');
-  assert.equal(nonSseHit.details, undefined, 'ZERO prose leakage on context-overflow');
+  assert.deepEqual(nonSseHit.details, {
+    upstream: { type: 'invalid_request_error', message: 'Prompt is too long: 210000 tokens > 200000 maximum' },
+  });
 
   // Exclusions: rate-limit / tpm / max_tokens / concrete non-generic code MUST NOT trigger context-overflow
   const rateLimitGuard = streamError(
@@ -287,7 +289,9 @@ test('v0.18.0 Pillar 3.2: tightened zero-prose isContextOverflow (HTTP 400/413 J
     50,
   );
   assert.equal(sseHit.code, 'context-overflow');
-  assert.equal(sseHit.details, undefined);
+  assert.deepEqual(sseHit.details, {
+    upstream: { type: 'api_error', message: 'Input is too long for this model' },
+  });
 
   // 2) Real local HTTP server testing HTTP 400 JSON + HTTP 413 plain text + HTTP 400 max_tokens exclusion
   let mode: 'json-400' | 'text-413' | 'max-tokens-400' = 'json-400';
@@ -325,12 +329,21 @@ test('v0.18.0 Pillar 3.2: tightened zero-prose isContextOverflow (HTTP 400/413 J
   mode = 'json-400';
   await assert.rejects(
     callChat(),
-    (e: unknown) => e instanceof ModelError && e.code === 'context-overflow' && e.details === undefined,
+    (e: unknown) =>
+      e instanceof ModelError
+      && e.code === 'context-overflow'
+      && e.details?.status === 400
+      && e.details?.upstream?.type === 'invalid_request_error'
+      && e.details?.upstream?.message === 'This model maximum context length is 128000 tokens. Secret: sk-live-999',
   );
   mode = 'text-413';
   await assert.rejects(
     callChat(),
-    (e: unknown) => e instanceof ModelError && e.code === 'context-overflow' && e.details === undefined,
+    (e: unknown) =>
+      e instanceof ModelError
+      && e.code === 'context-overflow'
+      && e.details?.status === 413
+      && e.details?.upstream?.message === 'Request size exceeds limit; prompt echo SECRET_XYZ',
   );
   mode = 'max-tokens-400';
   await assert.rejects(

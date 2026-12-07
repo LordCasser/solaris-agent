@@ -89,6 +89,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_19_0_review_fixes.rs",
     "tests/v0_20_0_pre_1_0_api_freeze.rs",
     "tests/v1_0_0_review_regressions.rs",
+    "tests/v1_1_0_upstream_error_diagnostics.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",

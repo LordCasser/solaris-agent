@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.0.1`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
+`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.1.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
 
 Optional stdio MCP server connectivity lives in the standalone sub-module `github.com/LordCasser/solaris-agent/go/mcp` (`package solarismcp`, built on the official `github.com/modelcontextprotocol/go-sdk`), so callers that do not use MCP take zero MCP dependency.
 
@@ -144,10 +144,10 @@ func main() {
 
 ---
 
-## Runtime Capabilities (`1.0.1`)
+## Runtime Capabilities (`1.1.0`)
 
 - **Four-verb lifecycle & unified five-verb handle**: `Close(ctx)` exists only on resource handles (`AgentServer`, `Session`, `SessionInspector`, `SkillLoader`, `WatchStream`, `InteractionSubscription`) and never on `ConversationHandle` or `ConversationRegistry`. `Cancel(ctx)` stops in-flight work while keeping `persistent` conversations open. `Terminate(ctx)` (`Conversations().Terminate(id)`, `conv.Terminate(ctx)`, and built-in `conversation_terminate`) permanently ends a non-root subtree on the current branch via resumable `<= 512 KiB` batched commits and a `subtree-close:<targetId>` barrier (root guarded with `409 cannot-close-root`), freeing `maxOpenChildren` slots. `DeleteSession(ctx, id)` deletes idle persisted data. `ConversationHandle` exposes `Submit`/`SubmitParts`, `Steer`/`SteerMessage`, `Interrupt`, `Directive`, and `Cancel`, alongside structured `Configure(ctx, patch)` using generic tri-state `Override[T]`, foreground-default `Session.Resume(ctx, id)`, single-lock atomic `Session.ResumeAll(ctx)`, `PostToInbox`, and zero-polling per-conversation `WhenIdle(ctx)`.
-- **Three native protocols & live binding fallback**: Built-in `chat-completions`, stateless `openai-responses` (`store: false`), and `anthropic-messages` (four cache breakpoints, provider-scoped thinking signatures, and `last_pure_user_idx`), with single-provider per-model overrides (`ResolveEffectiveProvider`), optional HTTP(S) proxy (`NewDefaultProtocolWithProxy`), `Profile.Limits.ModelRetry`, closed 16-member `InvalidStreamReasons`, and protocol-aware `EstimateInputTokens`. `AgentServer.ModelDefaults()` serves an `O(1)` generation-cached secret-free snapshot (including `fallbackEffort`); `BindingFallbackPolicy` supports `Fallback`, `Strict`, and synchronous `Custom` callbacks protected against panics and reentrant surface updates (`409 reentrant-surface-update`); `AgentServer.Profiles()` returns deep copies (`503 server-closed` after shutdown); `AgentServer.UpdateSurface(ctx, patch)` narrows the active surface atomically.
+- **Three native protocols, bounded upstream diagnostics & live binding fallback**: Built-in `chat-completions`, stateless `openai-responses` (`store: false`), and `anthropic-messages` (four cache breakpoints, provider-scoped thinking signatures, and `last_pure_user_idx`), with single-provider per-model overrides (`ResolveEffectiveProvider`), optional HTTP(S) proxy (`NewDefaultProtocolWithProxy`), `Profile.Limits.ModelRetry`, closed 16-member `InvalidStreamReasons`, `model-catalog@1.1.0` overflow parity (`invalid_request` in `genericOverflowErrorTypes`), bounded unredacted upstream error diagnostics (`MaxUpstreamMessageBytes = 4096` UTF-8 bytes across HTTP non-2xx, 2xx non-SSE, and SSE error frames; HTTP 407 remains zero-details fast-return), and protocol-aware `EstimateInputTokens`. `AgentServer.ModelDefaults()` serves an `O(1)` generation-cached secret-free snapshot (including `fallbackEffort`); `BindingFallbackPolicy` supports `Fallback`, `Strict`, and synchronous `Custom` callbacks protected against panics and reentrant surface updates (`409 reentrant-surface-update`); `AgentServer.Profiles()` returns deep copies (`503 server-closed` after shutdown); `AgentServer.UpdateSurface(ctx, patch)` narrows the active surface atomically.
 - **Schema v7 persistence & Layers 1-5**: Append-only `SessionSchemaVersion = 7` and `ImplementationDescriptorVersion = 7` (`implementationHash` v7) with rebuildable sidecar dense indexes (`index/manifest.json` + latest 2 generations) and in-memory `activeDelegationsByTurn`. Cross-platform non-blocking exclusive locks use `golang.org/x/sys` (`unix.Flock` with `O_CLOEXEC` and stale-inode retry on Unix; `windows.LockFileEx` on Windows) for both `volume` and `session` scopes. Includes 12 native `role: "event"` kinds, `SidebandCommit.RecordEvent`, 8 built-in collaboration tools (`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`), decoupled `delegation:<callRef>` waits, 5-lane `ToolScheduler`, `//go:embed` prompt assets, in-memory `SkillLoader` (`agentskills.io`), closed-unit selective compaction (`recall_context` / `read_artifact`), durable HITL `InteractionChannel`, bounded 18-family `WatchStream` with `Next(ctx)` and Go 1.24 `Events(ctx) iter.Seq2[WatchEvent, error]`, `usage-statistics@1.0.0`, and lock-free `InspectSession`.
 
 ---
@@ -169,7 +169,7 @@ All internal packages live under [internal/](internal/README.md), where the Go c
 
 | Layer | Packages | Responsibilities |
 | --- | --- | --- |
-| **L0** | [internal/errors/](internal/errors/README.md), [internal/util/](internal/util/README.md) | `*ServiceError`, `*ModelError`, prose-free diagnostic tables, canonical JSON, safe-integer decoding, injectable `Clock`. |
+| **L0** | [internal/errors/](internal/errors/README.md), [internal/util/](internal/util/README.md) | `*ServiceError`, `*ModelError`, bounded diagnostic tables (`PublicDiagnostics`), canonical JSON, safe-integer decoding, injectable `Clock`. |
 | **L1** | [internal/definitions/](internal/definitions/README.md), [internal/records/](internal/records/README.md) | Pure declarative contracts (`Override[T]`, `Profile`, `Provider`, `Tool`, `MCP`, `Skill`) and Schema v7 orthogonal records + `usage-statistics@1.0.0` aggregation (zero I/O). |
 | **L2** | [internal/storage/](internal/storage/README.md), [internal/llm/](internal/llm/README.md) | Declarative layout, cross-platform `flock`/`LockFileEx` dual-scope locks, Schema v7 `Journal`, rebuildable sidecar index, `fork`; decoupled `projection -> wire -> {chat, responses, anthropic} -> estimate -> llm`. |
 | **L3** | [internal/surface/](internal/surface/README.md) | Immutable `HostSurfaceSnapshot`, `ModelDefaults()`, `BindingFallbackPolicy`, `SkillLoader`, `ToolPool`, `implementationHash` v7 (zero `storage`/`llm` imports). |
@@ -193,7 +193,7 @@ All internal packages live under [internal/](internal/README.md), where the Go c
 | File | Description |
 | --- | --- |
 | [doc.go](doc.go) | Package-level documentation for `package solarisagent`, summarizing the 5 runtime layers, 11 opaque handles, and `go/mcp` boundary. |
-| [errors.go](errors.go) | `*ServiceError`, `*ModelError`, frozen model error taxonomies, prose-free diagnostic tables, and error helpers. |
+| [errors.go](errors.go) | `*ServiceError`, `*ModelError`, frozen model error taxonomies, bounded diagnostic tables (`PublicDiagnostics`, `MaxUpstreamMessageBytes`), and error helpers. |
 | [definitions.go](definitions.go) | `SessionSchemaVersion = 7`, frozen constants, 11 tool-output sizing constants/resolvers, tri-state `Override[T]`, declarative factories (`DefineProfile`, `DefineTool`, `DefineMCPTools`, `ValidateProvider`, `DiscoverSkills`, `EstimateInputTokens`, `UseClock`), and pure DTO re-exports. |
 | [server.go](server.go) | Opaque handles `AgentServer` (`AgentServerOptions`, `CreateAgentServer`), `SkillLoader` (`CreateSkillLoader`), and `DefaultProtocol` (`NewDefaultProtocol`, `NewDefaultProtocolWithProxy`). |
 | [session.go](session.go) | Opaque handles `Session`, `SessionInspector`, and `SidebandCommit`, plus root-boundary `SidebandOptions` and `PostToInboxResult`. |
@@ -208,5 +208,5 @@ All internal packages live under [internal/](internal/README.md), where the Go c
 
 ## Versioning & License
 
-- **Version**: `1.0.1` (Go sub-module tags follow `go/v1.0.1` and `go/mcp/v1.0.1`; SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `1.1.0` (Go sub-module tags follow `go/v1.1.0` and `go/mcp/v1.1.0`; SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Proprietary / All rights reserved. See [LICENSE](LICENSE).

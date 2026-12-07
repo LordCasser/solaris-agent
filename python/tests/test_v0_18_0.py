@@ -128,7 +128,7 @@ def _sys_text(req: dict[str, Any]) -> str:
 
 
 def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
-    assert solaris_agent.__version__ == "1.0.1"
+    assert solaris_agent.__version__ == "1.1.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
     assert "conversation_configure" in RESERVED_TOOL_NAMES
@@ -137,7 +137,7 @@ def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.0.1"
+    assert pyproject["project"]["version"] == "1.1.0"
     assert pyproject["project"]["dependencies"] == []
 
     # Reserved tool names cannot be shadowed by host tools
@@ -1225,26 +1225,32 @@ def test_p3_default_compaction_budget_and_is_context_overflow_prose_free() -> No
     assert default_compaction_max_output_tokens({"contextTokens": 8_000, "maxOutputTokens": 4_000}) == 2_000
     assert default_compaction_max_output_tokens({"contextTokens": 2_000, "maxOutputTokens": 500}) == 500
 
-    # 2. wire.py context-overflow classification + ZERO prose leak
+    # 2. wire.py context-overflow classification + bounded upstream details
     e1 = _non_2xx_error(
         400,
         {
             "type": "invalid_request_error",
-            "message": "SECRET_PROSE: prompt is too long: 210000 tokens > 200000 maximum",
+            "message": "prompt is too long: 210000 tokens > 200000 maximum",
         },
         None,
         0.0,
         None,
     )
     assert e1.code == "context-overflow" and e1.retryable is False
-    assert "SECRET_PROSE" not in json.dumps(e1.details)
+    assert e1.details == {
+        "status": 400,
+        "upstream": {
+            "type": "invalid_request_error",
+            "message": "prompt is too long: 210000 tokens > 200000 maximum",
+        },
+    }
 
-    # HTTP 413 plain text "Request too large" -> context-overflow
+    # HTTP 413 plain text "Request too large" -> context-overflow with bounded plain-text upstream.message
     e2 = _non_2xx_error(413, None, None, 0.0, None, raw_text="Request too large: payload 25MB")
     assert e2.code == "context-overflow" and e2.retryable is False
-    assert "25MB" not in json.dumps(e2.details)
+    assert e2.details == {"status": 413, "upstream": {"message": "Request too large: payload 25MB"}}
 
-    # 2xx non-SSE error object with overflow message -> context-overflow
+    # 2xx non-SSE error object with overflow message -> context-overflow with bounded upstream
     e3 = _from_error_object(
         200,
         {"type": "invalid_request_error", "message": "This model's maximum context length is 128000 tokens"},
@@ -1252,12 +1258,22 @@ def test_p3_default_compaction_budget_and_is_context_overflow_prose_free() -> No
         120,
     )
     assert e3.code == "context-overflow" and e3.retryable is False
-    assert "128000" not in json.dumps(e3.details)
+    assert e3.details == {
+        "upstream": {
+            "type": "invalid_request_error",
+            "message": "This model's maximum context length is 128000 tokens",
+        },
+    }
 
-    # SSE stream error frame with " tokens >" + "limit" -> context-overflow
+    # SSE stream error frame with " tokens >" + "limit" -> context-overflow with bounded upstream
     e4 = _stream_error({"type": "bad_request", "message": "input 150000 tokens > 128000 limit"}, 0.0, 90)
     assert e4.code == "context-overflow" and e4.retryable is False
-    assert "150000" not in json.dumps(e4.details)
+    assert e4.details == {
+        "upstream": {
+            "type": "bad_request",
+            "message": "input 150000 tokens > 128000 limit",
+        },
+    }
 
     # Exclusion guards: rate-limit / TPM / max_tokens MUST NOT be misclassified as context-overflow!
     e_tpm = _non_2xx_error(

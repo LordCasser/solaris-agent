@@ -2,11 +2,11 @@
 //!
 //! 服务错误与模型协议失败在本 crate 共用一个类型:服务侧错误由调用方
 //! 声明的 code/status 决定,协议失败用 [`Error::model`] 标出是否可重试。
-//! `details` 只携带定位字段(如卷锁的 `{"constraint":"storage-owner"}`、
-//! 工具失败的约束对象、`invalid-stream` 上的互斥 `{status, code?}`（2xx 非 SSE）或 `{reason}`（SSE/L2 校验失败封闭 16 枚举）、
-//! 流内 `error` 帧落到 `model-error` 时的 `{"upstream":{"type":<token>}}`),
-//! 不承载参数或结果正文,也不承载上游散文:唯一进入 details 的上游字段是那个
-//! 受控 ASCII token(上游 `message`/错误正文/原始帧都不复制)。
+//! `details` 只携带定位与受控诊断字段(如卷锁的 `{"constraint":"storage-owner"}`、
+//! 工具失败的约束对象、`invalid-stream` 上的互斥 `{status, code?, upstream?}`（2xx 非 SSE）或 `{reason}`（SSE/L2 校验失败封闭 16 枚举）、
+//! 以及各模型失败码经 `public_diagnostics` 白名单清洗后的 `status`/`retryAfterMs`/`transport`/有界 `upstream.{type?, code?, message?}`
+//! ［`upstream.message` 按 UTF-8 码点边界截断至 `<= 4096` 字节且不做 SDK 侧脱敏改写］),
+//! 不承载请求参数或模型正常结果正文。
 //! 重试裁决与持久错误投影归各自所有者(session、runtime/execution、runtime/tools)。
 //! 三层配额保护（Layer 2）的 Turn 级硬限 code 为 `turn-step-limit`、`turn-model-limit`、
 //! `turn-tool-limit`、`turn-duration-exceeded`；工具级超时在单个调用上记 `tool-timeout`；

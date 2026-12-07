@@ -67,9 +67,13 @@ func ClampBytes(n uint64) uint64 {
 	return min(n, errors.MaxDiagnosticBytes)
 }
 
-// AttachTransportError builds a retryable `transport` *errors.ModelError with bounded, prose-free
+// AttachTransportError builds a retryable `transport` *errors.ModelError with bounded
 // `details.transport` sanitized through errors.PublicDiagnostics. Default sink is a pure no-op (zero stderr).
 func AttachTransportError(source string, started time.Time, countedBytes *uint64, status *int) *errors.ModelError {
+	return attachTransportError(source, started, countedBytes, status, nil)
+}
+
+func attachTransportError(source string, started time.Time, countedBytes *uint64, status *int, upstream map[string]any) *errors.ModelError {
 	if !slices.Contains(errors.TransportSources, source) {
 		return errors.NewModel("transport", true, "", nil)
 	}
@@ -93,7 +97,11 @@ func AttachTransportError(source string, started time.Time, countedBytes *uint64
 		diag.Status = &st
 	}
 
-	sanitized := errors.PublicDiagnostics("transport", map[string]any{"transport": raw})
+	rawDetails := map[string]any{"transport": raw}
+	if len(upstream) > 0 {
+		rawDetails["upstream"] = upstream
+	}
+	sanitized := errors.PublicDiagnostics("transport", rawDetails)
 	if sanitized != nil {
 		transportDiagnosticBuilt.Add(1)
 		deliverTransportDiagnostic(diag)

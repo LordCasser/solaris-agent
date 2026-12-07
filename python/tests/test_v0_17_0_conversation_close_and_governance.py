@@ -86,14 +86,17 @@ def test_reserved_tool_name_and_bounded_capability_aware_error_receipts(tmp_path
     assert "details" not in rec_drop
     assert rec_drop["message"] == "fallback msg"
 
-    # ModelError sanitization in collaboration_error_receipt_and_record: strips upstream prose!
+    # ModelError sanitization in collaboration_error_receipt_and_record: keeps bounded upstream.message, strips unknown keys!
     m_err = ModelError(
         "model-error",
-        details={"upstream": {"type": "invalid_request_error", "message": "SECRET_UPSTREAM_PROSE"}},
+        details={
+            "upstream": {"type": "invalid_request_error", "message": "UPSTREAM_DETAIL", "rawBody": "STRIP_RAW"},
+            "extraSecret": "STRIP_EXTRA",
+        },
     )
     rc_m, rec_m = collaboration_error_receipt_and_record(m_err, caller_can_spawn=True, tool_name="conversation_ask")
-    assert "SECRET_UPSTREAM_PROSE" not in rc_m
-    assert rec_m["details"] == {"upstream": {"type": "invalid_request_error"}}
+    assert "STRIP_RAW" not in rc_m and "STRIP_EXTRA" not in rc_m
+    assert rec_m["details"] == {"upstream": {"type": "invalid_request_error", "message": "UPSTREAM_DETAIL"}}
 
     # Capability-aware target-closed message (NO details.hint!)
     tc_err = ServiceError("target-closed", 409, details_ok)

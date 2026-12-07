@@ -351,7 +351,7 @@ def _chat_sse(*, text: str = "", tool_calls: list[dict[str, Any]] | None = None)
 
 
 def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "1.0.1"
+    assert __version__ == "1.1.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
 
@@ -386,7 +386,7 @@ def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.1"' in pyproject
+    assert 'version = "1.1.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward imports, 0 SCCs)

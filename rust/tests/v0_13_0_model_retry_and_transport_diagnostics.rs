@@ -1406,7 +1406,14 @@ async fn v0130_pillar3_and_4_wire_diagnostics_retry_after_and_turns_projection()
     assert_eq!(e0.code, "rate-limit");
     assert!(e0.retryable);
     assert_eq!(e0.retry_after_ms, 2_000);
-    assert_eq!(e0.details, Some(json!({"status": 429, "retryAfterMs": 2_000})));
+    assert_eq!(
+        e0.details,
+        Some(json!({
+            "status": 429,
+            "retryAfterMs": 2_000,
+            "upstream": {"type": "rate_limit_error", "message": "SECRET_PROSE_NEVER_LEAK"}
+        }))
+    );
 
     let e1 = proto.stream(make_req()).await.err().unwrap();
     assert_eq!(e1.code, "rate-limit");
@@ -1430,30 +1437,48 @@ async fn v0130_pillar3_and_4_wire_diagnostics_retry_after_and_turns_projection()
     let d4 = e4.details.unwrap();
     assert_eq!(d4["transport"]["source"], json!("http-response-5xx"));
     assert_eq!(d4["transport"]["status"], json!(503));
-    assert!(!d4.to_string().contains("SECRET_503_PROSE"));
+    assert_eq!(d4["upstream"]["message"], json!("SECRET_503_PROSE"));
 
     let e5 = proto.stream(make_req()).await.err().unwrap();
     assert_eq!(e5.code, "context-overflow");
     assert!(!e5.retryable);
     assert_eq!(e5.retry_after_ms, 0);
-    assert!(e5.details.is_none());
+    assert_eq!(
+        e5.details,
+        Some(json!({
+            "status": 503,
+            "upstream": {"code": "context_length_exceeded", "message": "SECRET_CTX_PROSE"}
+        }))
+    );
 
     // [P1] 503 with `code: null` or numeric `code: 503` must fall back to `/error/type`!
-    for label in ["null-code", "numeric-code"] {
+    for (label, expected_msg) in [
+        ("null-code", "SECRET_CTX_NULL_CODE"),
+        ("numeric-code", "SECRET_CTX_NUM_CODE"),
+    ] {
         let e_ctx = proto.stream(make_req()).await.err().unwrap();
         assert_eq!(e_ctx.code, "context-overflow", "{label}");
         assert!(!e_ctx.retryable, "{label}");
         assert_eq!(e_ctx.retry_after_ms, 0, "{label}");
-        assert!(e_ctx.details.is_none(), "{label}: {:?}", e_ctx.details);
+        assert_eq!(
+            e_ctx.details,
+            Some(json!({
+                "status": 503,
+                "upstream": {"type": "context_length_exceeded", "message": expected_msg}
+            })),
+            "{label}"
+        );
     }
 
     let e6 = proto.stream(make_req()).await.err().unwrap();
     assert_eq!(e6.code, "rate-limit");
     assert!(e6.retryable);
-    assert!(
-        e6.details.is_none(),
-        "HTTP 200 embedded rate_limit_error must omit status:429 and prose: {:?}",
-        e6.details
+    assert_eq!(
+        e6.details,
+        Some(json!({
+            "upstream": {"type": "rate_limit_error", "message": "SECRET_PROSE_NEVER_LEAK"}
+        })),
+        "HTTP 200 embedded rate_limit_error must omit status:429 while keeping bounded upstream"
     );
 
     let mut s7 = proto.stream(make_req()).await.unwrap();
@@ -1461,8 +1486,10 @@ async fn v0130_pillar3_and_4_wire_diagnostics_retry_after_and_turns_projection()
     assert_eq!(e7.code, "model-error");
     assert!(!e7.retryable);
     let d7 = e7.details.unwrap();
-    assert_eq!(d7, json!({"upstream": {"type": "custom_gw_code"}}));
-    assert!(!d7.to_string().contains("SECRET_PROSE_NEVER_LEAK"));
+    assert_eq!(
+        d7,
+        json!({"upstream": {"type": "custom_gw_code", "message": "SECRET_PROSE_NEVER_LEAK"}})
+    );
     srv_handle.abort();
 
     // 2. Invalid UTF-8 mid-SSE triggers `stream-read-exception` with details.transport across ALL 3 protocols!
@@ -1519,8 +1546,11 @@ async fn v0130_pillar3_and_4_wire_diagnostics_retry_after_and_turns_projection()
     let tf = evs.iter().find(|e| e["type"] == "turn_failed").unwrap();
     assert_eq!(tf["details"]["transport"]["source"], json!("http-response-5xx"));
     assert_eq!(tf["details"]["transport"]["status"], json!(502));
+    assert_eq!(
+        tf["details"]["upstream"]["message"],
+        json!("UPSTREAM_PROSE_DO_NOT_LEAK")
+    );
     assert_eq!(tf["error"]["details"], tf["details"]);
-    assert!(!tf.to_string().contains("UPSTREAM_PROSE_DO_NOT_LEAK"));
 
     // Read-time projection on Session::turns, ConversationHandle::turns, and SessionInspector::turns
     let t_sess = sess.turns(None).unwrap();
@@ -1535,11 +1565,15 @@ async fn v0130_pillar3_and_4_wire_diagnostics_retry_after_and_turns_projection()
             turns[0]["details"]["transport"]["source"],
             json!("http-response-5xx")
         );
+        assert_eq!(
+            turns[0]["details"]["upstream"]["message"],
+            json!("UPSTREAM_PROSE_DO_NOT_LEAK")
+        );
         assert_eq!(turns[0]["error"]["details"], turns[0]["details"]);
     }
     insp.close();
 
-    // Verify `retryable` is read-time projected, NOT persisted on `turn:*` in journal.jsonl, and zero prose persisted!
+    // Verify `retryable` is read-time projected, NOT persisted on `turn:*` in journal.jsonl!
     let raw_j = fs::read_to_string(
         dir.path()
             .join("turns_proj")
@@ -1548,7 +1582,7 @@ async fn v0130_pillar3_and_4_wire_diagnostics_retry_after_and_turns_projection()
             .join("journal.jsonl"),
     )
     .unwrap();
-    assert!(!raw_j.contains("UPSTREAM_PROSE_DO_NOT_LEAK"));
+    assert!(raw_j.contains("UPSTREAM_PROSE_DO_NOT_LEAK"));
     let mut saw_turn_record = false;
     for line in raw_j.lines() {
         let entry: Value = serde_json::from_str(line).unwrap();

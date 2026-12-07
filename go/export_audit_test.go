@@ -423,6 +423,9 @@ func TestRootPackageConstantsAndFactories(t *testing.T) {
 	if solarisagent.SessionSchemaVersion != 7 {
 		t.Fatalf("SessionSchemaVersion = %d, want 7", solarisagent.SessionSchemaVersion)
 	}
+	if solarisagent.MaxUpstreamMessageBytes != 4096 {
+		t.Fatalf("MaxUpstreamMessageBytes = %d, want 4096", solarisagent.MaxUpstreamMessageBytes)
+	}
 	if len(solarisagent.ReasoningEfforts) != 7 {
 		t.Fatalf("ReasoningEfforts len = %d, want 7", len(solarisagent.ReasoningEfforts))
 	}

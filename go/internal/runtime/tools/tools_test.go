@@ -991,17 +991,16 @@ func TestBoundedErrorReceiptAndCollaborationErrors(t *testing.T) {
 		t.Fatalf("expected conversation_terminate guidance, got %q", maxChild.Error["message"])
 	}
 
-	// ModelError details sanitized via errors.PublicDiagnostics (no upstream.message prose leak).
+	// ModelError details sanitized via errors.PublicDiagnostics (preserves bounded upstream.message, strips unknown keys).
 	mErr := errors.NewModel("model-error", false, "failed", map[string]any{
-		"upstream": map[string]any{"type": "overloaded_error", "message": "raw secret prose"},
+		"upstream": map[string]any{"type": "overloaded_error", "message": "raw upstream detail", "extra": "strip"},
+		"unknown":  "strip",
 	})
 	mOutcome := CollaborationErrorReceiptFromError(mErr, "conversation_ask", false)
-	up := mOutcome.Error["details"].(map[string]any)["upstream"].(map[string]any)
-	if up["type"] != "overloaded_error" {
-		t.Fatalf("expected sanitized upstream.type, got %v", up)
-	}
-	if _, leaked := up["message"]; leaked {
-		t.Fatalf("upstream.message prose MUST be stripped by PublicDiagnostics")
+	mDet := mOutcome.Error["details"].(map[string]any)
+	up := mDet["upstream"].(map[string]any)
+	if mDet["unknown"] != nil || up["type"] != "overloaded_error" || up["message"] != "raw upstream detail" || up["extra"] != nil {
+		t.Fatalf("expected sanitized bounded upstream diagnostics, got %v", mDet)
 	}
 }
 

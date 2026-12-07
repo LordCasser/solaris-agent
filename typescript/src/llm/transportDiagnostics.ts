@@ -1,7 +1,7 @@
-/** In-process bounded attribution, HTTP `Retry-After` parsing, and code-keyed prose-free diagnostics allowlist.
+/** In-process bounded attribution, HTTP `Retry-After` parsing, and code-keyed diagnostics allowlist.
  *
  *  The protocol collapses several causes onto one code. Each cause builds a
- *  bounded prose-free diagnostic attached onto `ModelError.details`.
+ *  bounded diagnostic attached onto `ModelError.details`.
  *
  *  The default sink is a no-op (never writes raw bytes to `stderr` / `fd 2` so
  *  full-screen TUI applications and structured host logs remain unpolluted).
@@ -13,8 +13,10 @@ import {
   ModelError,
   TRANSPORT_SOURCES,
   type InvalidStreamReason,
+  type ModelErrorDetails,
   type TransportDiagnostic,
   type TransportSource,
+  type UpstreamDiagnostic,
 } from '../errors/modelError.js';
 import { isJsonObject } from '../util/json.js';
 import { epochMs, now } from '../util/time.js';
@@ -26,6 +28,7 @@ export {
   type InvalidStreamReason,
   type TransportDiagnostic,
   type TransportSource,
+  type UpstreamDiagnostic,
 };
 
 /** `status` is a real HTTP 5xx or a number embedded in an error object, never both names. */
@@ -41,6 +44,36 @@ export const MAX_DIAGNOSTIC_ELAPSED_MS = 86_400_000;
 /** The protocol's own transport ceiling. A runaway counter cannot inflate the event. */
 export const MAX_DIAGNOSTIC_BYTES = 64 * 1024 * 1024;
 export const MAX_RETRY_AFTER_MS = 300_000;
+/** Deterministic UTF-8 byte ceiling for retained `upstream.message` diagnostics (4 KiB, zero SDK redaction). */
+export const MAX_UPSTREAM_MESSAGE_BYTES = 4096;
+
+/** Trim whitespace and truncate `text` at a valid UTF-8 codepoint boundary to at most `maxBytes` UTF-8 bytes.
+ *  Returns `undefined` when empty after trimming or when `maxBytes` cannot hold a single codepoint.
+ *  Performs zero SDK-side content redaction. */
+export function truncateUtf8BytesWithFlag(
+  text: string,
+  maxBytes = MAX_UPSTREAM_MESSAGE_BYTES,
+): { readonly message: string; readonly truncated: boolean } | undefined {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || maxBytes <= 0) return undefined;
+  const data = Buffer.from(trimmed, 'utf8');
+  if (data.length <= maxBytes) {
+    return { message: data.toString('utf8'), truncated: false };
+  }
+  let end = maxBytes;
+  while (end > 0 && (data[end]! & 0xc0) === 0x80) end -= 1;
+  if (end === 0) return undefined;
+  return { message: data.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+/** Trim whitespace and truncate `text` at a valid UTF-8 codepoint boundary to at most `maxBytes` UTF-8 bytes.
+ *  Returns `undefined` when empty after trimming. Performs zero SDK-side content redaction. */
+export function truncateUtf8Bytes(
+  text: string,
+  maxBytes = MAX_UPSTREAM_MESSAGE_BYTES,
+): string | undefined {
+  return truncateUtf8BytesWithFlag(text, maxBytes)?.message;
+}
 
 const SOURCES: ReadonlySet<string> = new Set(TRANSPORT_SOURCES);
 const SAFE_ASCII_TOKEN = /^[A-Za-z0-9._:/-]{1,64}$/;
@@ -123,15 +156,24 @@ export function invalidStreamError(reason: InvalidStreamReason): ModelError {
   return new ModelError('invalid-stream', false, 0, { reason });
 }
 
-/** Construct a retryable `ModelError('transport')` emitting and attaching bounded `TransportDiagnostic`. */
+/** Construct a retryable `ModelError('transport')` emitting and attaching bounded `TransportDiagnostic`
+ *  (plus optional bounded `upstream` attribution). */
 export function transportError(
   source: TransportSource,
   started: number,
-  extra?: { readonly bytes?: number; readonly status?: number },
+  extra?: { readonly bytes?: number; readonly status?: number; readonly upstream?: UpstreamDiagnostic },
   retryAfterMs = 0,
 ): ModelError {
   const diag = emitTransportDiagnostic(source, started, extra);
-  return new ModelError('transport', true, retryAfterMs, diag !== undefined ? { transport: diag } : undefined);
+  const upstream = extra?.upstream;
+  if (diag === undefined && upstream === undefined) {
+    return new ModelError('transport', true, retryAfterMs);
+  }
+  const details: ModelErrorDetails = {
+    ...(diag === undefined ? {} : { transport: diag }),
+    ...(upstream === undefined ? {} : { upstream }),
+  };
+  return new ModelError('transport', true, retryAfterMs, details);
 }
 
 /** Bounded `{ elapsedMs, bytes? }` details for `incomplete-stream`. */
@@ -228,13 +270,21 @@ export function parseRetryAfterMs(header: string | null | undefined, nowMs = epo
   return Math.min(MAX_RETRY_AFTER_MS, Math.trunc(diff));
 }
 
+export type PublicUpstreamDiagnostic = {
+  readonly type?: string;
+  readonly code?: string;
+  readonly message?: string;
+};
+
 export type PublicDiagnostics =
-  | { readonly transport: TransportDiagnostic }
-  | { readonly upstream: { readonly type: string } }
+  | { readonly transport: TransportDiagnostic; readonly upstream?: PublicUpstreamDiagnostic }
   | { readonly elapsedMs: number; readonly bytes?: number }
   | { readonly limit: number; readonly elapsedMs: number }
-  | { readonly status?: 429; readonly retryAfterMs?: number }
-  | { readonly status: number; readonly code?: string }
+  | { readonly status?: 429; readonly retryAfterMs?: number; readonly upstream?: PublicUpstreamDiagnostic }
+  | { readonly status?: number; readonly upstream?: PublicUpstreamDiagnostic }
+  | { readonly status?: 401 | 403; readonly upstream?: PublicUpstreamDiagnostic }
+  | { readonly status?: 400 | 413; readonly upstream?: PublicUpstreamDiagnostic }
+  | { readonly status: number; readonly code?: string; readonly upstream?: PublicUpstreamDiagnostic }
   | { readonly reason: InvalidStreamReason };
 
 function safeIntInRange(value: unknown, min: number, max: number): number | undefined {
@@ -244,8 +294,28 @@ function safeIntInRange(value: unknown, min: number, max: number): number | unde
   return value;
 }
 
-/** Code-keyed prose-free allowlist sanitizer for persisted `attempt.error.details`, `turn.error.details` (model errors),
- *  and Watch `attempt_retry.details` / `turn_failed.details`. Strips all prose, unknown keys, and mismatched-code fields. */
+function sanitizeUpstream(raw: unknown): PublicUpstreamDiagnostic | undefined {
+  if (!isJsonObject(raw)) return undefined;
+  const type = typeof raw.type === 'string' && SAFE_ASCII_TOKEN.test(raw.type)
+    ? raw.type
+    : undefined;
+  const code = typeof raw.code === 'string' && SAFE_ASCII_TOKEN.test(raw.code)
+    ? raw.code
+    : undefined;
+  const message = typeof raw.message === 'string'
+    ? truncateUtf8Bytes(raw.message, MAX_UPSTREAM_MESSAGE_BYTES)
+    : undefined;
+  if (type === undefined && code === undefined && message === undefined) return undefined;
+  return {
+    ...(type === undefined ? {} : { type }),
+    ...(code === undefined ? {} : { code }),
+    ...(message === undefined ? {} : { message }),
+  };
+}
+
+/** Code-keyed bounded allowlist sanitizer for persisted `attempt.error.details`, `turn.error.details` (model errors),
+ *  and Watch `attempt_retry.details` / `turn_failed.details`. Preserves bounded unredacted `upstream.{type, code, message}`
+ *  (<= 4096 UTF-8 bytes) while stripping unknown keys, out-of-range numbers, and mismatched-code fields. */
 export function publicDiagnostics(code: string, details: unknown): PublicDiagnostics | undefined {
   if (!isJsonObject(details)) return undefined;
 
@@ -266,7 +336,11 @@ export function publicDiagnostics(code: string, details: unknown): PublicDiagnos
       ...(bytes === undefined ? {} : { bytes }),
       ...(status === undefined ? {} : { status }),
     };
-    return { transport };
+    const upstream = sanitizeUpstream(details.upstream);
+    return {
+      transport,
+      ...(upstream === undefined ? {} : { upstream }),
+    };
   }
 
   if (code === 'incomplete-stream') {
@@ -289,19 +363,53 @@ export function publicDiagnostics(code: string, details: unknown): PublicDiagnos
   if (code === 'rate-limit') {
     const status = details.status === 429 ? (429 as const) : undefined;
     const retryAfterMs = safeIntInRange(details.retryAfterMs, 0, MAX_RETRY_AFTER_MS);
-    if (status === undefined && retryAfterMs === undefined) return undefined;
+    const upstream = sanitizeUpstream(details.upstream);
+    if (status === undefined && retryAfterMs === undefined && upstream === undefined) return undefined;
     return {
       ...(status === undefined ? {} : { status }),
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      ...(upstream === undefined ? {} : { upstream }),
     };
   }
 
   if (code === 'model-error') {
-    const upstream = details.upstream;
-    if (!isJsonObject(upstream)) return undefined;
-    const type = upstream.type;
-    if (typeof type !== 'string' || !SAFE_ASCII_TOKEN.test(type)) return undefined;
-    return { upstream: { type } };
+    const status = safeIntInRange(details.status, 200, 599);
+    const upstream = sanitizeUpstream(details.upstream);
+    if (status === undefined && upstream === undefined) return undefined;
+    return {
+      ...(status === undefined ? {} : { status }),
+      ...(upstream === undefined ? {} : { upstream }),
+    };
+  }
+
+  if (code === 'invalid-request') {
+    const status = safeIntInRange(details.status, 400, 499);
+    const upstream = sanitizeUpstream(details.upstream);
+    if (status === undefined && upstream === undefined) return undefined;
+    return {
+      ...(status === undefined ? {} : { status }),
+      ...(upstream === undefined ? {} : { upstream }),
+    };
+  }
+
+  if (code === 'model-auth') {
+    const status = details.status === 401 || details.status === 403 ? details.status : undefined;
+    const upstream = sanitizeUpstream(details.upstream);
+    if (status === undefined && upstream === undefined) return undefined;
+    return {
+      ...(status === undefined ? {} : { status }),
+      ...(upstream === undefined ? {} : { upstream }),
+    };
+  }
+
+  if (code === 'context-overflow') {
+    const status = details.status === 400 || details.status === 413 ? details.status : undefined;
+    const upstream = sanitizeUpstream(details.upstream);
+    if (status === undefined && upstream === undefined) return undefined;
+    return {
+      ...(status === undefined ? {} : { status }),
+      ...(upstream === undefined ? {} : { upstream }),
+    };
   }
 
   if (code === 'invalid-stream') {
@@ -310,9 +418,11 @@ export function publicDiagnostics(code: string, details: unknown): PublicDiagnos
       const diagCode = typeof details.code === 'string' && SAFE_ASCII_TOKEN.test(details.code)
         ? details.code
         : undefined;
+      const upstream = sanitizeUpstream(details.upstream);
       return {
         status,
         ...(diagCode === undefined ? {} : { code: diagCode }),
+        ...(upstream === undefined ? {} : { upstream }),
       };
     }
     const reason = details.reason;

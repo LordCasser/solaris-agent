@@ -564,7 +564,10 @@ async fn openai_responses_handles_nulls_dedup_deferred_separator_failed_complete
     let err2 = err2.expect("failed completed");
     assert_eq!(err2.code, "rate-limit");
     assert!(err2.retryable);
-    assert!(!format!("{err2:?}").contains(PROSE_LEAK));
+    assert_eq!(
+        err2.details,
+        Some(json!({"upstream": {"code": "rate_limit_exceeded", "message": PROSE_LEAK}}))
+    );
 
     // 3. Sparse response.failed
     let (_, err3) = pull_stream(
@@ -772,7 +775,10 @@ async fn http_529_retry_after_cloudflare_envelopes_and_non_sse_strictness() {
     assert_eq!(e0.retry_after_ms, 4_000);
     assert_eq!(e0.details.as_ref().unwrap()["transport"]["source"], "http-response-5xx");
     assert_eq!(e0.details.as_ref().unwrap()["transport"]["status"], 529);
-    assert!(!format!("{e0:?}").contains(PROSE_LEAK));
+    assert_eq!(
+        e0.details.as_ref().unwrap()["upstream"],
+        json!({"type": "overloaded_error", "message": PROSE_LEAK})
+    );
 
     // 1. HTTP 529 overridden by model_context_window_exceeded -> context-overflow
     let e1 = proto
@@ -783,9 +789,15 @@ async fn http_529_retry_after_cloudflare_envelopes_and_non_sse_strictness() {
     assert_eq!(e1.code, "context-overflow");
     assert!(!e1.retryable);
     assert_eq!(e1.retry_after_ms, 0);
-    assert_eq!(e1.details, None);
+    assert_eq!(
+        e1.details,
+        Some(json!({
+            "status": 529,
+            "upstream": {"code": "model_context_window_exceeded", "message": PROSE_LEAK}
+        }))
+    );
 
-    // 2. 200 non-SSE Cloudflare error -> rate-limit, zero leak
+    // 2. 200 non-SSE Cloudflare error -> rate-limit with bounded unredacted upstream
     let e2 = proto
         .stream(chat_request(&mock.base_url, None))
         .await
@@ -793,9 +805,15 @@ async fn http_529_retry_after_cloudflare_envelopes_and_non_sse_strictness() {
         .expect("cloudflare rate-limit");
     assert_eq!(e2.code, "rate-limit");
     assert!(e2.retryable);
-    assert_eq!(e2.details, None);
-    assert!(!format!("{e2:?}").contains(PROSE_LEAK));
-    assert!(!format!("{e2:?}").contains(SECRET));
+    assert_eq!(
+        e2.details,
+        Some(json!({
+            "upstream": {
+                "code": "rate_limit_exceeded",
+                "message": format!("{PROSE_LEAK} {SECRET}")
+            }
+        }))
+    );
 
     // 3. 200 non-SSE normal JSON -> invalid-stream {status: 200}, NO non-streaming fallback
     let e3 = proto
@@ -816,7 +834,7 @@ async fn http_529_retry_after_cloudflare_envelopes_and_non_sse_strictness() {
     assert_eq!(e4.code, "invalid-stream");
     assert_eq!(e4.details, Some(json!({"status": 200})));
 
-    // 5. SSE flat error envelope -> model-error with upstream.type = "custom_flat"
+    // 5. SSE flat error envelope -> model-error with bounded upstream.{type, message}
     let s5 = proto.stream(chat_request(&mock.base_url, None)).await.unwrap();
     let (_, e5) = pull_stream(s5).await;
     let e5 = e5.expect("flat sse error");
@@ -824,9 +842,8 @@ async fn http_529_retry_after_cloudflare_envelopes_and_non_sse_strictness() {
     assert!(!e5.retryable);
     assert_eq!(
         e5.details,
-        Some(json!({"upstream": {"type": "custom_flat"}}))
+        Some(json!({"upstream": {"type": "custom_flat", "message": PROSE_LEAK}}))
     );
-    assert!(!format!("{e5:?}").contains(PROSE_LEAK));
 
     // 6. HTTP 407 fast-return -> invalid-request zero details
     let e6 = proto

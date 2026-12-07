@@ -473,11 +473,14 @@ async fn v0180_context_overflow_phrase_classification_zero_prose_and_single_bloc
     let msgs = sess.messages(Some("main")).unwrap();
     assert_eq!(msgs.last().unwrap()["content"], json!("recovered-after-overflow-compact"));
 
-    // Verify zero prose leak ("sk-SECRET-LEAK" MUST NOT appear anywhere on disk in journal.jsonl!)
+    // Verify bounded unredacted upstream error diagnostics are persisted on the failed attempt!
     let journal_path = dir.path().join("sessions").join(sess.session_id()).join("journal.jsonl");
     let raw_journal = fs::read_to_string(&journal_path).unwrap();
-    assert!(!raw_journal.contains("sk-SECRET-LEAK"), "upstream error prose MUST NEVER be persisted!");
     assert!(raw_journal.contains("context-overflow"));
+    assert!(
+        raw_journal.contains("prompt is too long: 1048576 tokens > 1000000 maximum (sk-SECRET-LEAK)"),
+        "bounded unredacted upstream.message should be persisted on attempt.error.details"
+    );
 
     // Turn 3: HTTP 400 `"too many tokens per minute"` MUST NOT trigger compaction (classified as `invalid-request`)!
     let reqs_before_t3 = captured.lock().unwrap().len();

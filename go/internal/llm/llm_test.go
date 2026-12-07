@@ -367,9 +367,10 @@ func TestWireContextOverflowAndRetryAfterAndErrorClassification(t *testing.T) {
 	if gErr.Code != "invalid-stream" {
 		t.Fatalf("expected Gemini array to be invalid-stream, got %+v", gErr)
 	}
-	cfBody := []byte(`{"errors":[{"code":"rate_limit_exceeded","message":"sk-NEVER-LEAK"}]}`)
+	cfBody := []byte(`{"errors":[{"code":"rate_limit_exceeded","message":"sk-raw-unredacted-upstream"}]}`)
 	cfErr := wire.ClassifyNonSSEError(200, cfBody, false, now, uint64(len(cfBody)))
-	if cfErr.Code != "rate-limit" || !cfErr.Retryable || strings.Contains(fmt.Sprintf("%+v", cfErr), "sk-NEVER-LEAK") {
+	cfUp, _ := cfErr.Details["upstream"].(map[string]any)
+	if cfErr.Code != "rate-limit" || !cfErr.Retryable || cfUp["code"] != "rate_limit_exceeded" || cfUp["message"] != "sk-raw-unredacted-upstream" {
 		t.Fatalf("unexpected Cloudflare classification: %+v", cfErr)
 	}
 }

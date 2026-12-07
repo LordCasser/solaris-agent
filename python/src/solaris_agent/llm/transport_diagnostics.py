@@ -1,11 +1,13 @@
-"""Prose-free bounded model error diagnostics, HTTP ``Retry-After`` parsing, and test sink.
+"""Bounded model error diagnostics, HTTP ``Retry-After`` parsing, and test sink.
 
-Protocol adapters attach bounded, prose-free attribution directly onto
-``ModelError.details`` (e.g., ``details.transport`` with the closed 7-value
-``source`` enum plus clamped integers). By default, ``emit_transport_diagnostic``
-invokes a no-op sink and NEVER writes raw bytes to ``sys.stderr`` or POSIX
-``fd 2``. ``install_transport_diagnostics`` installs a test observer sink;
-passing ``None`` restores the no-op default.
+Protocol adapters attach bounded attribution directly onto ``ModelError.details``
+(e.g., ``details.transport`` with the closed 7-value ``source`` enum plus clamped
+integers, HTTP ``status``, and bounded ``upstream.{type, code, message}`` with
+``upstream.message`` truncated at a UTF-8 codepoint boundary to at most
+``MAX_UPSTREAM_MESSAGE_BYTES = 4096`` bytes and zero SDK-side redaction). By
+default, ``emit_transport_diagnostic`` invokes a no-op sink and NEVER writes raw
+bytes to ``sys.stderr`` or POSIX ``fd 2``. ``install_transport_diagnostics``
+installs a test observer sink; passing ``None`` restores the no-op default.
 
 ``public_diagnostics(code, details)`` enforces the strict per-code allowlist
 before persisting ``attempt.error.details`` / ``turn.error.details`` or
@@ -21,6 +23,7 @@ import time
 from typing import Any
 
 from ..errors import ModelError
+from ..util.json_copy import utf8_codepoint_prefix
 from ..util.time import clock
 
 TRANSPORT_SOURCES = (
@@ -65,6 +68,7 @@ _DAY_MS = 86_400_000
 _MAX_COUNTED_BYTES = 64 * 1024 * 1024
 _MAX_LINE_BYTES = 256
 MAX_RETRY_AFTER_MS = 300_000
+MAX_UPSTREAM_MESSAGE_BYTES = 4096
 
 _SOURCES = frozenset(TRANSPORT_SOURCES)
 SAFE_DIAGNOSTIC_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$", re.ASCII)
@@ -190,10 +194,15 @@ def transport_error(
     extra: dict[str, Any] | None = None,
     *,
     retry_after_ms: int = 0,
+    upstream: dict[str, str] | None = None,
 ) -> ModelError:
-    """Build a retryable ``ModelError('transport')`` carrying bounded ``details.transport``."""
+    """Build a retryable ``ModelError('transport')`` carrying bounded ``details.transport`` and optional ``upstream``."""
     diag = emit_transport_diagnostic(source, started, extra)
-    details = {"transport": diag} if diag is not None else None
+    if diag is None:
+        return ModelError("transport", True, retry_after_ms, details=None)
+    details: dict[str, Any] = {"transport": diag}
+    if upstream:
+        details["upstream"] = dict(upstream)
     return ModelError("transport", True, retry_after_ms, details=details)
 
 
@@ -270,17 +279,52 @@ def parse_retry_after_ms(raw: str | None, *, now_ms: int | None = None) -> int |
     return min(MAX_RETRY_AFTER_MS, diff)
 
 
+def truncate_utf8_bytes(text: str, max_bytes: int) -> str | None:
+    """Trim leading/trailing whitespace and truncate ``text`` at a UTF-8 codepoint boundary.
+
+    Returns ``None`` when ``text`` is empty/whitespace-only or ``max_bytes <= 0``.
+    Performs zero SDK-side content redaction.
+    """
+    if not isinstance(text, str) or max_bytes <= 0:
+        return None
+    trimmed = text.strip()
+    if not trimmed:
+        return None
+    out = utf8_codepoint_prefix(trimmed, max_bytes)
+    return out if out else None
+
+
 def _int_in_range(value: Any, lo: int, hi: int) -> int | None:
     if type(value) is int and lo <= value <= hi:
         return value
     return None
 
 
-def public_diagnostics(code: str, details: Any) -> dict[str, Any] | None:
-    """Strict code-keyed prose-free allowlist for persisted and public model error details.
+def _sanitize_upstream(raw: Any) -> dict[str, str] | None:
+    """Validate bounded ``upstream.{type, code, message}`` with zero SDK-side redaction."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str] = {}
+    utype = raw.get("type")
+    if isinstance(utype, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(utype) is not None:
+        out["type"] = utype
+    ucode = raw.get("code")
+    if isinstance(ucode, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(ucode) is not None:
+        out["code"] = ucode
+    umsg = raw.get("message")
+    if isinstance(umsg, str):
+        bounded = truncate_utf8_bytes(umsg, MAX_UPSTREAM_MESSAGE_BYTES)
+        if bounded is not None:
+            out["message"] = bounded
+    return out if out else None
 
-    Strips all unknown keys, mismatched-code fields, and upstream prose (including
-    ``upstream.message``).
+
+def public_diagnostics(code: str, details: Any) -> dict[str, Any] | None:
+    """Strict code-keyed allowlist for persisted and public model error details.
+
+    Strips unknown keys, out-of-range numbers, and mismatched-code fields while
+    preserving bounded, unredacted ``upstream.{type, code, message}`` (``message``
+    truncated at a UTF-8 codepoint boundary to ``<= MAX_UPSTREAM_MESSAGE_BYTES``).
     """
     if not isinstance(code, str) or not isinstance(details, dict):
         return None
@@ -304,7 +348,11 @@ def public_diagnostics(code: str, details: Any) -> dict[str, Any] | None:
             st = _int_in_range(raw_t["status"], 500, 599)
             if st is not None:
                 out_t["status"] = st
-        return {"transport": out_t}
+        out_tr: dict[str, Any] = {"transport": out_t}
+        up = _sanitize_upstream(details.get("upstream"))
+        if up is not None:
+            out_tr["upstream"] = up
+        return out_tr
 
     if code == "incomplete-stream":
         el = _int_in_range(details.get("elapsedMs"), 0, _DAY_MS)
@@ -333,19 +381,54 @@ def public_diagnostics(code: str, details: Any) -> dict[str, Any] | None:
             ra = _int_in_range(details["retryAfterMs"], 0, MAX_RETRY_AFTER_MS)
             if ra is not None:
                 out_rl["retryAfterMs"] = ra
+        up = _sanitize_upstream(details.get("upstream"))
+        if up is not None:
+            out_rl["upstream"] = up
         return out_rl if out_rl else None
 
     if code == "model-error":
-        up = details.get("upstream")
-        if isinstance(up, dict):
-            utype = up.get("type")
-            if isinstance(utype, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(utype) is not None:
-                return {"upstream": {"type": utype}}
-        return None
+        out_me: dict[str, Any] = {}
+        st_me = _int_in_range(details.get("status"), 200, 599)
+        if st_me is not None:
+            out_me["status"] = st_me
+        up = _sanitize_upstream(details.get("upstream"))
+        if up is not None:
+            out_me["upstream"] = up
+        return out_me if out_me else None
+
+    if code == "invalid-request":
+        out_ir: dict[str, Any] = {}
+        st_ir = _int_in_range(details.get("status"), 400, 499)
+        if st_ir is not None:
+            out_ir["status"] = st_ir
+        up = _sanitize_upstream(details.get("upstream"))
+        if up is not None:
+            out_ir["upstream"] = up
+        return out_ir if out_ir else None
+
+    if code == "model-auth":
+        out_ma: dict[str, Any] = {}
+        raw_st = details.get("status")
+        if type(raw_st) is int and raw_st in (401, 403):
+            out_ma["status"] = raw_st
+        up = _sanitize_upstream(details.get("upstream"))
+        if up is not None:
+            out_ma["upstream"] = up
+        return out_ma if out_ma else None
+
+    if code == "context-overflow":
+        out_co: dict[str, Any] = {}
+        raw_st = details.get("status")
+        if type(raw_st) is int and raw_st in (400, 413):
+            out_co["status"] = raw_st
+        up = _sanitize_upstream(details.get("upstream"))
+        if up is not None:
+            out_co["upstream"] = up
+        return out_co if out_co else None
 
     if code == "invalid-stream":
         # Disjoint union:
-        # 1) 2xx non-SSE failure: { status: 200..=299, code? } (strips reason & all other keys)
+        # 1) 2xx non-SSE failure: { status: 200..=299, code?, upstream? } (strips reason & all other keys)
         # 2) SSE / L2 validation failure: { reason } from closed 16-enum INVALID_STREAM_REASONS
         st_is = _int_in_range(details.get("status"), 200, 299)
         if st_is is not None:
@@ -353,6 +436,9 @@ def public_diagnostics(code: str, details: Any) -> dict[str, Any] | None:
             dcode = details.get("code")
             if isinstance(dcode, str) and SAFE_DIAGNOSTIC_TOKEN_RE.fullmatch(dcode) is not None:
                 out_is["code"] = dcode
+            up = _sanitize_upstream(details.get("upstream"))
+            if up is not None:
+                out_is["upstream"] = up
             return out_is
         reason = details.get("reason")
         if isinstance(reason, str) and reason in INVALID_STREAM_REASONS:

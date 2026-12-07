@@ -3,7 +3,7 @@
 ## Purpose
 定义唯一 provider/model 目录身份、wire 映射、内置协议适配与冻结请求。
 
-共同 Schema：`model-catalog@1.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)（Pre-1.0 冻结归档见 [v0.20.0 提案](../../changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/proposal.md)）。
+共同 Schema：`model-catalog@1.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)（Pre-1.0 冻结归档见 [v0.20.0 提案](../../changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/proposal.md)）。
 
 ## Requirements
 
@@ -119,17 +119,17 @@ provider SHALL 承担已注册接入的协议、地址、BYOK 凭证引用和模
 - **WHEN** 请求冻结绑定 `openai/gpt-5` 后因网络中断触发步内退避重试，期间宿主轮换了该 Provider 的 API 密钥
 - **THEN** 重试请求保持原模型身份与冻结载荷，使用轮换后的最新有效凭证完成发送，且失败的 `attempt:1` 保留受控 `details.transport` 而不在 `stderr` 输出任何字节
 
-#### Scenario: 上游 HTTP 400/413 或通用 invalid_request_error 携带常见上下文溢出短语时归类为 context-overflow 且零散文泄露
-- **WHEN** 上游返回 HTTP `400` 携带 `{"error":{"type":"invalid_request_error","message":"prompt is too long: 1048576 tokens > 1000000 maximum (secret-token)"}}` 或 HTTP `413` 携带 `"Request too large"`；另测返回 `"input is too long for daily quota"`、`"prompt is too long: max_tokens=4096"` 以及 `"Request size exceeds 10MB body limit"`
-- **THEN** 前两者归类为不可重试 `ModelError("context-overflow")` 且零散文与零 `secret-token` 泄露；后三者被前置排斥守卫或上下文证据守卫拦截，绝不误判为 `context-overflow`
+#### Scenario: 上游 HTTP 400/413 或通用 invalid_request / invalid_request_error 携带常见上下文溢出短语时归类为 context-overflow 并保留有界上游详情
+- **WHEN** 上游返回 HTTP `400` 携带 `{"error":{"type":"invalid_request_error","message":"prompt is too long: 1048576 tokens > 1000000 maximum"}}`、HTTP `400` 携带 `{"error":{"type":"invalid_request","message":"prompt is too long: 150000 tokens > 128000 maximum"}}` 或 HTTP `413` 携带 `"Request too large"`；另测返回 `"input is too long for daily quota"`、`"prompt is too long: max_tokens=4096"` 以及 `"Request size exceeds 10MB body limit"`
+- **THEN** 前三者归类为不可重试 `ModelError("context-overflow")` 并保留有界 `{ status, upstream: { type?, message? } }`（`message <= 4096` UTF-8 字节，不做 SDK 侧脱敏改写）；后三者被前置排斥守卫或上下文证据守卫拦截，绝不误判为 `context-overflow`
 
-#### Scenario: HTTP 429 与 503 解析 Retry-After 并产生无散文受控 details
-- **WHEN** 上游返回 HTTP `429` 带 `Retry-After: 2` 与含敏感正文的错误体，另一次返回 HTTP `503` 带 `Retry-After: 3` 与敏感错误体，另一次返回不带 `Retry-After` 的 HTTP `429`
-- **THEN** 三次失败分别归类为 `rate-limit`（`retryAfterMs = 2000`, `details = { status: 429, retryAfterMs: 2000 }`）、`transport`（`retryAfterMs = 3000`, `details.transport = { source: 'http-response-5xx', status: 503, elapsedMs }`）与 `rate-limit`（`retryAfterMs = 0`, `details = { status: 429 }` 且不含 `retryAfterMs`），均不泄露响应正文且默认零 `stderr` 写入
+#### Scenario: HTTP 429 与 503 解析 Retry-After 并产生结构化 details 与有界上游消息
+- **WHEN** 上游返回 HTTP `429` 带 `Retry-After: 2` 与 JSON 错误体 `{"error":{"type":"rate_limit_error","message":"rate limit hit"}}`，另一次返回 HTTP `503` 带 `Retry-After: 3` 与 JSON 错误体 `{"error":{"type":"overloaded_error","message":"backend busy"}}`，另一次返回不带 `Retry-After` 的空体 HTTP `429`
+- **THEN** 三次失败分别归类为 `rate-limit`（`retryAfterMs = 2000`, `details = { status: 429, retryAfterMs: 2000, upstream: { type: 'rate_limit_error', message: 'rate limit hit' } }`）、`transport`（`retryAfterMs = 3000`, `details = { transport: { source: 'http-response-5xx', status: 503, elapsedMs }, upstream: { type: 'overloaded_error', message: 'backend busy' } }`）与 `rate-limit`（`retryAfterMs = 0`, `details = { status: 429 }` 且不含 `retryAfterMs`），且默认零 `stderr` 写入
 
 #### Scenario: HTTP 529 解析 Retry-After 并识别 Cloudflare 错误信封且拒绝非流式 2xx JSON
-- **WHEN** 上游分别返回 HTTP `529`（`Retry-After: 4`）、HTTP `200` `application/json` 的 Cloudflare `{"errors":[{"code":"rate_limit_exceeded","message":"sk-LEAK"}]}` 和普通非流式 `{"choices":[{"message":{"content":"hi"}}]}`
-- **THEN** HTTP `529` 归类为 `transport`（`status: 529`, `retryAfterMs = 4000`）；Cloudflare 错误信封归类为可重试 `rate-limit` 且不泄露 `sk-LEAK`；非流式普通 JSON 继续以 `invalid-stream`（`details: { status: 200 }`）拒绝而不回退为非流式成功
+- **WHEN** 上游分别返回 HTTP `529`（`Retry-After: 4`）、HTTP `200` `application/json` 的 Cloudflare `{"errors":[{"code":"rate_limit_exceeded","message":"quota exceeded"}]}` 和普通非流式 `{"choices":[{"message":{"content":"hi"}}]}`
+- **THEN** HTTP `529` 归类为 `transport`（`status: 529`, `retryAfterMs = 4000`）；Cloudflare 错误信封归类为可重试 `rate-limit` 并保留有界 `upstream` 详情；非流式普通 JSON 继续以 `invalid-stream`（`details: { status: 200 }`）拒绝而不回退为非流式成功
 
 #### Scenario: DefaultProtocol 默认直连并按需通过显式或环境代理完成流式采样且不泄露代理凭据
 - **WHEN** 宿主分别使用默认 `DefaultProtocol`（在存在 `HTTP_PROXY` 环境下）、`env` 代理模式以及带 Basic 认证与 `noProxy` 的显式 `custom` 代理模式访问模型流式端点（含代理连接失败与命中 `noProxy` 直连绕过）
@@ -154,7 +154,14 @@ Provider 声明的 `type` 字段 SHALL 支持 `"chat-completions"`（缺省）�
 - `"chat-completions"` 适配器在合并投影后的相邻 `role: "user"` 消息时 MUST 保持真实用户消息中的 `[text, image, text]` 交错顺序且严禁发出空数组 `content: []`，并按统一 `pushChatAssistant` 规则合并相邻无 `tool_calls` 的 `role: "assistant"` 文本消息（缺失/`null` `content` 归一为 `""`，**严格通过同源模型门控 `isSameOriginModel`：仅同源助手消息才发射 `reasoning_content`，跨模型/同键换网关异源一律剥离 `reasoning_content`，且任意既无 `toolCalls` 又无待发 `reasoning_content` 且 `content === ""` 的空助手步直接跳过不发出空 `{"role":"assistant","content":""}`**，同源非空 `content` 与非空 `reasoning_content` 按 `"\n\n"` 合并保留而不产生连续 `assistant`）；在处理含多模态 `image` 块的 `role: "tool"` 回执时，MUST 在该 `role: "tool"` 字符串内容中原位降级追加结构化图片占位说明（含 `mediaType`、`bytes` 与 `artifactRef`/`sha256`），**严禁在真实工具回执后伪造或插入额外的 `role: "user"` 消息承载工具图片**；`"openai-responses"` 与 `"anthropic-messages"` 在目标模型支持 `"image"` 模态时直接在工具回执结构内传图；入站 SSE 解码中转兼容形态与错误归类维持既有契约不变；
 - `"openai-responses"` 适配器 MUST 采用无状态全量输入组装（`"store": false`），其余出站推理通道（含孤立 `encrypted_content` 守卫）与入站 SSE 解码维持既有契约不变；
 - `"anthropic-messages"` 适配器 MUST 保证出站 `messages[0].role === "user"`，维护不超过 4 个 `cache_control` 断点，将 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` 归一化为 `Usage.input`，相邻 `assistant` 合并剥离后续 `thinking`/`redacted_thinking` 块并标记未签名，以及按既有规则映射 `effort` 至 `thinking.budget_tokens`；**若出站消息序列中最后一条纯 `user` 消息（内容非空且不含任何 `tool_result` 块；仅独立未与 `tool_result` 合并的 `role: "event"` 投影 `user` 消息——如前缀 `compacted_context_anchor` 或纯文本助手后的 `conversation_inbox_delivery`/`delegation_settled`——属于纯 `user` 边界并更新 `lastPureUserIdx`，而紧随 `role: "tool"` 合并进含 `tool_result` 消息的 `role: "event"`［含 `route_handoff`］保持含 `tool_result` 判定绝不刷新 `lastPureUserIdx`，从而在跨路由工具续行遇无签名旧路由助手时正确降级省略 `thinking` 防 HTTP 400）之后的任意 `assistant` 消息未以合法签名的 `thinking` 或 `redacted_thinking` 块开头，本次出站请求 MUST 自动降级省略 `thinking` 字段以避免上游 HTTP 400**；
-- **全三协议同源路由门控（`model` + `modelBindingHash`）**：`assistant` 消息落盘时 MUST 同时持久化可选 `modelBindingHash`；全三协议对历史 `assistant` 推理块携带的不透明签名、加密状态、通道元数据或 `reasoning_content` MUST 统一通过 `isSameOriginModel(msg, activeModelKey, activeModelBindingHash)` 门控：仅当历史消息具有非空 `msg.model === activeModelKey`，且当双端均具非空 `modelBindingHash` 时二者相等（任一方缺失向下兼容退化为 `msg.model === activeModelKey`）才视为同源并允许回传；缺失 `model`、跨模型切换或同键换底层路由/网关热切时 MUST 一律视为异源并自动剥离。
+- **全三协议同源路由门控（`model` + `modelBindingHash`）**：`assistant` 消息落盘时 MUST 同时持久化可选 `modelBindingHash`；全三协议对历史 `assistant` 推理块携带的不透明签名、加密状态、通道元数据或 `reasoning_content` MUST 统一通过 `isSameOriginModel(msg, activeModelKey, activeModelBindingHash)` 门控：仅当历史消息具有非空 `msg.model === activeModelKey`，且当双端均具非空 `modelBindingHash` 时二者相等（任一方缺失向下兼容退化为 `msg.model === activeModelKey`）才视为同源并允许回传；缺失 `model`、跨模型切换或同键换底层路由/网关热切时 MUST 一律视为异源并自动剥离；
+- **线层上游错误详情提取与上下文溢出分类对齐（三协议共用）**：
+  - 在 HTTP 非 2xx（HTTP 407 代理认证除外，407 维持零详情快速返回）、2xx 非 SSE JSON 错误体与 SSE 错误帧三条路径上，L2 `wire` MUST 统一提取结构化上游诊断字段：HTTP 响应状态码 `status`（若来自 HTTP 响应或内嵌状态码）及 `upstream` 对象（可选安全 ASCII token `type`、`code`，以及来自错误对象 `message`/`detail` 或非 HTML 纯文本响应体、去除首尾空白并按 UTF-8 码点边界截断至 `<= 4096` UTF-8 字节的 `message`；SDK SHALL NOT 自行对 `upstream.message` 执行内容脱敏改写）；
+  - 上下文溢出启发式分类器的通用错误类型白名单 `GENERIC_OVERFLOW_ERROR_TYPES` MUST 包含 `invalid_request_error`、`invalid_request`、`request_too_large`、`bad_request`、`api_error`，并按 ASCII 小写无关匹配（同时拒绝除 `400`/`413` 外的其他数值型 `code`），使上游以 `"type": "invalid_request"` 或 `"code": "invalid_request"` 报告超窗时稳定归类为 `context-overflow` 并触发自动阻塞压缩。
+
+#### Scenario: 上游 HTTP 400 与 SSE 错误帧透传有界 upstream.message 且 invalid_request 正确识别上下文溢出
+- **WHEN** 用例 A：上游 HTTP 400 返回 `{"error":{"type":"invalid_request_error","code":"invalid_schema","message":"Invalid schema for tool foo"}}` 或 SSE 错误帧返回 `{"error":{"type":"api_error","message":"<超过 4096 字节上游反馈>"}}`；用例 B：上游 HTTP 400 返回 `{"error":{"type":"invalid_request","message":"prompt is too long: 150000 tokens > 128000 maximum"}}`
+- **THEN** 用例 A 分别返回 `invalid-request`（附带 `status: 400` 与 `upstream.{type, code, message}`）与 `model-error`（附带 `upstream.type` 与按 UTF-8 码点边界截断至 `<= 4096` 字节的原样 `upstream.message`）；用例 B 正确归类为 `context-overflow`（同时保留 `status: 400` 与 `upstream` 详情）并允许自动阻塞压缩重试
 
 #### Scenario: 无状态 OpenAI Responses 多轮工具与缓存统计
 - **WHEN** Provider 配置 `type: "openai-responses"` 并执行多步工具循环及 `sideband` 采样（含默认 `toolsMode: 'inherit'` 与显式 `toolsMode: 'disabled'`）；另固定正文与路由、仅将同源未加密推理块的 `reasoningSummary` 由 28 字符增至 2,240 字符对比 `openai-responses` 估值

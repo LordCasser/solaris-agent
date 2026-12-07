@@ -7,7 +7,7 @@ import (
 )
 
 // ServiceError is the stable public service error carrying an HTTP-neutral status hint
-// and bounded structured location details (never raw payloads or upstream prose).
+// and bounded structured diagnostic details.
 type ServiceError = internalerrors.ServiceError
 
 // ModelError represents a classified model wire/protocol failure.
@@ -15,12 +15,13 @@ type ModelError = internalerrors.ModelError
 
 // Diagnostic and retry-after upper bounds enforced by PublicDiagnostics and ModelError.
 const (
-	MaxDiagnosticElapsedMS = internalerrors.MaxDiagnosticElapsedMS
-	MaxDiagnosticBytes     = internalerrors.MaxDiagnosticBytes
-	MaxRetryAfterMS        = internalerrors.MaxRetryAfterMS
+	MaxDiagnosticElapsedMS  = internalerrors.MaxDiagnosticElapsedMS
+	MaxDiagnosticBytes      = internalerrors.MaxDiagnosticBytes
+	MaxRetryAfterMS         = internalerrors.MaxRetryAfterMS
+	MaxUpstreamMessageBytes = internalerrors.MaxUpstreamMessageBytes
 )
 
-// Frozen model error taxonomies and prose-free diagnostic attribution tables.
+// Frozen model error taxonomies and bounded diagnostic attribution tables.
 var (
 	RetryableModelCodes    = slices.Clone(internalerrors.RetryableModelCodes)
 	NonRetryableModelCodes = slices.Clone(internalerrors.NonRetryableModelCodes)

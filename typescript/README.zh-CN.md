@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（TypeScript，`1.0.1`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
+`solaris-agent`（TypeScript，`1.1.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
 
 宿主通过包根入口声明模型目录、领域工具、`Agent Skills` 与 `Profile` 策略，即可在进程内自由装配单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，TypeScript 原生约束见 [typescript/openspec/](openspec/README.md)。
 
@@ -82,10 +82,10 @@ try {
 
 ---
 
-## 核心能力（`1.0.1`）
+## 核心能力（`1.1.0`）
 
 - **四动词正交生命周期与统一五动词句柄**：`close()` 仅释放进程内资源句柄（`AgentServer` / `Session` / `SessionInspector` / `SkillLoader` / `VolumeLock`），`ConversationHandle` 不暴露 `close()`；`cancel()` 停止在途工作并保留 `persistent` 对话可用；`terminate()`（`conversations.terminate(id)` / `conv.terminate()` / 内置工具 `conversation_terminate`）经 `<= 512 KiB` 分批落盘与 `subtree-close:<targetId>` 屏障终结当前分支非根子树（根对话受 `409 cannot-close-root` 保护）并释放 `maxOpenChildren` 槽位；`deleteSession()` 删除静止会话数据。`ConversationHandle` 统一暴露 `submit` / `steer` / `interrupt` / `directive` / `cancel`，另配结构化 `configure()`、前台缺省 `session.resume(id?)`、单锁原子 `session.resumeAll()`、`postToInbox()` 与零轮询 `whenIdle()`。
-- **三协议流式接入与实时回落**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存与同源签名隔离），支持单逻辑 Provider 按模型覆写传输（`resolveEffectiveProvider`）、可选 HTTP(S) 代理 `createDefaultProtocol({ proxy })`、`Profile.limits.modelRetry`、封闭 16 枚举 `INVALID_STREAM_REASONS` 及协议感知 `estimateInputTokens`。`server.modelDefaults()` 提供 O(1) 无密钥冻结快照（含 `fallbackEffort`）；`bindingFallback` 支持 `'fallback'` / `'strict'` / 自定义同步回调；`server.profiles()` 在关服态返回 `503 server-closed`；`server.updateSurface(patch)` 支持原子热收窄。
+- **三协议流式接入、有界上游诊断与实时回落**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存与同源签名隔离），支持单逻辑 Provider 按模型覆写传输（`resolveEffectiveProvider`）、可选 HTTP(S) 代理 `createDefaultProtocol({ proxy })`、`Profile.limits.modelRetry`、封闭 16 枚举 `INVALID_STREAM_REASONS`、有界原样上游错误诊断（`<= 4096` UTF-8 字节、`publicDiagnostics` 按错误码白名单、HTTP 407 零详情快返与 `invalid_request` 上下文溢出分类对齐）及协议感知 `estimateInputTokens`。`server.modelDefaults()` 提供 O(1) 无密钥冻结快照（含 `fallbackEffort`）；`bindingFallback` 支持 `'fallback'` / `'strict'` / 自定义同步回调；`server.profiles()` 在关服态返回 `503 server-closed`；`server.updateSurface(patch)` 支持原子热收窄。
 - **Schema v7 与 Layers 1–5 运行时**：追加式 `SESSION_SCHEMA_VERSION = 7` + `implementationHash` v7，配合派生密集索引 `INDEX_VERSION = 7`（`journal-dense-v7`）实现 `O(working_set)` 冷开。涵盖 12 类原生 `role: 'event'`、`SidebandCommit.recordEvent`、8 个内置协作工具（`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`）、与监督树解耦的 `delegation:<callRef>` 等待、五车道 `ToolScheduler`、内存实时 `SkillLoader`（`agentskills.io`）、闭合单元选择性压缩（`recall_context` / `read_artifact`）、持久化 HITL `session.interactions`、18 事件有界 `WatchStream`、`usage-statistics@1.0.0` 及无锁只读 `inspectSession`。
 
 ---
@@ -100,7 +100,7 @@ try {
 | **Agent Skills** | `createSkillLoader`、`parseSkillMarkdown`、`parseSkillDir`、`discoverSkills`、`isValidSkillId`、`isValidSkillPattern`、`matchesSkillPattern` | 纯内存实时 `SkillLoader`（多根、`transform`、`staticSkills`、singleflight `reload()`、防抖 `lstat` 监听）与零依赖 `agentskills.io` 解析发现工具。 |
 | **协议与估算** | `defaultProtocol`、`createDefaultProtocol`、`chatCompletions`、`openaiResponses`、`anthropicMessages`、`estimateInputTokens` | 三内置流式协议、`createDefaultProtocol({ proxy })` 代理路由与协议感知输入 token 估算。 |
 | **声明与常量** | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource`、`validateProvider`、`resolveEffectiveProvider`、`modelBindingHash`、`splitModel`、`RESERVED_TOOL_NAMES`、`COLLABORATION_TOOL_NAMES`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`LAYER7_NOTICE_NAMES`、`intersectGroupPatterns` | 声明统一 `ProfileDefinition`、多协议 Provider、本机工具与按需 stdio MCP 工具源（peer `@modelcontextprotocol/sdk` 按需安装）。 |
-| **错误契约** | `ServiceError`、`ModelError`、`RETRYABLE_MODEL_CODES`、`TRANSPORT_SOURCES`、`INVALID_STREAM_REASONS` | 携带稳定 `code`、HTTP 状态码与无散文有界诊断详情的错误类型与封闭枚举。 |
+| **错误契约** | `ServiceError`、`ModelError`、`RETRYABLE_MODEL_CODES`、`TRANSPORT_SOURCES`、`INVALID_STREAM_REASONS` | 携带稳定 `code`、HTTP 状态码与有界结构化诊断详情（含 `<= 4096` UTF-8 字节原样 `upstream.message`）的错误类型与封闭枚举。 |
 | **公开句柄与 DTO** | `AgentServer`、`AgentServerOptions`、`ModelDefaultsSnapshot`、`BindingFallbackPolicy`、`ConversationHandle`、`ConversationRegistryHandle`、`ConfigureConversationPatch`、`ConfigureConversationResult`、`ResumeResult`、`PostToInboxOptions`、`PostToInboxResult`、`InteractionChannel`、`SidebandSpec`、`ProbeResult`、`WatchEvent`、`StorageOptions`、`UpdateSurfacePatch`、`SkillLoader` | 严格 TypeScript 类型声明，不泄漏内部实现类型。 |
 
 ---
@@ -128,5 +128,5 @@ try {
 
 ## 版本与许可证
 
-- **当前版本**：`1.0.1`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`1.1.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Proprietary / All rights reserved，详见 [LICENSE](LICENSE)。

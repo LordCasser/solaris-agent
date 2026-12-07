@@ -293,7 +293,10 @@ func OpenSSEResponse(
 			NotifyIdleActivity(ctx)
 		})
 		timer.Stop()
-		var contextCode string
+		var (
+			contextCode string
+			upstream    map[string]any
+		)
 		if readErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -304,22 +307,44 @@ func OpenSSEResponse(
 			// Non-cancel, non-idle transport read error on non-2xx error body:
 			// fall back safely to HTTP status classification without trusting partial body bytes.
 		} else {
-			contextCode = ExtractNon2xxContextCode(status, bodyBuf)
+			contextCode, upstream = InspectNon2xxBody(status, bodyBuf)
 		}
 		failure := ClassifyResponseError(status, contextCode)
 
-		if failure.Code == "transport" {
-			failure = AttachTransportError("http-response-5xx", started, nil, &status)
+		switch failure.Code {
+		case "transport":
+			failure = attachTransportError("http-response-5xx", started, nil, &status, upstream)
 			if (status == 503 || status == 529) && retryAfterMS != nil {
 				failure.WithRetryAfterMS(*retryAfterMS)
 			}
-		} else if failure.Code == "rate-limit" {
+		case "rate-limit":
 			details := map[string]any{"status": uint64(429)}
 			if retryAfterMS != nil {
 				failure.WithRetryAfterMS(*retryAfterMS)
 				details["retryAfterMs"] = *retryAfterMS
 			}
+			if len(upstream) > 0 {
+				details["upstream"] = upstream
+			}
 			failure.Details = errors.PublicDiagnostics("rate-limit", details)
+		case "context-overflow":
+			details := map[string]any{"status": uint64(status)}
+			if len(upstream) > 0 {
+				details["upstream"] = upstream
+			}
+			failure.Details = errors.PublicDiagnostics("context-overflow", details)
+		case "model-auth":
+			details := map[string]any{"status": uint64(status)}
+			if len(upstream) > 0 {
+				details["upstream"] = upstream
+			}
+			failure.Details = errors.PublicDiagnostics("model-auth", details)
+		case "invalid-request":
+			details := map[string]any{"status": uint64(status)}
+			if len(upstream) > 0 {
+				details["upstream"] = upstream
+			}
+			failure.Details = errors.PublicDiagnostics("invalid-request", details)
 		}
 		return nil, failure
 	}

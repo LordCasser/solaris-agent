@@ -7,7 +7,7 @@
     shape failure `invalid-request`. `api_error` names both a transient server
     fault and a spent output budget upstream, so it leaves the transport bucket:
     a host that retried it would replay the same deterministic failure. What a
-    frame still reports is its token and a message cut to 512 UTF-8 bytes; the
+    frame still reports is its token and a message cut to 4096 UTF-8 bytes; the
     body itself is never copied. */
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -165,9 +165,9 @@ test('a known bucket keeps its code and retryability', async t => {
       assert.equal(typeof error.details?.transport?.elapsedMs, 'number', token);
       assert.ok((error.details?.transport?.bytes ?? 0) > 0, token);
       assert.equal(error.details?.transport?.status, undefined, token);
-      assert.equal(JSON.stringify(error.details).includes('nope'), false, token);
+      assert.deepEqual(error.details?.upstream, { type: token, message: 'nope' }, token);
     } else {
-      assert.equal(error.details, undefined, token);
+      assert.deepEqual(error.details, { upstream: { type: token, message: 'nope' } }, token);
     }
   }
 });
@@ -188,8 +188,9 @@ test('a status carried in error.code follows the non-2xx table', async t => {
       assert.equal(error.details?.transport?.status, Number(status), String(status));
       assert.equal(typeof error.details?.transport?.elapsedMs, 'number', String(status));
       assert.ok((error.details?.transport?.bytes ?? 0) > 0, String(status));
+      assert.equal(error.details?.upstream, undefined, String(status));
     } else {
-      assert.equal(error.details, undefined, String(status));
+      assert.deepEqual(error.details, { status: Number(status) }, String(status));
     }
   }
   // A status the table does not place is unclassified, not a request error.
@@ -232,11 +233,12 @@ test('an error value that is not an object has no diagnostic', async t => {
   assert.equal(empty.details, undefined);
 });
 
-test('a message over 512 bytes is cut on a character boundary', async t => {
+test('a message over 4096 bytes is cut on a character boundary', async t => {
   const cases: readonly (readonly [string, string])[] = [
-    // 1 + 130 emoji: the cut lands inside the 128th surrogate pair.
-    ['a' + '😀'.repeat(130), 'a' + '😀'.repeat(127)],
-    ['汉'.repeat(200), '汉'.repeat(170)],
+    // 1 + 1025 emoji: the cut lands inside the 1024th surrogate pair (1 + 1023 * 4 = 4093 bytes <= 4096).
+    ['a' + '😀'.repeat(1025), 'a' + '😀'.repeat(1023)],
+    // 1400 CJK chars (4200 bytes): cut at 1365 chars (4095 bytes <= 4096).
+    ['汉'.repeat(1400), '汉'.repeat(1365)],
   ];
   for (const [message, retained] of cases) {
     const error = await frameFailure(t, { error: { type: 'weird_error', message } });
@@ -246,14 +248,14 @@ test('a message over 512 bytes is cut on a character boundary', async t => {
     // The retained text is valid UTF-8 within the byte bound, and the original was not.
     const text = upstream?.message ?? '';
     assert.equal(Buffer.from(text, 'utf8').toString('utf8'), text);
-    assert.ok(Buffer.byteLength(text, 'utf8') <= 512, `${Buffer.byteLength(text, 'utf8')} bytes`);
-    assert.ok(Buffer.byteLength(message, 'utf8') > 512);
+    assert.ok(Buffer.byteLength(text, 'utf8') <= 4096, `${Buffer.byteLength(text, 'utf8')} bytes`);
+    assert.ok(Buffer.byteLength(message, 'utf8') > 4096);
   }
 });
 
-test('exactly 512 bytes is not truncated', async t => {
-  const message = '😀'.repeat(128);
-  assert.equal(Buffer.byteLength(message, 'utf8'), 512);
+test('exactly 4096 bytes is not truncated', async t => {
+  const message = '😀'.repeat(1024);
+  assert.equal(Buffer.byteLength(message, 'utf8'), 4096);
   const error = await frameFailure(t, { error: { type: 'weird_error', message } });
   assert.equal(error.details?.upstream?.message, message);
   assert.equal(error.details?.upstream?.truncated, undefined);
@@ -284,12 +286,11 @@ test('an error frame fails the whole frame and keeps earlier usage', async t => 
   assert.equal(error.code, 'model-error');
   assert.equal(error.details?.upstream?.type, 'api_error');
 
-  // The attempt keeps what the stream already reported, preserves safe `upstream.type`
-  // while stripping prose `upstream.message`, and the frame's own delta never becomes a block.
+  // The attempt keeps what the stream already reported, preserves bounded `upstream.{type, message}`,
+  // and the frame's own delta never becomes a block.
   const record = await attemptFailure(baseUrl);
   assert.equal(record.status, 'failed');
-  assert.deepEqual(record.error, { code: 'model-error', details: { upstream: { type: 'api_error' } } });
-  assert.equal(JSON.stringify(record.error).includes('budget spent'), false);
+  assert.deepEqual(record.error, { code: 'model-error', details: { upstream: { type: 'api_error', message: 'budget spent' } } });
   assert.deepEqual('usage' in record ? record.usage : undefined, { input: 9, output: 4 });
   const keys = Object.keys(record);
   assert.ok(!keys.includes('text'), keys.join(','));

@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -16,6 +18,8 @@ const (
 	MaxDiagnosticBytes uint64 = 67_108_864
 	// MaxRetryAfterMS caps parsed HTTP Retry-After hints (5 min).
 	MaxRetryAfterMS uint64 = 300_000
+	// MaxUpstreamMessageBytes caps trimmed upstream error messages in bounded diagnostics (4 KiB).
+	MaxUpstreamMessageBytes = 4096
 
 	maxSafeDiagnosticInt uint64 = 9_007_199_254_740_991 // 2^53 - 1
 )
@@ -110,9 +114,55 @@ func IsSafeASCIIToken(s string) bool {
 	return SafeASCIITokenRE.MatchString(s)
 }
 
-// PublicDiagnostics applies the strict per-code prose-free allowlist to model error details.
-// Unknown keys, mismatched-code fields, out-of-range numbers, and upstream prose
-// (including `upstream.message`) are always stripped. Returns nil when nothing valid remains.
+// TruncateUpstreamMessage trims leading/trailing whitespace, returns "" if empty,
+// and truncates safely at a valid UTF-8 rune boundary to at most maxBytes UTF-8 bytes.
+// It performs zero SDK-side content redaction or rewriting.
+func TruncateUpstreamMessage(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || maxBytes <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(trimmed) {
+		trimmed = strings.ToValidUTF8(trimmed, "\uFFFD")
+	}
+	if len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(trimmed[end]) {
+		end--
+	}
+	return trimmed[:end]
+}
+
+func sanitizeUpstream(raw any) map[string]any {
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return nil
+	}
+	out := make(map[string]any, 3)
+	if typ, ok := m["type"].(string); ok && SafeASCIITokenRE.MatchString(typ) {
+		out["type"] = typ
+	}
+	if c, ok := m["code"].(string); ok && SafeASCIITokenRE.MatchString(c) {
+		out["code"] = c
+	}
+	if msg, ok := m["message"].(string); ok {
+		if bounded := TruncateUpstreamMessage(msg, MaxUpstreamMessageBytes); bounded != "" {
+			out["message"] = bounded
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// PublicDiagnostics applies the strict per-code bounded diagnostic allowlist to model error details.
+// Unknown keys, mismatched-code fields, and out-of-range numbers are always stripped; bounded
+// upstream diagnostics (`upstream.{type, code, message}` with `message <= MaxUpstreamMessageBytes`
+// UTF-8 bytes and zero SDK-side redaction) are preserved where allowed by code.
+// Returns nil when nothing valid remains.
 func PublicDiagnostics(code string, details map[string]any) map[string]any {
 	if details == nil {
 		return nil
@@ -144,7 +194,11 @@ func PublicDiagnostics(code string, details map[string]any) map[string]any {
 				out["status"] = status
 			}
 		}
-		return map[string]any{"transport": out}
+		res := map[string]any{"transport": out}
+		if up := sanitizeUpstream(details["upstream"]); up != nil {
+			res["upstream"] = up
+		}
+		return res
 
 	case "incomplete-stream":
 		elapsedMS, ok := boundedUint64(details["elapsedMs"], 0, MaxDiagnosticElapsedMS)
@@ -172,12 +226,15 @@ func PublicDiagnostics(code string, details map[string]any) map[string]any {
 		}
 
 	case "rate-limit":
-		out := make(map[string]any, 2)
+		out := make(map[string]any, 3)
 		if status, ok := boundedUint64(details["status"], 429, 429); ok {
 			out["status"] = status
 		}
 		if ra, ok := boundedUint64(details["retryAfterMs"], 0, MaxRetryAfterMS); ok {
 			out["retryAfterMs"] = ra
+		}
+		if up := sanitizeUpstream(details["upstream"]); up != nil {
+			out["upstream"] = up
 		}
 		if len(out) == 0 {
 			return nil
@@ -185,24 +242,66 @@ func PublicDiagnostics(code string, details map[string]any) map[string]any {
 		return out
 
 	case "model-error":
-		upstream, ok := details["upstream"].(map[string]any)
-		if !ok || upstream == nil {
+		out := make(map[string]any, 2)
+		if status, ok := boundedUint64(details["status"], 200, 599); ok {
+			out["status"] = status
+		}
+		if up := sanitizeUpstream(details["upstream"]); up != nil {
+			out["upstream"] = up
+		}
+		if len(out) == 0 {
 			return nil
 		}
-		typ, ok := upstream["type"].(string)
-		if !ok || !SafeASCIITokenRE.MatchString(typ) {
+		return out
+
+	case "invalid-request":
+		out := make(map[string]any, 2)
+		if status, ok := boundedUint64(details["status"], 400, 499); ok {
+			out["status"] = status
+		}
+		if up := sanitizeUpstream(details["upstream"]); up != nil {
+			out["upstream"] = up
+		}
+		if len(out) == 0 {
 			return nil
 		}
-		return map[string]any{
-			"upstream": map[string]any{"type": typ},
+		return out
+
+	case "model-auth":
+		out := make(map[string]any, 2)
+		if status, ok := boundedUint64(details["status"], 401, 403); ok && (status == 401 || status == 403) {
+			out["status"] = status
 		}
+		if up := sanitizeUpstream(details["upstream"]); up != nil {
+			out["upstream"] = up
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+
+	case "context-overflow":
+		out := make(map[string]any, 2)
+		if status, ok := boundedUint64(details["status"], 400, 413); ok && (status == 400 || status == 413) {
+			out["status"] = status
+		}
+		if up := sanitizeUpstream(details["upstream"]); up != nil {
+			out["upstream"] = up
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
 
 	case "invalid-stream":
-		// Mutually exclusive: 2xx non-SSE `{status, code?}` takes precedence over `{reason}`.
+		// Mutually exclusive: 2xx non-SSE `{status, code?, upstream?}` takes precedence over `{reason}`.
 		if status, ok := boundedUint64(details["status"], 200, 299); ok {
 			out := map[string]any{"status": status}
 			if c, ok := details["code"].(string); ok && SafeASCIITokenRE.MatchString(c) {
 				out["code"] = c
+			}
+			if up := sanitizeUpstream(details["upstream"]); up != nil {
+				out["upstream"] = up
 			}
 			return out
 		}

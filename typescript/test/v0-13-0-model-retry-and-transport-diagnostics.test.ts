@@ -422,7 +422,7 @@ test('v0.13.0 P2: all 3 built-in protocols attach bounded prose-free details, pa
   };
 
   for (const { type, proto } of protocols) {
-    // 1. HTTP 429 with Retry-After: 2 + prose body
+    // 1. HTTP 429 with Retry-After: 2 + message body (v1.1.0 retains bounded unredacted upstream.message)
     const url429Ra = await serveHttp(t, (req, res) => {
       req.resume();
       res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '2' });
@@ -432,10 +432,13 @@ test('v0.13.0 P2: all 3 built-in protocols attach bounded prose-free details, pa
     assert.equal(e429Ra.code, 'rate-limit', type);
     assert.equal(e429Ra.retryable, true, type);
     assert.equal(e429Ra.retryAfterMs, 2000, type);
-    assert.deepEqual(e429Ra.details, { status: 429, retryAfterMs: 2000 }, type);
-    assert.equal(JSON.stringify(e429Ra.details).includes('SECRET'), false, type);
+    assert.deepEqual(
+      e429Ra.details,
+      { status: 429, retryAfterMs: 2000, upstream: { message: 'SECRET_RATE_PROSE sk-999' } },
+      type,
+    );
 
-    // 2. HTTP 429 WITHOUT Retry-After -> omit retryAfterMs!
+    // 2. HTTP 429 WITHOUT Retry-After -> omit retryAfterMs while preserving upstream.message
     const url429NoRa = await serveHttp(t, (req, res) => {
       req.resume();
       res.writeHead(429, { 'content-type': 'application/json' });
@@ -444,7 +447,7 @@ test('v0.13.0 P2: all 3 built-in protocols attach bounded prose-free details, pa
     const e429NoRa = await runStreamErr(proto, makeWireRequest(url429NoRa, type));
     assert.equal(e429NoRa.code, 'rate-limit', type);
     assert.equal(e429NoRa.retryAfterMs, 0, type);
-    assert.deepEqual(e429NoRa.details, { status: 429 }, type);
+    assert.deepEqual(e429NoRa.details, { status: 429, upstream: { message: 'slow down' } }, type);
     assert.equal(Object.hasOwn(e429NoRa.details ?? {}, 'retryAfterMs'), false, type);
 
     // 3. HTTP 429 with Retry-After: 0 -> explicit 0 preserved in details!
@@ -457,7 +460,7 @@ test('v0.13.0 P2: all 3 built-in protocols attach bounded prose-free details, pa
     assert.equal(e429Zero.retryAfterMs, 0, type);
     assert.deepEqual(e429Zero.details, { status: 429, retryAfterMs: 0 }, type);
 
-    // 4. HTTP 503 with Retry-After: 3 -> transport + retryAfterMs=3000 + details.transport (http-response-5xx)
+    // 4. HTTP 503 with Retry-After: 3 -> transport + retryAfterMs=3000 + details.transport + details.upstream
     const url503 = await serveHttp(t, (req, res) => {
       req.resume();
       res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '3' });
@@ -470,7 +473,7 @@ test('v0.13.0 P2: all 3 built-in protocols attach bounded prose-free details, pa
     assert.equal(e503.details?.transport?.source, 'http-response-5xx', type);
     assert.equal(e503.details?.transport?.status, 503, type);
     assert.equal(typeof e503.details?.transport?.elapsedMs, 'number', type);
-    assert.equal(JSON.stringify(e503.details).includes('SECRET'), false, type);
+    assert.deepEqual(e503.details?.upstream, { message: 'SECRET_503_BODY' }, type);
 
     // 5. HTTP 503 whose body overrides to context-overflow -> MUST NOT carry retryAfterMs or details.transport!
     const url503Overflow = await serveHttp(t, (req, res) => {
@@ -482,7 +485,9 @@ test('v0.13.0 P2: all 3 built-in protocols attach bounded prose-free details, pa
     assert.equal(e503Ov.code, 'context-overflow', type);
     assert.equal(e503Ov.retryable, false, type);
     assert.equal(e503Ov.retryAfterMs, 0, type);
-    assert.equal(e503Ov.details, undefined, type);
+    assert.equal(e503Ov.details?.transport, undefined, type);
+    assert.equal(e503Ov.details?.status, undefined, type);
+    assert.deepEqual(e503Ov.details, { upstream: { code: 'context_overflow', message: 'too many tokens' } }, type);
 
     // 6. 2xx non-SSE non-error JSON -> invalid-stream with { status: 200, code }
     const url2xxNonSse = await serveHttp(t, (req, res) => {
@@ -644,16 +649,20 @@ test('v0.13.0 P3: code-keyed publicDiagnostics allowlist strips prose, unknown k
   assert.equal(publicDiagnostics('rate-limit', { retryAfterMs: 300_001 }), undefined);
   assert.equal(publicDiagnostics('rate-limit', {}), undefined);
 
-  // model-error: extracts upstream.type even when upstream.message is present, strips message & truncated!
+  // model-error: preserves bounded upstream.{type, message}, strips truncated & unknown keys!
   assert.deepEqual(
     publicDiagnostics('model-error', {
       upstream: { type: 'provider/api_error:v1', message: 'SECRET PROMPT ECHO', truncated: true },
       extra: 'ignored',
     }),
-    { upstream: { type: 'provider/api_error:v1' } },
+    { upstream: { type: 'provider/api_error:v1', message: 'SECRET PROMPT ECHO' } },
+  );
+  assert.deepEqual(
+    publicDiagnostics('model-error', { upstream: { type: 'has spaces', message: 'prose' } }),
+    { upstream: { message: 'prose' } },
   );
   assert.equal(
-    publicDiagnostics('model-error', { upstream: { type: 'has spaces', message: 'prose' } }),
+    publicDiagnostics('model-error', { upstream: { type: 'has spaces', message: '   ' } }),
     undefined,
   );
 
@@ -1010,7 +1019,7 @@ test('v0.13.0 P4: retryOnMidStream=false stops after partial delta, still retrie
   assert.equal(retryEvs.length, 1);
   assert.equal(retryEvs[0]!.hadDelta, false);
 
-  // 3. Closed retryable set rejects rogue ModelError('model-error', retryable=true) and strips upstream.message!
+  // 3. Closed retryable set rejects rogue ModelError('model-error', retryable=true) and sanitizes details (strips `truncated`)!
   mode = 'rogue-model-error';
   calls = 0;
   await session.submit('turn 3');
@@ -1021,17 +1030,16 @@ test('v0.13.0 P4: retryOnMidStream=false stops after partial delta, still retrie
   if (t3.status === 'failed') {
     assert.equal(t3.code, 'model-error');
     assert.equal(t3.retryable, false);
-    assert.deepEqual(t3.details, { upstream: { type: 'api_error' } });
+    assert.deepEqual(t3.details, { upstream: { type: 'api_error', message: 'SECRET_LEAK_NEVER_PERSIST' } });
   }
 
   await ws.return();
   await pump;
 
-  // Verify journal NEVER persists `retryable` AND NEVER leaks `SECRET_LEAK_NEVER_PERSIST`!
+  // Verify journal NEVER persists `retryable` and strips unknown/wire-only `truncated` key!
   const rawJournal = readFileSync(join(dataDir, 'sessions', 'mid-sess', 'journal.jsonl'), 'utf8');
-  assert.equal(rawJournal.includes('SECRET_LEAK_NEVER_PERSIST'), false);
   assert.equal(rawJournal.includes('"retryable"'), false, 'retryable must be derived at read time, never persisted');
-  assert.equal(JSON.stringify(events).includes('SECRET_LEAK_NEVER_PERSIST'), false);
+  assert.equal(rawJournal.includes('"truncated"'), false, 'wire-only truncated flag must not persist');
 
   await session.close();
 });
@@ -2242,7 +2250,7 @@ test('v0.13.0 P8: live HTTP forward proxy across all 3 protocols, Basic auth red
   const err429 = await expectStreamModelErr(authProxyProto, makeWireRequest(upstreamUrl, 'chat-completions'));
   assert.equal(err429.code, 'rate-limit');
   assert.equal(err429.retryAfterMs, 7000);
-  assert.deepEqual(err429.details, { status: 429, retryAfterMs: 7000 });
+  assert.deepEqual(err429.details, { status: 429, retryAfterMs: 7000, upstream: { message: 'UPSTREAM_429_SECRET' } });
 
   // 8. Null-body `204` status synthesizes Web `Response(null, { status: 204 })` without TypeError
   upstreamMode = '204';

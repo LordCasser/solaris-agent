@@ -25,10 +25,12 @@ from .sse import (
     SseStreamTooLargeError,
 )
 from .transport_diagnostics import (
+    MAX_UPSTREAM_MESSAGE_BYTES,
     incomplete_stream_details,
     invalid_stream_error,
     parse_retry_after_ms,
     transport_error,
+    truncate_utf8_bytes,
 )
 
 STREAM_CHUNK: int = 8192
@@ -100,6 +102,7 @@ _OVERFLOW_EXCLUSION_TOKENS = (
 
 _GENERIC_OVERFLOW_ERROR_TYPES = frozenset((
     "invalid_request_error",
+    "invalid_request",
     "request_too_large",
     "bad_request",
     "api_error",
@@ -437,35 +440,111 @@ def _embedded_status(error: dict[str, Any]) -> int | None:
     return None
 
 
-def _upstream_details(
+def _is_non_numeric_token(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and not (value.isascii() and value.isdigit())
+        and TOKEN_SHAPE.fullmatch(value) is not None
+    )
+
+
+def _extract_upstream(
     error: dict[str, Any],
     *,
     is_flat_envelope: bool = False,
-) -> dict[str, Any] | None:
-    """Extract a prose-free ``TOKEN_SHAPE`` ``details.upstream.type`` token.
+) -> dict[str, str] | None:
+    """Extract bounded ``upstream.{type?, code?, message?}`` from a parsed JSON error object.
 
-    Field precedence is strictly separated from ``_token_class``:
-    - ``not is_flat_envelope``: ``type`` -> ``error_type`` (never copies ``code``).
+    Field precedence for ``type`` is strictly separated from ``_token_class``:
+    - ``not is_flat_envelope``: ``type`` -> ``error_type``.
     - ``is_flat_envelope`` (``{"type":"error", ...}``): skips outer ``"error"``,
       checks ``error_type`` -> non-all-digit string ``code``.
+    ``code`` copies a non-all-digit ``TOKEN_SHAPE`` string ``error.get("code")``
+    when distinct from ``type``. ``message`` reads trimmed non-empty ``message``
+    falling back to ``detail``, truncated at a UTF-8 codepoint boundary to
+    ``<= MAX_UPSTREAM_MESSAGE_BYTES`` with zero SDK-side redaction.
     """
+    utype: str | None = None
     if not is_flat_envelope:
         for token in (error.get("type"), error.get("error_type")):
             if isinstance(token, str) and TOKEN_SHAPE.fullmatch(token) is not None:
-                return {"upstream": {"type": token}}
-        return None
+                utype = token
+                break
+    else:
+        et = error.get("error_type")
+        if isinstance(et, str) and et != "error" and TOKEN_SHAPE.fullmatch(et) is not None:
+            utype = et
+        else:
+            raw_code_t = error.get("code")
+            if _is_non_numeric_token(raw_code_t):
+                utype = raw_code_t
 
-    et = error.get("error_type")
-    if isinstance(et, str) and TOKEN_SHAPE.fullmatch(et) is not None:
-        return {"upstream": {"type": et}}
-    code = error.get("code")
-    if (
-        isinstance(code, str)
-        and not (code.isascii() and code.isdigit())
-        and TOKEN_SHAPE.fullmatch(code) is not None
-    ):
-        return {"upstream": {"type": code}}
-    return None
+    ucode: str | None = None
+    raw_code = error.get("code")
+    if _is_non_numeric_token(raw_code) and raw_code != utype:
+        ucode = raw_code
+
+    umsg: str | None = None
+    for field in ("message", "detail"):
+        raw_msg = error.get(field)
+        if isinstance(raw_msg, str):
+            bounded = truncate_utf8_bytes(raw_msg, MAX_UPSTREAM_MESSAGE_BYTES)
+            if bounded is not None:
+                umsg = bounded
+                break
+
+    up: dict[str, str] = {}
+    if utype is not None:
+        up["type"] = utype
+    if ucode is not None:
+        up["code"] = ucode
+    if umsg is not None:
+        up["message"] = umsg
+    return up if up else None
+
+
+def _valid_utf8_prefix(sample: bytes) -> str | None:
+    """Decode the longest valid UTF-8 prefix of ``sample``, or ``None`` if empty."""
+    if not sample:
+        return None
+    try:
+        text = sample.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.start <= 0:
+            return None
+        text = sample[: exc.start].decode("utf-8")
+    return text if text else None
+
+
+def _plain_text_upstream(raw_text: str | None) -> dict[str, str] | None:
+    """Extract bounded ``upstream.message`` from a non-JSON non-HTML error body."""
+    if not isinstance(raw_text, str):
+        return None
+    trimmed = raw_text.strip()
+    if not trimmed:
+        return None
+    p9 = trimmed[:9]
+    p5 = trimmed[:5]
+    if (p9.isascii() and p9.lower() == "<!doctype") or (p5.isascii() and p5.lower() == "<html"):
+        return None
+    bounded = truncate_utf8_bytes(trimmed, MAX_UPSTREAM_MESSAGE_BYTES)
+    return {"message": bounded} if bounded is not None else None
+
+
+def _error_details(
+    *,
+    status: int | None = None,
+    retry_after_ms: int | None = None,
+    upstream: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    details: dict[str, Any] = {}
+    if status is not None:
+        details["status"] = status
+    if retry_after_ms is not None:
+        details["retryAfterMs"] = retry_after_ms
+    if upstream:
+        details["upstream"] = dict(upstream)
+    return details if details else None
 
 
 def _response_error(status: int, code: str | None = None) -> ModelError:
@@ -483,7 +562,7 @@ def _response_error(status: int, code: str | None = None) -> ModelError:
 
 
 def _message_indicates_context_overflow(message: Any) -> bool:
-    """Strictly in-memory prose-free ASCII phrase classifier for upstream context-overflow errors."""
+    """In-memory ASCII phrase classifier for upstream context-overflow errors."""
     if not isinstance(message, str) or not message:
         return False
     lower = message.lower()
@@ -520,12 +599,12 @@ def _error_object_is_context_overflow(
         if isinstance(tok, str) and tok:
             if tok.isascii() and tok.isdigit():
                 num = _status_number(tok)
-                if num is not None and num not in (400, 413):
+                if num not in (400, 413):
                     return False
                 continue
-            if tok not in _GENERIC_OVERFLOW_ERROR_TYPES:
+            if not tok.isascii() or tok.lower() not in _GENERIC_OVERFLOW_ERROR_TYPES:
                 return False
-        elif isinstance(tok, int) and not isinstance(tok, bool):
+        elif isinstance(tok, (int, float)) and not isinstance(tok, bool):
             if tok not in (400, 413):
                 return False
     return _message_indicates_context_overflow(err_obj.get("message"))
@@ -545,6 +624,12 @@ def _non_2xx_error(
     # Forward proxy 407 is always non-retryable invalid-request with zero details.
     if status == 407:
         return ModelError("invalid-request")
+    upstream = (
+        _extract_upstream(err_obj, is_flat_envelope=is_flat_envelope)
+        if isinstance(err_obj, dict)
+        else _plain_text_upstream(raw_text)
+    )
+    overflow_status = status if status in (400, 413) else None
     candidates: list[Any] = [code]
     if isinstance(err_obj, dict):
         raw_type = err_obj.get("type")
@@ -556,23 +641,44 @@ def _non_2xx_error(
     for cand in candidates:
         if isinstance(cand, str) and cand in _CONTEXT_OVERFLOW_CODES:
             # Context-overflow override MUST attach neither retryAfterMs nor details.transport.
-            return ModelError("context-overflow")
+            return ModelError(
+                "context-overflow",
+                False,
+                details=_error_details(status=overflow_status, upstream=upstream),
+            )
     if status in (400, 413):
         if isinstance(err_obj, dict) and _error_object_is_context_overflow(
             err_obj, is_flat_envelope=is_flat_envelope
         ):
-            return ModelError("context-overflow")
+            return ModelError(
+                "context-overflow",
+                False,
+                details=_error_details(status=status, upstream=upstream),
+            )
         if err_obj is None and raw_text is not None and _message_indicates_context_overflow(raw_text):
-            return ModelError("context-overflow")
+            return ModelError(
+                "context-overflow",
+                False,
+                details=_error_details(status=status, upstream=upstream),
+            )
     if status in (401, 403):
-        return ModelError("model-auth")
+        return ModelError(
+            "model-auth",
+            False,
+            details=_error_details(status=status, upstream=upstream),
+        )
     if status == 429:
-        details: dict[str, Any] = {"status": 429}
-        ra = 0
-        if parsed_retry_after is not None:
-            ra = parsed_retry_after
-            details["retryAfterMs"] = parsed_retry_after
-        return ModelError("rate-limit", True, ra, details=details)
+        ra = parsed_retry_after if parsed_retry_after is not None else 0
+        return ModelError(
+            "rate-limit",
+            True,
+            ra,
+            details=_error_details(
+                status=429,
+                retry_after_ms=parsed_retry_after,
+                upstream=upstream,
+            ),
+        )
     if status >= 500:
         ra = (
             parsed_retry_after
@@ -584,8 +690,14 @@ def _non_2xx_error(
             started,
             {"status": status},
             retry_after_ms=ra,
+            upstream=upstream,
         )
-    return ModelError("invalid-request")
+    eff_status = status if 400 <= status <= 499 else None
+    return ModelError(
+        "invalid-request",
+        False,
+        details=_error_details(status=eff_status, upstream=upstream),
+    )
 
 
 def _from_error_object(
@@ -597,19 +709,24 @@ def _from_error_object(
     is_flat_envelope: bool = False,
 ) -> ModelError:
     """Map a parsed error object from a 2xx non-SSE response with the wire token table."""
+    upstream = _extract_upstream(error, is_flat_envelope=is_flat_envelope)
     if _error_object_is_context_overflow(error, is_flat_envelope=is_flat_envelope):
-        return ModelError("context-overflow")
+        return ModelError(
+            "context-overflow",
+            False,
+            details=_error_details(upstream=upstream),
+        )
     placed = _token_class(error, is_flat_envelope=is_flat_envelope)
     if placed is not None:
-        if placed[0] == "transport":
-            return transport_error("non-sse-error-token", started, {"bytes": nbytes})
-        if placed[0] == "model-error":
-            return ModelError(
-                "model-error",
-                False,
-                details=_upstream_details(error, is_flat_envelope=is_flat_envelope),
+        code, retryable = placed
+        if code == "transport":
+            return transport_error(
+                "non-sse-error-token",
+                started,
+                {"bytes": nbytes},
+                upstream=upstream,
             )
-        return ModelError(*placed)
+        return ModelError(code, retryable, details=_error_details(upstream=upstream))
     embedded = _embedded_status(error)
     if embedded is not None:
         failure = _response_error(embedded, None)
@@ -618,9 +735,19 @@ def _from_error_object(
                 "non-sse-embedded-status",
                 started,
                 {"bytes": nbytes, "status": embedded},
+                upstream=upstream,
             )
-        return failure
-    return _response_error(status, None)
+        return ModelError(
+            failure.code,
+            failure.retryable,
+            details=_error_details(status=embedded, upstream=upstream),
+        )
+    failure = _response_error(status, None)
+    return ModelError(
+        failure.code,
+        failure.retryable,
+        details=_error_details(upstream=upstream),
+    )
 
 
 def _stream_error(
@@ -633,8 +760,13 @@ def _stream_error(
     """Classify one SSE stream frame's error value."""
     if not isinstance(value, dict):
         return ModelError("model-error")
+    upstream = _extract_upstream(value, is_flat_envelope=is_flat_envelope)
     if _error_object_is_context_overflow(value, is_flat_envelope=is_flat_envelope):
-        return ModelError("context-overflow")
+        return ModelError(
+            "context-overflow",
+            False,
+            details=_error_details(upstream=upstream),
+        )
     placed = _token_class(value, is_flat_envelope=is_flat_envelope)
     if placed is None:
         embedded = _embedded_status(value)
@@ -645,21 +777,27 @@ def _stream_error(
                     "sse-embedded-status",
                     started,
                     {"bytes": nbytes, "status": embedded},
+                    upstream=upstream,
                 )
-            return failure
+            return ModelError(
+                failure.code,
+                failure.retryable,
+                details=_error_details(status=embedded, upstream=upstream),
+            )
         return ModelError(
             "model-error",
-            details=_upstream_details(value, is_flat_envelope=is_flat_envelope),
+            False,
+            details=_error_details(upstream=upstream),
         )
     code, retryable = placed
     if code == "transport":
-        return transport_error("sse-error-token", started, {"bytes": nbytes})
-    details = (
-        _upstream_details(value, is_flat_envelope=is_flat_envelope)
-        if code == "model-error"
-        else None
-    )
-    return ModelError(code, retryable, details=details)
+        return transport_error(
+            "sse-error-token",
+            started,
+            {"bytes": nbytes},
+            upstream=upstream,
+        )
+    return ModelError(code, retryable, details=_error_details(upstream=upstream))
 
 
 def _bounded_text(sample: bytes, truncated: bool) -> str | None:
@@ -809,32 +947,42 @@ async def open_sse_response(
                         sample, truncated, _n = await _read_bounded_body(
                             response.content, _NON_2XX_LIMIT
                         )
-                        decoded = sample.decode("utf-8", errors="ignore")
+                        decoded = _valid_utf8_prefix(sample)
                         if decoded:
                             raw_text = decoded
                         if not truncated:
-                            parsed_err = json.loads(
-                                sample.decode("utf-8"),
-                                parse_constant=_reject_non_finite,
-                                parse_float=_parse_finite_float,
-                            )
-                            extracted = extract_error_object(
-                                parsed_err, allow_flat_fallback=True
-                            )
-                            if extracted is not None:
-                                err_obj, is_flat = extracted
-                                raw_type = err_obj.get("type")
-                                raw_code = (
-                                    err_obj.get("code")
-                                    or err_obj.get("error_type")
-                                    or (
-                                        None
-                                        if (is_flat and raw_type == "error")
-                                        else raw_type
-                                    )
+                            try:
+                                parsed_err = json.loads(
+                                    sample.decode("utf-8"),
+                                    parse_constant=_reject_non_finite,
+                                    parse_float=_parse_finite_float,
                                 )
-                                if isinstance(raw_code, str):
-                                    code = raw_code
+                            except (
+                                UnicodeDecodeError,
+                                json.JSONDecodeError,
+                                ValueError,
+                                RecursionError,
+                            ):
+                                parsed_err = None
+                            else:
+                                raw_text = None
+                                extracted = extract_error_object(
+                                    parsed_err, allow_flat_fallback=True
+                                )
+                                if extracted is not None:
+                                    err_obj, is_flat = extracted
+                                    raw_type = err_obj.get("type")
+                                    raw_code = (
+                                        err_obj.get("code")
+                                        or err_obj.get("error_type")
+                                        or (
+                                            None
+                                            if (is_flat and raw_type == "error")
+                                            else raw_type
+                                        )
+                                    )
+                                    if isinstance(raw_code, str):
+                                        code = raw_code
                 except Exception:
                     pass
                 raise _non_2xx_error(

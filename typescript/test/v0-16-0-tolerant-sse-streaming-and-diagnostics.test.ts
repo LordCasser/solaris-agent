@@ -450,7 +450,7 @@ test('v0.16.0 S3: unified error envelopes, HTTP 529 Retry-After, 407 fast-return
   assert.equal(streamError({ type: 'error', code: '400' }, started, 10, true).details, undefined);
   assert.equal(streamError({ type: 'error' }, started, 10, true).details, undefined);
 
-  // 2xx non-SSE: Cloudflare errors array -> rate-limit; non-streaming JSON & Gemini array -> invalid-stream
+  // 2xx non-SSE: Cloudflare errors array -> rate-limit (with bounded upstream details); non-streaming JSON & Gemini array -> invalid-stream
   const cfErr = nonSseError(
     200,
     Buffer.from('{"errors":[{"code":"rate_limit_exceeded","message":"sk-LEAK"}]}'),
@@ -460,7 +460,7 @@ test('v0.16.0 S3: unified error envelopes, HTTP 529 Retry-After, 407 fast-return
   );
   assert.equal(cfErr.code, 'rate-limit');
   assert.equal(cfErr.retryable, true);
-  assert.equal(JSON.stringify(cfErr).includes('sk-LEAK'), false);
+  assert.deepEqual(cfErr.details, { upstream: { code: 'rate_limit_exceeded', message: 'sk-LEAK' } });
 
   for (const body of [
     '{"choices":[{"message":{"content":"hi"}}]}',
@@ -528,7 +528,7 @@ test('v0.16.0 S3: unified error envelopes, HTTP 529 Retry-After, 407 fast-return
     const { error: e529Ov } = await expectModelError(proto, makeReq(baseUrl, type));
     assert.equal(e529Ov.code, 'context-overflow', type);
     assert.equal(e529Ov.retryAfterMs, 0, type);
-    assert.equal(e529Ov.details, undefined, type);
+    assert.deepEqual(e529Ov.details, { upstream: { code: 'model_context_window_exceeded' } }, type);
 
     const { error: e407 } = await expectModelError(proxiedProto, makeReq('http://upstream.invalid/v1', type));
     assert.equal(e407.code, 'invalid-request', type);

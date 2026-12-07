@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (`1.0.1`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
+`solaris-agent` (`1.1.0`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through the package root, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding an opinionated HTTP server or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [typescript/openspec/](openspec/README.md) for TypeScript-specific implementation rules.
 
@@ -82,10 +82,10 @@ try {
 
 ---
 
-## Runtime Capabilities (`1.0.1`)
+## Runtime Capabilities (`1.1.0`)
 
 - **Four-verb lifecycle & unified five-verb handle**: `close()` releases in-process handles (`AgentServer`, `Session`, `SessionInspector`, `SkillLoader`, `VolumeLock`) and is absent on `ConversationHandle`; `cancel()` stops in-flight work while keeping `persistent` conversations open; `terminate()` (`conversations.terminate(id)` / `conv.terminate()` / builtin `conversation_terminate`) permanently ends a non-root subtree on the current branch through resumable `<= 512 KiB` batched commits and a `subtree-close:<targetId>` barrier (root guarded with `409 cannot-close-root`), freeing `maxOpenChildren` slots; `deleteSession()` deletes idle persisted data. `ConversationHandle` exposes `submit`, `steer`, `interrupt`, `directive`, and `cancel`, paired with structured `configure()`, foreground-default `session.resume(id?)`, single-lock atomic `session.resumeAll()`, `postToInbox()`, and zero-polling `whenIdle()`.
-- **Three native protocols & live binding fallback**: Built-in `chat-completions`, stateless `openai-responses` (`store: false`), and `anthropic-messages` (four cache breakpoints and provider-scoped thinking signatures), with per-model transport overrides (`resolveEffectiveProvider`), optional HTTP(S) proxy via `createDefaultProtocol({ proxy })`, `Profile.limits.modelRetry`, closed 16-member `INVALID_STREAM_REASONS`, and protocol-aware `estimateInputTokens`. `server.modelDefaults()` exposes an `O(1)` frozen secret-free snapshot (including `fallbackEffort`); `bindingFallback` supports `'fallback'`, `'strict'`, or a synchronous callback; `server.profiles()` rejects with `503 server-closed` after shutdown; `server.updateSurface(patch)` performs atomic live surface narrowing.
+- **Three native protocols, bounded upstream error diagnostics & live binding fallback**: Built-in `chat-completions`, stateless `openai-responses` (`store: false`), and `anthropic-messages` (four cache breakpoints and provider-scoped thinking signatures), with per-model transport overrides (`resolveEffectiveProvider`), optional HTTP(S) proxy via `createDefaultProtocol({ proxy })`, `Profile.limits.modelRetry`, closed 16-member `INVALID_STREAM_REASONS`, bounded unredacted upstream error diagnostics (`<= 4096` UTF-8 bytes via `publicDiagnostics`, HTTP 407 zero-detail fast-return, `invalid_request` overflow classifier parity), and protocol-aware `estimateInputTokens`. `server.modelDefaults()` exposes an `O(1)` frozen secret-free snapshot (including `fallbackEffort`); `bindingFallback` supports `'fallback'`, `'strict'`, or a synchronous callback; `server.profiles()` rejects with `503 server-closed` after shutdown; `server.updateSurface(patch)` performs atomic live surface narrowing.
 - **Schema v7 persistence & Layers 1-5**: Append-only `SESSION_SCHEMA_VERSION = 7` and `implementationHash` v7 with sidecar dense index `INDEX_VERSION = 7` (`journal-dense-v7`) for `O(working_set)` cold open. Includes 12 native `role: 'event'` kinds, `SidebandCommit.recordEvent`, 8 built-in collaboration tools (`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`), decoupled `delegation:<callRef>` waits, 5-lane `ToolScheduler`, in-memory `SkillLoader` (`agentskills.io`), closed-unit selective compaction (`recall_context` / `read_artifact`), durable HITL `session.interactions`, bounded 18-event `WatchStream`, `usage-statistics@1.0.0`, and lock-free `inspectSession`.
 
 ---
@@ -100,7 +100,7 @@ The package root `solaris-agent` (`dist/src/index.js` + `dist/src/index.d.ts`) e
 | **Agent Skills** | `createSkillLoader`, `parseSkillMarkdown`, `parseSkillDir`, `discoverSkills`, `isValidSkillId`, `isValidSkillPattern`, `matchesSkillPattern` | In-memory live `SkillLoader` (multi-root, `transform`, `staticSkills`, singleflight `reload()`, debounced `lstat` watcher) and zero-dependency `agentskills.io` parsers. |
 | **Protocols & Estimation** | `defaultProtocol`, `createDefaultProtocol`, `chatCompletions`, `openaiResponses`, `anthropicMessages`, `estimateInputTokens` | Three built-in streaming protocols, optional proxy routing (`createDefaultProtocol({ proxy })`), and protocol-aware input token estimation. |
 | **Declarations & Constants** | `defineProfile`, `defineTool`, `defineMcpTools`, `McpToolSource`, `validateProvider`, `resolveEffectiveProvider`, `modelBindingHash`, `splitModel`, `RESERVED_TOOL_NAMES`, `COLLABORATION_TOOL_NAMES`, `RUNTIME_EVENT_KINDS`, `PERSISTENT_RUNTIME_EVENT_KINDS`, `TRANSIENT_RUNTIME_EVENT_KINDS`, `LAYER7_NOTICE_NAMES`, `intersectGroupPatterns` | Declares `ProfileDefinition`, multi-protocol providers, native tools, and optional stdio MCP sources (`@modelcontextprotocol/sdk` peer installed on demand). |
-| **Errors** | `ServiceError`, `ModelError`, `RETRYABLE_MODEL_CODES`, `TRANSPORT_SOURCES`, `INVALID_STREAM_REASONS` | Typed error classes with stable codes, HTTP status mappings, and bounded prose-free diagnostics. |
+| **Errors** | `ServiceError`, `ModelError`, `RETRYABLE_MODEL_CODES`, `TRANSPORT_SOURCES`, `INVALID_STREAM_REASONS` | Typed error classes with stable codes, HTTP status mappings, and bounded structured diagnostics (`<= 4096` UTF-8 byte unredacted `upstream.message`). |
 | **Public Handles & DTO Types** | `AgentServer`, `AgentServerOptions`, `ModelDefaultsSnapshot`, `BindingFallbackPolicy`, `ConversationHandle`, `ConversationRegistryHandle`, `ConfigureConversationPatch`, `ConfigureConversationResult`, `ResumeResult`, `PostToInboxOptions`, `PostToInboxResult`, `InteractionChannel`, `SidebandSpec`, `ProbeResult`, `WatchEvent`, `StorageOptions`, `UpdateSurfacePatch`, `SkillLoader` | Complete strict TypeScript definitions without leaking internal implementation types. |
 
 ---
@@ -128,5 +128,5 @@ Supporting directories:
 
 ## Versioning & License
 
-- **Version**: `1.0.1` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `1.1.0` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Proprietary / All rights reserved. See [LICENSE](LICENSE).

@@ -12,10 +12,12 @@ import { postSseRequest } from './httpTransport.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import { FRAME_LIMIT, SseError, SseParser, type SseEvent } from './sse.js';
 import {
+  MAX_UPSTREAM_MESSAGE_BYTES,
   incompleteStreamDetails,
   invalidStreamError,
   parseRetryAfterMs,
   transportError,
+  truncateUtf8BytesWithFlag,
 } from './transportDiagnostics.js';
 import type { ModelEvent, ModelPayload } from './types.js';
 
@@ -53,8 +55,6 @@ export const TOKEN_CLASSES: readonly (readonly [readonly string[], string, boole
 
 /** A retained diagnostic token: a code shape, never prose, at most 64 chars (excludes `/`). */
 const TOKEN_SHAPE = /^[A-Za-z0-9_.:-]{1,64}$/;
-/** Bound retained upstream `error.message` to 512 UTF-8 bytes so prompts cannot leak in memory. */
-const UPSTREAM_MESSAGE_BYTES = 512;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return isJsonObject(value);
@@ -188,45 +188,166 @@ function embeddedStatus(error: Record<string, unknown>): number | undefined {
   return embedded !== undefined && embedded >= 500 ? embedded : undefined;
 }
 
-function utf8Prefix(text: string, limit: number): { message: string; truncated: boolean } {
-  const data = Buffer.from(text, 'utf8');
-  if (data.length <= limit) return { message: data.toString('utf8'), truncated: false };
-  let end = limit;
-  while (end > 0 && (data[end]! & 0xc0) === 0x80) end -= 1;
-  return { message: data.subarray(0, end).toString('utf8'), truncated: true };
+function isSafeUpstreamToken(value: unknown): value is string {
+  return typeof value === 'string' && TOKEN_SHAPE.test(value);
 }
 
-/** Extract bounded `details.upstream` for an unplaced error object:
- *  - `!isFlatEnvelope`: `type` -> `error_type` (never numeric/status `code`).
- *  - `isFlatEnvelope`: skips shell `"error"`, checks `error_type` -> non-pure-numeric string `code`. */
-function upstreamDiagnostic(
+function isAllAsciiDigits(value: string): boolean {
+  return /^[0-9]+$/.test(value);
+}
+
+function toAsciiLowerCase(value: string): string {
+  let out = '';
+  let start = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value.charCodeAt(i);
+    if (ch >= 0x41 && ch <= 0x5a) {
+      out += value.slice(start, i) + String.fromCharCode(ch + 0x20);
+      start = i + 1;
+    }
+  }
+  return start === 0 ? value : out + value.slice(start);
+}
+
+function startsWithAsciiIgnoreCase(value: string, prefix: string): boolean {
+  if (value.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    let ch = value.charCodeAt(i);
+    if (ch >= 0x41 && ch <= 0x5a) ch += 0x20;
+    if (ch !== prefix.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function utf8ValidPrefixLength(bytes: Uint8Array): number {
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const b0 = bytes[i]!;
+    if (b0 <= 0x7f) {
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len) break;
+      const b1 = bytes[i + 1]!;
+      if ((b1 & 0xc0) !== 0x80) break;
+      i += 2;
+    } else if (b0 === 0xe0) {
+      if (i + 2 >= len) break;
+      const b1 = bytes[i + 1]!;
+      const b2 = bytes[i + 2]!;
+      if (b1 < 0xa0 || b1 > 0xbf || (b2 & 0xc0) !== 0x80) break;
+      i += 3;
+    } else if ((b0 >= 0xe1 && b0 <= 0xec) || b0 === 0xee || b0 === 0xef) {
+      if (i + 2 >= len) break;
+      const b1 = bytes[i + 1]!;
+      const b2 = bytes[i + 2]!;
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) break;
+      i += 3;
+    } else if (b0 === 0xed) {
+      if (i + 2 >= len) break;
+      const b1 = bytes[i + 1]!;
+      const b2 = bytes[i + 2]!;
+      if (b1 < 0x80 || b1 > 0x9f || (b2 & 0xc0) !== 0x80) break;
+      i += 3;
+    } else if (b0 === 0xf0) {
+      if (i + 3 >= len) break;
+      const b1 = bytes[i + 1]!;
+      const b2 = bytes[i + 2]!;
+      const b3 = bytes[i + 3]!;
+      if (b1 < 0x90 || b1 > 0xbf || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) break;
+      i += 4;
+    } else if (b0 >= 0xf1 && b0 <= 0xf3) {
+      if (i + 3 >= len) break;
+      const b1 = bytes[i + 1]!;
+      const b2 = bytes[i + 2]!;
+      const b3 = bytes[i + 3]!;
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) break;
+      i += 4;
+    } else if (b0 === 0xf4) {
+      if (i + 3 >= len) break;
+      const b1 = bytes[i + 1]!;
+      const b2 = bytes[i + 2]!;
+      const b3 = bytes[i + 3]!;
+      if (b1 < 0x80 || b1 > 0x8f || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) break;
+      i += 4;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function decodeValidUtf8Prefix(sample: Buffer): { readonly text: string; readonly complete: boolean } {
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(sample), complete: true };
+  } catch {
+    const validLen = utf8ValidPrefixLength(sample);
+    if (validLen === 0) return { text: '', complete: false };
+    return {
+      text: new TextDecoder('utf-8', { fatal: true }).decode(sample.subarray(0, validLen)),
+      complete: false,
+    };
+  }
+}
+
+function plainTextUpstream(decoded: string): UpstreamDiagnostic | undefined {
+  const trimmed = decoded.trim();
+  if (trimmed.length === 0) return undefined;
+  if (startsWithAsciiIgnoreCase(trimmed, '<!doctype') || startsWithAsciiIgnoreCase(trimmed, '<html')) {
+    return undefined;
+  }
+  const bounded = truncateUtf8BytesWithFlag(trimmed, MAX_UPSTREAM_MESSAGE_BYTES);
+  if (bounded === undefined) return undefined;
+  return {
+    message: bounded.message,
+    ...(bounded.truncated ? { truncated: true as const } : {}),
+  };
+}
+
+/** Extract bounded `upstream` attribution from a parsed JSON error object:
+ *  - `type`: `!isFlatEnvelope` checks `type` -> `error_type`; `isFlatEnvelope` skips shell `"error"` and checks
+ *    `error_type` -> non-all-digits `code`.
+ *  - `code`: non-all-digits string `code` matching `TOKEN_SHAPE` when distinct from `type`.
+ *  - `message`: trimmed non-empty string `message` else `detail`, truncated at a UTF-8 codepoint boundary
+ *    to `<= MAX_UPSTREAM_MESSAGE_BYTES` (4096 bytes) with zero SDK-side redaction. */
+function extractUpstream(
   error: Record<string, unknown>,
   isFlatEnvelope = false,
-): ModelErrorDetails | undefined {
+): UpstreamDiagnostic | undefined {
   const upstream: UpstreamDiagnostic = {};
   if (!isFlatEnvelope) {
-    if (typeof error.type === 'string' && TOKEN_SHAPE.test(error.type)) {
+    if (isSafeUpstreamToken(error.type)) {
       upstream.type = error.type;
-    } else if (typeof error.error_type === 'string' && TOKEN_SHAPE.test(error.error_type)) {
+    } else if (isSafeUpstreamToken(error.error_type)) {
       upstream.type = error.error_type;
     }
   } else {
-    if (typeof error.error_type === 'string' && TOKEN_SHAPE.test(error.error_type)) {
+    if (isSafeUpstreamToken(error.error_type)) {
       upstream.type = error.error_type;
-    } else if (
-      typeof error.code === 'string'
-      && !/^[0-9]+$/.test(error.code)
-      && TOKEN_SHAPE.test(error.code)
-    ) {
+    } else if (isSafeUpstreamToken(error.code) && !isAllAsciiDigits(error.code)) {
       upstream.type = error.code;
     }
   }
-  if (typeof error.message === 'string' && error.message) {
-    const { message, truncated } = utf8Prefix(error.message, UPSTREAM_MESSAGE_BYTES);
-    upstream.message = message;
-    if (truncated) upstream.truncated = true;
+  if (
+    isSafeUpstreamToken(error.code)
+    && !isAllAsciiDigits(error.code)
+    && error.code !== upstream.type
+  ) {
+    upstream.code = error.code;
   }
-  return Object.keys(upstream).length > 0 ? { upstream } : undefined;
+  const rawMessage = typeof error.message === 'string' && error.message.trim().length > 0
+    ? error.message
+    : typeof error.detail === 'string' && error.detail.trim().length > 0
+      ? error.detail
+      : undefined;
+  if (rawMessage !== undefined) {
+    const bounded = truncateUtf8BytesWithFlag(rawMessage, MAX_UPSTREAM_MESSAGE_BYTES);
+    if (bounded !== undefined) {
+      upstream.message = bounded.message;
+      if (bounded.truncated) upstream.truncated = true;
+    }
+  }
+  return Object.keys(upstream).length > 0 ? upstream : undefined;
 }
 
 function isContextOverflowCode(code: string | undefined): boolean {
@@ -239,6 +360,7 @@ function isContextOverflowCode(code: string | undefined): boolean {
 
 const GENERIC_OVERFLOW_ERROR_TOKENS: ReadonlySet<string> = new Set([
   'invalid_request_error',
+  'invalid_request',
   'request_too_large',
   'bad_request',
   'api_error',
@@ -278,7 +400,7 @@ const OVERFLOW_EXCLUSION_TOKENS: readonly string[] = [
 ];
 
 function matchesContextOverflowPhrase(message: string): boolean {
-  const lower = message.toLowerCase();
+  const lower = toAsciiLowerCase(message);
   for (const exclusion of OVERFLOW_EXCLUSION_TOKENS) {
     if (lower.includes(exclusion)) return false;
   }
@@ -302,16 +424,22 @@ function matchesContextOverflowPhrase(message: string): boolean {
   return false;
 }
 
-/** Pure in-memory context-overflow message classifier (zero persistence, zero prose exposure). */
+/** In-memory context-overflow message classifier with ASCII case-insensitive token matching
+ *  and strict rejection of non-400/413 numeric JSON `code` values. */
 function isContextOverflowMessage(error: Record<string, unknown>, isFlatEnvelope: boolean): boolean {
   if (typeof error.message !== 'string' || error.message.length === 0) return false;
   if (embeddedStatus(error) !== undefined) return false;
-  if (typeof error.code === 'number' && error.code !== 400 && error.code !== 413) return false;
+  if (
+    typeof error.code === 'number'
+    && (!Number.isInteger(error.code) || (error.code !== 400 && error.code !== 413))
+  ) {
+    return false;
+  }
   const typeCandidate = isFlatEnvelope && error.type === 'error' ? undefined : error.type;
   for (const candidate of [error.code, error.error_type, typeCandidate]) {
     if (typeof candidate !== 'string' || candidate.length === 0) continue;
     if (candidate === '400' || candidate === '413') continue;
-    if (!GENERIC_OVERFLOW_ERROR_TOKENS.has(candidate.toLowerCase())) return false;
+    if (!GENERIC_OVERFLOW_ERROR_TOKENS.has(toAsciiLowerCase(candidate))) return false;
   }
   return matchesContextOverflowPhrase(error.message);
 }
@@ -325,32 +453,47 @@ export function responseError(status: number, code: string | undefined): ModelEr
   return new ModelError('invalid-request', false, 0);
 }
 
-/** Classify a real non-2xx HTTP response with `Retry-After` (429/503/529) and bounded prose-free diagnostics. */
+/** Classify a real non-2xx HTTP response with `Retry-After` (429/503/529) and bounded diagnostics. */
 export function httpResponseError(
   status: number,
   code: string | undefined,
   started: number,
   rawRetryAfter: string | null,
+  upstream?: UpstreamDiagnostic,
 ): ModelError {
   if (status === 407) return new ModelError('invalid-request', false, 0);
   if (isContextOverflowCode(code)) {
-    return new ModelError('context-overflow', false, 0);
+    const details: ModelErrorDetails = {
+      ...(status === 400 || status === 413 ? { status } : {}),
+      ...(upstream === undefined ? {} : { upstream }),
+    };
+    return new ModelError('context-overflow', false, 0, Object.keys(details).length > 0 ? details : undefined);
   }
   if (status === 401 || status === 403) {
-    return new ModelError('model-auth', false, 0);
+    const details: ModelErrorDetails = {
+      status,
+      ...(upstream === undefined ? {} : { upstream }),
+    };
+    return new ModelError('model-auth', false, 0, details);
   }
   if (status === 429) {
     const retryAfterMs = parseRetryAfterMs(rawRetryAfter);
-    const details: ModelErrorDetails = retryAfterMs !== undefined
-      ? { status: 429, retryAfterMs }
-      : { status: 429 };
+    const details: ModelErrorDetails = {
+      status: 429,
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      ...(upstream === undefined ? {} : { upstream }),
+    };
     return new ModelError('rate-limit', true, retryAfterMs ?? 0, details);
   }
   if (status >= 500) {
     const retryAfterMs = status === 503 || status === 529 ? parseRetryAfterMs(rawRetryAfter) : undefined;
-    return transportError('http-response-5xx', started, { status }, retryAfterMs ?? 0);
+    return transportError('http-response-5xx', started, { status, upstream }, retryAfterMs ?? 0);
   }
-  return new ModelError('invalid-request', false, 0);
+  const details: ModelErrorDetails = {
+    ...(status >= 400 && status <= 499 ? { status } : {}),
+    ...(upstream === undefined ? {} : { upstream }),
+  };
+  return new ModelError('invalid-request', false, 0, Object.keys(details).length > 0 ? details : undefined);
 }
 
 /** Build a retryable `incomplete-stream` `ModelError` with bounded `{ elapsedMs, bytes? }`. */
@@ -365,30 +508,38 @@ function fromErrorObject(
   started: number,
   bytes: number,
 ): ModelError {
+  const upstream = extractUpstream(error, isFlatEnvelope);
+  const upstreamDetails = upstream !== undefined ? { upstream } : undefined;
   const placed = tokenClass(error, isFlatEnvelope);
   if (placed && placed.code !== 'model-error') {
     if (placed.code === 'transport') {
-      return transportError('non-sse-error-token', started, { bytes });
+      return transportError('non-sse-error-token', started, { bytes, upstream });
     }
-    return new ModelError(placed.code, placed.retryable, 0);
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
   }
   if (!placed) {
     const embedded = embeddedStatus(error);
     if (embedded !== undefined) {
       const failure = responseError(embedded, undefined);
       if (failure.code === 'transport') {
-        return transportError('non-sse-embedded-status', started, { bytes, status: embedded });
+        return transportError('non-sse-embedded-status', started, { bytes, status: embedded, upstream });
       }
-      return failure;
+      return new ModelError(
+        failure.code,
+        failure.retryable,
+        0,
+        { status: embedded, ...(upstream === undefined ? {} : { upstream }) },
+      );
     }
   }
   if (isContextOverflowMessage(error, isFlatEnvelope)) {
-    return new ModelError('context-overflow', false, 0);
+    return new ModelError('context-overflow', false, 0, upstreamDetails);
   }
   if (placed) {
-    return new ModelError(placed.code, placed.retryable, 0);
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
   }
-  return responseError(status, undefined);
+  const fallback = responseError(status, undefined);
+  return new ModelError(fallback.code, fallback.retryable, 0, upstreamDetails);
 }
 
 /** Classify one stream error object (or bare non-object truthy `error` value). */
@@ -399,30 +550,37 @@ export function streamError(
   isFlatEnvelope = false,
 ): ModelError {
   if (!isRecord(value)) return new ModelError('model-error', false, 0);
+  const upstream = extractUpstream(value, isFlatEnvelope);
+  const upstreamDetails = upstream !== undefined ? { upstream } : undefined;
   const placed = tokenClass(value, isFlatEnvelope);
   if (placed && placed.code !== 'model-error') {
     if (placed.code === 'transport') {
-      return transportError('sse-error-token', started, { bytes });
+      return transportError('sse-error-token', started, { bytes, upstream });
     }
-    return new ModelError(placed.code, placed.retryable, 0);
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
   }
   if (!placed) {
     const embedded = embeddedStatus(value);
     if (embedded !== undefined) {
       const failure = responseError(embedded, undefined);
       if (failure.code === 'transport') {
-        return transportError('sse-embedded-status', started, { bytes, status: embedded });
+        return transportError('sse-embedded-status', started, { bytes, status: embedded, upstream });
       }
-      return failure;
+      return new ModelError(
+        failure.code,
+        failure.retryable,
+        0,
+        { status: embedded, ...(upstream === undefined ? {} : { upstream }) },
+      );
     }
   }
   if (isContextOverflowMessage(value, isFlatEnvelope)) {
-    return new ModelError('context-overflow', false, 0);
+    return new ModelError('context-overflow', false, 0, upstreamDetails);
   }
   if (placed) {
-    return new ModelError(placed.code, placed.retryable, 0, upstreamDiagnostic(value, isFlatEnvelope));
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
   }
-  return new ModelError('model-error', false, 0, upstreamDiagnostic(value, isFlatEnvelope));
+  return new ModelError('model-error', false, 0, upstreamDetails);
 }
 
 function boundedText(sample: Buffer, truncated: boolean): string | undefined {
@@ -528,8 +686,11 @@ export async function boundedBody(
 }
 
 /** Read up to `limit` bytes of a non-2xx error body in a loop (tolerates multi-chunk TCP splits).
- *  Returns `undefined` when empty or exceeding `limit`. */
-async function readBoundedNonOkBody(response: Response, limit: number): Promise<Buffer | undefined> {
+ *  Returns `{ sample, truncated }` when non-empty, or `undefined` when empty. */
+async function readBoundedNonOkBody(
+  response: Response,
+  limit: number,
+): Promise<{ readonly sample: Buffer; readonly truncated: boolean } | undefined> {
   const reader = response.body?.getReader();
   if (!reader) return undefined;
   const chunks: Buffer[] = [];
@@ -538,15 +699,17 @@ async function readBoundedNonOkBody(response: Response, limit: number): Promise<
     while (total <= limit) {
       const chunk = await reader.read();
       if (chunk.done) break;
+      const take = Math.min(chunk.value.byteLength, limit + 1 - total);
+      if (take > 0) chunks.push(Buffer.from(chunk.value.subarray(0, take)));
       total += chunk.value.byteLength;
-      if (total > limit) return undefined;
-      chunks.push(Buffer.from(chunk.value));
     }
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
-  return total > 0 ? Buffer.concat(chunks) : undefined;
+  if (total === 0) return undefined;
+  const body = Buffer.concat(chunks);
+  return { sample: body.subarray(0, limit), truncated: body.length > limit };
 }
 
 function extractNonOkErrorCode(
@@ -606,33 +769,41 @@ export async function openSseResponse(
       ? response.headers.get('retry-after')
       : null;
     let code: string | undefined;
-    // Never persist or expose the provider's error body, which may echo secrets or inputs.
+    let upstream: UpstreamDiagnostic | undefined;
     try {
-      const sample = await readBoundedNonOkBody(response, NON_OK_ERROR_BODY_LIMIT);
-      if (sample !== undefined) {
-        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(sample);
-        let parsed: unknown;
-        let parsedOk = false;
-        try {
-          parsed = JSON.parse(decoded);
-          parsedOk = true;
-        } catch {
-          parsedOk = false;
-        }
-        if (parsedOk) {
-          const extracted = extractErrorObject(parsed, true);
-          if (extracted !== undefined) {
-            code = extractNonOkErrorCode(extracted.obj, extracted.isFlatEnvelope, response.status);
+      const sampled = await readBoundedNonOkBody(response, NON_OK_ERROR_BODY_LIMIT);
+      if (sampled !== undefined) {
+        const decoded = decodeValidUtf8Prefix(sampled.sample);
+        if (decoded.text.length > 0) {
+          let parsed: unknown;
+          let parsedOk = false;
+          if (!sampled.truncated && decoded.complete) {
+            try {
+              parsed = JSON.parse(decoded.text);
+              parsedOk = true;
+            } catch {
+              parsedOk = false;
+            }
           }
-        } else if (
-          (response.status === 400 || response.status === 413)
-          && matchesContextOverflowPhrase(decoded)
-        ) {
-          code = 'context_overflow';
+          if (parsedOk) {
+            const extracted = extractErrorObject(parsed, true);
+            if (extracted !== undefined) {
+              code = extractNonOkErrorCode(extracted.obj, extracted.isFlatEnvelope, response.status);
+              upstream = extractUpstream(extracted.obj, extracted.isFlatEnvelope);
+            }
+          } else {
+            if (
+              (response.status === 400 || response.status === 413)
+              && matchesContextOverflowPhrase(decoded.text)
+            ) {
+              code = 'context_overflow';
+            }
+            upstream = plainTextUpstream(decoded.text);
+          }
         }
       }
     } catch { /* HTTP status determines safe error classification. */ }
-    throw httpResponseError(response.status, code, started, rawRetryAfter);
+    throw httpResponseError(response.status, code, started, rawRetryAfter, upstream);
   }
 
   if (!eventStreamType(response.headers.get('content-type'))) {

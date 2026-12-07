@@ -597,8 +597,9 @@ func TestWatchHubSnapshotOrderingAndAllEventFamilies(t *testing.T) {
 	hub.EmitTransient(observation.NewToolProgressEvent("child-1", "t-c1", "c-c1", "bash", longSummary))
 	hub.EmitTransient(observation.NewDeltaEvent("child-1", nil, "r-c1", 1, "text", 0, "hello", 1))
 	hub.EmitTransient(observation.NewAttemptRetryEvent(4, "child-1", "t-c1", "r-c1", "turn", "p/m1", 1, 3, 250, "transport", true, map[string]any{
-		"transport": map[string]any{"source": "stream-read-exception", "elapsedMs": 55},
-		"upstream":  map[string]any{"message": "must-strip-prose"},
+		"transport": map[string]any{"source": "stream-read-exception", "elapsedMs": 55, "secretUrl": "strip-me"},
+		"upstream":  map[string]any{"type": "bad_gateway", "message": "upstream overloaded", "extra": "strip-me"},
+		"unknown":   "strip-me",
 	}))
 	hub.EmitTransient(observation.NewCompactionStartedEvent("child-1", "manual", 4, "focus"))
 	hub.EmitTransient(map[string]any{"type": observation.WatchEventTypeCompactionSettled, "conversationId": "child-1", "trigger": "manual", "compacted": false, "status": "noop"})
@@ -623,8 +624,13 @@ func TestWatchHubSnapshotOrderingAndAllEventFamilies(t *testing.T) {
 	if childRetry["type"] != observation.WatchEventTypeAttemptRetry || childRetry["nextAttempt"] != uint64(2) {
 		t.Fatalf("unexpected attempt_retry event: %+v", childRetry)
 	}
-	if det, ok := childRetry["details"].(map[string]any); !ok || det["upstream"] != nil || det["transport"] == nil {
-		t.Fatalf("expected sanitized transport diagnostics without prose, got %+v", childRetry["details"])
+	if det, ok := childRetry["details"].(map[string]any); !ok || det["transport"] == nil || det["unknown"] != nil {
+		t.Fatalf("expected sanitized transport diagnostics without unknown keys, got %+v", childRetry["details"])
+	} else {
+		up, _ := det["upstream"].(map[string]any)
+		if up["type"] != "bad_gateway" || up["message"] != "upstream overloaded" || up["extra"] != nil {
+			t.Fatalf("expected bounded upstream preserved and unknown upstream keys stripped, got %+v", det)
+		}
 	}
 }
 
@@ -967,20 +973,22 @@ func TestViewsActivitySessionInspectorSummaryAndReadTimeTurnProjection(t *testin
 			t.Fatalf("expected non-model details preserved, got %+v", det)
 		}
 	}
-	// Model diagnostic prose stripping:
+	// Model diagnostic allowlist: preserves bounded unredacted upstream.message & strips unknown keys.
 	proseTurn := observation.ReadTimeTurnProjection(map[string]any{
 		"turnId": "t-prose",
 		"status": "failed",
 		"error": map[string]any{
 			"code": "model-error",
 			"details": map[string]any{
-				"upstream": map[string]any{"type": "server_error", "message": "secret upstream prose"},
+				"upstream": map[string]any{"type": "server_error", "message": "raw upstream message", "extra": "drop"},
+				"unknown":  "drop",
 			},
 		},
 	})
-	up := proseTurn["details"].(map[string]any)["upstream"].(map[string]any)
-	if up["type"] != "server_error" || up["message"] != nil {
-		t.Fatalf("expected upstream.message stripped in read-time details, got %+v", up)
+	detMap := proseTurn["details"].(map[string]any)
+	up := detMap["upstream"].(map[string]any)
+	if detMap["unknown"] != nil || up["type"] != "server_error" || up["message"] != "raw upstream message" || up["extra"] != nil {
+		t.Fatalf("expected bounded upstream preserved and unknown keys stripped in read-time details, got %+v", detMap)
 	}
 }
 

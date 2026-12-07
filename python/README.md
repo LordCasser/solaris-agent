@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (import name `solaris_agent`, `1.0.1`) is the native Python asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It targets **Python `>= 3.12`** with **`dependencies = []`** (standard library only in the core package).
+`solaris-agent` (import name `solaris_agent`, `1.1.0`) is the native Python asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It targets **Python `>= 3.12`** with **`dependencies = []`** (standard library only in the core package).
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through the `solaris_agent` package root, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding a web framework or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [python/openspec/](openspec/README.md) for Python-specific implementation rules.
 
@@ -89,7 +89,7 @@ asyncio.run(main())
 
 ---
 
-## Runtime Capabilities (`1.0.1`)
+## Runtime Capabilities (`1.1.0`)
 
 - **Four-verb lifecycle & unified five-verb handle**: `close()` exists only on resource handles (`AgentServer`, `Session`, `SessionInspector`, `SkillLoader`, `VolumeLock`, `WatchStream`, `Journal`); neither `ConversationHandle` nor `ConversationRegistry` exposes `close()`. `cancel()` stops in-flight work while keeping `persistent` conversations open. `terminate()` (`conversations.terminate(conversation_id)` / `handle.terminate()` / builtin `conversation_terminate`) permanently ends a non-root subtree on the current branch through `<= 512 KiB` batched commits and a `subtree-close:<targetId>` barrier (root guarded with `409 cannot-close-root`), releasing `maxOpenChildren` slots. `delete_session()` removes idle persisted data. `ConversationHandle` exposes `submit`, `steer`, `interrupt`, `directive`, and `cancel`, paired with structured `configure()`, foreground-default `session.resume(conversation_id=None)`, single-lock atomic `session.resume_all()`, `post_to_inbox()`, and cancellation-safe `when_idle()` covering in-flight `sideband`, `probe`, and `compactor` tasks.
 - **Private storage encapsulation & deep-copied read-only catalogs**: `Session._journal`, `Session._surface`, and `AgentServer._surface` are strictly private (no public `session.journal`, `session.records`, `session.surface`, or `server.surface`). Public read-only catalog properties (`providers`, `profiles`, `registered_tools`, `skills`) return callable-preserving deep copies so caller mutations cannot corrupt runtime state.
@@ -132,5 +132,5 @@ Supporting directories:
 
 ## Versioning & License
 
-- **Version**: `1.0.1` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `1.1.0` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Proprietary / All rights reserved. See [LICENSE](LICENSE).

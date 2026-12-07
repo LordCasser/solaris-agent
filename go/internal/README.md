@@ -6,7 +6,7 @@
 
 | 层级 | 包目录 | 职责摘要 |
 | --- | --- | --- |
-| L0 | [errors/](errors/README.md) | 仅标准库：`*ServiceError`、`*ModelError`、封闭模型错误表与无散文诊断清洗器 |
+| L0 | [errors/](errors/README.md) | 仅标准库：`*ServiceError`、`*ModelError`、封闭模型错误表与有界诊断清洗器（`PublicDiagnostics`） |
 | L0 | [util/](util/README.md) | 规范 JSON、严格安全整数、可注入时钟、跨语言标识符与 UTF-8/Base64 辅助 |
 | L1 | [definitions/](definitions/README.md) | 零 I/O 声明式契约：`Override[T]`、常量表、Provider/Profile/Tool/MCP/Skill 校验 |
 | L1 | [records/](records/README.md) | 零 I/O Schema v7 正交记录契约、时间线索引与 `usage-statistics@1.0.0` 聚合 |

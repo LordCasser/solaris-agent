@@ -647,8 +647,8 @@ func TestD_P2_5_OverflowEligibleNumericCodesAndCaseInsensitiveTypes(t *testing.T
 		}
 	}
 
-	// Case-insensitive match against genericOverflowErrorTypes.
-	for _, typ := range []string{"INVALID_REQUEST_ERROR", "Request_Too_Large", "Bad_Request", "API_ERROR"} {
+	// Case-insensitive match against genericOverflowErrorTypes (including v1.1.0 `invalid_request`).
+	for _, typ := range []string{"INVALID_REQUEST_ERROR", "invalid_request", "INVALID_REQUEST", "Request_Too_Large", "Bad_Request", "API_ERROR"} {
 		body := []byte(`{"error":{"type":"` + typ + `","message":"` + overflowMsg + `"}}`)
 		if got := wire.ExtractNon2xxContextCode(400, body); got != "context_overflow" {
 			t.Fatalf("expected case-insensitive type %q to match context_overflow on 400, got %q", typ, got)

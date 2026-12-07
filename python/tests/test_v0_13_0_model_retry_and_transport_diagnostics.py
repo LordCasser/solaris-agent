@@ -137,12 +137,12 @@ async def _start_raw_http_server(
 
 
 def test_v0_13_0_version_invariants_and_model_retry_schema(tmp_path: Path) -> None:
-    assert __version__ == "1.0.1"
+    assert __version__ == "1.1.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.1"' in pyproject
+    assert 'version = "1.1.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Valid camelCase & snake_case normalization
@@ -470,13 +470,18 @@ def test_public_diagnostics_strict_per_code_allowlist() -> None:
     assert public_diagnostics("rate-limit", {"status": 200}) is None
     assert public_diagnostics("rate-limit", {}) is None
 
-    # 5. model-error: extracts ONLY upstream.type, NEVER upstream.message!
+    # 5. model-error: preserves bounded upstream.{type, code, message} (zero SDK redaction), strips unknown keys
     assert public_diagnostics(
         "model-error",
-        {"upstream": {"type": "api_error/v2:over", "message": "sk-LEAK-PROSE-SECRET"}},
-    ) == {"upstream": {"type": "api_error/v2:over"}}
-    assert public_diagnostics("model-error", {"upstream": {"type": "has space", "message": "x"}}) is None
-    assert public_diagnostics("model-error", {"upstream": {"message": "only message"}}) is None
+        {"upstream": {"type": "api_error/v2:over", "message": "sk-LEAK-PROSE-SECRET", "raw": "drop"}, "extra": 1},
+    ) == {"upstream": {"type": "api_error/v2:over", "message": "sk-LEAK-PROSE-SECRET"}}
+    assert public_diagnostics("model-error", {"upstream": {"type": "has space", "message": "x"}}) == {
+        "upstream": {"message": "x"},
+    }
+    assert public_diagnostics("model-error", {"upstream": {"type": "has space", "message": "   "}}) is None
+    assert public_diagnostics("model-error", {"upstream": {"message": "only message"}}) == {
+        "upstream": {"message": "only message"},
+    }
 
     # 6. invalid-stream (disjoint: 2xx non-SSE {status, code?} OR closed-16-enum {reason})
     assert public_diagnostics("invalid-stream", {"status": 200, "code": "rate_limit_exceeded", "body": "x"}) == {
@@ -570,9 +575,12 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         err, diags = await _invoke_http(raw_429)
         assert err.code == "rate-limit" and err.retryable is True
         assert err.retry_after_ms == 2000
-        assert err.details == {"status": 429, "retryAfterMs": 2000}
+        assert err.details == {
+            "status": 429,
+            "retryAfterMs": 2000,
+            "upstream": {"type": "rate_limit_error", "message": "sk-LEAK-429"},
+        }
         assert diags == []
-        assert "sk-LEAK-429" not in repr(err.__dict__)
 
         # 2. HTTP 429 with Retry-After: 0 -> retryAfterMs: 0 explicitly present
         raw_429_zero = (
@@ -584,7 +592,11 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         ).encode() + body_429
         err0, _ = await _invoke_http(raw_429_zero)
         assert err0.code == "rate-limit" and err0.retry_after_ms == 0
-        assert err0.details == {"status": 429, "retryAfterMs": 0}
+        assert err0.details == {
+            "status": 429,
+            "retryAfterMs": 0,
+            "upstream": {"type": "rate_limit_error", "message": "sk-LEAK-429"},
+        }
 
         # 3. HTTP 429 with invalid Retry-After -> retry_after_ms == 0 AND omit details.retryAfterMs
         raw_429_bad = (
@@ -596,9 +608,12 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         ).encode() + body_429
         err_bad, _ = await _invoke_http(raw_429_bad)
         assert err_bad.code == "rate-limit" and err_bad.retry_after_ms == 0
-        assert err_bad.details == {"status": 429}
+        assert err_bad.details == {
+            "status": 429,
+            "upstream": {"type": "rate_limit_error", "message": "sk-LEAK-429"},
+        }
 
-        # 4. HTTP 503 with Retry-After: 3 + server_error body -> SINGLE http-response-5xx emit (NO double-emit!)
+        # 4. HTTP 503 with Retry-After: 3 + server_error body -> SINGLE http-response-5xx emit + bounded upstream!
         body_503 = json.dumps({"error": {"type": "server_error", "message": "sk-LEAK-503"}}).encode()
         raw_503 = (
             f"HTTP/1.1 503 Service Unavailable\r\n"
@@ -617,7 +632,7 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         assert err503.details["transport"]["source"] == "http-response-5xx"
         assert err503.details["transport"]["status"] == 503
         assert isinstance(err503.details["transport"]["elapsedMs"], int)
-        assert "sk-LEAK-503" not in repr(err503.__dict__)
+        assert err503.details["upstream"] == {"type": "server_error", "message": "sk-LEAK-503"}
 
         # 5. HTTP 503 with Retry-After: 3 + context_length_exceeded -> context-overflow, NO retryAfterMs, NO transport!
         body_ovf = json.dumps({"error": {"code": "context_length_exceeded", "message": "too big"}}).encode()
@@ -631,10 +646,10 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         err_ovf, diags_ovf = await _invoke_http(raw_503_ovf)
         assert err_ovf.code == "context-overflow" and err_ovf.retryable is False
         assert err_ovf.retry_after_ms == 0
-        assert err_ovf.details is None
+        assert err_ovf.details == {"upstream": {"code": "context_length_exceeded", "message": "too big"}}
         assert diags_ovf == []
 
-        # 6. HTTP 200 SSE embedded 429 -> rate-limit WITHOUT status: 429
+        # 6. HTTP 200 SSE embedded 429 -> rate-limit WITH embedded status: 429 & upstream.message
         sse_429 = b'data: {"error":{"code":429,"message":"slow down"}}\n\n'
         raw_sse_429 = (
             f"HTTP/1.1 200 OK\r\n"
@@ -644,7 +659,7 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         ).encode() + sse_429
         err_emb_429, _ = await _invoke_http(raw_sse_429)
         assert err_emb_429.code == "rate-limit" and err_emb_429.retryable is True
-        assert err_emb_429.details is None
+        assert err_emb_429.details == {"status": 429, "upstream": {"message": "slow down"}}
 
         # 7. HTTP 200 SSE truncated stream -> incomplete-stream with elapsedMs & bytes
         sse_trunc = b": keepalive\n\n"
@@ -674,7 +689,7 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         assert err_utf8.details == {"transport": diags_utf8[0]}
         assert err_utf8.details["transport"]["bytes"] == 3
 
-        # 9. HTTP 200 SSE api_error -> model-error with upstream.type and zero message leak
+        # 9. HTTP 200 SSE api_error -> model-error with bounded upstream.type & unredacted upstream.message
         sse_api = b'data: {"error":{"type":"api_error","message":"sk-LEAK-SSE-API"}}\n\n'
         raw_api = (
             f"HTTP/1.1 200 OK\r\n"
@@ -684,8 +699,7 @@ def test_three_protocols_http_retry_after_diagnostics_and_no_5xx_double_emit(pro
         ).encode() + sse_api
         err_api, _ = await _invoke_http(raw_api)
         assert err_api.code == "model-error" and err_api.retryable is False
-        assert err_api.details == {"upstream": {"type": "api_error"}}
-        assert "sk-LEAK-SSE-API" not in repr(err_api.__dict__)
+        assert err_api.details == {"upstream": {"type": "api_error", "message": "sk-LEAK-SSE-API"}}
 
     asyncio.run(run())
 
@@ -991,8 +1005,7 @@ def test_retry_eligibility_mid_stream_closed_set_and_quota_boundaries(tmp_path: 
                 assert ft["status"] == "failed" and ft["code"] == rogue_err.code
                 assert ft["retryable"] is False
                 if rogue_err.code == "model-error":
-                    assert ft["details"] == {"upstream": {"type": "api_error"}}
-                    assert "sk-NO" not in json.dumps(ft)
+                    assert ft["details"] == {"upstream": {"type": "api_error", "message": "sk-NO"}}
                 await sr.close()
             finally:
                 await srv_r.close()

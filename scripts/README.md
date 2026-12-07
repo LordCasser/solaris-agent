@@ -6,7 +6,7 @@
 
 | 脚本 | 用途 | 运行命令 |
 |---|---|---|
-| [check-release.py](check-release.py) | 核对根 `README.md` 与 `README.zh-CN.md` 根规格基线与共同 schema 映射一致、四语言（TypeScript / Python / Rust / Go 含 `go/mcp` 与 `go.work`）manifest/锁文件与根基线 `MAJOR.MINOR` 对齐（支持各语言独立 `PATCH` 及 `vX.Y.Z` / `<lang>/vX.Y.Z` 标签核验）、各 spec 的 schema 声明及 5 目录 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v1.0.1 \| --tag typescript/v1.0.1 \| --tag go/v1.0.1]` |
+| [check-release.py](check-release.py) | 核对根 `README.md` 与 `README.zh-CN.md` 根规格基线与共同 schema 映射一致、四语言（TypeScript / Python / Rust / Go 含 `go/mcp` 与 `go.work`）manifest/锁文件与根基线 `MAJOR.MINOR` 对齐（支持各语言独立 `PATCH` 及 `vX.Y.Z` / `<lang>/vX.Y.Z` 标签核验）、各 spec 的 schema 声明及 5 目录 `LICENSE` 一致性 | `python/.venv/bin/python scripts/check-release.py [--tag v1.1.0 \| --tag typescript/v1.1.1 \| --tag go/v1.1.0]` |
 | [check-http-contract.py](check-http-contract.py) | 启动三语言 `examples/` 中的参考 HTTP 服务，对拍 17 组 HTTP/SSE 与进程恢复结果，覆盖同轮原位打断、手动压缩与控制互斥 | `PATH=/opt/homebrew/bin:$PATH python3 scripts/check-http-contract.py python typescript rust` |
 | [submitter-mcp-fixture.py](submitter-mcp-fixture.py) | 回归用 stdio MCP 端点。`register` 核验提交者断言并在 sqlite 事务中记录一条明细；`echo` 确认默认调用没有身份注入 | `python3 scripts/submitter-mcp-fixture.py <db-path>` |
 

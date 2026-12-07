@@ -25,7 +25,7 @@ internal/llm/chat  internal/llm/responses  internal/llm/anthropic  (subRank 2，
 ## 子包索引
 
 - [projection/](projection/README.md) — L2 共享出站投影纯函数（Layer 7 剥离、事件渲染、活图片校验、助手文本提取、三参同源门控、工具 ID 映射、工具入参清洗）
-- [wire/](wire/README.md) — 共享线层类型、纯增量 SSE 解析器、五维用量归一化、无散文诊断与 `Retry-After`、HTTP(S) 代理与 `no_proxy`、错误信封分类与通用 SSE 驱动
+- [wire/](wire/README.md) — 共享线层类型、纯增量 SSE 解析器、五维用量归一化、有界上游诊断与 `Retry-After`、HTTP(S) 代理与 `no_proxy`、错误信封分类与通用 SSE 驱动
 - [chat/](chat/README.md) — OpenAI 兼容 Chat Completions 流式适配器
 - [responses/](responses/README.md) — 无状态 OpenAI Responses（`store: false`）流式适配器
 - [anthropic/](anthropic/README.md) — Anthropic Messages（缓存断点、Extended Thinking、总输入用量）流式适配器

@@ -368,6 +368,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--tag",
-        help="Release tag, e.g. v1.0.1, typescript/v1.0.1, python/v1.0.1, rust/v1.0.1, go/v1.0.1",
+        help="Release tag, e.g. v1.1.0, typescript/v1.1.1, python/v1.1.1, rust/v1.1.1, go/v1.1.0",
     )
     check(parser.parse_args().tag)

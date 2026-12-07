@@ -43,7 +43,7 @@ Go 静态分析与跨平台编译检查（如已安装 `staticcheck`）：
 业务项目只通过公开包入口消费 SDK，不直接引用仓库源码树或内部模块。包消费验证必须在源码目录之外安装实际打包产物（npm tarball、Python wheel、Rust `.crate` 或独立 Go consumer 模块），再通过公开导出接口运行装配、生成与冷重开幂等检查：
 
 ```sh
-python/.venv/bin/python scripts/check-release.py --tag v1.0.1
+python/.venv/bin/python scripts/check-release.py --tag v1.1.0
 PATH=/opt/homebrew/bin:$PATH npm --prefix typescript run test:package
 python/.venv/bin/python python/scripts/check-package.py
 python/.venv/bin/python python/scripts/check-package.py --mcp
@@ -59,7 +59,7 @@ python3 go/scripts/check-package.py --mcp
 - [rust/scripts/check-package.py](../rust/scripts/check-package.py)：在独立 `CARGO_TARGET_DIR` 中执行 `cargo package --locked`，校验 `.crate` 归档严格落在 `Cargo.toml` 的 `include` 白名单内，并在源码外构造独立 consumer crate 执行编译与运行验证。
 - [go/scripts/check-package.py](../go/scripts/check-package.py)：在仓库外的临时目录以 `GOWORK=off GOTOOLCHAIN=local` 构造独立 Go consumer 模块，验证根包 `package solarisagent` 端到端执行与冷重开、核查 `go list -m all` 零 MCP 依赖、执行 6 项编译期负向封装校验（包含 Go 编译器拒绝导入 `go/internal/...` 与零遗留别名），并在 `--mcp` 模式下以第二套独立模块验证 `github.com/LordCasser/solaris-agent/go/mcp` 真实 stdio MCP 往返。
 
-本地生成 npm / Python / Rust 标准分发产物的命令如下（Go 按多模块 Git 标签 `go/v1.0.1` 与 `go/mcp/v1.0.1` 分发；正式发布构建需在干净工作树上去掉 `--allow-dirty`，详见 [发布流程](release.md)）：
+本地生成 npm / Python / Rust 标准分发产物的命令如下（Go 按多模块 Git 标签 `go/v1.1.0` 与 `go/mcp/v1.1.0` 分发；正式发布构建需在干净工作树上去掉 `--allow-dirty`，详见 [发布流程](release.md)）：
 
 ```sh
 mkdir -p dist/sdk

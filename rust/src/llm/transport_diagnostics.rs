@@ -1,9 +1,11 @@
-//! Structured prose-free model error diagnostics, closed retryable code set,
+//! Structured bounded model error diagnostics, closed retryable code set,
 //! strict HTTP `Retry-After` parsing, and optional test-only diagnostic sink (Layer 2).
 //!
 //! Zero `unsafe` code. Default diagnostic sink is a pure no-op — NEVER writes raw
-//! bytes to `stderr` or POSIX `fd 2`. Structured bounded diagnostics are attached directly
-//! onto [`crate::errors::Error::details`] and sanitized through [`public_diagnostics`].
+//! bytes to `stderr` or POSIX `fd 2`. Structured bounded diagnostics (including optional
+//! unredacted `upstream.{type, code, message}` truncated at `<= 4096` UTF-8 bytes) are
+//! attached directly onto [`crate::errors::Error::details`] and sanitized through
+//! [`public_diagnostics`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -78,6 +80,7 @@ pub(crate) const RETRYABLE_MODEL_CODES: [&str; 4] = [
 pub(crate) const DAY_MS: u64 = 86_400_000;
 pub(crate) const MAX_COUNTED_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_RETRY_AFTER_MS: u64 = 300_000;
+pub(crate) const MAX_UPSTREAM_MESSAGE_BYTES: usize = 4096;
 const MAX_LINE_BYTES: usize = 256;
 
 /// Returns `true` iff `code` belongs to the closed retryable model failure set.
@@ -387,7 +390,7 @@ pub(crate) fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<u64> {
     }
 }
 
-// ==================== Code-Keyed Prose-Free Sanitizer ====================
+// ==================== Code-Keyed Bounded Sanitizer ====================
 
 /// Safe ASCII token shape: `^[A-Za-z0-9._:/-]{1,64}$`.
 fn is_safe_ascii_token(text: &str) -> bool {
@@ -398,15 +401,80 @@ fn is_safe_ascii_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
 }
 
+/// Truncate `text` at a valid UTF-8 codepoint boundary to at most `max_bytes` UTF-8 bytes.
+///
+/// Zero SDK-side redaction: never rewrites tokens, credentials, URLs, or message substrings.
+pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Trim leading/trailing whitespace, drop empty strings, and truncate safely at a UTF-8
+/// codepoint boundary to `<= MAX_UPSTREAM_MESSAGE_BYTES` bytes. Zero SDK-side redaction.
+pub(crate) fn bound_upstream_message(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_bytes(trimmed, MAX_UPSTREAM_MESSAGE_BYTES);
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded)
+    }
+}
+
 fn bounded_u64(val: Option<&Value>, min: u64, max: u64) -> Option<u64> {
     val.and_then(Value::as_u64)
         .filter(|n| *n >= min && *n <= max)
 }
 
+/// Sanitize an optional `upstream` JSON object into bounded `{ type?, code?, message? }`.
+///
+/// Validates `type` and `code` against `is_safe_ascii_token`, trims and bounds `message`
+/// to `<= MAX_UPSTREAM_MESSAGE_BYTES` UTF-8 bytes without SDK-side redaction, and returns
+/// `None` when no valid fields remain.
+fn sanitize_upstream(val: Option<&Value>) -> Option<Value> {
+    let u = val?.as_object()?;
+    let mut out = Map::new();
+    if let Some(ty) = u
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_ascii_token(s))
+    {
+        out.insert("type".to_owned(), json!(ty));
+    }
+    if let Some(code) = u
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| is_safe_ascii_token(s))
+    {
+        out.insert("code".to_owned(), json!(code));
+    }
+    if let Some(msg) = u
+        .get("message")
+        .and_then(Value::as_str)
+        .and_then(bound_upstream_message)
+    {
+        out.insert("message".to_owned(), json!(msg));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
 /// Strict per-`code` allowlisted sanitizer for persisted/watch model error diagnostics.
 ///
-/// Strips unknown keys, mismatched-code keys, prose (including `upstream.message`), URLs,
-/// credentials, and out-of-range numbers.
+/// Strips unknown keys, mismatched-code keys, and out-of-range numbers while preserving
+/// bounded `upstream.{type?, code?, message?}` (unredacted, `message <= 4096` UTF-8 bytes).
 pub(crate) fn public_diagnostics(code: &str, details: Option<&Value>) -> Option<Value> {
     let obj = details?.as_object()?;
     match code {
@@ -417,18 +485,23 @@ pub(crate) fn public_diagnostics(code: &str, details: Option<&Value>) -> Option<
                 .and_then(Value::as_str)
                 .filter(|s| TRANSPORT_SOURCES.contains(s))?;
             let elapsed_ms = bounded_u64(t.get("elapsedMs"), 0, DAY_MS)?;
-            let mut out = Map::new();
-            out.insert("source".to_owned(), json!(source));
-            out.insert("elapsedMs".to_owned(), json!(elapsed_ms));
+            let mut transport_out = Map::new();
+            transport_out.insert("source".to_owned(), json!(source));
+            transport_out.insert("elapsedMs".to_owned(), json!(elapsed_ms));
             if let Some(bytes) = bounded_u64(t.get("bytes"), 0, MAX_COUNTED_BYTES) {
-                out.insert("bytes".to_owned(), json!(bytes));
+                transport_out.insert("bytes".to_owned(), json!(bytes));
             }
             if STATUS_SOURCES.contains(&source)
                 && let Some(status) = bounded_u64(t.get("status"), 500, 599)
             {
-                out.insert("status".to_owned(), json!(status));
+                transport_out.insert("status".to_owned(), json!(status));
             }
-            Some(json!({"transport": Value::Object(out)}))
+            let mut out = Map::new();
+            out.insert("transport".to_owned(), Value::Object(transport_out));
+            if let Some(upstream) = sanitize_upstream(obj.get("upstream")) {
+                out.insert("upstream".to_owned(), upstream);
+            }
+            Some(Value::Object(out))
         }
         "incomplete-stream" => {
             let elapsed_ms = bounded_u64(obj.get("elapsedMs"), 0, DAY_MS)?;
@@ -452,6 +525,9 @@ pub(crate) fn public_diagnostics(code: &str, details: Option<&Value>) -> Option<
             if let Some(ra) = bounded_u64(obj.get("retryAfterMs"), 0, MAX_RETRY_AFTER_MS) {
                 out.insert("retryAfterMs".to_owned(), json!(ra));
             }
+            if let Some(upstream) = sanitize_upstream(obj.get("upstream")) {
+                out.insert("upstream".to_owned(), upstream);
+            }
             if out.is_empty() {
                 None
             } else {
@@ -459,12 +535,68 @@ pub(crate) fn public_diagnostics(code: &str, details: Option<&Value>) -> Option<
             }
         }
         "model-error" => {
-            let upstream = obj.get("upstream")?.as_object()?;
-            let ty = upstream
-                .get("type")
-                .and_then(Value::as_str)
-                .filter(|s| is_safe_ascii_token(s))?;
-            Some(json!({"upstream": {"type": ty}}))
+            let mut out = Map::new();
+            if let Some(status) = bounded_u64(obj.get("status"), 200, 599) {
+                out.insert("status".to_owned(), json!(status));
+            }
+            if let Some(upstream) = sanitize_upstream(obj.get("upstream")) {
+                out.insert("upstream".to_owned(), upstream);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
+        }
+        "invalid-request" => {
+            let mut out = Map::new();
+            if let Some(status) = bounded_u64(obj.get("status"), 400, 499) {
+                out.insert("status".to_owned(), json!(status));
+            }
+            if let Some(upstream) = sanitize_upstream(obj.get("upstream")) {
+                out.insert("upstream".to_owned(), upstream);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
+        }
+        "model-auth" => {
+            let mut out = Map::new();
+            if let Some(status) = obj
+                .get("status")
+                .and_then(Value::as_u64)
+                .filter(|s| matches!(*s, 401 | 403))
+            {
+                out.insert("status".to_owned(), json!(status));
+            }
+            if let Some(upstream) = sanitize_upstream(obj.get("upstream")) {
+                out.insert("upstream".to_owned(), upstream);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
+        }
+        "context-overflow" => {
+            let mut out = Map::new();
+            if let Some(status) = obj
+                .get("status")
+                .and_then(Value::as_u64)
+                .filter(|s| matches!(*s, 400 | 413))
+            {
+                out.insert("status".to_owned(), json!(status));
+            }
+            if let Some(upstream) = sanitize_upstream(obj.get("upstream")) {
+                out.insert("upstream".to_owned(), upstream);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Object(out))
+            }
         }
         "invalid-stream" => {
             if let Some(status) = bounded_u64(obj.get("status"), 200, 299) {
@@ -476,6 +608,9 @@ pub(crate) fn public_diagnostics(code: &str, details: Option<&Value>) -> Option<
                     .filter(|s| is_safe_ascii_token(s))
                 {
                     out.insert("code".to_owned(), json!(c));
+                }
+                if let Some(upstream) = sanitize_upstream(obj.get("upstream")) {
+                    out.insert("upstream".to_owned(), upstream);
                 }
                 Some(Value::Object(out))
             } else if let Some(reason) = obj
@@ -540,9 +675,10 @@ mod tests {
 
     use super::{
         CapturedDiagnostics, DAY_MS, INVALID_STREAM_REASONS, LOCAL, MAX_COUNTED_BYTES,
-        MAX_LINE_BYTES, MAX_RETRY_AFTER_MS, TRANSPORT_SOURCES, TransportExtra, capped_elapsed,
-        emit_transport_diagnostic, encode, install_transport_diagnostics, invalid_stream_error,
-        parse_retry_after_ms, public_diagnostics, transport_diagnostics_built,
+        MAX_LINE_BYTES, MAX_RETRY_AFTER_MS, MAX_UPSTREAM_MESSAGE_BYTES, TRANSPORT_SOURCES,
+        TransportExtra, bound_upstream_message, capped_elapsed, emit_transport_diagnostic, encode,
+        install_transport_diagnostics, invalid_stream_error, parse_retry_after_ms,
+        public_diagnostics, transport_diagnostics_built, truncate_utf8_bytes,
     };
     use crate::errors::Error;
     use crate::llm::{ChatCompletions, Protocol};
@@ -813,36 +949,178 @@ mod tests {
             None
         );
 
-        // rate-limit
+        // rate-limit: allows status=429, retryAfterMs, and bounded upstream
         assert_eq!(
-            public_diagnostics("rate-limit", Some(&json!({"status": 429, "retryAfterMs": 0, "msg": BODY}))),
-            Some(json!({"status": 429, "retryAfterMs": 0}))
+            public_diagnostics(
+                "rate-limit",
+                Some(&json!({
+                    "status": 429,
+                    "retryAfterMs": 0,
+                    "upstream": {"type": "rate_limit_error", "message": format!("  {BODY} {LEAK}  ")},
+                    "msg": BODY
+                }))
+            ),
+            Some(json!({
+                "status": 429,
+                "retryAfterMs": 0,
+                "upstream": {"type": "rate_limit_error", "message": format!("{BODY} {LEAK}")}
+            }))
         );
         assert_eq!(
             public_diagnostics("rate-limit", Some(&json!({"status": 500}))),
             None
         );
 
-        // model-error: extracts ONLY upstream.type, discards upstream.message!
+        // model-error: preserves status (200..=599) + bounded unredacted upstream.{type, code, message}
+        let mid_msg = "M".repeat(1500);
         assert_eq!(
             public_diagnostics(
                 "model-error",
-                Some(&json!({"upstream": {"type": "vendor/api_error", "message": format!("{BODY} {LEAK}")}, "extra": 1}))
+                Some(&json!({
+                    "status": 500,
+                    "upstream": {
+                        "type": "vendor/api_error",
+                        "code": "bad_payload",
+                        "message": format!("  Bearer sk-raw-123 https://x.invalid {mid_msg}  "),
+                        "ignored": true
+                    },
+                    "extra": 1
+                }))
             ),
-            Some(json!({"upstream": {"type": "vendor/api_error"}}))
+            Some(json!({
+                "status": 500,
+                "upstream": {
+                    "type": "vendor/api_error",
+                    "code": "bad_payload",
+                    "message": format!("Bearer sk-raw-123 https://x.invalid {mid_msg}")
+                }
+            }))
         );
         assert_eq!(
             public_diagnostics("model-error", Some(&json!({"upstream": {"type": "has space"}}))),
             None
         );
+        assert_eq!(
+            public_diagnostics("model-error", Some(&json!({"status": 199}))),
+            None
+        );
+        assert_eq!(
+            public_diagnostics("model-error", Some(&json!({"status": 600}))),
+            None
+        );
 
-        // invalid-stream: disjoint {status, code?} vs {reason} branches
+        // UTF-8 codepoint-boundary truncation at MAX_UPSTREAM_MESSAGE_BYTES (4096)
+        assert_eq!(MAX_UPSTREAM_MESSAGE_BYTES, 4096);
+        assert_eq!(bound_upstream_message("   \t\n  "), None);
+        let over_cjk = "汉".repeat(2000); // 6000 bytes
+        let trunc = truncate_utf8_bytes(&over_cjk, MAX_UPSTREAM_MESSAGE_BYTES);
+        assert!(trunc.len() <= MAX_UPSTREAM_MESSAGE_BYTES);
+        assert_eq!(trunc.len(), (MAX_UPSTREAM_MESSAGE_BYTES / 3) * 3);
+        let over_emoji = "a".to_owned() + &"😀".repeat(1200); // 4801 bytes
+        let diag_emoji = public_diagnostics(
+            "model-error",
+            Some(&json!({"upstream": {"message": over_emoji}})),
+        )
+        .expect("bounded emoji message");
+        let saved_msg = diag_emoji["upstream"]["message"].as_str().unwrap();
+        assert!(saved_msg.len() <= MAX_UPSTREAM_MESSAGE_BYTES);
+        assert_eq!(saved_msg.len(), 1 + ((MAX_UPSTREAM_MESSAGE_BYTES - 1) / 4) * 4);
+
+        // transport: optionally attaches bounded upstream ONLY when valid transport object exists
+        assert_eq!(
+            public_diagnostics(
+                "transport",
+                Some(&json!({
+                    "transport": {"source": "http-response-5xx", "elapsedMs": 5, "status": 502},
+                    "upstream": {"type": "bad_gateway", "message": "upstream overloaded"}
+                }))
+            ),
+            Some(json!({
+                "transport": {"source": "http-response-5xx", "elapsedMs": 5, "status": 502},
+                "upstream": {"type": "bad_gateway", "message": "upstream overloaded"}
+            }))
+        );
+        assert_eq!(
+            public_diagnostics(
+                "transport",
+                Some(&json!({"upstream": {"type": "bad_gateway", "message": "no transport"}}))
+            ),
+            None
+        );
+
+        // invalid-request: status in 400..=499 + optional upstream
+        assert_eq!(
+            public_diagnostics(
+                "invalid-request",
+                Some(&json!({
+                    "status": 400,
+                    "upstream": {"type": "invalid_request_error", "code": "invalid_schema", "message": "bad schema"},
+                    "extra": 1
+                }))
+            ),
+            Some(json!({
+                "status": 400,
+                "upstream": {"type": "invalid_request_error", "code": "invalid_schema", "message": "bad schema"}
+            }))
+        );
+        assert_eq!(
+            public_diagnostics("invalid-request", Some(&json!({"status": 500}))),
+            None
+        );
+        assert_eq!(
+            public_diagnostics("invalid-request", Some(&json!({"status": 302}))),
+            None
+        );
+
+        // model-auth: status in {401, 403} + optional upstream
+        assert_eq!(
+            public_diagnostics(
+                "model-auth",
+                Some(&json!({"status": 401, "upstream": {"type": "authentication_error", "message": "bad key"}}))
+            ),
+            Some(json!({"status": 401, "upstream": {"type": "authentication_error", "message": "bad key"}}))
+        );
+        assert_eq!(
+            public_diagnostics("model-auth", Some(&json!({"status": 403}))),
+            Some(json!({"status": 403}))
+        );
+        assert_eq!(
+            public_diagnostics("model-auth", Some(&json!({"status": 400}))),
+            None
+        );
+
+        // context-overflow: status in {400, 413} + optional upstream
+        assert_eq!(
+            public_diagnostics(
+                "context-overflow",
+                Some(&json!({"status": 413, "upstream": {"message": "Request too large"}, "retryAfterMs": 1000}))
+            ),
+            Some(json!({"status": 413, "upstream": {"message": "Request too large"}}))
+        );
+        assert_eq!(
+            public_diagnostics(
+                "context-overflow",
+                Some(&json!({"status": 503, "upstream": {"type": "context_length_exceeded"}}))
+            ),
+            Some(json!({"upstream": {"type": "context_length_exceeded"}}))
+        );
+
+        // invalid-stream: disjoint {status, code?, upstream?} vs {reason} branches
         assert_eq!(
             public_diagnostics(
                 "invalid-stream",
-                Some(&json!({"status": 200, "code": "bad_json", "body": BODY}))
+                Some(&json!({
+                    "status": 200,
+                    "code": "bad_json",
+                    "upstream": {"type": "err_t", "message": "plain"},
+                    "body": BODY
+                }))
             ),
-            Some(json!({"status": 200, "code": "bad_json"}))
+            Some(json!({
+                "status": 200,
+                "code": "bad_json",
+                "upstream": {"type": "err_t", "message": "plain"}
+            }))
         );
         assert_eq!(
             public_diagnostics(
@@ -863,7 +1141,12 @@ mod tests {
             assert_eq!(
                 public_diagnostics(
                     "invalid-stream",
-                    Some(&json!({"reason": reason, "code": "bad_json", "body": BODY}))
+                    Some(&json!({
+                        "reason": reason,
+                        "code": "bad_json",
+                        "upstream": {"message": "must-strip"},
+                        "body": BODY
+                    }))
                 ),
                 Some(json!({"reason": reason})),
                 "reason={reason}"
@@ -889,7 +1172,7 @@ mod tests {
 
         // non-allowlisted model code
         assert_eq!(
-            public_diagnostics("model-auth", Some(&json!({"status": 401}))),
+            public_diagnostics("invalid-usage", Some(&json!({"status": 200, "upstream": {"message": "x"}}))),
             None
         );
     }
@@ -1076,7 +1359,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn http_503_attaches_transport_details_and_parses_retry_after() {
-        let body = json!({"error": {"code": "server_error", "message": format!("{BODY} {LEAK}")}})
+        let body = json!({"error": {"code": "server_error", "message": BODY}})
             .to_string()
             .into_bytes();
         let (error, events) = exchange(Reply {
@@ -1090,14 +1373,16 @@ mod tests {
         assert_eq!(error.code, "transport");
         assert!(error.retryable);
         assert_eq!(error.retry_after_ms, 3_000);
-        let td = error.details.as_ref().expect("transport details")["transport"]
-            .as_object()
-            .expect("transport object");
+        let details = error.details.as_ref().expect("transport details");
+        let td = details["transport"].as_object().expect("transport object");
         assert_eq!(td.get("source").and_then(Value::as_str), Some("http-response-5xx"));
         assert_eq!(td.get("status").and_then(Value::as_u64), Some(503));
         assert!(!td.contains_key("bytes"));
+        assert_eq!(
+            details["upstream"],
+            json!({"code": "server_error", "message": BODY})
+        );
         assert!(!format!("{error:?}").contains(LEAK));
-        assert!(!format!("{error:?}").contains(BODY));
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source, "http-response-5xx");
         assert_eq!(events[0].status, Some(503));
@@ -1107,7 +1392,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn context_overflow_on_a_5xx_is_not_transport_and_drops_retry_after() {
-        let body = json!({"error": {"type": "context_length_exceeded", "message": format!("{BODY} {LEAK}")}})
+        let body = json!({"error": {"type": "context_length_exceeded", "message": BODY}})
             .to_string()
             .into_bytes();
         let (error, events) = exchange(Reply {
@@ -1121,7 +1406,13 @@ mod tests {
         assert_eq!(error.code, "context-overflow");
         assert!(!error.retryable);
         assert_eq!(error.retry_after_ms, 0);
-        assert_eq!(error.details, None);
+        assert_eq!(
+            error.details,
+            Some(json!({
+                "status": 503,
+                "upstream": {"type": "context_length_exceeded", "message": BODY}
+            }))
+        );
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -1321,12 +1612,15 @@ mod tests {
         .await;
         assert_eq!(error.code, "rate-limit");
         assert!(error.retryable);
-        assert_eq!(error.details, None);
+        assert_eq!(
+            error.details,
+            Some(json!({"upstream": {"type": "rate_limit", "message": BODY}}))
+        );
         assert!(events.is_empty(), "{events:?}");
 
         let missed = format!(
             "data: {}\n\n",
-            json!({"error": {"type": "weird_error", "message": format!("{BODY} {LEAK}")}})
+            json!({"error": {"type": "weird_error", "message": BODY}})
         );
         let (error, events) = exchange(Reply {
             status: 200,
@@ -1340,7 +1634,7 @@ mod tests {
         assert!(!error.retryable);
         assert_eq!(
             error.details,
-            Some(json!({"upstream": {"type": "weird_error"}}))
+            Some(json!({"upstream": {"type": "weird_error", "message": BODY}}))
         );
         assert!(events.is_empty(), "{events:?}");
 

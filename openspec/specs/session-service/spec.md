@@ -1,6 +1,6 @@
 # session-service Specification
 
-共同 Schema：`session-service@1.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
+共同 Schema：`session-service@1.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
 
 ## Purpose
 为调用方提供具有稳定身份、可持久接纳和可重新查询的服务入口，使业务处理独立于原网络连接，并在取消、配置热更新及进程重启时保持明确的结果和恢复边界。
@@ -142,24 +142,38 @@ SDK 抛出的所有服务错误 SHALL 携带稳定的机器可读 `code`、统�
 
 模型协议失败 SHALL 在三语言公开失败轮次投影面（`turns()`）统一附带读时派生的 `retryable` 布尔（Python/Rust 同时按读时投影在顶层同步暴露 `details` 并保留 `error` 对象兼容），含义为「以同一冻结请求再发一次是否可能得到不同结果」，并作为 `Profile.limits.modelRetry` 受控步内退避重试的封闭资格集合依据。它 SHALL NOT 表示终态可原地恢复或远端工具副作用可重做。`retryable` SHALL NOT 进入持久记录：它随公开投影按 `code` 由三语言一致的单一 15 码派生函数生成，因此词表调整不会让历史记录与当前分类产生两套结论。派生表 SHALL 覆盖该语言协议层会产出的全部模型码，并由枚举测试与协议层自身的 `(code, retryable)` 映射比对，禁止出现「协议可重试、公开面不写该键」的静默缺口。
 
-持久化的 `attempt.error.details`、`turn.error.details`（针对模型错误；非模型 `ServiceError` 维持其既有结构化 `details`）以及 `WatchStream` 的 `attempt_retry.details` / `turn_failed` 详情 MUST 经按错误码索引的受控白名单过滤器 `publicDiagnostics(code, details)` 净化，仅允许无散文定位结构进入持久日志与公开事件：`transport`（封闭 7 枚举 `source` + 有界 `elapsedMs`/`bytes?`/`status?`）、`model-error`（仅提取安全 ASCII token `upstream.type`，严禁包含 `upstream.message`）、`incomplete-stream`（`elapsedMs`/`bytes?`）、`stream-idle-timeout`（`limit`/`elapsedMs`）、`rate-limit`（`status?`/`retryAfterMs?`）与 `invalid-stream`（互斥双形态：2xx 非 SSE 失败的 `status`[`200..=299`]/`code?`，或 SSE/L2 校验失败的封闭 16 枚举 `reason`），并剥离一切未知键、非法 `reason` 与跨错误码混入键。
+持久化的 `attempt.error.details`、`turn.error.details`（针对模型错误；非模型 `ServiceError` 维持其既有结构化 `details`）以及 `WatchStream` 的 `attempt_retry.details` / `turn_failed` 详情 MUST 经按错误码索引的受控白名单过滤器 `publicDiagnostics(code, details)` 净化后随记录一并持久化并透传至实时事件与历史查询（保持实时 `WatchStream`、`turns()` 与 `SessionInspector.turns()` 100% 一致）：
+- **受控上游结构 `upstream`**（可选 JSON 对象，至少含以下之一时保留）：
+  - `type`：安全 ASCII token（`^[A-Za-z0-9._:/-]{1,64}$`）；
+  - `code`：安全 ASCII token（`^[A-Za-z0-9._:/-]{1,64}$`）；
+  - `message`：去除首尾空白后的非空字符串，按安全 UTF-8 码点边界截断至 **`<= 4096` UTF-8 字节**（`4 KiB`）。SDK SHALL NOT 对 `upstream.message` 执行自作主张的内容脱敏改写，是否脱敏或如何展示由宿主应用自行决定；`upstream.message` SHALL NOT 参与 SDK 内部的 `retryable` 或控制流推断。
+- **按 `code` 索引的放行白名单**（严格剥离未知键、非法数值与跨错误码混入键）：
+  - `transport`：必含封闭 7 枚举 `transport.source` 与有界 `elapsedMs`/`bytes?`/`status?`，可选 `upstream?`；
+  - `incomplete-stream`：`{ elapsedMs, bytes? }`；
+  - `stream-idle-timeout`：`{ limit, elapsedMs }`；
+  - `rate-limit`：`{ status?: 429, retryAfterMs?, upstream? }`；
+  - `model-error`：`{ status?: 200..=599, upstream? }`；
+  - `invalid-request`：`{ status?: 400..=499, upstream? }`（HTTP 407 代理快速返回仍保持零详情）；
+  - `model-auth`：`{ status?: 401 | 403, upstream? }`；
+  - `context-overflow`：`{ status?: 400 | 413, upstream? }`；
+  - `invalid-stream`：互斥双形态——2xx 非 SSE 失败 `{ status: 200..=299, code?, upstream? }`（严禁混出 `reason`），或 SSE/L2 校验失败的封闭 16 枚举 `{ reason }`（严禁混出 `status`/`upstream`）。
 
 #### Scenario: 可重试与不可重试的边界
 - **WHEN** 读取一次模型失败的公开错误
 - **THEN** `transport`、`rate-limit`、`incomplete-stream`、`stream-idle-timeout` 为可重试；`context-overflow`、`context-budget`、`model-auth`、`invalid-request`、`invalid-stream`、`invalid-usage`、`unsupported-finish-reason`、`protocol-closed`、`model-error`、`model-output-too-large`、`model-stream-too-large` 为不可重试
 - **AND** 期限到期、逻辑额度耗尽、恢复结果未知、工具参数或执行失败、策略或边界拒绝、存储故障与会话损坏属非模型失败，不写 `retryable`
 
-#### Scenario: 上游 token 的语义歧义不进入可重试桶
-- **WHEN** 上游用同一 token（例如 `api_error`）既表示瞬态服务故障，又表示确定性的输出预算耗尽
-- **THEN** 该 token 不映射为可重试的 `transport`；它落 `model-error` 并保留 `upstream.type`（即使内存态曾解析过 `upstream.message` 也不得连带丢弃 `upstream.type` 或泄露 `upstream.message`），由宿主依据稳定码与摘录判定，SDK 不据上游文案或单一 token 承诺可重试性
+#### Scenario: 上游 token 的语义歧义不进入可重试桶且原样保留有界上游错误信息
+- **WHEN** 上游用同一 token（例如 `api_error`）既表示瞬态服务故障，又表示确定性的输出预算耗尽，并附带超过 4096 UTF-8 字节的 `error.message`；或上游 HTTP 400 返回 `{"error":{"type":"invalid_request_error","code":"invalid_schema","message":"Invalid schema for function foo"}}`
+- **THEN** `api_error` 不映射为可重试的 `transport`，而是落 `model-error` 并保留 `upstream.type` 与按 UTF-8 码点边界截断至 `<= 4096` 字节且未经 SDK 改写脱敏的 `upstream.message`；HTTP 400 落 `invalid-request` 并保留 `{ status: 400, upstream: { type: "invalid_request_error", code: "invalid_schema", message: "Invalid schema for function foo" } }`，随 `attempt`/`turn` 持久化并在 `WatchStream`（`turn_failed` / `attempt_retry`）与 `turns()` 中一致可见
 
 #### Scenario: transport 与 stream-idle-timeout 失败经白名单持久化至 attempt 与 turn 详情且不污染 stderr
-- **WHEN** 模型采样遭遇中途 `stream-read-exception`（耗尽重试后整轮失败），期间上游错误体包含任意散文与密钥片段
-- **THEN** `attempt.error.details`、`turn.error.details`、`turns()` 投影与 `turn_failed` 均携带 `{ transport: { source: 'stream-read-exception', elapsedMs, bytes } }`（且 `turns()` 读时派生 `retryable: true` 而日志中不落盘 `retryable`），不含任何上游散文或密钥，且默认向 `stderr` 写入 `0` 字节
+- **WHEN** 模型采样遭遇中途 `stream-read-exception`（耗尽重试后整轮失败），期间原始错误详情夹杂未知键与越界数值；另测试 HTTP 502 返回 JSON `{"error":{"type":"bad_gateway","message":"upstream overloaded"}}`
+- **THEN** `stream-read-exception` 的 `attempt.error.details`、`turn.error.details`、`turns()` 投影与 `turn_failed` 仅保留 `{ transport: { source: 'stream-read-exception', elapsedMs, bytes } }` 并剥离未知键；HTTP 502 在保留 `{ transport: { source: 'http-response-5xx', elapsedMs, status: 502 } }` 的同时保留有界 `upstream: { type: 'bad_gateway', message: 'upstream overloaded' }`（`turns()` 读时派生 `retryable: true` 而日志中不落盘 `retryable`），且默认向 `stderr` 写入 `0` 字节
 
 #### Scenario: invalid-stream 失败经封闭 16 枚举白名单持久化至 attempt 与 turn 详情且严禁与 status 混出
 - **WHEN** 模型采样因上游非法 `delta` 遭遇 `invalid-stream`，且调用 `publicDiagnostics('invalid-stream', ...)` 传入合法 `reason`、非法任意散文 `reason` 或同时混入 `status: 200` 与 `reason`
-- **THEN** 持久记录、`turns()` 与 `turn_failed` 仅保留 `{ reason: 'invalid-delta' }`（`turns()` 读时派生 `retryable: false`）；非法散文 `reason` 被剥离为无详情；同时存在 `status: 200` 与 `reason` 时互斥保留 `{ status: 200 }` 而不混出 `reason`
+- **THEN** 持久记录、`turns()` 与 `turn_failed` 仅保留 `{ reason: 'invalid-delta' }`（`turns()` 读时派生 `retryable: false`）；非法散文 `reason` 被剥离为无详情；同时存在 `status: 200` 与 `reason` 时互斥保留 `{ status: 200 }`（及可选安全 `code`/`upstream`）而不混出 `reason`
 
 ### Requirement: 工具错误详情沿原调用保存
 
