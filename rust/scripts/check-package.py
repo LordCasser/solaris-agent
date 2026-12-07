@@ -1191,8 +1191,8 @@ def verify() -> int:
         meta = package_fields(crate_dir / "Cargo.toml")
         require(meta["name"] == name and meta["version"] == version, "metadata name/version mismatch")
         require(meta.get("repository") == EXPECTED_REPOSITORY, f"unexpected repository: {meta.get('repository')}")
-        require(meta.get("readme") == "README.md" and meta.get("license_file") == "LICENSE", "missing readme/license-file")
-        require(meta.get("license") is None, "SPDX license must not be set alongside license-file")
+        require(meta.get("readme") == "README.md" and meta.get("license") == "Apache-2.0", "missing readme/license")
+        require(meta.get("license_file") is None, "license-file must not be set alongside SPDX license")
 
         quickstart_count = 0
         for label, extra_deps, serde_json_spec in (

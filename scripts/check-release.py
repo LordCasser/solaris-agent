@@ -318,12 +318,14 @@ def check(tag=None):
         assert path.is_file(), f"{relative}: file missing"
         assert path.read_bytes() == license_bytes, f"{relative}: content differs from LICENSE"
     license_text = license_bytes.decode("utf-8").casefold()
-    assert "proprietary" in license_text and "all rights reserved" in license_text, (
-        "LICENSE: expected a Proprietary / All rights reserved notice"
+    assert "apache license" in license_text and "version 2.0, january 2004" in license_text, (
+        "LICENSE: expected Apache License, Version 2.0"
     )
 
     required_text(npm, "description", "typescript/package.json")
-    required_text(npm, "license", "typescript/package.json")
+    assert npm.get("license") == "Apache-2.0", (
+        'typescript/package.json: license must be "Apache-2.0"'
+    )
     assert repository_url(npm.get("repository")), "typescript/package.json: repository.url must be non-empty"
 
     required_text(python_project, "description", "python/pyproject.toml [project]")
@@ -337,9 +339,11 @@ def check(tag=None):
             for key in ("file", "text")
         )
     ), "python/pyproject.toml: [project] readme must be non-empty"
-    python_license = python_project.get("license")
-    assert isinstance(python_license, dict) and python_license.get("file") == "LICENSE", (
-        'python/pyproject.toml: [project] license must be { file = "LICENSE" }'
+    assert python_project.get("license") == "Apache-2.0", (
+        'python/pyproject.toml: [project] license must be "Apache-2.0"'
+    )
+    assert python_project.get("license-files") == ["LICENSE"], (
+        'python/pyproject.toml: [project] license-files must be ["LICENSE"]'
     )
     python_urls = python_project.get("urls")
     assert isinstance(python_urls, dict), "python/pyproject.toml: [project.urls] table missing"
@@ -348,8 +352,11 @@ def check(tag=None):
     required_text(rust_package, "description", "rust/Cargo.toml [package]")
     required_text(rust_package, "repository", "rust/Cargo.toml [package]")
     required_text(rust_package, "readme", "rust/Cargo.toml [package]")
-    assert rust_package.get("license-file") == "LICENSE", (
-        'rust/Cargo.toml: [package] license-file must be "LICENSE"'
+    assert rust_package.get("license") == "Apache-2.0", (
+        'rust/Cargo.toml: [package] license must be "Apache-2.0"'
+    )
+    assert "license-file" not in rust_package, (
+        'rust/Cargo.toml: [package] must not set license-file alongside SPDX license'
     )
     include = rust_package.get("include")
     assert isinstance(include, list) and any(
@@ -360,7 +367,7 @@ def check(tag=None):
         f"Spec baseline {version}; 包版本 typescript={package_versions['typescript']} "
         f"python={package_versions['python']} rust={package_versions['rust']} "
         f"go={package_versions['go']}; "
-        f"schema={len(schemas)}; 许可证=Proprietary / All rights reserved; 锁文件=一致"
+        f"schema={len(schemas)}; 许可证=Apache-2.0; 锁文件=一致"
     )
 
 

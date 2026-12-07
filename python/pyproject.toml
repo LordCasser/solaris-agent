@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +7,10 @@ name = "solaris-agent"
 version = "1.1.0"
 description = "Native cloud agent SDK for Python"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 classifiers = [
-    "License :: Other/Proprietary License",
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = []
@@ -22,9 +22,6 @@ Repository = "https://github.com/LordCasser/solaris-agent"
 dev = ["pytest"]
 mcp = ["mcp>=2.3.0,<2.4"]
 aiohttp = ["aiohttp>=3.9"]
-
-[tool.setuptools]
-license-files = ["LICENSE"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

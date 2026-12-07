@@ -129,4 +129,4 @@ Supporting directories:
 ## Versioning & License
 
 - **Version**: `1.1.0` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
-- **License**: Proprietary / All rights reserved. See [LICENSE](LICENSE).
+- **License**: Apache License 2.0. See [LICENSE](LICENSE).

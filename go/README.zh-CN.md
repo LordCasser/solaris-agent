@@ -209,4 +209,4 @@ func main() {
 ## 版本与许可证
 
 - **当前版本**：`1.1.0`（Go 子模块标签为 `go/v1.1.0` 与 `go/mcp/v1.1.0`；`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
-- **许可证**：Proprietary / All rights reserved，详见 [LICENSE](LICENSE)。
+- **许可证**：Apache License 2.0，详见 [LICENSE](LICENSE)。

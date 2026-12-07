@@ -225,4 +225,4 @@ cd go && GOWORK=off GOTOOLCHAIN=local go test -race -count=1 ./... && GOTOOLCHAI
 
 ## License
 
-Proprietary / All rights reserved. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).

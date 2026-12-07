@@ -22,7 +22,7 @@
 - **历史基线（`0.9.0`）**　独立 `agentskills.io` 解析器、卷级 CAS `.skill-blobs/`、`resolveSpawn` + `inheritSkills`、保 KV Cache `load_skill`、统一终态 `read_artifact`、结构化 `implementation_hash` v6 与 `SESSION_SCHEMA_VERSION = 6`（tag `v0.9.0`）。
 - **历史基线（`0.8.0`）**　动态 Host Surface（`updateSurface`）、中性 `toolPool`、统一工具分类、三层会话覆盖栈、Layer 7 `<tool_changes>`、`sideband.toolsMode` 与 `SESSION_SCHEMA_VERSION = 5`（tag `v0.8.0`）。
 - **最近带附注 tag 的早期基线**：`0.2.0`（附注 tag `v0.2.0` 指向提交 `ffc4342`）；**首个发布基线**：`0.1.0`（附注 tag `v0.1.0` 指向提交 `4a8f68f`）。
-- **许可证与分发范围**：本项目采用 **Proprietary / All rights reserved** 许可（见 [LICENSE](../LICENSE)）。四个语言包仅允许上传至私有 registry、私有 Go 模块仓库或在书面许可下交付，不得发布到公共 npm、PyPI、crates.io 或公共 Go 代理。
+- **许可证与分发范围**：本项目采用 **Apache License 2.0** 许可（见 [LICENSE](../LICENSE)）。
 
 ## 版本递增规则
 

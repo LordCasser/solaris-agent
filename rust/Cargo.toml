@@ -6,10 +6,9 @@ rust-version = "1.89"
 description = "Native cloud agent SDK for Rust"
 repository = "https://github.com/LordCasser/solaris-agent"
 readme = "README.md"
-# Proprietary / all rights reserved. `LICENSE` is the same file as the
-# repository root one; `license-file` ships it inside the crate instead of a
-# SPDX `license` identifier, which would claim a standard license.
-license-file = "LICENSE"
+# Apache License 2.0. `LICENSE` is identical to the repository root `LICENSE`
+# and is shipped inside the crate via `include`.
+license = "Apache-2.0"
 # Packaged files are an explicit whitelist: tracked scratch or probe files at
 # the package root must never ride along into a published crate. The patterns
 # are matched with `.gitignore` semantics, so the file entries are anchored to
