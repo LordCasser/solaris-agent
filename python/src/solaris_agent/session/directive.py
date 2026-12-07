@@ -22,7 +22,7 @@ from ..runtime.execution.boundary import (
     project_and_validate_binding_with_fallback,
 )
 from ..runtime.tools.image_artifact import persist_content_parts
-from ..runtime.tools.records import call_change, error_content, is_call_idempotent
+from ..runtime.tools.records import call_change, error_content, is_persisted_call_replay_safe
 from ..surface.binding_fallback import (
     DEFAULT_BINDING_FALLBACK,
     materialize_resolved_binding,
@@ -38,7 +38,8 @@ from .directive_validate import (
     _find_unpaired_tool_refs_locked,
     _settle_expired_interaction_call_locked,
     effective_directive_surface,
-    normalize_and_validate_directive,
+    normalize_directive_syntax,
+    validate_directive_against_surface,
 )
 from .drain_resume import drain_one_follow_up
 
@@ -74,15 +75,9 @@ async def execute_directive_entry(
         conv_snap = session._peek_conversation(cid) if hasattr(session, "_peek_conversation") else session.get_conversation(cid)
         if conv_snap is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-        surf_snap = session._surface
-        prof_snap = surf_snap.profiles.get(conv_snap["profileKey"])
-        parsed_cancel = normalize_and_validate_directive(
+        parsed_cancel = normalize_directive_syntax(
             control="cancel",
             behaviors=behaviors,
-            conv=conv_snap,
-            profile=prof_snap,
-            providers=surf_snap.providers,
-            surface=surf_snap,
             options=dir_opts,
         )
         eff_reclaim_cancel = bool(parsed_cancel["options"]["reclaimQueuedInputs"])
@@ -148,25 +143,13 @@ async def execute_directive_entry(
     sf_key = (cid, req_id)
     existing_flight = session._in_flight_directives.get(sf_key)
     if existing_flight is not None:
-        conv_snap = session.get_conversation(cid)
-        if conv_snap is None:
-            raise ServiceError("conversation-not-found", 404, {"conversationId": cid})
-        dir_surf_snap = effective_directive_surface(session, cid, control)
-        prof_snap = dir_surf_snap.profiles.get(conv_snap["profileKey"]) or session.get_profile(conv_snap["profileKey"])
-        check_parsed = normalize_and_validate_directive(
+        check_syntax = normalize_directive_syntax(
             control=control,
             behaviors=behaviors,
-            conv=conv_snap,
-            profile=prof_snap,
-            providers=dir_surf_snap.providers,
-            surface=dir_surf_snap,
             options=dir_opts,
-            pending_directives=load_pending_directives(session._journal.records, cid, only_queued=True),
-            binding_fallback=getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK),
-            session_id=session.session_id,
         )
         first_res = await asyncio.shield(existing_flight)
-        if first_res.get("fingerprint") != check_parsed["fingerprint"]:
+        if first_res.get("fingerprint") != check_syntax["fingerprint"]:
             raise ServiceError("request-id-conflict", 409, {"requestId": req_id})
         return {
             "requestId": req_id,
@@ -239,27 +222,14 @@ async def _execute_directive(
             if drv_paused is not None and drv_paused.is_running and drv_paused._turn_task is not None:
                 pending_unwinding_task = drv_paused._turn_task
                 return None
-        dir_surf = effective_directive_surface(session, cid, control)
-        profile = dir_surf.profiles.get(conv["profileKey"]) or session.get_profile(conv["profileKey"])
-        prior = session._journal.records.get(directive_key(cid, req_id))
-        pending_q = load_pending_directives(session._journal.records, cid, only_queued=True)
-        policy = getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK)
-        parsed = normalize_and_validate_directive(
+        syntax = normalize_directive_syntax(
             control=control,
             behaviors=behaviors,
-            conv=conv,
-            profile=profile,
-            providers=dir_surf.providers,
-            surface=dir_surf,
             options=dir_opts,
-            pending_directives=pending_q,
-            skip_binding_preflight=isinstance(prior, dict),
-            binding_fallback=policy,
-            session_id=session.session_id,
         )
-
+        prior = session._journal.records.get(directive_key(cid, req_id))
         if isinstance(prior, dict):
-            if prior.get("fingerprint") != parsed["fingerprint"]:
+            if prior.get("fingerprint") != syntax["fingerprint"]:
                 raise ServiceError("request-id-conflict", 409, {"requestId": req_id})
             pd_rec = session._journal.records.get(f"conv:{cid}:pending-directive:{req_id}")
             if (
@@ -274,10 +244,26 @@ async def _execute_directive(
                 "conversationId": cid,
                 "control": control,
                 "commitSeq": prior["commitSeq"],
-                "fingerprint": parsed["fingerprint"],
+                "fingerprint": syntax["fingerprint"],
                 "replayed": True,
                 **({"turnId": prior["turnId"]} if "turnId" in prior else {}),
             }
+
+        dir_surf = effective_directive_surface(session, cid, control)
+        profile = dir_surf.profiles.get(conv["profileKey"]) or session.get_profile(conv["profileKey"])
+        pending_q = load_pending_directives(session._journal.records, cid, only_queued=True)
+        policy = getattr(session, "binding_fallback", DEFAULT_BINDING_FALLBACK)
+        parsed = validate_directive_against_surface(
+            parsed_syntax=syntax,
+            conv=conv,
+            profile=profile,
+            providers=dir_surf.providers,
+            surface=dir_surf,
+            pending_directives=pending_q,
+            skip_binding_preflight=False,
+            binding_fallback=policy,
+            session_id=session.session_id,
+        )
 
         if conv["lifecycle"] == "closed" or session.is_closing(cid):
             raise ServiceError("conversation-closed", 409, {"conversationId": cid})
@@ -725,7 +711,7 @@ async def _execute_directive(
                             "receiptIsError": True,
                             "finishedAt": stamp,
                         }
-                    elif is_call_idempotent(live_surf, c_obj.get("name", "")):
+                    elif is_persisted_call_replay_safe(c_obj):
                         upd_c = {
                             **c_obj,
                             "status": "failed",

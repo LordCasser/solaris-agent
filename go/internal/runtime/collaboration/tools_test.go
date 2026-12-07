@@ -1991,3 +1991,121 @@ func TestSpawnSessionClosedParentFallbackAndTaskBoardDisabled(t *testing.T) {
 		return nil
 	})
 }
+
+func TestActiveSubtreeReparentBlocksPrepareAndSpawnAndCancelUsesPersistedReplay(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Active `subtree-reparent:*` barrier MUST reject both PrepareConversationLocked and ExecuteSpawn
+	//    with `409 invalid-reparent { conversationId: parentID, reason: "reparent-recovery-pending" }`.
+	env := newCollabTestEnv(t, collabEnvOpts{})
+	env.setMainActive("t-main-rep")
+	if err := env.core.WithState(ctx, func(st *host.SessionState) error {
+		_, err := env.core.CommitWithTimelineLocked(st, []storage.Change{{
+			ID: records.SubtreeReparentKey("child-x"),
+			Value: records.SubtreeReparentRecord{
+				TargetID:          "child-x",
+				NewParentID:       "main",
+				NewDepth:          1,
+				NewRemainingDepth: 1,
+				Status:            records.SubtreeReparentReparenting,
+				UpdatedAt:         util.NowISO(),
+			},
+		}}, host.CommitOptions{})
+		return err
+	}); err != nil {
+		t.Fatalf("seed active subtree-reparent: %v", err)
+	}
+
+	_ = env.core.WithState(ctx, func(st *host.SessionState) error {
+		_, err := PrepareConversationLocked(st, CreateConversationOptions{
+			ConversationID: "blocked-create",
+			ParentID:       "main",
+			ProfileID:      "worker",
+		}, false, nil, nil)
+		se := assertServiceErrorCode(t, err, "invalid-reparent", 409)
+		if se.Details["conversationId"] != "main" || se.Details["reason"] != "reparent-recovery-pending" {
+			t.Fatalf("unexpected PrepareConversationLocked details: %#v", se.Details)
+		}
+		return nil
+	})
+
+	_, spawnErr := ExecuteSpawn(ctx, env.core, env.wg, nil, "main", "t-main-rep", "call-sp-rep", SpawnArgs{
+		ConversationID: "blocked-spawn",
+		ProfileID:      "worker",
+	})
+	seSp := assertServiceErrorCode(t, spawnErr, "invalid-reparent", 409)
+	if seSp.Details["conversationId"] != "main" || seSp.Details["reason"] != "reparent-recovery-pending" {
+		t.Fatalf("unexpected ExecuteSpawn details: %#v", seSp.Details)
+	}
+
+	// 2. Live cancel/terminate MUST classify dispatched running calls strictly from persisted `call.replay`
+	//    (NEVER re-reading host `def.Idempotent == true` for `"unsafe"` or legacy missing `replay`!).
+	envCancel := newCollabTestEnv(t, collabEnvOpts{})
+	envCancel.setMainActive("t-cancel-replay")
+	stamp := util.NowISO()
+	if err := envCancel.core.WithState(ctx, func(st *host.SessionState) error {
+		conv := st.GetConversation("main")
+		conv["messageCount"] = uint64(1)
+		// `echo_tool` is registered with Idempotent: true in newCollabTestEnv!
+		asstMsg := map[string]any{
+			"index": uint64(0), "role": "assistant", "content": "",
+			"turnId": "t-cancel-replay", "requestId": "req-1", "createdAt": stamp,
+			"toolCalls": []any{
+				map[string]any{"id": "c1", "callRef": "ref-unsafe", "name": "echo_tool", "arguments": `{}`},
+				map[string]any{"id": "c2", "callRef": "ref-legacy", "name": "echo_tool", "arguments": `{}`},
+				map[string]any{"id": "c3", "callRef": "ref-safe", "name": "echo_tool", "arguments": `{}`},
+			},
+		}
+		cUnsafe := map[string]any{
+			"callRef": "ref-unsafe", "callId": "c1", "conversationId": "main", "name": "echo_tool",
+			"status": "running", "replay": "unsafe", "dispatchStarted": true,
+			"turnId": "t-cancel-replay", "requestId": "req-1", "createdAt": stamp,
+		}
+		cLegacy := map[string]any{
+			"callRef": "ref-legacy", "callId": "c2", "conversationId": "main", "name": "echo_tool",
+			"status": "running", "dispatchStarted": true,
+			"turnId": "t-cancel-replay", "requestId": "req-1", "createdAt": stamp,
+		}
+		cSafe := map[string]any{
+			"callRef": "ref-safe", "callId": "c3", "conversationId": "main", "name": "echo_tool",
+			"status": "running", "replay": "safe", "dispatchStarted": true,
+			"turnId": "t-cancel-replay", "requestId": "req-1", "createdAt": stamp,
+		}
+		_, err := envCancel.core.CommitWithTimelineLocked(st, []storage.Change{
+			{ID: records.ConversationKey("main"), Value: conv},
+			{ID: records.MessageKey("main", 0), Value: asstMsg},
+			{ID: records.CallKey("ref-unsafe"), Value: cUnsafe},
+			{ID: records.CallKey("ref-legacy"), Value: cLegacy},
+			{ID: records.CallKey("ref-safe"), Value: cSafe},
+		}, host.CommitOptions{})
+		return err
+	}); err != nil {
+		t.Fatalf("seed running calls: %v", err)
+	}
+
+	if err := envCancel.core.WithState(ctx, func(st *host.SessionState) error {
+		if _, err := SettleConversationForStopLocked(envCancel.core, st, envCancel.wg, nil, "main", false, true, util.NowISO()); err != nil {
+			return err
+		}
+		checkCall := func(ref, wantCode string, wantUncertain bool) {
+			t.Helper()
+			raw, err := st.Journal.GetRecord(records.CallKey(ref))
+			if err != nil {
+				t.Fatalf("GetRecord(%s): %v", ref, err)
+			}
+			m, _ := raw.(map[string]any)
+			errObj, _ := m["error"].(map[string]any)
+			gotUnc, _ := m["effectUncertain"].(bool)
+			if strField(m, "status") != "failed" || strField(errObj, "code") != wantCode || gotUnc != wantUncertain {
+				t.Fatalf("call %s = status:%v code:%v uncertain:%v, want failed/%s/%v",
+					ref, m["status"], errObj["code"], gotUnc, wantCode, wantUncertain)
+			}
+		}
+		checkCall("ref-unsafe", "result-unknown", true)
+		checkCall("ref-legacy", "result-unknown", true)
+		checkCall("ref-safe", "cancelled", false)
+		return nil
+	}); err != nil {
+		t.Fatalf("SettleConversationForStopLocked: %v", err)
+	}
+}

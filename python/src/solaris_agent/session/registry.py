@@ -29,6 +29,7 @@ from ..runtime.execution.commit_batches import (
     _serialized_row_bytes,
     commit_bounded_changes,
 )
+from ..storage.journal_codec import MAX_RECORD_BYTES
 from ..surface.tool_pool import derive_child_tool_pool
 from ..util.ids import new_ref
 from ..util.json_copy import clone
@@ -188,6 +189,14 @@ class ConversationRegistry:
         )
 
         def _commit() -> str:
+            open_reparents = find_open_subtree_reparents(self._session._journal.records)
+            if open_reparents:
+                target_parent_id = parent_id if parent_id is not None else sorted(open_reparents)[0]
+                raise ServiceError(
+                    "invalid-reparent",
+                    409,
+                    {"conversationId": target_parent_id, "reason": "reparent-recovery-pending"},
+                )
             profile = self._session.get_profile(profile_id)
             if instruction_preset is not None:
                 if (
@@ -349,7 +358,11 @@ class ConversationRegistry:
 
         def _commit() -> dict[str, Any]:
             if find_open_subtree_reparents(self._session._journal.records):
-                raise ServiceError("session-busy", 409, {"reason": "subtree-reparent-pending"})
+                raise ServiceError(
+                    "invalid-reparent",
+                    409,
+                    {"conversationId": conversation_id, "reason": "reparent-recovery-pending"},
+                )
             target = self._session._peek_conversation(conversation_id)
             if target is None:
                 raise ServiceError("conversation-not-found", 404, {"conversationId": conversation_id})
@@ -440,28 +453,43 @@ class ConversationRegistry:
                     queue.append((child["conversationId"], upd["remainingDepth"], upd["depth"]))
 
             assert target_change is not None
-            all_changes = [target_change, *descendant_changes]
-            payload_cap = max(1, CLOSE_BATCH_CAP_BYTES - _TIMELINE_ENVELOPE_OVERHEAD_BYTES)
-            if _serialized_row_bytes(all_changes) <= payload_cap:
-                self._session.commit_changes(all_changes)
+            if not descendant_changes:
+                # Leaf conversation (single record): commit directly in ONE atomic batch
+                # without writing any subtree-reparent:* intent barrier.
+                self._session.commit_changes([target_change])
             else:
-                upd_target = updated_map[conversation_id]
-                intent_open = subtree_reparent_change(
-                    conversation_id,
-                    new_parent_id=new_parent_id,
-                    new_depth=upd_target["depth"],
-                    new_remaining_depth=upd_target["remainingDepth"],
-                    updated_at=stamp,
-                )
-                # Batch 1: atomically publish durable subtree-reparent barrier + moved root target.
-                self._session.commit_changes([intent_open, target_change])
-                # Batch 2..N: BFS descendant chunks (<= 512 KiB) + tombstone barrier on final batch.
-                commit_bounded_changes(
-                    self._session,
-                    descendant_changes,
-                    tail_changes=[subtree_reparent_clear_change(conversation_id)],
-                    emit_safe_point=False,
-                )
+                all_changes = [target_change, *descendant_changes]
+                payload_cap = max(1, CLOSE_BATCH_CAP_BYTES - _TIMELINE_ENVELOPE_OVERHEAD_BYTES)
+                if _serialized_row_bytes(all_changes) <= payload_cap:
+                    self._session.commit_changes(all_changes)
+                else:
+                    upd_target = updated_map[conversation_id]
+                    intent_open = subtree_reparent_change(
+                        conversation_id,
+                        new_parent_id=new_parent_id,
+                        new_depth=upd_target["depth"],
+                        new_remaining_depth=upd_target["remainingDepth"],
+                        updated_at=stamp,
+                    )
+                    single_row_safe_cap = max(
+                        1, MAX_RECORD_BYTES - _TIMELINE_ENVELOPE_OVERHEAD_BYTES
+                    )
+                    if _serialized_row_bytes([intent_open, target_change]) <= single_row_safe_cap:
+                        # Batch 1: atomically publish durable subtree-reparent barrier + moved root target.
+                        self._session.commit_changes([intent_open, target_change])
+                    else:
+                        # Oversized root target: split Batch 0 (barrier intent) and Batch 1 (target)
+                        # so every committed physical row stays strictly within MAX_RECORD_BYTES.
+                        self._session.commit_changes([intent_open])
+                        self._session.commit_changes([target_change])
+                    # Batch 2..N: BFS descendant chunks (<= 512 KiB; single large descendant owns its batch)
+                    # + tombstone barrier on final batch.
+                    commit_bounded_changes(
+                        self._session,
+                        descendant_changes,
+                        tail_changes=[subtree_reparent_clear_change(conversation_id)],
+                        emit_safe_point=False,
+                    )
             return clone(updated_map[conversation_id])
 
         res = await self._session.run_with_commit_lock(_commit)

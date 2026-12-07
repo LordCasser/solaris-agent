@@ -33,7 +33,7 @@ import {
 import { originalPrepared } from '../tools/arguments.js';
 import { storeEvidence } from '../tools/evidence.js';
 import { errorContent, projectedToolReceipt } from '../tools/projection.js';
-import { callChange, parseCall, type CallRecord } from '../tools/records.js';
+import { callChange, callReplayForDefinition, parseCall, type CallRecord } from '../tools/records.js';
 import { recheckDomainToolBeforeDispatch } from './boundary.js';
 import { createToolWatchdog } from './quotas.js';
 import { finalizeCancelledTurn } from './settle.js';
@@ -379,6 +379,8 @@ export function resumeDriverRecoveredPendingInteractions(
               continuation?: CallRecord['continuation'];
               error?: CallRecord['error'];
               dispatchStarted?: boolean;
+              replay?: 'safe' | 'unsafe';
+              effectUncertain?: boolean;
               parts?: readonly StoredMessagePart[];
             },
           ): Promise<void> => {
@@ -394,6 +396,8 @@ export function resumeDriverRecoveredPendingInteractions(
                 ...(extra?.parts === undefined ? {} : { receiptParts: extra.parts }),
                 receiptIsError: isError,
                 ...(extra?.dispatchStarted === undefined ? {} : { dispatchStarted: extra.dispatchStarted }),
+                ...(extra?.replay === undefined ? {} : { replay: extra.replay }),
+                ...(extra?.effectUncertain === true ? { effectUncertain: true } : {}),
                 ...(extra?.evidence === undefined ? {} : { evidence: extra.evidence }),
                 ...(extra?.continuation === undefined ? {} : { continuation: extra.continuation }),
                 ...(extra?.error === undefined ? {} : { error: extra.error }),
@@ -486,6 +490,7 @@ export function resumeDriverRecoveredPendingInteractions(
             releaseSlot = await acquireExecSlot(serialSet.has(call.name));
             let liveConv: ConversationRecord | undefined;
             let liveDef: ToolDefinition | undefined;
+            let effectiveReplay: 'safe' | 'unsafe' = call.replay ?? 'unsafe';
             let blocked = false;
             await ctx.host.runWithCommitLock(async () => {
               liveConv = ctx.host.getConversation(cid);
@@ -529,8 +534,9 @@ export function resumeDriverRecoveredPendingInteractions(
                 return;
               }
               liveDef = checked.def;
+              effectiveReplay = call.replay ?? callReplayForDefinition(liveDef);
               execLeaseBox.release = ctx.host.acquireToolLease(liveDef);
-              ctx.host.commitChanges([callChange({ ...call, dispatchStarted: true })]);
+              ctx.host.commitChanges([callChange({ ...call, dispatchStarted: true, replay: effectiveReplay })]);
             });
             releasePending();
             if (blocked || liveDef === undefined || liveConv === undefined) {
@@ -596,9 +602,10 @@ export function resumeDriverRecoveredPendingInteractions(
                 continuation: projected.continuation,
                 parts: projected.parts,
                 dispatchStarted: true,
+                replay: effectiveReplay,
               });
             } catch (err) {
-              const isUncertainCancel = !watchdog.timedOut() && signal.aborted && liveDef.idempotent !== true;
+              const isUncertainCancel = !watchdog.timedOut() && signal.aborted && effectiveReplay !== 'safe';
               const code = watchdog.timedOut()
                 ? 'tool-timeout'
                 : signal.aborted
@@ -616,6 +623,7 @@ export function resumeDriverRecoveredPendingInteractions(
               await commitSettled('failed', errorContent(code, msg), true, {
                 error: { code, message: msg, ...(isUncertainCancel ? { effectUncertain: true } : {}) },
                 dispatchStarted: true,
+                replay: effectiveReplay,
                 ...(isUncertainCancel ? { effectUncertain: true } : {}),
               });
             } finally {

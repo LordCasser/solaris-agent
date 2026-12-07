@@ -50,7 +50,7 @@ from ..tools.arguments import (
     select_message_tool_arguments,
 )
 from ..tools.evidence import has_own_persisted_artifacts, has_transferred_artifacts
-from ..tools.records import call_change
+from ..tools.records import call_change, resolve_call_replay
 
 _INLINE_RESPONSE_BODY_BYTES = 8192
 
@@ -803,6 +803,12 @@ async def execute_sampling_step(
         raw_args = sanitize_utf8(raw_args)
         oversized = is_oversized_raw_arguments(raw_args)
         persisted_raw = None if oversized else persist_raw_arguments(raw_args, host.artifacts_dir)
+        tdef = cur_assembled["by_name"].get(tc["name"])
+        call_replay = (
+            resolve_call_replay(None, tc["name"], tdef)
+            if tdef is not None
+            else "unsafe"
+        )
         batch_entries.append({
             "callRef": cref,
             "callId": tc["id"],
@@ -810,7 +816,8 @@ async def execute_sampling_step(
             "rawArguments": raw_args,
             "persistedRawArguments": persisted_raw,
             "isOversized": oversized,
-            "def": cur_assembled["by_name"].get(tc["name"]),
+            "def": tdef,
+            "replay": call_replay,
             "toolFingerprint": frozen_tool_fingerprints.get(tc["name"]),
         })
 
@@ -926,6 +933,7 @@ async def execute_sampling_step(
                 "prepared": None,
                 "status": "running",
                 "dispatchStarted": False,
+                "replay": e["replay"],
                 "turnId": turn_id,
                 "requestId": request_id,
                 "createdAt": stamp,

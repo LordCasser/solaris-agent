@@ -244,6 +244,7 @@ export function admitAskUser(env: BuiltinAdmissionEnv, entry: BatchEntry, rawPar
                   prepared: referencePrepared(askArgs, ctx.host.artifactsDir),
                   status: 'running',
                   dispatchStarted: true,
+                  replay: 'safe',
                   interactionId,
                   turnId,
                   requestId,

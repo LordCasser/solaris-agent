@@ -95,7 +95,7 @@ func (s *AgentServer) updateSurfaceInternal(
 		return surface.UpdateSurfaceResult{}, errors.NewService("skill-loader-managed", 409, "", nil)
 	}
 
-	if patch.HasToolGroups {
+	if patch.HasToolGroups || len(patch.ToolGroups) > 0 {
 		for _, gid := range slices.Sorted(maps.Keys(patch.ToolGroups)) {
 			if gid == definitions.DefaultToolGroup || !util.IsValidToolGroup(gid) {
 				return surface.UpdateSurfaceResult{}, errors.NewService("invalid-tool", 400, "", map[string]any{
@@ -309,12 +309,13 @@ func buildCandidateSurfaceSnapshot(
 	patch surface.UpdateSurfacePatch,
 ) (*surface.HostSurfaceSnapshot, error) {
 	nextProviders := oldSnap.Providers
-	if patch.HasProviders {
+	if patch.HasProviders || patch.Providers != nil {
 		nextProviders = patch.Providers
 	}
 
+	explicitProfiles := patch.HasProfiles || patch.Profiles != nil
 	var nextProfiles []*definitions.ProfileDefinition
-	if patch.HasProfiles {
+	if explicitProfiles {
 		nextProfiles = patch.Profiles
 	} else {
 		// Preserve oldSnap.FirstProfileID as element 0 so implicit defaultProfileId never shifts
@@ -350,8 +351,9 @@ func buildCandidateSurfaceSnapshot(
 		startupMCPTools = append(startupMCPTools, oldSnap.StartupMCPTools[name])
 	}
 
+	explicitStaticTools := patch.HasRegisteredTools || patch.RegisteredTools != nil
 	var nextStaticRegTools []*definitions.ToolDefinition
-	if patch.HasRegisteredTools {
+	if explicitStaticTools {
 		nextStaticRegTools = patch.RegisteredTools
 	} else {
 		nextStaticRegTools = make([]*definitions.ToolDefinition, 0, len(oldSnap.StaticRegisteredTools))
@@ -377,13 +379,16 @@ func buildCandidateSurfaceSnapshot(
 			Enabled:  &enabled,
 		}
 	}
-	if patch.HasToolGroups {
+	var explicitToolGroups map[string]struct{}
+	if patch.HasToolGroups || len(patch.ToolGroups) > 0 {
+		explicitToolGroups = make(map[string]struct{}, len(patch.ToolGroups))
 		for _, gid := range slices.Sorted(maps.Keys(patch.ToolGroups)) {
 			upd := patch.ToolGroups[gid]
 			if upd == nil {
 				delete(nextToolGroups, gid)
 			} else {
 				nextToolGroups[gid] = *upd
+				explicitToolGroups[gid] = struct{}{}
 			}
 		}
 	}
@@ -405,16 +410,19 @@ func buildCandidateSurfaceSnapshot(
 	}
 
 	return surface.BuildSurfaceSnapshot(surface.BuildSurfaceOptions{
-		Generation:            oldSnap.Generation,
-		Providers:             nextProviders,
-		Profiles:              nextProfiles,
-		DefaultProfileID:      nextDefaultProfileID,
-		StartupMCPTools:       startupMCPTools,
-		RegisteredTools:       nextStaticRegTools,
-		ToolGroups:            nextToolGroups,
-		Skills:                nextSkills,
-		WorkspaceInstructions: nextWorkspaceInstructions,
-		Prev:                  oldSnap,
+		Generation:                    oldSnap.Generation,
+		Providers:                     nextProviders,
+		Profiles:                      nextProfiles,
+		DefaultProfileID:              nextDefaultProfileID,
+		StartupMCPTools:               startupMCPTools,
+		RegisteredTools:               nextStaticRegTools,
+		ToolGroups:                    nextToolGroups,
+		Skills:                        nextSkills,
+		WorkspaceInstructions:         nextWorkspaceInstructions,
+		Prev:                          oldSnap,
+		ExplicitlySuppliedStaticTools: explicitStaticTools,
+		ExplicitlySuppliedToolGroups:  explicitToolGroups,
+		ExplicitlySuppliedProfiles:    explicitProfiles,
 	})
 }
 

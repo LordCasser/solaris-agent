@@ -173,6 +173,12 @@ impl ConversationRegistry {
         remaining_depth_cap: Option<u64>,
         allow_ask_user_override: Option<bool>,
     ) -> Result<Value> {
+        if !active_subtree_reparents(st.journal.working_set()).is_empty() {
+            return Err(Error::new("invalid-reparent", 409).with_details(json!({
+                "conversationId": opts.parent_id,
+                "reason": "reparent-recovery-pending",
+            })));
+        }
         if let Some(ref m) = opts.metadata
             && (!m.is_object() || m.to_string().len() > 16_384)
         {
@@ -474,11 +480,6 @@ impl ConversationRegistry {
         self.session.ensure_compatible()?;
 
         let cid = self.session.with_state(|st| -> Result<String> {
-            let surface_snap = self.session.surface_snapshot();
-            let profile = surface_snap.profiles.get(&opts.profile_id).ok_or_else(|| {
-                Error::new("profile-not-found", 404)
-                    .with_details(json!({"profileId": opts.profile_id}))
-            })?;
             let conv_rec = self.prepare_conversation_locked(
                 st,
                 &opts,
@@ -486,6 +487,11 @@ impl ConversationRegistry {
                 None,
                 None,
             )?;
+            let surface_snap = self.session.surface_snapshot();
+            let profile = surface_snap.profiles.get(&opts.profile_id).ok_or_else(|| {
+                Error::new("profile-not-found", 404)
+                    .with_details(json!({"profileId": opts.profile_id}))
+            })?;
             let cid = conv_rec["conversationId"]
                 .as_str()
                 .unwrap_or_default()

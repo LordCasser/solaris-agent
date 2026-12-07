@@ -1055,5 +1055,110 @@ func TestServerInspectionIsolationAndClosedGuards(t *testing.T) {
 	assertServerClosed("UpdateSurface", err)
 }
 
+type blockingCloseMCPClient struct {
+	fakeMCPClient
+	entered  chan struct{}
+	release  chan struct{}
+	finished *atomic.Bool
+}
+
+func (c *blockingCloseMCPClient) Close(context.Context) error {
+	close(c.entered)
+	<-c.release
+	c.finished.Store(true)
+	return nil
+}
+
+func TestAgentServerCloseCancelFirstCallerSecondWaitsForFullTeardown(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+
+	// Create a server with a blocking MCP connection close so teardown stays in progress
+	// across the first caller's context cancellation.
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var closeFinished atomic.Bool
+
+	opts := baseServerOptions(t, dataDir)
+	srv, err := CreateAgentServer(ctx, opts)
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	srv.mcpMu.Lock()
+	srv.mcpConnections = append(srv.mcpConnections, &definitions.MCPConnection{
+		ServerID: "slow-close",
+		Client: &blockingCloseMCPClient{
+			entered:  closeEntered,
+			release:  releaseClose,
+			finished: &closeFinished,
+		},
+	})
+	srv.mcpMu.Unlock()
+
+	// 1. First caller passes a short cancellable context -> MUST return 499 cancelled promptly
+	//    while teardown continues in the background without releasing the lock prematurely!
+	cancelCtx, cancel := context.WithCancel(ctx)
+	firstErrCh := make(chan error, 1)
+	go func() {
+		firstErrCh <- srv.Close(cancelCtx)
+	}()
+
+	select {
+	case <-closeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for executeClose to begin")
+	}
+	cancel()
+
+	select {
+	case firstErr := <-firstErrCh:
+		if se, ok := errors.AsServiceError(firstErr); !ok || se.Code != "cancelled" || se.Status != 499 {
+			t.Fatalf("first cancelled Close err = %v, want 499 cancelled", firstErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first Close did not unblock promptly after ctx cancellation")
+	}
+
+	if closeFinished.Load() {
+		t.Fatal("teardown finished before releaseClose")
+	}
+
+	// 2. Second caller calls Close(context.Background()) -> MUST wait until full teardown
+	//    and volume lock release complete!
+	secondErrCh := make(chan error, 1)
+	go func() {
+		secondErrCh <- srv.Close(context.Background())
+	}()
+
+	select {
+	case err := <-secondErrCh:
+		t.Fatalf("second Close returned prematurely before teardown finished: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseClose)
+
+	select {
+	case secondErr := <-secondErrCh:
+		if secondErr != nil {
+			t.Fatalf("second Close(context.Background()) returned error: %v", secondErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("second Close did not complete after releaseClose")
+	}
+	if !closeFinished.Load() {
+		t.Fatal("expected full teardown to finish before second Close returned")
+	}
+
+	// 3. Volume lock MUST be fully released: opening a new server on the same dataDir succeeds!
+	srv2, err := CreateAgentServer(ctx, baseServerOptions(t, dataDir))
+	if err != nil {
+		t.Fatalf("reopen CreateAgentServer after second Close failed (lock leaked?): %v", err)
+	}
+	if err := srv2.Close(context.Background()); err != nil {
+		t.Fatalf("srv2.Close: %v", err)
+	}
+}
+
 // Keep util referenced if needed for future helpers.
 var _ = util.NewUUID

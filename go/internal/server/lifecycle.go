@@ -615,31 +615,39 @@ func (s *AgentServer) Close(ctx context.Context) error {
 	}
 
 	s.closeMu.Lock()
-	if s.closeStarted {
-		done := s.closeDone
-		s.closeMu.Unlock()
-		select {
-		case <-done:
+	if !s.closeStarted {
+		s.closeStarted = true
+		done := make(chan struct{})
+		s.closeDone = done
+		go func() {
+			err := s.executeClose()
 			s.closeMu.Lock()
-			err := s.closeErr
+			s.closeErr = err
+			close(done)
 			s.closeMu.Unlock()
-			return err
-		case <-ctx.Done():
-			return cancelledError(ctx.Err())
-		}
+		}()
 	}
-	s.closeStarted = true
-	done := make(chan struct{})
-	s.closeDone = done
+	done := s.closeDone
 	s.closeMu.Unlock()
 
-	err := s.executeClose()
+	select {
+	case <-done:
+		s.closeMu.Lock()
+		err := s.closeErr
+		s.closeMu.Unlock()
+		return err
+	default:
+	}
 
-	s.closeMu.Lock()
-	s.closeErr = err
-	close(done)
-	s.closeMu.Unlock()
-	return err
+	select {
+	case <-done:
+		s.closeMu.Lock()
+		err := s.closeErr
+		s.closeMu.Unlock()
+		return err
+	case <-ctx.Done():
+		return cancelledError(ctx.Err())
+	}
 }
 
 func (s *AgentServer) executeClose() error {

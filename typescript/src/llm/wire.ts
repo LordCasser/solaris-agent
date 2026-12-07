@@ -29,8 +29,8 @@ export const STREAM_CHUNK = 8192;
 export const MAX_TOOL_CALLS = 64;
 /** A 2xx body that is not SSE is classified from at most this many bytes. */
 export const NON_SSE_LIMIT = 64 * 1024;
-/** Non-2xx error bodies are sampled up to this many bytes to inspect safe error codes. */
-const NON_OK_ERROR_BODY_LIMIT = 8192;
+/** Non-2xx error bodies are sampled up to 64 KiB to inspect structured error envelopes safely. */
+const NON_OK_ERROR_BODY_LIMIT = 64 * 1024;
 
 const MIB = 1024 * 1024;
 /** Semantic output is sized from the declaration and stays within 1–8 MiB. */
@@ -288,6 +288,24 @@ function decodeValidUtf8Prefix(sample: Buffer): { readonly text: string; readonl
       complete: false,
     };
   }
+}
+
+function contentTypeEssence(header: string | null): string {
+  if (header === null) return '';
+  const split = header.indexOf(';');
+  return toAsciiLowerCase((split === -1 ? header : header.slice(0, split)).trim());
+}
+
+function isJsonLikeNonOkBody(contentType: string | null, decodedText: string): boolean {
+  const essence = contentTypeEssence(contentType);
+  if (essence === 'application/json' || essence.endsWith('+json')) return true;
+  const trimmed = decodedText.trimStart();
+  return trimmed.startsWith('{') || trimmed.startsWith('[');
+}
+
+function isHtmlNonOkBody(contentType: string | null, trimmedText: string): boolean {
+  if (contentTypeEssence(contentType) === 'text/html') return true;
+  return startsWithAsciiIgnoreCase(trimmedText, '<!doctype') || startsWithAsciiIgnoreCase(trimmedText, '<html');
 }
 
 function plainTextUpstream(decoded: string): UpstreamDiagnostic | undefined {
@@ -792,13 +810,19 @@ export async function openSseResponse(
               upstream = extractUpstream(extracted.obj, extracted.isFlatEnvelope);
             }
           } else {
-            if (
-              (response.status === 400 || response.status === 413)
-              && matchesContextOverflowPhrase(decoded.text)
-            ) {
-              code = 'context_overflow';
+            const contentType = response.headers.get('content-type');
+            if (!isJsonLikeNonOkBody(contentType, decoded.text)) {
+              const trimmed = decoded.text.trim();
+              if (trimmed.length > 0 && !isHtmlNonOkBody(contentType, trimmed)) {
+                if (
+                  (response.status === 400 || response.status === 413)
+                  && matchesContextOverflowPhrase(trimmed)
+                ) {
+                  code = 'context_overflow';
+                }
+                upstream = plainTextUpstream(trimmed);
+              }
             }
-            upstream = plainTextUpstream(decoded.text);
           }
         }
       }

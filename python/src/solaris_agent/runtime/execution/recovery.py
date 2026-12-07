@@ -47,11 +47,12 @@ from ..collaboration.settlement import (
     build_turn_terminal_delegation_settlements,
 )
 from ..interaction import (
+    approval_denied_receipt,
     approval_timeout_receipt,
     ask_user_fail_timeout_receipt,
     ask_user_timeout_receipt,
 )
-from ..tools.records import call_change, error_content, is_call_idempotent
+from ..tools.records import call_change, error_content, is_persisted_call_replay_safe
 from .commit_batches import commit_bounded_changes, commit_bounded_settlement_batches
 
 
@@ -376,12 +377,22 @@ async def recover_session(host: Any) -> dict[str, Any]:
             iid = val.get("interactionId")
             if iid and iid in unexpired_by_id:
                 continue
+            resolved_inter: dict[str, Any] | None = None
             if iid and call_cid not in closed_cids_on_disk:
-                call_conv = host._journal.records.get(f"conversation:{call_cid}") if isinstance(call_cid, str) else None
-                if isinstance(call_conv, dict) and call_conv.get("lifecycle") == "paused":
-                    settled_inter = host._journal.records.get(f"interaction:{iid}")
-                    if isinstance(settled_inter, dict) and settled_inter.get("status") == "resolved":
-                        continue
+                settled_inter = host._journal.records.get(f"interaction:{iid}")
+                if isinstance(settled_inter, dict) and settled_inter.get("status") == "resolved":
+                    call_conv = (
+                        host._journal.records.get(f"conversation:{call_cid}")
+                        if isinstance(call_cid, str)
+                        else None
+                    )
+                    if isinstance(call_conv, dict) and call_conv.get("lifecycle") == "paused":
+                        if not (
+                            settled_inter.get("kind") == "tool_approval"
+                            and bool(val.get("dispatchStarted", False))
+                        ):
+                            continue
+                    resolved_inter = settled_inter
             if iid and iid in cancelled_closed_inter_ids:
                 c_inter = cancelled_closed_inter_ids[iid]
                 if c_inter.get("kind") == "tool_approval":
@@ -432,6 +443,38 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         ),
                         "finishedAt": stamp,
                     }
+            elif resolved_inter is not None and resolved_inter.get("kind") == "ask_user":
+                res_obj = resolved_inter.get("resolution")
+                res_payload = {
+                    "status": "answered",
+                    "interactionId": iid,
+                    **(res_obj if isinstance(res_obj, dict) else {}),
+                }
+                upd_call = {
+                    **val,
+                    "status": "succeeded",
+                    "receiptContent": json.dumps(res_payload, ensure_ascii=False, separators=(",", ":")),
+                    "receiptIsError": False,
+                    "evidence": {"value": res_payload},
+                    "finishedAt": stamp,
+                }
+                upd_call.pop("error", None)
+            elif (
+                resolved_inter is not None
+                and resolved_inter.get("kind") == "tool_approval"
+                and isinstance(resolved_inter.get("resolution"), dict)
+                and resolved_inter["resolution"].get("approved") is False
+            ):
+                res_obj = resolved_inter["resolution"]
+                reason = res_obj.get("reason") if isinstance(res_obj.get("reason"), str) else None
+                upd_call = {
+                    **val,
+                    "status": "failed",
+                    "error": {"code": "approval-denied", **({"message": reason} if reason else {})},
+                    "receiptContent": approval_denied_receipt(reason),
+                    "receiptIsError": True,
+                    "finishedAt": stamp,
+                }
             else:
                 dispatched = bool(val.get("dispatchStarted", False))
                 if not dispatched:
@@ -445,7 +488,7 @@ async def recover_session(host: Any) -> dict[str, Any]:
                         "receiptIsError": True,
                         "finishedAt": stamp,
                     }
-                elif is_call_idempotent(host._surface, val.get("name", "")):
+                elif is_persisted_call_replay_safe(val):
                     upd_call = {
                         **val,
                         "status": "failed",

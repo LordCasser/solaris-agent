@@ -20,7 +20,7 @@ use crate::runtime::scheduler::turn_scheduler::{LaneMode, ScheduledCall};
 use crate::runtime::tools::arguments::resolve_prepared_reference;
 use crate::runtime::tools::evidence::store_evidence;
 use crate::runtime::tools::projection::projected_content;
-use crate::runtime::tools::records::{call_change, error_content};
+use crate::runtime::tools::records::{call_change, error_content, resolve_call_replay};
 use crate::surface::{HostSurfaceSnapshot, tool_exec_addr};
 use crate::util::time::now;
 
@@ -325,6 +325,10 @@ impl ConversationTurnDriver {
                                 DispatchCheckResult::Allowed(live_tdef) => {
                                     let mut upd = call_run.clone();
                                     upd["dispatchStarted"] = json!(true);
+                                    upd["replay"] = json!(resolve_call_replay(
+                                        &live_tdef.name,
+                                        Some(&live_tdef),
+                                    ));
                                     st.commit_changes(&[call_change(upd)])?;
                                     let inflight = drv_run
                                         .core

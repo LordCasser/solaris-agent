@@ -14,6 +14,6 @@
 | [projection.rs](projection.rs) | 工具结果与技能溢出面向模型动态投影（按 `effective_limit` 与 `serialized_inner_json_bytes` 门控、`to_model_parts` 附带图片持久化时将文本预算减半 `(effective_limit / 2).max(1_024)`、`p1.` 二分截断预览携带 `"limit": effective_limit`，以及 `format_skill_overflow_receipt` 动态预算含 `min_preview_budget = 512.min(effective_limit / 4)` 资源截断预览） |
 | [image_artifact.rs](image_artifact.rs) | 多模态图像魔数校验（PNG/JPEG/WebP/GIF）、20 MiB 上限、`> 8 KiB` 原子落盘 `<sha256>.bin`、模型视觉模态判定，并从 L2 `llm::estimate::DEFAULT_VISION_FALLBACK_TOKENS` 引用视觉回退预算常量 |
 | [schema.rs](schema.rs) | 工具 JSON Schema 参数递归校验器 `argument_violation` |
-| [records.rs](records.rs) | `call:<ref>` 持久化变更构造、经 UTF-8 二分硬限 `<= ERROR_CONTENT_MAX_BYTES`（`8_192` 序列化内字节）的规范错误文本 `error_content` / `bounded_error_receipt_and_record`（快慢双路径恒保 `code <= 256` 序列化 UTF-8 字节，先二分截断 `message` 再退化 `details`）与调度终态序号计算 |
+| [records.rs](records.rs) | `call:<ref>` 持久化变更构造、内置系统工具与持久化重放安全判定原语（`is_builtin_system_tool_name`/`resolve_call_replay`/`is_persisted_call_replay_safe`，严格仅读持久化 `call.replay`，遗留记录除内置系统工具外一律保守判非安全）、经 UTF-8 二分硬限 `<= ERROR_CONTENT_MAX_BYTES`（`8_192` 序列化内字节）的规范错误文本 `error_content` / `bounded_error_receipt_and_record`（快慢双路径恒保 `code <= 256` 序列化 UTF-8 字节，先二分截断 `message` 再退化 `details`）与调度终态序号计算 |
 | [submit_turn_output.rs](submit_turn_output.rs) | `CompletionPolicy::Strict` 下 Lane 5 独占 `submit_turn_output` 工具定义、Schema 与自定义 `validate` 回调求值 |
 | [mcp.rs](mcp.rs) | 重导出 L1 `definitions::mcp_tool` 契约类型并在 `#[cfg(feature = "mcp")]` 下编译基于 `rmcp` 的 stdio 客户端（`connect_stdio_mcp`、RAII `InflightGuard` 与有界 250 ms 关闭排空） |

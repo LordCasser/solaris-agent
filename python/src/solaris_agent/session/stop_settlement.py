@@ -31,7 +31,7 @@ from ..runtime.collaboration.settlement import (
     build_turn_terminal_delegation_settlements,
 )
 from ..runtime.execution.commit_batches import commit_bounded_settlement_batches
-from ..runtime.tools.records import call_change, error_content, is_call_idempotent
+from ..runtime.tools.records import call_change, error_content, is_persisted_call_replay_safe
 from ..util.json_copy import clone
 from ..util.time import now
 from .directive_validate import canonical_directive_fingerprint
@@ -215,7 +215,7 @@ def collect_conversation_stop_settlement_locked(
                     "receiptIsError": True,
                     "finishedAt": stamp,
                 }
-            elif is_call_idempotent(session._surface, val.get("name", "")):
+            elif is_persisted_call_replay_safe(val):
                 rc = error_content("cancelled", "Conversation was cancelled.")
                 settled_calls[val["callRef"]] = {
                     **val,

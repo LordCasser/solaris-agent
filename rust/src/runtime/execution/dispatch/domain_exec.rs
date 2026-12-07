@@ -15,7 +15,7 @@ use crate::runtime::execution::quotas::ToolWatchdog;
 use crate::runtime::scheduler::background::ForegroundOutcome;
 use crate::runtime::tools::evidence::store_evidence;
 use crate::runtime::tools::projection::projected_content;
-use crate::runtime::tools::records::{call_change, error_content};
+use crate::runtime::tools::records::{call_change, error_content, resolve_call_replay};
 use crate::surface::{HostSurfaceSnapshot, tool_exec_addr};
 
 use crate::runtime::execution::turn_driver::{
@@ -98,6 +98,7 @@ impl ConversationTurnDriver {
                     )));
                 }
                 DispatchCheckResult::Allowed(live_tdef) => {
+                    let replay = resolve_call_replay(&live_tdef.name, Some(&live_tdef));
                     let mut base = st
                         .journal
                         .get_record(&format!("call:{}", entry.call_ref))?
@@ -110,12 +111,14 @@ impl ConversationTurnDriver {
                                 "name": entry.name,
                                 "rawArguments": entry.persisted_raw_arguments,
                                 "status": "running",
+                                "replay": replay,
                                 "turnId": turn_id,
                                 "requestId": request_id,
                             })
                         });
                     base["prepared"] = persisted_prepared.clone();
                     base["dispatchStarted"] = json!(true);
+                    base["replay"] = json!(replay);
                     st.commit_changes(&[call_change(base)])?;
                     let inflight_guard = self
                         .core

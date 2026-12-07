@@ -58,7 +58,13 @@ from .image_artifact import (
 )
 from .mcp_tool import McpToolSource, convert_face, define_mcp_tools
 from .projection import build_skill_overflow_preview, projected_content
-from .records import call_change, error_content, next_schedule_terminal_order
+from .records import (
+    call_change,
+    error_content,
+    is_persisted_call_replay_safe,
+    next_schedule_terminal_order,
+    resolve_call_replay,
+)
 from .schema import argument_violation
 from .submit_turn_output import (
     SUBMIT_TURN_OUTPUT_NAME,
@@ -107,6 +113,7 @@ __all__ = [
     "has_own_persisted_artifacts",
     "has_transferred_artifacts",
     "is_oversized_raw_arguments",
+    "is_persisted_call_replay_safe",
     "load_binary_artifact",
     "load_evidence_value",
     "minimal_argument_summary",
@@ -119,6 +126,7 @@ __all__ = [
     "projected_content",
     "read_artifact_page",
     "reference_prepared",
+    "resolve_call_replay",
     "resolve_prepared_reference",
     "resolve_session_artifact_producer",
     "select_message_tool_arguments",

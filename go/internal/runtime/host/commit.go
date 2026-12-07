@@ -745,18 +745,22 @@ func (c *SessionCore) CommitBoundedSettlementLocked(
 }
 
 // CommitBoundedReparentLocked commits a subtree reparent as ONE atomic batch whenever the
-// serialized root + descendant changes fit within `BoundedSettlementChunkBytes - BoundedSettlementOverheadReserve`
-// (writing zero `subtree-reparent:*` records), or otherwise commits deterministic recoverable
-// `<= 512 KiB` chunks inside the caller's single SessionCore.mu hold:
-//   - Batch 1: `subtree-reparent:<targetId>` (`status: "reparenting"`) + `conversation:<targetId>`
-//   - Batch 2..N-1: BFS-ordered descendant `conversation:<cid>` chunks (`<= payloadBudget`)
-//   - Final Batch: final descendant chunk + tombstone `subtree-reparent:<targetId> = nil`
+// target is a leaf (`len(descendantChanges) == 0`, NEVER writing `subtree-reparent:*`) OR
+// `rootChange + descendantChanges` fits within `BoundedSettlementChunkBytes - BoundedSettlementOverheadReserve`.
+// Otherwise, commits recoverable `<= 512 KiB` chunks inside the caller's single SessionCore.mu hold:
+//   - If `[intent, rootChange]` fits within `storage.MaxRecordBytes - BoundedSettlementOverheadReserve`:
+//     Batch 1 commits `subtree-reparent:<targetId>` (`status: "reparenting"`) + `conversation:<targetId>`.
+//     Otherwise: Batch 0 commits `[intent]` and Batch 1 commits `[rootChange]`.
+//   - Batch 2..N-1: BFS-ordered descendant `conversation:<cid>` chunks (`<= payloadBudget`; a single
+//     legitimate descendant `> 512 KiB` and `< 1 MiB` occupies its own chunk cleanly).
+//   - Final Batch: final descendant chunk (when fitting `<= payloadBudget`) + tombstone `subtree-reparent:<targetId> = nil`.
 func (c *SessionCore) CommitBoundedReparentLocked(
 	st *SessionState,
 	targetID string,
 	newParentID string,
 	newDepth uint64,
 	newRemainingDepth uint64,
+	newMaxDepthCeiling uint64,
 	updatedAt string,
 	rootChange storage.Change,
 	descendantChanges []storage.Change,
@@ -764,7 +768,10 @@ func (c *SessionCore) CommitBoundedReparentLocked(
 	if st == nil || st.Journal == nil {
 		return nil, errors.NewService("session-closed", 503, "", nil)
 	}
-	const payloadBudget = BoundedSettlementChunkBytes - BoundedSettlementOverheadReserve
+	const (
+		payloadBudget      = BoundedSettlementChunkBytes - BoundedSettlementOverheadReserve
+		singleRowSafeLimit = storage.MaxRecordBytes - BoundedSettlementOverheadReserve
+	)
 
 	rootBytes, err := serializedChangeBytes(rootChange)
 	if err != nil {
@@ -774,7 +781,7 @@ func (c *SessionCore) CommitBoundedReparentLocked(
 	if err != nil {
 		return nil, err
 	}
-	if rootBytes+descBytes <= payloadBudget {
+	if len(descendantChanges) == 0 || rootBytes+descBytes <= payloadBudget {
 		single := make([]storage.Change, 0, 1+len(descendantChanges))
 		single = append(single, rootChange)
 		single = append(single, descendantChanges...)
@@ -785,7 +792,8 @@ func (c *SessionCore) CommitBoundedReparentLocked(
 		return []*storage.CommitBatch{batch}, nil
 	}
 
-	// Batch 1: atomically commit durable `subtree-reparent:<targetId>` barrier + moved root.
+	// Non-leaf chunked reparent: persist durable `subtree-reparent:<targetId>` barrier + moved root.
+	ceilCopy := newMaxDepthCeiling
 	intentCh := storage.Change{
 		ID: records.SubtreeReparentKey(targetID),
 		Value: records.SubtreeReparentRecord{
@@ -793,15 +801,36 @@ func (c *SessionCore) CommitBoundedReparentLocked(
 			NewParentID:       newParentID,
 			NewDepth:          newDepth,
 			NewRemainingDepth: newRemainingDepth,
+			MaxDepthCeiling:   &ceilCopy,
 			Status:            records.SubtreeReparentReparenting,
 			UpdatedAt:         updatedAt,
 		},
 	}
-	batch1, err := c.CommitWithTimelineLocked(st, []storage.Change{intentCh, rootChange}, CommitOptions{})
+	intentBytes, err := serializedChangeBytes(intentCh)
 	if err != nil {
 		return nil, err
 	}
-	batches := []*storage.CommitBatch{batch1}
+
+	var batches []*storage.CommitBatch
+	if intentBytes+rootBytes <= singleRowSafeLimit {
+		batch1, err := c.CommitWithTimelineLocked(st, []storage.Change{intentCh, rootChange}, CommitOptions{})
+		if err != nil {
+			return nil, err
+		}
+		batches = append(batches, batch1)
+	} else {
+		// Split Batch 0 `[intent]` -> Batch 1 `[rootChange]` when combined row would exceed single-row safe cap.
+		batch0, err := c.CommitWithTimelineLocked(st, []storage.Change{intentCh}, CommitOptions{})
+		if err != nil {
+			return nil, err
+		}
+		batches = append(batches, batch0)
+		batch1, err := c.CommitWithTimelineLocked(st, []storage.Change{rootChange}, CommitOptions{})
+		if err != nil {
+			return batches, err
+		}
+		batches = append(batches, batch1)
+	}
 
 	// Batch 2..N: BFS-ordered descendant chunks (`<= payloadBudget`) + tombstone on final batch.
 	var chunks [][]storage.Change
@@ -1335,15 +1364,51 @@ func syncSessionOverridesFromBatch(st *SessionState, batch *storage.CommitBatch)
 		return
 	}
 	for _, ch := range batch.Changes {
-		if ch.ID != records.SessionOverridesKey {
-			continue
-		}
-		if obj, ok := ch.Value.(map[string]any); ok && obj != nil {
-			if parsed, err := parseSessionOverridesRecord(obj); err == nil {
-				st.SessionOverrides = parsed
+		switch ch.ID {
+		case records.SessionOverridesKey:
+			if obj, ok := ch.Value.(map[string]any); ok && obj != nil {
+				if parsed, err := parseSessionOverridesRecord(obj); err == nil {
+					st.SessionOverrides = parsed
+				}
+			} else if ch.Value == nil {
+				st.SessionOverrides = nil
 			}
-		} else if ch.Value == nil {
-			st.SessionOverrides = nil
+		case records.SessionMetaKey:
+			syncLimitOverridesFromSessionMeta(st, ch.Value)
+		}
+	}
+}
+
+func syncLimitOverridesFromSessionMeta(st *SessionState, val any) {
+	if st == nil || val == nil {
+		return
+	}
+	obj, ok := normalizeOverlayValue(val).(map[string]any)
+	if !ok || obj == nil {
+		return
+	}
+	lo, hasLO := obj["limitOverrides"].(map[string]any)
+	rawMax, hasMax := obj["maxSessionTokens"]
+	if !hasLO && !hasMax {
+		return
+	}
+	st.EnsureMapsInitialized()
+	if hasLO {
+		for k, v := range lo {
+			if v == nil && k == "maxSessionTokens" {
+				st.LimitOverrides[k] = nil
+			} else if n, valid := util.ParseSafeNonNegInt(v); valid {
+				cp := n
+				st.LimitOverrides[k] = &cp
+			}
+		}
+	}
+	if hasMax {
+		if rawMax == nil {
+			st.LimitOverrides["maxSessionTokens"] = nil
+		} else if n, valid := util.ParseSafeNonNegInt(rawMax); valid {
+			cp := n
+			st.LimitOverrides["maxSessionTokens"] = &cp
 		}
 	}
 }

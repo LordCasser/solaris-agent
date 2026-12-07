@@ -252,6 +252,7 @@ export async function executeSurfaceUpdate(
           skills: nextSkillsInput,
           workspaceInstructions: nextWorkspaceInstructions,
           replacedCoreTools: patch.registeredTools !== undefined,
+          prevAllTools: prevSurface.allTools,
         });
 
         // Active-branch referential integrity checks across ALL open sessions BEFORE any mutation.

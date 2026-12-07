@@ -83,25 +83,27 @@ type RetiredToolTarget struct {
 }
 
 type toolCallableIdentity struct {
-	execToken     uint64
-	sourcePtr     uintptr
-	selfPtr       uintptr
-	executePC     uintptr
-	parsePC       uintptr
-	toModelPC     uintptr
-	toModelParts  uintptr
-	dynApprovalPC uintptr
-	approvalPol   definitions.ApprovalPolicy
+	execToken            uint64
+	sourcePtr            uintptr
+	selfPtr              uintptr
+	executePC            uintptr
+	parsePC              uintptr
+	toModelPC            uintptr
+	toModelParts         uintptr
+	dynApprovalPC        uintptr
+	approvalPol          definitions.ApprovalPolicy
+	forcedCallbackUpdate bool
 }
 
 type profileCallableIdentity struct {
-	sourcePtr      uintptr
-	selfPtr        uintptr
-	validatePC     uintptr
-	onBeforeSettle uintptr
-	settlePresets  map[string]uintptr
-	dynApprovalPC  uintptr
-	approvalPol    definitions.ApprovalPolicy
+	sourcePtr            uintptr
+	selfPtr              uintptr
+	validatePC           uintptr
+	onBeforeSettle       uintptr
+	settlePresets        map[string]uintptr
+	dynApprovalPC        uintptr
+	approvalPol          definitions.ApprovalPolicy
+	forcedCallbackUpdate bool
 }
 
 // HostSurfaceSnapshot is the immutable, validated, versioned snapshot of an AgentServer's host surface.
@@ -339,6 +341,20 @@ type BuildSurfaceOptions struct {
 	WorkspaceInstructions *string
 	// Prev is optional; when supplied, unchanged tools preserve their prior execToken across generations.
 	Prev *HostSurfaceSnapshot
+
+	// ExplicitlySuppliedStaticTools, when true, marks RegisteredTools as explicitly supplied in
+	// an UpdateSurface patch (rather than carried over unchanged from Prev). Tools carrying any
+	// non-nil callback function are treated as callable updates even if the caller reused the
+	// same *ToolDefinition struct pointer and swapped a bound-method callback with the same PC.
+	ExplicitlySuppliedStaticTools bool
+
+	// ExplicitlySuppliedToolGroups lists dynamic group IDs explicitly supplied in an UpdateSurface
+	// patch (rather than carried over unchanged from Prev).
+	ExplicitlySuppliedToolGroups map[string]struct{}
+
+	// ExplicitlySuppliedProfiles, when true, marks Profiles as explicitly supplied in an
+	// UpdateSurface patch (rather than carried over unchanged from Prev).
+	ExplicitlySuppliedProfiles bool
 }
 
 // BuildSurfaceSnapshot strictly validates providers, core & dynamic tools, skills, profiles, and
@@ -403,7 +419,7 @@ func BuildSurfaceSnapshot(opts BuildSurfaceOptions) (*HostSurfaceSnapshot, error
 	normStaticReg := make(map[string]*definitions.ToolDefinition)
 	toolCallables := make(map[string]toolCallableIdentity)
 
-	registerCore := func(raw *definitions.ToolDefinition, defaultKind string, target map[string]*definitions.ToolDefinition) error {
+	registerCore := func(raw *definitions.ToolDefinition, defaultKind string, target map[string]*definitions.ToolDefinition, explicitlySupplied bool) error {
 		if err := validateDomainToolBasics(raw); err != nil {
 			return err
 		}
@@ -421,6 +437,20 @@ func BuildSurfaceSnapshot(opts BuildSurfaceOptions) (*HostSurfaceSnapshot, error
 				"incomingGroup": definitions.DefaultToolGroup,
 			})
 		}
+		if !explicitlySupplied && opts.Prev != nil {
+			if prevDef, ok := opts.Prev.RegisteredTools[raw.Name]; ok && prevDef == raw {
+				if prevID, hasID := opts.Prev.toolCallables[raw.Name]; hasID {
+					toolGroupOwner[prevDef.Name] = definitions.DefaultToolGroup
+					target[prevDef.Name] = prevDef
+					coreTools[prevDef.Name] = prevDef
+					allTools[prevDef.Name] = prevDef
+					preserved := prevID
+					preserved.forcedCallbackUpdate = false
+					toolCallables[prevDef.Name] = preserved
+					return nil
+				}
+			}
+		}
 		cloned := CloneTool(raw)
 		cloned.Group = definitions.DefaultToolGroup
 		if cloned.Kind == "" {
@@ -430,17 +460,17 @@ func BuildSurfaceSnapshot(opts BuildSurfaceOptions) (*HostSurfaceSnapshot, error
 		target[cloned.Name] = cloned
 		coreTools[cloned.Name] = cloned
 		allTools[cloned.Name] = cloned
-		toolCallables[cloned.Name] = buildToolCallableIdentity(raw, cloned, opts.Prev)
+		toolCallables[cloned.Name] = buildToolCallableIdentity(raw, cloned, opts.Prev, explicitlySupplied)
 		return nil
 	}
 
 	for _, t := range opts.StartupMCPTools {
-		if err := registerCore(t, "mcp", normStartupMCP); err != nil {
+		if err := registerCore(t, "mcp", normStartupMCP, false); err != nil {
 			return nil, err
 		}
 	}
 	for _, t := range opts.RegisteredTools {
-		if err := registerCore(t, definitions.DefaultToolKind, normStaticReg); err != nil {
+		if err := registerCore(t, definitions.DefaultToolKind, normStaticReg, opts.ExplicitlySuppliedStaticTools); err != nil {
 			return nil, err
 		}
 	}
@@ -507,6 +537,7 @@ func BuildSurfaceSnapshot(opts BuildSurfaceOptions) (*HostSurfaceSnapshot, error
 			resolvedKind = cmp.Or(inferred, definitions.DefaultToolKind)
 		}
 
+		_, groupExplicit := opts.ExplicitlySuppliedToolGroups[groupID]
 		grpTools := make(map[string]*definitions.ToolDefinition, len(upd.Tools))
 		for _, t := range upd.Tools {
 			if t.Group != "" && t.Group != groupID {
@@ -524,13 +555,28 @@ func BuildSurfaceSnapshot(opts BuildSurfaceOptions) (*HostSurfaceSnapshot, error
 					"incomingGroup": groupID,
 				})
 			}
+			if !groupExplicit && opts.Prev != nil {
+				if prevGrp := opts.Prev.ToolGroups[groupID]; prevGrp != nil {
+					if prevDef, ok := prevGrp.Tools[t.Name]; ok && prevDef == t {
+						if prevID, hasID := opts.Prev.toolCallables[t.Name]; hasID {
+							toolGroupOwner[prevDef.Name] = groupID
+							grpTools[prevDef.Name] = prevDef
+							allTools[prevDef.Name] = prevDef
+							preserved := prevID
+							preserved.forcedCallbackUpdate = false
+							toolCallables[prevDef.Name] = preserved
+							continue
+						}
+					}
+				}
+			}
 			cloned := CloneTool(t)
 			cloned.Group = groupID
 			cloned.Kind = resolvedKind
 			toolGroupOwner[cloned.Name] = groupID
 			grpTools[cloned.Name] = cloned
 			allTools[cloned.Name] = cloned
-			toolCallables[cloned.Name] = buildToolCallableIdentity(t, cloned, opts.Prev)
+			toolCallables[cloned.Name] = buildToolCallableIdentity(t, cloned, opts.Prev, groupExplicit)
 		}
 
 		enabled := true
@@ -581,9 +627,20 @@ func BuildSurfaceSnapshot(opts BuildSurfaceOptions) (*HostSurfaceSnapshot, error
 		if err := doubleGateValidateProfile(rawProf); err != nil {
 			return nil, err
 		}
+		if !opts.ExplicitlySuppliedProfiles && opts.Prev != nil {
+			if prevProf, ok := opts.Prev.ProfileMap[rawProf.ID]; ok && prevProf == rawProf {
+				if prevID, hasID := opts.Prev.profileCallables[rawProf.ID]; hasID {
+					profileMap[prevProf.ID] = prevProf
+					preserved := prevID
+					preserved.forcedCallbackUpdate = false
+					profileCallables[prevProf.ID] = preserved
+					continue
+				}
+			}
+		}
 		cloned := CloneProfile(rawProf)
 		profileMap[cloned.ID] = cloned
-		profileCallables[cloned.ID] = buildProfileCallableIdentity(rawProf, cloned)
+		profileCallables[cloned.ID] = buildProfileCallableIdentity(rawProf, cloned, opts.ExplicitlySuppliedProfiles)
 	}
 
 	var explicitDefault *string
@@ -1611,6 +1668,9 @@ func surfaceHandlersEqual(prev, next *HostSurfaceSnapshot) bool {
 }
 
 func toolCallablesEqual(prev, next toolCallableIdentity) bool {
+	if next.forcedCallbackUpdate {
+		return false
+	}
 	if prev.executePC != next.executePC ||
 		prev.parsePC != next.parsePC ||
 		prev.toModelPC != next.toModelPC ||
@@ -1625,6 +1685,9 @@ func toolCallablesEqual(prev, next toolCallableIdentity) bool {
 }
 
 func profileCallablesEqual(prev, next profileCallableIdentity) bool {
+	if next.forcedCallbackUpdate {
+		return false
+	}
 	if prev.validatePC != next.validatePC ||
 		prev.onBeforeSettle != next.onBeforeSettle ||
 		prev.dynApprovalPC != next.dynApprovalPC ||
@@ -1644,7 +1707,11 @@ func profileCallablesEqual(prev, next profileCallableIdentity) bool {
 	return next.sourcePtr == prev.sourcePtr || next.sourcePtr == prev.selfPtr
 }
 
-func buildToolCallableIdentity(raw, cloned *definitions.ToolDefinition, prev *HostSurfaceSnapshot) toolCallableIdentity {
+func buildToolCallableIdentity(
+	raw, cloned *definitions.ToolDefinition,
+	prev *HostSurfaceSnapshot,
+	explicitlySupplied bool,
+) toolCallableIdentity {
 	id := toolCallableIdentity{
 		sourcePtr:     ptrAddr(raw),
 		selfPtr:       ptrAddr(cloned),
@@ -1654,6 +1721,12 @@ func buildToolCallableIdentity(raw, cloned *definitions.ToolDefinition, prev *Ho
 		toModelParts:  funcPC(cloned.ToModelParts),
 		dynApprovalPC: funcPC(cloned.DynamicApproval),
 		approvalPol:   cloned.ApprovalPolicy,
+	}
+	hasCallback := id.executePC != 0 || id.parsePC != 0 || id.toModelPC != 0 || id.toModelParts != 0 || id.dynApprovalPC != 0
+	if explicitlySupplied && hasCallback {
+		id.forcedCallbackUpdate = true
+		id.execToken = nextToolExecToken.Add(1)
+		return id
 	}
 	if prev != nil {
 		if prevID, ok := prev.toolCallables[cloned.Name]; ok && toolCallablesEqual(prevID, id) {
@@ -1665,7 +1738,10 @@ func buildToolCallableIdentity(raw, cloned *definitions.ToolDefinition, prev *Ho
 	return id
 }
 
-func buildProfileCallableIdentity(raw, cloned *definitions.ProfileDefinition) profileCallableIdentity {
+func buildProfileCallableIdentity(
+	raw, cloned *definitions.ProfileDefinition,
+	explicitlySupplied bool,
+) profileCallableIdentity {
 	presets := make(map[string]uintptr, len(cloned.Completion.SettlePresets))
 	for k, fn := range cloned.Completion.SettlePresets {
 		presets[k] = funcPC(fn)
@@ -1676,7 +1752,7 @@ func buildProfileCallableIdentity(raw, cloned *definitions.ProfileDefinition) pr
 		dynPC = funcPC(cloned.HumanInteraction.DynamicApproval)
 		pol = cloned.HumanInteraction.ApprovalPolicy
 	}
-	return profileCallableIdentity{
+	id := profileCallableIdentity{
 		sourcePtr:      ptrAddr(raw),
 		selfPtr:        ptrAddr(cloned),
 		validatePC:     funcPC(cloned.Completion.OutputValidate),
@@ -1685,6 +1761,11 @@ func buildProfileCallableIdentity(raw, cloned *definitions.ProfileDefinition) pr
 		dynApprovalPC:  dynPC,
 		approvalPol:    pol,
 	}
+	hasCallback := id.validatePC != 0 || id.onBeforeSettle != 0 || id.dynApprovalPC != 0 || len(id.settlePresets) > 0
+	if explicitlySupplied && hasCallback {
+		id.forcedCallbackUpdate = true
+	}
+	return id
 }
 
 func funcPC(fn any) uintptr {

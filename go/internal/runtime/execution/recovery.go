@@ -33,8 +33,8 @@ import (
 //   - Partitions pending `interaction:*` records: closed -> cancelled, overdue -> expired, alive -> preserved.
 //   - Classifies orphan running `call:*` records (3-state):
 //   - `!dispatchStarted` -> `not-executed` (`not-executed`);
-//   - `replay == "safe"` / `def.Idempotent` / system tool -> `failed` (`interrupted-by-crash`);
-//   - non-idempotent post-dispatch -> `failed` (`interrupted-unknown` + `effectUncertain: true`).
+//   - persisted `replay == "safe"` (or legacy built-in system tool) -> `failed` (`interrupted-by-crash`);
+//   - persisted `replay != "safe"` post-dispatch -> `failed` (`interrupted-unknown` + `effectUncertain: true`).
 //   - Settles orphan pending `attempt:*` -> `failed(interrupted-by-crash)` and orphan running
 //     `sideband:*` -> `failed`.
 //
@@ -147,12 +147,13 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 		// 1a.5. Discover incomplete durable `subtree-reparent:<targetId>` barriers (`status == "reparenting"`)
 		// left by a crash after Batch 1 before Final Batch, running 100% idempotent BFS semilattice
 		// tightening (`newDepth = parentDepth + 1`, `newRem = min(oldRem, parentRem - 1, ownMax)`),
-		// skipping any node whose depth/remainingDepth already match.
+		// skipping any node whose depth/remainingDepth/maxDepthCeiling already match.
 		type reparentPatch struct {
 			newParentID string
 			hasParent   bool
 			newDepth    uint64
 			newRem      uint64
+			newCeiling  uint64
 		}
 		activeReparents := records.ActiveSubtreeReparents(ws)
 		incompleteReparentIDs := make([]string, 0, len(activeReparents))
@@ -160,11 +161,13 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 		var reparentBFSOrder []string
 		if len(activeReparents) > 0 {
 			type repBFSItem struct {
-				cid         string
-				parentRem   uint64
-				parentDepth uint64
+				cid           string
+				parentRem     uint64
+				parentDepth   uint64
+				parentCeiling uint64
 			}
 			effectiveRem := make(map[string]uint64)
+			effectiveCeiling := make(map[string]uint64)
 			for _, entry := range activeReparents {
 				targetID := entry.TargetID
 				incompleteReparentIDs = append(incompleteReparentIDs, targetID)
@@ -181,12 +184,37 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 				if !okRem {
 					targetRem, _ = u64Field(targetRec, "remainingDepth")
 				}
+				targetCeiling, okCeiling := u64Field(entry.Record, "maxDepthCeiling")
+				if !okCeiling {
+					// Fallback for legacy barriers lacking persisted maxDepthCeiling:
+					// compute min(newParentCeiling, targetDepth + targetRem).
+					targetCeiling = targetDepth + targetRem
+					if newParentID != "" {
+						if ec, hasEff := effectiveCeiling[newParentID]; hasEff {
+							targetCeiling = min(ec, targetCeiling)
+						} else if npRec := st.GetConversation(newParentID); npRec != nil {
+							npCeil, hasNPCeil := u64Field(npRec, "maxDepthCeiling")
+							if !hasNPCeil {
+								npDepth, _ := u64Field(npRec, "depth")
+								npRem, _ := u64Field(npRec, "remainingDepth")
+								npCeil = npDepth + npRem
+							}
+							targetCeiling = min(npCeil, targetCeiling)
+						}
+					}
+				}
 				effectiveRem[targetID] = targetRem
+				effectiveCeiling[targetID] = targetCeiling
 
 				curParent := strField(targetRec, "parentId")
 				curDepth, _ := u64Field(targetRec, "depth")
 				curRem, _ := u64Field(targetRec, "remainingDepth")
-				if (newParentID != "" && curParent != newParentID) || curDepth != targetDepth || curRem != targetRem {
+				curCeiling, hasCurCeiling := u64Field(targetRec, "maxDepthCeiling")
+				if (newParentID != "" && curParent != newParentID) ||
+					curDepth != targetDepth ||
+					curRem != targetRem ||
+					!hasCurCeiling ||
+					curCeiling != targetCeiling {
 					if _, existed := reparentUpdates[targetID]; !existed {
 						reparentBFSOrder = append(reparentBFSOrder, targetID)
 					}
@@ -195,13 +223,15 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 						hasParent:   newParentID != "",
 						newDepth:    targetDepth,
 						newRem:      targetRem,
+						newCeiling:  targetCeiling,
 					}
 				}
 
 				queue := []repBFSItem{{
-					cid:         targetID,
-					parentRem:   targetRem,
-					parentDepth: targetDepth,
+					cid:           targetID,
+					parentRem:     targetRem,
+					parentDepth:   targetDepth,
+					parentCeiling: targetCeiling,
 				}}
 				seenRep := map[string]struct{}{targetID: {}}
 				for len(queue) > 0 {
@@ -236,11 +266,14 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 								newRem = min(newRem, ownMax)
 							}
 						}
+						newCeiling := min(cur.parentCeiling, newDepth+newRem)
 						effectiveRem[chID] = newRem
+						effectiveCeiling[chID] = newCeiling
 
 						chDepth, _ := u64Field(child, "depth")
 						chRem, _ := u64Field(child, "remainingDepth")
-						if chDepth != newDepth || chRem != newRem {
+						chCeiling, hasChCeiling := u64Field(child, "maxDepthCeiling")
+						if chDepth != newDepth || chRem != newRem || !hasChCeiling || chCeiling != newCeiling {
 							prev, existed := reparentUpdates[chID]
 							if !existed {
 								reparentBFSOrder = append(reparentBFSOrder, chID)
@@ -250,12 +283,14 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 								hasParent:   prev.hasParent,
 								newDepth:    newDepth,
 								newRem:      newRem,
+								newCeiling:  newCeiling,
 							}
 						}
 						queue = append(queue, repBFSItem{
-							cid:         chID,
-							parentRem:   newRem,
-							parentDepth: newDepth,
+							cid:           chID,
+							parentRem:     newRem,
+							parentDepth:   newDepth,
+							parentCeiling: newCeiling,
 						})
 					}
 				}
@@ -460,8 +495,8 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 
 			// Standard 3-state crash classification for orphan running calls:
 			//  1. !dispatchStarted -> `not-executed` (`not-executed`, effectUncertain: false);
-			//  2. replay == "safe" || def.Idempotent || system tool -> `failed` (`interrupted-by-crash`);
-			//  3. post-dispatch non-idempotent -> `failed` (`interrupted-unknown` + `effectUncertain: true`).
+			//  2. persisted replay == "safe" (or legacy built-in system tool) -> `failed` (`interrupted-by-crash`);
+			//  3. persisted replay != "safe" post-dispatch -> `failed` (`interrupted-unknown` + `effectUncertain: true`).
 			updCall := classifyCrashedRunningCall(st.Surface, callObj, stamp)
 			phase3Settlements = append(phase3Settlements, tools.CallChange(updCall))
 			settledCallsByRef[callRef] = updCall
@@ -525,6 +560,7 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 						}
 						conv["depth"] = patch.newDepth
 						conv["remainingDepth"] = patch.newRem
+						conv["maxDepthCeiling"] = patch.newCeiling
 						conv["updatedAt"] = stamp
 						phase3Settlements = append(phase3Settlements, conversationChange(conv))
 						recoveredConvSet[cid] = struct{}{}
@@ -544,6 +580,7 @@ func RecoverSessionState(ctx context.Context, h ExecutionHost) (RecoverResult, e
 				}
 				conv["depth"] = patch.newDepth
 				conv["remainingDepth"] = patch.newRem
+				conv["maxDepthCeiling"] = patch.newCeiling
 				conv["updatedAt"] = stamp
 				convChanged = true
 				recoveredConvSet[cid] = struct{}{}
@@ -991,17 +1028,7 @@ func classifyCrashedRunningCall(
 ) map[string]any {
 	name := strField(callObj, "name")
 	dispatchStarted := boolField(callObj, "dispatchStarted")
-
-	var def *definitions.ToolDefinition
-	if snap != nil {
-		def = snap.RegisteredTools[name]
-		if def == nil {
-			def = snap.CoreTools[name]
-		}
-	}
-
-	replaySafe := strField(callObj, "replay") == "safe" ||
-		(def != nil && (def.Idempotent || def.System != ""))
+	replaySafe := tools.IsPersistedCallReplaySafe(callObj, snap)
 
 	var (
 		status          CallStatus

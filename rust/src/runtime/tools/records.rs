@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::definitions::ERROR_CONTENT_MAX_BYTES;
+use crate::definitions::{ERROR_CONTENT_MAX_BYTES, ToolDefinition};
 use crate::runtime::tools::arguments::{serialized_inner_json_bytes, serialized_prefix};
 
 pub(crate) fn call_key(call_ref: &str) -> String {
@@ -12,6 +12,58 @@ pub(crate) fn call_key(call_ref: &str) -> String {
 pub(crate) fn call_change(record: Value) -> Value {
     let cref = record["callRef"].as_str().unwrap_or_default().to_owned();
     json!({"id": call_key(&cref), "value": record})
+}
+
+/// Built-in system tool names whose replay classification is always `"safe"` (including on legacy
+/// v1.0.0 `call:*` records that predate persisted `"replay"`).
+pub(crate) fn is_builtin_system_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "submit_turn_output"
+            | "read_artifact"
+            | "recall_context"
+            | "search_tools"
+            | "search_skills"
+            | "load_skill"
+            | "conversation_spawn"
+            | "conversation_configure"
+            | "conversation_observe"
+            | "conversation_ask"
+            | "conversation_delegate"
+            | "conversation_send"
+            | "conversation_cancel"
+            | "conversation_terminate"
+            | "background_task"
+            | "ask_user"
+            | "task_board"
+    )
+}
+
+/// Resolve `"replay": "safe" | "unsafe"` to persist onto `call:<callRef>` at admission/dispatch.
+pub(crate) fn resolve_call_replay(name: &str, def: Option<&ToolDefinition>) -> &'static str {
+    if is_builtin_system_tool_name(name)
+        || def.is_some_and(|d| d.system.is_some() || d.replay == "safe")
+    {
+        "safe"
+    } else {
+        "unsafe"
+    }
+}
+
+/// Determine replay safety of an already-dispatched `call:<callRef>` strictly from persisted
+/// `call["replay"]` (never consulting post-restart or hot-updated host tool definitions).
+///
+/// Legacy records lacking `"replay"` default conservatively to unsafe (`false`), except for
+/// built-in system tools.
+pub(crate) fn is_persisted_call_replay_safe(call: &Value) -> bool {
+    match call.get("replay").and_then(Value::as_str) {
+        Some("safe") => true,
+        Some(_) => false,
+        None => call
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_builtin_system_tool_name),
+    }
 }
 
 fn bound_error_code(code: &str) -> String {

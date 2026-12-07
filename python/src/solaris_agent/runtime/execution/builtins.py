@@ -269,6 +269,31 @@ def schedule_ask_user_call(batch_ctx: Any, entry: dict[str, Any], raw_parsed: An
                 if k in _args:
                     payload_obj[k] = _args[k]
 
+            def _build_ask_user_call_changes(iid: str) -> list[dict[str, Any]]:
+                existing_call = host._journal.records.get(f"call:{_e['callRef']}")
+                existing_dict = dict(existing_call) if isinstance(existing_call, dict) else {}
+                rec: dict[str, Any] = {
+                    **existing_dict,
+                    "callRef": _e["callRef"],
+                    "callId": _e["callId"],
+                    "conversationId": cid,
+                    "name": _e["name"],
+                    "rawArguments": _e["persistedRawArguments"],
+                    "prepared": reference_prepared(_args, host.artifacts_dir),
+                    "status": "running",
+                    "dispatchStarted": True,
+                    "replay": existing_dict.get("replay") or _e.get("replay") or "unsafe",
+                    "interactionId": iid,
+                    "turnId": batch_ctx.turn_id,
+                    "requestId": batch_ctx.request_id,
+                }
+                if batch_ctx.scheduling_enabled:
+                    rec["schedule"] = existing_dict.get("schedule") or {
+                        "batchRef": batch_ctx.response_ref,
+                        "callId": _e["callId"],
+                    }
+                return [call_change(rec)]
+
             inter_rec, settled_fut = await host.interactions.create_pending(
                 conversation_id=cid,
                 turn_id=batch_ctx.turn_id,
@@ -277,26 +302,7 @@ def schedule_ask_user_call(batch_ctx: Any, entry: dict[str, Any], raw_parsed: An
                 payload=payload_obj,
                 timeout_ms=timeout_ms,
                 timeout_behavior=timeout_behavior,
-                build_extra_changes=lambda iid: [
-                    call_change({
-                        "callRef": _e["callRef"],
-                        "callId": _e["callId"],
-                        "conversationId": cid,
-                        "name": _e["name"],
-                        "rawArguments": _e["persistedRawArguments"],
-                        "prepared": reference_prepared(_args, host.artifacts_dir),
-                        "status": "running",
-                        "dispatchStarted": True,
-                        "interactionId": iid,
-                        "turnId": batch_ctx.turn_id,
-                        "requestId": batch_ctx.request_id,
-                        **(
-                            {"schedule": {"batchRef": batch_ctx.response_ref, "callId": _e["callId"]}}
-                            if batch_ctx.scheduling_enabled
-                            else {}
-                        ),
-                    })
-                ],
+                build_extra_changes=_build_ask_user_call_changes,
             )
             created_inter_id = inter_rec["interactionId"]
             outcome = await await_interaction_or_abort(

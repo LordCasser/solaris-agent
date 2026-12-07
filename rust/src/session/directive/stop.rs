@@ -22,7 +22,7 @@ use crate::runtime::collaboration::settlement::{
 };
 use crate::runtime::host::{BoundedSettlementPlan, SessionCore, SessionState};
 use crate::runtime::interaction::InteractionChannel;
-use crate::runtime::tools::records::{call_change, error_content};
+use crate::runtime::tools::records::{call_change, error_content, is_persisted_call_replay_safe};
 use crate::session::Session;
 use crate::session::directive::{DirectiveOptions, canonical_directive_fingerprint};
 use crate::session::registry::children_of_in_records;
@@ -451,12 +451,7 @@ impl Session {
                 && val["status"].as_str() == Some("running")
             {
                 let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
-                let tname = val["name"].as_str().unwrap_or_default();
-                let replay_safe = self
-                    .surface_snapshot()
-                    .all_tools
-                    .get(tname)
-                    .is_some_and(|t| t.replay == "safe");
+                let replay_safe = is_persisted_call_replay_safe(val);
                 let uncertain = dispatched && !replay_safe;
                 let code = if uncertain { "result-unknown" } else { "cancelled" };
                 let msg = if uncertain {

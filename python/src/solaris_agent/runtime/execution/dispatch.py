@@ -23,6 +23,7 @@ from ..tools.records import (
     call_change,
     error_content,
     next_schedule_terminal_order,
+    resolve_call_replay,
 )
 from ..tools.submit_turn_output import SUBMIT_TURN_OUTPUT_NAME
 from .builtins import (
@@ -134,6 +135,10 @@ class BatchContext:
             return
         existing = host._journal.records.get(f"call:{entry['callRef']}")
         existing_dict = dict(existing) if isinstance(existing, dict) else {}
+        eff_replay = existing_dict.get("replay") or entry.get("replay")
+        if eff_replay not in ("safe", "unsafe"):
+            eff_surface = self.pinned_core if self.pinned_core is not None else host._surface
+            eff_replay = resolve_call_replay(eff_surface, entry["name"], entry.get("def"))
         order = next_schedule_terminal_order(host._journal.records, self.turn_id) if self.scheduling_enabled else None
         next_rec: dict[str, Any] = {
             "callRef": entry["callRef"],
@@ -152,6 +157,7 @@ class BatchContext:
                 if dispatch_started is not None
                 else bool(existing_dict.get("dispatchStarted", False))
             ),
+            "replay": eff_replay,
             "turnId": self.turn_id,
             "requestId": self.request_id,
             "receiptContent": content,

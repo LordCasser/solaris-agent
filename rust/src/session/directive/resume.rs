@@ -141,7 +141,6 @@ impl Session {
                 let pending_items = prepare_paused_hitl_before_resume_locked(
                     st,
                     &self.interactions,
-                    &snap,
                     &cid,
                     &turn_id,
                     &req_id,
@@ -389,7 +388,6 @@ impl Session {
                             let pending_items = prepare_paused_hitl_before_resume_locked(
                                 st,
                                 &self.interactions,
-                                &snap,
                                 &cid,
                                 &turn_id,
                                 &req_id,

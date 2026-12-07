@@ -1733,3 +1733,165 @@ func TestB_P1_34_PairUnpairedCallsLockedChunkedLargeBatch(t *testing.T) {
 		runCase(t, false, false)
 	})
 }
+
+func TestCommitBoundedReparentLeafSingleBatchAndLargeBatch0Split(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("LeafOver512KiBCommitsSingleBatchWithoutBarrier", func(t *testing.T) {
+		snap := defaultTestSurface(t)
+		core, _, _ := seedSessionCore(t, snap, surface.DefaultBindingFallbackPolicy(), "p/m1")
+		bigInstr := strings.Repeat("L", 650*1024)
+		err := core.WithState(ctx, func(st *SessionState) error {
+			leaf := map[string]any{
+				"conversationId":  "leaf1",
+				"parentId":        "p2",
+				"depth":           uint64(2),
+				"remainingDepth":  uint64(1),
+				"maxDepthCeiling": uint64(3),
+				"profileKey":      "root",
+				"retention":       "persistent",
+				"lifecycle":       "idle",
+				"activeBinding": map[string]any{
+					"model":        "p/m1",
+					"instructions": bigInstr,
+				},
+				"stagedEvents": []any{},
+				"messageCount": uint64(0),
+				"createdAt":    util.NowISO(),
+				"updatedAt":    util.NowISO(),
+			}
+			batches, err := core.CommitBoundedReparentLocked(
+				st, "leaf1", "p2", 2, 1, 3, util.NowISO(),
+				storage.Change{ID: records.ConversationKey("leaf1"), Value: leaf},
+				nil,
+			)
+			if err != nil {
+				return err
+			}
+			if len(batches) != 1 {
+				t.Fatalf("leaf reparent committed %d batches, want 1", len(batches))
+			}
+			for _, ch := range batches[0].Changes {
+				if strings.HasPrefix(ch.ID, records.SubtreeReparentPrefix) {
+					t.Fatalf("leaf reparent MUST NOT write subtree-reparent barrier, found %q", ch.ID)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("leaf reparent failed: %v", err)
+		}
+	})
+
+	t.Run("LargeNonLeafSplitsBatch0IntentAndHandles700KiBDescendant", func(t *testing.T) {
+		snap := defaultTestSurface(t)
+		core, _, _ := seedSessionCore(t, snap, surface.DefaultBindingFallbackPolicy(), "p/m1")
+		// Construct rootChange slightly above singleRowSafeLimit - intentBytes so [intent, rootChange]
+		// exceeds singleRowSafeLimit (1044480) while rootChange alone stays safely < storage.MaxRecordBytes (1048576).
+		// Timeline overhead for one batch is ~600 B, so ~1,044,500 B rootChange triggers Batch 0 split cleanly!
+		hugeRootInstr := strings.Repeat("R", 1_044_200)
+		bigDescInstr := strings.Repeat("D", 700*1024)
+		stamp := util.NowISO()
+
+		err := core.WithState(ctx, func(st *SessionState) error {
+			rootCh := storage.Change{
+				ID: records.ConversationKey("parentA"),
+				Value: map[string]any{
+					"conversationId":  "parentA",
+					"parentId":        "p2",
+					"depth":           uint64(2),
+					"remainingDepth":  uint64(2),
+					"maxDepthCeiling": uint64(4),
+					"profileKey":      "root",
+					"retention":       "persistent",
+					"lifecycle":       "idle",
+					"activeBinding": map[string]any{
+						"model":        "p/m1",
+						"instructions": hugeRootInstr,
+					},
+					"stagedEvents": []any{},
+					"messageCount": uint64(0),
+					"createdAt":    stamp,
+					"updatedAt":    stamp,
+				},
+			}
+			desc1 := storage.Change{
+				ID: records.ConversationKey("descBig"),
+				Value: map[string]any{
+					"conversationId":  "descBig",
+					"parentId":        "parentA",
+					"depth":           uint64(3),
+					"remainingDepth":  uint64(1),
+					"maxDepthCeiling": uint64(4),
+					"profileKey":      "root",
+					"retention":       "persistent",
+					"lifecycle":       "idle",
+					"activeBinding": map[string]any{
+						"model":        "p/m1",
+						"instructions": bigDescInstr,
+					},
+					"stagedEvents": []any{},
+					"messageCount": uint64(0),
+					"createdAt":    stamp,
+					"updatedAt":    stamp,
+				},
+			}
+			desc2 := storage.Change{
+				ID: records.ConversationKey("descSmall"),
+				Value: map[string]any{
+					"conversationId":  "descSmall",
+					"parentId":        "parentA",
+					"depth":           uint64(3),
+					"remainingDepth":  uint64(1),
+					"maxDepthCeiling": uint64(4),
+					"profileKey":      "root",
+					"retention":       "persistent",
+					"lifecycle":       "idle",
+					"activeBinding":   map[string]any{"model": "p/m1"},
+					"stagedEvents":    []any{},
+					"messageCount":    uint64(0),
+					"createdAt":       stamp,
+					"updatedAt":       stamp,
+				},
+			}
+
+			batches, err := core.CommitBoundedReparentLocked(
+				st, "parentA", "p2", 2, 2, 4, stamp,
+				rootCh, []storage.Change{desc1, desc2},
+			)
+			if err != nil {
+				return err
+			}
+			// Expect: Batch 0 [intent], Batch 1 [rootChange], Batch 2 [descBig], Batch 3 [descSmall, tombstone].
+			if len(batches) < 4 {
+				t.Fatalf("expected >= 4 split batches (Batch 0 intent, Batch 1 root, Batch 2 big desc, Batch 3 small+tombstone), got %d", len(batches))
+			}
+
+			// Verify Batch 0 contains ONLY intent (with persisted maxDepthCeiling=4) and NOT rootChange.
+			var sawIntent, sawRootInB0 bool
+			for _, ch := range batches[0].Changes {
+				if ch.ID == records.SubtreeReparentKey("parentA") {
+					sawIntent = true
+					m, _ := normalizeOverlayValue(ch.Value).(map[string]any)
+					if ceil, ok := util.ParseSafeNonNegInt(m["maxDepthCeiling"]); !ok || ceil != 4 {
+						t.Fatalf("expected intent maxDepthCeiling=4, got %#v", m)
+					}
+				}
+				if ch.ID == records.ConversationKey("parentA") {
+					sawRootInB0 = true
+				}
+			}
+			if !sawIntent || sawRootInB0 {
+				t.Fatalf("Batch 0 split mismatch: sawIntent=%v sawRootInB0=%v", sawIntent, sawRootInB0)
+			}
+			// Verify barrier is tombstoned in working set after final batch.
+			if records.HasActiveSubtreeReparent(st.Journal.WorkingSet()) {
+				t.Fatal("expected active subtree-reparent barrier to be tombstoned after completion")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("large non-leaf reparent failed: %v", err)
+		}
+	})
+}

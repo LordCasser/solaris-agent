@@ -45,8 +45,8 @@ _TRANSPORT_CAP: int = 64 * _MIB
 
 # A 2xx non-SSE body is classified from at most 64 KiB (+1 probe byte for truncation).
 _NON_SSE_LIMIT: int = 64 * 1024
-# A non-2xx HTTP error body is inspected within an 8 KiB window (+1 probe byte).
-_NON_2XX_LIMIT: int = 8192
+# A non-2xx HTTP error body is inspected within a 64 KiB window (+1 probe byte).
+_NON_2XX_LIMIT: int = 64 * 1024
 
 # Wire diagnostic token shape (no '/' allowed; matches cross-language TOKEN_SHAPE).
 TOKEN_SHAPE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$", re.ASCII)
@@ -337,6 +337,12 @@ def _incomplete_stream_error(started: float, nbytes: int | None = None) -> Model
 def _is_sse_content_type(raw_header: str) -> bool:
     """Strict Content-Type MIME essence check (before optional ``;params``) for ``text/event-stream``."""
     return raw_header.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def _is_json_content_type(raw_header: str) -> bool:
+    """Content-Type MIME essence check (before optional ``;params``) for ``application/json`` or ``*+json``."""
+    essence = raw_header.split(";", 1)[0].strip().lower()
+    return essence == "application/json" or essence.endswith("+json")
 
 
 def extract_error_object(
@@ -655,7 +661,7 @@ def _non_2xx_error(
                 False,
                 details=_error_details(status=status, upstream=upstream),
             )
-        if err_obj is None and raw_text is not None and _message_indicates_context_overflow(raw_text):
+        if err_obj is None and upstream is not None and raw_text is not None and _message_indicates_context_overflow(raw_text):
             return ModelError(
                 "context-overflow",
                 False,
@@ -899,7 +905,8 @@ async def open_sse_response(
 
     Handles lazy ``aiohttp`` import, ``trust_env=False``, ``allow_redirects=False``,
     proxy option injection, fast-return HTTP 407, ``Retry-After`` on 429/503/529,
-    bounded 8 KiB non-2xx error body parsing, strict SSE Content-Type enforcement
+    bounded 64 KiB non-2xx error body parsing (never falling back truncated or
+    malformed JSON to plain text), strict SSE Content-Type enforcement
     with 64 KiB 2xx non-SSE diagnostics, and single-attribution ``send-exception``
     / ``stream-read-exception`` wrapping.
     """
@@ -948,8 +955,24 @@ async def open_sse_response(
                             response.content, _NON_2XX_LIMIT
                         )
                         decoded = _valid_utf8_prefix(sample)
-                        if decoded:
-                            raw_text = decoded
+                        ct = response.headers.get("content-type", "")
+                        trimmed_decoded = decoded.lstrip("\ufeff").strip() if decoded else ""
+                        is_json_like = _is_json_content_type(ct) or (
+                            bool(trimmed_decoded) and trimmed_decoded[0] in ("{", "[")
+                        )
+                        is_html_like = (
+                            (
+                                len(trimmed_decoded) >= 9
+                                and trimmed_decoded[:9].isascii()
+                                and trimmed_decoded[:9].lower() == "<!doctype"
+                            )
+                            or (
+                                len(trimmed_decoded) >= 5
+                                and trimmed_decoded[:5].isascii()
+                                and trimmed_decoded[:5].lower() == "<html"
+                            )
+                        )
+                        parsed_ok = False
                         if not truncated:
                             try:
                                 parsed_err = json.loads(
@@ -965,7 +988,7 @@ async def open_sse_response(
                             ):
                                 parsed_err = None
                             else:
-                                raw_text = None
+                                parsed_ok = True
                                 extracted = extract_error_object(
                                     parsed_err, allow_flat_fallback=True
                                 )
@@ -983,6 +1006,8 @@ async def open_sse_response(
                                     )
                                     if isinstance(raw_code, str):
                                         code = raw_code
+                        if not parsed_ok and not is_json_like and not is_html_like and decoded:
+                            raw_text = decoded
                 except Exception:
                     pass
                 raise _non_2xx_error(

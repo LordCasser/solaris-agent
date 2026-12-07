@@ -702,3 +702,95 @@ func TestV1_1_0_UpstreamDiagnosticsAndOverflowParity(t *testing.T) {
 		}
 	})
 }
+
+func TestNon2xxErrorBody64KiBCapAndJSONTruncationGuard(t *testing.T) {
+	if NonOKErrorBodyLimit != 65_536 {
+		t.Fatalf("NonOKErrorBodyLimit = %d, want 65536", NonOKErrorBodyLimit)
+	}
+
+	pad12K := strings.Repeat("x", 12*1024)
+	pad70K := strings.Repeat("z", 70*1024)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json-12k-overflow/chat/completions":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"padding":"`+pad12K+`","error":{"type":"invalid_request_error","message":"prompt is too long: 150000 tokens > 128000 maximum"}}`)
+		case "/json-12k-schema/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"padding":"`+pad12K+`","error":{"type":"invalid_request_error","code":"invalid_schema","message":"missing required parameter foo"}}`)
+		case "/json-70k-truncated-echo/chat/completions":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			// Echoes overflow phrase in first few bytes, then exceeds 64 KiB cap so body is truncated!
+			_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","code":"invalid_schema","message":"prompt is too long in user echo","echo":"`+pad70K+`"}}`)
+		case "/problem-json-malformed/chat/completions":
+			w.Header().Set("Content-Type", "APPLICATION/PROBLEM+JSON; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"detail":"prompt is too long: malformed json`)
+		case "/text-json-prefix-truncated/chat/completions":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `  {"error":{"message":"prompt is too long","echo":"`+pad70K+`"}}`)
+		case "/plain-overflow/chat/completions":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "prompt is too long: 200000 tokens > 128000 maximum")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	call := func(prefix string) *errors.ModelError {
+		t.Helper()
+		_, err := OpenSSEResponse(t.Context(), srv.Client(), ModelRequest{
+			Provider: map[string]any{
+				"id":      "p",
+				"type":    "chat-completions",
+				"baseUrl": srv.URL + prefix,
+				"auth":    map[string]any{"scheme": "bearer"},
+			},
+			Credential: "tok",
+		}, "chat/completions", nil, map[string]any{"model": "m"})
+		me, ok := errors.AsModelError(err)
+		if !ok {
+			t.Fatalf("%s expected *ModelError, got %v", prefix, err)
+		}
+		return me
+	}
+
+	// 1. > 8 KiB and <= 64 KiB valid JSON overflow -> parsed cleanly as context-overflow!
+	me := call("/json-12k-overflow")
+	up, _ := me.Details["upstream"].(map[string]any)
+	if me.Code != "context-overflow" || me.Details["status"] != uint64(400) || up["type"] != "invalid_request_error" {
+		t.Fatalf("12 KiB JSON overflow failed: code=%q details=%#v", me.Code, me.Details)
+	}
+
+	// 2. > 8 KiB and <= 64 KiB valid JSON non-overflow -> parsed cleanly with upstream.code!
+	me = call("/json-12k-schema")
+	up, _ = me.Details["upstream"].(map[string]any)
+	if me.Code != "invalid-request" || up["code"] != "invalid_schema" || up["message"] != "missing required parameter foo" {
+		t.Fatalf("12 KiB JSON schema failed: code=%q details=%#v", me.Code, me.Details)
+	}
+
+	// 3. > 64 KiB truncated application/json echoing overflow text -> NEVER plain-text fallback!
+	for _, path := range []string{"/json-70k-truncated-echo", "/problem-json-malformed", "/text-json-prefix-truncated"} {
+		me = call(path)
+		if me.Code != "invalid-request" {
+			t.Fatalf("%s MUST NOT misclassify truncated/malformed JSON as %q (details=%#v)", path, me.Code, me.Details)
+		}
+		if me.Details["status"] != uint64(400) || me.Details["upstream"] != nil {
+			t.Fatalf("%s MUST keep status=400 and nil upstream, got %#v", path, me.Details)
+		}
+	}
+
+	// 4. Genuine non-JSON, non-HTML plain text still classifies as context-overflow with upstream.message.
+	me = call("/plain-overflow")
+	up, _ = me.Details["upstream"].(map[string]any)
+	if me.Code != "context-overflow" || up["message"] != "prompt is too long: 200000 tokens > 128000 maximum" {
+		t.Fatalf("genuine plain-text overflow failed: code=%q details=%#v", me.Code, me.Details)
+	}
+}

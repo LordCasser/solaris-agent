@@ -361,6 +361,12 @@ func PrepareConversationLocked(
 	if st == nil || st.Journal == nil || st.Surface == nil {
 		return nil, errors.NewService("session-closed", 503, "", nil)
 	}
+	if records.HasActiveSubtreeReparent(st.Journal.WorkingSet()) {
+		return nil, errors.NewService("invalid-reparent", 409, "", map[string]any{
+			"conversationId": opts.ParentID,
+			"reason":         "reparent-recovery-pending",
+		})
+	}
 	if opts.Metadata != nil {
 		raw, err := util.MarshalNoEscape(opts.Metadata)
 		if err != nil || len(raw) > records.MaxConversationMetadataBytes {

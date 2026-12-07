@@ -113,6 +113,7 @@ type SubtreeReparentRecord struct {
 	NewParentID       string                `json:"newParentId"`
 	NewDepth          uint64                `json:"newDepth"`
 	NewRemainingDepth uint64                `json:"newRemainingDepth"`
+	MaxDepthCeiling   *uint64               `json:"maxDepthCeiling,omitempty"`
 	Status            SubtreeReparentStatus `json:"status"` // "reparenting"
 	UpdatedAt         string                `json:"updatedAt"`
 }

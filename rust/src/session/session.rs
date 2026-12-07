@@ -50,7 +50,7 @@ use crate::runtime::host::{SessionCore, WatchEventSink};
 use crate::runtime::interaction::{InteractionCallbackFn, InteractionChannel};
 use crate::runtime::scheduler::background::{BackgroundTaskManager, DEFAULT_MAX_BACKGROUND_TASKS};
 use crate::runtime::sideband::{SidebandOptions, run_sideband};
-use crate::runtime::tools::records::{call_change, error_content};
+use crate::runtime::tools::records::{call_change, error_content, is_persisted_call_replay_safe};
 use crate::session::conversation::ConversationHandle;
 use crate::session::registry::ConversationRegistry;
 use crate::storage::Journal;
@@ -1020,12 +1020,7 @@ impl Session {
                             == Some("active")
                     {
                         let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
-                        let tname = val["name"].as_str().unwrap_or_default();
-                        let replay_safe = self
-                            .surface_snapshot()
-                            .all_tools
-                            .get(tname)
-                            .is_some_and(|t| t.replay == "safe");
+                        let replay_safe = is_persisted_call_replay_safe(val);
                         // R2-P2-2: Classify dispatched non-idempotent tools as result-unknown + effectUncertain!
                         let uncertain = dispatched && !replay_safe;
                         let code = if uncertain {

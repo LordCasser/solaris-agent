@@ -263,21 +263,20 @@ def canonical_directive_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def normalize_and_validate_directive(
+def normalize_directive_syntax(
     *,
     control: str,
     behaviors: list[dict[str, Any]] | tuple[dict[str, Any], ...],
-    conv: dict[str, Any],
-    profile: Any,
-    providers: dict[str, dict[str, Any]],
-    surface: HostSurfaceSnapshot | None = None,
     options: dict[str, Any] | None = None,
-    pending_directives: list[dict[str, Any]] | None = None,
-    skip_binding_preflight: bool = False,
-    binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
-    session_id: str = "",
 ) -> dict[str, Any]:
-    """Validate Control, BehaviorSet slot uniqueness, and pre-flight B_next feasibility (Layer 2)."""
+    """Pure-syntax directive normalization and canonical fingerprint (ZERO live-surface checks).
+
+    Validates control rules, structural types, unknown fields, singleton slots, valid skill ID
+    syntax, and multimodal image syntax without consulting ``surface.skills``, ``pool_boundary``,
+    ``profile.instruction_presets``, ``profile.completion.settlePresets``,
+    ``profile.human_interaction.allowAskUser``, or the model catalog so idempotent ``requestId``
+    replays remain stable even after surface hot-updates remove previously referenced items.
+    """
     if control not in VALID_CONTROLS:
         raise ServiceError("invalid-directive", 400, {"control": control})
     if not isinstance(behaviors, (list, tuple)):
@@ -294,13 +293,6 @@ def normalize_and_validate_directive(
     normalized: list[dict[str, Any]] = []
     has_message = False
     has_image_input = False
-    pool_boundary: set[str] | None = None
-    live_skills = surface.skills if surface is not None else {}
-    declared_skills = (
-        set(resolve_profile_allowed_skill_ids(profile, live_skills))
-        if profile is not None
-        else set()
-    )
 
     for item in behaviors:
         if not isinstance(item, dict) or not isinstance(item.get("type"), str):
@@ -346,8 +338,6 @@ def normalize_and_validate_directive(
             effort = item.get("effort")
             if effort is not None and not isinstance(effort, str):
                 raise ServiceError("invalid-directive", 400, {"field": "effort"})
-            if skip_binding_preflight and effort is not None and not is_reasoning_effort(effort):
-                raise ServiceError("effort-not-allowed", 400, {"effort": effort})
             normalized.append({"type": "effort", "effort": effort})
         elif btype == "maxOutputTokens":
             val = item.get("maxOutputTokens", item.get("max_output_tokens"))
@@ -364,9 +354,6 @@ def normalize_and_validate_directive(
                 if preset is None:
                     normalized.append({"type": "instructions", "preset": None})
                 elif isinstance(preset, str) and preset:
-                    presets = profile.instruction_presets or {}
-                    if preset not in presets:
-                        raise ServiceError("invalid-instruction-preset", 400, {"preset": preset})
                     normalized.append({"type": "instructions", "preset": preset})
                 else:
                     raise ServiceError("invalid-instruction-preset", 400, {"preset": preset})
@@ -381,19 +368,6 @@ def normalize_and_validate_directive(
             if tools is None:
                 normalized.append({"type": "tools", "tools": None})
             elif isinstance(tools, list) and all(isinstance(t, str) for t in tools):
-                if pool_boundary is None:
-                    if surface is not None:
-                        pool_boundary = pool_boundary_tool_names(conv, profile, surface)
-                    else:
-                        tp = conv.get("toolPool") or {}
-                        if tp.get("mode") == "locked":
-                            pool_boundary = set(tp.get("tools") or ())
-                        else:
-                            at = tp.get("allowedTools")
-                            pool_boundary = set(profile.tools if at is None else at)
-                for t in tools:
-                    if t not in pool_boundary:
-                        raise ServiceError("tool-outside-pool", 403, {"tool": t})
                 normalized.append({"type": "tools", "tools": list(dict.fromkeys(tools))})
             else:
                 raise ServiceError("invalid-directive", 400, {"field": "tools"})
@@ -403,12 +377,6 @@ def normalize_and_validate_directive(
             val = item.get("allowAskUser", item.get("allow_ask_user"))
             if type(val) is not bool:
                 raise ServiceError("invalid-directive", 400, {"field": "allowAskUser"})
-            if val is True and (profile.human_interaction or {}).get("allowAskUser") is not True:
-                raise ServiceError(
-                    "invalid-directive",
-                    400,
-                    {"field": "allowAskUser", "reason": "disallowed-by-profile"},
-                )
             normalized.append({"type": "allowAskUser", "allowAskUser": val})
         elif btype == "skills":
             skills = item.get("skills")
@@ -417,10 +385,6 @@ def normalize_and_validate_directive(
             for s in skills:
                 if not is_valid_skill_id(s):
                     raise ServiceError("invalid-skill-id", 400, {"field": "skills", "skillId": s})
-                if s not in live_skills:
-                    raise ServiceError("skill-not-registered", 400, {"field": "skills", "skillId": s})
-                if s not in declared_skills:
-                    raise ServiceError("skill-not-allowed", 400, {"field": "skills", "skillId": s})
             normalized.append({"type": "skills", "skills": list(dict.fromkeys(skills))})
         elif btype == "timeout":
             dur = item.get("turnDurationMs", item.get("turn_duration_ms"))
@@ -435,7 +399,96 @@ def normalize_and_validate_directive(
             if raw_preset is None:
                 normalized.append({"type": "settlePolicy", "preset": None})
             elif isinstance(raw_preset, str) and raw_preset.strip():
-                preset_name = raw_preset.strip()
+                normalized.append({"type": "settlePolicy", "preset": raw_preset.strip()})
+            else:
+                raise ServiceError("invalid-settle-preset", 400, {"field": "settlePolicy.preset"})
+
+    opts = options or {}
+    raw_reclaim = opts.get("reclaimQueuedInputs", opts.get("reclaim_queued_inputs"))
+    norm_opts = {
+        "cancelRunningTools": bool(opts.get("cancelRunningTools", opts.get("cancel_running_tools", False))),
+        "cascadeChildren": bool(opts.get("cascadeChildren", opts.get("cascade_children", True))),
+        "reclaimQueuedInputs": (control == "cancel") if raw_reclaim is None else bool(raw_reclaim),
+    }
+    return {
+        "control": control,
+        "behaviors": normalized,
+        "options": norm_opts,
+        "hasMessage": has_message,
+        "hasImageInput": has_image_input,
+        "fingerprint": canonical_directive_fingerprint(control, normalized, norm_opts),
+    }
+
+
+def validate_directive_against_surface(
+    *,
+    parsed_syntax: dict[str, Any],
+    conv: dict[str, Any],
+    profile: Any,
+    providers: dict[str, dict[str, Any]],
+    surface: HostSurfaceSnapshot | None = None,
+    pending_directives: list[dict[str, Any]] | None = None,
+    skip_binding_preflight: bool = False,
+    binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Validate a syntax-normalized directive against live surface, tool pool, profile, and binding preflight."""
+    control = parsed_syntax["control"]
+    normalized = parsed_syntax["behaviors"]
+    has_image_input = bool(parsed_syntax.get("hasImageInput", False))
+
+    pool_boundary: set[str] | None = None
+    live_skills = surface.skills if surface is not None else {}
+    declared_skills = (
+        set(resolve_profile_allowed_skill_ids(profile, live_skills))
+        if profile is not None
+        else set()
+    )
+
+    for b in normalized:
+        btype = b["type"]
+        if btype == "effort":
+            effort = b.get("effort")
+            if skip_binding_preflight and effort is not None and not is_reasoning_effort(effort):
+                raise ServiceError("effort-not-allowed", 400, {"effort": effort})
+        elif btype == "instructions":
+            preset = b.get("preset")
+            if preset is not None:
+                presets = profile.instruction_presets or {}
+                if preset not in presets:
+                    raise ServiceError("invalid-instruction-preset", 400, {"preset": preset})
+        elif btype == "tools":
+            tools = b.get("tools")
+            if isinstance(tools, list):
+                if pool_boundary is None:
+                    if surface is not None:
+                        pool_boundary = pool_boundary_tool_names(conv, profile, surface)
+                    else:
+                        tp = conv.get("toolPool") or {}
+                        if tp.get("mode") == "locked":
+                            pool_boundary = set(tp.get("tools") or ())
+                        else:
+                            at = tp.get("allowedTools")
+                            pool_boundary = set(profile.tools if at is None else at)
+                for t in tools:
+                    if t not in pool_boundary:
+                        raise ServiceError("tool-outside-pool", 403, {"tool": t})
+        elif btype == "allowAskUser":
+            if b.get("allowAskUser") is True and (profile.human_interaction or {}).get("allowAskUser") is not True:
+                raise ServiceError(
+                    "invalid-directive",
+                    400,
+                    {"field": "allowAskUser", "reason": "disallowed-by-profile"},
+                )
+        elif btype == "skills":
+            for s in b["skills"]:
+                if s not in live_skills:
+                    raise ServiceError("skill-not-registered", 400, {"field": "skills", "skillId": s})
+                if s not in declared_skills:
+                    raise ServiceError("skill-not-allowed", 400, {"field": "skills", "skillId": s})
+        elif btype == "settlePolicy":
+            preset_name = b.get("preset")
+            if preset_name is not None:
                 presets = (profile.completion or {}).get("settlePresets")
                 if not isinstance(presets, dict) or preset_name not in presets:
                     raise ServiceError(
@@ -443,9 +496,6 @@ def normalize_and_validate_directive(
                         400,
                         {"slot": "settlePolicy", "preset": preset_name},
                     )
-                normalized.append({"type": "settlePolicy", "preset": preset_name})
-            else:
-                raise ServiceError("invalid-settle-preset", 400, {"field": "settlePolicy.preset"})
 
     resolved_binding: dict[str, Any] | None = None
     fallback_reason: str | None = None
@@ -514,22 +564,48 @@ def normalize_and_validate_directive(
                 {"model": eff_model, "modality": "image"},
             )
 
-    opts = options or {}
-    raw_reclaim = opts.get("reclaimQueuedInputs", opts.get("reclaim_queued_inputs"))
-    norm_opts = {
-        "cancelRunningTools": bool(opts.get("cancelRunningTools", opts.get("cancel_running_tools", False))),
-        "cascadeChildren": bool(opts.get("cascadeChildren", opts.get("cascade_children", True))),
-        "reclaimQueuedInputs": (control == "cancel") if raw_reclaim is None else bool(raw_reclaim),
-    }
     return {
         "control": control,
         "behaviors": normalized,
-        "options": norm_opts,
-        "hasMessage": has_message,
-        "fingerprint": canonical_directive_fingerprint(control, normalized, norm_opts),
+        "options": parsed_syntax["options"],
+        "hasMessage": parsed_syntax["hasMessage"],
+        "fingerprint": parsed_syntax["fingerprint"],
         "resolvedBinding": resolved_binding,
         "fallbackReason": fallback_reason,
     }
+
+
+def normalize_and_validate_directive(
+    *,
+    control: str,
+    behaviors: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    conv: dict[str, Any],
+    profile: Any,
+    providers: dict[str, dict[str, Any]],
+    surface: HostSurfaceSnapshot | None = None,
+    options: dict[str, Any] | None = None,
+    pending_directives: list[dict[str, Any]] | None = None,
+    skip_binding_preflight: bool = False,
+    binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Validate Control, BehaviorSet slot uniqueness, and pre-flight B_next feasibility (Layer 2)."""
+    parsed_syntax = normalize_directive_syntax(
+        control=control,
+        behaviors=behaviors,
+        options=options,
+    )
+    return validate_directive_against_surface(
+        parsed_syntax=parsed_syntax,
+        conv=conv,
+        profile=profile,
+        providers=providers,
+        surface=surface,
+        pending_directives=pending_directives,
+        skip_binding_preflight=skip_binding_preflight,
+        binding_fallback=binding_fallback,
+        session_id=session_id,
+    )
 
 
 def effective_directive_surface(session: Any, cid: str, control: str) -> HostSurfaceSnapshot:

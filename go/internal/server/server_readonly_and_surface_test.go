@@ -776,3 +776,141 @@ func TestConcurrentUpdateSurfaceAndSessionLifecycleRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type boundMethodToolRunner struct {
+	tag string
+}
+
+func (r *boundMethodToolRunner) Run(_ context.Context, _ any, _ definitions.ToolContext) (any, error) {
+	return map[string]any{"tag": r.tag}, nil
+}
+
+type boundMethodSettleChecker struct {
+	tag string
+}
+
+func (c *boundMethodSettleChecker) Check(_ context.Context, _ definitions.TurnSettleContext) (definitions.SettleDecision, error) {
+	return definitions.SettleDecision{Action: definitions.SettleActionContinue, Feedback: c.tag}, nil
+}
+
+func TestUpdateSurfaceBoundMethodToolAndProfileCallbacksAndRetiredAcrossWorkspaceUpdate(t *testing.T) {
+	ctx := t.Context()
+
+	r1 := &boundMethodToolRunner{tag: "receiver-v1"}
+	r2 := &boundMethodToolRunner{tag: "receiver-v2"}
+	s1 := &boundMethodSettleChecker{tag: "settle-v1"}
+	s2 := &boundMethodSettleChecker{tag: "settle-v2"}
+
+	// Reuse the EXACT same *ToolDefinition and *ProfileDefinition struct pointers across updates!
+	reusedTool, err := definitions.DefineTool(definitions.ToolOptions{
+		Name:        "bound_tool",
+		Description: "Bound method tool",
+		Parameters:  map[string]any{"type": "object"},
+		Execute:     r1.Run,
+	})
+	if err != nil {
+		t.Fatalf("DefineTool: %v", err)
+	}
+	reusedProf, err := definitions.DefineProfile(definitions.ProfileOptions{
+		ID:           "root",
+		Instructions: "Root profile",
+		Models: definitions.ProfileModelsOptions{
+			Default: "p/m1",
+			Allowed: []string{"p/m1"},
+		},
+		Tools:     []string{"bound_tool"},
+		Retention: definitions.RetentionPersistent,
+		Completion: definitions.CompletionPolicy{
+			Mode:           definitions.CompletionModeOpen,
+			OnBeforeSettle: s1.Check,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DefineProfile: %v", err)
+	}
+
+	opts := baseServerOptions(t, t.TempDir())
+	opts.Profiles = []*definitions.ProfileDefinition{reusedProf}
+	opts.RegisteredTools = []*definitions.ToolDefinition{reusedTool}
+	srv, err := CreateAgentServer(ctx, opts)
+	if err != nil {
+		t.Fatalf("CreateAgentServer: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	// Hold an in-flight lease on V1's execToken.
+	v1Token := srv.surfaceSnapshot().ToolExecToken("bound_tool")
+	leaseV1 := srv.inFlightTools.Register("bound_tool", v1Token)
+
+	// 1. Intervening unrelated WorkspaceInstructions update MUST NOT retire V1 or change its execToken!
+	resWS, err := srv.UpdateSurface(ctx, UpdateSurfacePatch{
+		WorkspaceInstructions: definitions.Set("intervening workspace guidance"),
+	})
+	if err != nil {
+		t.Fatalf("WorkspaceInstructions UpdateSurface: %v", err)
+	}
+	if !resWS.Changed || resWS.Generation != 2 {
+		t.Fatalf("WorkspaceInstructions res = %+v, want Changed=true Generation=2", resWS)
+	}
+	select {
+	case <-resWS.Retired:
+	case <-time.After(time.Second):
+		t.Fatal("unrelated WorkspaceInstructions update must NOT wait on carried-over tool lease")
+	}
+	if gotTok := srv.surfaceSnapshot().ToolExecToken("bound_tool"); gotTok != v1Token {
+		t.Fatalf("unrelated WorkspaceInstructions changed execToken from %d to %d", v1Token, gotTok)
+	}
+
+	// 2. Mutate the SAME *ToolDefinition struct pointer to swap bound method Execute = r2.Run
+	//    (identical code PC AND identical sourcePtr!) and pass in UpdateSurface.
+	reusedTool.Execute = r2.Run
+	resToolSwap, err := srv.UpdateSurface(ctx, UpdateSurfacePatch{
+		RegisteredTools:    []*definitions.ToolDefinition{reusedTool},
+		HasRegisteredTools: true,
+	})
+	if err != nil {
+		t.Fatalf("bound-method tool UpdateSurface: %v", err)
+	}
+	if resToolSwap.Changed || resToolSwap.Generation != 2 {
+		t.Fatalf("bound-method tool swap must keep Changed=false Generation=2, got %+v", resToolSwap)
+	}
+
+	// Verify live snapshot now invokes r2.Run (NOT r1.Run)!
+	out, err := srv.surfaceSnapshot().RegisteredTools["bound_tool"].Execute(ctx, nil, definitions.ToolContext{})
+	if err != nil {
+		t.Fatalf("Execute swapped bound_tool: %v", err)
+	}
+	if m, _ := out.(map[string]any); m["tag"] != "receiver-v2" {
+		t.Fatalf("swapped bound_tool executed %#v, want receiver-v2", out)
+	}
+
+	// Verify Retired STILL waits for V1's in-flight lease across the intervening WorkspaceInstructions update!
+	select {
+	case <-resToolSwap.Retired:
+		t.Fatal("Retired closed prematurely while V1 in-flight lease was still held")
+	default:
+	}
+	leaseV1.Release()
+	select {
+	case <-resToolSwap.Retired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Retired did not close after V1 lease released")
+	}
+
+	// 3. Mutate the SAME *ProfileDefinition struct pointer to swap bound method OnBeforeSettle = s2.Check.
+	reusedProf.Completion.OnBeforeSettle = s2.Check
+	resProfSwap, err := srv.UpdateSurface(ctx, UpdateSurfacePatch{
+		Profiles:    []*definitions.ProfileDefinition{reusedProf},
+		HasProfiles: true,
+	})
+	if err != nil {
+		t.Fatalf("bound-method profile UpdateSurface: %v", err)
+	}
+	if resProfSwap.Changed || resProfSwap.Generation != 2 {
+		t.Fatalf("bound-method profile swap must keep Changed=false Generation=2, got %+v", resProfSwap)
+	}
+	dec, err := srv.surfaceSnapshot().ProfileMap["root"].Completion.OnBeforeSettle(ctx, definitions.TurnSettleContext{})
+	if err != nil || dec.Feedback != "settle-v2" {
+		t.Fatalf("swapped OnBeforeSettle returned (%+v, %v), want settle-v2", dec, err)
+	}
+}

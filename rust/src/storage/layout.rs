@@ -642,12 +642,34 @@ pub(crate) fn verify_readonly_meta_from_path(
 
 /// Atomically remove session artifacts and release `held_lock` without ANY post-unlock recursive
 /// deletion or lock-file unlink race against concurrent creators.
+///
+/// When `ignore_errors` is `false` (used by `delete_session`), any non-`NotFound` filesystem error
+/// while deleting session files is captured and returned as `503 storage-failed` AFTER releasing
+/// `held_lock`. Rollback paths pass `ignore_errors = true` for best-effort cleanup.
 pub(crate) fn locked_cleanup_session_paths(
     sessions_root: &Path,
     paths: &SessionPaths,
     mut held_lock: Option<VolumeLock>,
     owns_session_dir: bool,
-) {
+    ignore_errors: bool,
+) -> Result<()> {
+    let mut first_err: Option<Error> = None;
+    let record_io = |first: &mut Option<Error>, res: std::io::Result<()>| {
+        if let Err(err) = res
+            && err.kind() != std::io::ErrorKind::NotFound
+            && first.is_none()
+        {
+            *first = Some(Error::new("storage-failed", 503));
+        }
+    };
+    let record_res = |first: &mut Option<Error>, res: Result<()>| {
+        if let Err(err) = res
+            && first.is_none()
+        {
+            *first = Some(err);
+        }
+    };
+
     if paths.layout == StorageLayout::PerSessionDir
         && let Some(ref sdir) = paths.session_dir
     {
@@ -655,34 +677,49 @@ pub(crate) fn locked_cleanup_session_paths(
             let staging_candidate = sessions_root.join(format!(".delete-{}", new_ref()));
             let staging_dir = match fs::rename(sdir, &staging_candidate) {
                 Ok(()) => Some(staging_candidate),
-                Err(_) => {
-                    // Fallback (e.g. Windows lock preventing directory rename): delete data while locked.
-                    let _ = fs::remove_file(&paths.journal_path);
-                    let _ = fs::remove_file(sdir.join("skills.json"));
-                    let _ = fs::remove_dir_all(&paths.artifacts_dir);
-                    let _ = remove_index_directory_at(&paths.index_dir);
-                    None
+                Err(rename_err) => {
+                    if rename_err.kind() == std::io::ErrorKind::NotFound {
+                        None
+                    } else {
+                        // Fallback (e.g. Windows lock preventing directory rename, or read-only dir):
+                        // delete data while locked and capture any non-NotFound error.
+                        record_io(&mut first_err, fs::remove_file(&paths.journal_path));
+                        record_io(&mut first_err, fs::remove_file(sdir.join("skills.json")));
+                        record_io(&mut first_err, fs::remove_dir_all(&paths.artifacts_dir));
+                        record_res(&mut first_err, remove_index_directory_at(&paths.index_dir));
+                        None
+                    }
                 }
             };
             if let Some(mut lk) = held_lock.take() {
                 lk.close();
             }
             if let Some(staging) = staging_dir {
-                let _ = fs::remove_dir_all(&staging);
+                record_io(&mut first_err, fs::remove_dir_all(&staging));
             } else {
                 cleanup_lock_file(&paths.lock_path);
                 // Strictly non-recursive rmdir: never destroy a concurrently recreated directory.
-                let _ = fs::remove_dir(sdir);
+                if let Err(err) = fs::remove_dir(sdir)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                    && err.kind() != std::io::ErrorKind::DirectoryNotEmpty
+                    && first_err.is_none()
+                {
+                    first_err = Some(Error::new("storage-failed", 503));
+                }
             }
-            return;
+            return if ignore_errors {
+                Ok(())
+            } else {
+                first_err.map_or(Ok(()), Err)
+            };
         }
 
         // Rollback on a pre-existing session directory we did NOT create: remove only our data
         // and stage-rename our lock file while still holding the lock.
-        let _ = fs::remove_file(&paths.journal_path);
-        let _ = fs::remove_file(sdir.join("skills.json"));
-        let _ = fs::remove_dir_all(&paths.artifacts_dir);
-        let _ = remove_index_directory_at(&paths.index_dir);
+        record_io(&mut first_err, fs::remove_file(&paths.journal_path));
+        record_io(&mut first_err, fs::remove_file(sdir.join("skills.json")));
+        record_io(&mut first_err, fs::remove_dir_all(&paths.artifacts_dir));
+        record_res(&mut first_err, remove_index_directory_at(&paths.index_dir));
         if let Some(mut lk) = held_lock.take() {
             let staging_lock = paths
                 .lock_dir
@@ -695,14 +732,21 @@ pub(crate) fn locked_cleanup_session_paths(
                 cleanup_lock_file(&paths.lock_path);
             }
         }
-        return;
+        return if ignore_errors {
+            Ok(())
+        } else {
+            first_err.map_or(Ok(()), Err)
+        };
     }
 
     // Flat layout: remove ONLY `<sid>.jsonl`, legacy `<sid>.skills.json`, `<sid>.artifacts`, `<sid>.index` (NEVER `sessions_root.join(sid)`!).
-    let _ = fs::remove_file(&paths.journal_path);
-    let _ = fs::remove_file(sessions_root.join(format!("{}.skills.json", paths.session_id)));
-    let _ = fs::remove_dir_all(&paths.artifacts_dir);
-    let _ = remove_index_directory_at(&paths.index_dir);
+    record_io(&mut first_err, fs::remove_file(&paths.journal_path));
+    record_io(
+        &mut first_err,
+        fs::remove_file(sessions_root.join(format!("{}.skills.json", paths.session_id))),
+    );
+    record_io(&mut first_err, fs::remove_dir_all(&paths.artifacts_dir));
+    record_res(&mut first_err, remove_index_directory_at(&paths.index_dir));
 
     if let Some(mut lk) = held_lock.take() {
         let staging_lock = paths
@@ -715,5 +759,10 @@ pub(crate) fn locked_cleanup_session_paths(
         } else {
             cleanup_lock_file(&paths.lock_path);
         }
+    }
+    if ignore_errors {
+        Ok(())
+    } else {
+        first_err.map_or(Ok(()), Err)
     }
 }

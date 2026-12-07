@@ -673,10 +673,30 @@ func CheckSessionTokenQuotaLocked(
 	st *host.SessionState,
 	profile *definitions.ProfileDefinition,
 ) (reached bool, confirmed uint64, limit *uint64, err error) {
+	return CheckSessionTokenQuotaWithOverrideLocked(st, profile, definitions.Override[uint64]{})
+}
+
+// CheckSessionTokenQuotaWithOverrideLocked evaluates the Tier 3 cumulative `maxSessionTokens`
+// confirmed lower bound taking into account an uncommitted staged override (without mutating
+// `st.LimitOverrides` prior to commit).
+func CheckSessionTokenQuotaWithOverrideLocked(
+	st *host.SessionState,
+	profile *definitions.ProfileDefinition,
+	stagedMax definitions.Override[uint64],
+) (reached bool, confirmed uint64, limit *uint64, err error) {
 	if st == nil || st.Journal == nil {
 		return false, 0, nil, nil
 	}
 	effLimits := st.EffectiveLimits(profile)
+	switch stagedMax.State() {
+	case definitions.OverrideClear:
+		effLimits.MaxSessionTokens = nil
+	case definitions.OverrideSet:
+		if v, ok := stagedMax.Value(); ok {
+			cp := v
+			effLimits.MaxSessionTokens = &cp
+		}
+	}
 	if effLimits.MaxSessionTokens == nil {
 		return false, 0, nil, nil
 	}

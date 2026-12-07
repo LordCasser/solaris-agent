@@ -25,8 +25,8 @@ use crate::runtime::execution::turn_driver::{
 use crate::runtime::interaction::InteractionChannel;
 use crate::session::Session;
 use crate::session::directive::{
-    DirectiveOptions, NormalizedDirective, apply_persisted_images, canonical_directive_fingerprint,
-    normalize_and_validate_directive, persist_directive_images,
+    DirectiveOptions, NormalizedDirective, apply_persisted_images, normalize_directive_syntax,
+    persist_directive_images, validate_directive_against_surface,
 };
 use crate::surface::{BindingFallbackPhase, resolve_baseline_before_explicit_behaviors};
 use crate::util::ids::{is_valid_request_id, new_ref};
@@ -55,79 +55,73 @@ impl Session {
             self.ensure_compatible()?;
         }
 
-        // Validate directive upfront (so concurrent single-flight callers get exact fingerprint & validation!)
+        // Pure-syntax normalization + canonical fingerprint FIRST; check persisted idempotency
+        // BEFORE live-surface validation so hot-removing a skill/tool/preset NEVER breaks replay!
         let reclaim = options.reclaim_queued_inputs.unwrap_or(control == "cancel");
-        let parsed_check = self.with_state(|st| {
+        enum SyntaxPreflight {
+            Replayed { receipt: Value, should_drain: bool },
+            Proceed(NormalizedDirective),
+        }
+        let preflight = self.with_state(|st| -> Result<SyntaxPreflight> {
             let conv = st.get_conversation(&cid).ok_or_else(|| {
                 Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": cid}))
             })?;
-            if control == "cancel" {
-                if !behaviors.is_empty() {
-                    return Err(Error::new("invalid-directive", 400)
-                        .with_details(json!({"reason": "cancel-forbids-behaviors"})));
-                }
-                let fingerprint = canonical_directive_fingerprint(
-                    "cancel",
-                    &[],
-                    options.cancel_running_tools,
-                    options.cascade_children,
-                    reclaim,
-                );
-                return Ok(NormalizedDirective {
-                    behaviors: Vec::new(),
-                    cancel_running_tools: options.cancel_running_tools,
-                    cascade_children: options.cascade_children,
-                    has_message: false,
-                    fingerprint,
-                });
-            }
-            let eff_surface = self.effective_surface_for_directive_locked(&cid, &conv, control);
-            let pk = conv["profileKey"].as_str().unwrap_or_default();
-            let prof = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
-                Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
-            })?;
-            let pending_q = load_pending_directives(st.journal.working_set(), Some(&cid), true);
-            let parsed = normalize_and_validate_directive(
-                self.session_id(),
+            let parsed = normalize_directive_syntax(
                 control,
                 &behaviors,
-                &conv,
-                &prof,
-                &eff_surface,
-                self.binding_fallback(),
-                &pending_q,
-                Some(&req_id),
                 options.cancel_running_tools,
                 options.cascade_children,
                 reclaim,
             )?;
-            let is_replay = st
+            if let Some(prior) = st
                 .journal
                 .get_record(&directive_key(&cid, &req_id))?
                 .filter(|v| v.is_object())
-                .is_some();
-            if control != "cancel" && !is_replay {
-                if st.is_conv_record_closed_or_closing(&cid, &conv) {
-                    return Err(Error::new("conversation-closed", 409)
-                        .with_details(json!({"conversationId": cid})));
+            {
+                if prior["fingerprint"].as_str() != Some(parsed.fingerprint.as_str()) {
+                    return Err(Error::new("request-id-conflict", 409)
+                        .with_details(json!({"requestId": req_id})));
                 }
-                if !(control == "interrupt" && parsed.behaviors.is_empty())
-                    && conv["lifecycle"].as_str() == Some("paused")
-                    && conv["pauseReason"].as_str() == Some("quota_paused")
-                {
-                    let eff_lim = st.effective_limits(&prof);
-                    if let Some(limit) = eff_lim.max_session_tokens {
-                        let actual = st.journal.confirmed_session_tokens_lower_bound()?;
-                        if actual >= limit {
-                            return Err(Error::new("session-token-quota-reached", 429)
-                                .with_details(json!({"limit": limit, "actual": actual})));
-                        }
+                let mut should_drain = false;
+                if control != "cancel" {
+                    let pd_key = format!("conv:{cid}:pending-directive:{req_id}");
+                    if let Some(pd_rec) = st.journal.get_record(&pd_key)?.filter(|v| v.is_object())
+                        && pd_rec["status"].as_str() == Some("queued")
+                        && conv["lifecycle"].as_str() == Some("idle")
+                    {
+                        should_drain = true;
                     }
                 }
+                let mut out = json!({
+                    "requestId": req_id,
+                    "conversationId": cid,
+                    "control": control,
+                    "commitSeq": prior["commitSeq"],
+                    "replayed": true,
+                });
+                if let Some(tid) = prior.get("turnId") {
+                    out["turnId"] = tid.clone();
+                }
+                return Ok(SyntaxPreflight::Replayed {
+                    receipt: out,
+                    should_drain,
+                });
             }
-            Ok(parsed)
+            Ok(SyntaxPreflight::Proceed(parsed))
         })?;
+        let parsed_syntax = match preflight {
+            SyntaxPreflight::Replayed {
+                receipt,
+                should_drain,
+            } => {
+                if should_drain && !self.is_closing() {
+                    self.drain_one_follow_up(&cid).await;
+                }
+                return Ok(receipt);
+            }
+            SyntaxPreflight::Proceed(parsed) => parsed,
+        };
 
         // P0-8 / R2-P1-3 / P1-3: Atomic single-lock Entry + RAII cancel-safety guard for (cid, req_id)!
         let sf_key = (cid.clone(), req_id.clone());
@@ -147,7 +141,7 @@ impl Session {
                 loop {
                     if let Some(res) = rx.borrow().clone() {
                         let (first_val, first_fp) = res?;
-                        if first_fp != parsed_check.fingerprint {
+                        if first_fp != parsed_syntax.fingerprint {
                             return Err(Error::new("request-id-conflict", 409)
                                 .with_details(json!({"requestId": req_id})));
                         }
@@ -195,23 +189,104 @@ impl Session {
                 &req_id,
                 options.cascade_children,
                 reclaim,
-                &parsed_check.fingerprint,
+                &parsed_syntax.fingerprint,
             )
             .await
         } else {
-            let persisted_images =
-                persist_directive_images(&parsed_check.behaviors, self.artifacts_dir())?;
-            self.execute_directive(
-                &cid,
-                &req_id,
-                control,
-                &behaviors,
-                &persisted_images,
-                options.cancel_running_tools,
-                options.cascade_children,
-                reclaim,
-            )
-            .await
+            // Validate against live surface BEFORE persisting images to `artifacts_dir` (and re-check
+            // persisted replay in case a previous single-flight leader just committed!).
+            let leader_precheck = self.with_state(|st| -> Result<Option<(Value, bool)>> {
+                let conv = st.get_conversation(&cid).ok_or_else(|| {
+                    Error::new("conversation-not-found", 404)
+                        .with_details(json!({"conversationId": cid}))
+                })?;
+                if let Some(prior) = st
+                    .journal
+                    .get_record(&directive_key(&cid, &req_id))?
+                    .filter(|v| v.is_object())
+                {
+                    if prior["fingerprint"].as_str() != Some(parsed_syntax.fingerprint.as_str()) {
+                        return Err(Error::new("request-id-conflict", 409)
+                            .with_details(json!({"requestId": req_id})));
+                    }
+                    let mut should_drain = false;
+                    let pd_key = format!("conv:{cid}:pending-directive:{req_id}");
+                    if let Some(pd_rec) = st.journal.get_record(&pd_key)?.filter(|v| v.is_object())
+                        && pd_rec["status"].as_str() == Some("queued")
+                        && conv["lifecycle"].as_str() == Some("idle")
+                    {
+                        should_drain = true;
+                    }
+                    let mut out = json!({
+                        "requestId": req_id,
+                        "conversationId": cid,
+                        "control": control,
+                        "commitSeq": prior["commitSeq"],
+                        "replayed": true,
+                    });
+                    if let Some(tid) = prior.get("turnId") {
+                        out["turnId"] = tid.clone();
+                    }
+                    return Ok(Some((out, should_drain)));
+                }
+                let eff_surface = self.effective_surface_for_directive_locked(&cid, &conv, control);
+                let pk = conv["profileKey"].as_str().unwrap_or_default();
+                let prof = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
+                    Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
+                })?;
+                let pending_q = load_pending_directives(st.journal.working_set(), Some(&cid), true);
+                validate_directive_against_surface(
+                    self.session_id(),
+                    control,
+                    &parsed_syntax,
+                    &conv,
+                    &prof,
+                    &eff_surface,
+                    self.binding_fallback(),
+                    &pending_q,
+                    Some(&req_id),
+                )?;
+                if st.is_conv_record_closed_or_closing(&cid, &conv) {
+                    return Err(Error::new("conversation-closed", 409)
+                        .with_details(json!({"conversationId": cid})));
+                }
+                if !(control == "interrupt" && parsed_syntax.behaviors.is_empty())
+                    && conv["lifecycle"].as_str() == Some("paused")
+                    && conv["pauseReason"].as_str() == Some("quota_paused")
+                {
+                    let eff_lim = st.effective_limits(&prof);
+                    if let Some(limit) = eff_lim.max_session_tokens {
+                        let actual = st.journal.confirmed_session_tokens_lower_bound()?;
+                        if actual >= limit {
+                            return Err(Error::new("session-token-quota-reached", 429)
+                                .with_details(json!({"limit": limit, "actual": actual})));
+                        }
+                    }
+                }
+                Ok(None)
+            });
+            match leader_precheck {
+                Ok(Some((receipt, should_drain))) => {
+                    if should_drain && !self.is_closing() {
+                        self.drain_one_follow_up(&cid).await;
+                    }
+                    Ok((receipt, parsed_syntax.fingerprint.clone()))
+                }
+                Ok(None) => {
+                    let persisted_images =
+                        persist_directive_images(&parsed_syntax.behaviors, self.artifacts_dir())?;
+                    self.execute_directive(
+                        &cid,
+                        &req_id,
+                        control,
+                        &parsed_syntax,
+                        &persisted_images,
+                        reclaim,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
         };
 
         if let Some(tx) = guard.tx.take() {
@@ -271,10 +346,8 @@ impl Session {
         cid: &str,
         req_id: &str,
         control: &str,
-        behaviors: &[Value],
+        parsed_syntax: &NormalizedDirective,
         persisted_images: &HashMap<String, Value>,
-        cancel_running_tools: bool,
-        cascade_children: bool,
         reclaim_queued_inputs: bool,
     ) -> Result<(Value, String)> {
         let mut cancelled_hitl: Vec<Value> = Vec::new();
@@ -291,36 +364,14 @@ impl Session {
                     Error::new("conversation-not-found", 404)
                         .with_details(json!({"conversationId": cid}))
                 })?;
-                let eff_surface = self.effective_surface_for_directive_locked(cid, &conv, control);
-                let pk = conv["profileKey"].as_str().unwrap_or_default();
-                let profile = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
-                    Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
-                })?;
-                let pending_q =
-                    load_pending_directives(st.journal.working_set(), Some(cid), true);
-                let mut parsed = normalize_and_validate_directive(
-                    self.session_id(),
-                    control,
-                    behaviors,
-                    &conv,
-                    &profile,
-                    &eff_surface,
-                    self.binding_fallback(),
-                    &pending_q,
-                    Some(req_id),
-                    cancel_running_tools,
-                    cascade_children,
-                    reclaim_queued_inputs,
-                )?;
-                apply_persisted_images(&mut parsed.behaviors, persisted_images);
 
-                // Check committed directive idempotency record
+                // Check committed directive idempotency record FIRST (before live-surface validation!)
                 if let Some(prior) = st
                     .journal
                     .get_record(&directive_key(cid, req_id))?
                     .filter(|v| v.is_object())
                 {
-                    if prior["fingerprint"].as_str() != Some(parsed.fingerprint.as_str()) {
+                    if prior["fingerprint"].as_str() != Some(parsed_syntax.fingerprint.as_str()) {
                         return Err(Error::new("request-id-conflict", 409)
                             .with_details(json!({"requestId": req_id})));
                     }
@@ -341,8 +392,29 @@ impl Session {
                     if let Some(tid) = prior.get("turnId") {
                         out["turnId"] = tid.clone();
                     }
-                    return Ok(Some((out, parsed.fingerprint)));
+                    return Ok(Some((out, parsed_syntax.fingerprint.clone())));
                 }
+
+                let eff_surface = self.effective_surface_for_directive_locked(cid, &conv, control);
+                let pk = conv["profileKey"].as_str().unwrap_or_default();
+                let profile = eff_surface.profiles().get(pk).cloned().ok_or_else(|| {
+                    Error::new("profile-not-found", 404).with_details(json!({"profileId": pk}))
+                })?;
+                let pending_q =
+                    load_pending_directives(st.journal.working_set(), Some(cid), true);
+                validate_directive_against_surface(
+                    self.session_id(),
+                    control,
+                    parsed_syntax,
+                    &conv,
+                    &profile,
+                    &eff_surface,
+                    self.binding_fallback(),
+                    &pending_q,
+                    Some(req_id),
+                )?;
+                let mut parsed = parsed_syntax.clone();
+                apply_persisted_images(&mut parsed.behaviors, persisted_images);
 
                 if st.is_conv_record_closed_or_closing(cid, &conv) {
                     return Err(Error::new("conversation-closed", 409)
@@ -601,7 +673,6 @@ impl Session {
                     let pending_items = prepare_paused_hitl_before_resume_locked(
                         st,
                         &self.interactions,
-                        &eff_surface.core,
                         cid,
                         existing_tid,
                         existing_rid,

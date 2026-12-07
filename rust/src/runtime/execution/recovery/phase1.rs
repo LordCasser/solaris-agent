@@ -14,9 +14,10 @@ use crate::records::conversation::{
 use crate::records::interaction::{interaction_change, load_interactions};
 use crate::runtime::host::{SessionCore, SessionState};
 use crate::runtime::interaction::{
-    approval_timeout_receipt, ask_user_fail_timeout_receipt, ask_user_timeout_receipt,
+    approval_denied_receipt, approval_timeout_receipt, ask_user_fail_timeout_receipt,
+    ask_user_timeout_receipt,
 };
-use crate::runtime::tools::records::{call_change, error_content};
+use crate::runtime::tools::records::{call_change, error_content, is_persisted_call_replay_safe};
 use crate::util::time::expired;
 
 use super::hitl::load_interaction_record;
@@ -216,7 +217,11 @@ pub(super) fn run_recovery_phase1_locked(
         {
             continue;
         }
-        let call_conv_paused = !forced_close_cids.contains(call_cid)
+        let call_conv_closed = forced_close_cids.contains(call_cid)
+            || records_snap
+                .get(&conversation_key(call_cid))
+                .is_some_and(|c| c["lifecycle"].as_str() == Some("closed"));
+        let call_conv_paused = !call_conv_closed
             && records_snap
                 .get(&conversation_key(call_cid))
                 .is_some_and(|c| c["lifecycle"].as_str() == Some("paused"));
@@ -224,11 +229,14 @@ pub(super) fn run_recovery_phase1_locked(
             Some(i) => load_interaction_record(st, records_snap, i)?,
             None => None,
         };
-        if call_conv_paused
-            && inter_on_disk
+        let resolved_inter_opt = if !call_conv_closed {
+            inter_on_disk
                 .as_ref()
-                .is_some_and(|ir| ir["status"].as_str() == Some("resolved"))
-        {
+                .filter(|ir| ir["status"].as_str() == Some("resolved"))
+        } else {
+            None
+        };
+        if call_conv_paused && resolved_inter_opt.is_some() {
             continue;
         }
         let exp_inter_opt = iid
@@ -240,7 +248,40 @@ pub(super) fn run_recovery_phase1_locked(
                     .cloned()
             });
         let mut upd_call = val.clone();
-        if let Some(exp_inter) = exp_inter_opt {
+        if let Some(res_inter) = resolved_inter_opt
+            && res_inter["kind"].as_str() == Some("ask_user")
+        {
+            let mut payload = json!({
+                "status": "answered",
+                "interactionId": res_inter["interactionId"]
+                    .as_str()
+                    .unwrap_or_else(|| iid.unwrap_or_default()),
+            });
+            if let Some(obj) = res_inter["resolution"].as_object() {
+                for (k, v) in obj {
+                    payload[k] = v.clone();
+                }
+            }
+            upd_call["status"] = json!("succeeded");
+            upd_call["receiptContent"] = json!(payload.to_string());
+            upd_call["receiptIsError"] = json!(false);
+            upd_call["evidence"] = json!({"value": payload});
+            upd_call["finishedAt"] = json!(stamp);
+        } else if let Some(res_inter) = resolved_inter_opt
+            && res_inter["kind"].as_str() == Some("tool_approval")
+            && res_inter["resolution"]["approved"].as_bool() == Some(false)
+        {
+            let reason = res_inter["resolution"]["reason"].as_str();
+            let mut err_obj = json!({"code": "approval-denied"});
+            if let Some(r) = reason {
+                err_obj["message"] = json!(r);
+            }
+            upd_call["status"] = json!("failed");
+            upd_call["error"] = err_obj;
+            upd_call["receiptContent"] = json!(approval_denied_receipt(reason));
+            upd_call["receiptIsError"] = json!(true);
+            upd_call["finishedAt"] = json!(stamp);
+        } else if let Some(exp_inter) = exp_inter_opt {
             if exp_inter["kind"].as_str() == Some("tool_approval") {
                 upd_call["status"] = json!("failed");
                 upd_call["error"] = json!({"code": "approval-timed-out"});
@@ -268,12 +309,7 @@ pub(super) fn run_recovery_phase1_locked(
             }
         } else {
             let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
-            let tname = val["name"].as_str().unwrap_or_default();
-            let replay_safe = core
-                .surface_snapshot()
-                .all_tools
-                .get(tname)
-                .is_some_and(|t| t.replay == "safe");
+            let replay_safe = is_persisted_call_replay_safe(val);
             if !dispatched {
                 let msg = "Tool call was not executed before process crash.";
                 upd_call["status"] = json!("not-executed");

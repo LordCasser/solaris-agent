@@ -581,6 +581,7 @@ func ResumeDriverRecoveredPendingInteractions(
 					execLease = st.InFlightTools.Register(toolName, execToken)
 				}
 				updCall := cloneMap(item.Call)
+				updCall["replay"] = tools.ReplayForTool(liveDef)
 				updCall["dispatchStarted"] = true
 				if _, cErr := d.core.CommitWithTimelineLocked(st, []storage.Change{tools.CallChange(updCall)}, host.CommitOptions{}); cErr != nil {
 					if execLease != nil {
@@ -781,7 +782,7 @@ func (d *ConversationTurnDriver) executeRecoveredApprovedTool(
 			msg := fmt.Sprintf("Tool %q exceeded execution timeout.", toolName)
 			bounded := tools.BoundedErrorReceiptAndRecord("tool-timeout", msg, nil, effectiveLimit)
 			errObj := cloneMap(bounded.Error)
-			uncertain := !def.Idempotent
+			uncertain := tools.ReplayForTool(def) != "safe"
 			if uncertain {
 				errObj["effectUncertain"] = true
 			}
@@ -797,7 +798,7 @@ func (d *ConversationTurnDriver) executeRecoveredApprovedTool(
 		}
 		if d.isCancelled() || isClosed(batchAbortCh) || stderrors.Is(runErr, context.Canceled) {
 			code := "cancelled"
-			uncertain := !def.Idempotent
+			uncertain := tools.ReplayForTool(def) != "safe"
 			if uncertain {
 				code = "result-unknown"
 			}

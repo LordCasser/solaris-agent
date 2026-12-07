@@ -295,6 +295,9 @@ impl ConversationTurnDriver {
                                 let created_at = existing
                                     .and_then(|e| e["createdAt"].as_str().map(str::to_owned))
                                     .unwrap_or_else(now);
+                                let replay = existing
+                                    .and_then(|e| e["replay"].as_str())
+                                    .unwrap_or(e_s.replay);
                                 let mut c = json!({
                                     "callRef": e_s.call_ref,
                                     "callId": e_s.call_id,
@@ -304,6 +307,7 @@ impl ConversationTurnDriver {
                                     "prepared": pprep_s,
                                     "status": "running",
                                     "dispatchStarted": false,
+                                    "replay": replay,
                                     "interactionId": iid,
                                     "turnId": tid_s,
                                     "requestId": rid_s,

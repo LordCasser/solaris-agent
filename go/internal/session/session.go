@@ -639,31 +639,39 @@ func (s *Session) Close(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	s.closeMu.Lock()
-	if s.closeStarted {
-		done := s.closeDone
-		s.closeMu.Unlock()
-		select {
-		case <-done:
+	if !s.closeStarted {
+		s.closeStarted = true
+		done := make(chan struct{})
+		s.closeDone = done
+		go func() {
+			err := s.executeClose(context.Background())
 			s.closeMu.Lock()
-			err := s.closeErr
+			s.closeErr = err
+			close(done)
 			s.closeMu.Unlock()
-			return err
-		case <-ctx.Done():
-			return wrapWaitContextErr(ctx.Err())
-		}
+		}()
 	}
-	s.closeStarted = true
-	done := make(chan struct{})
-	s.closeDone = done
+	done := s.closeDone
 	s.closeMu.Unlock()
 
-	err := s.executeClose(ctx)
+	select {
+	case <-done:
+		s.closeMu.Lock()
+		err := s.closeErr
+		s.closeMu.Unlock()
+		return err
+	default:
+	}
 
-	s.closeMu.Lock()
-	s.closeErr = err
-	close(done)
-	s.closeMu.Unlock()
-	return err
+	select {
+	case <-done:
+		s.closeMu.Lock()
+		err := s.closeErr
+		s.closeMu.Unlock()
+		return err
+	case <-ctx.Done():
+		return wrapWaitContextErr(ctx.Err())
+	}
 }
 
 func (s *Session) executeClose(ctx context.Context) error {

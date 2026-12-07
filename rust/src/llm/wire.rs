@@ -141,10 +141,20 @@ fn is_overflow_eligible_error_object(
     error: &Map<String, Value>,
     is_flat_envelope: bool,
 ) -> bool {
-    if let Some(Value::Number(num)) = error.get("code")
-        && !matches!(num.as_u64(), Some(400 | 413))
-    {
-        return false;
+    if let Some(Value::Number(num)) = error.get("code") {
+        let int_code = num.as_u64().or_else(|| {
+            num.as_f64()
+                .filter(|f| {
+                    f.is_finite()
+                        && f.fract() == 0.0
+                        && *f >= 0.0
+                        && *f <= 9_007_199_254_740_991.0
+                })
+                .map(|f| f as u64)
+        });
+        if !matches!(int_code, Some(400 | 413)) {
+            return false;
+        }
     }
     let candidates = [
         error.get("code").and_then(Value::as_str),
@@ -846,8 +856,33 @@ fn valid_utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
-fn parse_non_2xx_body(status: u16, body_buf: &[u8]) -> Non2xxBodyInfo {
-    if body_buf.len() <= 8192
+fn is_json_content_type(raw: &str) -> bool {
+    raw.split(';').next().is_some_and(|essence| {
+        let e = essence.trim();
+        e.eq_ignore_ascii_case("application/json")
+            || e.split_once('/').is_some_and(|(kind, subtype)| {
+                !kind.is_empty()
+                    && subtype.len() > 5
+                    && subtype[subtype.len() - 5..].eq_ignore_ascii_case("+json")
+            })
+    })
+}
+
+fn parse_non_2xx_body(
+    status: u16,
+    content_type: Option<&str>,
+    body_buf: &[u8],
+) -> Non2xxBodyInfo {
+    let truncated = body_buf.len() > NON_SSE_LIMIT;
+    let sample = &body_buf[..body_buf.len().min(NON_SSE_LIMIT)];
+    let trimmed = valid_utf8_prefix(sample)
+        .trim_start_matches('\u{feff}')
+        .trim();
+    let is_json_like = content_type.is_some_and(is_json_content_type)
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[');
+
+    if !truncated
         && let Ok(parsed) = serde_json::from_slice::<Value>(body_buf)
     {
         let Some(extracted) = extract_error_object(&parsed, true) else {
@@ -892,18 +927,26 @@ fn parse_non_2xx_body(status: u16, body_buf: &[u8]) -> Non2xxBodyInfo {
             upstream,
         };
     }
-    // Non-JSON (or > 8 KiB) non-2xx body fallback: decode valid UTF-8 prefix.
-    let truncated = body_buf.len() > 8192;
-    let sample = &body_buf[..body_buf.len().min(8192)];
+
+    // NEVER treat truncated (> 64 KiB) or malformed JSON-like responses as plain text.
+    if truncated || is_json_like {
+        return Non2xxBodyInfo {
+            context_code: None,
+            upstream: None,
+        };
+    }
+
+    // Genuine non-JSON, non-HTML plain-text fallback (<= 64 KiB).
+    let is_html = is_raw_html(trimmed);
     let context_code = if matches!(status, 400 | 413)
-        && bounded_text(sample, truncated).is_some_and(is_context_overflow_message)
+        && !is_html
+        && bounded_text(sample, false).is_some_and(is_context_overflow_message)
     {
         Some("context_overflow".to_owned())
     } else {
         None
     };
-    let trimmed = valid_utf8_prefix(sample).trim();
-    let upstream = if !trimmed.is_empty() && !is_raw_html(trimmed) {
+    let upstream = if !trimmed.is_empty() && !is_html {
         bound_upstream_message(trimmed).map(|msg| json!({ "message": msg }))
     } else {
         None
@@ -993,17 +1036,22 @@ pub(crate) async fn open_sse_response(
         } else {
             None
         };
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let mut error_body = response.bytes_stream();
         let mut body_buf = Vec::new();
-        while body_buf.len() <= 8192 {
+        while body_buf.len() <= NON_SSE_LIMIT {
             let Some(chunk) = futures_util::StreamExt::next(&mut error_body).await else {
                 break;
             };
             let Ok(chunk) = chunk else { break };
-            let room = 8193 - body_buf.len();
+            let room = NON_SSE_LIMIT + 1 - body_buf.len();
             body_buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
-        let body_info = parse_non_2xx_body(status, &body_buf);
+        let body_info = parse_non_2xx_body(status, content_type.as_deref(), &body_buf);
         let mut failure = response_error(status, body_info.context_code.as_deref());
         // Only real HTTP 5xx (NOT overridden to context-overflow) gets `http-response-5xx` & 503/529 Retry-After.
         if failure.code == "transport" {

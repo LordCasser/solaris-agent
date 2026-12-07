@@ -46,7 +46,7 @@ import {
 } from '../tools/arguments.js';
 import { storeEvidence } from '../tools/evidence.js';
 import { boundedErrorReceiptAndRecord, errorContent, projectedToolReceipt } from '../tools/projection.js';
-import { callChange, newCallRef, parseCall, type CallRecord } from '../tools/records.js';
+import { callChange, callReplayForDefinition, newCallRef, parseCall, type CallRecord } from '../tools/records.js';
 import { argumentViolation, type Schema } from '../tools/schema.js';
 import { SUBMIT_TURN_OUTPUT_NAME } from '../tools/submitTurnOutput.js';
 import { recheckDomainToolBeforeDispatch } from './boundary.js';
@@ -164,6 +164,7 @@ export async function executeToolBatch(
           prepared: null,
           status: 'running',
           dispatchStarted: false,
+          replay: callReplayForDefinition(entry.def),
           ...(entry.expectedFingerprint === undefined ? {} : { toolFingerprint: entry.expectedFingerprint }),
           turnId,
           requestId,
@@ -257,6 +258,7 @@ export async function executeToolBatch(
         const existing = isJsonObject(existingRaw) ? parseCall(entry.callRef, existingRaw) : undefined;
         const order = schedulingEnabled ? nextScheduleTerminalOrder(ctx.host.records, turnId) : undefined;
         const fp = existing?.toolFingerprint ?? entry.expectedFingerprint;
+        const replay = existing?.replay ?? callReplayForDefinition(entry.def);
         const nextRecord: CallRecord = {
           callRef: entry.callRef,
           callId: existing?.callId ?? entry.callId,
@@ -268,6 +270,7 @@ export async function executeToolBatch(
             : (existing?.prepared ?? null),
           status: update.status,
           dispatchStarted: update.dispatchStarted !== undefined ? update.dispatchStarted : existing?.dispatchStarted,
+          replay,
           ...(update.effectUncertain === true ? { effectUncertain: true } : {}),
           ...(fp === undefined ? {} : { toolFingerprint: fp }),
           turnId,
@@ -505,6 +508,7 @@ export async function executeToolBatch(
               prepared: persistedPrepared,
               status: 'not-executed',
               dispatchStarted: false,
+              replay: existing?.replay ?? callReplayForDefinition(entry.def),
               ...(fp === undefined ? {} : { toolFingerprint: fp }),
               error: { code: blockedResult.code, message: blockedResult.message },
               receiptContent: content,
@@ -523,6 +527,7 @@ export async function executeToolBatch(
             return;
           }
 
+          const startedReplay = callReplayForDefinition(liveDef);
           const started: CallRecord = {
             ...(existing ?? {
               callRef: entry.callRef,
@@ -538,6 +543,7 @@ export async function executeToolBatch(
             callId: existing?.callId ?? entry.callId,
             prepared: persistedPrepared,
             dispatchStarted: true,
+            replay: startedReplay,
             ...(fp === undefined ? {} : { toolFingerprint: fp }),
           };
           ctx.host.commitChanges([callChange(started)]);
@@ -552,6 +558,7 @@ export async function executeToolBatch(
         }
 
         const execDef = liveDef;
+        const execReplay = callReplayForDefinition(execDef);
         const execConv = conv;
         ctx.activeToolCallRefs.add(entry.callRef);
 
@@ -675,7 +682,7 @@ export async function executeToolBatch(
             });
             return;
           }
-          const isUncertainCancel = fg.reason !== 'timed_out' && execDef.idempotent !== true;
+          const isUncertainCancel = fg.reason !== 'timed_out' && execReplay !== 'safe';
           const failCode = fg.reason === 'timed_out'
             ? 'tool-timeout'
             : isUncertainCancel
@@ -743,7 +750,7 @@ export async function executeToolBatch(
             dispatchStarted: true,
           });
         } catch (err) {
-          const isUncertainCancel = !watchdog.timedOut() && callSignal.aborted && execDef.idempotent !== true;
+          const isUncertainCancel = !watchdog.timedOut() && callSignal.aborted && execReplay !== 'safe';
           const code = watchdog.timedOut()
             ? 'tool-timeout'
             : callSignal.aborted
@@ -919,7 +926,7 @@ export async function executeToolBatch(
                     throw new ServiceError('conversation-closed', 409, { conversationId: cid });
                   }
                   const rawCall = ctx.host.records.get(`call:${entry.callRef}`);
-                  const base = isJsonObject(rawCall)
+                  const base: CallRecord = isJsonObject(rawCall)
                     ? parseCall(entry.callRef, rawCall)
                     : {
                         callRef: entry.callRef,
@@ -941,6 +948,7 @@ export async function executeToolBatch(
                       prepared: persistedPrepared,
                       interactionId,
                       dispatchStarted: false,
+                      replay: base.replay ?? callReplayForDefinition(approvalDef),
                     }),
                   ];
                 },

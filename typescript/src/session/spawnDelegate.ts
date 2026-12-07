@@ -5,6 +5,7 @@ import type { TaskBoardItemInput } from '../definitions/taskBoard.js';
 import { ServiceError } from '../errors/serviceError.js';
 import {
   conversationChange,
+  hasActiveSubtreeReparentIntent,
   loadQueuedPendingDirectives,
   messageChange,
   pendingDirectiveChange,
@@ -50,6 +51,7 @@ export type SpawnChildContext = {
   readonly resolveSpawn?: ResolveSpawn;
   requireOpen(): void;
   isClosing(conversationId: string): boolean;
+  getBranchRecords(): ReadonlyMap<string, unknown>;
   getSurface(): HostSurfaceSnapshot;
   currentBranchId(): string;
   currentSeq(): number;
@@ -221,6 +223,12 @@ export async function spawnChildConversation(
     if (effectiveSignal.aborted) {
       throw new ServiceError('cancelled');
     }
+    if (hasActiveSubtreeReparentIntent(ctx.getBranchRecords())) {
+      throw new ServiceError('invalid-reparent', 409, {
+        conversationId: parentId,
+        reason: 'reparent-recovery-pending',
+      });
+    }
     const parentConv = ctx.registry.peek(parentId);
     if (parentConv === undefined) {
       throw new ServiceError('conversation-not-found', 404, { conversationId: parentId });
@@ -325,6 +333,12 @@ export async function spawnChildConversation(
       ctx.requireOpen();
       if (effectiveSignal.aborted) {
         throw new ServiceError('cancelled');
+      }
+      if (hasActiveSubtreeReparentIntent(ctx.getBranchRecords())) {
+        throw new ServiceError('invalid-reparent', 409, {
+          conversationId: parentId,
+          reason: 'reparent-recovery-pending',
+        });
       }
       const liveParent = ctx.registry.peek(parentId);
       if (liveParent !== undefined && (liveParent.lifecycle === 'closed' || ctx.isClosing(parentId))) {

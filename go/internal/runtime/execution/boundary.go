@@ -106,28 +106,32 @@ func BuildRouteHandoffEventMessage(
 	return msg
 }
 
-// ApplyMaxSessionTokensBehaviorLocked applies any `maxSessionTokens` behavior delta onto
-// `session:meta` and appends the updated `session:meta` change into changes (upserting if present).
+// applyMaxSessionTokensBehaviorLocked stages any `maxSessionTokens` behavior delta onto the
+// pending `session:meta` change in *changes WITHOUT mutating in-memory `st.LimitOverrides`
+// (which is synced strictly after journal append succeeds inside CommitWithTimelineLocked).
+// Returns the staged Override so callers evaluating quotas prior to commit observe the delta.
 func applyMaxSessionTokensBehaviorLocked(
 	st *host.SessionState,
 	behaviors []map[string]any,
 	changes *[]storage.Change,
-) {
+) definitions.Override[uint64] {
 	if st == nil || st.Journal == nil {
-		return
+		return definitions.Override[uint64]{}
 	}
 	var (
 		hasOverride bool
 		nextVal     any
 	)
 	for _, b := range behaviors {
-		if strField(b, "type") == "maxSessionTokens" {
-			hasOverride = true
-			nextVal = b["maxSessionTokens"]
+		if bt := strField(b, "type"); bt == "maxSessionTokens" || bt == "sessionQuota" {
+			if raw, exists := b["maxSessionTokens"]; exists {
+				hasOverride = true
+				nextVal = raw
+			}
 		}
 	}
 	if !hasOverride {
-		return
+		return definitions.Override[uint64]{}
 	}
 
 	var meta map[string]any
@@ -145,19 +149,30 @@ func applyMaxSessionTokensBehaviorLocked(
 			meta = map[string]any{}
 		}
 	}
+	overrides := cloneMap(mapField(meta, "limitOverrides"))
+	if overrides == nil {
+		overrides = map[string]any{}
+	}
+
+	var staged definitions.Override[uint64]
 	if nextVal == nil {
 		meta["maxSessionTokens"] = nil
-		st.LimitOverrides["maxSessionTokens"] = nil
+		overrides["maxSessionTokens"] = nil
+		staged = definitions.Clear[uint64]()
 	} else if n, ok := util.ParseSafeNonNegInt(nextVal); ok {
 		meta["maxSessionTokens"] = n
-		v := n
-		st.LimitOverrides["maxSessionTokens"] = &v
+		overrides["maxSessionTokens"] = n
+		staged = definitions.Set(n)
+	} else {
+		return definitions.Override[uint64]{}
 	}
+	meta["limitOverrides"] = overrides
 
 	upsertChange(changes, storage.Change{
 		ID:    records.SessionMetaKey,
 		Value: meta,
 	})
+	return staged
 }
 
 func upsertChange(changes *[]storage.Change, ch storage.Change) {
@@ -355,8 +370,11 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 				return err
 			}
 		}
+		var stagedMaxTokens definitions.Override[uint64]
 		for _, bs := range appliedBehaviors {
-			applyMaxSessionTokensBehaviorLocked(st, bs, &changes)
+			if ov := applyMaxSessionTokensBehaviorLocked(st, bs, &changes); ov.State() != definitions.OverrideUnspecified {
+				stagedMaxTokens = ov
+			}
 		}
 
 		// Step 1b: Handle empty `interrupt([])` -> POSIX WUNTRACED pause (`Paused(user_interrupt)`).
@@ -490,7 +508,7 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 		}
 
 		// Step 3: Tier 3 cumulative `maxSessionTokens` confirmed lower bound -> `Paused(quota_paused)` (WUNTRACED).
-		quotaReached, _, _, quotaErr := CheckSessionTokenQuotaLocked(st, profile)
+		quotaReached, _, _, quotaErr := CheckSessionTokenQuotaWithOverrideLocked(st, profile, stagedMaxTokens)
 		if quotaErr != nil {
 			return quotaErr
 		}

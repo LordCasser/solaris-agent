@@ -265,6 +265,10 @@ func (d *ConversationTurnDriver) admitAskUser(bctx *batchDispatchContext, entry 
 					if createdAt == "" {
 						createdAt = util.NowISO()
 					}
+					replay := strField(existing, "replay")
+					if replay == "" {
+						replay = tools.ReplayForTool(entry.Def)
+					}
 					callRec := map[string]any{
 						"callRef":         entry.CallRef,
 						"callId":          entry.CallID,
@@ -273,6 +277,7 @@ func (d *ConversationTurnDriver) admitAskUser(bctx *batchDispatchContext, entry 
 						"rawArguments":    entry.PersistedRawArguments,
 						"prepared":        prepRef,
 						"status":          string(CallStatusRunning),
+						"replay":          replay,
 						"dispatchStarted": true,
 						"interactionId":   interactionID,
 						"turnId":          bctx.turnID,

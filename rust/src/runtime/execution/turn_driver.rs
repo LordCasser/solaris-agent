@@ -206,6 +206,8 @@ pub(in crate::runtime::execution) struct BatchEntry {
     pub(in crate::runtime::execution) def: Option<ToolDefinition>,
     /// Copied strictly from `FrozenRequest.toolFingerprints[call.name]` at `BatchAdmit`.
     pub(in crate::runtime::execution) tool_fingerprint: Option<String>,
+    /// Persisted `"replay"` classification (`"safe"` | `"unsafe"`) locked at admission/dispatch.
+    pub(in crate::runtime::execution) replay: &'static str,
 }
 
 #[derive(Clone)]

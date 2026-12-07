@@ -197,6 +197,10 @@ func (b *batchDispatchContext) commitTerminal(entry BatchEntry, update CallTermi
 		if fp == "" {
 			fp = strField(existing, "toolFingerprint")
 		}
+		replay := strField(existing, "replay")
+		if replay == "" {
+			replay = tools.ReplayForTool(entry.Def)
+		}
 
 		callRec := map[string]any{
 			"callRef":         entry.CallRef,
@@ -206,6 +210,7 @@ func (b *batchDispatchContext) commitTerminal(entry BatchEntry, update CallTermi
 			"rawArguments":    entry.PersistedRawArguments,
 			"prepared":        prepVal,
 			"status":          string(update.Status),
+			"replay":          replay,
 			"dispatchStarted": disp,
 			"turnId":          b.turnID,
 			"requestId":       b.requestID,
@@ -946,6 +951,10 @@ func (d *ConversationTurnDriver) admitDomainTool(
 						if createdAt == "" {
 							createdAt = util.NowISO()
 						}
+						replay := strField(existing, "replay")
+						if replay == "" {
+							replay = tools.ReplayForTool(entry.Def)
+						}
 						callRec := map[string]any{
 							"callRef":         entry.CallRef,
 							"callId":          entry.CallID,
@@ -954,6 +963,7 @@ func (d *ConversationTurnDriver) admitDomainTool(
 							"rawArguments":    entry.PersistedRawArguments,
 							"prepared":        prepRef,
 							"status":          string(CallStatusRunning),
+							"replay":          replay,
 							"dispatchStarted": false,
 							"interactionId":   interactionID,
 							"turnId":          bctx.turnID,
@@ -1217,6 +1227,7 @@ func (d *ConversationTurnDriver) runDomainBody(
 			base = cloneMap(base)
 		}
 		base["prepared"] = prepRef
+		base["replay"] = tools.ReplayForTool(chk.Def)
 		base["dispatchStarted"] = true
 		if _, err := d.core.CommitWithTimelineLocked(st, []storage.Change{
 			tools.CallChange(base),
@@ -1349,7 +1360,7 @@ func (d *ConversationTurnDriver) runDomainBody(
 		if fgCtx.Err() != nil && fg.Kind != scheduler.ForegroundFinished && fg.Kind != scheduler.ForegroundHandoff && fg.Kind != scheduler.ForegroundReady {
 			_ = bgMgr.CancelTask(context.Background(), entry.CallRef)
 			if !d.isCancelled() {
-				isUncertain := !liveDef.Idempotent
+				isUncertain := tools.ReplayForTool(liveDef) != "safe"
 				code := "cancelled"
 				msg := `Tool "` + liveDef.Name + `" was cancelled.`
 				if isUncertain {
@@ -1510,7 +1521,7 @@ func (d *ConversationTurnDriver) runDomainBody(
 	}
 
 	abortedByCall := callCtx.Err() != nil || isClosed(bctx.batchAbortCh)
-	isUncertain := (timedOut || abortedByCall) && !liveDef.Idempotent
+	isUncertain := (timedOut || abortedByCall) && tools.ReplayForTool(liveDef) != "safe"
 	code := "tool-error"
 	msg := res.err.Error()
 	switch {

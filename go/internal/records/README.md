@@ -21,7 +21,7 @@
 | [interaction.go](interaction.go) | `InteractionKind`/`InteractionStatus`/`InteractionTimeoutBehavior`/`InteractionRecord`/`InteractionResolution` 与 `InteractionKey` |
 | [task_board.go](task_board.go) | `TaskBoardStatus`/`TaskBoardItem`/`TaskBoardSummary`/`TaskBoardRecord`、`TaskBoardKey` 与 `ComputeTaskBoardSummary` |
 | [timeline.go](timeline.go) | `TimelineNodeRecord`/`BranchRecord`/`SafePointRecord`/`RewindRecord`/`RewindOpRecord`/`CompactionViewRecord`/`SidebandRunRecord`/`CurrentTimelineHead` 与 `CheckedTimeline`/`LoadCurrentTimelineHead`（O(1) 3 次直接查找）/`Chain`/`Visible` |
-| [summary.go](summary.go) | `InlineArgumentBytes`、`ParseOffloadStub`、`CallRecord`/`CallSchedule`/`TurnRecord`/`MessageSummary`、二级元数据 DTO 与工作集分类函数 |
+| [summary.go](summary.go) | `InlineArgumentBytes`、`ParseOffloadStub`、`CallRecord`（含持久化 `Replay: "safe" \| "unsafe"`）/`CallSchedule`/`TurnRecord`/`MessageSummary`、二级元数据 DTO 与工作集分类函数 |
 | [media.go](media.go) | `StoredMessage`/`StoredMessagePart`/`StoredToolCallEntry` 与 `ContentBlock`（严格 `reasoningFormat: "content" \| "summary"` 校验） |
-| [closure.go](closure.go) | `SubtreeCloseRecord`（`subtree-close:<targetId>`）、`ActiveSubtreeCloseRoots`、`IsDescendantInRecords`、`IsUnderActiveSubtreeClose` 及宽子树分块重挂载屏障 `SubtreeReparentRecord`（`subtree-reparent:<targetId>`）、`HasActiveSubtreeReparent`/`ActiveSubtreeReparents` |
+| [closure.go](closure.go) | `SubtreeCloseRecord`（`subtree-close:<targetId>`）、`ActiveSubtreeCloseRoots`、`IsDescendantInRecords`、`IsUnderActiveSubtreeClose` 及宽子树分块重挂载屏障 `SubtreeReparentRecord`（`subtree-reparent:<targetId>`，含可选 `MaxDepthCeiling`）、`HasActiveSubtreeReparent`/`ActiveSubtreeReparents` |
 | [records_test.go](records_test.go) | 运行事件、委派裁剪、外置存根、用量聚合/溢出/冲突、时间线可见性与子树关闭/宽子树重挂载屏障单元测试 |

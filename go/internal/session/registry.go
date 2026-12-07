@@ -178,6 +178,12 @@ func (r *ConversationRegistry) Create(ctx context.Context, opts CreateConversati
 		if err := r.session.core.EnsureCompatibleLocked(st); err != nil {
 			return err
 		}
+		if records.HasActiveSubtreeReparent(st.Journal.WorkingSet()) {
+			return errors.NewService("invalid-reparent", 409, "", map[string]any{
+				"conversationId": opts.ParentID,
+				"reason":         "reparent-recovery-pending",
+			})
+		}
 		profile, err := r.session.core.GetProfileLocked(st, opts.ProfileID)
 		if err != nil {
 			return err
@@ -451,6 +457,7 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 			hasRootChange     bool
 			rootDepth         uint64
 			rootRem           uint64
+			rootCeiling       uint64
 			descendantChanges []storage.Change
 		)
 
@@ -503,6 +510,7 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 				hasRootChange = true
 				rootDepth = newDepth
 				rootRem = newRem
+				rootCeiling = newCeiling
 			} else {
 				descendantChanges = append(descendantChanges, ch)
 			}
@@ -526,6 +534,7 @@ func (r *ConversationRegistry) Reparent(ctx context.Context, conversationID, new
 				newParentID,
 				rootDepth,
 				rootRem,
+				rootCeiling,
 				stamp,
 				rootChange,
 				descendantChanges,

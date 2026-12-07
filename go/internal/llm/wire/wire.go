@@ -19,7 +19,7 @@ const (
 	StreamChunk         = 8_192
 	MaxToolCalls        = 64
 	NonSSELimit         = 65_536
-	NonOKErrorBodyLimit = 8_192
+	NonOKErrorBodyLimit = 65_536
 	MaxStreamBytes      = 67_108_864
 
 	mib            uint64 = 1024 * 1024
@@ -761,9 +761,19 @@ func isHTMLPrefix(trimmed string) bool {
 	return hasASCIIFoldPrefix(trimmed, "<!doctype") || hasASCIIFoldPrefix(trimmed, "<html")
 }
 
-// InspectNon2xxBody inspects up to NonOKErrorBodyLimit bytes of a non-2xx HTTP error body
+// IsJSONContentType reports whether raw Content-Type has media essence `application/json`
+// or ends with `+json` (ASCII case-insensitive, before `;`).
+func IsJSONContentType(raw string) bool {
+	essence, _, _ := strings.Cut(raw, ";")
+	essence = strings.ToLower(strings.TrimSpace(essence))
+	return essence == "application/json" || strings.HasSuffix(essence, "+json")
+}
+
+// InspectNon2xxBody inspects up to NonOKErrorBodyLimit (64 KiB) bytes of a non-2xx HTTP error body
 // (excluding HTTP 407) to extract any context-overflow code and bounded upstream diagnostics.
-func InspectNon2xxBody(status int, bodyBuf []byte) (contextCode string, upstream map[string]any) {
+// Truncated or malformed JSON-like responses NEVER fall back to plain-text overflow matching or
+// `upstream.message`; only genuine non-JSON, non-HTML plain text falls back.
+func InspectNon2xxBody(status int, contentType string, bodyBuf []byte) (contextCode string, upstream map[string]any) {
 	if status == 407 || len(bodyBuf) == 0 {
 		return "", nil
 	}
@@ -797,26 +807,33 @@ func InspectNon2xxBody(status int, bodyBuf []byte) (contextCode string, upstream
 			return "", upstream
 		}
 	}
-	// Non-JSON plain-text fallback (valid UTF-8 prefix from bounded buffer).
+	// Never treat truncated or malformed JSON-like responses as plain text.
+	if IsJSONContentType(contentType) {
+		return "", nil
+	}
 	truncated := len(bodyBuf) > NonOKErrorBodyLimit
-	if txt, ok := boundedText(bodyBuf, NonOKErrorBodyLimit, truncated); ok {
-		if (status == 400 || status == 413) && IsContextOverflow(txt) {
-			contextCode = "context_overflow"
-		}
-		trimmed := strings.TrimSpace(txt)
-		if trimmed != "" && !isHTMLPrefix(trimmed) {
-			if msg := errors.TruncateUpstreamMessage(trimmed, errors.MaxUpstreamMessageBytes); msg != "" {
-				upstream = map[string]any{"message": msg}
-			}
-		}
+	txt, ok := boundedText(bodyBuf, NonOKErrorBodyLimit, truncated)
+	if !ok {
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(strings.TrimPrefix(txt, "\uFEFF"))
+	if trimmed == "" || trimmed[0] == '{' || trimmed[0] == '[' || isHTMLPrefix(trimmed) {
+		return "", nil
+	}
+	// Genuine non-JSON, non-HTML plain-text fallback.
+	if (status == 400 || status == 413) && IsContextOverflow(trimmed) {
+		contextCode = "context_overflow"
+	}
+	if msg := errors.TruncateUpstreamMessage(trimmed, errors.MaxUpstreamMessageBytes); msg != "" {
+		upstream = map[string]any{"message": msg}
 	}
 	return contextCode, upstream
 }
 
 // ExtractNon2xxContextCode inspects up to NonOKErrorBodyLimit bytes of a non-2xx HTTP error body
-// for a context-overflow code or eligible overflow message (incl. plain-text 400/413 fallback).
+// for a context-overflow code or eligible overflow message (incl. genuine plain-text 400/413 fallback).
 func ExtractNon2xxContextCode(status int, bodyBuf []byte) string {
-	code, _ := InspectNon2xxBody(status, bodyBuf)
+	code, _ := InspectNon2xxBody(status, "", bodyBuf)
 	return code
 }
 

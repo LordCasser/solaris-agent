@@ -831,6 +831,7 @@ overflowLoop:
 				"rawArguments":    e.PersistedRawArguments,
 				"prepared":        nil,
 				"status":          string(CallStatusRunning),
+				"replay":          tools.ReplayForTool(e.Def),
 				"dispatchStarted": false,
 				"turnId":          turnID,
 				"requestId":       requestID,

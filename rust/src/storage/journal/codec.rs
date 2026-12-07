@@ -11,7 +11,7 @@ use crate::records::conversation::{
     SESSION_META_KEY, SESSION_SCHEMA_VERSION, parse_message_key, parse_turn_key,
 };
 
-pub(super) const MAX_RECORD_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 /// 追加写入边界:生产实现是文件句柄,单元测试可注入失败以验证 faulted 不变量。
 pub(super) trait Sink: Send {

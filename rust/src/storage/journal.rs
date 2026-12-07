@@ -31,11 +31,12 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use codec::MAX_RECORD_BYTES;
 pub(crate) use meta_index::{CalibrationSlot, MsgSlot, SecondaryMetaIndex};
 
 use codec::{Sink, collect_codec_refs, encode_line, storage_failed, validate_changes, write_batch};
 #[cfg(test)]
-use codec::{MAX_RECORD_BYTES, decode, valid_id};
+use codec::{decode, valid_id};
 
 /// Write-side derived index publication tracking.
 #[derive(Default)]

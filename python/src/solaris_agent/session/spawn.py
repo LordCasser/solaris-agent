@@ -17,6 +17,7 @@ from ..definitions.skill import (
 from ..errors import ServiceError
 from ..records.conversation import (
     conversation_change,
+    find_open_subtree_reparents,
     message_change,
     turn_change,
     validate_conversation_metadata,
@@ -252,6 +253,12 @@ async def spawn_child_conversation(
         requested_skills = dedup_req
 
     def _precheck_and_reserve() -> dict[str, Any]:
+        if find_open_subtree_reparents(session._journal.records):
+            raise ServiceError(
+                "invalid-reparent",
+                409,
+                {"conversationId": parent_cid, "reason": "reparent-recovery-pending"},
+            )
         parent = session.get_conversation(parent_cid)
         if parent is None:
             raise ServiceError("conversation-not-found", 404, {"conversationId": parent_cid})
@@ -454,6 +461,12 @@ async def spawn_child_conversation(
         def _commit_spawn() -> dict[str, Any]:
             if session._closed or session.is_closing(parent_cid) or any(ev.is_set() for ev in cancel_events):
                 raise ServiceError("cancelled", 499)
+            if find_open_subtree_reparents(session._journal.records):
+                raise ServiceError(
+                    "invalid-reparent",
+                    409,
+                    {"conversationId": parent_cid, "reason": "reparent-recovery-pending"},
+                )
             parent = session.get_conversation(parent_cid)
             parent_turn = session._journal.records.get(f"conv:{parent_cid}:turn:{turn_id}")
             live_drv = session.drivers.get(parent_cid)

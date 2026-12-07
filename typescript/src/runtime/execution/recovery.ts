@@ -55,7 +55,7 @@ import {
 } from '../interaction.js';
 import { evidenceValue } from '../tools/evidence.js';
 import { errorContent } from '../tools/projection.js';
-import { callChange, parseCall, type CallRecord } from '../tools/records.js';
+import { callChange, isCallReplaySafe, parseCall, type CallRecord } from '../tools/records.js';
 import {
   markScheduleDeliveredIfAcked,
   type RecoveredPendingInteraction,
@@ -483,8 +483,9 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       if (inter !== undefined && inter.status === 'resolved') {
         let receiptContent: string;
         let isError: boolean;
+        let status: CallRecord['status'];
+        let errObj: CallRecord['error'];
         let isInterruptedUnknown = false;
-        const unknownMsg = 'Tool approval resolved before process crash; external effect is uncertain.';
         if (inter.kind === 'ask_user') {
           receiptContent = JSON.stringify({
             status: 'answered',
@@ -492,29 +493,41 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
             ...(inter.resolution ?? {}),
           });
           isError = false;
-        } else if (inter.resolution?.approved === false) {
-          const reason = typeof inter.resolution.reason === 'string' ? inter.resolution.reason : undefined;
+          status = 'succeeded';
+        } else if (inter.resolution?.approved !== true) {
+          const reason = typeof inter.resolution?.reason === 'string' ? inter.resolution.reason : undefined;
           receiptContent = approvalDeniedReceipt(reason);
           isError = true;
+          status = 'failed';
+          errObj = { code: 'approval-denied', ...(reason === undefined ? {} : { message: reason }) };
+        } else if (call.dispatchStarted !== true) {
+          const notStartedMsg = `Tool "${call.name}" approval resolved before process crash, but execution had not started.`;
+          receiptContent = errorContent('not-executed', notStartedMsg);
+          isError = true;
+          status = 'not-executed';
+          errObj = { code: 'not-executed', message: notStartedMsg };
+        } else if (isCallReplaySafe(call)) {
+          const crashMsg = `Tool "${call.name}" interrupted by process restart.`;
+          receiptContent = errorContent('interrupted-by-crash', crashMsg);
+          isError = true;
+          status = 'failed';
+          errObj = { code: 'interrupted-by-crash', message: crashMsg };
         } else {
+          const unknownMsg = 'Tool approval resolved before process crash; external effect is uncertain.';
           receiptContent = errorContent('interrupted-unknown', unknownMsg);
           isError = true;
+          status = 'failed';
           isInterruptedUnknown = true;
+          errObj = { code: 'interrupted-unknown', message: unknownMsg, effectUncertain: true };
         }
         const cCh = callChange({
           ...call,
           ...(willSynchronouslyPair ? markScheduleDeliveredIfAcked(call) : {}),
-          status: isError ? 'failed' : 'succeeded',
+          status,
           ...(isInterruptedUnknown ? { effectUncertain: true } : {}),
           receiptContent,
           receiptIsError: isError,
-          ...(isError
-            ? {
-                error: isInterruptedUnknown
-                  ? { code: 'interrupted-unknown', message: unknownMsg, effectUncertain: true }
-                  : { code: 'approval-denied' },
-              }
-            : {}),
+          ...(errObj === undefined ? {} : { error: errObj }),
         });
         changes.push(cCh);
         appendRecoveredReceipt(cid, call.callRef, callId, call.name, receiptContent, isError, call.turnId, call.requestId, undefined, cCh);
@@ -523,11 +536,10 @@ export function recoverSessionState(ctx: SessionRecoveryContext): RecoveryReport
       }
     }
 
-    const def = ctx.getSurface().allTools.get(call.name);
     const notStarted = call.dispatchStarted !== true;
     const code = notStarted
       ? 'not-executed'
-      : def?.idempotent === true
+      : isCallReplaySafe(call)
         ? 'interrupted-by-crash'
         : 'interrupted-unknown';
     const status: CallRecord['status'] = notStarted ? 'not-executed' : 'failed';

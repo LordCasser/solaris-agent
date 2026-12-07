@@ -68,7 +68,7 @@ pub struct AgentServer {
     pub(super) data_dir: PathBuf,
     pub(super) storage: StorageOptions,
     pub(super) sessions_root: PathBuf,
-    pub(super) lock: Mutex<Option<VolumeLock>>,
+    pub(super) lock: Arc<Mutex<Option<VolumeLock>>>,
     pub(super) session_locks: Arc<Mutex<HashMap<String, VolumeLock>>>,
     pub(super) surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     pub(super) binding_fallback: Arc<BindingFallbackPolicy>,
@@ -81,10 +81,10 @@ pub struct AgentServer {
     pub(super) on_interaction: Option<InteractionCallbackFn>,
     pub(super) open_sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     #[cfg(feature = "mcp")]
-    pub(super) mcp_connections: Mutex<Vec<Arc<crate::runtime::tools::mcp::McpConnection>>>,
+    pub(super) mcp_connections: Arc<Mutex<Vec<Arc<crate::runtime::tools::mcp::McpConnection>>>>,
     pub(super) lifecycle: Arc<Mutex<ServerLifecycle>>,
     pub(super) lifecycle_notify: Arc<Notify>,
-    pub(super) close_done_tx: watch::Sender<bool>,
+    pub(super) close_done_tx: Arc<watch::Sender<bool>>,
 }
 
 impl AgentServer {
@@ -236,7 +236,13 @@ impl AgentServer {
         ) {
             Ok(j) => j,
             Err(err) => {
-                locked_cleanup_session_paths(&self.sessions_root, &paths, acquired_lock, dir_created);
+                let _ = locked_cleanup_session_paths(
+                    &self.sessions_root,
+                    &paths,
+                    acquired_lock,
+                    dir_created,
+                    true,
+                );
                 return Err(err);
             }
         };
@@ -351,7 +357,13 @@ impl AgentServer {
             Some(&initial_branch_id),
         ) {
             journal.close();
-            locked_cleanup_session_paths(&self.sessions_root, &paths, acquired_lock, dir_created);
+            let _ = locked_cleanup_session_paths(
+                &self.sessions_root,
+                &paths,
+                acquired_lock,
+                dir_created,
+                true,
+            );
             return Err(err);
         }
 
@@ -377,7 +389,13 @@ impl AgentServer {
         {
             // `registered` is still false -> `session.close()` will NOT invoke host callbacks.
             session.close().await;
-            locked_cleanup_session_paths(&self.sessions_root, &paths, returned_lock, dir_created);
+            let _ = locked_cleanup_session_paths(
+                &self.sessions_root,
+                &paths,
+                returned_lock,
+                dir_created,
+                true,
+            );
             return Err(err);
         }
         Ok(session)
@@ -932,11 +950,12 @@ impl AgentServer {
             drop(fork_reader_guard.take());
 
             if let Err(io_err) = write_res {
-                locked_cleanup_session_paths(
+                let _ = locked_cleanup_session_paths(
                     &sessions_root,
                     &dest_paths,
                     dest_lock.take(),
                     dest_dir_created,
+                    true,
                 );
                 if io_err.kind() == io::ErrorKind::NotFound {
                     return Err(Error::new("artifact-unavailable", 503));
@@ -945,11 +964,12 @@ impl AgentServer {
             }
 
             if cancel_flag.load(Ordering::SeqCst) {
-                locked_cleanup_session_paths(
+                let _ = locked_cleanup_session_paths(
                     &sessions_root,
                     &dest_paths,
                     dest_lock.take(),
                     dest_dir_created,
+                    true,
                 );
                 return Err(Error::new("cancelled", 499));
             }
@@ -962,11 +982,12 @@ impl AgentServer {
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    locked_cleanup_session_paths(
+                    let _ = locked_cleanup_session_paths(
                         &sessions_root,
                         &dest_paths,
                         dest_lock.take(),
                         dest_dir_created,
+                        true,
                     );
                     return Err(err);
                 }
@@ -974,11 +995,12 @@ impl AgentServer {
 
             if cancel_flag.load(Ordering::SeqCst) {
                 session.close_unregistered_sync();
-                locked_cleanup_session_paths(
+                let _ = locked_cleanup_session_paths(
                     &sessions_root,
                     &dest_paths,
                     dest_lock.take(),
                     dest_dir_created,
+                    true,
                 );
                 return Err(Error::new("cancelled", 499));
             }
@@ -1174,7 +1196,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         data_dir: opts.data_dir,
         storage: opts.storage,
         sessions_root,
-        lock: Mutex::new(volume_lock),
+        lock: Arc::new(Mutex::new(volume_lock)),
         session_locks: Arc::new(Mutex::new(HashMap::new())),
         surface,
         binding_fallback,
@@ -1187,10 +1209,10 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         on_interaction: opts.on_interaction,
         open_sessions,
         #[cfg(feature = "mcp")]
-        mcp_connections: Mutex::new(mcp_connections),
+        mcp_connections: Arc::new(Mutex::new(mcp_connections)),
         lifecycle,
         lifecycle_notify,
-        close_done_tx,
+        close_done_tx: Arc::new(close_done_tx),
     })
 }
 

@@ -56,6 +56,8 @@ export type CallRecord = {
   prepared: unknown;
   status: 'running' | 'succeeded' | 'failed' | 'not-executed' | 'backgrounded';
   dispatchStarted?: boolean;
+  /** Replay safety persisted at admission/dispatch (`'safe'` for idempotent or system built-ins, else `'unsafe'`). */
+  replay?: 'safe' | 'unsafe';
   effectUncertain?: boolean;
   /** Frozen schema/metadata fingerprint copied from `FrozenRequest.toolFingerprints[name]` at `BatchAdmit`. */
   toolFingerprint?: string;
@@ -74,6 +76,40 @@ export type CallRecord = {
   turnId: string;
   requestId: string;
 };
+
+const LEGACY_BUILTIN_SYSTEM_TOOLS: ReadonlySet<string> = new Set([
+  'read_artifact',
+  'recall_context',
+  'search_tools',
+  'search_skills',
+  'load_skill',
+  'read_skill_resource',
+  'submit_turn_output',
+  'ask_user',
+  'task_board',
+  'background_task',
+]);
+
+/** Determine the replay safety attribute to persist on `call:<callRef>` from the tool definition at admission/dispatch. */
+export function callReplayForDefinition(
+  def: { readonly system?: unknown; readonly idempotent?: boolean } | undefined,
+): 'safe' | 'unsafe' {
+  return def !== undefined && (def.system !== undefined || def.idempotent === true) ? 'safe' : 'unsafe';
+}
+
+/** Determine whether a persisted `CallRecord` is replay-safe strictly from `call.replay`
+ *  (NEVER re-reading post-restart or hot-updated host tool definitions).
+ *  Legacy records omitting `call.replay` are treated conservatively as unsafe except for inherently system-defined built-ins. */
+export function isCallReplaySafe(call: Pick<CallRecord, 'name' | 'replay'>): boolean {
+  if (call.replay === 'safe') return true;
+  if (call.replay === 'unsafe') return false;
+  return (
+    LEGACY_BUILTIN_SYSTEM_TOOLS.has(call.name)
+    || call.name.startsWith('conversation_')
+    || call.name.startsWith('task_board_')
+    || call.name.startsWith('background_task_')
+  );
+}
 
 /** Resolve a call's provider-assigned `callId` (preferring top-level `callId`, falling back to legacy `schedule.callId`). */
 export function resolveCallId(call: CallRecord): string | undefined {
@@ -110,6 +146,7 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   if (typeof value.name !== 'string' || typeof value.rawArguments !== 'string') throw corrupt();
   if (typeof value.status !== 'string' || !CALL_STATUSES.includes(value.status)) throw corrupt();
   if (value.dispatchStarted !== undefined && typeof value.dispatchStarted !== 'boolean') throw corrupt();
+  if (value.replay !== undefined && value.replay !== 'safe' && value.replay !== 'unsafe') throw corrupt();
   if (value.effectUncertain !== undefined && typeof value.effectUncertain !== 'boolean') throw corrupt();
   if (value.toolFingerprint !== undefined && (typeof value.toolFingerprint !== 'string' || value.toolFingerprint === '')) throw corrupt();
   if (typeof value.turnId !== 'string' || typeof value.requestId !== 'string') throw corrupt();

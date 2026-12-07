@@ -76,7 +76,8 @@ type CallRecord struct {
 	Name                 string              `json:"name"`
 	RawArguments         any                 `json:"rawArguments"` // string or offload stub
 	Prepared             any                 `json:"prepared"`
-	Status               string              `json:"status"` // "running" | "succeeded" | "failed" | "not-executed" | "backgrounded"
+	Status               string              `json:"status"`           // "running" | "succeeded" | "failed" | "not-executed" | "backgrounded"
+	Replay               string              `json:"replay,omitempty"` // "safe" | "unsafe"
 	DispatchStarted      bool                `json:"dispatchStarted,omitzero"`
 	EffectUncertain      bool                `json:"effectUncertain,omitzero"`
 	ToolFingerprint      string              `json:"toolFingerprint,omitempty"`

@@ -22,7 +22,7 @@ from ..scheduler.turn_scheduler import ScheduledCall
 from ..tools.arguments import resolve_prepared_reference
 from ..tools.evidence import store_evidence
 from ..tools.projection import projected_content
-from ..tools.records import call_change, error_content
+from ..tools.records import call_change, error_content, resolve_call_replay
 from .boundary import CallbackContext, conv_meta_pair
 from .quotas import ToolWatchdog
 from .recovery import pair_unpaired_calls_locked
@@ -289,6 +289,7 @@ async def resume_recovered_interactions(
                                 latest = host._journal.records.get(f"call:{_call['callRef']}")
                                 upd = dict(latest) if isinstance(latest, dict) else dict(_call)
                                 upd["dispatchStarted"] = True
+                                upd["replay"] = resolve_call_replay(host._surface, _call["name"], live_def)
                                 host.commit_changes([call_change(upd)])
                                 return live_def, host.acquire_tool_lease(live_def)
 

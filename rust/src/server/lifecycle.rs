@@ -245,11 +245,12 @@ impl Drop for PendingOpenGuard {
         }
         let lock = self.lock.take();
         if let Some(cleanup) = self.fork_cleanup.take() {
-            locked_cleanup_session_paths(
+            let _ = locked_cleanup_session_paths(
                 &cleanup.sessions_root,
                 &cleanup.dest_paths,
                 lock,
                 cleanup.dir_created,
+                true,
             );
         } else if let Some(mut lk) = lock {
             lk.close();
@@ -556,11 +557,12 @@ impl AgentServer {
             Err((err, returned_lock)) => {
                 session.close_unregistered_sync();
                 if let Some(cleanup) = fork_cleanup {
-                    locked_cleanup_session_paths(
+                    let _ = locked_cleanup_session_paths(
                         &cleanup.sessions_root,
                         &cleanup.dest_paths,
                         returned_lock,
                         cleanup.dir_created,
+                        true,
                     );
                 } else if let Some(mut lk) = returned_lock {
                     lk.close();
@@ -733,7 +735,7 @@ impl AgentServer {
                     return Err(Error::new("session-not-found", 404)
                         .with_details(json!({"sessionId": sid_owned})));
                 }
-                locked_cleanup_session_paths(&sessions_root, &paths, hlk.take(), true);
+                locked_cleanup_session_paths(&sessions_root, &paths, hlk.take(), true, false)?;
                 Ok(())
             })
             .await
@@ -821,7 +823,7 @@ impl AgentServer {
                 return Err(Error::new("session-not-found", 404)
                     .with_details(json!({"sessionId": sid_owned})));
             }
-            locked_cleanup_session_paths(&sessions_root, &paths, hlk.take(), true);
+            locked_cleanup_session_paths(&sessions_root, &paths, hlk.take(), true, false)?;
             Ok(())
         })
         .await
@@ -829,104 +831,112 @@ impl AgentServer {
     }
 
     pub async fn close(&self) {
-        let already_closed = {
+        let should_spawn = {
             let mut lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             if lc.closed {
-                true
+                false
             } else {
                 lc.closed = true;
-                false
+                true
             }
         };
-        if already_closed {
-            let mut rx = self.close_done_tx.subscribe();
-            while !*rx.borrow_and_update() {
-                if rx.changed().await.is_err() {
-                    break;
+        if should_spawn {
+            self.lifecycle_notify.notify_waiters();
+
+            let lifecycle = Arc::clone(&self.lifecycle);
+            let lifecycle_notify = Arc::clone(&self.lifecycle_notify);
+            let open_sessions = Arc::clone(&self.open_sessions);
+            let session_locks = Arc::clone(&self.session_locks);
+            let volume_lock = Arc::clone(&self.lock);
+            let skill_loader = self.skill_loader.clone();
+            #[cfg(feature = "mcp")]
+            let mcp_connections = Arc::clone(&self.mcp_connections);
+            let close_done_tx = Arc::clone(&self.close_done_tx);
+
+            // Spawn an independent background teardown task so cancelling/dropping the first
+            // `close().await` future NEVER aborts teardown or broadcasts premature completion!
+            tokio::spawn(async move {
+                struct ServerCloseDoneGuard {
+                    tx: Arc<watch::Sender<bool>>,
                 }
-            }
-            return;
-        }
-        self.lifecycle_notify.notify_waiters();
+                impl Drop for ServerCloseDoneGuard {
+                    fn drop(&mut self) {
+                        self.tx.send_replace(true);
+                    }
+                }
+                let _done_guard = ServerCloseDoneGuard { tx: close_done_tx };
 
-        struct ServerCloseDoneGuard<'a> {
-            tx: &'a watch::Sender<bool>,
-        }
-        impl Drop for ServerCloseDoneGuard<'_> {
-            fn drop(&mut self) {
-                self.tx.send_replace(true);
-            }
-        }
-        let _done_guard = ServerCloseDoneGuard {
-            tx: &self.close_done_tx,
-        };
+                // Close order: FIRST unbind `skill_loader`, stop its background watcher, and drain any
+                // in-flight `reload()` (absorbing `503 server-closed`), THEN close sessions & release locks.
+                if let Some(ref loader) = skill_loader {
+                    loader.stop_and_drain_for_server_close().await;
+                }
 
-        // Close order: FIRST unbind `skill_loader`, stop its background watcher, and drain any
-        // in-flight `reload()` (absorbing `503 server-closed`), THEN close sessions & release locks.
-        if let Some(ref loader) = self.skill_loader {
-            loader.stop_and_drain_for_server_close().await;
-        }
+                loop {
+                    let sessions: Vec<Arc<Session>> = open_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain()
+                        .map(|(_, s)| s)
+                        .collect();
+                    for s in sessions {
+                        s.close().await;
+                    }
 
-        loop {
-            let sessions: Vec<Arc<Session>> = self
-                .open_sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-                .map(|(_, s)| s)
-                .collect();
-            for s in sessions {
-                s.close().await;
-            }
+                    let mut notified = pin!(lifecycle_notify.notified());
+                    notified.as_mut().enable();
+                    let drained = {
+                        let lc = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                        let open_empty = open_sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_empty();
+                        lc.active_ops == 0
+                            && !lc.surface_updating
+                            && lc.opening_sessions == 0
+                            && lc.closing.is_empty()
+                            && lc.exclusive_ops.is_empty()
+                            && lc.fork_readers.is_empty()
+                            && lc.deleting_by_identity.is_empty()
+                            && open_empty
+                    };
+                    if drained {
+                        break;
+                    }
+                    notified.await;
+                }
 
-            let mut notified = pin!(self.lifecycle_notify.notified());
-            notified.as_mut().enable();
-            let drained = {
-                let lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-                let open_empty = self
-                    .open_sessions
+                let remaining_locks: Vec<VolumeLock> = session_locks
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                lc.active_ops == 0
-                    && !lc.surface_updating
-                    && lc.opening_sessions == 0
-                    && lc.closing.is_empty()
-                    && lc.exclusive_ops.is_empty()
-                    && lc.fork_readers.is_empty()
-                    && lc.deleting_by_identity.is_empty()
-                    && open_empty
-            };
-            if drained {
-                break;
-            }
-            notified.await;
+                    .drain()
+                    .map(|(_, lk)| lk)
+                    .collect();
+                for mut lk in remaining_locks {
+                    lk.close();
+                }
+                #[cfg(feature = "mcp")]
+                {
+                    let conns: Vec<Arc<crate::runtime::tools::mcp::McpConnection>> = std::mem::take(
+                        &mut *mcp_connections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    );
+                    for conn in conns {
+                        conn.close().await;
+                    }
+                }
+                if let Some(mut lk) = volume_lock.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    lk.close();
+                }
+            });
         }
 
-        let remaining_locks: Vec<VolumeLock> = self
-            .session_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain()
-            .map(|(_, lk)| lk)
-            .collect();
-        for mut lk in remaining_locks {
-            lk.close();
-        }
-        #[cfg(feature = "mcp")]
-        {
-            let conns: Vec<Arc<crate::runtime::tools::mcp::McpConnection>> = std::mem::take(
-                &mut *self
-                    .mcp_connections
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-            for conn in conns {
-                conn.close().await;
+        let mut rx = self.close_done_tx.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
             }
-        }
-        if let Some(mut lk) = self.lock.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            lk.close();
         }
     }
 }

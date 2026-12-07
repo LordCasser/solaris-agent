@@ -2999,9 +2999,9 @@ async fn v0190_pillar3_usage_0_4_0_confirmed_quota_gate_errors_and_crash_recover
                         "createdAt": stamp
                     }
                 }),
-                json!({"id": "call:cr_nodisp", "value": {"callRef": "cr_nodisp", "callId": "c_nodisp", "conversationId": "main", "turnId": "turn_main", "requestId": "req_m", "name": "unsafe_t", "status": "running", "dispatchStarted": false, "createdAt": stamp}}),
-                json!({"id": "call:cr_safe", "value": {"callRef": "cr_safe", "callId": "c_safe", "conversationId": "main", "turnId": "turn_main", "requestId": "req_m", "name": "safe_t", "status": "running", "dispatchStarted": true, "createdAt": stamp}}),
-                json!({"id": "call:cr_unsafe", "value": {"callRef": "cr_unsafe", "callId": "c_unsafe", "conversationId": "main", "turnId": "turn_main", "requestId": "req_m", "name": "unsafe_t", "status": "running", "dispatchStarted": true, "createdAt": stamp}}),
+                json!({"id": "call:cr_nodisp", "value": {"callRef": "cr_nodisp", "callId": "c_nodisp", "conversationId": "main", "turnId": "turn_main", "requestId": "req_m", "name": "unsafe_t", "replay": "unsafe", "status": "running", "dispatchStarted": false, "createdAt": stamp}}),
+                json!({"id": "call:cr_safe", "value": {"callRef": "cr_safe", "callId": "c_safe", "conversationId": "main", "turnId": "turn_main", "requestId": "req_m", "name": "safe_t", "replay": "safe", "status": "running", "dispatchStarted": true, "createdAt": stamp}}),
+                json!({"id": "call:cr_unsafe", "value": {"callRef": "cr_unsafe", "callId": "c_unsafe", "conversationId": "main", "turnId": "turn_main", "requestId": "req_m", "name": "unsafe_t", "replay": "unsafe", "status": "running", "dispatchStarted": true, "createdAt": stamp}}),
                 json!({"id": "request:req_pend", "value": {"requestRef": "req_pend", "model": "prov/fast", "purpose": "turn", "owner": {"conversationId": "main", "turnId": "turn_main"}}}),
                 json!({"id": "attempt:req_pend:1", "value": {"requestRef": "req_pend", "number": 1, "conversationId": "main", "turnId": "turn_main", "model": "prov/fast", "purpose": "turn", "status": "pending", "createdAt": stamp}}),
                 // Active ephemeral child `c_eph` with Class 1 (`running`) and Class 2 (`queued`) delegations

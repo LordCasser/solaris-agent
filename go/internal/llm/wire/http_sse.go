@@ -307,7 +307,7 @@ func OpenSSEResponse(
 			// Non-cancel, non-idle transport read error on non-2xx error body:
 			// fall back safely to HTTP status classification without trusting partial body bytes.
 		} else {
-			contextCode, upstream = InspectNon2xxBody(status, bodyBuf)
+			contextCode, upstream = InspectNon2xxBody(status, resp.Header.Get("Content-Type"), bodyBuf)
 		}
 		failure := ClassifyResponseError(status, contextCode)
 

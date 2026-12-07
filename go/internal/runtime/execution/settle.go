@@ -1763,14 +1763,11 @@ func collectStopSidebandsForConvLocked(st *host.SessionState, cid, terminalStatu
 func buildFailedRunningCallForTurnFailure(st *host.SessionState, callObj map[string]any, code, errMsg string) map[string]any {
 	name := strField(callObj, "name")
 	dispatchStarted, _ := callObj["dispatchStarted"].(bool)
-	var def *definitions.ToolDefinition
-	if st != nil && st.Surface != nil {
-		def = st.Surface.RegisteredTools[name]
-		if def == nil {
-			def = st.Surface.CoreTools[name]
-		}
+	var snap *surface.HostSurfaceSnapshot
+	if st != nil {
+		snap = st.Surface
 	}
-	isUncertain := dispatchStarted && (def == nil || (!def.Idempotent && def.System == ""))
+	isUncertain := dispatchStarted && !tools.IsPersistedCallReplaySafe(callObj, snap)
 	callCode := cmp.Or(code, "internal-error")
 	callMsg := cmp.Or(errMsg, fmt.Sprintf(`Tool %q failed because turn failed.`, name))
 	if isUncertain {
@@ -1992,15 +1989,8 @@ func collectCancelCallsAndReceiptsLocked(
 	settleRunningCall := func(call map[string]any) (updCall map[string]any, receipt string) {
 		name := strField(call, "name")
 		dispatchStarted, _ := call["dispatchStarted"].(bool)
-		var def *definitions.ToolDefinition
-		if st.Surface != nil {
-			def = st.Surface.RegisteredTools[name]
-			if def == nil {
-				def = st.Surface.CoreTools[name]
-			}
-		}
 		notStarted := !dispatchStarted
-		isUncertain := !notStarted && (def == nil || (!def.Idempotent && def.System == ""))
+		isUncertain := !notStarted && !tools.IsPersistedCallReplaySafe(call, st.Surface)
 		code := "cancelled"
 		status := "failed"
 		if notStarted {

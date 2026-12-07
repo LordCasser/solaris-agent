@@ -327,15 +327,8 @@ func collectConversationStopSettlementLocked(
 	settleRunningCall := func(call map[string]any) (updCall map[string]any, receipt string) {
 		name := strField(call, "name")
 		dispatchStarted, _ := call["dispatchStarted"].(bool)
-		var def *definitions.ToolDefinition
-		if st.Surface != nil {
-			def = st.Surface.RegisteredTools[name]
-			if def == nil {
-				def = st.Surface.CoreTools[name]
-			}
-		}
 		notStarted := !dispatchStarted
-		isUncertain := !notStarted && (def == nil || (!def.Idempotent && def.System == ""))
+		isUncertain := !notStarted && !tools.IsPersistedCallReplaySafe(call, st.Surface)
 		code := "cancelled"
 		status := "failed"
 		if notStarted {

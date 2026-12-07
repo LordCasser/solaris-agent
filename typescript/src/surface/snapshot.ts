@@ -195,6 +195,33 @@ export function cloneAndFreezeTool(tool: ToolDefinition): ToolDefinition {
   return deepCloneAndFreeze(tool);
 }
 
+/** Tracks normalized `ToolDefinition` instances already cloned & deeply frozen by `buildHostSurfaceSnapshot` / `normalizeToolGroup`. */
+const FROZEN_SURFACE_TOOLS = new WeakSet<ToolDefinition>();
+
+function freezeSurfaceTool(tool: ToolDefinition): ToolDefinition {
+  const frozen = cloneAndFreezeTool(tool);
+  FROZEN_SURFACE_TOOLS.add(frozen);
+  return frozen;
+}
+
+function reuseMatchingFrozenTool(
+  candidate: ToolDefinition,
+  prevTools: ReadonlyMap<string, ToolDefinition> | undefined,
+): ToolDefinition {
+  const prev = prevTools?.get(candidate.name);
+  if (
+    prev !== undefined
+    && FROZEN_SURFACE_TOOLS.has(prev)
+    && (prev.group ?? DEFAULT_TOOL_GROUP) === (candidate.group ?? DEFAULT_TOOL_GROUP)
+    && prev.idempotent === candidate.idempotent
+    && sameToolCallbacks(prev, candidate)
+    && toolFingerprint(prev) === toolFingerprint(candidate)
+  ) {
+    return prev;
+  }
+  return candidate;
+}
+
 function validateDomainToolBasics(raw: unknown): ToolDefinition {
   if (!isJsonObject(raw)) throw new ServiceError('invalid-tool', 400);
   if (typeof raw.name !== 'string' || !TOOL_NAME.test(raw.name)) {
@@ -227,7 +254,11 @@ function validateDomainToolBasics(raw: unknown): ToolDefinition {
   return raw as unknown as ToolDefinition;
 }
 
-function normalizeToolGroup(groupId: string, spec: unknown): ToolGroupSnapshot {
+function normalizeToolGroup(
+  groupId: string,
+  spec: unknown,
+  prevTools?: ReadonlyMap<string, ToolDefinition>,
+): ToolGroupSnapshot {
   if (!TOOL_GROUP.test(groupId) || groupId === DEFAULT_TOOL_GROUP) {
     throw new ServiceError('invalid-tool', 400, { group: groupId, reason: 'invalid-tool-group' });
   }
@@ -302,11 +333,14 @@ function normalizeToolGroup(groupId: string, spec: unknown): ToolGroupSnapshot {
         incomingGroup: groupId,
       });
     }
-    const normalized: ToolDefinition = cloneAndFreezeTool({
-      ...tool,
-      kind: tool.kind ?? groupKind,
-      group: groupId,
-    });
+    const normalized: ToolDefinition = reuseMatchingFrozenTool(
+      freezeSurfaceTool({
+        ...tool,
+        kind: tool.kind ?? groupKind,
+        group: groupId,
+      }),
+      prevTools,
+    );
     toolsMap.set(normalized.name, normalized);
   }
 
@@ -334,6 +368,7 @@ export function buildHostSurfaceSnapshot(params: {
   readonly skills?: readonly SkillDefinition[] | ReadonlyMap<string, NormalizedSkill>;
   readonly workspaceInstructions?: string;
   readonly replacedCoreTools?: boolean;
+  readonly prevAllTools?: ReadonlyMap<string, ToolDefinition>;
 }): HostSurfaceSnapshot {
   if (!Array.isArray(params.providers) || params.providers.length === 0) {
     throw new ServiceError('invalid-server-config', 400, { field: 'providers' });
@@ -474,11 +509,14 @@ export function buildHostSurfaceSnapshot(params: {
       });
     }
     const resolvedKind = tool.kind ?? 'mcp';
-    const normalized: ToolDefinition = cloneAndFreezeTool(
-      tool.kind === resolvedKind && tool.group === DEFAULT_TOOL_GROUP
+    const normalized: ToolDefinition =
+      FROZEN_SURFACE_TOOLS.has(tool) && tool.kind === resolvedKind && tool.group === DEFAULT_TOOL_GROUP
         ? tool
-        : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP },
-    );
+        : freezeSurfaceTool(
+            tool.kind === resolvedKind && tool.group === DEFAULT_TOOL_GROUP
+              ? tool
+              : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP },
+          );
     normalizedStartupMcp.push(normalized);
     coreTools.set(normalized.name, normalized);
   }
@@ -501,11 +539,20 @@ export function buildHostSurfaceSnapshot(params: {
       });
     }
     const resolvedKind = tool.kind ?? DEFAULT_TOOL_KIND;
-    const normalized: ToolDefinition = cloneAndFreezeTool(
-      tool.kind === resolvedKind && tool.group === DEFAULT_TOOL_GROUP
+    const normalized: ToolDefinition =
+      params.replacedCoreTools !== true
+        && FROZEN_SURFACE_TOOLS.has(tool)
+        && tool.kind === resolvedKind
+        && tool.group === DEFAULT_TOOL_GROUP
         ? tool
-        : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP },
-    );
+        : reuseMatchingFrozenTool(
+            freezeSurfaceTool(
+              tool.kind === resolvedKind && tool.group === DEFAULT_TOOL_GROUP
+                ? tool
+                : { ...tool, kind: resolvedKind, group: DEFAULT_TOOL_GROUP },
+            ),
+            params.prevAllTools,
+          );
     normalizedStatic.push(normalized);
     coreTools.set(normalized.name, normalized);
   }
@@ -529,7 +576,7 @@ export function buildHostSurfaceSnapshot(params: {
       if (spec === null) {
         toolGroups.delete(groupId);
       } else {
-        toolGroups.set(groupId, normalizeToolGroup(groupId, spec));
+        toolGroups.set(groupId, normalizeToolGroup(groupId, spec, params.prevAllTools));
         incomingGroups.add(groupId);
       }
     }

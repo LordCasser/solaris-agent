@@ -2004,6 +2004,7 @@ def test_p3_unified_error_codes_and_crash_recovery_attempt_and_call_semantics(tm
                     "name": "write_op",
                     "status": "running",
                     "dispatchStarted": False,
+                    "replay": "unsafe",
                     "createdAt": stamp,
                 }},
                 {"id": "call:c_idemp", "value": {
@@ -2015,7 +2016,7 @@ def test_p3_unified_error_codes_and_crash_recovery_attempt_and_call_semantics(tm
                     "name": "read_op",
                     "status": "running",
                     "dispatchStarted": True,
-                    "idempotent": True,
+                    "replay": "safe",
                     "createdAt": stamp,
                 }},
                 {"id": "call:c_nonidemp", "value": {
@@ -2027,7 +2028,7 @@ def test_p3_unified_error_codes_and_crash_recovery_attempt_and_call_semantics(tm
                     "name": "write_op",
                     "status": "running",
                     "dispatchStarted": True,
-                    "idempotent": False,
+                    "replay": "unsafe",
                     "createdAt": stamp,
                 }},
             ])

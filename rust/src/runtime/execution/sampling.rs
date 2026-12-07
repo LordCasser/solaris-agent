@@ -1079,11 +1079,14 @@ impl ConversationTurnDriver {
             };
             let name = tc["name"].as_str().unwrap_or_default().to_owned();
             let fp = tool_fingerprints.get(&name).cloned();
+            let def = by_name.get(&name).cloned();
+            let replay = crate::runtime::tools::records::resolve_call_replay(&name, def.as_ref());
             batch_entries.push(BatchEntry {
                 call_ref: cref,
                 call_id: tc["id"].as_str().unwrap_or_default().to_owned(),
-                def: by_name.get(&name).cloned(),
+                def,
                 tool_fingerprint: fp,
+                replay,
                 name,
                 raw_arguments: raw_args,
                 persisted_raw_arguments: persisted_raw,
@@ -1207,6 +1210,7 @@ impl ConversationTurnDriver {
                     "prepared": Value::Null,
                     "status": "running",
                     "dispatchStarted": false,
+                    "replay": e.replay,
                     "turnId": turn_id,
                     "requestId": request_id,
                     "createdAt": stamp,

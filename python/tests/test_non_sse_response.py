@@ -264,7 +264,8 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
             if isinstance(payload, str):
                 body = payload.encode()
             with self.subTest(status=status, code=code):
-                error = await self._error(status, "application/json", body)
+                ct = "text/plain" if isinstance(payload, str) else "application/json"
+                error = await self._error(status, ct, body)
                 self.assertEqual(error.code, code)
                 self.assertIs(error.retryable, retryable)
                 if code == "transport":
@@ -277,8 +278,19 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(error.details, expected_details)
 
-        # The non-2xx sample stays 8KiB: a context code past that window is ignored.
-        hidden = b" " * 8193 + json.dumps(
+        # Malformed JSON with application/json Content-Type MUST NOT fall back to plain-text upstream.
+        malformed_json = await self._error(500, "application/json", b"nope")
+        self.assertEqual(malformed_json.code, "transport")
+        self.assertIsNone(malformed_json.details.get("upstream"))
+
+        # The non-2xx sample is bounded at 64 KiB: a context code past 64 KiB is ignored.
+        within_64k = b" " * 8193 + json.dumps(
+            {"error": {"code": "context_length_exceeded"}}).encode()
+        err_ok = await self._error(400, "application/json", within_64k)
+        self.assertEqual(err_ok.code, "context-overflow")
+        self.assertIs(err_ok.retryable, False)
+
+        hidden = b" " * 65537 + json.dumps(
             {"error": {"code": "context_length_exceeded"}}).encode()
         error = await self._error(400, "application/json", hidden)
         self.assertEqual(error.code, "invalid-request")

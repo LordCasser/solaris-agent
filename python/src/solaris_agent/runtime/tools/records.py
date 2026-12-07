@@ -1,5 +1,6 @@
 """Tool CallRecord helpers, bounded structured error receipts, and schedule terminal ordering."""
 
+from collections.abc import Mapping
 import json
 from typing import Any
 
@@ -21,11 +22,12 @@ SAFE_BUILTIN_TOOL_NAMES: frozenset[str] = frozenset({
     "load_skill",
     "conversation_observe",
     "conversation_ask",
+    "submit_turn_output",
 })
 
 
 def is_call_idempotent(surface: Any, call_name: str) -> bool:
-    """Return True iff ``call_name`` is known replay-safe / idempotent for crash/cancel settlement."""
+    """Return True iff ``call_name`` is known replay-safe / idempotent at admission/dispatch time."""
     if not isinstance(call_name, str) or not call_name:
         return False
     if call_name in SAFE_BUILTIN_TOOL_NAMES:
@@ -38,6 +40,33 @@ def is_call_idempotent(surface: Any, call_name: str) -> bool:
         if tdef is not None:
             return getattr(tdef, "replay", None) == "safe" or getattr(tdef, "idempotent", False) is True
     return False
+
+
+def resolve_call_replay(surface: Any, call_name: str, tool_def: Any = None) -> str:
+    """Resolve persisted ``'safe' | 'unsafe'`` replay attribute at admission/dispatch time."""
+    if tool_def is not None:
+        if getattr(tool_def, "replay", None) == "safe" or getattr(tool_def, "idempotent", False) is True:
+            return "safe"
+        return "unsafe"
+    return "safe" if is_call_idempotent(surface, call_name) else "unsafe"
+
+
+def is_persisted_call_replay_safe(call_record: Mapping[str, Any]) -> bool:
+    """Classify an already-dispatched ``call:*`` strictly from persisted ``replay``.
+
+    NEVER consults live ``host._surface``.
+    - ``call_record.get("replay") == "safe"`` -> ``True``
+    - ``call_record.get("replay") == "unsafe"`` -> ``False``
+    - Legacy journal record missing ``"replay"`` -> ``True`` ONLY for built-in safe system tools,
+      conservatively ``False`` for all host/domain tools.
+    """
+    replay = call_record.get("replay")
+    if replay == "safe":
+        return True
+    if replay == "unsafe":
+        return False
+    name = call_record.get("name")
+    return isinstance(name, str) and name in SAFE_BUILTIN_TOOL_NAMES
 
 
 def call_key(call_ref: str) -> str:

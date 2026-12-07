@@ -24,7 +24,7 @@ from ..scheduler.turn_scheduler import ScheduledCall
 from ..tools.arguments import reference_prepared
 from ..tools.evidence import store_evidence
 from ..tools.projection import projected_content
-from ..tools.records import call_change, error_content
+from ..tools.records import call_change, error_content, resolve_call_replay
 from ..tools.schema import argument_violation
 from .boundary import CallbackContext, conv_meta_pair
 from .quotas import ToolWatchdog
@@ -169,6 +169,7 @@ def schedule_domain_tool_call(
                 base["toolFingerprint"] = _e["toolFingerprint"]
             base["prepared"] = _pprep
             base["dispatchStarted"] = True
+            base["replay"] = resolve_call_replay(recheck_surface, _e["name"], live_def)
             host.commit_changes([call_change(base)])
             lease_rel = host.acquire_tool_lease(live_def)
             return live_def, lease_rel, None, None
@@ -612,6 +613,11 @@ def schedule_domain_tool_call(
                         "prepared": _pprep,
                         "status": "running",
                         "dispatchStarted": False,
+                        "replay": (
+                            existing_dict.get("replay")
+                            or _e.get("replay")
+                            or resolve_call_replay(host._surface, _e["name"], _def)
+                        ),
                         "interactionId": iid,
                         "turnId": batch_ctx.turn_id,
                         "requestId": batch_ctx.request_id,

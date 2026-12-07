@@ -1027,14 +1027,21 @@ func buildMaxSessionTokensMetaChangeLocked(
 			meta = map[string]any{}
 		}
 	}
+	overrides := cloneMap(mapField(meta, "limitOverrides"))
+	if overrides == nil {
+		overrides = map[string]any{}
+	}
 	switch ov.State() {
 	case definitions.OverrideClear:
 		meta["maxSessionTokens"] = nil
+		overrides["maxSessionTokens"] = nil
 	case definitions.OverrideSet:
 		if v, ok := ov.Value(); ok {
 			meta["maxSessionTokens"] = v
+			overrides["maxSessionTokens"] = v
 		}
 	}
+	meta["limitOverrides"] = overrides
 	upsertChange(changes, storage.Change{
 		ID:    records.SessionMetaKey,
 		Value: meta,

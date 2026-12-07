@@ -3,6 +3,7 @@ package tools
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
@@ -234,4 +235,46 @@ func RecheckDomainToolBeforeDispatch(
 	input.Profile = profile
 	eval := ResolveEffectiveTools(input)
 	return CheckToolDispatchAllowed(eval, toolName, expectedFingerprint)
+}
+
+// ReplayForTool returns the canonical persisted `call:<callRef>.replay` classification
+// ("safe" when def declares Idempotent == true or is a built-in system tool; "unsafe" otherwise).
+func ReplayForTool(def *definitions.ToolDefinition) string {
+	if def != nil && (def.Idempotent || def.System != "") {
+		return "safe"
+	}
+	return "unsafe"
+}
+
+// IsPersistedCallReplaySafe classifies an already-dispatched `call:<callRef>` record strictly
+// from its persisted `replay` field without consulting post-restart host `def.Idempotent`:
+//   - "safe"   -> true
+//   - "unsafe" -> false
+//   - "" (legacy record lacking `replay`) -> false EXCEPT built-in system tools (either in
+//     surface.CanonicalBuiltinToolOrder or a definition with `def.System != ""`); NEVER falls
+//     back to host `def.Idempotent`.
+func IsPersistedCallReplaySafe(callObj map[string]any, snap *surface.HostSurfaceSnapshot) bool {
+	if callObj == nil {
+		return false
+	}
+	if replay, _ := callObj["replay"].(string); replay != "" {
+		return replay == "safe"
+	}
+	name, _ := callObj["name"].(string)
+	if name == "" {
+		return false
+	}
+	if slices.Contains(surface.CanonicalBuiltinToolOrder, name) {
+		return true
+	}
+	if snap != nil {
+		def := snap.RegisteredTools[name]
+		if def == nil {
+			def = snap.CoreTools[name]
+		}
+		if def != nil && def.System != "" {
+			return true
+		}
+	}
+	return false
 }

@@ -721,15 +721,15 @@ func TestRecovery_TwoPhaseOrphansSubtreeCloseAndImplementationDrift(t *testing.T
 			}
 			call1 := map[string]any{
 				"callRef": "ref_pre", "callId": "c1", "conversationId": "main", "name": "mutate_tool",
-				"status": "running", "dispatchStarted": false, "turnId": turnID, "requestId": reqID, "createdAt": stamp,
+				"status": "running", "replay": "unsafe", "dispatchStarted": false, "turnId": turnID, "requestId": reqID, "createdAt": stamp,
 			}
 			call2 := map[string]any{
 				"callRef": "ref_idem", "callId": "c2", "conversationId": "main", "name": "echo_tool",
-				"status": "running", "dispatchStarted": true, "turnId": turnID, "requestId": reqID, "createdAt": stamp,
+				"status": "running", "replay": "safe", "dispatchStarted": true, "turnId": turnID, "requestId": reqID, "createdAt": stamp,
 			}
 			call3 := map[string]any{
 				"callRef": "ref_mut", "callId": "c3", "conversationId": "main", "name": "mutate_tool",
-				"status": "running", "dispatchStarted": true, "turnId": turnID, "requestId": reqID, "createdAt": stamp,
+				"status": "running", "replay": "unsafe", "dispatchStarted": true, "turnId": turnID, "requestId": reqID, "createdAt": stamp,
 			}
 			attRec := map[string]any{
 				"requestRef": reqRef, "number": uint64(1), "status": "pending",
@@ -1025,5 +1025,179 @@ func TestRecovery_TwoPhaseOrphansSubtreeCloseAndImplementationDrift(t *testing.T
 		if got := strField(turn, "output"); got != "resumed cleanly after drift resolved" {
 			t.Fatalf("resumed turn output = %q", got)
 		}
+	})
+}
+
+func TestRecoveryPersistedReplaySafetyAndLegacyMaxDepthCeilingFallback(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("PersistedReplayUnsafeAndLegacyHostToolNeverTrustPostRestartIdempotentTrue", func(t *testing.T) {
+		h := newTestHarness(t, testHarnessOpts{})
+		stamp := util.NowISO()
+		turnID := "t-replay-crash"
+		reqID := "req-replay-crash"
+
+		if err := h.core.WithState(ctx, func(st *host.SessionState) error {
+			conv := st.GetConversation("main")
+			conv["lifecycle"] = string(records.LifecycleActive)
+			conv["activeTurnId"] = turnID
+			conv["messageCount"] = uint64(2)
+
+			uMsg := map[string]any{
+				"index": uint64(0), "role": "user", "content": "run tools",
+				"turnId": turnID, "requestId": reqID, "createdAt": stamp,
+			}
+			aMsg := map[string]any{
+				"index": uint64(1), "role": "assistant", "content": "",
+				"turnId": turnID, "requestId": reqID, "createdAt": stamp,
+				"toolCalls": []any{
+					// `echo_tool` IS registered as Idempotent: true on current snap!
+					map[string]any{"id": "c1", "callRef": "ref_persisted_unsafe", "name": "echo_tool", "arguments": `{}`},
+					map[string]any{"id": "c2", "callRef": "ref_legacy_host", "name": "echo_tool", "arguments": `{}`},
+					map[string]any{"id": "c3", "callRef": "ref_legacy_builtin", "name": "read_artifact", "arguments": `{}`},
+					map[string]any{"id": "c4", "callRef": "ref_persisted_safe", "name": "mutate_tool", "arguments": `{}`},
+				},
+			}
+			turnRec := map[string]any{
+				"turnId": turnID, "conversationId": "main", "requestId": reqID, "status": "running", "createdAt": stamp,
+			}
+			c1 := map[string]any{
+				"callRef": "ref_persisted_unsafe", "callId": "c1", "conversationId": "main", "name": "echo_tool",
+				"status": "running", "replay": "unsafe", "dispatchStarted": true,
+				"turnId": turnID, "requestId": reqID, "createdAt": stamp,
+			}
+			c2 := map[string]any{
+				"callRef": "ref_legacy_host", "callId": "c2", "conversationId": "main", "name": "echo_tool",
+				"status": "running", "dispatchStarted": true, // legacy record lacking `replay`!
+				"turnId": turnID, "requestId": reqID, "createdAt": stamp,
+			}
+			c3 := map[string]any{
+				"callRef": "ref_legacy_builtin", "callId": "c3", "conversationId": "main", "name": "read_artifact",
+				"status": "running", "dispatchStarted": true, // legacy built-in lacking `replay`!
+				"turnId": turnID, "requestId": reqID, "createdAt": stamp,
+			}
+			c4 := map[string]any{
+				"callRef": "ref_persisted_safe", "callId": "c4", "conversationId": "main", "name": "mutate_tool",
+				"status": "running", "replay": "safe", "dispatchStarted": true,
+				"turnId": turnID, "requestId": reqID, "createdAt": stamp,
+			}
+			_, err := h.core.CommitWithTimelineLocked(st, []storage.Change{
+				conversationChange(conv),
+				turnChange("main", turnID, turnRec),
+				messageChange("main", uMsg),
+				messageChange("main", aMsg),
+				tools.CallChange(c1),
+				tools.CallChange(c2),
+				tools.CallChange(c3),
+				tools.CallChange(c4),
+			}, host.CommitOptions{})
+			return err
+		}); err != nil {
+			t.Fatalf("seed crashed calls: %v", err)
+		}
+
+		if _, err := RecoverSessionState(ctx, h); err != nil {
+			t.Fatalf("RecoverSessionState: %v", err)
+		}
+
+		_ = h.core.WithState(ctx, func(st *host.SessionState) error {
+			assertCall := func(ref, wantCode string, wantUncertain bool) {
+				t.Helper()
+				raw, err := st.Journal.GetRecord(records.CallKey(ref))
+				if err != nil {
+					t.Fatalf("GetRecord(%s): %v", ref, err)
+				}
+				m := asMap(raw)
+				gotCode := strField(mapField(m, "error"), "code")
+				gotUnc := boolField(m, "effectUncertain")
+				if strField(m, "status") != string(CallStatusFailed) || gotCode != wantCode || gotUnc != wantUncertain {
+					t.Errorf("%s = status:%q code:%q uncertain:%v, want failed/%q/%v",
+						ref, strField(m, "status"), gotCode, gotUnc, wantCode, wantUncertain)
+				}
+			}
+			assertCall("ref_persisted_unsafe", "interrupted-unknown", true)
+			assertCall("ref_legacy_host", "interrupted-unknown", true)
+			assertCall("ref_legacy_builtin", "interrupted-by-crash", false)
+			assertCall("ref_persisted_safe", "interrupted-by-crash", false)
+			return nil
+		})
+	})
+
+	t.Run("LegacySubtreeReparentWithoutMaxDepthCeilingRestoresExactCeiling", func(t *testing.T) {
+		h := newTestHarness(t, testHarnessOpts{})
+		stamp := util.NowISO()
+		if err := h.core.WithState(ctx, func(st *host.SessionState) error {
+			mainConv := st.GetConversation("main")
+			mainConv["depth"] = uint64(0)
+			mainConv["remainingDepth"] = uint64(4)
+			mainConv["maxDepthCeiling"] = uint64(4)
+
+			p1 := map[string]any{
+				"conversationId": "P1", "parentId": "main",
+				"depth": uint64(1), "remainingDepth": uint64(3), "maxDepthCeiling": uint64(4),
+				"profileKey": "root", "retention": "persistent", "lifecycle": "idle",
+				"activeBinding": map[string]any{"model": "p/m1"}, "stagedEvents": []any{}, "messageCount": uint64(0),
+				"createdAt": stamp, "updatedAt": stamp,
+			}
+			// Node A moved under P1 (newDepth=2, newRem=2, newCeiling should become 4),
+			// but barrier is legacy (no maxDepthCeiling field) and child B still has stale 2/1/3.
+			nodeA := map[string]any{
+				"conversationId": "A", "parentId": "P1",
+				"depth": uint64(2), "remainingDepth": uint64(2), "maxDepthCeiling": uint64(3),
+				"profileKey": "root", "retention": "persistent", "lifecycle": "idle",
+				"activeBinding": map[string]any{"model": "p/m1"}, "stagedEvents": []any{}, "messageCount": uint64(0),
+				"createdAt": stamp, "updatedAt": stamp,
+			}
+			nodeB := map[string]any{
+				"conversationId": "B", "parentId": "A",
+				"depth": uint64(2), "remainingDepth": uint64(1), "maxDepthCeiling": uint64(3),
+				"profileKey": "root", "retention": "persistent", "lifecycle": "idle",
+				"activeBinding": map[string]any{"model": "p/m1"}, "stagedEvents": []any{}, "messageCount": uint64(0),
+				"createdAt": stamp, "updatedAt": stamp,
+			}
+			legacyBarrier := map[string]any{
+				"targetId":          "A",
+				"newParentId":       "P1",
+				"newDepth":          uint64(2),
+				"newRemainingDepth": uint64(2),
+				"status":            string(records.SubtreeReparentReparenting),
+				"updatedAt":         stamp,
+			}
+			_, err := h.core.CommitWithTimelineLocked(st, []storage.Change{
+				conversationChange(mainConv),
+				conversationChange(p1),
+				conversationChange(nodeA),
+				conversationChange(nodeB),
+				{ID: records.SubtreeReparentKey("A"), Value: legacyBarrier},
+			}, host.CommitOptions{})
+			return err
+		}); err != nil {
+			t.Fatalf("seed legacy reparent barrier: %v", err)
+		}
+
+		if _, err := RecoverSessionState(ctx, h); err != nil {
+			t.Fatalf("RecoverSessionState: %v", err)
+		}
+
+		_ = h.core.WithState(ctx, func(st *host.SessionState) error {
+			a := st.GetConversation("A")
+			b := st.GetConversation("B")
+			ad, _ := u64Field(a, "depth")
+			ar, _ := u64Field(a, "remainingDepth")
+			ac, _ := u64Field(a, "maxDepthCeiling")
+			bd, _ := u64Field(b, "depth")
+			br, _ := u64Field(b, "remainingDepth")
+			bc, _ := u64Field(b, "maxDepthCeiling")
+			if ad != 2 || ar != 2 || ac != 4 {
+				t.Fatalf("recovered A = %d/%d/%d, want 2/2/4", ad, ar, ac)
+			}
+			if bd != 3 || br != 1 || bc != 4 {
+				t.Fatalf("recovered B = %d/%d/%d, want 3/1/4", bd, br, bc)
+			}
+			if records.HasActiveSubtreeReparent(st.Journal.WorkingSet()) {
+				t.Fatal("expected legacy subtree-reparent barrier tombstoned")
+			}
+			return nil
+		})
 	})
 }

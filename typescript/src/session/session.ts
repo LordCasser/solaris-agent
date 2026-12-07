@@ -108,7 +108,7 @@ import {
   type SidebandSpec,
 } from '../runtime/sideband.js';
 import { artifactsDirOf } from '../runtime/tools/evidence.js';
-import { Journal, type Change } from '../storage/journal.js';
+import { Journal, MAX_RECORD_BYTES, type Change } from '../storage/journal.js';
 import type { LazyBranchView } from '../storage/secondaryIndex.js';
 import {
   DEFAULT_BINDING_FALLBACK,
@@ -661,6 +661,13 @@ export class Session {
     const created = await this.commitMutex.run(async () => {
       this.requireOpen();
       this.requireCompatible();
+      const targetParentId = options.parentId ?? this.registry.meta.rootConversationId;
+      if (hasActiveSubtreeReparentIntent(this.branchRecords)) {
+        throw new ServiceError('invalid-reparent', 409, {
+          conversationId: targetParentId,
+          reason: 'reparent-recovery-pending',
+        });
+      }
       const surface = this.deps.getSurface();
       const profile = surface.profiles.get(options.profileId);
       if (profile === undefined) {
@@ -678,7 +685,6 @@ export class Session {
         : resolveProfileDefaultSkillIds(profile, surface.skills);
 
       const branchId = this.currentBranchId();
-      const targetParentId = options.parentId ?? this.registry.meta.rootConversationId;
       if (this.isClosing(targetParentId)) {
         throw new ServiceError('conversation-closed', 409, { conversationId: targetParentId });
       }
@@ -765,18 +771,25 @@ export class Session {
       );
       if (prepared.changes.length === 0) return;
 
-      if (estimateChangesBytes(prepared.changes) <= CLOSE_CHUNK_BUDGET_BYTES) {
+      const targetUpdated = prepared.updatedRecords[0]!;
+      const descendantRecords = prepared.updatedRecords.slice(1);
+      if (descendantRecords.length === 0) {
+        // Leaf conversation (only 1 record changes): commit in ONE atomic batch directly,
+        // never entering the chunked `subtree-reparent:*` barrier.
+        this.commitInternal(prepared.changes);
+        this.registry.adoptConversation(targetUpdated);
+      } else if (estimateChangesBytes(prepared.changes) <= CLOSE_CHUNK_BUDGET_BYTES) {
         this.commitInternal(prepared.changes);
         for (const updated of prepared.updatedRecords) {
           this.registry.adoptConversation(updated);
         }
       } else {
         // Chunked resumable `subtree-reparent:<targetId>` barrier inside ONE `commitMutex` critical section:
-        // Batch 1 commits durable intent + updated target atomically; Batch 2..N-1 commit BFS descendant chunks <= 512 KiB;
-        // Final Batch commits remaining descendants + tombstones `subtree-reparent:<targetId>` (`null`).
+        // If `[intent, targetUpdated]` fits within the single-row safe limit, commit them atomically in Batch 1;
+        // otherwise split into Batch 0 `[intent]` followed by Batch 1 `[targetUpdated]`.
+        // Subsequent batches commit BFS descendant chunks <= 512 KiB (large >512 KiB records occupy their own chunk),
+        // and the final batch tombstones `subtree-reparent:<targetId>` (`null`).
         const stamp = now();
-        const targetUpdated = prepared.updatedRecords[0]!;
-        const descendantRecords = prepared.updatedRecords.slice(1);
         const intentStart: SubtreeReparentIntentRecord = {
           targetId: conversationId,
           newParentId,
@@ -786,22 +799,21 @@ export class Session {
           status: 'reparenting',
           updatedAt: stamp,
         };
-        const batch1: Change[] = [
-          subtreeReparentChange(intentStart),
-          conversationChange(targetUpdated),
-        ];
+        const intentChange = subtreeReparentChange(intentStart);
+        const targetChange = conversationChange(targetUpdated);
+        const rowSafeLimitBytes = MAX_RECORD_BYTES - 16 * 1024;
+        const initialBatches: Change[][] =
+          estimateChangesBytes([intentChange, targetChange]) <= rowSafeLimitBytes
+            ? [[intentChange, targetChange]]
+            : [[intentChange], [targetChange]];
         const descendantChunks = packChangeGroupsIntoChunks(
           descendantRecords.map(rec => [conversationChange(rec)]),
         );
         const tombstone = subtreeReparentTombstoneChange(conversationId);
-        const batches: Change[][] = [batch1, ...descendantChunks];
-        if (batches.length > 1) {
-          const last = batches[batches.length - 1]!;
-          if (estimateChangesBytes([...last, tombstone]) <= CLOSE_CHUNK_BUDGET_BYTES) {
-            batches[batches.length - 1] = [...last, tombstone];
-          } else {
-            batches.push([tombstone]);
-          }
+        const batches: Change[][] = [...initialBatches, ...descendantChunks];
+        const last = batches[batches.length - 1]!;
+        if (descendantChunks.length > 0 && estimateChangesBytes([...last, tombstone]) <= CLOSE_CHUNK_BUDGET_BYTES) {
+          batches[batches.length - 1] = [...last, tombstone];
         } else {
           batches.push([tombstone]);
         }
@@ -1640,6 +1652,7 @@ export class Session {
             resolveSpawn: this.deps.resolveSpawn,
             requireOpen: () => this.requireOpen(),
             isClosing: cid => this.isClosing(cid),
+            getBranchRecords: () => this.branchRecords,
             getSurface: () => this.deps.getSurface(),
             currentBranchId: () => this.currentBranchId(),
             currentSeq: () => this.journal.seq,

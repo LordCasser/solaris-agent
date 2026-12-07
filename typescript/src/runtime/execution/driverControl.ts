@@ -38,7 +38,7 @@ import {
 } from '../collaboration/delegationLifecycle.js';
 import { cancelQueuedInboxChanges } from '../collaboration/inbox.js';
 import { errorContent } from '../tools/projection.js';
-import { callChange, parseCall, type CallRecord } from '../tools/records.js';
+import { callChange, isCallReplaySafe, parseCall, type CallRecord } from '../tools/records.js';
 import {
   applyDirectiveToConv,
   hasDirectiveMessage,
@@ -690,12 +690,10 @@ export async function submitDriverCancel(
               }
             }
           }
-          const liveTools = ctx.effectiveTurnSurface().allTools;
           for (const call of runningCalls) {
             const callRef = call.callRef;
-            const def = liveTools.get(call.name);
             const notStarted = call.dispatchStarted !== true;
-            const isUncertain = !notStarted && def?.idempotent !== true && def?.system === undefined;
+            const isUncertain = !notStarted && !isCallReplaySafe(call);
             const code = isUncertain ? 'result-unknown' : 'cancelled';
             const status: CallRecord['status'] = notStarted ? 'not-executed' : 'failed';
             const msg = isUncertain

@@ -35,12 +35,13 @@
 
 ### Requirement: 外部结果未知时保守恢复
 
-服务 SHALL 区分尚未执行和可能已经执行的工具动作；崩溃中断后执行显式 `recover()` 时，三语言 MUST 严格按以下统一规则收口遗留工作，SHALL NOT 在恢复期自动重新派发外部工具动作（重试由宿主按业务语义显式提交新输入决定）：
+服务 SHALL 区分尚未执行和可能已经执行的工具动作，且 MUST 在创建/派发 `call:<callRef>` 记录时持久化当次调用的重放安全属性 **`replay: 'safe' | 'unsafe'`**（派发时工具声明 `idempotent === true` 或为内置系统工具记 `'safe'`，其余一律记 `'unsafe'`）。崩溃中断后执行显式 `recover()`（以及活态 `cancel` / `terminate`）时，四语言 MUST 严格以持久化的 `call.replay` 判定重放安全性，**SHALL NOT 依据重启后或热更新后的最新工具定义重新放宽旧调用的副作用判定**（兼容读取不含 `replay` 字段的遗留日志时，除内置只读/系统工具外一律保守按 `'unsafe'` 归类）；SHALL NOT 在恢复期自动重新派发外部工具动作（重试由宿主按业务语义显式提交新输入决定）：
+- **已确认但未提交工具回执的 `resolved` 人工交互（含 `active` 对话崩溃场景）**：若运行中 `call:*` 关联的 `interaction:<iid>` 在日志中已落盘 `status: 'resolved'`，`ask_user` MUST 结算为 `status: 'succeeded'` 并向模型交付已确认的人工回答回执；被拒绝的 `tool_approval`（`approved === false`）MUST 结算为 `status: 'failed'`（`approval-denied`）；已批准的 `tool_approval` 按下述 `dispatchStarted` 与 `call.replay` 分类，绝不丢失已确认的人工回答；
 - **未跨过派发线性化点的 `call:*`（`!dispatchStarted`）**：收口为 `status: 'not-executed'`、`error: { code: 'not-executed', message }`（不置 `effectUncertain`）；
-- **已跨过派发线性化点的幂等 `call:*`（`dispatchStarted === true && replay === 'safe'`）**：收口为 `status: 'failed'`、`error: { code: 'interrupted-by-crash', message }`（不置 `effectUncertain`）；
-- **已跨过派发线性化点的非幂等 `call:*`（`dispatchStarted === true && replay === 'unsafe'`，含审批已通过但崩溃未落盘回执）**：三语言统一收口为 `status: 'failed'`、`error: { code: 'interrupted-unknown', message, effectUncertain: true }` 及顶层 **`call.effectUncertain = true`**；
-- **活态 `cancel` / `terminate` 在排空后仍未归的已派发非幂等 `call:*`**：三语言统一收口为 `status: 'failed'`、`error: { code: 'result-unknown', message, effectUncertain: true }` 及顶层 **`call.effectUncertain = true`**（未派发排队项记 `status: 'not-executed', error.code: 'cancelled'`，已派发幂等项记 `status: 'failed', error.code: 'cancelled'`）；
-- **恢复期遗留 `pending` `attempt:*` 与运行中 `turn:*`**：三语言统一收口为 `status: 'failed'`、`error: { code: 'interrupted-by-crash', message }`（彻底统一 `attempt.status` 为 `'pending' | 'succeeded' | 'failed' | 'cancelled'` 四态，不再写入不兼容的 `'interrupted'` 状态），并同步将受影响的运行中 `delegation:*` 结案为 `'failed'`。
+- **已跨过派发线性化点的幂等 `call:*`（`dispatchStarted === true && call.replay === 'safe'`）**：收口为 `status: 'failed'`、`error: { code: 'interrupted-by-crash', message }`（不置 `effectUncertain`）；
+- **已跨过派发线性化点的非幂等 `call:*`（`dispatchStarted === true && call.replay !== 'safe'`，含审批已通过且已派发但崩溃未落盘回执）**：四语言统一收口为 `status: 'failed'`、`error: { code: 'interrupted-unknown', message, effectUncertain: true }` 及顶层 **`call.effectUncertain = true`**；
+- **活态 `cancel` / `terminate` 在排空后仍未归的已派发非幂等 `call:*`**：四语言统一收口为 `status: 'failed'`、`error: { code: 'result-unknown', message, effectUncertain: true }` 及顶层 **`call.effectUncertain = true`**（未派发排队项记 `status: 'not-executed', error.code: 'cancelled'`，已派发幂等项记 `status: 'failed', error.code: 'cancelled'`）；
+- **恢复期遗留 `pending` `attempt:*` 与运行中 `turn:*`**：四语言统一收口为 `status: 'failed'`、`error: { code: 'interrupted-by-crash', message }`（彻底统一 `attempt.status` 为 `'pending' | 'succeeded' | 'failed' | 'cancelled'` 四态，不再写入不兼容的 `'interrupted'` 状态），并同步将受影响的运行中 `delegation:*` 结案为 `'failed'`。
 
 #### Scenario: 非安全动作响应丢失
 - **WHEN** 外部非幂等动作已跨过派发线性化点但结果未保存即进程中断，随后执行显式 `recover()`；另测活态 `cancel`/`terminate` 终止未归的已派发非幂等工具

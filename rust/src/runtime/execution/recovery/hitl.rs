@@ -11,7 +11,7 @@ use crate::records::interaction::{interaction_change, interaction_key, load_inte
 use crate::runtime::interaction::{
     approval_timeout_receipt, ask_user_fail_timeout_receipt, ask_user_timeout_receipt,
 };
-use crate::runtime::tools::records::{call_change, error_content};
+use crate::runtime::tools::records::{call_change, error_content, is_persisted_call_replay_safe};
 use crate::util::time::expired;
 
 use crate::runtime::execution::turn_driver::RecoveredPendingCall;
@@ -72,7 +72,6 @@ pub(super) fn mark_ack_call_delivered_in_changes(
 pub(crate) fn prepare_paused_hitl_before_resume_locked(
     st: &mut crate::runtime::host::SessionState,
     interactions: &crate::runtime::interaction::InteractionChannel,
-    surface: &crate::surface::HostSurfaceSnapshot,
     cid: &str,
     fallback_tid: &str,
     fallback_rid: &str,
@@ -288,11 +287,7 @@ pub(crate) fn prepare_paused_hitl_before_resume_locked(
             upd_call["finishedAt"] = json!(stamp);
         } else {
             let dispatched = val["dispatchStarted"].as_bool().unwrap_or(false);
-            let tname = val["name"].as_str().unwrap_or_default();
-            let replay_safe = surface
-                .all_tools
-                .get(tname)
-                .is_some_and(|t| t.replay == "safe");
+            let replay_safe = is_persisted_call_replay_safe(val);
             if !dispatched {
                 let msg = "Tool call was not executed before pause.";
                 upd_call["status"] = json!("not-executed");

@@ -11,7 +11,7 @@ mod layout;
 mod lock;
 mod response;
 
-pub(crate) use journal::MsgSlot;
+pub(crate) use journal::{MAX_RECORD_BYTES, MsgSlot};
 pub use journal::{Journal, JournalOpenOptions};
 pub(crate) use layout::{
     FileIdentity, FirstLineSummaryCheck, SessionPaths, detect_storage_layout_mismatch,

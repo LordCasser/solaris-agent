@@ -37,7 +37,7 @@ import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js'
 import type { InteractionChannelImpl } from '../runtime/interaction.js';
 import type { BackgroundTasks } from '../runtime/scheduler/background.js';
 import { errorContent } from '../runtime/tools/projection.js';
-import { callChange, parseCall, type CallRecord } from '../runtime/tools/records.js';
+import { callChange, isCallReplaySafe, parseCall, type CallRecord } from '../runtime/tools/records.js';
 import type { Change } from '../storage/journal.js';
 import type { CommitMutex } from '../surface/concurrency.js';
 import type { HostSurfaceSnapshot } from '../surface/snapshot.js';
@@ -291,7 +291,6 @@ export async function terminateConversationSubtree(
         }
 
         // 4. Per-conversation atomic settlement
-        const liveTools = ctx.getSurface().allTools;
         const buildCloseRunningCallSettlement = (call: CallRecord): {
           readonly status: CallRecord['status'];
           readonly code: string;
@@ -299,9 +298,8 @@ export async function terminateConversationSubtree(
           readonly isUncertain: boolean;
           readonly receipt: string;
         } => {
-          const def = liveTools.get(call.name);
           const notStarted = call.dispatchStarted !== true;
-          const isUncertain = !notStarted && def?.idempotent !== true && def?.system === undefined;
+          const isUncertain = !notStarted && !isCallReplaySafe(call);
           const code = isUncertain ? 'result-unknown' : 'cancelled';
           const status: CallRecord['status'] = notStarted ? 'not-executed' : 'failed';
           const message = isUncertain
