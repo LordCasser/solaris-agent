@@ -293,7 +293,13 @@ jobs:
           EOF
             fi
             if [[ "$HAS_ARTIFACTS" == "true" ]]; then
-              echo "### Artifacts & SHA-256 Checksums"
+              echo "### GitHub Release attachment checksums"
+              echo ""
+              if [[ "$SCOPE" == "all" || "$SCOPE" == "python" ]]; then
+                echo "These SHA-256 digests apply only to the files attached to this GitHub Release. For \`pip install --require-hashes\` from PyPI, use the [PyPI file hashes](https://pypi.org/project/solaris-agent/${RELEASE_VERSION}/#files) (PyPI wheels and sdists are built in a separate workflow and have different digests)."
+              else
+                echo "These SHA-256 digests apply only to the files attached to this GitHub Release."
+              fi
               echo ""
               echo '```text'
               cat dist/sdk/SHA256SUMS.txt
