@@ -28,7 +28,14 @@ from ..observation.views import (
     project_tool_value,
     project_watch_snapshot,
 )
-from ..observation.watch import WatchHub, WatchStream, emit_commit_watch_events
+from ..observation.watch import (
+    WatchHub,
+    WatchOptions,
+    WatchServerOptions,
+    WatchStream,
+    emit_commit_watch_events,
+    resolve_watch_options,
+)
 from ..records import binding as binding_rec
 from ..records.closure import point_ready
 from ..records.conversation import (
@@ -122,6 +129,7 @@ class Session:
         artifacts_dir: str | Path | None = None,
         on_close: Callable[[str], None] | None = None,
         binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+        watch_options: WatchServerOptions | None = None,
         cold_open: bool = False,
     ) -> None:
         self.session_id = session_id
@@ -161,7 +169,14 @@ class Session:
         self._pending_spawn_profiles: dict[str, str] = {}
         self._pending_spawn_bindings: dict[str, tuple[str, str, str | None]] = {}
 
-        self.watch_hub = WatchHub()
+        self._watch_defaults: WatchServerOptions = (
+            watch_options if watch_options is not None else WatchServerOptions()
+        )
+        self.watch_hub = WatchHub(
+            max_queue_size=self._watch_defaults.max_queue_items,
+            max_queue_bytes=self._watch_defaults.max_queue_bytes,
+            coalesce_deltas=self._watch_defaults.coalesce_deltas,
+        )
         self.wait_graph = DependencyWaitGraph()
         self.wait_graph.rebuild_delegation_edges(self._journal.records)
         self.compactor = ConversationCompactor()
@@ -401,10 +416,12 @@ class Session:
         emit_safe_point: bool = False,
         fallback_reasons: dict[str, str] | None = None,
     ) -> int:
+        has_subs = not self._closed and self.watch_hub.has_subscribers()
         prev_map: dict[str, Any] = {}
-        for ch in changes:
-            if isinstance(ch, dict) and isinstance(ch.get("id"), str):
-                prev_map[ch["id"]] = self._journal.records.get(ch["id"])
+        if has_subs:
+            for ch in changes:
+                if isinstance(ch, dict) and isinstance(ch.get("id"), str):
+                    prev_map[ch["id"]] = self._journal.records.get(ch["id"])
 
         seq = commit_with_timeline(
             self._journal,
@@ -412,7 +429,7 @@ class Session:
             kind=kind,
             emit_safe_point=emit_safe_point,
         )
-        if self._closed:
+        if self._closed or not has_subs:
             return seq
 
         surf = self._surface
@@ -425,6 +442,7 @@ class Session:
             profiles=surf.profiles,
             providers=surf.providers,
             fallback_reasons=fallback_reasons,
+            watch_hub=self.watch_hub,
         )
         return seq
 
@@ -446,13 +464,15 @@ class Session:
         *,
         fallback_reasons: dict[str, str] | None = None,
     ) -> int:
+        has_subs = not self._closed and self.watch_hub.has_subscribers()
         prev_map: dict[str, Any] = {}
-        for ch in changes:
-            if isinstance(ch, dict) and isinstance(ch.get("id"), str):
-                prev_map[ch["id"]] = self._journal.records.get(ch["id"])
+        if has_subs:
+            for ch in changes:
+                if isinstance(ch, dict) and isinstance(ch.get("id"), str):
+                    prev_map[ch["id"]] = self._journal.records.get(ch["id"])
 
         seq = self._journal.append(changes)
-        if self._closed:
+        if self._closed or not has_subs:
             return seq
 
         surf = self._surface
@@ -465,6 +485,7 @@ class Session:
             profiles=surf.profiles,
             providers=surf.providers,
             fallback_reasons=fallback_reasons,
+            watch_hub=self.watch_hub,
         )
         return seq
 
@@ -492,6 +513,12 @@ class Session:
 
     def emit_watch(self, event: dict[str, Any]) -> None:
         self.watch_hub.emit(event)
+
+    def has_watch_subscribers(self) -> bool:
+        return self.watch_hub.has_subscribers()
+
+    def has_watch_subscribers_for(self, event_type: str) -> bool:
+        return self.watch_hub.has_subscribers_for(event_type)
 
     def subscribe_state_events(self, fn: Callable[[], None]) -> Callable[[], None]:
         self._state_listeners.append(fn)
@@ -770,19 +797,83 @@ class Session:
         )
         return budget
 
-    def watch(self, *, conversation_id: str | None = None) -> WatchStream:
+    def _watch_scoped(
+        self,
+        options: WatchOptions | dict[str, Any] | None = None,
+        *,
+        conversation_id: str | None = None,
+        include_types: Sequence[str] | None = None,
+        exclude_types: Sequence[str] | None = None,
+        max_queue_items: int | None = None,
+        max_queue_bytes: int | None = None,
+        coalesce_deltas: bool | None = None,
+        scoped_conversation_id: str | None = None,
+    ) -> WatchStream:
         self._ensure_open()
-        surf = self._surface
-        snapshot = project_watch_snapshot(
-            records=self._journal.records,
-            session_id=self.session_id,
-            commit_seq=self._journal.seq,
-            drivers=self.drivers,
+        resolved = resolve_watch_options(
+            options,
+            defaults=self._watch_defaults,
             conversation_id=conversation_id,
-            profiles=surf.profiles,
-            providers=surf.providers,
+            include_types=include_types,
+            exclude_types=exclude_types,
+            max_queue_items=max_queue_items,
+            max_queue_bytes=max_queue_bytes,
+            coalesce_deltas=coalesce_deltas,
+            scoped_conversation_id=scoped_conversation_id,
         )
-        return self.watch_hub.subscribe(snapshot, conversation_id=conversation_id)
+        snapshot: dict[str, Any] | None
+        if resolved.includes_snapshot:
+            surf = self._surface
+            snapshot = project_watch_snapshot(
+                records=self._journal.records,
+                session_id=self.session_id,
+                commit_seq=self._journal.seq,
+                drivers=self.drivers,
+                conversation_id=resolved.conversation_id,
+                profiles=surf.profiles,
+                providers=surf.providers,
+            )
+        else:
+            if (
+                resolved.conversation_id is not None
+                and self._peek_conversation(resolved.conversation_id) is None
+            ):
+                raise ServiceError(
+                    "conversation-not-found",
+                    404,
+                    {"conversationId": resolved.conversation_id},
+                )
+            snapshot = None
+        return self.watch_hub.subscribe(
+            snapshot,
+            conversation_id=resolved.conversation_id,
+            type_mask=resolved.type_mask,
+            max_items=resolved.max_queue_items,
+            max_bytes=resolved.max_queue_bytes,
+            coalesce_deltas=resolved.coalesce_deltas,
+        )
+
+    def watch(
+        self,
+        options: WatchOptions | dict[str, Any] | None = None,
+        *,
+        conversation_id: str | None = None,
+        include_types: Sequence[str] | None = None,
+        exclude_types: Sequence[str] | None = None,
+        max_queue_items: int | None = None,
+        max_queue_bytes: int | None = None,
+        coalesce_deltas: bool | None = None,
+    ) -> WatchStream:
+        """Subscribe to a bounded ``WatchStream`` with optional scope, type filter, budget, and ``delta`` coalescing."""
+        return self._watch_scoped(
+            options,
+            conversation_id=conversation_id,
+            include_types=include_types,
+            exclude_types=exclude_types,
+            max_queue_items=max_queue_items,
+            max_queue_bytes=max_queue_bytes,
+            coalesce_deltas=coalesce_deltas,
+        )
 
     # ==================== 3-Layer Session Overrides & Tool Enumeration ====================
 

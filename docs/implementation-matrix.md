@@ -4,8 +4,19 @@
 
 阅读说明：
 
-- **当前验收基线（`v1.1.1` 四语言公共开源对齐，根规格基线 `1.1.0`）**：四语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`、`go/`）、源码外实际分发包/独立模块消费检查（npm / PyPI / crates.io / Go Module Proxy）以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py) 与 `go/examples/http_server`）共同验证。
+- **当前验收基线（`v1.2.0` 四语言对齐正式发布，根规格基线 `1.2.0`）**：四语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`、`go/`）、源码外实际分发包/独立模块消费检查（npm / PyPI / crates.io / Go Module Proxy）以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py) 与 `go/examples/http_server`）共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入各语言原生测试套件。
+
+## 2026-12-09 `v1.2.0` WatchStream 解耦、无损增量合并与两级有界配置四语言对齐
+
+归档 [v1-2-0-watch-stream-decoupling-and-configuration](../openspec/changes/archive/2026-12-09-v1-2-0-watch-stream-decoupling-and-configuration/tasks.md)，兼容升级 **`session-service@1.2.0`**（其余 11 项共同 Schema 维持不变，`SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 零迁移）：四语言同步落地订阅期 19 类事件过滤（`includeTypes`/`excludeTypes` 与统一 `snapshot` 过滤）、可选无损按对话流因果屏障 `delta` 合并（`coalesceDeltas`）、两级有界队列配置（`AgentServerOptions.watch` + `WatchOptions`，默认 `128` 条/`1 MiB`，硬边界 `[1, 16_384]` 条与 `[1 KiB, 64 MiB]`）、`ConversationHandle.watch` 齐平、TypeScript L5.0 `WatchHub` 抽离、Go 动态增长环与 `lastCommitSeq` 交付对齐及无锁 19 位 `activeTypeMask` 快路径，经独立 `software-architect` 对抗审查与复审清零全部 `3 P1 / 3 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，根规格基线与四语言同步对齐正式发布至 **`1.2.0`**（对齐标签 `v1.2.0` / `go/v1.2.0` / `go/mcp/v1.2.0`）：
+
+| 语言 | 原生测试与静态守卫 | 源码外消费与跨平台验证 | 独立审查与同步状态 |
+|---|---|---|---|
+| **TypeScript** (`Node >= 24`) | `npm run check` + `npm test`：**530/530 通过**（0 向上/0 SCC；含 `v1-2-0-watch-decoupling-and-config.test.ts` 16 项对抗与审查回归） | `npm run test:package`：**PASS**（`1.2.0`, 298 entries, 8 prompts, 4 段 README strict TS Quickstart + 新公开导出与 `WatchHub` 私有隔离校验） | 独立复审 **APPROVED (`0 P0 / 0 P1 / 0 P2`)**（清零 `lastPublishedConvState` 过期缓存、`sequence` 校验/单调、三态 `turnId` 与 `WatchHub.closed`） |
+| **Python** | `.venv/bin/python -m pytest -q tests`：**459 passed, 249 subtests passed**（核心 `dependencies = []`，0 向上/0 SCC；含 `test_v1_2_0_watch_decoupling_and_config.py` 14 项对抗测试） | `.venv/bin/python scripts/check-package.py` & `--mcp`：**OK**（`solaris_agent-1.2.0-py3-none-any.whl`, 153 entries, 8 prompts + 新 watch API 消费校验；`uv lock --check` 通过） | 独立复审 **APPROVED (`0 P0 / 0 P1 / 0 P2`)**（清零三态 `turnId` 与 `conversation_id=""` `404` 兼容对齐） |
+| **Rust** | `RUSTFLAGS="-D warnings" cargo test --no-default-features`：**488 passed**；`--locked --all-targets`：**488 passed**；`--all-features`：**490 passed**（0 warnings、`llm/` & `observation/` 0 `unsafe`；含 `v1_2_0_watch_decoupling_and_config.rs` 14 项集成与 5 项单元测试） | `python3 rust/scripts/check-package.py`：**OK**（`solaris-agent-1.2.0.crate`, 237 entries, 8 prompts, 2 段 README Quickstart + `default + preserve_order` 消费验证；已清理 `rust/target`） | 独立审查首轮 **APPROVED (`0 P0 / 0 P1 / 0 P2`)** |
+| **Go** (`>= 1.24.0`) | 全 23 核心包 + `go/mcp` 通过 `go test -race -count=1`、`go vet`、`export_audit_test.go`（零句柄泄漏）、6 层 AST DAG 守卫、`v1_2_0_watch_decoupling_test.go` 全部 14 场景并发 `-race` 与动态增长环单元测试 | `GOWORK=off` 下 `linux/amd64` + `windows/amd64` 跨平台编译通过；`python3 go/scripts/check-package.py --mcp` 通过（`v1.2.0`，含 v1.2.0 公开常量、`WatchServerOptions`、`WatchOptions` 与 `ConversationHandle.Watch` 冒烟） | 独立复审 **APPROVED (`0 P0 / 0 P1 / 0 P2`)**（清零 `json.Number` 字节精确计量、`sequence` 单调、三态 `turnId` / `commitSeq: nil` 与 `check-package.py` 冒烟） |
 
 ## 2026-12-07 `v1.1.0` 上游错误诊断持久化透传、原生 Go SDK 齐平与四语言对齐
 

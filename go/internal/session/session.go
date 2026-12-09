@@ -41,6 +41,10 @@ type SessionConfig struct {
 	// a new WatchHub is created and installed onto SessionState.WatchSink.
 	WatchHub *observation.WatchHub
 
+	// WatchDefaults supplies validated process-wide WatchStream defaults inherited from
+	// AgentServerOptions.Watch (zero values normalize to SDK defaults: 128 items / 1 MiB / false).
+	WatchDefaults observation.ResolvedWatchDefaults
+
 	// Lock optionally attaches the session-scoped storage VolumeLock owned by this
 	// Session and released ONLY after all active drivers, compactors, sidebands,
 	// background tasks, WatchHub, and Journal have fully drained and closed.
@@ -70,13 +74,14 @@ type SessionConfig struct {
 //
 // *storage.Journal is strictly private and NEVER exposed publicly from Session.
 type Session struct {
-	core         *host.SessionCore
-	watchHub     *observation.WatchHub
-	interactions *interaction.InteractionChannel
-	waitGraph    *collaboration.DependencyWaitGraph
-	compactor    *execution.ConversationCompactor
-	background   *scheduler.BackgroundTaskManager
-	lock         *storage.VolumeLock
+	core          *host.SessionCore
+	watchHub      *observation.WatchHub
+	watchDefaults observation.ResolvedWatchDefaults
+	interactions  *interaction.InteractionChannel
+	waitGraph     *collaboration.DependencyWaitGraph
+	compactor     *execution.ConversationCompactor
+	background    *scheduler.BackgroundTaskManager
+	lock          *storage.VolumeLock
 
 	onClosing func()
 	onClosed  func()
@@ -120,7 +125,7 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 
 	st, unlock := core.LockStateRaw()
 	if st.WatchSink == nil {
-		st.WatchSink = hub
+		core.SetWatchSinkLocked(st, hub)
 	} else if existingHub, ok := st.WatchSink.(*observation.WatchHub); ok && cfg.WatchHub == nil {
 		hub = existingHub
 	}
@@ -132,6 +137,7 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	s := &Session{
 		core:               core,
 		watchHub:           hub,
+		watchDefaults:      observation.NormalizeWatchDefaults(cfg.WatchDefaults),
 		waitGraph:          wg,
 		background:         bg,
 		lock:               cfg.Lock,

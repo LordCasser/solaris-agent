@@ -11,6 +11,7 @@ from ..definitions.skill import SkillDefinition
 from ..definitions.tool import DEFAULT_TOOL_GROUP, ToolDefinition
 from ..errors import ServiceError
 from ..llm.default_protocol import DefaultProtocol
+from ..observation.watch import WatchServerOptions, resolve_watch_server_options
 from ..records.conversation import (
     CONVERSATION_PREFIX,
     SESSION_META_KEY,
@@ -118,9 +119,11 @@ class AgentServer:
         resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
         skill_loader: SkillLoader | None = None,
         binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+        watch: WatchServerOptions | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.storage = storage
+        self.watch: WatchServerOptions = watch if watch is not None else WatchServerOptions()
         self.sessions_dir = sessions_root_of(data_dir, storage)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self._lock = lock
@@ -373,6 +376,7 @@ class AgentServer:
             artifacts_dir=paths.artifacts_dir,
             on_close=self._on_session_close,
             binding_fallback=self._binding_fallback,
+            watch_options=self.watch,
             cold_open=cold_open,
         )
         self._register_open_session(paths.session_id, session, paths.journal_path)
@@ -682,6 +686,7 @@ def create_agent_server(
     on_interaction: Callable[[dict[str, Any]], Any] | None = None,
     resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
     binding_fallback: Any = _UNSET,
+    watch: WatchServerOptions | dict[str, Any] | None = None,
     **_removed_or_unknown: Any,
 ) -> AgentServer:
     """Validate storage, Profiles, Providers, Tools, ToolGroups, Skills/SkillLoader, and optional MCP sources, acquire ownership lock, and return AgentServer."""
@@ -704,6 +709,7 @@ def create_agent_server(
         if binding_fallback is _UNSET
         else normalize_binding_fallback(binding_fallback)
     )
+    resolved_watch = resolve_watch_server_options(watch)
 
     if skills is not _UNSET and skill_loader is not None:
         raise ServiceError(
@@ -807,6 +813,7 @@ def create_agent_server(
             resolve_spawn=resolve_spawn,
             skill_loader=skill_loader,
             binding_fallback=eff_binding_fallback,
+            watch=resolved_watch,
         )
         if skill_loader is not None:
             sink = _ServerSkillSurfaceSink(server)

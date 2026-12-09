@@ -77,25 +77,27 @@ async def set_session_overrides(
         surf = session._surface
         before_sess_ov = load_session_overrides(session._journal.records)
         before_mem_ov = session._memory_overrides
+        wants_tools_watch = session.has_watch_subscribers_for("tools_changed")
         before_states: dict[str, dict[str, Any]] = {}
-        for key in session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-            val = session._journal.records.get(key)
-            if not isinstance(val, dict):
-                continue
-            if val.get("lifecycle") == "closed":
-                continue
-            prof = surf.profiles.get(val["profileKey"])
-            if prof is None:
-                continue
-            cid = val["conversationId"]
-            before_states[cid] = resolve_conversation_tool_states(
-                surface=surf,
-                profile=prof,
-                conv_record=val,
-                memory_overrides=before_mem_ov,
-                session_overrides=before_sess_ov,
-                journal=None,
-            )
+        if wants_tools_watch:
+            for key in session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                val = session._journal.records.get(key)
+                if not isinstance(val, dict):
+                    continue
+                if val.get("lifecycle") == "closed":
+                    continue
+                prof = surf.profiles.get(val["profileKey"])
+                if prof is None:
+                    continue
+                cid = val["conversationId"]
+                before_states[cid] = resolve_conversation_tool_states(
+                    surface=surf,
+                    profile=prof,
+                    conv_record=val,
+                    memory_overrides=before_mem_ov,
+                    session_overrides=before_sess_ov,
+                    journal=None,
+                )
 
         if eff_scope == "memory":
             mg = dict(session._memory_overrides.get("toolGroups") or {})
@@ -131,34 +133,35 @@ async def set_session_overrides(
         session._overrides_rev += 1
         after_mem_ov = session._memory_overrides
 
-        for key in session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
-            val = session._journal.records.get(key)
-            if not isinstance(val, dict):
-                continue
-            if val.get("lifecycle") == "closed":
-                continue
-            cid = val["conversationId"]
-            before_st = before_states.get(cid)
-            prof = surf.profiles.get(val["profileKey"])
-            if before_st is None or prof is None:
-                continue
-            after_st = resolve_conversation_tool_states(
-                surface=surf,
-                profile=prof,
-                conv_record=val,
-                memory_overrides=after_mem_ov,
-                session_overrides=after_sess_ov,
-                journal=None,
-            )
-            ev = diff_tools_changed_event(
-                conversation_id=cid,
-                generation=surf.generation,
-                overrides_rev=session._overrides_rev,
-                before=before_st,
-                after=after_st,
-            )
-            if ev is not None:
-                session.emit_watch(ev)
+        if wants_tools_watch:
+            for key in session._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
+                val = session._journal.records.get(key)
+                if not isinstance(val, dict):
+                    continue
+                if val.get("lifecycle") == "closed":
+                    continue
+                cid = val["conversationId"]
+                before_st = before_states.get(cid)
+                prof = surf.profiles.get(val["profileKey"])
+                if before_st is None or prof is None:
+                    continue
+                after_st = resolve_conversation_tool_states(
+                    surface=surf,
+                    profile=prof,
+                    conv_record=val,
+                    memory_overrides=after_mem_ov,
+                    session_overrides=after_sess_ov,
+                    journal=None,
+                )
+                ev = diff_tools_changed_event(
+                    conversation_id=cid,
+                    generation=surf.generation,
+                    overrides_rev=session._overrides_rev,
+                    before=before_st,
+                    after=after_st,
+                )
+                if ev is not None:
+                    session.emit_watch(ev)
 
         return get_session_overrides(session)
 

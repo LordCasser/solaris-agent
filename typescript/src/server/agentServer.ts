@@ -16,6 +16,7 @@ import type {
   SessionSummary,
   SessionSummaryStatus,
 } from '../observation/views.js';
+import { resolveWatchServerOptions, type WatchServerOptions } from '../observation/watch.js';
 import type { InteractionHook } from '../runtime/interaction.js';
 import { convertFace, type McpToolSource } from '../runtime/tools/mcpTool.js';
 import type {
@@ -147,6 +148,7 @@ export type {
   ToolGroupUpdate,
   UpdateSurfacePatch,
   UpdateSurfaceResult,
+  WatchServerOptions,
 };
 
 export type AgentServerOptions = {
@@ -167,6 +169,7 @@ export type AgentServerOptions = {
   readonly topologyPolicy?: TopologyPolicy;
   readonly defaultProfileId?: string;
   readonly bindingFallback?: BindingFallbackPolicy;
+  readonly watch?: WatchServerOptions;
 };
 
 export type AgentServer = {
@@ -207,6 +210,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     throw new ServiceError('invalid-server-config', 400, { field: 'resolveSpawn' });
   }
   const bindingFallback = validateBindingFallbackPolicy(options.bindingFallback);
+  const watchDefaults = resolveWatchServerOptions(options.watch);
   if (options.toolGroups !== undefined && !isJsonObject(options.toolGroups)) {
     throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
   }
@@ -399,6 +403,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     storage,
     sessionsRoot,
     bindingFallback,
+    watchDefaults,
     serverToken,
     retirementTracker,
     surfaceGate,

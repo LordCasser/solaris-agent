@@ -13,8 +13,9 @@ import (
 // ==================== WatchStream (Handle 9/11) ====================
 
 // WatchStream is an opaque bounded FIFO observation event stream backed by a
-// per-subscriber ring buffer (128 items / 1 MiB, failing slow consumers with
-// `503 slow-observer`).
+// dynamic per-subscriber ring buffer (default 128 items / 1 MiB, configurable
+// within [1, 16_384] items and [1 KiB, 64 MiB] bytes, optional lossless
+// causal-barrier delta coalescing, failing slow consumers with `503 slow-observer`).
 type WatchStream struct {
 	inner *observation.WatchStream
 }

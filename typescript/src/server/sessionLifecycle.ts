@@ -14,6 +14,7 @@ import type { TaskBoardItemInput } from '../definitions/taskBoard.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { defaultProtocol } from '../llm/defaultProtocol.js';
 import type { ProviderProtocol } from '../llm/types.js';
+import type { ResolvedWatchServerOptions } from '../observation/watch.js';
 import {
   assertSupportedSessionSchema,
   validateConversationMetadata,
@@ -117,6 +118,7 @@ export type SessionLifecycleContext = {
   readonly storage: ResolvedStorageOptions;
   readonly sessionsRoot: string;
   readonly bindingFallback: BindingFallbackPolicy;
+  readonly watchDefaults: ResolvedWatchServerOptions;
   readonly serverToken: object;
   readonly retirementTracker: ToolRetirementTracker;
   readonly surfaceGate: SurfaceReadWriteGate;
@@ -431,6 +433,7 @@ async function attachOpenedSessionAsync(
       onInteraction: ctx.onInteraction,
       resolveSpawn: ctx.resolveSpawn,
       topologyPolicy: ctx.topologyPolicy,
+      watchDefaults: ctx.watchDefaults,
       artifactsDir: paths.artifactsDir,
       responseArtifactsDir: paths.responseArtifactsDir,
       openedFromDisk,
@@ -591,6 +594,7 @@ export async function createSessionLifecycle(
           onInteraction: ctx.onInteraction,
           resolveSpawn: ctx.resolveSpawn,
           topologyPolicy: ctx.topologyPolicy,
+          watchDefaults: ctx.watchDefaults,
           artifactsDir: paths.artifactsDir,
           responseArtifactsDir: paths.responseArtifactsDir,
           onClose: () => {

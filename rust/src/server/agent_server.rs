@@ -15,6 +15,7 @@ use tokio::sync::{Notify, watch};
 use crate::definitions::{DEFAULT_TOOL_GROUP, ToolDefinition, ToolPoolMode};
 use crate::errors::{Error, Result};
 use crate::llm::Protocol;
+use crate::observation::watch::{WatchServerOptions, validate_watch_server_options};
 use crate::records::binding::{BINDING_KEY, binding_record};
 use crate::records::conversation::{
     ConversationToolPool, SESSION_META_KEY, SESSION_SCHEMA_VERSION, conversation_change,
@@ -72,6 +73,7 @@ pub struct AgentServer {
     pub(super) session_locks: Arc<Mutex<HashMap<String, VolumeLock>>>,
     pub(super) surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     pub(super) binding_fallback: Arc<BindingFallbackPolicy>,
+    pub(super) watch: WatchServerOptions,
     pub(super) coordinator: Arc<SurfaceCoordinator>,
     pub(super) skill_loader: Option<Arc<SkillLoader>>,
     pub(super) in_flight_tools: Arc<InFlightToolTracker>,
@@ -381,6 +383,7 @@ impl AgentServer {
             self.on_interaction.clone(),
             Some(on_closing),
             Some(on_close),
+            self.watch.clone(),
             false,
         );
         let journal_ident = file_identity(&paths.journal_path);
@@ -1046,6 +1049,8 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
     }
     // Validate declarative storage configuration strictly BEFORE creating any directory or lock.
     validate_storage_options(&opts.storage)?;
+    // Validate server-level WatchStream defaults strictly BEFORE touching disk, locks, MCP, or binding SkillLoader.
+    let watch_defaults = validate_watch_server_options(&opts.watch)?;
 
     // Convert startup MCP sources (if any) and retain their connections for `AgentServer::close`.
     #[cfg(feature = "mcp")]
@@ -1200,6 +1205,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         session_locks: Arc::new(Mutex::new(HashMap::new())),
         surface,
         binding_fallback,
+        watch: watch_defaults,
         coordinator,
         skill_loader: opts.skill_loader,
         in_flight_tools,

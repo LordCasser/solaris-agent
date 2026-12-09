@@ -31,6 +31,7 @@ type AgentServerOptions struct {
 	Protocol              Protocol
 	OnInteraction         func(InteractionRecord)
 	BindingFallback       *BindingFallbackPolicy
+	Watch                 *WatchServerOptions
 }
 
 // AgentServer is the opaque in-process host runtime managing versioned surface snapshots,
@@ -74,6 +75,7 @@ func CreateAgentServer(ctx context.Context, opts AgentServerOptions) (*AgentServ
 		Protocol:              proto,
 		OnInteraction:         opts.OnInteraction,
 		BindingFallback:       opts.BindingFallback,
+		Watch:                 opts.Watch,
 	})
 	if err != nil {
 		return nil, err

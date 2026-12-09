@@ -5,7 +5,7 @@
 ## 文件说明
 
 - `__init__.py`：导出本模块自身符号 `AgentServer` 与 `create_agent_server`（`intersect_group_patterns` 由包根 `__init__.py` 直接从 L3 `surface/` 导出；`HostSurfaceSnapshot` 与 `ToolGroupState` 为内部快照类型，不从包根暴露）。
-- `agent_server.py`：`create_agent_server` 同步校验入口（自 L4 `runtime/tools/mcp_tool.py` 消费可选 stdio MCP 源）与精简 `AgentServer` 门面（私有 `_surface`，移除公开 `surface` 属性，公开只读目录属性 `profiles`/`providers`/`registered_tools`/`skills` 返回保留可调用引用的深拷贝隔离副本；提供 O(1) 缓存 `model_defaults()`、细粒度 `asyncio.Condition` 状态机、单飞 `close()`，并将只读查询与写路径会话生命周期分别委托至 `session_readonly.py` 与 `session_lifecycle.py`）。
+- `agent_server.py`：`create_agent_server` 同步校验入口（含触盘/加锁/MCP/`SkillLoader` 绑定前同步校验的进程级默认 `watch: WatchServerOptions | dict` 参数，不计入 `implementationHash` v7 且不随 `update_surface` 热更；自 L4 `runtime/tools/mcp_tool.py` 消费可选 stdio MCP 源）与精简 `AgentServer` 门面（私有 `_surface`，移除公开 `surface` 属性，公开只读目录属性 `profiles`/`providers`/`registered_tools`/`skills` 返回保留可调用引用的深拷贝隔离副本与只读冻结 `watch` 配置；提供 O(1) 缓存 `model_defaults()`、细粒度 `asyncio.Condition` 状态机、单飞 `close()`，并将只读查询与写路径会话生命周期分别委托至 `session_readonly.py` 与 `session_lifecycle.py`）。
 - `session_readonly.py`：独立抽离的 100% 无锁、零副作用、支持协作取消的只读查询实现（`list_session_summaries_impl` 与 `inspect_session_impl`）。
 - `session_lifecycle.py`：独立抽离的非阻塞、支持协作取消与失败回滚的会话生命周期实现（`create_session_impl`、`open_session_impl`、`fork_session_impl`、`delete_session_impl`）。
 - `summaries.py`：共享 `SESSION_ID_RE` 与零锁零写盘逐项容错会话摘要扫描（`format_ok_session_summary`、`scan_single_session_summary`）以及钉死 `(fd, snapshot_limit_offset)` 的无锁只读打开 `open_session_inspector_sync`。

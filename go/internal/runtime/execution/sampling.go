@@ -384,6 +384,9 @@ overflowLoop:
 					}
 					blockIdx, seq := dt.next(kind, explicitIdx)
 					hadDelta.Store(true)
+					if !d.core.HasWatchSubscribersFor("delta") {
+						return
+					}
 					d.core.EmitTransientIfOpen(map[string]any{
 						"type":           "delta",
 						"conversationId": d.cid,

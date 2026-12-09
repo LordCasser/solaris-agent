@@ -17,10 +17,13 @@ pub mod interactions {
     };
 }
 
-/// Backwards-compatible public re-export of [`WatchStream`] moved to `crate::observation::watch`.
+/// Backwards-compatible public re-export of [`WatchStream`] and watch configuration moved to `crate::observation::watch`.
 pub mod watch {
     pub use crate::observation::watch::{
-        MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS, WatchStream,
+        DEFAULT_WATCH_QUEUE_BYTES, DEFAULT_WATCH_QUEUE_ITEMS, MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+        MAX_CONFIGURED_WATCH_QUEUE_ITEMS, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
+        MIN_WATCH_QUEUE_BYTES, MIN_WATCH_QUEUE_ITEMS, WATCH_EVENT_TYPES, WatchOptions,
+        WatchServerOptions, WatchStream,
     };
 }
 
@@ -40,4 +43,9 @@ pub use interactions::{InteractionCallbackFn, InteractionChannel, InteractionSub
 pub use overrides::UpdateMetadataOptions;
 pub use registry::ConversationRegistry;
 pub use session::{CredentialResolverFn, Session};
-pub use watch::{MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS, WatchStream};
+pub use watch::{
+    DEFAULT_WATCH_QUEUE_BYTES, DEFAULT_WATCH_QUEUE_ITEMS, MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+    MAX_CONFIGURED_WATCH_QUEUE_ITEMS, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
+    MIN_WATCH_QUEUE_BYTES, MIN_WATCH_QUEUE_ITEMS, WATCH_EVENT_TYPES, WatchOptions,
+    WatchServerOptions, WatchStream,
+};

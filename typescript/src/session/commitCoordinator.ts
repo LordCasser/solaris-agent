@@ -3,7 +3,7 @@ import { resolveEffectiveMaxSessionTokens } from '../definitions/profile.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ActivityView } from '../observation/activity.js';
 import { confirmedSessionTokensLowerBound } from '../observation/usage.js';
-import type { SessionWatchObserver } from '../observation/watch.js';
+import type { WatchHub } from '../observation/watch.js';
 import { ATTEMPT_PREFIX } from '../records/attempt.js';
 import { BINDING_KEY, bindingRecord } from '../records/binding.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
@@ -46,7 +46,7 @@ export type CommitCoordinatorContext = {
   readonly journal: Journal;
   readonly branchRecords: LazyBranchView;
   readonly observations: AttemptObservations;
-  readonly watchers: ReadonlySet<SessionWatchObserver>;
+  readonly watchHub: WatchHub;
   readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
   readonly lastPublishedConvState: Map<string, string>;
   readonly bindingFallback: BindingFallbackPolicy;
@@ -99,33 +99,37 @@ export function executeSessionCommit(
     effectiveChanges,
     options?.safePoint ? 'quiescent-turn' : undefined,
   );
-  const shouldEmitWatch = options?.emitWatch !== false && ctx.watchers.size > 0;
+  const shouldEmitWatch = options?.emitWatch !== false && ctx.watchHub.hasSubscribers();
   let prevAttemptStatuses: Map<string, string | undefined> | undefined;
   let prevConvBindings: Map<string, ActiveBinding | undefined> | undefined;
   if (shouldEmitWatch) {
-    const metaView = getBranchMetaView(ctx.branchRecords);
-    for (const ch of decorated.changes) {
-      if (ch.id.startsWith(ATTEMPT_PREFIX)) {
-        prevAttemptStatuses ??= new Map<string, string | undefined>();
-        if (metaView?.attemptByKey !== undefined) {
-          prevAttemptStatuses.set(ch.id, metaView.attemptByKey(ch.id)?.meta.status);
-        } else {
-          const prev = ctx.branchRecords.get(ch.id);
-          prevAttemptStatuses.set(
-            ch.id,
-            isJsonObject(prev) && typeof prev.status === 'string' ? prev.status : undefined,
+    const wantsUsage = ctx.watchHub.hasSubscribersFor('usage');
+    const wantsBinding = ctx.watchHub.hasSubscribersFor('conversation_binding');
+    if (wantsUsage || wantsBinding) {
+      const metaView = wantsUsage ? getBranchMetaView(ctx.branchRecords) : undefined;
+      for (const ch of decorated.changes) {
+        if (wantsUsage && ch.id.startsWith(ATTEMPT_PREFIX)) {
+          prevAttemptStatuses ??= new Map<string, string | undefined>();
+          if (metaView?.attemptByKey !== undefined) {
+            prevAttemptStatuses.set(ch.id, metaView.attemptByKey(ch.id)?.meta.status);
+          } else {
+            const prev = ctx.branchRecords.get(ch.id);
+            prevAttemptStatuses.set(
+              ch.id,
+              isJsonObject(prev) && typeof prev.status === 'string' ? prev.status : undefined,
+            );
+          }
+          continue;
+        }
+        if (wantsBinding && ch.id.startsWith(CONVERSATION_PREFIX)) {
+          const cid = ch.id.slice(CONVERSATION_PREFIX.length);
+          prevConvBindings ??= new Map<string, ActiveBinding | undefined>();
+          const prevRaw = ctx.branchRecords.get(ch.id);
+          prevConvBindings.set(
+            cid,
+            prevRaw === undefined ? undefined : parseConversationRecord(cid, prevRaw).activeBinding,
           );
         }
-        continue;
-      }
-      if (ch.id.startsWith(CONVERSATION_PREFIX)) {
-        const cid = ch.id.slice(CONVERSATION_PREFIX.length);
-        prevConvBindings ??= new Map<string, ActiveBinding | undefined>();
-        const prevRaw = ctx.branchRecords.get(ch.id);
-        prevConvBindings.set(
-          cid,
-          prevRaw === undefined ? undefined : parseConversationRecord(cid, prevRaw).activeBinding,
-        );
       }
     }
   }
@@ -140,10 +144,16 @@ export function executeSessionCommit(
   }
   ctx.branchRecords.addCommitSeq(seq);
   ctx.observations.settle(appendedBatch, ctx.branchRecords);
+  if (
+    ctx.lastPublishedConvState.size > 0
+    && (!shouldEmitWatch || !ctx.watchHub.hasSubscribersFor('conversation_state'))
+  ) {
+    ctx.lastPublishedConvState.clear();
+  }
   if (shouldEmitWatch) {
     publishSessionWatchEvents(
       {
-        watchers: ctx.watchers,
+        watchHub: ctx.watchHub,
         drivers: ctx.drivers,
         lastPublishedConvState: ctx.lastPublishedConvState,
         getBranchRecords: () => ctx.branchRecords,

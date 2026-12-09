@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 from .definitions import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
@@ -51,7 +51,18 @@ from .definitions import (
 from .errors import ModelError, ServiceError
 from .llm.default_protocol import DefaultProtocol
 from .llm.proxy import ProxyConfig
-from .observation import WatchStream
+from .observation import (
+    DEFAULT_WATCH_QUEUE_BYTES,
+    DEFAULT_WATCH_QUEUE_ITEMS,
+    MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+    MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+    MIN_WATCH_QUEUE_BYTES,
+    MIN_WATCH_QUEUE_ITEMS,
+    WATCH_EVENT_TYPES,
+    WatchOptions,
+    WatchServerOptions,
+    WatchStream,
+)
 from .records.conversation import SESSION_SCHEMA_VERSION
 from .records.runtime_event import (
     PERSISTENT_RUNTIME_EVENT_KINDS,
@@ -105,18 +116,24 @@ __all__ = [
     "DEFAULT_TOOL_GROUP",
     "DEFAULT_TOOL_KIND",
     "DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO",
+    "DEFAULT_WATCH_QUEUE_BYTES",
+    "DEFAULT_WATCH_QUEUE_ITEMS",
     "DefaultProtocol",
     "DiscoveredSkill",
     "ERROR_CONTENT_MAX_BYTES",
     "INHERIT_METADATA",
     "InteractionChannel",
     "LAYER7_NOTICE_NAMES",
+    "MAX_CONFIGURED_WATCH_QUEUE_BYTES",
+    "MAX_CONFIGURED_WATCH_QUEUE_ITEMS",
     "MAX_SKILL_BODY_BYTES",
     "MAX_TOOL_OUTPUT_BYTES",
     "MAX_TOOL_OUTPUT_CONTEXT_RATIO",
     "MIN_BATCH_PER_CALL_OUTPUT_BYTES",
     "MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES",
     "MIN_TOOL_OUTPUT_BYTES",
+    "MIN_WATCH_QUEUE_BYTES",
+    "MIN_WATCH_QUEUE_ITEMS",
     "McpToolSource",
     "ModelError",
     "PERSISTENT_RUNTIME_EVENT_KINDS",
@@ -149,6 +166,9 @@ __all__ = [
     "TRANSIENT_RUNTIME_EVENT_KINDS",
     "ToolDefinition",
     "ToolGroupUpdate",
+    "WATCH_EVENT_TYPES",
+    "WatchOptions",
+    "WatchServerOptions",
     "WatchStream",
     "__version__",
     "clock",

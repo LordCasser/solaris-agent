@@ -43,7 +43,13 @@ import {
   type SessionSummary,
   type SessionView,
 } from '../observation/views.js';
-import { SessionWatchObserver, type WatchOptions, type WatchStream } from '../observation/watch.js';
+import {
+  WatchHub,
+  type ConversationWatchOptions,
+  type ResolvedWatchServerOptions,
+  type WatchOptions,
+  type WatchStream,
+} from '../observation/watch.js';
 import { BINDING_KEY, bindingRecord, checkedBinding, type BindingRecord } from '../records/binding.js';
 import {
   activeSubtreeCloseTargetIds,
@@ -287,6 +293,7 @@ export type SessionRuntimeDeps = {
   readonly onInteraction?: InteractionHook;
   readonly resolveSpawn?: ResolveSpawn;
   readonly topologyPolicy?: TopologyPolicy;
+  readonly watchDefaults?: ResolvedWatchServerOptions;
   readonly artifactsDir?: string;
   readonly responseArtifactsDir?: string;
   readonly openedFromDisk?: boolean;
@@ -366,7 +373,7 @@ export class Session {
   private readonly observations = new AttemptObservations();
   private readonly drivers = new Map<string, ConversationTurnDriver>();
   private readonly handles = new Map<string, ConversationHandle>();
-  private readonly watchers = new Set<SessionWatchObserver>();
+  private readonly watchHub: WatchHub;
   private readonly lastPublishedConvState = new Map<string, string>();
   private readonly inFlightSidebands = new Map<string, string>();
   private readonly closingConversations = new Map<string, number>();
@@ -395,6 +402,7 @@ export class Session {
     this.artifactsDir = deps.artifactsDir ?? artifactsDirOf(deps.journal.path);
     this.responseArtifactsDir = deps.responseArtifactsDir ?? this.artifactsDir;
     this.currentAvailableHash = deps.availableHash;
+    this.watchHub = new WatchHub(deps.watchDefaults);
     this.commitMutex = new CommitMutex(deps.serverToken);
 
     const surface = deps.getSurface();
@@ -1098,22 +1106,18 @@ export class Session {
     return await applySessionOverrides(this.overridesContext(), patch, options);
   }
 
-  watch(options: WatchOptions = {}): WatchStream {
+  watch(options?: WatchOptions): WatchStream {
     this.requireOpen();
-    const snapshot: ActivityView & { readonly type: 'snapshot' } = {
-      ...this.activity(options.conversationId),
-      type: 'snapshot',
-    };
-    const observer = new SessionWatchObserver(
-      options.conversationId,
-      snapshot,
-      () => {
-        this.watchers.delete(observer);
+    return this.watchHub.subscribe({
+      options,
+      allowConversationId: true,
+      assertConversationExists: cid => {
+        if (this.registry.peek(cid) === undefined) {
+          throw new ServiceError('conversation-not-found', 404, { conversationId: cid });
+        }
       },
-      options.signal,
-    );
-    this.watchers.add(observer);
-    return observer;
+      buildSnapshot: cid => this.activity(cid),
+    });
   }
 
   async updateLimits(limits: { readonly maxSessionTokens: number | null }): Promise<SessionView> {
@@ -1220,10 +1224,7 @@ export class Session {
     this.closePromise = (async () => {
       this.sessionAbort.abort(new ServiceError('session-closed', 503));
       this.interactionChannel.close();
-      for (const watcher of [...this.watchers]) {
-        watcher.close();
-      }
-      this.watchers.clear();
+      this.watchHub.close();
       for (const driver of [...this.drivers.values()]) {
         await driver.stopForClose().catch(() => undefined);
       }
@@ -1467,7 +1468,7 @@ export class Session {
       registry: this.registry,
       drivers: this.drivers,
       backgroundTasks: this.backgroundTasks,
-      watchers: this.watchers,
+      watchHub: this.watchHub,
       requireOpen: () => this.requireOpen(),
       getSurface: () => this.deps.getSurface(),
       getBranchRecords: () => this.branchRecords,
@@ -1515,7 +1516,7 @@ export class Session {
       implementationStatus: () => this.implementationStatus(),
       commitInternal: (changes, opts) => this.commitInternal(changes, opts),
       emitBindingEvents: events => {
-        emitConversationBindingEvents(this.watchers, events);
+        emitConversationBindingEvents(this.watchHub, events);
       },
       resetAndHydrateBranch: () => {
         this.drivers.clear();
@@ -1577,7 +1578,7 @@ export class Session {
         journal: this.journal,
         branchRecords: this.branchRecords,
         observations: this.observations,
-        watchers: this.watchers,
+        watchHub: this.watchHub,
         drivers: this.drivers,
         lastPublishedConvState: this.lastPublishedConvState,
         bindingFallback: this.bindingFallbackPolicy(),
@@ -1748,17 +1749,17 @@ export class Session {
       onObservation: (reqRef, num, obs, turnId) => {
         this.observations.register(reqRef, num, obs);
         obs.bindPreview(reqRef, num, () => {
-          emitDeltaWatchEvent(this.watchers, conversationId, turnId, obs.lastDelta);
+          emitDeltaWatchEvent(this.watchHub, conversationId, turnId, obs.lastDelta);
         });
       },
       onAttemptRetry: ev => {
-        if (!this.closed) emitAttemptRetryWatchEvent(this.watchers, ev);
+        if (!this.closed) emitAttemptRetryWatchEvent(this.watchHub, ev);
       },
       onToolProgress: (turnId, callRef, name, summary) => {
-        emitToolProgressWatchEvent(this.watchers, conversationId, turnId, callRef, name, summary);
+        emitToolProgressWatchEvent(this.watchHub, conversationId, turnId, callRef, name, summary);
       },
       onCompactionEvent: ev => {
-        emitCompactionWatchEvent(this.watchers, ev);
+        emitCompactionWatchEvent(this.watchHub, ev);
       },
       onStateChanged: () => this.registry.waitGraph.notify(conversationId),
       onIdleChange: () => this.notifyIdleWaiters(),
@@ -1816,6 +1817,7 @@ export class Session {
         },
         turns: cid => this.turns(cid),
         activity: cid => this.activity(cid),
+        watch: (cid, opts) => this.watchConversation(cid, opts),
         taskBoard: cid => this.taskBoard(cid),
         context: cid => this.context(cid),
         listTools: (cid, filter) => this.listTools(cid, filter),
@@ -1900,7 +1902,7 @@ export class Session {
         activeCompactionViewOf: cid => this.activeCompactionViewOf(cid),
         commitInternal: changes => this.commitInternal(changes),
         onAttemptRetry: ev => {
-          if (!this.closed) emitAttemptRetryWatchEvent(this.watchers, ev);
+          if (!this.closed) emitAttemptRetryWatchEvent(this.watchHub, ev);
         },
         onIdleChange: () => this.notifyIdleWaiters(),
       },
@@ -1915,6 +1917,21 @@ export class Session {
     this.requireOpen();
     const port = this.createSidebandPort(conversationId);
     return await runConversationSideband(port, spec);
+  }
+
+  private watchConversation(conversationId: string, options?: ConversationWatchOptions): WatchStream {
+    this.requireOpen();
+    return this.watchHub.subscribe({
+      options,
+      allowConversationId: false,
+      boundConversationId: conversationId,
+      assertConversationExists: cid => {
+        if (this.registry.peek(cid) === undefined) {
+          throw new ServiceError('conversation-not-found', 404, { conversationId: cid });
+        }
+      },
+      buildSnapshot: cid => this.activity(cid),
+    });
   }
 
   private async runProbeOn<TOutput = string>(

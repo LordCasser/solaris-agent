@@ -2,6 +2,23 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 1.2.0 — WatchStream 解耦、事件过滤、无损因果合并与两级有界配置（2026-12-09）
+
+本版本为 `1.x` 主版本下的兼容次版本（零破坏性变更，省略/零值行为与 `1.1.x` 100% 一致，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，现有数据卷零迁移）：兼容升级 **`session-service@1.2.0`**（其余 11 项共同 Schema 维持不变），并将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp`）四语言包同步对齐正式发布至 **`1.2.0`**（对齐标签 `v1.2.0`、`go/v1.2.0`、`go/mcp/v1.2.0`）：
+
+- **ADDED · 订阅期事件类型过滤与 `ConversationHandle.watch` 四语言齐平（`session-service@1.2.0`）**：
+  - `WatchOptions` 新增互斥的 `includeTypes` / `excludeTypes`（覆盖全部 **19 个规范事件判别值**：`snapshot`、`activity`、`delta`、`turn_started`、`turn_completed`、`turn_failed`、`turn_cancelled`、`conversation_state`、`conversation_binding`、`tool`、`usage`、`attempt_retry`、`tool_progress`、`interaction`、`task_board`、`compaction_started`、`compaction_settled`、`tools_changed`、`skills_changed`），严格校验未知类型、空 `includeTypes`、互斥传参及全排除（报 `400 invalid-input`），重复项自动去重；`"activity"` 在四语言过滤器中统一合法。
+  - `snapshot` 遵循统一过滤不变量（被排除或未列入 `includeTypes` 时跳过首帧投影与入队，但仍校验显式 `conversationId` 报 `404 conversation-not-found`）；后台编排/审计观测器使用 `excludeTypes: ["delta"]` 即可彻底隔离高频逐字 `delta` 洪峰。
+  - 四语言同步提供作用域绑定的 `ConversationHandle.watch`（Rust 新增 `Session::watch_with`、`ConversationHandle::watch` / `watch_with` 并保持既有 `Session::watch(Option<&str>)` 零破坏）。
+- **ADDED · 可选无损按对话流因果屏障 `delta` 合并（`coalesceDeltas`，默认 `false`）**：
+  - 开启 `coalesceDeltas: true` 时，对队列中尚未出队的合法 `delta`（无 `commitSeq` 含显式 `null`）按严格六元组 `(conversationId, turnId［区分 absent/null/string 三态］, requestRef, attempt, kind, blockIndex)` 就地无损拼接 `text`（摊还 O(1)）、按单调高水位 `max(prev, new)` 更新 `sequence`，并在每对话非合并事件、会话级事件或出队时立即清除因果屏障，确保多子代理交错流式下 400+ `delta`/s 折叠为每活跃流 1 槽且不丢失任何字符、不破坏 `delta -> usage -> attempt_retry -> turn_completed` 因果序。
+  - 合并判断先于条目上限校验，且在修改队列项之前按 O(chunk) 精确 UTF-8 JSON 增量字节校验 `queuedBytes + addedBytes <= maxQueueBytes`，超限精确以 `503 slow-observer` 结流。
+- **ADDED · 两级有界队列配置与严格边界校验**：
+  - 新增 `AgentServerOptions.watch`（纯运行态传输默认值：`maxQueueItems` 默认 `128` 范围 `[1, 16_384]`、`maxQueueBytes` 默认 `1 MiB` 范围 `[1 KiB, 64 MiB]`、`coalesceDeltas` 默认 `false`），在 `createAgentServer` 触碰磁盘、加锁、连接 MCP 或绑定 `SkillLoader` 前同步校验（非法报 `400 invalid-server-config`），不进入 `implementationHash` v7、不随 `updateSurface` 热更；单订阅 `WatchOptions` 按 `subscription ?? serverDefault ?? sdkDefault` 覆盖（显式 `false` 覆盖服务端 `true`）。
+- **CHANGED & FIXED · 观测层内部解耦、无锁类型位掩码快路径与跨语言对齐**：
+  - TypeScript 抽离 L5.0 内部 `WatchHub`（严格守住 6 层无环 DAG，零公开泄漏，新增 `closed` 闩锁与过期 `lastPublishedConvState` 快路径清理）；Go 将定长 `[128]` 环形数组升级为按需增长循环切片（`headSeq` O(1) 槽寻址）；四语言 `WatchHub` / `WatchEventSink` 统一引入 19 位 `activeTypeMask` 无锁快路径（零 `delta` 订阅者时跳过 `delta` 构造与锁竞争，同时保持 `deltaTracker` 与 `hadDelta` 重试不变量）。
+  - 四语言统一 `lastCommitSeq` 交付语义（修正 Go 既往在未读首帧 `snapshot` 时提前返回 `initialCommitSeq` 的漂移，统一从 `0` 起仅在实际交付携带 `commitSeq` 的帧后推进）；归档 [v1-2-0-watch-stream-decoupling-and-configuration](openspec/changes/archive/2026-12-09-v1-2-0-watch-stream-decoupling-and-configuration/proposal.md)。
+
 ## 1.1.1 — Apache-2.0 开源许可切换与全四语言公共仓库正式发布（2026-12-07）
 
 本版本为 `1.1.0` 根规格基线下的首个四语言同步开源公开发布补丁（根规格基线与全部 12 项共同 Schema 维持不变，`SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7 零迁移），全四语言统一以 **Apache License 2.0** 许可正式发布至公共包生态（对齐标签 `v1.1.1`、`go/v1.1.1`、`go/mcp/v1.1.1`）：

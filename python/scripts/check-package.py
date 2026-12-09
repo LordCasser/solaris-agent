@@ -79,13 +79,19 @@ from solaris_agent import (
     DEFAULT_BINDING_FALLBACK,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
     DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    DEFAULT_WATCH_QUEUE_BYTES,
+    DEFAULT_WATCH_QUEUE_ITEMS,
     DefaultProtocol,
     ERROR_CONTENT_MAX_BYTES,
+    MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+    MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
     MAX_TOOL_OUTPUT_BYTES,
     MAX_TOOL_OUTPUT_CONTEXT_RATIO,
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
     MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
     MIN_TOOL_OUTPUT_BYTES,
+    MIN_WATCH_QUEUE_BYTES,
+    MIN_WATCH_QUEUE_ITEMS,
     McpToolSource,
     ModelError,
     PERSISTENT_RUNTIME_EVENT_KINDS,
@@ -103,6 +109,10 @@ from solaris_agent import (
     TOOL_OUTPUT_BYTES_PER_TOKEN,
     TRANSIENT_RUNTIME_EVENT_KINDS,
     ToolGroupUpdate,
+    WATCH_EVENT_TYPES,
+    WatchOptions,
+    WatchServerOptions,
+    WatchStream,
     __version__,
     create_agent_server,
     create_skill_loader,
@@ -281,7 +291,7 @@ async def main():
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
         # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
-        assert __version__ == "1.1.1"
+        assert __version__ == "1.2.0"
         assert REASONING_EFFORTS == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         assert "conversation_terminate" in RESERVED_TOOL_NAMES
         assert "conversation_close" not in RESERVED_TOOL_NAMES
@@ -1023,6 +1033,38 @@ async def main():
             await s19.close()
         finally:
             await srv_v19.close()
+
+        # session-service@1.2.0 WatchStream decoupling, coalescing & bounded config out-of-tree check
+        assert len(WATCH_EVENT_TYPES) == 19
+        assert DEFAULT_WATCH_QUEUE_ITEMS == 128 and MIN_WATCH_QUEUE_ITEMS == 1 and MAX_CONFIGURED_WATCH_QUEUE_ITEMS == 16_384
+        assert DEFAULT_WATCH_QUEUE_BYTES == 1_048_576 and MIN_WATCH_QUEUE_BYTES == 1_024 and MAX_CONFIGURED_WATCH_QUEUE_BYTES == 67_108_864
+        wsrv_opts = WatchServerOptions(max_queue_items=64, max_queue_bytes=262_144, coalesce_deltas=True)
+        wsub_opts = WatchOptions(exclude_types=["delta"], coalesce_deltas=False)
+        srv_w12 = create_agent_server(
+            data_dir=Path(td) / "v120_watch",
+            profiles=[define_profile(id="w12", instructions="watch", models={"default": "prov/fast"})],
+            providers=[PROV],
+            protocol=OfflineProto([{"text": "watch-ok", "stop": "stop"}]),
+            watch=wsrv_opts,
+        )
+        try:
+            sw = await srv_w12.create_session(session_id="S_W12", profile_id="w12")
+            try:
+                w_sess = sw.watch(wsub_opts)
+                w_handle = sw.conversations.foreground().watch(include_types=["turn_completed"])
+                assert isinstance(w_sess, WatchStream) and isinstance(w_handle, WatchStream)
+                snap_w = await w_sess.__anext__()
+                assert snap_w["type"] == "snapshot"
+                await sw.submit("hello watch")
+                await sw.when_idle(timeout_s=5.0)
+                h_ev = await w_handle.__anext__()
+                assert h_ev["type"] == "turn_completed" and h_ev["conversationId"] == "main"
+                await w_sess.aclose()
+                await w_handle.aclose()
+            finally:
+                await sw.close()
+        finally:
+            await srv_w12.close()
 
 asyncio.run(main())
 print("CONSUMER_OK")

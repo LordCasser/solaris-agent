@@ -43,15 +43,21 @@ import {
   DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+  DEFAULT_WATCH_QUEUE_BYTES,
+  DEFAULT_WATCH_QUEUE_ITEMS,
   ERROR_CONTENT_MAX_BYTES,
   INVALID_STREAM_REASONS,
   LAYER7_NOTICE_NAMES,
+  MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+  MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
   MAX_TOOL_OUTPUT_BYTES,
   MAX_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
   MIN_BATCH_PER_CALL_OUTPUT_BYTES,
   MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
   MIN_TOOL_OUTPUT_BYTES,
+  MIN_WATCH_QUEUE_BYTES,
+  MIN_WATCH_QUEUE_ITEMS,
   ModelError,
   RESERVED_TOOL_NAMES,
   RETRYABLE_MODEL_CODES,
@@ -59,6 +65,7 @@ import {
   ServiceError,
   TOOL_OUTPUT_BYTES_PER_TOKEN,
   TRANSPORT_SOURCES,
+  WATCH_EVENT_TYPES,
   createAgentServer,
   createDefaultProtocol,
   createSkillLoader,
@@ -82,6 +89,18 @@ assert.equal(TRANSPORT_SOURCES.includes('send-exception'), true);
 assert.equal(INVALID_STREAM_REASONS.length, 16);
 assert.equal(INVALID_STREAM_REASONS.includes('invalid-delta'), true);
 assert.equal(MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES, 4096);
+// v1.2.0: WatchStream canonical 19-tuple & bounded queue configuration constants
+assert.equal(Object.isFrozen(WATCH_EVENT_TYPES), true);
+assert.equal(WATCH_EVENT_TYPES.length, 19);
+assert.equal(WATCH_EVENT_TYPES.includes('snapshot'), true);
+assert.equal(WATCH_EVENT_TYPES.includes('activity'), true);
+assert.equal(WATCH_EVENT_TYPES.includes('delta'), true);
+assert.equal(DEFAULT_WATCH_QUEUE_ITEMS, 128);
+assert.equal(MIN_WATCH_QUEUE_ITEMS, 1);
+assert.equal(MAX_CONFIGURED_WATCH_QUEUE_ITEMS, 16_384);
+assert.equal(DEFAULT_WATCH_QUEUE_BYTES, 1_048_576);
+assert.equal(MIN_WATCH_QUEUE_BYTES, 1_024);
+assert.equal(MAX_CONFIGURED_WATCH_QUEUE_BYTES, 67_108_864);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
 // v0.20.0: conversation_terminate replaces conversation_close (ordered immediately after conversation_cancel); conversation_close still reserved by conversation_* prefix
 assert.equal(RESERVED_TOOL_NAMES.includes('conversation_terminate'), true);
@@ -302,6 +321,7 @@ const server = await createAgentServer({
   skillLoader,
   resolveCredential: () => 'secret',
   resolveSpawn: ({ childConversationId }) => ({ metadata: { sandbox: childConversationId } }),
+  watch: { maxQueueItems: 256, maxQueueBytes: 2_097_152, coalesceDeltas: false },
   protocol,
 });
 assert.deepEqual(server.listSkills({ prefix: 'ops/' }).map(s => s.id), ['ops/smoke']);
@@ -326,6 +346,19 @@ const session = await server.createSession({
 const main = session.conversations.get('main');
 assert.ok(main);
 assert.equal(main.taskBoard()?.activeHeadline, 'Deploy staging');
+
+// v1.2.0: ConversationHandle.watch smoke check (excludeTypes & reject explicit conversationId)
+const handleWatch = main.watch({ excludeTypes: ['delta'], coalesceDeltas: true, maxQueueItems: 32 });
+const firstHandleFrame = await handleWatch.next();
+assert.equal(firstHandleFrame.done, false);
+assert.equal(firstHandleFrame.value.type, 'snapshot');
+assert.equal(firstHandleFrame.value.conversations.length, 1);
+assert.equal(firstHandleFrame.value.conversations[0].conversationId, 'main');
+await handleWatch.return();
+assert.throws(
+  () => main.watch({ conversationId: 'main' }),
+  err => err instanceof ServiceError && err.code === 'invalid-input' && err.status === 400,
+);
 
 // v0.12.0: idle binding-only followUp stays idle with zero ghost turns + watch captures usage & tool callId/rawArguments!
 const watchEvents = [];
@@ -577,6 +610,13 @@ const CONSUMER_TS = `import {
   TOOL_OUTPUT_BYTES_PER_TOKEN,
   TRANSPORT_SOURCES,
   anthropicMessages,
+  DEFAULT_WATCH_QUEUE_BYTES,
+  DEFAULT_WATCH_QUEUE_ITEMS,
+  MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+  MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+  MIN_WATCH_QUEUE_BYTES,
+  MIN_WATCH_QUEUE_ITEMS,
+  WATCH_EVENT_TYPES,
   chatCompletions,
   createAgentServer,
   createDefaultProtocol,
@@ -597,6 +637,7 @@ const CONSUMER_TS = `import {
   resolveToolOutputLimit,
   validateProvider,
   type AgentServer,
+  type AgentServerOptions,
   type ArtifactKind,
   type ArtifactSlice,
   type ArtifactSource,
@@ -618,6 +659,7 @@ const CONSUMER_TS = `import {
   type ConversationMessageSummariesOptions,
   type ConversationRecord,
   type ConversationToolPool,
+  type ConversationWatchOptions,
   type CustomProxyConfig,
   type DefaultProtocolOptions,
   type DirectiveBehavior,
@@ -706,6 +748,10 @@ const CONSUMER_TS = `import {
   type UpstreamDiagnostic,
   type UsageWatchEvent,
   type WatchEvent,
+  type WatchEventType,
+  type WatchOptions,
+  type WatchServerOptions,
+  type WatchStream,
   type WatchUsageAttemptStatus,
 } from 'solaris-agent';
 
@@ -919,6 +965,35 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void status;
   void scope;
   const interactions: InteractionChannel = session.interactions;
+  const watchSrvOpts: WatchServerOptions = {
+    maxQueueItems: DEFAULT_WATCH_QUEUE_ITEMS,
+    maxQueueBytes: DEFAULT_WATCH_QUEUE_BYTES,
+    coalesceDeltas: true,
+  };
+  const srvWatchField: AgentServerOptions['watch'] = watchSrvOpts;
+  const watchEvtType: WatchEventType = WATCH_EVENT_TYPES[0];
+  const watchOpts: WatchOptions = {
+    conversationId: 'main',
+    includeTypes: [watchEvtType, 'turn_completed'],
+    maxQueueItems: MIN_WATCH_QUEUE_ITEMS,
+    maxQueueBytes: MIN_WATCH_QUEUE_BYTES,
+    coalesceDeltas: false,
+  };
+  const convWatchOpts: ConversationWatchOptions = {
+    excludeTypes: ['delta'],
+    maxQueueItems: MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+    maxQueueBytes: MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+    coalesceDeltas: true,
+  };
+  const _badConvWatchOpts: ConversationWatchOptions = {
+    // @ts-expect-error ConversationWatchOptions omits conversationId
+    conversationId: 'main',
+  };
+  const handleStream: WatchStream = handle.watch(convWatchOpts);
+  void srvWatchField;
+  void watchOpts;
+  void _badConvWatchOpts;
+  void handleStream;
   for await (const ev of session.watch()) {
     const typed: WatchEvent = ev;
     void typed;
@@ -1210,6 +1285,10 @@ try {
     'PostEventDelivery',
     'PostEventWakeMode',
     'MessagePage',
+    'WatchHub',
+    'SessionWatchObserver',
+    'resolveWatchServerOptions',
+    'resolveWatchOptions',
   ]) {
     assert.equal(new RegExp(`\\b${forbiddenExport}\\b`).test(indexDts), false, `index.d.ts MUST NOT export internal/legacy symbol: ${forbiddenExport}`);
   }

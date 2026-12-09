@@ -468,7 +468,8 @@ func (c *SessionCore) CommitWithTimelineLocked(
 	mergedFallbacks := mergeFallbackReasons(st.PendingBindingFallbackReasons, opts.FallbackReasons)
 
 	var prevState WatchCommitSnapshot
-	if st.WatchSink != nil {
+	emitWatch := st.WatchSink != nil && st.WatchSink.HasSubscribers()
+	if emitWatch {
 		prevState = capturePreCommitSnapshot(st, finalChanges)
 	}
 
@@ -490,7 +491,7 @@ func (c *SessionCore) CommitWithTimelineLocked(
 	}
 	syncSessionOverridesFromBatch(st, batch)
 
-	if !st.Closed && st.WatchSink != nil {
+	if !st.Closed && emitWatch && st.WatchSink != nil && st.WatchSink.HasSubscribers() {
 		nextState := capturePostCommitSnapshot(st, batch, prevState, mergedFallbacks)
 		st.WatchSink.EmitFromCommit(batch, prevState, nextState)
 	}
@@ -525,7 +526,8 @@ func (c *SessionCore) commitNonTimelineLocked(
 	mergedFallbacks := mergeFallbackReasons(st.PendingBindingFallbackReasons, explicitFallbacks)
 
 	var prevState WatchCommitSnapshot
-	if st.WatchSink != nil {
+	emitWatch := st.WatchSink != nil && st.WatchSink.HasSubscribers()
+	if emitWatch {
 		prevState = capturePreCommitSnapshot(st, changes)
 	}
 
@@ -537,7 +539,7 @@ func (c *SessionCore) commitNonTimelineLocked(
 	clear(st.PendingBindingFallbackReasons)
 	syncSessionOverridesFromBatch(st, batch)
 
-	if !st.Closed && st.WatchSink != nil {
+	if !st.Closed && emitWatch && st.WatchSink != nil && st.WatchSink.HasSubscribers() {
 		nextState := capturePostCommitSnapshot(st, batch, prevState, mergedFallbacks)
 		st.WatchSink.EmitFromCommit(batch, prevState, nextState)
 	}

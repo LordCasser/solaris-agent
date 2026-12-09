@@ -9,9 +9,9 @@ import type {
   AttemptRetryWatchEvent,
   ConversationBindingChangedField,
   ConversationBindingWatchEvent,
-  SessionWatchObserver,
   UsageWatchEvent,
   WatchEvent,
+  WatchHub,
   WatchUsageAttemptStatus,
 } from '../observation/watch.js';
 import { parseAttemptKey } from '../records/attempt.js';
@@ -28,7 +28,6 @@ import {
   SIDEBAND_PREFIX,
   type ActiveBinding,
   type ConversationRecord,
-  type PauseReason,
   type ReActPhase,
   type TurnRecord,
 } from '../records/conversation.js';
@@ -327,7 +326,7 @@ export function effectivePhaseOf(
 }
 
 export type WatchPublishContext = {
-  readonly watchers: ReadonlySet<SessionWatchObserver>;
+  readonly watchHub: WatchHub;
   readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
   readonly lastPublishedConvState: Map<string, string>;
   getBranchRecords(): ReadonlyMap<string, unknown>;
@@ -482,65 +481,95 @@ export function publishSessionWatchEvents(
   prevConvBindings?: ReadonlyMap<string, ActiveBinding | undefined>,
   fallbackReasons?: ReadonlyMap<string, BindingFallbackReason>,
 ): void {
-  if (ctx.watchers.size === 0) return;
-  const branchRecords = ctx.getBranchRecords();
-  const changedIds = changes.map(c => c.id);
-  const { touchedCids, touchedSessionWide } = collectTouchedConversationIds(branchRecords, changes);
+  const { watchHub } = ctx;
+  if (!watchHub.hasSubscribers()) {
+    if (ctx.lastPublishedConvState.size > 0) ctx.lastPublishedConvState.clear();
+    return;
+  }
 
-  const stateEvents: Array<{
-    readonly type: 'conversation_state';
-    readonly commitSeq: number;
-    readonly conversationId: string;
-    readonly lifecycle: ConversationRecord['lifecycle'];
-    readonly phase: ReActPhase;
-    readonly pauseReason?: PauseReason;
-    readonly pauseNote?: string;
-    readonly activeTurnId: string | null;
-  }> = [];
+  const wantsActivity = watchHub.hasSubscribersFor('activity');
+  const wantsTurnStarted = watchHub.hasSubscribersFor('turn_started');
+  const wantsTurnCompleted = watchHub.hasSubscribersFor('turn_completed');
+  const wantsTurnFailed = watchHub.hasSubscribersFor('turn_failed');
+  const wantsTurnCancelled = watchHub.hasSubscribersFor('turn_cancelled');
+  const wantsConvState = watchHub.hasSubscribersFor('conversation_state');
+  if (!wantsConvState && ctx.lastPublishedConvState.size > 0) {
+    ctx.lastPublishedConvState.clear();
+  }
+  const wantsConvBinding = watchHub.hasSubscribersFor('conversation_binding');
+  const wantsUsage = watchHub.hasSubscribersFor('usage');
+  const wantsTool = watchHub.hasSubscribersFor('tool');
+  const wantsInteraction = watchHub.hasSubscribersFor('interaction');
+  const wantsTaskBoard = watchHub.hasSubscribersFor('task_board');
+
+  const wantsAnyTurn = wantsTurnStarted || wantsTurnCompleted || wantsTurnFailed || wantsTurnCancelled;
+  if (
+    !wantsActivity
+    && !wantsAnyTurn
+    && !wantsConvState
+    && !wantsConvBinding
+    && !wantsUsage
+    && !wantsTool
+    && !wantsInteraction
+    && !wantsTaskBoard
+  ) {
+    return;
+  }
+
+  const branchRecords = ctx.getBranchRecords();
+  const { touchedCids, touchedSessionWide } = (wantsActivity || wantsConvState || wantsConvBinding)
+    ? collectTouchedConversationIds(branchRecords, changes)
+    : { touchedCids: new Set<string>(), touchedSessionWide: false };
+
+  const stateEvents: Array<Extract<WatchEvent, { type: 'conversation_state' }>> = [];
   const bindingEvents: ConversationBindingWatchEvent[] = [];
-  for (const cid of touchedCids) {
-    const rawConv = branchRecords.get(`${CONVERSATION_PREFIX}${cid}`);
-    if (rawConv === undefined) continue;
-    const rec = parseConversationRecord(cid, rawConv);
-    const phase = effectivePhaseOf(ctx.drivers, cid, rec);
-    const stateKey = JSON.stringify([rec.lifecycle, phase, rec.pauseReason ?? null, rec.pauseNote ?? null, rec.activeTurnId]);
-    if (ctx.lastPublishedConvState.get(cid) !== stateKey) {
-      ctx.lastPublishedConvState.set(cid, stateKey);
-      stateEvents.push({
-        type: 'conversation_state',
-        commitSeq: seq,
-        conversationId: cid,
-        lifecycle: rec.lifecycle,
-        phase,
-        ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),
-        ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
-        activeTurnId: rec.activeTurnId,
-      });
-    }
-    if (prevConvBindings !== undefined && prevConvBindings.has(cid)) {
-      const prev = prevConvBindings.get(cid);
-      if (prev !== undefined) {
-        const prevEff = resolveEffectiveEffort(prev);
-        const currEff = resolveEffectiveEffort(rec.activeBinding);
-        const prevMax = prev.maxOutputTokens ?? undefined;
-        const currMax = rec.activeBinding.maxOutputTokens ?? undefined;
-        const changedFields: ConversationBindingChangedField[] = [];
-        // ASCII order: 'effort' < 'maxOutputTokens' < 'model'
-        if (prevEff !== currEff) changedFields.push('effort');
-        if (prevMax !== currMax) changedFields.push('maxOutputTokens');
-        if (prev.model !== rec.activeBinding.model) changedFields.push('model');
-        if (changedFields.length > 0) {
-          const fallbackReason = fallbackReasons?.get(cid);
-          bindingEvents.push({
-            type: 'conversation_binding',
+  if (wantsConvState || wantsConvBinding) {
+    for (const cid of touchedCids) {
+      const rawConv = branchRecords.get(`${CONVERSATION_PREFIX}${cid}`);
+      if (rawConv === undefined) continue;
+      const rec = parseConversationRecord(cid, rawConv);
+      if (wantsConvState) {
+        const phase = effectivePhaseOf(ctx.drivers, cid, rec);
+        const stateKey = JSON.stringify([rec.lifecycle, phase, rec.pauseReason ?? null, rec.pauseNote ?? null, rec.activeTurnId]);
+        if (ctx.lastPublishedConvState.get(cid) !== stateKey) {
+          ctx.lastPublishedConvState.set(cid, stateKey);
+          stateEvents.push({
+            type: 'conversation_state',
             commitSeq: seq,
             conversationId: cid,
-            model: rec.activeBinding.model,
-            ...(currEff === null ? {} : { effort: currEff }),
-            ...(currMax === undefined ? {} : { maxOutputTokens: currMax }),
-            changedFields,
-            ...(fallbackReason === undefined ? {} : { fallbackReason }),
+            lifecycle: rec.lifecycle,
+            phase,
+            ...(rec.pauseReason === undefined ? {} : { pauseReason: rec.pauseReason }),
+            ...(rec.pauseNote === undefined ? {} : { pauseNote: rec.pauseNote }),
+            activeTurnId: rec.activeTurnId,
           });
+        }
+      }
+      if (wantsConvBinding && prevConvBindings !== undefined && prevConvBindings.has(cid)) {
+        const prev = prevConvBindings.get(cid);
+        if (prev !== undefined) {
+          const prevEff = resolveEffectiveEffort(prev);
+          const currEff = resolveEffectiveEffort(rec.activeBinding);
+          const prevMax = prev.maxOutputTokens ?? undefined;
+          const currMax = rec.activeBinding.maxOutputTokens ?? undefined;
+          const changedFields: ConversationBindingChangedField[] = [];
+          // ASCII order: 'effort' < 'maxOutputTokens' < 'model'
+          if (prevEff !== currEff) changedFields.push('effort');
+          if (prevMax !== currMax) changedFields.push('maxOutputTokens');
+          if (prev.model !== rec.activeBinding.model) changedFields.push('model');
+          if (changedFields.length > 0) {
+            const fallbackReason = fallbackReasons?.get(cid);
+            bindingEvents.push({
+              type: 'conversation_binding',
+              commitSeq: seq,
+              conversationId: cid,
+              model: rec.activeBinding.model,
+              ...(currEff === null ? {} : { effort: currEff }),
+              ...(currMax === undefined ? {} : { maxOutputTokens: currMax }),
+              changedFields,
+              ...(fallbackReason === undefined ? {} : { fallbackReason }),
+            });
+          }
         }
       }
     }
@@ -551,250 +580,213 @@ export function publishSessionWatchEvents(
   const interactionEvents: Array<Extract<WatchEvent, { type: 'interaction' }>> = [];
   const taskBoardEvents: Array<Extract<WatchEvent, { type: 'task_board' }>> = [];
 
-  for (const change of changes) {
-    const turnMeta = parseTurnKey(change.id);
-    if (turnMeta !== null && isJsonObject(change.value)) {
-      const turn = change.value as unknown as TurnRecord;
-      if (turn.status === 'running') {
-        turnStartedEvents.push({
-          type: 'turn_started',
-          commitSeq: seq,
-          conversationId: turn.conversationId,
-          turnId: turn.turnId,
-          requestId: turn.requestId,
-          branchId: turn.branchId,
-        });
-      } else if (turn.status === 'completed') {
-        terminalTurnEvents.push({
-          type: 'turn_completed',
-          commitSeq: seq,
-          conversationId: turn.conversationId,
-          turnId: turn.turnId,
-          requestId: turn.requestId,
-          branchId: turn.branchId,
-          output: turn.output,
-          ...(turn.outputKind === undefined ? {} : { outputKind: turn.outputKind }),
-        });
-      } else if (turn.status === 'failed') {
-        terminalTurnEvents.push({
-          type: 'turn_failed',
-          commitSeq: seq,
-          conversationId: turn.conversationId,
-          turnId: turn.turnId,
-          requestId: turn.requestId,
-          branchId: turn.branchId,
-          code: turn.error?.code ?? 'internal-error',
-          ...(turn.error?.details === undefined ? {} : { details: turn.error.details }),
-        });
-      } else if (turn.status === 'cancelled') {
-        terminalTurnEvents.push({
-          type: 'turn_cancelled',
-          commitSeq: seq,
-          conversationId: turn.conversationId,
-          turnId: turn.turnId,
-          requestId: turn.requestId,
-          branchId: turn.branchId,
-        });
+  if (wantsAnyTurn || wantsInteraction || wantsTaskBoard) {
+    for (const change of changes) {
+      if (wantsAnyTurn) {
+        const turnMeta = parseTurnKey(change.id);
+        if (turnMeta !== null && isJsonObject(change.value)) {
+          const turn = change.value as unknown as TurnRecord;
+          if (turn.status === 'running' && wantsTurnStarted) {
+            turnStartedEvents.push({
+              type: 'turn_started',
+              commitSeq: seq,
+              conversationId: turn.conversationId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              branchId: turn.branchId,
+            });
+          } else if (turn.status === 'completed' && wantsTurnCompleted) {
+            terminalTurnEvents.push({
+              type: 'turn_completed',
+              commitSeq: seq,
+              conversationId: turn.conversationId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              branchId: turn.branchId,
+              output: turn.output,
+              ...(turn.outputKind === undefined ? {} : { outputKind: turn.outputKind }),
+            });
+          } else if (turn.status === 'failed' && wantsTurnFailed) {
+            terminalTurnEvents.push({
+              type: 'turn_failed',
+              commitSeq: seq,
+              conversationId: turn.conversationId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              branchId: turn.branchId,
+              code: turn.error?.code ?? 'internal-error',
+              ...(turn.error?.details === undefined ? {} : { details: turn.error.details }),
+            });
+          } else if (turn.status === 'cancelled' && wantsTurnCancelled) {
+            terminalTurnEvents.push({
+              type: 'turn_cancelled',
+              commitSeq: seq,
+              conversationId: turn.conversationId,
+              turnId: turn.turnId,
+              requestId: turn.requestId,
+              branchId: turn.branchId,
+            });
+          }
+          continue;
+        }
       }
-      continue;
-    }
 
-    if (change.id.startsWith(INTERACTION_PREFIX)) {
-      const inter = parseInteraction(change.id.slice(INTERACTION_PREFIX.length), change.value);
-      interactionEvents.push({
-        type: 'interaction',
-        commitSeq: seq,
-        conversationId: inter.conversationId,
-        interaction: inter,
-      });
-      continue;
-    }
+      if (wantsInteraction && change.id.startsWith(INTERACTION_PREFIX)) {
+        const inter = parseInteraction(change.id.slice(INTERACTION_PREFIX.length), change.value);
+        interactionEvents.push({
+          type: 'interaction',
+          commitSeq: seq,
+          conversationId: inter.conversationId,
+          interaction: inter,
+        });
+        continue;
+      }
 
-    const boardMeta = parseTaskBoardKey(change.id);
-    if (boardMeta !== null) {
-      const board = parseTaskBoardRecord(boardMeta.conversationId, change.value);
-      taskBoardEvents.push({
-        type: 'task_board',
-        commitSeq: seq,
-        conversationId: board.conversationId,
-        rev: board.rev,
-        activeHeadline: board.activeHeadline,
-        summary: board.summary,
-        items: board.items,
-      });
+      if (wantsTaskBoard) {
+        const boardMeta = parseTaskBoardKey(change.id);
+        if (boardMeta !== null) {
+          const board = parseTaskBoardRecord(boardMeta.conversationId, change.value);
+          taskBoardEvents.push({
+            type: 'task_board',
+            commitSeq: seq,
+            conversationId: board.conversationId,
+            rev: board.rev,
+            activeHeadline: board.activeHeadline,
+            summary: board.summary,
+            items: board.items,
+          });
+        }
+      }
     }
   }
 
-  const usageEvents = extractUsageEvents(branchRecords, seq, changes, prevAttemptStatuses);
+  const usageEvents = wantsUsage
+    ? extractUsageEvents(branchRecords, seq, changes, prevAttemptStatuses)
+    : [];
+  const toolEvents = wantsTool
+    ? extractToolEvents(branchRecords, seq, changes.map(c => c.id))
+    : [];
 
-  for (const watcher of [...ctx.watchers]) {
-    try {
-      const matchesCid = (cid: string): boolean =>
-        watcher.conversationId === undefined || watcher.conversationId === cid;
-
-      // Early phase: activity -> turn_started -> conversation_state -> usage -> tool -> interaction -> task_board
-      if (watcher.conversationId === undefined || touchedSessionWide || touchedCids.has(watcher.conversationId)) {
-        const view = ctx.activity(watcher.conversationId);
-        watcher.push({ ...view, type: 'activity' });
-      }
-
-      for (const started of turnStartedEvents) {
-        if (matchesCid(started.conversationId)) watcher.push(started);
-      }
-
-      for (const st of stateEvents) {
-        if (matchesCid(st.conversationId)) watcher.push(st);
-      }
-
-      for (const bindingEvent of bindingEvents) {
-        if (matchesCid(bindingEvent.conversationId)) watcher.push(bindingEvent);
-      }
-
-      for (const usageEvent of usageEvents) {
-        if (matchesCid(usageEvent.conversationId)) watcher.push(usageEvent);
-      }
-
-      for (const toolEvent of extractToolEvents(branchRecords, seq, changedIds, watcher.conversationId)) {
-        watcher.push(toolEvent);
-      }
-
-      for (const interEvent of interactionEvents) {
-        if (matchesCid(interEvent.conversationId)) watcher.push(interEvent);
-      }
-
-      for (const boardEvent of taskBoardEvents) {
-        if (matchesCid(boardEvent.conversationId)) watcher.push(boardEvent);
-      }
-
-      // Terminal phase: turn_completed / turn_failed / turn_cancelled strictly AFTER `usage` & other early events
-      for (const terminal of terminalTurnEvents) {
-        if (matchesCid(terminal.conversationId)) watcher.push(terminal);
-      }
-    } catch {
-      // Never allow observer errors to break durable commits.
-    }
+  // Early phase: activity -> turn_started -> conversation_state -> conversation_binding -> usage -> tool -> interaction -> task_board
+  if (wantsActivity) {
+    watchHub.emitActivity(touchedSessionWide, touchedCids, scope => ctx.activity(scope));
+  }
+  for (const started of turnStartedEvents) {
+    watchHub.emit(started);
+  }
+  for (const st of stateEvents) {
+    watchHub.emit(st);
+  }
+  for (const bindingEvent of bindingEvents) {
+    watchHub.emit(bindingEvent);
+  }
+  for (const usageEvent of usageEvents) {
+    watchHub.emit(usageEvent);
+  }
+  for (const toolEvent of toolEvents) {
+    watchHub.emit(toolEvent);
+  }
+  for (const interEvent of interactionEvents) {
+    watchHub.emit(interEvent);
+  }
+  for (const boardEvent of taskBoardEvents) {
+    watchHub.emit(boardEvent);
+  }
+  // Terminal phase: turn_completed / turn_failed / turn_cancelled strictly AFTER `usage` & other early events
+  for (const terminal of terminalTurnEvents) {
+    watchHub.emit(terminal);
   }
 }
 
 /** Fan out committed `conversation_binding` events (used by `rewind()` when materializing fallback bindings). */
 export function emitConversationBindingEvents(
-  watchers: ReadonlySet<SessionWatchObserver>,
+  watchHub: WatchHub,
   events: readonly ConversationBindingWatchEvent[],
 ): void {
-  if (watchers.size === 0 || events.length === 0) return;
-  for (const watcher of [...watchers]) {
-    for (const ev of events) {
-      if (watcher.conversationId === undefined || watcher.conversationId === ev.conversationId) {
-        try {
-          watcher.push(ev);
-        } catch { /* isolate observer */ }
-      }
-    }
+  if (events.length === 0 || !watchHub.hasSubscribersFor('conversation_binding')) return;
+  for (const ev of events) {
+    watchHub.emit(ev);
   }
 }
 
-/** Fan out transient streaming `delta` preview events to matching session watchers. */
+/** Fan out transient streaming `delta` preview events to matching session watchers (zero-delta fast-path skips event construction). */
 export function emitDeltaWatchEvent(
-  watchers: ReadonlySet<SessionWatchObserver>,
+  watchHub: WatchHub,
   conversationId: string,
   turnId: string,
   delta: DeltaBody | null,
 ): void {
-  if (delta === null || watchers.size === 0) return;
-  for (const watcher of [...watchers]) {
-    if (watcher.conversationId === undefined || watcher.conversationId === conversationId) {
-      try {
-        watcher.push({
-          type: 'delta',
-          conversationId,
-          turnId,
-          requestRef: delta.requestRef,
-          attempt: delta.attempt,
-          kind: delta.kind,
-          blockIndex: delta.blockIndex,
-          text: delta.text,
-          sequence: delta.sequence,
-        });
-      } catch { /* isolate observer */ }
-    }
-  }
+  if (delta === null || !watchHub.hasSubscribersFor('delta')) return;
+  watchHub.emit({
+    type: 'delta',
+    conversationId,
+    turnId,
+    requestRef: delta.requestRef,
+    attempt: delta.attempt,
+    kind: delta.kind,
+    blockIndex: delta.blockIndex,
+    text: delta.text,
+    sequence: delta.sequence,
+  });
 }
 
 /** Fan out transient `tool_progress` reports to matching session watchers. */
 export function emitToolProgressWatchEvent(
-  watchers: ReadonlySet<SessionWatchObserver>,
+  watchHub: WatchHub,
   conversationId: string,
   turnId: string,
   callRef: string,
   name: string,
   summary: string,
 ): void {
-  if (watchers.size === 0) return;
-  for (const watcher of [...watchers]) {
-    if (watcher.conversationId === undefined || watcher.conversationId === conversationId) {
-      try {
-        watcher.push({
-          type: 'tool_progress',
-          conversationId,
-          turnId,
-          callRef,
-          name,
-          summary,
-        });
-      } catch { /* isolate observer */ }
-    }
-  }
+  if (!watchHub.hasSubscribersFor('tool_progress')) return;
+  watchHub.emit({
+    type: 'tool_progress',
+    conversationId,
+    turnId,
+    callRef,
+    name,
+    summary,
+  });
 }
 
 /** Fan out transient `attempt_retry` notifications to matching session watchers. */
 export function emitAttemptRetryWatchEvent(
-  watchers: ReadonlySet<SessionWatchObserver>,
+  watchHub: WatchHub,
   event: AttemptRetryWatchEvent,
 ): void {
-  if (watchers.size === 0) return;
-  for (const watcher of [...watchers]) {
-    if (watcher.conversationId === undefined || watcher.conversationId === event.conversationId) {
-      try {
-        watcher.push(event);
-      } catch { /* isolate observer */ }
-    }
-  }
+  if (!watchHub.hasSubscribersFor('attempt_retry')) return;
+  watchHub.emit(event);
 }
 
 /** Fan out transient `compaction_started` / `compaction_settled` events to matching session watchers. */
 export function emitCompactionWatchEvent(
-  watchers: ReadonlySet<SessionWatchObserver>,
+  watchHub: WatchHub,
   ev: CompactionLifecycleEvent,
 ): void {
-  if (watchers.size === 0) return;
-  for (const watcher of [...watchers]) {
-    if (watcher.conversationId === undefined || watcher.conversationId === ev.conversationId) {
-      try {
-        if (ev.type === 'compaction_started') {
-          watcher.push({
-            type: 'compaction_started',
-            conversationId: ev.conversationId,
-            trigger: ev.trigger,
-            snapshotSeq: ev.snapshotSeq,
-            ...(ev.focus === undefined ? {} : { focus: ev.focus }),
-          });
-        } else {
-          watcher.push({
-            type: 'compaction_settled',
-            conversationId: ev.conversationId,
-            trigger: ev.trigger,
-            compacted: ev.compacted,
-            status: ev.status,
-            ...(ev.commitSeq === undefined ? {} : { commitSeq: ev.commitSeq }),
-            ...(ev.viewId === undefined ? {} : { viewId: ev.viewId }),
-            ...(ev.coveredThroughSeq === undefined ? {} : { coveredThroughSeq: ev.coveredThroughSeq }),
-            ...(ev.beforeTokens === undefined ? {} : { beforeTokens: ev.beforeTokens }),
-            ...(ev.afterTokens === undefined ? {} : { afterTokens: ev.afterTokens }),
-            ...(ev.reason === undefined ? {} : { reason: ev.reason }),
-            ...(ev.stopReason === undefined ? {} : { stopReason: ev.stopReason }),
-          });
-        }
-      } catch { /* isolate observer */ }
-    }
+  if (!watchHub.hasSubscribersFor(ev.type)) return;
+  if (ev.type === 'compaction_started') {
+    watchHub.emit({
+      type: 'compaction_started',
+      conversationId: ev.conversationId,
+      trigger: ev.trigger,
+      snapshotSeq: ev.snapshotSeq,
+      ...(ev.focus === undefined ? {} : { focus: ev.focus }),
+    });
+  } else {
+    watchHub.emit({
+      type: 'compaction_settled',
+      conversationId: ev.conversationId,
+      trigger: ev.trigger,
+      compacted: ev.compacted,
+      status: ev.status,
+      ...(ev.commitSeq === undefined ? {} : { commitSeq: ev.commitSeq }),
+      ...(ev.viewId === undefined ? {} : { viewId: ev.viewId }),
+      ...(ev.coveredThroughSeq === undefined ? {} : { coveredThroughSeq: ev.coveredThroughSeq }),
+      ...(ev.beforeTokens === undefined ? {} : { beforeTokens: ev.beforeTokens }),
+      ...(ev.afterTokens === undefined ? {} : { afterTokens: ev.afterTokens }),
+      ...(ev.reason === undefined ? {} : { reason: ev.reason }),
+      ...(ev.stopReason === undefined ? {} : { stopReason: ev.stopReason }),
+    });
   }
 }

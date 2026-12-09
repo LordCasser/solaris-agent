@@ -6,7 +6,7 @@ import {
   TOOL_NAME,
 } from '../definitions/tool.js';
 import { ServiceError } from '../errors/serviceError.js';
-import type { SessionWatchObserver } from '../observation/watch.js';
+import type { WatchHub } from '../observation/watch.js';
 import {
   sessionOverridesChange,
   type CompactionViewRecord,
@@ -160,7 +160,7 @@ export type OverridesContext = {
   readonly registry: ConversationRegistry;
   readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
   readonly backgroundTasks: BackgroundTasks;
-  readonly watchers: ReadonlySet<SessionWatchObserver>;
+  readonly watchHub: WatchHub;
   requireOpen(): void;
   getSurface(): HostSurfaceSnapshot;
   getBranchRecords(): ReadonlyMap<string, unknown>;
@@ -253,7 +253,7 @@ export function emitToolsChangedDiff(
   before: ReadonlyMap<string, ConversationToolWatchSnapshot>,
   generation: number,
 ): void {
-  if (ctx.watchers.size === 0) return;
+  if (!ctx.watchHub.hasSubscribersFor('tools_changed')) return;
   const after = captureConversationToolWatchStates(ctx);
   const cids = new Set<string>([...before.keys(), ...after.keys()]);
   const sortedCids = [...cids].sort(asciiCompare);
@@ -309,26 +309,18 @@ export function emitToolsChangedDiff(
       continue;
     }
 
-    for (const watcher of [...ctx.watchers]) {
-      if (watcher.conversationId === undefined || watcher.conversationId === cid) {
-        try {
-          watcher.push({
-            type: 'tools_changed',
-            conversationId: cid,
-            generation,
-            overridesRev,
-            addedGroups,
-            removedGroups,
-            disabledGroups,
-            enabledGroups,
-            addedTools,
-            removedTools,
-          });
-        } catch {
-          // Isolate observer errors.
-        }
-      }
-    }
+    ctx.watchHub.emit({
+      type: 'tools_changed',
+      conversationId: cid,
+      generation,
+      overridesRev,
+      addedGroups,
+      removedGroups,
+      disabledGroups,
+      enabledGroups,
+      addedTools,
+      removedTools,
+    });
   }
 }
 
@@ -364,7 +356,7 @@ export function emitSkillsChangedDiff(
   before: ReadonlyMap<string, ConversationSkillWatchSnapshot>,
   generation: number,
 ): void {
-  if (ctx.watchers.size === 0) return;
+  if (!ctx.watchHub.hasSubscribersFor('skills_changed')) return;
   const after = captureConversationSkillWatchStates(ctx);
   const cids = new Set<string>([...before.keys(), ...after.keys()]);
   const sortedCids = [...cids].sort(asciiCompare);
@@ -399,22 +391,14 @@ export function emitSkillsChangedDiff(
       continue;
     }
 
-    for (const watcher of [...ctx.watchers]) {
-      if (watcher.conversationId === undefined || watcher.conversationId === cid) {
-        try {
-          watcher.push({
-            type: 'skills_changed',
-            conversationId: cid,
-            generation,
-            addedSkills,
-            removedSkills,
-            updatedSkills,
-          });
-        } catch {
-          // Isolate observer errors.
-        }
-      }
-    }
+    ctx.watchHub.emit({
+      type: 'skills_changed',
+      conversationId: cid,
+      generation,
+      addedSkills,
+      removedSkills,
+      updatedSkills,
+    });
   }
 }
 

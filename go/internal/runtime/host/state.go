@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
@@ -467,11 +468,17 @@ type SessionCoreConfig struct {
 	IsColdOpen            bool
 }
 
+type watchSinkHolder struct {
+	sink WatchEventSink
+}
+
 // SessionCore is the Layer 4 short-locked session state & commit coordinator wrapped by
 // Layer 5 `internal/session.Session`.
 type SessionCore struct {
 	mu               sync.Mutex
 	state            *SessionState
+	watchSink        atomic.Pointer[watchSinkHolder]
+	closedOrClosing  atomic.Bool
 	stateBroadcaster *scheduler.Broadcaster
 	closeOnce        sync.Once
 	internalCtx      context.Context
@@ -572,12 +579,16 @@ func NewSessionCore(cfg SessionCoreConfig) (*SessionCore, error) {
 	}
 
 	intCtx, intCancel := context.WithCancelCause(context.Background())
-	return &SessionCore{
+	core := &SessionCore{
 		state:            st,
 		stateBroadcaster: scheduler.NewBroadcaster(),
 		internalCtx:      intCtx,
 		internalCancel:   intCancel,
-	}, nil
+	}
+	if cfg.WatchSink != nil {
+		core.watchSink.Store(&watchSinkHolder{sink: cfg.WatchSink})
+	}
+	return core, nil
 }
 
 // SessionID returns the session identifier.
@@ -687,6 +698,7 @@ func (c *SessionCore) BeginShutdown(cause error) bool {
 		return false
 	}
 	c.state.ResourcesClosing = true
+	c.closedOrClosing.Store(true)
 	c.mu.Unlock()
 
 	if cause == nil {
@@ -707,6 +719,7 @@ func (c *SessionCore) FinalizeClosed() {
 		c.state.Closed = true
 		c.state.ResourcesClosed = true
 		c.state.ResourcesClosing = false
+		c.closedOrClosing.Store(true)
 		empty := surface.EmptyOverridesLayer()
 		c.state.MemoryOverrides = &empty
 		sink := c.state.WatchSink
@@ -717,6 +730,51 @@ func (c *SessionCore) FinalizeClosed() {
 		}
 		c.NotifyStateChange()
 	})
+}
+
+// IsClosedOrClosing reports lock-free whether session shutdown has started or finalized.
+func (c *SessionCore) IsClosedOrClosing() bool {
+	return c == nil || c.closedOrClosing.Load()
+}
+
+// SetWatchSinkLocked installs sink onto st while publishing it atomically for lock-free
+// HasWatchSubscribers / HasWatchSubscribersFor fast-path checks. Caller MUST hold SessionCore.mu.
+func (c *SessionCore) SetWatchSinkLocked(st *SessionState, sink WatchEventSink) {
+	if st != nil {
+		st.WatchSink = sink
+	}
+	if c == nil {
+		return
+	}
+	if sink == nil {
+		c.watchSink.Store(nil)
+		return
+	}
+	c.watchSink.Store(&watchSinkHolder{sink: sink})
+}
+
+// HasWatchSubscribers reports lock-free whether at least one live watch observer is attached.
+func (c *SessionCore) HasWatchSubscribers() bool {
+	if c == nil || c.closedOrClosing.Load() {
+		return false
+	}
+	h := c.watchSink.Load()
+	if h == nil || h.sink == nil {
+		return false
+	}
+	return h.sink.HasSubscribers()
+}
+
+// HasWatchSubscribersFor reports lock-free whether at least one live watch observer accepts eventType.
+func (c *SessionCore) HasWatchSubscribersFor(eventType string) bool {
+	if c == nil || c.closedOrClosing.Load() {
+		return false
+	}
+	h := c.watchSink.Load()
+	if h == nil || h.sink == nil {
+		return false
+	}
+	return h.sink.HasSubscribersFor(eventType)
 }
 
 // NotifyStateChange broadcasts a close-and-replace wakeup to all waiters subscribed to StateNotifyCh.
@@ -731,9 +789,13 @@ func (c *SessionCore) StateNotifyCh() <-chan struct{} {
 }
 
 // EmitTransientIfOpen emits a transient WatchEvent ONLY while the session is open and not
-// closing, preserving `SessionCore.mu -> WatchHub` lock ordering.
+// closing, using the lock-free WatchEventSink type-mask fast-path before acquiring
+// SessionCore.mu while preserving `SessionCore.mu -> WatchHub` lock ordering.
 func (c *SessionCore) EmitTransientIfOpen(event map[string]any) {
-	if event == nil {
+	if c == nil || event == nil {
+		return
+	}
+	if evType, _ := event["type"].(string); !c.HasWatchSubscribersFor(evType) {
 		return
 	}
 	c.mu.Lock()

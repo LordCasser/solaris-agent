@@ -566,17 +566,19 @@ impl ConversationTurnDriver {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .next_delta(kind, explicit_idx);
                                     had_delta_cb.store(true, Ordering::SeqCst);
-                                    sess_delta.emit_watch(json!({
-                                        "type": "delta",
-                                        "conversationId": cid_delta,
-                                        "turnId": tid_delta,
-                                        "requestRef": req_ref_delta,
-                                        "attempt": attempt_number,
-                                        "kind": kind,
-                                        "blockIndex": block_idx,
-                                        "text": text,
-                                        "sequence": seq,
-                                    }));
+                                    if sess_delta.has_watch_subscribers_for("delta") {
+                                        sess_delta.emit_watch(json!({
+                                            "type": "delta",
+                                            "conversationId": cid_delta,
+                                            "turnId": tid_delta,
+                                            "requestRef": req_ref_delta,
+                                            "attempt": attempt_number,
+                                            "kind": kind,
+                                            "blockIndex": block_idx,
+                                            "text": text,
+                                            "sequence": seq,
+                                        }));
+                                    }
                                 }
                                 _ => {}
                             }

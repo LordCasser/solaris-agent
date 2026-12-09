@@ -1036,7 +1036,7 @@ func (d *ConversationTurnDriver) setPhase(p TurnPhase) {
 	d.mu.Unlock()
 
 	// Emit ephemeral `conversation_state` watch event for in-flight ReAct phase transitions.
-	if d.core != nil {
+	if d.core != nil && d.core.HasWatchSubscribersFor("conversation_state") {
 		d.core.EmitTransientIfOpen(map[string]any{
 			"type":           "conversation_state",
 			"conversationId": d.cid,

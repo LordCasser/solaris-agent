@@ -3,6 +3,7 @@ package observation_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -694,7 +695,7 @@ func TestWatchStreamSlowObserverOverflowItemAndByteLimits(t *testing.T) {
 		t.Fatalf("expected io.EOF after byte slow-observer, got %v", eofErr)
 	}
 
-	// Case 3: Unread snapshot overflow preserves initialCommitSeq.
+	// Case 3: Unread snapshot overflow reports lastCommitSeq == 0 (never delivered via Next).
 	unreadStream := hub.Subscribe(map[string]any{"type": "snapshot", "commitSeq": 42}, 42)
 	for range observation.MaxWatchQueueItems {
 		hub.EmitTransient(map[string]any{"type": "delta", "conversationId": "main", "text": "z"})
@@ -704,8 +705,28 @@ func TestWatchStreamSlowObserverOverflowItemAndByteLimits(t *testing.T) {
 	if !ok || se3.Code != "slow-observer" {
 		t.Fatalf("expected slow-observer on unread snapshot overflow, got %v", uErr)
 	}
-	if lastSeq, ok := util.ParseSafeNonNegInt(se3.Details["lastCommitSeq"]); !ok || lastSeq != 42 {
-		t.Fatalf("expected initialCommitSeq=42, got %v", se3.Details["lastCommitSeq"])
+	if lastSeq, ok := util.ParseSafeNonNegInt(se3.Details["lastCommitSeq"]); !ok || lastSeq != 0 {
+		t.Fatalf("expected lastCommitSeq=0 for unread snapshot, got %v", se3.Details["lastCommitSeq"])
+	}
+
+	// Case 3b: Excluded snapshot overflow before any committed delivery also reports lastCommitSeq == 0.
+	noSnapCfg, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		ExcludeTypes: []string{observation.WatchEventTypeSnapshot},
+	}, observation.DefaultWatchDefaults())
+	if err != nil {
+		t.Fatalf("ValidateAndResolveWatchOptions: %v", err)
+	}
+	noSnapStream := hub.SubscribeWithConfig(noSnapCfg, nil)
+	for range observation.MaxWatchQueueItems + 1 {
+		hub.EmitTransient(map[string]any{"type": "delta", "conversationId": "main", "text": "w"})
+	}
+	_, nsErr := noSnapStream.Next(t.Context())
+	se3b, ok := errors.AsServiceError(nsErr)
+	if !ok || se3b.Code != "slow-observer" {
+		t.Fatalf("expected slow-observer on excluded snapshot overflow, got %v", nsErr)
+	}
+	if lastSeq, ok := util.ParseSafeNonNegInt(se3b.Details["lastCommitSeq"]); !ok || lastSeq != 0 {
+		t.Fatalf("expected lastCommitSeq=0 for excluded snapshot, got %v", se3b.Details["lastCommitSeq"])
 	}
 
 	// Case 4: Go 1.24 iter.Seq2 Events(ctx) + clean Close() + context cancel.
@@ -795,6 +816,566 @@ func TestWatchHubConcurrentRaceSafety(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	hub.Close()
 	wg.Wait()
+}
+
+func ptrInt(v int) *int    { return &v }
+func ptrBool(v bool) *bool { return &v }
+
+func TestWatchHubConfigValidationActiveTypeMaskAndSnapshotFiltering(t *testing.T) {
+	// 1. Validate server watch options bounds.
+	if _, err := observation.ValidateAndResolveWatchServerOptions(&observation.WatchServerOptions{
+		MaxQueueItems: ptrInt(0),
+	}); !errors.IsCode(err, "invalid-server-config") {
+		t.Fatalf("expected invalid-server-config for maxQueueItems=0, got %v", err)
+	} else if se, _ := errors.AsServiceError(err); se.Status != 400 ||
+		se.Details["field"] != "watch.maxQueueItems" ||
+		se.Details["min"] != observation.MinWatchQueueItems ||
+		se.Details["max"] != observation.MaxConfiguredWatchQueueItems {
+		t.Fatalf("unexpected details: %+v", se.Details)
+	}
+	if _, err := observation.ValidateAndResolveWatchServerOptions(&observation.WatchServerOptions{
+		MaxQueueItems: ptrInt(observation.MaxConfiguredWatchQueueItems + 1),
+	}); !errors.IsCode(err, "invalid-server-config") {
+		t.Fatalf("expected invalid-server-config for maxQueueItems=16385, got %v", err)
+	}
+	if _, err := observation.ValidateAndResolveWatchServerOptions(&observation.WatchServerOptions{
+		MaxQueueBytes: ptrInt(observation.MinWatchQueueBytes - 1),
+	}); !errors.IsCode(err, "invalid-server-config") {
+		t.Fatalf("expected invalid-server-config for maxQueueBytes=1023, got %v", err)
+	} else if se, _ := errors.AsServiceError(err); se.Status != 400 ||
+		se.Details["field"] != "watch.maxQueueBytes" ||
+		se.Details["min"] != observation.MinWatchQueueBytes ||
+		se.Details["max"] != observation.MaxConfiguredWatchQueueBytes {
+		t.Fatalf("unexpected details: %+v", se.Details)
+	}
+	if _, err := observation.ValidateAndResolveWatchServerOptions(&observation.WatchServerOptions{
+		MaxQueueBytes: ptrInt(observation.MaxConfiguredWatchQueueBytes + 1),
+	}); !errors.IsCode(err, "invalid-server-config") {
+		t.Fatalf("expected invalid-server-config for maxQueueBytes>64MiB, got %v", err)
+	}
+
+	srvDefs, err := observation.ValidateAndResolveWatchServerOptions(&observation.WatchServerOptions{
+		MaxQueueItems:  ptrInt(512),
+		MaxQueueBytes:  ptrInt(4_194_304),
+		CoalesceDeltas: ptrBool(true),
+	})
+	if err != nil {
+		t.Fatalf("valid server watch options failed: %v", err)
+	}
+
+	// 2. Validate precedence (subscription ?? serverDefault ?? sdkDefault) & filter edge cases.
+	inherited, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{}, srvDefs)
+	if err != nil || inherited.MaxQueueItems != 512 || inherited.MaxQueueBytes != 4_194_304 || !inherited.CoalesceDeltas {
+		t.Fatalf("unexpected inherited config: %+v err=%v", inherited, err)
+	}
+	overridden, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		MaxQueueItems:  ptrInt(4),
+		MaxQueueBytes:  ptrInt(2048),
+		CoalesceDeltas: ptrBool(false),
+		ExcludeTypes:   []string{}, // valid empty excludeTypes
+	}, srvDefs)
+	if err != nil || overridden.MaxQueueItems != 4 || overridden.MaxQueueBytes != 2048 || overridden.CoalesceDeltas {
+		t.Fatalf("explicit false/override failed: %+v err=%v", overridden, err)
+	}
+	for _, typ := range observation.AllWatchEventTypes {
+		if !overridden.AllowsType(typ) {
+			t.Fatalf("empty ExcludeTypes must allow canonical type %q", typ)
+		}
+	}
+
+	// Mutual exclusion even with empty ExcludeTypes.
+	if _, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		IncludeTypes: []string{observation.WatchEventTypeUsage},
+		ExcludeTypes: []string{},
+	}, srvDefs); !errors.IsCode(err, "invalid-input") {
+		t.Fatalf("expected invalid-input for mutual exclusion, got %v", err)
+	} else if se, _ := errors.AsServiceError(err); se.Details["field"] != "includeTypes" ||
+		se.Details["reason"] != "mutually-exclusive-with-excludeTypes" {
+		t.Fatalf("unexpected details: %+v", se.Details)
+	}
+
+	// Empty IncludeTypes.
+	if _, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		IncludeTypes: []string{},
+	}, srvDefs); !errors.IsCode(err, "invalid-input") {
+		t.Fatalf("expected invalid-input for empty includeTypes, got %v", err)
+	} else if se, _ := errors.AsServiceError(err); se.Details["field"] != "includeTypes" ||
+		se.Details["reason"] != "empty" {
+		t.Fatalf("unexpected details: %+v", se.Details)
+	}
+
+	// Unknown discriminants.
+	if _, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		IncludeTypes: []string{"usage", "bogus_event"},
+	}, srvDefs); !errors.IsCode(err, "invalid-input") {
+		t.Fatalf("expected invalid-input for unknown includeTypes, got %v", err)
+	} else if se, _ := errors.AsServiceError(err); se.Details["field"] != "includeTypes" ||
+		se.Details["eventType"] != "bogus_event" {
+		t.Fatalf("unexpected details: %+v", se.Details)
+	}
+	if _, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		ExcludeTypes: []string{"delta", "DELTA"},
+	}, srvDefs); !errors.IsCode(err, "invalid-input") {
+		t.Fatalf("expected invalid-input for unknown excludeTypes, got %v", err)
+	} else if se, _ := errors.AsServiceError(err); se.Details["field"] != "excludeTypes" ||
+		se.Details["eventType"] != "DELTA" {
+		t.Fatalf("unexpected details: %+v", se.Details)
+	}
+
+	// Exclude all 19 canonical types.
+	if _, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		ExcludeTypes: slices.Clone(observation.AllWatchEventTypes),
+	}, srvDefs); !errors.IsCode(err, "invalid-input") {
+		t.Fatalf("expected invalid-input for excludes-all-types, got %v", err)
+	} else if se, _ := errors.AsServiceError(err); se.Details["field"] != "excludeTypes" ||
+		se.Details["reason"] != "excludes-all-types" {
+		t.Fatalf("unexpected details: %+v", se.Details)
+	}
+
+	// 3. Verify lock-free activeTypeMask transitions across subscribe, overlap, overflow, close, hub.Close.
+	hub := observation.NewWatchHub()
+	if hub.HasSubscribers() || hub.HasSubscribersFor("delta") || hub.HasSubscribersFor("usage") {
+		t.Fatal("fresh hub must report zero subscribers")
+	}
+
+	noDeltaCfg, _ := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		ExcludeTypes: []string{observation.WatchEventTypeDelta, observation.WatchEventTypeSnapshot},
+	}, observation.DefaultWatchDefaults())
+	s1 := hub.SubscribeWithConfig(noDeltaCfg, nil)
+	if !hub.HasSubscribers() || hub.HasSubscribersFor("delta") || hub.HasSubscribersFor("snapshot") || !hub.HasSubscribersFor("usage") {
+		t.Fatal("unexpected activeTypeMask after s1 subscribe")
+	}
+
+	deltaOnlyCfg, _ := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		IncludeTypes:  []string{observation.WatchEventTypeDelta},
+		MaxQueueItems: ptrInt(1),
+	}, observation.DefaultWatchDefaults())
+	s2 := hub.SubscribeWithConfig(deltaOnlyCfg, nil)
+	if !hub.HasSubscribersFor("delta") || !hub.HasSubscribersFor("usage") {
+		t.Fatal("unexpected activeTypeMask after s2 subscribe")
+	}
+
+	// Overflow s2 (item cap = 1) -> s2 auto-removed and delta bit clears immediately!
+	hub.EmitTransient(observation.NewDeltaEvent("main", nil, "r1", 1, "text", 0, "a", 1))
+	hub.EmitTransient(observation.NewDeltaEvent("main", nil, "r1", 1, "text", 0, "b", 2))
+	if hub.HasSubscribersFor("delta") {
+		t.Fatal("expected delta bit cleared immediately after s2 overflowed")
+	}
+	if !hub.HasSubscribersFor("usage") {
+		t.Fatal("s1 must remain subscribed to usage after s2 overflowed")
+	}
+	if _, err := s2.Next(t.Context()); !errors.IsCode(err, "slow-observer") {
+		t.Fatalf("expected slow-observer on s2, got %v", err)
+	}
+	_ = s2.Close()
+
+	// Closing s1 clears all remaining bits.
+	_ = s1.Close()
+	if hub.HasSubscribers() || hub.HasSubscribersFor("usage") {
+		t.Fatal("expected zero subscribers after s1.Close()")
+	}
+
+	// Unconditional frame-0 snapshot even when snapBytes > maxQueueBytes (1024).
+	smallSnapCfg, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		MaxQueueBytes: ptrInt(observation.MinWatchQueueBytes),
+	}, observation.DefaultWatchDefaults())
+	if err != nil {
+		t.Fatalf("smallSnapCfg: %v", err)
+	}
+	hugeSnap := map[string]any{
+		"type":      observation.WatchEventTypeSnapshot,
+		"commitSeq": uint64(9),
+		"padding":   strings.Repeat("S", 2048),
+	}
+	sSnap := hub.SubscribeWithConfig(smallSnapCfg, hugeSnap)
+	gotSnap := readWatchEvent(t, sSnap)
+	if gotSnap["type"] != observation.WatchEventTypeSnapshot {
+		t.Fatalf("expected oversized frame-0 snapshot to be delivered, got %+v", gotSnap)
+	}
+	// After reading snapshot, normal small event fits cleanly within 1024 B.
+	hub.EmitTransient(observation.NewDeltaEvent("main", nil, "r1", 1, "text", 0, "tiny", 1))
+	if ev := readWatchEvent(t, sSnap); ev["text"] != "tiny" {
+		t.Fatalf("expected small delta after snapshot read, got %+v", ev)
+	}
+	_ = sSnap.Close()
+
+	// Unread oversized snapshot followed by any event overflows with lastCommitSeq == 0.
+	sSnapUnread := hub.SubscribeWithConfig(smallSnapCfg, hugeSnap)
+	hub.EmitTransient(observation.NewDeltaEvent("main", nil, "r1", 1, "text", 0, "x", 1))
+	_, err = sSnapUnread.Next(t.Context())
+	se, ok := errors.AsServiceError(err)
+	if !ok || se.Code != "slow-observer" || se.Details["lastCommitSeq"] != uint64(0) {
+		t.Fatalf("expected 503 slow-observer with lastCommitSeq=0, got %+v (err=%v)", se, err)
+	}
+
+	hub.Close()
+	if hub.HasSubscribers() {
+		t.Fatal("hub.Close() must zero activeTypeMask")
+	}
+}
+
+func TestWatchHubGrowableRingWraparoundAndCausalBarrierCoalescing(t *testing.T) {
+	hub := observation.NewWatchHub()
+	defer hub.Close()
+
+	// 1. Dynamic growable ring past initial cap (16) up to 256 with wraparound + coalescing!
+	cfg, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		ExcludeTypes:   []string{observation.WatchEventTypeSnapshot},
+		MaxQueueItems:  ptrInt(256),
+		CoalesceDeltas: ptrBool(true),
+	}, observation.DefaultWatchDefaults())
+	if err != nil {
+		t.Fatalf("cfg: %v", err)
+	}
+	stream := hub.SubscribeWithConfig(cfg, nil)
+	defer stream.Close()
+
+	// Push 10, pop 8 so head=8, count=2, headSeq=8.
+	t1 := "turn-1"
+	for i := range 10 {
+		hub.EmitTransient(map[string]any{
+			"type":           observation.WatchEventTypeToolProgress,
+			"conversationId": "c0",
+			"summary":        fmt.Sprintf("pre-%d", i),
+		})
+	}
+	for i := range 8 {
+		ev := readWatchEvent(t, stream)
+		if ev["summary"] != fmt.Sprintf("pre-%d", i) {
+			t.Fatalf("unexpected pre event %d: %+v", i, ev)
+		}
+	}
+
+	// Push 4 interleaved sub-agent deltas + 20 progress items so ring wraps around AND grows 16 -> 32 -> 64!
+	for _, cid := range []string{"c1", "c2", "c3", "c4"} {
+		hub.EmitTransient(observation.NewDeltaEvent(cid, &t1, "req-"+cid, 1, "text", 0, "A-", 1))
+	}
+	for i := range 20 {
+		hub.EmitTransient(map[string]any{
+			"type":           observation.WatchEventTypeToolProgress,
+			"conversationId": "other",
+			"summary":        fmt.Sprintf("grow-%d", i),
+		})
+	}
+	// Now coalesce more chunks into c1..c4 AFTER ring growth and wraparound!
+	for _, cid := range []string{"c1", "c2", "c3", "c4"} {
+		hub.EmitTransient(observation.NewDeltaEvent(cid, &t1, "req-"+cid, 1, "text", 0, "B", 2))
+		hub.EmitTransient(observation.NewDeltaEvent(cid, &t1, "req-"+cid, 1, "text", 0, "-C", 3))
+	}
+
+	// Drain: pre-8, pre-9, then 4 coalesced deltas (c1..c4), then 20 grow-* progress events.
+	for i := 8; i < 10; i++ {
+		ev := readWatchEvent(t, stream)
+		if ev["summary"] != fmt.Sprintf("pre-%d", i) {
+			t.Fatalf("unexpected pre-%d: %+v", i, ev)
+		}
+	}
+	for _, cid := range []string{"c1", "c2", "c3", "c4"} {
+		ev := readWatchEvent(t, stream)
+		if ev["type"] != observation.WatchEventTypeDelta ||
+			ev["conversationId"] != cid ||
+			ev["text"] != "A-B-C" ||
+			ev["sequence"] != uint64(3) {
+			t.Fatalf("wrapped+grown coalesce mismatch for %s: %+v", cid, ev)
+		}
+	}
+	for i := range 20 {
+		ev := readWatchEvent(t, stream)
+		if ev["summary"] != fmt.Sprintf("grow-%d", i) {
+			t.Fatalf("unexpected grow-%d: %+v", i, ev)
+		}
+	}
+
+	// 2. Causal barriers:
+	//    - strict 3-state turnId: absent vs explicit nil vs "" vs "turn-1"
+	//    - explicit commitSeq: nil rejected from coalescing and acts as causal barrier
+	//    - kind reasoning vs text, blockIndex 0 vs 1, attempt 1 vs 2
+	//    - per-conversation non-delta event clears ONLY that conv's barrier
+	//    - session-wide event (conversationId == "") clears ALL conv barriers
+	//    - Next() pop clears barrier so delivered event map is NEVER mutated
+	emptyStr := ""
+	// Absent turnId (no "turnId" key) coalesces ONLY with absent turnId!
+	hub.EmitTransient(map[string]any{
+		"type":           observation.WatchEventTypeDelta,
+		"conversationId": "c1",
+		"requestRef":     "r1",
+		"attempt":        uint64(1),
+		"kind":           "text",
+		"blockIndex":     0,
+		"text":           "absent1+",
+		"sequence":       uint64(1),
+	})
+	hub.EmitTransient(map[string]any{
+		"type":           observation.WatchEventTypeDelta,
+		"conversationId": "c1",
+		"requestRef":     "r1",
+		"attempt":        uint64(1),
+		"kind":           "text",
+		"blockIndex":     0,
+		"text":           "absent2",
+		"sequence":       uint64(2),
+	})
+	// Explicit nil turnId MUST NOT coalesce with absent turnId!
+	hub.EmitTransient(observation.NewDeltaEvent("c1", nil, "r1", 1, "text", 0, "nil1+", 1))
+	hub.EmitTransient(observation.NewDeltaEvent("c1", nil, "r1", 1, "text", 0, "nil2", 2))
+	// Explicit empty-string turnId MUST NOT coalesce with nil or absent turnId!
+	hub.EmitTransient(map[string]any{
+		"type":           observation.WatchEventTypeDelta,
+		"conversationId": "c1",
+		"turnId":         emptyStr,
+		"requestRef":     "r1",
+		"attempt":        uint64(1),
+		"kind":           "text",
+		"blockIndex":     0,
+		"text":           "empty1+",
+		"sequence":       uint64(3),
+	})
+	hub.EmitTransient(map[string]any{
+		"type":           observation.WatchEventTypeDelta,
+		"conversationId": "c1",
+		"turnId":         emptyStr,
+		"requestRef":     "r1",
+		"attempt":        uint64(1),
+		"kind":           "text",
+		"blockIndex":     0,
+		"text":           "empty2",
+		"sequence":       uint64(4),
+	})
+	// Explicit commitSeq: nil MUST be rejected from coalescing AND act as causal barrier!
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r-cs", 1, "text", 0, "before-null-cs", 1))
+	hub.EmitTransient(map[string]any{
+		"type":           observation.WatchEventTypeDelta,
+		"conversationId": "c1",
+		"turnId":         t1,
+		"requestRef":     "r-cs",
+		"attempt":        uint64(1),
+		"kind":           "text",
+		"blockIndex":     0,
+		"text":           "has-null-cs",
+		"sequence":       uint64(2),
+		"commitSeq":      nil,
+	})
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r-cs", 1, "text", 0, "after-null-cs", 3))
+	// reasoning vs text & attempt 1 vs 2
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r1", 1, "reasoning", 0, "think1+", 5))
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r1", 1, "reasoning", 0, "think2", 6))
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r1", 1, "text", 1, "blk1", 7))
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r1", 2, "text", 1, "att2", 1))
+	// c2 delta in parallel, then session-wide activity clears BOTH c1 & c2 barriers!
+	hub.EmitTransient(observation.NewDeltaEvent("c2", &t1, "r2", 1, "text", 0, "c2-before", 1))
+	hub.EmitActivity(map[string]any{"sessionId": "s", "commitSeq": uint64(5)})
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r1", 2, "text", 1, "att2-after-session-wide", 2))
+	hub.EmitTransient(observation.NewDeltaEvent("c2", &t1, "r2", 1, "text", 0, "c2-after-session-wide", 2))
+
+	expectedTexts := []string{
+		"absent1+absent2",
+		"nil1+nil2",
+		"empty1+empty2",
+		"before-null-cs",
+		"has-null-cs",
+		"after-null-cs",
+		"think1+think2",
+		"blk1",
+		"att2",
+		"c2-before",
+	}
+	for i, want := range expectedTexts {
+		ev := readWatchEvent(t, stream)
+		if ev["text"] != want {
+			t.Fatalf("barrier check #%d: got text=%q (%+v), want %q", i, ev["text"], ev, want)
+		}
+	}
+	if act := readWatchEvent(t, stream); act["type"] != observation.WatchEventTypeActivity {
+		t.Fatalf("expected session-wide activity barrier, got %+v", act)
+	}
+	if after1 := readWatchEvent(t, stream); after1["text"] != "att2-after-session-wide" {
+		t.Fatalf("expected c1 barrier broken by session-wide activity, got %+v", after1)
+	}
+	if after2 := readWatchEvent(t, stream); after2["text"] != "c2-after-session-wide" {
+		t.Fatalf("expected c2 barrier broken by session-wide activity, got %+v", after2)
+	}
+
+	// Post-delivery immutability: read delta, then emit another matching delta -> previous map untouched!
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r9", 1, "text", 0, "first", 1))
+	delivered := readWatchEvent(t, stream)
+	hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r9", 1, "text", 0, "second", 2))
+	if delivered["text"] != "first" || delivered["sequence"] != uint64(1) {
+		t.Fatalf("delivered event was mutated after Next(): %+v", delivered)
+	}
+	second := readWatchEvent(t, stream)
+	if second["text"] != "second" || second["sequence"] != uint64(2) {
+		t.Fatalf("expected fresh second delta after pop, got %+v", second)
+	}
+
+	// 3. Coalescing BEFORE maxQueueItems (cap=1) & exact UTF-8 JSON byte delta accounting!
+	specialChunks := []string{
+		`quote"backslash\`,
+		"line\nbreak\t\b\f\x00",
+		"<script>&</script>",
+		"sep\u2028\u2029",
+		"中文世界🚀",
+	}
+	// Build a prototype to measure exact final JSON size after 100 coalesced chunks (crossing 9->10 and 99->100).
+	var fullBuf strings.Builder
+	for i := range 100 {
+		fullBuf.WriteString(specialChunks[i%len(specialChunks)])
+	}
+	proto := observation.NewDeltaEvent("c1", &t1, "r-bytes", 1, "text", 0, fullBuf.String(), 100)
+	exactFinalRaw, err := util.MarshalNoEscape(proto)
+	if err != nil {
+		t.Fatalf("MarshalNoEscape: %v", err)
+	}
+	exactFinalBytes := len(exactFinalRaw)
+	if exactFinalBytes < observation.MinWatchQueueBytes {
+		t.Fatalf("test setup: exactFinalBytes=%d < 1024", exactFinalBytes)
+	}
+
+	// Subscribe with maxQueueItems=1 and maxQueueBytes=exactFinalBytes (exact fit!).
+	exactCfg, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+		ExcludeTypes:   []string{observation.WatchEventTypeSnapshot},
+		MaxQueueItems:  ptrInt(1),
+		MaxQueueBytes:  ptrInt(exactFinalBytes),
+		CoalesceDeltas: ptrBool(true),
+	}, observation.DefaultWatchDefaults())
+	if err != nil {
+		t.Fatalf("exactCfg: %v", err)
+	}
+	fitStream := hub.SubscribeWithConfig(exactCfg, nil)
+	defer fitStream.Close()
+
+	// Subscribe with maxQueueItems=1 and maxQueueBytes=exactFinalBytes-1 (MUST overflow on chunk #100!).
+	overCfg := exactCfg
+	overCfg.MaxQueueBytes = exactFinalBytes - 1
+	overStream := hub.SubscribeWithConfig(overCfg, nil)
+	defer overStream.Close()
+
+	for i := range 100 {
+		hub.EmitTransient(observation.NewDeltaEvent(
+			"c1", &t1, "r-bytes", 1, "text", 0,
+			specialChunks[i%len(specialChunks)],
+			uint64(i+1),
+		))
+	}
+
+	gotFit := readWatchEvent(t, fitStream)
+	if gotFit["text"] != fullBuf.String() || gotFit["sequence"] != uint64(100) {
+		t.Fatalf("exact-fit coalesced stream lost data or sequence: seq=%v len=%d wantLen=%d",
+			gotFit["sequence"], len(gotFit["text"].(string)), fullBuf.Len())
+	}
+	if _, err := overStream.Next(t.Context()); !errors.IsCode(err, "slow-observer") {
+		t.Fatalf("expected 503 slow-observer at maxQueueBytes-1, got %v", err)
+	}
+
+	// 4. P1-2: json.Number("1.0") -> 2 exact byte accounting (canonical uint64 replacement)
+	//    AND monotonic sequence high-water mark (10 -> 1 keeps 10 without regression or byte drift)!
+	{
+		pad := strings.Repeat("p", 1100)
+		tailChunk := "12345"
+		// Measure exact serialized size of final event with canonical sequence: uint64(2).
+		finalProto := observation.NewDeltaEvent("c1", &t1, "r-jn-inc", 1, "text", 0, pad+tailChunk, 2)
+		finalRaw, err := util.MarshalNoEscape(finalProto)
+		if err != nil {
+			t.Fatalf("MarshalNoEscape finalProto: %v", err)
+		}
+		exactBytes := len(finalRaw)
+
+		fitJNCfg, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+			ExcludeTypes:   []string{observation.WatchEventTypeSnapshot},
+			MaxQueueItems:  ptrInt(1),
+			MaxQueueBytes:  ptrInt(exactBytes),
+			CoalesceDeltas: ptrBool(true),
+		}, observation.DefaultWatchDefaults())
+		if err != nil {
+			t.Fatalf("fitJNCfg: %v", err)
+		}
+		overJNCfg := fitJNCfg
+		overJNCfg.MaxQueueBytes = exactBytes - 1
+
+		fitJN := hub.SubscribeWithConfig(fitJNCfg, nil)
+		defer fitJN.Close()
+		overJN := hub.SubscribeWithConfig(overJNCfg, nil)
+		defer overJN.Close()
+
+		// Chunk 1 uses non-canonical json.Number("1.0") (3 serialized bytes); chunk 2 advances to json.Number("2.0") -> canonical uint64(2) (1 byte, seqDelta=-2).
+		hub.EmitTransient(map[string]any{
+			"type":           observation.WatchEventTypeDelta,
+			"conversationId": "c1",
+			"turnId":         t1,
+			"requestRef":     "r-jn-inc",
+			"attempt":        uint64(1),
+			"kind":           "text",
+			"blockIndex":     0,
+			"text":           pad,
+			"sequence":       json.Number("1.0"),
+		})
+		hub.EmitTransient(map[string]any{
+			"type":           observation.WatchEventTypeDelta,
+			"conversationId": "c1",
+			"turnId":         t1,
+			"requestRef":     "r-jn-inc",
+			"attempt":        uint64(1),
+			"kind":           "text",
+			"blockIndex":     0,
+			"text":           tailChunk,
+			"sequence":       json.Number("2.0"),
+		})
+
+		gotJN := readWatchEvent(t, fitJN)
+		if gotJN["text"] != pad+tailChunk || gotJN["sequence"] != uint64(2) {
+			t.Fatalf("json.Number coalesce mismatch: seq=%#v (%T)", gotJN["sequence"], gotJN["sequence"])
+		}
+		poppedRaw, err := util.MarshalNoEscape(gotJN)
+		if err != nil || len(poppedRaw) != exactBytes {
+			t.Fatalf("popped byte length %d != expected exactBytes %d (err=%v)", len(poppedRaw), exactBytes, err)
+		}
+		if _, err := overJN.Next(t.Context()); !errors.IsCode(err, "slow-observer") {
+			t.Fatalf("expected 503 slow-observer at exactBytes-1 for json.Number coalesce, got %v", err)
+		}
+	}
+
+	{
+		// Monotonic high-water mark: sequence 10 followed by out-of-order sequence 1 MUST keep 10 and preserve exact byte count!
+		pad := strings.Repeat("m", 1100)
+		tailChunk := "end!"
+		protoHi := observation.NewDeltaEvent("c1", &t1, "r-seq-hi", 1, "text", 0, pad+tailChunk, 10)
+		hiRaw, err := util.MarshalNoEscape(protoHi)
+		if err != nil {
+			t.Fatalf("MarshalNoEscape protoHi: %v", err)
+		}
+		exactHiBytes := len(hiRaw)
+
+		fitHiCfg, err := observation.ValidateAndResolveWatchOptions(observation.WatchOptions{
+			ExcludeTypes:   []string{observation.WatchEventTypeSnapshot},
+			MaxQueueItems:  ptrInt(1),
+			MaxQueueBytes:  ptrInt(exactHiBytes),
+			CoalesceDeltas: ptrBool(true),
+		}, observation.DefaultWatchDefaults())
+		if err != nil {
+			t.Fatalf("fitHiCfg: %v", err)
+		}
+		overHiCfg := fitHiCfg
+		overHiCfg.MaxQueueBytes = exactHiBytes - 1
+
+		fitHi := hub.SubscribeWithConfig(fitHiCfg, nil)
+		defer fitHi.Close()
+		overHi := hub.SubscribeWithConfig(overHiCfg, nil)
+		defer overHi.Close()
+
+		hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r-seq-hi", 1, "text", 0, pad, 10))
+		hub.EmitTransient(observation.NewDeltaEvent("c1", &t1, "r-seq-hi", 1, "text", 0, tailChunk, 1))
+
+		gotHi := readWatchEvent(t, fitHi)
+		if gotHi["text"] != pad+tailChunk || gotHi["sequence"] != uint64(10) {
+			t.Fatalf("monotonic sequence regression: got seq=%#v (%T), want uint64(10)", gotHi["sequence"], gotHi["sequence"])
+		}
+		poppedHiRaw, err := util.MarshalNoEscape(gotHi)
+		if err != nil || len(poppedHiRaw) != exactHiBytes {
+			t.Fatalf("popped high-water byte length %d != exactHiBytes %d (err=%v)", len(poppedHiRaw), exactHiBytes, err)
+		}
+		if _, err := overHi.Next(t.Context()); !errors.IsCode(err, "slow-observer") {
+			t.Fatalf("expected 503 slow-observer at exactHiBytes-1 for monotonic sequence, got %v", err)
+		}
+	}
 }
 
 // ==================== 2. Views & Read-Time 15-Code Turn Projection ====================

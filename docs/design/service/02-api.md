@@ -88,4 +88,4 @@ export interface DirectiveInput {
 
 1. **首帧完整快照对齐**：建流首帧固定投递带物理 `commitSeq` 的 `snapshot`（含各对话 `model`、`effort?`、`activeHeadline` 与可选 `taskBoard` 摘要）。
 2. **内存增量预览与已提交记录严格区分**：`delta` 仅反映在途网络 `attempt` 的内存预览（带 `blockIndex` 与单调 `sequence`）；遭遇抢占、步内 `attempt_retry` 或崩溃时未提交预览作废，重连后以最新落盘 `snapshot` 为准。
-3. **统一有界缓冲与慢消费者断流（`503 slow-observer`）**：每个观察者共享同一有界缓冲预算——**最多 `128` 条待交付事件或 `1 MiB` 序列化字节**（已提交事件与瞬态预览共享同一上限）；超限时立即清空缓冲并以 `503 slow-observer`（`details: { constraint: 'observation', lastCommitSeq }`）显式结流，绝不反压核心写入或静默丢帧。
+3. **统一有界缓冲、事件过滤、无损合并与慢消费者断流（`503 slow-observer`）**：每个观察者共享同一有界缓冲预算——**默认最多 `128` 条待交付事件或 `1 MiB` 序列化字节**（可通过 `AgentServerOptions.watch` 与单次订阅 `WatchOptions` 在 `[1, 16_384]` 条与 `[1 KiB, 64 MiB]` 内配置，并支持订阅期 `includeTypes`/`excludeTypes` 19 类事件过滤及可选无损按对话流因果屏障 `coalesceDeltas`）；超限时立即清空缓冲并以 `503 slow-observer`（`details: { constraint: 'observation', lastCommitSeq }`）显式结流，绝不反压核心写入或静默丢弃已订阅事件。

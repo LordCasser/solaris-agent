@@ -143,6 +143,12 @@ const (
 	MaxPreviewChars               = observation.MaxPreviewChars
 	MaxWatchQueueItems            = observation.MaxWatchQueueItems
 	MaxWatchQueueBytes            = observation.MaxWatchQueueBytes
+	DefaultWatchQueueItems        = observation.DefaultWatchQueueItems
+	MinWatchQueueItems            = observation.MinWatchQueueItems
+	MaxConfiguredWatchQueueItems  = observation.MaxConfiguredWatchQueueItems
+	DefaultWatchQueueBytes        = observation.DefaultWatchQueueBytes
+	MinWatchQueueBytes            = observation.MinWatchQueueBytes
+	MaxConfiguredWatchQueueBytes  = observation.MaxConfiguredWatchQueueBytes
 	MaxWatchToolRawArgumentsBytes = observation.MaxWatchToolRawArgumentsBytes
 	MaxToolProgressSummaryChars   = observation.MaxToolProgressSummaryChars
 	MaxToolFactsByRefs            = observation.MaxToolFactsByRefs
@@ -733,6 +739,7 @@ type (
 	ImplementationStatus        = host.ImplementationStatus
 
 	WatchEvent              = observation.WatchEvent
+	WatchServerOptions      = observation.WatchServerOptions
 	ActivityView            = observation.ActivityView
 	ToolFact                = map[string]any
 	BranchRef               = observation.BranchRef

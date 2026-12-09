@@ -14,6 +14,7 @@ from ..observation.views import (
     project_conversation_activity,
     project_last_response,
 )
+from ..observation.watch import WatchOptions, WatchStream
 from ..records.conversation import load_conversation_messages
 from ..runtime.context.selection import UNSET_BINDING_FIELD
 from ..util.json_copy import clone
@@ -141,6 +142,27 @@ class ConversationHandle:
         return self._session.task_board(self.id)
 
     taskBoard = task_board
+
+    def watch(
+        self,
+        options: WatchOptions | dict[str, Any] | None = None,
+        *,
+        include_types: Sequence[str] | None = None,
+        exclude_types: Sequence[str] | None = None,
+        max_queue_items: int | None = None,
+        max_queue_bytes: int | None = None,
+        coalesce_deltas: bool | None = None,
+    ) -> WatchStream:
+        """Subscribe to a bounded ``WatchStream`` scoped strictly to this conversation."""
+        return self._session._watch_scoped(
+            options,
+            include_types=include_types,
+            exclude_types=exclude_types,
+            max_queue_items=max_queue_items,
+            max_queue_bytes=max_queue_bytes,
+            coalesce_deltas=coalesce_deltas,
+            scoped_conversation_id=self.id,
+        )
 
     def list_tools(
         self,

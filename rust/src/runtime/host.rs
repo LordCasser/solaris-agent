@@ -49,6 +49,12 @@ use crate::util::time::now;
 /// Sink boundary implemented by L5 `observation::watch::WatchHub` so L4 runtime commits and
 /// execution phases can emit watch events without depending upward on L5.
 pub(crate) trait WatchEventSink: Send + Sync {
+    fn has_subscribers(&self) -> bool {
+        true
+    }
+    fn has_subscribers_for(&self, _event_type: &str) -> bool {
+        true
+    }
     fn derive_commit_events(
         &self,
         prev_records: &BTreeMap<String, Value>,
@@ -342,6 +348,10 @@ impl SessionState {
     }
 
     fn derive_commit_events_locked(&mut self, changes: &[Value], next_seq: u64) -> Vec<Value> {
+        let fallback_reasons = std::mem::take(&mut self.pending_binding_fallback_reasons);
+        if !self.event_sink.has_subscribers() {
+            return Vec::new();
+        }
         let mut prev_attempt_statuses: HashMap<String, String> = HashMap::new();
         for ch in changes {
             if let Some(id) = ch.get("id").and_then(Value::as_str)
@@ -357,7 +367,6 @@ impl SessionState {
                 prev_attempt_statuses.insert(id.to_owned(), prev_st.to_owned());
             }
         }
-        let fallback_reasons = std::mem::take(&mut self.pending_binding_fallback_reasons);
         let snap = Arc::clone(&self.surface.read().unwrap_or_else(|e| e.into_inner()));
         self.event_sink.derive_commit_events(
             self.journal.working_set(),
@@ -921,6 +930,10 @@ impl SessionCore {
 
     pub(crate) fn notify_state_change(&self) {
         self.state_notify.notify_waiters();
+    }
+
+    pub(crate) fn has_watch_subscribers_for(&self, event_type: &str) -> bool {
+        self.event_sink.has_subscribers_for(event_type)
     }
 
     pub(crate) fn emit_watch(&self, event: Value) {

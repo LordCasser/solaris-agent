@@ -40,6 +40,7 @@ type AgentServer struct {
 	layout          *storage.ResolvedStorageLayout
 	storageOpts     storage.StorageOptions
 	bindingFallback surface.BindingFallbackPolicy
+	watchDefaults   observation.ResolvedWatchDefaults
 	skillLoader     *surface.SkillLoader
 	inFlightTools   *surface.InFlightToolTracker
 
@@ -112,6 +113,11 @@ func CreateAgentServer(ctx context.Context, opts AgentServerOptions) (*AgentServ
 		rawStorage = *opts.Storage
 	}
 	layout, err := storage.ValidateAndResolveStorage(opts.DataDir, rawStorage)
+	if err != nil {
+		return nil, err
+	}
+
+	watchDefaults, err := observation.ValidateAndResolveWatchServerOptions(opts.Watch)
 	if err != nil {
 		return nil, err
 	}
@@ -302,6 +308,7 @@ func CreateAgentServer(ctx context.Context, opts AgentServerOptions) (*AgentServ
 		layout:               layout,
 		storageOpts:          resolvedStorageCopy,
 		bindingFallback:      bindingFallback,
+		watchDefaults:        watchDefaults,
 		skillLoader:          opts.SkillLoader,
 		inFlightTools:        surface.NewInFlightToolTracker(),
 		resolveCredential:    opts.ResolveCredential,
@@ -421,6 +428,7 @@ func (s *AgentServer) openJournalAndBuildSession(
 	sess, err := session.NewSession(session.SessionConfig{
 		Core:          core,
 		WatchHub:      hub,
+		WatchDefaults: s.watchDefaults,
 		OnInteraction: s.onInteraction,
 		OnClosing:     onClosing,
 		OnClosed:      onClosed,
@@ -782,7 +790,7 @@ func (s *AgentServer) CreateSession(ctx context.Context, opts CreateSessionOptio
 		}); cErr != nil {
 			return cErr
 		}
-		st.WatchSink = hub
+		core.SetWatchSinkLocked(st, hub)
 		_, rErr := core.RefreshImplementationInfoLocked(st)
 		return rErr
 	})
@@ -795,6 +803,7 @@ func (s *AgentServer) CreateSession(ctx context.Context, opts CreateSessionOptio
 	sess, err := session.NewSession(session.SessionConfig{
 		Core:          core,
 		WatchHub:      hub,
+		WatchDefaults: s.watchDefaults,
 		OnInteraction: s.onInteraction,
 		OnClosing:     onClosing,
 		OnClosed:      onClosed,

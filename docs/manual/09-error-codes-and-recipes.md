@@ -47,7 +47,7 @@
 | `turn-duration-exceeded` / `tool-timeout` / `ask-user-timed-out` / `approval-timed-out` | `408` | 单轮时间、单工具看门狗或 HITL 超时 |
 | `session-token-quota-reached` / `queue-full` / `turn-step-limit` / `turn-model-limit` / `turn-tool-limit` / `background-capacity` | `429` | `paused(quota_paused)` 未提额调用 `resume`/`resumeAll`/唤醒性 `directive`（`{ limit, actual }`），或排队输入、单轮软预算、后台任务容量达上限 |
 | `cancelled` | `499` | 操作被取消（三语言统一 HTTP `499`） |
-| `slow-observer` / `artifact-unavailable` / `loader-closed` / `usage-overflow` | `503` | `WatchStream` 超 `128` 条 / `1 MiB` 结流；自有产物缺失/符号链接/SHA-256 篡改；对已关闭 `SkillLoader` 调 `reload()`；用量安全整数求和超过 `2^53 - 1` |
+| `slow-observer` / `artifact-unavailable` / `loader-closed` / `usage-overflow` | `503` | `WatchStream` 超有效缓冲上限（默认 `128` 条 / `1 MiB`，可配置）结流；自有产物缺失/符号链接/SHA-256 篡改；对已关闭 `SkillLoader` 调 `reload()`；用量安全整数求和超过 `2^53 - 1` |
 | `tool-disabled` / `tool-changed`（工具 `isError: true` 回执码） | — | 3 点执行前复检拦截中途禁用/热删（`tool-disabled`）或 Schema 指纹漂移（`tool-changed`），零宿主调用并反馈模型 |
 
 ---

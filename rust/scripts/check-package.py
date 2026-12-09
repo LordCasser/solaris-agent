@@ -90,6 +90,7 @@ REQUIRED_ENTRIES = (
     "tests/v0_20_0_pre_1_0_api_freeze.rs",
     "tests/v1_0_0_review_regressions.rs",
     "tests/v1_1_0_upstream_error_diagnostics.rs",
+    "tests/v1_2_0_watch_decoupling_and_config.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -146,11 +147,15 @@ use solaris_agent::{
     CreateConversationOptions, CreateSessionOptions, CustomProxyConfig,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
     DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    DEFAULT_WATCH_QUEUE_BYTES, DEFAULT_WATCH_QUEUE_ITEMS,
     DefaultProtocol, DelegationOptions, DirectiveBehavior, DirectiveOptions,
     DiscoverSkillsOptions, ERROR_CONTENT_MAX_BYTES, EffectiveOverrideScope, Error,
     ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, InspectorSessionView,
-    KnowledgeOptions, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_CONTEXT_RATIO,
-    MIN_BATCH_PER_CALL_OUTPUT_BYTES, MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, MIN_TOOL_OUTPUT_BYTES,
+    KnowledgeOptions, MAX_CONFIGURED_WATCH_QUEUE_BYTES, MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_CONTEXT_RATIO, MAX_WATCH_QUEUE_BYTES,
+    MAX_WATCH_QUEUE_ITEMS, MIN_BATCH_PER_CALL_OUTPUT_BYTES,
+    MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, MIN_TOOL_OUTPUT_BYTES, MIN_WATCH_QUEUE_BYTES,
+    MIN_WATCH_QUEUE_ITEMS,
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
     MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelCapabilitySummary,
     ModelDefaultsSnapshot, ModelRetryOptions, ModelStream, OverrideScope,
@@ -167,7 +172,8 @@ use solaris_agent::{
     TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions,
     ToolFactsByRefsResult, ToolFactsOptions, ToolGroupUpdate, ToolListFilter, ToolOptions,
     ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
-    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, UsageQuery, create_agent_server,
+    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, UsageQuery, WATCH_EVENT_TYPES,
+    WatchOptions, WatchServerOptions, WatchStream, create_agent_server,
     define_profile, define_tool, discover_skills, is_reserved_tool_name, parse_skill_dir,
     parse_skill_markdown, resolve_single_tool_output_limit, resolve_tool_output_limit,
 };
@@ -1105,7 +1111,43 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
         BindingFallbackPolicy::custom(|_| BindingFallbackDecision::fallback()),
     );
     let _opts_with_fb = AgentServerOptions::new(v17_dir.path(), vec![], vec![])
-        .with_binding_fallback(BindingFallbackPolicy::Strict);
+        .with_binding_fallback(BindingFallbackPolicy::Strict)
+        .with_watch(
+            WatchServerOptions::new()
+                .with_max_queue_items(256)
+                .with_max_queue_bytes(2_097_152)
+                .with_coalesce_deltas(true),
+        );
+    // v1.2.0 (`session-service@1.2.0`) WatchStream decoupling & bounded configuration exports smoke check
+    assert_eq!(WATCH_EVENT_TYPES.len(), 19);
+    assert_eq!(DEFAULT_WATCH_QUEUE_ITEMS, 128);
+    assert_eq!(MIN_WATCH_QUEUE_ITEMS, 1);
+    assert_eq!(MAX_CONFIGURED_WATCH_QUEUE_ITEMS, 16_384);
+    assert_eq!(DEFAULT_WATCH_QUEUE_BYTES, 1_048_576);
+    assert_eq!(MIN_WATCH_QUEUE_BYTES, 1_024);
+    assert_eq!(MAX_CONFIGURED_WATCH_QUEUE_BYTES, 67_108_864);
+    assert_eq!(MAX_WATCH_QUEUE_ITEMS, 128);
+    assert_eq!(MAX_WATCH_QUEUE_BYTES, 1_048_576);
+    let mut w_filtered: WatchStream = v17_sess
+        .watch_with(
+            WatchOptions::new()
+                .with_exclude_types(["delta"])
+                .with_max_queue_items(32)
+                .with_max_queue_bytes(65_536)
+                .with_coalesce_deltas(true),
+        )
+        .unwrap();
+    assert_eq!(w_filtered.next().await.unwrap().unwrap()["type"], json!("snapshot"));
+    drop(w_filtered);
+    let mut w_conv: WatchStream = v17_sess.conversation("main").unwrap().watch().unwrap();
+    assert_eq!(w_conv.next().await.unwrap().unwrap()["type"], json!("snapshot"));
+    drop(w_conv);
+    let w_conv_no_snap = v17_sess
+        .conversation("main")
+        .unwrap()
+        .watch_with(WatchOptions::new().with_exclude_types(["snapshot"]))
+        .unwrap();
+    drop(w_conv_no_snap);
     v17_sess.close().await;
     v17_srv.close().await;
     assert!(v17_srv.is_closed());

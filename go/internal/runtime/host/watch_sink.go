@@ -25,6 +25,8 @@ import (
 type WatchEventSink interface {
 	EmitFromCommit(batch *storage.CommitBatch, prevState WatchCommitSnapshot, nextState WatchCommitSnapshot)
 	EmitTransient(event map[string]any)
+	HasSubscribers() bool
+	HasSubscribersFor(eventType string) bool
 	Close()
 }
 

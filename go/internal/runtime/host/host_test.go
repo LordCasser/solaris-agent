@@ -49,6 +49,10 @@ func (s *recordingWatchSink) EmitTransient(event map[string]any) {
 	s.mu.Unlock()
 }
 
+func (s *recordingWatchSink) HasSubscribers() bool { return true }
+
+func (s *recordingWatchSink) HasSubscribersFor(string) bool { return true }
+
 func (s *recordingWatchSink) Close() {
 	s.mu.Lock()
 	s.closeCount++

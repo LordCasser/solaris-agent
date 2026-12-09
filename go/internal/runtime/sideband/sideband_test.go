@@ -71,6 +71,10 @@ func (s *recordingWatchSink) EmitTransient(ev map[string]any) {
 	s.mu.Unlock()
 }
 
+func (s *recordingWatchSink) HasSubscribers() bool { return true }
+
+func (s *recordingWatchSink) HasSubscribersFor(string) bool { return true }
+
 func (s *recordingWatchSink) Close() {}
 
 func (s *recordingWatchSink) snapshotOrdered() []orderedWatchEvent {

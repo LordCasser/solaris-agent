@@ -163,7 +163,7 @@ class ScriptProtocol:
 
 
 def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "1.1.1"
+    assert __version__ == "1.2.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
     assert VALIDATION_FAMILY == "journal-v7-meta"
@@ -175,10 +175,10 @@ def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.1.1"
+    assert pyproject["project"]["version"] == "1.2.0"
     assert pyproject["project"]["dependencies"] == []
     uv_lock = (py_root / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "1.1.1"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "1.2.0"' in uv_lock
     assert not (py_root / "src" / "solaris_agent" / "records" / "synthetic.py").exists()
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)

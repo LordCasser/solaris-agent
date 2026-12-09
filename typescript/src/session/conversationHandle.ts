@@ -12,6 +12,7 @@ import type {
   MessagesPage,
   MessageSummaryPage,
 } from '../observation/views.js';
+import type { ConversationWatchOptions, WatchStream } from '../observation/watch.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
 import {
   loadConversationMessages,
@@ -74,6 +75,7 @@ export type ConversationHandle = {
   rawMessages(): StoredMessage[];
   turns(): TurnListEntry[];
   activity(): ActivityView;
+  watch(options?: ConversationWatchOptions): WatchStream;
   taskBoard(): TaskBoardRecord | null;
   contextBudget(): ContextBudgetSnapshot;
   context(): ContextView;
@@ -112,6 +114,7 @@ export type ConversationHandleContext = {
   ): ToolFactsByRefsResult;
   turns(conversationId: string): TurnListEntry[];
   activity(conversationId: string): ActivityView;
+  watch(conversationId: string, options?: ConversationWatchOptions): WatchStream;
   taskBoard(conversationId: string): TaskBoardRecord | null;
   context(conversationId: string): ContextView;
   listTools(conversationId: string, filter?: ListToolsFilter): SessionToolView[];
@@ -161,6 +164,7 @@ export function createConversationHandle(
     },
     turns: () => ctx.turns(conversationId),
     activity: () => ctx.activity(conversationId),
+    watch: options => ctx.watch(conversationId, options),
     taskBoard: () => ctx.taskBoard(conversationId),
     contextBudget: () => {
       ctx.requireOpen();

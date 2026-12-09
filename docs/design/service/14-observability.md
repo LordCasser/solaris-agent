@@ -15,7 +15,7 @@ SDK 提供零直读日志、零副作用的完整只读轨迹 API（业务访问
 | `artifactSource(ref)` / `readArtifact(ref, opts?)` | 零盘读附件溯源（含 `message_image(role: "event")` 与 8 级确定性 CAS 决胜序）及验签 UTF-8 安全字节切片（附 `source`） | 仅按需读取指定附件切片，发现哈希失配立即报 `503 corrupt-session` |
 | `server.listTools()` / `session.listTools()` / `activity()` / `taskBoard()` | 6 态实时工具视图（含决定层覆盖作用域）、实时活动快照（含 `model` / `effort?` / `activeHeadline` / `pendingInteractions` / `taskBoard` 摘要）与任务黑板全量快照 | 仅展示有界摘要，不内联大体积参数或原始证据全文 |
 | `response(ref)` / `context()` / `contextBudget(ref?)` / `usage(filter?)` | 已提交模型响应、实时/冻结窗口预算与三语言齐平 `usage-statistics@1.0.0`（含 7 字段 `cache` 与 `503 usage-overflow`） | 未提交完整响应报 `404 response-not-found`；只读查询零日志写入 |
-| `watch(scope?)` | 18 类事件族实时有界观察流（`snapshot`、`delta`、`turn_*`、`conversation_state`、`conversation_binding`、`tool`、`tool_progress`、`usage`、`attempt_retry`、`interaction`、`task_board`、`compaction_*`、`tools_changed`、`skills_changed`） | `128` 条或 `1 MiB` 共享上限，慢消费端以 `503 slow-observer` 显式结流 |
+| `watch(options?)` | 18 类事件族（19 个判别值）实时有界观察流，支持 `conversationId`、`includeTypes`/`excludeTypes`、`coalesceDeltas` 与有界队列覆盖 | 默认 `128` 条或 `1 MiB`（可经 `AgentServerOptions.watch` / `WatchOptions` 在 `[1, 16_384]` 条与 `[1 KiB, 64 MiB]` 内配置），慢消费端以 `503 slow-observer` 显式结流 |
 
 ### 完整诊断轨迹导出的冷只读红线
 

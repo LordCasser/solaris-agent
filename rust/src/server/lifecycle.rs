@@ -265,6 +265,7 @@ impl Drop for PendingOpenGuard {
 pub(super) struct SessionBuildContext {
     pub(super) surface: Arc<std::sync::RwLock<Arc<crate::surface::HostSurfaceSnapshot>>>,
     pub(super) binding_fallback: Arc<crate::surface::BindingFallbackPolicy>,
+    pub(super) watch: crate::observation::watch::WatchServerOptions,
     pub(super) in_flight_tools: Arc<crate::surface::InFlightToolTracker>,
     pub(super) resolve_credential: crate::session::CredentialResolverFn,
     pub(super) resolve_spawn: Option<crate::definitions::ResolveSpawnFn>,
@@ -337,6 +338,7 @@ impl SessionBuildContext {
             self.on_interaction.clone(),
             Some(on_closing),
             Some(on_close),
+            self.watch.clone(),
             is_cold_open,
         );
         Ok((session, registered))
@@ -471,6 +473,7 @@ impl AgentServer {
         SessionBuildContext {
             surface: Arc::clone(&self.surface),
             binding_fallback: Arc::clone(&self.binding_fallback),
+            watch: self.watch.clone(),
             in_flight_tools: Arc::clone(&self.in_flight_tools),
             resolve_credential: Arc::clone(&self.resolve_credential),
             resolve_spawn: self.resolve_spawn.clone(),

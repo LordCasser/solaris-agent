@@ -494,17 +494,18 @@ async def execute_sampling_step(
                     bidx = fallback_block_index
                 had_delta = True
                 delta_seq += 1
-                host.emit_watch({
-                    "type": "delta",
-                    "conversationId": cid,
-                    "turnId": turn_id,
-                    "requestRef": req_ref,
-                    "attempt": _num,
-                    "kind": kind,
-                    "blockIndex": bidx,
-                    "text": text,
-                    "sequence": delta_seq,
-                })
+                if host.has_watch_subscribers_for("delta"):
+                    host.emit_watch({
+                        "type": "delta",
+                        "conversationId": cid,
+                        "turnId": turn_id,
+                        "requestRef": req_ref,
+                        "attempt": _num,
+                        "kind": kind,
+                        "blockIndex": bidx,
+                        "text": text,
+                        "sequence": delta_seq,
+                    })
             elif etype == "usage":
                 if isinstance(ev.get("usage"), dict):
                     stream_usage.update(ev["usage"])

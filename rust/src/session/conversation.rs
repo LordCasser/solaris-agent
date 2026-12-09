@@ -16,6 +16,7 @@ use crate::observation::indexed::{
     project_tool_facts_by_refs,
 };
 use crate::observation::views::project_conversation_activity;
+use crate::observation::watch::{WatchOptions, WatchStream};
 use crate::records::attempt::UsageQuery;
 use crate::records::conversation::ConversationToolPool;
 use crate::runtime::execution::compaction::CompactOptions;
@@ -243,6 +244,18 @@ impl ConversationHandle {
 
     pub fn list_tools(&self, filter: Option<ToolListFilter>) -> Result<Vec<SessionToolEntry>> {
         self.session.list_tools(Some(&self.id), filter)
+    }
+
+    /// Subscribe to bounded live events scoped strictly to this conversation (inheriting server defaults).
+    pub fn watch(&self) -> Result<WatchStream> {
+        self.watch_with(WatchOptions::default())
+    }
+
+    /// Subscribe to bounded live events scoped strictly to this conversation with custom filter,
+    /// coalescing, and queue budget options.
+    pub fn watch_with(&self, mut options: WatchOptions) -> Result<WatchStream> {
+        options.conversation_id = Some(self.id.clone());
+        self.session.watch_with(options)
     }
 
     pub async fn submit(&self, content: &str, request_id: Option<&str>) -> Result<Value> {

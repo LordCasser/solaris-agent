@@ -51,7 +51,7 @@ def _detect_module_version() -> str:
         )
         if match:
             return match.group(1)
-    return "v1.1.1"
+    return "v1.2.0"
 
 
 def _isolated_go_env() -> dict[str, str]:
@@ -192,6 +192,10 @@ func buildServer(ctx context.Context, dataDir string, proto solarisagent.Protoco
 	})
 	must(err, "DefineProfile")
 
+	watchItems := 256
+	watchBytes := 2_097_152
+	coalesceTrue := true
+
 	srv, err := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
 		DataDir: dataDir,
 		Providers: []map[string]any{
@@ -218,6 +222,11 @@ func buildServer(ctx context.Context, dataDir string, proto solarisagent.Protoco
 			return "sk-consumer-test", nil
 		},
 		Protocol: proto,
+		Watch: &solarisagent.WatchServerOptions{
+			MaxQueueItems:  &watchItems,
+			MaxQueueBytes:  &watchBytes,
+			CoalesceDeltas: &coalesceTrue,
+		},
 	})
 	must(err, "CreateAgentServer")
 	return srv
@@ -227,13 +236,20 @@ func main() {
 	ctx := context.Background()
 	check(solarisagent.SessionSchemaVersion == 7, "SessionSchemaVersion must equal 7")
 	check(solarisagent.NewDefaultProtocol().ProxyConfig().Mode == solarisagent.ProxyNone, "default proxy must be none")
+	check(solarisagent.DefaultWatchQueueItems == 128, "DefaultWatchQueueItems must equal 128")
+	check(solarisagent.MinWatchQueueItems == 1, "MinWatchQueueItems must equal 1")
+	check(solarisagent.MaxConfiguredWatchQueueItems == 16_384, "MaxConfiguredWatchQueueItems must equal 16384")
+	check(solarisagent.DefaultWatchQueueBytes == 1_048_576, "DefaultWatchQueueBytes must equal 1048576")
+	check(solarisagent.MinWatchQueueBytes == 1_024, "MinWatchQueueBytes must equal 1024")
+	check(solarisagent.MaxConfiguredWatchQueueBytes == 67_108_864, "MaxConfiguredWatchQueueBytes must equal 67108864")
+	check(len(solarisagent.AllWatchEventTypes) == 19, "AllWatchEventTypes must have 19 discriminants")
 
 	tmpDir, err := os.MkdirTemp("", "solaris-go-core-data-*")
 	must(err, "MkdirTemp")
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	dataDir := filepath.Join(tmpDir, "data")
 
-	// 1. Live lifecycle: CreateAgentServer -> CreateSession -> Watch -> Submit -> WhenIdle -> InspectSession -> Close.
+	// 1. Live lifecycle: CreateAgentServer -> CreateSession -> Watch (Session & ConversationHandle) -> Submit -> WhenIdle -> InspectSession -> Close.
 	proto1 := &scriptedProtocol{reply: "out-of-tree-core-ok"}
 	srv1 := buildServer(ctx, dataDir, proto1)
 
@@ -243,7 +259,9 @@ func main() {
 	})
 	must(err, "CreateSession")
 
-	watch, err := sess.Watch(ctx, solarisagent.WatchOptions{})
+	watch, err := sess.Watch(ctx, solarisagent.WatchOptions{
+		ExcludeTypes: []string{solarisagent.WatchEventTypeDelta},
+	})
 	must(err, "Session.Watch")
 	firstEv, err := watch.Next(ctx)
 	must(err, "WatchStream.Next(snapshot)")
@@ -252,6 +270,17 @@ func main() {
 	fg, err := sess.Conversations().Foreground()
 	must(err, "Conversations.Foreground")
 	check(fg.ID() == solarisagent.RootConversationID, "foreground must be root conversation")
+
+	subItems := 64
+	subBytes := 65_536
+	coalesceFalse := false
+	convWatch, err := fg.Watch(ctx, solarisagent.WatchOptions{
+		IncludeTypes:   []string{solarisagent.WatchEventTypeDelta, solarisagent.WatchEventTypeTurnCompleted},
+		MaxQueueItems:  &subItems,
+		MaxQueueBytes:  &subBytes,
+		CoalesceDeltas: &coalesceFalse,
+	})
+	must(err, "ConversationHandle.Watch")
 
 	subRes, err := fg.Submit(ctx, "hello out-of-tree", solarisagent.SubmitOptions{
 		RequestID: "req-core-1",
@@ -264,6 +293,7 @@ func main() {
 	sawCompleted := false
 	for ev, err := range watch.Events(ctx) {
 		must(err, "WatchStream.Events")
+		check(ev["type"] != solarisagent.WatchEventTypeDelta, "ExcludeTypes:[delta] must not deliver delta")
 		if ev["type"] == solarisagent.WatchEventTypeTurnCompleted {
 			sawCompleted = true
 			break
@@ -271,6 +301,22 @@ func main() {
 	}
 	check(sawCompleted, "WatchStream must deliver turn_completed")
 	must(watch.Close(), "WatchStream.Close")
+
+	sawConvDelta := false
+	sawConvCompleted := false
+	for ev, err := range convWatch.Events(ctx) {
+		must(err, "ConversationHandle.Watch.Events")
+		check(ev["type"] != solarisagent.WatchEventTypeSnapshot, "IncludeTypes without snapshot must skip frame 0")
+		if ev["type"] == solarisagent.WatchEventTypeDelta {
+			sawConvDelta = true
+		}
+		if ev["type"] == solarisagent.WatchEventTypeTurnCompleted {
+			sawConvCompleted = true
+			break
+		}
+	}
+	check(sawConvDelta && sawConvCompleted, "ConversationHandle.Watch must deliver delta and turn_completed")
+	must(convWatch.Close(), "ConversationHandle.Watch.Close")
 
 	ins, err := srv1.InspectSession(ctx, "consumer-s1")
 	must(err, "InspectSession")

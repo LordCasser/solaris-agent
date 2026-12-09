@@ -76,7 +76,9 @@ class ConversationTurnDriver:
         if self._phase == new_phase:
             return
         self._phase = new_phase
-        if getattr(self.host, "_closed", False):
+        if getattr(self.host, "_closed", False) or not self.host.has_watch_subscribers_for(
+            "conversation_state"
+        ):
             return
         conv = self.host.get_conversation(self.cid)
         if conv is not None:

@@ -33,7 +33,7 @@ const (
 	DefaultClientName = "solaris-agent"
 
 	// DefaultClientVersion is the default MCP client implementation version sent during initialize.
-	DefaultClientVersion = "1.1.1"
+	DefaultClientVersion = "1.2.0"
 )
 
 // StdioServerConfig configures a stdio MCP subprocess connection opened via ConnectStdio.

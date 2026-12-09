@@ -1,6 +1,6 @@
 # session-service Specification
 
-共同 Schema：`session-service@1.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
+共同 Schema：`session-service@1.2.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
 
 ## Purpose
 为调用方提供具有稳定身份、可持久接纳和可重新查询的服务入口，使业务处理独立于原网络连接，并在取消、配置热更新及进程重启时保持明确的结果和恢复边界。
@@ -274,8 +274,8 @@ SDK SHALL 通过统一的 `Session` 入口区分 `createSession`、`openSession`
 - **THEN** 进行中的轮次保持 Turn-Start 锁定的 `HostSurfaceSnapshot` 与已冻结历史请求不变（动态工具组在下次 `BoundaryCommit` 生效），新一轮接纳时自动采用更新后的内存快照
 
 ### Requirement: Session 活动投影与范围观察
-`Session` SHALL 提供同步活动快照查询与统一的有界事件流订阅 `watch`，支持按整会话或指定 `conversationId` 过滤观察以下 **18 类事件族**，且观察读取无需传入任何业务主体鉴权参数：
-1. 订阅建立首帧立即推送当前已提交边界 `commitSeq` 的 `snapshot` 活动快照（其中每个对话活动项包含 `model: string`、非空生效推理强度时的可选 `effort?: string`、`activeHeadline: string | null` 及可选 `taskBoard` 进度计数摘要）；
+`Session`（及各语言对齐的 `ConversationHandle`）SHALL 提供同步活动快照查询与统一的有界事件流订阅 `watch`，支持按整会话或指定 `conversationId` 范围，以及按 **19 个规范事件类型判别值**（`snapshot`、`activity`、`delta`、`turn_started`、`turn_completed`、`turn_failed`、`turn_cancelled`、`conversation_state`、`conversation_binding`、`tool`、`usage`、`attempt_retry`、`tool_progress`、`interaction`、`task_board`、`compaction_started`、`compaction_settled`、`tools_changed`、`skills_changed`）通过互斥的 `includeTypes` / `excludeTypes` 过滤观察以下 **18 类事件族**，且观察读取无需传入任何业务主体鉴权参数：
+1. 订阅建立首帧：若当前事件过滤允许 `snapshot`（默认及未排除 `snapshot` 情形），立即推送当前已提交边界 `commitSeq` 的 `snapshot` 活动快照（其中每个对话活动项包含 `model: string`、非空生效推理强度时的可选 `effort?: string`、`activeHeadline: string | null` 及可选 `taskBoard` 进度计数摘要）；若 `snapshot` 被 `excludeTypes` 排除或未包含在 `includeTypes` 中，则跳过首帧快照投影与入队，但对显式传入的 `conversationId` 仍 MUST 校验存在性（不存在报 `404 conversation-not-found`）；
 2. 模型流式采样期间推送瞬态增量预览 `delta`（三语言统一携带 `{ type: "delta", conversationId, turnId, requestRef, attempt, kind: "text" | "reasoning", blockIndex, text, sequence }`，每次尝试 `sequence` 从 `1` 递增；自定义协议省略 `blockIndex` 时运行时按同尝试 `(lastKind, blockIndex)` 自动补齐非负整数，忽略空文本分片）；
 3. 持久边界提交时推送轮次事件（`turn_started`、`turn_completed`、`turn_failed`［三语言统一在顶层透出经白名单净化的可选 `details` 且缺省时省略非 `null`，Python/Rust 同时保留 `error.details`］、`turn_cancelled`）、对话状态与 11 相位跃迁（`conversation_state`）、**第 18 类事件对话绑定变更（`conversation_binding`）**、工具状态变更（`tool`）、步级模型用量事件（`usage`）、人工交互单变更（`interaction`）以及对话任务黑板变更（`task_board`，携带 `{ type: "task_board", conversationId, commitSeq, rev, activeHeadline, summary, items }`）：
    - **第 18 类事件 `conversation_binding`（实时绑定变更）**：凡持久提交实际改变了已存在对话（非新创建对话）的有效绑定三元组 `(effectiveModel, effectiveEffort, effectiveMaxOutputTokens)`（覆盖 `conversations.configure()` 立即生效、`BoundaryCommit` 吸收排队配置、`directive()` 改绑定、`followUp` 纯配置排空，以及由 `bindingFallback` 触发的自动回落写回［`directive`/`configure`/`BoundaryCommit`/`drainNextFollowUp`/`rewind`/`rebind`］），MUST 派生推送 1 条 `{ type: "conversation_binding", commitSeq, conversationId, model, effort?, maxOutputTokens?, changedFields, fallbackReason? }`（`changedFields` 为按 ASCII 升序排列的非空子集 `["effort" | "maxOutputTokens" | "model"]`；`effort` 与 `maxOutputTokens` 为 `null` 或未设置时省略；仅当本次变更由 `bindingFallback` 触发时附带可选 `fallbackReason: "effort-unsupported" | "model-unavailable"`，非回落变更省略该键；不复用 `conversation_state`）；
@@ -284,7 +284,7 @@ SDK SHALL 通过统一的 `Session` 入口区分 `createSession`、`openSession`
 4. 领域工具调用 `report_progress` 时推送有界瞬态进度 `tool_progress`，成对推送 `compaction_started` 与 `compaction_settled`（统一封闭 `status` 与 `reason` 词表，包含 `'compaction-input-too-large'`），以及第 17 类瞬态重试通知 **`attempt_retry`**；
 5. 对话有效工具池因 `server.updateSurface` 或 `session.setOverrides` 发生实质变化时，按对话推送有界瞬态事件 `tools_changed`；
 6. 对话有效可见技能集（`liveCatalog ∩ profileAllowed`）因 `server.updateSurface` 或 `SkillLoader` 重载发生规范描述符变化时，按受影响未关闭对话推送有界瞬态事件 **`skills_changed`**；
-7. 消费端落后超出有界观察缓冲（最多 128 条或 1 MiB）时，观察流 MUST 清空未交付缓冲并以结构化错误 `slow-observer`（503，携带 `details: { constraint: "observation", lastCommitSeq }`）显式结流，严禁静默丢弃事件；会话正常关闭或静止删除时清空缓冲并干净结束流。
+7. 消费端落后超出有效有界观察缓冲（默认最多 `128` 条或 `1 MiB`，可经 `AgentServerOptions.watch` 与单次订阅 `WatchOptions` 在硬边界 `[1, 16_384]` 条与 `[1 KiB, 64 MiB]` 内配置，并支持可选无损按对话流因果屏障合并 `coalesceDeltas`［默认 `false`］）时，观察流 MUST 清空未交付缓冲并以结构化错误 `slow-observer`（503，携带 `details: { constraint: "observation", lastCommitSeq }`）显式结流，严禁静默丢弃已订阅事件；会话正常关闭或静止删除时清空缓冲并干净结束流。
 
 #### Scenario: 按指定 conversationId 订阅子对话实时活动
 - **WHEN** 根对话派生子对话 `C1` 并并发执行带 `report_progress` 的领域工具（及可选 `task_board` 更新），宿主以 `conversationId: 'C1'` 订阅 `watch`，随后调用 `conversations.configure('C1', { model: 'p/m2', effort: 'low' })`
@@ -316,23 +316,37 @@ SDK SHALL 通过统一的 `Session` 入口区分 `createSession`、`openSession`
 
 ### Requirement: 观察缓冲有界且结束后可续订
 
-观察 SHALL 使用有界缓冲，不因消费端落后而无限保留。缓冲预算 SHALL 同时约束待交付的已提交通知与本地预览唤醒，二者共用同一上限且计数口径一致（最多 128 条待交付项、序列化事件合计 1 MiB）。超出预算时服务 SHALL 结束该观察并返回 `slow-observer`（503），丢弃未交付缓冲，不阻塞写入方、不改变 session 执行。
+观察 SHALL 使用有界缓冲，不因消费端落后而无限保留。缓冲预算 SHALL 同时约束待交付的已提交通知与本地预览唤醒，二者共用同一上限且计数口径一致（默认最多 `128` 条待交付项、序列化事件合计 `1 MiB`）。超出预算时服务 SHALL 结束该观察并返回 `slow-observer`（503），丢弃未交付缓冲，不阻塞写入方、不改变 session 执行。
 
-结束观察的错误 SHALL 携带 `details:{constraint:"observation", lastCommitSeq}`，标明该观察实际交付到的提交边界；`lastCommitSeq` 是调用方有权获知的既有事实，不引入新账本。
+在 `session-service@1.2.0` 中，观察缓冲与订阅解耦 SHALL 支持以下完全后向兼容（零值/省略行为与 `1.1.x` 一致、不影响 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7）的配置与合并语义：
+- **两级有界配置与校验**：
+  - `AgentServerOptions.watch` 仅承载进程级传输与背压默认参数：`maxQueueItems`（默认 `128`，硬范围 `1..=16_384`）、`maxQueueBytes`（默认 `1_048_576`［1 MiB］，硬范围 `1_024..=67_108_864`［1 KiB..=64 MiB］）与 `coalesceDeltas`（默认 `false`），在 `createAgentServer` 触碰磁盘、加锁、连接 MCP 或绑定 `SkillLoader` 前同步校验，非法值或未知键报 `400 invalid-server-config`；该配置为纯运行态默认项，不随 `updateSurface` 热更。
+  - 单次订阅 `WatchOptions`（`Session.watch` 与 `ConversationHandle.watch`）支持可选 `includeTypes` / `excludeTypes`、`maxQueueItems`、`maxQueueBytes` 与 `coalesceDeltas`（解析优先级：`subscription ?? serverDefault ?? sdkDefault`，显式 `false` 覆盖服务端 `true`）；非法值、未知键、同时指定 `includeTypes` 与 `excludeTypes`、空 `includeTypes`、未知事件判别值或排除全部 19 类事件的 `excludeTypes` 均报 `400 invalid-input`；`"activity"` 在四语言过滤器中统一合法（重复项自动去重）。
+  - 零订阅者订阅 `delta` 时，运行时 SHOULD 经无锁类型位掩码跳过 `delta` 事件构造与锁竞争，但采样层 MUST 继续维护 `deltaTracker` 与 `hadDelta` 语义，保证流中重试与 `attempt_retry.hadDelta` 不受观察订阅影响。
+- **可选无损按对话流因果屏障 `delta` 合并（`coalesceDeltas: true`）**：
+  - 当队列中存在某 `conversationId` 尚未出队的合法 `delta`（无 `commitSeq`、非空 `conversationId`/`requestRef`、`attempt >= 1`、`kind ∈ {"text", "reasoning"}`、非负整数 `blockIndex`、字符串 `text`），且其后队列内未插入该 `conversationId` 的任何其他事件或会话级无 `conversationId` 事件（如 `snapshot`/会话级 `activity`），新到达且具有完全相同六元组 `(conversationId, turnId, requestRef, attempt, kind, blockIndex)` 的 `delta` SHALL 就地无损拼接 `text` 并将 `sequence` 更新为最新值；任何同对话非合并事件或会话级事件立即清除对应因果屏障，出队后绝不原地篡改已交付事件。
+  - 合并判断先于条目上限校验（不增加槽位），且 MUST 在修改队列项前按新分片 UTF-8 JSON 字节增量校验 `queuedBytes + addedBytes <= maxQueueBytes`；超限则不修改原队列项、清空队列并以 `503 slow-observer` 结流。
+- **首帧 `snapshot` 与统一 `lastCommitSeq` 不变量**：
+  - 首帧 `snapshot` 在被过滤允许时无条件入队（即使单帧体积大于较小的 `maxQueueBytes`），后续事件入队严格校验 `count < maxQueueItems` 与 `queuedBytes + evBytes <= maxQueueBytes`。
+  - 结束观察的错误 SHALL 携带 `details:{constraint:"observation", lastCommitSeq}`，标明该观察**实际交付**到的提交边界：`lastCommitSeq` 初始为 `0`，仅在消费端通过 `next()`/`Next()` 成功接收携带 `commitSeq` 的事件后单调推进；未读缓冲帧（含未读 `snapshot`）与被过滤掉的提交事件均不推进 `lastCommitSeq`；`lastCommitSeq` 是调用方有权获知的既有事实，不引入新账本。
 
 观察不重放历史：续订按「活动观察连接断开并重连」从当前快照开始并交付之后的增量。因缓冲耗尽而结束的观察 SHALL 可按同一规则续订；调用方据 `lastCommitSeq` 与快照 `commitSeq` 判定缺口，并用既有有界读取入口（activity、消息分页、工具事实、InputView）补齐所需事实。SDK SHALL 不承诺逐条重放已丢弃的增量。
 
 #### Scenario: 消费端落后于写入
-- **WHEN** 观察者的待交付项超过 128 条或保留正文超过 1 MiB
+- **WHEN** 观察者的待交付项超过有效条目上限（默认 128 条）或保留正文超过有效字节上限（默认 1 MiB）
 - **THEN** 该观察以 `slow-observer` 结束，`details.lastCommitSeq` 为其已交付边界；写入方与 session 执行不受影响
 
 #### Scenario: 缓冲耗尽后续订
 - **WHEN** 调用方以同一 scope 在 `slow-observer` 之后重新观察
-- **THEN** 服务先交付当前快照，再交付该时点之后的新增量；不重放已丢弃的增量，也不重复执行任何工作
+- **THEN** 服务先交付当前快照（若未被过滤排除），再交付该时点之后的新增量；不重放已丢弃的增量，也不重复执行任何工作
 
 #### Scenario: 预览唤醒计入同一预算
 - **WHEN** 观察者在同一观察中同时接收已提交通知与模型增量预览
-- **THEN** 两类待交付项计入同一 128 条上限，不各自拥有独立预算
+- **THEN** 两类待交付项计入同一有效队列上限，不各自拥有独立预算
+
+#### Scenario: 排除 delta 与多子代理交错开启 coalesceDeltas 及两级有界配置校验
+- **WHEN** 用例 A：宿主以 `excludeTypes: ["delta"]` 订阅多子代理并发流式与流中重试场景；用例 B：宿主在 `AgentServerOptions.watch` 配置 `{ maxQueueItems: 512, maxQueueBytes: 4194304, coalesceDeltas: true }`，并通过单订阅 `WatchOptions` 覆盖 `{ maxQueueItems: 16, coalesceDeltas: true }` 观测 4 个并发子代理交错流式与 `usage`/`attempt_retry`/`turn_completed`，另一订阅传 `coalesceDeltas: false` 与较小 `maxQueueBytes`；用例 C：分别传入非法服务端 `watch` 配置与非法 `WatchOptions`（互斥、空 `includeTypes`、未知事件类型、越界上限）
+- **THEN** 用例 A 收到 `snapshot` 与全部非 `delta` 生命周期/提交事件（含 `attempt_retry.hadDelta: true`）、收到 `0` 条 `delta` 且不触发 `slow-observer`；用例 B 中开启合并的订阅无损保序交付全部文本与提交事件且在超 `maxQueueBytes` 时精确返回带已交付 `lastCommitSeq` 的 `503 slow-observer`，显式 `coalesceDeltas: false` 精确覆盖服务端默认；用例 C 分别返回 `400 invalid-server-config`（零磁盘/锁副作用）与 `400 invalid-input`
 
 ### Requirement: Input 进度的稳定读取路径
 SDK SHALL 提供面向任意 `Conversation` 已接纳输入与轮次的只读进度视图查询（支持单项精确读取与按接纳顺序的固定上界游标分页），返回 `sessionId`、`conversationId`、`operationId`、`commitSeq`、`branchId`、投递/纳入状态（`queued | included | reclaimed`）、当前执行相位与最终输出或结构化错误摘要，无需调用任何业务主体读取重授权，也不随切换其他分支而篡改原输入历史记录。

@@ -20,7 +20,7 @@ import {
 } from '../src/index.js';
 import { resolveBranchArtifactSource, validateArtifactSourceInput } from '../src/observation/artifacts.js';
 import { extractToolEvents } from '../src/observation/toolEvents.js';
-import { SessionWatchObserver } from '../src/observation/watch.js';
+import { WatchHub } from '../src/observation/watch.js';
 import { extractRowMeta } from '../src/records/metaIndex.js';
 import type { ConversationTurnDriver } from '../src/runtime/execution/turnDriver.js';
 import { publishSessionWatchEvents } from '../src/session/events.js';
@@ -1411,11 +1411,10 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
 
   // Verify P2-3 strict same-batch ordering AND prevStatus !== newStatus dedup directly on publishSessionWatchEvents!
   const directEvents: WatchEvent[] = [];
-  const obs = new SessionWatchObserver(
-    undefined,
-    { type: 'snapshot', sessionId: 'd-sess', commitSeq: 0, conversations: [], requests: [] },
-    () => undefined,
-  );
+  const directHub = new WatchHub();
+  const obs = directHub.subscribe({
+    buildSnapshot: () => ({ sessionId: 'd-sess', commitSeq: 0, conversations: [], requests: [] }),
+  });
   const mockRecords = new Map<string, unknown>([
     ['request:req-same-batch', {
       requestRef: 'req-same-batch',
@@ -1448,7 +1447,7 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
   ];
   publishSessionWatchEvents(
     {
-      watchers: new Set([obs]),
+      watchHub: directHub,
       drivers: new Map(),
       lastPublishedConvState: new Map(),
       getBranchRecords: () => mockRecords,
@@ -1461,7 +1460,7 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
   // Second publish with prevStatus === 'succeeded' MUST NOT duplicate usage!
   publishSessionWatchEvents(
     {
-      watchers: new Set([obs]),
+      watchHub: directHub,
       drivers: new Map(),
       lastPublishedConvState: new Map(),
       getBranchRecords: () => mockRecords,

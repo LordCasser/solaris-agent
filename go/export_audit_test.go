@@ -452,6 +452,17 @@ func TestRootPackageConstantsAndFactories(t *testing.T) {
 		t.Fatalf("unexpected collaboration/layer7 counts: %d/%d",
 			len(solarisagent.CollaborationToolNames), len(solarisagent.Layer7NoticeNames))
 	}
+	if len(solarisagent.AllWatchEventTypes) != 19 ||
+		solarisagent.DefaultWatchQueueItems != 128 ||
+		solarisagent.MaxWatchQueueItems != 128 ||
+		solarisagent.MinWatchQueueItems != 1 ||
+		solarisagent.MaxConfiguredWatchQueueItems != 16_384 ||
+		solarisagent.DefaultWatchQueueBytes != 1_048_576 ||
+		solarisagent.MaxWatchQueueBytes != 1_048_576 ||
+		solarisagent.MinWatchQueueBytes != 1_024 ||
+		solarisagent.MaxConfiguredWatchQueueBytes != 67_108_864 {
+		t.Fatalf("unexpected watch queue constants")
+	}
 
 	// Verify adaptive tool output limit constants and helpers.
 	if solarisagent.ResolveSingleToolOutputLimit(100_000, nil) != 40_000 {

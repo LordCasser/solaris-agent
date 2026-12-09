@@ -28,7 +28,7 @@ use crate::observation::views::{
     project_context_budget, project_conversation_activity, project_conversation_context_full,
     project_session_view,
 };
-use crate::observation::watch::WatchHub;
+use crate::observation::watch::{WatchHub, WatchServerOptions};
 use crate::records::attempt::{UsageQuery, attempt_change};
 use crate::records::conversation::{
     CONVERSATION_PREFIX, SESSION_META_KEY, conversation_change, conversation_key,
@@ -106,6 +106,7 @@ impl Session {
         on_interaction: Option<InteractionCallbackFn>,
         on_closing: Option<Arc<dyn Fn(&str) + Send + Sync>>,
         on_close: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+        watch_defaults: WatchServerOptions,
         is_cold_open: bool,
     ) -> Arc<Self> {
         let initial_surface = Arc::clone(&surface.read().unwrap_or_else(|e| e.into_inner()));
@@ -122,7 +123,7 @@ impl Session {
         let initial_pd_seq = journal.max_pending_directive_seq();
         let initial_delegation_edges = collect_active_delegation_edges(journal.working_set());
 
-        let watch_hub = Arc::new(WatchHub::new(128));
+        let watch_hub = Arc::new(WatchHub::with_defaults(watch_defaults));
         let event_sink: Arc<dyn WatchEventSink> = Arc::clone(&watch_hub) as Arc<dyn WatchEventSink>;
         let core = SessionCore::new(
             session_id,

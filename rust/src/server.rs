@@ -22,6 +22,12 @@ pub mod surface {
 pub use crate::observation::indexed::{
     InspectorSessionView, SessionSummary, SessionSummaryStatus,
 };
+pub use crate::observation::watch::{
+    DEFAULT_WATCH_QUEUE_BYTES, DEFAULT_WATCH_QUEUE_ITEMS, MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+    MAX_CONFIGURED_WATCH_QUEUE_ITEMS, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
+    MIN_WATCH_QUEUE_BYTES, MIN_WATCH_QUEUE_ITEMS, WATCH_EVENT_TYPES, WatchOptions,
+    WatchServerOptions, WatchStream,
+};
 pub use crate::session::SessionInspector;
 pub use crate::storage::{
     DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR, StorageLayout,

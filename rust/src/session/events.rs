@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::errors::{Error, Result};
 use crate::observation::views::project_watch_snapshot;
-use crate::observation::watch::WatchStream;
+use crate::observation::watch::{WatchOptions, WatchStream};
 use crate::records::conversation::{conversation_change, inbox_change, turn_change};
 use crate::records::interaction::load_interactions;
 use crate::runtime::collaboration::inbox::build_or_coalesce_external_inbox_record;
@@ -50,25 +50,38 @@ impl PostToInboxOptions {
 
 impl Session {
     pub fn watch(&self, conversation_id: Option<&str>) -> Result<WatchStream> {
+        self.watch_with(WatchOptions {
+            conversation_id: conversation_id.map(str::to_owned),
+            ..Default::default()
+        })
+    }
+
+    pub fn watch_with(&self, options: WatchOptions) -> Result<WatchStream> {
+        if self.core.is_closed_or_closing() {
+            return Err(Error::new("session-closed", 503));
+        }
+        let resolved = self.watch_hub.resolve_options(&options)?;
         self.with_state(|st| {
-            if let Some(cid) = conversation_id
+            if let Some(ref cid) = resolved.conversation_id
                 && st.get_conversation(cid).is_none()
             {
                 return Err(Error::new("conversation-not-found", 404)
                     .with_details(json!({"conversationId": cid})));
             }
-            let surface_snap = self.surface_snapshot();
-            let snap = project_watch_snapshot(
-                st.journal.working_set(),
-                self.session_id(),
-                st.journal.seq(),
-                conversation_id,
-                Some(&surface_snap.profiles),
-                |cid| self.driver_phase(cid),
-            );
-            Ok(self
-                .watch_hub
-                .subscribe(conversation_id.map(str::to_owned), snap))
+            let initial_snapshot = if resolved.allows_snapshot() {
+                let surface_snap = self.surface_snapshot();
+                Some(project_watch_snapshot(
+                    st.journal.working_set(),
+                    self.session_id(),
+                    st.journal.seq(),
+                    resolved.conversation_id.as_deref(),
+                    Some(&surface_snap.profiles),
+                    |cid| self.driver_phase(cid),
+                ))
+            } else {
+                None
+            };
+            Ok(self.watch_hub.subscribe(resolved, initial_snapshot))
         })
     }
 

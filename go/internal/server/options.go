@@ -21,17 +21,19 @@ import (
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/internal/observation"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	"github.com/LordCasser/solaris-agent/go/internal/storage"
 	"github.com/LordCasser/solaris-agent/go/internal/surface"
 )
 
-// Re-exported L3 surface types used directly on AgentServer's public contract.
+// Re-exported L3 surface & L5.0 observation types used directly on AgentServer's public contract.
 type (
 	UpdateSurfacePatch  = surface.UpdateSurfacePatch
 	UpdateSurfaceResult = surface.UpdateSurfaceResult
 	ServerToolEntry     = surface.ServerToolEntry
 	ToolListFilter      = surface.ToolListFilter
+	WatchServerOptions  = observation.WatchServerOptions
 )
 
 // CredentialResolverFn resolves a provider credential reference into a live secret
@@ -57,6 +59,7 @@ type AgentServerOptions struct {
 	Protocol              wire.Protocol
 	OnInteraction         func(records.InteractionRecord)
 	BindingFallback       *surface.BindingFallbackPolicy
+	Watch                 *WatchServerOptions
 }
 
 // CreateSessionOptions configures AgentServer.CreateSession.

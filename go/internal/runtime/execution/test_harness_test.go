@@ -140,6 +140,10 @@ func (w *recordingWatchSink) EmitTransient(ev map[string]any) {
 	w.mu.Unlock()
 }
 
+func (w *recordingWatchSink) HasSubscribers() bool { return true }
+
+func (w *recordingWatchSink) HasSubscribersFor(string) bool { return true }
+
 func (w *recordingWatchSink) Close() {}
 
 func (w *recordingWatchSink) TransientEventsOfType(typ string) []map[string]any {

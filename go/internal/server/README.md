@@ -6,7 +6,7 @@
 
 - **严格无环锁序**：`updateSem -> surfaceGate(write) -> lifecycleMu -> ascending sessionID SessionCore.mu -> surfaceMu`。绝不在持有 `lifecycleMu`、`SessionCore.mu` 或 `surfaceMu` 时执行阻塞磁盘 I/O 或条件等待，亦绝不在持有 `surfaceGate` 读槽时等待 `lifecycleBroadcaster`。
 - **私有日志隔离**：`*storage.Journal` 为内部私有实现细节，`AgentServer` 及所有公开查询/句柄均不对外暴露 `*storage.Journal`。
-- **启动前置校验与双锁作用域**：`CreateAgentServer` 在触碰磁盘、获取锁、连接 MCP 或绑定 `SkillLoader` 前完成全部声明式配置校验（拒绝空 `DataDir`、互斥 `Skills` + `SkillLoader` 返 `400 invalid-server-config`、未绑定 `MCPToolSource` 返 `400 unsupported-capability { capability: "mcp" }`、以及全量 provider/profile/tool/skill 干跑校验）；按 `LockScope` 支持 `volume`（数据卷单锁）与 `session`（按会话独立 `VolumeLock`），零写入探测布局冲突（`storage.DetectStorageLayoutMismatch`），并以 1 对 1 原子绑定采纳 `SkillLoader` 快照（消除启动 TOCTOU）。
+- **启动前置校验与双锁作用域**：`CreateAgentServer` 在触碰磁盘、获取锁、连接 MCP 或绑定 `SkillLoader` 前完成全部声明式配置校验（拒绝空 `DataDir`、互斥 `Skills` + `SkillLoader`、越界 `Watch` 默认队列上限返 `400 invalid-server-config`、未绑定 `MCPToolSource` 返 `400 unsupported-capability { capability: "mcp" }`、以及全量 provider/profile/tool/skill 干跑校验；`Watch` 默认项为纯运行态参数，不进入 `implementationHash` v7 且不随 `UpdateSurface` 变更，自动透传至 `CreateSession`/`OpenSession`/`ForkSession`）；按 `LockScope` 支持 `volume`（数据卷单锁）与 `session`（按会话独立 `VolumeLock`），零写入探测布局冲突（`storage.DetectStorageLayoutMismatch`），并以 1 对 1 原子绑定采纳 `SkillLoader` 快照（消除启动 TOCTOU）。
 - **并发安全会话生命周期**：
   - `CreateSession`：拒绝 `retention == "ephemeral"` 根 Profile（`400 invalid-input`），经 `rtcontext.ResolveInitialBinding` 解析初始绑定并原子初始化 Schema v7 日志（`stagedEvents: []`、`rootConversationId: "main"`、`conversation-start` 安全点）；
   - `OpenSession`：取消安全（最后等待者取消时原子关闭未注册句柄并释放会话锁再返 `499 cancelled`）、同 `sessionID` 并发打开收敛、APFS 大小写别名拦截（已打开同 inode 返 `409 session-already-open`，冷会话别名经首行元数据校验返 `404 session-not-found`）、Schema v7 门禁（`409 session-schema-unsupported { found, supported: 7 }`），以及冷打开只读 `bindingFallback(PhaseOpen)`（无效回退回调标记 `compatible = false` + `coldOpenDrifted = true` 而不阻断打开，保留只读巡检与 `Cancel`）；
@@ -25,9 +25,9 @@
 
 | 文件 | 功能说明 |
 | --- | --- |
-| [options.go](options.go) | 包级选项与类型别名：`AgentServerOptions`、`CredentialResolverFn`、`CreateSessionOptions`、`OpenSessionOptions`、`ForkSessionOptions` 及对 L3 `surface` 类型的重导出（`UpdateSurfacePatch`、`UpdateSurfaceResult`、`ServerToolEntry`、`ToolListFilter`） |
+| [options.go](options.go) | 包级选项与类型别名：`AgentServerOptions`（含可选 `Watch *WatchServerOptions`）、`WatchServerOptions`、`CredentialResolverFn`、`CreateSessionOptions`、`OpenSessionOptions`、`ForkSessionOptions` 及对 L3 `surface` 类型的重导出（`UpdateSurfacePatch`、`UpdateSurfaceResult`、`ServerToolEntry`、`ToolListFilter`） |
 | [lifecycle.go](lifecycle.go) | 写优先可取消 `SurfaceReadWriteGate`、`openingSessionEntry`、`serverLifecycle`、会话关闭钩子与登记、`acquireExistingSessionLock`/`acquireNewSessionLock`、`DeleteSession`（在线/冷删除与 APFS/遗留文件清理）及单飞有序停机 `AgentServer.Close` |
-| [agent_server.go](agent_server.go) | `AgentServer` 主结构与 `CreateAgentServer`（声明式干跑校验、双锁域初始化、布局探测、MCP 连接、生成 1 快照与 `SkillLoader` 原子绑定）、`CreateSession`、并发收敛取消安全 `OpenSession` 及在线/冷/历史安全点 `ForkSession` |
+| [agent_server.go](agent_server.go) | `AgentServer` 主结构与 `CreateAgentServer`（含声明式干跑与 `Watch` 边界前置校验、双锁域初始化、布局探测、MCP 连接、生成 1 快照与 `SkillLoader` 原子绑定）、`CreateSession`、并发收敛取消安全 `OpenSession` 及在线/冷/历史安全点 `ForkSession`（全部向 `session.NewSession` 透传 `watchDefaults`） |
 | [readonly.go](readonly.go) | 服务检查接口（`IsClosed`/`DataDir`/`Storage`/`Generation`/`ModelDefaults`/`Profiles`/`Providers`/`ListTools`/`ListSkills`/`ListSessions`）与 100% 无锁磁盘查询（经 `storage.OpenReadOnlyShared` 打开的 `InspectSession`、`ListSessionSummaries`、含 `mtimeNs`/`ctimeNs` 校验的 `manifest.json` 核验与增量尾部扫描 `tryAdvanceSummaryOverTail`） |
 | [stat_bsd.go](stat_bsd.go) | Darwin/BSD 平台 `fileTimestamps` 辅助（提取纳秒 `mtimeNs` 与 `ctimeNs` 供 `verifyManifestForSummary` 校验） |
 | [stat_linux.go](stat_linux.go) | Linux 平台 `fileTimestamps` 辅助（提取纳秒 `mtimeNs` 与 `ctimeNs` 供 `verifyManifestForSummary` 校验） |

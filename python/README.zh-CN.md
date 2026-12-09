@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（Python 导入名 `solaris_agent`，`1.1.1`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
+`solaris-agent`（Python 导入名 `solaris_agent`，`1.2.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
 
 业务应用通过 `solaris_agent` 公开根入口装配声明式 `Profile`、模型目录、领域工具与宿主回调，即可在进程内自由组合单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不内置 Web 框架或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Python 原生实现约束见 [python/openspec/](openspec/README.md)。
 
@@ -99,7 +99,7 @@ asyncio.run(main())
 
 - **四动词正交生命周期与统一五动词句柄**：`close()` 只保留在资源句柄（`AgentServer` / `Session` / `SessionInspector` / `SkillLoader` / `VolumeLock` / `WatchStream` / `Journal`），`ConversationHandle` 与 `ConversationRegistry` 不暴露 `close()`；`cancel()` 停止在途工作并保留 `persistent` 对话可用；`terminate()`（`conversations.terminate(conversation_id)` / `handle.terminate()` / 内置工具 `conversation_terminate`）经 `<= 512 KiB` 分批落盘与 `subtree-close:<targetId>` 屏障永久终结当前分支非根子树（根对话受 `409 cannot-close-root` 保护）并释放 `maxOpenChildren` 槽位；`delete_session()` 删除静止会话数据。`ConversationHandle` 暴露 `submit` / `steer` / `interrupt` / `directive` / `cancel`，配结构化 `configure()`、前台缺省 `session.resume(conversation_id=None)`、单锁原子 `session.resume_all()`、`post_to_inbox()` 及覆盖在途 `sideband`/`probe` 与 `compactor` 的 `when_idle()`（含 `asyncio.shield` 取消保护）。
 - **私有存储封装与只读目录深拷贝隔离**：`Session._journal` / `Session._surface` 与 `AgentServer._surface` 完全私有化（无公有 `session.journal` / `session.records` / `session.surface` / `server.surface`），内部热路径零额外拷贝；公开只读目录属性（`providers` / `profiles` / `registered_tools` / `skills`）返回保留 callable 引用的深拷贝副本，外部原地修改不会污染运行时状态。
-- **三协议、实时回落与 Layers 1–5 能力**：内置 `chat-completions`、无状态 `openai-responses`（`store: False`）与 `anthropic-messages`，支持按模型覆写传输（`resolve_effective_provider`）、`DefaultProtocol` 可选代理（`ProxyConfig`）、`modelRetry`、封闭 16 枚举 `INVALID_STREAM_REASONS` 与协议感知 L2 `llm/estimate.py`。提供 O(1) 缓存 `server.model_defaults()`（含 `fallbackEffort`）、开放式 `binding_fallback`（`'fallback'` / `'strict'` / 回调）、活跃分支收窄 `server.update_surface(...)`、纯内存实时 `SkillLoader`（零 `.skill-blobs/` 与 `skills.json`）、`SESSION_SCHEMA_VERSION = 7` + `INDEX_VERSION = 9`（含内存 `O(turn delegations)` `active_delegations_by_turn` 索引）、12 类原生 `role: "event"`、8 个内置协作工具与解耦 `delegation:<callRef>` 等待、闭合单元选择性压缩（L4 校准策略与 L2 存储彻底解耦）、持久化 HITL `session.interactions`、18 事件有界 `WatchStream`、`usage-statistics@1.0.0` 及无锁只读 `inspect_session`。
+- **三协议、实时回落与 Layers 1–5 能力**：内置 `chat-completions`、无状态 `openai-responses`（`store: False`）与 `anthropic-messages`，支持按模型覆写传输（`resolve_effective_provider`）、`DefaultProtocol` 可选代理（`ProxyConfig`）、`modelRetry`、封闭 16 枚举 `INVALID_STREAM_REASONS` 与协议感知 L2 `llm/estimate.py`。提供 O(1) 缓存 `server.model_defaults()`（含 `fallbackEffort`）、开放式 `binding_fallback`（`'fallback'` / `'strict'` / 回调）、活跃分支收窄 `server.update_surface(...)`、纯内存实时 `SkillLoader`（零 `.skill-blobs/` 与 `skills.json`）、`SESSION_SCHEMA_VERSION = 7` + `INDEX_VERSION = 9`（含内存 `O(turn delegations)` `active_delegations_by_turn` 索引）、12 类原生 `role: "event"`、8 个内置协作工具与解耦 `delegation:<callRef>` 等待、闭合单元选择性压缩（L4 校准策略与 L2 存储彻底解耦）、持久化 HITL `session.interactions`、支持 19 类事件过滤、可选无损因果屏障 `coalesce_deltas` 与两级有界配置的 `WatchStream`（`session-service@1.2.0`，含 `ConversationHandle.watch` 与无锁 `active_type_mask` 快路径）、`usage-statistics@1.0.0` 及无锁只读 `inspect_session`。
 
 ---
 
@@ -107,10 +107,10 @@ asyncio.run(main())
 
 | 类别 | 核心导出符号 | 说明 |
 | --- | --- | --- |
-| **服务与协议** | `create_agent_server`、`AgentServer`、`StorageOptions`、`DefaultProtocol`、`ProxyConfig`、`SpawnResolution`、`INHERIT_METADATA`、`DEFAULT_BINDING_FALLBACK`、`BindingFallback*`、`__version__` | 校验并冻结配置、管理双粒度 OS 排他锁（`.lock`）；提供 `model_defaults()`、深拷贝隔离只读目录属性、`update_surface`、`list_tools`/`list_skills`、非阻塞 `create_session`/`open_session`/`fork_session`/`delete_session`、容错 `list_session_summaries` 与无锁 `inspect_session`。 |
+| **服务与协议** | `create_agent_server`、`AgentServer`、`StorageOptions`、`WatchServerOptions`、`DefaultProtocol`、`ProxyConfig`、`SpawnResolution`、`INHERIT_METADATA`、`DEFAULT_BINDING_FALLBACK`、`BindingFallback*`、`__version__` | 校验并冻结配置（含进程级有界 `watch` 默认参数）、管理双粒度 OS 排他锁（`.lock`）；提供 `model_defaults()`、深拷贝隔离只读目录属性、`update_surface`、`list_tools`/`list_skills`、非阻塞 `create_session`/`open_session`/`fork_session`/`delete_session`、容错 `list_session_summaries` 与无锁 `inspect_session`。 |
 | **Agent Skills** | `SkillLoader`、`create_skill_loader`、`SkillLoaderOptions`、`SkillLoaderWatchOptions`、`SkillSurfaceSink`、`discover_skills`、`parse_skill_dir`、`parse_skill_markdown`、`is_valid_skill_id`、`is_valid_skill_pattern`、`match_skill_pattern` | 零依赖防抖监控与合并 singleflight 重载的内存 `SkillLoader`，及纯标准库 `agentskills.io` 解析发现工具。 |
 | **声明与常量** | `define_profile`、`define_tool`、`define_mcp_tools`、`McpToolSource`、`resolve_effective_provider`、`resolve_single_tool_output_limit`、`resolve_tool_output_limit`、`REASONING_EFFORTS`、`RESERVED_TOOL_NAMES`、`LAYER7_NOTICE_NAMES`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`SESSION_SCHEMA_VERSION`、`intersect_group_patterns` | 声明统一 `ProfileDefinition`（含 `maxOpenChildren` / `max_open_children`）、领域工具、动态工具组与按需 stdio MCP 工具源。 |
-| **会话与观测** | `Session`、`SessionInspector`、`ConversationHandle`、`ConversationRegistry`、`InteractionChannel`、`SidebandCommit`、`WatchStream` | 多对话控制（5 动词 + `terminate` + `configure` + `post_to_inbox` + `resume`/`resume_all` + `when_idle`）、旁路与压缩、持久化 HITL 队列、18 事件观察流及只读轨迹 API（`branches`/`turns`/`messages_page`/`message_summaries`/`tool_facts`/`tool_facts_by_refs`/`artifact_source`/`read_artifact`）。 |
+| **会话与观测** | `Session`、`SessionInspector`、`ConversationHandle`、`ConversationRegistry`、`InteractionChannel`、`SidebandCommit`、`WatchStream`、`WatchOptions`、`WATCH_EVENT_TYPES`、`DEFAULT_WATCH_QUEUE_*` / `MIN_WATCH_QUEUE_*` / `MAX_CONFIGURED_WATCH_QUEUE_*` | 多对话控制（5 动词 + `terminate` + `configure` + `post_to_inbox` + `resume`/`resume_all` + `when_idle`）、旁路与压缩、持久化 HITL 队列、支持 19 类过滤与无损 `delta` 合并的有界观察流（`Session.watch` / `ConversationHandle.watch`）及只读轨迹 API（`branches`/`turns`/`messages_page`/`message_summaries`/`tool_facts`/`tool_facts_by_refs`/`artifact_source`/`read_artifact`）。 |
 | **错误与时钟** | `ServiceError`、`ModelError`、`SystemClock`、`clock`、`use_clock` | 结构化错误契约与可注入确定性 UTC 时钟。 |
 
 ---
@@ -126,7 +126,7 @@ asyncio.run(main())
 | **L2** | [storage/](src/solaris_agent/storage/README.md)、[llm/](src/solaris_agent/llm/README.md) | 双粒度锁、惰性 `Journal`、v9 派生索引与 `fork`（零业务校准策略）；解耦式 `sse` / `usage` / `projection` / `wire` / 三内置协议 -> `estimate.py`。 |
 | **L3** | [surface/](src/solaris_agent/surface/README.md) | 不可变 `HostSurfaceSnapshot`、`model_defaults()`、`binding_fallback`、`SkillLoader`、`ToolPool` 与 `implementationHash` v7。 |
 | **L4** | [runtime/](src/solaris_agent/runtime/README.md) | 提示词、工具执行门（含 `mcp_client.py` / `mcp_tool.py` / `image_artifact.py`）、五车道调度、8 层上下文与 L4 校准/压缩、旁路、8 协作工具、11 相位 `ReActLoop` 与两阶段恢复。 |
-| **L5** | [observation/](src/solaris_agent/observation/README.md) -> [session/](src/solaris_agent/session/README.md) -> [server/](src/solaris_agent/server/README.md) | 只读轨迹/用量与 18 事件 `WatchStream`；私有 `_journal` 会话控制面；`AgentServer` 宿主与原子热更新。 |
+| **L5** | [observation/](src/solaris_agent/observation/README.md) -> [session/](src/solaris_agent/session/README.md) -> [server/](src/solaris_agent/server/README.md) | 只读轨迹/用量与解耦有界 `WatchStream`（`WatchHub`、19 类过滤、`coalesce_deltas`）；私有 `_journal` 会话控制面；`AgentServer` 宿主与原子热更新。 |
 
 辅助目录：
 - [openspec/](openspec/README.md)：Python 原生实现规格与语言约束。

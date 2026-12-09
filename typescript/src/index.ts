@@ -433,15 +433,27 @@ export type {
   SessionView,
   TurnResultView,
 } from './observation/views.js';
+export {
+  DEFAULT_WATCH_QUEUE_BYTES,
+  DEFAULT_WATCH_QUEUE_ITEMS,
+  MAX_CONFIGURED_WATCH_QUEUE_BYTES,
+  MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+  MIN_WATCH_QUEUE_BYTES,
+  MIN_WATCH_QUEUE_ITEMS,
+  WATCH_EVENT_TYPES,
+} from './observation/watch.js';
 export type {
   AttemptRetryWatchEvent,
   ConversationBindingChangedField,
   ConversationBindingWatchEvent,
+  ConversationWatchOptions,
   UsageWatchEvent,
   WatchCompactionStatus,
   WatchCompactionTrigger,
   WatchEvent,
+  WatchEventType,
   WatchOptions,
+  WatchServerOptions,
   WatchStream,
   WatchUsageAttemptStatus,
 } from './observation/watch.js';

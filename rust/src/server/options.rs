@@ -13,6 +13,7 @@ use crate::definitions::{
     ToolDefinition,
 };
 use crate::llm::Protocol;
+use crate::observation::watch::WatchServerOptions;
 use crate::runtime::interaction::InteractionCallbackFn;
 use crate::session::CredentialResolverFn;
 use crate::storage::{StorageLayout, StorageLockScope, StorageOptions};
@@ -51,6 +52,9 @@ pub struct AgentServerOptions {
     /// Open policy governing persisted `(model, effort)` bindings invalidated by `update_surface`,
     /// cold restart, or `rewind` (default: [`BindingFallbackPolicy::Fallback`]).
     pub binding_fallback: BindingFallbackPolicy,
+    /// Process-level default transport and backpressure settings for [`crate::WatchStream`]
+    /// subscriptions (`session-service@1.2.0`; runtime-only, excluded from `implementationHash` v7).
+    pub watch: WatchServerOptions,
 }
 
 impl AgentServerOptions {
@@ -77,7 +81,13 @@ impl AgentServerOptions {
             protocol: None,
             on_interaction: None,
             binding_fallback: BindingFallbackPolicy::Fallback,
+            watch: WatchServerOptions::default(),
         }
+    }
+
+    pub fn with_watch(mut self, watch: WatchServerOptions) -> Self {
+        self.watch = watch;
+        self
     }
 
     pub fn with_binding_fallback(mut self, policy: BindingFallbackPolicy) -> Self {

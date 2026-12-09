@@ -705,6 +705,11 @@ async def execute_update_surface(
                     if sess.implementation_info(phase="open")["compatible"]:
                         sess._cold_open_drifted = False
 
+                wants_tools_watch = sess.has_watch_subscribers_for("tools_changed")
+                wants_skills_watch = sess.has_watch_subscribers_for("skills_changed")
+                if not wants_tools_watch and not wants_skills_watch:
+                    continue
+
                 sess_ov = load_session_overrides(sess._journal.records)
                 mem_ov = sess._memory_overrides
                 for key in sess._journal.iter_keys_with_prefix(CONVERSATION_PREFIX):
@@ -717,7 +722,7 @@ async def execute_update_surface(
                     old_prof = old.profiles.get(val["profileKey"])
                     prof = candidate.profiles.get(val["profileKey"])
                     before_st = pre_conv_states.get((sid, cid))
-                    if before_st is not None and prof is not None:
+                    if wants_tools_watch and before_st is not None and prof is not None:
                         after_st = resolve_conversation_tool_states(
                             surface=candidate,
                             profile=prof,
@@ -736,7 +741,7 @@ async def execute_update_surface(
                         if ev is not None:
                             sess.emit_watch(ev)
 
-                    if old_prof is not None and prof is not None:
+                    if wants_skills_watch and old_prof is not None and prof is not None:
                         sk_ev = diff_skills_changed_event(
                             conversation_id=cid,
                             generation=candidate.generation,

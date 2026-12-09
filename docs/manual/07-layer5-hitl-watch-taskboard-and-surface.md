@@ -133,10 +133,12 @@ await session.setOverrides({
 | `skills_changed` | 运行时变更通知 | `server.updateSurface` 或 `SkillLoader` 重载导致未关闭对话可见技能规范描述符变化时按受影响对话发射（ASCII 排序，不含正文与路径） |
 | `compaction_started` / `compaction_settled` | 成对通知 | 压缩起止（`trigger: 'background' \| 'blocking' \| 'manual'`、`status: 'committed' \| 'noop' \| 'cancelled' \| 'failed'`、`beforeTokens`/`afterTokens`、`reason?`、`stopReason?`；凡发 `started` 必成对发 `settled`） |
 
-### 4.2 有界背压与断流补差协议（`503 slow-observer`）
+### 4.2 事件过滤、无损因果合并与有界背压（`session-service@1.2.0` / `503 slow-observer`）
 
-- **硬队列上限**：每个订阅者独立持有有界缓冲——最多 **`128` 条事件**（`MAX_WATCH_QUEUE`）且总序列化字节不超过 **`1 MiB`**（`MAX_WATCH_QUEUE_BYTES`）。
-- **显式结流补差**：慢消费端溢出时清空其未读缓冲并以 **`503 slow-observer`**（`{ constraint: 'observation', lastCommitSeq }`）显式结流，绝不阻塞会话执行或其他订阅者；重连 `session.watch()` 立即取得最新 `snapshot` 并用只读查询按 `(lastCommitSeq, snapshot.commitSeq]` 补差。
+- **订阅期事件类型过滤（`includeTypes` / `excludeTypes`）**：支持按 19 个规范判别值过滤（互斥，`snapshot` 遵循统一过滤不变量，非法类型或空 `includeTypes` 报 `400 invalid-input`）；后台编排/审计观测器使用 `excludeTypes: ['delta']` 即可彻底隔离高频逐字 `delta`；零 `delta` 订阅者时运行时经无锁类型位掩码跳过事件构造（不改变 `deltaTracker` 与 `attempt_retry.hadDelta`）。四语言同步支持作用域绑定的 `ConversationHandle.watch`。
+- **可选无损因果屏障合并（`coalesceDeltas`，默认 `false`）**：开启后对同一队列中尚未出队且具有相同六元组 `(conversationId, turnId, requestRef, attempt, kind, blockIndex)` 的 `delta` 无损拼接 `text` 并按单调高水位更新 `sequence`，在同对话非合并事件、会话级事件或出队时立即清除屏障；合并先于条目上限校验，且在修改前严格校验 `maxQueueBytes`。
+- **两级有界队列配置**：每个订阅者独立持有有界缓冲——默认 **`128` 条事件**（`DEFAULT_WATCH_QUEUE_ITEMS`）且总序列化字节不超过 **`1 MiB`**（`DEFAULT_WATCH_QUEUE_BYTES`），可通过 `AgentServerOptions.watch`（进程默认，非法报 `400 invalid-server-config`，不进入 `implementationHash` v7）与单次订阅 `WatchOptions`（单订阅覆盖，非法报 `400 invalid-input`）在硬边界 `[1, 16_384]` 条与 `[1 KiB, 64 MiB]` 内配置。
+- **显式结流补差**：慢消费端溢出时清空其未读缓冲并以 **`503 slow-observer`**（`{ constraint: 'observation', lastCommitSeq }`，`lastCommitSeq` 从 `0` 起仅在实际交付携带 `commitSeq` 的帧后推进）显式结流，绝不阻塞会话执行或其他订阅者；重连 `session.watch()` 立即取得最新 `snapshot` 并用只读查询按 `(lastCommitSeq, snapshot.commitSeq]` 补差。
 
 ---
 

@@ -621,7 +621,7 @@ async def rewind_session(
             materialize_binding=_materialize_binding,
         )
         bw = res.pop("_bindingWatch", None)
-        if isinstance(bw, dict) and not session._closed:
+        if isinstance(bw, dict) and not session._closed and session.watch_hub.has_subscribers():
             emit_commit_watch_events(
                 emit_watch=session.emit_watch,
                 drivers=session.drivers,
@@ -631,6 +631,7 @@ async def rewind_session(
                 profiles=session._surface.profiles,
                 providers=session._surface.providers,
                 fallback_reasons=bw["fallback_reasons"] or None,
+                watch_hub=session.watch_hub,
             )
         session.wait_graph.rebuild_delegation_edges(session._journal.records)
         after_sess_ov = load_session_overrides(session._journal.records)
